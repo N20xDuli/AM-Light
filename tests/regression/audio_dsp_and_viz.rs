@@ -1678,10 +1678,10 @@ fn test_v026_radio_limit_inspector_copy_soundstage_bpm_and_search_editing() {
     ui.route = PageRoute::Visualizer;
     ui.viz_state.style = VizStyle::AudioInspector;
     assert!(!ui.viz_state.soundstage_multicolor);
-    ui.viz_state.hit_zones.push(VizHitZone {
-        rect: RectF::new(20.0, 420.0, 400.0, 220.0),
-        action: VizHitAction::ToggleSoundstageColorMode,
-    });
+    ui.viz_state.hit_zones.push(VizHitZone::control(
+        RectF::new(20.0, 420.0, 400.0, 220.0),
+        VizHitAction::ToggleSoundstageColorMode,
+    ));
     let _ = ui.on_mouse_down(150.0, 500.0);
     assert!(ui.on_mouse_up(150.0, 500.0));
     assert!(

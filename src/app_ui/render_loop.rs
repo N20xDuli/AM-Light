@@ -1281,6 +1281,7 @@ impl AppUi {
             self.settled_home_baseline_valid = false;
             r.release_lyrics_transition_surfaces();
             self.lyrics_view.release_gpu_caches(r);
+            self.release_inactive_visualizer_resources(r, false);
             self.hit_regions.clear();
             self.live_ctx_anchor_this_frame = None;
             self.search_box_rect = RectF::default();
@@ -1397,6 +1398,7 @@ impl AppUi {
             r.set_light_mode(false);
             self.settled_home_baseline_valid = false;
             r.release_lyrics_transition_surfaces();
+            self.release_inactive_visualizer_resources(r, false);
             self.hover_alphas.clear();
             self.hit_regions.clear();
             let art_key = self.smtc.artwork_url.clone();
@@ -1516,6 +1518,7 @@ impl AppUi {
             r.release_lyrics_transition_surfaces();
             self.lyrics_view.release_gpu_caches(r);
         }
+        self.release_inactive_visualizer_resources(r, on_visualizer_page);
         // Audio Visualizer stays intentionally dark & artwork-driven per Apple HIG `dark-mode.md`.
         let _viz_dark_guard = if on_visualizer_page {
             r.set_light_mode(false);
@@ -1842,6 +1845,7 @@ impl AppUi {
                 let hud_a = self.immersive_viz_hud_alpha.clamp(0.0, 1.0);
                 let sb_a = (docked_sb_alpha * hud_a).clamp(0.0, 1.0);
                 if hud_a > 0.02 && sb_a > 0.02 {
+                    let sb_hit_start = self.hit_regions.len();
                     r.fill_rect(docked_sb_rect, Color::rgba(8, 9, 14, 0.42 * sb_a));
                     let pushed_sb = if sb_a < 0.995 {
                         r.push_opacity_layer(RectF::new(0.0, 0.0, sb_layout_w + 4.0, win_h), sb_a)
@@ -1851,6 +1855,9 @@ impl AppUi {
                     self.draw_ipad_sidebar(r, docked_sb_rect, false, true);
                     if pushed_sb {
                         r.pop_layer();
+                    }
+                    if hud_a <= 0.20 {
+                        self.hit_regions.truncate(sb_hit_start);
                     }
                 }
             } else {
@@ -2363,6 +2370,66 @@ impl AppUi {
 
     /// Resolves and smoothly tracks the 4-quadrant artwork palette for `album_bg_expand`
     /// BEFORE rendering layers so the full-window backdrop (`0..win_w`) stays in sync!
+    /// Strictly enforces lazy AudioLink & Visualizer CPU/GPU/VRAM lifecycle:
+    /// - When `!on_visualizer_page`: drops ALL AudioLink/Visualizer CPU & GPU resources immediately.
+    /// - When on Visualizer but not in `AudioLink`: drops AudioLink CPU & GPU resources immediately
+    ///   (and drops `VizShadersGpu` when not on `OsuCircle`).
+    /// - When inside `AudioLink`: drops inactive sub-demo resources (e.g. drops `AudioLinkGpu` on
+    ///   non-GPU demos, drops 5.51 MB `WmpAlchemyEngine` + surface on leaving `WmpAlchemy`, drops
+    ///   `VizShadersGpu` when not on `SilkBackdrop`).
+    pub(in crate::app_ui) fn release_inactive_visualizer_resources(
+        &mut self,
+        r: &mut D2DRenderer,
+        on_visualizer_page: bool,
+    ) {
+        if !on_visualizer_page {
+            if self.viz_state.has_allocated_audiolink_state()
+                || r.has_audiolink_gpu()
+                || r.has_viz_shaders_gpu()
+                || r.viz_surface_count() > 0
+                || r.waterfall_bmp.is_some()
+            {
+                self.viz_state.release_all_resources();
+                r.release_visualizer_gpu_resources();
+            }
+            return;
+        }
+        match self.viz_state.style {
+            VizStyle::AudioLink => {
+                self.viz_state.release_inactive_audiolink_demo_resources();
+                let demo = self.viz_state.audiolink_demo();
+                if !demo.is_gpu_shader() && r.has_audiolink_gpu() {
+                    r.release_audiolink_gpu_only();
+                }
+                if demo != crate::viz_audiolink_gpu::AudioLinkDemo::SilkBackdrop
+                    && r.has_viz_shaders_gpu()
+                {
+                    r.release_viz_shaders_gpu();
+                }
+                if demo != crate::viz_audiolink_gpu::AudioLinkDemo::WmpAlchemy {
+                    r.release_viz_surface_slot(2);
+                }
+            }
+            VizStyle::OsuCircle => {
+                if self.viz_state.has_allocated_wmp_alchemy() || r.has_audiolink_gpu() {
+                    self.viz_state.release_audiolink_resources();
+                    r.release_audiolink_gpu_resources();
+                } else {
+                    self.viz_state.release_audiolink_resources();
+                }
+            }
+            VizStyle::AudioInspector | VizStyle::SoundfieldLab => {
+                if self.viz_state.has_allocated_audiolink_state() || r.has_audiolink_gpu() {
+                    self.viz_state.release_audiolink_resources();
+                    r.release_audiolink_gpu_resources();
+                }
+                if r.has_viz_shaders_gpu() {
+                    r.release_viz_shaders_gpu();
+                }
+            }
+        }
+    }
+
     pub(in crate::app_ui) fn update_album_bg_expand_palette(&mut self, r: &mut D2DRenderer) {
         let Some(mut ab) = self.album_bg_expand.take() else {
             return;

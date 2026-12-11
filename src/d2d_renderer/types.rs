@@ -997,6 +997,17 @@ pub enum ArtworkSizeTier {
     LyricsUncompressed,
 }
 
+/// Non-blocking outcome for GPU visualizer shader draws (`AudioLinkGpu` / `VizShadersGpu`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuShaderDrawOutcome {
+    /// Shader was cached/ready and the rendered frame was composited onto the backbuffer.
+    Ready,
+    /// Shader bytecode is compiling asynchronously on the background thread (UI never blocked).
+    Compiling,
+    /// Shader/GPU initialization or render failed; caller should render its calm gradient fallback.
+    Failed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::d2d_renderer) enum IconGeomKind {
     RadioArcs,

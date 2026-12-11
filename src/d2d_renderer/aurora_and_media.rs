@@ -3067,6 +3067,303 @@ impl D2DRenderer {
         true
     }
 
+    /// Non-blocking AudioLink GPU draw: never runs `D3DCompile` on the UI thread.
+    /// Returns [`GpuShaderDrawOutcome::Compiling`] while cold HLSL compiles asynchronously on the
+    /// background shader worker, or [`GpuShaderDrawOutcome::Ready`] once composited at `opacity`.
+    pub fn draw_audiolink_demo_nonblocking(
+        &mut self,
+        dest: RectF,
+        radius: f32,
+        demo: crate::viz_audiolink_gpu::AudioLinkDemo,
+        bus: &crate::viz_audiolink_gpu::AudioLinkBus,
+        time_sec: f32,
+        opacity: f32,
+    ) -> GpuShaderDrawOutcome {
+        if !dest.w.is_finite() || !dest.h.is_finite() || dest.w <= 1.0 || dest.h <= 1.0 {
+            return GpuShaderDrawOutcome::Failed;
+        }
+        if self.audiolink_gpu.is_none() {
+            if self.audiolink_gpu_failed {
+                return GpuShaderDrawOutcome::Failed;
+            }
+            match crate::viz_audiolink_gpu::AudioLinkGpu::try_get_vs_bytecode_nonblocking() {
+                crate::viz_shader_cache::ShaderCacheStatus::Ready(vs_bc) => {
+                    match crate::viz_audiolink_gpu::AudioLinkGpu::new_with_vs_bytecode(
+                        &self.d3d_device,
+                        &self.dc,
+                        &vs_bc,
+                    ) {
+                        Ok(gpu) => self.audiolink_gpu = Some(gpu),
+                        Err(err) => {
+                            crate::logger::warn(
+                                "viz_gpu",
+                                &format!("AudioLinkGpu init failed: {err}"),
+                            );
+                            self.audiolink_gpu_failed = true;
+                            return GpuShaderDrawOutcome::Failed;
+                        }
+                    }
+                }
+                crate::viz_shader_cache::ShaderCacheStatus::Compiling => {
+                    crate::viz_audiolink_gpu::AudioLinkGpu::enqueue_ps_compile_nonblocking(demo);
+                    return GpuShaderDrawOutcome::Compiling;
+                }
+                crate::viz_shader_cache::ShaderCacheStatus::Failed(err) => {
+                    crate::logger::warn(
+                        "viz_gpu",
+                        &format!("AudioLinkGpu VS compile failed: {err}"),
+                    );
+                    self.audiolink_gpu_failed = true;
+                    return GpuShaderDrawOutcome::Failed;
+                }
+            }
+        }
+        let (w_px, h_px) = self.capped_gpu_target_px(dest, 1280.0, 720.0);
+        let status = {
+            let Some(ref mut gpu) = self.audiolink_gpu else {
+                return GpuShaderDrawOutcome::Failed;
+            };
+            gpu.render_nonblocking(&self.dc, w_px, h_px, demo, bus, time_sec)
+        };
+        match status {
+            crate::viz_audiolink_gpu::AudioLinkGpuRenderStatus::Ready(bmp) => {
+                self.draw_d2d_bitmap(&bmp, dest, radius, opacity);
+                GpuShaderDrawOutcome::Ready
+            }
+            crate::viz_audiolink_gpu::AudioLinkGpuRenderStatus::Compiling => {
+                GpuShaderDrawOutcome::Compiling
+            }
+            crate::viz_audiolink_gpu::AudioLinkGpuRenderStatus::Failed => {
+                GpuShaderDrawOutcome::Failed
+            }
+        }
+    }
+
+    /// Non-blocking Cloudy/Folia backdrop draw (used by AudioLink `SilkBackdrop` demo).
+    pub fn draw_cloudy_backdrop_nonblocking(
+        &mut self,
+        dest: RectF,
+        radius: f32,
+        params: &crate::viz_shaders_gpu::VizBackdropParams,
+        opacity: f32,
+    ) -> GpuShaderDrawOutcome {
+        if !dest.w.is_finite() || !dest.h.is_finite() || dest.w <= 1.0 || dest.h <= 1.0 {
+            return GpuShaderDrawOutcome::Failed;
+        }
+        if self.viz_shaders_gpu.is_none() {
+            if self.viz_shaders_gpu_failed {
+                return GpuShaderDrawOutcome::Failed;
+            }
+            match crate::viz_shaders_gpu::VizShadersGpu::try_get_vs_bytecode_nonblocking() {
+                crate::viz_shader_cache::ShaderCacheStatus::Ready(vs_bc) => {
+                    match crate::viz_shaders_gpu::VizShadersGpu::new_with_vs_bytecode(
+                        &self.d3d_device,
+                        &self.dc,
+                        &vs_bc,
+                    ) {
+                        Ok(gpu) => self.viz_shaders_gpu = Some(gpu),
+                        Err(err) => {
+                            crate::logger::warn(
+                                "viz_gpu",
+                                &format!("VizShadersGpu init failed: {err}"),
+                            );
+                            self.viz_shaders_gpu_failed = true;
+                            return GpuShaderDrawOutcome::Failed;
+                        }
+                    }
+                }
+                crate::viz_shader_cache::ShaderCacheStatus::Compiling => {
+                    crate::viz_shaders_gpu::VizShadersGpu::enqueue_backdrop_ps_nonblocking(
+                        params.preset,
+                    );
+                    return GpuShaderDrawOutcome::Compiling;
+                }
+                crate::viz_shader_cache::ShaderCacheStatus::Failed(err) => {
+                    crate::logger::warn(
+                        "viz_gpu",
+                        &format!("VizShadersGpu VS compile failed: {err}"),
+                    );
+                    self.viz_shaders_gpu_failed = true;
+                    return GpuShaderDrawOutcome::Failed;
+                }
+            }
+        }
+        let dpi = if self.dpi_scale.is_finite() {
+            self.dpi_scale.max(1.0)
+        } else {
+            1.0
+        };
+        let mut phys_w = (dest.w * dpi).round().max(64.0);
+        let mut phys_h = (dest.h * dpi).round().max(64.0);
+        let max_w = match params.preset {
+            crate::viz_shaders_gpu::CloudyBackdropPreset::Silk
+            | crate::viz_shaders_gpu::CloudyBackdropPreset::Pool => 960.0_f32,
+            crate::viz_shaders_gpu::CloudyBackdropPreset::Latent => 1920.0_f32,
+        };
+        if phys_w > max_w {
+            let scale = max_w / phys_w;
+            phys_w = max_w;
+            phys_h = (phys_h * scale).max(64.0);
+        }
+        let w_px = (phys_w.round() as u32).clamp(64, 1920);
+        let h_px = (phys_h.round() as u32).clamp(64, 1080);
+
+        let status = {
+            let Some(ref mut gpu) = self.viz_shaders_gpu else {
+                return GpuShaderDrawOutcome::Failed;
+            };
+            gpu.render_nonblocking(&self.dc, w_px, h_px, params)
+        };
+        match status {
+            crate::viz_shaders_gpu::VizShaderRenderStatus::Ready(bmp) => {
+                self.draw_d2d_bitmap(&bmp, dest, radius, opacity);
+                GpuShaderDrawOutcome::Ready
+            }
+            crate::viz_shaders_gpu::VizShaderRenderStatus::Compiling => {
+                GpuShaderDrawOutcome::Compiling
+            }
+            crate::viz_shaders_gpu::VizShaderRenderStatus::Failed => GpuShaderDrawOutcome::Failed,
+        }
+    }
+
+    /// Non-blocking osu!lazer stage draw.
+    pub fn draw_osu_lazer_stage_nonblocking(
+        &mut self,
+        dest: RectF,
+        radius: f32,
+        params: &crate::viz_shaders_gpu::OsuLazerParams,
+        opacity: f32,
+    ) -> GpuShaderDrawOutcome {
+        if !dest.w.is_finite() || !dest.h.is_finite() || dest.w <= 1.0 || dest.h <= 1.0 {
+            return GpuShaderDrawOutcome::Failed;
+        }
+        if self.viz_shaders_gpu.is_none() {
+            if self.viz_shaders_gpu_failed {
+                return GpuShaderDrawOutcome::Failed;
+            }
+            match crate::viz_shaders_gpu::VizShadersGpu::try_get_vs_bytecode_nonblocking() {
+                crate::viz_shader_cache::ShaderCacheStatus::Ready(vs_bc) => {
+                    match crate::viz_shaders_gpu::VizShadersGpu::new_with_vs_bytecode(
+                        &self.d3d_device,
+                        &self.dc,
+                        &vs_bc,
+                    ) {
+                        Ok(gpu) => self.viz_shaders_gpu = Some(gpu),
+                        Err(err) => {
+                            crate::logger::warn(
+                                "viz_gpu",
+                                &format!("VizShadersGpu init failed: {err}"),
+                            );
+                            self.viz_shaders_gpu_failed = true;
+                            return GpuShaderDrawOutcome::Failed;
+                        }
+                    }
+                }
+                crate::viz_shader_cache::ShaderCacheStatus::Compiling => {
+                    crate::viz_shaders_gpu::VizShadersGpu::enqueue_osu_lazer_ps_nonblocking();
+                    return GpuShaderDrawOutcome::Compiling;
+                }
+                crate::viz_shader_cache::ShaderCacheStatus::Failed(err) => {
+                    crate::logger::warn(
+                        "viz_gpu",
+                        &format!("VizShadersGpu VS compile failed: {err}"),
+                    );
+                    self.viz_shaders_gpu_failed = true;
+                    return GpuShaderDrawOutcome::Failed;
+                }
+            }
+        }
+        let (w_px, h_px) = self.capped_gpu_target_px(dest, 1440.0, 900.0);
+        let status = {
+            let Some(ref mut gpu) = self.viz_shaders_gpu else {
+                return GpuShaderDrawOutcome::Failed;
+            };
+            gpu.render_osu_lazer_nonblocking(&self.dc, w_px, h_px, params)
+        };
+        match status {
+            crate::viz_shaders_gpu::VizShaderRenderStatus::Ready(bmp) => {
+                self.draw_d2d_bitmap(&bmp, dest, radius, opacity);
+                GpuShaderDrawOutcome::Ready
+            }
+            crate::viz_shaders_gpu::VizShaderRenderStatus::Compiling => {
+                GpuShaderDrawOutcome::Compiling
+            }
+            crate::viz_shaders_gpu::VizShaderRenderStatus::Failed => GpuShaderDrawOutcome::Failed,
+        }
+    }
+
+    /// Drops `AudioLinkGpu` (DXGI render surface, `_AudioTexture`, pixel shaders) without touching
+    /// `VizShadersGpu` or other visualizer bitmaps.
+    pub fn release_audiolink_gpu_only(&mut self) {
+        if self.audiolink_gpu.take().is_some() {
+            self.gpu_staging_dirty = true;
+        }
+        self.audiolink_gpu_failed = false;
+    }
+
+    /// Drops `VizShadersGpu` (Cloudy/Folia backdrop & osu!lazer shader engine + render surface).
+    pub fn release_viz_shaders_gpu(&mut self) {
+        if self.viz_shaders_gpu.take().is_some() {
+            self.gpu_staging_dirty = true;
+        }
+        self.viz_shaders_gpu_failed = false;
+    }
+
+    /// Releases a specific CPU-uploaded visualizer BGRA bitmap slot (e.g. `SLOT_WMP_ALCHEMY`).
+    pub fn release_viz_surface_slot(&mut self, slot: usize) {
+        if let Some(entry) = self.viz_surfaces.get_mut(slot) {
+            if entry.take().is_some() {
+                self.gpu_staging_dirty = true;
+            }
+        }
+    }
+
+    /// Fully releases all AudioLink GPU/VRAM resources (`AudioLinkGpu`, WMP Alchemy surface,
+    /// and in-RAM DXBC blob copies while preserving the persistent disk shader cache).
+    pub fn release_audiolink_gpu_resources(&mut self) {
+        self.release_audiolink_gpu_only();
+        self.release_viz_surface_slot(2);
+        crate::viz_shader_cache::clear_ram_cache();
+    }
+
+    /// Fully releases all Visualizer GPU/VRAM & staging resources on page leave, Lyrics overlay,
+    /// Minimal Mode, or minimize (`AudioLinkGpu`, `VizShadersGpu`, `viz_surfaces`, `waterfall_bmp`,
+    /// and RAM DXBC blob copies).
+    pub fn release_visualizer_gpu_resources(&mut self) {
+        self.release_audiolink_gpu_only();
+        self.release_viz_shaders_gpu();
+        if self.viz_surfaces.iter().any(|s| s.is_some()) {
+            self.gpu_staging_dirty = true;
+        }
+        self.viz_surfaces.clear();
+        self.viz_surfaces.shrink_to_fit();
+        if self.waterfall_bmp.take().is_some() {
+            self.gpu_staging_dirty = true;
+        }
+        self.waterfall_pixels.clear();
+        self.waterfall_pixels.shrink_to_fit();
+        self.waterfall_col_buf.clear();
+        self.waterfall_col_buf.shrink_to_fit();
+        self.waterfall_w = 0;
+        self.waterfall_h = 0;
+        crate::viz_shader_cache::clear_ram_cache();
+    }
+
+    #[inline]
+    pub fn has_audiolink_gpu(&self) -> bool {
+        self.audiolink_gpu.is_some()
+    }
+
+    #[inline]
+    pub fn has_viz_shaders_gpu(&self) -> bool {
+        self.viz_shaders_gpu.is_some()
+    }
+
+    #[inline]
+    pub fn viz_surface_count(&self) -> usize {
+        self.viz_surfaces.iter().filter(|s| s.is_some()).count()
+    }
+
     fn draw_d2d_bitmap_interp(
         &self,
         bmp: &ID2D1Bitmap1,

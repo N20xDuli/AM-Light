@@ -171,10 +171,10 @@ fn test_frameless_corner_radius_reactor_matrix_soundstage_and_loading() {
     ui.viz_state
         .set_audiolink_demo(am_light_lib::viz_audiolink_gpu::AudioLinkDemo::ReactorCore);
     assert_eq!(ui.viz_state.reactor_sub_style, 0);
-    ui.viz_state.hit_zones.push(VizHitZone {
-        rect: RectF::new(20.0, 100.0, 800.0, 500.0),
-        action: VizHitAction::ToggleReactorSubStyle,
-    });
+    ui.viz_state.hit_zones.push(VizHitZone::control(
+        RectF::new(20.0, 100.0, 800.0, 500.0),
+        VizHitAction::ToggleReactorSubStyle,
+    ));
     ui.route = am_light_lib::app_ui::PageRoute::Visualizer;
     let _ = ui.on_mouse_down(400.0, 300.0);
     assert!(ui.on_mouse_up(400.0, 300.0));

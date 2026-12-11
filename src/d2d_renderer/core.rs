@@ -2086,6 +2086,12 @@ impl D2DRenderer {
         if let Some(ref mut gpu) = self.liquid_glass_gpu {
             gpu.release_surfaces(false);
         }
+        if let Some(ref mut gpu) = self.viz_shaders_gpu {
+            gpu.release_surfaces();
+        }
+        if let Some(ref mut gpu) = self.audiolink_gpu {
+            gpu.release_surfaces();
+        }
         self.invalidate_glass_snapshot_cache();
         self.unbind_glass_effect_inputs();
         self.release_lyrics_transition_surfaces();

@@ -8,12 +8,12 @@
 
 use once_cell::sync::{Lazy, OnceCell};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_void, OsStr};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 use windows::core::{Interface, HRESULT, PCSTR, PCWSTR};
 use windows::Win32::Foundation::FreeLibrary;
@@ -58,6 +58,34 @@ static D3D_COMPILER: OnceCell<Option<D3DCompiler>> = OnceCell::new();
 static RAM_CACHE: Lazy<Mutex<HashMap<u64, Vec<u8>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Non-blocking shader cache lookup / async compile status.
+#[derive(Clone, Debug)]
+pub enum ShaderCacheStatus {
+    Ready(Vec<u8>),
+    Compiling,
+    Failed(String),
+}
+
+struct AsyncShaderJob {
+    hash: u64,
+    cache_key: String,
+    source: String,
+    name_nul: Vec<u8>,
+    target_nul: Vec<u8>,
+    disk_dir: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct AsyncShaderState {
+    pending: VecDeque<AsyncShaderJob>,
+    in_flight: HashSet<u64>,
+    failed: HashMap<u64, String>,
+    worker_spawned: bool,
+}
+
+static ASYNC_COMPILER: Lazy<(Mutex<AsyncShaderState>, Condvar)> =
+    Lazy::new(|| (Mutex::new(AsyncShaderState::default()), Condvar::new()));
 
 fn load_d3d_compiler() -> Option<D3DCompiler> {
     const CANDIDATES: &[&[u16]] = &[
@@ -355,6 +383,165 @@ pub fn get_or_compile_hlsl(
     let disk_dir = resolve_disk_cache_dir();
     get_or_compile_hlsl_with_dir(cache_key, source, name_nul, target_nul, disk_dir.as_deref())
         .map(|(bytecode, _)| bytecode)
+}
+
+/// Drops all compiled DXBC blobs from the in-process RAM cache (shrinking capacity) while leaving
+/// the persistent `%LOCALAPPDATA%\AM-Light\shader_cache` disk cache intact for instant warm reloads.
+pub fn clear_ram_cache() {
+    let mut cache = RAM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.clear();
+    cache.shrink_to_fit();
+}
+
+/// Returns the number of DXBC blobs currently held in the in-process RAM cache.
+pub fn ram_cache_len() -> usize {
+    RAM_CACHE.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// Returns `true` while any background HLSL compilation job is queued or actively running.
+pub fn is_any_shader_compiling() -> bool {
+    let st = ASYNC_COMPILER.0.lock().unwrap_or_else(|e| e.into_inner());
+    !st.in_flight.is_empty()
+}
+
+fn ensure_async_compiler_worker_locked(st: &mut AsyncShaderState) {
+    if st.worker_spawned {
+        return;
+    }
+    st.worker_spawned = true;
+    let spawn_res = std::thread::Builder::new()
+        .name("viz-shader-async".to_string())
+        .spawn(|| {
+            loop {
+                let job = {
+                    let mut guard = ASYNC_COMPILER.0.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(j) = guard.pending.pop_front() {
+                            break j;
+                        }
+                        guard = ASYNC_COMPILER
+                            .1
+                            .wait(guard)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+
+                let res = get_or_compile_hlsl_with_dir(
+                    &job.cache_key,
+                    &job.source,
+                    &job.name_nul,
+                    &job.target_nul,
+                    job.disk_dir.as_deref(),
+                );
+                {
+                    let mut guard = ASYNC_COMPILER.0.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.in_flight.remove(&job.hash);
+                    match res {
+                        Ok(_) => {
+                            guard.failed.remove(&job.hash);
+                        }
+                        Err(err) => {
+                            crate::logger::warn(
+                                "viz_shader_cache",
+                                &format!("async compile '{}' failed: {err}", job.cache_key),
+                            );
+                            guard.failed.insert(job.hash, err);
+                        }
+                    }
+                }
+                crate::audio_viz::wake_registered_ui_window();
+            }
+        });
+    if spawn_res.is_err() {
+        st.worker_spawned = false;
+    }
+}
+
+fn try_get_or_compile_hlsl_async_with_dir(
+    cache_key: &str,
+    source: &str,
+    name_nul: &[u8],
+    target_nul: &[u8],
+    disk_dir: Option<&Path>,
+) -> ShaderCacheStatus {
+    let hash = compute_shader_hash(cache_key, target_nul, source);
+
+    // Tier 1: In-process RAM cache hit (instant, zero D3DCompile)
+    {
+        let cache = RAM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bytes) = cache.get(&hash) {
+            return ShaderCacheStatus::Ready(bytes.clone());
+        }
+    }
+
+    // Tier 2: Persistent disk DXBC cache hit (0.1-0.5 ms, never loads d3dcompiler_47.dll!)
+    if let Some(dir) = disk_dir {
+        let path = dir.join(cache_file_name(cache_key, hash));
+        if let Ok(bytes) = fs::read(&path) {
+            if is_valid_dxbc(&bytes) {
+                let mut cache = RAM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                cache.insert(hash, bytes.clone());
+                return ShaderCacheStatus::Ready(bytes);
+            }
+        }
+    }
+
+    // Tier 3: Cold compile offloaded to dedicated priority background worker (never stalls UI thread)
+    let mut st = ASYNC_COMPILER.0.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(err) = st.failed.get(&hash) {
+        return ShaderCacheStatus::Failed(err.clone());
+    }
+    if !st.in_flight.contains(&hash) {
+        st.in_flight.insert(hash);
+        // Push to front (LIFO) so the user's most recently selected demo compiles FIRST
+        st.pending.push_front(AsyncShaderJob {
+            hash,
+            cache_key: cache_key.to_string(),
+            source: source.to_string(),
+            name_nul: name_nul.to_vec(),
+            target_nul: target_nul.to_vec(),
+            disk_dir: disk_dir.map(Path::to_path_buf),
+        });
+        ensure_async_compiler_worker_locked(&mut st);
+        if !st.worker_spawned {
+            st.in_flight.remove(&hash);
+            st.pending.retain(|j| j.hash != hash);
+            drop(st);
+            return match get_or_compile_hlsl_with_dir(
+                cache_key,
+                source,
+                name_nul,
+                target_nul,
+                disk_dir,
+            ) {
+                Ok((bc, _)) => ShaderCacheStatus::Ready(bc),
+                Err(e) => ShaderCacheStatus::Failed(e),
+            };
+        }
+        ASYNC_COMPILER.1.notify_one();
+    }
+    ShaderCacheStatus::Compiling
+}
+
+/// Non-blocking shader bytecode lookup backed by RAM cache, `%LOCALAPPDATA%\AM-Light\shader_cache`
+/// disk DXBC cache, and a LIFO priority background compiler thread.
+///
+/// Never calls `D3DCompile` on the UI thread; wakes the registered UI window via
+/// `audio_viz::wake_registered_ui_window()` as soon as background compilation finishes.
+pub fn try_get_or_compile_hlsl_async(
+    cache_key: &str,
+    source: &str,
+    name_nul: &[u8],
+    target_nul: &[u8],
+) -> ShaderCacheStatus {
+    let disk_dir = resolve_disk_cache_dir();
+    try_get_or_compile_hlsl_async_with_dir(
+        cache_key,
+        source,
+        name_nul,
+        target_nul,
+        disk_dir.as_deref(),
+    )
 }
 
 #[inline]
@@ -797,5 +984,76 @@ float4 main(PSInput input) : SV_TARGET {
             compute_shader_hash("ab", b"ps_4_0\0", "c"),
             compute_shader_hash("a", b"ps_4_0\0", "bc")
         );
+    }
+
+    #[test]
+    fn async_shader_compile_is_nonblocking_writes_disk_and_ram_clear_reloads_from_disk() {
+        let tmp = TempDirGuard::new("am_light_async_dxbc_test");
+        let cache_key = "test_ps_async_roundtrip";
+        let name_nul = b"test_ps_async_roundtrip.hlsl\0";
+        let target_nul = b"ps_4_0\0";
+        let hash = compute_shader_hash(cache_key, target_nul, SAMPLE_PS_HLSL);
+
+        {
+            let mut ram = RAM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            ram.remove(&hash);
+        }
+
+        // Cold call returns Compiling immediately (non-blocking) and schedules background compile.
+        let t0 = Instant::now();
+        let st0 = try_get_or_compile_hlsl_async_with_dir(
+            cache_key,
+            SAMPLE_PS_HLSL,
+            name_nul,
+            target_nul,
+            Some(&tmp.path),
+        );
+        let call_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            matches!(st0, ShaderCacheStatus::Compiling),
+            "cold async shader lookup must return Compiling immediately (got {st0:?})"
+        );
+        assert!(
+            call_ms < 50.0,
+            "cold async shader lookup must never block UI thread (took {call_ms:.1} ms)"
+        );
+
+        // Wait up to 8s for background compiler to finish and populate RAM + disk cache.
+        let mut ready_bc = None;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            match try_get_or_compile_hlsl_async_with_dir(
+                cache_key,
+                SAMPLE_PS_HLSL,
+                name_nul,
+                target_nul,
+                Some(&tmp.path),
+            ) {
+                ShaderCacheStatus::Ready(bc) => {
+                    ready_bc = Some(bc);
+                    break;
+                }
+                ShaderCacheStatus::Compiling => std::thread::sleep(Duration::from_millis(15)),
+                ShaderCacheStatus::Failed(err) => panic!("async shader compile failed: {err}"),
+            }
+        }
+        let bc = ready_bc.expect("async shader compile must complete within 8s");
+        assert!(is_valid_dxbc(&bc));
+        assert!(ram_cache_len() >= 1);
+
+        // Clearing RAM cache releases in-process blobs, while next lookup hits disk synchronously.
+        clear_ram_cache();
+        assert_eq!(ram_cache_len(), 0);
+        let st_disk = try_get_or_compile_hlsl_async_with_dir(
+            cache_key,
+            SAMPLE_PS_HLSL,
+            name_nul,
+            target_nul,
+            Some(&tmp.path),
+        );
+        match st_disk {
+            ShaderCacheStatus::Ready(disk_bc) => assert_eq!(disk_bc, bc),
+            other => panic!("warm disk DXBC lookup must be instantly Ready, got {other:?}"),
+        }
     }
 }

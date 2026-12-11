@@ -1875,6 +1875,19 @@ impl D2DRenderer {
     /// intermediate resources, and invokes `IDXGIDevice3::Trim()`.
     pub fn trim_gpu_memory(&mut self) {
         self.trim_gpu_caches_lightweight();
+        if let Some(ref mut gpu) = self.viz_shaders_gpu {
+            gpu.release_surfaces();
+        }
+        if let Some(ref mut gpu) = self.audiolink_gpu {
+            gpu.release_surfaces();
+        }
+        if let Some(ref mut gpu) = self.liquid_glass_gpu {
+            gpu.release_dither_surfaces();
+        }
+        self.viz_surfaces.clear();
+        self.waterfall_bmp = None;
+        self.waterfall_w = 0;
+        self.waterfall_h = 0;
         self.gpu_staging_dirty = true;
         self.trim_gpu_staging_if_dirty();
     }

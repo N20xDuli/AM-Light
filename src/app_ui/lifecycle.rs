@@ -4538,13 +4538,16 @@ impl AppUi {
         {
             return true;
         }
-        if self.route == PageRoute::Visualizer && !self.show_queue_popover && !self.show_more_popover
+        if self.route == PageRoute::Visualizer
+            && !self.narrow_sidebar_overlay_open
+            && !self.show_queue_popover
+            && !self.show_more_popover
         {
             if self
                 .viz_state
                 .hit_zones
                 .iter()
-                .any(|hz| hz.rect.contains(lx, ly))
+                .any(|hz| !hz.is_stage_backdrop && hz.rect.contains(lx, ly))
             {
                 return true;
             }

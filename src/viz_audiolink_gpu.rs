@@ -9,7 +9,9 @@
 //! into eight distinct HLSL pixel shaders executing inside an isolated `ID3DDeviceContextState`.
 
 use crate::theme::Color;
-use crate::viz_shader_cache::{get_or_compile_hlsl, PrewarmShaderJob};
+use crate::viz_shader_cache::{
+    get_or_compile_hlsl, try_get_or_compile_hlsl_async, PrewarmShaderJob, ShaderCacheStatus,
+};
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -146,7 +148,7 @@ impl AudioLinkDemo {
         self.gpu_slot().is_some()
     }
 
-    const fn gpu_slot(self) -> Option<usize> {
+    pub(crate) const fn gpu_slot(self) -> Option<usize> {
         match self {
             Self::CurvedStage => Some(0),
             Self::PulseTunnel => Some(1),
@@ -3093,17 +3095,54 @@ pub struct AudioLinkGpu {
     surface: Option<RenderSurface>,
 }
 
+/// Non-blocking draw outcome returned by [`AudioLinkGpu::render_nonblocking`].
+#[derive(Clone, Debug)]
+pub enum AudioLinkGpuRenderStatus {
+    Ready(ID2D1Bitmap1),
+    Compiling,
+    Failed,
+}
+
 impl AudioLinkGpu {
+    /// Non-blocking lookup/enqueue for the tiny AudioLink fullscreen vertex shader.
+    pub fn try_get_vs_bytecode_nonblocking() -> ShaderCacheStatus {
+        try_get_or_compile_hlsl_async(
+            "audiolink_vs",
+            HLSL_VS_FULLSCREEN,
+            b"audiolink_vs.hlsl\0",
+            b"vs_4_0\0",
+        )
+    }
+
+    /// Pre-enqueues background compilation of the pixel shader for `demo` without blocking.
+    pub fn enqueue_ps_compile_nonblocking(demo: AudioLinkDemo) {
+        let Some(slot) = demo.gpu_slot() else {
+            return;
+        };
+        let spec = &GPU_PS_SPECS[slot];
+        let full = format!("{HLSL_AUDIOLINK_COMMON}\n{}", spec.body);
+        let _ = try_get_or_compile_hlsl_async(spec.cache_key, &full, spec.name_nul, b"ps_4_0\0");
+    }
+
     /// Compiles/loads only the tiny fullscreen VS via [`crate::viz_shader_cache::get_or_compile_hlsl`],
     /// allocates the dynamic `128 x 16` `RGBA32F` `_AudioTexture` + SRV, and sets up an isolated
     /// `ID3DDeviceContextState` on `device`. Pixel shaders are compiled lazily on first render.
-    pub fn new(device: &ID3D11Device, _dc: &ID2D1DeviceContext) -> Result<Self, String> {
+    pub fn new(device: &ID3D11Device, dc: &ID2D1DeviceContext) -> Result<Self, String> {
         let vs_bc = get_or_compile_hlsl(
             "audiolink_vs",
             HLSL_VS_FULLSCREEN,
             b"audiolink_vs.hlsl\0",
             b"vs_4_0\0",
         )?;
+        Self::new_with_vs_bytecode(device, dc, &vs_bc)
+    }
+
+    /// Creates [`AudioLinkGpu`] from pre-resolved VS DXBC bytecode (zero `D3DCompile` on UI thread).
+    pub fn new_with_vs_bytecode(
+        device: &ID3D11Device,
+        _dc: &ID2D1DeviceContext,
+        vs_bc: &[u8],
+    ) -> Result<Self, String> {
 
         unsafe {
             let device1: ID3D11Device1 = device
@@ -3252,18 +3291,52 @@ impl AudioLinkGpu {
                 return None;
             }
         };
+        self.create_ps_from_bc(slot, spec.cache_key, &bc)
+    }
+
+    fn create_ps_from_bc(
+        &mut self,
+        slot: usize,
+        cache_key: &str,
+        bc: &[u8],
+    ) -> Option<ID3D11PixelShader> {
         let mut ps_opt: Option<ID3D11PixelShader> = None;
-        let create_res = unsafe { self.device.CreatePixelShader(&bc, None, Some(&mut ps_opt)) };
+        let create_res = unsafe { self.device.CreatePixelShader(bc, None, Some(&mut ps_opt)) };
         if let Err(err) = create_res {
             crate::logger::warn(
                 "viz_audiolink_gpu",
-                &format!("CreatePixelShader '{}' failed: {err}", spec.cache_key),
+                &format!("CreatePixelShader '{cache_key}' failed: {err}"),
             );
             return None;
         }
         let ps = ps_opt?;
         self.ps_slots[slot] = Some(ps.clone());
         Some(ps)
+    }
+
+    fn ensure_pixel_shader_nonblocking(
+        &mut self,
+        slot: usize,
+    ) -> Result<Option<ID3D11PixelShader>, ()> {
+        if let Some(ref ps) = self.ps_slots[slot] {
+            return Ok(Some(ps.clone()));
+        }
+        let spec = &GPU_PS_SPECS[slot];
+        let full = format!("{HLSL_AUDIOLINK_COMMON}\n{}", spec.body);
+        match try_get_or_compile_hlsl_async(spec.cache_key, &full, spec.name_nul, b"ps_4_0\0") {
+            ShaderCacheStatus::Ready(bc) => match self.create_ps_from_bc(slot, spec.cache_key, &bc) {
+                Some(ps) => Ok(Some(ps)),
+                None => Err(()),
+            },
+            ShaderCacheStatus::Compiling => Ok(None),
+            ShaderCacheStatus::Failed(err) => {
+                crate::logger::warn(
+                    "viz_audiolink_gpu",
+                    &format!("async compile '{}' failed: {err}", spec.cache_key),
+                );
+                Err(())
+            }
+        }
     }
 
     /// Releases the cached DXGI/D2D render surface on resize or memory trim.
@@ -3352,6 +3425,44 @@ impl AudioLinkGpu {
         )
     }
 
+    /// Non-blocking variant of [`AudioLinkGpu::render`]: returns [`AudioLinkGpuRenderStatus::Compiling`]
+    /// immediately on cold shader cache miss while a priority background thread compiles the HLSL to
+    /// DXBC and writes it to `%LOCALAPPDATA%\AM-Light\shader_cache`.
+    pub fn render_nonblocking(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        width_px: u32,
+        height_px: u32,
+        demo: AudioLinkDemo,
+        bus: &AudioLinkBus,
+        time_sec: f32,
+    ) -> AudioLinkGpuRenderStatus {
+        if width_px == 0 || height_px == 0 {
+            return AudioLinkGpuRenderStatus::Failed;
+        }
+        let Some(slot) = demo.gpu_slot() else {
+            return AudioLinkGpuRenderStatus::Failed;
+        };
+        let ps = match self.ensure_pixel_shader_nonblocking(slot) {
+            Ok(Some(ps)) => ps,
+            Ok(None) => return AudioLinkGpuRenderStatus::Compiling,
+            Err(()) => return AudioLinkGpuRenderStatus::Failed,
+        };
+        match self.render_with_ps(
+            dc,
+            width_px,
+            height_px,
+            slot,
+            &ps,
+            bus,
+            time_sec,
+            bus.curved_stage_bg(),
+        ) {
+            Some(bmp) => AudioLinkGpuRenderStatus::Ready(bmp.clone()),
+            None => AudioLinkGpuRenderStatus::Failed,
+        }
+    }
+
     /// Uploads `bus` to the dynamic `128 x 16` `RGBA32F` `_AudioTexture` SRV, lazily compiles
     /// the requested GPU shader on first use, renders one frame (packing `stage_bg` into
     /// `uFrame.z` for [`AudioLinkDemo::CurvedStage`]), and returns the shared DXGI/D2D bitmap.
@@ -3371,6 +3482,21 @@ impl AudioLinkGpu {
         }
         let slot = demo.gpu_slot()?;
         let ps = self.ensure_pixel_shader(slot)?;
+        self.render_with_ps(dc, width_px, height_px, slot, &ps, bus, time_sec, stage_bg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_with_ps(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        width_px: u32,
+        height_px: u32,
+        slot: usize,
+        ps: &ID3D11PixelShader,
+        bus: &AudioLinkBus,
+        time_sec: f32,
+        stage_bg: CurvedStageBg,
+    ) -> Option<&ID2D1Bitmap1> {
         let demo_id = slot as f32;
 
         let (tw, th) = resolve_target_size(width_px, height_px);
@@ -3408,7 +3534,7 @@ impl AudioLinkGpu {
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.ctx.IASetInputLayout(None);
             self.ctx.VSSetShader(&self.vs_quad, None);
-            self.ctx.PSSetShader(&ps, None);
+            self.ctx.PSSetShader(ps, None);
             self.ctx.RSSetState(&self.raster_scissor);
             self.ctx.OMSetBlendState(&self.blend_replace, None, 0xFFFF_FFFF);
 

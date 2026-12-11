@@ -2290,6 +2290,13 @@ impl LiquidGlassGpu {
         self.ambient_surface = None;
     }
 
+    /// Releases cached dithered ambient, solid-bg, and cover-shadow surfaces (up to ~40 MB VRAM).
+    pub fn release_dither_surfaces(&mut self) {
+        self.ambient_surface = None;
+        self.solid_bg_surface = None;
+        self.cover_shadow_surface = None;
+    }
+
     pub fn release_cover_shadow_surface(&mut self) {
         self.cover_shadow_surface = None;
     }

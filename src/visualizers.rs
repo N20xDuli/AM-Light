@@ -1,7 +1,7 @@
 #![cfg(target_os = "windows")]
 
 use crate::audio_viz::{AudioOutputDevice, LiveVisualizerSnapshot, StreamAudioSpecs};
-use crate::d2d_renderer::{D2DRenderer, GlassBtnVariant, TextAlign};
+use crate::d2d_renderer::{D2DRenderer, GlassBtnVariant, GpuShaderDrawOutcome, TextAlign};
 use crate::theme::{Color, RectF, Theme};
 use crate::viz_audiolink_gpu::{AudioLinkBus, AudioLinkDemo, CurvedStageBg};
 use crate::viz_shaders_gpu::{
@@ -10,6 +10,8 @@ use crate::viz_shaders_gpu::{
 use crate::viz_support::{AudioPrefs, VizTrackMeta};
 use crate::viz_wmp::{WmpAlchemyEngine, WmpAlchemyPreset};
 use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 const SLOT_SOUNDSTAGE: usize = 0;
 const SLOT_WMP_ALCHEMY: usize = 2;
@@ -139,6 +141,29 @@ pub enum VizHitAction {
 pub struct VizHitZone {
     pub rect: RectF,
     pub action: VizHitAction,
+    /// True for full-stage backdrop click zones (e.g. AudioLink click-to-cycle) that must not
+    /// claim `WM_NCHITTEST` `HTCLIENT` or show `IDC_HAND` across the top window drag bar.
+    pub is_stage_backdrop: bool,
+}
+
+impl VizHitZone {
+    #[inline]
+    pub fn control(rect: RectF, action: VizHitAction) -> Self {
+        Self {
+            rect,
+            action,
+            is_stage_backdrop: false,
+        }
+    }
+
+    #[inline]
+    pub fn stage_backdrop(rect: RectF, action: VizHitAction) -> Self {
+        Self {
+            rect,
+            action,
+            is_stage_backdrop: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1413,14 +1438,21 @@ pub struct VisualizerState {
     osu_al_3band_surge_mem_sec: f32,
     osu_stage_burst_count: u64,
 
-    // Style 3: Native D3D11 HLSL AudioLink GPU Bus + 13 Selectable Modes
-    audiolink_bus: AudioLinkBus,
+    // Style 3: Native D3D11 HLSL AudioLink GPU Bus + 13 Selectable Modes (strictly lazy-allocated!)
+    audiolink_bus: Option<Box<AudioLinkBus>>,
     audiolink_demo: AudioLinkDemo,
     curved_stage_bg: CurvedStageBg,
     audiolink_time: f32,
     audiolink_last_accent: Color,
 
-    // AudioLink Demo 10 (ReactorCore): 3D Matrix Core + RBMK-1000 Control Rods
+    // Non-blocking GPU shader compile & smooth reveal state (zero UI freeze on cold DXBC compile)
+    shader_loading_key: Option<u8>,
+    shader_loading_started: Option<Instant>,
+    shader_reveal_key: Option<u8>,
+    shader_reveal_alpha: f32,
+    shader_compiling_active: bool,
+
+    // AudioLink Demo 10 (ReactorCore): 3D Matrix Core + RBMK-1000 Control Rods (lazy-built)
     rods: Vec<ReactorRod>,
     matrix_pillars: Vec<MatrixPillar>,
     reactor_agc: f32,
@@ -1436,8 +1468,9 @@ pub struct VisualizerState {
     elena_ring_cache: (u32, u32, u32, u32, Vec<(f32, f32)>),
     pub last_matrix_drawn_count: usize,
 
-    // AudioLink Demo 12: Classic Windows XP WMP 9/10 Alchemy
-    wmp_alchemy: WmpAlchemyEngine,
+    // AudioLink Demo 12: Classic Windows XP WMP 9/10 Alchemy (5.51 MB — strictly lazy-allocated!)
+    wmp_alchemy: Option<WmpAlchemyEngine>,
+    wmp_alchemy_preset: WmpAlchemyPreset,
 
     // AudioLink Demo 11: Cloudy Living Backdrop (GPU HLSL Silk / Pool / Latent)
     cloudy_preset: CloudyBackdropPreset,
@@ -1474,116 +1507,128 @@ pub struct VisualizerState {
     pub hit_zones: Vec<VizHitZone>,
 }
 
-impl Default for VisualizerState {
-    fn default() -> Self {
-        prewarm_all_viz_shaders_async();
-
-        // Build RBMK-1000 circular 15x15 biological shield core map (~177 channels)
-        let mut rods = Vec::with_capacity(185);
-        for gy in -7i32..=7 {
-            for gx in -7i32..=7 {
-                let r2 = (gx * gx + gy * gy) as f32;
-                if r2 <= 53.5 {
-                    let dist_norm = (r2.sqrt() / 7.32).clamp(0.0, 1.0);
-                    let angle = (gy as f32).atan2(gx as f32);
-                    let rod_kind = if (gx + gy * 2).rem_euclid(7) == 0 {
-                        1
-                    } else if (gx * 3 - gy).rem_euclid(11) == 0 {
-                        2
-                    } else if gx == 0 && gy == 0 || (gx.abs() == 3 && gy.abs() == 3) {
-                        3
-                    } else {
-                        0
-                    };
-                    rods.push(ReactorRod {
-                        gx,
-                        gy,
-                        dist_norm,
-                        angle,
-                        rod_kind,
-                        z: 0.0,
-                        vz: 0.0,
-                    });
-                }
-            }
-        }
-        rods.sort_by_key(|r| r.gx + r.gy);
-
-        // Build high-density 37x37 (1,369 cuboids) isometric luminescent matrix core
-        let mut matrix_pillars = Vec::with_capacity(37 * 37);
-        for gy in -18i32..=18 {
-            for gx in -18i32..=18 {
-                let r = ((gx * gx + gy * gy) as f32).sqrt();
-                let dist_norm = (r / 18.8).clamp(0.0, 1.38);
+fn build_reactor_rods() -> Vec<ReactorRod> {
+    let mut rods = Vec::with_capacity(185);
+    for gy in -7i32..=7 {
+        for gx in -7i32..=7 {
+            let r2 = (gx * gx + gy * gy) as f32;
+            if r2 <= 53.5 {
+                let dist_norm = (r2.sqrt() / 7.32).clamp(0.0, 1.0);
                 let angle = (gy as f32).atan2(gx as f32);
-                let hash = ((gx * 73856093) ^ (gy * 19349663)).unsigned_abs();
-                let seed = ((hash % 1000) as f32) / 1000.0;
-                matrix_pillars.push(MatrixPillar {
+                let rod_kind = if (gx + gy * 2).rem_euclid(7) == 0 {
+                    1
+                } else if (gx * 3 - gy).rem_euclid(11) == 0 {
+                    2
+                } else if gx == 0 && gy == 0 || (gx.abs() == 3 && gy.abs() == 3) {
+                    3
+                } else {
+                    0
+                };
+                rods.push(ReactorRod {
                     gx,
                     gy,
                     dist_norm,
                     angle,
-                    seed,
+                    rod_kind,
                     z: 0.0,
                     vz: 0.0,
                 });
             }
         }
-        matrix_pillars.sort_by_key(|p| p.gx + p.gy);
+    }
+    rods.sort_by_key(|r| r.gx + r.gy);
+    rods
+}
 
-        // ClockworkOrbit 64 twinkling astronomical stars
-        let mut pendolo_stars = Vec::with_capacity(64);
-        for i in 0..64 {
-            let f = i as f32;
-            let nx = ((f * 0.754_877).fract()).clamp(0.02, 0.98);
-            let ny = ((f * 0.569_840 + 0.13).fract()).clamp(0.03, 0.97);
-            let sz = 0.9 + ((i * 5 % 7) as f32) * 0.30;
-            let ph = (f * 2.399_963) % TAU;
-            pendolo_stars.push((nx, ny, sz, ph));
-        }
-
-        // StageLights 36 drifting stage haze motes
-        let mut lumiere_motes = Vec::with_capacity(36);
-        for i in 0..36 {
-            let f = i as f32;
-            lumiere_motes.push(LumiereMote {
-                nx: (f * 0.618_034).fract(),
-                ny: (f * 0.381_966 + 0.11).fract(),
-                vx: (((i * 7 % 11) as f32) - 5.0) * 0.0042,
-                vy: -0.012 - ((i * 3 % 7) as f32) * 0.0032,
-                size: 1.0 + ((i * 5 % 5) as f32) * 0.40,
-                phase: f * 1.91,
+fn build_matrix_pillars() -> Vec<MatrixPillar> {
+    let mut matrix_pillars = Vec::with_capacity(37 * 37);
+    for gy in -18i32..=18 {
+        for gx in -18i32..=18 {
+            let r = ((gx * gx + gy * gy) as f32).sqrt();
+            let dist_norm = (r / 18.8).clamp(0.0, 1.38);
+            let angle = (gy as f32).atan2(gx as f32);
+            let hash = ((gx * 73856093) ^ (gy * 19349663)).unsigned_abs();
+            let seed = ((hash % 1000) as f32) / 1000.0;
+            matrix_pillars.push(MatrixPillar {
+                gx,
+                gy,
+                dist_norm,
+                angle,
+                seed,
+                z: 0.0,
+                vz: 0.0,
             });
         }
+    }
+    matrix_pillars.sort_by_key(|p| p.gx + p.gy);
+    matrix_pillars
+}
 
-        // StageLights 6 restrained floating Folia cubes hovering mid-stage catching light washes
-        let mut lumiere_cubes = Vec::with_capacity(6);
-        const CUBE_LAYOUT: [(f32, f32, f32, f32); 6] = [
-            (0.16, 0.38, 0.78, 26.0),
-            (0.31, 0.52, 0.62, 22.0),
-            (0.45, 0.34, 0.58, 21.0),
-            (0.58, 0.54, 0.60, 22.0),
-            (0.73, 0.36, 0.68, 24.0),
-            (0.85, 0.49, 0.80, 27.0),
-        ];
-        for (idx, &(nx, ny, depth, size)) in CUBE_LAYOUT.iter().enumerate() {
-            let fi = idx as f32;
-            lumiere_cubes.push(LumiereCube {
-                nx,
-                ny,
-                depth,
-                size,
-                rx: fi * 0.71,
-                ry: fi * 1.13,
-                rz: fi * 0.47,
-                vrx: 0.24 + ((idx * 3 % 5) as f32) * 0.06,
-                vry: 0.32 + ((idx * 7 % 5) as f32) * 0.07,
-                vrz: 0.14 + ((idx * 2 % 4) as f32) * 0.04,
-                bob_phase: fi * 1.45,
-                zone: idx % 4,
-            });
-        }
+fn build_pendolo_stars() -> Vec<(f32, f32, f32, f32)> {
+    let mut pendolo_stars = Vec::with_capacity(64);
+    for i in 0..64 {
+        let f = i as f32;
+        let nx = ((f * 0.754_877).fract()).clamp(0.02, 0.98);
+        let ny = ((f * 0.569_840 + 0.13).fract()).clamp(0.03, 0.97);
+        let sz = 0.9 + ((i * 5 % 7) as f32) * 0.30;
+        let ph = (f * 2.399_963) % TAU;
+        pendolo_stars.push((nx, ny, sz, ph));
+    }
+    pendolo_stars
+}
 
+fn build_lumiere_motes() -> Vec<LumiereMote> {
+    let mut lumiere_motes = Vec::with_capacity(36);
+    for i in 0..36 {
+        let f = i as f32;
+        lumiere_motes.push(LumiereMote {
+            nx: (f * 0.618_034).fract(),
+            ny: (f * 0.381_966 + 0.11).fract(),
+            vx: (((i * 7 % 11) as f32) - 5.0) * 0.0042,
+            vy: -0.012 - ((i * 3 % 7) as f32) * 0.0032,
+            size: 1.0 + ((i * 5 % 5) as f32) * 0.40,
+            phase: f * 1.91,
+        });
+    }
+    lumiere_motes
+}
+
+fn build_lumiere_cubes() -> Vec<LumiereCube> {
+    let mut lumiere_cubes = Vec::with_capacity(6);
+    const CUBE_LAYOUT: [(f32, f32, f32, f32); 6] = [
+        (0.16, 0.38, 0.78, 26.0),
+        (0.31, 0.52, 0.62, 22.0),
+        (0.45, 0.34, 0.58, 21.0),
+        (0.58, 0.54, 0.60, 22.0),
+        (0.73, 0.36, 0.68, 24.0),
+        (0.85, 0.49, 0.80, 27.0),
+    ];
+    for (idx, &(nx, ny, depth, size)) in CUBE_LAYOUT.iter().enumerate() {
+        let fi = idx as f32;
+        lumiere_cubes.push(LumiereCube {
+            nx,
+            ny,
+            depth,
+            size,
+            rx: fi * 0.71,
+            ry: fi * 1.13,
+            rz: fi * 0.47,
+            vrx: 0.24 + ((idx * 3 % 5) as f32) * 0.06,
+            vry: 0.32 + ((idx * 7 % 5) as f32) * 0.07,
+            vrz: 0.14 + ((idx * 2 % 4) as f32) * 0.04,
+            bob_phase: fi * 1.45,
+            zone: idx % 4,
+        });
+    }
+    lumiere_cubes
+}
+
+static EMPTY_AUDIOLINK_BUS: OnceLock<AudioLinkBus> = OnceLock::new();
+
+impl Default for VisualizerState {
+    fn default() -> Self {
+        // Strictly zero-overhead construction: do NOT spawn background HLSL shader prewarm or
+        // allocate 5.5+ MB WmpAlchemyEngine / AudioLinkBus / Reactor buffers at app startup.
         Self {
             style: VizStyle::AudioInspector,
             reactor_sub_style: 0,
@@ -1647,13 +1692,18 @@ impl Default for VisualizerState {
             osu_chorus_burst_fired: false,
             osu_al_3band_surge_mem_sec: 0.0,
             osu_stage_burst_count: 0,
-            audiolink_bus: AudioLinkBus::new(),
+            audiolink_bus: None,
             audiolink_demo: AudioLinkDemo::CurvedStage,
             curved_stage_bg: CurvedStageBg::ColorChordWave,
             audiolink_time: 0.0,
             audiolink_last_accent: Color::rgb(255, 62, 118),
-            rods,
-            matrix_pillars,
+            shader_loading_key: None,
+            shader_loading_started: None,
+            shader_reveal_key: None,
+            shader_reveal_alpha: 1.0,
+            shader_compiling_active: false,
+            rods: Vec::new(),
+            matrix_pillars: Vec::new(),
             reactor_agc: 0.24,
             broadband_ema: 0.0,
             bass_ema: 0.0,
@@ -1666,7 +1716,8 @@ impl Default for VisualizerState {
             onset_counter: 0,
             elena_ring_cache: (0, 0, 0, 0, Vec::new()),
             last_matrix_drawn_count: 0,
-            wmp_alchemy: WmpAlchemyEngine::new(WmpAlchemyPreset::Random),
+            wmp_alchemy: None,
+            wmp_alchemy_preset: WmpAlchemyPreset::Random,
             cloudy_preset: CloudyBackdropPreset::Silk,
             cloudy_mesh_time: 0.0,
             pool_drops: [[0.0; 4]; 8],
@@ -1687,10 +1738,10 @@ impl Default for VisualizerState {
             pendolo_swing_phase: 0.0,
             pendolo_wave_r: 2.0,
             pendolo_wave_alpha: 0.0,
-            pendolo_stars,
-            lumiere_motes,
-            lumiere_cubes,
-            stage_sparks: vec![StageSpark::INACTIVE; 160],
+            pendolo_stars: Vec::new(),
+            lumiere_motes: Vec::new(),
+            lumiere_cubes: Vec::new(),
+            stage_sparks: Vec::new(),
             stage_spark_cursor: 0,
             stage_spark_cd: 0.0,
             stage_spark_rng: 0x5EED_CAFE,
@@ -1853,11 +1904,22 @@ impl VisualizerState {
     pub fn apply_local_action(&mut self, action: &VizHitAction) -> bool {
         match *action {
             VizHitAction::SelectStyle(st) => {
-                self.style = st;
+                if self.style != st {
+                    self.style = st;
+                    self.shader_loading_key = None;
+                    self.shader_loading_started = None;
+                    self.shader_compiling_active = false;
+                    if st != VizStyle::AudioLink {
+                        self.release_audiolink_resources();
+                    }
+                }
                 true
             }
             VizHitAction::CycleWmpAlchemyPreset => {
-                self.wmp_alchemy.cycle_preset();
+                self.wmp_alchemy_preset = self.wmp_alchemy_preset.next();
+                if let Some(ref mut eng) = self.wmp_alchemy {
+                    eng.set_preset(self.wmp_alchemy_preset);
+                }
                 true
             }
             VizHitAction::CycleCloudyBackdropPreset => {
@@ -1866,10 +1928,12 @@ impl VisualizerState {
             }
             VizHitAction::CycleAudioLinkDemo => {
                 self.audiolink_demo = self.audiolink_demo.next();
+                self.release_inactive_audiolink_demo_resources();
                 true
             }
             VizHitAction::SelectAudioLinkDemo(demo) => {
                 self.audiolink_demo = demo;
+                self.release_inactive_audiolink_demo_resources();
                 true
             }
             VizHitAction::CycleCurvedStageBg => {
@@ -1911,7 +1975,7 @@ impl VisualizerState {
     }
 
     pub fn wmp_alchemy_preset(&self) -> WmpAlchemyPreset {
-        self.wmp_alchemy.preset()
+        self.wmp_alchemy_preset
     }
 
     pub fn cloudy_backdrop_preset(&self) -> CloudyBackdropPreset {
@@ -1924,6 +1988,7 @@ impl VisualizerState {
 
     pub fn set_audiolink_demo(&mut self, demo: AudioLinkDemo) {
         self.audiolink_demo = demo;
+        self.release_inactive_audiolink_demo_resources();
     }
 
     #[inline]
@@ -1934,12 +1999,161 @@ impl VisualizerState {
     #[inline]
     pub fn set_curved_stage_bg(&mut self, bg: CurvedStageBg) {
         self.curved_stage_bg = bg;
-        self.audiolink_bus.set_curved_stage_bg(bg);
+        self.ensure_audiolink_bus_mut().set_curved_stage_bg(bg);
     }
 
     #[inline]
     pub fn audiolink_bus(&self) -> &AudioLinkBus {
-        &self.audiolink_bus
+        self.audiolink_bus
+            .as_deref()
+            .unwrap_or_else(|| EMPTY_AUDIOLINK_BUS.get_or_init(AudioLinkBus::new))
+    }
+
+    #[inline]
+    fn ensure_audiolink_bus_mut(&mut self) -> &mut AudioLinkBus {
+        let bg = self.curved_stage_bg;
+        self.audiolink_bus.get_or_insert_with(|| {
+            let mut bus = Box::new(AudioLinkBus::new());
+            bus.set_curved_stage_bg(bg);
+            bus
+        })
+    }
+
+    #[inline]
+    fn ensure_wmp_alchemy_mut(&mut self) -> &mut WmpAlchemyEngine {
+        let preset = self.wmp_alchemy_preset;
+        self.wmp_alchemy
+            .get_or_insert_with(|| WmpAlchemyEngine::new(preset))
+    }
+
+    #[inline]
+    fn ensure_reactor_rods(&mut self) {
+        if self.rods.is_empty() {
+            self.rods = build_reactor_rods();
+        }
+    }
+
+    #[inline]
+    fn ensure_matrix_pillars(&mut self) {
+        if self.matrix_pillars.is_empty() {
+            self.matrix_pillars = build_matrix_pillars();
+        }
+    }
+
+    #[inline]
+    fn ensure_pendolo_stars(&mut self) {
+        if self.pendolo_stars.is_empty() {
+            self.pendolo_stars = build_pendolo_stars();
+        }
+    }
+
+    #[inline]
+    fn ensure_stage_lights_state(&mut self) {
+        if self.lumiere_motes.is_empty() {
+            self.lumiere_motes = build_lumiere_motes();
+        }
+        if self.lumiere_cubes.is_empty() {
+            self.lumiere_cubes = build_lumiere_cubes();
+        }
+        if self.stage_sparks.is_empty() {
+            self.stage_sparks = vec![StageSpark::INACTIVE; 160];
+        }
+    }
+
+    /// Drops inactive AudioLink sub-demo CPU buffers immediately on demo switch (e.g. frees the
+    /// 5.51 MB `WmpAlchemyEngine` as soon as the user leaves WMP Alchemy).
+    pub fn release_inactive_audiolink_demo_resources(&mut self) {
+        if self.audiolink_demo != AudioLinkDemo::WmpAlchemy {
+            self.wmp_alchemy = None;
+        }
+        if self.audiolink_demo != AudioLinkDemo::ReactorCore {
+            self.rods = Vec::new();
+            self.matrix_pillars = Vec::new();
+            self.elena_ring_cache = (0, 0, 0, 0, Vec::new());
+        }
+        if self.audiolink_demo != AudioLinkDemo::StageLights {
+            self.lumiere_motes = Vec::new();
+            self.lumiere_cubes = Vec::new();
+            self.stage_sparks = Vec::new();
+        }
+        if self.audiolink_demo != AudioLinkDemo::ClockworkOrbit {
+            self.pendolo_stars = Vec::new();
+        }
+    }
+
+    /// Releases all AudioLink-owned CPU allocations when leaving AudioLink mode.
+    /// Keeps `audiolink_bus` only while `OsuCircle` actively reads its 4-band bus.
+    pub fn release_audiolink_resources(&mut self) {
+        self.wmp_alchemy = None;
+        self.rods = Vec::new();
+        self.matrix_pillars = Vec::new();
+        self.elena_ring_cache = (0, 0, 0, 0, Vec::new());
+        self.pendolo_stars = Vec::new();
+        self.lumiere_motes = Vec::new();
+        self.lumiere_cubes = Vec::new();
+        self.stage_sparks = Vec::new();
+        if self.style != VizStyle::OsuCircle {
+            self.audiolink_bus = None;
+        }
+        self.shader_loading_key = None;
+        self.shader_loading_started = None;
+        self.shader_reveal_key = None;
+        self.shader_reveal_alpha = 1.0;
+        self.shader_compiling_active = false;
+    }
+
+    /// Releases all AudioLink & Visualizer CPU state on leaving `PageRoute::Visualizer`,
+    /// opening Lyrics overlay, entering Minimal Mode, or minimizing the window.
+    pub fn release_all_resources(&mut self) {
+        self.wmp_alchemy = None;
+        self.audiolink_bus = None;
+        self.rods = Vec::new();
+        self.matrix_pillars = Vec::new();
+        self.elena_ring_cache = (0, 0, 0, 0, Vec::new());
+        self.pendolo_stars = Vec::new();
+        self.lumiere_motes = Vec::new();
+        self.lumiere_cubes = Vec::new();
+        self.stage_sparks = Vec::new();
+        self.shader_loading_key = None;
+        self.shader_loading_started = None;
+        self.shader_reveal_key = None;
+        self.shader_reveal_alpha = 1.0;
+        self.shader_compiling_active = false;
+        self.hit_zones.clear();
+        crate::audio_viz::set_active_viz_style_inspector(false);
+        crate::audio_viz::set_active_viz_style_soundfield(false);
+        crate::audio_viz::set_active_viz_style_osu_circle(false);
+    }
+
+    /// Returns `true` if any AudioLink CPU engine or buffer is currently allocated in RAM.
+    #[inline]
+    pub fn has_allocated_audiolink_state(&self) -> bool {
+        self.wmp_alchemy.is_some()
+            || self.audiolink_bus.is_some()
+            || !self.rods.is_empty()
+            || !self.matrix_pillars.is_empty()
+            || !self.pendolo_stars.is_empty()
+            || !self.lumiere_motes.is_empty()
+            || !self.lumiere_cubes.is_empty()
+            || !self.stage_sparks.is_empty()
+    }
+
+    /// Returns `true` if the 5.51 MB WMP Alchemy CPU buffer is currently allocated.
+    #[inline]
+    pub fn has_allocated_wmp_alchemy(&self) -> bool {
+        self.wmp_alchemy.is_some()
+    }
+
+    /// Returns `true` while an asynchronous GPU shader compile is in flight for the visible style.
+    #[inline]
+    pub fn is_shader_compiling(&self) -> bool {
+        self.shader_compiling_active
+    }
+
+    /// Returns `true` while a freshly compiled GPU visualizer is smoothly fading in.
+    #[inline]
+    pub fn has_shader_reveal_motion(&self) -> bool {
+        self.shader_reveal_alpha < 0.998
     }
 
     #[inline]
@@ -2119,7 +2333,11 @@ impl VisualizerState {
 
     /// Returns total count of 3D Matrix Core cuboids (`37x37 = 1,369`).
     pub fn matrix_pillar_count(&self) -> usize {
-        self.matrix_pillars.len()
+        if self.matrix_pillars.is_empty() {
+            37 * 37
+        } else {
+            self.matrix_pillars.len()
+        }
     }
 
     /// Returns the number of active 3D Matrix Core cuboids selected for rendering (`<= 361`).
@@ -2309,6 +2527,7 @@ impl VisualizerState {
     pub fn step_active(&mut self, snap: &LiveVisualizerSnapshot, dt_sec: f32, reduce_motion: bool) {
         crate::audio_viz::set_active_viz_style_inspector(self.style == VizStyle::AudioInspector);
         crate::audio_viz::set_active_viz_style_soundfield(self.style == VizStyle::SoundfieldLab);
+        crate::audio_viz::set_active_viz_style_osu_circle(self.style == VizStyle::OsuCircle);
         self.step_impl(snap, dt_sec, reduce_motion, false);
     }
 
@@ -2326,6 +2545,13 @@ impl VisualizerState {
         };
         self.last_dt_sec = dt;
         self.last_reduce_motion = reduce_motion;
+        if self.shader_reveal_alpha < 1.0 {
+            if reduce_motion {
+                self.shader_reveal_alpha = 1.0;
+            } else {
+                self.shader_reveal_alpha = (self.shader_reveal_alpha + dt / 0.22).min(1.0);
+            }
+        }
         if snap.paused {
             return;
         }
@@ -2824,10 +3050,16 @@ impl VisualizerState {
 
         // ---- Shared AudioLink 128x16 GPU Bus (feeds AudioLink 13 modes + OsuCircle triangles/bursts) ----
         if run_audiolink_bus {
-            self.audiolink_bus.set_curved_stage_bg(self.curved_stage_bg);
+            let cur_bg = self.curved_stage_bg;
+            let last_accent = self.audiolink_last_accent;
+            let inertia_beat = self.inertia_beat_pulse;
+            let amb = self.ambient_blend;
+            let ph = self.ambient_phase;
             if !reduce_motion {
                 self.audiolink_time = (self.audiolink_time + dt) % 10_000.0;
             }
+            let bus = self.ensure_audiolink_bus_mut();
+            bus.set_curved_stage_bg(cur_bg);
             if is_audible {
                 let has_lr = snap.spectrum_l_64.iter().any(|&v| v.is_finite() && v > 1e-5)
                     || snap.spectrum_r_64.iter().any(|&v| v.is_finite() && v > 1e-5);
@@ -2841,22 +3073,20 @@ impl VisualizerState {
                 } else {
                     &snap.spectrum_64
                 };
-                self.audiolink_bus.step(
+                bus.step(
                     dt,
                     true,
                     spec_l,
                     spec_r,
                     &snap.wave_l,
                     &snap.wave_r,
-                    self.inertia_beat_pulse,
+                    inertia_beat,
                     snap.beat_phase,
                     snap.estimated_bpm,
-                    self.audiolink_last_accent,
+                    last_accent,
                 );
-            } else if !reduce_motion && self.ambient_blend > 0.02 {
+            } else if !reduce_motion && amb > 0.02 {
                 // Gentle low-amplitude ambient breathing harmonics during silence so demos stay alive
-                let amb = self.ambient_blend;
-                let ph = self.ambient_phase;
                 let mut amb_l = [0.0f32; 64];
                 let mut amb_r = [0.0f32; 64];
                 for i in 0..64 {
@@ -2878,7 +3108,7 @@ impl VisualizerState {
                 }
                 let idle_pulse = (0.5 + 0.5 * (ph * 0.85).sin()) * 0.16 * amb;
                 let idle_phase = (ph / TAU).fract();
-                self.audiolink_bus.step(
+                bus.step(
                     dt,
                     true,
                     &amb_l,
@@ -2888,11 +3118,11 @@ impl VisualizerState {
                     idle_pulse,
                     idle_phase,
                     92.0,
-                    self.audiolink_last_accent,
+                    last_accent,
                 );
             } else {
                 let zero_spec = [0.0f32; 64];
-                self.audiolink_bus.step(
+                bus.step(
                     dt,
                     false,
                     &zero_spec,
@@ -2902,7 +3132,7 @@ impl VisualizerState {
                     0.0,
                     0.0,
                     120.0,
-                    self.audiolink_last_accent,
+                    last_accent,
                 );
             }
         }
@@ -3059,7 +3289,7 @@ impl VisualizerState {
                 self.osu_tri_vel +=
                     (vel_target - self.osu_tri_vel) * (1.0 - (-3.4 * dt).exp());
                 let al_tri_boost = if self.osu_tri_audiolink && is_audible {
-                    let b = self.audiolink_bus.current_bands();
+                    let b = self.audiolink_bus().current_bands();
                     (b[0] * 0.65 + b[1] * 0.35).clamp(0.0, 1.0) * 0.85
                 } else {
                     0.0
@@ -3114,7 +3344,7 @@ impl VisualizerState {
                         p.rot = (p.rot + p.vrot * dt).rem_euclid(TAU);
                     }
 
-                    let al_b = self.audiolink_bus.current_bands();
+                    let al_b = self.audiolink_bus().current_bands();
                     let al_low = al_b[0];
                     let al_mid = al_b[1].max(al_b[2]);
                     let al_high = al_b[3];
@@ -3160,14 +3390,15 @@ impl VisualizerState {
 
         // ---- AudioLink Demo 8: Concert StageLights (derivative-flux spark fountain jets + Folia cubes) ----
         if run_stage_lights {
-                let bass_edge = self.audiolink_bus.band_edge(0);
-                let treble_edge = self.audiolink_bus.band_edge(3);
-                let bass_flux = self.audiolink_bus.band_delay(0, 0);
+                self.ensure_stage_lights_state();
+                let bass_edge = self.audiolink_bus().band_edge(0);
+                let treble_edge = self.audiolink_bus().band_edge(3);
+                let bass_flux = self.audiolink_bus().band_delay(0, 0);
                 let mid_flux = self
-                    .audiolink_bus
+                    .audiolink_bus()
                     .band_delay(1, 0)
-                    .max(self.audiolink_bus.band_delay(2, 0));
-                let high_flux = self.audiolink_bus.band_delay(3, 0);
+                    .max(self.audiolink_bus().band_delay(2, 0));
+                let high_flux = self.audiolink_bus().band_delay(3, 0);
 
                 self.stage_spark_cd = (self.stage_spark_cd - dt).max(0.0);
                 if reduce_motion {
@@ -3264,6 +3495,7 @@ impl VisualizerState {
 
         // ---- AudioLink Demo 9: Horological ClockworkOrbit (derivative-flux torque, inertia & tiered emergence) ----
         if run_clockwork {
+                self.ensure_pendolo_stars();
                 if !reduce_motion {
                     let bpm_hz = (if snap.estimated_bpm.is_finite() {
                         snap.estimated_bpm.clamp(60.0, 220.0)
@@ -3273,7 +3505,7 @@ impl VisualizerState {
                     self.pendolo_swing_phase =
                         (self.pendolo_swing_phase + dt * bpm_hz * PI) % TAU;
 
-                    let bass_edge = self.audiolink_bus.band_edge(0);
+                    let bass_edge = self.audiolink_bus().band_edge(0);
                     if is_audible && bass_edge > 0.42 && self.pendolo_wave_alpha < 0.25 {
                         self.pendolo_wave_r = 0.04;
                         self.pendolo_wave_alpha = (0.55 + 0.35 * bass_edge).min(0.90);
@@ -3286,9 +3518,13 @@ impl VisualizerState {
                     self.pendolo_wave_alpha = 0.0;
                 }
 
+                let bus = self
+                    .audiolink_bus
+                    .as_deref()
+                    .unwrap_or_else(|| EMPTY_AUDIOLINK_BUS.get_or_init(AudioLinkBus::new));
                 for gear in &mut self.clockwork_gears {
-                    let flux = self.audiolink_bus.band_delay(gear.band, gear.delay_tap);
-                    let edge = self.audiolink_bus.band_edge(gear.band);
+                    let flux = bus.band_delay(gear.band, gear.delay_tap);
+                    let edge = bus.band_edge(gear.band);
                     let drive = if is_audible { flux + edge * 1.4 } else { 0.0 };
                     let alpha =
                         gear.torque_gain * drive - gear.drag * (gear.omega - gear.base_idle_omega);
@@ -3324,6 +3560,12 @@ impl VisualizerState {
 
         // ---- AudioLink Demo 10: Reactor Core (Volume-Independent + AudioLink Derivative Ripples!) ----
         if run_reactor {
+            if run_matrix {
+                self.ensure_matrix_pillars();
+            }
+            if run_rods {
+                self.ensure_reactor_rods();
+            }
             if reduce_motion {
                 if run_matrix {
                     for p in &mut self.matrix_pillars {
@@ -3386,7 +3628,11 @@ impl VisualizerState {
                     }
                 }
 
-                let al_bands = self.audiolink_bus.current_bands();
+                let al_bus = self
+                    .audiolink_bus
+                    .as_deref()
+                    .unwrap_or_else(|| EMPTY_AUDIOLINK_BUS.get_or_init(AudioLinkBus::new));
+                let al_bands = al_bus.current_bands();
 
                 if run_rods {
                     let onset_group = (self.onset_counter as usize) % 3;
@@ -3416,7 +3662,7 @@ impl VisualizerState {
                         } else {
                             3
                         };
-                        let al_ripple = self.audiolink_bus.band_delay(al_band, al_delay) * 0.22
+                        let al_ripple = al_bus.band_delay(al_band, al_delay) * 0.22
                             + al_bands[al_band] * 0.10;
 
                         let radial_wave =
@@ -3464,7 +3710,7 @@ impl VisualizerState {
                 }
 
                 if run_matrix {
-                    let al_bass_edge = self.audiolink_bus.band_edge(0);
+                    let al_bass_edge = al_bus.band_edge(0);
                     if (snap.beat_triggered
                         || bass_flux > 0.078
                         || mid_flux > 0.088
@@ -3508,7 +3754,7 @@ impl VisualizerState {
                         } else {
                             3
                         };
-                        let al_wave = self.audiolink_bus.band_delay(al_band, al_delay) * 0.65
+                        let al_wave = al_bus.band_delay(al_band, al_delay) * 0.65
                             + al_bands[al_band] * 0.35;
 
                         let ripple = (d * 10.5 - radial_phase + p.seed * 4.2 + p.angle * 2.0).sin()
@@ -3617,15 +3863,15 @@ impl VisualizerState {
 
         // ---- AudioLink Demo 12: Authentic Windows XP WMP 9/10 Alchemy ----
         if run_wmp_alchemy {
-            let al_bands = self.audiolink_bus.current_bands();
+            let al_bands = self.audiolink_bus().current_bands();
             let flux_peak = al_bands[0].max(al_bands[1]).max(al_bands[3]);
             let alchemy_bass =
                 (self.inertia_bass * 0.45 + al_bands[0] * 0.65 + flux_peak * 0.15).clamp(0.0, 1.0);
             let alchemy_beat = is_audible
                 && (snap.beat_triggered
-                    || self.audiolink_bus.band_edge(0) > 0.42
-                    || self.audiolink_bus.band_edge(3) > 0.52);
-            self.wmp_alchemy.step(
+                    || self.audiolink_bus().band_edge(0) > 0.42
+                    || self.audiolink_bus().band_edge(3) > 0.52);
+            self.ensure_wmp_alchemy_mut().step(
                 dt,
                 is_audible,
                 &snap.spectrum_64,
@@ -3640,7 +3886,7 @@ impl VisualizerState {
         if run_cloudy_backdrop {
             self.drop_cooldown = (self.drop_cooldown - dt).max(0.0);
             if !reduce_motion {
-                let al_bands = self.audiolink_bus.current_bands();
+                let al_bands = self.audiolink_bus().current_bands();
                 let silk_bass = (self.inertia_bass * 0.42 + al_bands[0] * 0.68).clamp(0.0, 1.0);
                 let silk_beat = (self.inertia_beat_pulse * 0.40
                     + al_bands[0].max(al_bands[1]).max(al_bands[3]) * 0.72)
@@ -3668,7 +3914,7 @@ impl VisualizerState {
                 // Spawn beat ripples in Summer Pool
                 let audio_drop = is_audible
                     && (snap.beat_triggered
-                        || self.audiolink_bus.band_edge(0) > 0.42
+                        || self.audiolink_bus().band_edge(0) > 0.42
                         || silk_bass > 0.62)
                     && self.drop_cooldown <= 0.0;
                 let ambient_drop = !is_audible
@@ -3722,8 +3968,10 @@ impl VisualizerState {
         reduce_transparency: bool,
     ) {
         self.hit_zones.clear();
+        self.shader_compiling_active = false;
         crate::audio_viz::set_active_viz_style_inspector(self.style == VizStyle::AudioInspector);
         crate::audio_viz::set_active_viz_style_soundfield(self.style == VizStyle::SoundfieldLab);
+        crate::audio_viz::set_active_viz_style_osu_circle(self.style == VizStyle::OsuCircle);
 
         let pad = 22.0;
         let immersive = !self.style.is_instrument();
@@ -3992,10 +4240,8 @@ impl VisualizerState {
             true,
             false,
         );
-        self.hit_zones.push(VizHitZone {
-            rect: ir,
-            action: VizHitAction::SelectStyle(st),
-        });
+        self.hit_zones
+            .push(VizHitZone::control(ir, VizHitAction::SelectStyle(st)));
     }
 
     // ========================================================================
@@ -4130,10 +4376,10 @@ impl VisualizerState {
                 true,
                 false,
             );
-            self.hit_zones.push(VizHitZone {
-                rect: pr,
-                action: VizHitAction::SwitchQualityTier(q, loss, atm),
-            });
+            self.hit_zones.push(VizHitZone::control(
+                pr,
+                VizHitAction::SwitchQualityTier(q, loss, atm),
+            ));
             pill_x += 57.0;
         }
 
@@ -4164,10 +4410,10 @@ impl VisualizerState {
                     true,
                     false,
                 );
-                self.hit_zones.push(VizHitZone {
-                    rect: dev_btn,
-                    action: VizHitAction::CycleOutputDevice,
-                });
+                self.hit_zones.push(VizHitZone::control(
+                    dev_btn,
+                    VizHitAction::CycleOutputDevice,
+                ));
             }
         }
 
@@ -4239,10 +4485,7 @@ impl VisualizerState {
                 true,
                 false,
             );
-            self.hit_zones.push(VizHitZone {
-                rect: br,
-                action: act,
-            });
+            self.hit_zones.push(VizHitZone::control(br, act));
         }
 
         r.draw_text(
@@ -4569,10 +4812,10 @@ impl VisualizerState {
         panel: RectF,
         snap: &LiveVisualizerSnapshot,
     ) {
-        self.hit_zones.push(VizHitZone {
-            rect: panel,
-            action: VizHitAction::ToggleSoundstageColorMode,
-        });
+        self.hit_zones.push(VizHitZone::control(
+            panel,
+            VizHitAction::ToggleSoundstageColorMode,
+        ));
 
         r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
         r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
@@ -5133,7 +5376,7 @@ impl VisualizerState {
             accent_rgb,
             tri_audiolink_enabled: self.osu_tri_audiolink,
             audiolink_bands: if self.osu_tri_audiolink {
-                self.audiolink_bus.current_bands()
+                self.audiolink_bus().current_bands()
             } else {
                 [0.0; 4]
             },
@@ -5145,12 +5388,28 @@ impl VisualizerState {
         let disc_r = (disc_radius_norm * min_dim).max(16.0);
         let ring_w = (disc_r * 0.072).max(4.0);
 
-        let drew_gpu = r.draw_osu_lazer_stage(stage, 0.0, &params);
+        let shader_key = 100u8;
+        let reveal_a = self.current_shader_reveal_alpha(shader_key);
+        r.fill_rect(stage, Color::rgb(10, 11, 18));
+        let outcome = r.draw_osu_lazer_stage_nonblocking(stage, 0.0, &params, reveal_a);
+        self.record_shader_outcome(shader_key, outcome);
         r.push_clip(stage);
-        if !drew_gpu {
-            r.fill_rect(stage, Color::rgb(10, 11, 18));
+        if outcome != GpuShaderDrawOutcome::Ready {
+            r.fill_linear_gradient_rect(
+                stage,
+                0.0,
+                stage.x,
+                stage.y,
+                stage.right(),
+                stage.bottom(),
+                Color::rgb(10, 11, 18),
+                self.osu_last_accent.lerp(Color::rgb(10, 11, 18), 0.80),
+            );
             r.fill_circle(cx, cy, disc_r, Color::rgb(235, 88, 158));
             r.stroke_circle(cx, cy, disc_r - ring_w * 0.5, Color::rgb(255, 255, 255), ring_w);
+            if outcome == GpuShaderDrawOutcome::Compiling {
+                self.draw_shader_loading_pill(r, stage, self.osu_last_accent, false);
+            }
         }
 
         if has_artwork {
@@ -5375,10 +5634,10 @@ impl VisualizerState {
             true,
             false,
         );
-        self.hit_zones.push(VizHitZone {
-            rect: mode_pill,
-            action: VizHitAction::ToggleKiaiDetectorMode,
-        });
+        self.hit_zones.push(VizHitZone::control(
+            mode_pill,
+            VizHitAction::ToggleKiaiDetectorMode,
+        ));
 
         let left_anchor = if mode == crate::audio_viz::KiaiDetectorMode::Neural {
             let sens = crate::audio_viz::get_kiai_sensitivity();
@@ -5424,10 +5683,10 @@ impl VisualizerState {
                 true,
                 false,
             );
-            self.hit_zones.push(VizHitZone {
-                rect: sens_pill,
-                action: VizHitAction::ToggleKiaiSensitivity,
-            });
+            self.hit_zones.push(VizHitZone::control(
+                sens_pill,
+                VizHitAction::ToggleKiaiSensitivity,
+            ));
             sens_pill.x
         } else {
             mode_pill.x
@@ -5494,10 +5753,10 @@ impl VisualizerState {
             true,
             false,
         );
-        self.hit_zones.push(VizHitZone {
-            rect: tri_pill,
-            action: VizHitAction::ToggleOsuTriAudioLink,
-        });
+        self.hit_zones.push(VizHitZone::control(
+            tri_pill,
+            VizHitAction::ToggleOsuTriAudioLink,
+        ));
 
         let show_kiai = snap.chorus_active || self.osu_kiai_blend > 0.45;
         let pill_w = if show_kiai { 128.0 } else { 92.0 };
@@ -5612,10 +5871,10 @@ impl VisualizerState {
         mouse_down: bool,
         reduce_transparency: bool,
     ) {
-        self.hit_zones.push(VizHitZone {
-            rect: panel,
-            action: VizHitAction::ToggleSoundstageColorMode,
-        });
+        self.hit_zones.push(VizHitZone::control(
+            panel,
+            VizHitAction::ToggleSoundstageColorMode,
+        ));
 
         r.fill_rounded_rect(panel, 14.0, Color::rgb(8, 9, 14));
         r.stroke_rounded_rect(panel, 14.0, Theme::SEPARATOR, 1.0);
@@ -5687,10 +5946,10 @@ impl VisualizerState {
             true,
             false,
         );
-        self.hit_zones.push(VizHitZone {
-            rect: toggle_pill,
-            action: VizHitAction::ToggleSoundstageColorMode,
-        });
+        self.hit_zones.push(VizHitZone::control(
+            toggle_pill,
+            VizHitAction::ToggleSoundstageColorMode,
+        ));
 
         // 5-band legend dots beside toggle pill when multicolor is active
         if self.soundstage_multicolor {
@@ -6508,6 +6767,131 @@ impl VisualizerState {
         }
     }
 
+    #[inline]
+    fn current_shader_reveal_alpha(&self, key: u8) -> f32 {
+        if self.last_reduce_motion || self.shader_reveal_key != Some(key) {
+            return 1.0;
+        }
+        let t = self.shader_reveal_alpha.clamp(0.0, 1.0);
+        // Smooth ease_out_cubic reveal (`1 - (1 - t)^3`) over 220 ms
+        1.0 - (1.0 - t).powi(3)
+    }
+
+    fn record_shader_outcome(&mut self, key: u8, outcome: GpuShaderDrawOutcome) {
+        match outcome {
+            GpuShaderDrawOutcome::Compiling => {
+                self.shader_compiling_active = true;
+                if self.shader_loading_key != Some(key) {
+                    self.shader_loading_key = Some(key);
+                    self.shader_loading_started = Some(Instant::now());
+                }
+            }
+            GpuShaderDrawOutcome::Ready => {
+                if self.shader_loading_key == Some(key) {
+                    self.shader_loading_key = None;
+                    self.shader_loading_started = None;
+                    self.shader_reveal_key = Some(key);
+                    self.shader_reveal_alpha = if self.last_reduce_motion { 1.0 } else { 0.0 };
+                }
+            }
+            GpuShaderDrawOutcome::Failed => {
+                if self.shader_loading_key == Some(key) {
+                    self.shader_loading_key = None;
+                    self.shader_loading_started = None;
+                }
+            }
+        }
+    }
+
+    /// Restrained Apple-HIG loading pill displayed ONLY after a 120 ms grace window while cold
+    /// HLSL -> DXBC shader compilation completes asynchronously on the background thread.
+    /// Warm disk DXBC cache hits (~0.2 ms) never flash this overlay.
+    fn draw_shader_loading_pill(
+        &self,
+        r: &mut D2DRenderer,
+        stage: RectF,
+        accent: Color,
+        reduce_transparency: bool,
+    ) {
+        let elapsed_sec = self
+            .shader_loading_started
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
+        if elapsed_sec < 0.12 {
+            return;
+        }
+        let fade = if self.last_reduce_motion {
+            1.0
+        } else {
+            let u = ((elapsed_sec - 0.12) / 0.18).clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        };
+        if fade <= 0.01 {
+            return;
+        }
+        let pill_w = 196.0f32.min((stage.w - 32.0).max(120.0));
+        let pill_h = 34.0f32;
+        let pill = RectF::new(
+            stage.center_x() - pill_w * 0.5,
+            stage.center_y() - pill_h * 0.5,
+            pill_w,
+            pill_h,
+        );
+        let bg_a = if reduce_transparency { 0.86 } else { 0.62 } * fade;
+        r.fill_rounded_rect(pill, pill_h * 0.5, Color::rgba(18, 20, 30, bg_a));
+        r.stroke_rounded_rect(
+            pill,
+            pill_h * 0.5,
+            Color::rgba(255, 255, 255, 0.14 * fade),
+            1.0,
+        );
+
+        let spin_cx = pill.x + 21.0;
+        let spin_cy = pill.center_y();
+        let spin_r = 6.0;
+        if self.last_reduce_motion {
+            r.fill_circle(
+                spin_cx,
+                spin_cy,
+                3.2,
+                accent.lerp(Color::rgb(255, 255, 255), 0.35).with_alpha(0.85 * fade),
+            );
+        } else {
+            r.stroke_circle(
+                spin_cx,
+                spin_cy,
+                spin_r,
+                Color::rgba(255, 255, 255, 0.16 * fade),
+                1.6,
+            );
+            let a0 = self.time_sec * 4.4;
+            let segs = 12usize;
+            let mut pts = [(0.0f32, 0.0f32); 13];
+            for (i, pt) in pts.iter_mut().enumerate() {
+                let a = a0 + (i as f32 / segs as f32) * (PI * 1.15);
+                *pt = (spin_cx + spin_r * a.cos(), spin_cy + spin_r * a.sin());
+            }
+            r.draw_polyline(
+                &pts,
+                accent.lerp(Color::rgb(255, 255, 255), 0.45).with_alpha(0.90 * fade),
+                1.8,
+                false,
+            );
+        }
+
+        let txt_rect = RectF::new(pill.x + 36.0, pill.y, pill.w - 48.0, pill.h);
+        r.draw_text(
+            "正在准备可视化…",
+            txt_rect,
+            12.2,
+            500,
+            Color::rgba(242, 244, 248, 0.88 * fade),
+            TextAlign::Left,
+            true,
+            false,
+        );
+    }
+
     // ========================================================================
     // Style 3: Native D3D11 HLSL AudioLink GPU Bus + 13 Selectable Modes
     // (8 HLSL Shaders + StageLights + ClockworkOrbit + ReactorCore + SilkBackdrop + WmpAlchemy)
@@ -6521,16 +6905,24 @@ impl VisualizerState {
         artwork_key: Option<&str>,
         hovered_pt: (f32, f32),
     ) {
-        self.audiolink_bus.set_curved_stage_bg(self.curved_stage_bg);
+        let cur_bg = self.curved_stage_bg;
+        self.ensure_audiolink_bus_mut().set_curved_stage_bg(cur_bg);
         let stage_click_action = match self.audiolink_demo {
             AudioLinkDemo::CurvedStage => VizHitAction::CycleCurvedStageBg,
             AudioLinkDemo::ReactorCore => VizHitAction::ToggleReactorSubStyle,
             _ => VizHitAction::CycleAudioLinkDemo,
         };
-        self.hit_zones.push(VizHitZone {
-            rect: stage,
-            action: stage_click_action,
-        });
+        // Reserve top 58 DIP drag strip so the stage backdrop click zone never steals WM_NCHITTEST
+        // caption dragging, window buttons, or top-bar navigation controls.
+        const TOP_BAR_GUARD_H: f32 = 58.0;
+        let stage_hit = RectF::new(
+            stage.x,
+            (stage.y + TOP_BAR_GUARD_H).min(stage.bottom()),
+            stage.w,
+            (stage.h - TOP_BAR_GUARD_H).max(0.0),
+        );
+        self.hit_zones
+            .push(VizHitZone::stage_backdrop(stage_hit, stage_click_action));
 
         let accent = artwork_key
             .filter(|k| !k.is_empty())
@@ -6540,29 +6932,47 @@ impl VisualizerState {
         self.audiolink_last_accent = accent;
 
         if self.audiolink_demo.is_gpu_shader() {
-            r.fill_rect(stage, Color::rgb(6, 8, 14));
-            let drew_gpu = r.draw_audiolink_demo(
+            let shader_key = self.audiolink_demo.gpu_slot().unwrap_or(0) as u8;
+            let reveal_a = self.current_shader_reveal_alpha(shader_key);
+            // Calm accented dark gradient underneath so cold compile or 220ms reveal never flashes harsh black
+            r.fill_linear_gradient_rect(
+                stage,
+                0.0,
+                stage.x,
+                stage.y,
+                stage.right(),
+                stage.bottom(),
+                Color::rgb(10, 12, 20),
+                accent.lerp(Color::rgb(6, 8, 14), 0.78),
+            );
+            let bus_ref = self.audiolink_bus();
+            let t_sec = if self.last_reduce_motion {
+                0.0
+            } else {
+                self.audiolink_time
+            };
+            let outcome = r.draw_audiolink_demo_nonblocking(
                 stage,
                 0.0,
                 self.audiolink_demo,
-                &self.audiolink_bus,
-                if self.last_reduce_motion {
-                    0.0
-                } else {
-                    self.audiolink_time
-                },
+                bus_ref,
+                t_sec,
+                reveal_a,
             );
-            if !drew_gpu {
-                r.fill_linear_gradient_rect(
-                    stage,
-                    0.0,
-                    stage.x,
-                    stage.y,
-                    stage.right(),
-                    stage.bottom(),
-                    Color::rgb(12, 14, 24),
-                    accent.lerp(Color::rgb(6, 8, 14), 0.78),
-                );
+            self.record_shader_outcome(shader_key, outcome);
+            if outcome == GpuShaderDrawOutcome::Compiling {
+                if !self.last_reduce_motion {
+                    let pulse = 0.5 + 0.5 * (self.time_sec * 1.4).sin();
+                    r.fill_radial_glow(
+                        stage.center_x(),
+                        stage.center_y(),
+                        stage.w * 0.38,
+                        stage.h * 0.34,
+                        accent.with_alpha(0.08 + 0.06 * pulse),
+                        Color::rgba(0, 0, 0, 0.0),
+                    );
+                }
+                self.draw_shader_loading_pill(r, stage, accent, false);
             }
         } else {
             match self.audiolink_demo {
@@ -6646,10 +7056,10 @@ impl VisualizerState {
                 true,
                 false,
             );
-            this.hit_zones.push(VizHitZone {
-                rect: ir,
-                action: VizHitAction::SelectAudioLinkDemo(demo),
-            });
+            this.hit_zones.push(VizHitZone::control(
+                ir,
+                VizHitAction::SelectAudioLinkDemo(demo),
+            ));
         };
 
         let mode_bar_bottom = if area.w >= 1120.0 {
@@ -6747,7 +7157,7 @@ impl VisualizerState {
                 112.0,
             )),
             AudioLinkDemo::WmpAlchemy => Some((
-                self.wmp_alchemy.preset().label(),
+                self.wmp_alchemy_preset.label(),
                 VizHitAction::CycleWmpAlchemyPreset,
                 112.0,
             )),
@@ -6781,7 +7191,7 @@ impl VisualizerState {
                 true,
                 false,
             );
-            self.hit_zones.push(VizHitZone { rect: pill, action });
+            self.hit_zones.push(VizHitZone::control(pill, action));
         }
 
         if self.audiolink_demo == AudioLinkDemo::ReactorCore {
@@ -6859,7 +7269,8 @@ impl VisualizerState {
         );
         r.push_clip(stage);
 
-        let theme_raw = self.audiolink_bus.theme_colors();
+        self.ensure_stage_lights_state();
+        let theme_raw = self.audiolink_bus().theme_colors();
         let mut theme_cols = [
             Color { r: theme_raw[0][0], g: theme_raw[0][1], b: theme_raw[0][2], a: 1.0 },
             Color { r: theme_raw[1][0], g: theme_raw[1][1], b: theme_raw[1][2], a: 1.0 },
@@ -6875,7 +7286,7 @@ impl VisualizerState {
             }
         }
 
-        let chrono = self.audiolink_bus.chrono_phases();
+        let chrono = self.audiolink_bus().chrono_phases();
         let floor_y = stage.y + stage.h * 0.78;
         let truss_y = stage.y + stage.h * 0.11;
         let truss_h = (stage.h * 0.022).clamp(10.0, 18.0);
@@ -6886,7 +7297,7 @@ impl VisualizerState {
         for w_idx in 0..4usize {
             let wf = w_idx as f32;
             let band = if w_idx % 2 == 0 { 1 } else { 2 };
-            let tail = self.audiolink_bus.band_delay(band, 6 + w_idx * 5);
+            let tail = self.audiolink_bus().band_delay(band, 6 + w_idx * 5);
             let wx = stage.x + stage.w * (0.14 + wf * 0.24);
             let wy = stage.y + stage.h * (0.44 + (w_idx % 2) as f32 * 0.12);
             let col = theme_cols[w_idx];
@@ -6983,8 +7394,8 @@ impl VisualizerState {
             let dist_from_center = ((k as f32) - (led_count_top as f32 - 1.0) * 0.5).abs();
             let delay_tap = (dist_from_center * 5.0).round() as usize;
             let band = k % 4;
-            let flux = self.audiolink_bus.band_delay(band, delay_tap);
-            let edge = self.audiolink_bus.band_edge(band);
+            let flux = self.audiolink_bus().band_delay(band, delay_tap);
+            let edge = self.audiolink_bus().band_edge(band);
             let energy = (flux * 0.85 + edge * 0.45).clamp(0.0, 1.0);
             let col = theme_cols[band];
             let lx0 = top_x0 + 12.0 + (k as f32) * led_step + 4.0;
@@ -7015,7 +7426,7 @@ impl VisualizerState {
             };
             for k in 0..4usize {
                 let band = (k + side_idx * 2) % 4;
-                let flux = self.audiolink_bus.band_delay(band, (3 - k) * 7);
+                let flux = self.audiolink_bus().band_delay(band, (3 - k) * 7);
                 let energy = flux.clamp(0.0, 1.0);
                 let col = theme_cols[band];
                 let ly0 = truss_y + truss_h + 12.0 + (k as f32) * side_led_step + 5.0;
@@ -7046,8 +7457,8 @@ impl VisualizerState {
                 _ => 2 + (k / 5), // Outer criss-cross: HighMid / Treble
             };
             let delay_tap = (k % 3) * 4;
-            let flux = self.audiolink_bus.band_delay(band, delay_tap);
-            let edge = self.audiolink_bus.band_edge(band);
+            let flux = self.audiolink_bus().band_delay(band, delay_tap);
+            let edge = self.audiolink_bus().band_edge(band);
             let energy = (flux * 0.78 + edge * 0.55).clamp(0.0, 1.0);
             let col = theme_cols[band];
 
@@ -7126,8 +7537,8 @@ impl VisualizerState {
         // 2 diagonal floor uplight searchlights aiming upward from stage edges
         for u_idx in 0..2usize {
             let band = if u_idx == 0 { 2 } else { 3 };
-            let energy = (self.audiolink_bus.band_delay(band, 2) * 0.8
-                + self.audiolink_bus.band_edge(band) * 0.5)
+            let energy = (self.audiolink_bus().band_delay(band, 2) * 0.8
+                + self.audiolink_bus().band_edge(band) * 0.5)
                 .clamp(0.0, 1.0);
             let col = theme_cols[band];
             let fx = stage.x + stage.w * if u_idx == 0 { 0.12 } else { 0.88 };
@@ -7183,7 +7594,7 @@ impl VisualizerState {
             (3, 7),
         ];
         for cube in &self.lumiere_cubes {
-            let energy = self.audiolink_bus.band_delay(cube.zone % 4, 4);
+            let energy = self.audiolink_bus().band_delay(cube.zone % 4, 4);
             let bob = if self.last_reduce_motion {
                 0.0
             } else {
@@ -7237,9 +7648,9 @@ impl VisualizerState {
         // 6. Four Floor Pyro Nozzles & Stage Spark Fountain Jets (粒子效果喷射)
         const NOZZLE_X: [f32; 4] = [0.18, 0.38, 0.62, 0.82];
         let spark_flare = self
-            .audiolink_bus
+            .audiolink_bus()
             .band_edge(0)
-            .max(self.audiolink_bus.band_edge(3));
+            .max(self.audiolink_bus().band_edge(3));
         for &nx in &NOZZLE_X {
             let px = stage.x + nx * stage.w;
             r.fill_rounded_rect(
@@ -7311,7 +7722,7 @@ impl VisualizerState {
             let mut beam_boost = 0.0f32;
             for (k, &fx) in beam_floor_x.iter().enumerate() {
                 let d = ((mx - fx).abs() / (stage.w * 0.11)).clamp(0.0, 1.0);
-                beam_boost = beam_boost.max((1.0 - d) * (0.35 + 0.65 * self.audiolink_bus.band_delay(k % 4, 2)));
+                beam_boost = beam_boost.max((1.0 - d) * (0.35 + 0.65 * self.audiolink_bus().band_delay(k % 4, 2)));
             }
             let alpha = (0.10 + beam_boost * 0.52).clamp(0.08, 0.70);
             r.fill_circle(mx, my, mote.size, Color::rgba(236, 244, 255, alpha));
@@ -7343,7 +7754,8 @@ impl VisualizerState {
         );
         r.push_clip(stage);
 
-        let theme_raw = self.audiolink_bus.theme_colors();
+        self.ensure_pendolo_stars();
+        let theme_raw = self.audiolink_bus().theme_colors();
         let theme_cols = [
             Color { r: theme_raw[0][0], g: theme_raw[0][1], b: theme_raw[0][2], a: 1.0 },
             Color { r: theme_raw[1][0], g: theme_raw[1][1], b: theme_raw[1][2], a: 1.0 },
@@ -7361,7 +7773,7 @@ impl VisualizerState {
         let cx = stage.center_x();
         let cy = stage.center_y();
         let dial_r = (stage.w.min(stage.h) * 0.36).clamp(96.0, 268.0);
-        let bass_flux = self.audiolink_bus.band_delay(0, 0);
+        let bass_flux = self.audiolink_bus().band_delay(0, 0);
 
         // Celestial AudioLink bloom behind horology dial
         r.fill_radial_glow(
@@ -7541,7 +7953,7 @@ impl VisualizerState {
         let main_ang = self.clockwork_gears[0].angle;
         for b in 0..4usize {
             let ar = dial_r * (0.48 + (b as f32) * 0.055);
-            let flux = self.audiolink_bus.band_delay(b, b * 3);
+            let flux = self.audiolink_bus().band_delay(b, b * 3);
             let col = theme_cols[b].with_alpha(0.32 + 0.56 * flux);
             let sweep = (0.28 + flux * 1.65) * PI;
             let start = main_ang * (1.25 - (b as f32) * 0.38) + (b as f32) * 1.55;
@@ -7646,6 +8058,7 @@ impl VisualizerState {
         let base_tile_w = (span_w / 34.2).clamp(8.6, 31.0);
         let base_tile_h = base_tile_w * 0.47;
 
+        self.ensure_matrix_pillars();
         let mean_z = self.matrix_pillars.iter().map(|p| p.z).sum::<f32>()
             / (self.matrix_pillars.len().max(1) as f32);
         let ambient_core_pulse = if !self.last_reduce_motion {
@@ -7775,6 +8188,7 @@ impl VisualizerState {
         let cx = body.center_x();
         let cy = body.center_y() + body.h * 0.04;
 
+        self.ensure_reactor_rods();
         let total_lift: f32 =
             self.rods.iter().map(|rd| rd.z).sum::<f32>() / (self.rods.len().max(1) as f32);
         let idle_cherenkov = if !self.last_reduce_motion {
@@ -7889,7 +8303,7 @@ impl VisualizerState {
     // ========================================================================
     fn draw_wmp_alchemy_style(&mut self, r: &mut D2DRenderer, stage: RectF) {
         r.fill_rect(stage, Color::rgb(0, 0, 0));
-        let (w, h, buf) = self.wmp_alchemy.surface_bgra();
+        let (w, h, buf) = self.ensure_wmp_alchemy_mut().surface_bgra();
         r.draw_bgra_surface(SLOT_WMP_ALCHEMY, w, h, buf, stage, 0.0, true, 1.0);
     }
 
@@ -7926,7 +8340,7 @@ impl VisualizerState {
             .map(|p| p[0])
             .unwrap_or(Theme::ACCENT_RED);
 
-        let al_bands = self.audiolink_bus.current_bands();
+        let al_bands = self.audiolink_bus().current_bands();
         let al_mid = (al_bands[1] * 0.55 + al_bands[2] * 0.45).clamp(0.0, 1.0);
         let bass = (self.inertia_bass * 0.42 + al_bands[0] * 0.68).clamp(0.0, 1.0);
         let mid = (self.inertia_mid * 0.42 + al_mid * 0.68).clamp(0.0, 1.0);
@@ -7959,18 +8373,25 @@ impl VisualizerState {
             leaves: self.pool_leaves,
         };
 
-        let drew_gpu = r.draw_cloudy_backdrop(body, 0.0, &params);
-        if !drew_gpu {
-            r.fill_linear_gradient_rect(
-                body,
-                0.0,
-                body.x,
-                body.y,
-                body.right(),
-                body.bottom(),
-                Color::rgb(16, 18, 30),
-                accent.lerp(Color::rgb(10, 12, 20), 0.72),
-            );
+        let shader_key = match self.cloudy_preset {
+            CloudyBackdropPreset::Silk => 50u8,
+            CloudyBackdropPreset::Pool => 51u8,
+            CloudyBackdropPreset::Latent => 52u8,
+        };
+        let reveal_a = self.current_shader_reveal_alpha(shader_key);
+        r.fill_linear_gradient_rect(
+            body,
+            0.0,
+            body.x,
+            body.y,
+            body.right(),
+            body.bottom(),
+            Color::rgb(16, 18, 30),
+            accent.lerp(Color::rgb(10, 12, 20), 0.72),
+        );
+        let outcome = r.draw_cloudy_backdrop_nonblocking(body, 0.0, &params, reveal_a);
+        self.record_shader_outcome(shader_key, outcome);
+        if outcome != GpuShaderDrawOutcome::Ready {
             r.fill_radial_glow(
                 body.center_x(),
                 body.center_y(),
@@ -7979,6 +8400,9 @@ impl VisualizerState {
                 accent.with_alpha(0.24 + bass * 0.16),
                 Color::rgba(0, 0, 0, 0.0),
             );
+            if outcome == GpuShaderDrawOutcome::Compiling {
+                self.draw_shader_loading_pill(r, body, accent, false);
+            }
         }
     }
 }

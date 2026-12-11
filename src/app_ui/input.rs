@@ -1103,8 +1103,24 @@ impl AppUi {
             return false;
         }
 
-        // Check Visualizer-specific hit zones first when on Visualizer page
+        // Check global & Layer 2+ chrome hit regions FIRST (reverse order so floating popovers,
+        // Top Bar, Docked/Narrow Sidebar, MiniPlayer, and Exit Fullscreen always win over Layer 1
+        // full-canvas visualizer hit zones like AudioLink's click-to-cycle backdrop!).
+        let hit = self
+            .hit_regions
+            .iter()
+            .rev()
+            .find(|hr| hr.rect.contains(x, y))
+            .map(|hr| hr.action.clone());
+
+        if let Some(act) = hit {
+            self.execute_action(act);
+            return true;
+        }
+
+        // Check Layer 1 Visualizer-specific hit zones only when no chrome/overlay claimed the click
         if self.route == PageRoute::Visualizer
+            && !self.narrow_sidebar_overlay_open
             && !self.show_queue_popover
             && !self.show_more_popover
             && !self.show_output_device_popover
@@ -1127,19 +1143,6 @@ impl AppUi {
                 self.handle_viz_action(vact);
                 return true;
             }
-        }
-
-        // Check global & page hit regions (reverse order so floating popovers/MiniPlayer win over underlying rows!)
-        let hit = self
-            .hit_regions
-            .iter()
-            .rev()
-            .find(|hr| hr.rect.contains(x, y))
-            .map(|hr| hr.action.clone());
-
-        if let Some(act) = hit {
-            self.execute_action(act);
-            return true;
         }
 
         if self.show_queue_popover

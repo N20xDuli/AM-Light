@@ -8,7 +8,9 @@
 //! (`SwapDeviceContextState`) so Direct2D 1.1's cached pipeline state is never clobbered.
 
 use crate::theme::Color;
-use crate::viz_shader_cache::{get_or_compile_hlsl, PrewarmShaderJob};
+use crate::viz_shader_cache::{
+    get_or_compile_hlsl, try_get_or_compile_hlsl_async, PrewarmShaderJob, ShaderCacheStatus,
+};
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -1675,16 +1677,72 @@ pub struct VizShadersGpu {
     surface: Option<RenderSurface>,
 }
 
+/// Non-blocking draw outcome returned by [`VizShadersGpu::render_nonblocking`] and
+/// [`VizShadersGpu::render_osu_lazer_nonblocking`].
+#[derive(Clone, Debug)]
+pub enum VizShaderRenderStatus {
+    Ready(ID2D1Bitmap1),
+    Compiling,
+    Failed,
+}
+
 impl VizShadersGpu {
+    /// Non-blocking lookup/enqueue for the tiny visualizer fullscreen vertex shader.
+    pub fn try_get_vs_bytecode_nonblocking() -> ShaderCacheStatus {
+        try_get_or_compile_hlsl_async(
+            VS_CACHE_KEY,
+            HLSL_VS_FULLSCREEN,
+            b"viz_vs.hlsl\0",
+            b"vs_4_0\0",
+        )
+    }
+
+    /// Pre-enqueues background compilation of a Cloudy/Folia backdrop pixel shader.
+    pub fn enqueue_backdrop_ps_nonblocking(preset: CloudyBackdropPreset) {
+        let (cache_key, source, name_nul): (&str, String, &[u8]) = match preset {
+            CloudyBackdropPreset::Silk => {
+                (PS_SILK_CACHE_KEY, silk_ps_source(), b"cloudy_silk.hlsl\0")
+            }
+            CloudyBackdropPreset::Pool => {
+                (PS_POOL_CACHE_KEY, pool_ps_source(), b"cloudy_pool.hlsl\0")
+            }
+            CloudyBackdropPreset::Latent => (
+                PS_LATENT_CACHE_KEY,
+                latent_ps_source(),
+                b"folia_latent.hlsl\0",
+            ),
+        };
+        let _ = try_get_or_compile_hlsl_async(cache_key, &source, name_nul, b"ps_4_0\0");
+    }
+
+    /// Pre-enqueues background compilation of the osu!lazer pixel shader.
+    pub fn enqueue_osu_lazer_ps_nonblocking() {
+        let _ = try_get_or_compile_hlsl_async(
+            PS_OSU_LAZER_CACHE_KEY,
+            HLSL_PS_OSU_LAZER,
+            b"osu_lazer.hlsl\0",
+            b"ps_4_0\0",
+        );
+    }
+
     /// Initializes lightweight D3D11 pipeline state and loads/compiles only the fullscreen
     /// vertex shader via `crate::viz_shader_cache`. Pixel shaders compile lazily on first use.
-    pub fn new(device: &ID3D11Device, _dc: &ID2D1DeviceContext) -> Result<Self, String> {
+    pub fn new(device: &ID3D11Device, dc: &ID2D1DeviceContext) -> Result<Self, String> {
         let vs_bc = get_or_compile_hlsl(
             VS_CACHE_KEY,
             HLSL_VS_FULLSCREEN,
             b"viz_vs.hlsl\0",
             b"vs_4_0\0",
         )?;
+        Self::new_with_vs_bytecode(device, dc, &vs_bc)
+    }
+
+    /// Creates [`VizShadersGpu`] from pre-resolved VS DXBC bytecode (zero `D3DCompile` on UI thread).
+    pub fn new_with_vs_bytecode(
+        device: &ID3D11Device,
+        _dc: &ID2D1DeviceContext,
+        vs_bc: &[u8],
+    ) -> Result<Self, String> {
 
         unsafe {
             let device1: ID3D11Device1 = device
@@ -1805,6 +1863,20 @@ impl VizShadersGpu {
         }
     }
 
+    fn create_pixel_shader_from_bc(
+        device: &ID3D11Device,
+        cache_key: &str,
+        bc: &[u8],
+    ) -> Result<ID3D11PixelShader, String> {
+        unsafe {
+            let mut ps_opt: Option<ID3D11PixelShader> = None;
+            device
+                .CreatePixelShader(bc, None, Some(&mut ps_opt))
+                .map_err(|e| format!("CreatePixelShader {cache_key} failed: {e}"))?;
+            ps_opt.ok_or_else(|| format!("{cache_key} null"))
+        }
+    }
+
     fn compile_pixel_shader(
         device: &ID3D11Device,
         cache_key: &str,
@@ -1812,12 +1884,94 @@ impl VizShadersGpu {
         name_nul: &[u8],
     ) -> Result<ID3D11PixelShader, String> {
         let bc = get_or_compile_hlsl(cache_key, source, name_nul, b"ps_4_0\0")?;
-        unsafe {
-            let mut ps_opt: Option<ID3D11PixelShader> = None;
-            device
-                .CreatePixelShader(&bc, None, Some(&mut ps_opt))
-                .map_err(|e| format!("CreatePixelShader {cache_key} failed: {e}"))?;
-            ps_opt.ok_or_else(|| format!("{cache_key} null"))
+        Self::create_pixel_shader_from_bc(device, cache_key, &bc)
+    }
+
+    fn ensure_backdrop_ps_nonblocking(
+        &mut self,
+        preset: CloudyBackdropPreset,
+    ) -> Result<Option<ID3D11PixelShader>, ()> {
+        let slot = match preset {
+            CloudyBackdropPreset::Silk => &mut self.ps_silk,
+            CloudyBackdropPreset::Pool => &mut self.ps_pool,
+            CloudyBackdropPreset::Latent => &mut self.ps_latent,
+        };
+        if let Some(ref ps) = slot {
+            return Ok(Some(ps.clone()));
+        }
+        let (cache_key, source, name_nul): (&str, String, &[u8]) = match preset {
+            CloudyBackdropPreset::Silk => {
+                (PS_SILK_CACHE_KEY, silk_ps_source(), b"cloudy_silk.hlsl\0")
+            }
+            CloudyBackdropPreset::Pool => {
+                (PS_POOL_CACHE_KEY, pool_ps_source(), b"cloudy_pool.hlsl\0")
+            }
+            CloudyBackdropPreset::Latent => (
+                PS_LATENT_CACHE_KEY,
+                latent_ps_source(),
+                b"folia_latent.hlsl\0",
+            ),
+        };
+        match try_get_or_compile_hlsl_async(cache_key, &source, name_nul, b"ps_4_0\0") {
+            ShaderCacheStatus::Ready(bc) => {
+                match Self::create_pixel_shader_from_bc(&self.device, cache_key, &bc) {
+                    Ok(ps) => {
+                        *slot = Some(ps.clone());
+                        Ok(Some(ps))
+                    }
+                    Err(err) => {
+                        crate::logger::warn(
+                            "viz_gpu",
+                            &format!("CreatePixelShader '{cache_key}' failed: {err}"),
+                        );
+                        Err(())
+                    }
+                }
+            }
+            ShaderCacheStatus::Compiling => Ok(None),
+            ShaderCacheStatus::Failed(err) => {
+                crate::logger::warn(
+                    "viz_gpu",
+                    &format!("async compile '{cache_key}' failed: {err}"),
+                );
+                Err(())
+            }
+        }
+    }
+
+    fn ensure_osu_lazer_ps_nonblocking(&mut self) -> Result<Option<ID3D11PixelShader>, ()> {
+        if let Some(ref ps) = self.ps_osu_lazer {
+            return Ok(Some(ps.clone()));
+        }
+        match try_get_or_compile_hlsl_async(
+            PS_OSU_LAZER_CACHE_KEY,
+            HLSL_PS_OSU_LAZER,
+            b"osu_lazer.hlsl\0",
+            b"ps_4_0\0",
+        ) {
+            ShaderCacheStatus::Ready(bc) => {
+                match Self::create_pixel_shader_from_bc(&self.device, PS_OSU_LAZER_CACHE_KEY, &bc) {
+                    Ok(ps) => {
+                        self.ps_osu_lazer = Some(ps.clone());
+                        Ok(Some(ps))
+                    }
+                    Err(err) => {
+                        crate::logger::warn(
+                            "viz_gpu",
+                            &format!("CreatePixelShader '{PS_OSU_LAZER_CACHE_KEY}' failed: {err}"),
+                        );
+                        Err(())
+                    }
+                }
+            }
+            ShaderCacheStatus::Compiling => Ok(None),
+            ShaderCacheStatus::Failed(err) => {
+                crate::logger::warn(
+                    "viz_gpu",
+                    &format!("async compile '{PS_OSU_LAZER_CACHE_KEY}' failed: {err}"),
+                );
+                Err(())
+            }
         }
     }
 
@@ -1931,6 +2085,29 @@ impl VizShadersGpu {
         true
     }
 
+    /// Non-blocking backdrop render: returns [`VizShaderRenderStatus::Compiling`] while cold HLSL
+    /// compiles on the background shader thread.
+    pub fn render_nonblocking(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        width_px: u32,
+        height_px: u32,
+        params: &VizBackdropParams,
+    ) -> VizShaderRenderStatus {
+        if width_px == 0 || height_px == 0 {
+            return VizShaderRenderStatus::Failed;
+        }
+        let ps = match self.ensure_backdrop_ps_nonblocking(params.preset) {
+            Ok(Some(ps)) => ps,
+            Ok(None) => return VizShaderRenderStatus::Compiling,
+            Err(()) => return VizShaderRenderStatus::Failed,
+        };
+        match self.render_backdrop_with_ps(dc, width_px, height_px, params, &ps) {
+            Some(bmp) => VizShaderRenderStatus::Ready(bmp.clone()),
+            None => VizShaderRenderStatus::Failed,
+        }
+    }
+
     /// Renders one frame of `params.preset` into the reusable DXGI/D2D bitmap and returns it for
     /// immediate composition via `ID2D1DeviceContext::DrawBitmap`.
     pub fn render(
@@ -1945,6 +2122,17 @@ impl VizShadersGpu {
         }
 
         let ps = self.ensure_backdrop_ps(params.preset)?;
+        self.render_backdrop_with_ps(dc, width_px, height_px, params, &ps)
+    }
+
+    fn render_backdrop_with_ps(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        width_px: u32,
+        height_px: u32,
+        params: &VizBackdropParams,
+        ps: &ID3D11PixelShader,
+    ) -> Option<&ID2D1Bitmap1> {
 
         let (tw, th) = resolve_target_size(width_px, height_px, params.preset);
         let need_alloc = match &self.surface {
@@ -2018,7 +2206,7 @@ impl VizShadersGpu {
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.ctx.IASetInputLayout(None);
             self.ctx.VSSetShader(&self.vs_quad, None);
-            self.ctx.PSSetShader(&ps, None);
+            self.ctx.PSSetShader(ps, None);
             self.ctx.RSSetState(&self.raster_scissor);
             self.ctx.OMSetBlendState(&self.blend_replace, None, 0xFFFF_FFFF);
             let cbs = [Some(self.cb_viz.clone())];
@@ -2048,6 +2236,29 @@ impl VizShadersGpu {
         self.surface.as_ref().map(|s| &s.d2d_bmp)
     }
 
+    /// Non-blocking osu!lazer render: returns [`VizShaderRenderStatus::Compiling`] while cold HLSL
+    /// compiles on the background shader thread.
+    pub fn render_osu_lazer_nonblocking(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        width_px: u32,
+        height_px: u32,
+        params: &OsuLazerParams,
+    ) -> VizShaderRenderStatus {
+        if width_px == 0 || height_px == 0 {
+            return VizShaderRenderStatus::Failed;
+        }
+        let ps = match self.ensure_osu_lazer_ps_nonblocking() {
+            Ok(Some(ps)) => ps,
+            Ok(None) => return VizShaderRenderStatus::Compiling,
+            Err(()) => return VizShaderRenderStatus::Failed,
+        };
+        match self.render_osu_lazer_with_ps(dc, width_px, height_px, params, &ps) {
+            Some(bmp) => VizShaderRenderStatus::Ready(bmp.clone()),
+            None => VizShaderRenderStatus::Failed,
+        }
+    }
+
     /// Renders one crisp single-pass osu!lazer frame (deep menu backdrop + full-stage rising hollow
     /// `TrianglesV2` + true additive 200x5 `LogoVisualisation` + `ripple` + `impactContainer` +
     /// center circular cookie & thick pure-white rim) capped at `1440 x 900`.
@@ -2063,6 +2274,17 @@ impl VizShadersGpu {
         }
 
         let ps_osu = self.ensure_osu_lazer_ps()?;
+        self.render_osu_lazer_with_ps(dc, width_px, height_px, params, &ps_osu)
+    }
+
+    fn render_osu_lazer_with_ps(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        width_px: u32,
+        height_px: u32,
+        params: &OsuLazerParams,
+        ps_osu: &ID3D11PixelShader,
+    ) -> Option<&ID2D1Bitmap1> {
 
         let (tw, th) = resolve_osu_lazer_target_size(width_px, height_px);
         let need_alloc = match &self.surface {
@@ -2157,7 +2379,7 @@ impl VizShadersGpu {
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.ctx.IASetInputLayout(None);
             self.ctx.VSSetShader(&self.vs_quad, None);
-            self.ctx.PSSetShader(&ps_osu, None);
+            self.ctx.PSSetShader(ps_osu, None);
             self.ctx.RSSetState(&self.raster_scissor);
             self.ctx.OMSetBlendState(&self.blend_replace, None, 0xFFFF_FFFF);
             let cbs = [Some(self.cb_osu_lazer.clone())];

@@ -1263,6 +1263,9 @@ impl BpmStreamingDecoder {
         }
         let inv_m = 1.0 / (m as f64);
         let omega = (2.0 * PI_F64) * (bpm / (self.fps * 60.0));
+        let (sin_step, cos_step) = omega.sin_cos();
+        let mut c = 1.0f64;
+        let mut s = 0.0f64;
         let mut re = 0.0f64;
         let mut im = 0.0f64;
         let mut denom = 0.0f64;
@@ -1270,10 +1273,12 @@ impl BpmStreamingDecoder {
             let w = 0.5 + 0.5 * ((n as f64) * inv_m);
             let wb = w * v;
             denom += wb;
-            let ang = omega * (n as f64);
-            let (s, c) = ang.sin_cos();
             re += wb * c;
             im -= wb * s;
+            let next_c = c * cos_step - s * sin_step;
+            let next_s = s * cos_step + c * sin_step;
+            c = next_c;
+            s = next_s;
         }
         if denom < 1e-4 {
             return (0.0, 0.0);

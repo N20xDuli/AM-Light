@@ -3564,6 +3564,8 @@ mod win_app {
                                 if is_minimized {
                                     ctx.ui.pause_motion_art_for_minimize();
                                     ctx.ui.lyrics_view.release_gpu_caches(&mut ctx.renderer);
+                                    ctx.ui.viz_state.release_all_resources();
+                                    ctx.renderer.release_visualizer_gpu_resources();
                                     ctx.renderer.release_row_fx_surfaces();
                                     ctx.renderer.trim_gpu_staging_if_dirty();
                                 } else {

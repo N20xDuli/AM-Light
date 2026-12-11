@@ -9102,3 +9102,163 @@ fn local_playback_zero_freeze_and_pause_rewind_regression_guards() {
     sp_latch.sync_authoritative_pause(&mut st_pause_exact);
     assert!((st_pause_exact.position_sec - 59.82).abs() < 1e-6);
 }
+
+#[test]
+fn audiolink_lazy_lifecycle_loading_overlay_and_chrome_hittest_proof() {
+    use crate::viz_audiolink_gpu::AudioLinkDemo;
+    use crate::visualizers::VizStyle;
+    use windows::core::w;
+
+    let (hwnd, com_init, mut renderer) = create_offscreen_test_renderer(w!("AMLightUnit1Proof"));
+    renderer.resize(1280, 820, 1.0);
+    let mut ui = AppUi::new(0);
+    ui.settings.reduce_motion = true;
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    ui.settings.sidebar_collapsed = false;
+    ui.smtc.active = true;
+    ui.smtc.status = "Playing".to_string();
+    ui.smtc.title = "AudioLink Proof Track".to_string();
+    ui.smtc.artist = "AM-Light QA".to_string();
+    ui.smtc.duration_sec = 210.0;
+    ui.smtc.position_sec = 42.0;
+
+    // 1. Before visiting Visualizer: ZERO AudioLink CPU or GPU state allocated.
+    ui.route = PageRoute::Home;
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert!(
+        !ui.viz_state.has_allocated_audiolink_state(),
+        "Home page must NOT allocate AudioLink CPU engines or buffers"
+    );
+    assert!(!renderer.has_audiolink_gpu());
+    assert!(!renderer.has_viz_shaders_gpu());
+
+    // 2. Enter Visualizer -> AudioLink CurvedStage: non-blocking compile + eventual Ready render.
+    ui.route = PageRoute::Visualizer;
+    ui.viz_state.style = VizStyle::AudioLink;
+    ui.viz_state.set_audiolink_demo(AudioLinkDemo::CurvedStage);
+    ui.mouse_pos = (640.0, 20.0); // keep top/sidebar HUD visible
+    ui.last_mouse_move_at = Instant::now();
+    ui.immersive_viz_hud_alpha = 1.0;
+
+    let mut rendered_ready = false;
+    let deadline = Instant::now() + std::time::Duration::from_secs(12);
+    while Instant::now() < deadline {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+        if !ui.viz_state.is_shader_compiling() && renderer.has_audiolink_gpu() {
+            rendered_ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        rendered_ready,
+        "AudioLink CurvedStage async DXBC compile must finish and become Ready"
+    );
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    if let Ok(dir) = std::env::var("AM_LIGHT_PROOF_SHOTS_DIR") {
+        let out = std::path::PathBuf::from(dir).join("unit1_audiolink_curved_stage_1280x820.png");
+        let _ = renderer.save_backbuffer_to_png(&out);
+    }
+
+    // 3. Window Drag & Cursor Hit-Test invariants on AudioLink:
+    //    - Top bar empty drag strip (y=20) MUST NOT be interactive (WM_NCHITTEST -> HTCAPTION)
+    //    - Open AudioLink stage canvas (x=640, y=420) MUST NOT report interactive (no IDC_HAND lock)
+    assert!(
+        !ui.is_interactive_at(580.0, 20.0),
+        "AudioLink empty top drag strip must allow window dragging (is_interactive_at == false)"
+    );
+    assert!(
+        !ui.is_interactive_at(640.0, 420.0),
+        "AudioLink open canvas backdrop must not claim WM_NCHITTEST / IDC_HAND"
+    );
+
+    // 4. Chrome Hit-Region Priority over AudioLink full-stage click zone:
+    //    (a) Clicking open stage canvas below top bar STILL cycles CurvedStageBg
+    let bg_before = ui.viz_state.curved_stage_bg();
+    let _ = ui.on_mouse_down(640.0, 420.0);
+    assert!(ui.on_mouse_up(640.0, 420.0));
+    assert_ne!(
+        ui.viz_state.curved_stage_bg(),
+        bg_before,
+        "Clicking open AudioLink stage must still cycle CurvedStage background"
+    );
+    let bg_after_stage = ui.viz_state.curved_stage_bg();
+
+    //    (b) Clicking Top Bar Sidebar toggle button MUST toggle sidebar, NOT cycle AudioLink!
+    let sb_toggle_pt = ui
+        .hit_regions
+        .iter()
+        .find(|hr| matches!(hr.action, UiAction::ToggleSidebar))
+        .map(|hr| (hr.rect.center_x(), hr.rect.center_y()))
+        .expect("Top bar ToggleSidebar button must exist on AudioLink");
+    assert!(ui.is_interactive_at(sb_toggle_pt.0, sb_toggle_pt.1));
+    let sb_was_collapsed = ui.settings.sidebar_collapsed;
+    let _ = ui.on_mouse_down(sb_toggle_pt.0, sb_toggle_pt.1);
+    assert!(ui.on_mouse_up(sb_toggle_pt.0, sb_toggle_pt.1));
+    assert_ne!(
+        ui.settings.sidebar_collapsed, sb_was_collapsed,
+        "Clicking top bar button on AudioLink must execute chrome action"
+    );
+    assert_eq!(
+        ui.viz_state.curved_stage_bg(),
+        bg_after_stage,
+        "Chrome button click must NOT fall through to AudioLink stage cycle"
+    );
+
+    // Re-open sidebar & render fresh hit regions
+    ui.settings.sidebar_collapsed = false;
+    ui.sidebar_open_spring.snap(1.0);
+    ui.immersive_viz_hud_alpha = 1.0;
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+
+    //    (c) Clicking MiniPlayer Lyrics button MUST open Lyrics overlay, NOT cycle AudioLink!
+    let lyr_btn_pt = ui
+        .hit_regions
+        .iter()
+        .find(|hr| matches!(hr.action, UiAction::ToggleLyricsOverlay))
+        .map(|hr| (hr.rect.center_x(), hr.rect.center_y()))
+        .expect("MiniPlayer ToggleLyricsOverlay hit region must exist on AudioLink");
+    let _ = ui.on_mouse_down(lyr_btn_pt.0, lyr_btn_pt.1);
+    assert!(ui.on_mouse_up(lyr_btn_pt.0, lyr_btn_pt.1));
+    assert!(
+        ui.show_lyrics_overlay,
+        "Clicking MiniPlayer Lyrics button on AudioLink must open Lyrics"
+    );
+    assert_eq!(ui.viz_state.curved_stage_bg(), bg_after_stage);
+
+    // Render one frame with Lyrics open -> MUST release AudioLink GPU & CPU resources!
+    ui.lyrics_open_spring.snap(1.0);
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert!(
+        !renderer.has_audiolink_gpu() && !ui.viz_state.has_allocated_audiolink_state(),
+        "Opening Lyrics overlay must completely release AudioLink GPU & CPU resources"
+    );
+
+    // 5. Return to AudioLink -> switch to WmpAlchemy -> switch away -> leave Visualizer:
+    ui.show_lyrics_overlay = false;
+    ui.lyrics_open_spring.snap(0.0);
+    ui.viz_state.set_audiolink_demo(AudioLinkDemo::WmpAlchemy);
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert!(ui.viz_state.has_allocated_wmp_alchemy());
+    assert!(!renderer.has_audiolink_gpu());
+
+    // Switch back to AudioInspector -> frees WmpAlchemy (5.51 MB) and all AudioLink state!
+    ui.handle_viz_action(VizHitAction::SelectStyle(VizStyle::AudioInspector));
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert!(!ui.viz_state.has_allocated_wmp_alchemy());
+    assert!(!ui.viz_state.has_allocated_audiolink_state());
+    assert!(!renderer.has_audiolink_gpu());
+
+    // Leave Visualizer to Home -> frees ALL visualizer GPU surfaces & RAM DXBC cache!
+    ui.route = PageRoute::Home;
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert!(!ui.viz_state.has_allocated_audiolink_state());
+    assert!(!renderer.has_audiolink_gpu());
+    assert!(!renderer.has_viz_shaders_gpu());
+    assert_eq!(renderer.viz_surface_count(), 0);
+    assert_eq!(crate::viz_shader_cache::ram_cache_len(), 0);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
