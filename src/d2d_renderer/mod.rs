@@ -507,6 +507,10 @@ pub struct D2DRenderer {
     sidebar_reflect_down_bmp: Option<ID2D1Bitmap1>,
     sidebar_reflect_down_w: u32,
     sidebar_reflect_down_h: u32,
+    sidebar_reflect_baked_bmp: Option<ID2D1Bitmap1>,
+    sidebar_reflect_baked_w: u32,
+    sidebar_reflect_baked_h: u32,
+    sidebar_reflect_baked_key: Option<(u64, u32, u32, u32, u32, u32, u32, bool, u8)>,
     motion_textures: HashMap<String, MotionTextureEntry>,
     motion_lru_clock: u64,
 
@@ -530,10 +534,13 @@ pub struct D2DRenderer {
     text_layout_cache: IndexLru<u64, IDWriteTextLayout>,
     lyrics_unit_layout_cache: IndexLru<u64, (IDWriteTextLayout, f32, f32, f32)>,
     marquee_layout_cache: IndexLru<u64, (IDWriteTextLayout, f32)>,
+    /// Lightweight numeric-only single-line width cache (zero COM objects retained!).
+    text_width_cache: IndexLru<u64, f32>,
 
     thumb_cache: HashMap<String, CachedArtwork>,
     hero_cache: HashMap<String, CachedArtwork>,
     art_lru_clock: Cell<u64>,
+    art_upload_gen: u64,
     seen_art_stems: std::collections::HashSet<String>,
     last_art_fade_at: Option<std::time::Instant>,
 
@@ -842,10 +849,13 @@ impl Drop for D2DRenderer {
         self.text_layout_cache.clear();
         self.lyrics_unit_layout_cache.clear();
         self.marquee_layout_cache.clear();
+        self.text_width_cache.clear();
         self.marquee_mask_brush = None;
         self.sidebar_reflect_mask_brush = None;
         self.sidebar_reflect_cap_bmp = None;
         self.sidebar_reflect_down_bmp = None;
+        self.sidebar_reflect_baked_bmp = None;
+        self.sidebar_reflect_baked_key = None;
         self.sidebar_reflect_blur_effect = None;
         self.sidebar_reflect_vibrancy_effect = None;
         self.ellipsis_cache.clear();

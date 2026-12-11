@@ -229,6 +229,94 @@ impl AppUi {
         }
     }
 
+    /// Computes a fast dirty-fingerprint of the rendered right-hand content strip adjacent to
+    /// the docked sidebar (`sb.right()..sb.right()+168`).
+    /// Returns `None` when live animated content (Visualizer, motion art, fading artwork, or
+    /// route/album transitions) requires live per-frame recapture. Excludes sidebar-only hover,
+    /// sidebar scroll, 20×20 EQ ticks, and MiniPlayer progress ticks so idle frames get 100%
+    /// reflection cache hits (0 flushes, 0 copies, 0 blurs).
+    fn compute_sidebar_right_reflection_fp(
+        &self,
+        r: &D2DRenderer,
+        sb: RectF,
+        is_light: bool,
+    ) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        if self.route == PageRoute::Visualizer
+            || self.has_active_custom_bg_animation
+            || r.has_fading_artwork()
+            || (self.settings.motion_artwork_enabled
+                && self.is_window_focused
+                && r.has_active_motion_textures())
+            || self.cover_launch_anim.is_some()
+            || self.cover_return_anim.is_some()
+            || self.has_active_album_bg_motion()
+            || !self.sidebar_open_spring.is_settled_norm()
+            || (self.route_trans - 1.0).abs() > 0.002
+            || (self.route == PageRoute::LibAlbums && self.albums_cover_flow)
+            || self.has_settling_toggle
+        {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::mem::discriminant(&self.route).hash(&mut h);
+        if let PageRoute::ContainerDetail { ref kind, ref id, .. } = self.route {
+            kind.hash(&mut h);
+            id.hash(&mut h);
+        }
+        ((sb.x * 2.0).round() as i32).hash(&mut h);
+        ((sb.w * 2.0).round() as i32).hash(&mut h);
+        ((sb.h * 2.0).round() as i32).hash(&mut h);
+        ((self.scroll_y * 2.0).round() as i32).hash(&mut h);
+        ((self.last_win_w * 2.0).round() as i32).hash(&mut h);
+        r.width_px.hash(&mut h);
+        r.height_px.hash(&mut h);
+        is_light.hash(&mut h);
+        self.settings.visual_render_tier.as_u8().hash(&mut h);
+        backend_to_u8(self.settings.playback_backend).hash(&mut h);
+        self.custom_bg_config().fingerprint().hash(&mut h);
+        r.artwork_upload_gen().hash(&mut h);
+        self.lib_cards_rev.hash(&mut h);
+        self.local_lib_rev.hash(&mut h);
+        self.downloads_rev.hash(&mut h);
+        self.recent_history_rev.hash(&mut h);
+        self.detail_req_seq.hash(&mut h);
+        self.home_sections.len().hash(&mut h);
+        self.home_shelves.len().hash(&mut h);
+        self.browse_shelves.len().hash(&mut h);
+        self.radio_shelves.len().hash(&mut h);
+        self.detail_data.as_ref().map(|d| (&d.id, d.tracks.len())).hash(&mut h);
+        self.album_bg_expand.is_some().hash(&mut h);
+        match self.route {
+            PageRoute::LocalMusic => {
+                self.local_music_subtab.hash(&mut h);
+                self.local_selected_artist_key.hash(&mut h);
+                self.local_selected_album_key.hash(&mut h);
+                self.local_selected_folder_key.hash(&mut h);
+                ((self.local_master_scroll_y * 2.0).round() as i32).hash(&mut h);
+                self.local_filter_query.hash(&mut h);
+            }
+            PageRoute::Search => {
+                self.search_query.hash(&mut h);
+                self.search_songs.len().hash(&mut h);
+                self.search_albums.len().hash(&mut h);
+                self.search_artists.len().hash(&mut h);
+                self.search_playlists.len().hash(&mut h);
+            }
+            PageRoute::Settings => {
+                std::mem::discriminant(&self.settings_nav.mode).hash(&mut h);
+                self.settings_nav.active_section.hash(&mut h);
+                self.settings_nav.disclosures.hash(&mut h);
+                ((self.settings_nav.dock_alpha_spring.value * 64.0).round() as i32).hash(&mut h);
+                self.settings.liquid_glass_enabled.hash(&mut h);
+                self.settings.global_hotkeys_enabled.hash(&mut h);
+                self.settings.am_exclusive_enabled.hash(&mut h);
+            }
+            _ => {}
+        }
+        Some(h.finish())
+    }
+
     // ========================================================================
     // iPadOS Apple Music Left Sidebar (`media_1794844113582_e39fc57c.jpg`)
     // ========================================================================
@@ -261,7 +349,8 @@ impl AppUi {
         } else if !self.glass_off() {
             if !skip_backdrop && allow_live_glass {
                 let sb_base = self.sidebar_frosted_base_tint();
-                r.draw_frosted_sidebar_with_right_reflection(
+                let reflect_fp = self.compute_sidebar_right_reflection_fp(r, sb, is_light);
+                r.draw_frosted_sidebar_with_right_reflection_cached(
                     sb,
                     168.0,
                     is_light,
@@ -270,6 +359,7 @@ impl AppUi {
                     self.settings.visual_render_tier,
                     false,
                     0.0,
+                    reflect_fp,
                 );
             } else {
                 if !skip_backdrop {

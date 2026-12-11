@@ -1005,6 +1005,10 @@ pub enum UiAction {
     PlayLocalVisibleTracks {
         index: usize,
     },
+    OpenLocalVisibleTrackContextMenu {
+        index: usize,
+        anchor: RectF,
+    },
     PlayLocalMusicShuffled,
     FocusLocalFilter,
     ClearLocalFilter,

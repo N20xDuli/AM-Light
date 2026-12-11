@@ -437,8 +437,8 @@ impl AppUi {
             dt,
             rm,
         );
-        if let Some(ref tm) = self.transfer_modal {
-            self.closing_transfer_modal = Some(tm.clone());
+        if self.transfer_modal.is_some() {
+            self.closing_transfer_modal = None;
         }
         if !Self::step_overlay_spring(
             &mut self.transfer_modal_open_spring,
@@ -452,8 +452,8 @@ impl AppUi {
         ) {
             self.closing_transfer_modal = None;
         }
-        if let Some(ref um) = self.update_modal {
-            self.closing_update_modal = Some(um.clone());
+        if self.update_modal.is_some() {
+            self.closing_update_modal = None;
         }
         if !Self::step_overlay_spring(
             &mut self.update_modal_open_spring,
@@ -467,8 +467,8 @@ impl AppUi {
         ) {
             self.closing_update_modal = None;
         }
-        if let Some(ref wn) = self.whats_new_modal {
-            self.closing_whats_new_modal = Some(wn.clone());
+        if self.whats_new_modal.is_some() {
+            self.closing_whats_new_modal = None;
         }
         if !Self::step_overlay_spring(
             &mut self.whats_new_modal_open_spring,
@@ -482,8 +482,8 @@ impl AppUi {
         ) {
             self.closing_whats_new_modal = None;
         }
-        if let Some(ref ap) = self.artist_picker_modal {
-            self.closing_artist_picker_modal = Some(ap.clone());
+        if self.artist_picker_modal.is_some() {
+            self.closing_artist_picker_modal = None;
         }
         if !Self::step_overlay_spring(
             &mut self.artist_picker_modal_open_spring,
@@ -508,7 +508,13 @@ impl AppUi {
             rm,
         );
         if let Some((ref msg, is_err, _)) = self.banner_text {
-            self.closing_banner_toast = Some((msg.clone(), is_err));
+            let needs_update = self
+                .closing_banner_toast
+                .as_ref()
+                .is_none_or(|(prev_m, prev_e)| prev_m != msg || *prev_e != is_err);
+            if needs_update {
+                self.closing_banner_toast = Some((msg.clone(), is_err));
+            }
         }
         if !Self::step_overlay_spring(
             &mut self.banner_toast_spring,

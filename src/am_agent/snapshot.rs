@@ -996,10 +996,82 @@ impl SharedSnapshot {
         })
     }
 
-    /// Restores the pre-transition track snapshot after a failed seamless `Prev`/`Next`
-    /// attempt, including `cmd_epoch`, so `is_playback_settled_for_queue_next()` never
-    /// becomes permanently locked out with `1 <= resolved_epoch < cmd_epoch`.
-    pub(in crate::am_agent) fn restore_from_prev_backup(&mut self, saved: SharedSnapshot) {
+}
+
+/// Lightweight (<1 KiB) rollback snapshot captured before an explicit skip (`StartOrQueuePlayback`)
+/// so a failed IPC send restores playback state and epoch invariants identically to a full
+/// `SharedSnapshot` restore WITHOUT cloning the 10–30 MiB queue, track-meta, traits, or HLS caches.
+#[derive(Clone, Debug)]
+pub(in crate::am_agent) struct PrevTrackRollbackState {
+    pub active: bool,
+    pub status: String,
+    pub adam_id: Option<String>,
+    pub requested_track_id: Option<String>,
+    pub requested_library_item_id: Option<String>,
+    pub pqi_id: Option<u64>,
+    pub current_descriptor: Option<PlistValue>,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_sec: f64,
+    pub artwork_url: Option<String>,
+    pub audio_quality: Option<String>,
+    pub desired_playing: bool,
+    pub play_btn_shows_pause: bool,
+    pub anchor_pos_sec: f64,
+    pub anchor_instant: Option<Instant>,
+    pub track_started_at: Option<Instant>,
+    pub awaiting_audio_onset: bool,
+    pub onset_playing_confirmed_at: Option<Instant>,
+    pub scrubber_indeterminate: bool,
+    pub can_be_positioned: bool,
+    pub audio_onset_watch_epoch: u64,
+    pub stream_specs: Option<crate::audio_viz::StreamAudioSpecs>,
+    pub cmd_epoch: u64,
+    pub resolved_epoch: u64,
+    pub settled_play_epoch: u64,
+    pub pending_play_tracks: bool,
+    pub transition_from_pqi: Option<u64>,
+    pub pending_expectation: Option<PendingPlaybackExpectation>,
+}
+
+impl SharedSnapshot {
+    pub(in crate::am_agent) fn capture_prev_rollback_state(&self) -> PrevTrackRollbackState {
+        PrevTrackRollbackState {
+            active: self.active,
+            status: self.status.clone(),
+            adam_id: self.adam_id.clone(),
+            requested_track_id: self.requested_track_id.clone(),
+            requested_library_item_id: self.requested_library_item_id.clone(),
+            pqi_id: self.pqi_id,
+            current_descriptor: self.current_descriptor.clone(),
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            duration_sec: self.duration_sec,
+            artwork_url: self.artwork_url.clone(),
+            audio_quality: self.audio_quality.clone(),
+            desired_playing: self.desired_playing,
+            play_btn_shows_pause: self.play_btn_shows_pause,
+            anchor_pos_sec: self.anchor_pos_sec,
+            anchor_instant: self.anchor_instant,
+            track_started_at: self.track_started_at,
+            awaiting_audio_onset: self.awaiting_audio_onset,
+            onset_playing_confirmed_at: self.onset_playing_confirmed_at,
+            scrubber_indeterminate: self.scrubber_indeterminate,
+            can_be_positioned: self.can_be_positioned,
+            audio_onset_watch_epoch: self.audio_onset_watch_epoch,
+            stream_specs: self.stream_specs.clone(),
+            cmd_epoch: self.cmd_epoch,
+            resolved_epoch: self.resolved_epoch,
+            settled_play_epoch: self.settled_play_epoch,
+            pending_play_tracks: self.pending_play_tracks,
+            transition_from_pqi: self.transition_from_pqi,
+            pending_expectation: self.pending_expectation.clone(),
+        }
+    }
+
+    pub(in crate::am_agent) fn restore_from_prev_rollback(&mut self, saved: PrevTrackRollbackState) {
         self.active = saved.active;
         self.status = saved.status;
         self.adam_id = saved.adam_id;
@@ -1037,5 +1109,11 @@ impl SharedSnapshot {
         self.pending_play_tracks = saved.pending_play_tracks;
         self.transition_from_pqi = saved.transition_from_pqi;
         self.pending_expectation = saved.pending_expectation;
+    }
+
+    /// Restores rollback state from a full `SharedSnapshot` (used by unit tests).
+    #[cfg(test)]
+    pub(in crate::am_agent) fn restore_from_prev_backup(&mut self, saved: SharedSnapshot) {
+        self.restore_from_prev_rollback(saved.capture_prev_rollback_state());
     }
 }

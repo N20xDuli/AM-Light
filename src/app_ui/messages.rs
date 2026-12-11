@@ -61,10 +61,9 @@ impl AppUi {
                 changed = true;
             }
         }
-        if self.settings.am_exclusive_enabled
-            || self.am_exclusive_status.phase != crate::am_exclusive::ExclusiveRuntimePhase::Off
-            || self.am_exclusive_status.last_error_code != 0
-        {
+        let cur_ex_rev = crate::am_exclusive::state_rev();
+        if cur_ex_rev != self.last_am_exclusive_rev {
+            self.last_am_exclusive_rev = cur_ex_rev;
             let next_ex = crate::am_exclusive::status_snapshot();
             if next_ex != self.am_exclusive_status {
                 self.am_exclusive_status = next_ex;
@@ -2063,7 +2062,9 @@ impl AppUi {
                         }
                         self.context_menu = None;
                         self.show_more_popover = false;
-                        self.artist_picker_modal = None;
+                        if let Some(ap) = self.artist_picker_modal.take() {
+                            self.closing_artist_picker_modal = Some(ap);
+                        }
                         self.pending_detail_id = id.clone();
                         self.pending_detail_title = name.clone();
                         self.pending_detail_artwork = None;
@@ -2092,7 +2093,9 @@ impl AppUi {
                         }
                         self.context_menu = None;
                         self.show_more_popover = false;
-                        self.artist_picker_modal = None;
+                        if let Some(ap) = self.artist_picker_modal.take() {
+                            self.closing_artist_picker_modal = Some(ap);
+                        }
                         self.pending_detail_id = id.clone();
                         self.pending_detail_title = name.clone();
                         self.pending_detail_artwork = None;

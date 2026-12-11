@@ -5,6 +5,10 @@ thread_local! {
     /// header computes cover-match counts in O(1) amortized time per frame.
     static LOCAL_ART_STATS_CACHE: std::cell::Cell<Option<((u64, usize, usize, u64, u64), usize)>> =
         const { std::cell::Cell::new(None) };
+    /// Memoized middle-elided folder path labels keyed by `(hash(path, size, weight), max_w_half_px)`
+    /// so steady-state Local Music Folder tab frames do zero string splits or `format!` allocs.
+    static FOLDER_PATH_FIT_CACHE: std::cell::RefCell<HashMap<(u64, u32), String>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 /// Formats a local track's byte size (`90.2M`, `12.4M`, `845K`, or `--` when unknown/remote).
@@ -38,32 +42,64 @@ fn format_folder_path_to_fit(
     font_size: f32,
     weight: u16,
 ) -> String {
-    if r.measure_single_line_text_width(path, font_size, weight) <= max_w {
-        return path.to_string();
+    let size_tenths = (font_size * 10.0).round().clamp(60.0, 1200.0) as u16;
+    let max_w_q = (max_w.max(0.0) * 2.0).round() as u32;
+    let mut h64: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in path.as_bytes() {
+        h64 ^= b as u64;
+        h64 = h64.wrapping_mul(0x0100_0000_01b3);
     }
-    let sep = if path.contains('\\') { '\\' } else { '/' };
-    let parts: Vec<&str> = path.split(sep).filter(|p| !p.is_empty()).collect();
-    if parts.len() <= 2 {
-        return path.to_string();
+    h64 ^= ((size_tenths as u64) << 48) | ((weight as u64) << 32) | (path.len() as u64);
+    h64 = h64.wrapping_mul(0x0100_0000_01b3);
+    let cache_key = (h64, max_w_q);
+
+    if let Some(hit) = FOLDER_PATH_FIT_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) {
+        return hit;
     }
-    let head = if path.starts_with("\\\\") {
-        format!("\\\\{}", parts[0])
+
+    let fitted = if r.measure_single_line_text_width(path, font_size, weight) <= max_w {
+        path.to_string()
     } else {
-        parts[0].to_string()
-    };
-    let last = parts[parts.len() - 1];
-    // Try keeping parent + leaf (`C:\…\Music\24bit高音质`) first, then leaf only (`C:\…\24bit高音质`).
-    if parts.len() >= 3 {
-        let two_tail = format!("{head}{sep}…{sep}{}{sep}{last}", parts[parts.len() - 2]);
-        if r.measure_single_line_text_width(&two_tail, font_size, weight) <= max_w {
-            return two_tail;
+        let sep = if path.contains('\\') { '\\' } else { '/' };
+        let parts: Vec<&str> = path.split(sep).filter(|p| !p.is_empty()).collect();
+        if parts.len() <= 2 {
+            path.to_string()
+        } else {
+            let head = if path.starts_with("\\\\") {
+                format!("\\\\{}", parts[0])
+            } else {
+                parts[0].to_string()
+            };
+            let last = parts[parts.len() - 1];
+            // Try keeping parent + leaf (`C:\…\Music\24bit高音质`) first, then leaf only (`C:\…\24bit高音质`).
+            let two_tail_opt = if parts.len() >= 3 {
+                let two_tail = format!("{head}{sep}…{sep}{}{sep}{last}", parts[parts.len() - 2]);
+                (r.measure_single_line_text_width(&two_tail, font_size, weight) <= max_w)
+                    .then_some(two_tail)
+            } else {
+                None
+            };
+            if let Some(two_tail) = two_tail_opt {
+                two_tail
+            } else {
+                let one_tail = format!("{head}{sep}…{sep}{last}");
+                if r.measure_single_line_text_width(&one_tail, font_size, weight) <= max_w {
+                    one_tail
+                } else {
+                    format!("…{sep}{last}")
+                }
+            }
         }
-    }
-    let one_tail = format!("{head}{sep}…{sep}{last}");
-    if r.measure_single_line_text_width(&one_tail, font_size, weight) <= max_w {
-        return one_tail;
-    }
-    format!("…{sep}{last}")
+    };
+
+    FOLDER_PATH_FIT_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(cache_key, fitted.clone());
+    });
+    fitted
 }
 
 fn track_matches_local_query(tr: &AgentTrackInput, ql: &str) -> bool {
@@ -91,25 +127,27 @@ pub fn group_local_tracks_by_artist(
     query: &str,
 ) -> Vec<LocalMusicGroup> {
     let ql = query.trim().to_lowercase();
-    let mut buckets: HashMap<String, (String, Vec<AgentTrackInput>)> = HashMap::new();
-    for tr in tracks {
+    let mut buckets: HashMap<String, (String, Vec<usize>)> = HashMap::new();
+    for (i, tr) in tracks.iter().enumerate() {
         let trimmed = tr.artist_name.trim();
         let display = if trimmed.is_empty() { "未知艺人" } else { trimmed };
         let key = display.to_lowercase();
         let entry = buckets
             .entry(key)
             .or_insert_with(|| (display.to_string(), Vec::new()));
-        entry.1.push(tr.clone());
+        entry.1.push(i);
     }
 
     let mut groups: Vec<LocalMusicGroup> = Vec::with_capacity(buckets.len());
-    for (key, (label, all_tracks)) in buckets {
-        let filtered_tracks: Vec<AgentTrackInput> = if ql.is_empty() || label.to_lowercase().contains(&ql) {
-            all_tracks
+    for (key, (label, indices)) in buckets {
+        let label_matches = ql.is_empty() || key.contains(&ql);
+        let filtered_tracks: Vec<AgentTrackInput> = if label_matches {
+            indices.iter().map(|&i| tracks[i].clone()).collect()
         } else {
-            all_tracks
-                .into_iter()
-                .filter(|t| track_matches_local_query(t, &ql))
+            indices
+                .iter()
+                .filter(|&&i| track_matches_local_query(&tracks[i], &ql))
+                .map(|&i| tracks[i].clone())
                 .collect()
         };
         if filtered_tracks.is_empty() {
@@ -133,7 +171,7 @@ pub fn group_local_tracks_by_artist(
         let b_unk = b.label == "未知艺人";
         a_unk
             .cmp(&b_unk)
-            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+            .then_with(|| a.key.cmp(&b.key))
             .then_with(|| a.label.cmp(&b.label))
     });
     groups
@@ -146,25 +184,27 @@ pub fn group_local_tracks_by_album(
     query: &str,
 ) -> Vec<LocalMusicGroup> {
     let ql = query.trim().to_lowercase();
-    let mut buckets: HashMap<String, (String, Vec<AgentTrackInput>)> = HashMap::new();
-    for tr in tracks {
+    let mut buckets: HashMap<String, (String, Vec<usize>)> = HashMap::new();
+    for (i, tr) in tracks.iter().enumerate() {
         let trimmed = tr.album_name.trim();
         let display = if trimmed.is_empty() { "未知专辑" } else { trimmed };
         let key = display.to_lowercase();
         let entry = buckets
             .entry(key)
             .or_insert_with(|| (display.to_string(), Vec::new()));
-        entry.1.push(tr.clone());
+        entry.1.push(i);
     }
 
     let mut groups: Vec<LocalMusicGroup> = Vec::with_capacity(buckets.len());
-    for (key, (label, all_tracks)) in buckets {
-        let filtered_tracks: Vec<AgentTrackInput> = if ql.is_empty() || label.to_lowercase().contains(&ql) {
-            all_tracks
+    for (key, (label, indices)) in buckets {
+        let label_matches = ql.is_empty() || key.contains(&ql);
+        let filtered_tracks: Vec<AgentTrackInput> = if label_matches {
+            indices.iter().map(|&i| tracks[i].clone()).collect()
         } else {
-            all_tracks
-                .into_iter()
-                .filter(|t| track_matches_local_query(t, &ql))
+            indices
+                .iter()
+                .filter(|&&i| track_matches_local_query(&tracks[i], &ql))
+                .map(|&i| tracks[i].clone())
                 .collect()
         };
         if filtered_tracks.is_empty() {
@@ -188,7 +228,7 @@ pub fn group_local_tracks_by_album(
         let b_unk = b.label == "未知专辑";
         a_unk
             .cmp(&b_unk)
-            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+            .then_with(|| a.key.cmp(&b.key))
             .then_with(|| a.label.cmp(&b.label))
     });
     groups
@@ -202,8 +242,8 @@ pub fn group_local_tracks_by_folder(
     query: &str,
 ) -> Vec<LocalMusicGroup> {
     let ql = query.trim().to_lowercase();
-    let mut buckets: HashMap<String, (String, Vec<AgentTrackInput>)> = HashMap::new();
-    for tr in tracks {
+    let mut buckets: HashMap<String, (String, Vec<usize>)> = HashMap::new();
+    for (i, tr) in tracks.iter().enumerate() {
         let raw_dir = folder_paths
             .get(&tr.id)
             .cloned()
@@ -225,17 +265,19 @@ pub fn group_local_tracks_by_folder(
         let entry = buckets
             .entry(key)
             .or_insert_with(|| (display, Vec::new()));
-        entry.1.push(tr.clone());
+        entry.1.push(i);
     }
 
     let mut groups: Vec<LocalMusicGroup> = Vec::with_capacity(buckets.len());
-    for (key, (label, all_tracks)) in buckets {
-        let filtered_tracks: Vec<AgentTrackInput> = if ql.is_empty() || label.to_lowercase().contains(&ql) {
-            all_tracks
+    for (key, (label, indices)) in buckets {
+        let label_matches = ql.is_empty() || key.contains(&ql);
+        let filtered_tracks: Vec<AgentTrackInput> = if label_matches {
+            indices.iter().map(|&i| tracks[i].clone()).collect()
         } else {
-            all_tracks
-                .into_iter()
-                .filter(|t| track_matches_local_query(t, &ql))
+            indices
+                .iter()
+                .filter(|&&i| track_matches_local_query(&tracks[i], &ql))
+                .map(|&i| tracks[i].clone())
                 .collect()
         };
         if filtered_tracks.is_empty() {
@@ -506,6 +548,32 @@ impl AppUi {
                     .and_then(|idx| groups.get(idx))
                     .map(|g| g.tracks.clone())
                     .unwrap_or_default()
+            }
+        }
+    }
+
+    /// Resolves a single visible track by row index without cloning the entire visible track list.
+    pub fn local_visible_track_at(&self, index: usize) -> Option<AgentTrackInput> {
+        let tab = self.local_music_tab();
+        match tab {
+            LocalMusicTab::Default => {
+                let q = self.local_filter_query.trim().to_lowercase();
+                if q.is_empty() {
+                    self.local_songs.get(index).cloned()
+                } else {
+                    self.local_songs
+                        .iter()
+                        .filter(|t| track_matches_local_query(t, &q))
+                        .nth(index)
+                        .cloned()
+                }
+            }
+            LocalMusicTab::Artists | LocalMusicTab::Albums | LocalMusicTab::Folders => {
+                let groups = self.local_groups_for_tab_arc(tab);
+                self.selected_local_group_index(tab, &groups)
+                    .and_then(|gi| groups.get(gi))
+                    .and_then(|g| g.tracks.get(index))
+                    .cloned()
             }
         }
     }
@@ -1933,8 +2001,8 @@ impl AppUi {
             if let Some(dots_hit) = intersect_rect(dots, rows_clip) {
                 self.hit_regions.push(HitRegion {
                     rect: dots_hit,
-                    action: UiAction::OpenTrackContextMenu {
-                        track: tr.clone(),
+                    action: UiAction::OpenLocalVisibleTrackContextMenu {
+                        index: idx,
                         anchor: dots,
                     },
                 });

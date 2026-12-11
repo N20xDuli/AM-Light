@@ -9662,3 +9662,127 @@ fn unit3_global_media_hotkeys_defaults_recording_and_settings_ui_proof() {
     drop(renderer);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn unit4_batch1_sidebar_reflect_cache_local_rows_and_exclusive_rev_proof() {
+    use windows::core::w;
+
+    // 1. am_exclusive::state_rev() monotonic check (idempotent calls never bump rev)
+    crate::am_exclusive::sync_config(false, true, 20, false);
+    let rev0 = crate::am_exclusive::state_rev();
+    crate::am_exclusive::sync_config(false, true, 20, false);
+    assert_eq!(
+        crate::am_exclusive::state_rev(),
+        rev0,
+        "Idempotent sync_config must not bump am_exclusive::state_rev()"
+    );
+    crate::am_exclusive::sync_config(true, true, 20, false);
+    let rev1 = crate::am_exclusive::state_rev();
+    assert!(rev1 > rev0, "State change must bump am_exclusive::state_rev()");
+    crate::am_exclusive::sync_config(false, true, 20, false);
+    let rev2 = crate::am_exclusive::state_rev();
+    assert!(rev2 > rev1);
+
+    // 2. Frosted sidebar right-strip reflection dirty-fingerprint caching (real offscreen Direct2D!)
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(w!("AMLightUnit4SidebarReflectCacheProof"));
+    renderer.resize(1280, 820, 1.0);
+
+    let mut ui = AppUi::new(0);
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.reduce_transparency = false;
+    ui.settings.visual_render_tier = VisualRenderTier::Balanced;
+    ui.settings.motion_artwork_enabled = false;
+    Theme::set_light_mode(false);
+    renderer.set_light_mode(false);
+    ui.route = PageRoute::Home;
+    ui.route_trans = 1.0;
+    ui.sidebar_open_spring.snap(1.0);
+
+    // Frame 1: initial capture bakes the reflection texture
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    let st1 = renderer.frame_stats();
+    assert_eq!(st1.sidebar_reflect_captures, 1, "Frame 1 must bake sidebar reflection");
+    assert_eq!(st1.sidebar_reflect_cache_hits, 0);
+    let (_, _, frame1_bgra) = renderer
+        .readback_backbuffer_bgra()
+        .expect("readback frame 1");
+
+    // Frame 2: sidebar-only hover + SMTC position tick (20x20 EQ tick) -> 100% cache hit, 0 captures!
+    ui.mouse_pos = (96.0, 220.0);
+    ui.smtc.position_sec += 0.25;
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    let st2 = renderer.frame_stats();
+    assert_eq!(
+        st2.sidebar_reflect_captures, 0,
+        "Idle / sidebar-only interaction must NOT recapture or re-blur right strip"
+    );
+    assert_eq!(st2.sidebar_reflect_cache_hits, 1);
+    let (_, _, frame2_bgra) = renderer
+        .readback_backbuffer_bgra()
+        .expect("readback frame 2");
+    // Compare sidebar pixel along reflection edge `(248, 360)` (away from hovered item at y=220)
+    let p_idx = ((360usize * 1280usize) + 248usize) * 4;
+    assert_eq!(
+        &frame1_bgra[p_idx..p_idx + 3],
+        &frame2_bgra[p_idx..p_idx + 3],
+        "Cached baked sidebar reflection must produce identical pixels to freshly captured frame"
+    );
+    if let Ok(dir) = std::env::var("AM_LIGHT_SAVE_UNIT4_PROOF_DIR") {
+        let p = std::path::PathBuf::from(&dir);
+        let _ = std::fs::create_dir_all(&p);
+        renderer
+            .save_backbuffer_to_png(&p.join("unit4_sidebar_reflection_cached_1280x820.png"))
+            .expect("save unit4_sidebar_reflection_cached_1280x820.png");
+    }
+
+    // Frame 3: scrolling right-hand content invalidates reflection fingerprint cleanly
+    ui.scroll_y = 140.0;
+    ui.scroll_target_y = 140.0;
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    let st3 = renderer.frame_stats();
+    assert_eq!(
+        st3.sidebar_reflect_captures, 1,
+        "Scrolling right content must invalidate reflection cache and recapture"
+    );
+    assert_eq!(st3.sidebar_reflect_cache_hits, 0);
+
+    // 3. Local Music rows emit lightweight OpenLocalVisibleTrackContextMenu (zero per-row track clone!)
+    ui.route = PageRoute::LocalMusic;
+    ui.scroll_y = 0.0;
+    ui.scroll_target_y = 0.0;
+    ui.local_songs = (0..40)
+        .map(|i| test_track(&format!("local:t{i}"), &format!("Track {i}"), &format!("Artist {}", i % 5)))
+        .collect();
+    ui.local_lib_rev = ui.local_lib_rev.wrapping_add(1);
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    let dots_action = ui
+        .hit_regions
+        .iter()
+        .find_map(|hr| match hr.action {
+            UiAction::OpenLocalVisibleTrackContextMenu { index, anchor } => Some((index, anchor)),
+            _ => None,
+        })
+        .expect("Local Music rows must emit lightweight OpenLocalVisibleTrackContextMenu");
+    ui.execute_action(UiAction::OpenLocalVisibleTrackContextMenu {
+        index: dots_action.0,
+        anchor: dots_action.1,
+    });
+    assert!(
+        ui.context_menu.is_some(),
+        "Clicking lightweight local row dots must open context menu for that track"
+    );
+
+    // 4. Text width cache handles 100 distinct folder strings without touching marquee cache
+    for i in 0..100 {
+        let s = format!(r"E:\Music\Lossless\Archive\Subfolder_{i:03}\Disc_01");
+        let w1 = renderer.measure_single_line_text_width(&s, 13.0, 400);
+        let w2 = renderer.measure_single_line_text_width(&s, 13.0, 400);
+        assert!(w1 > 20.0 && (w1 - w2).abs() < 0.01);
+    }
+
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}

@@ -1491,6 +1491,7 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::SetLocalMusicTab(_) => "SetLocalMusicTab",
         UiAction::SelectLocalMasterGroup { .. } => "SelectLocalMasterGroup",
         UiAction::PlayLocalVisibleTracks { .. } => "PlayLocalVisibleTracks",
+        UiAction::OpenLocalVisibleTrackContextMenu { .. } => "OpenLocalVisibleTrackContextMenu",
         UiAction::PlayLocalMusicShuffled => "PlayLocalMusicShuffled",
         UiAction::FocusLocalFilter | UiAction::ClearLocalFilter => "LocalFilter",
         UiAction::ToggleLocalSourcesChips => "ToggleLocalSourcesChips",

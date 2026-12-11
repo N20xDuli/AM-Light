@@ -962,7 +962,9 @@ impl AppUi {
         self.bili_qr = None;
         self.nas_editor.focused_field = None;
         self.context_menu = None;
-        self.artist_picker_modal = None;
+        if let Some(ap) = self.artist_picker_modal.take() {
+            self.closing_artist_picker_modal = Some(ap);
+        }
         self.show_more_popover = false;
         self.show_queue_popover = false;
         self.show_output_device_popover = false;

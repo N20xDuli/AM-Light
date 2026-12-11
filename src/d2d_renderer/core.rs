@@ -1237,6 +1237,10 @@ impl D2DRenderer {
                 sidebar_reflect_down_bmp: None,
                 sidebar_reflect_down_w: 0,
                 sidebar_reflect_down_h: 0,
+                sidebar_reflect_baked_bmp: None,
+                sidebar_reflect_baked_w: 0,
+                sidebar_reflect_baked_h: 0,
+                sidebar_reflect_baked_key: None,
                 motion_textures: HashMap::new(),
                 motion_lru_clock: 0,
                 waterfall_bmp: None,
@@ -1257,9 +1261,11 @@ impl D2DRenderer {
                 text_layout_cache: IndexLru::with_capacity(1024),
                 lyrics_unit_layout_cache: IndexLru::with_capacity(256),
                 marquee_layout_cache: IndexLru::with_capacity(32),
+                text_width_cache: IndexLru::with_capacity(512),
                 thumb_cache: HashMap::new(),
                 hero_cache: HashMap::new(),
                 art_lru_clock: Cell::new(0),
+                art_upload_gen: 0,
                 seen_art_stems: std::collections::HashSet::new(),
                 last_art_fade_at: None,
                 width_px: w,
@@ -1336,6 +1342,8 @@ impl D2DRenderer {
         st.glass_snapshot_blurs = 0;
         st.glass_solid_fastpath_draws = 0;
         st.glass_snapshot_cache_hits = 0;
+        st.sidebar_reflect_captures = 0;
+        st.sidebar_reflect_cache_hits = 0;
         self.frame_stats.set(st);
     }
 
@@ -2010,6 +2018,7 @@ impl D2DRenderer {
             self.clear_lyrics_line_cache();
             self.text_layout_cache.clear();
             self.marquee_layout_cache.clear();
+            self.text_width_cache.clear();
             self.corner_cutout_geom = None;
             self.fade_mask_key = None;
             self.fade_mask_brush = None;
@@ -2027,6 +2036,10 @@ impl D2DRenderer {
             self.sidebar_reflect_down_bmp = None;
             self.sidebar_reflect_down_w = 0;
             self.sidebar_reflect_down_h = 0;
+            self.sidebar_reflect_baked_bmp = None;
+            self.sidebar_reflect_baked_w = 0;
+            self.sidebar_reflect_baked_h = 0;
+            self.sidebar_reflect_baked_key = None;
             self.glass_disp_maps.clear();
             self.release_lyrics_transition_surfaces();
             for slot in &mut self.active_glow_slots {
@@ -2081,6 +2094,10 @@ impl D2DRenderer {
         self.sidebar_reflect_down_bmp = None;
         self.sidebar_reflect_down_w = 0;
         self.sidebar_reflect_down_h = 0;
+        self.sidebar_reflect_baked_bmp = None;
+        self.sidebar_reflect_baked_w = 0;
+        self.sidebar_reflect_baked_h = 0;
+        self.sidebar_reflect_baked_key = None;
         self.glass_snapshot_active = false;
         self.glass_snapshot_strip_mode = false;
         if let Some(ref mut gpu) = self.liquid_glass_gpu {

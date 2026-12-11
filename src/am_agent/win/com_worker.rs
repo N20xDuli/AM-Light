@@ -642,7 +642,6 @@ pub(in crate::am_agent::win) unsafe fn execute_worker_queue_next(
 
 unsafe fn seed_live_queue_for_repeat_one_if_empty(
     sess: &mut AgentSession,
-    last_queue_backup: &mut Vec<AgentTrackInput>,
     shared_queue_backup: &mut Vec<AgentTrackInput>,
 ) {
     if !sess.last_queue.is_empty() || !shared_queue_backup.is_empty() {
@@ -661,7 +660,6 @@ unsafe fn seed_live_queue_for_repeat_one_if_empty(
         if !seeded.is_empty() {
             sess.last_queue = seeded.clone();
             sess.last_queue_pos = 0;
-            *last_queue_backup = seeded.clone();
             *shared_queue_backup = seeded.clone();
             if let Ok(mut snap) = SHARED.write() {
                 if snap.queue_tracks.is_empty() {
@@ -681,12 +679,12 @@ unsafe fn execute_explicit_skip_start(
     onset_ep: u64,
     sent_cmd_id: u32,
     sent_params_summary: &str,
-    prev_snap_backup: &mut Option<SharedSnapshot>,
+    prev_snap_backup: &mut Option<PrevTrackRollbackState>,
 ) -> Result<PlistValue, String> {
     let target = window[rel_selected].clone();
     clear_optimistic_pause_atomic();
     if let Ok(mut snap) = SHARED.write() {
-        *prev_snap_backup = Some(snap.clone());
+        *prev_snap_backup = Some(snap.capture_prev_rollback_state());
         snap.transition_from_pqi = snap.transition_from_pqi.or(snap.pqi_id);
         snap.cmd_in_flight = true;
         snap.pending_play_tracks = true;
@@ -913,6 +911,8 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                             let _ = reply.send(Err(err));
                             continue;
                         }
+                        let needs_shared_queue =
+                            matches!(action.as_str(), "next" | "prev" | "shuffle");
                         let (
                             prev_active,
                             prev_status,
@@ -924,10 +924,8 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                             prev_title,
                             prev_artist,
                             prev_pos,
-                            mut last_queue_backup,
+                            has_shared_queue,
                             mut shared_queue_backup,
-                            original_queue_backup,
-                            shuffle_active_backup,
                         ) = {
                             let snap_ctx = SHARED
                                 .read()
@@ -947,7 +945,12 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                         s.title.clone(),
                                         s.artist.clone(),
                                         s.current_position_sec(),
-                                        s.queue_tracks.clone(),
+                                        !s.queue_tracks.is_empty(),
+                                        if needs_shared_queue {
+                                            s.queue_tracks.clone()
+                                        } else {
+                                            Vec::new()
+                                        },
                                     )
                                 })
                                 .unwrap_or_else(|| {
@@ -962,39 +965,17 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                         String::new(),
                                         String::new(),
                                         0.0,
+                                        false,
                                         Vec::new(),
                                     )
                                 });
-                            let (q, orig_q, shuf_act) = session
-                                .as_ref()
-                                .map(|s| {
-                                    (
-                                        s.last_queue.clone(),
-                                        s.original_queue.clone(),
-                                        s.shuffle_active,
-                                    )
-                                })
-                                .unwrap_or_default();
-                            (
-                                snap_ctx.0,
-                                snap_ctx.1,
-                                snap_ctx.2,
-                                snap_ctx.3,
-                                snap_ctx.4,
-                                snap_ctx.5,
-                                snap_ctx.6,
-                                snap_ctx.7,
-                                snap_ctx.8,
-                                snap_ctx.9,
-                                q,
-                                snap_ctx.10,
-                                orig_q,
-                                shuf_act,
-                            )
+                            snap_ctx
                         };
 
-                        let has_any_queue =
-                            !last_queue_backup.is_empty() || !shared_queue_backup.is_empty();
+                        let has_any_queue = session
+                            .as_ref()
+                            .is_some_and(|s| !s.last_queue.is_empty())
+                            || has_shared_queue;
                         match decide_idle_control(
                             &action,
                             session.is_some(),
@@ -1020,10 +1001,7 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                         let mut just_connected = false;
                         if session.is_none() {
                             match AgentSession::connect() {
-                                Ok(mut s) => {
-                                    s.last_queue = last_queue_backup.clone();
-                                    s.original_queue = original_queue_backup.clone();
-                                    s.shuffle_active = shuffle_active_backup;
+                                Ok(s) => {
                                     session = Some(s);
                                     just_connected = true;
                                 }
@@ -1050,7 +1028,7 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                         let mut sent_cmd_name: &'static str = "Control";
                         let mut sent_cmd_id: u32 = 0;
                         let mut sent_params_summary = format!("action={effective_action}");
-                        let mut prev_snap_backup: Option<SharedSnapshot> = None;
+                        let mut prev_snap_backup: Option<PrevTrackRollbackState> = None;
                         let mut reconnect_shuffle_runs: Option<(Vec<PlannedPlaybackSegment>, u64)> =
                             None;
                         let mut skip_arm_ctx: Option<(
@@ -1078,7 +1056,7 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     }
                                     if just_connected {
                                         sent_cmd_name = if sess.last_queue.is_empty()
-                                            && shared_queue_backup.is_empty()
+                                            && !has_shared_queue
                                         {
                                             sent_cmd_id = sess.cmds.play;
                                             "Play"
@@ -1138,9 +1116,7 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                         snap.post_resume_resync_until = None;
                                     }
                                     sess.cancel_pending_queue_later();
-                                    if sess.cancel_pending_user_queue_next_with_rollback() > 0 {
-                                        last_queue_backup = sess.last_queue.clone();
-                                    }
+                                    let _ = sess.cancel_pending_user_queue_next_with_rollback();
                                     sess.applied_repeat_mode = None;
                                     sent_cmd_name = "Stop";
                                     sent_cmd_id = sess.cmds.stop;
@@ -1152,7 +1128,6 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     );
                                     sess.cancel_pending_queue_later();
                                     if sess.cancel_pending_user_queue_next_with_rollback() > 0 {
-                                        last_queue_backup = sess.last_queue.clone();
                                         if let Ok(snap) = SHARED.read() {
                                             shared_queue_backup = snap.queue_tracks.clone();
                                         }
@@ -1161,7 +1136,6 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     if repeat_mode == RepeatMode::One && prev_pos <= 3.0 {
                                         seed_live_queue_for_repeat_one_if_empty(
                                             sess,
-                                            &mut last_queue_backup,
                                             &mut shared_queue_backup,
                                         );
                                     }
@@ -1316,7 +1290,6 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     if repeat_mode == RepeatMode::One {
                                         seed_live_queue_for_repeat_one_if_empty(
                                             sess,
-                                            &mut last_queue_backup,
                                             &mut shared_queue_backup,
                                         );
                                     }
@@ -1343,7 +1316,6 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                         let rolled_back_qn =
                                             sess.cancel_pending_user_queue_next_with_rollback();
                                         if rolled_back_qn > 0 {
-                                            last_queue_backup = sess.last_queue.clone();
                                             if let Ok(snap) = SHARED.read() {
                                                 shared_queue_backup = snap.queue_tracks.clone();
                                             }
@@ -1361,7 +1333,6 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                         planned
                                     } else {
                                         if sess.cancel_pending_user_queue_next_with_rollback() > 0 {
-                                            last_queue_backup = sess.last_queue.clone();
                                             if let Ok(snap) = SHARED.read() {
                                                 shared_queue_backup = snap.queue_tracks.clone();
                                             }
@@ -1708,12 +1679,12 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     | "repeat"
                             )
                         {
-                            // Preserve any in-memory shuffle/queue state already updated on the
-                            // outgoing session before dropping its stale COM proxy cleanly.
-                            let reconnect_state = session.as_ref().map(|s| {
+                            // Move any in-memory shuffle/queue state already updated on the
+                            // outgoing session before dropping its stale COM proxy cleanly (0 clones!).
+                            let reconnect_state = session.as_mut().map(|s| {
                                 (
-                                    s.last_queue.clone(),
-                                    s.original_queue.clone(),
+                                    std::mem::take(&mut s.last_queue),
+                                    std::mem::take(&mut s.original_queue),
                                     s.shuffle_active,
                                     s.last_queue_pos,
                                     s.loaded_queue_prefix_offset,
@@ -1739,10 +1710,6 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     fresh.last_queue_pos = lq_pos;
                                     fresh.loaded_queue_prefix_offset = prefix_off;
                                     fresh.loaded_queue_initial_end_offset = end_off;
-                                } else {
-                                    fresh.last_queue = last_queue_backup;
-                                    fresh.original_queue = original_queue_backup;
-                                    fresh.shuffle_active = shuffle_active_backup;
                                 }
                                 reconnected_fresh = true;
                                 if action == "toggle" {
@@ -1752,6 +1719,14 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     "play" | "next" | "prev" => {
                                         sent_cmd_name = "StartOrQueuePlayback";
                                         sent_cmd_id = fresh.cmds.start_or_queue_playback;
+                                        if fresh.last_queue.is_empty()
+                                            && shared_queue_backup.is_empty()
+                                            && has_shared_queue
+                                        {
+                                            if let Ok(snap) = SHARED.read() {
+                                                shared_queue_backup = snap.queue_tracks.clone();
+                                            }
+                                        }
                                         let reconnect_q = if !fresh.last_queue.is_empty() {
                                             &fresh.last_queue
                                         } else {
@@ -1875,7 +1850,7 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                         }
                                         if matches!(effective_action, "next" | "prev") {
                                             if let Some(saved) = prev_snap_backup.take() {
-                                                snap.restore_from_prev_backup(saved);
+                                                snap.restore_from_prev_rollback(saved);
                                             } else {
                                                 snap.awaiting_audio_onset = false;
                                                 snap.onset_playing_confirmed_at = None;
@@ -2207,7 +2182,7 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     let was_seamless_prev = prev_snap_backup.is_some();
                                     if let Ok(mut snap) = SHARED.write() {
                                         if let Some(saved) = prev_snap_backup.take() {
-                                            snap.restore_from_prev_backup(saved);
+                                            snap.restore_from_prev_rollback(saved);
                                         } else {
                                             snap.awaiting_audio_onset = false;
                                             snap.onset_playing_confirmed_at = None;

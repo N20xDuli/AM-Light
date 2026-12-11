@@ -1579,7 +1579,8 @@ pub(super) fn update_runtime_caches_with_matched_covers(
     }
 
     if let Ok(mut snap_guard) = LAST_SNAPSHOT.write() {
-        if let Some(ref mut snap) = *snap_guard {
+        if let Some(ref mut snap_arc) = *snap_guard {
+            let snap = Arc::make_mut(snap_arc);
             for rec in &mut snap.records {
                 if rec.track.artwork_url.is_none() {
                     if let Some(url) = expanded.get(&rec.track.id) {
@@ -1587,28 +1588,33 @@ pub(super) fn update_runtime_caches_with_matched_covers(
                     }
                 }
             }
-            for (_, (card, tracks)) in snap.album_tracks.iter_mut() {
-                for tr in tracks.iter_mut() {
-                    if tr.artwork_url.is_none() {
-                        if let Some(url) = expanded.get(&tr.id) {
-                            tr.artwork_url = Some(url.clone());
+            let records_ref = &snap.records;
+            for (_, (card, indices)) in snap.album_tracks.iter_mut() {
+                if card.artwork_url.is_none() {
+                    card.artwork_url = indices
+                        .iter()
+                        .find_map(|&i| records_ref.get(i).and_then(|r| r.track.artwork_url.clone()));
+                }
+                if let Some(ref mut ti) = card.track_input {
+                    if ti.artwork_url.is_none() {
+                        if let Some(url) = expanded.get(&ti.id) {
+                            ti.artwork_url = Some(url.clone());
                         }
                     }
-                }
-                if card.artwork_url.is_none() {
-                    card.artwork_url = tracks.iter().find_map(|t| t.artwork_url.clone());
                 }
             }
-            for (_, (card, tracks, rel_albums)) in snap.artist_tracks.iter_mut() {
-                for tr in tracks.iter_mut() {
-                    if tr.artwork_url.is_none() {
-                        if let Some(url) = expanded.get(&tr.id) {
-                            tr.artwork_url = Some(url.clone());
+            for (_, (card, indices, rel_albums)) in snap.artist_tracks.iter_mut() {
+                if card.artwork_url.is_none() {
+                    card.artwork_url = indices
+                        .iter()
+                        .find_map(|&i| records_ref.get(i).and_then(|r| r.track.artwork_url.clone()));
+                }
+                if let Some(ref mut ti) = card.track_input {
+                    if ti.artwork_url.is_none() {
+                        if let Some(url) = expanded.get(&ti.id) {
+                            ti.artwork_url = Some(url.clone());
                         }
                     }
-                }
-                if card.artwork_url.is_none() {
-                    card.artwork_url = tracks.iter().find_map(|t| t.artwork_url.clone());
                 }
                 for alb in rel_albums.iter_mut() {
                     if alb.artwork_url.is_none() {
@@ -1618,16 +1624,18 @@ pub(super) fn update_runtime_caches_with_matched_covers(
                     }
                 }
             }
-            for (_, (card, tracks)) in snap.folder_tracks.iter_mut() {
-                for tr in tracks.iter_mut() {
-                    if tr.artwork_url.is_none() {
-                        if let Some(url) = expanded.get(&tr.id) {
-                            tr.artwork_url = Some(url.clone());
+            for (_, (card, indices)) in snap.folder_tracks.iter_mut() {
+                if card.artwork_url.is_none() {
+                    card.artwork_url = indices
+                        .iter()
+                        .find_map(|&i| records_ref.get(i).and_then(|r| r.track.artwork_url.clone()));
+                }
+                if let Some(ref mut ti) = card.track_input {
+                    if ti.artwork_url.is_none() {
+                        if let Some(url) = expanded.get(&ti.id) {
+                            ti.artwork_url = Some(url.clone());
                         }
                     }
-                }
-                if card.artwork_url.is_none() {
-                    card.artwork_url = tracks.iter().find_map(|t| t.artwork_url.clone());
                 }
             }
             for pl in snap.local_playlists.values_mut() {

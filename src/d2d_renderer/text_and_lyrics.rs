@@ -708,16 +708,55 @@ impl D2DRenderer {
         }
     }
 
-    /// Measures exact untruncated DirectWrite single-line text width (in DIPs), cached for marquee use.
+    /// Measures exact untruncated DirectWrite single-line text width (in DIPs) using a lightweight
+    /// 512-slot numeric-only LRU cache (zero COM objects retained, never evicts active marquees!).
     pub fn measure_single_line_text_width(
         &mut self,
         text: &str,
         size: f32,
         weight: u16,
     ) -> f32 {
-        self.get_or_create_marquee_layout(text, size, weight, true, (size + 12.0).max(20.0))
-            .map(|(_, w)| w)
-            .unwrap_or(0.0)
+        if text.is_empty() {
+            return 0.0;
+        }
+        let size_tenths = (size * 10.0).round().clamp(60.0, 1200.0) as u16;
+        let mut h64: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in text.as_bytes() {
+            h64 ^= b as u64;
+            h64 = h64.wrapping_mul(0x0100_0000_01b3);
+        }
+        let meta: u64 = ((size_tenths as u64) << 48) | ((weight as u64) << 32) | (text.len() as u64);
+        h64 ^= meta;
+        h64 = h64.wrapping_mul(0x0100_0000_01b3);
+
+        if let Some(&cached_w) = self.text_width_cache.get_touch(&h64) {
+            return cached_w;
+        }
+        let Some((fmt, _)) =
+            self.get_or_create_format(size, weight, TextAlign::Left, true, false, false)
+        else {
+            return 0.0;
+        };
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let text_w = unsafe {
+            let Ok(layout) = self
+                .dwrite
+                .CreateTextLayout(&utf16, &fmt, 16_384.0, (size + 12.0).max(20.0))
+            else {
+                return 0.0;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics
+                    .widthIncludingTrailingWhitespace
+                    .max(metrics.width)
+                    .max(0.0)
+            } else {
+                0.0
+            }
+        };
+        self.text_width_cache.insert(h64, text_w, 512);
+        text_w
     }
 
     /// Renders a single-line track title inside `rect` with seamless right-to-left marquee scrolling
@@ -1782,6 +1821,10 @@ impl D2DRenderer {
             self.sidebar_reflect_down_bmp = None;
             self.sidebar_reflect_down_w = 0;
             self.sidebar_reflect_down_h = 0;
+            self.sidebar_reflect_baked_bmp = None;
+            self.sidebar_reflect_baked_w = 0;
+            self.sidebar_reflect_baked_h = 0;
+            self.sidebar_reflect_baked_key = None;
             self.glass_frame_snapshot = None;
             self.glass_snap_w = 0;
             self.glass_snap_h = 0;
@@ -1861,6 +1904,7 @@ impl D2DRenderer {
             .retain(|_, entry| entry.last_used_frame >= recent_cutoff);
         self.text_layout_cache.trim_to(192);
         self.marquee_layout_cache.trim_to(12);
+        self.text_width_cache.trim_to(256);
         self.lyrics_bmp_cache.trim_to(14);
         self.lyrics_unit_layout_cache.trim_to(96);
         self.glass_disp_maps.trim_to(8);

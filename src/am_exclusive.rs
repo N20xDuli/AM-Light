@@ -1037,9 +1037,23 @@ fn fallback_non_zero_guid() -> WireGuid {
 
 static ENGINE_STATE: Lazy<Mutex<ExclusiveStateMachine>> =
     Lazy::new(|| Mutex::new(ExclusiveStateMachine::new()));
+static STATE_REV: AtomicU64 = AtomicU64::new(1);
 static WAKE_HWND: AtomicUsize = AtomicUsize::new(0);
 static EFFECTIVE_ENABLED: AtomicBool = AtomicBool::new(false);
 static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn bump_state_rev() {
+    STATE_REV.fetch_add(1, Ordering::Release);
+}
+
+/// Lock-free monotonic revision bumped whenever [`ExclusiveStatusSnapshot`] changes.
+/// Allows the UI frame loop to skip mutex acquisition and `String` clones completely
+/// on frames where status is unchanged.
+#[inline]
+pub fn state_rev() -> u64 {
+    STATE_REV.load(Ordering::Acquire)
+}
 
 fn lock_state() -> std::sync::MutexGuard<'static, ExclusiveStateMachine> {
     ENGINE_STATE
@@ -1096,6 +1110,10 @@ pub fn sync_config(
         )
     };
 
+    if diff.changed {
+        bump_state_rev();
+    }
+
     if sandbox {
         if diff.changed {
             wake_ui();
@@ -1136,11 +1154,16 @@ pub fn notify_transport(ev: ExclusiveTransportEvent) {
 pub fn shutdown() {
     EFFECTIVE_ENABLED.store(false, Ordering::Release);
     if !WORKER_STARTED.load(Ordering::Acquire) || crate::paths::is_test_sandbox() {
-        let mut st = lock_state();
-        let token = fallback_non_zero_guid();
-        let buf = st.snapshot.hardware_buffer_ms;
-        let res = st.snapshot.allow_resampling;
-        st.apply_config(false, buf, res, token, true);
+        let changed = {
+            let mut st = lock_state();
+            let token = fallback_non_zero_guid();
+            let buf = st.snapshot.hardware_buffer_ms;
+            let res = st.snapshot.allow_resampling;
+            st.apply_config(false, buf, res, token, true).changed
+        };
+        if changed {
+            bump_state_rev();
+        }
         return;
     }
     win_runtime::shutdown_runtime();
@@ -1188,6 +1211,8 @@ mod win_runtime {
 
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_TIMEOUT: u32 = 258;
+    const INFINITE_MS: u32 = 0xFFFF_FFFF;
+    const MAX_ACL_RETRIES: u32 = 3;
     const SDDL_REVISION_1: u32 = 1;
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_INFO_CLASS: u32 = 1;
@@ -1531,11 +1556,35 @@ mod win_runtime {
     static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
     static WAKE_EVENT_HANDLE: AtomicUsize = AtomicUsize::new(0);
     static ACL_APPLIED: AtomicBool = AtomicBool::new(false);
+    static ACL_FAIL_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static LAST_WRITTEN_INI: Lazy<Mutex<Option<(bool, u32, bool)>>> = Lazy::new(|| Mutex::new(None));
+    static CACHED_AM_PKG_ROOTS: Lazy<Mutex<Option<(Instant, Vec<String>)>>> =
+        Lazy::new(|| Mutex::new(None));
+    static CACHED_PF_ROOTS: Lazy<Vec<String>> = Lazy::new(program_files_candidates);
     static WATCHER_WAKE: Lazy<(Mutex<u64>, Condvar)> =
         Lazy::new(|| (Mutex::new(0), Condvar::new()));
     static BROKER_EXITED: Lazy<(Mutex<bool>, Condvar)> =
         Lazy::new(|| (Mutex::new(false), Condvar::new()));
     static START_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+    /// Zero-allocation case-insensitive ASCII comparison against a NUL-terminated UTF-16 buffer.
+    #[inline]
+    fn utf16_eq_ascii_ignore_case(buf: &[u16], ascii_target: &[u8]) -> bool {
+        let len = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
+        if len != ascii_target.len() {
+            return false;
+        }
+        buf[..len]
+            .iter()
+            .zip(ascii_target.iter())
+            .all(|(&u, &b)| u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b))
+    }
+
+    #[inline]
+    fn broker_wait_timeout_ms() -> u32 {
+        let needs_timer = lock_state().disable_pending_since.is_some();
+        if needs_timer { 250 } else { INFINITE_MS }
+    }
 
     fn to_wide_nul(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -1643,10 +1692,19 @@ mod win_runtime {
     }
 
     fn sync_ini_file(dir: &Path, enabled: bool, hardware_buffer_ms: u32, allow_resampling: bool) {
+        let key = (enabled, hardware_buffer_ms, allow_resampling);
+        if let Ok(last) = LAST_WRITTEN_INI.lock() {
+            if *last == Some(key) {
+                return;
+            }
+        }
         let ini_path = dir.join("am-exclusive.ini");
         let rendered = render_exclusive_ini(enabled, hardware_buffer_ms, allow_resampling);
         if let Ok(existing) = fs::read_to_string(&ini_path) {
             if existing == rendered {
+                if let Ok(mut last) = LAST_WRITTEN_INI.lock() {
+                    *last = Some(key);
+                }
                 return;
             }
         }
@@ -1655,10 +1713,15 @@ mod win_runtime {
                 "am_exclusive",
                 &format!("Failed to update am-exclusive.ini: {err}"),
             );
+        } else if let Ok(mut last) = LAST_WRITTEN_INI.lock() {
+            *last = Some(key);
         }
     }
 
     fn grant_msix_dir_acl(dir: &Path, user_sid: Option<&str>) {
+        if ACL_FAIL_COUNT.load(Ordering::Acquire) >= MAX_ACL_RETRIES {
+            return;
+        }
         let icacls = system32_exe("icacls.exe");
         let mut cmd = std::process::Command::new(icacls);
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -1680,21 +1743,27 @@ mod win_runtime {
         match cmd.output() {
             Ok(out) if out.status.success() => {
                 ACL_APPLIED.store(true, Ordering::Release);
+                ACL_FAIL_COUNT.store(0, Ordering::Release);
             }
             Ok(out) => {
+                let fails = ACL_FAIL_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
                 crate::logger::warn(
                     "am_exclusive",
                     &format!(
-                        "icacls exited with status {:?} on {}",
+                        "icacls exited with status {:?} on {} (attempt {fails}/{MAX_ACL_RETRIES})",
                         out.status.code(),
                         dir.display()
                     ),
                 );
             }
             Err(err) => {
+                let fails = ACL_FAIL_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
                 crate::logger::warn(
                     "am_exclusive",
-                    &format!("Failed to run icacls on {}: {err}", dir.display()),
+                    &format!(
+                        "Failed to run icacls on {} (attempt {fails}/{MAX_ACL_RETRIES}): {err}",
+                        dir.display()
+                    ),
                 );
             }
         }
@@ -1858,10 +1927,30 @@ mod win_runtime {
                 return false;
             }
             let image_path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
-            let pkg_roots = query_installed_apple_music_package_roots();
-            let pf_roots = program_files_candidates();
-            is_verified_apple_music_agent_path(&image_path, &pkg_roots, &pf_roots)
+            let pkg_roots = cached_apple_music_package_roots();
+            is_verified_apple_music_agent_path(&image_path, &pkg_roots, &CACHED_PF_ROOTS)
         }
+    }
+
+    fn cached_apple_music_package_roots() -> Vec<String> {
+        let now = Instant::now();
+        if let Ok(guard) = CACHED_AM_PKG_ROOTS.lock() {
+            if let Some((at, ref roots)) = *guard {
+                let ttl = if roots.is_empty() {
+                    Duration::from_secs(15)
+                } else {
+                    Duration::from_secs(120)
+                };
+                if now.saturating_duration_since(at) < ttl {
+                    return roots.clone();
+                }
+            }
+        }
+        let fresh = query_installed_apple_music_package_roots();
+        if let Ok(mut guard) = CACHED_AM_PKG_ROOTS.lock() {
+            *guard = Some((now, fresh.clone()));
+        }
+        fresh
     }
 
     fn find_verified_agent_pids() -> Vec<u32> {
@@ -1877,8 +1966,7 @@ mod win_runtime {
                 return pids;
             }
             loop {
-                let exe = decode_utf16_fixed_buf(&entry.sz_exe_file);
-                if exe.eq_ignore_ascii_case("AMPLibraryAgent.exe")
+                if utf16_eq_ascii_ignore_case(&entry.sz_exe_file, b"AMPLibraryAgent.exe")
                     && verify_apple_music_agent_process(entry.th32_process_id)
                 {
                     pids.push(entry.th32_process_id);
@@ -1909,9 +1997,8 @@ mod win_runtime {
                     return Some(false);
                 }
                 loop {
-                    let mod_name = decode_utf16_fixed_buf(&me.sz_module);
-                    if mod_name.eq_ignore_ascii_case("am_exclusive_hook.dll")
-                        || mod_name.eq_ignore_ascii_case("am-exclusive-hook.dll")
+                    if utf16_eq_ascii_ignore_case(&me.sz_module, b"am_exclusive_hook.dll")
+                        || utf16_eq_ascii_ignore_case(&me.sz_module, b"am-exclusive-hook.dll")
                     {
                         return Some(true);
                     }
@@ -2222,6 +2309,7 @@ mod win_runtime {
             let mut st = lock_state();
             st.on_agent_connected(client_pid, new_non_zero_guid());
         }
+        bump_state_rev();
         wake_ui();
         crate::logger::info(
             "am_exclusive",
@@ -2231,6 +2319,7 @@ mod win_runtime {
         if !flush_embedded_broker_outbound(pipe, write_ev, user_sid) {
             let mut st = lock_state();
             st.on_agent_disconnected();
+            bump_state_rev();
             wake_ui();
             return;
         }
@@ -2266,6 +2355,7 @@ mod win_runtime {
                                 }
                                 let changed = lock_state().on_agent_message(&incoming);
                                 if changed {
+                                    bump_state_rev();
                                     wake_ui();
                                 }
                             }
@@ -2286,7 +2376,8 @@ mod win_runtime {
             }
 
             let handles = [read_ev, wake_ev];
-            let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 250) };
+            let wait_ms = broker_wait_timeout_ms();
+            let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) };
             match wait {
                 WAIT_OBJECT_0 => {
                     read_pending = false;
@@ -2304,6 +2395,7 @@ mod win_runtime {
                         }
                         let changed = lock_state().on_agent_message(&incoming);
                         if changed {
+                            bump_state_rev();
                             wake_ui();
                         }
                     }
@@ -2325,6 +2417,7 @@ mod win_runtime {
                     }
                     let settled = lock_state().settle_disable_pending_if_expired(Instant::now());
                     if settled {
+                        bump_state_rev();
                         wake_ui();
                     }
                 }
@@ -2362,6 +2455,7 @@ mod win_runtime {
             let mut st = lock_state();
             st.on_agent_disconnected();
         }
+        bump_state_rev();
         wake_ui();
         notify_watcher();
     }
@@ -2397,7 +2491,8 @@ mod win_runtime {
                 let mut accepted = false;
                 while !STOP_REQUESTED.load(Ordering::Acquire) {
                     let handles = [connect_ev, wake_ev];
-                    let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 500) };
+                    let wait_ms = broker_wait_timeout_ms();
+                    let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) };
                     match wait {
                         WAIT_OBJECT_0 => {
                             let mut dummy: u32 = 0;
@@ -2432,6 +2527,7 @@ mod win_runtime {
                             let settled =
                                 lock_state().settle_disable_pending_if_expired(Instant::now());
                             if settled {
+                                bump_state_rev();
                                 wake_ui();
                             }
                         }
@@ -2574,6 +2670,7 @@ mod win_runtime {
         }
 
         if lock_state().on_external_broker_connected() {
+            bump_state_rev();
             wake_ui();
         }
         crate::logger::info(
@@ -2583,6 +2680,7 @@ mod win_runtime {
 
         if !flush_external_controller_outbound(pipe.raw(), write_ev) {
             if lock_state().on_external_broker_disconnected() {
+                bump_state_rev();
                 wake_ui();
             }
             return true;
@@ -2624,6 +2722,7 @@ mod win_runtime {
                                     break;
                                 }
                                 if lock_state().on_external_broker_message(&incoming) {
+                                    bump_state_rev();
                                     wake_ui();
                                 }
                             }
@@ -2646,7 +2745,8 @@ mod win_runtime {
             }
 
             let handles = [read_ev, wake_ev];
-            let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 250) };
+            let wait_ms = broker_wait_timeout_ms();
+            let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) };
             match wait {
                 WAIT_OBJECT_0 => {
                     read_pending = false;
@@ -2664,6 +2764,7 @@ mod win_runtime {
                             break;
                         }
                         if lock_state().on_external_broker_message(&incoming) {
+                            bump_state_rev();
                             wake_ui();
                         }
                     }
@@ -2684,6 +2785,7 @@ mod win_runtime {
                         break;
                     }
                     if lock_state().settle_disable_pending_if_expired(Instant::now()) {
+                        bump_state_rev();
                         wake_ui();
                     }
                 }
@@ -2717,6 +2819,7 @@ mod win_runtime {
         }
 
         if lock_state().on_external_broker_disconnected() {
+            bump_state_rev();
             wake_ui();
         }
         true
@@ -2730,6 +2833,7 @@ mod win_runtime {
                 0,
                 ExclusiveRuntimePhase::FailedOff,
             ) {
+                bump_state_rev();
                 wake_ui();
             }
             crate::logger::error("am_exclusive", "Failed to resolve current user SID");
@@ -2761,6 +2865,7 @@ mod win_runtime {
                     0,
                     ExclusiveRuntimePhase::FailedOff,
                 ) {
+                    bump_state_rev();
                     wake_ui();
                 }
                 thread::sleep(Duration::from_secs(2));
@@ -2811,6 +2916,7 @@ mod win_runtime {
                     hresult_from_win32(gle),
                     ExclusiveRuntimePhase::FailedOff,
                 ) {
+                    bump_state_rev();
                     wake_ui();
                 }
                 thread::sleep(Duration::from_millis(1_000));
@@ -2832,6 +2938,8 @@ mod win_runtime {
     fn watcher_thread_main() {
         let user_sid = current_user_sid();
         let mut last_attempt: Option<(u32, Instant)> = None;
+        let mut poll_backoff_ms: u64 = 1_500;
+        let mut last_wake_seq: u64 = 0;
 
         while !STOP_REQUESTED.load(Ordering::Acquire) {
             let (should_watch, buf_ms, allow_res) = {
@@ -2845,10 +2953,12 @@ mod win_runtime {
                 )
             };
 
+            let mut found_candidate = false;
             if should_watch {
                 match ensure_hook_dll_and_config(true, buf_ms, allow_res, user_sid.as_deref()) {
                     Ok(dll_path) => {
                         let pids = find_verified_agent_pids();
+                        found_candidate = !pids.is_empty();
                         for pid in pids {
                             if STOP_REQUESTED.load(Ordering::Acquire)
                                 || !EFFECTIVE_ENABLED.load(Ordering::Acquire)
@@ -2884,6 +2994,7 @@ mod win_runtime {
                                         hr,
                                         ExclusiveRuntimePhase::WaitingForAgent,
                                     ) {
+                                        bump_state_rev();
                                         wake_ui();
                                     }
                                 }
@@ -2903,12 +3014,14 @@ mod win_runtime {
                             hr,
                             ExclusiveRuntimePhase::FailedOff,
                         ) {
+                            bump_state_rev();
                             wake_ui();
                         }
                     }
                 }
             } else {
                 last_attempt = None;
+                poll_backoff_ms = 1_500;
             }
 
             let (lock, cvar) = &*WATCHER_WAKE;
@@ -2916,10 +3029,26 @@ mod win_runtime {
             if STOP_REQUESTED.load(Ordering::Acquire) {
                 break;
             }
+            if *guard != last_wake_seq {
+                last_wake_seq = *guard;
+                poll_backoff_ms = 1_500;
+                continue;
+            }
             if should_watch {
-                drop(cvar.wait_timeout(guard, Duration::from_millis(1_500)));
+                let wait_ms = if found_candidate { 1_500 } else { poll_backoff_ms };
+                let (next_g, wait_res) = cvar
+                    .wait_timeout(guard, Duration::from_millis(wait_ms))
+                    .unwrap_or_else(|p| p.into_inner());
+                if *next_g != last_wake_seq {
+                    last_wake_seq = *next_g;
+                    poll_backoff_ms = 1_500;
+                } else if wait_res.timed_out() && !found_candidate {
+                    poll_backoff_ms = (poll_backoff_ms.saturating_mul(2)).min(10_000);
+                }
             } else {
-                drop(cvar.wait(guard));
+                let next_g = cvar.wait(guard).unwrap_or_else(|p| p.into_inner());
+                last_wake_seq = *next_g;
+                poll_backoff_ms = 1_500;
             }
         }
     }

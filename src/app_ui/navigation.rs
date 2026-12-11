@@ -2494,10 +2494,12 @@ impl AppUi {
         self.show_more_popover = false;
         self.show_output_device_popover = false;
         self.context_menu = None;
-        self.artist_picker_modal = None;
+        if let Some(ap) = self.artist_picker_modal.take() {
+            self.closing_artist_picker_modal = Some(ap);
+        }
         self.sync_fullscreen_eligibility();
         if self.transfer_modal.as_ref().is_some_and(|m| !m.running) {
-            self.transfer_modal = None;
+            self.closing_transfer_modal = self.transfer_modal.take();
         }
         if let PageRoute::ContainerDetail {
             ref id,

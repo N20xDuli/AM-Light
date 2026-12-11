@@ -7,13 +7,26 @@ use super::*;
 pub(super) async fn ensure_snapshot(
     sources: &[LocalNasSource],
     force_rescan: bool,
-) -> Result<CachedSnapshot, String> {
+) -> Result<Arc<CachedSnapshot>, String> {
     let fp = sources_fingerprint(sources);
     if !force_rescan {
         if let Ok(guard) = LAST_SNAPSHOT.read() {
             if let Some(ref snap) = *guard {
                 if snap.sources_fingerprint == fp {
-                    return Ok(snap.clone());
+                    return Ok(Arc::clone(snap));
+                }
+            }
+        }
+    }
+
+    // Async singleflight guard: serialize cold-start scans so 4 concurrent Home/Sidebar/Search
+    // callers never run 4 duplicate full-disk scans simultaneously.
+    let _scan_guard = SNAPSHOT_SCAN_LOCK.lock().await;
+    if !force_rescan {
+        if let Ok(guard) = LAST_SNAPSHOT.read() {
+            if let Some(ref snap) = *guard {
+                if snap.sources_fingerprint == fp {
+                    return Ok(Arc::clone(snap));
                 }
             }
         }
@@ -26,9 +39,16 @@ pub(super) async fn ensure_snapshot(
         })
         .await;
         prune_stale_runtime_caches(&[], &[], &HashSet::new());
-        let snap = build_snapshot(sources, fp, Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let snap = Arc::new(build_snapshot(
+            sources,
+            fp,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ));
         if let Ok(mut guard) = LAST_SNAPSHOT.write() {
-            *guard = Some(snap.clone());
+            *guard = Some(Arc::clone(&snap));
         }
         return Ok(snap);
     }
@@ -89,16 +109,16 @@ pub(super) async fn ensure_snapshot(
     let active_source_ids: HashSet<String> = enabled.iter().map(|s| s.id.clone()).collect();
     prune_stale_runtime_caches(&all_recs, &m3u_extra_recs, &active_source_ids);
 
-    let snap = build_snapshot(
+    let snap = Arc::new(build_snapshot(
         sources,
         fp,
         all_recs,
         local_playlists,
         subsonic_data,
         warnings,
-    );
+    ));
     if let Ok(mut guard) = LAST_SNAPSHOT.write() {
-        *guard = Some(snap.clone());
+        *guard = Some(Arc::clone(&snap));
     }
     Ok(snap)
 }
@@ -108,7 +128,7 @@ pub async fn scan_and_fetch_home(
     force_rescan: bool,
 ) -> Result<LocalHomeBundle, String> {
     let snap = ensure_snapshot(sources, force_rescan).await?;
-    Ok(snap.bundle)
+    Ok(snap.bundle.clone())
 }
 
 pub(super) fn shuffle_tracks_in_place(tracks: &mut [AgentTrackInput]) {
@@ -160,9 +180,9 @@ pub async fn fetch_radio_tracks(
     }
 
     if tracks.is_empty() {
-        for tr in snap.subsonic_songs {
+        for tr in &snap.subsonic_songs {
             if seen.insert(tr.id.clone()) {
-                tracks.push(tr);
+                tracks.push(tr.clone());
             }
         }
     }
@@ -337,11 +357,14 @@ pub async fn fetch_detail(
         }
         "local-album" => {
             let snap = ensure_snapshot(sources, false).await?;
-            let (card, tracks) = snap
+            let (card, indices) = snap
                 .album_tracks
                 .get(id)
-                .cloned()
                 .ok_or_else(|| "未找到该本地专辑".to_string())?;
+            let tracks: Vec<AgentTrackInput> = indices
+                .iter()
+                .filter_map(|&i| snap.records.get(i).map(|r| r.track.clone()))
+                .collect();
             let artist_hint = tracks
                 .first()
                 .map(|t| t.artist_name.to_lowercase())
@@ -359,41 +382,47 @@ pub async fn fetch_detail(
                 .cloned()
                 .collect();
             Ok(LocalDetail {
-                id: card.id,
-                kind: card.kind,
-                title: card.title,
-                subtitle: card.subtitle,
-                description: card.description,
-                artwork_url: card.artwork_url,
+                id: card.id.clone(),
+                kind: card.kind.clone(),
+                title: card.title.clone(),
+                subtitle: card.subtitle.clone(),
+                description: card.description.clone(),
+                artwork_url: card.artwork_url.clone(),
                 tracks,
                 related_albums: related,
             })
         }
         "local-artist" => {
             let snap = ensure_snapshot(sources, false).await?;
-            let (card, tracks, related_albums) = snap
+            let (card, indices, related_albums) = snap
                 .artist_tracks
                 .get(id)
-                .cloned()
                 .ok_or_else(|| "未找到该本地艺人".to_string())?;
+            let tracks: Vec<AgentTrackInput> = indices
+                .iter()
+                .filter_map(|&i| snap.records.get(i).map(|r| r.track.clone()))
+                .collect();
             Ok(LocalDetail {
-                id: card.id,
-                kind: card.kind,
-                title: card.title,
-                subtitle: card.subtitle,
-                description: card.description,
-                artwork_url: card.artwork_url,
+                id: card.id.clone(),
+                kind: card.kind.clone(),
+                title: card.title.clone(),
+                subtitle: card.subtitle.clone(),
+                description: card.description.clone(),
+                artwork_url: card.artwork_url.clone(),
                 tracks,
-                related_albums,
+                related_albums: related_albums.clone(),
             })
         }
         "local-folder" | "webdav-folder" => {
             let snap = ensure_snapshot(sources, false).await?;
-            let (card, tracks) = snap
+            let (card, indices) = snap
                 .folder_tracks
                 .get(id)
-                .cloned()
                 .ok_or_else(|| "未找到该音乐目录".to_string())?;
+            let tracks: Vec<AgentTrackInput> = indices
+                .iter()
+                .filter_map(|&i| snap.records.get(i).map(|r| r.track.clone()))
+                .collect();
             let related: Vec<LocalCard> = snap
                 .bundle
                 .folders
@@ -403,12 +432,12 @@ pub async fn fetch_detail(
                 .cloned()
                 .collect();
             Ok(LocalDetail {
-                id: card.id,
-                kind: card.kind,
-                title: card.title,
-                subtitle: card.subtitle,
-                description: card.description,
-                artwork_url: card.artwork_url,
+                id: card.id.clone(),
+                kind: card.kind.clone(),
+                title: card.title.clone(),
+                subtitle: card.subtitle.clone(),
+                description: card.description.clone(),
+                artwork_url: card.artwork_url.clone(),
                 tracks,
                 related_albums: related,
             })

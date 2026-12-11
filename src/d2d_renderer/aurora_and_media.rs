@@ -985,6 +985,16 @@ impl D2DRenderer {
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(200))
     }
 
+    #[inline]
+    pub fn artwork_upload_gen(&self) -> u64 {
+        self.art_upload_gen
+    }
+
+    #[inline]
+    pub fn has_active_motion_textures(&self) -> bool {
+        !self.motion_textures.is_empty()
+    }
+
     pub fn get_artwork_palette(&self, key: &str) -> Option<[Color; 4]> {
         let stem = crate::viz_support::artwork_canonical_stem(key);
         self.hero_cache
@@ -1021,6 +1031,7 @@ impl D2DRenderer {
 
         let already_visible =
             self.thumb_cache.contains_key(&stem) || self.hero_cache.contains_key(&stem);
+        self.art_upload_gen = self.art_upload_gen.wrapping_add(1);
         let is_brand_new = self.seen_art_stems.insert(stem.clone()) && !already_visible;
         if self.seen_art_stems.len() > 2048 {
             self.seen_art_stems.clear();

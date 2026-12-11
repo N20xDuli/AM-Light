@@ -1604,6 +1604,8 @@ pub struct RenderFrameStats {
     pub glass_snapshot_blurs: u32,
     pub glass_solid_fastpath_draws: u32,
     pub glass_snapshot_cache_hits: u32,
+    pub sidebar_reflect_captures: u32,
+    pub sidebar_reflect_cache_hits: u32,
     pub motion_copy_from_memory_bytes: u64,
     pub motion_dxva_frames: u64,
     pub motion_cpu_fallback_frames: u64,

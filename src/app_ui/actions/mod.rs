@@ -1250,6 +1250,11 @@ impl AppUi {
                     );
                 }
             }
+            UiAction::OpenLocalVisibleTrackContextMenu { index, anchor } => {
+                if let Some(track) = self.local_visible_track_at(index) {
+                    self.execute_action(UiAction::OpenTrackContextMenu { track, anchor });
+                }
+            }
             UiAction::PlayLocalMusicShuffled => {
                 self.local_more_menu_open = false;
                 let list = self.current_local_visible_tracks();
@@ -2832,7 +2837,9 @@ impl AppUi {
                 if self.update_modal.as_ref().is_some_and(|m| m.downloading) {
                     self.cancel_update_download();
                 }
-                self.update_modal = None;
+                if let Some(m) = self.update_modal.take() {
+                    self.closing_update_modal = Some(m);
+                }
             }
             UiAction::StartAutoUpdateNow => {
                 let Some((already_downloading, info, staged_opt)) =
@@ -2894,18 +2901,23 @@ impl AppUi {
                     if modal.downloading {
                         self.cancel_update_download();
                     }
-                    self.settings.skipped_update_version = modal.info.tag;
+                    self.settings.skipped_update_version = modal.info.tag.clone();
+                    self.closing_update_modal = Some(modal);
                     self.save_settings();
                 }
             }
             UiAction::DisableAutoCheckUpdates => {
                 self.cancel_update_download();
-                self.update_modal = None;
+                if let Some(m) = self.update_modal.take() {
+                    self.closing_update_modal = Some(m);
+                }
                 self.settings.auto_check_updates = false;
                 self.save_settings();
             }
             UiAction::DismissWhatsNewModal => {
-                self.whats_new_modal = None;
+                if let Some(wn) = self.whats_new_modal.take() {
+                    self.closing_whats_new_modal = Some(wn);
+                }
                 self.settings.last_seen_version = APP_VERSION.to_string();
                 self.save_settings();
             }
@@ -3193,7 +3205,9 @@ impl AppUi {
                 }
             }
             UiAction::CloseArtistPicker => {
-                self.artist_picker_modal = None;
+                if let Some(ap) = self.artist_picker_modal.take() {
+                    self.closing_artist_picker_modal = Some(ap);
+                }
             }
             UiAction::GoToAlbumByName {
                 album_name,
@@ -3244,7 +3258,9 @@ impl AppUi {
             }
             UiAction::ClosePlaylistTransferModal => {
                 self.cancel_playlist_transfer();
-                self.transfer_modal = None;
+                if let Some(tm) = self.transfer_modal.take() {
+                    self.closing_transfer_modal = Some(tm);
+                }
             }
             UiAction::SelectTransferTarget(be) => {
                 if let Some(ref mut tm) = self.transfer_modal {

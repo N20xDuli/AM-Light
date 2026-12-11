@@ -94,7 +94,9 @@ impl AppUi {
         let is_local_ctx = self.is_current_nav_context_local();
         self.context_menu = None;
         self.show_more_popover = false;
-        self.artist_picker_modal = None;
+        if let Some(ap) = self.artist_picker_modal.take() {
+            self.closing_artist_picker_modal = Some(ap);
+        }
         let clean = artist_name.trim().to_string();
         if clean.is_empty() {
             return;

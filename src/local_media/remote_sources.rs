@@ -1046,58 +1046,64 @@ pub(super) fn build_snapshot(
             .then_with(|| a.track.name.cmp(&b.track.name))
     });
 
-    // 1. Group local/SMB/WebDAV records into albums, artists, folders
-    let mut album_groups: HashMap<String, Vec<TrackRecord>> = HashMap::new();
-    let mut artist_groups: HashMap<String, Vec<TrackRecord>> = HashMap::new();
-    let mut folder_groups: HashMap<String, Vec<TrackRecord>> = HashMap::new();
+    // 1. Group local/SMB/WebDAV records by index into `records` (0 TrackRecord clones!).
+    let mut album_groups: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut artist_groups: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut folder_groups: HashMap<String, Vec<usize>> = HashMap::new();
 
-    for rec in &records {
+    for (idx, rec) in records.iter().enumerate() {
         let alb_key = rec.track.album_name.trim().to_ascii_lowercase();
-        album_groups.entry(alb_key).or_default().push(rec.clone());
+        album_groups.entry(alb_key).or_default().push(idx);
 
         let art_key = rec.track.artist_name.trim().to_ascii_lowercase();
-        artist_groups.entry(art_key).or_default().push(rec.clone());
+        artist_groups.entry(art_key).or_default().push(idx);
 
         folder_groups
             .entry(rec.folder_id.clone())
             .or_default()
-            .push(rec.clone());
+            .push(idx);
     }
 
-    // Build album cards & lookup map
+    // Build album cards & index-backed lookup map
     let mut albums: Vec<LocalCard> = Vec::new();
-    let mut album_tracks: HashMap<String, (LocalCard, Vec<AgentTrackInput>)> = HashMap::new();
-    let mut album_order: Vec<(u64, LocalCard, Vec<AgentTrackInput>, String)> = Vec::new();
+    let mut album_tracks: HashMap<String, (LocalCard, Vec<usize>)> = HashMap::new();
+    let mut album_order: Vec<(u64, LocalCard, Vec<usize>, String)> = Vec::new();
 
     for (alb_key, mut grp) in album_groups {
-        let max_mtime = grp.iter().map(|r| r.mtime_secs).max().unwrap_or(0);
-        grp.sort_by(|a, b| {
-            a.track_number
+        let max_mtime = grp.iter().map(|&i| records[i].mtime_secs).max().unwrap_or(0);
+        grp.sort_by(|&a, &b| {
+            let ra = &records[a];
+            let rb = &records[b];
+            ra.track_number
                 .unwrap_or(u32::MAX)
-                .cmp(&b.track_number.unwrap_or(u32::MAX))
-                .then_with(|| a.track.name.cmp(&b.track.name))
+                .cmp(&rb.track_number.unwrap_or(u32::MAX))
+                .then_with(|| ra.track.name.cmp(&rb.track.name))
         });
 
-        let album_title = grp
-            .first()
+        let first_rec = grp.first().map(|&i| &records[i]);
+        let album_title = first_rec
             .map(|r| r.track.album_name.clone())
             .unwrap_or_else(|| "未知专辑".to_string());
-        let distinct_artists: HashSet<&str> =
-            grp.iter().map(|r| r.track.artist_name.as_str()).collect();
+        let distinct_artists: HashSet<&str> = grp
+            .iter()
+            .map(|&i| records[i].track.artist_name.as_str())
+            .collect();
         let display_artist = if distinct_artists.len() > 2 {
             "群星".to_string()
         } else {
-            grp.first()
+            first_rec
                 .map(|r| r.track.artist_name.clone())
                 .unwrap_or_else(|| "未知艺人".to_string())
         };
-        let art = grp.iter().find_map(|r| r.track.artwork_url.clone());
+        let art = grp
+            .iter()
+            .find_map(|&i| records[i].track.artwork_url.clone());
         let has_hires = grp
             .iter()
-            .any(|r| r.track.audio_traits.iter().any(|t| t == "hi-res-lossless"));
+            .any(|&i| records[i].track.audio_traits.iter().any(|t| t == "hi-res-lossless"));
         let has_lossless = grp
             .iter()
-            .any(|r| r.track.audio_traits.iter().any(|t| t == "lossless"));
+            .any(|&i| records[i].track.audio_traits.iter().any(|t| t == "lossless"));
         let badge = if has_hires {
             Some("Hi-Res".to_string())
         } else if has_lossless {
@@ -1105,29 +1111,25 @@ pub(super) fn build_snapshot(
         } else {
             Some("专辑".to_string())
         };
-        let source_id = grp
-            .first()
-            .map(|r| r.source_id.clone())
-            .unwrap_or_default();
+        let source_id = first_rec.map(|r| r.source_id.clone()).unwrap_or_default();
         let alb_id = format!("alb-{}", &md5_hex(alb_key.as_bytes())[..16]);
-        let tracks: Vec<AgentTrackInput> = grp.into_iter().map(|r| r.track).collect();
         let card = LocalCard {
             id: alb_id,
             kind: "local-album".to_string(),
             title: album_title,
-            subtitle: format!("{display_artist} · {} 首", tracks.len()),
-            description: format!("{display_artist} 的本地专辑，共 {} 首曲目", tracks.len()),
+            subtitle: format!("{display_artist} · {} 首", grp.len()),
+            description: format!("{display_artist} 的本地专辑，共 {} 首曲目", grp.len()),
             artwork_url: art,
             badge,
-            track_input: tracks.first().cloned(),
+            track_input: first_rec.map(|r| r.track.clone()),
         };
-        album_order.push((max_mtime, card, tracks, source_id));
+        album_order.push((max_mtime, card, grp, source_id));
     }
 
     album_order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
     let mut source_cards_map: HashMap<String, Vec<LocalCard>> = HashMap::new();
-    for (_, card, tracks, sid) in album_order {
-        album_tracks.insert(card.id.clone(), (card.clone(), tracks));
+    for (_, card, indices, sid) in album_order {
+        album_tracks.insert(card.id.clone(), (card.clone(), indices));
         source_cards_map
             .entry(sid)
             .or_default()
@@ -1135,33 +1137,37 @@ pub(super) fn build_snapshot(
         albums.push(card);
     }
 
-    // Build artist cards & lookup map
+    // Build artist cards & index-backed lookup map
     let mut artists: Vec<LocalCard> = Vec::new();
-    let mut artist_tracks: HashMap<String, (LocalCard, Vec<AgentTrackInput>, Vec<LocalCard>)> =
+    let mut artist_tracks: HashMap<String, (LocalCard, Vec<usize>, Vec<LocalCard>)> =
         HashMap::new();
-    let mut artist_list: Vec<(usize, LocalCard, Vec<AgentTrackInput>, Vec<LocalCard>)> = Vec::new();
+    let mut artist_list: Vec<(usize, LocalCard, Vec<usize>, Vec<LocalCard>)> = Vec::new();
 
     for (art_key, mut grp) in artist_groups {
-        grp.sort_by(|a, b| {
-            a.track
+        grp.sort_by(|&a, &b| {
+            let ra = &records[a];
+            let rb = &records[b];
+            ra.track
                 .album_name
-                .cmp(&b.track.album_name)
+                .cmp(&rb.track.album_name)
                 .then_with(|| {
-                    a.track_number
+                    ra.track_number
                         .unwrap_or(u32::MAX)
-                        .cmp(&b.track_number.unwrap_or(u32::MAX))
+                        .cmp(&rb.track_number.unwrap_or(u32::MAX))
                 })
-                .then_with(|| a.track.name.cmp(&b.track.name))
+                .then_with(|| ra.track.name.cmp(&rb.track.name))
         });
-        let artist_name = grp
-            .first()
+        let first_rec = grp.first().map(|&i| &records[i]);
+        let artist_name = first_rec
             .map(|r| r.track.artist_name.clone())
             .unwrap_or_else(|| "未知艺人".to_string());
-        let art = grp.iter().find_map(|r| r.track.artwork_url.clone());
+        let art = grp
+            .iter()
+            .find_map(|&i| records[i].track.artwork_url.clone());
         let mut rel_album_ids: HashSet<String> = HashSet::new();
         let mut rel_albums: Vec<LocalCard> = Vec::new();
-        for rec in &grp {
-            let ak = rec.track.album_name.trim().to_ascii_lowercase();
+        for &i in &grp {
+            let ak = records[i].track.album_name.trim().to_ascii_lowercase();
             let aid = format!("alb-{}", &md5_hex(ak.as_bytes())[..16]);
             if rel_album_ids.insert(aid.clone()) {
                 if let Some((acard, _)) = album_tracks.get(&aid) {
@@ -1169,84 +1175,77 @@ pub(super) fn build_snapshot(
                 }
             }
         }
-        let tracks: Vec<AgentTrackInput> = grp.into_iter().map(|r| r.track).collect();
         let art_id = format!("art-{}", &md5_hex(art_key.as_bytes())[..16]);
         let card = LocalCard {
             id: art_id,
             kind: "local-artist".to_string(),
             title: artist_name,
-            subtitle: format!("{} 首曲目 · {} 张专辑", tracks.len(), rel_albums.len()),
-            description: format!("{} 首本地与 NAS 曲目", tracks.len()),
+            subtitle: format!("{} 首曲目 · {} 张专辑", grp.len(), rel_albums.len()),
+            description: format!("{} 首本地与 NAS 曲目", grp.len()),
             artwork_url: art,
             badge: Some("艺人".to_string()),
-            track_input: tracks.first().cloned(),
+            track_input: first_rec.map(|r| r.track.clone()),
         };
-        artist_list.push((tracks.len(), card, tracks, rel_albums));
+        artist_list.push((grp.len(), card, grp, rel_albums));
     }
     artist_list.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
-    for (_, card, tracks, rel_albums) in artist_list {
-        artist_tracks.insert(card.id.clone(), (card.clone(), tracks, rel_albums));
+    for (_, card, indices, rel_albums) in artist_list {
+        artist_tracks.insert(card.id.clone(), (card.clone(), indices, rel_albums));
         artists.push(card);
     }
 
-    // Build folder cards & lookup map
+    // Build folder cards & index-backed lookup map
     let mut folders: Vec<LocalCard> = Vec::new();
-    let mut folder_tracks: HashMap<String, (LocalCard, Vec<AgentTrackInput>)> = HashMap::new();
-    let mut folder_list: Vec<(LocalCard, Vec<AgentTrackInput>, String)> = Vec::new();
+    let mut folder_tracks: HashMap<String, (LocalCard, Vec<usize>)> = HashMap::new();
+    let mut folder_list: Vec<(LocalCard, Vec<usize>, String)> = Vec::new();
 
     for (fid, mut grp) in folder_groups {
-        grp.sort_by(|a, b| {
-            a.track_number
+        grp.sort_by(|&a, &b| {
+            let ra = &records[a];
+            let rb = &records[b];
+            ra.track_number
                 .unwrap_or(u32::MAX)
-                .cmp(&b.track_number.unwrap_or(u32::MAX))
-                .then_with(|| a.track.name.cmp(&b.track.name))
+                .cmp(&rb.track_number.unwrap_or(u32::MAX))
+                .then_with(|| ra.track.name.cmp(&rb.track.name))
         });
-        let first = grp.first().cloned();
+        let first = grp.first().map(|&i| &records[i]);
         let folder_name = first
-            .as_ref()
             .map(|r| r.folder_name.clone())
             .unwrap_or_else(|| "音乐目录".to_string());
         let folder_kind = first
-            .as_ref()
             .map(|r| r.folder_kind.clone())
             .unwrap_or_else(|| "local-folder".to_string());
-        let sid = first
-            .as_ref()
-            .map(|r| r.source_id.clone())
-            .unwrap_or_default();
+        let sid = first.map(|r| r.source_id.clone()).unwrap_or_default();
         let badge = if folder_kind == "webdav-folder" {
             Some("WebDAV".to_string())
-        } else if first
-            .as_ref()
-            .is_some_and(|r| r.source_kind == LocalSourceKind::SmbShare)
-        {
+        } else if first.is_some_and(|r| r.source_kind == LocalSourceKind::SmbShare) {
             Some("SMB".to_string())
         } else {
             Some("目录".to_string())
         };
-        let art = grp.iter().find_map(|r| r.track.artwork_url.clone());
+        let art = grp
+            .iter()
+            .find_map(|&i| records[i].track.artwork_url.clone());
         let desc = first
-            .as_ref()
             .and_then(|r| r.local_path.as_ref().and_then(|p| p.parent()))
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| folder_name.clone());
-        let tracks: Vec<AgentTrackInput> = grp.into_iter().map(|r| r.track).collect();
         let card = LocalCard {
             id: fid,
             kind: folder_kind,
             title: folder_name,
-            subtitle: format!("{} 首曲目", tracks.len()),
+            subtitle: format!("{} 首曲目", grp.len()),
             description: desc,
             artwork_url: art,
             badge,
-            track_input: tracks.first().cloned(),
+            track_input: first.map(|r| r.track.clone()),
         };
-        folder_list.push((card, tracks, sid));
+        folder_list.push((card, grp, sid));
     }
     folder_list.sort_by(|a, b| a.0.title.cmp(&b.0.title));
     let mut source_folders_map: HashMap<String, Vec<LocalCard>> = HashMap::new();
-    for (card, tracks, sid) in folder_list {
-        folder_tracks.insert(card.id.clone(), (card.clone(), tracks));
+    for (card, indices, sid) in folder_list {
+        folder_tracks.insert(card.id.clone(), (card.clone(), indices));
         source_folders_map
             .entry(sid)
             .or_default()

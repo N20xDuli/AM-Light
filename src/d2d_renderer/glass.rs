@@ -3327,6 +3327,37 @@ impl D2DRenderer {
         is_floating_card: bool,
         corner_radius: f32,
     ) {
+        self.draw_frosted_sidebar_with_right_reflection_cached(
+            sb_rect,
+            sample_strip_w,
+            is_light,
+            frosted_tint,
+            reduce_transparency,
+            render_tier,
+            is_floating_card,
+            corner_radius,
+            None,
+        );
+    }
+
+    /// Cached variant of [`Self::draw_frosted_sidebar_with_right_reflection`].
+    /// When `right_content_fp` is `Some(fp)` and matches the previously baked reflection texture
+    /// (same right-strip bounds, DPI, theme, render tier, and right-hand content fingerprint),
+    /// skips `flush_dc()`, `CopyFromBitmap`, downsampling, `GaussianBlur`, and `ColorMatrix`,
+    /// compositing the pre-baked mirrored+masked reflection directly with zero `PushLayer`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_frosted_sidebar_with_right_reflection_cached(
+        &mut self,
+        sb_rect: RectF,
+        sample_strip_w: f32,
+        is_light: bool,
+        frosted_tint: Color,
+        reduce_transparency: bool,
+        render_tier: VisualRenderTier,
+        is_floating_card: bool,
+        corner_radius: f32,
+        right_content_fp: Option<u64>,
+    ) {
         if !sb_rect.w.is_finite()
             || !sb_rect.h.is_finite()
             || sb_rect.w <= 1.0
@@ -3388,7 +3419,9 @@ impl D2DRenderer {
         }
 
         // 1. Sample vertical strip of already-rendered right-hand content adjacent to `sb_rect`
-        //    into a cached downsampled GPU bitmap before overpainting `sb_rect`.
+        //    into a cached downsampled GPU bitmap, then bake blur + vibrancy + horizontal mirror +
+        //    left-to-right gradient fade into `sidebar_reflect_baked_bmp` (`down_w × down_h`).
+        //    When `right_content_fp` matches the cached key, skip ALL GPU capture/blur/flush work!
         let strip_w_dip = if sample_strip_w.is_finite() {
             sample_strip_w.clamp(64.0, 180.0)
         } else {
@@ -3408,156 +3441,334 @@ impl D2DRenderer {
         let down_w = ((cap_w as f32) / down_div).ceil().clamp(8.0, 256.0) as u32;
         let down_h = ((cap_h as f32) / down_div).ceil().clamp(16.0, 512.0) as u32;
 
-        let mut reflection_ready = false;
-        let active_tgt_opt = self.active_draw_target().cloned();
-        if cap_w >= 4
-            && cap_h >= 4
-            && self.sidebar_reflect_blur_effect.is_some()
-            && self.sidebar_reflect_mask_brush.is_some()
-        {
-            if let Some(active_tgt) = active_tgt_opt {
-                unsafe {
-                    let want_premul =
-                        self.premultiplied_swapchain || self.in_lyrics_transition_sheet;
-                    if self.sidebar_reflect_cap_bmp.is_none()
-                        || cap_w > self.sidebar_reflect_cap_w
-                        || cap_h > self.sidebar_reflect_cap_h
-                        || self.sidebar_reflect_cap_premul != want_premul
-                    {
-                        let alloc_w = ((cap_w + 31) & !31).clamp(64, self.width_px.max(64));
-                        let alloc_h = ((cap_h + 31) & !31).clamp(64, self.height_px.max(64));
-                        let alpha_mode = if want_premul {
-                            D2D1_ALPHA_MODE_PREMULTIPLIED
-                        } else {
-                            D2D1_ALPHA_MODE_IGNORE
-                        };
-                        let props = D2D1_BITMAP_PROPERTIES1 {
-                            pixelFormat: D2D1_PIXEL_FORMAT {
-                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                alphaMode: alpha_mode,
-                            },
-                            dpiX: 96.0,
-                            dpiY: 96.0,
-                            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                            colorContext: std::mem::ManuallyDrop::new(None),
-                        };
-                        if let Ok(bmp) = self.dc.CreateBitmap(
-                            D2D_SIZE_U {
-                                width: alloc_w,
-                                height: alloc_h,
-                            },
-                            None,
-                            0,
-                            &props,
-                        ) {
-                            self.sidebar_reflect_cap_bmp = Some(bmp);
-                            self.sidebar_reflect_cap_w = alloc_w;
-                            self.sidebar_reflect_cap_h = alloc_h;
-                            self.sidebar_reflect_cap_premul = want_premul;
-                            self.gpu_staging_dirty = true;
-                        }
-                    }
+        let desired_cache_key = right_content_fp.map(|fp| {
+            (
+                fp,
+                src_x_px,
+                src_y_px,
+                cap_w,
+                cap_h,
+                down_w,
+                down_h,
+                is_light,
+                render_tier.as_u8(),
+            )
+        });
+        let baked_cache_hit = desired_cache_key.is_some()
+            && self.sidebar_reflect_baked_key == desired_cache_key
+            && self.sidebar_reflect_baked_bmp.is_some()
+            && self.sidebar_reflect_baked_w == down_w
+            && self.sidebar_reflect_baked_h == down_h;
 
-                    if self.sidebar_reflect_down_bmp.is_none()
-                        || self.sidebar_reflect_down_w != down_w
-                        || self.sidebar_reflect_down_h != down_h
-                    {
-                        if let Some(ref blur) = self.sidebar_reflect_blur_effect {
-                            blur.SetInput(0, None::<&ID2D1Image>, true);
-                        }
-                        if let Some(ref vib) = self.sidebar_reflect_vibrancy_effect {
-                            vib.SetInput(0, None::<&ID2D1Image>, true);
-                        }
-                        let down_props = D2D1_BITMAP_PROPERTIES1 {
-                            pixelFormat: D2D1_PIXEL_FORMAT {
-                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                            },
-                            dpiX: 96.0,
-                            dpiY: 96.0,
-                            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-                            colorContext: std::mem::ManuallyDrop::new(None),
-                        };
-                        if let Ok(dbmp) = self.dc.CreateBitmap(
-                            D2D_SIZE_U {
-                                width: down_w,
-                                height: down_h,
-                            },
-                            None,
-                            0,
-                            &down_props,
-                        ) {
-                            self.sidebar_reflect_down_bmp = Some(dbmp);
-                            self.sidebar_reflect_down_w = down_w;
-                            self.sidebar_reflect_down_h = down_h;
-                            self.gpu_staging_dirty = true;
-                        }
-                    }
-
-                    if let (Some(cap_bmp), Some(down_bmp)) = (
-                        self.sidebar_reflect_cap_bmp.clone(),
-                        self.sidebar_reflect_down_bmp.clone(),
-                    ) {
-                        if cap_w <= self.sidebar_reflect_cap_w
-                            && cap_h <= self.sidebar_reflect_cap_h
+        let mut reflection_ready = baked_cache_hit;
+        if baked_cache_hit {
+            self.bump_stat(|st| st.sidebar_reflect_cache_hits += 1);
+        } else {
+            let active_tgt_opt = self.active_draw_target().cloned();
+            if cap_w >= 4
+                && cap_h >= 4
+                && self.sidebar_reflect_blur_effect.is_some()
+                && self.sidebar_reflect_mask_brush.is_some()
+            {
+                if let Some(active_tgt) = active_tgt_opt {
+                    unsafe {
+                        let want_premul =
+                            self.premultiplied_swapchain || self.in_lyrics_transition_sheet;
+                        if self.sidebar_reflect_cap_bmp.is_none()
+                            || cap_w > self.sidebar_reflect_cap_w
+                            || cap_h > self.sidebar_reflect_cap_h
+                            || self.sidebar_reflect_cap_premul != want_premul
                         {
-                            // Commit already-drawn right-hand content (and any prior read of `down_bmp`).
-                            self.flush_dc();
-                            let src_u = D2D_RECT_U {
-                                left: src_x_px,
-                                top: src_y_px,
-                                right: src_r_px,
-                                bottom: src_b_px,
+                            let alloc_w = ((cap_w + 31) & !31).clamp(64, self.width_px.max(64));
+                            let alloc_h = ((cap_h + 31) & !31).clamp(64, self.height_px.max(64));
+                            let alpha_mode = if want_premul {
+                                D2D1_ALPHA_MODE_PREMULTIPLIED
+                            } else {
+                                D2D1_ALPHA_MODE_IGNORE
                             };
-                            let dst_pt = D2D_POINT_2U { x: 0, y: 0 };
-                            if cap_bmp
-                                .CopyFromBitmap(Some(&dst_pt), &active_tgt, Some(&src_u))
-                                .is_ok()
+                            let props = D2D1_BITMAP_PROPERTIES1 {
+                                pixelFormat: D2D1_PIXEL_FORMAT {
+                                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                    alphaMode: alpha_mode,
+                                },
+                                dpiX: 96.0,
+                                dpiY: 96.0,
+                                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                                colorContext: std::mem::ManuallyDrop::new(None),
+                            };
+                            if let Ok(bmp) = self.dc.CreateBitmap(
+                                D2D_SIZE_U {
+                                    width: alloc_w,
+                                    height: alloc_h,
+                                },
+                                None,
+                                0,
+                                &props,
+                            ) {
+                                self.sidebar_reflect_cap_bmp = Some(bmp);
+                                self.sidebar_reflect_cap_w = alloc_w;
+                                self.sidebar_reflect_cap_h = alloc_h;
+                                self.sidebar_reflect_cap_premul = want_premul;
+                                self.gpu_staging_dirty = true;
+                            }
+                        }
+
+                        if self.sidebar_reflect_down_bmp.is_none()
+                            || self.sidebar_reflect_down_w != down_w
+                            || self.sidebar_reflect_down_h != down_h
+                        {
+                            if let Some(ref blur) = self.sidebar_reflect_blur_effect {
+                                blur.SetInput(0, None::<&ID2D1Image>, true);
+                            }
+                            if let Some(ref vib) = self.sidebar_reflect_vibrancy_effect {
+                                vib.SetInput(0, None::<&ID2D1Image>, true);
+                            }
+                            let down_props = D2D1_BITMAP_PROPERTIES1 {
+                                pixelFormat: D2D1_PIXEL_FORMAT {
+                                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                                },
+                                dpiX: 96.0,
+                                dpiY: 96.0,
+                                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                                colorContext: std::mem::ManuallyDrop::new(None),
+                            };
+                            if let Ok(dbmp) = self.dc.CreateBitmap(
+                                D2D_SIZE_U {
+                                    width: down_w,
+                                    height: down_h,
+                                },
+                                None,
+                                0,
+                                &down_props,
+                            ) {
+                                self.sidebar_reflect_down_bmp = Some(dbmp);
+                                self.sidebar_reflect_down_w = down_w;
+                                self.sidebar_reflect_down_h = down_h;
+                                self.gpu_staging_dirty = true;
+                            }
+                        }
+
+                        if self.sidebar_reflect_baked_bmp.is_none()
+                            || self.sidebar_reflect_baked_w != down_w
+                            || self.sidebar_reflect_baked_h != down_h
+                        {
+                            let baked_props = D2D1_BITMAP_PROPERTIES1 {
+                                pixelFormat: D2D1_PIXEL_FORMAT {
+                                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                                },
+                                dpiX: 96.0,
+                                dpiY: 96.0,
+                                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                                colorContext: std::mem::ManuallyDrop::new(None),
+                            };
+                            if let Ok(bbmp) = self.dc.CreateBitmap(
+                                D2D_SIZE_U {
+                                    width: down_w,
+                                    height: down_h,
+                                },
+                                None,
+                                0,
+                                &baked_props,
+                            ) {
+                                self.sidebar_reflect_baked_bmp = Some(bbmp);
+                                self.sidebar_reflect_baked_w = down_w;
+                                self.sidebar_reflect_baked_h = down_h;
+                                self.sidebar_reflect_baked_key = None;
+                                self.gpu_staging_dirty = true;
+                            }
+                        }
+
+                        if let (
+                            Some(cap_bmp),
+                            Some(down_bmp),
+                            Some(baked_bmp),
+                            Some(blur),
+                            Some(mask_brush),
+                        ) = (
+                            self.sidebar_reflect_cap_bmp.clone(),
+                            self.sidebar_reflect_down_bmp.clone(),
+                            self.sidebar_reflect_baked_bmp.clone(),
+                            self.sidebar_reflect_blur_effect.clone(),
+                            self.sidebar_reflect_mask_brush.clone(),
+                        ) {
+                            if cap_w <= self.sidebar_reflect_cap_w
+                                && cap_h <= self.sidebar_reflect_cap_h
                             {
-                                // Detach `down_bmp` from effect graph before binding as render target.
-                                if let Some(ref blur) = self.sidebar_reflect_blur_effect {
-                                    blur.SetInput(0, None::<&ID2D1Image>, true);
-                                }
-                                if let Some(ref vib) = self.sidebar_reflect_vibrancy_effect {
-                                    vib.SetInput(0, None::<&ID2D1Image>, true);
-                                }
-                                let mut saved_xf = Matrix3x2::identity();
-                                self.dc.GetTransform(&mut saved_xf);
-                                self.suspend_dirty_clip();
-
-                                self.dc.SetTarget(&down_bmp);
-                                self.dc.SetDpi(96.0, 96.0);
-                                self.dc.SetTransform(&Matrix3x2::identity());
-                                let clear_c = to_d2d_color(frosted_tint.with_alpha(1.0));
-                                self.dc.Clear(Some(&clear_c));
-                                let down_rc = D2D_RECT_F {
-                                    left: 0.0,
-                                    top: 0.0,
-                                    right: down_w as f32,
-                                    bottom: down_h as f32,
-                                };
-                                let cap_src_rc = D2D_RECT_F {
-                                    left: 0.0,
-                                    top: 0.0,
-                                    right: cap_w as f32,
-                                    bottom: cap_h as f32,
-                                };
-                                self.dc.DrawBitmap(
-                                    &cap_bmp,
-                                    Some(&down_rc),
-                                    1.0,
-                                    D2D1_INTERPOLATION_MODE_LINEAR,
-                                    Some(&cap_src_rc),
-                                    None,
-                                );
+                                // Commit already-drawn right-hand content before GPU strip copy.
                                 self.flush_dc();
+                                let src_u = D2D_RECT_U {
+                                    left: src_x_px,
+                                    top: src_y_px,
+                                    right: src_r_px,
+                                    bottom: src_b_px,
+                                };
+                                let dst_pt = D2D_POINT_2U { x: 0, y: 0 };
+                                if cap_bmp
+                                    .CopyFromBitmap(Some(&dst_pt), &active_tgt, Some(&src_u))
+                                    .is_ok()
+                                {
+                                    blur.SetInput(0, None::<&ID2D1Image>, true);
+                                    if let Some(ref vib) = self.sidebar_reflect_vibrancy_effect {
+                                        vib.SetInput(0, None::<&ID2D1Image>, true);
+                                    }
+                                    let mut saved_xf = Matrix3x2::identity();
+                                    self.dc.GetTransform(&mut saved_xf);
+                                    self.suspend_dirty_clip();
 
-                                self.dc.SetTarget(&active_tgt);
-                                let main_dpi = 96.0 * s;
-                                self.dc.SetDpi(main_dpi, main_dpi);
-                                self.dc.SetTransform(&saved_xf);
-                                self.resume_dirty_clip();
-                                reflection_ready = true;
+                                    // Pass A: Downsample strip into tiny `down_w × down_h` target
+                                    self.dc.SetTarget(&down_bmp);
+                                    self.dc.SetDpi(96.0, 96.0);
+                                    self.dc.SetTransform(&Matrix3x2::identity());
+                                    let clear_c = to_d2d_color(frosted_tint.with_alpha(1.0));
+                                    self.dc.Clear(Some(&clear_c));
+                                    let down_rc = D2D_RECT_F {
+                                        left: 0.0,
+                                        top: 0.0,
+                                        right: down_w as f32,
+                                        bottom: down_h as f32,
+                                    };
+                                    let cap_src_rc = D2D_RECT_F {
+                                        left: 0.0,
+                                        top: 0.0,
+                                        right: cap_w as f32,
+                                        bottom: cap_h as f32,
+                                    };
+                                    self.dc.DrawBitmap(
+                                        &cap_bmp,
+                                        Some(&down_rc),
+                                        1.0,
+                                        D2D1_INTERPOLATION_MODE_LINEAR,
+                                        Some(&cap_src_rc),
+                                        None,
+                                    );
+                                    self.flush_dc();
+
+                                    // Pass B: Bake blur + vibrancy + mirror + horizontal opacity
+                                    // mask ONCE at tiny `down_w × down_h` resolution (~32–160 KB)
+                                    // so compositing onto the main window uses 0 full-res PushLayer!
+                                    blur.SetInput(0, &down_bmp, true);
+                                    let border_mode = D2D1_BORDER_MODE_HARD.0 as u32;
+                                    let _ = blur.SetValue(
+                                        D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                                        D2D1_PROPERTY_TYPE_FLOAT,
+                                        &sigma_down.to_le_bytes(),
+                                    );
+                                    let _ = blur.SetValue(
+                                        D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
+                                        D2D1_PROPERTY_TYPE_UINT32,
+                                        &blur_opt.to_le_bytes(),
+                                    );
+                                    let _ = blur.SetValue(
+                                        D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                                        D2D1_PROPERTY_TYPE_UINT32,
+                                        &border_mode.to_le_bytes(),
+                                    );
+                                    let reflect_img: Option<ID2D1Image> =
+                                        if let Ok(blur_out) = blur.GetOutput() {
+                                            if let Some(ref vib) =
+                                                self.sidebar_reflect_vibrancy_effect
+                                            {
+                                                let (sat, contrast) =
+                                                    if is_light { (1.26, 1.00) } else { (1.38, 1.06) };
+                                                let vmat = mat5x4_bytes(
+                                                    Self::build_glass_vibrancy_matrix(
+                                                        sat, contrast, 0.0,
+                                                    ),
+                                                );
+                                                vib.SetInput(0, &blur_out, true);
+                                                let _ = vib.SetValue(
+                                                    D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
+                                                    D2D1_PROPERTY_TYPE_BLOB,
+                                                    &vmat,
+                                                );
+                                                vib.GetOutput().ok().or(Some(blur_out))
+                                            } else {
+                                                Some(blur_out)
+                                            }
+                                        } else {
+                                            None
+                                        };
+
+                                    if let Some(reflect_img) = reflect_img {
+                                        let dw_f = down_w as f32;
+                                        let dh_f = down_h as f32;
+                                        let peak_alpha = if is_light { 0.30f32 } else { 0.44f32 };
+                                        self.dc.SetTarget(&baked_bmp);
+                                        self.dc.SetDpi(96.0, 96.0);
+                                        self.dc.SetTransform(&Matrix3x2::identity());
+                                        let clear_zero = D2D1_COLOR_F {
+                                            r: 0.0,
+                                            g: 0.0,
+                                            b: 0.0,
+                                            a: 0.0,
+                                        };
+                                        self.dc.Clear(Some(&clear_zero));
+
+                                        mask_brush.SetStartPoint(pt2(0.0, 0.0));
+                                        mask_brush.SetEndPoint(pt2(dw_f, 0.0));
+                                        mask_brush.SetOpacity(1.0);
+                                        let layer_params = D2D1_LAYER_PARAMETERS1 {
+                                            contentBounds: down_rc,
+                                            geometricMask: std::mem::ManuallyDrop::new(None),
+                                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                            maskTransform: Matrix3x2::identity(),
+                                            opacity: peak_alpha,
+                                            opacityBrush: std::mem::ManuallyDrop::new(Some(
+                                                mask_brush.cast().unwrap(),
+                                            )),
+                                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                                        };
+                                        self.dc.PushLayer(&layer_params, None);
+                                        let u0 = (dw_f * 0.20).min(dw_f - 1.5).max(0.5);
+                                        let u1 = (dw_f - 0.5).max(u0 + 0.5);
+                                        let v0 = 0.5f32.min(dh_f * 0.1);
+                                        let v1 = (dh_f - 0.5).max(v0 + 0.5);
+                                        let src_w = (u1 - u0).max(0.5);
+                                        let src_h = (v1 - v0).max(0.5);
+                                        let src_rc = D2D_RECT_F {
+                                            left: u0,
+                                            top: v0,
+                                            right: u1,
+                                            bottom: v1,
+                                        };
+                                        let mirror_xf = Matrix3x2 {
+                                            M11: -(dw_f / src_w),
+                                            M12: 0.0,
+                                            M21: 0.0,
+                                            M22: dh_f / src_h,
+                                            M31: dw_f,
+                                            M32: 0.0,
+                                        };
+                                        self.dc.SetTransform(&mirror_xf);
+                                        self.dc.DrawImage(
+                                            &reflect_img,
+                                            Some(&pt2(0.0, 0.0)),
+                                            Some(&src_rc),
+                                            D2D1_INTERPOLATION_MODE_LINEAR,
+                                            D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                                        );
+                                        self.dc.SetTransform(&Matrix3x2::identity());
+                                        self.dc.PopLayer();
+                                        let _ = std::mem::ManuallyDrop::into_inner(
+                                            layer_params.geometricMask,
+                                        );
+                                        let _ = std::mem::ManuallyDrop::into_inner(
+                                            layer_params.opacityBrush,
+                                        );
+                                        self.flush_dc();
+                                        self.sidebar_reflect_baked_key = desired_cache_key;
+                                        self.bump_stat(|st| st.sidebar_reflect_captures += 1);
+                                        reflection_ready = true;
+                                    }
+
+                                    self.dc.SetTarget(&active_tgt);
+                                    let main_dpi = 96.0 * s;
+                                    self.dc.SetDpi(main_dpi, main_dpi);
+                                    self.dc.SetTransform(&saved_xf);
+                                    self.resume_dirty_clip();
+                                }
                             }
                         }
                     }
@@ -3616,128 +3827,49 @@ impl D2DRenderer {
             );
         }
 
-        // 3. Run cached GaussianBlur (`BORDER_MODE_HARD`) + vibrancy and composite the blurred
-        //    right strip HORIZONTALLY MIRRORED through a smooth left-to-right opacity gradient!
+        // 3. Composite pre-baked mirrored+masked reflection onto `sb_rect` (0 full-res PushLayer
+        //    when docked; single squircle geometric mask only when `is_floating_card`).
         if reflection_ready {
-            if let (Some(down_bmp), Some(blur), Some(mask_brush)) = (
-                self.sidebar_reflect_down_bmp.clone(),
-                self.sidebar_reflect_blur_effect.clone(),
-                self.sidebar_reflect_mask_brush.clone(),
-            ) {
+            if let Some(baked_bmp) = self.sidebar_reflect_baked_bmp.clone() {
                 unsafe {
-                    blur.SetInput(0, &down_bmp, true);
-                    let border_mode = D2D1_BORDER_MODE_HARD.0 as u32;
-                    let _ = blur.SetValue(
-                        D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
-                        D2D1_PROPERTY_TYPE_FLOAT,
-                        &sigma_down.to_le_bytes(),
-                    );
-                    let _ = blur.SetValue(
-                        D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                        D2D1_PROPERTY_TYPE_UINT32,
-                        &blur_opt.to_le_bytes(),
-                    );
-                    let _ = blur.SetValue(
-                        D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                        D2D1_PROPERTY_TYPE_UINT32,
-                        &border_mode.to_le_bytes(),
-                    );
-                    let reflect_img: Option<ID2D1Image> = if let Ok(blur_out) = blur.GetOutput() {
-                        if let Some(ref vib) = self.sidebar_reflect_vibrancy_effect {
-                            let (sat, contrast) = if is_light { (1.26, 1.00) } else { (1.38, 1.06) };
-                            let vmat = mat5x4_bytes(Self::build_glass_vibrancy_matrix(sat, contrast, 0.0));
-                            vib.SetInput(0, &blur_out, true);
-                            let _ = vib.SetValue(
-                                D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
-                                D2D1_PROPERTY_TYPE_BLOB,
-                                &vmat,
+                    let dst_rc = to_d2d_rect(sb_rect);
+                    if rad > 0.25 {
+                        if let Some((unit_geom, qw, qh)) =
+                            self.get_or_create_unit_squircle_geometry(sb_rect.w, sb_rect.h, rad)
+                        {
+                            let geo_mask = unit_geom.cast::<ID2D1Geometry>().ok();
+                            let mask_xf = squircle::unit_squircle_to_rect_matrix(sb_rect, qw, qh);
+                            let layer_params = D2D1_LAYER_PARAMETERS1 {
+                                contentBounds: dst_rc,
+                                geometricMask: std::mem::ManuallyDrop::new(geo_mask),
+                                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                maskTransform: mask_xf,
+                                opacity: 1.0,
+                                opacityBrush: std::mem::ManuallyDrop::new(None),
+                                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                            };
+                            self.dc.PushLayer(&layer_params, None);
+                            self.dc.DrawBitmap(
+                                &baked_bmp,
+                                Some(&dst_rc),
+                                1.0,
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                None,
+                                None,
                             );
-                            vib.GetOutput().ok().or(Some(blur_out))
-                        } else {
-                            Some(blur_out)
+                            self.dc.PopLayer();
+                            let _ = std::mem::ManuallyDrop::into_inner(layer_params.geometricMask);
+                            let _ = std::mem::ManuallyDrop::into_inner(layer_params.opacityBrush);
                         }
                     } else {
-                        None
-                    };
-
-                    if let Some(reflect_img) = reflect_img {
-                        let peak_alpha = if is_light { 0.30f32 } else { 0.44f32 };
-                        mask_brush.SetStartPoint(pt2(sb_rect.x, sb_rect.y));
-                        mask_brush.SetEndPoint(pt2(sb_rect.right(), sb_rect.y));
-                        mask_brush.SetOpacity(1.0);
-
-                        let (geo_mask, mask_xf): (Option<ID2D1Geometry>, Matrix3x2) =
-                            if rad > 0.25 {
-                                if let Some((unit_geom, qw, qh)) =
-                                    self.get_or_create_unit_squircle_geometry(sb_rect.w, sb_rect.h, rad)
-                                {
-                                    (
-                                        unit_geom.cast::<ID2D1Geometry>().ok(),
-                                        squircle::unit_squircle_to_rect_matrix(sb_rect, qw, qh),
-                                    )
-                                } else {
-                                    (None, Matrix3x2::identity())
-                                }
-                            } else {
-                                (None, Matrix3x2::identity())
-                            };
-
-                        let layer_params = D2D1_LAYER_PARAMETERS1 {
-                            contentBounds: to_d2d_rect(sb_rect),
-                            geometricMask: std::mem::ManuallyDrop::new(geo_mask),
-                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                            maskTransform: mask_xf,
-                            opacity: peak_alpha,
-                            opacityBrush: std::mem::ManuallyDrop::new(Some(
-                                mask_brush.cast().unwrap(),
-                            )),
-                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                        };
-
-                        let mut saved_xf = Matrix3x2::identity();
-                        self.dc.GetTransform(&mut saved_xf);
-                        self.dc.PushLayer(&layer_params, None);
-
-                        // Sample from `u0` (~20% across strip, clearing standard 32 DIP gutter so
-                        // bright adjacent cards bloom right at `sb_rect.right()`) to `u1`, mirrored
-                        // horizontally so nearest right-hand color sits right along `sb_rect.right()`
-                        // and bleeds smoothly leftward into the frosted glass.
-                        let dw_f = down_w as f32;
-                        let dh_f = down_h as f32;
-                        let u0 = (dw_f * 0.20).min(dw_f - 1.5).max(0.5);
-                        let u1 = (dw_f - 0.5).max(u0 + 0.5);
-                        let v0 = 0.5f32.min(dh_f * 0.1);
-                        let v1 = (dh_f - 0.5).max(v0 + 0.5);
-                        let src_w = (u1 - u0).max(0.5);
-                        let src_h = (v1 - v0).max(0.5);
-                        let src_rc = D2D_RECT_F {
-                            left: u0,
-                            top: v0,
-                            right: u1,
-                            bottom: v1,
-                        };
-                        let mirror_xf = Matrix3x2 {
-                            M11: -(sb_rect.w / src_w),
-                            M12: 0.0,
-                            M21: 0.0,
-                            M22: sb_rect.h / src_h,
-                            M31: sb_rect.right(),
-                            M32: sb_rect.y,
-                        };
-                        let combined_xf = mat3x2_mul(&mirror_xf, &saved_xf);
-                        self.dc.SetTransform(&combined_xf);
-                        self.dc.DrawImage(
-                            &reflect_img,
-                            Some(&pt2(0.0, 0.0)),
-                            Some(&src_rc),
+                        self.dc.DrawBitmap(
+                            &baked_bmp,
+                            Some(&dst_rc),
+                            1.0,
                             D2D1_INTERPOLATION_MODE_LINEAR,
-                            D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                            None,
+                            None,
                         );
-                        self.dc.SetTransform(&saved_xf);
-                        self.dc.PopLayer();
-
-                        let _ = std::mem::ManuallyDrop::into_inner(layer_params.geometricMask);
-                        let _ = std::mem::ManuallyDrop::into_inner(layer_params.opacityBrush);
                     }
                 }
             }

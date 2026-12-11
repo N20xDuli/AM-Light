@@ -180,9 +180,9 @@ struct CachedSnapshot {
     bundle: LocalHomeBundle,
     records: Vec<TrackRecord>,
     local_playlists: HashMap<String, PlaylistRecord>,
-    album_tracks: HashMap<String, (LocalCard, Vec<AgentTrackInput>)>,
-    artist_tracks: HashMap<String, (LocalCard, Vec<AgentTrackInput>, Vec<LocalCard>)>,
-    folder_tracks: HashMap<String, (LocalCard, Vec<AgentTrackInput>)>,
+    album_tracks: HashMap<String, (LocalCard, Vec<usize>)>,
+    artist_tracks: HashMap<String, (LocalCard, Vec<usize>, Vec<LocalCard>)>,
+    folder_tracks: HashMap<String, (LocalCard, Vec<usize>)>,
     subsonic_albums_by_id: HashMap<String, LocalCard>,
     subsonic_artists_by_id: HashMap<String, LocalCard>,
     subsonic_playlists_by_id: HashMap<String, LocalCard>,
@@ -220,7 +220,9 @@ static LOCAL_TRACK_PATHS: Lazy<RwLock<HashMap<String, PathBuf>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 static TRACK_RECORDS_BY_ID: Lazy<RwLock<HashMap<String, TrackRecord>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
-static LAST_SNAPSHOT: Lazy<RwLock<Option<CachedSnapshot>>> = Lazy::new(|| RwLock::new(None));
+static LAST_SNAPSHOT: Lazy<RwLock<Option<Arc<CachedSnapshot>>>> = Lazy::new(|| RwLock::new(None));
+static SNAPSHOT_SCAN_LOCK: Lazy<tokio::sync::Mutex<()>> =
+    Lazy::new(|| tokio::sync::Mutex::new(()));
 
 pub(crate) fn is_test_sandbox() -> bool {
     if cfg!(test) {

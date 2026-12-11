@@ -316,6 +316,7 @@ impl AppUi {
             devices: Vec::new(),
             binaural: BinauralStatus::default(),
             am_exclusive_status: crate::am_exclusive::status_snapshot(),
+            last_am_exclusive_rev: crate::am_exclusive::state_rev(),
             show_advanced_spatial: false, // Strictly hidden by default!
             shuffle_on: false,
             repeat_on: false,
@@ -814,6 +815,7 @@ impl AppUi {
             self.settings.am_exclusive_allow_resampling,
         );
         self.am_exclusive_status = crate::am_exclusive::status_snapshot();
+        self.last_am_exclusive_rev = crate::am_exclusive::state_rev();
     }
 
     pub fn am_exclusive_status_summary(&self) -> (String, Color) {
