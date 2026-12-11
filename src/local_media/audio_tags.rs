@@ -2001,12 +2001,15 @@ pub(super) fn parse_aiff_reader<R: Read + Seek>(reader: &mut R, file_size: u64) 
 }
 
 pub(super) fn parse_audio_file_metadata(path: &Path, ext: &str, file_size: u64) -> ParsedAudioMeta {
-    let Ok(mut file) = fs::File::open(path) else {
+    let Ok(raw_file) = fs::File::open(path) else {
         return ParsedAudioMeta {
             codec: codec_from_ext(ext),
             ..Default::default()
         };
     };
+    // 64 KiB read buffer collapses hundreds of tiny header/atom/frame `ReadFile` syscalls per
+    // audio file into 1-2 sequential kernel reads during library scans.
+    let mut file = std::io::BufReader::with_capacity(64 * 1024, raw_file);
     match ext {
         "mp3" => parse_mp3_reader(&mut file, file_size),
         "flac" => parse_flac_reader(&mut file, file_size),

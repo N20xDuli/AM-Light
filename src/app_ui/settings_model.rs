@@ -904,7 +904,11 @@ impl AppSettings {
         crate::paths::settings_v2_paths(true)
     }
 
-    pub(in crate::app_ui) fn write_file_atomically(path: &PathBuf, content: &str) {
+    pub(in crate::app_ui) fn write_file_atomically_ex(
+        path: &PathBuf,
+        content: &str,
+        durable_sync: bool,
+    ) {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -916,7 +920,9 @@ impl AppSettings {
             use std::io::Write;
             let mut f = fs::File::create(&tmp_path)?;
             f.write_all(content.as_bytes())?;
-            f.sync_all()?;
+            if durable_sync {
+                f.sync_all()?;
+            }
             Ok(())
         })();
         if wrote_tmp.is_ok() {
@@ -1030,8 +1036,10 @@ impl AppSettings {
 
     pub fn save_to_paths(&self, paths: &[PathBuf]) {
         if let Ok(txt) = serde_json::to_string_pretty(self) {
-            for p in paths {
-                Self::write_file_atomically(p, &txt);
+            for (idx, p) in paths.iter().enumerate() {
+                // Only `sync_all()` the primary settings file; secondary mirror stays atomic
+                // (tmp + rename) without stalling the save path on a second NTFS flush.
+                Self::write_file_atomically_ex(p, &txt, idx == 0);
             }
         }
     }

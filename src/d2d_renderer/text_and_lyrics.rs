@@ -838,111 +838,138 @@ impl D2DRenderer {
             MARQUEE_EDGE_FADE_DIP,
         );
 
+        let color_key: u32 = ((color.r.clamp(0.0, 1.0) * 255.0).round() as u32)
+            | (((color.g.clamp(0.0, 1.0) * 255.0).round() as u32) << 8)
+            | (((color.b.clamp(0.0, 1.0) * 255.0).round() as u32) << 16)
+            | (((color.a.clamp(0.0, 1.0) * 255.0).round() as u32) << 24);
         let mask_key = (
             (rect.x * 2.0).round() as i32,
             (rect.y * 2.0).round() as i32,
             (rect.w * 2.0).round() as i32,
             (left_fade * 2.0).round() as i32,
             (right_fade * 2.0).round() as i32,
+            color_key,
+            on_live_glass,
         );
 
-        let pushed_layer = unsafe {
-            if self.marquee_mask_key != Some(mask_key) || self.marquee_mask_brush.is_none() {
-                let lf = (left_fade / rect.w).clamp(0.0, 0.42);
-                let rf = (right_fade / rect.w).clamp(0.0, 0.42);
-                let p1 = lf.max(0.001);
-                let p2 = (1.0 - rf).clamp(p1 + 0.01, 0.999);
-                let stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: if lf > 0.002 { 0.0 } else { 1.0 },
-                        },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: p1,
-                        color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: p2,
-                        color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: if rf > 0.002 { 0.0 } else { 1.0 },
-                        },
-                    },
-                ];
-                if let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
-                    &self.dc,
-                    &stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                ) {
-                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: pt2(rect.x, rect.y),
-                        endPoint: pt2(rect.right(), rect.y),
-                    };
-                    if let Ok(mb) = self.dc.CreateLinearGradientBrush(&props, None, &coll) {
-                        self.marquee_mask_brush = Some(mb);
-                        self.marquee_mask_key = Some(mask_key);
-                    }
-                }
-            }
-            if let Some(ref mask_brush) = self.marquee_mask_brush {
-                let layer_params = D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: to_d2d_rect(rect),
-                    geometricMask: std::mem::ManuallyDrop::new(None),
-                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: Matrix3x2::identity(),
-                    opacity: 1.0,
-                    opacityBrush: std::mem::ManuallyDrop::new(Some(mask_brush.cast().unwrap())),
-                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                };
-                self.dc.PushLayer(&layer_params, None);
-                let _ = std::mem::ManuallyDrop::into_inner(layer_params.opacityBrush);
-                true
-            } else {
-                self.push_clip(rect);
-                false
-            }
-        };
-
+        // Zero-`PushLayer` horizontal edge-fade marquee: hardware axis-aligned clip + cached
+        // foreground horizontal linear-gradient brush (0 offscreen GPU layer allocs per frame!).
         let loop_span = text_w + MARQUEE_DEFAULT_GAP_DIP;
         let x1 = rect.x - offset;
         let x2 = x1 + loop_span;
         let opts = D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+        self.push_clip(rect);
         unsafe {
-            if on_live_glass {
-                let sh_brush = self.brush(Color::rgba(0, 0, 0, 0.42 * color.a));
-                self.dc
-                    .DrawTextLayout(pt2(x1, rect.y + 1.0), &layout, sh_brush, opts);
-                if x2 < rect.right() + 2.0 {
-                    self.dc
-                        .DrawTextLayout(pt2(x2, rect.y + 1.0), &layout, sh_brush, opts);
+            if self.marquee_mask_key != Some(mask_key)
+                || self.marquee_mask_brush.is_none()
+                || (on_live_glass && self.marquee_shadow_brush.is_none())
+            {
+                let lf = (left_fade / rect.w).clamp(0.0, 0.42);
+                let rf = (right_fade / rect.w).clamp(0.0, 0.42);
+                let p1 = lf.max(0.001);
+                let p2 = (1.0 - rf).clamp(p1 + 0.01, 0.999);
+                let a_left = if lf > 0.002 { 0.0 } else { 1.0 };
+                let a_right = if rf > 0.002 { 0.0 } else { 1.0 };
+                let make_grad = |c: Color| -> Option<ID2D1LinearGradientBrush> {
+                    let stops = [
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: D2D1_COLOR_F {
+                                r: c.r,
+                                g: c.g,
+                                b: c.b,
+                                a: c.a * a_left,
+                            },
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: p1,
+                            color: D2D1_COLOR_F {
+                                r: c.r,
+                                g: c.g,
+                                b: c.b,
+                                a: c.a,
+                            },
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: p2,
+                            color: D2D1_COLOR_F {
+                                r: c.r,
+                                g: c.g,
+                                b: c.b,
+                                a: c.a,
+                            },
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: D2D1_COLOR_F {
+                                r: c.r,
+                                g: c.g,
+                                b: c.b,
+                                a: c.a * a_right,
+                            },
+                        },
+                    ];
+                    let coll = ID2D1RenderTarget::CreateGradientStopCollection(
+                        &self.dc,
+                        &stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    )
+                    .ok()?;
+                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: pt2(rect.x, rect.y),
+                        endPoint: pt2(rect.right(), rect.y),
+                    };
+                    self.dc.CreateLinearGradientBrush(&props, None, &coll).ok()
+                };
+                self.marquee_mask_brush = make_grad(color);
+                self.marquee_shadow_brush = if on_live_glass {
+                    make_grad(Color::rgba(0, 0, 0, 0.42 * color.a))
+                } else {
+                    None
+                };
+                if self.marquee_mask_brush.is_some() {
+                    self.marquee_mask_key = Some(mask_key);
+                } else {
+                    self.marquee_mask_key = None;
                 }
             }
-            let brush = self.brush(color);
-            self.dc
-                .DrawTextLayout(pt2(x1, rect.y), &layout, brush, opts);
-            if x2 < rect.right() + 2.0 {
+            if on_live_glass {
+                if let Some(ref sh_grad) = self.marquee_shadow_brush {
+                    self.dc
+                        .DrawTextLayout(pt2(x1, rect.y + 1.0), &layout, sh_grad, opts);
+                    if x2 < rect.right() + 2.0 {
+                        self.dc
+                            .DrawTextLayout(pt2(x2, rect.y + 1.0), &layout, sh_grad, opts);
+                    }
+                } else {
+                    let sh_brush = self.brush(Color::rgba(0, 0, 0, 0.42 * color.a));
+                    self.dc
+                        .DrawTextLayout(pt2(x1, rect.y + 1.0), &layout, sh_brush, opts);
+                    if x2 < rect.right() + 2.0 {
+                        self.dc
+                            .DrawTextLayout(pt2(x2, rect.y + 1.0), &layout, sh_brush, opts);
+                    }
+                }
+            }
+            if let Some(ref fg_grad) = self.marquee_mask_brush {
                 self.dc
-                    .DrawTextLayout(pt2(x2, rect.y), &layout, brush, opts);
+                    .DrawTextLayout(pt2(x1, rect.y), &layout, fg_grad, opts);
+                if x2 < rect.right() + 2.0 {
+                    self.dc
+                        .DrawTextLayout(pt2(x2, rect.y), &layout, fg_grad, opts);
+                }
+            } else {
+                let brush = self.brush(color);
+                self.dc
+                    .DrawTextLayout(pt2(x1, rect.y), &layout, brush, opts);
+                if x2 < rect.right() + 2.0 {
+                    self.dc
+                        .DrawTextLayout(pt2(x2, rect.y), &layout, brush, opts);
+                }
             }
         }
-
-        if pushed_layer {
-            self.pop_layer();
-        } else {
-            self.pop_clip();
-        }
+        self.pop_clip();
         is_scrolling
     }
 

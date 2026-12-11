@@ -489,20 +489,33 @@ impl AppUi {
                         continue;
                     }
                     if info.logged_in {
-                        let vip_changed = self.settings.netease_uid != info.uid
+                        let identity_changed = self.settings.netease_uid != info.uid
                             || self.settings.netease_is_vip != info.is_vip;
+                        let settings_changed = identity_changed
+                            || self.settings.netease_nickname != info.nickname
+                            || self.settings.netease_vip_label != info.vip_label
+                            || self.settings.netease_vip_level != info.vip_level;
                         self.settings.netease_uid = info.uid;
                         self.settings.netease_nickname = info.nickname.clone();
                         self.settings.netease_vip_label = info.vip_label.clone();
                         self.settings.netease_vip_level = info.vip_level;
                         self.settings.netease_is_vip = info.is_vip;
-                        self.save_settings();
-                        if vip_changed {
+                        if settings_changed {
+                            self.save_settings();
+                        }
+                        if identity_changed {
                             self.search_cache.clear();
                         }
                         if self.settings.playback_backend == PlaybackBackend::NetEase {
-                            self.fetch_sidebar_playlists();
-                            self.fetch_home_charts();
+                            let missing_sidebar = self.sidebar_playlists.is_empty();
+                            let missing_home =
+                                self.home_shelves.is_empty() && self.home_sections.is_empty();
+                            if identity_changed || missing_sidebar {
+                                self.fetch_sidebar_playlists();
+                            }
+                            if identity_changed || missing_home {
+                                self.fetch_home_charts();
+                            }
                         }
                     }
                     self.netease_account = info;
@@ -565,11 +578,16 @@ impl AppUi {
                         continue;
                     }
                     let was_logged_in = self.qq_account.logged_in;
+                    let uin_changed = info.logged_in && self.settings.qq_uin != info.uin;
                     if info.logged_in {
+                        let settings_changed =
+                            uin_changed || self.settings.qq_nickname != info.nickname;
                         self.settings.qq_uin = info.uin.clone();
                         self.settings.qq_nickname = info.nickname.clone();
                         sync_backend_runtime_globals(&self.settings);
-                        self.save_settings();
+                        if settings_changed {
+                            self.save_settings();
+                        }
                     }
                     self.qq_account = info;
                     if self.qq_account.logged_in && !was_logged_in {
@@ -607,6 +625,7 @@ impl AppUi {
                         }
                     } else if self.qq_account.logged_in
                         && self.settings.playback_backend == PlaybackBackend::QQMusic
+                        && (uin_changed || self.sidebar_playlists.is_empty())
                     {
                         self.fetch_sidebar_playlists();
                     }
@@ -1163,12 +1182,24 @@ impl AppUi {
                         continue;
                     }
                     if info.logged_in {
+                        let uid_changed = self.settings.bili_uid != info.uid;
+                        let settings_changed =
+                            uid_changed || self.settings.bili_nickname != info.nickname;
                         self.settings.bili_uid = info.uid;
                         self.settings.bili_nickname = info.nickname.clone();
-                        self.save_settings();
+                        if settings_changed {
+                            self.save_settings();
+                        }
                         if self.settings.playback_backend == PlaybackBackend::Bilibili {
-                            self.fetch_sidebar_playlists();
-                            self.fetch_home_charts();
+                            let missing_sidebar = self.sidebar_playlists.is_empty();
+                            let missing_home =
+                                self.home_shelves.is_empty() && self.home_sections.is_empty();
+                            if uid_changed || missing_sidebar {
+                                self.fetch_sidebar_playlists();
+                            }
+                            if uid_changed || missing_home {
+                                self.fetch_home_charts();
+                            }
                         }
                     }
                     self.bili_account = info;
@@ -1314,6 +1345,10 @@ impl AppUi {
                         } else {
                             spotify_api::cached_account_user_id().unwrap_or_default()
                         };
+                        let identity_changed = self.settings.spotify_user_id != resolved_uid
+                            || self.settings.spotify_is_premium != info.is_premium;
+                        let mut settings_changed = identity_changed
+                            || self.settings.spotify_display_name != info.display_name;
                         self.settings.spotify_user_id = resolved_uid;
                         self.settings.spotify_display_name = info.display_name.clone();
                         self.settings.spotify_is_premium = info.is_premium;
@@ -1323,12 +1358,22 @@ impl AppUi {
                         {
                             self.settings.spotify_token.clear();
                             sync_backend_runtime_globals(&self.settings);
+                            settings_changed = true;
                         }
-                        self.save_settings();
+                        if settings_changed {
+                            self.save_settings();
+                        }
                         if self.settings.playback_backend == PlaybackBackend::Spotify {
-                            self.fetch_sidebar_playlists();
-                            self.fetch_home_charts();
-                            self.fetch_radio_mixes();
+                            let missing_sidebar = self.sidebar_playlists.is_empty();
+                            let missing_home =
+                                self.home_shelves.is_empty() && self.home_sections.is_empty();
+                            if identity_changed || missing_sidebar {
+                                self.fetch_sidebar_playlists();
+                            }
+                            if identity_changed || missing_home {
+                                self.fetch_home_charts();
+                                self.fetch_radio_mixes();
+                            }
                         }
                     }
                     self.spotify_account = Some(info);

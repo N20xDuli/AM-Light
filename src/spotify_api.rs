@@ -41,7 +41,7 @@ const SAVED_MAX_TRACKS: usize = 200;
 const MAX_ALBUM_PAGES: usize = 40;
 const HASH_REFRESH_COOLDOWN_SECS: u64 = 600;
 const HASH_REFRESH_FAILURE_BACKOFF_SECS: u64 = 15;
-const MAX_WEBPACK_CHUNK_FETCHES: usize = 160;
+const MAX_WEBPACK_CHUNK_FETCHES: usize = 48;
 
 fn next_paginated_cursor(
     tracks_len: usize,
@@ -443,7 +443,10 @@ pub fn extract_webpack_chunk_urls(main_js: &str, main_js_url: &str) -> Vec<Strin
     urls
 }
 
-async fn scrape_pathfinder_ops(needed: &HashSet<String>) -> Option<HashMap<String, String>> {
+async fn scrape_pathfinder_ops(
+    needed: &HashSet<String>,
+    priority_op: Option<&str>,
+) -> Option<HashMap<String, String>> {
     let page_resp = SP_HTTP.get(auth::SPOTIFY_WEB_ORIGIN).send().await.ok()?;
     if page_resp.status().as_u16() != 200 {
         return None;
@@ -470,42 +473,83 @@ async fn scrape_pathfinder_ops(needed: &HashSet<String>) -> Option<HashMap<Strin
         extract_ops_from_js(&main_text, &mut f);
     }
 
-    let missing_any = |map: &HashMap<String, String>| -> bool {
-        needed.iter().any(|k| !map.contains_key(k))
+    let is_satisfied = |map: &HashMap<String, String>| -> bool {
+        if let Some(op) = priority_op.filter(|s| !s.is_empty()) {
+            if map.contains_key(op) {
+                return true;
+            }
+        }
+        needed.iter().all(|k| map.contains_key(k))
     };
 
     let still_missing = found
         .lock()
-        .map(|f| missing_any(&f))
+        .map(|f| !is_satisfied(&f))
         .unwrap_or(false);
 
     if still_missing {
-        let chunks = extract_webpack_chunk_urls(&main_text, main_url.as_str());
-        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut chunks = extract_webpack_chunk_urls(&main_text, main_url.as_str());
+        // Scan Spotify route/xpui bundles before anonymous numeric vendor chunks so the needed
+        // persisted-query hash resolves in the first few requests.
+        chunks.sort_by_key(|u| {
+            let low = u.to_ascii_lowercase();
+            if low.contains("xpui-routes") || low.contains("web-player") {
+                0u8
+            } else if low.contains("xpui") {
+                1u8
+            } else {
+                2u8
+            }
+        });
+        let sem = Arc::new(tokio::sync::Semaphore::new(6));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut handles = Vec::new();
         for chunk_url in chunks.into_iter().take(MAX_WEBPACK_CHUNK_FETCHES) {
-            if found.lock().map(|f| !missing_any(&f)).unwrap_or(false) {
+            if done.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
             let Ok(permit) = sem.clone().acquire_owned().await else {
                 break;
             };
+            if done.load(std::sync::atomic::Ordering::Acquire) {
+                drop(permit);
+                break;
+            }
             let found_c = found.clone();
+            let done_c = done.clone();
+            let prio_owned = priority_op.map(str::to_string);
+            let needed_c = needed.clone();
             handles.push(tokio::spawn(async move {
                 let _p = permit;
+                if done_c.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
                 if let Ok(resp) = SP_HTTP.get(&chunk_url).send().await {
                     if resp.status().as_u16() == 200 {
                         if let Ok(js) = resp.text().await {
                             if let Ok(mut f) = found_c.lock() {
                                 extract_ops_from_js(&js, &mut f);
+                                let satisfied = prio_owned
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .is_some_and(|op| f.contains_key(op))
+                                    || needed_c.iter().all(|k| f.contains_key(k));
+                                if satisfied {
+                                    done_c.store(true, std::sync::atomic::Ordering::Release);
+                                }
                             }
                         }
                     }
                 }
             }));
         }
+        // Abort any trailing in-flight chunk fetches as soon as the priority op is satisfied!
         for h in handles {
-            let _ = h.await;
+            if done.load(std::sync::atomic::Ordering::Acquire) {
+                h.abort();
+            } else {
+                let _ = h.await;
+            }
         }
     }
 
@@ -533,7 +577,7 @@ async fn refresh_persisted_hashes(stale_op: &str, stale_hash: &str) -> bool {
         .map(|g| g.hashes.keys().cloned().collect())
         .unwrap_or_default();
 
-    let scraped = scrape_pathfinder_ops(&needed).await;
+    let scraped = scrape_pathfinder_ops(&needed, Some(stale_op)).await;
     let mut updated = false;
     if let Ok(mut reg) = OPS_REGISTRY.write() {
         match scraped {

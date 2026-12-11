@@ -494,8 +494,9 @@ pub struct D2DRenderer {
     mesh_aurora_bake_seq: u64,
     fade_mask_key: Option<(i32, i32, i32, i32, i32, i32)>,
     fade_mask_brush: Option<ID2D1LinearGradientBrush>,
-    marquee_mask_key: Option<(i32, i32, i32, i32, i32)>,
+    marquee_mask_key: Option<(i32, i32, i32, i32, i32, u32, bool)>,
     marquee_mask_brush: Option<ID2D1LinearGradientBrush>,
+    marquee_shadow_brush: Option<ID2D1LinearGradientBrush>,
     // Cached GPU resources for frosted sidebar ambient right-content reflection (zero per-frame allocs!)
     sidebar_reflect_blur_effect: Option<ID2D1Effect>,
     sidebar_reflect_vibrancy_effect: Option<ID2D1Effect>,
@@ -851,6 +852,7 @@ impl Drop for D2DRenderer {
         self.marquee_layout_cache.clear();
         self.text_width_cache.clear();
         self.marquee_mask_brush = None;
+        self.marquee_shadow_brush = None;
         self.sidebar_reflect_mask_brush = None;
         self.sidebar_reflect_cap_bmp = None;
         self.sidebar_reflect_down_bmp = None;

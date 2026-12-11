@@ -1227,6 +1227,7 @@ impl D2DRenderer {
                 fade_mask_brush: None,
                 marquee_mask_key: None,
                 marquee_mask_brush: None,
+                marquee_shadow_brush: None,
                 sidebar_reflect_blur_effect,
                 sidebar_reflect_vibrancy_effect,
                 sidebar_reflect_mask_brush,
@@ -2024,6 +2025,7 @@ impl D2DRenderer {
             self.fade_mask_brush = None;
             self.marquee_mask_key = None;
             self.marquee_mask_brush = None;
+            self.marquee_shadow_brush = None;
             self.glass_capture_bmp = None;
             self.glass_cap_w = 0;
             self.glass_cap_h = 0;
@@ -2320,10 +2322,16 @@ impl D2DRenderer {
         false
     }
 
-    /// Unconditionally detaches DirectComposition transform & opacity effect from the root visual
-    /// (`SetTransform(None)` + `SetEffect(None)` + `Commit()`) so steady-state DWM uses direct flip /
-    /// MPO with zero overhead and zero visual artifacts.
+    /// Detaches DirectComposition transform & opacity effect from the root visual when active
+    /// (`SetTransform(None)` + `SetEffect(None)` + `Commit()`) so steady-state DWM uses direct
+    /// flip / MPO with zero redundant DComp `Commit()` IPCs on idle frames.
     pub fn clear_window_transition_dcomp(&mut self) {
+        if !self.dcomp_window_fx_attached
+            && !self.dcomp_window_opacity_attached
+            && !self.needs_dcomp_commit
+        {
+            return;
+        }
         if let (Some(ref vis), Some(ref dcomp)) = (&self.dcomp_visual, &self.dcomp_device) {
             unsafe {
                 let _ = vis.SetTransform(None::<&IDCompositionTransform>);

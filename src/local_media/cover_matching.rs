@@ -1556,30 +1556,59 @@ pub(super) fn update_runtime_caches_with_matched_covers(
     }
 
     let mut expanded: HashMap<String, String> = matched_by_track_id.clone();
+    let has_album_sibling_keys = matched_by_lookup_key
+        .keys()
+        .any(|k| k.starts_with("alb:"));
 
     if let Ok(mut records_guard) = TRACK_RECORDS_BY_ID.write() {
-        for (id, rec) in records_guard.iter_mut() {
-            if rec.track.artwork_url.is_some() {
-                continue;
+        // Fast O(K) direct update for explicit track IDs first
+        for (id, url) in matched_by_track_id {
+            if let Some(rec) = records_guard.get_mut(id) {
+                if rec.track.artwork_url.is_none() {
+                    rec.track.artwork_url = Some(url.clone());
+                }
             }
-            let found = matched_by_track_id.get(id).cloned().or_else(|| {
-                make_online_cover_lookup_key_ex(
+        }
+        // Only scan `TRACK_RECORDS_BY_ID` when an album-level sibling key (`alb:...`) can propagate
+        // to other coverless tracks from the same tagged album — skipping untagged/loose tracks
+        // with zero string allocations!
+        if has_album_sibling_keys {
+            for (id, rec) in records_guard.iter_mut() {
+                if rec.track.artwork_url.is_some()
+                    || !rec.album_from_tag
+                    || rec.track.album_name.trim().is_empty()
+                {
+                    continue;
+                }
+                if let Some(url) = make_online_cover_lookup_key_ex(
                     &rec.track.name,
                     &rec.track.artist_name,
                     &rec.track.album_name,
-                    rec.album_from_tag,
+                    true,
                 )
                 .and_then(|k| matched_by_lookup_key.get(&k).cloned())
-            });
-            if let Some(url) = found {
-                rec.track.artwork_url = Some(url.clone());
-                expanded.insert(id.clone(), url);
+                {
+                    rec.track.artwork_url = Some(url.clone());
+                    expanded.insert(id.clone(), url);
+                }
             }
         }
     }
 
     if let Ok(mut snap_guard) = LAST_SNAPSHOT.write() {
         if let Some(ref mut snap_arc) = *snap_guard {
+            let any_needs_update = snap_arc
+                .records
+                .iter()
+                .any(|r| r.track.artwork_url.is_none() && expanded.contains_key(&r.track.id))
+                || snap_arc.local_playlists.values().any(|pl| {
+                    pl.tracks
+                        .iter()
+                        .any(|t| t.artwork_url.is_none() && expanded.contains_key(&t.id))
+                });
+            if !any_needs_update {
+                return;
+            }
             let snap = Arc::make_mut(snap_arc);
             for rec in &mut snap.records {
                 if rec.track.artwork_url.is_none() {

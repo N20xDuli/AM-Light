@@ -23,9 +23,8 @@
 
 use crate::theme::{Color, RectF};
 use serde::{Deserialize, Serialize};
-use std::ffi::c_void;
-use windows::core::{Interface, HRESULT, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::core::Interface;
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
@@ -33,8 +32,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
 };
 use windows::Win32::Graphics::Direct3D::{
-    ID3DBlob, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-    D3D_SRV_DIMENSION_TEXTURE2D,
+    D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11Device1, ID3D11DeviceContext,
@@ -55,7 +53,6 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 /// User-selectable Liquid Glass optical preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -463,32 +460,6 @@ float softMax(float a, float b, float k) {
     return 0.5 * (a + b + sqrt((a - b) * (a - b) + k * k)) - k * 0.5;
 }
 
-float sdRoundBoxSoft(float2 p, float2 b, float r, float k) {
-    float minH = min(b.x, b.y);
-    float rc = clamp(r, 0.0, minH);
-    if (rc <= 0.25) {
-        float2 q0 = abs(p) - b;
-        return min(softMax(q0.x, q0.y, k), 0.0) + length(max(q0, 0.0));
-    }
-    float pRaw = SQUIRCLE_SHOULDER_MULT * rc;
-    float kSh = min(pRaw, minH);
-    float taper = (pRaw > minH) ? saturate((minH - rc) / max(pRaw - rc, 1e-5)) : 1.0;
-    float sEff = SQUIRCLE_SMOOTHING * taper;
-    if (sEff <= 0.002) {
-        float2 q = abs(p) - b + rc;
-        return min(softMax(q.x, q.y, k), 0.0) + length(max(q, 0.0)) - rc;
-    }
-    float rArc = rc * (1.0 - SQUIRCLE_ARC_FULLNESS * sEff);
-    float d45 = rArc * SQUIRCLE_ONE_MINUS_INV_SQRT2;
-    float n = SQUIRCLE_LN2 / (-log(max(1.0 - d45 / max(kSh, 1e-5), 1e-4)));
-    float2 q = abs(p) - b + kSh;
-    float2 o = max(q, 0.0);
-    float cornerDist = (o.x > 0.0 && o.y > 0.0)
-        ? (sdSquircleCorner(o, kSh, n) + kSh)
-        : max(o.x, o.y);
-    return min(softMax(q.x, q.y, k), 0.0) + cornerDist - kSh;
-}
-
 float shapeSdf(float2 pt) {
     float2 p = pt - uShapeGeom.xy;
     float2 hs = uShapeGeom.zw;
@@ -499,15 +470,78 @@ float shapeSdf(float2 pt) {
     return sdRoundBox(p, hs, min(uShapeParams.x, minH));
 }
 
-float shapeField(float2 pt) {
+// Analytical gradient of the soft-ridge continuous-curvature SDF (replaces 4 finite-difference
+// `shapeField` evaluations per pixel -> zero `pow`/`log` on flat body & edges, 1 `pow` in corners).
+float2 shapeFieldNormal(float2 pt, float dpr) {
     float2 p = pt - uShapeGeom.xy;
     float2 hs = uShapeGeom.zw;
     float minH = min(hs.x, hs.y);
     int kind = (int)(uShapeParams.y + 0.5);
-    if (kind == 2) return length(p) - minH;
+    if (kind == 2) {
+        return normalize(p + float2(0.0, -1e-5));
+    }
     float k = clamp(minH * 0.08, 1.5, 12.0);
     float r = (kind == 1) ? minH : min(uShapeParams.x, minH);
-    return sdRoundBoxSoft(p, hs, r, k);
+    float rc = clamp(r, 0.0, minH);
+    float eSmooth = max(1.35 * dpr, 1e-3);
+    float2 s = clamp(p / eSmooth, float2(-1.0, -1.0), float2(1.0, 1.0));
+    if (rc <= 0.25) {
+        float2 q0 = abs(p) - hs;
+        float2 o0 = max(q0, 0.0);
+        float sm0 = softMax(q0.x, q0.y, k);
+        float diff = q0.x - q0.y;
+        float invD = rsqrt(diff * diff + k * k);
+        float wInt = 1.0 - smoothstep(-eSmooth, eSmooth, sm0);
+        float2 gInt = float2(0.5 + 0.5 * diff * invD, 0.5 - 0.5 * diff * invD) * wInt;
+        float oLen = length(o0);
+        float2 gExt = (oLen > 1e-6) ? (o0 / oLen) : float2(0.0, 0.0);
+        return normalize((gInt + gExt) * s + float2(0.0, -1e-5));
+    }
+    float pRaw = SQUIRCLE_SHOULDER_MULT * rc;
+    float kSh = min(pRaw, minH);
+    float taper = (pRaw > minH) ? saturate((minH - rc) / max(pRaw - rc, 1e-5)) : 1.0;
+    float sEff = SQUIRCLE_SMOOTHING * taper;
+    if (sEff <= 0.002) {
+        float2 q = abs(p) - hs + rc;
+        float2 o = max(q, 0.0);
+        float sm = softMax(q.x, q.y, k);
+        float diff = q.x - q.y;
+        float invD = rsqrt(diff * diff + k * k);
+        float wInt = 1.0 - smoothstep(-eSmooth, eSmooth, sm);
+        float2 gInt = float2(0.5 + 0.5 * diff * invD, 0.5 - 0.5 * diff * invD) * wInt;
+        float oLen = length(o);
+        float2 gExt = (oLen > 1e-6) ? (o / oLen) : float2(0.0, 0.0);
+        return normalize((gInt + gExt) * s + float2(0.0, -1e-5));
+    }
+    float2 q = abs(p) - hs + kSh;
+    float2 o = max(q, 0.0);
+    float sm = softMax(q.x, q.y, k);
+    float2 gExt = float2(0.0, 0.0);
+    if (o.x > 0.0 && o.y > 0.0) {
+        float rArc = rc * (1.0 - SQUIRCLE_ARC_FULLNESS * sEff);
+        float d45 = rArc * SQUIRCLE_ONE_MINUS_INV_SQRT2;
+        float n = SQUIRCLE_LN2 / (-log(max(1.0 - d45 / max(kSh, 1e-5), 1e-4)));
+        float m = max(o.x, o.y);
+        float invM = 1.0 / max(m, 1e-6);
+        float2 t = max(o * invM, float2(1e-6, 1e-6));
+        gExt = float2(
+            (o.x >= o.y) ? 1.0 : pow(t.x, n - 1.0),
+            (o.y >= o.x) ? 1.0 : pow(t.y, n - 1.0)
+        );
+        gExt *= rsqrt(max(dot(gExt, gExt), 1e-12));
+    } else if (o.x > 0.0) {
+        gExt = float2(1.0, 0.0);
+    } else if (o.y > 0.0) {
+        gExt = float2(0.0, 1.0);
+    }
+    float wInt = 1.0 - smoothstep(-eSmooth, eSmooth, sm);
+    float2 gInt = float2(0.0, 0.0);
+    if (wInt > 1e-4) {
+        float diff = q.x - q.y;
+        float invD = rsqrt(diff * diff + k * k);
+        gInt = float2(0.5 + 0.5 * diff * invD, 0.5 - 0.5 * diff * invD) * wInt;
+    }
+    return normalize((gInt + gExt) * s + float2(0.0, -1e-5));
 }
 
 float2 opticalNormal(float2 pt, float2 sdfNormal) {
@@ -666,24 +700,28 @@ float4 main(PSIn i) : SV_Target {
     float baseLod = footprintLod(pt / res);
 
     // Exterior-only smooth Gaussian two-tier drop shadow windowed cleanly to 0 before tile edge
-    // (zero interior darkening, zero rectangular tile-box cutoff on bright Lyrics/aurora backgrounds!)
-    float shOffY = uShadow.z;
-    float shSpread = max(uShadow.w, 1.5);
-    float dsFar = max(shapeSdf(pt - float2(0.0, shOffY * 1.20)), 0.0);
-    float dsClose = max(shapeSdf(pt - float2(0.0, shOffY * 0.42)), 0.0);
-    float sigFar = shSpread * 0.92;
-    float sigClose = shSpread * 0.36;
-    float shFar = exp(-0.5 * (dsFar * dsFar) / (sigFar * sigFar)) * uShadow.y;
-    float shClose = exp(-0.5 * (dsClose * dsClose) / (sigClose * sigClose)) * uShadow.x;
-    float padLim = max(uExtra.w, shSpread * 2.4);
-    float tileWin = 1.0 - smoothstep(padLim * 0.58, padLim, max(d, 0.0));
-    float shadowA = clamp((shFar + shClose) * tileWin * smoothstep(-0.25, 0.95, d), 0.0, 0.62);
+    // (skip both extra `shapeSdf` + `exp()` evaluations on 100% of interior & shadowless pixels!)
+    float shadowA = 0.0;
+    [branch]
+    if (d > -0.25 && (uShadow.x > 0.001 || uShadow.y > 0.001)) {
+        float shOffY = uShadow.z;
+        float shSpread = max(uShadow.w, 1.5);
+        float dsFar = max(shapeSdf(pt - float2(0.0, shOffY * 1.20)), 0.0);
+        float dsClose = max(shapeSdf(pt - float2(0.0, shOffY * 0.42)), 0.0);
+        float sigFar = shSpread * 0.92;
+        float sigClose = shSpread * 0.36;
+        float shFar = exp(-0.5 * (dsFar * dsFar) / (sigFar * sigFar)) * uShadow.y;
+        float shClose = exp(-0.5 * (dsClose * dsClose) / (sigClose * sigClose)) * uShadow.x;
+        float padLim = max(uExtra.w, shSpread * 2.4);
+        float tileWin = 1.0 - smoothstep(padLim * 0.58, padLim, max(d, 0.0));
+        shadowA = clamp((shFar + shClose) * tileWin * smoothstep(-0.25, 0.95, d), 0.0, 0.62);
+    }
 
     float n0 = hash12(i.pos.xy + float2(17.0, 59.0));
     float n1 = hash12(i.pos.yx + float2(83.0, 11.0));
     float dither = (n0 - n1) * (0.85 / 255.0);
 
-    // Exterior shadow early-out BEFORE shapeField normals, pow(), opticalNormal, lensShift & chroma!
+    // Exterior shadow early-out BEFORE analytical normals, pow(), opticalNormal, lensShift & chroma!
     if (d > 2.2 * edgeAA) {
         float sa = (shadowA > 0.002) ? saturate(shadowA + dither * 0.65) : 0.0;
         return float4(0.0, 0.0, 0.0, sa);
@@ -695,10 +733,7 @@ float4 main(PSIn i) : SV_Target {
     // Cap effective optical rim radius on tall popovers/modals so large sheets keep a consistent,
     // Apple-authentic ~16-20 DIP curved glass bezel instead of stretching refraction across text.
     float effMinH = min(minH, 40.0 * dpr);
-    float e = 1.35 * dpr;
-    float gx = shapeField(pt + float2(e, 0.0)) - shapeField(pt - float2(e, 0.0));
-    float gy = shapeField(pt + float2(0.0, e)) - shapeField(pt - float2(0.0, e));
-    float2 nrm = normalize(float2(gx, gy) + float2(0.0, -1e-5));
+    float2 nrm = shapeFieldNormal(pt, dpr);
 
     float depth = clamp(-d / max(12.0 * dpr, effMinH * 0.62), 0.0, 1.0);
     float refractionSupport = max(12.0 * dpr, effMinH * 0.52);
@@ -1472,114 +1507,27 @@ pub fn resolve_glass_optics(p: &GlassSurfaceParams) -> ResolvedGlassOptics {
 }
 
 // ============================================================================
-// D3D11 Runtime Shader Compiler (d3dcompiler_47.dll — zero extra Cargo deps)
+// D3D11 Runtime Shader Compilation (shared RAM + disk DXBC cache)
 // ============================================================================
 
-type D3DCompileFn = unsafe extern "system" fn(
-    p_src_data: *const c_void,
-    src_data_size: usize,
-    p_source_name: *const u8,
-    p_defines: *const c_void,
-    p_include: *const c_void,
-    p_entrypoint: *const u8,
-    p_target: *const u8,
-    flags1: u32,
-    flags2: u32,
-    pp_code: *mut *mut c_void,
-    pp_error_msgs: *mut *mut c_void,
-) -> HRESULT;
+/// `D3DCOMPILE_OPTIMIZATION_LEVEL3`: Liquid Glass pixel shaders execute on every UI frame and are
+/// cached on disk under `%LOCALAPPDATA%\AM-Light\shader_cache` via `viz_shader_cache`, amortizing
+/// compilation cost to 0 ms on warm launches (without even loading `d3dcompiler_47.dll`!).
+const LIQUID_GLASS_SHADER_OPT_FLAGS: u32 = 1 << 15;
 
-fn load_d3d_compile() -> Option<(HMODULE, D3DCompileFn)> {
-    const CANDIDATES: &[&[u16]] = &[
-        &[
-            b'd' as u16, b'3' as u16, b'd' as u16, b'c' as u16, b'o' as u16, b'm' as u16,
-            b'p' as u16, b'i' as u16, b'l' as u16, b'e' as u16, b'r' as u16, b'_' as u16,
-            b'4' as u16, b'7' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
-        ],
-        &[
-            b'd' as u16, b'3' as u16, b'd' as u16, b'c' as u16, b'o' as u16, b'm' as u16,
-            b'p' as u16, b'i' as u16, b'l' as u16, b'e' as u16, b'r' as u16, b'_' as u16,
-            b'4' as u16, b'6' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
-        ],
-        &[
-            b'd' as u16, b'3' as u16, b'd' as u16, b'c' as u16, b'o' as u16, b'm' as u16,
-            b'p' as u16, b'i' as u16, b'l' as u16, b'e' as u16, b'r' as u16, b'_' as u16,
-            b'4' as u16, b'3' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
-        ],
-    ];
-    unsafe {
-        for &wide in CANDIDATES {
-            if let Ok(hmod) = LoadLibraryW(PCWSTR(wide.as_ptr())) {
-                if let Some(proc_ptr) = GetProcAddress(hmod, PCSTR(b"D3DCompile\0".as_ptr())) {
-                    let func: D3DCompileFn = std::mem::transmute(proc_ptr);
-                    return Some((hmod, func));
-                }
-            }
-        }
-    }
-    None
-}
-
-fn compile_hlsl(
-    compile_fn: D3DCompileFn,
+fn compile_cached_glass_hlsl(
+    cache_key: &str,
     source: &str,
     name_nul: &[u8],
     target_nul: &[u8],
 ) -> Result<Vec<u8>, String> {
-    compile_hlsl_diag(compile_fn, source, name_nul, target_nul).map(|(code, _warnings)| code)
-}
-
-/// Compiles HLSL and returns `(bytecode, compiler warnings)`.
-fn compile_hlsl_diag(
-    compile_fn: D3DCompileFn,
-    source: &str,
-    name_nul: &[u8],
-    target_nul: &[u8],
-) -> Result<(Vec<u8>, String), String> {
-    unsafe {
-        let mut code_raw: *mut c_void = std::ptr::null_mut();
-        let mut err_raw: *mut c_void = std::ptr::null_mut();
-        // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1 << 15)
-        let hr = compile_fn(
-            source.as_ptr() as *const c_void,
-            source.len(),
-            name_nul.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            b"main\0".as_ptr(),
-            target_nul.as_ptr(),
-            1 << 15,
-            0,
-            &mut code_raw,
-            &mut err_raw,
-        );
-        let err_msg = if !err_raw.is_null() {
-            let err_blob = ID3DBlob::from_raw(err_raw);
-            let ptr = err_blob.GetBufferPointer() as *const u8;
-            let len = err_blob.GetBufferSize();
-            if !ptr.is_null() && len > 0 {
-                String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-        if hr.is_err() || code_raw.is_null() {
-            return Err(format!(
-                "D3DCompile failed (hr={:#x}): {}",
-                hr.0 as u32,
-                err_msg.trim()
-            ));
-        }
-        let code_blob = ID3DBlob::from_raw(code_raw);
-        let ptr = code_blob.GetBufferPointer() as *const u8;
-        let len = code_blob.GetBufferSize();
-        if ptr.is_null() || len == 0 {
-            return Err("D3DCompile returned empty bytecode".to_string());
-        }
-        Ok((std::slice::from_raw_parts(ptr, len).to_vec(), err_msg.trim().to_string()))
-    }
+    crate::viz_shader_cache::get_or_compile_hlsl_with_flags(
+        cache_key,
+        source,
+        name_nul,
+        target_nul,
+        LIQUID_GLASS_SHADER_OPT_FLAGS,
+    )
 }
 
 // ============================================================================
@@ -2026,7 +1974,6 @@ pub struct LiquidGlassGpu {
     ctx: ID3D11DeviceContext,
     ctx1: ID3D11DeviceContext1,
     ctx_state: ID3DDeviceContextState,
-    _compiler_mod: HMODULE,
 
     vs_quad: ID3D11VertexShader,
     /// 13-tap hardware-sRGB downsample (`Lossless` / `Balanced`).
@@ -2061,20 +2008,39 @@ impl LiquidGlassGpu {
     /// Initializes the D3D11 HLSL Liquid Glass engine on an existing `ID3D11Device`.
     /// Returns `Err(...)` cleanly if `ID3D11Device1` or `d3dcompiler_47.dll` is unavailable,
     /// allowing `D2DRenderer` to fall back seamlessly to its built-in Direct2D path.
-    pub fn new(device: &ID3D11Device, dc: &ID2D1DeviceContext) -> Result<Self, String> {
-        let (compiler_mod, compile_fn) =
-            load_d3d_compile().ok_or_else(|| "d3dcompiler_47.dll unavailable".to_string())?;
-
-        let vs_bc = compile_hlsl(compile_fn, HLSL_VS_FULLSCREEN, b"glass_vs.hlsl\0", b"vs_4_0\0")?;
-        let ps_down_bc = compile_hlsl(compile_fn, HLSL_PS_DOWN, b"glass_down.hlsl\0", b"ps_4_0\0")?;
-        let ps_down_fast_bc =
-            compile_hlsl(compile_fn, HLSL_PS_DOWN_FAST, b"glass_down_fast.hlsl\0", b"ps_4_0\0")?;
-        let ps_down_sw_bc =
-            compile_hlsl(compile_fn, HLSL_PS_DOWN_SW, b"glass_down_sw.hlsl\0", b"ps_4_0\0")?;
-        let ps_glass_bc =
-            compile_hlsl(compile_fn, HLSL_PS_LIQUID_GLASS, b"glass_v2.hlsl\0", b"ps_4_0\0")?;
-        let ps_ambient_bc = compile_hlsl(
-            compile_fn,
+    pub fn new(device: &ID3D11Device, _dc: &ID2D1DeviceContext) -> Result<Self, String> {
+        let vs_bc = compile_cached_glass_hlsl(
+            "lg_vs_fullscreen",
+            HLSL_VS_FULLSCREEN,
+            b"glass_vs.hlsl\0",
+            b"vs_4_0\0",
+        )?;
+        let ps_down_bc = compile_cached_glass_hlsl(
+            "lg_ps_down",
+            HLSL_PS_DOWN,
+            b"glass_down.hlsl\0",
+            b"ps_4_0\0",
+        )?;
+        let ps_down_fast_bc = compile_cached_glass_hlsl(
+            "lg_ps_down_fast",
+            HLSL_PS_DOWN_FAST,
+            b"glass_down_fast.hlsl\0",
+            b"ps_4_0\0",
+        )?;
+        let ps_down_sw_bc = compile_cached_glass_hlsl(
+            "lg_ps_down_sw",
+            HLSL_PS_DOWN_SW,
+            b"glass_down_sw.hlsl\0",
+            b"ps_4_0\0",
+        )?;
+        let ps_glass_bc = compile_cached_glass_hlsl(
+            "lg_ps_liquid_glass",
+            HLSL_PS_LIQUID_GLASS,
+            b"glass_v2.hlsl\0",
+            b"ps_4_0\0",
+        )?;
+        let ps_ambient_bc = compile_cached_glass_hlsl(
+            "lg_ps_ambient_backdrop",
             HLSL_PS_AMBIENT_BACKDROP,
             b"ambient_dither.hlsl\0",
             b"ps_4_0\0",
@@ -2222,14 +2188,15 @@ impl LiquidGlassGpu {
                 ctx.PSSetSamplers(0, Some(&samps));
             }
 
-            let atlas = TileAtlas::create(device, dc, 2048, 1024).ok();
+            // Lazy-allocate `TileAtlas` on the first `render_surface` call (saves 8 MB VRAM when
+            // Liquid Glass is disabled or before glass is drawn).
+            let atlas = None;
 
             Ok(Self {
                 device: device.clone(),
                 ctx,
                 ctx1,
                 ctx_state,
-                _compiler_mod: compiler_mod,
                 vs_quad,
                 ps_down,
                 ps_down_fast,
@@ -2999,8 +2966,6 @@ mod tests {
 
     #[test]
     fn hlsl_shaders_compile_cleanly_on_d3dcompiler() {
-        let (_hmod, compile_fn) =
-            load_d3d_compile().expect("d3dcompiler_47.dll must be available on Windows");
         let shaders: [(&str, &str, &[u8], &[u8], usize); 6] = [
             ("VS_FULLSCREEN", HLSL_VS_FULLSCREEN, b"glass_vs.hlsl\0", b"vs_4_0\0", 64),
             ("PS_DOWN", HLSL_PS_DOWN, b"glass_down.hlsl\0", b"ps_4_0\0", 64),
@@ -3010,11 +2975,16 @@ mod tests {
             ("PS_AMBIENT", HLSL_PS_AMBIENT_BACKDROP, b"ambient_dither.hlsl\0", b"ps_4_0\0", 128),
         ];
         for (name, src, file, target, min_len) in shaders {
-            let (code, warnings) = compile_hlsl_diag(compile_fn, src, file, target)
-                .unwrap_or_else(|e| panic!("{name} must compile: {e}"));
+            let (code, warnings) = crate::viz_shader_cache::compile_hlsl_with_warnings_flags(
+                src,
+                file,
+                target,
+                LIQUID_GLASS_SHADER_OPT_FLAGS,
+            )
+            .unwrap_or_else(|e| panic!("{name} must compile: {e}"));
             assert!(code.len() > min_len, "{name} bytecode too small");
             assert!(
-                warnings.is_empty(),
+                warnings.trim().is_empty(),
                 "{name} must compile with zero warnings, got: {warnings}"
             );
         }
@@ -3057,6 +3027,8 @@ mod tests {
     // WARP-backed GPU tests (D3D11 WARP + D2D 1.1 offscreen, no window).
     // ------------------------------------------------------------------------
 
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
     use windows::Win32::Graphics::Direct2D::{
         D2D1CreateFactory, ID2D1Factory1, D2D1_BITMAP_OPTIONS_TARGET,
@@ -3639,5 +3611,25 @@ mod tests {
                 "full capsule SDF must match exact L2 at ({px},{py}): sq={sd_sq:.4}, l2={sd_l2:.4}"
             );
         }
+    }
+
+    #[test]
+    fn tile_atlas_allocates_lazily_on_first_glass_render() {
+        let env = make_env(640, 480);
+        let mut gpu = LiquidGlassGpu::new(&env.device, &env.dc).expect("LiquidGlassGpu::new");
+        assert!(
+            gpu.atlas.is_none(),
+            "TileAtlas must stay unallocated (0 VRAM) until first glass surface draw"
+        );
+        let mut p = pill_params(40.0, 20.0, 120.0, 44.0);
+        p.solid_bg = Some(Color::rgba(28, 30, 36, 1.0));
+        let tile = gpu
+            .render_surface(&env.dc, GlassBackdropSlot::SolidColor, &p, 1)
+            .expect("first glass render lazily allocates TileAtlas");
+        assert!(gpu.atlas.is_some());
+        let (nonzero, opaque) = coverage(&atlas_tile_pixels(&env, &gpu, &tile));
+        assert!(nonzero > 0 && opaque > 2000);
+        gpu.release_surfaces(true);
+        assert!(gpu.atlas.is_none(), "release_surfaces(true) must drop TileAtlas VRAM");
     }
 }

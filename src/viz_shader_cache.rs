@@ -154,7 +154,12 @@ fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
-fn compute_shader_hash(cache_key: &str, target_nul: &[u8], source: &str) -> u64 {
+fn compute_shader_hash_with_flags(
+    cache_key: &str,
+    target_nul: &[u8],
+    source: &str,
+    opt_flags: u32,
+) -> u64 {
     let mut hash = FNV1A_64_OFFSET_BASIS;
     fnv1a_update(&mut hash, CACHE_FORMAT_TAG);
     fnv1a_update(&mut hash, &[0xff]);
@@ -162,10 +167,14 @@ fn compute_shader_hash(cache_key: &str, target_nul: &[u8], source: &str) -> u64 
     fnv1a_update(&mut hash, &[0xff]);
     fnv1a_update(&mut hash, target_nul);
     fnv1a_update(&mut hash, &[0xff]);
-    fnv1a_update(&mut hash, &SHADER_OPT_FLAGS.to_le_bytes());
+    fnv1a_update(&mut hash, &opt_flags.to_le_bytes());
     fnv1a_update(&mut hash, &[0xff]);
     fnv1a_update(&mut hash, source.as_bytes());
     hash
+}
+
+fn compute_shader_hash(cache_key: &str, target_nul: &[u8], source: &str) -> u64 {
+    compute_shader_hash_with_flags(cache_key, target_nul, source, SHADER_OPT_FLAGS)
 }
 
 #[inline]
@@ -257,15 +266,16 @@ fn write_dxbc_atomic(dir: &Path, file_name: &str, bytecode: &[u8]) {
     }
 }
 
-/// Compiles `source` HLSL with `SHADER_OPT_FLAGS` via the process-cached `D3DCompile` function
+/// Compiles `source` HLSL with explicit `opt_flags` via the process-cached `D3DCompile` function
 /// pointer and returns `(dxbc_bytecode, compiler_warnings)`.
 ///
 /// Always invokes `D3DCompile` directly without reading or writing the cache so zero-warning
 /// shader tests observe real compiler diagnostics.
-pub fn compile_hlsl_with_warnings(
+pub fn compile_hlsl_with_warnings_flags(
     source: &str,
     name_nul: &[u8],
     target_nul: &[u8],
+    opt_flags: u32,
 ) -> Result<(Vec<u8>, String), String> {
     if target_nul.is_empty() || target_nul[0] == 0 {
         return Err("empty HLSL target profile".to_string());
@@ -285,7 +295,7 @@ pub fn compile_hlsl_with_warnings(
             std::ptr::null(),
             b"main\0".as_ptr(),
             safe_target.as_ptr(),
-            SHADER_OPT_FLAGS,
+            opt_flags,
             0,
             &mut code_raw,
             &mut err_raw,
@@ -323,6 +333,16 @@ pub fn compile_hlsl_with_warnings(
     }
 }
 
+/// Compiles `source` HLSL with `SHADER_OPT_FLAGS` via the process-cached `D3DCompile` function
+/// pointer and returns `(dxbc_bytecode, compiler_warnings)`.
+pub fn compile_hlsl_with_warnings(
+    source: &str,
+    name_nul: &[u8],
+    target_nul: &[u8],
+) -> Result<(Vec<u8>, String), String> {
+    compile_hlsl_with_warnings_flags(source, name_nul, target_nul, SHADER_OPT_FLAGS)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CacheOrigin {
     RamHit,
@@ -330,14 +350,15 @@ enum CacheOrigin {
     Compiled,
 }
 
-fn get_or_compile_hlsl_with_dir(
+fn get_or_compile_hlsl_with_dir_and_flags(
     cache_key: &str,
     source: &str,
     name_nul: &[u8],
     target_nul: &[u8],
     disk_dir: Option<&Path>,
+    opt_flags: u32,
 ) -> Result<(Vec<u8>, CacheOrigin), String> {
-    let hash = compute_shader_hash(cache_key, target_nul, source);
+    let hash = compute_shader_hash_with_flags(cache_key, target_nul, source, opt_flags);
 
     {
         let cache = RAM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -358,7 +379,8 @@ fn get_or_compile_hlsl_with_dir(
         }
     }
 
-    let (bytecode, _warnings) = compile_hlsl_with_warnings(source, name_nul, target_nul)?;
+    let (bytecode, _warnings) =
+        compile_hlsl_with_warnings_flags(source, name_nul, target_nul, opt_flags)?;
 
     {
         let mut cache = RAM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -372,6 +394,44 @@ fn get_or_compile_hlsl_with_dir(
     Ok((bytecode, CacheOrigin::Compiled))
 }
 
+fn get_or_compile_hlsl_with_dir(
+    cache_key: &str,
+    source: &str,
+    name_nul: &[u8],
+    target_nul: &[u8],
+    disk_dir: Option<&Path>,
+) -> Result<(Vec<u8>, CacheOrigin), String> {
+    get_or_compile_hlsl_with_dir_and_flags(
+        cache_key,
+        source,
+        name_nul,
+        target_nul,
+        disk_dir,
+        SHADER_OPT_FLAGS,
+    )
+}
+
+/// Returns compiled DXBC bytecode for `source` with explicit `opt_flags` using the two-tier
+/// content-hashed cache (Tier 1 RAM, Tier 2 `%LOCALAPPDATA%\AM-Light\shader_cache` disk).
+pub fn get_or_compile_hlsl_with_flags(
+    cache_key: &str,
+    source: &str,
+    name_nul: &[u8],
+    target_nul: &[u8],
+    opt_flags: u32,
+) -> Result<Vec<u8>, String> {
+    let disk_dir = resolve_disk_cache_dir();
+    get_or_compile_hlsl_with_dir_and_flags(
+        cache_key,
+        source,
+        name_nul,
+        target_nul,
+        disk_dir.as_deref(),
+        opt_flags,
+    )
+    .map(|(bytecode, _)| bytecode)
+}
+
 /// Returns compiled DXBC bytecode for `source` using the two-tier content-hashed cache
 /// (Tier 1 in-process RAM map, Tier 2 `%LOCALAPPDATA%\AM-Light\shader_cache` disk files).
 pub fn get_or_compile_hlsl(
@@ -380,9 +440,7 @@ pub fn get_or_compile_hlsl(
     name_nul: &[u8],
     target_nul: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let disk_dir = resolve_disk_cache_dir();
-    get_or_compile_hlsl_with_dir(cache_key, source, name_nul, target_nul, disk_dir.as_deref())
-        .map(|(bytecode, _)| bytecode)
+    get_or_compile_hlsl_with_flags(cache_key, source, name_nul, target_nul, SHADER_OPT_FLAGS)
 }
 
 /// Drops all compiled DXBC blobs from the in-process RAM cache (shrinking capacity) while leaving

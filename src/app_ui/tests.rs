@@ -9786,3 +9786,127 @@ fn unit4_batch1_sidebar_reflect_cache_local_rows_and_exclusive_rev_proof() {
     drop(renderer);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn unit5_batch3_zero_layer_marquee_squircle_brush_and_lazy_glass_proof() {
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightUnit5Proof"));
+    renderer.resize(1280, 820, 1.0);
+    let mut ui = AppUi::new(0);
+    ui.settings.language = AppLanguage::ZhCn;
+    i18n::set_active_language(AppLanguage::ZhCn);
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.reduce_transparency = false;
+    ui.settings.reduce_motion = false;
+    ui.settings.visual_render_tier = VisualRenderTier::Lossless;
+
+    // Upload synthetic artwork tiles to exercise `fill_continuous_rounded_rect_with_brush`
+    let art_url = "https://example.com/unit5-hero.jpg";
+    let (w, h) = (128u32, 128u32);
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let off = ((y * w + x) * 4) as usize;
+            pixels[off] = ((x * 2) % 256) as u8;
+            pixels[off + 1] = ((y * 2) % 256) as u8;
+            pixels[off + 2] = 220;
+            pixels[off + 3] = 255;
+        }
+    }
+    let pal = [
+        Color::rgb(220, 60, 110),
+        Color::rgb(60, 140, 230),
+        Color::rgb(240, 170, 60),
+        Color::rgb(20, 24, 34),
+    ];
+    let dec = crate::d2d_renderer::DecodedArtworkCpu {
+        pixels: pixels.clone(),
+        width: w,
+        height: h,
+        palette: pal,
+    };
+    assert!(renderer.upload_decoded_artwork(art_url.to_string(), dec, true));
+    let dec2 = crate::d2d_renderer::DecodedArtworkCpu {
+        pixels,
+        width: w,
+        height: h,
+        palette: pal,
+    };
+    assert!(renderer.upload_decoded_artwork(art_url.to_string(), dec2, false));
+
+    ui.route = PageRoute::Home;
+    ui.route_trans = 1.0;
+    ui.home_shelves = vec![EditorialShelf {
+        title: "精选推荐".to_string(),
+        subtitle: String::new(),
+        kind: EditorialShelfKind::SquareShelf,
+        items: (0..5)
+            .map(|i| am_api::EditorialItem {
+                id: format!("u5-alb-{i}"),
+                kind: "albums".to_string(),
+                title: format!("Continuous Squircle Album #{i}"),
+                subtitle: "Zero-COM Brush Proof".to_string(),
+                artwork_url: art_url.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+    }];
+    // Long overflowing track title forces `draw_marquee_text` active scrolling + horizontal edge fade
+    ui.smtc.active = true;
+    ui.smtc.status = "Playing".to_string();
+    ui.smtc.title =
+        "A Deliberately Very Long Overflowing Track Title To Exercise Zero-PushLayer Marquee Edge Fade"
+            .to_string();
+    ui.smtc.artist = "Batch 3 Optimization Proof Ensemble".to_string();
+    ui.smtc.album = "Midnight Velocity".to_string();
+    ui.smtc.artwork_url = Some(art_url.to_string());
+    ui.smtc.duration_sec = 240.0;
+    ui.smtc.position_sec = 42.0;
+
+    // Warm up 3 frames, then verify steady-state squircle geometry cache builds == 0
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    renderer.reset_squircle_geom_build_count();
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert_eq!(
+        renderer.squircle_geom_build_count(),
+        0,
+        "steady-state frames must build 0 new squircle geometries"
+    );
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    // Explicitly exercise `draw_marquee_text` mid-scroll and verify left/right fade + zero errors
+    renderer.begin_draw(Color::rgb(18, 20, 28));
+    let scrolling = renderer.draw_marquee_text(
+        "Long Marquee Scrolling Title With Smooth Gradient Edge Fade — Zero PushLayer",
+        RectF::new(100.0, 100.0, 220.0, 28.0),
+        15.0,
+        600,
+        Color::rgb(255, 255, 255),
+        true,
+        4.5, // actively mid-scroll so both left_fade and right_fade are active!
+        false,
+    );
+    assert!(scrolling, "overflowing marquee at t=4.5s must report active scrolling");
+    renderer.end_draw_and_present(false);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    // Re-render Home with active marquee & glass and save PNG proof for visual inspection
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    if let Ok(dir) = std::env::var("AM_LIGHT_SAVE_UNIT5_PROOF_DIR") {
+        let p = std::path::PathBuf::from(&dir);
+        let _ = std::fs::create_dir_all(&p);
+        renderer
+            .save_backbuffer_to_png(&p.join("unit5_batch3_marquee_squircle_glass_1280x820.png"))
+            .expect("save unit5_batch3_marquee_squircle_glass_1280x820.png");
+    }
+
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}

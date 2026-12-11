@@ -55,6 +55,7 @@ static WAKE_HWND: AtomicUsize = AtomicUsize::new(0);
 static NATIVE_STATE_SEQ: AtomicU64 = AtomicU64::new(0);
 static NATIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NATIVE_PAUSED: AtomicBool = AtomicBool::new(false);
+static PENDING_SEEK_ARMED: AtomicBool = AtomicBool::new(false);
 static PLAY_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 static MIN_VALID_DOWNLOAD_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 
@@ -242,6 +243,12 @@ fn set_paused_locked(g: &mut PlayerShared, paused: bool) {
     } else {
         g.awaiting_pause_settle = false;
     }
+}
+
+#[inline]
+fn set_pending_seek_locked(g: &mut PlayerShared, seek: Option<f64>) {
+    g.pending_seek_sec = seek;
+    PENDING_SEEK_ARMED.store(seek.is_some(), Ordering::Release);
 }
 
 fn stop_range_proxy_locked(g: &mut PlayerShared) -> Option<JoinHandle<()>> {
@@ -925,7 +932,7 @@ pub fn begin_track_transition_gen() -> u64 {
             g.awaiting_pause_settle = false;
             set_paused_locked(&mut g, true);
             g.position_sec = 0.0;
-            g.pending_seek_sec = None;
+            set_pending_seek_locked(&mut g, None);
             g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
             g.last_updated = Instant::now();
             let rev = next_snapshot_rev();
@@ -990,7 +997,7 @@ fn record_playback_worker_error(gen: u64, err: String) {
             set_paused_locked(&mut g, true);
             g.worker_alive = false;
             g.switching_track = false;
-            g.pending_seek_sec = None;
+            set_pending_seek_locked(&mut g, None);
             g.last_updated = Instant::now();
             *LAST_ERROR.write().unwrap_or_else(|e| e.into_inner()) = Some(err);
             Some((next_snapshot_rev(), snapshot_locked(&g)))
@@ -1157,16 +1164,31 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
+const MAX_EXACT_INT_UPSAMPLE_RATIO: u32 = 16;
+const SINC_TABLE_CACHE_CAP: usize = 32;
+
+/// Global content-cached polyphase Kaiser-Bessel sinc tables keyed by `(src_sr, out_sr)`.
+/// Reuses precomputed `Arc<[f32]>` across track switches (0 Bessel math on track change!).
+static SINC_TABLE_CACHE: Lazy<Mutex<HashMap<(u32, u32), Arc<[f32]>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
 pub(crate) struct PolyphaseSincResampler {
     src_sr: u32,
     out_sr: u32,
     step: f64,
     phase: f64,
+    /// Non-zero when `out_sr > src_sr` is an exact integer multiple `<= 16` (e.g. `48k -> 96/192/384k`):
+    /// uses an exact `exact_ratio`-row table (`<= 3 KB` L1D resident) with single-row SIMD dot product.
+    exact_ratio: usize,
+    exact_phase_idx: usize,
     bypass: bool,
-    ring: [[f32; 2]; SINC_TAPS],
+    /// Doubled SoA ring buffers (`[0..SINC_TAPS]` mirrored into `[SINC_TAPS..2*SINC_TAPS]`) so the
+    /// 48-tap FIR dot product reads contiguous slices with zero wrap-around branches (SIMD friendly).
+    ring_l: [f32; SINC_TAPS * 2],
+    ring_r: [f32; SINC_TAPS * 2],
     ring_pos: usize,
     primed_frames: usize,
-    table: Vec<f32>, // (SINC_PHASES + 1) * SINC_TAPS
+    table: Arc<[f32]>, // `exact_ratio * SINC_TAPS` or `(SINC_PHASES + 1) * SINC_TAPS`
 }
 
 impl PolyphaseSincResampler {
@@ -1175,22 +1197,96 @@ impl PolyphaseSincResampler {
         let o_sr = out_sr.max(8000);
         let bypass = s_sr == o_sr;
         let step = (s_sr as f64) / (o_sr as f64);
-        let table = if bypass {
-            Vec::new()
+        let exact_ratio = if !bypass
+            && o_sr > s_sr
+            && o_sr % s_sr == 0
+            && (o_sr / s_sr) <= MAX_EXACT_INT_UPSAMPLE_RATIO
+        {
+            (o_sr / s_sr) as usize
         } else {
-            Self::build_table(s_sr, o_sr)
+            0
+        };
+        let table = if bypass {
+            Arc::from(Vec::<f32>::new())
+        } else {
+            Self::get_or_build_table(s_sr, o_sr, exact_ratio)
         };
         Self {
             src_sr: s_sr,
             out_sr: o_sr,
             step,
             phase: 0.0,
+            exact_ratio,
+            exact_phase_idx: 0,
             bypass,
-            ring: [[0.0; 2]; SINC_TAPS],
+            ring_l: [0.0; SINC_TAPS * 2],
+            ring_r: [0.0; SINC_TAPS * 2],
             ring_pos: 0,
             primed_frames: 0,
             table,
         }
+    }
+
+    fn get_or_build_table(src_sr: u32, out_sr: u32, exact_ratio: usize) -> Arc<[f32]> {
+        if let Ok(guard) = SINC_TABLE_CACHE.lock() {
+            if let Some(hit) = guard.get(&(src_sr, out_sr)) {
+                return Arc::clone(hit);
+            }
+        }
+        let built: Arc<[f32]> = if exact_ratio > 0 {
+            Arc::from(Self::build_exact_ratio_table(src_sr, out_sr, exact_ratio))
+        } else {
+            Arc::from(Self::build_table(src_sr, out_sr))
+        };
+        if let Ok(mut guard) = SINC_TABLE_CACHE.lock() {
+            if guard.len() >= SINC_TABLE_CACHE_CAP {
+                guard.clear();
+            }
+            guard.insert((src_sr, out_sr), Arc::clone(&built));
+        }
+        built
+    }
+
+    fn fill_sinc_row(row: &mut [f32], fc: f64, half_span: f64, i0_beta: f64, center: f64) {
+        let mut sum = 0.0f64;
+        for (k, slot) in row.iter_mut().enumerate() {
+            let x = (k as f64) - center;
+            let norm = x / half_span;
+            let w = if norm.abs() >= 1.0 {
+                0.0
+            } else {
+                bessel_i0(SINC_KAISER_BETA * (1.0 - norm * norm).max(0.0).sqrt()) / i0_beta
+            };
+            let sinc = if x.abs() < 1e-12 {
+                fc
+            } else {
+                let arg = std::f64::consts::PI * fc * x;
+                arg.sin() / (std::f64::consts::PI * x)
+            };
+            let coeff = sinc * w;
+            *slot = coeff as f32;
+            sum += coeff;
+        }
+        if sum.abs() > 1e-12 {
+            let inv = (1.0 / sum) as f32;
+            for slot in row.iter_mut() {
+                *slot *= inv;
+            }
+        }
+    }
+
+    fn build_exact_ratio_table(src_sr: u32, out_sr: u32, exact_ratio: usize) -> Vec<f32> {
+        let fc = ((out_sr as f64) / (src_sr as f64)).min(1.0) * 0.92;
+        let half_span = (SINC_TAPS as f64) * 0.5;
+        let i0_beta = bessel_i0(SINC_KAISER_BETA);
+        let center_base = (SINC_HALF - 1) as f64;
+        let mut table = vec![0.0f32; exact_ratio * SINC_TAPS];
+        for p in 0..exact_ratio {
+            let frac = (p as f64) / (exact_ratio as f64);
+            let row = &mut table[p * SINC_TAPS..(p + 1) * SINC_TAPS];
+            Self::fill_sinc_row(row, fc, half_span, i0_beta, center_base + frac);
+        }
+        table
     }
 
     fn build_table(src_sr: u32, out_sr: u32) -> Vec<f32> {
@@ -1202,33 +1298,8 @@ impl PolyphaseSincResampler {
 
         for p in 0..=SINC_PHASES {
             let frac = (p as f64) / (SINC_PHASES as f64);
-            let center = center_base + frac;
             let row = &mut table[p * SINC_TAPS..(p + 1) * SINC_TAPS];
-            let mut sum = 0.0f64;
-            for (k, slot) in row.iter_mut().enumerate() {
-                let x = (k as f64) - center;
-                let norm = x / half_span;
-                let w = if norm.abs() >= 1.0 {
-                    0.0
-                } else {
-                    bessel_i0(SINC_KAISER_BETA * (1.0 - norm * norm).max(0.0).sqrt()) / i0_beta
-                };
-                let sinc = if x.abs() < 1e-12 {
-                    fc
-                } else {
-                    let arg = std::f64::consts::PI * fc * x;
-                    arg.sin() / (std::f64::consts::PI * x)
-                };
-                let coeff = sinc * w;
-                *slot = coeff as f32;
-                sum += coeff;
-            }
-            if sum.abs() > 1e-12 {
-                let inv = (1.0 / sum) as f32;
-                for slot in row.iter_mut() {
-                    *slot *= inv;
-                }
-            }
+            Self::fill_sinc_row(row, fc, half_span, i0_beta, center_base + frac);
         }
         table
     }
@@ -1244,18 +1315,22 @@ impl PolyphaseSincResampler {
 
     pub(crate) fn reset(&mut self) {
         self.phase = 0.0;
-        self.ring = [[0.0; 2]; SINC_TAPS];
+        self.exact_phase_idx = 0;
+        self.ring_l = [0.0; SINC_TAPS * 2];
+        self.ring_r = [0.0; SINC_TAPS * 2];
         self.ring_pos = 0;
         self.primed_frames = 0;
     }
 
     #[inline]
     fn push_ring(&mut self, lr: [f32; 2]) {
-        self.ring[self.ring_pos] = lr;
-        self.ring_pos += 1;
-        if self.ring_pos == SINC_TAPS {
-            self.ring_pos = 0;
-        }
+        let p = self.ring_pos;
+        self.ring_l[p] = lr[0];
+        self.ring_l[p + SINC_TAPS] = lr[0];
+        self.ring_r[p] = lr[1];
+        self.ring_r[p + SINC_TAPS] = lr[1];
+        let next = p + 1;
+        self.ring_pos = if next == SINC_TAPS { 0 } else { next };
     }
 
     #[inline]
@@ -1285,6 +1360,34 @@ impl PolyphaseSincResampler {
             }
         }
 
+        let sl = &self.ring_l[self.ring_pos..self.ring_pos + SINC_TAPS];
+        let sr = &self.ring_r[self.ring_pos..self.ring_pos + SINC_TAPS];
+
+        // Exact integer-factor upsampling fast path (`48k -> 96/192/384k`, `44.1k -> 88.2/176.4/352.8k`):
+        // single contiguous row dot product with zero lerp and zero floating-point phase drift.
+        if self.exact_ratio > 0 {
+            let base = self.exact_phase_idx * SINC_TAPS;
+            let row = &self.table[base..base + SINC_TAPS];
+            let mut acc_l = 0.0f32;
+            let mut acc_r = 0.0f32;
+            for k in 0..SINC_TAPS {
+                let w = row[k];
+                acc_l += sl[k] * w;
+                acc_r += sr[k] * w;
+            }
+            self.exact_phase_idx += 1;
+            if self.exact_phase_idx >= self.exact_ratio {
+                self.exact_phase_idx = 0;
+                if let Some(next_lr) = pcm_stereo.pop_front() {
+                    self.push_ring(next_lr);
+                    *played_src_frames += 1.0;
+                } else {
+                    self.push_ring([0.0, 0.0]);
+                }
+            }
+            return [acc_l, acc_r];
+        }
+
         let scaled = (self.phase * (SINC_PHASES as f64)).clamp(0.0, SINC_PHASES as f64);
         let p0 = (scaled.floor() as usize).min(SINC_PHASES - 1);
         let p1 = p0 + 1;
@@ -1295,16 +1398,10 @@ impl PolyphaseSincResampler {
 
         let mut acc_l = 0.0f32;
         let mut acc_r = 0.0f32;
-        let mut ridx = self.ring_pos;
         for k in 0..SINC_TAPS {
             let w = row0[k] * one_minus + row1[k] * alpha;
-            let sample = self.ring[ridx];
-            acc_l += sample[0] * w;
-            acc_r += sample[1] * w;
-            ridx += 1;
-            if ridx == SINC_TAPS {
-                ridx = 0;
-            }
+            acc_l += sl[k] * w;
+            acc_r += sr[k] * w;
         }
 
         self.phase += self.step;
@@ -4230,7 +4327,7 @@ fn clear_player_fields_locked(
     g.in_flight_jump = None;
     g.position_sec = 0.0;
     g.duration_sec = 0.0;
-    g.pending_seek_sec = None;
+    set_pending_seek_locked(g, None);
     g.audio_quality = None;
     g.stream_specs = None;
     g.last_updated = Instant::now();
@@ -4405,7 +4502,7 @@ pub fn start_playback_file_for_gen(
             .get(g.queue_index)
             .map(|t| t.duration_sec)
             .unwrap_or(0.0);
-        g.pending_seek_sec = None;
+        set_pending_seek_locked(&mut g, None);
         g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
         g.audio_quality = Some(stream.quality_label.clone());
         g.stream_specs = Some(initial_specs);
@@ -4652,7 +4749,7 @@ fn start_playback_range_stream_inner(
             .get(g.queue_index)
             .map(|t| t.duration_sec)
             .unwrap_or(0.0);
-        g.pending_seek_sec = None;
+        set_pending_seek_locked(&mut g, None);
         g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
         g.audio_quality = Some(stream.quality_label.clone());
         g.stream_specs = Some(initial_specs);
@@ -4856,7 +4953,7 @@ fn respawn_worker_from_spec(
             g.anchor_instant = None;
             g.worker_alive = true;
             g.position_sec = clamped_pos;
-            g.pending_seek_sec = None;
+            set_pending_seek_locked(&mut g, None);
             g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
             g.last_updated = Instant::now();
             g.worker_stop = Some(stop_flag);
@@ -4991,7 +5088,7 @@ pub fn jump_to_queue_index(index: usize) -> Result<SmtcState, String> {
         g.switching_track = true;
         g.worker_alive = false;
         g.active_source = None;
-        g.pending_seek_sec = None;
+        set_pending_seek_locked(&mut g, None);
         g.last_updated = Instant::now();
         NATIVE_ACTIVE.store(true, Ordering::Release);
         let tag = g.backend_tag.clone();
@@ -5148,7 +5245,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                     return respawn_worker_from_spec(spec, clamped, keep_paused, expected_gen);
                 }
                 g.position_sec = clamped;
-                g.pending_seek_sec = Some(clamped);
+                set_pending_seek_locked(&mut g, Some(clamped));
                 g.anchor_instant = None;
                 if !g.paused {
                     g.resuming_audio_clock = true;
@@ -5251,7 +5348,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                         return respawn_worker_from_spec(spec, 0.0, false, expected_gen);
                     }
                     g.position_sec = 0.0;
-                    g.pending_seek_sec = Some(0.0);
+                    set_pending_seek_locked(&mut g, Some(0.0));
                     g.anchor_instant = None;
                     if !g.paused {
                         g.resuming_audio_clock = true;
@@ -5288,7 +5385,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 g.switching_track = true;
                 g.worker_alive = false;
                 g.active_source = None;
-                g.pending_seek_sec = None;
+                set_pending_seek_locked(&mut g, None);
                 g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
                 g.last_updated = Instant::now();
                 let tag = g.backend_tag.clone();
@@ -5358,7 +5455,7 @@ fn resolve_natural_eof_locked(g: &mut PlayerShared) -> Option<AutoAdvanceDispatc
         g.worker_alive = false;
         g.active_source = None;
         set_paused_locked(g, true);
-        g.pending_seek_sec = None;
+        set_pending_seek_locked(g, None);
         g.last_updated = Instant::now();
         let tr = g.queue[g.queue_index].clone();
         let tag = g.backend_tag.clone();
@@ -5375,7 +5472,7 @@ fn resolve_natural_eof_locked(g: &mut PlayerShared) -> Option<AutoAdvanceDispatc
         g.worker_alive = false;
         g.active_source = None;
         set_paused_locked(g, true);
-        g.pending_seek_sec = None;
+        set_pending_seek_locked(g, None);
         g.last_updated = Instant::now();
         let tag = g.backend_tag.clone();
         let idx = g.queue_index;
@@ -5391,7 +5488,7 @@ fn resolve_natural_eof_locked(g: &mut PlayerShared) -> Option<AutoAdvanceDispatc
         g.worker_alive = false;
         g.active_source = None;
         set_paused_locked(g, true);
-        g.pending_seek_sec = None;
+        set_pending_seek_locked(g, None);
         g.last_updated = Instant::now();
         let tag = g.backend_tag.clone();
         build_auto_advance_dispatch_locked(g, tag, 0, tr, next_gen)
@@ -6015,14 +6112,22 @@ fn render_audio_source_loop(
         let mut natural_finished = false;
 
         while !stop.load(Ordering::Acquire) && PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
-            // 1. Check pause, volume, and pending seek
-            let (paused, vol, seek_req) = {
+            // 1. Check pause, volume, and pending seek (lock-free fast path at 50-100 Hz;
+            //    only acquires `PLAYER` mutex when a seek was actually armed!)
+            let (paused, vol, seek_req) = if !PENDING_SEEK_ARMED.load(Ordering::Acquire) {
+                (
+                    NATIVE_PAUSED.load(Ordering::Acquire),
+                    f64::from_bits(SAVED_VOLUME_BITS.load(Ordering::Acquire)) as f32,
+                    None,
+                )
+            } else {
                 let Ok(mut g) =
                     PLAYER.lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::render_tick")
                 else {
                     break;
                 };
                 let sk = g.pending_seek_sec.take();
+                PENDING_SEEK_ARMED.store(false, Ordering::Release);
                 (g.paused, g.volume as f32, sk)
             };
 
@@ -9546,6 +9651,50 @@ mod tests {
             }
             let sp = settled_pause.expect("worker must settle calibrated pause position & bump epoch");
             assert!(sp.position_sec >= st.position_sec - 0.05);
+        }
+    }
+
+    #[test]
+    fn polyphase_sinc_soa_exact_ratio_and_table_cache_reuse() {
+        // 1. Exact integer ratio (48k -> 192k): 4-row L1D table (`4 * 48` floats) + global Arc cache reuse
+        let mut r1 = PolyphaseSincResampler::new(48_000, 192_000);
+        let r2 = PolyphaseSincResampler::new(48_000, 192_000);
+        assert_eq!(r1.exact_ratio, 4);
+        assert_eq!(r1.table.len(), 4 * SINC_TAPS);
+        assert!(
+            Arc::ptr_eq(&r1.table, &r2.table),
+            "reconstructing resampler with same (src_sr, out_sr) must reuse cached Arc<[f32]>"
+        );
+
+        // Feed constant stereo DC signal [0.75, -0.5] and verify exact steady-state DC preservation
+        let mut pcm: VecDeque<[f32; 2]> = (0..512).map(|_| [0.75f32, -0.5f32]).collect();
+        let mut played = 0.0f64;
+        for _ in 0..200 {
+            let _ = r1.next_output(&mut pcm, &mut played);
+        }
+        for _ in 0..32 {
+            let out = r1.next_output(&mut pcm, &mut played);
+            assert!((out[0] - 0.75).abs() < 1e-4, "L DC drift: {}", out[0]);
+            assert!((out[1] + 0.5).abs() < 1e-4, "R DC drift: {}", out[1]);
+        }
+        // 232 outputs at 4x upsample == 58 source frames advanced with zero drift
+        assert!((played - 58.0).abs() < 1e-9, "played_src_frames={played}");
+
+        // 2. Arbitrary ratio (44.1k -> 48k): 257-row table cached & reused + DC accuracy
+        let mut a1 = PolyphaseSincResampler::new(44_100, 48_000);
+        let a2 = PolyphaseSincResampler::new(44_100, 48_000);
+        assert_eq!(a1.exact_ratio, 0);
+        assert_eq!(a1.table.len(), (SINC_PHASES + 1) * SINC_TAPS);
+        assert!(Arc::ptr_eq(&a1.table, &a2.table));
+        let mut pcm2: VecDeque<[f32; 2]> = (0..512).map(|_| [0.4f32, -0.8f32]).collect();
+        let mut played2 = 0.0f64;
+        for _ in 0..160 {
+            let _ = a1.next_output(&mut pcm2, &mut played2);
+        }
+        for _ in 0..32 {
+            let out = a1.next_output(&mut pcm2, &mut played2);
+            assert!((out[0] - 0.4).abs() < 1e-3, "arbitrary L DC drift: {}", out[0]);
+            assert!((out[1] + 0.8).abs() < 1e-3, "arbitrary R DC drift: {}", out[1]);
         }
     }
 }

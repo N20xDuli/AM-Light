@@ -1996,7 +1996,8 @@ impl PlaylistDiskCache {
 
     pub fn save_to_path(&self, path: &std::path::Path) {
         if let Ok(txt) = serde_json::to_string(self) {
-            AppSettings::write_file_atomically(&path.to_path_buf(), &txt);
+            // Non-critical rebuildable cache: keep atomic tmp+rename without blocking `sync_all()`.
+            AppSettings::write_file_atomically_ex(&path.to_path_buf(), &txt, false);
         }
     }
 
@@ -2141,7 +2142,8 @@ impl PlayHistoryDiskStore {
 
     pub fn save_to_path(&self, path: &std::path::Path) {
         if let Ok(txt) = serde_json::to_string(self) {
-            AppSettings::write_file_atomically(&path.to_path_buf(), &txt);
+            // Non-critical rebuildable cache: keep atomic tmp+rename without blocking `sync_all()`.
+            AppSettings::write_file_atomically_ex(&path.to_path_buf(), &txt, false);
         }
     }
 

@@ -418,9 +418,37 @@ impl D2DRenderer {
         self.squircle_geom_builds.set(0);
     }
 
+    /// Multiplies two row-vector Direct2D 3x2 affine matrices (`p * (a * b) == (p * a) * b`).
+    #[inline]
+    fn mul_mat3x2(a: Matrix3x2, b: Matrix3x2) -> Matrix3x2 {
+        Matrix3x2 {
+            M11: a.M11 * b.M11 + a.M12 * b.M21,
+            M12: a.M11 * b.M12 + a.M12 * b.M22,
+            M21: a.M21 * b.M11 + a.M22 * b.M21,
+            M22: a.M21 * b.M12 + a.M22 * b.M22,
+            M31: a.M31 * b.M11 + a.M32 * b.M21 + b.M31,
+            M32: a.M31 * b.M12 + a.M32 * b.M22 + b.M32,
+        }
+    }
+
+    /// Exact analytical inverse of the diagonal-scale + translation `unit_squircle_to_rect_matrix`.
+    #[inline]
+    fn inv_unit_squircle_matrix(xf: Matrix3x2) -> Matrix3x2 {
+        let inv_sx = if xf.M11.abs() > 1e-6 { 1.0 / xf.M11 } else { 1.0 };
+        let inv_sy = if xf.M22.abs() > 1e-6 { 1.0 / xf.M22 } else { 1.0 };
+        Matrix3x2 {
+            M11: inv_sx,
+            M12: 0.0,
+            M21: 0.0,
+            M22: inv_sy,
+            M31: -xf.M31 * inv_sx,
+            M32: -xf.M32 * inv_sy,
+        }
+    }
+
     /// Fills a continuous-curvature rounded rectangle with any positioned brush (gradient,
-    /// artwork bitmap brush, radial caustic, or image brush) using `CreateTransformedGeometry`
-    /// so the brush stays 100% pixel-aligned in DC coordinates with zero offset/clip bugs.
+    /// artwork bitmap brush, radial caustic, or image brush) using DC transform + inverse brush
+    /// transform (`0` COM allocations per draw, pixel-identical gradient/bitmap alignment!).
     pub(in crate::d2d_renderer) unsafe fn fill_continuous_rounded_rect_with_brush<B>(
         &self,
         rect: RectF,
@@ -452,13 +480,30 @@ impl D2DRenderer {
             return;
         };
         let xf = unit_squircle_to_rect_matrix(rect, qw, qh);
-        if let Ok(tgeom) = self.d2d_factory.CreateTransformedGeometry(&unit_geom, &xf) {
-            self.dc.FillGeometry(&tgeom, brush, None);
+        let brush_param = brush.param();
+        let brush_ref = brush_param.borrow();
+        if let Some(b_ref) = brush_ref.as_ref() {
+            let mut prev_dc_xf = Matrix3x2::identity();
+            self.dc.GetTransform(&mut prev_dc_xf);
+            let mut prev_brush_xf = Matrix3x2::identity();
+            b_ref.GetTransform(&mut prev_brush_xf);
+            let inv_xf = Self::inv_unit_squircle_matrix(xf);
+            let dc_xf = Self::mul_mat3x2(xf, prev_dc_xf);
+            let b_xf = Self::mul_mat3x2(prev_brush_xf, inv_xf);
+            self.dc.SetTransform(&dc_xf);
+            b_ref.SetTransform(&b_xf);
+            self.dc.FillGeometry(&unit_geom, b_ref, None);
+            b_ref.SetTransform(&prev_brush_xf);
+            self.dc.SetTransform(&prev_dc_xf);
+        } else if let Ok(tgeom) = self.d2d_factory.CreateTransformedGeometry(&unit_geom, &xf) {
+            self.dc.FillGeometry(&tgeom, brush_ref.as_ref(), None);
         }
     }
 
     /// Strokes a continuous-curvature rounded rectangle with any positioned brush (linear/radial
-    /// gradient rim or gleam) using `CreateTransformedGeometry` so gradients stay pixel-aligned.
+    /// gradient rim or gleam). Uses zero-COM-allocation DC + inverse brush transforms whenever
+    /// unit-scaled (~99% of calls), falling back to `CreateTransformedGeometry` only on non-unit
+    /// scale so stroke width stays strictly uniform.
     pub(in crate::d2d_renderer) unsafe fn stroke_continuous_rounded_rect_with_brush<B>(
         &self,
         rect: RectF,
@@ -498,9 +543,30 @@ impl D2DRenderer {
             return;
         };
         let xf = unit_squircle_to_rect_matrix(rect, qw, qh);
+        let is_unit_scale = (xf.M11 - 1.0).abs() <= 0.002 && (xf.M22 - 1.0).abs() <= 0.002;
+        let brush_param = brush.param();
+        let brush_ref = brush_param.borrow();
+        if is_unit_scale {
+            if let Some(b_ref) = brush_ref.as_ref() {
+                let mut prev_dc_xf = Matrix3x2::identity();
+                self.dc.GetTransform(&mut prev_dc_xf);
+                let mut prev_brush_xf = Matrix3x2::identity();
+                b_ref.GetTransform(&mut prev_brush_xf);
+                let inv_xf = Self::inv_unit_squircle_matrix(xf);
+                let dc_xf = Self::mul_mat3x2(xf, prev_dc_xf);
+                let b_xf = Self::mul_mat3x2(prev_brush_xf, inv_xf);
+                self.dc.SetTransform(&dc_xf);
+                b_ref.SetTransform(&b_xf);
+                self.dc
+                    .DrawGeometry(&unit_geom, b_ref, stroke_width, &self.round_stroke);
+                b_ref.SetTransform(&prev_brush_xf);
+                self.dc.SetTransform(&prev_dc_xf);
+                return;
+            }
+        }
         if let Ok(tgeom) = self.d2d_factory.CreateTransformedGeometry(&unit_geom, &xf) {
             self.dc
-                .DrawGeometry(&tgeom, brush, stroke_width, &self.round_stroke);
+                .DrawGeometry(&tgeom, brush_ref.as_ref(), stroke_width, &self.round_stroke);
         }
     }
 }

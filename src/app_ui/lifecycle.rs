@@ -3720,7 +3720,7 @@ impl AppUi {
             should_prewarm_am_playlists(sync_in_flight_for_backend, playlists_recently_fetched);
 
         self.rt.spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(420)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
             if get_active_playback_backend() != backend {
                 return;
             }
@@ -3741,24 +3741,27 @@ impl AppUi {
                                     "v1/me/library/playlists?limit=100&l=zh-Hans-CN",
                                     Some(pl_tok),
                                     Some(pl_sf),
-                                    20,
+                                    5,
                                     true,
                                 )
                                 .await,
                             )
                         };
+                        // Keep startup prewarm bounded (2 pages recent + 2 pages albums; full
+                        // library songs/artists load on-demand when the user opens those tabs so
+                        // cold startup never fires a 60-100+ request pagination storm!).
                         let alb_fut = am_api::fetch_am_paginated_data(
                             "v1/me/library/albums?limit=100&l=zh-Hans-CN",
                             Some(tok.clone()),
                             Some(sf.clone()),
-                            15,
+                            2,
                             true,
                         );
                         let rec_fut = am_api::fetch_am_paginated_data(
                             "v1/me/library/recently-added?limit=25&l=zh-Hans-CN",
-                            Some(tok.clone()),
+                            Some(tok),
                             Some(sf.clone()),
-                            4,
+                            2,
                             true,
                         );
                         let (r_res, pl_res, alb_res, rec_res) =
@@ -3798,47 +3801,6 @@ impl AppUi {
                                 backend,
                                 epoch: sidebar_epoch,
                                 route_key: "recent".to_string(),
-                                cards,
-                            });
-                        }
-                        Self::post_ui_wake(hwnd);
-
-                        // Second calm wave: Library Songs & Artists (paginated!)
-                        tokio::time::sleep(std::time::Duration::from_millis(280)).await;
-                        if get_active_playback_backend() != backend {
-                            return;
-                        }
-                        let songs_fut = am_api::fetch_am_paginated_data(
-                            "v1/me/library/songs?include=catalog&extend=audioTraits&limit=100&l=zh-Hans-CN",
-                            Some(tok.clone()),
-                            Some(sf.clone()),
-                            50,
-                            true,
-                        );
-                        let art_fut = am_api::fetch_am_paginated_data(
-                            AM_LIBRARY_ARTISTS_PATH,
-                            Some(tok),
-                            Some(sf),
-                            15,
-                            true,
-                        );
-                        let (s_res, a_res) = tokio::join!(songs_fut, art_fut);
-                        if get_active_playback_backend() != backend {
-                            return;
-                        }
-                        if let Ok(items) = s_res {
-                            let songs = items
-                                .iter()
-                                .filter_map(|v| parse_track_from_am_json(v, None, None))
-                                .collect();
-                            let _ = tx.send(AsyncMsg::LibrarySongsLoaded { backend, songs });
-                        }
-                        if let Ok(items) = a_res {
-                            let cards = parse_media_cards_slice(&items, "library-artists");
-                            let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
-                                backend,
-                                epoch: sidebar_epoch,
-                                route_key: "artists".to_string(),
                                 cards,
                             });
                         }
