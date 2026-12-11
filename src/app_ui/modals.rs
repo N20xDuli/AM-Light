@@ -216,7 +216,7 @@ impl AppUi {
             );
             let knob_x = if is_on { sw.right() - 11.0 } else { sw.x + 11.0 };
             if is_light {
-                r.fill_circle(knob_x, sw.center_y() + 0.8, 8.7, Color::rgba(0, 0, 0, 0.16));
+                r.fill_circle(knob_x, sw.center_y() + 0.8, 8.7, Color::rgba(0, 0, 0, 0.07));
             }
             r.fill_circle(knob_x, sw.center_y(), 8.4, Color::rgb(255, 255, 255));
             if !tm.running {
@@ -3275,7 +3275,7 @@ impl AppUi {
 
         // Subtitle
         r.draw_text(
-            "将自动扫描您勾选的目录，文件增删实时同步。",
+            "将自动扫描您勾选的目录。",
             RectF::new(modal.x + 24.0, modal.y + 52.0, modal.w - 48.0, 22.0),
             12.6,
             400,

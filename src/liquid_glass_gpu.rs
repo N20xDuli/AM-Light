@@ -2714,7 +2714,7 @@ impl LiquidGlassGpu {
                 params.shadow_close_a.clamp(0.0, 0.8),
                 params.shadow_far_a.clamp(0.0, 0.6),
                 params.shadow_dy_dip.max(0.0) * dpr,
-                (5.5 * dpr).max(2.0),
+                (if params.light_mode { 7.5 } else { 5.5 } * dpr).max(2.0),
             ],
             solid_bg: solid_vec,
             extra: [

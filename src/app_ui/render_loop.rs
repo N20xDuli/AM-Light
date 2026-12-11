@@ -546,6 +546,9 @@ impl AppUi {
                     self.cover_return_anim = None;
                 }
             } else if want_ab && self.album_bg_expand_spring.value >= 0.992 {
+                if let Some(ref mut ab) = self.album_bg_expand {
+                    ab.underlay_palette = None;
+                }
                 // Keep `cover_launch_anim` synchronized with `album_bg_expand_spring` settle!
                 if self
                     .cover_launch_anim
@@ -1730,8 +1733,22 @@ impl AppUi {
             }
             if let Some(ref ab) = self.album_bg_expand {
                 let expand_t = self.album_bg_expand_spring.value.clamp(0.0, 1.0);
+                let backdrop_alpha = if pre_drew_custom_bg { 0.88 } else { 1.0 };
+                // When entering Detail B from an in-page card inside Detail A (e.g. Artist -> Album
+                // or Album -> Recommended Album), keep Detail A's themed backdrop underneath while
+                // Detail B's new color expands outward from behind the clicked card (zero black flash).
+                if expand_t < 0.996 {
+                    if let Some(underlay_pal) = ab.underlay_palette {
+                        r.draw_album_expand_color_backdrop(
+                            win_rect,
+                            win_rect,
+                            1.0,
+                            underlay_pal,
+                            backdrop_alpha,
+                        );
+                    }
+                }
                 if expand_t > 0.004 {
-                    let backdrop_alpha = if pre_drew_custom_bg { 0.88 } else { 1.0 };
                     r.draw_album_expand_color_backdrop(
                         win_rect,
                         ab.origin_rect,
@@ -2438,27 +2455,46 @@ impl AppUi {
             let candidate_url = self
                 .detail_data
                 .as_ref()
+                .filter(|d| d.id == ab.target_id)
                 .and_then(|d| d.artwork_url.clone())
                 .or_else(|| ab.artwork_url.clone())
-                .or_else(|| self.pending_detail_artwork.clone());
+                .or_else(|| {
+                    (self.pending_detail_id == ab.target_id)
+                        .then(|| self.pending_detail_artwork.clone())
+                        .flatten()
+                });
+            let mut still_transitioning = false;
             if let Some(ref u) = candidate_url {
                 if !u.is_empty() {
                     if !r.has_artwork(u, true) && !r.has_artwork(u, false) {
                         self.request_artwork(r, u, true);
                     }
                     if let Some(pal) = r.get_artwork_palette(u) {
-                        if !ab.palette_resolved {
+                        if !ab.palette_resolved || self.settings.reduce_motion {
                             ab.palette = pal;
                             ab.palette_resolved = true;
                         } else {
-                            let k = (1.0 - (-10.0 * self.frame_dt).exp()).clamp(0.08, 1.0);
-                            for i in 0..4 {
-                                ab.palette[i] = ab.palette[i].lerp(pal[i], k);
+                            let max_delta = (0..4).fold(0.0f32, |acc, i| {
+                                acc.max((ab.palette[i].r - pal[i].r).abs())
+                                    .max((ab.palette[i].g - pal[i].g).abs())
+                                    .max((ab.palette[i].b - pal[i].b).abs())
+                            });
+                            if max_delta < 0.003 {
+                                ab.palette = pal;
+                            } else {
+                                let k = (1.0 - (-10.0 * self.frame_dt).exp()).clamp(0.08, 1.0);
+                                for i in 0..4 {
+                                    ab.palette[i] = ab.palette[i].lerp(pal[i], k);
+                                }
+                                still_transitioning = true;
                             }
                         }
                     }
                 }
             }
+            ab.palette_transitioning = still_transitioning;
+        } else {
+            ab.palette_transitioning = false;
         }
         self.album_bg_expand = Some(ab);
     }

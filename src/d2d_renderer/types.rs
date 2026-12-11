@@ -1015,6 +1015,7 @@ pub(in crate::d2d_renderer) enum IconGeomKind {
     PersonShoulders,
     DownloadArrow,
     StarFill,
+    MusicNoteFill,
     PlayFill,
     PrevFill,
     NextFill,

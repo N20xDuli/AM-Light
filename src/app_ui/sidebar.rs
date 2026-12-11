@@ -274,12 +274,17 @@ impl AppUi {
             } else {
                 if !skip_backdrop {
                     self.draw_docked_sidebar_backdrop_surface(r, sb);
-                } else if self.album_bg_expand.is_some() {
+                } else if let Some(ref ab) = self.album_bg_expand {
                     // Whisper-thin neutral glass sheen on top of the full-window album color wave
                     // so the wave flows seamlessly across 0..win_w with zero sidebar cutoff!
                     let expand_t = self.album_bg_expand_spring.value.clamp(0.0, 1.0);
-                    if expand_t > 0.01 {
-                        r.fill_rect(sb, Theme::ink(0.025 * expand_t));
+                    let sheen_t = if ab.underlay_palette.is_some() {
+                        1.0
+                    } else {
+                        expand_t
+                    };
+                    if sheen_t > 0.01 {
+                        r.fill_rect(sb, Theme::ink(0.025 * sheen_t));
                     }
                 }
                 r.draw_line(
@@ -3224,13 +3229,13 @@ impl AppUi {
             action: UiAction::SwallowClick,
         });
 
-        // When glass is off, draw subtle opaque elevation shadow; when Liquid Glass is ON,
-        // `draw_liquid_glass` draws an exterior-only shadow AFTER capture so covers inside stay 100% bright!
-        if self.glass_off() {
+        // When glass is off, draw subtle opaque elevation shadow in Dark Mode; in Light Mode
+        // keep glass controls crisp and airy via rim contrast without a heavy dark drop shadow.
+        if self.glass_off() && !Theme::is_light() {
             r.fill_rounded_rect(
                 RectF::new(pill.x + 4.0, pill.y + 5.0, pill.w - 8.0, pill.h),
                 31.0,
-                Color::rgba(0, 0, 0, if Theme::is_light() { 0.14 } else { 0.40 }),
+                Color::rgba(0, 0, 0, 0.40),
             );
         }
 

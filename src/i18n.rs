@@ -1279,11 +1279,11 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("批量匹配封面与歌词", ["批次配對封面與歌詞", "Batch Match Covers & Lyrics", "カバーと歌詞を一括マッチ", "커버 및 가사 일괄 매칭"]),
         ("选择扫描目录...", ["選擇掃描目錄...", "Choose Scan Folders...", "スキャンフォルダを選択...", "스캔 폴더 선택..."]),
         ("选择本地文件夹", ["選擇本機資料夾", "Choose Local Folders", "ローカルフォルダを選択", "로컬 폴더 선택"]),
-        ("将自动扫描您勾选的目录，文件增删实时同步。", [
-            "將自動掃描您勾選的目錄，檔案增刪即時同步。",
-            "Checked folders are scanned automatically and stay synced in real time.",
-            "チェックしたフォルダを自動スキャンし、ファイルの増減をリアルタイム同期します。",
-            "선택한 폴더를 자동으로 스캔하며 파일 변경 사항이 실시간으로 동기화됩니다."
+        ("将自动扫描您勾选的目录。", [
+            "將自動掃描您勾選的目錄。",
+            "Checked folders are scanned automatically.",
+            "チェックしたフォルダを自動スキャンします。",
+            "선택한 폴더를 자동으로 스캔합니다."
         ]),
         ("添加文件夹", ["新增資料夾", "Add Folder", "フォルダを追加", "폴더 추가"]),
         ("确认", ["確認", "Confirm", "確認", "확인"]),
@@ -3664,12 +3664,6 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "ローカル音楽",
             "로컬 음악"
         ]),
-        ("实时监听中", [
-            "即時監聽中",
-            "Live Watch",
-            "リアルタイム監視中",
-            "실시간 감시 중"
-        ]),
         ("扫描中...", [
             "掃描中...",
             "Scanning...",
@@ -3790,11 +3784,11 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "ローカル曲庫と歌詞フォルダ",
             "로컬 보관함 및 가사 폴더"
         ]),
-        ("支持本机硬盘、SMB/UNC、WebDAV、Subsonic 与独立歌词库目录；后台实时监听文件增删并自动读取内嵌/GBK/TTML 歌词。", [
-            "支援本機硬碟、SMB/UNC、WebDAV、Subsonic 與獨立歌詞庫目錄；背景即時監聽檔案增刪並自動讀取內嵌/GBK/TTML 歌詞。",
-            "Supports local drives, SMB/UNC, WebDAV, Subsonic, and standalone lyrics folders with live file watching and embedded/GBK/TTML lyrics.",
-            "ローカルドライブ・SMB/UNC・WebDAV・Subsonic・歌詞フォルダに対応。リアルタイム監視と埋め込み/GBK/TTML歌詞読み込みを自動実行します。",
-            "로컬 드라이브, SMB/UNC, WebDAV, Subsonic 및 독립 가사 폴더를 지원하며 실시간 파일 감시와 내장/GBK/TTML 가사를 자동 로드합니다."
+        ("支持本机硬盘、SMB/UNC、WebDAV、Subsonic 与独立歌词库目录，自动读取内嵌/GBK/TTML 歌词。", [
+            "支援本機硬碟、SMB/UNC、WebDAV、Subsonic 與獨立歌詞庫目錄，自動讀取內嵌/GBK/TTML 歌詞。",
+            "Supports local drives, SMB/UNC, WebDAV, Subsonic, and standalone lyrics folders with automatic embedded/GBK/TTML lyrics.",
+            "ローカルドライブ・SMB/UNC・WebDAV・Subsonic・歌詞フォルダに対応し、埋め込み/GBK/TTML歌詞を自動読み込みします。",
+            "로컬 드라이브, SMB/UNC, WebDAV, Subsonic 및 독립 가사 폴더를 지원하며 내장/GBK/TTML 가사를 자동으로 불러옵니다."
         ]),
         ("繁体歌词自动隐藏翻译", [
             "繁體歌詞自動隱藏翻譯",
@@ -4189,12 +4183,12 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
                         ResolvedLang::ZhCn => input.to_string(),
                     });
                 }
-                if let Some(lyr) = after_lyr.strip_suffix(" 份 · 实时监听中") {
+                if let Some(lyr) = after_lyr.strip_suffix(" 份") {
                     return Cow::Owned(match lang {
-                        ResolvedLang::ZhTw => format!("{songs} 首歌曲 · {albums} 張專輯 · 歌詞庫 {lyr} 份 · 即時監聽中"),
-                        ResolvedLang::En => format!("{songs} songs · {albums} albums · {lyr} lyrics · Live Watch"),
-                        ResolvedLang::Ja => format!("{songs} 曲 · {albums} アルバム · 歌詞 {lyr} 件 · リアルタイム監視中"),
-                        ResolvedLang::Ko => format!("{songs}곡 · 앨범 {albums}개 · 가사 {lyr}개 · 실시간 감시 중"),
+                        ResolvedLang::ZhTw => format!("{songs} 首歌曲 · {albums} 張專輯 · 歌詞庫 {lyr} 份"),
+                        ResolvedLang::En => format!("{songs} songs · {albums} albums · {lyr} lyrics"),
+                        ResolvedLang::Ja => format!("{songs} 曲 · {albums} アルバム · 歌詞 {lyr} 件"),
+                        ResolvedLang::Ko => format!("{songs}곡 · 앨범 {albums}개 · 가사 {lyr}개"),
                         ResolvedLang::ZhCn => input.to_string(),
                     });
                 }
@@ -6076,7 +6070,6 @@ mod tests {
             "Cookie 缺少 HttpOnly 的 qm_keyst / qqmusic_key（document.cookie 会省略该字段），请改用「QQ/微信扫码登录」或从 DevTools Network 复制完整 Cookie 请求头",
             "已保存 QQ 音乐 Cookie，正在验证账号并同步歌单...",
             "本地音乐",
-            "实时监听中",
             "扫描中...",
             "添加歌词库目录",
             "配置 NAS",
@@ -6097,7 +6090,7 @@ mod tests {
             "已移除歌词库目录",
             "本地音乐、NAS 与歌词库",
             "本地曲库与歌词目录",
-            "支持本机硬盘、SMB/UNC、WebDAV、Subsonic 与独立歌词库目录；后台实时监听文件增删并自动读取内嵌/GBK/TTML 歌词。",
+            "支持本机硬盘、SMB/UNC、WebDAV、Subsonic 与独立歌词库目录，自动读取内嵌/GBK/TTML 歌词。",
             "繁体歌词自动隐藏翻译",
             "歌词背景渲染管线",
             "新版高精度",
@@ -6149,7 +6142,7 @@ mod tests {
             "目录与歌词库 (3) ›",
             "已添加 2 个本地音乐文件夹，正在扫描曲库...",
             "尚未添加音乐源（歌词库已索引 8 份）",
-            "已配置 2 个音乐源 · 1 个歌词库目录（12 份歌词） · 实时监听中",
+            "已配置 2 个音乐源 · 1 个歌词库目录（12 份歌词）",
             "验证 QQ 音乐账号失败: timeout",
             "生成 QQ 音乐二维码失败: network",
             "轮询状态异常：502",
@@ -6284,7 +6277,7 @@ mod tests {
             "匹配 12 项",
             "128 首歌曲 · 14 张专辑 · 9 位艺人 · 歌词库 42 份",
             "128 首歌曲 · 14 张专辑 · 歌词库 42 份 · 扫描中...",
-            "128 首歌曲 · 14 张专辑 · 歌词库 42 份 · 实时监听中",
+            "128 首歌曲 · 14 张专辑 · 歌词库 42 份",
             "已导出歌单 JSON（25 首）：MyPlaylist.json",
             "导出歌单 JSON 失败: permission denied",
             "获取歌单曲目失败: timeout",

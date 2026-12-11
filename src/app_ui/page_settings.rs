@@ -5735,7 +5735,7 @@ impl AppUi {
                 r.fill_rounded_rect(
                     sh,
                     rad + 1.0,
-                    Color::rgba(0, 0, 0, (if is_light { 0.10 } else { 0.26 }) * card_body_a),
+                    Color::rgba(0, 0, 0, (if is_light { 0.03 } else { 0.26 }) * card_body_a),
                 );
             }
             let card_rim = Theme::ink(0.095);

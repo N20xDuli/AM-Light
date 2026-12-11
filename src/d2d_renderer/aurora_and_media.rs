@@ -2158,6 +2158,77 @@ impl D2DRenderer {
                         false,
                     );
                 }
+                IconGeomKind::MusicNoteFill => {
+                    // Single closed, non-self-intersecting beamed double eighth-note silhouette
+                    // centered in `[-0.60, +0.60] x [-0.69, +0.69]` so translucent placeholder
+                    // covers rasterize with uniform alpha and zero stem/notehead overlap.
+                    sink.BeginFigure(pt2(-0.245, 0.3085), D2D1_FIGURE_BEGIN_FILLED);
+                    // Left stem outer edge up to rounded top-left beam corner
+                    sink.AddLine(pt2(-0.245, -0.45));
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(-0.245, -0.495),
+                        point2: pt2(-0.228, -0.515),
+                        point3: pt2(-0.195, -0.521),
+                    });
+                    // Top slanted beam up to rounded top-right beam corner
+                    sink.AddLine(pt2(0.550, -0.680));
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(0.585, -0.687),
+                        point2: pt2(0.600, -0.668),
+                        point3: pt2(0.600, -0.630),
+                    });
+                    // Right stem outer edge straight down to right notehead rightmost tangent
+                    sink.AddLine(pt2(0.600, 0.35));
+                    // Right elliptical notehead clockwise (`cx=+0.35, cy=+0.35, rx=0.25, ry=0.20`)
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(0.600, 0.460),
+                        point2: pt2(0.488, 0.550),
+                        point3: pt2(0.350, 0.550),
+                    });
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(0.212, 0.550),
+                        point2: pt2(0.100, 0.460),
+                        point3: pt2(0.100, 0.350),
+                    });
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(0.100, 0.240),
+                        point2: pt2(0.212, 0.150),
+                        point3: pt2(0.350, 0.150),
+                    });
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(0.390, 0.150),
+                        point2: pt2(0.428, 0.156),
+                        point3: pt2(0.455, 0.1685),
+                    });
+                    // Right stem inner edge up to underside of beam
+                    sink.AddLine(pt2(0.455, -0.439));
+                    // Underside of beam left to left stem inner edge
+                    sink.AddLine(pt2(-0.100, -0.321));
+                    // Left stem inner edge straight down to left notehead rightmost tangent
+                    sink.AddLine(pt2(-0.100, 0.49));
+                    // Left elliptical notehead clockwise (`cx=-0.35, cy=+0.49, rx=0.25, ry=0.20`)
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(-0.100, 0.600),
+                        point2: pt2(-0.212, 0.690),
+                        point3: pt2(-0.350, 0.690),
+                    });
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(-0.488, 0.690),
+                        point2: pt2(-0.600, 0.600),
+                        point3: pt2(-0.600, 0.490),
+                    });
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(-0.600, 0.380),
+                        point2: pt2(-0.488, 0.290),
+                        point3: pt2(-0.350, 0.290),
+                    });
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(-0.310, 0.290),
+                        point2: pt2(-0.272, 0.296),
+                        point3: pt2(-0.245, 0.3085),
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                }
                 IconGeomKind::FullscreenEnter => {
                     // Opposing outward diagonal arrows (Apple SF Symbol `arrow.down.left.and.arrow.up.right`)
                     add_poly(&[(0.14, -0.56), (0.56, -0.56), (0.56, -0.14)], false, false);
@@ -2316,13 +2387,7 @@ impl D2DRenderer {
                 self.draw_line(cx - s * 0.44, cy - s * 0.66, cx + s * 0.44, cy - s * 0.66, color, sw);
             }
             SfIcon::MusicNote => {
-                let x1 = cx - s * 0.22;
-                let x2 = cx + s * 0.44;
-                self.draw_line(x1, cy + s * 0.46, x1, cy - s * 0.54, color, sw);
-                self.draw_line(x2, cy + s * 0.32, x2, cy - s * 0.68, color, sw);
-                self.draw_line(x1, cy - s * 0.54, x2, cy - s * 0.68, color, sw * 1.25);
-                self.fill_circle(x1 - s * 0.16, cy + s * 0.48, s * 0.22, color);
-                self.fill_circle(x2 - s * 0.16, cy + s * 0.34, s * 0.22, color);
+                self.fill_cached_icon_geom(IconGeomKind::MusicNoteFill, cx, cy, s, color);
             }
             SfIcon::PersonSquare => {
                 self.stroke_rounded_rect(

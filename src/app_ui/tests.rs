@@ -9262,3 +9262,269 @@ fn audiolink_lazy_lifecycle_loading_overlay_and_chrome_hittest_proof() {
     drop(renderer);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn unit2_transitions_light_glass_idle_note_and_local_copy_proof() {
+    use crate::d2d_renderer::DecodedArtworkCpu;
+    use windows::core::w;
+
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(w!("AMLightUnit2TransitionsGlassNoteProof"));
+    renderer.resize(1280, 820, 1.0);
+
+    // Helper: solid BGRA artwork with explicit 4-color palette
+    let make_art = |r_c: u8, g_c: u8, b_c: u8| -> DecodedArtworkCpu {
+        let mut pixels = vec![0u8; 64 * 64 * 4];
+        for px in pixels.chunks_exact_mut(4) {
+            px[0] = b_c;
+            px[1] = g_c;
+            px[2] = r_c;
+            px[3] = 255;
+        }
+        let c = Color::rgb(r_c, g_c, b_c);
+        DecodedArtworkCpu {
+            pixels,
+            width: 64,
+            height: 64,
+            palette: [c, c, c, c],
+        }
+    };
+
+    let red_url = "https://example.test/artist_crimson.jpg".to_string();
+    let blue_url = "https://example.test/album_sapphire.jpg".to_string();
+    let green_url = "https://example.test/playlist_emerald.jpg".to_string();
+    assert!(renderer.upload_decoded_artwork(red_url.clone(), make_art(210, 28, 42), true));
+    assert!(renderer.upload_decoded_artwork(blue_url.clone(), make_art(26, 98, 224), true));
+    assert!(renderer.upload_decoded_artwork(green_url.clone(), make_art(24, 172, 108), true));
+
+    let mut ui = AppUi::new(0);
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    ui.settings.reduce_motion = false;
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.reduce_transparency = false;
+    ui.settings.visual_render_tier = VisualRenderTier::Lossless;
+    Theme::set_light_mode(false);
+    renderer.set_light_mode(false);
+
+    // 1. Enter Artist A (crimson red) from Home via card click and settle to expand_t == 1.0
+    ui.sidebar_playlists.push(MediaCardItem {
+        id: "pl-emerald".to_string(),
+        kind: "library-playlists".to_string(),
+        title: "Emerald Mix".to_string(),
+        subtitle: "Playlist".to_string(),
+        artwork_url: Some(green_url.clone()),
+        description: String::new(),
+        badge: None,
+        track_input: None,
+    });
+    ui.execute_action(UiAction::OpenContainerFromCard {
+        kind: "artists".to_string(),
+        id: "artist-crimson".to_string(),
+        title_hint: "Crimson Artist".to_string(),
+        artwork_url: Some(red_url.clone()),
+        motion_video_url: None,
+        card_rect: RectF::new(320.0, 260.0, 180.0, 180.0),
+        card_radius: 90.0,
+    });
+    ui.album_bg_expand_spring.snap(1.0);
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    let settled_red_pal = ui
+        .album_bg_expand
+        .as_ref()
+        .expect("Artist A expand state active")
+        .palette;
+    assert!(
+        settled_red_pal[0].r > settled_red_pal[0].b + 0.35,
+        "Artist A palette should resolve to crimson red, got {:?}",
+        settled_red_pal[0]
+    );
+
+    // 2. Item 3(b): Click in-page Album B (sapphire blue) card while on Crimson Artist detail!
+    //    MUST preserve Crimson Artist underlay_palette and expand sapphire sheet from card with ZERO black flash!
+    ui.execute_action(UiAction::OpenContainerFromCard {
+        kind: "albums".to_string(),
+        id: "album-sapphire".to_string(),
+        title_hint: "Sapphire Album".to_string(),
+        artwork_url: Some(blue_url.clone()),
+        motion_video_url: None,
+        card_rect: RectF::new(560.0, 440.0, 180.0, 180.0),
+        card_radius: 14.0,
+    });
+    {
+        let ab = ui
+            .album_bg_expand
+            .as_ref()
+            .expect("Album B expand state active");
+        assert!(ab.origin_from_card);
+        assert!(
+            ab.underlay_palette.is_some(),
+            "In-page card switch from Detail A -> Detail B must retain outgoing Detail A underlay_palette"
+        );
+    }
+    // Advance a few frames to mid-flight (~0.35..0.60 expand_t)
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    let mid_t = ui.album_bg_expand_spring.value;
+    assert!(
+        mid_t > 0.08 && mid_t < 0.90,
+        "Expected mid-flight card expand_t in (0.08, 0.90), got {mid_t}"
+    );
+    let (bw, bh, bgra) = renderer
+        .readback_backbuffer_bgra()
+        .expect("readback mid-flight card expand");
+    assert_eq!((bw, bh), (1280, 820));
+    // Sample outside expanding sheet at upper-right area `(1180, 90)`: MUST still carry warm crimson
+    // Artist A backdrop rather than flashing to pure black `(R <= 16, G <= 16, B <= 16)`!
+    let idx_out = ((90usize * 1280usize) + 1180usize) * 4;
+    let out_b = bgra[idx_out];
+    let out_g = bgra[idx_out + 1];
+    let out_r = bgra[idx_out + 2];
+    assert!(
+        out_r > 28 && out_r > out_b.saturating_add(8),
+        "Outer canvas during Detail A -> Detail B card expand must retain warm Artist A crimson backdrop (not black!), got RGB=({out_r},{out_g},{out_b})"
+    );
+    // Sample inside expanding sheet at `(650, 530)` (center of clicked sapphire card): MUST carry sapphire blue!
+    let idx_in = ((530usize * 1280usize) + 650usize) * 4;
+    let in_b = bgra[idx_in];
+    let in_g = bgra[idx_in + 1];
+    let in_r = bgra[idx_in + 2];
+    assert!(
+        in_b > in_r.saturating_add(10),
+        "Expanding card backdrop inside sheet must carry incoming sapphire blue, got RGB=({in_r},{in_g},{in_b})"
+    );
+    if let Ok(dir) = std::env::var("AM_LIGHT_SAVE_UNIT2_PROOF_DIR") {
+        let p = std::path::PathBuf::from(&dir);
+        let _ = std::fs::create_dir_all(&p);
+        renderer
+            .save_backbuffer_to_png(&p.join("unit2_card_expand_red_to_blue_mid_1280x820.png"))
+            .expect("save unit2_card_expand_red_to_blue_mid_1280x820.png");
+    }
+
+    // Settle Album B to expand_t == 1.0 -> underlay_palette clears automatically
+    ui.album_bg_expand_spring.snap(1.0);
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert!(
+        ui.album_bg_expand
+            .as_ref()
+            .and_then(|ab| ab.underlay_palette)
+            .is_none(),
+        "underlay_palette should clear once expand_t settles"
+    );
+
+    // 3. Item 3(a): Switch from Album B (sapphire) to Sidebar Playlist C (emerald) via Navigate!
+    //    MUST NOT replay card-expand animation (`expand_t` stays `1.0`), MUST smoothly lerp palette!
+    ui.execute_action(UiAction::Navigate(PageRoute::ContainerDetail {
+        kind: "library-playlists".to_string(),
+        id: "pl-emerald".to_string(),
+        title_hint: "Emerald Mix".to_string(),
+    }));
+    assert!(
+        ui.album_bg_expand_spring.value >= 0.999,
+        "Sidebar switch on ContainerDetail must keep expand_t == 1.0 (no card-expand replay), got {}",
+        ui.album_bg_expand_spring.value
+    );
+    {
+        let ab = ui
+            .album_bg_expand
+            .as_ref()
+            .expect("Sidebar playlist expand state active");
+        assert!(!ab.origin_from_card);
+        assert!(ab.underlay_palette.is_none());
+        assert!(
+            ab.palette[0].b > ab.palette[0].g,
+            "Before first lerp frame, sidebar switch should start smoothly from outgoing sapphire palette"
+        );
+    }
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    let mid_sidebar_pal = ui.album_bg_expand.as_ref().unwrap().palette[0];
+    assert!(
+        ui.has_active_album_bg_motion(),
+        "Sidebar palette crossfade should keep album bg animation pump active until settled"
+    );
+    assert!(
+        mid_sidebar_pal.g > 0.35 && mid_sidebar_pal.b > 0.35,
+        "Mid-crossfade sidebar palette should blend between sapphire and emerald, got {:?}",
+        mid_sidebar_pal
+    );
+    for _ in 0..80 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    let settled_green_pal = ui.album_bg_expand.as_ref().unwrap().palette[0];
+    assert!(
+        settled_green_pal.g > settled_green_pal.b + 0.15,
+        "Sidebar palette crossfade must converge to emerald green, got {:?}",
+        settled_green_pal
+    );
+    assert!(
+        !ui.has_active_album_bg_motion(),
+        "Settled sidebar palette crossfade must stop animation pump (0 idle CPU)"
+    );
+
+    // 4. Item 4: Light Mode Liquid Glass shadow reduction/removal check
+    ui.execute_action(UiAction::Navigate(PageRoute::Home));
+    ui.album_bg_expand = None;
+    ui.album_bg_expand_spring.snap(0.0);
+    ui.settings.theme_mode = AppThemeMode::Light;
+    Theme::set_light_mode(true);
+    renderer.set_light_mode(true);
+    ui.show_more_popover = true;
+    ui.more_popover_open_spring.snap(1.0);
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    if let Ok(dir) = std::env::var("AM_LIGHT_SAVE_UNIT2_PROOF_DIR") {
+        let p = std::path::PathBuf::from(&dir);
+        renderer
+            .save_backbuffer_to_png(&p.join("unit2_light_mode_glass_shadows_1280x820.png"))
+            .expect("save unit2_light_mode_glass_shadows_1280x820.png");
+    }
+    // Check clean white canvas directly beneath the top-bar back button (no heavy dark drop shadow halo!)
+    let (_, _, light_bgra) = renderer
+        .readback_backbuffer_bgra()
+        .expect("readback light mode glass");
+    let top_btn_shadow_idx = ((50usize * 1280usize) + 296usize) * 4;
+    let l_b = light_bgra[top_btn_shadow_idx];
+    let l_g = light_bgra[top_btn_shadow_idx + 1];
+    let l_r = light_bgra[top_btn_shadow_idx + 2];
+    assert!(
+        l_r >= 232 && l_g >= 232 && l_b >= 232,
+        "Light Mode top-bar glass button must not cast a dark muddy halo onto white canvas, got RGB=({l_r},{l_g},{l_b})"
+    );
+
+    // 5. Item 5: Lyrics page idle cover music note logo (single closed non-piercing geometry!)
+    ui.show_more_popover = false;
+    ui.more_popover_open_spring.snap(0.0);
+    ui.smtc = SmtcState::default();
+    ui.show_lyrics_overlay = true;
+    ui.lyrics_open_spring.snap(1.0);
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    if let Ok(dir) = std::env::var("AM_LIGHT_SAVE_UNIT2_PROOF_DIR") {
+        let p = std::path::PathBuf::from(&dir);
+        renderer
+            .save_backbuffer_to_png(&p.join("unit2_lyrics_idle_note_1280x820.png"))
+            .expect("save unit2_lyrics_idle_note_1280x820.png");
+    }
+
+    // 6. Item 6: Local Music UI & 5-locale i18n must contain ZERO "实时监听"/"实时同步"/"Live Watch" copy
+    for src in [
+        "将自动扫描您勾选的目录。",
+        "支持本机硬盘、SMB/UNC、WebDAV、Subsonic 与独立歌词库目录，自动读取内嵌/GBK/TTML 歌词。",
+        "128 首歌曲 · 14 张专辑 · 歌词库 42 份",
+    ] {
+        for lang in [
+            i18n::ResolvedLang::ZhCn,
+            i18n::ResolvedLang::ZhTw,
+            i18n::ResolvedLang::En,
+            i18n::ResolvedLang::Ja,
+            i18n::ResolvedLang::Ko,
+        ] {
+            let tr = i18n::translate_ui_text_for(src, lang);
+            assert!(!tr.contains("实时监听") && !tr.contains("即時監聽") && !tr.contains("Live Watch"));
+            assert!(!tr.contains("实时同步") && !tr.contains("即時同步"));
+        }
+    }
+
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    Theme::set_light_mode(false);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}

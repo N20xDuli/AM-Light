@@ -2673,7 +2673,6 @@ impl AppUi {
                         e.checked.hash(&mut ch);
                     }
                 }
-                local_media::is_watcher_active().hash(&mut ch);
                 self.settings.local_sources.len().hash(&mut ch);
                 self.settings.lyrics_library_dirs.len().hash(&mut ch);
                 Self::hash_tracks_o1(
@@ -2840,6 +2839,8 @@ impl AppUi {
         if let Some(ref ab) = self.album_bg_expand {
             ab.target_id.hash(&mut ch);
             ab.palette_resolved.hash(&mut ch);
+            ab.underlay_palette.is_some().hash(&mut ch);
+            ab.palette_transitioning.hash(&mut ch);
             ab.is_closing.hash(&mut ch);
             for c in ab.palette {
                 c.r.to_bits().hash(&mut ch);
@@ -3235,7 +3236,13 @@ impl AppUi {
             return false;
         }
         if let Some(ref st) = self.album_bg_expand {
-            Self::overlay_spring_is_animating(&self.album_bg_expand_spring, !st.is_closing, true, false)
+            st.palette_transitioning
+                || Self::overlay_spring_is_animating(
+                    &self.album_bg_expand_spring,
+                    !st.is_closing,
+                    true,
+                    false,
+                )
         } else {
             false
         }

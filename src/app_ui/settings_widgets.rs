@@ -356,7 +356,7 @@ impl AppUi {
             cx,
             cy + 1.2,
             rad + 0.8,
-            Color::rgba(0, 0, 0, if is_light { 0.18 } else { 0.34 }),
+            Color::rgba(0, 0, 0, if is_light { 0.08 } else { 0.34 }),
         );
         r.fill_circle(cx, cy, rad, Color::rgb(255, 255, 255));
         if is_light {
@@ -473,7 +473,7 @@ impl AppUi {
             knob_x,
             knob_y + 1.0,
             11.8,
-            Color::rgba(0, 0, 0, if is_light { 0.16 } else { 0.24 }),
+            Color::rgba(0, 0, 0, if is_light { 0.07 } else { 0.24 }),
         );
         r.fill_circle(knob_x, knob_y, 11.5, Color::rgb(255, 255, 255));
 
@@ -711,17 +711,12 @@ impl AppUi {
                 true,
                 false,
             );
-            let watcher_suffix = if local_media::is_watcher_active() {
-                " · 实时监听中"
-            } else {
-                ""
-            };
             let summary_txt: String = if self.local_scanning {
                 "正在扫描本地与 NAS 音乐库...".to_string()
             } else if !self.local_home_summary.is_empty() {
                 format!(
-                    "{} · 歌词库 {} 份{}",
-                    self.local_home_summary, self.local_lyrics_indexed_count, watcher_suffix
+                    "{} · 歌词库 {} 份",
+                    self.local_home_summary, self.local_lyrics_indexed_count
                 )
             } else if src_count == 0 && lyr_count == 0 {
                 format!(
@@ -730,8 +725,8 @@ impl AppUi {
                 )
             } else {
                 format!(
-                    "已配置 {} 个音乐源 · {} 个歌词库目录（{} 份歌词）{}",
-                    src_count, lyr_count, self.local_lyrics_indexed_count, watcher_suffix
+                    "已配置 {} 个音乐源 · {} 个歌词库目录（{} 份歌词）",
+                    src_count, lyr_count, self.local_lyrics_indexed_count
                 )
             };
             r.draw_text(
@@ -1096,7 +1091,7 @@ impl AppUi {
                 cx,
                 cy + card_h,
                 cw,
-                "支持本机硬盘、SMB/UNC、WebDAV、Subsonic 与独立歌词库目录；后台实时监听文件增删并自动读取内嵌/GBK/TTML 歌词。",
+                "支持本机硬盘、SMB/UNC、WebDAV、Subsonic 与独立歌词库目录，自动读取内嵌/GBK/TTML 歌词。",
                 foot_h,
             );
         }

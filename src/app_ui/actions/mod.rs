@@ -127,6 +127,22 @@ impl AppUi {
                     });
                     return;
                 }
+                if matches!(
+                    &self.route,
+                    PageRoute::ContainerDetail { id: cur_id, kind: cur_kind, .. }
+                        if cur_id == &id && cur_kind == &kind
+                ) {
+                    return;
+                }
+                let prev_underlay_palette =
+                    if matches!(self.route, PageRoute::ContainerDetail { .. }) {
+                        self.album_bg_expand
+                            .as_ref()
+                            .filter(|ab| !ab.is_closing && self.album_bg_expand_spring.value > 0.05)
+                            .map(|ab| ab.palette)
+                    } else {
+                        None
+                    };
                 self.pending_detail_id = id.clone();
                 self.pending_detail_title = title_hint.clone();
                 self.pending_detail_artwork = artwork_url.clone();
@@ -146,19 +162,22 @@ impl AppUi {
                     self.cover_launch_anim = None;
                 }
                 if card_rect.w > 10.0 && card_rect.h > 10.0 {
+                    let initial_palette = prev_underlay_palette.unwrap_or([
+                        Color::rgb(44, 34, 54),
+                        Color::rgb(64, 44, 78),
+                        Color::rgb(30, 26, 40),
+                        Color::rgb(82, 54, 96),
+                    ]);
                     self.album_bg_expand = Some(AlbumBgExpandState {
                         target_id: id.clone(),
                         artwork_url,
                         origin_rect: card_rect,
                         origin_radius: card_radius,
                         origin_from_card: true,
-                        palette: [
-                            Color::rgb(44, 34, 54),
-                            Color::rgb(64, 44, 78),
-                            Color::rgb(30, 26, 40),
-                            Color::rgb(82, 54, 96),
-                        ],
+                        palette: initial_palette,
                         palette_resolved: false,
+                        underlay_palette: prev_underlay_palette,
+                        palette_transitioning: false,
                         is_closing: false,
                     });
                     if self.settings.reduce_motion {

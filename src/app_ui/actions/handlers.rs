@@ -57,6 +57,8 @@ impl AppUi {
                 if let Some(ref mut ab) = self.album_bg_expand {
                     if !self.settings.reduce_motion && start_expand_t > 0.02 {
                         ab.is_closing = true;
+                        ab.underlay_palette = None;
+                        ab.palette_transitioning = false;
                         self.album_bg_expand_spring.mass = 1.0;
                         self.album_bg_expand_spring.stiffness = 380.0;
                         self.album_bg_expand_spring.damping = 39.0;
@@ -176,19 +178,27 @@ impl AppUi {
                 let art_hint = restored_detail
                     .as_ref()
                     .and_then(|(d, _)| d.artwork_url.clone());
+                let prev_pal = self
+                    .album_bg_expand
+                    .as_ref()
+                    .filter(|a| !a.is_closing)
+                    .map(|a| a.palette);
+                let default_pal = [
+                    Color::rgb(44, 34, 54),
+                    Color::rgb(64, 44, 78),
+                    Color::rgb(30, 26, 40),
+                    Color::rgb(82, 54, 96),
+                ];
                 self.album_bg_expand = Some(AlbumBgExpandState {
                     target_id: id.clone(),
                     artwork_url: art_hint,
                     origin_rect: RectF::new(Theme::SIDEBAR_WIDTH + 32.0, 62.0, 228.0, 228.0),
                     origin_radius: 14.0,
                     origin_from_card: false,
-                    palette: [
-                        Color::rgb(44, 34, 54),
-                        Color::rgb(64, 44, 78),
-                        Color::rgb(30, 26, 40),
-                        Color::rgb(82, 54, 96),
-                    ],
-                    palette_resolved: false,
+                    palette: prev_pal.unwrap_or(default_pal),
+                    palette_resolved: prev_pal.is_some(),
+                    underlay_palette: None,
+                    palette_transitioning: false,
                     is_closing: false,
                 });
                 self.album_bg_expand_spring.snap(1.0);

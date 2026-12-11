@@ -1631,6 +1631,12 @@ pub struct AlbumBgExpandState {
     pub origin_from_card: bool,
     pub palette: [Color; 4],
     pub palette_resolved: bool,
+    /// Outgoing detail backdrop palette retained beneath an in-page card-expand transition
+    /// so Detail A -> Detail B card transitions never flash back to black.
+    pub underlay_palette: Option<[Color; 4]>,
+    /// True while `palette` is smoothly lerping toward a newly resolved container palette
+    /// (e.g. sidebar switch between two detail views with no card-expand replay).
+    pub palette_transitioning: bool,
     pub is_closing: bool,
 }
 

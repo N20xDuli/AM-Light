@@ -2320,6 +2320,7 @@ impl AppUi {
             }
             return;
         }
+        let was_on_detail = matches!(self.route, PageRoute::ContainerDetail { .. });
         self.cache_current_detail_for_history();
         self.abort_hover_detail_prefetch();
         if !matches!(&next, PageRoute::ContainerDetail { .. }) {
@@ -2331,6 +2332,8 @@ impl AppUi {
             if let Some(ref mut ab) = self.album_bg_expand {
                 if !self.settings.reduce_motion && self.album_bg_expand_spring.value > 0.02 {
                     ab.is_closing = true;
+                    ab.underlay_palette = None;
+                    ab.palette_transitioning = false;
                     self.album_bg_expand_spring.mass = 1.0;
                     self.album_bg_expand_spring.stiffness = 380.0;
                     self.album_bg_expand_spring.damping = 39.0;
@@ -2362,22 +2365,44 @@ impl AppUi {
                 } else {
                     Theme::SIDEBAR_WIDTH
                 };
+                let prev_pal = if was_on_detail {
+                    self.album_bg_expand
+                        .as_ref()
+                        .filter(|a| !a.is_closing)
+                        .map(|a| a.palette)
+                } else {
+                    None
+                };
+                let art_hint = if self.pending_detail_id == *id {
+                    self.pending_detail_artwork.clone()
+                } else {
+                    self.sidebar_playlists
+                        .iter()
+                        .find(|p| p.id == *id)
+                        .and_then(|p| p.artwork_url.clone())
+                };
+                let default_pal = [
+                    Color::rgb(44, 34, 54),
+                    Color::rgb(64, 44, 78),
+                    Color::rgb(30, 26, 40),
+                    Color::rgb(82, 54, 96),
+                ];
                 self.album_bg_expand = Some(AlbumBgExpandState {
                     target_id: id.clone(),
-                    artwork_url: self.pending_detail_artwork.clone(),
+                    artwork_url: art_hint,
                     origin_rect: RectF::new(sb_w + 32.0, 62.0, 228.0, 228.0),
                     origin_radius: 14.0,
                     origin_from_card: false,
-                    palette: [
-                        Color::rgb(44, 34, 54),
-                        Color::rgb(64, 44, 78),
-                        Color::rgb(30, 26, 40),
-                        Color::rgb(82, 54, 96),
-                    ],
-                    palette_resolved: false,
+                    palette: prev_pal.unwrap_or(default_pal),
+                    palette_resolved: prev_pal.is_some(),
+                    underlay_palette: None,
+                    palette_transitioning: false,
                     is_closing: false,
                 });
-                if self.settings.reduce_motion {
+                if was_on_detail || self.settings.reduce_motion {
+                    // Sidebar / non-card switch while already on a ContainerDetail view:
+                    // keep full backdrop settled (`expand_t = 1.0`) and smoothly crossfade colors
+                    // instead of replaying a card-expand animation.
                     self.album_bg_expand_spring.snap(1.0);
                 } else {
                     self.album_bg_expand_spring = lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0);
