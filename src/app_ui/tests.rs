@@ -9910,3 +9910,116 @@ fn unit5_batch3_zero_layer_marquee_squircle_brush_and_lazy_glass_proof() {
     drop(renderer);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn settings_toggle_ids_unique_and_settle_to_zero_cpu_across_all_backends() {
+    use super::settings_widgets::SettingsToggleId;
+    use windows::core::w;
+
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(w!("AMLightSettingsToggleUniqueTest"));
+    renderer.resize(1280, 820, 1.0);
+
+    let mut ui = AppUi::new(0);
+    ui.settings.reduce_motion = false;
+    ui.route = PageRoute::Settings;
+    ui.route_trans = 1.0;
+    ui.perf_policy_expanded = true;
+    ui.settings_nav.disclosures = [true; super::settings_nav::SettingsDisclosureSection::COUNT];
+    ui.settings.perf_policy.high_load_guard_enabled = true;
+    ui.settings.perf_policy.mem_pressure_guard_enabled = true;
+    ui.settings.auto_check_updates = true;
+
+    // Set every previously-colliding toggle pair to OPPOSITE states:
+    // - AudioAmExclusive (was 104) vs AudioGlobalHotkeys (was 104)
+    // - BackendNetEaseScrobble (was 501) vs VisualLiveEqIcon (was 501)
+    // - BackendBiliPreferDolby (was 502) vs VisualMotionArtwork (was 502)
+    ui.settings.am_exclusive_enabled = true;
+    ui.settings.am_exclusive_allow_resampling = false;
+    ui.settings.global_hotkeys_enabled = false;
+    ui.settings.netease_scrobble = false;
+    ui.settings.live_eq_icon_spectrum = true;
+    ui.settings.bili_prefer_dolby = true;
+    ui.settings.bili_report_history = false;
+    ui.settings.motion_artwork_enabled = false;
+
+    for backend in [
+        PlaybackBackend::AppleMusicNative,
+        PlaybackBackend::NetEase,
+        PlaybackBackend::Bilibili,
+        PlaybackBackend::QQMusic,
+        PlaybackBackend::Spotify,
+        PlaybackBackend::Local,
+    ] {
+        ui.settings.playback_backend = backend;
+        ui.settings_nav.mode = settings_nav::SettingsDockMode::Docked;
+        ui.settings_nav.dock_alpha_spring.snap(1.0);
+        // Prime layout to compute section_offsets_y & max_scroll_y
+        ui.scroll_y = 0.0;
+        ui.scroll_target_y = 0.0;
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+
+        // Sweep every settings section so EVERY toggle row is rendered and verified unique + settled
+        for sec in settings_nav::SettingsSectionId::ALL {
+            let y = ui.settings_nav.section_offsets_y[sec.index()].max(0.0);
+            ui.scroll_y = y;
+            ui.scroll_target_y = y;
+            for _ in 0..25 {
+                ui.step_and_render_ex(&mut renderer, 0.016, false);
+            }
+            assert!(
+                !ui.has_settling_toggle,
+                "Settings toggles must settle completely with 0 idle redraws for backend {backend:?} section {sec:?}"
+            );
+        }
+    }
+
+    // Explicitly exercise Audio SRC bypass & Global Media Hotkeys in both opposite polarities
+    // while both rows are simultaneously visible on screen under AppleMusicNative.
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    let audio_y = ui.settings_nav.section_offsets_y[settings_nav::SettingsSectionId::Audio.index()];
+    ui.scroll_y = (audio_y + 120.0).max(0.0);
+    ui.scroll_target_y = ui.scroll_y;
+
+    ui.settings.am_exclusive_enabled = false;
+    ui.settings.global_hotkeys_enabled = true;
+    for _ in 0..30 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert!(!ui.has_settling_toggle);
+    assert_eq!(
+        ui.toggle_slide_anims
+            .get(&(SettingsToggleId::AudioAmExclusive as u64))
+            .copied(),
+        Some(0.0)
+    );
+    assert_eq!(
+        ui.toggle_slide_anims
+            .get(&(SettingsToggleId::AudioGlobalHotkeys as u64))
+            .copied(),
+        Some(1.0)
+    );
+
+    ui.settings.am_exclusive_enabled = true;
+    ui.settings.global_hotkeys_enabled = false;
+    for _ in 0..30 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    assert!(!ui.has_settling_toggle);
+    assert_eq!(
+        ui.toggle_slide_anims
+            .get(&(SettingsToggleId::AudioAmExclusive as u64))
+            .copied(),
+        Some(1.0)
+    );
+    assert_eq!(
+        ui.toggle_slide_anims
+            .get(&(SettingsToggleId::AudioGlobalHotkeys as u64))
+            .copied(),
+        Some(0.0)
+    );
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}

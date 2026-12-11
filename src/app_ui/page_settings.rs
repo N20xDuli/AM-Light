@@ -1,3 +1,4 @@
+use super::settings_widgets::SettingsToggleId;
 use super::*;
 
 impl AppUi {
@@ -485,7 +486,7 @@ impl AppUi {
                     self.draw_ipad_toggle_row(
                         r,
                         RectF::new(cx, scrobble_y, cw, 48.0),
-                        501,
+                        SettingsToggleId::BackendNetEaseScrobble,
                         "听歌记录上报 (Scrobble)",
                         "",
                         self.settings.netease_scrobble,
@@ -949,7 +950,7 @@ impl AppUi {
                     self.draw_ipad_toggle_row(
                         r,
                         RectF::new(cx, dolby_row_y, cw, 48.0),
-                        502,
+                        SettingsToggleId::BackendBiliPreferDolby,
                         "优先杜比音轨 (Dolby)",
                         "",
                         self.settings.bili_prefer_dolby,
@@ -962,7 +963,7 @@ impl AppUi {
                     self.draw_ipad_toggle_row(
                         r,
                         RectF::new(cx, hist_row_y, cw, 48.0),
-                        503,
+                        SettingsToggleId::BackendBiliSyncHistory,
                         "同步观看历史至 B 站",
                         "",
                         self.settings.bili_report_history,
@@ -2292,7 +2293,7 @@ impl AppUi {
                     self.draw_ipad_toggle_row(
                         r,
                         RectF::new(cx, ry, cw, 54.0),
-                        104,
+                        SettingsToggleId::AudioAmExclusive,
                         "WASAPI 独占输出 (绕过 SRC)",
                         &ex_sub,
                         self.settings.am_exclusive_enabled,
@@ -2305,7 +2306,7 @@ impl AppUi {
                         self.draw_ipad_toggle_row(
                             r,
                             RectF::new(cx, ry, cw, 54.0),
-                            105,
+                            SettingsToggleId::AudioAmExclusiveResample,
                             "允许兼容转换",
                             "设备不支持原始采样率或位深时自动回退至兼容独占格式",
                             self.settings.am_exclusive_allow_resampling,
@@ -2347,7 +2348,7 @@ impl AppUi {
                 self.draw_ipad_toggle_row(
                     r,
                     RectF::new(cx, ry, cw, 48.0),
-                    101,
+                    SettingsToggleId::AudioSoundCheck,
                     "音量平衡",
                     "",
                     self.audio_prefs.sound_check_enabled,
@@ -2360,7 +2361,7 @@ impl AppUi {
                 self.draw_ipad_toggle_row(
                     r,
                     RectF::new(cx, ry, cw, 48.0),
-                    102,
+                    SettingsToggleId::AudioCrossfade,
                     "歌曲交叉渐入渐出",
                     "",
                     self.audio_prefs.crossfade_songs_enabled,
@@ -2373,7 +2374,7 @@ impl AppUi {
                 self.draw_ipad_toggle_row(
                     r,
                     RectF::new(cx, ry, cw, 48.0),
-                    103,
+                    SettingsToggleId::AudioSmtcPublish,
                     "系统媒体控制发布 (SMTC)",
                     "",
                     self.settings.smtc_publish_enabled,
@@ -2386,7 +2387,7 @@ impl AppUi {
                 self.draw_ipad_toggle_row(
                     r,
                     RectF::new(cx, ry, cw, 54.0),
-                    104,
+                    SettingsToggleId::AudioGlobalHotkeys,
                     "全局媒体快捷键",
                     "独立于 Windows 媒体键，后台或托盘时直接控制播放",
                     self.settings.global_hotkeys_enabled,
@@ -2631,7 +2632,7 @@ impl AppUi {
                 self.draw_ipad_toggle_row(
                     r,
                     RectF::new(cx, py, cw, 48.0),
-                    201,
+                    SettingsToggleId::AppearanceLiquidGlass,
                     "液态玻璃材质",
                     "",
                     self.settings.liquid_glass_enabled,
@@ -3238,7 +3239,7 @@ impl AppUi {
                     self.draw_ipad_toggle_row(
                         r,
                         RectF::new(cx, py, cw, 48.0),
-                        202,
+                        SettingsToggleId::AppearanceReduceTransparency,
                         "降低透明度",
                         "",
                         self.settings.reduce_transparency,
@@ -3250,7 +3251,7 @@ impl AppUi {
                     self.draw_ipad_toggle_row(
                         r,
                         RectF::new(cx, py, cw, 48.0),
-                        203,
+                        SettingsToggleId::AppearanceReduceMotion,
                         "减弱动态效果",
                         "",
                         self.settings.reduce_motion,
@@ -3356,7 +3357,7 @@ impl AppUi {
                 self.draw_ipad_toggle_row(
                     r,
                     RectF::new(cx, py, cw, 48.0),
-                    301,
+                    SettingsToggleId::PerfPageCache,
                     "页面缓存与加载加速",
                     "",
                     self.settings.page_cache_enabled,
@@ -3368,7 +3369,7 @@ impl AppUi {
                 self.draw_ipad_toggle_row(
                     r,
                     RectF::new(cx, py, cw, 48.0),
-                    302,
+                    SettingsToggleId::PerfAggressiveMemTrim,
                     "增强内存释放",
                     "",
                     self.settings.aggressive_memory_release,
@@ -3519,7 +3520,7 @@ impl AppUi {
                     self.draw_ipad_toggle_row(
                         r,
                         RectF::new(cx, py, cw, 54.0),
-                        320,
+                        SettingsToggleId::PerfDropGuard,
                         "综合高负载掉帧保护",
                         "连续掉帧且硬件负载达阈值时自动平滑降级",
                         pp.high_load_guard_enabled,
@@ -3645,19 +3646,19 @@ impl AppUi {
                     // 3 Rule A degradation switches
                     for (k, lbl, on, act) in [
                         (
-                            321u64,
+                            SettingsToggleId::PerfDegradeGlass,
                             "自动关闭液态玻璃实时折射",
                             pp.degrade_disable_glass,
                             UiAction::TogglePerfDegradeDisableGlass,
                         ),
                         (
-                            322,
+                            SettingsToggleId::PerfDegradeLyricsBlur,
                             "自动降低歌词离屏模糊采样率",
                             pp.degrade_lyrics_blur_downsample,
                             UiAction::TogglePerfDegradeLyricsBlurDownsample,
                         ),
                         (
-                            323,
+                            SettingsToggleId::PerfDegradeHomeMotion,
                             "自动收缩主页并发动态封面路数",
                             pp.degrade_limit_home_motion_slots,
                             UiAction::TogglePerfDegradeLimitHomeMotionSlots,
@@ -3680,7 +3681,7 @@ impl AppUi {
                     self.draw_ipad_toggle_row(
                         r,
                         RectF::new(cx, py, cw, 54.0),
-                        330,
+                        SettingsToggleId::PerfMemGuard,
                         "内存紧张但 CPU 充裕专项释放",
                         "内存或显存高压且 CPU 充裕时主动回收显存与动态封面",
                         pp.mem_pressure_guard_enabled,
@@ -3800,19 +3801,19 @@ impl AppUi {
                     // 3 Rule B action switches
                     for (k, lbl, on, act) in [
                         (
-                            331u64,
+                            SettingsToggleId::PerfMemAggressiveTrim,
                             "自动开启激进内存释放",
                             pp.mem_enable_aggressive_trim,
                             UiAction::TogglePerfMemEnableAggressiveTrim,
                         ),
                         (
-                            332,
+                            SettingsToggleId::PerfMemDisableHomeMotion,
                             "自动关闭主页动态封面",
                             pp.mem_disable_home_motion,
                             UiAction::TogglePerfMemDisableHomeMotion,
                         ),
                         (
-                            333,
+                            SettingsToggleId::PerfMemDisableLyricsMotion,
                             "自动关闭歌词页动态封面",
                             pp.mem_disable_lyrics_motion,
                             UiAction::TogglePerfMemDisableLyricsMotion,
@@ -3936,7 +3937,7 @@ impl AppUi {
                 self.draw_ipad_toggle_row(
                     r,
                     RectF::new(cx, ry, cw, 48.0),
-                    402,
+                    SettingsToggleId::LyricsImmersive,
                     "歌词页沉浸模式",
                     "",
                     self.settings.lyrics_immersive_mode,
@@ -3949,7 +3950,7 @@ impl AppUi {
                 self.draw_ipad_toggle_row(
                     r,
                     RectF::new(cx, ry, cw, 48.0),
-                    405,
+                    SettingsToggleId::LyricsAutoEmphasis,
                     "自动检测歌词强调",
                     "",
                     self.settings.lyrics_auto_emphasis,
@@ -4185,7 +4186,7 @@ impl AppUi {
                     self.draw_ipad_toggle_row(
                         r,
                         RectF::new(cx, ry, cw, 48.0),
-                        412,
+                        SettingsToggleId::LyricsItalic,
                         "歌词斜体显示",
                         "",
                         self.settings.lyrics_font_style.lyrics_font_italic,
@@ -4300,7 +4301,7 @@ impl AppUi {
                     self.draw_ipad_toggle_row(
                         r,
                         RectF::new(cx, ry, cw, 48.0),
-                        411,
+                        SettingsToggleId::LyricsHideTradTrans,
                         "繁体歌词自动隐藏翻译",
                         "",
                         self.settings.lyrics_auto_hide_trad_zh_translation,
@@ -4429,49 +4430,49 @@ impl AppUi {
 
                     for (k, title, on, act) in [
                         (
-                            401u64,
+                            SettingsToggleId::LyricsLimitUnfocusedFps,
                             "后台失焦时歌词页自动降频（60/72 自适应）",
                             self.settings.lyrics_limit_unfocused_fps,
                             UiAction::ToggleLyricsLimitUnfocusedFps,
                         ),
                         (
-                            403,
+                            SettingsToggleId::LyricsFreeBlur,
                             "歌词页流动封面纹理 (FreeBlur)",
                             self.settings.lyrics_free_blur,
                             UiAction::ToggleLyricsBlurMode,
                         ),
                         (
-                            404,
+                            SettingsToggleId::LyricsLatinByWord,
                             "西文歌词按词律动",
                             self.settings.lyrics_latin_by_word,
                             UiAction::ToggleLyricsLatinByWord,
                         ),
                         (
-                            410,
+                            SettingsToggleId::LyricsLatinFloat,
                             "英文长词单字符飘动",
                             self.settings.lyrics_latin_long_word_float,
                             UiAction::ToggleLyricsLatinLongWordFloat,
                         ),
                         (
-                            406,
+                            SettingsToggleId::LyricsFrontierWave,
                             "歌词进度边界弹性波浪",
                             self.settings.lyrics_frontier_wave,
                             UiAction::ToggleLyricsFrontierWave,
                         ),
                         (
-                            409,
+                            SettingsToggleId::LyricsCjkShear,
                             "中文/日文等方块字扭曲动效",
                             self.settings.lyrics_cjk_wave_shear,
                             UiAction::ToggleLyricsCjkWaveShear,
                         ),
                         (
-                            407,
+                            SettingsToggleId::LyricsEndHoldGlow,
                             "末尾停留整词渐亮",
                             self.settings.lyrics_end_hold_glow,
                             UiAction::ToggleLyricsEndHoldGlow,
                         ),
                         (
-                            408,
+                            SettingsToggleId::LyricsBlurDownsample,
                             "未唱歌词轻度降采样节能",
                             self.settings.lyrics_blur_downsample,
                             UiAction::ToggleLyricsBlurDownsample,
@@ -4726,7 +4727,7 @@ impl AppUi {
                 self.draw_ipad_toggle_row(
                     r,
                     RectF::new(cx, vy, cw, 48.0),
-                    501,
+                    SettingsToggleId::VisualLiveEqIcon,
                     "实时频谱播放图标",
                     "",
                     self.settings.live_eq_icon_spectrum,
@@ -4737,7 +4738,7 @@ impl AppUi {
                 self.draw_ipad_toggle_row(
                     r,
                     RectF::new(cx, vy, cw, 48.0),
-                    502,
+                    SettingsToggleId::VisualMotionArtwork,
                     "动态封面（实验性）",
                     "",
                     self.settings.motion_artwork_enabled,
@@ -4875,7 +4876,7 @@ impl AppUi {
                     self.draw_ipad_toggle_row(
                         r,
                         RectF::new(cx, sy, cw - 92.0, 54.0),
-                        601,
+                        SettingsToggleId::SpatialHrtf,
                         "本地双耳空间渲染 (HRTF)",
                         "外化头影与早期反射渲染（需两路可用输出端点）",
                         self.binaural.active,
@@ -5026,7 +5027,7 @@ impl AppUi {
                 self.draw_ipad_toggle_row(
                     r,
                     RectF::new(cx, ay, cw, 48.0),
-                    701,
+                    SettingsToggleId::UpdaterAutoCheck,
                     "启动时自动检查更新",
                     "",
                     self.settings.auto_check_updates,
@@ -5038,7 +5039,7 @@ impl AppUi {
                 self.draw_ipad_toggle_row(
                     r,
                     RectF::new(cx, ay, cw, 48.0),
-                    702,
+                    SettingsToggleId::UpdaterAutoDownload,
                     "自动下载更新并在下次启动时静默安装",
                     "",
                     self.settings.auto_download_silent_install,

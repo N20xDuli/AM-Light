@@ -1,5 +1,60 @@
 use super::*;
 
+/// Compile-time unique animation key for every iOS toggle switch in Settings.
+/// Using a typed enum instead of raw integer literals makes cross-row `toggle_slide_anims`
+/// key collisions (which cause switches to oscillate and pin the render loop at 100% FPS)
+/// impossible by construction.
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::app_ui) enum SettingsToggleId {
+    AudioSoundCheck = 101,
+    AudioCrossfade = 102,
+    AudioSmtcPublish = 103,
+    AudioAmExclusive = 104,
+    AudioAmExclusiveResample = 105,
+    AudioGlobalHotkeys = 106,
+
+    AppearanceLiquidGlass = 201,
+    AppearanceReduceTransparency = 202,
+    AppearanceReduceMotion = 203,
+
+    PerfPageCache = 301,
+    PerfAggressiveMemTrim = 302,
+    PerfDropGuard = 320,
+    PerfDegradeGlass = 321,
+    PerfDegradeLyricsBlur = 322,
+    PerfDegradeHomeMotion = 323,
+    PerfMemGuard = 330,
+    PerfMemAggressiveTrim = 331,
+    PerfMemDisableHomeMotion = 332,
+    PerfMemDisableLyricsMotion = 333,
+
+    LyricsLimitUnfocusedFps = 401,
+    LyricsImmersive = 402,
+    LyricsFreeBlur = 403,
+    LyricsLatinByWord = 404,
+    LyricsAutoEmphasis = 405,
+    LyricsFrontierWave = 406,
+    LyricsEndHoldGlow = 407,
+    LyricsBlurDownsample = 408,
+    LyricsCjkShear = 409,
+    LyricsLatinFloat = 410,
+    LyricsHideTradTrans = 411,
+    LyricsItalic = 412,
+
+    VisualLiveEqIcon = 501,
+    VisualMotionArtwork = 502,
+
+    SpatialHrtf = 601,
+
+    UpdaterAutoCheck = 701,
+    UpdaterAutoDownload = 702,
+
+    BackendNetEaseScrobble = 801,
+    BackendBiliPreferDolby = 802,
+    BackendBiliSyncHistory = 803,
+}
+
 impl AppUi {
     // ========================================================================
     // Settings Page (Authentic Dark iPadOS 26 Inset-Grouped UI + Live Liquid Glass Chrome)
@@ -374,12 +429,19 @@ impl AppUi {
         &mut self,
         r: &mut D2DRenderer,
         rect: RectF,
-        anim_key: u64,
+        toggle_id: SettingsToggleId,
         title: &str,
         subtitle: &str,
         is_on: bool,
         action: UiAction,
     ) {
+        let anim_key = toggle_id as u64;
+        #[cfg(test)]
+        assert!(
+            self.seen_toggle_ids_this_frame.insert(anim_key),
+            "Duplicate SettingsToggleId::{toggle_id:?} (key={anim_key}) drawn twice in one frame! \
+             Sharing a toggle anim key causes switches to fight/oscillate and burn CPU."
+        );
         let is_light = Theme::is_light();
         let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
             && rect.contains(self.mouse_pos.0, self.mouse_pos.1);

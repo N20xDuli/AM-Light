@@ -593,6 +593,8 @@ impl AppUi {
             last_custom_bg_active: false,
             toggle_slide_anims: HashMap::with_capacity(24),
             has_settling_toggle: false,
+            #[cfg(test)]
+            seen_toggle_ids_this_frame: std::collections::HashSet::new(),
             queue_popover_anchor: RectF::default(),
             more_popover_anchor: RectF::default(),
             more_popover_rect: RectF::default(),

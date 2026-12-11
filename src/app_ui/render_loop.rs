@@ -29,6 +29,8 @@ impl AppUi {
         self.visited_hover_keys.clear();
         self.has_settling_hover = false;
         self.has_settling_toggle = false;
+        #[cfg(test)]
+        self.seen_toggle_ids_this_frame.clear();
         self.hover_card_seen_this_frame = false;
         self.check_sleep_timer_tick();
         self.sync_fullscreen_eligibility();

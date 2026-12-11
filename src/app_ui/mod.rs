@@ -662,6 +662,8 @@ pub struct AppUi {
     last_custom_bg_active: bool,
     toggle_slide_anims: HashMap<u64, f32>,
     has_settling_toggle: bool,
+    #[cfg(test)]
+    seen_toggle_ids_this_frame: std::collections::HashSet<u64>,
     pub queue_popover_anchor: RectF,
     pub more_popover_anchor: RectF,
     pub more_popover_rect: RectF,
