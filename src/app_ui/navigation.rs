@@ -2416,6 +2416,9 @@ impl AppUi {
         if next != PageRoute::Settings {
             self.settings_scroll_to_compat_diag = false;
             self.settings_scroll_to_local_nas = false;
+            if self.recording_global_hotkey.take().is_some() && self.wake_hwnd != 0 {
+                Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_GLOBAL_HOTKEYS);
+            }
             self.settings_nav.on_leave_settings();
         } else if record_history {
             self.settings_nav.on_leave_settings();

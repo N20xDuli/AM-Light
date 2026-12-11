@@ -640,6 +640,8 @@ impl AppUi {
             output_device_max_scroll_y: 0.0,
             output_device_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0),
             last_devices_refreshed_at: None,
+            recording_global_hotkey: None,
+            global_hotkey_conflicts: [false; 3],
             netease_personal_fm_active: false,
             netease_personal_fm_seen_ids: std::collections::VecDeque::new(),
             netease_personal_fm_refilling: false,
@@ -2793,6 +2795,12 @@ impl AppUi {
                 self.settings.am_exclusive_enabled.hash(&mut ch);
                 self.settings.am_exclusive_hardware_buffer_ms.hash(&mut ch);
                 self.settings.am_exclusive_allow_resampling.hash(&mut ch);
+                self.settings.global_hotkeys_enabled.hash(&mut ch);
+                self.settings.global_hotkey_play_pause.hash(&mut ch);
+                self.settings.global_hotkey_next.hash(&mut ch);
+                self.settings.global_hotkey_prev.hash(&mut ch);
+                self.recording_global_hotkey.hash(&mut ch);
+                self.global_hotkey_conflicts.hash(&mut ch);
                 std::mem::discriminant(&self.am_exclusive_status.phase).hash(&mut ch);
                 self.am_exclusive_status.format_text.hash(&mut ch);
                 self.am_exclusive_status.last_error_code.hash(&mut ch);

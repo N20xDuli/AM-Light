@@ -9528,3 +9528,137 @@ fn unit2_transitions_light_glass_idle_note_and_local_copy_proof() {
     drop(renderer);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn unit3_global_media_hotkeys_defaults_recording_and_settings_ui_proof() {
+    use windows::core::w;
+
+    // 1. Fresh AppSettings & legacy JSON without hotkey keys MUST default OFF (`false`)
+    let fresh = AppSettings::default();
+    assert!(!fresh.global_hotkeys_enabled, "Global hotkeys must default OFF");
+    assert_eq!(
+        fresh.global_hotkey_play_pause.display_label(),
+        "Ctrl + Alt + P"
+    );
+    assert_eq!(fresh.global_hotkey_next.display_label(), "Ctrl + Alt + →");
+    assert_eq!(fresh.global_hotkey_prev.display_label(), "Ctrl + Alt + ←");
+
+    let legacy: AppSettings = serde_json::from_str(r#"{"storefront":"cn"}"#).expect("legacy json");
+    assert!(!legacy.global_hotkeys_enabled);
+    assert_eq!(legacy.global_hotkey_play_pause, fresh.global_hotkey_play_pause);
+    assert_eq!(legacy.global_hotkey_next, fresh.global_hotkey_next);
+    assert_eq!(legacy.global_hotkey_prev, fresh.global_hotkey_prev);
+
+    // 2. Capture validation: rejects bare letter/modifier/Esc; accepts modifier+key, F1..F24, media keys
+    assert_eq!(GlobalHotkeyBinding::from_capture(b'P' as u16, false, false, false, false), None);
+    assert_eq!(GlobalHotkeyBinding::from_capture(0x11, true, false, false, false), None); // VK_CONTROL
+    assert_eq!(GlobalHotkeyBinding::from_capture(0x1B, true, false, false, false), None); // VK_ESCAPE
+    assert_eq!(
+        GlobalHotkeyBinding::from_capture(0x78, false, false, false, false).map(|b| b.display_label()),
+        Some("F9".to_string())
+    );
+    assert_eq!(
+        GlobalHotkeyBinding::from_capture(0xB3, false, false, false, false).map(|b| b.display_label()),
+        Some("Media Play".to_string())
+    );
+    assert_eq!(
+        GlobalHotkeyBinding::from_capture(0x20, true, true, false, false).map(|b| b.display_label()),
+        Some("Ctrl + Alt + Space".to_string())
+    );
+
+    // 3. Win32 ID roundtrip
+    for slot in GlobalHotkeySlot::ALL {
+        assert_eq!(GlobalHotkeySlot::from_win32_id(slot.win32_id()), Some(slot));
+    }
+    assert_eq!(GlobalHotkeySlot::from_win32_id(9999), None);
+
+    // 4. UI toggle, recording, duplicate unbinding, Backspace clear, Esc cancel, Reset, and dispatch guard
+    let mut ui = AppUi::new(0);
+    assert!(!ui.settings.global_hotkeys_enabled);
+    // Disabled -> WM_HOTKEY handler ignores all slots
+    assert!(!ui.handle_global_hotkey(GlobalHotkeySlot::PlayPause));
+    assert!(!ui.handle_global_hotkey(GlobalHotkeySlot::NextTrack));
+    assert!(!ui.handle_global_hotkey(GlobalHotkeySlot::PrevTrack));
+
+    // Toggle ON -> recording -> bind NextTrack to PlayPause's combo deduplicates PlayPause
+    ui.execute_action(UiAction::ToggleGlobalHotkeys);
+    assert!(ui.settings.global_hotkeys_enabled);
+    ui.execute_action(UiAction::StartRecordGlobalHotkey(GlobalHotkeySlot::NextTrack));
+    assert_eq!(ui.recording_global_hotkey, Some(GlobalHotkeySlot::NextTrack));
+    // While recording, WM_HOTKEY dispatch is suppressed
+    assert!(!ui.handle_global_hotkey(GlobalHotkeySlot::PlayPause));
+    // Record Ctrl+Alt+P onto NextTrack -> PlayPause is auto-unbound to prevent self-conflict
+    assert!(ui.handle_global_hotkey_record_key(b'P' as u16, true, true, false, false));
+    assert_eq!(ui.recording_global_hotkey, None);
+    assert_eq!(ui.settings.global_hotkey_next.display_label(), "Ctrl + Alt + P");
+    assert!(!ui.settings.global_hotkey_play_pause.is_bound());
+    assert_eq!(ui.settings.global_hotkey_play_pause.display_label(), "未设置");
+
+    // Record Backspace clears slot; Esc cancels without changing binding
+    ui.execute_action(UiAction::StartRecordGlobalHotkey(GlobalHotkeySlot::PrevTrack));
+    assert!(ui.handle_global_hotkey_record_key(0x08, false, false, false, false));
+    assert!(!ui.settings.global_hotkey_prev.is_bound());
+    ui.execute_action(UiAction::StartRecordGlobalHotkey(GlobalHotkeySlot::NextTrack));
+    assert!(ui.handle_global_hotkey_record_key(0x1B, false, false, false, false));
+    assert_eq!(ui.recording_global_hotkey, None);
+    assert!(ui.settings.global_hotkey_next.is_bound());
+
+    // Reset restores defaults cleanly
+    ui.execute_action(UiAction::ResetGlobalHotkeys);
+    assert_eq!(ui.settings.global_hotkey_play_pause.display_label(), "Ctrl + Alt + P");
+    assert_eq!(ui.settings.global_hotkey_next.display_label(), "Ctrl + Alt + →");
+    assert_eq!(ui.settings.global_hotkey_prev.display_label(), "Ctrl + Alt + ←");
+
+    // Dispatch when enabled & not recording executes transport action and returns true
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    assert!(ui.handle_global_hotkey(GlobalHotkeySlot::PlayPause));
+    assert!(ui.handle_global_hotkey(GlobalHotkeySlot::NextTrack));
+    assert!(ui.handle_global_hotkey(GlobalHotkeySlot::PrevTrack));
+
+    // 5. Real offscreen Direct2D render proof of Settings -> Audio with Global Media Hotkeys expanded!
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(w!("AMLightUnit3GlobalHotkeysSettingsProof"));
+    renderer.resize(1280, 820, 1.0);
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    renderer.set_light_mode(false);
+    ui.route = PageRoute::Settings;
+    ui.settings_nav.mode = settings_nav::SettingsDockMode::Docked;
+    ui.settings_nav.active_section = settings_nav::SettingsSectionId::Audio;
+    ui.settings_nav.dock_alpha_spring.snap(1.0);
+    ui.global_hotkey_conflicts = [false, true, false];
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    // Scroll directly to the Audio section so the Global Media Hotkeys rows are visible on screen
+    let audio_y = ui.settings_nav.section_offsets_y[settings_nav::SettingsSectionId::Audio.index()];
+    ui.scroll_y = (audio_y + 120.0).max(0.0);
+    ui.scroll_target_y = ui.scroll_y;
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|hr| matches!(hr.action, UiAction::ToggleGlobalHotkeys)),
+        "Settings Audio section must render ToggleGlobalHotkeys hit region"
+    );
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|hr| matches!(hr.action, UiAction::StartRecordGlobalHotkey(GlobalHotkeySlot::PlayPause))),
+        "Expanded Global Media Hotkeys must render PlayPause keybinding pill"
+    );
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|hr| matches!(hr.action, UiAction::ResetGlobalHotkeys)),
+        "Expanded Global Media Hotkeys must render Reset button"
+    );
+    if let Ok(dir) = std::env::var("AM_LIGHT_SAVE_UNIT3_PROOF_DIR") {
+        let p = std::path::PathBuf::from(&dir);
+        let _ = std::fs::create_dir_all(&p);
+        renderer
+            .save_backbuffer_to_png(&p.join("unit3_global_hotkeys_settings_1280x820.png"))
+            .expect("save unit3_global_hotkeys_settings_1280x820.png");
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}

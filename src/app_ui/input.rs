@@ -1372,7 +1372,85 @@ impl AppUi {
     /// 3. Borderless fullscreen (exits fullscreen FIRST while leaving Lyrics overlay open!)
     /// 4. Lyrics overlay (pressing `Esc` again closes Lyrics)
     /// 5. Minimal Mode subpage back / Albums Cover Flow / Settings docked overview
+    pub fn handle_global_hotkey(&mut self, slot: GlobalHotkeySlot) -> bool {
+        if !self.settings.global_hotkeys_enabled || self.recording_global_hotkey.is_some() {
+            return false;
+        }
+        match slot {
+            GlobalHotkeySlot::PlayPause => self.execute_action(UiAction::TogglePlayPause),
+            GlobalHotkeySlot::NextTrack => self.execute_action(UiAction::NextTrack),
+            GlobalHotkeySlot::PrevTrack => self.execute_action(UiAction::PrevTrack),
+        }
+        true
+    }
+
+    pub fn handle_global_hotkey_record_key(
+        &mut self,
+        vk: u16,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+    ) -> bool {
+        let Some(slot) = self.recording_global_hotkey else {
+            return false;
+        };
+        // Esc cancels recording and restores active hotkeys
+        if vk == 0x1B {
+            self.recording_global_hotkey = None;
+            if self.wake_hwnd != 0 {
+                Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_GLOBAL_HOTKEYS);
+            }
+            return true;
+        }
+        // Bare Backspace / Delete unbinds just this slot
+        if (vk == 0x08 || vk == 0x2E) && !ctrl && !alt && !shift && !win {
+            self.settings
+                .set_global_hotkey_for(slot, GlobalHotkeyBinding::unbound());
+            self.global_hotkey_conflicts[slot.index()] = false;
+            self.recording_global_hotkey = None;
+            if self.wake_hwnd != 0 {
+                self.save_settings();
+                Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_GLOBAL_HOTKEYS);
+            }
+            return true;
+        }
+        // Ignore pure modifier presses until the target key is struck
+        if GlobalHotkeyBinding::is_modifier_vk(vk) {
+            return true;
+        }
+        let Some(binding) = GlobalHotkeyBinding::from_capture(vk, ctrl, alt, shift, win) else {
+            self.set_banner(
+                "请搭配 Ctrl / Alt / Shift 等修饰键，或使用 F1-F12 / 媒体键".to_string(),
+                true,
+            );
+            return true;
+        };
+        // Avoid self-conflict if another slot already held this exact key combo
+        for other in GlobalHotkeySlot::ALL {
+            if other != slot && self.settings.global_hotkey_for(other) == binding {
+                self.settings
+                    .set_global_hotkey_for(other, GlobalHotkeyBinding::unbound());
+                self.global_hotkey_conflicts[other.index()] = false;
+            }
+        }
+        self.settings.set_global_hotkey_for(slot, binding);
+        self.recording_global_hotkey = None;
+        if self.wake_hwnd != 0 {
+            self.save_settings();
+            Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_GLOBAL_HOTKEYS);
+        }
+        true
+    }
+
     pub fn handle_escape_key(&mut self) -> bool {
+        if self.recording_global_hotkey.is_some() {
+            self.recording_global_hotkey = None;
+            if self.wake_hwnd != 0 {
+                Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_GLOBAL_HOTKEYS);
+            }
+            return true;
+        }
         if self.close_prompt_open {
             self.execute_action(UiAction::ClosePromptCancel);
             return true;

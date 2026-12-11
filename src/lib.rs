@@ -631,7 +631,8 @@ pub fn compute_fullscreen_restore_plan(
 mod win_app {
     use crate::am_agent;
     use crate::app_ui::{
-        AppThemeMode, AppUi, CloseWindowAction, PageRoute, UiAction, WM_APP_SYNC_FULLSCREEN_WINDOW,
+        AppThemeMode, AppUi, CloseWindowAction, GlobalHotkeyBinding, GlobalHotkeySlot, PageRoute,
+        UiAction, WM_APP_SYNC_FULLSCREEN_WINDOW, WM_APP_SYNC_GLOBAL_HOTKEYS,
         WM_APP_SYNC_MINIMAL_WINDOW, WM_APP_SYNC_WINDOW_THEME, WM_APP_TRAY_FORCE_EXIT,
         WM_APP_TRAY_HIDE_WINDOW, WM_APP_TRAY_RESTORE_WINDOW, WM_APP_TRAY_UPDATE_TOOLTIP,
     };
@@ -667,8 +668,9 @@ mod win_app {
         ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
-        TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_OEM_COMMA, VK_RETURN, VK_SHIFT,
+        GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
+        HOT_KEY_MODIFIERS, MOD_NOREPEAT, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL,
+        VK_ESCAPE, VK_LWIN, VK_MENU, VK_OEM_COMMA, VK_RETURN, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
@@ -692,7 +694,8 @@ mod win_app {
         TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT, WM_ACTIVATE,
         WM_APP, WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
         WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP,
-        WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+        WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+        WM_LBUTTONDBLCLK,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
         WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP,
         WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_SIZING, WM_SYSCHAR,
@@ -772,6 +775,66 @@ mod win_app {
             &dark_on as *const i32 as *const c_void,
             std::mem::size_of::<i32>() as u32,
         );
+    }
+
+    unsafe fn unregister_all_global_hotkeys(hwnd: HWND) {
+        for slot in GlobalHotkeySlot::ALL {
+            let _ = UnregisterHotKey(Some(hwnd), slot.win32_id());
+        }
+    }
+
+    /// Synchronizes Win32 system-wide `RegisterHotKey` registrations with `AppSettings`.
+    /// Borrows `WIN_CTX` briefly to snapshot config, drops the borrow before Win32 calls,
+    /// then stores any registration conflicts back into `AppUi`.
+    unsafe fn sync_global_hotkeys_for_hwnd(hwnd: HWND) {
+        let snapshot: Option<(bool, bool, [GlobalHotkeyBinding; 3])> = WIN_CTX.with(|cell| {
+            cell.try_borrow().ok().and_then(|b| {
+                b.as_ref().map(|ctx| {
+                    (
+                        ctx.ui.settings.global_hotkeys_enabled,
+                        ctx.ui.recording_global_hotkey.is_some(),
+                        ctx.ui.settings.all_global_hotkeys(),
+                    )
+                })
+            })
+        });
+        let Some((enabled, recording_active, bindings)) = snapshot else {
+            return;
+        };
+
+        unregister_all_global_hotkeys(hwnd);
+        let mut conflicts = [false; 3];
+        if enabled && !recording_active {
+            for slot in GlobalHotkeySlot::ALL {
+                let b = bindings[slot.index()];
+                if !b.is_bound() {
+                    continue;
+                }
+                let mods = HOT_KEY_MODIFIERS(b.modifiers | MOD_NOREPEAT.0);
+                if let Err(err) = RegisterHotKey(Some(hwnd), slot.win32_id(), mods, b.vk as u32) {
+                    conflicts[slot.index()] = true;
+                    crate::logger::warn(
+                        "hotkey",
+                        &format!(
+                            "RegisterHotKey failed for {:?} ({}): {err}",
+                            slot,
+                            b.display_label()
+                        ),
+                    );
+                }
+            }
+        }
+
+        WIN_CTX.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                if let Some(ctx) = borrow.as_mut() {
+                    if ctx.ui.global_hotkey_conflicts != conflicts {
+                        ctx.ui.global_hotkey_conflicts = conflicts;
+                        ctx.dirty = true;
+                    }
+                }
+            }
+        });
     }
 
     unsafe fn lparam_is_immersive_color_set(lparam: LPARAM) -> bool {
@@ -2238,18 +2301,36 @@ mod win_app {
             }
 
             WM_SYSKEYDOWN => {
-                WIN_CTX.with(|cell| {
-                    if let Ok(mut borrow) = cell.try_borrow_mut() {
-                        if let Some(ctx) = borrow.as_mut() {
-                            let _ = cancel_pending_minimize_in_ctx(ctx);
-                        }
-                    }
-                });
                 let vk = wparam.0 as u16;
                 let alt_down = (lparam.0 & (1 << 29)) != 0;
                 let is_repeat = (lparam.0 & (1 << 30)) != 0;
                 let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let win_down = ((GetKeyState(VK_LWIN.0 as i32) | GetKeyState(VK_RWIN.0 as i32))
+                    as u16
+                    & 0x8000)
+                    != 0;
+                let mut recorded_hotkey = false;
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            let _ = cancel_pending_minimize_in_ctx(ctx);
+                            if ctx.ui.recording_global_hotkey.is_some() {
+                                if !is_repeat {
+                                    ctx.ui.handle_global_hotkey_record_key(
+                                        vk, ctrl, alt_down, shift, win_down,
+                                    );
+                                    ctx.ui.note_user_interaction();
+                                    ctx.dirty = true;
+                                }
+                                recorded_hotkey = true;
+                            }
+                        }
+                    }
+                });
+                if recorded_hotkey {
+                    return LRESULT(0);
+                }
                 if crate::is_alt_enter_fullscreen_shortcut(vk, alt_down, ctrl, shift) {
                     if !is_repeat {
                         WIN_CTX.with(|cell| {
@@ -2299,6 +2380,10 @@ mod win_app {
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                 let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
                     || (lparam.0 & (1 << 29)) != 0;
+                let win_down = ((GetKeyState(VK_LWIN.0 as i32) | GetKeyState(VK_RWIN.0 as i32))
+                    as u16
+                    & 0x8000)
+                    != 0;
                 let mut handled = false;
                 let mut suppress_default = false;
                 let mut clip_to_write: Option<String> = None;
@@ -2307,7 +2392,14 @@ mod win_app {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
                             let _ = cancel_pending_minimize_in_ctx(ctx);
-                            if vk == VK_ESCAPE.0 {
+                            if ctx.ui.recording_global_hotkey.is_some() {
+                                suppress_default = true;
+                                if !is_repeat {
+                                    handled = ctx.ui.handle_global_hotkey_record_key(
+                                        vk, ctrl, alt, shift, win_down,
+                                    );
+                                }
+                            } else if vk == VK_ESCAPE.0 {
                                 handled = ctx.ui.handle_escape_key();
                             } else if crate::is_f11_fullscreen_shortcut(vk, alt, ctrl, shift)
                                 || crate::is_alt_enter_fullscreen_shortcut(vk, alt, ctrl, shift)
@@ -2711,6 +2803,27 @@ mod win_app {
                 LRESULT(0)
             }
 
+            WM_APP_SYNC_GLOBAL_HOTKEYS => {
+                sync_global_hotkeys_for_hwnd(hwnd);
+                LRESULT(0)
+            }
+
+            WM_HOTKEY => {
+                let id = wparam.0 as i32;
+                if let Some(slot) = GlobalHotkeySlot::from_win32_id(id) {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                if ctx.ui.handle_global_hotkey(slot) {
+                                    ctx.dirty = true;
+                                }
+                            }
+                        }
+                    });
+                }
+                LRESULT(0)
+            }
+
             WM_SETTINGCHANGE => {
                 if lparam_is_immersive_color_set(lparam) {
                     let mut changed_light: Option<bool> = None;
@@ -2860,6 +2973,7 @@ mod win_app {
             WM_DESTROY => {
                 crate::logger::info("window", "WM_DESTROY received, shutting down");
                 watchdog::stop_ui_watchdog();
+                unregister_all_global_hotkeys(hwnd);
                 let _ = KillTimer(Some(hwnd), TRAY_TOOLTIP_FLUSH_TIMER_ID);
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 remove_tray_icon(hwnd);
@@ -3294,6 +3408,7 @@ mod win_app {
 
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
             let _ = InvalidateRect(Some(hwnd), None, false);
+            sync_global_hotkeys_for_hwnd(hwnd);
 
             // High-resolution kernel timer for sub-millisecond frame pacing (30..360 Hz & adaptive sub-multiples)
             let hr_timer: Option<HANDLE> = CreateWaitableTimerExW(
@@ -3726,9 +3841,9 @@ mod tray_tests {
     #[test]
     fn wm_app_tray_restore_window_is_unique_among_all_wm_app_messages() {
         use crate::app_ui::{
-            WM_APP_SYNC_FULLSCREEN_WINDOW, WM_APP_SYNC_MINIMAL_WINDOW, WM_APP_SYNC_WINDOW_THEME,
-            WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW, WM_APP_TRAY_RESTORE_WINDOW,
-            WM_APP_TRAY_UPDATE_TOOLTIP,
+            WM_APP_SYNC_FULLSCREEN_WINDOW, WM_APP_SYNC_GLOBAL_HOTKEYS, WM_APP_SYNC_MINIMAL_WINDOW,
+            WM_APP_SYNC_WINDOW_THEME, WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW,
+            WM_APP_TRAY_RESTORE_WINDOW, WM_APP_TRAY_UPDATE_TOOLTIP,
         };
         use crate::audio_viz::WM_APP_AUDIO_WAKE;
         use std::collections::HashSet;
@@ -3742,6 +3857,7 @@ mod tray_tests {
             WM_APP_TRAY_RESTORE_WINDOW,
             WM_APP_SYNC_FULLSCREEN_WINDOW,
             WM_APP_SYNC_WINDOW_THEME,
+            WM_APP_SYNC_GLOBAL_HOTKEYS,
             WM_APP_AUDIO_WAKE,
             WM_TRAYICON_VAL,
         ];

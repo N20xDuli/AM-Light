@@ -1974,6 +1974,38 @@ impl AppUi {
                 }
                 self.sync_smtc_publisher(true);
             }
+            UiAction::ToggleGlobalHotkeys => {
+                self.settings.global_hotkeys_enabled = !self.settings.global_hotkeys_enabled;
+                if !self.settings.global_hotkeys_enabled {
+                    self.recording_global_hotkey = None;
+                    self.global_hotkey_conflicts = [false; 3];
+                }
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_GLOBAL_HOTKEYS);
+                }
+            }
+            UiAction::StartRecordGlobalHotkey(slot) => {
+                if self.recording_global_hotkey == Some(slot) {
+                    self.recording_global_hotkey = None;
+                } else {
+                    self.recording_global_hotkey = Some(slot);
+                }
+                if self.wake_hwnd != 0 {
+                    Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_GLOBAL_HOTKEYS);
+                }
+            }
+            UiAction::ResetGlobalHotkeys => {
+                self.recording_global_hotkey = None;
+                self.settings.global_hotkey_play_pause = GlobalHotkeyBinding::default_play_pause();
+                self.settings.global_hotkey_next = GlobalHotkeyBinding::default_next_track();
+                self.settings.global_hotkey_prev = GlobalHotkeyBinding::default_prev_track();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_GLOBAL_HOTKEYS);
+                }
+                self.set_banner("已恢复默认全局媒体快捷键".to_string(), false);
+            }
             UiAction::ToggleAmExclusiveMode => {
                 let next_on = !self.settings.am_exclusive_enabled;
                 self.settings.am_exclusive_enabled = next_on;

@@ -181,6 +181,235 @@ pub(in crate::app_ui) fn default_am_exclusive_hardware_buffer_ms() -> u32 {
     crate::am_exclusive::DEFAULT_HARDWARE_BUFFER_MS
 }
 
+/// Modifier bitflags matching Win32 `RegisterHotKey` (`MOD_ALT`, `MOD_CONTROL`, `MOD_SHIFT`, `MOD_WIN`).
+pub const HOTKEY_MOD_ALT: u32 = 0x0001;
+pub const HOTKEY_MOD_CONTROL: u32 = 0x0002;
+pub const HOTKEY_MOD_SHIFT: u32 = 0x0004;
+pub const HOTKEY_MOD_WIN: u32 = 0x0008;
+
+/// Target transport action slot for system-wide Win32 global media hotkeys (`WM_HOTKEY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GlobalHotkeySlot {
+    PlayPause,
+    NextTrack,
+    PrevTrack,
+}
+
+impl GlobalHotkeySlot {
+    pub const ALL: [Self; 3] = [Self::PlayPause, Self::NextTrack, Self::PrevTrack];
+
+    #[inline]
+    pub const fn win32_id(self) -> i32 {
+        match self {
+            Self::PlayPause => 1001,
+            Self::NextTrack => 1002,
+            Self::PrevTrack => 1003,
+        }
+    }
+
+    #[inline]
+    pub const fn from_win32_id(id: i32) -> Option<Self> {
+        match id {
+            1001 => Some(Self::PlayPause),
+            1002 => Some(Self::NextTrack),
+            1003 => Some(Self::PrevTrack),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::PlayPause => 0,
+            Self::NextTrack => 1,
+            Self::PrevTrack => 2,
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PlayPause => "播放 / 暂停",
+            Self::NextTrack => "下一首",
+            Self::PrevTrack => "上一首",
+        }
+    }
+}
+
+/// Customizable Win32 system-wide hotkey binding (`vk == 0` disables that single slot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct GlobalHotkeyBinding {
+    /// Bitmask of `HOTKEY_MOD_ALT | HOTKEY_MOD_CONTROL | HOTKEY_MOD_SHIFT | HOTKEY_MOD_WIN`.
+    pub modifiers: u32,
+    /// Win32 Virtual-Key code (`VK_*`), or `0` when unbound.
+    pub vk: u16,
+}
+
+impl GlobalHotkeyBinding {
+    #[inline]
+    pub const fn new(modifiers: u32, vk: u16) -> Self {
+        Self {
+            modifiers: modifiers
+                & (HOTKEY_MOD_ALT | HOTKEY_MOD_CONTROL | HOTKEY_MOD_SHIFT | HOTKEY_MOD_WIN),
+            vk,
+        }
+    }
+
+    #[inline]
+    pub const fn unbound() -> Self {
+        Self {
+            modifiers: 0,
+            vk: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn default_play_pause() -> Self {
+        Self::new(HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, b'P' as u16)
+    }
+
+    #[inline]
+    pub const fn default_next_track() -> Self {
+        // VK_RIGHT = 0x27
+        Self::new(HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, 0x27)
+    }
+
+    #[inline]
+    pub const fn default_prev_track() -> Self {
+        // VK_LEFT = 0x25
+        Self::new(HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, 0x25)
+    }
+
+    #[inline]
+    pub const fn is_bound(self) -> bool {
+        self.vk != 0
+    }
+
+    #[inline]
+    pub const fn is_modifier_vk(vk: u16) -> bool {
+        matches!(
+            vk,
+            0x10..=0x12 // VK_SHIFT, VK_CONTROL, VK_MENU
+                | 0x14 // VK_CAPITAL
+                | 0x5B..=0x5C // VK_LWIN, VK_RWIN
+                | 0xA0..=0xA5 // VK_LSHIFT..VK_RMENU
+        )
+    }
+
+    /// Returns `true` if `(modifiers, vk)` is a safe global hotkey combination (requires at least
+    /// one modifier key unless `vk` is a function key `F1..=F24` or dedicated media key).
+    pub const fn is_valid_capture(modifiers: u32, vk: u16) -> bool {
+        let m = modifiers
+            & (HOTKEY_MOD_ALT | HOTKEY_MOD_CONTROL | HOTKEY_MOD_SHIFT | HOTKEY_MOD_WIN);
+        if vk == 0 || Self::is_modifier_vk(vk) || vk == 0x1B {
+            return false;
+        }
+        let allow_bare = (vk >= 0x70 && vk <= 0x87) || (vk >= 0xAD && vk <= 0xB3);
+        m != 0 || allow_bare
+    }
+
+    pub const fn from_capture(
+        vk: u16,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+    ) -> Option<Self> {
+        let mut mods = 0u32;
+        if ctrl {
+            mods |= HOTKEY_MOD_CONTROL;
+        }
+        if alt {
+            mods |= HOTKEY_MOD_ALT;
+        }
+        if shift {
+            mods |= HOTKEY_MOD_SHIFT;
+        }
+        if win {
+            mods |= HOTKEY_MOD_WIN;
+        }
+        if Self::is_valid_capture(mods, vk) {
+            Some(Self::new(mods, vk))
+        } else {
+            None
+        }
+    }
+
+    pub fn vk_label(vk: u16) -> String {
+        match vk {
+            0 => String::new(),
+            0x30..=0x39 | 0x41..=0x5A => ((vk as u8) as char).to_string(),
+            0x60..=0x69 => format!("Num{}", vk - 0x60),
+            0x70..=0x87 => format!("F{}", vk - 0x6F),
+            0x20 => "Space".to_string(),
+            0x21 => "PgUp".to_string(),
+            0x22 => "PgDn".to_string(),
+            0x23 => "End".to_string(),
+            0x24 => "Home".to_string(),
+            0x25 => "←".to_string(),
+            0x26 => "↑".to_string(),
+            0x27 => "→".to_string(),
+            0x28 => "↓".to_string(),
+            0x2D => "Ins".to_string(),
+            0x2E => "Del".to_string(),
+            0x0D => "Enter".to_string(),
+            0x09 => "Tab".to_string(),
+            0xAD => "Vol Mute".to_string(),
+            0xAE => "Vol Down".to_string(),
+            0xAF => "Vol Up".to_string(),
+            0xB0 => "Media Next".to_string(),
+            0xB1 => "Media Prev".to_string(),
+            0xB2 => "Media Stop".to_string(),
+            0xB3 => "Media Play".to_string(),
+            0xBA => ";".to_string(),
+            0xBB => "=".to_string(),
+            0xBC => ",".to_string(),
+            0xBD => "-".to_string(),
+            0xBE => ".".to_string(),
+            0xBF => "/".to_string(),
+            0xC0 => "`".to_string(),
+            0xDB => "[".to_string(),
+            0xDC => "\\".to_string(),
+            0xDD => "]".to_string(),
+            0xDE => "'".to_string(),
+            _ => format!("VK_{vk:02X}"),
+        }
+    }
+
+    pub fn display_label(self) -> String {
+        if self.vk == 0 {
+            return "未设置".to_string();
+        }
+        let mut parts: Vec<String> = Vec::with_capacity(5);
+        if (self.modifiers & HOTKEY_MOD_CONTROL) != 0 {
+            parts.push("Ctrl".to_string());
+        }
+        if (self.modifiers & HOTKEY_MOD_ALT) != 0 {
+            parts.push("Alt".to_string());
+        }
+        if (self.modifiers & HOTKEY_MOD_SHIFT) != 0 {
+            parts.push("Shift".to_string());
+        }
+        if (self.modifiers & HOTKEY_MOD_WIN) != 0 {
+            parts.push("Win".to_string());
+        }
+        parts.push(Self::vk_label(self.vk));
+        parts.join(" + ")
+    }
+}
+
+pub(in crate::app_ui) fn default_global_hotkey_play_pause() -> GlobalHotkeyBinding {
+    GlobalHotkeyBinding::default_play_pause()
+}
+
+pub(in crate::app_ui) fn default_global_hotkey_next() -> GlobalHotkeyBinding {
+    GlobalHotkeyBinding::default_next_track()
+}
+
+pub(in crate::app_ui) fn default_global_hotkey_prev() -> GlobalHotkeyBinding {
+    GlobalHotkeyBinding::default_prev_track()
+}
+
 pub(in crate::app_ui) const CUSTOM_BG_SWATCHES: [([u8; 3], &str); 8] = [
     ([28, 74, 142], "深海蓝宝"),
     ([76, 48, 136], "星云靛紫"),
@@ -490,6 +719,18 @@ pub struct AppSettings {
     /// Allow compatible resampling/format fallback when the hardware device rejects the exact stream format.
     #[serde(default)]
     pub am_exclusive_allow_resampling: bool,
+    /// Enable system-wide global media hotkeys independent of Windows SMTC focus (default OFF).
+    #[serde(default)]
+    pub global_hotkeys_enabled: bool,
+    /// System-wide global Play/Pause hotkey binding (default `Ctrl + Alt + P`).
+    #[serde(default = "default_global_hotkey_play_pause")]
+    pub global_hotkey_play_pause: GlobalHotkeyBinding,
+    /// System-wide global Next Track hotkey binding (default `Ctrl + Alt + →`).
+    #[serde(default = "default_global_hotkey_next")]
+    pub global_hotkey_next: GlobalHotkeyBinding,
+    /// System-wide global Previous Track hotkey binding (default `Ctrl + Alt + ←`).
+    #[serde(default = "default_global_hotkey_prev")]
+    pub global_hotkey_prev: GlobalHotkeyBinding,
 }
 
 impl serde::Serialize for AppSettings {
@@ -617,7 +858,44 @@ impl Default for AppSettings {
             am_exclusive_enabled: false,
             am_exclusive_hardware_buffer_ms: default_am_exclusive_hardware_buffer_ms(),
             am_exclusive_allow_resampling: false,
+            global_hotkeys_enabled: false,
+            global_hotkey_play_pause: default_global_hotkey_play_pause(),
+            global_hotkey_next: default_global_hotkey_next(),
+            global_hotkey_prev: default_global_hotkey_prev(),
         }
+    }
+}
+
+impl AppSettings {
+    #[inline]
+    pub fn global_hotkey_for(&self, slot: GlobalHotkeySlot) -> GlobalHotkeyBinding {
+        match slot {
+            GlobalHotkeySlot::PlayPause => self.global_hotkey_play_pause,
+            GlobalHotkeySlot::NextTrack => self.global_hotkey_next,
+            GlobalHotkeySlot::PrevTrack => self.global_hotkey_prev,
+        }
+    }
+
+    #[inline]
+    pub fn set_global_hotkey_for(
+        &mut self,
+        slot: GlobalHotkeySlot,
+        binding: GlobalHotkeyBinding,
+    ) {
+        match slot {
+            GlobalHotkeySlot::PlayPause => self.global_hotkey_play_pause = binding,
+            GlobalHotkeySlot::NextTrack => self.global_hotkey_next = binding,
+            GlobalHotkeySlot::PrevTrack => self.global_hotkey_prev = binding,
+        }
+    }
+
+    #[inline]
+    pub fn all_global_hotkeys(&self) -> [GlobalHotkeyBinding; 3] {
+        [
+            self.global_hotkey_play_pause,
+            self.global_hotkey_next,
+            self.global_hotkey_prev,
+        ]
     }
 }
 

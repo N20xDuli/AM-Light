@@ -2142,7 +2142,14 @@ impl AppUi {
             } else {
                 0.0
             };
-            let card_h = 52.0 + 48.0 + 54.0 + exclusive_rows_h + 48.0 + 48.0 + 48.0;
+            let global_hotkey_rows_h = 54.0
+                + if self.settings.global_hotkeys_enabled {
+                    44.0 * 3.0 + 42.0
+                } else {
+                    0.0
+                };
+            let card_h =
+                52.0 + 48.0 + 54.0 + exclusive_rows_h + 48.0 + 48.0 + 48.0 + global_hotkey_rows_h;
             let foot_h = 32.0f32;
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
             if y + sec_h >= -60.0 && y <= view_h + 60.0 {
@@ -2373,6 +2380,165 @@ impl AppUi {
                     UiAction::ToggleSmtcPublish,
                 );
                 ry += 48.0;
+                Self::draw_ipad_divider(r, cx, cw, ry);
+
+                // Row 7: System-Wide Global Media Hotkeys (independent of Windows SMTC, default OFF)
+                self.draw_ipad_toggle_row(
+                    r,
+                    RectF::new(cx, ry, cw, 54.0),
+                    104,
+                    "全局媒体快捷键",
+                    "独立于 Windows 媒体键，后台或托盘时直接控制播放",
+                    self.settings.global_hotkeys_enabled,
+                    UiAction::ToggleGlobalHotkeys,
+                );
+                ry += 54.0;
+                if self.settings.global_hotkeys_enabled {
+                    for slot in GlobalHotkeySlot::ALL {
+                        Self::draw_ipad_divider(r, cx, cw, ry);
+                        let row_r = RectF::new(cx, ry, cw, 44.0);
+                        let is_recording = self.recording_global_hotkey == Some(slot);
+                        let has_conflict = self.global_hotkey_conflicts[slot.index()];
+                        let binding = self.settings.global_hotkey_for(slot);
+
+                        r.draw_text(
+                            slot.label(),
+                            RectF::new(cx + 32.0, ry, 180.0, 44.0),
+                            13.8,
+                            400,
+                            Theme::text_primary(),
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+
+                        if has_conflict && !is_recording {
+                            r.draw_text(
+                                "已被占用",
+                                RectF::new(cx + cw - 270.0, ry, 72.0, 44.0),
+                                11.4,
+                                500,
+                                Theme::signal_amber(),
+                                TextAlign::Right,
+                                true,
+                                false,
+                            );
+                        }
+
+                        let pill_w = 172.0f32.min((cw - 210.0).max(118.0));
+                        let pill_r = RectF::new(cx + cw - 18.0 - pill_w, ry + 7.0, pill_w, 30.0);
+                        let pill_hov = self.mouse_pos.1 >= self.settings_top_guard_y()
+                            && pill_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        let (pill_bg, pill_border, pill_fg) = if is_recording {
+                            (
+                                Theme::ACCENT_RED.with_alpha(if is_light { 0.14 } else { 0.22 }),
+                                Theme::ACCENT_RED.with_alpha(0.75),
+                                Theme::ACCENT_RED,
+                            )
+                        } else if has_conflict {
+                            (
+                                Theme::signal_amber().with_alpha(if is_light { 0.12 } else { 0.18 }),
+                                Theme::signal_amber().with_alpha(0.60),
+                                Theme::signal_amber(),
+                            )
+                        } else {
+                            (
+                                Theme::ink(if pill_hov { 0.11 } else { 0.065 }),
+                                Theme::ink(if pill_hov { 0.20 } else { 0.12 }),
+                                if binding.is_bound() {
+                                    Theme::text_primary()
+                                } else {
+                                    Theme::text_muted()
+                                },
+                            )
+                        };
+                        r.fill_rounded_rect(pill_r, 8.0, pill_bg);
+                        r.stroke_rounded_rect(pill_r, 8.0, pill_border, 1.0);
+                        if is_recording {
+                            r.draw_text(
+                                "请按下快捷键…",
+                                pill_r,
+                                12.0,
+                                500,
+                                pill_fg,
+                                TextAlign::Center,
+                                true,
+                                false,
+                            );
+                        } else if !binding.is_bound() {
+                            r.draw_text(
+                                "未设置",
+                                pill_r,
+                                12.0,
+                                400,
+                                pill_fg,
+                                TextAlign::Center,
+                                true,
+                                false,
+                            );
+                        } else {
+                            let label = binding.display_label();
+                            r.draw_mono_text(
+                                &label,
+                                pill_r,
+                                12.0,
+                                500,
+                                pill_fg,
+                                TextAlign::Center,
+                                true,
+                            );
+                        }
+                        self.hit_regions.push(HitRegion {
+                            rect: pill_r,
+                            action: UiAction::StartRecordGlobalHotkey(slot),
+                        });
+                        let _ = row_r;
+                        ry += 44.0;
+                    }
+
+                    Self::draw_ipad_divider(r, cx, cw, ry);
+                    let any_conflict = self.global_hotkey_conflicts.iter().any(|&c| c);
+                    let hint_txt = if any_conflict {
+                        "部分快捷键被其他程序占用，请点击按键框更换组合键"
+                    } else {
+                        "点击按键框自定义，Esc 取消，Backspace 清除单个键位"
+                    };
+                    r.draw_text(
+                        hint_txt,
+                        RectF::new(cx + 32.0, ry, (cw - 168.0).max(120.0), 42.0),
+                        11.6,
+                        400,
+                        if any_conflict {
+                            Theme::signal_amber()
+                        } else {
+                            Theme::text_muted()
+                        },
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let rst_r = RectF::new(cx + cw - 18.0 - 108.0, ry + 7.0, 108.0, 28.0);
+                    let rst_hov = self.mouse_pos.1 >= self.settings_top_guard_y()
+                        && rst_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                    if rst_hov {
+                        r.fill_rounded_rect(rst_r, 8.0, Theme::ink(0.08));
+                    }
+                    r.draw_text(
+                        "恢复默认",
+                        rst_r,
+                        12.4,
+                        500,
+                        Theme::ACCENT_RED,
+                        TextAlign::Center,
+                        true,
+                        false,
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: rst_r,
+                        action: UiAction::ResetGlobalHotkeys,
+                    });
+                    ry += 42.0;
+                }
                 debug_assert!((ry - (cy + card_h)).abs() < 0.01);
 
                 Self::draw_ipad_section_footer(
