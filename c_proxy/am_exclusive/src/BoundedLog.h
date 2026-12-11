@@ -2,41 +2,48 @@
 
 #include <windows.h>
 
-#include <filesystem>
-#include <fstream>
+#include <cstdint>
 #include <limits>
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <system_error>
 
 namespace ammod::logging {
 
-inline std::filesystem::path BackupPath(const std::filesystem::path& path,
-                                        unsigned index) {
-    return std::filesystem::path(path.wstring() + L"." + std::to_wstring(index));
+inline std::wstring BackupPath(const std::wstring& path, unsigned index) {
+    return path + L"." + std::to_wstring(index);
 }
 
-inline void RotateIfNeeded(const std::filesystem::path& path,
-                           std::uintmax_t maxBytes,
+inline bool TryGetFileSize(const std::wstring& path, std::uint64_t& outSize) noexcept {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+        return false;
+    }
+    if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false;
+    }
+    ULARGE_INTEGER li{};
+    li.LowPart = data.nFileSizeLow;
+    li.HighPart = data.nFileSizeHigh;
+    outSize = li.QuadPart;
+    return true;
+}
+
+inline void RotateIfNeeded(const std::wstring& path,
+                           std::uint64_t maxBytes,
                            unsigned backups) noexcept {
-    if (maxBytes == 0 || backups == 0) return;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) return;
-    const auto size = std::filesystem::file_size(path, ec);
-    if (ec || size < maxBytes) return;
+    if (maxBytes == 0 || backups == 0 || path.empty()) return;
+    std::uint64_t size = 0;
+    if (!TryGetFileSize(path, size) || size < maxBytes) return;
 
     for (unsigned index = backups; index > 0; --index) {
         const auto destination = BackupPath(path, index);
-        std::filesystem::remove(destination, ec);
-        ec.clear();
+        DeleteFileW(destination.c_str());
         const auto source = index == 1 ? path : BackupPath(path, index - 1);
-        if (!std::filesystem::exists(source, ec) || ec) {
-            ec.clear();
+        if (GetFileAttributesW(source.c_str()) == INVALID_FILE_ATTRIBUTES) {
             continue;
         }
-        std::filesystem::rename(source, destination, ec);
-        ec.clear();
+        MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING);
     }
 }
 
@@ -56,19 +63,24 @@ inline std::string Utf8(std::wstring_view value) noexcept {
     return result;
 }
 
-inline void AppendWideLine(const std::filesystem::path& path,
+inline void AppendWideLine(const std::wstring& path,
                            std::mutex& mutex,
                            std::wstring_view line,
-                           std::uintmax_t maxBytes,
+                           std::uint64_t maxBytes,
                            unsigned backups = 2) noexcept {
-    const auto utf8 = Utf8(line);
+    if (path.empty()) return;
+    auto utf8 = Utf8(line);
     if (utf8.empty() && !line.empty()) return;
+    utf8.push_back('\n');
     std::lock_guard lock(mutex);
     RotateIfNeeded(path, maxBytes, backups);
-    std::ofstream stream(path, std::ios::binary | std::ios::app);
-    if (!stream) return;
-    stream.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
-    stream.put('\n');
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(h, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+    CloseHandle(h);
 }
 
 } // namespace ammod::logging

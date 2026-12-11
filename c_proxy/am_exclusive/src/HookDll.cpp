@@ -32,20 +32,19 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <condition_variable>
 #include <cmath>
 #include <cwctype>
-#include <filesystem>
-#include <fstream>
 #include <deque>
-#include <iomanip>
 #include <mutex>
 #include <memory>
 #include <new>
 #include <numbers>
-#include <sstream>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -53,10 +52,82 @@
 namespace {
 
 HMODULE g_module{};
-std::filesystem::path g_iniPath;
-std::filesystem::path g_logPath;
+std::wstring g_iniPath;
+std::wstring g_logPath;
 std::mutex g_logMutex;
 std::mutex g_faultLogMutex;
+
+std::wstring PathDirName(const std::wstring& path) {
+    const auto pos = path.find_last_of(L"\\/");
+    return pos == std::wstring::npos ? std::wstring{} : path.substr(0, pos);
+}
+
+std::wstring PathFileName(std::wstring_view path) {
+    const auto pos = path.find_last_of(L"\\/");
+    return std::wstring(pos == std::wstring_view::npos ? path : path.substr(pos + 1));
+}
+
+std::wstring PathJoin(const std::wstring& dir, const wchar_t* leaf) {
+    if (dir.empty()) return leaf ? std::wstring(leaf) : std::wstring{};
+    std::wstring out = dir;
+    if (out.back() != L'\\' && out.back() != L'/') out.push_back(L'\\');
+    if (leaf) out.append(leaf);
+    return out;
+}
+
+struct WideOut {
+    std::wstring buf;
+    bool hexMode{false};
+
+    WideOut& operator<<(const wchar_t* s) {
+        if (s) buf.append(s);
+        return *this;
+    }
+    WideOut& operator<<(const std::wstring& s) {
+        buf.append(s);
+        return *this;
+    }
+    WideOut& operator<<(std::wstring_view s) {
+        buf.append(s);
+        return *this;
+    }
+    WideOut& operator<<(wchar_t ch) {
+        buf.push_back(ch);
+        return *this;
+    }
+    WideOut& operator<<(bool v) {
+        buf.push_back(v ? L'1' : L'0');
+        return *this;
+    }
+    WideOut& operator<<(double v) {
+        wchar_t tmp[64]{};
+        std::swprintf(tmp, std::size(tmp), L"%.12g", v);
+        buf.append(tmp);
+        return *this;
+    }
+    template <typename T, std::enable_if_t<std::is_integral_v<T> && !std::is_same_v<T, bool> && !std::is_same_v<T, wchar_t>, int> = 0>
+    WideOut& operator<<(T v) {
+        wchar_t tmp[64]{};
+        if (hexMode) {
+            std::swprintf(tmp, std::size(tmp), L"%llx",
+                          static_cast<unsigned long long>(static_cast<std::make_unsigned_t<T>>(v)));
+        } else if constexpr (std::is_signed_v<T>) {
+            std::swprintf(tmp, std::size(tmp), L"%lld", static_cast<long long>(v));
+        } else {
+            std::swprintf(tmp, std::size(tmp), L"%llu", static_cast<unsigned long long>(v));
+        }
+        buf.append(tmp);
+        return *this;
+    }
+    struct HexTag {};
+    struct DecTag {};
+    WideOut& operator<<(HexTag) { hexMode = true; return *this; }
+    WideOut& operator<<(DecTag) { hexMode = false; return *this; }
+    const std::wstring& str() const { return buf; }
+};
+
+constexpr WideOut::HexTag kHex{};
+constexpr WideOut::DecTag kDec{};
 
 using CoCreateInstanceFn = HRESULT(WINAPI*)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
 using EnumAudioEndpointsFn = HRESULT(STDMETHODCALLTYPE*)(IMMDeviceEnumerator*, EDataFlow, DWORD, IMMDeviceCollection**);
@@ -876,10 +947,9 @@ std::wstring GuidText(REFGUID guid) {
 }
 
 std::wstring HResultText(HRESULT hr) {
-    std::wostringstream out;
-    out << L"0x" << std::uppercase << std::hex << std::setw(8) << std::setfill(L'0')
-        << static_cast<unsigned long>(hr);
-    return out.str();
+    wchar_t out[24]{};
+    std::swprintf(out, std::size(out), L"0x%08lX", static_cast<unsigned long>(hr));
+    return out;
 }
 
 std::wstring AddressLocation(void* address) {
@@ -894,10 +964,9 @@ std::wstring AddressLocation(void* address) {
     GetModuleFileNameW(module, modulePath, static_cast<DWORD>(std::size(modulePath)));
     const auto rva = reinterpret_cast<std::uintptr_t>(address) -
         reinterpret_cast<std::uintptr_t>(module);
-    std::wostringstream out;
-    out << std::filesystem::path(modulePath).filename().wstring() << L"+0x"
-        << std::hex << std::uppercase << rva;
-    return out.str();
+    wchar_t rvaBuf[32]{};
+    std::swprintf(rvaBuf, std::size(rvaBuf), L"+0x%llX", static_cast<unsigned long long>(rva));
+    return PathFileName(modulePath) + rvaBuf;
 }
 
 void Log(const std::wstring& message);
@@ -905,13 +974,16 @@ void Log(const std::wstring& message);
 void Log(const std::wstring& message) {
     SYSTEMTIME now{};
     GetLocalTime(&now);
-    std::wostringstream line;
-    line << std::setfill(L'0') << std::setw(4) << now.wYear << L'-' << std::setw(2) << now.wMonth
-         << L'-' << std::setw(2) << now.wDay << L'T' << std::setw(2) << now.wHour << L':'
-         << std::setw(2) << now.wMinute << L':' << std::setw(2) << now.wSecond << L'.'
-         << std::setw(3) << now.wMilliseconds << L" pid=" << GetCurrentProcessId()
-         << L" tid=" << GetCurrentThreadId() << L" " << message;
-    ammod::logging::AppendWideLine(g_logPath, g_logMutex, line.str(), 8ull * 1024ull * 1024ull, 2);
+    wchar_t prefix[128]{};
+    std::swprintf(prefix, std::size(prefix),
+                  L"%04u-%02u-%02uT%02u:%02u:%02u.%03u pid=%lu tid=%lu ",
+                  now.wYear, now.wMonth, now.wDay, now.wHour,
+                  now.wMinute, now.wSecond, now.wMilliseconds,
+                  static_cast<unsigned long>(GetCurrentProcessId()),
+                  static_cast<unsigned long>(GetCurrentThreadId()));
+    std::wstring line(prefix);
+    line += message;
+    ammod::logging::AppendWideLine(g_logPath, g_logMutex, line, 8ull * 1024ull * 1024ull, 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -920,8 +992,8 @@ void Log(const std::wstring& message) {
 // teardown/EOF race without asking for a second reproduction. The dump is a
 // bounded, self-contained snapshot: build/host identity, fault stack, sink and
 // runtime state, plus the main log tail as local context.
-std::filesystem::path FaultLogPath() {
-    return g_logPath.parent_path() / L"am-exclusive-faults.log";
+std::wstring FaultLogPath() {
+    return PathJoin(PathDirName(g_logPath), L"am-exclusive-faults.log");
 }
 
 std::wstring WidenAnsi(std::string_view text) {
@@ -973,18 +1045,30 @@ std::wstring FaultStackText() {
 }
 
 std::wstring MainLogTailText(std::size_t maxBytes) {
-    std::ifstream stream(g_logPath, std::ios::binary);
-    if (!stream) return {};
-    stream.seekg(0, std::ios::end);
-    const auto end = stream.tellg();
-    if (end < 0) return {};
-    const auto size = static_cast<std::size_t>(end);
-    if (size == 0) return {};
-    const auto length = std::min(maxBytes, size);
-    stream.seekg(static_cast<std::streamoff>(size - length));
+    if (g_logPath.empty() || maxBytes == 0) return {};
+    HANDLE h = CreateFileW(g_logPath.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(h, &fileSize) || fileSize.QuadPart <= 0) {
+        CloseHandle(h);
+        return {};
+    }
+    const auto size = static_cast<std::uint64_t>(fileSize.QuadPart);
+    const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(maxBytes, size));
+    LARGE_INTEGER offset{};
+    offset.QuadPart = static_cast<LONGLONG>(size - length);
+    if (!SetFilePointerEx(h, offset, nullptr, FILE_BEGIN)) {
+        CloseHandle(h);
+        return {};
+    }
     std::string bytes(length, '\0');
-    stream.read(bytes.data(), static_cast<std::streamsize>(length));
-    bytes.resize(static_cast<std::size_t>(stream.gcount()));
+    DWORD readBytes = 0;
+    const BOOL ok = ReadFile(h, bytes.data(), static_cast<DWORD>(length), &readBytes, nullptr);
+    CloseHandle(h);
+    if (!ok || readBytes == 0) return {};
+    bytes.resize(static_cast<std::size_t>(readBytes));
     return Utf8ToWide(bytes);
 }
 
@@ -1017,7 +1101,7 @@ bool WriteFaultDump(const ammod::audio_v2::AudioCoreRuntimeEventSnapshot& snapsh
     wchar_t image[MAX_PATH]{};
     GetModuleFileNameW(nullptr, image, static_cast<DWORD>(std::size(image)));
 
-    std::wostringstream text;
+    WideOut text;
     text << L"=== AMExclusive fault dump ===\n";
     text << L"time=" << LocalTimestampText()
          << L" pid=" << GetCurrentProcessId()
@@ -1105,7 +1189,7 @@ bool ReadBool(const wchar_t* key, bool fallback) {
 
 std::wstring FormatText(const WAVEFORMATEX* format) {
     if (!format) return L"format=null";
-    std::wostringstream out;
+    WideOut out;
     out << L"tag=" << format->wFormatTag << L" rate=" << format->nSamplesPerSec
         << L" channels=" << format->nChannels << L" bits=" << format->wBitsPerSample
         << L" blockAlign=" << format->nBlockAlign << L" avgBps=" << format->nAvgBytesPerSec
@@ -1114,7 +1198,7 @@ std::wstring FormatText(const WAVEFORMATEX* format) {
         format->cbSize >= sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) {
         const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(format);
         out << L" validBits=" << ext->Samples.wValidBitsPerSample << L" channelMask=0x"
-            << std::hex << ext->dwChannelMask << L" subFormat=" << GuidText(ext->SubFormat);
+            << kHex << ext->dwChannelMask << kDec << L" subFormat=" << GuidText(ext->SubFormat);
     }
     return out.str();
 }
@@ -1127,18 +1211,21 @@ std::wstring AppleFormatIdText(std::uint32_t formatId) {
         printable[index] = static_cast<wchar_t>(byte);
         allPrintable = allPrintable && byte >= 0x20 && byte <= 0x7e;
     }
-    std::wostringstream out;
-    out << L"0x" << std::uppercase << std::hex << std::setw(8) << std::setfill(L'0') << formatId;
-    if (allPrintable) out << L" ('" << printable << L"')";
-    return out.str();
+    wchar_t out[32]{};
+    if (allPrintable) {
+        std::swprintf(out, std::size(out), L"0x%08X ('%ls')", formatId, printable);
+    } else {
+        std::swprintf(out, std::size(out), L"0x%08X", formatId);
+    }
+    return out;
 }
 
 std::wstring AppleFormatText(const AudioStreamBasicDescription* format) {
     if (!format) return L"asbd=null";
-    std::wostringstream out;
-    out << std::setprecision(12) << L"rate=" << format->mSampleRate
+    WideOut out;
+    out << L"rate=" << format->mSampleRate
         << L" formatId=" << AppleFormatIdText(format->mFormatID)
-        << L" flags=0x" << std::hex << format->mFormatFlags << std::dec
+        << L" flags=0x" << kHex << format->mFormatFlags << kDec
         << L" bytesPerPacket=" << format->mBytesPerPacket
         << L" framesPerPacket=" << format->mFramesPerPacket
         << L" bytesPerFrame=" << format->mBytesPerFrame
@@ -1278,8 +1365,8 @@ std::wstring NativeTraceScalarText(const void* data, std::uint32_t dataSize) {
     }
     std::uint64_t value{};
     if (!CopyNativeTraceScalar(data, dataSize, value)) return {};
-    std::wostringstream text;
-    text << L" scalar=0x" << std::hex << value << std::dec;
+    WideOut text;
+    text << L" scalar=0x" << kHex << value << kDec;
     return text.str();
 }
 
@@ -1565,10 +1652,10 @@ void __cdecl HookAVCFSetVariantPreferences(void* playerItem, std::uint32_t prefe
     const std::uint32_t effective = StrictLosslessRequested()
         ? ((preferences | 0x8u) & ~0x3u) : preferences;
     g_lastVariantPreferences.store(effective, std::memory_order_release);
-    std::wostringstream requestedValue;
-    requestedValue << std::hex << preferences;
-    std::wostringstream effectiveValue;
-    effectiveValue << std::hex << effective;
+    WideOut requestedValue;
+    requestedValue << kHex << preferences;
+    WideOut effectiveValue;
+    effectiveValue << kHex << effective;
     Log(L"AVCFPlayerItemSetVariantPreferences playerItem=" +
         std::to_wstring(reinterpret_cast<std::uintptr_t>(playerItem)) +
         L" requested=0x" + requestedValue.str() + L" effective=0x" +
@@ -1733,14 +1820,15 @@ void ObserveAudioConverterProperty(const wchar_t* operation, void* converter,
             }
         } else {
             message += L" alacConfig=unrecognized";
-            std::wostringstream hex;
-            hex << L" cookieHex=" << std::hex << std::setfill(L'0');
+            std::wstring hex = L" cookieHex=";
             const auto* bytes = static_cast<const std::uint8_t*>(data);
             const auto captured = std::min<std::uint32_t>(dataSize, 64);
             for (std::uint32_t index = 0; index < captured; ++index) {
-                hex << std::setw(2) << static_cast<unsigned>(bytes[index]);
+                wchar_t b[4]{};
+                std::swprintf(b, std::size(b), L"%02x", static_cast<unsigned>(bytes[index]));
+                hex += b;
             }
-            message += hex.str();
+            message += hex;
         }
     }
     Log(message);
@@ -1912,9 +2000,9 @@ void LogDefaultEndpointEnvironment(ERole role, const wchar_t* roleName) {
         periodHr = client->GetDevicePeriod(&defaultPeriod, &minimumPeriod);
     }
 
-    std::wostringstream snapshot;
+    WideOut snapshot;
     snapshot << L"environment defaultEndpoint role=" << roleName
-             << L" state=0x" << std::hex << state << std::dec
+             << L" state=0x" << kHex << state << kDec
              << L" id=" << id << L" name=" << name
              << L" activate=" << HResultText(activateHr)
              << L" mixResult=" << HResultText(mixHr)
@@ -2090,7 +2178,7 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
         const bool sourceMappingExact = snapshot.sourceMappingExact;
         const bool converted = snapshot.converting || !sourceMappingExact;
         const auto describe = [](const ammod::audio_v2::PcmFormat& pcm) {
-            std::wostringstream text;
+            WideOut text;
             text << pcm.validBits << (pcm.encoding == ammod::audio_v2::PcmEncoding::IeeeFloat
                 ? L"-bit float / " : L"-bit / ")
                  << (static_cast<double>(pcm.sampleRate) / 1000.0) << L" kHz";
@@ -3910,9 +3998,9 @@ DWORD WINAPI InitializeHooks(void*) {
             reinterpret_cast<LPCWSTR>(&InitializeHooks), &pinned)) return 1;
     wchar_t modulePath[MAX_PATH]{};
     GetModuleFileNameW(g_module, modulePath, static_cast<DWORD>(std::size(modulePath)));
-    const auto directory = std::filesystem::path(modulePath).parent_path();
-    g_iniPath = directory / L"am-exclusive.ini";
-    g_logPath = directory / L"am-exclusive.log";
+    const auto directory = PathDirName(modulePath);
+    g_iniPath = PathJoin(directory, L"am-exclusive.ini");
+    g_logPath = PathJoin(directory, L"am-exclusive.log");
     LogEnvironmentSnapshot();
     g_nativeTraceEnabled.store(ReadBool(L"native_trace", false), std::memory_order_release);
     ammod::quality::SetEnabled(false);

@@ -45,7 +45,7 @@ $cppSources = @(
 foreach ($f in $cppSources) {
     $name = [IO.Path]::GetFileNameWithoutExtension($f)
     $o = Join-Path $ObjDir "$name.o"
-    & g++ -std=c++20 -Os -DNDEBUG -ffunction-sections -fdata-sections -Wno-interference-size `
+    & g++ -std=c++20 -Os -fno-rtti -DNDEBUG -ffunction-sections -fdata-sections -Wno-interference-size `
         -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000000 `
         -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX `
         -I $srcDir -I $spscInc -I (Join-Path $mhDir "include") `
@@ -59,7 +59,7 @@ if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
     New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 }
 
-& g++ -shared -static -s -o $OutPath @objs "-Wl,--gc-sections" -lole32 -luuid -ladvapi32 -lavrt -lksuser
+& g++ -shared -static -s -o $OutPath @objs "-Wl,--gc-sections" "-Wl,--exclude-all-symbols" -lole32 -luuid -ladvapi32 -lavrt -lksuser
 if ($LASTEXITCODE -ne 0) { throw "g++ link failed" }
 
 # Verify zero non-system MinGW runtime DLL dependencies

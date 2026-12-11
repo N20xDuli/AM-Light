@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::Write;
@@ -11,8 +12,21 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const AM_LIGHT_EXE_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload_am_light.exe"));
-const AMP_PROXY_DLL_BYTES: &[u8] = include_bytes!("../../c_proxy/amp_proxy.dll");
+const AM_LIGHT_EXE_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/payload_am_light.exe.lzms"));
+const AMP_PROXY_DLL_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/payload_amp_proxy.dll.lzms"));
+const PAYLOAD_MAGIC_LZMS: &[u8; 8] = b"AMLZMS02";
+const COMPRESS_ALGORITHM_LZMS: u32 = 5;
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
 
 const APP_NAME: &str = "AM Light";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -201,6 +215,8 @@ struct PROCESSENTRY32W {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+    fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
     fn CloseHandle(h_object: *mut c_void) -> i32;
     fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
     fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut PROCESSENTRY32W) -> i32;
@@ -1226,10 +1242,93 @@ struct InstallOpts {
     write_summary: bool,
 }
 
+fn decode_embedded_payload(raw: &[u8]) -> Result<Cow<'_, [u8]>, String> {
+    if !raw.starts_with(PAYLOAD_MAGIC_LZMS) {
+        return Ok(Cow::Borrowed(raw));
+    }
+    if raw.len() < 24 {
+        return Err("安装包内置压缩负载头损坏。".to_string());
+    }
+    let expected_len = u64::from_le_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]) as usize;
+    let expected_hash = u64::from_le_bytes([
+        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+    ]);
+    if expected_len == 0 || expected_len > 256 * 1024 * 1024 {
+        return Err(format!("安装包内置压缩负载长度异常 ({expected_len})。"));
+    }
+    let compressed = &raw[24..];
+
+    type CreateDecompressorFn =
+        unsafe extern "system" fn(u32, *const c_void, *mut *mut c_void) -> i32;
+    type DecompressFn = unsafe extern "system" fn(
+        *mut c_void,
+        *const c_void,
+        usize,
+        *mut c_void,
+        usize,
+        *mut usize,
+    ) -> i32;
+    type CloseDecompressorFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    unsafe {
+        let hmod = LoadLibraryA(b"Cabinet.dll\0".as_ptr());
+        if hmod.is_null() {
+            return Err("系统缺少 Cabinet.dll，无法解压安装包负载。".to_string());
+        }
+        let p_create = GetProcAddress(hmod, b"CreateDecompressor\0".as_ptr());
+        let p_decomp = GetProcAddress(hmod, b"Decompress\0".as_ptr());
+        let p_close = GetProcAddress(hmod, b"CloseDecompressor\0".as_ptr());
+        if p_create.is_null() || p_decomp.is_null() || p_close.is_null() {
+            return Err("系统 Cabinet.dll 不支持 LZMS 解压接口。".to_string());
+        }
+        let create_decompressor: CreateDecompressorFn = std::mem::transmute(p_create);
+        let decompress: DecompressFn = std::mem::transmute(p_decomp);
+        let close_decompressor: CloseDecompressorFn = std::mem::transmute(p_close);
+
+        let mut h_dec: *mut c_void = null_mut();
+        if create_decompressor(COMPRESS_ALGORITHM_LZMS, null(), &mut h_dec) == 0
+            || h_dec.is_null()
+        {
+            return Err(format!(
+                "初始化 LZMS 解压器失败 (Win32 错误码 {})。",
+                GetLastError()
+            ));
+        }
+        let mut out = vec![0u8; expected_len];
+        let mut out_len: usize = 0;
+        let ok = decompress(
+            h_dec,
+            compressed.as_ptr() as *const c_void,
+            compressed.len(),
+            out.as_mut_ptr() as *mut c_void,
+            out.len(),
+            &mut out_len,
+        );
+        let err_code = GetLastError();
+        let _ = close_decompressor(h_dec);
+        if ok == 0 || out_len != expected_len {
+            return Err(format!(
+                "解压安装包负载失败 (Win32 错误码 {err_code}，期望 {expected_len} 字节，实际 {out_len} 字节)。"
+            ));
+        }
+        let actual_hash = fnv1a_64(&out);
+        if actual_hash != expected_hash {
+            return Err(format!(
+                "安装包负载校验失败 (期望 {expected_hash:#018x}，实际 {actual_hash:#018x})。"
+            ));
+        }
+        Ok(Cow::Owned(out))
+    }
+}
+
 fn perform_install(opts: &InstallOpts) -> Result<PathBuf, String> {
-    if AM_LIGHT_EXE_BYTES.len() < 1024 {
+    let exe_bytes = decode_embedded_payload(AM_LIGHT_EXE_BYTES)?;
+    if exe_bytes.len() < 1024 {
         return Err("安装包未内置有效 AM-Light.exe 负载。".to_string());
     }
+    let dll_bytes = decode_embedded_payload(AMP_PROXY_DLL_BYTES)?;
     terminate_running_am_light();
     fs::create_dir_all(&opts.dir).map_err(|e| format!("无法创建安装目录 {}: {e}", opts.dir.display()))?;
 
@@ -1237,9 +1336,9 @@ fn perform_install(opts: &InstallOpts) -> Result<PathBuf, String> {
     let target_dll = opts.dir.join("amp_proxy.dll");
     let uninstaller_exe = opts.dir.join("Uninstall-AM-Light.exe");
 
-    write_payload_atomic_with_retry(&target_exe, AM_LIGHT_EXE_BYTES, 4000, true)?;
-    let _ = write_payload_atomic_with_retry(&target_dll, AMP_PROXY_DLL_BYTES, 1500, false)
-        .or_else(|_| fs::write(&target_dll, AMP_PROXY_DLL_BYTES).map_err(|e| format!("写入 {} 失败: {e}", target_dll.display())));
+    write_payload_atomic_with_retry(&target_exe, &exe_bytes, 4000, true)?;
+    let _ = write_payload_atomic_with_retry(&target_dll, &dll_bytes, 1500, false)
+        .or_else(|_| fs::write(&target_dll, &dll_bytes).map_err(|e| format!("写入 {} 失败: {e}", target_dll.display())));
 
     if let Ok(self_exe) = std::env::current_exe() {
         if self_exe != uninstaller_exe {
@@ -1404,9 +1503,11 @@ fn perform_silent_update(
     launch_after: bool,
     already_elevated: bool,
 ) -> Result<(), String> {
-    if AM_LIGHT_EXE_BYTES.len() < 1024 {
+    let exe_bytes = decode_embedded_payload(AM_LIGHT_EXE_BYTES)?;
+    if exe_bytes.len() < 1024 {
         return Err("安装包未内置有效 AM-Light.exe 负载。".to_string());
     }
+    let dll_bytes = decode_embedded_payload(AMP_PROXY_DLL_BYTES)?;
     if let Some(pid) = parent_pid {
         wait_for_parent_exit(pid, 8000);
     }
@@ -1421,7 +1522,7 @@ fn perform_silent_update(
     let target_dll = target_dir.join("amp_proxy.dll");
     let uninstaller_exe = target_dir.join("Uninstall-AM-Light.exe");
 
-    match write_payload_atomic_with_retry_ex(&target_exe, AM_LIGHT_EXE_BYTES, 5000, true) {
+    match write_payload_atomic_with_retry_ex(&target_exe, &exe_bytes, 5000, true) {
         Ok(()) => {}
         Err(WritePayloadError::AccessDenied(msg)) => {
             if !already_elevated {
@@ -1431,7 +1532,7 @@ fn perform_silent_update(
         }
         Err(WritePayloadError::Other(msg)) => return Err(msg),
     }
-    let _ = write_payload_atomic_with_retry(&target_dll, AMP_PROXY_DLL_BYTES, 1200, false);
+    let _ = write_payload_atomic_with_retry(&target_dll, &dll_bytes, 1200, false);
 
     if uninstaller_exe.exists() {
         if let Ok(self_exe) = std::env::current_exe() {
@@ -2248,5 +2349,41 @@ mod tests {
         if let Some(ver) = detected {
             assert_eq!(parse_quad_version(&format_quad_version(ver)), Some(ver));
         }
+    }
+
+    #[test]
+    fn embedded_amp_proxy_lzms_payload_decodes_to_exact_pe_dll_and_rejects_corrupt_header() {
+        assert!(
+            AMP_PROXY_DLL_BYTES.starts_with(PAYLOAD_MAGIC_LZMS),
+            "amp_proxy.dll must be LZMS-compressed at installer build time"
+        );
+        let decoded = decode_embedded_payload(AMP_PROXY_DLL_BYTES)
+            .expect("decode embedded LZMS amp_proxy.dll");
+        let disk_dll = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../c_proxy/amp_proxy.dll"))
+            .expect("read c_proxy/amp_proxy.dll from disk");
+        assert_eq!(
+            decoded.as_ref(),
+            disk_dll.as_slice(),
+            "LZMS-decompressed amp_proxy.dll must match disk DLL byte-for-byte"
+        );
+        assert!(
+            AMP_PROXY_DLL_BYTES.len() < disk_dll.len(),
+            "LZMS payload ({}) must be smaller than uncompressed DLL ({})",
+            AMP_PROXY_DLL_BYTES.len(),
+            disk_dll.len()
+        );
+        // Uncompressed passthrough still works
+        let raw = b"PLAIN_BYTES";
+        assert_eq!(decode_embedded_payload(raw).unwrap().as_ref(), raw);
+        // Corrupt header / checksum / stream returns clean error
+        assert!(decode_embedded_payload(b"AMLZMS02short").is_err());
+        let mut bad_hash = AMP_PROXY_DLL_BYTES.to_vec();
+        bad_hash[16] ^= 0x01;
+        assert!(decode_embedded_payload(&bad_hash).is_err());
+        let mut bad_body = AMP_PROXY_DLL_BYTES.to_vec();
+        if bad_body.len() > 40 {
+            bad_body[32] ^= 0xFF;
+        }
+        assert!(decode_embedded_payload(&bad_body).is_err());
     }
 }
