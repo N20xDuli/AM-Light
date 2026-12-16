@@ -242,6 +242,12 @@ impl AppUi {
         if self.playback_loading
             || self.am_sync_running
             || (self.route == PageRoute::LocalMusic && self.local_scanning)
+            || (self.settings.playback_backend == PlaybackBackend::Bilibili
+                && (self.bili_home.feed_loading
+                    || self.bili_social.msg_loading
+                    || self.bili_social.dyn_loading
+                    || self.bili_social.fav_loading))
+            || self.bili_video_stage.open
         {
             self.spinner_phase = (self.spinner_phase + dt * 1.35) % 100.0;
         }

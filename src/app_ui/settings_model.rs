@@ -137,6 +137,10 @@ pub(in crate::app_ui) fn default_true() -> bool {
     true
 }
 
+pub(in crate::app_ui) fn default_bili_video_max_height() -> u32 {
+    1080
+}
+
 pub(in crate::app_ui) fn default_custom_fps() -> u32 {
     120
 }
@@ -717,6 +721,12 @@ pub struct AppSettings {
     pub bili_prefer_dolby: bool,
     #[serde(default = "default_true")]
     pub bili_report_history: bool,
+    #[serde(default = "default_true")]
+    pub bili_video_hw_accel: bool,
+    #[serde(default)]
+    pub bili_video_codec_pref: crate::bilibili_api::BiliVideoCodecPref,
+    #[serde(default = "default_bili_video_max_height")]
+    pub bili_video_max_height: u32,
     #[serde(default)]
     pub spotify_token: String,
     #[serde(default)]
@@ -1072,6 +1082,9 @@ impl Default for AppSettings {
             bili_cdn_pref: BilibiliCdnPref::Auto,
             bili_prefer_dolby: false,
             bili_report_history: true,
+            bili_video_hw_accel: true,
+            bili_video_codec_pref: crate::bilibili_api::BiliVideoCodecPref::Auto,
+            bili_video_max_height: default_bili_video_max_height(),
             spotify_token: String::new(),
             spotify_user_id: String::new(),
             spotify_display_name: String::new(),

@@ -621,6 +621,11 @@ impl AppUi {
             action: UiAction::SwallowClick,
         });
 
+        if self.settings.playback_backend == PlaybackBackend::Bilibili {
+            self.draw_bili_sidebar(r, sb, is_floating);
+            return;
+        }
+
         let x0 = sb.x;
         let (tb_inset, top_y, btn_h) = self.concentric_top_bar_metrics();
         let pad_x = tb_inset;

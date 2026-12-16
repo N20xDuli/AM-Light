@@ -1207,6 +1207,7 @@ impl AppUi {
                             if uid_changed || missing_home {
                                 self.fetch_home_charts();
                             }
+                            self.fetch_bili_message_unread();
                         }
                     }
                     self.bili_account = info;
@@ -2934,6 +2935,8 @@ impl AppUi {
                             Ok(meta) => {
                                 self.bili_video_stage.active_bvid = meta.bvid.clone();
                                 self.bili_video_stage.active_cid = meta.cid;
+                                self.bili_video_stage.available_heights =
+                                    meta.available_heights.clone();
                                 let is_playing =
                                     self.smtc.status == "Playing" && !self.playback_loading;
                                 self.bili_video_engine.start_stream(
@@ -2965,6 +2968,174 @@ impl AppUi {
                                 self.bili_video_stage.danmaku_error = Some(err);
                             }
                         }
+                    }
+                }
+                AsyncMsg::BiliHomeSeeded { items } => {
+                    if !items.is_empty() {
+                        let key = BiliHomeTab::Recommend.cache_key();
+                        if !self.bili_home.partition_cache.contains_key(&key) {
+                            self.bili_home.partition_cache.insert(key, items.clone());
+                        }
+                        if self.bili_home.active_tab == BiliHomeTab::Recommend
+                            && self.bili_home.feed_items.is_empty()
+                        {
+                            self.bili_home.feed_items = items;
+                            self.bili_home.carousel_idx = 0;
+                            self.bili_home.carousel_last_advance = Instant::now();
+                        }
+                    }
+                }
+                AsyncMsg::BiliHomeFeedLoaded {
+                    epoch,
+                    tab,
+                    append,
+                    res,
+                } => {
+                    if epoch == self.bili_home.feed_epoch && tab == self.bili_home.active_tab {
+                        self.bili_home.feed_loading = false;
+                        match res {
+                            Ok(items) => {
+                                self.bili_home.feed_error = None;
+                                if append {
+                                    let mut seen: HashSet<String> = self
+                                        .bili_home
+                                        .feed_items
+                                        .iter()
+                                        .map(|v| v.bvid.clone())
+                                        .collect();
+                                    let mut added = 0usize;
+                                    for it in items {
+                                        if seen.insert(it.bvid.clone()) {
+                                            self.bili_home.feed_items.push(it);
+                                            added += 1;
+                                        }
+                                    }
+                                    if added == 0 && matches!(tab, BiliHomeTab::Popular) {
+                                        self.bili_home.has_more = false;
+                                    }
+                                } else {
+                                    self.bili_home.has_more = matches!(
+                                        tab,
+                                        BiliHomeTab::Recommend | BiliHomeTab::Popular
+                                    ) && !items.is_empty();
+                                    self.bili_home.feed_items = items;
+                                    self.bili_home.carousel_idx = 0;
+                                    self.bili_home.carousel_last_advance = Instant::now();
+                                }
+                                let key = tab.cache_key();
+                                self.bili_home
+                                    .partition_cache
+                                    .insert(key, self.bili_home.feed_items.clone());
+                            }
+                            Err(err) => {
+                                self.bili_home.feed_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::BiliMessageUnreadLoaded(unread) => {
+                    self.bili_social.unread = unread;
+                }
+                AsyncMsg::BiliMessagesLoaded { epoch, tab, res } => {
+                    if epoch == self.bili_social.msg_epoch && tab == self.bili_social.msg_tab {
+                        self.bili_social.msg_loading = false;
+                        match res {
+                            Ok(items) => {
+                                self.bili_social.msg_error = None;
+                                self.bili_social.msg_items = items;
+                            }
+                            Err(err) => {
+                                self.bili_social.msg_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::BiliDynamicLoaded { epoch, append, res } => {
+                    if epoch == self.bili_social.dyn_epoch {
+                        self.bili_social.dyn_loading = false;
+                        match res {
+                            Ok(page) => {
+                                self.bili_social.dyn_error = None;
+                                if !page.ups.is_empty() {
+                                    self.bili_social.dyn_ups = page.ups;
+                                }
+                                self.bili_social.dyn_offset = page.next_offset;
+                                self.bili_social.dyn_has_more = page.has_more;
+                                if append {
+                                    let mut seen: HashSet<String> = self
+                                        .bili_social
+                                        .dyn_items
+                                        .iter()
+                                        .map(|d| d.id.clone())
+                                        .collect();
+                                    for d in page.items {
+                                        if seen.insert(d.id.clone()) {
+                                            self.bili_social.dyn_items.push(d);
+                                        }
+                                    }
+                                } else {
+                                    self.bili_social.dyn_items = page.items;
+                                }
+                            }
+                            Err(err) => {
+                                self.bili_social.dyn_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::BiliFavoriteFoldersLoaded { epoch, res } => {
+                    if epoch == self.bili_social.fav_epoch {
+                        match res {
+                            Ok(folders) => {
+                                self.bili_social.fav_error = None;
+                                let selected = if !self.bili_social.fav_selected_id.is_empty()
+                                    && folders
+                                        .iter()
+                                        .any(|f| f.id == self.bili_social.fav_selected_id)
+                                {
+                                    Some(self.bili_social.fav_selected_id.clone())
+                                } else {
+                                    folders.first().map(|f| f.id.clone())
+                                };
+                                self.bili_social.fav_folders = folders;
+                                if let Some(fid) = selected {
+                                    self.fetch_bili_favorite_tracks(fid);
+                                } else {
+                                    self.bili_social.fav_loading = false;
+                                    self.bili_social.fav_tracks.clear();
+                                }
+                            }
+                            Err(err) => {
+                                self.bili_social.fav_loading = false;
+                                self.bili_social.fav_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::BiliFavoriteTracksLoaded {
+                    epoch,
+                    folder_id,
+                    res,
+                } => {
+                    if epoch == self.bili_social.fav_epoch
+                        && folder_id == self.bili_social.fav_selected_id
+                    {
+                        self.bili_social.fav_loading = false;
+                        match res {
+                            Ok(tracks) => {
+                                self.bili_social.fav_error = None;
+                                self.bili_social.fav_tracks = tracks;
+                            }
+                            Err(err) => {
+                                self.bili_social.fav_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::BiliVideoFavStatusLoaded { bvid, favored } => {
+                    if self.bili_video_stage.active_bvid == bvid {
+                        self.bili_video_stage.is_favored = favored;
+                        self.bili_video_stage.fav_busy = false;
                     }
                 }
             }

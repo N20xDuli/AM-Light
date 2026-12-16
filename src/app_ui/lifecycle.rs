@@ -391,6 +391,8 @@ impl AppUi {
             local_cover_match_running: false,
             local_folder_modal: None,
             comments_modal: CommentsModalState::default(),
+            bili_home: page_bili_home::BiliHomeUiState::default(),
+            bili_social: page_bili_social::BiliSocialUiState::default(),
             bili_video_stage: BiliVideoStageState::default(),
             bili_video_engine: crate::bili_video::BiliVideoEngine::new(),
             local_lyrics_indexed_count: 0,
@@ -692,6 +694,11 @@ impl AppUi {
         if wake_hwnd != 0 {
             ui.motion_art.set_wake_hwnd(wake_hwnd);
             ui.bili_video_engine.set_wake_hwnd(wake_hwnd);
+            ui.bili_video_engine.set_decode_preferences(
+                ui.settings.bili_video_hw_accel,
+                ui.settings.bili_video_codec_pref,
+                ui.settings.bili_video_max_height,
+            );
             native_player::set_wake_hwnd(wake_hwnd);
             web_am_player::set_wake_hwnd(wake_hwnd);
             spotify_player::set_wake_hwnd(wake_hwnd);
@@ -2263,6 +2270,8 @@ impl AppUi {
         mgr: Option<IMFDXGIDeviceManager>,
         d3d_dev: Option<ID3D11Device>,
     ) {
+        self.bili_video_engine
+            .set_dxgi_device_manager(mgr.clone(), d3d_dev.clone());
         self.motion_art.set_dxgi_device_manager(mgr, d3d_dev);
     }
 
@@ -2709,6 +2718,31 @@ impl AppUi {
                 self.local_anim.more_popover_t.to_bits().hash(&mut rh);
                 self.local_folder_modal.is_some().hash(&mut rh);
             }
+            PageRoute::Home if self.settings.playback_backend == PlaybackBackend::Bilibili => {
+                self.bili_home.active_tab.hash(&mut rh);
+                self.bili_home.feed_items.len().hash(&mut rh);
+                self.bili_home.carousel_idx.hash(&mut rh);
+                self.bili_home.feed_loading.hash(&mut rh);
+                self.bili_social.unread.total().hash(&mut rh);
+            }
+            PageRoute::BiliDynamic => {
+                self.bili_social.dyn_filter.hash(&mut rh);
+                self.bili_social.dyn_selected_mid.hash(&mut rh);
+                self.bili_social.dyn_items.len().hash(&mut rh);
+                self.bili_social.dyn_loading.hash(&mut rh);
+            }
+            PageRoute::BiliMessages => {
+                self.bili_social.msg_tab.hash(&mut rh);
+                self.bili_social.msg_items.len().hash(&mut rh);
+                self.bili_social.msg_loading.hash(&mut rh);
+                self.bili_social.unread.total().hash(&mut rh);
+            }
+            PageRoute::BiliFavorites => {
+                self.bili_social.fav_selected_id.hash(&mut rh);
+                self.bili_social.fav_folders.len().hash(&mut rh);
+                self.bili_social.fav_tracks.len().hash(&mut rh);
+                self.bili_social.fav_loading.hash(&mut rh);
+            }
             PageRoute::LibAlbums => {
                 self.albums_cover_flow.hash(&mut rh);
                 self.cover_flow_index.to_bits().hash(&mut rh);
@@ -2730,6 +2764,17 @@ impl AppUi {
             && !self.spotify_status.logged_in
             && !sp_has_auth;
         match &self.route {
+            PageRoute::Home if self.settings.playback_backend == PlaybackBackend::Bilibili => {
+                self.bili_account.logged_in.hash(&mut ch);
+                self.bili_home.active_tab.hash(&mut ch);
+                self.bili_home.feed_items.len().hash(&mut ch);
+                self.bili_home.carousel_idx.hash(&mut ch);
+                self.bili_home.feed_loading.hash(&mut ch);
+                self.bili_home.feed_error.hash(&mut ch);
+                self.bili_social.unread.total().hash(&mut ch);
+                self.home_shelves_rev.hash(&mut ch);
+                self.home_sections.len().hash(&mut ch);
+            }
             PageRoute::Home => {
                 sp_guest_cta.hash(&mut ch);
                 self.expanded_shelves_rev.hash(&mut ch);
@@ -2983,6 +3028,9 @@ impl AppUi {
                 (self.settings.liquid_glass_dispersion * 100.0).round().to_bits().hash(&mut ch);
                 self.settings.custom_accent_rgb.hash(&mut ch);
                 self.settings.custom_theme_dark.hash(&mut ch);
+                self.settings.bili_video_hw_accel.hash(&mut ch);
+                self.settings.bili_video_codec_pref.hash(&mut ch);
+                self.settings.bili_video_max_height.hash(&mut ch);
                 self.settings.custom_theme_light.hash(&mut ch);
                 self.active_theme_role.hash(&mut ch);
                 std::mem::discriminant(&self.active_custom_bg_stop).hash(&mut ch);
@@ -3074,6 +3122,30 @@ impl AppUi {
                     seg_fold ^= k.rotate_left((q & 31) as u32) ^ (q << 36);
                 }
                 seg_fold.hash(&mut ch);
+            }
+            PageRoute::BiliDynamic => {
+                self.bili_account.logged_in.hash(&mut ch);
+                self.bili_social.dyn_filter.hash(&mut ch);
+                self.bili_social.dyn_selected_mid.hash(&mut ch);
+                self.bili_social.dyn_items.len().hash(&mut ch);
+                self.bili_social.dyn_loading.hash(&mut ch);
+                self.bili_social.dyn_error.hash(&mut ch);
+            }
+            PageRoute::BiliMessages => {
+                self.bili_account.logged_in.hash(&mut ch);
+                self.bili_social.msg_tab.hash(&mut ch);
+                self.bili_social.msg_items.len().hash(&mut ch);
+                self.bili_social.msg_loading.hash(&mut ch);
+                self.bili_social.msg_error.hash(&mut ch);
+                self.bili_social.unread.total().hash(&mut ch);
+            }
+            PageRoute::BiliFavorites => {
+                self.bili_account.logged_in.hash(&mut ch);
+                self.bili_social.fav_selected_id.hash(&mut ch);
+                self.bili_social.fav_folders.len().hash(&mut ch);
+                self.bili_social.fav_tracks.len().hash(&mut ch);
+                self.bili_social.fav_loading.hash(&mut ch);
+                self.bili_social.fav_error.hash(&mut ch);
             }
             PageRoute::Visualizer => {}
         }
@@ -3850,6 +3922,22 @@ impl AppUi {
         let be = self.settings.playback_backend;
         match &self.route {
             PageRoute::ContainerDetail { .. } => self.detail_loading,
+            PageRoute::Home if be == PlaybackBackend::Bilibili => {
+                self.bili_home.feed_items.is_empty()
+                    && (self.bili_home.feed_loading
+                        || (self.bili_home.active_tab == BiliHomeTab::Recommend
+                            && self.home_sections.is_empty()
+                            && Self::is_counter_active(&self.home_in_flight)))
+            }
+            PageRoute::BiliDynamic => {
+                self.bili_social.dyn_items.is_empty() && self.bili_social.dyn_loading
+            }
+            PageRoute::BiliMessages => {
+                self.bili_social.msg_items.is_empty() && self.bili_social.msg_loading
+            }
+            PageRoute::BiliFavorites => {
+                self.bili_social.fav_tracks.is_empty() && self.bili_social.fav_loading
+            }
             PageRoute::Home => {
                 self.home_sections.is_empty()
                     && self.home_shelves.is_empty()
@@ -4382,6 +4470,11 @@ impl AppUi {
                 self.smtc.status == "Playing" && self.bili_video_engine.is_active(),
                 self.settings.reduce_motion,
             )
+            || (self.settings.playback_backend == PlaybackBackend::Bilibili
+                && (self.bili_home.feed_loading
+                    || self.bili_social.msg_loading
+                    || self.bili_social.dyn_loading
+                    || self.bili_social.fav_loading))
         {
             return true;
         }
@@ -4627,6 +4720,11 @@ impl AppUi {
                 self.smtc.status == "Playing" && self.bili_video_engine.is_active(),
                 self.settings.reduce_motion,
             )
+            || (self.settings.playback_backend == PlaybackBackend::Bilibili
+                && (self.bili_home.feed_loading
+                    || self.bili_social.msg_loading
+                    || self.bili_social.dyn_loading
+                    || self.bili_social.fav_loading))
         {
             return true;
         }

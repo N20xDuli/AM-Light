@@ -200,6 +200,9 @@ pub fn route_supports_page_scrollbar(route: &PageRoute, albums_cover_flow: bool)
         | PageRoute::LibForYou
         | PageRoute::LibPlaylists
         | PageRoute::LibDownloads
+        | PageRoute::BiliDynamic
+        | PageRoute::BiliMessages
+        | PageRoute::BiliFavorites
         | PageRoute::Settings => true,
     }
 }

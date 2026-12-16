@@ -199,6 +199,8 @@ mod lifecycle;
 mod messages;
 mod modals;
 mod navigation;
+mod page_bili_home;
+mod page_bili_social;
 mod page_bili_video;
 mod page_custom_sources;
 mod page_detail;
@@ -219,6 +221,12 @@ mod types;
 pub use alpha_index::*;
 pub use comments_modal::{CommentsModalAction, CommentsModalState};
 pub use helpers::*;
+pub use page_bili_home::{
+    bili_grid_columns, bili_header_visible_labels, bili_home_channel_labels,
+    bili_sidebar_visible_labels, format_bili_count, format_bili_duration, BiliHomeTab,
+    BiliHomeUiState, BILI_BLUE, BILI_CHANNELS, BILI_EXCLUDED_LABELS, BILI_PINK,
+};
+pub use page_bili_social::BiliSocialUiState;
 pub use page_bili_video::{eval_bili_video_hud_target, BiliVideoStageState};
 pub use page_detail::{
     draw_detail_loading_dots, eval_detail_loading_dots, eval_detail_track_row_reveal,
@@ -468,6 +476,8 @@ pub struct AppUi {
     pub local_cover_match_running: bool,
     pub local_folder_modal: Option<LocalFolderPickerModalState>,
     pub comments_modal: CommentsModalState,
+    pub bili_home: page_bili_home::BiliHomeUiState,
+    pub bili_social: page_bili_social::BiliSocialUiState,
     pub bili_video_stage: BiliVideoStageState,
     pub bili_video_engine: crate::bili_video::BiliVideoEngine,
     pub local_lyrics_indexed_count: usize,

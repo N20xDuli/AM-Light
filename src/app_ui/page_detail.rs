@@ -374,6 +374,13 @@ impl AppUi {
                     self.rendered_home_motion_urls.clear();
                     self.rendered_home_motion_cards.clear();
                     self.draw_custom_sources_home_page(r, x0, start_y, inner_w)
+                } else if self.settings.playback_backend == PlaybackBackend::Bilibili {
+                    self.visible_home_motion_urls.clear();
+                    self.visible_home_motion_targets.clear();
+                    self.prefetch_home_motion_targets.clear();
+                    self.rendered_home_motion_urls.clear();
+                    self.rendered_home_motion_cards.clear();
+                    self.draw_bili_home_page(r, x0, start_y, inner_w)
                 } else {
                     let heading = self.settings.playback_backend.home_heading();
                     let allow_motion = self.settings.playback_backend.supports_motion_artwork();
@@ -570,6 +577,9 @@ impl AppUi {
                 }
                 out_y
             }
+            PageRoute::BiliDynamic => self.draw_bili_dynamic_page(r, x0, start_y, inner_w),
+            PageRoute::BiliMessages => self.draw_bili_messages_page(r, x0, start_y, inner_w),
+            PageRoute::BiliFavorites => self.draw_bili_favorites_page(r, x0, start_y, inner_w),
             PageRoute::Settings => self.draw_settings_page(r, x0, start_y, inner_w),
             PageRoute::Visualizer => start_y,
         };

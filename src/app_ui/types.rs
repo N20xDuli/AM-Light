@@ -15,6 +15,9 @@ pub enum PageRoute {
     LibDownloads,
     LocalMusic,
     LibPlaylists,
+    BiliDynamic,
+    BiliMessages,
+    BiliFavorites,
     ContainerDetail {
         kind: String, // "albums", "playlists", "library-albums", "library-playlists"
         id: String,
@@ -780,6 +783,39 @@ pub enum AsyncMsg {
         cid: u64,
         res: Result<Vec<crate::bili_danmaku::DanmakuItem>, String>,
     },
+    BiliHomeFeedLoaded {
+        epoch: u64,
+        tab: BiliHomeTab,
+        append: bool,
+        res: Result<Vec<crate::bilibili_api::BiliFeedVideoItem>, String>,
+    },
+    BiliHomeSeeded {
+        items: Vec<crate::bilibili_api::BiliFeedVideoItem>,
+    },
+    BiliMessageUnreadLoaded(crate::bilibili_api::BiliMessageUnread),
+    BiliMessagesLoaded {
+        epoch: u64,
+        tab: crate::bilibili_api::BiliMessageTab,
+        res: Result<Vec<crate::bilibili_api::BiliMessageItem>, String>,
+    },
+    BiliDynamicLoaded {
+        epoch: u64,
+        append: bool,
+        res: Result<crate::bilibili_api::BiliDynamicPage, String>,
+    },
+    BiliFavoriteFoldersLoaded {
+        epoch: u64,
+        res: Result<Vec<crate::bilibili_api::BiliCard>, String>,
+    },
+    BiliFavoriteTracksLoaded {
+        epoch: u64,
+        folder_id: String,
+        res: Result<Vec<AgentTrackInput>, String>,
+    },
+    BiliVideoFavStatusLoaded {
+        bvid: String,
+        favored: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1450,6 +1486,28 @@ pub enum UiAction {
     RetryBiliVideoStage,
     ToggleBiliDanmaku,
     SwitchBiliVideoToLyrics,
+    ToggleBiliVideoHwAccel,
+    SetBiliVideoCodecPref(crate::bilibili_api::BiliVideoCodecPref),
+    SetBiliVideoMaxHeight(u32),
+    ToggleBiliVideoFavorite,
+    SelectBiliHomeTab(BiliHomeTab),
+    RefreshBiliHomeFeed,
+    LoadMoreBiliHomeFeed,
+    BiliCarouselStep(i32),
+    BiliCarouselSelect(usize),
+    PlayBiliVideo {
+        track: AgentTrackInput,
+        open_stage: bool,
+    },
+    AddBiliToView(String),
+    SelectBiliMessageTab(crate::bilibili_api::BiliMessageTab),
+    RefreshBiliMessages,
+    SelectBiliDynamicFilter(crate::bilibili_api::BiliDynamicFilter),
+    SelectBiliDynamicUp(Option<u64>),
+    LoadMoreBiliDynamic,
+    RefreshBiliDynamic,
+    SelectBiliFavoriteFolder(String),
+    RefreshBiliFavorites,
     LtCreateRoom,
     LtJoinFromClipboard,
     LtJoinInvite {

@@ -2651,6 +2651,28 @@ impl AppUi {
             PageRoute::Visualizer => {
                 self.refresh_devices_and_prefs(false);
             }
+            PageRoute::BiliDynamic => {
+                if self.bili_social.dyn_items.is_empty() && !self.bili_social.dyn_loading {
+                    self.fetch_bili_dynamic_page(false);
+                }
+            }
+            PageRoute::BiliMessages => {
+                if self.bili_social.msg_items.is_empty() && !self.bili_social.msg_loading {
+                    self.fetch_bili_messages(self.bili_social.msg_tab);
+                }
+                self.fetch_bili_message_unread();
+            }
+            PageRoute::BiliFavorites => {
+                if self.bili_social.fav_folders.is_empty() && !self.bili_social.fav_loading {
+                    self.fetch_bili_favorites_overview();
+                } else if !self.bili_social.fav_selected_id.is_empty()
+                    && self.bili_social.fav_tracks.is_empty()
+                    && !self.bili_social.fav_loading
+                {
+                    let fid = self.bili_social.fav_selected_id.clone();
+                    self.fetch_bili_favorite_tracks(fid);
+                }
+            }
             PageRoute::Search => {}
         }
     }

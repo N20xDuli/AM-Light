@@ -640,11 +640,11 @@ impl AppUi {
             }
             PlaybackBackend::Bilibili => {
                 let has_qr = self.bili_qr.is_some();
-                let card_h = if has_qr { 474.0f32 } else { 306.0f32 };
+                let card_h = if has_qr { 574.0f32 } else { 406.0f32 };
                 let foot_h = 34.0f32;
                 let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
                 if y + sec_h >= -60.0 && y <= view_h + 60.0 {
-                    let cy = Self::draw_ipad_section_header(r, cx, y, cw, "B 站音频账号与音质");
+                    let cy = Self::draw_ipad_section_header(r, cx, y, cw, "B 站账号与播放设置");
                     let card = RectF::new(cx, cy, cw, card_h);
                     Self::draw_ipad_card_box(r, card, false);
 
@@ -662,54 +662,28 @@ impl AppUi {
                     let mut st_x = cx + 18.0;
                     let st_y = cy + 31.0;
                     if self.bili_account.logged_in {
-                        let vip_lbl = if !self.bili_account.vip_label.trim().is_empty() {
-                            self.bili_account.vip_label.as_str()
-                        } else if self.bili_account.is_vip {
-                            "大会员"
-                        } else {
-                            "普通用户"
-                        };
-                        let pill_w = (vip_lbl.chars().count() as f32 * 9.6 + 18.0).clamp(62.0, 144.0);
+                        let status_lbl = "已登录";
+                        let pill_w = 56.0f32;
                         let pill = RectF::new(st_x, st_y + 1.0, pill_w, 20.0);
-                        if self.bili_account.is_vip {
-                            r.fill_rounded_rect(
-                                pill,
-                                10.0,
-                                be_accent.with_alpha(if is_light { 0.14 } else { 0.24 }),
-                            );
-                            r.stroke_rounded_rect(
-                                pill,
-                                10.0,
-                                be_accent.with_alpha(if is_light { 0.42 } else { 0.60 }),
-                                1.0,
-                            );
-                            r.draw_text(
-                                vip_lbl,
-                                pill,
-                                10.8,
-                                700,
-                                if is_light {
-                                    Color::rgb(208, 42, 102)
-                                } else {
-                                    Color::rgb(255, 168, 196)
-                                },
-                                TextAlign::Center,
-                                true,
-                                false,
-                            );
-                        } else {
-                            r.fill_rounded_rect(pill, 10.0, Theme::control_fill());
-                            r.draw_text(
-                                vip_lbl,
-                                pill,
-                                10.8,
-                                500,
-                                muted_62,
-                                TextAlign::Center,
-                                true,
-                                false,
-                            );
-                        }
+                        r.fill_rounded_rect(
+                            pill,
+                            10.0,
+                            be_accent.with_alpha(if is_light { 0.14 } else { 0.22 }),
+                        );
+                        r.draw_text(
+                            status_lbl,
+                            pill,
+                            10.8,
+                            600,
+                            if is_light {
+                                Color::rgb(208, 42, 102)
+                            } else {
+                                Color::rgb(255, 168, 196)
+                            },
+                            TextAlign::Center,
+                            true,
+                            false,
+                        );
                         st_x = pill.right() + 8.0;
                     }
                     r.draw_text(
@@ -916,12 +890,55 @@ impl AppUi {
                         UiAction::ToggleBiliReportHistory,
                     );
 
+                    // Row 7: Prefer hardware video decode (auto fallback to software)
+                    let hw_row_y = hist_row_y + 48.0;
+                    Self::draw_ipad_divider(r, cx, cw, hw_row_y);
+                    self.draw_ipad_toggle_row(
+                        r,
+                        RectF::new(cx, hw_row_y, cw, 48.0),
+                        SettingsToggleId::BackendBiliVideoHwAccel,
+                        "优先视频硬件加速（不可用自动软解）",
+                        "",
+                        self.settings.bili_video_hw_accel,
+                        UiAction::ToggleBiliVideoHwAccel,
+                    );
+
+                    // Row 8: Preferred video codec (自动 / AV1 / H.265 / H.264)
+                    let codec_row_y = hw_row_y + 48.0;
+                    Self::draw_ipad_divider(r, cx, cw, codec_row_y);
+                    r.draw_text(
+                        "视频编码偏好",
+                        RectF::new(cx + 18.0, codec_row_y, 120.0, 52.0),
+                        14.5,
+                        400,
+                        Theme::text_primary(),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let codec_items: [(&str, bool, UiAction); 4] = std::array::from_fn(|i| {
+                        let pref = bilibili_api::BiliVideoCodecPref::ALL[i];
+                        (
+                            pref.label(),
+                            self.settings.bili_video_codec_pref == pref,
+                            UiAction::SetBiliVideoCodecPref(pref),
+                        )
+                    });
+                    let codec_seg_w = (cw - 154.0).min(450.0).max(260.0);
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + cw - 18.0 - codec_seg_w, codec_row_y + 10.0, codec_seg_w, 32.0),
+                        codec_items,
+                        11.6,
+                        false,
+                    );
+
                     Self::draw_ipad_section_footer(
                         r,
                         cx,
                         cy + card_h,
                         cw,
-                        "仅提取纯音频流播放（不下载视频画面），支持分片流式秒开与秒拖进度；大会员可解锁无损 FLAC。",
+                        "AV1、H.264 与 H.265 均优先启用硬件加速，缺少硬解或解码失败时自动回退至软件解码。",
                         foot_h,
                     );
                 }

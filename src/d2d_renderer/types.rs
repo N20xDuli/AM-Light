@@ -1031,6 +1031,12 @@ pub enum SfIcon {
     AlignLeft,
     AlignCenter,
     AlignRight,
+    /// Outlined notification bell (Bilibili messages).
+    Bell,
+    /// Stylized flame (Bilibili popular/trending).
+    Flame,
+    /// Rounded dual-antenna TV glyph (Bilibili brand mark).
+    BiliTv,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
