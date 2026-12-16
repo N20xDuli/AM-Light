@@ -1,0 +1,654 @@
+//! Integration and real Direct2D 1280x820 offscreen visual verification suite for the
+//! Bilibili native overhaul:
+//! 1. Native Bilibili homepage and sidebar (Light and Dark themes, no WebView, no excluded UI)
+//! 2. Ranking tab with partition pills and rank medals
+//! 3. Messages, Dynamics, and Favorites native pages (logged-in and logged-out states)
+//! 4. Video stage AV1/H.265/H.264 codec preference, HW/SW decode badge, fallback note, and favorite toggle
+//! 5. AppSettings serde backward compatibility, logout cleanup, and backend-switch route guard
+//! 6. Real Windows Media Foundation codec capability probe (and optional real MP4 decode check)
+
+use am_light_lib::am_agent::AgentTrackInput;
+use am_light_lib::app_ui::{
+    bili_header_visible_labels, bili_home_channel_labels, bili_sidebar_visible_labels, AppSettings,
+    AppThemeMode, AppUi, BiliHomeTab, PageRoute, UiAction,
+};
+use am_light_lib::backends::PlaybackBackend;
+use am_light_lib::bili_danmaku::{parse_danmaku_xml, DanmakuItem};
+use am_light_lib::bili_video::{
+    decode_first_frame_from_file, probe_video_codec_capabilities,
+    probe_video_codec_capabilities_for_device, BiliDecodeBackend, DecodedVideoFrame,
+};
+use am_light_lib::bilibili_api::{
+    BiliAccountInfo, BiliCard, BiliDynamicFilter, BiliDynamicItem, BiliDynamicUp,
+    BiliFeedVideoItem, BiliMessageItem, BiliMessageTab, BiliMessageUnread, BiliVideoCodec,
+    BiliVideoCodecPref,
+};
+use am_light_lib::d2d_renderer::{D2DRenderer, DecodedArtworkCpu};
+use am_light_lib::smtc::SmtcState;
+use am_light_lib::theme::Color;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+    WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+};
+
+unsafe extern "system" fn bili_overhaul_wnd_proc(
+    h: HWND,
+    m: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    DefWindowProcW(h, m, w, l)
+}
+
+fn create_offscreen_hwnd(cls_name: PCWSTR, title: PCWSTR, w: i32, h: i32) -> HWND {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(bili_overhaul_wnd_proc),
+            hInstance: hinst,
+            lpszClassName: cls_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            cls_name,
+            title,
+            WS_POPUP,
+            0,
+            0,
+            w,
+            h,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .expect("CreateWindowExW")
+    }
+}
+
+fn synth_cover_16x9(
+    c1: (u8, u8, u8),
+    c2: (u8, u8, u8),
+    accent: (u8, u8, u8),
+    seed: u32,
+) -> DecodedArtworkCpu {
+    let w = 480u32;
+    let h = 270u32;
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    let sx = 0.25 + ((seed % 5) as f32) * 0.13;
+    let sy = 0.28 + ((seed % 3) as f32) * 0.16;
+    for y in 0..h {
+        let fy = y as f32 / (h - 1) as f32;
+        for x in 0..w {
+            let fx = x as f32 / (w - 1) as f32;
+            let dx = (fx - sx) * 2.1;
+            let dy = (fy - sy) * 2.6;
+            let glow = (-(dx * dx + dy * dy)).exp() * 0.62;
+            let band = (((fx * 7.0 + fy * 3.0 + seed as f32) * 1.4).sin() * 0.5 + 0.5) * 0.12;
+            let mix = (fx * 0.62 + fy * 0.38).clamp(0.0, 1.0);
+            let r = (c1.0 as f32 * (1.0 - mix) + c2.0 as f32 * mix + accent.0 as f32 * (glow + band))
+                .clamp(0.0, 255.0) as u8;
+            let g = (c1.1 as f32 * (1.0 - mix) + c2.1 as f32 * mix + accent.1 as f32 * (glow + band))
+                .clamp(0.0, 255.0) as u8;
+            let b = (c1.2 as f32 * (1.0 - mix) + c2.2 as f32 * mix + accent.2 as f32 * (glow + band))
+                .clamp(0.0, 255.0) as u8;
+            pixels.extend_from_slice(&[b, g, r, 255]);
+        }
+    }
+    DecodedArtworkCpu {
+        pixels,
+        width: w,
+        height: h,
+        palette: [
+            Color::rgb(c1.0, c1.1, c1.2),
+            Color::rgb(c2.0, c2.1, c2.2),
+            Color::rgb(accent.0, accent.1, accent.2),
+            Color::rgb(20, 22, 28),
+        ],
+    }
+}
+
+fn synth_video_frame_bgra(w: u32, h: u32) -> DecodedVideoFrame {
+    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let fy = y as f32 / (h - 1) as f32;
+        for x in 0..w {
+            let fx = x as f32 / (w - 1) as f32;
+            let s1 = (-(((fx - 0.30) * 2.4).powi(2) + ((fy - 0.30) * 2.5).powi(2))).exp();
+            let s2 = (-(((fx - 0.72) * 2.2).powi(2) + ((fy - 0.35) * 2.4).powi(2))).exp();
+            let r = (18.0 + fy * 20.0 + s1 * 165.0 + s2 * 40.0).clamp(0.0, 255.0) as u8;
+            let g = (20.0 + fy * 16.0 + s1 * 76.0 + s2 * 145.0).clamp(0.0, 255.0) as u8;
+            let b = (30.0 + (1.0 - fy) * 24.0 + s1 * 110.0 + s2 * 195.0).clamp(0.0, 255.0) as u8;
+            bgra.extend_from_slice(&[b, g, r, 255]);
+        }
+    }
+    DecodedVideoFrame::from_bgra(w, h, 38.0, 1, Arc::new(bgra))
+}
+
+fn sample_feed_items(covers: &[&str]) -> Vec<BiliFeedVideoItem> {
+    let specs: [(&str, &str, &str, f64, u64, u64, Option<&str>, &str); 14] = [
+        ("BV1ovh000001", "从零手写 Direct2D 桌面端界面：零 WebView 的原生流畅体验", "图形学小站", 764.0, 428_000, 3_420, Some("10万点赞"), "科技"),
+        ("BV1ovh000002", "【百万录音棚】晴天 · U47 母带人声实录试听 (Hi-Res)", "JLRS-jayfm", 268.0, 1_180_000, 12_400, Some("已关注"), "音乐"),
+        ("BV1ovh000003", "深度解析 AV1、H.265 与 H.264 硬件解码及软解回退机制", "视频编解码笔记", 912.0, 196_000, 1_850, None, "科技"),
+        ("BV1ovh000004", "秋日京都清晨漫步 4K60 杜比视界原声白噪音", "慢镜头旅拍", 1845.0, 312_500, 920, Some("百万播放"), "生活"),
+        ("BV1ovh000005", "一口气听完十首经典动画钢琴改编现场合集", "琴键上的风", 1520.0, 645_000, 5_110, None, "音乐"),
+        ("BV1ovh000006", "15 分钟在家复刻街头炭火烤肉拌饭，香味根本藏不住", "厨房实验室", 386.0, 89_400, 640, Some("人气飙升"), "美食"),
+        ("BV1ovh000007", "Rust 并发渲染管线调优：把帧时间压到 4 毫秒以内", "系统编程周刊", 1104.0, 74_200, 812, None, "知识"),
+        ("BV1ovh000008", "独立游戏开发日志 #12：重做像素光影与天气系统", "像素工坊", 632.0, 152_000, 2_030, None, "游戏"),
+        ("BV1ovh000009", "深夜电台｜雨声与 Rhodes 电钢陪伴学习 1 小时", "LoFi 收集者", 3600.0, 520_000, 1_340, None, "音乐"),
+        ("BV1ovh000010", "把老旧笔记本改造成静音桌面音乐与视频工作站", "极客改造局", 845.0, 231_000, 2_890, Some("高能精选"), "科技"),
+        ("BV1ovh000011", "国产动画分镜美学拆解：三分钟看懂动作节奏感", "逐帧研习社", 518.0, 384_000, 4_120, None, "国创"),
+        ("BV1ovh000012", "小猫第一次见到下雪的反应，尾巴炸成鸡毛掸子", "橘猫日记", 142.0, 960_000, 8_750, None, "动物圈"),
+        ("BV1ovh000013", "经典电影配乐为什么总能一秒把你拉回剧情里", "声画档案馆", 1290.0, 143_000, 1_190, None, "影视"),
+        ("BV1ovh000014", "极简书桌改造第 4 期：更克制的灯光与理线方案", "桌面美学", 495.0, 118_000, 760, None, "生活"),
+    ];
+    specs
+        .into_iter()
+        .enumerate()
+        .map(|(i, (bvid, title, author, dur, play, dm, reason, tname))| {
+            let cover = covers[i % covers.len()].to_string();
+            let track = AgentTrackInput {
+                id: format!("bili:{bvid}:{}", 10000 + i),
+                catalog_id: Some(bvid.to_string()),
+                kind: Some("bili-video".to_string()),
+                name: title.to_string(),
+                artist_name: author.to_string(),
+                album_name: "bilibili".to_string(),
+                duration_sec: dur,
+                artwork_url: Some(cover.clone()),
+                audio_traits: Vec::new(),
+            };
+            BiliFeedVideoItem {
+                bvid: bvid.to_string(),
+                cid: Some(10000 + i as u64),
+                title: title.to_string(),
+                author: author.to_string(),
+                author_mid: 5000 + i as u64,
+                author_face: Some(covers[(i + 2) % covers.len()].to_string()),
+                cover_url: Some(cover),
+                duration_sec: dur,
+                play_count: play,
+                danmaku_count: dm,
+                pubdate: 1_797_300_000 - (i as i64) * 36_000,
+                reason: reason.map(str::to_string),
+                typename: tname.to_string(),
+                track_input: track,
+            }
+        })
+        .collect()
+}
+
+fn sample_danmaku() -> Vec<DanmakuItem> {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?><i>
+        <d p="34.0,1,25,16777215,1700000001,0,u1,1">AV1 没有硬解也能自动切软解太稳了</d>
+        <d p="35.2,1,25,6737151,1700000002,0,u2,2">原生 Direct2D 画面非常清晰</d>
+        <d p="36.0,5,25,16766720,1700000003,0,u3,3">无广告无会员购的 B 站首页真清爽</d>
+        <d p="37.1,1,25,16777215,1700000004,0,u4,4">前排打卡 收藏了</d>
+    </i>"#;
+    parse_danmaku_xml(xml)
+}
+
+fn proof_dir() -> PathBuf {
+    let dir = std::env::var_os("AM_LIGHT_BILI_OVERHAUL_PROOF_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("am_light_bili_overhaul_proofs"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn bili_overhaul_labels_exclude_forbidden_and_settings_compat() {
+    let forbidden = [
+        "广告",
+        "推广",
+        "赞助",
+        "会员购",
+        "漫展",
+        "周边",
+        "创作中心",
+        "大会员",
+        "投稿",
+        "创作者",
+        "游戏中心",
+        "下载客户端",
+        "B币",
+        "漫画",
+    ];
+    let mut all_labels: Vec<&str> = Vec::new();
+    all_labels.extend(bili_sidebar_visible_labels());
+    all_labels.extend(bili_home_channel_labels());
+    all_labels.extend(bili_header_visible_labels());
+    for f in BiliDynamicFilter::ALL {
+        all_labels.push(f.label());
+    }
+    for label in &all_labels {
+        for bad in forbidden {
+            assert!(
+                !label.contains(bad),
+                "visible Bilibili label '{label}' contains excluded term '{bad}'"
+            );
+        }
+    }
+    // Verify required kept entries exist in sidebar and header
+    let sidebar = bili_sidebar_visible_labels();
+    assert!(sidebar.contains(&"首页"));
+    assert!(sidebar.contains(&"动态"));
+    assert!(sidebar.contains(&"消息"));
+    assert!(sidebar.contains(&"收藏"));
+
+    // Legacy settings_v2.json backward compatibility
+    let legacy: AppSettings = serde_json::from_str("{}").expect("empty legacy settings");
+    assert!(legacy.bili_video_hw_accel);
+    assert_eq!(legacy.bili_video_codec_pref, BiliVideoCodecPref::Auto);
+    assert_eq!(legacy.bili_video_max_height, 1080);
+
+    // Probe real Media Foundation capabilities without panicking
+    let caps_sw = probe_video_codec_capabilities(false);
+    let caps_hw = probe_video_codec_capabilities(true);
+    assert!(!caps_sw.has_dxgi_manager);
+    assert!(caps_hw.has_dxgi_manager);
+    eprintln!("MF_CAPS_SW={caps_sw:?}");
+    eprintln!("MF_CAPS_HW={caps_hw:?}");
+}
+
+#[test]
+fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
+    let out_dir = proof_dir();
+    let hwnd = create_offscreen_hwnd(
+        w!("AMLightBiliOverhaulProof"),
+        w!("AM Light Bili Overhaul"),
+        1280,
+        820,
+    );
+
+    {
+        let mut renderer = D2DRenderer::new(hwnd, 1280, 820, 1.0).expect("D2DRenderer::new");
+        let mut ui = AppUi::new(0);
+        ui.attach_dxgi_device_manager(renderer.mf_dxgi_device_manager(), renderer.d3d_device());
+        ui.settings.reduce_motion = true;
+        ui.settings.theme_mode = AppThemeMode::Light;
+        ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Bilibili));
+        ui.execute_action(UiAction::DismissBanner);
+
+        // Real D3D11 + Media Foundation capability probe + multi-codec decode matrix when supplied
+        let mgr = renderer.mf_dxgi_device_manager();
+        let d3d = renderer.d3d_device();
+        let dev_caps = probe_video_codec_capabilities_for_device(mgr.is_some(), d3d.as_ref());
+        eprintln!("MF_D3D11_CAPS={dev_caps:?} (has_mgr={} has_d3d={})", mgr.is_some(), d3d.is_some());
+
+        if let Some(sample_dir) = std::env::var_os("AM_LIGHT_REAL_MP4_DIR") {
+            let dir = Path::new(&sample_dir);
+            let cases = [
+                ("test_h264.mp4", BiliVideoCodec::Avc),
+                ("test_h265.mp4", BiliVideoCodec::Hevc),
+                ("test_h265_10bit.mp4", BiliVideoCodec::Hevc),
+                ("test_av1.mp4", BiliVideoCodec::Av1),
+                ("test_av1_10bit.mp4", BiliVideoCodec::Av1),
+            ];
+            for (fname, codec) in cases {
+                let p = dir.join(fname);
+                if !p.exists() {
+                    continue;
+                }
+                let res_hw =
+                    decode_first_frame_from_file(&p, codec, true, mgr.as_ref(), d3d.as_ref());
+                let res_sw = decode_first_frame_from_file(&p, codec, false, None, None);
+                eprintln!(
+                    "REAL_MATRIX {fname} codec={codec:?} hw={:?} sw={:?}",
+                    res_hw.as_ref().map(|(f, b)| (f.width, f.height, *b, f.dxgi_texture.is_some(), f.bgra.len())),
+                    res_sw.as_ref().map(|(f, b)| (f.width, f.height, *b, f.bgra.len()))
+                );
+                assert!(res_hw.is_ok(), "{fname} HW-preferred decode failed: {res_hw:?}");
+                let (sw_frame, sw_backend) =
+                    res_sw.unwrap_or_else(|e| panic!("{fname} SW decode failed: {e}"));
+                assert!(!sw_backend.is_hardware(), "{fname} SW decode unexpectedly returned HW");
+                assert!(sw_frame.width >= 320 && sw_frame.height >= 180);
+                // Sample left (Bili pink ~RGB 251,114,153) & middle (Bili blue ~RGB 0,174,236) bars
+                let mid_y = (sw_frame.height as usize) / 2;
+                let lx = (sw_frame.width as usize) / 6;
+                let mx = (sw_frame.width as usize) / 2;
+                let li = (mid_y * sw_frame.width as usize + lx) * 4;
+                let mi = (mid_y * sw_frame.width as usize + mx) * 4;
+                let (lb, lg, lr, la) = (sw_frame.bgra[li], sw_frame.bgra[li + 1], sw_frame.bgra[li + 2], sw_frame.bgra[li + 3]);
+                let (mb, mg, mr, ma) = (sw_frame.bgra[mi], sw_frame.bgra[mi + 1], sw_frame.bgra[mi + 2], sw_frame.bgra[mi + 3]);
+                eprintln!("  COLORS {fname}: left=RGB({lr},{lg},{lb},a={la}) mid=RGB({mr},{mg},{mb},a={ma})");
+                assert_eq!(la, 255);
+                assert_eq!(ma, 255);
+                assert!(lr > lg + 50, "{fname} left bar should be reddish/pink, got ({lr},{lg},{lb})");
+                assert!(mb > mr + 80, "{fname} mid bar should be bluish/cyan, got ({mr},{mg},{mb})");
+            }
+        }
+
+        let palettes: [(&str, (u8, u8, u8), (u8, u8, u8), (u8, u8, u8)); 8] = [
+            ("https://i0.hdslb.com/bfs/archive/ovh_0.jpg", (28, 44, 88), (62, 134, 212), (255, 196, 128)),
+            ("https://i0.hdslb.com/bfs/archive/ovh_1.jpg", (68, 28, 66), (218, 88, 136), (255, 214, 150)),
+            ("https://i0.hdslb.com/bfs/archive/ovh_2.jpg", (18, 56, 62), (46, 168, 152), (164, 240, 224)),
+            ("https://i0.hdslb.com/bfs/archive/ovh_3.jpg", (88, 42, 24), (212, 118, 58), (255, 224, 152)),
+            ("https://i0.hdslb.com/bfs/archive/ovh_4.jpg", (42, 32, 86), (118, 84, 198), (224, 186, 255)),
+            ("https://i0.hdslb.com/bfs/archive/ovh_5.jpg", (76, 36, 28), (192, 96, 48), (255, 206, 112)),
+            ("https://i0.hdslb.com/bfs/archive/ovh_6.jpg", (22, 48, 44), (66, 148, 118), (186, 244, 212)),
+            ("https://i0.hdslb.com/bfs/archive/ovh_7.jpg", (48, 36, 58), (144, 82, 142), (251, 114, 153)),
+        ];
+        let cover_urls: Vec<&str> = palettes.iter().map(|p| p.0).collect();
+        for (i, (url, c1, c2, acc)) in palettes.iter().enumerate() {
+            assert!(renderer.upload_decoded_artwork(
+                (*url).to_string(),
+                synth_cover_16x9(*c1, *c2, *acc, i as u32),
+                false,
+            ));
+            assert!(renderer.upload_decoded_artwork(
+                (*url).to_string(),
+                synth_cover_16x9(*c1, *c2, *acc, i as u32),
+                true,
+            ));
+        }
+
+        // Logged-in account (without exposing VIP badge anywhere)
+        ui.settings.bili_cookie = "SESSDATA=test_session; bili_jct=csrf".to_string();
+        ui.settings.bili_nickname = "林间听雨".to_string();
+        ui.settings.bili_uid = 123456;
+        ui.bili_account = BiliAccountInfo {
+            logged_in: true,
+            uid: 123456,
+            nickname: "林间听雨".to_string(),
+            is_vip: true,
+            vip_label: "年度大会员".to_string(),
+            avatar_url: Some(cover_urls[1].to_string()),
+            message: String::new(),
+        };
+        ui.bili_social.unread = BiliMessageUnread {
+            reply: 5,
+            at: 2,
+            like: 4,
+            sys_msg: 1,
+            whisper: 0,
+        };
+        assert_eq!(ui.bili_social.unread.total(), 12);
+
+        let items = sample_feed_items(&cover_urls);
+        ui.bili_home.feed_items = items.clone();
+        ui.bili_home.hot_search_hint = "搜索：AV1 硬件解码与回退".to_string();
+        ui.bili_home.has_more = true;
+        ui.sidebar_playlists = vec![
+            am_light_lib::app_ui::MediaCardItem {
+                id: "fav1".to_string(),
+                kind: "bili-fav".to_string(),
+                title: "默认收藏夹".to_string(),
+                subtitle: "24 个视频".to_string(),
+                artwork_url: Some(cover_urls[0].to_string()),
+                ..Default::default()
+            },
+            am_light_lib::app_ui::MediaCardItem {
+                id: "fav2".to_string(),
+                kind: "bili-fav".to_string(),
+                title: "无损现场与器乐".to_string(),
+                subtitle: "18 个视频".to_string(),
+                artwork_url: Some(cover_urls[1].to_string()),
+                ..Default::default()
+            },
+        ];
+
+        // 1. Light mode Bilibili Home + Sidebar
+        for _ in 0..4 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        let p1 = out_dir.join("01_bili_home_light_1280x820.png");
+        renderer.save_backbuffer_to_png(&p1).expect("save p1");
+        assert!(p1.metadata().unwrap().len() > 20_000);
+
+        // 2. Dark mode Bilibili Home + Sidebar (with carousel stepped to slide 2)
+        ui.settings.theme_mode = AppThemeMode::Dark;
+        ui.execute_action(UiAction::BiliCarouselStep(1));
+        assert_eq!(ui.bili_home.carousel_idx, 1);
+        for _ in 0..4 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        let p2 = out_dir.join("02_bili_home_dark_1280x820.png");
+        renderer.save_backbuffer_to_png(&p2).expect("save p2");
+        assert!(p2.metadata().unwrap().len() > 20_000);
+
+        // 3. Ranking tab (Light mode)
+        ui.settings.theme_mode = AppThemeMode::Light;
+        ui.bili_home.active_tab = BiliHomeTab::Ranking(0);
+        ui.bili_home.feed_items = items.clone();
+        for _ in 0..4 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        let p3 = out_dir.join("03_bili_ranking_light_1280x820.png");
+        renderer.save_backbuffer_to_png(&p3).expect("save p3");
+        assert!(p3.metadata().unwrap().len() > 20_000);
+
+        // 4. Messages page (Dark mode)
+        ui.settings.theme_mode = AppThemeMode::Dark;
+        ui.navigate_to(PageRoute::BiliMessages);
+        ui.bili_social.msg_tab = BiliMessageTab::Reply;
+        ui.bili_social.msg_items = vec![
+            BiliMessageItem {
+                id: "m1".to_string(),
+                tab: BiliMessageTab::Reply,
+                sender_name: "图形学小站".to_string(),
+                sender_avatar: Some(cover_urls[0].to_string()),
+                summary: "谢谢支持，下一期会补充 D3D11 视频处理器与 P010 转换细节。".to_string(),
+                source_title: "从零手写 Direct2D 桌面端界面".to_string(),
+                source_bvid: Some("BV1ovh000001".to_string()),
+                timestamp: 1_765_840_000,
+                unread: true,
+                count: 1,
+            },
+            BiliMessageItem {
+                id: "m2".to_string(),
+                tab: BiliMessageTab::Reply,
+                sender_name: "系统编程周刊".to_string(),
+                sender_avatar: Some(cover_urls[6].to_string()),
+                summary: "确实，没有硬解时自动回退到软解是最稳妥的策略。".to_string(),
+                source_title: "深度解析 AV1、H.265 与 H.264 硬件解码及软解回退机制".to_string(),
+                source_bvid: Some("BV1ovh000003".to_string()),
+                timestamp: 1_765_820_000,
+                unread: false,
+                count: 3,
+            },
+        ];
+        for _ in 0..4 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        let p4 = out_dir.join("04_bili_messages_dark_1280x820.png");
+        renderer.save_backbuffer_to_png(&p4).expect("save p4");
+        assert!(p4.metadata().unwrap().len() > 20_000);
+
+        // 5. Dynamics page (Dark mode, All filter)
+        ui.navigate_to(PageRoute::BiliDynamic);
+        ui.bili_social.dyn_filter = BiliDynamicFilter::All;
+        ui.bili_social.dyn_ups = vec![
+            BiliDynamicUp {
+                mid: 5000,
+                name: "图形学小站".to_string(),
+                avatar_url: Some(cover_urls[0].to_string()),
+                has_update: true,
+            },
+            BiliDynamicUp {
+                mid: 5001,
+                name: "JLRS-jayfm".to_string(),
+                avatar_url: Some(cover_urls[1].to_string()),
+                has_update: true,
+            },
+            BiliDynamicUp {
+                mid: 5002,
+                name: "视频编解码笔记".to_string(),
+                avatar_url: Some(cover_urls[2].to_string()),
+                has_update: false,
+            },
+            BiliDynamicUp {
+                mid: 5003,
+                name: "慢镜头旅拍".to_string(),
+                avatar_url: Some(cover_urls[3].to_string()),
+                has_update: false,
+            },
+        ];
+        ui.bili_social.dyn_items = vec![
+            BiliDynamicItem {
+                id: "d1".to_string(),
+                dynamic_type: "DYNAMIC_TYPE_AV".to_string(),
+                author_name: "图形学小站".to_string(),
+                author_mid: 5000,
+                author_avatar: Some(cover_urls[0].to_string()),
+                pub_label: "2小时前".to_string(),
+                pub_ts: 1_765_842_000,
+                text: "新视频已更新，演示如何用原生 Direct2D 实现轻量 B 站首页与动态流。".to_string(),
+                video: Some(items[0].clone()),
+                images: Vec::new(),
+                forward_author: None,
+                forward_text: None,
+                like_count: 14_200,
+                comment_count: 628,
+            },
+            BiliDynamicItem {
+                id: "d2".to_string(),
+                dynamic_type: "DYNAMIC_TYPE_DRAW".to_string(),
+                author_name: "慢镜头旅拍".to_string(),
+                author_mid: 5003,
+                author_avatar: Some(cover_urls[3].to_string()),
+                pub_label: "昨天".to_string(),
+                pub_ts: 1_765_760_000,
+                text: "整理了几张清晨胶片色调样片，周末剪完新一条京都散步。".to_string(),
+                video: None,
+                images: vec![
+                    cover_urls[3].to_string(),
+                    cover_urls[4].to_string(),
+                    cover_urls[5].to_string(),
+                ],
+                forward_author: None,
+                forward_text: None,
+                like_count: 8_910,
+                comment_count: 312,
+            },
+        ];
+        ui.bili_social.dyn_has_more = true;
+        for _ in 0..4 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        let p5 = out_dir.join("05_bili_dynamic_dark_1280x820.png");
+        renderer.save_backbuffer_to_png(&p5).expect("save p5");
+        assert!(p5.metadata().unwrap().len() > 20_000);
+
+        // 6. Favorites page (Light mode)
+        ui.settings.theme_mode = AppThemeMode::Light;
+        ui.navigate_to(PageRoute::BiliFavorites);
+        ui.bili_social.fav_folders = vec![
+            BiliCard {
+                id: "fav1".to_string(),
+                kind: "bili-fav".to_string(),
+                title: "默认收藏夹".to_string(),
+                subtitle: "8 个内容".to_string(),
+                ..Default::default()
+            },
+            BiliCard {
+                id: "fav2".to_string(),
+                kind: "bili-fav".to_string(),
+                title: "无损现场与器乐".to_string(),
+                subtitle: "4 个内容".to_string(),
+                ..Default::default()
+            },
+            BiliCard {
+                id: "fav3".to_string(),
+                kind: "bili-fav".to_string(),
+                title: "稍后精读技术".to_string(),
+                subtitle: "6 个内容".to_string(),
+                ..Default::default()
+            },
+        ];
+        ui.bili_social.fav_selected_id = "fav1".to_string();
+        ui.bili_social.fav_tracks = items.iter().take(8).map(|v| v.track_input.clone()).collect();
+        for _ in 0..4 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        let p6 = out_dir.join("06_bili_favorites_light_1280x820.png");
+        renderer.save_backbuffer_to_png(&p6).expect("save p6");
+        assert!(p6.metadata().unwrap().len() > 20_000);
+
+        // 7. Video Stage with AV1 software fallback badge, codec/quality pills, and favorite toggle
+        ui.settings.theme_mode = AppThemeMode::Dark;
+        ui.settings.bili_video_codec_pref = BiliVideoCodecPref::Av1;
+        ui.settings.bili_video_max_height = 1080;
+        ui.smtc = SmtcState {
+            title: items[2].title.clone(),
+            artist: items[2].author.clone(),
+            album: "bilibili".to_string(),
+            status: "Playing".to_string(),
+            position_sec: 38.0,
+            duration_sec: items[2].duration_sec,
+            adam_id: Some(items[2].track_input.id.clone()),
+            artwork_url: items[2].cover_url.clone(),
+            backend_mode: "bilibili".to_string(),
+            ..Default::default()
+        };
+        ui.playing_backend = Some(PlaybackBackend::Bilibili);
+        ui.execute_action(UiAction::OpenBiliVideoStage);
+        assert!(ui.bili_video_stage.open);
+        ui.execute_action(UiAction::SeekRatio(38.0 / items[2].duration_sec));
+        ui.smtc.position_sec = 38.0;
+        ui.bili_video_stage.available_heights = vec![2160, 1080, 720, 480];
+        ui.bili_video_stage.danmaku_items = sample_danmaku();
+        ui.bili_video_stage.danmaku_enabled = true;
+        ui.bili_video_stage.danmaku_loading = false;
+        ui.bili_video_stage.is_favored = true;
+        ui.bili_video_stage.open_t = 1.0;
+        ui.bili_video_stage.hud_alpha = 1.0;
+        let mut av1_frame = synth_video_frame_bgra(1280, 720);
+        av1_frame.backend = BiliDecodeBackend::MediaFoundationSoftware;
+        ui.bili_video_engine.inject_synthetic_frame_with_meta_for_test(
+            av1_frame,
+            "av01.0.08M.08",
+            BiliVideoCodec::Av1,
+            Some("硬解不可用，已切换软解".to_string()),
+        );
+        for _ in 0..4 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        let p7 = out_dir.join("07_bili_video_stage_av1_fallback_1280x820.png");
+        renderer.save_backbuffer_to_png(&p7).expect("save p7");
+        assert!(p7.metadata().unwrap().len() > 20_000);
+
+        // Verify codec cycle action and HW accel toggle
+        ui.execute_action(UiAction::SetBiliVideoCodecPref(BiliVideoCodecPref::Hevc));
+        assert_eq!(ui.settings.bili_video_codec_pref, BiliVideoCodecPref::Hevc);
+        ui.execute_action(UiAction::ToggleBiliVideoHwAccel);
+        assert!(!ui.settings.bili_video_hw_accel);
+        ui.execute_action(UiAction::ToggleBiliVideoFavorite);
+        assert!(!ui.bili_video_stage.is_favored);
+        ui.execute_action(UiAction::CloseBiliVideoStage);
+        assert!(!ui.bili_video_stage.open);
+
+        // Verify logout clears social state and backend switch leaves Bilibili-only routes
+        ui.navigate_to(PageRoute::BiliMessages);
+        assert_eq!(ui.route, PageRoute::BiliMessages);
+        ui.execute_action(UiAction::ClearBiliAuth);
+        assert!(!ui.bili_account.logged_in);
+        assert_eq!(ui.bili_social.unread.total(), 0);
+        assert!(ui.bili_social.msg_items.is_empty());
+        assert!(ui.bili_social.dyn_items.is_empty());
+        assert!(ui.bili_social.fav_folders.is_empty());
+        ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Local));
+        assert_eq!(ui.route, PageRoute::Home);
+
+        assert_eq!(
+            renderer.total_d2d_end_draw_errors(),
+            0,
+            "zero Direct2D EndDraw errors across all Bilibili overhaul proofs"
+        );
+    }
+
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
