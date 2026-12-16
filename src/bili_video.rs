@@ -1,37 +1,166 @@
 //! Bilibili DASH MP4 Video Playback Engine synced to AM-Light's audio clock.
 //!
-//! Downloads the selected H.264/AVC DASH video stream with Bilibili's required `Referer` & `Origin`
-//! headers into a bounded temporary cache file (so Media Foundation never hits CDN HTTP 403), then
-//! decodes frames on a dedicated background Windows Media Foundation (`IMFSourceReader`) worker
-//! thread strictly synchronized to `native_player`'s playback clock (`position_sec`, play/pause,
-//! and seek). When closed or inactive, the reader and buffers drop immediately for 0% idle CPU/VRAM.
+//! Downloads the selected AV1 / H.265 (HEVC) / H.264 (AVC) DASH video stream with Bilibili's
+//! required `Referer` & `Origin` headers into a bounded temporary cache file (so Media Foundation
+//! never hits CDN HTTP 403), then decodes frames on a dedicated background worker thread strictly
+//! synchronized to `native_player`'s playback clock (`position_sec`, play/pause, and seek).
+//!
+//! Decoding automatically prefers D3D11/DXGI hardware acceleration (`IMFDXGIDeviceManager` +
+//! `ID3D11VideoProcessor` zero-copy BGRA output, or staging readback when the video processor is
+//! unavailable) and transparently downgrades to Media Foundation software decoding, optional
+//! local `ffmpeg.exe` software decoding, and finally lower-tier codec stream candidates without
+//! failing playback prematurely. When closed or inactive, readers and GPU handles drop immediately
+//! for 0% idle CPU/VRAM.
 
+use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
+use std::io::{ErrorKind, Read, Write};
+use std::mem::ManuallyDrop;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::{s, w, GUID, HRESULT, PCSTR};
-use windows::Win32::Foundation::{FreeLibrary, HMODULE, HWND, LPARAM, WPARAM};
+use windows::core::{s, w, Interface, GUID, HRESULT, PCSTR};
+use windows::Win32::Foundation::{
+    FreeLibrary, HANDLE, HMODULE, HWND, LPARAM, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource, ID3D11Texture2D,
+    ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0,
+    D3D11_DECODER_PROFILE_AV1_VLD_PROFILE1, D3D11_DECODER_PROFILE_AV1_VLD_PROFILE2,
+    D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
+    D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_NV12,
+    DXGI_FORMAT_P010, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_YUY2, DXGI_RATIONAL,
+    DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Media::MediaFoundation::{
+    IMFDXGIBuffer, IMFDXGIDeviceManager, MFNominalRange_0_255, MFT_CATEGORY_VIDEO_DECODER,
+    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFVideoFormat_ARGB32, MFVideoFormat_AV1,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_IYUV, MFVideoFormat_NV12,
+    MFVideoFormat_P010, MFVideoFormat_RGB32, MFVideoFormat_YUY2, MFVideoTransferMatrix_BT601,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-/// Maximum decoded output dimension for software RGB32 scaling (1280x720 stays crisp & silky smooth).
-const MAX_VIDEO_DECODE_WIDTH: u32 = 1280;
+use crate::bilibili_api::{
+    BiliDashVideoStream, BiliVideoAndDanmakuMeta, BiliVideoCodec, BiliVideoCodecPref,
+};
+
+/// Maximum decoded output width on zero-copy hardware DXVA (`3840` = 4K).
+const MAX_HW_VIDEO_DECODE_WIDTH: u32 = 3840;
+/// Maximum decoded output width when DXVA falls back to CPU staging readback (`1080p`).
+const MAX_HW_STAGING_DECODE_WIDTH: u32 = 1920;
+/// Maximum decoded output width for software decode at or below `1080p`.
+const MAX_SW_VIDEO_DECODE_WIDTH: u32 = 1920;
+/// Downscale cap for `> 1080p` (e.g. 4K) software decode so playback stays smooth.
+const MAX_SW_4K_DOWNSCALE_WIDTH: u32 = 1280;
+/// Maximum accepted source coded dimension (supports 4K landscape/portrait & 4320p).
+const MAX_SOURCE_VIDEO_DIM: u32 = 4320;
+/// Default maximum preferred video height before UI supplies user preferences.
+const DEFAULT_MAX_VIDEO_HEIGHT: u32 = 1080;
 /// Maximum cached temp video files retained in `%TEMP%\am-light-bili-video\`.
 const MAX_TEMP_VIDEO_FILES: usize = 2;
 /// Hard safety limit on a single cached DASH video file (`320 MiB`).
 const MAX_SINGLE_VIDEO_BYTES: u64 = 320 * 1024 * 1024;
-/// Resync threshold (seconds): triggers a direct MF keyframe seek when drift exceeds this delta.
+/// Overall download wall-clock safety cap per mirror URL (`10 min`).
+const DOWNLOAD_OVERALL_TIMEOUT: Duration = Duration::from_secs(600);
+/// Per-connect / per-chunk idle timeout for fast CDN mirror failover (`20 s`).
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Resync threshold (seconds): triggers a direct decoder seek when drift exceeds this delta.
 const SEEK_RESYNC_THRESHOLD_SEC: f64 = 1.45;
 /// Catch-up skip threshold (seconds): drops stale decoded frames when behind audio clock.
 const CATCHUP_DROP_THRESHOLD_SEC: f64 = 0.085;
+/// Maximum cached `ID3D11VideoProcessorInputView` entries per DXVA pipeline.
+const MAX_CACHED_VPIVS: usize = 32;
+/// Win32 process creation flag hiding console windows when spawning optional `ffmpeg.exe`.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Target output frame rate for the optional `ffmpeg.exe` software fallback pipe.
+const FFMPEG_FALLBACK_FPS: f64 = 24.0;
 
-/// Single decoded BGRA8 video frame ready for Direct2D upload.
+// ============================================================================
+// Public Domain Types
+// ============================================================================
+
+/// Active video decode backend reported for the current playback session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum BiliDecodeBackend {
+    MediaFoundationHardware,
+    #[default]
+    MediaFoundationSoftware,
+    FfmpegSoftware,
+}
+
+impl BiliDecodeBackend {
+    pub const fn is_hardware(self) -> bool {
+        matches!(self, Self::MediaFoundationHardware)
+    }
+
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::MediaFoundationHardware => "硬解",
+            Self::MediaFoundationSoftware => "软解",
+            Self::FfmpegSoftware => "软解·FFmpeg",
+        }
+    }
+}
+
+/// Probed decoder availability for a single video codec.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodecDecodeCapability {
+    pub mf_hardware: bool,
+    pub mf_software: bool,
+    pub ffmpeg_software: bool,
+}
+
+impl CodecDecodeCapability {
+    pub const fn any_supported(self) -> bool {
+        self.mf_hardware || self.mf_software || self.ffmpeg_software
+    }
+}
+
+/// Aggregated video decoder capabilities probed on the current host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoCodecCapabilities {
+    pub avc: CodecDecodeCapability,
+    pub hevc: CodecDecodeCapability,
+    pub av1: CodecDecodeCapability,
+    pub has_dxgi_manager: bool,
+}
+
+impl VideoCodecCapabilities {
+    pub const fn for_codec(self, codec: BiliVideoCodec) -> CodecDecodeCapability {
+        match codec {
+            BiliVideoCodec::Avc => self.avc,
+            BiliVideoCodec::Hevc => self.hevc,
+            BiliVideoCodec::Av1 => self.av1,
+        }
+    }
+}
+
+/// Single decoded video frame ready for Direct2D upload (CPU BGRA8) or zero-copy DXGI draw.
 #[derive(Clone, Debug)]
 pub struct DecodedVideoFrame {
     pub width: u32,
@@ -39,6 +168,29 @@ pub struct DecodedVideoFrame {
     pub pts_sec: f64,
     pub frame_seq: u64,
     pub bgra: Arc<Vec<u8>>,
+    pub dxgi_texture: Option<ID3D11Texture2D>,
+    pub backend: BiliDecodeBackend,
+}
+
+impl DecodedVideoFrame {
+    /// Constructs a software BGRA8 frame with no GPU texture attached.
+    pub fn from_bgra(
+        width: u32,
+        height: u32,
+        pts_sec: f64,
+        frame_seq: u64,
+        bgra: Arc<Vec<u8>>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            pts_sec,
+            frame_seq,
+            bgra,
+            dxgi_texture: None,
+            backend: BiliDecodeBackend::MediaFoundationSoftware,
+        }
+    }
 }
 
 /// High-level playback/buffering status reported to the Bilibili Video Stage UI.
@@ -54,11 +206,509 @@ pub enum BiliVideoStatus {
         width: u32,
         height: u32,
         codecs: String,
+        codec: BiliVideoCodec,
+        backend: BiliDecodeBackend,
+        fallback_note: Option<String>,
     },
     Unavailable(String),
 }
 
-#[derive(Clone, Debug, Default)]
+/// Thread-safe wrapper around `IMFDXGIDeviceManager` (documented by Media Foundation as safe to
+/// share across worker and render threads when synchronized via `LockDevice` / `UnlockDevice`).
+#[derive(Clone)]
+struct SendDxgiDeviceManager(IMFDXGIDeviceManager);
+
+unsafe impl Send for SendDxgiDeviceManager {}
+unsafe impl Sync for SendDxgiDeviceManager {}
+
+#[derive(Clone)]
+struct DxvaDeviceBundle {
+    mgr: SendDxgiDeviceManager,
+    d3d_dev: ID3D11Device,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<DecodedVideoFrame>();
+    assert_send_sync::<BiliVideoEngine>();
+};
+
+// ============================================================================
+// Pure Capability Probing & Planning Helpers
+// ============================================================================
+
+static FFMPEG_EXE_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Locates an optional `ffmpeg.exe` binary via pure filesystem checks (no process spawn).
+///
+/// Search order:
+/// 1. `AM_LIGHT_FFMPEG_PATH` environment variable
+/// 2. `<current_exe_dir>/ffmpeg.exe`
+/// 3. `<current_exe_dir>/codecs/ffmpeg.exe`
+/// 4. `PATH` entries containing `ffmpeg.exe`
+pub fn find_ffmpeg_executable() -> Option<PathBuf> {
+    FFMPEG_EXE_CACHE
+        .get_or_init(|| {
+            if let Some(env_path) = std::env::var_os("AM_LIGHT_FFMPEG_PATH") {
+                if !env_path.is_empty() {
+                    let p = PathBuf::from(env_path);
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let direct = dir.join("ffmpeg.exe");
+                    if direct.is_file() {
+                        return Some(direct);
+                    }
+                    let nested = dir.join("codecs").join("ffmpeg.exe");
+                    if nested.is_file() {
+                        return Some(nested);
+                    }
+                }
+            }
+            if let Some(path_var) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    if dir.as_os_str().is_empty() {
+                        continue;
+                    }
+                    let candidate = dir.join("ffmpeg.exe");
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+            None
+        })
+        .clone()
+}
+
+struct ComInitGuard {
+    should_uninit: bool,
+}
+
+impl ComInitGuard {
+    fn init_mta() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == RPC_E_CHANGED_MODE {
+            return Self {
+                should_uninit: false,
+            };
+        }
+        Self {
+            should_uninit: hr == S_OK || hr == S_FALSE,
+        }
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+            self.should_uninit = false;
+        }
+    }
+}
+
+struct DllHandle(HMODULE);
+
+impl DllHandle {
+    unsafe fn load(name: windows::core::PCWSTR) -> Option<Self> {
+        LoadLibraryW(name).ok().map(Self)
+    }
+
+    fn raw(&self) -> HMODULE {
+        self.0
+    }
+}
+
+impl Drop for DllHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+            self.0 = HMODULE::default();
+        }
+    }
+}
+
+struct MfStartupGuard {
+    fn_shutdown: FnMfShutdown,
+}
+
+impl Drop for MfStartupGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.fn_shutdown)();
+        }
+    }
+}
+
+#[repr(C)]
+struct MftRegisterTypeInfo {
+    guid_major_type: GUID,
+    guid_subtype: GUID,
+}
+
+type FnMftEnumEx = unsafe extern "system" fn(
+    GUID,
+    u32,
+    *const MftRegisterTypeInfo,
+    *const MftRegisterTypeInfo,
+    *mut *mut *mut c_void,
+    *mut u32,
+) -> HRESULT;
+type FnCoTaskMemFree = unsafe extern "system" fn(*const c_void);
+
+unsafe fn count_mf_video_decoders(
+    fn_enum: FnMftEnumEx,
+    fn_free: FnCoTaskMemFree,
+    subtype: GUID,
+    flags: u32,
+) -> u32 {
+    let input = MftRegisterTypeInfo {
+        guid_major_type: MF_MEDIA_TYPE_VIDEO,
+        guid_subtype: subtype,
+    };
+    let mut activates: *mut *mut c_void = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    let hr = fn_enum(
+        MFT_CATEGORY_VIDEO_DECODER,
+        flags,
+        &input,
+        std::ptr::null(),
+        &mut activates,
+        &mut count,
+    );
+    if hr.is_err() {
+        return 0;
+    }
+    if !activates.is_null() {
+        for i in 0..(count as usize) {
+            let ptr = *activates.add(i);
+            if !ptr.is_null() {
+                let unk = &**(ptr as *const *const UnknownVtbl);
+                (unk.release)(ptr);
+            }
+        }
+        fn_free(activates as *const c_void);
+    }
+    count
+}
+
+/// Probes the D3D11 video device's hardware decoder profiles for AVC, HEVC, and AV1.
+///
+/// Windows inbox H.264, `HEVCVideoExtension`, and `AV1VideoExtension` register as D3D11-aware
+/// sync/async/local MFTs rather than `MFT_ENUM_FLAG_HARDWARE` standalone driver MFTs, so querying
+/// `ID3D11VideoDevice::GetVideoDecoderProfile` is required to detect real GPU decode silicon.
+fn probe_d3d11_video_decoder_hw(d3d_dev: &ID3D11Device) -> (bool, bool, bool) {
+    let Ok(vdev) = d3d_dev.cast::<ID3D11VideoDevice>() else {
+        return (false, false, false);
+    };
+    let (mut avc, mut hevc, mut av1) = (false, false, false);
+    unsafe {
+        let count = vdev.GetVideoDecoderProfileCount().min(512);
+        for i in 0..count {
+            let Ok(g) = vdev.GetVideoDecoderProfile(i) else {
+                continue;
+            };
+            if g == D3D11_DECODER_PROFILE_H264_VLD_NOFGT {
+                avc = true;
+            } else if g == D3D11_DECODER_PROFILE_HEVC_VLD_MAIN
+                || g == D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10
+            {
+                hevc = true;
+            } else if g == D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0
+                || g == D3D11_DECODER_PROFILE_AV1_VLD_PROFILE1
+                || g == D3D11_DECODER_PROFILE_AV1_VLD_PROFILE2
+            {
+                av1 = true;
+            }
+            if avc && hevc && av1 {
+                break;
+            }
+        }
+    }
+    (avc, hevc, av1)
+}
+
+/// Probes available Media Foundation hardware/software video decoders (via dynamically loaded
+/// `MFTEnumEx`), optional D3D11 GPU decoder profiles, and optional local `ffmpeg.exe` for AVC,
+/// HEVC, and AV1.
+///
+/// Treat the result as an ordering hint rather than a hard refusal: Store MFTs or specific
+/// profiles (such as 10-bit) can still succeed or fail only when opening the actual stream.
+pub fn probe_video_codec_capabilities(has_dxgi_manager: bool) -> VideoCodecCapabilities {
+    probe_video_codec_capabilities_for_device(has_dxgi_manager, None)
+}
+
+/// Device-aware variant of [`probe_video_codec_capabilities`] that also checks
+/// `ID3D11VideoDevice::GetVideoDecoderProfile` for hybrid D3D11-aware Windows Media Foundation MFTs.
+pub fn probe_video_codec_capabilities_for_device(
+    has_dxgi_manager: bool,
+    d3d_dev: Option<&ID3D11Device>,
+) -> VideoCodecCapabilities {
+    let has_ffmpeg = find_ffmpeg_executable().is_some();
+    let (d3d_avc_hw, d3d_hevc_hw, d3d_av1_hw) = if has_dxgi_manager {
+        d3d_dev.map(probe_d3d11_video_decoder_hw).unwrap_or((false, false, false))
+    } else {
+        (false, false, false)
+    };
+    let mut caps = VideoCodecCapabilities {
+        avc: CodecDecodeCapability {
+            ffmpeg_software: has_ffmpeg,
+            ..Default::default()
+        },
+        hevc: CodecDecodeCapability {
+            ffmpeg_software: has_ffmpeg,
+            ..Default::default()
+        },
+        av1: CodecDecodeCapability {
+            ffmpeg_software: has_ffmpeg,
+            ..Default::default()
+        },
+        has_dxgi_manager,
+    };
+
+    let _com = ComInitGuard::init_mta();
+    unsafe {
+        let Some(mfplat) = DllHandle::load(w!("mfplat.dll")) else {
+            return caps;
+        };
+        let Some(ole32) = DllHandle::load(w!("ole32.dll")) else {
+            return caps;
+        };
+        let (Some(fn_startup), Some(fn_shutdown), Some(fn_enum), Some(fn_free)) = (
+            load_proc::<FnMfStartup>(mfplat.raw(), s!("MFStartup")),
+            load_proc::<FnMfShutdown>(mfplat.raw(), s!("MFShutdown")),
+            load_proc::<FnMftEnumEx>(mfplat.raw(), s!("MFTEnumEx")),
+            load_proc::<FnCoTaskMemFree>(ole32.raw(), s!("CoTaskMemFree")),
+        ) else {
+            return caps;
+        };
+        if fn_startup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
+            return caps;
+        }
+        let _mf_guard = MfStartupGuard { fn_shutdown };
+
+        // Do NOT OR `MFT_ENUM_FLAG_ASYNCMFT` into `hw_flags`: `MFTEnumEx` treats category flags
+        // as a union, which would include software async MFTs when testing strictly for hardware.
+        let hw_flags = (MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
+        let sw_flags = (MFT_ENUM_FLAG_SYNCMFT.0
+            | MFT_ENUM_FLAG_ASYNCMFT.0
+            | MFT_ENUM_FLAG_LOCALMFT.0
+            | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
+
+        for (slot, subtype, d3d_hw) in [
+            (&mut caps.avc, MFVideoFormat_H264, d3d_avc_hw),
+            (&mut caps.hevc, MFVideoFormat_HEVC, d3d_hevc_hw),
+            (&mut caps.av1, MFVideoFormat_AV1, d3d_av1_hw),
+        ] {
+            let mf_sw = count_mf_video_decoders(fn_enum, fn_free, subtype, sw_flags) > 0;
+            let mf_hw_mft = count_mf_video_decoders(fn_enum, fn_free, subtype, hw_flags) > 0;
+            *slot = CodecDecodeCapability {
+                mf_hardware: has_dxgi_manager && (mf_hw_mft || (d3d_hw && mf_sw)),
+                mf_software: mf_sw,
+                ffmpeg_software: has_ffmpeg,
+            };
+        }
+    }
+
+    caps
+}
+
+/// Builds the ordered list of decode backends to attempt for a single `codec`.
+///
+/// `MediaFoundationHardware` is tried first only when `allow_hw`, `caps.has_dxgi_manager`, and the
+/// codec's `mf_hardware` flag are all true. `MediaFoundationSoftware` is always included next as a
+/// guaranteed fallback (even if `MFTEnumEx` did not list a software MFT), followed by
+/// `FfmpegSoftware` when `ffmpeg.exe` is available.
+pub fn build_decode_attempt_plan(
+    codec: BiliVideoCodec,
+    caps: VideoCodecCapabilities,
+    allow_hw: bool,
+) -> Vec<BiliDecodeBackend> {
+    let c = caps.for_codec(codec);
+    let mut plan = Vec::with_capacity(3);
+    if allow_hw && caps.has_dxgi_manager && c.mf_hardware {
+        plan.push(BiliDecodeBackend::MediaFoundationHardware);
+    }
+    plan.push(BiliDecodeBackend::MediaFoundationSoftware);
+    if c.ffmpeg_software {
+        plan.push(BiliDecodeBackend::FfmpegSoftware);
+    }
+    plan
+}
+
+fn effective_height_key(height: u32, max_height: u32) -> (u8, u32) {
+    if max_height == 0 {
+        (0, u32::MAX.saturating_sub(height))
+    } else if height <= max_height {
+        (0, max_height - height)
+    } else {
+        (1, height - max_height)
+    }
+}
+
+/// Returns indices of `streams` in optimal try-order (every index included exactly once so
+/// stream-level failover can walk through all available codecs and resolutions).
+pub fn plan_stream_order(
+    streams: &[BiliDashVideoStream],
+    pref: BiliVideoCodecPref,
+    max_height: u32,
+    caps: VideoCodecCapabilities,
+    allow_hw: bool,
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..streams.len()).collect();
+    let explicit_target = match pref {
+        BiliVideoCodecPref::Auto => None,
+        BiliVideoCodecPref::Av1 => Some(BiliVideoCodec::Av1),
+        BiliVideoCodecPref::Hevc => Some(BiliVideoCodec::Hevc),
+        BiliVideoCodecPref::Avc => Some(BiliVideoCodec::Avc),
+    };
+
+    indices.sort_by_key(|&idx| {
+        let s = &streams[idx];
+        let c = caps.for_codec(s.codec);
+        let has_hw = allow_hw && caps.has_dxgi_manager && c.mf_hardware;
+        let has_any_sw = c.mf_software || c.ffmpeg_software;
+        let (over_cap, height_dist) = effective_height_key(s.height, max_height);
+        let sw_tier = match s.codec {
+            BiliVideoCodec::Avc => 0u8,
+            BiliVideoCodec::Hevc => 1u8,
+            BiliVideoCodec::Av1 => 2u8,
+        };
+        let hw_tier = match s.codec {
+            BiliVideoCodec::Hevc => 0u8,
+            BiliVideoCodec::Av1 => 1u8,
+            BiliVideoCodec::Avc => 2u8,
+        };
+        let cap_tier = if has_hw {
+            0u8
+        } else if has_any_sw {
+            1u8
+        } else {
+            2u8
+        };
+
+        if let Some(target) = explicit_target {
+            let is_target = s.codec == target;
+            (
+                if is_target { 0u8 } else { 1u8 },
+                if is_target { 0u8 } else { cap_tier },
+                if is_target { 0u8 } else { sw_tier },
+                over_cap,
+                height_dist,
+                Reverse(s.qn),
+                Reverse(s.bandwidth),
+                idx,
+            )
+        } else {
+            let codec_tier = if has_hw { hw_tier } else { sw_tier };
+            (
+                over_cap,
+                cap_tier,
+                codec_tier,
+                0u8,
+                height_dist,
+                Reverse(s.qn),
+                Reverse(s.bandwidth),
+                idx,
+            )
+        }
+    });
+
+    indices
+}
+
+/// Returns a concise Chinese fallback note when playback switched codecs or downgraded from
+/// requested hardware decoding to software decoding.
+pub fn describe_fallback_note(
+    requested_codec: BiliVideoCodec,
+    actual_codec: BiliVideoCodec,
+    hw_requested: bool,
+    backend: BiliDecodeBackend,
+) -> Option<String> {
+    if requested_codec != actual_codec {
+        if backend.is_hardware() {
+            Some(format!(
+                "{} 不可用，已切换 {} {}",
+                requested_codec.short_label(),
+                actual_codec.short_label(),
+                backend.badge_label()
+            ))
+        } else {
+            Some(format!(
+                "{} 缺少解码器，已回退 {} {}",
+                requested_codec.short_label(),
+                actual_codec.short_label(),
+                backend.badge_label()
+            ))
+        }
+    } else if hw_requested && !backend.is_hardware() {
+        match backend {
+            BiliDecodeBackend::FfmpegSoftware => {
+                Some("硬解与系统软解不可用，已切换 FFmpeg 软解".to_string())
+            }
+            BiliDecodeBackend::MediaFoundationSoftware => Some("硬解不可用，已切换软解".to_string()),
+            BiliDecodeBackend::MediaFoundationHardware => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn build_unavailable_message(tried_codecs: &[BiliVideoCodec], last_err: Option<&str>) -> String {
+    let has_av1 = tried_codecs.contains(&BiliVideoCodec::Av1);
+    let has_hevc = tried_codecs.contains(&BiliVideoCodec::Hevc);
+    let tried_str = if tried_codecs.is_empty() {
+        "未知编码".to_string()
+    } else {
+        tried_codecs
+            .iter()
+            .map(|c| c.short_label())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+
+    let mut hints: Vec<&str> = Vec::new();
+    if has_av1 {
+        hints.push("AV1 视频扩展");
+    }
+    if has_hevc {
+        hints.push("HEVC 视频扩展");
+    }
+    let hint_text = if !hints.is_empty() {
+        if find_ffmpeg_executable().is_none() {
+            format!(
+                "，请在 Microsoft Store 安装 {} 或放置 ffmpeg.exe",
+                hints.join(" / ")
+            )
+        } else {
+            format!("，可尝试在 Microsoft Store 安装 {}", hints.join(" / "))
+        }
+    } else if find_ffmpeg_executable().is_none() {
+        "，可尝试放置 ffmpeg.exe 或切换其他清晰度".to_string()
+    } else {
+        String::new()
+    };
+
+    match last_err.filter(|s| !s.trim().is_empty()) {
+        Some(err) => format!("视频流不可播放（已尝试 {tried_str}）{hint_text}：{err}"),
+        None => format!("视频流不可播放（已尝试 {tried_str}）{hint_text}"),
+    }
+}
+
+// ============================================================================
+// Engine State & Public API
+// ============================================================================
+
+#[derive(Clone, Debug)]
 struct ClockState {
     active: bool,
     session_id: u64,
@@ -66,25 +716,85 @@ struct ClockState {
     is_playing: bool,
     seek_epoch: u64,
     mp4_path: Option<PathBuf>,
+    stream_idx: usize,
     codecs: String,
+    codec: BiliVideoCodec,
+    stream_width: u32,
+    stream_height: u32,
+    requested_codec: BiliVideoCodec,
+    hw_accel_enabled: bool,
+    dxva_generation: u64,
     shutdown: bool,
 }
 
-#[derive(Default)]
-struct SharedVideoState {
-    clock: ClockState,
-    status: Option<BiliVideoStatus>,
-    latest_frame: Option<DecodedVideoFrame>,
+impl Default for ClockState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            session_id: 0,
+            position_sec: 0.0,
+            is_playing: false,
+            seek_epoch: 0,
+            mp4_path: None,
+            stream_idx: 0,
+            codecs: String::new(),
+            codec: BiliVideoCodec::Avc,
+            stream_width: 0,
+            stream_height: 0,
+            requested_codec: BiliVideoCodec::Avc,
+            hw_accel_enabled: true,
+            dxva_generation: 0,
+            shutdown: false,
+        }
+    }
 }
 
-/// Manages background Bilibili DASH video buffering and Media Foundation audio-clock-synced decoding.
+struct StreamSession {
+    session_id: u64,
+    bvid: String,
+    cid: u64,
+    referer: String,
+    ordered_streams: Vec<BiliDashVideoStream>,
+    current_stream_idx: usize,
+    tried_codecs: Vec<BiliVideoCodec>,
+    last_error: Option<String>,
+    rt_handle: Option<tokio::runtime::Handle>,
+}
+
+struct SharedVideoState {
+    clock: ClockState,
+    session: Option<StreamSession>,
+    status: Option<BiliVideoStatus>,
+    latest_frame: Option<DecodedVideoFrame>,
+    dxva: Option<DxvaDeviceBundle>,
+    codec_pref: BiliVideoCodecPref,
+    max_height: u32,
+    cached_caps: Option<VideoCodecCapabilities>,
+}
+
+impl Default for SharedVideoState {
+    fn default() -> Self {
+        Self {
+            clock: ClockState::default(),
+            session: None,
+            status: None,
+            latest_frame: None,
+            dxva: None,
+            codec_pref: BiliVideoCodecPref::Auto,
+            max_height: DEFAULT_MAX_VIDEO_HEIGHT,
+            cached_caps: None,
+        }
+    }
+}
+
+/// Manages background Bilibili DASH video buffering and multi-backend audio-clock-synced decoding.
 pub struct BiliVideoEngine {
     shared: Arc<(Mutex<SharedVideoState>, Condvar)>,
     wake_hwnd: Arc<AtomicUsize>,
     worker_started: AtomicBool,
     session_counter: AtomicU64,
     frame_seq_counter: Arc<AtomicU64>,
-    inflight_download: Mutex<Option<tokio::task::AbortHandle>>,
+    inflight_download: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
 }
 
 impl Default for BiliVideoEngine {
@@ -101,12 +811,103 @@ impl BiliVideoEngine {
             worker_started: AtomicBool::new(false),
             session_counter: AtomicU64::new(0),
             frame_seq_counter: Arc::new(AtomicU64::new(0)),
-            inflight_download: Mutex::new(None),
+            inflight_download: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn set_wake_hwnd(&self, hwnd: usize) {
         self.wake_hwnd.store(hwnd, Ordering::Release);
+    }
+
+    /// Attaches optional DXGI / D3D11 handles for hardware DXVA decoding (`IMFDXGIDeviceManager`
+    /// + `ID3D11VideoProcessor`). Pass `(None, None)` to detach GPU resources and decode on CPU.
+    pub fn set_dxgi_device_manager(
+        &self,
+        mgr: Option<IMFDXGIDeviceManager>,
+        d3d_dev: Option<ID3D11Device>,
+    ) {
+        let prepared = match (mgr, d3d_dev) {
+            (Some(m), Some(d)) => {
+                if let Ok(mt) = d.cast::<ID3D11Multithread>() {
+                    unsafe {
+                        let _ = mt.SetMultithreadProtected(true);
+                    }
+                }
+                Some((SendDxgiDeviceManager(m), d))
+            }
+            _ => None,
+        };
+
+        let mut old_frame: Option<DecodedVideoFrame> = None;
+        let mut old_dxva: Option<DxvaDeviceBundle> = None;
+        match self.shared.0.lock() {
+            Ok(mut st) => {
+                st.clock.dxva_generation = st.clock.dxva_generation.wrapping_add(1);
+                if st
+                    .latest_frame
+                    .as_ref()
+                    .is_some_and(|f| f.dxgi_texture.is_some())
+                {
+                    old_frame = st.latest_frame.take();
+                }
+                let next_dxva = prepared.map(|(m, d)| DxvaDeviceBundle {
+                    mgr: m,
+                    d3d_dev: d,
+                });
+                old_dxva = std::mem::replace(&mut st.dxva, next_dxva);
+                st.cached_caps = None;
+                self.shared.1.notify_all();
+            }
+            Err(_) => {
+                drop(prepared);
+            }
+        }
+        drop(old_frame);
+        drop(old_dxva);
+    }
+
+    /// Updates hardware acceleration, preferred codec, and maximum preferred vertical resolution.
+    pub fn set_decode_preferences(
+        &self,
+        hw_accel_enabled: bool,
+        codec_pref: BiliVideoCodecPref,
+        max_height: u32,
+    ) {
+        if let Ok(mut st) = self.shared.0.lock() {
+            let hw_changed = st.clock.hw_accel_enabled != hw_accel_enabled;
+            st.clock.hw_accel_enabled = hw_accel_enabled;
+            st.codec_pref = codec_pref;
+            st.max_height = max_height;
+            if hw_changed {
+                self.shared.1.notify_all();
+            }
+        }
+    }
+
+    /// Returns cached (or lazily probed) video codec capabilities for the attached DXGI state.
+    pub fn capabilities(&self) -> VideoCodecCapabilities {
+        let (has_dxgi, d3d_dev, cached) = match self.shared.0.lock() {
+            Ok(st) => (
+                st.dxva.is_some(),
+                st.dxva.as_ref().map(|b| b.d3d_dev.clone()),
+                st.cached_caps,
+            ),
+            Err(_) => return VideoCodecCapabilities::default(),
+        };
+        if let Some(c) = cached {
+            if c.has_dxgi_manager == has_dxgi {
+                drop(d3d_dev);
+                return c;
+            }
+        }
+        let probed = probe_video_codec_capabilities_for_device(has_dxgi, d3d_dev.as_ref());
+        drop(d3d_dev);
+        if let Ok(mut st) = self.shared.0.lock() {
+            if st.dxva.is_some() == has_dxgi {
+                st.cached_caps = Some(probed);
+            }
+        }
+        probed
     }
 
     fn ensure_worker_started(&self) {
@@ -120,28 +921,27 @@ impl BiliVideoEngine {
         let shared = Arc::clone(&self.shared);
         let wake_hwnd = Arc::clone(&self.wake_hwnd);
         let frame_seq = Arc::clone(&self.frame_seq_counter);
+        let inflight = Arc::clone(&self.inflight_download);
         let spawn_res = std::thread::Builder::new()
             .name("am-bili-video".to_string())
-            .spawn(move || video_decoder_worker_loop(shared, wake_hwnd, frame_seq));
+            .spawn(move || video_decoder_worker_loop(shared, wake_hwnd, frame_seq, inflight));
         if spawn_res.is_err() {
             self.worker_started.store(false, Ordering::Release);
         }
     }
 
-    /// Cancels any active download, drops the Media Foundation reader & decoded frame immediately,
+    /// Cancels any active download, drops the decoder & decoded frame immediately,
     /// and parks the decoder thread on its `Condvar` (0% idle CPU/VRAM).
     pub fn stop(&self) {
-        if let Ok(mut dl) = self.inflight_download.lock() {
-            if let Some(h) = dl.take() {
-                h.abort();
-            }
-        }
-        let _new_sess = self.session_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        abort_inflight_download(&self.inflight_download);
+        let new_sess = self.session_counter.fetch_add(1, Ordering::AcqRel) + 1;
         let dropped_frame = if let Ok(mut st) = self.shared.0.lock() {
             st.clock.active = false;
-            st.clock.session_id = _new_sess;
+            st.clock.session_id = new_sess;
             st.clock.mp4_path = None;
+            st.clock.stream_idx = 0;
             st.clock.codecs.clear();
+            st.session = None;
             st.status = Some(BiliVideoStatus::Idle);
             let old = st.latest_frame.take();
             self.shared.1.notify_all();
@@ -152,16 +952,41 @@ impl BiliVideoEngine {
         drop(dropped_frame);
     }
 
-    /// Begins resolving + downloading a Bilibili DASH video stream for `meta` on `rt`.
+    /// Begins ordering, downloading, and decoding Bilibili DASH video candidates for `meta` on `rt`.
     pub fn start_stream(
         &self,
         rt: &tokio::runtime::Runtime,
-        meta: crate::bilibili_api::BiliVideoAndDanmakuMeta,
+        meta: BiliVideoAndDanmakuMeta,
         initial_pos_sec: f64,
         is_playing: bool,
     ) {
         self.stop();
-        if meta.video_urls.is_empty() {
+
+        let mut candidates: Vec<BiliDashVideoStream> = meta
+            .stream_candidates
+            .into_iter()
+            .filter(|s| !s.urls.is_empty())
+            .collect();
+        if candidates.is_empty() && !meta.video_urls.is_empty() {
+            let quality_label = if meta.height > 0 {
+                format!("{}P", meta.height)
+            } else {
+                format!("{}", meta.qn)
+            };
+            candidates.push(BiliDashVideoStream {
+                qn: meta.qn,
+                quality_label,
+                width: meta.width,
+                height: meta.height,
+                frame_rate: String::new(),
+                bandwidth: 0,
+                codec: meta.codec,
+                codec_id: meta.codec.codecid(),
+                codecs: meta.codecs.clone(),
+                urls: meta.video_urls,
+            });
+        }
+        if candidates.is_empty() {
             if let Ok(mut st) = self.shared.0.lock() {
                 st.status = Some(BiliVideoStatus::Unavailable(
                     "该稿件未提供可用的视频流地址".to_string(),
@@ -171,56 +996,86 @@ impl BiliVideoEngine {
             return;
         }
 
+        let caps = self.capabilities();
+        let (hw_accel_enabled, codec_pref, max_height) = match self.shared.0.lock() {
+            Ok(st) => (st.clock.hw_accel_enabled, st.codec_pref, st.max_height),
+            Err(_) => (true, BiliVideoCodecPref::Auto, DEFAULT_MAX_VIDEO_HEIGHT),
+        };
+        let order = plan_stream_order(&candidates, codec_pref, max_height, caps, hw_accel_enabled);
+        let ordered_streams: Vec<BiliDashVideoStream> =
+            order.into_iter().map(|i| candidates[i].clone()).collect();
+        let first = ordered_streams[0].clone();
+        let requested_codec = match codec_pref {
+            BiliVideoCodecPref::Auto => first.codec,
+            BiliVideoCodecPref::Av1 => BiliVideoCodec::Av1,
+            BiliVideoCodecPref::Hevc => BiliVideoCodec::Hevc,
+            BiliVideoCodecPref::Avc => BiliVideoCodec::Avc,
+        };
+        let init_label = if first.quality_label.is_empty() {
+            format!("正在缓冲 {} 视频流…", first.codec.short_label())
+        } else {
+            format!(
+                "正在缓冲 {} {} 视频流…",
+                first.codec.short_label(),
+                first.quality_label
+            )
+        };
+
         self.ensure_worker_started();
         let sess_id = self.session_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        let rt_handle = rt.handle().clone();
+        let bvid = meta.bvid;
+        let cid = meta.cid;
+        let referer = meta.referer;
+
         if let Ok(mut st) = self.shared.0.lock() {
             st.clock.active = true;
             st.clock.session_id = sess_id;
-            st.clock.position_sec = initial_pos_sec.max(0.0);
+            st.clock.position_sec = if initial_pos_sec.is_finite() {
+                initial_pos_sec.max(0.0)
+            } else {
+                0.0
+            };
             st.clock.is_playing = is_playing;
             st.clock.seek_epoch = st.clock.seek_epoch.wrapping_add(1);
             st.clock.mp4_path = None;
-            st.clock.codecs = meta.codecs.clone();
+            st.clock.stream_idx = 0;
+            st.clock.codecs = first.codecs.clone();
+            st.clock.codec = first.codec;
+            st.clock.stream_width = first.width;
+            st.clock.stream_height = first.height;
+            st.clock.requested_codec = requested_codec;
+            st.session = Some(StreamSession {
+                session_id: sess_id,
+                bvid: bvid.clone(),
+                cid,
+                referer: referer.clone(),
+                ordered_streams: ordered_streams.clone(),
+                current_stream_idx: 0,
+                tried_codecs: Vec::new(),
+                last_error: None,
+                rt_handle: Some(rt_handle.clone()),
+            });
             st.status = Some(BiliVideoStatus::Buffering {
                 progress: Some(0.0),
-                label: "正在缓冲 B 站视频流…".to_string(),
+                label: init_label,
             });
             self.shared.1.notify_all();
         }
         wake_ui(self.wake_hwnd.load(Ordering::Acquire));
 
-        let shared = Arc::clone(&self.shared);
-        let wake = Arc::clone(&self.wake_hwnd);
-        let handle = rt.spawn(async move {
-            match download_bili_video_to_cache(&meta, sess_id, &shared, &wake).await {
-                Ok(path) => {
-                    if let Ok(mut st) = shared.0.lock() {
-                        if st.clock.active && st.clock.session_id == sess_id {
-                            st.clock.mp4_path = Some(path);
-                            st.status = Some(BiliVideoStatus::Playing {
-                                width: meta.width,
-                                height: meta.height,
-                                codecs: meta.codecs.clone(),
-                            });
-                            shared.1.notify_all();
-                        }
-                    }
-                    wake_ui(wake.load(Ordering::Acquire));
-                }
-                Err(err) => {
-                    if let Ok(mut st) = shared.0.lock() {
-                        if st.clock.active && st.clock.session_id == sess_id {
-                            st.status = Some(BiliVideoStatus::Unavailable(err));
-                            shared.1.notify_all();
-                        }
-                    }
-                    wake_ui(wake.load(Ordering::Acquire));
-                }
-            }
-        });
-        if let Ok(mut dl) = self.inflight_download.lock() {
-            *dl = Some(handle.abort_handle());
-        }
+        spawn_stream_download(
+            &rt_handle,
+            sess_id,
+            0,
+            bvid,
+            cid,
+            referer,
+            ordered_streams,
+            Arc::clone(&self.shared),
+            Arc::clone(&self.wake_hwnd),
+            &self.inflight_download,
+        );
     }
 
     /// Sets the `Resolving` status while playurl metadata is being fetched asynchronously.
@@ -264,7 +1119,7 @@ impl BiliVideoEngine {
         }
     }
 
-    /// Returns the latest decoded BGRA video frame (if available).
+    /// Returns the latest decoded video frame (if available).
     pub fn latest_frame(&self) -> Option<DecodedVideoFrame> {
         self.shared.0.lock().ok()?.latest_frame.clone()
     }
@@ -288,32 +1143,64 @@ impl BiliVideoEngine {
             .unwrap_or(false)
     }
 
-    /// Injects a deterministic synthetic BGRA frame (for offline tests & Direct2D visual proofs).
+    /// Injects a deterministic synthetic frame (for offline tests & Direct2D visual proofs).
     pub fn inject_synthetic_frame_for_test(&self, frame: DecodedVideoFrame, codecs: &str) {
-        if let Ok(mut st) = self.shared.0.lock() {
+        let codec = BiliVideoCodec::from_dash(0, codecs);
+        self.inject_synthetic_frame_with_meta_for_test(frame, codecs, codec, None);
+    }
+
+    /// Injects a deterministic synthetic frame with explicit codec and fallback note metadata.
+    pub fn inject_synthetic_frame_with_meta_for_test(
+        &self,
+        frame: DecodedVideoFrame,
+        codecs: &str,
+        codec: BiliVideoCodec,
+        fallback_note: Option<String>,
+    ) {
+        let old = if let Ok(mut st) = self.shared.0.lock() {
             st.clock.active = true;
+            st.clock.codec = codec;
+            st.clock.codecs = codecs.to_string();
             st.status = Some(BiliVideoStatus::Playing {
                 width: frame.width,
                 height: frame.height,
                 codecs: codecs.to_string(),
+                codec,
+                backend: frame.backend,
+                fallback_note,
             });
-            st.latest_frame = Some(frame);
-        }
+            st.latest_frame.replace(frame)
+        } else {
+            Some(frame)
+        };
+        drop(old);
     }
 }
 
 impl Drop for BiliVideoEngine {
     fn drop(&mut self) {
-        if let Ok(mut dl) = self.inflight_download.lock() {
-            if let Some(h) = dl.take() {
-                h.abort();
-            }
-        }
-        if let Ok(mut st) = self.shared.0.lock() {
+        abort_inflight_download(&self.inflight_download);
+        let (old_frame, old_dxva) = if let Ok(mut st) = self.shared.0.lock() {
             st.clock.active = false;
             st.clock.shutdown = true;
-            st.latest_frame = None;
+            st.clock.mp4_path = None;
+            st.session = None;
+            let frame = st.latest_frame.take();
+            let dxva = st.dxva.take();
             self.shared.1.notify_all();
+            (frame, dxva)
+        } else {
+            (None, None)
+        };
+        drop(old_frame);
+        drop(old_dxva);
+    }
+}
+
+fn abort_inflight_download(slot: &Arc<Mutex<Option<tokio::task::AbortHandle>>>) {
+    if let Ok(mut dl) = slot.lock() {
+        if let Some(h) = dl.take() {
+            h.abort();
         }
     }
 }
@@ -331,20 +1218,64 @@ fn wake_ui(raw_hwnd: usize) {
     }
 }
 
+fn is_session_active(shared: &Arc<(Mutex<SharedVideoState>, Condvar)>, sess_id: u64) -> bool {
+    shared
+        .0
+        .lock()
+        .map(|st| st.clock.active && st.clock.session_id == sess_id)
+        .unwrap_or(false)
+}
+
+fn publish_frame(
+    shared: &Arc<(Mutex<SharedVideoState>, Condvar)>,
+    wake_hwnd: &Arc<AtomicUsize>,
+    sess_id: u64,
+    frame: DecodedVideoFrame,
+) {
+    let mut published = false;
+    let dropped = if let Ok(mut st) = shared.0.lock() {
+        if st.clock.active && st.clock.session_id == sess_id {
+            published = true;
+            st.latest_frame.replace(frame)
+        } else {
+            Some(frame)
+        }
+    } else {
+        Some(frame)
+    };
+    drop(dropped);
+    if published {
+        wake_ui(wake_hwnd.load(Ordering::Acquire));
+    }
+}
+
 // ============================================================================
-// Bounded Temp Cache Downloader (Referer + Mirror Failover)
+// Bounded Temp Cache Downloader (Referer + Idle Timeout + Mirror Failover)
 // ============================================================================
 
 fn bili_video_cache_dir() -> PathBuf {
     std::env::temp_dir().join("am-light-bili-video")
 }
 
-fn cache_filename_for_meta(bvid: &str, cid: u64, width: u32, height: u32) -> String {
+/// Computes a collision-free cache filename encoding `bvid`, `cid`, `qn`, dimensions, `codec_id`,
+/// and RFC `codecs` string so AV1 / H.265 / H.264 streams never overwrite one another.
+pub fn cache_filename_for_stream(
+    bvid: &str,
+    cid: u64,
+    qn: u32,
+    width: u32,
+    height: u32,
+    codec_id: u32,
+    codecs: &str,
+) -> String {
     let mut h = DefaultHasher::new();
     bvid.hash(&mut h);
     cid.hash(&mut h);
+    qn.hash(&mut h);
     width.hash(&mut h);
     height.hash(&mut h);
+    codec_id.hash(&mut h);
+    codecs.hash(&mut h);
     format!("bili_{:016x}.mp4", h.finish())
 }
 
@@ -365,24 +1296,159 @@ fn prune_temp_video_cache(dir: &Path, keep: &Path) {
         })
         .collect();
     files.sort_by(|a, b| b.1.cmp(&a.1));
-    for (p, _) in files.into_iter().skip(MAX_TEMP_VIDEO_FILES.saturating_sub(1)) {
+    for (p, _) in files
+        .into_iter()
+        .skip(MAX_TEMP_VIDEO_FILES.saturating_sub(1))
+    {
         let _ = std::fs::remove_file(p);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_stream_download(
+    rt: &tokio::runtime::Handle,
+    sess_id: u64,
+    start_idx: usize,
+    bvid: String,
+    cid: u64,
+    referer: String,
+    ordered_streams: Vec<BiliDashVideoStream>,
+    shared: Arc<(Mutex<SharedVideoState>, Condvar)>,
+    wake: Arc<AtomicUsize>,
+    inflight_download: &Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+) {
+    let shared_for_check = Arc::clone(&shared);
+    let handle = rt.spawn(async move {
+        let mut idx = start_idx;
+        while idx < ordered_streams.len() {
+            if !is_session_active(&shared, sess_id) {
+                return;
+            }
+            let stream = &ordered_streams[idx];
+            match download_bili_video_to_cache(
+                &bvid, cid, &referer, stream, sess_id, &shared, &wake,
+            )
+            .await
+            {
+                Ok(path) => {
+                    if let Ok(mut st) = shared.0.lock() {
+                        if st.clock.active && st.clock.session_id == sess_id {
+                            st.clock.stream_idx = idx;
+                            st.clock.codec = stream.codec;
+                            st.clock.codecs = stream.codecs.clone();
+                            st.clock.stream_width = stream.width;
+                            st.clock.stream_height = stream.height;
+                            st.clock.mp4_path = Some(path);
+                            if let Some(ref mut sess) = st.session {
+                                if sess.session_id == sess_id {
+                                    sess.current_stream_idx = idx;
+                                }
+                            }
+                            st.status = Some(BiliVideoStatus::Buffering {
+                                progress: Some(1.0),
+                                label: format!("正在初始化 {} 解码器…", stream.codec.short_label()),
+                            });
+                            shared.1.notify_all();
+                        }
+                    }
+                    wake_ui(wake.load(Ordering::Acquire));
+                    return;
+                }
+                Err(err) => {
+                    let mut should_stop = false;
+                    let mut dropped_frame: Option<DecodedVideoFrame> = None;
+                    if let Ok(mut st) = shared.0.lock() {
+                        if !st.clock.active || st.clock.session_id != sess_id {
+                            should_stop = true;
+                        } else if let Some(ref mut sess) = st.session {
+                            if sess.session_id == sess_id {
+                                if !sess.tried_codecs.contains(&stream.codec) {
+                                    sess.tried_codecs.push(stream.codec);
+                                }
+                                sess.last_error = Some(err.clone());
+                                sess.current_stream_idx = idx + 1;
+                            }
+                            if idx + 1 < ordered_streams.len() {
+                                let next = &ordered_streams[idx + 1];
+                                st.clock.stream_idx = idx + 1;
+                                st.clock.codec = next.codec;
+                                st.clock.codecs = next.codecs.clone();
+                                st.clock.stream_width = next.width;
+                                st.clock.stream_height = next.height;
+                                st.status = Some(BiliVideoStatus::Buffering {
+                                    progress: Some(0.0),
+                                    label: if next.quality_label.is_empty() {
+                                        format!("正在切换 {} 视频流…", next.codec.short_label())
+                                    } else {
+                                        format!(
+                                            "正在切换 {} {} 视频流…",
+                                            next.codec.short_label(),
+                                            next.quality_label
+                                        )
+                                    },
+                                });
+                            } else {
+                                let msg = build_unavailable_message(
+                                    &sess.tried_codecs,
+                                    sess.last_error.as_deref(),
+                                );
+                                st.status = Some(BiliVideoStatus::Unavailable(msg));
+                                st.clock.active = false;
+                                dropped_frame = st.latest_frame.take();
+                                shared.1.notify_all();
+                                should_stop = true;
+                            }
+                        } else {
+                            st.status = Some(BiliVideoStatus::Unavailable(err));
+                            st.clock.active = false;
+                            dropped_frame = st.latest_frame.take();
+                            shared.1.notify_all();
+                            should_stop = true;
+                        }
+                    } else {
+                        return;
+                    }
+                    drop(dropped_frame);
+                    wake_ui(wake.load(Ordering::Acquire));
+                    if should_stop {
+                        return;
+                    }
+                    idx += 1;
+                }
+            }
+        }
+    });
+
+    let abort = handle.abort_handle();
+    if let Ok(mut dl) = inflight_download.lock() {
+        if let Some(prev) = dl.replace(abort.clone()) {
+            prev.abort();
+        }
+    }
+    if !is_session_active(&shared_for_check, sess_id) {
+        abort.abort();
+    }
+}
+
 async fn download_bili_video_to_cache(
-    meta: &crate::bilibili_api::BiliVideoAndDanmakuMeta,
+    bvid: &str,
+    cid: u64,
+    referer: &str,
+    stream: &BiliDashVideoStream,
     sess_id: u64,
     shared: &Arc<(Mutex<SharedVideoState>, Condvar)>,
     wake: &Arc<AtomicUsize>,
 ) -> Result<PathBuf, String> {
     let dir = bili_video_cache_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let final_path = dir.join(cache_filename_for_meta(
-        &meta.bvid,
-        meta.cid,
-        meta.width,
-        meta.height,
+    let final_path = dir.join(cache_filename_for_stream(
+        bvid,
+        cid,
+        stream.qn,
+        stream.width,
+        stream.height,
+        stream.codec_id,
+        &stream.codecs,
     ));
     if final_path
         .metadata()
@@ -394,24 +1460,33 @@ async fn download_bili_video_to_cache(
 
     let part_path = final_path.with_extension("mp4.part");
     let mut last_err = "所有 B 站视频 CDN 节点均不可用".to_string();
+    let codec_tag = stream.codec.short_label();
 
-    for url in &meta.video_urls {
+    for url in &stream.urls {
+        if !is_session_active(shared, sess_id) {
+            return Err("已取消视频缓冲".to_string());
+        }
         let req = crate::http_client::browser_api()
             .get(url)
-            .header("Referer", &meta.referer)
+            .header("Referer", referer)
             .header("Origin", "https://www.bilibili.com")
-            .timeout(Duration::from_secs(60));
-        let mut resp = match req.send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
+            .timeout(DOWNLOAD_OVERALL_TIMEOUT);
+        let mut resp = match tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, req.send()).await {
+            Ok(Ok(r)) if r.status().is_success() => r,
+            Ok(Ok(r)) => {
                 last_err = format!("B 站视频流返回 HTTP {}", r.status().as_u16());
                 continue;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 last_err = format!("请求 B 站视频流失败: {e}");
                 continue;
             }
+            Err(_) => {
+                last_err = "连接 B 站视频流超时".to_string();
+                continue;
+            }
         };
+
         let total = resp.content_length();
         if total.is_some_and(|t| t > MAX_SINGLE_VIDEO_BYTES) {
             last_err = "视频文件体积超过内置缓存上限，已保持纯音频播放".to_string();
@@ -424,57 +1499,81 @@ async fn download_bili_video_to_cache(
         let mut written = 0u64;
         let mut last_pct_ui = 999u32;
         let mut failed = false;
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            // Abort immediately if the user closed video stage or switched tracks
-            let still_active = shared
-                .0
-                .lock()
-                .map(|st| st.clock.active && st.clock.session_id == sess_id)
-                .unwrap_or(false);
-            if !still_active {
-                drop(file);
-                let _ = std::fs::remove_file(&part_path);
-                return Err("已取消视频缓冲".to_string());
-            }
-            written = written.saturating_add(chunk.len() as u64);
-            if written > MAX_SINGLE_VIDEO_BYTES {
-                last_err = "视频流超出安全缓存上限".to_string();
-                failed = true;
-                break;
-            }
-            if std::io::Write::write_all(&mut file, &chunk).is_err() {
-                last_err = "写入临时视频缓存失败".to_string();
-                failed = true;
-                break;
-            }
-            let pct = total
-                .filter(|&t| t > 0)
-                .map(|t| ((written as f64 / t as f64) * 100.0).clamp(0.0, 100.0) as u32);
-            let bucket = pct.unwrap_or((written / (512 * 1024)) as u32);
-            if bucket != last_pct_ui {
-                last_pct_ui = bucket;
-                if let Ok(mut st) = shared.0.lock() {
-                    if st.clock.active && st.clock.session_id == sess_id {
-                        st.status = Some(BiliVideoStatus::Buffering {
-                            progress: pct.map(|p| p as f32 / 100.0),
-                            label: match pct {
-                                Some(p) => format!("正在缓冲视频流 {p}%…"),
-                                None => format!(
-                                    "正在缓冲视频流 {:.1} MB…",
-                                    written as f64 / (1024.0 * 1024.0)
-                                ),
-                            },
-                        });
+
+        loop {
+            match tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    if !is_session_active(shared, sess_id) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err("已取消视频缓冲".to_string());
+                    }
+                    written = written.saturating_add(chunk.len() as u64);
+                    if written > MAX_SINGLE_VIDEO_BYTES {
+                        last_err = "视频流超出安全缓存上限".to_string();
+                        failed = true;
+                        break;
+                    }
+                    if file.write_all(&chunk).is_err() {
+                        last_err = "写入临时视频缓存失败".to_string();
+                        failed = true;
+                        break;
+                    }
+                    let pct = total
+                        .filter(|&t| t > 0)
+                        .map(|t| ((written as f64 / t as f64) * 100.0).clamp(0.0, 100.0) as u32);
+                    let bucket = pct.unwrap_or((written / (512 * 1024)) as u32);
+                    if bucket != last_pct_ui {
+                        last_pct_ui = bucket;
+                        if let Ok(mut st) = shared.0.lock() {
+                            if st.clock.active && st.clock.session_id == sess_id {
+                                st.status = Some(BiliVideoStatus::Buffering {
+                                    progress: pct.map(|p| p as f32 / 100.0),
+                                    label: match pct {
+                                        Some(p) => format!("正在缓冲 {codec_tag} 视频流 {p}%…"),
+                                        None => format!(
+                                            "正在缓冲 {codec_tag} 视频流 {:.1} MB…",
+                                            written as f64 / (1024.0 * 1024.0)
+                                        ),
+                                    },
+                                });
+                            }
+                        }
+                        wake_ui(wake.load(Ordering::Acquire));
                     }
                 }
-                wake_ui(wake.load(Ordering::Acquire));
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    last_err = format!("下载 B 站视频流中断: {e}");
+                    failed = true;
+                    break;
+                }
+                Err(_) => {
+                    last_err = "下载 B 站视频流超时".to_string();
+                    failed = true;
+                    break;
+                }
             }
         }
         drop(file);
-        if failed || written < 4096 {
+
+        if !failed {
+            if let Some(expected) = total {
+                if written < expected {
+                    last_err = format!("视频流下载不完整（{written}/{expected} 字节）");
+                    failed = true;
+                }
+            }
+        }
+        if !failed && written < 4096 {
+            last_err = "视频流数据过短".to_string();
+            failed = true;
+        }
+        if failed {
             let _ = std::fs::remove_file(&part_path);
             continue;
         }
+
         let _ = std::fs::remove_file(&final_path);
         if std::fs::rename(&part_path, &final_path).is_ok() {
             prune_temp_video_cache(&dir, &final_path);
@@ -488,15 +1587,15 @@ async fn download_bili_video_to_cache(
 }
 
 // ============================================================================
-// Pure Frame Sync Decision Logic (Unit-Tested)
+// Pure Frame Sync & Scaling Helpers (Unit-Tested)
 // ============================================================================
 
 /// Outcome of comparing the decoder's current frame PTS against the audio master clock.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VideoSyncAction {
-    /// Seek decoder directly via `IMFSourceReader::SetCurrentPosition` to `target_sec`.
+    /// Seek decoder directly to `target_sec`.
     SeekTo(f64),
-    /// Frame is behind audio clock — decode & discard up to `count` frames to catch up.
+    /// Frame is behind audio clock — decode & discard frames to catch up.
     DropBehind,
     /// Frame is slightly ahead — sleep `wait` before publishing/advancing.
     Wait(Duration),
@@ -525,7 +1624,7 @@ pub fn evaluate_video_sync_action(
             VideoSyncAction::PresentNow
         };
     };
-    let delta = pts - target; // positive = video ahead of audio, negative = video behind audio
+    let delta = pts - target;
     if delta.abs() > SEEK_RESYNC_THRESHOLD_SEC {
         VideoSyncAction::SeekTo(target)
     } else if delta < -CATCHUP_DROP_THRESHOLD_SEC {
@@ -556,6 +1655,340 @@ pub fn compute_video_output_size(src_w: u32, src_h: u32, max_w: u32) -> (u32, u3
     (dst_w.min(src_w).max(2), dst_h.min(src_h).max(2))
 }
 
+#[inline]
+fn compute_sw_decode_cap(src_w: u32) -> u32 {
+    if src_w > MAX_SW_VIDEO_DECODE_WIDTH {
+        MAX_SW_4K_DOWNSCALE_WIDTH
+    } else {
+        MAX_SW_VIDEO_DECODE_WIDTH
+    }
+}
+
+#[inline]
+fn div_ceil_2(v: usize) -> usize {
+    v.saturating_add(1) / 2
+}
+
+// ============================================================================
+// Pure Bounds-Safe YUV -> BGRA8 Converters (Unit-Tested)
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct YuvCoeffs {
+    y_bias: i32,
+    y_mul: i32,
+    r_v: i32,
+    g_u: i32,
+    g_v: i32,
+    b_u: i32,
+}
+
+impl YuvCoeffs {
+    const fn new(bt601: bool, full_range: bool) -> Self {
+        match (bt601, full_range) {
+            (true, false) => Self {
+                y_bias: 16,
+                y_mul: 298,
+                r_v: 409,
+                g_u: -100,
+                g_v: -208,
+                b_u: 516,
+            },
+            (true, true) => Self {
+                y_bias: 0,
+                y_mul: 256,
+                r_v: 359,
+                g_u: -88,
+                g_v: -183,
+                b_u: 454,
+            },
+            (false, false) => Self {
+                y_bias: 16,
+                y_mul: 298,
+                r_v: 459,
+                g_u: -55,
+                g_v: -136,
+                b_u: 541,
+            },
+            (false, true) => Self {
+                y_bias: 0,
+                y_mul: 256,
+                r_v: 403,
+                g_u: -48,
+                g_v: -120,
+                b_u: 475,
+            },
+        }
+    }
+
+    #[inline(always)]
+    fn to_bgra(self, y: i32, u: i32, v: i32) -> [u8; 4] {
+        let c = (y - self.y_bias).max(0);
+        let d = u - 128;
+        let e = v - 128;
+        let yc = self.y_mul * c + 128;
+        let r = ((yc + self.r_v * e) >> 8).clamp(0, 255) as u8;
+        let g = ((yc + self.g_u * d + self.g_v * e) >> 8).clamp(0, 255) as u8;
+        let b = ((yc + self.b_u * d) >> 8).clamp(0, 255) as u8;
+        [b, g, r, 0xFF]
+    }
+}
+
+fn check_plane_bounds(len: usize, stride: usize, rows: usize, row_bytes: usize) -> bool {
+    if rows == 0 || row_bytes == 0 || stride < row_bytes {
+        return false;
+    }
+    match (rows - 1).checked_mul(stride).and_then(|o| o.checked_add(row_bytes)) {
+        Some(need) => need <= len,
+        None => false,
+    }
+}
+
+fn check_dst_bgra_bounds(dst: &[u8], dst_w: usize, dst_h: usize) -> bool {
+    if dst_w == 0 || dst_h == 0 {
+        return false;
+    }
+    dst_w
+        .checked_mul(dst_h)
+        .and_then(|n| n.checked_mul(4))
+        .is_some_and(|need| dst.len() >= need)
+}
+
+fn build_sx_lut(src_w: usize, dst_w: usize) -> Vec<usize> {
+    (0..dst_w).map(|dx| (dx * src_w) / dst_w).collect()
+}
+
+/// Converts 8-bit 4:2:0 semi-planar NV12 (`y_plane`, interleaved `uv_plane`) into opaque BGRA8
+/// with optional nearest-neighbor scaling. Returns `false` if any buffer is too small.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_nv12_to_bgra(
+    y_plane: &[u8],
+    uv_plane: &[u8],
+    y_stride: usize,
+    uv_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    bt601: bool,
+    full_range: bool,
+    dst: &mut [u8],
+) -> bool {
+    if src_w == 0 || src_h == 0 || !check_dst_bgra_bounds(dst, dst_w, dst_h) {
+        return false;
+    }
+    let chroma_h = div_ceil_2(src_h);
+    let chroma_row_bytes = div_ceil_2(src_w).saturating_mul(2);
+    if !check_plane_bounds(y_plane.len(), y_stride, src_h, src_w)
+        || !check_plane_bounds(uv_plane.len(), uv_stride, chroma_h, chroma_row_bytes)
+    {
+        return false;
+    }
+    let coeffs = YuvCoeffs::new(bt601, full_range);
+    let sx_lut = build_sx_lut(src_w, dst_w);
+    let dst_row_bytes = dst_w * 4;
+    for dy in 0..dst_h {
+        let sy = (dy * src_h) / dst_h;
+        let y_row = &y_plane[sy * y_stride..sy * y_stride + src_w];
+        let uv_base = (sy >> 1) * uv_stride;
+        let uv_row = &uv_plane[uv_base..uv_base + chroma_row_bytes];
+        let out_row = &mut dst[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
+        for (dx, &sx) in sx_lut.iter().enumerate() {
+            let uv_idx = sx & !1;
+            let px = coeffs.to_bgra(y_row[sx] as i32, uv_row[uv_idx] as i32, uv_row[uv_idx + 1] as i32);
+            let dp = dx * 4;
+            out_row[dp..dp + 4].copy_from_slice(&px);
+        }
+    }
+    true
+}
+
+/// Converts 8-bit 4:2:0 planar IYUV/I420 (`y_plane`, `u_plane`, `v_plane`) into opaque BGRA8
+/// with optional nearest-neighbor scaling. Returns `false` if any buffer is too small.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_iyuv_to_bgra(
+    y_plane: &[u8],
+    u_plane: &[u8],
+    v_plane: &[u8],
+    y_stride: usize,
+    u_stride: usize,
+    v_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    bt601: bool,
+    full_range: bool,
+    dst: &mut [u8],
+) -> bool {
+    if src_w == 0 || src_h == 0 || !check_dst_bgra_bounds(dst, dst_w, dst_h) {
+        return false;
+    }
+    let chroma_w = div_ceil_2(src_w);
+    let chroma_h = div_ceil_2(src_h);
+    if !check_plane_bounds(y_plane.len(), y_stride, src_h, src_w)
+        || !check_plane_bounds(u_plane.len(), u_stride, chroma_h, chroma_w)
+        || !check_plane_bounds(v_plane.len(), v_stride, chroma_h, chroma_w)
+    {
+        return false;
+    }
+    let coeffs = YuvCoeffs::new(bt601, full_range);
+    let sx_lut = build_sx_lut(src_w, dst_w);
+    let dst_row_bytes = dst_w * 4;
+    for dy in 0..dst_h {
+        let sy = (dy * src_h) / dst_h;
+        let cy = sy >> 1;
+        let y_row = &y_plane[sy * y_stride..sy * y_stride + src_w];
+        let u_row = &u_plane[cy * u_stride..cy * u_stride + chroma_w];
+        let v_row = &v_plane[cy * v_stride..cy * v_stride + chroma_w];
+        let out_row = &mut dst[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
+        for (dx, &sx) in sx_lut.iter().enumerate() {
+            let cx = sx >> 1;
+            let px = coeffs.to_bgra(y_row[sx] as i32, u_row[cx] as i32, v_row[cx] as i32);
+            let dp = dx * 4;
+            out_row[dp..dp + 4].copy_from_slice(&px);
+        }
+    }
+    true
+}
+
+/// Converts 8-bit 4:2:2 packed YUY2 (`Y0 U Y1 V`) into opaque BGRA8 with optional
+/// nearest-neighbor scaling. Returns `false` if any buffer is too small.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_yuy2_to_bgra(
+    src: &[u8],
+    stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    bt601: bool,
+    full_range: bool,
+    dst: &mut [u8],
+) -> bool {
+    if src_w == 0 || src_h == 0 || !check_dst_bgra_bounds(dst, dst_w, dst_h) {
+        return false;
+    }
+    let row_bytes = div_ceil_2(src_w).saturating_mul(4);
+    if !check_plane_bounds(src.len(), stride, src_h, row_bytes) {
+        return false;
+    }
+    let coeffs = YuvCoeffs::new(bt601, full_range);
+    let sx_lut = build_sx_lut(src_w, dst_w);
+    let dst_row_bytes = dst_w * 4;
+    for dy in 0..dst_h {
+        let sy = (dy * src_h) / dst_h;
+        let src_row = &src[sy * stride..sy * stride + row_bytes];
+        let out_row = &mut dst[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
+        for (dx, &sx) in sx_lut.iter().enumerate() {
+            let pair = (sx >> 1) * 4;
+            let y = src_row[pair + (sx & 1) * 2] as i32;
+            let u = src_row[pair + 1] as i32;
+            let v = src_row[pair + 3] as i32;
+            let px = coeffs.to_bgra(y, u, v);
+            let dp = dx * 4;
+            out_row[dp..dp + 4].copy_from_slice(&px);
+        }
+    }
+    true
+}
+
+/// Converts 10-bit 4:2:0 semi-planar P010 (10-bit values packed in the upper 10 bits of
+/// little-endian `u16` words) into opaque 8-bit BGRA8 via `v >> 8`. Returns `false` if any buffer
+/// is too small.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_p010_to_bgra(
+    y_plane: &[u8],
+    uv_plane: &[u8],
+    y_stride: usize,
+    uv_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    bt601: bool,
+    full_range: bool,
+    dst: &mut [u8],
+) -> bool {
+    if src_w == 0 || src_h == 0 || !check_dst_bgra_bounds(dst, dst_w, dst_h) {
+        return false;
+    }
+    let y_row_bytes = src_w.saturating_mul(2);
+    let chroma_h = div_ceil_2(src_h);
+    let uv_row_bytes = div_ceil_2(src_w).saturating_mul(4);
+    if !check_plane_bounds(y_plane.len(), y_stride, src_h, y_row_bytes)
+        || !check_plane_bounds(uv_plane.len(), uv_stride, chroma_h, uv_row_bytes)
+    {
+        return false;
+    }
+    let coeffs = YuvCoeffs::new(bt601, full_range);
+    let sx_lut = build_sx_lut(src_w, dst_w);
+    let dst_row_bytes = dst_w * 4;
+    for dy in 0..dst_h {
+        let sy = (dy * src_h) / dst_h;
+        let y_row = &y_plane[sy * y_stride..sy * y_stride + y_row_bytes];
+        let uv_base = (sy >> 1) * uv_stride;
+        let uv_row = &uv_plane[uv_base..uv_base + uv_row_bytes];
+        let out_row = &mut dst[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
+        for (dx, &sx) in sx_lut.iter().enumerate() {
+            let yi = sx * 2;
+            let y16 = u16::from_le_bytes([y_row[yi], y_row[yi + 1]]);
+            let uvi = (sx >> 1) * 4;
+            let u16v = u16::from_le_bytes([uv_row[uvi], uv_row[uvi + 1]]);
+            let v16v = u16::from_le_bytes([uv_row[uvi + 2], uv_row[uvi + 3]]);
+            let px = coeffs.to_bgra((y16 >> 8) as i32, (u16v >> 8) as i32, (v16v >> 8) as i32);
+            let dp = dx * 4;
+            out_row[dp..dp + 4].copy_from_slice(&px);
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_scale_rgb32_to_bgra_opaque(
+    scan0: *const u8,
+    pitch: isize,
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    swap_rb: bool,
+) {
+    if src_w == dst_w && src_h == dst_h && !swap_rb {
+        let row_bytes = dst_w * 4;
+        for y in 0..dst_h {
+            let src_row = scan0.offset(y as isize * pitch);
+            let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+            std::ptr::copy_nonoverlapping(src_row, dst_row.as_mut_ptr(), row_bytes);
+            for px in dst_row.chunks_exact_mut(4) {
+                px[3] = 0xFF;
+            }
+        }
+        return;
+    }
+    let sx_lut = build_sx_lut(src_w, dst_w);
+    for dy in 0..dst_h {
+        let sy = (dy * src_h) / dst_h;
+        let src_row = scan0.offset(sy as isize * pitch);
+        let dst_row = &mut dst[dy * dst_w * 4..(dy + 1) * dst_w * 4];
+        for (dx, &sx) in sx_lut.iter().enumerate() {
+            let sp = src_row.add(sx * 4);
+            let dp = dx * 4;
+            if swap_rb {
+                dst_row[dp] = *sp.add(2);
+                dst_row[dp + 1] = *sp.add(1);
+                dst_row[dp + 2] = *sp;
+            } else {
+                dst_row[dp] = *sp;
+                dst_row[dp + 1] = *sp.add(1);
+                dst_row[dp + 2] = *sp.add(2);
+            }
+            dst_row[dp + 3] = 0xFF;
+        }
+    }
+}
+
 // ============================================================================
 // Windows Media Foundation Background Decoder (Dynamic COM Vtable Pattern)
 // ============================================================================
@@ -570,14 +2003,77 @@ const MF_MT_MAJOR_TYPE: GUID = GUID::from_u128(0x48eba18e_f8c9_4687_bf11_0a74c9f
 const MF_MT_SUBTYPE: GUID = GUID::from_u128(0xf7e34c9a_42e8_4714_b74b_cb29d72c35e5);
 const MF_MT_FRAME_SIZE: GUID = GUID::from_u128(0x1652c33d_d6b2_4012_b834_72030849a37d);
 const MF_MT_DEFAULT_STRIDE: GUID = GUID::from_u128(0x644b4e48_1e02_4516_b0eb_c01ca9d49ac6);
+const MF_MT_MINIMUM_DISPLAY_APERTURE: GUID =
+    GUID::from_u128(0xd7388766_18fe_48c6_a177_ee894867c8c4);
+const MF_MT_GEOMETRIC_APERTURE: GUID = GUID::from_u128(0x66758743_7e5f_400d_980a_aa8596c85696);
+const MF_MT_PAN_SCAN_APERTURE: GUID = GUID::from_u128(0x79614dde_9187_48fb_b8c7_4d52689de649);
 const MF_MEDIA_TYPE_VIDEO: GUID = GUID::from_u128(0x73646976_0000_0010_8000_00aa00389b71);
-const MF_VIDEO_FORMAT_RGB32: GUID = GUID::from_u128(0x00000016_0000_0010_8000_00aa00389b71);
 const MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING: GUID =
     GUID::from_u128(0xfb394f3d_ccf1_42ee_bbb3_f9b845d5681d);
 const IID_IMF2DBUFFER: GUID = GUID::from_u128(0x7dc9d5f9_9ed9_44ec_9bbf_0600bb589fbb);
 const GUID_NULL: GUID = GUID::from_u128(0);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MfPixelFormat {
+    Rgb32,
+    Argb32,
+    Nv12,
+    P010,
+    Iyuv,
+    Yuy2,
+}
+
+impl MfPixelFormat {
+    const fn guid(self) -> GUID {
+        match self {
+            Self::Rgb32 => MFVideoFormat_RGB32,
+            Self::Argb32 => MFVideoFormat_ARGB32,
+            Self::Nv12 => MFVideoFormat_NV12,
+            Self::P010 => MFVideoFormat_P010,
+            Self::Iyuv => MFVideoFormat_IYUV,
+            Self::Yuy2 => MFVideoFormat_YUY2,
+        }
+    }
+
+    fn from_guid(g: GUID) -> Option<Self> {
+        if g == MFVideoFormat_RGB32 {
+            Some(Self::Rgb32)
+        } else if g == MFVideoFormat_ARGB32 {
+            Some(Self::Argb32)
+        } else if g == MFVideoFormat_NV12 {
+            Some(Self::Nv12)
+        } else if g == MFVideoFormat_P010 {
+            Some(Self::P010)
+        } else if g == MFVideoFormat_IYUV {
+            Some(Self::Iyuv)
+        } else if g == MFVideoFormat_YUY2 {
+            Some(Self::Yuy2)
+        } else {
+            None
+        }
+    }
+
+    const fn default_stride(self, coded_w: u32) -> i32 {
+        match self {
+            Self::Rgb32 | Self::Argb32 => (coded_w * 4) as i32,
+            Self::Nv12 | Self::Iyuv => coded_w as i32,
+            Self::P010 | Self::Yuy2 => (coded_w * 2) as i32,
+        }
+    }
+
+    fn min_row_bytes(self, coded_w: usize) -> usize {
+        match self {
+            Self::Rgb32 | Self::Argb32 => coded_w.saturating_mul(4),
+            Self::Nv12 => coded_w,
+            Self::Iyuv => coded_w,
+            Self::P010 => coded_w.saturating_mul(2),
+            Self::Yuy2 => div_ceil_2(coded_w).saturating_mul(4),
+        }
+    }
+}
+
 #[repr(C)]
+#[allow(dead_code)]
 struct UnknownVtbl {
     query_interface:
         unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
@@ -596,6 +2092,7 @@ struct PropVariantI8 {
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 struct MfAttributesVtbl {
     base: UnknownVtbl,
     get_item: *const c_void,
@@ -605,12 +2102,12 @@ struct MfAttributesVtbl {
     get_uint32: unsafe extern "system" fn(*mut c_void, *const GUID, *mut u32) -> HRESULT,
     get_uint64: unsafe extern "system" fn(*mut c_void, *const GUID, *mut u64) -> HRESULT,
     get_double: *const c_void,
-    get_guid: *const c_void,
+    get_guid: unsafe extern "system" fn(*mut c_void, *const GUID, *mut GUID) -> HRESULT,
     get_string_length: *const c_void,
     get_string: *const c_void,
     get_allocated_string: *const c_void,
     get_blob_size: *const c_void,
-    get_blob: *const c_void,
+    get_blob: unsafe extern "system" fn(*mut c_void, *const GUID, *mut u8, u32, *mut u32) -> HRESULT,
     get_allocated_blob: *const c_void,
     get_unknown: *const c_void,
     set_item: *const c_void,
@@ -622,7 +2119,7 @@ struct MfAttributesVtbl {
     set_guid: unsafe extern "system" fn(*mut c_void, *const GUID, *const GUID) -> HRESULT,
     set_string: *const c_void,
     set_blob: *const c_void,
-    set_unknown: *const c_void,
+    set_unknown: unsafe extern "system" fn(*mut c_void, *const GUID, *mut c_void) -> HRESULT,
     lock_store: *const c_void,
     unlock_store: *const c_void,
     get_count: *const c_void,
@@ -631,11 +2128,13 @@ struct MfAttributesVtbl {
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 struct MfSourceReaderVtbl {
     base: UnknownVtbl,
     get_stream_selection: *const c_void,
     set_stream_selection: *const c_void,
-    get_native_media_type: *const c_void,
+    get_native_media_type:
+        unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> HRESULT,
     get_current_media_type:
         unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
     set_current_media_type:
@@ -657,6 +2156,7 @@ struct MfSourceReaderVtbl {
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 struct MfSampleVtbl {
     base: MfAttributesVtbl,
     get_sample_flags: *const c_void,
@@ -666,7 +2166,7 @@ struct MfSampleVtbl {
     get_sample_duration: *const c_void,
     set_sample_duration: *const c_void,
     get_buffer_count: *const c_void,
-    get_buffer_by_index: *const c_void,
+    get_buffer_by_index: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
     convert_to_contiguous_buffer:
         unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
     add_buffer: *const c_void,
@@ -677,6 +2177,7 @@ struct MfSampleVtbl {
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 struct MfMediaBufferVtbl {
     base: UnknownVtbl,
     lock: unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32) -> HRESULT,
@@ -687,6 +2188,7 @@ struct MfMediaBufferVtbl {
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 struct Mf2dBufferVtbl {
     base: UnknownVtbl,
     lock2d: unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut i32) -> HRESULT,
@@ -750,8 +2252,8 @@ unsafe fn load_proc<T>(module: HMODULE, name: PCSTR) -> Option<T> {
 impl MfVideoRuntime {
     fn load() -> Result<Self, String> {
         unsafe {
-            let mfplat =
-                LoadLibraryW(w!("mfplat.dll")).map_err(|e| format!("加载 mfplat.dll 失败: {e}"))?;
+            let mfplat = LoadLibraryW(w!("mfplat.dll"))
+                .map_err(|e| format!("加载 mfplat.dll 失败: {e}"))?;
             let mfreadwrite = match LoadLibraryW(w!("mfreadwrite.dll")) {
                 Ok(h) => h,
                 Err(e) => {
@@ -811,58 +2313,1093 @@ impl Drop for MfVideoRuntime {
     fn drop(&mut self) {
         unsafe {
             let _ = (self.fn_shutdown)();
-            let _ = FreeLibrary(self.mfreadwrite);
-            let _ = FreeLibrary(self.mfplat);
+            if !self.mfreadwrite.is_invalid() {
+                let _ = FreeLibrary(self.mfreadwrite);
+            }
+            if !self.mfplat.is_invalid() {
+                let _ = FreeLibrary(self.mfplat);
+            }
         }
     }
 }
 
+fn encode_wide_null(path: &Path) -> Vec<u16> {
+    path.to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+unsafe fn read_mf_video_area(media_type: &ComPtr, key: &GUID) -> Option<(i16, i16, i32, i32)> {
+    let mut buf = [0u8; 16];
+    let mut got: u32 = 0;
+    let hr = (media_type.vtbl::<MfAttributesVtbl>().get_blob)(
+        media_type.as_raw(),
+        key,
+        buf.as_mut_ptr(),
+        16,
+        &mut got,
+    );
+    if hr.is_ok() && got >= 16 {
+        let ox = i16::from_le_bytes([buf[2], buf[3]]);
+        let oy = i16::from_le_bytes([buf[6], buf[7]]);
+        let cx = i32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        let cy = i32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+        Some((ox, oy, cx, cy))
+    } else {
+        None
+    }
+}
+
+fn compute_clean_display_crop(
+    coded_w: u32,
+    coded_h: u32,
+    aperture: Option<(i16, i16, i32, i32)>,
+    initial_w: u32,
+    initial_h: u32,
+) -> (u32, u32, u32, u32) {
+    if let Some((ox, oy, cx, cy)) = aperture {
+        if ox >= 0 && oy >= 0 && cx > 0 && cy > 0 {
+            let ux = ox as u32;
+            let uy = oy as u32;
+            let uw = cx as u32;
+            let uh = cy as u32;
+            if ux.saturating_add(uw) <= coded_w && uy.saturating_add(uh) <= coded_h {
+                return (ux, uy, uw, uh);
+            }
+        }
+    }
+    let clean_w = if initial_w > 0 && initial_w < coded_w && coded_w - initial_w <= 64 {
+        initial_w
+    } else {
+        coded_w
+    };
+    let clean_h = if initial_h > 0 && initial_h < coded_h && coded_h - initial_h <= 64 {
+        initial_h
+    } else {
+        coded_h
+    };
+    (0, 0, clean_w, clean_h)
+}
+
+fn probe_mf_native_dimensions(mf: &MfVideoRuntime, path: &Path) -> Option<(u32, u32)> {
+    unsafe {
+        let wide = encode_wide_null(path);
+        let mut reader_raw: *mut c_void = std::ptr::null_mut();
+        let hr = (mf.fn_create_source_reader)(wide.as_ptr(), std::ptr::null_mut(), &mut reader_raw);
+        if hr.is_err() {
+            return None;
+        }
+        let reader = ComPtr::from_raw_opt(reader_raw)?;
+        let mut mt_raw: *mut c_void = std::ptr::null_mut();
+        let hr_mt = (reader.vtbl::<MfSourceReaderVtbl>().get_native_media_type)(
+            reader.as_raw(),
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+            0,
+            &mut mt_raw,
+        );
+        if hr_mt.is_err() {
+            return None;
+        }
+        let mt = ComPtr::from_raw_opt(mt_raw)?;
+        let mut packed = 0u64;
+        if (mt.vtbl::<MfAttributesVtbl>().get_uint64)(mt.as_raw(), &MF_MT_FRAME_SIZE, &mut packed)
+            .is_err()
+        {
+            return None;
+        }
+        let w = (packed >> 32) as u32;
+        let h = (packed & 0xFFFF_FFFF) as u32;
+        if w == 0 || h == 0 || w > MAX_SOURCE_VIDEO_DIM || h > MAX_SOURCE_VIDEO_DIM {
+            return None;
+        }
+        let aperture = read_mf_video_area(&mt, &MF_MT_MINIMUM_DISPLAY_APERTURE)
+            .or_else(|| read_mf_video_area(&mt, &MF_MT_GEOMETRIC_APERTURE));
+        let (_, _, cw, ch) = compute_clean_display_crop(w, h, aperture, 0, 0);
+        Some((cw.max(2), ch.max(2)))
+    }
+}
+
+// ============================================================================
+// D3D11 / DXGI Video Processor & Staging Readback Pipeline
+// ============================================================================
+
+struct MultithreadGuard<'a>(Option<&'a ID3D11Multithread>);
+
+impl<'a> MultithreadGuard<'a> {
+    fn enter(mt: Option<&'a ID3D11Multithread>) -> Self {
+        if let Some(m) = mt {
+            unsafe {
+                m.Enter();
+            }
+        }
+        Self(mt)
+    }
+}
+
+impl Drop for MultithreadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(m) = self.0 {
+            unsafe {
+                m.Leave();
+            }
+        }
+    }
+}
+
+struct DxgiDeviceLockGuard<'a> {
+    mgr: &'a IMFDXGIDeviceManager,
+    h_device: HANDLE,
+    _locked_dev: Option<ComPtr>,
+    locked: bool,
+}
+
+impl<'a> DxgiDeviceLockGuard<'a> {
+    unsafe fn lock(mgr: &'a IMFDXGIDeviceManager, h_device: HANDLE) -> Result<Self, String> {
+        let mut dev_raw: *mut c_void = std::ptr::null_mut();
+        mgr.LockDevice(h_device, &ID3D11Device::IID, &mut dev_raw, true)
+            .map_err(|e| format!("IMFDXGIDeviceManager::LockDevice 失败: {e}"))?;
+        Ok(Self {
+            mgr,
+            h_device,
+            _locked_dev: ComPtr::from_raw_opt(dev_raw),
+            locked: true,
+        })
+    }
+}
+
+impl Drop for DxgiDeviceLockGuard<'_> {
+    fn drop(&mut self) {
+        if self.locked {
+            self._locked_dev = None;
+            unsafe {
+                let _ = self.mgr.UnlockDevice(self.h_device, false);
+            }
+            self.locked = false;
+        }
+    }
+}
+
+#[inline]
+fn rect_eq(a: RECT, b: RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+enum DxvaConvertedFrame {
+    GpuTexture {
+        texture: ID3D11Texture2D,
+        width: u32,
+        height: u32,
+    },
+    CpuBgra {
+        bgra: Arc<Vec<u8>>,
+        width: u32,
+        height: u32,
+    },
+}
+
+struct DxvaVideoPipeline {
+    mgr: IMFDXGIDeviceManager,
+    h_device: HANDLE,
+    d3d_dev: ID3D11Device,
+    imm_ctx: ID3D11DeviceContext,
+    video_device: Option<ID3D11VideoDevice>,
+    video_ctx: Option<ID3D11VideoContext>,
+    multithread: Option<ID3D11Multithread>,
+    vp_enum: Option<ID3D11VideoProcessorEnumerator>,
+    vp: Option<ID3D11VideoProcessor>,
+    /// 2-slot ping-pong BGRA output ring so D2D reading frame N-1 never races with
+    /// `VideoProcessorBlt` writing frame N.
+    out_tex: [Option<ID3D11Texture2D>; 2],
+    out_vpov: [Option<ID3D11VideoProcessorOutputView>; 2],
+    out_ring_idx: usize,
+    vpiv_cache: HashMap<(usize, u32), ID3D11VideoProcessorInputView>,
+    configured_in_w: u32,
+    configured_in_h: u32,
+    configured_out_w: u32,
+    configured_out_h: u32,
+    configured_yuv_matrix: u32,
+    configured_nominal_range: u32,
+    last_src_rect: Option<RECT>,
+    last_dst_rect: Option<RECT>,
+    vp_disabled: bool,
+    staging_tex: Option<ID3D11Texture2D>,
+    staging_key: Option<(u32, u32, i32)>,
+}
+
+impl DxvaVideoPipeline {
+    fn new(bundle: &DxvaDeviceBundle) -> Result<Self, String> {
+        unsafe {
+            let imm_ctx: ID3D11DeviceContext = bundle
+                .d3d_dev
+                .GetImmediateContext()
+                .map_err(|e| format!("GetImmediateContext 失败: {e}"))?;
+            let video_device = bundle.d3d_dev.cast::<ID3D11VideoDevice>().ok();
+            let video_ctx = imm_ctx.cast::<ID3D11VideoContext>().ok();
+            let multithread = bundle.d3d_dev.cast::<ID3D11Multithread>().ok();
+            if let Some(ref mt) = multithread {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+            let h_device = bundle
+                .mgr
+                .0
+                .OpenDeviceHandle()
+                .map_err(|e| format!("OpenDeviceHandle 失败: {e}"))?;
+            let vp_disabled = video_device.is_none() || video_ctx.is_none();
+            Ok(Self {
+                mgr: bundle.mgr.0.clone(),
+                h_device,
+                d3d_dev: bundle.d3d_dev.clone(),
+                imm_ctx,
+                video_device,
+                video_ctx,
+                multithread,
+                vp_enum: None,
+                vp: None,
+                out_tex: [None, None],
+                out_vpov: [None, None],
+                out_ring_idx: 0,
+                vpiv_cache: HashMap::with_capacity(16),
+                configured_in_w: 0,
+                configured_in_h: 0,
+                configured_out_w: 0,
+                configured_out_h: 0,
+                configured_yuv_matrix: u32::MAX,
+                configured_nominal_range: u32::MAX,
+                last_src_rect: None,
+                last_dst_rect: None,
+                vp_disabled,
+                staging_tex: None,
+                staging_key: None,
+            })
+        }
+    }
+
+    fn reset_video_processor(&mut self) {
+        self.vpiv_cache.clear();
+        self.out_vpov = [None, None];
+        self.out_tex = [None, None];
+        self.vp = None;
+        self.vp_enum = None;
+        self.last_src_rect = None;
+        self.last_dst_rect = None;
+        self.out_ring_idx = 0;
+        self.configured_in_w = 0;
+        self.configured_in_h = 0;
+        self.configured_out_w = 0;
+        self.configured_out_h = 0;
+        self.configured_yuv_matrix = u32::MAX;
+        self.configured_nominal_range = u32::MAX;
+    }
+
+    fn on_media_type_changed(&mut self) {
+        self.reset_video_processor();
+        self.staging_tex = None;
+        self.staging_key = None;
+        self.vp_disabled = self.video_device.is_none() || self.video_ctx.is_none();
+    }
+
+    unsafe fn ensure_processor(
+        &mut self,
+        in_w: u32,
+        in_h: u32,
+        out_w: u32,
+        out_h: u32,
+        yuv_matrix: u32,
+        nominal_range: u32,
+    ) -> Result<(), String> {
+        let video_device = self
+            .video_device
+            .as_ref()
+            .ok_or_else(|| "ID3D11VideoDevice 不可用".to_string())?;
+        let video_ctx = self
+            .video_ctx
+            .as_ref()
+            .ok_or_else(|| "ID3D11VideoContext 不可用".to_string())?;
+
+        let same_geom = self.vp_enum.is_some()
+            && self.vp.is_some()
+            && self.out_tex[0].is_some()
+            && self.out_tex[1].is_some()
+            && self.out_vpov[0].is_some()
+            && self.out_vpov[1].is_some()
+            && self.configured_in_w == in_w
+            && self.configured_in_h == in_h
+            && self.configured_out_w == out_w
+            && self.configured_out_h == out_h;
+        if same_geom
+            && self.configured_yuv_matrix == yuv_matrix
+            && self.configured_nominal_range == nominal_range
+        {
+            return Ok(());
+        }
+
+        if !same_geom {
+            self.vpiv_cache.clear();
+            self.last_src_rect = None;
+            self.last_dst_rect = None;
+            self.out_ring_idx = 0;
+
+            let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: DXGI_RATIONAL {
+                    Numerator: 30,
+                    Denominator: 1,
+                },
+                InputWidth: in_w,
+                InputHeight: in_h,
+                OutputFrameRate: DXGI_RATIONAL {
+                    Numerator: 30,
+                    Denominator: 1,
+                },
+                OutputWidth: out_w,
+                OutputHeight: out_h,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            };
+            let vp_enum = video_device
+                .CreateVideoProcessorEnumerator(&content_desc)
+                .map_err(|e| format!("CreateVideoProcessorEnumerator 失败: {e}"))?;
+            let vp = video_device
+                .CreateVideoProcessor(&vp_enum, 0)
+                .map_err(|e| format!("CreateVideoProcessor 失败: {e}"))?;
+
+            let tex_desc = D3D11_TEXTURE2D_DESC {
+                Width: out_w,
+                Height: out_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let vpov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+
+            let mut new_out_tex: [Option<ID3D11Texture2D>; 2] = [None, None];
+            let mut new_out_vpov: [Option<ID3D11VideoProcessorOutputView>; 2] = [None, None];
+            for i in 0..2 {
+                let mut out_tex_opt: Option<ID3D11Texture2D> = None;
+                self.d3d_dev
+                    .CreateTexture2D(&tex_desc, None, Some(&mut out_tex_opt))
+                    .map_err(|e| format!("CreateTexture2D(BGRA) 失败: {e}"))?;
+                let out_tex =
+                    out_tex_opt.ok_or_else(|| "CreateTexture2D 返回空纹理".to_string())?;
+
+                let mut vpov_opt: Option<ID3D11VideoProcessorOutputView> = None;
+                video_device
+                    .CreateVideoProcessorOutputView(
+                        &out_tex,
+                        &vp_enum,
+                        &vpov_desc,
+                        Some(&mut vpov_opt),
+                    )
+                    .map_err(|e| format!("CreateVideoProcessorOutputView 失败: {e}"))?;
+                let out_vpov =
+                    vpov_opt.ok_or_else(|| "CreateVideoProcessorOutputView 返回空".to_string())?;
+
+                new_out_tex[i] = Some(out_tex);
+                new_out_vpov[i] = Some(out_vpov);
+            }
+
+            self.vp_enum = Some(vp_enum);
+            self.vp = Some(vp);
+            self.out_tex = new_out_tex;
+            self.out_vpov = new_out_vpov;
+            self.configured_in_w = in_w;
+            self.configured_in_h = in_h;
+            self.configured_out_w = out_w;
+            self.configured_out_h = out_h;
+        }
+
+        if let Some(ref vp) = self.vp {
+            let _mt = MultithreadGuard::enter(self.multithread.as_ref());
+            video_ctx.VideoProcessorSetStreamAutoProcessingMode(vp, 0, false);
+            video_ctx.VideoProcessorSetOutputAlphaFillMode(
+                vp,
+                D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE,
+                0,
+            );
+            let bt709_bit = if yuv_matrix == MFVideoTransferMatrix_BT601.0 as u32 {
+                0u32
+            } else {
+                1u32 << 2
+            };
+            let nom_bits = if nominal_range == MFNominalRange_0_255.0 as u32 {
+                2u32 << 4
+            } else {
+                1u32 << 4
+            };
+            let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: bt709_bit | nom_bits,
+            };
+            let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: 2u32 << 4, // Full-range sRGB 0..255
+            };
+            video_ctx.VideoProcessorSetStreamColorSpace(vp, 0, &in_cs);
+            video_ctx.VideoProcessorSetOutputColorSpace(vp, &out_cs);
+            self.configured_yuv_matrix = yuv_matrix;
+            self.configured_nominal_range = nominal_range;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn blit_to_bgra(
+        &mut self,
+        src_tex: &ID3D11Texture2D,
+        src_desc: &D3D11_TEXTURE2D_DESC,
+        subresource_index: u32,
+        crop_x: u32,
+        crop_y: u32,
+        crop_w: u32,
+        crop_h: u32,
+        out_w: u32,
+        out_h: u32,
+        yuv_matrix: u32,
+        nominal_range: u32,
+    ) -> Result<ID3D11Texture2D, String> {
+        let mgr = self.mgr.clone();
+        let _dev_lock = DxgiDeviceLockGuard::lock(&mgr, self.h_device)?;
+        self.ensure_processor(
+            src_desc.Width,
+            src_desc.Height,
+            out_w,
+            out_h,
+            yuv_matrix,
+            nominal_range,
+        )?;
+
+        let video_device = self
+            .video_device
+            .as_ref()
+            .ok_or_else(|| "ID3D11VideoDevice 不可用".to_string())?;
+        let vpiv_key = (src_tex.as_raw() as usize, subresource_index);
+        let vpiv = if let Some(cached) = self.vpiv_cache.get(&vpiv_key) {
+            cached.clone()
+        } else {
+            if self.vpiv_cache.len() >= MAX_CACHED_VPIVS {
+                self.vpiv_cache.clear();
+            }
+            let vp_enum = self.vp_enum.as_ref().unwrap();
+            let vpiv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: subresource_index,
+                    },
+                },
+            };
+            let mut vpiv_opt: Option<ID3D11VideoProcessorInputView> = None;
+            video_device
+                .CreateVideoProcessorInputView(src_tex, vp_enum, &vpiv_desc, Some(&mut vpiv_opt))
+                .map_err(|e| format!("CreateVideoProcessorInputView 失败: {e}"))?;
+            let created =
+                vpiv_opt.ok_or_else(|| "CreateVideoProcessorInputView 返回空".to_string())?;
+            self.vpiv_cache.insert(vpiv_key, created.clone());
+            created
+        };
+
+        let clamped_x = crop_x.min(src_desc.Width.saturating_sub(1));
+        let clamped_y = crop_y.min(src_desc.Height.saturating_sub(1));
+        let clamped_r = clamped_x
+            .saturating_add(crop_w)
+            .min(src_desc.Width)
+            .max(clamped_x + 1);
+        let clamped_b = clamped_y
+            .saturating_add(crop_h)
+            .min(src_desc.Height)
+            .max(clamped_y + 1);
+        let src_rect = RECT {
+            left: clamped_x as i32,
+            top: clamped_y as i32,
+            right: clamped_r as i32,
+            bottom: clamped_b as i32,
+        };
+        let dst_rect = RECT {
+            left: 0,
+            top: 0,
+            right: out_w as i32,
+            bottom: out_h as i32,
+        };
+
+        let ring_slot = self.out_ring_idx & 1;
+        let update_src = self.last_src_rect.map_or(true, |r| !rect_eq(r, src_rect));
+        let update_dst = self.last_dst_rect.map_or(true, |r| !rect_eq(r, dst_rect));
+
+        let blt_res = {
+            let vp = self.vp.as_ref().unwrap();
+            let out_vpov = self.out_vpov[ring_slot].as_ref().unwrap();
+            let video_ctx = self.video_ctx.as_ref().unwrap();
+            let _mt = MultithreadGuard::enter(self.multithread.as_ref());
+            if update_src {
+                video_ctx.VideoProcessorSetStreamSourceRect(vp, 0, true, Some(&src_rect));
+            }
+            if update_dst {
+                video_ctx.VideoProcessorSetStreamDestRect(vp, 0, true, Some(&dst_rect));
+                video_ctx.VideoProcessorSetOutputTargetRect(vp, true, Some(&dst_rect));
+            }
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                OutputIndex: 0,
+                InputFrameOrField: 0,
+                PastFrames: 0,
+                FutureFrames: 0,
+                ppPastSurfaces: std::ptr::null_mut(),
+                pInputSurface: ManuallyDrop::new(Some(vpiv)),
+                ppFutureSurfaces: std::ptr::null_mut(),
+                ppPastSurfacesRight: std::ptr::null_mut(),
+                pInputSurfaceRight: ManuallyDrop::new(None),
+                ppFutureSurfacesRight: std::ptr::null_mut(),
+            };
+            let res = video_ctx.VideoProcessorBlt(vp, out_vpov, 0, std::slice::from_ref(&stream));
+            ManuallyDrop::drop(&mut stream.pInputSurface);
+            ManuallyDrop::drop(&mut stream.pInputSurfaceRight);
+            res
+        };
+        blt_res.map_err(|e| format!("VideoProcessorBlt 失败: {e}"))?;
+
+        if update_src {
+            self.last_src_rect = Some(src_rect);
+        }
+        if update_dst {
+            self.last_dst_rect = Some(dst_rect);
+        }
+        let out_tex = self.out_tex[ring_slot].as_ref().unwrap().clone();
+        self.out_ring_idx = ring_slot ^ 1;
+        Ok(out_tex)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn copy_via_staging(
+        &mut self,
+        src_tex: &ID3D11Texture2D,
+        src_desc: &D3D11_TEXTURE2D_DESC,
+        subresource_index: u32,
+        crop_x: u32,
+        crop_y: u32,
+        crop_w: u32,
+        crop_h: u32,
+        yuv_matrix: u32,
+        nominal_range: u32,
+        frame_pool: &mut Vec<Arc<Vec<u8>>>,
+    ) -> Result<(Arc<Vec<u8>>, u32, u32), String> {
+        let mgr = self.mgr.clone();
+        let _dev_lock = DxgiDeviceLockGuard::lock(&mgr, self.h_device)?;
+        let _mt = MultithreadGuard::enter(self.multithread.as_ref());
+
+        let key = (src_desc.Width, src_desc.Height, src_desc.Format.0);
+        if self.staging_key != Some(key) || self.staging_tex.is_none() {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: src_desc.Width,
+                Height: src_desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: src_desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging_opt: Option<ID3D11Texture2D> = None;
+            self.d3d_dev
+                .CreateTexture2D(&desc, None, Some(&mut staging_opt))
+                .map_err(|e| format!("CreateTexture2D(staging) 失败: {e}"))?;
+            self.staging_tex =
+                Some(staging_opt.ok_or_else(|| "CreateTexture2D(staging) 返回空".to_string())?);
+            self.staging_key = Some(key);
+        }
+
+        let staging = self.staging_tex.as_ref().unwrap();
+        let dst_res: ID3D11Resource = staging
+            .cast()
+            .map_err(|e| format!("staging cast(ID3D11Resource) 失败: {e}"))?;
+        let src_res: ID3D11Resource = src_tex
+            .cast()
+            .map_err(|e| format!("src cast(ID3D11Resource) 失败: {e}"))?;
+        self.imm_ctx
+            .CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, subresource_index, None);
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        self.imm_ctx
+            .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|e| format!("staging Map 失败: {e}"))?;
+
+        struct UnmapGuard<'a> {
+            ctx: &'a ID3D11DeviceContext,
+            res: &'a ID3D11Resource,
+        }
+        impl Drop for UnmapGuard<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    self.ctx.Unmap(self.res, 0);
+                }
+            }
+        }
+        let _unmap = UnmapGuard {
+            ctx: &self.imm_ctx,
+            res: &dst_res,
+        };
+
+        if mapped.pData.is_null() || mapped.RowPitch == 0 {
+            return Err("staging 纹理映射返回空指针或零行距".to_string());
+        }
+        let pitch = mapped.RowPitch as usize;
+        let tex_w = src_desc.Width as usize;
+        let tex_h = src_desc.Height as usize;
+        let base_ptr = mapped.pData as *const u8;
+        let bt601 = yuv_matrix == MFVideoTransferMatrix_BT601.0 as u32;
+        let full_range = nominal_range == MFNominalRange_0_255.0 as u32;
+
+        let clamped_cx = (crop_x as usize).min(tex_w.saturating_sub(1));
+        let clamped_cy = (crop_y as usize).min(tex_h.saturating_sub(1));
+        let clamped_cw = (crop_w as usize).min(tex_w.saturating_sub(clamped_cx)).max(1);
+        let clamped_ch = (crop_h as usize).min(tex_h.saturating_sub(clamped_cy)).max(1);
+        let (out_w, out_h) = compute_video_output_size(
+            clamped_cw as u32,
+            clamped_ch as u32,
+            MAX_HW_STAGING_DECODE_WIDTH,
+        );
+        let mut out_arc = acquire_pooled_bgra_arc(frame_pool, out_w, out_h);
+        let conv_res = {
+            let out_slice = Arc::get_mut(&mut out_arc)
+                .expect("pooled BGRA buffer must be uniquely owned")
+                .as_mut_slice();
+            let fmt: DXGI_FORMAT = src_desc.Format;
+            if fmt == DXGI_FORMAT_NV12 || fmt == DXGI_FORMAT_P010 {
+                let cx = clamped_cx & !1;
+                let cy = clamped_cy & !1;
+                let cw = clamped_cw.min(tex_w.saturating_sub(cx));
+                let ch = clamped_ch.min(tex_h.saturating_sub(cy));
+                let chroma_h = div_ceil_2(tex_h);
+                let y_len = pitch.saturating_mul(tex_h);
+                let uv_len = pitch.saturating_mul(chroma_h);
+                let y_plane = std::slice::from_raw_parts(base_ptr, y_len);
+                let uv_plane = std::slice::from_raw_parts(base_ptr.add(y_len), uv_len);
+                let ok = if fmt == DXGI_FORMAT_NV12 {
+                    let y_off = cy * pitch + cx;
+                    let uv_off = (cy >> 1) * pitch + cx;
+                    match (y_plane.get(y_off..), uv_plane.get(uv_off..)) {
+                        (Some(yp), Some(uvp)) => convert_nv12_to_bgra(
+                            yp,
+                            uvp,
+                            pitch,
+                            pitch,
+                            cw,
+                            ch,
+                            out_w as usize,
+                            out_h as usize,
+                            bt601,
+                            full_range,
+                            out_slice,
+                        ),
+                        _ => false,
+                    }
+                } else {
+                    let y_off = cy * pitch + cx * 2;
+                    let uv_off = (cy >> 1) * pitch + cx * 2;
+                    match (y_plane.get(y_off..), uv_plane.get(uv_off..)) {
+                        (Some(yp), Some(uvp)) => convert_p010_to_bgra(
+                            yp,
+                            uvp,
+                            pitch,
+                            pitch,
+                            cw,
+                            ch,
+                            out_w as usize,
+                            out_h as usize,
+                            bt601,
+                            full_range,
+                            out_slice,
+                        ),
+                        _ => false,
+                    }
+                };
+                if ok {
+                    Ok(())
+                } else {
+                    Err("DXGI 暂存纹理像素转换失败".to_string())
+                }
+            } else if fmt == DXGI_FORMAT_YUY2 {
+                let cx = clamped_cx & !1;
+                let cw = clamped_cw.min(tex_w.saturating_sub(cx));
+                let total_len = pitch.saturating_mul(tex_h);
+                let plane = std::slice::from_raw_parts(base_ptr, total_len);
+                let off = clamped_cy * pitch + cx * 2;
+                let ok = plane.get(off..).is_some_and(|p| {
+                    convert_yuy2_to_bgra(
+                        p,
+                        pitch,
+                        cw,
+                        clamped_ch,
+                        out_w as usize,
+                        out_h as usize,
+                        bt601,
+                        full_range,
+                        out_slice,
+                    )
+                });
+                if ok {
+                    Ok(())
+                } else {
+                    Err("DXGI 暂存纹理像素转换失败".to_string())
+                }
+            } else if fmt == DXGI_FORMAT_B8G8R8A8_UNORM
+                || fmt == DXGI_FORMAT_B8G8R8X8_UNORM
+                || fmt == DXGI_FORMAT_R8G8B8A8_UNORM
+            {
+                if pitch < tex_w.saturating_mul(4) {
+                    Err("DXGI 暂存纹理行距不足".to_string())
+                } else {
+                    let scan0 = base_ptr.add(clamped_cy * pitch + clamped_cx * 4);
+                    copy_scale_rgb32_to_bgra_opaque(
+                        scan0,
+                        pitch as isize,
+                        clamped_cw,
+                        clamped_ch,
+                        out_slice,
+                        out_w as usize,
+                        out_h as usize,
+                        fmt == DXGI_FORMAT_R8G8B8A8_UNORM,
+                    );
+                    Ok(())
+                }
+            } else {
+                Err(format!("不支持的 DXGI 暂存纹理格式: {}", fmt.0))
+            }
+        };
+
+        conv_res?;
+        recycle_pooled_bgra(frame_pool, &out_arc);
+        Ok((out_arc, out_w, out_h))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn convert_or_copy(
+        &mut self,
+        src_tex: &ID3D11Texture2D,
+        subresource_index: u32,
+        crop_x: u32,
+        crop_y: u32,
+        crop_w: u32,
+        crop_h: u32,
+        yuv_matrix: u32,
+        nominal_range: u32,
+        frame_pool: &mut Vec<Arc<Vec<u8>>>,
+    ) -> Result<DxvaConvertedFrame, String> {
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        src_tex.GetDesc(&mut src_desc);
+        if src_desc.Width == 0 || src_desc.Height == 0 {
+            return Err("DXVA 源纹理尺寸无效".to_string());
+        }
+        let eff_w = crop_w.min(src_desc.Width).max(1);
+        let eff_h = crop_h.min(src_desc.Height).max(1);
+        let (out_w, out_h) = compute_video_output_size(eff_w, eff_h, MAX_HW_VIDEO_DECODE_WIDTH);
+
+        if !self.vp_disabled {
+            match self.blit_to_bgra(
+                src_tex,
+                &src_desc,
+                subresource_index,
+                crop_x,
+                crop_y,
+                eff_w,
+                eff_h,
+                out_w,
+                out_h,
+                yuv_matrix,
+                nominal_range,
+            ) {
+                Ok(texture) => {
+                    return Ok(DxvaConvertedFrame::GpuTexture {
+                        texture,
+                        width: out_w,
+                        height: out_h,
+                    });
+                }
+                Err(_) => {
+                    self.reset_video_processor();
+                    self.vp_disabled = true;
+                }
+            }
+        }
+
+        let (bgra, w, h) = self.copy_via_staging(
+            src_tex,
+            &src_desc,
+            subresource_index,
+            crop_x,
+            crop_y,
+            eff_w,
+            eff_h,
+            yuv_matrix,
+            nominal_range,
+            frame_pool,
+        )?;
+        Ok(DxvaConvertedFrame::CpuBgra {
+            bgra,
+            width: w,
+            height: h,
+        })
+    }
+}
+
+impl Drop for DxvaVideoPipeline {
+    fn drop(&mut self) {
+        self.reset_video_processor();
+        self.staging_tex = None;
+        self.staging_key = None;
+        self.video_ctx = None;
+        self.video_device = None;
+        if !self.h_device.is_invalid() {
+            unsafe {
+                let _ = self.mgr.CloseDeviceHandle(self.h_device);
+            }
+            self.h_device = HANDLE::default();
+        }
+    }
+}
+
+fn acquire_pooled_bgra_arc(pool: &mut Vec<Arc<Vec<u8>>>, w: u32, h: u32) -> Arc<Vec<u8>> {
+    let total = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if let Some(pos) = pool
+        .iter()
+        .position(|b| Arc::strong_count(b) == 1 && b.len() == total)
+    {
+        pool.swap_remove(pos)
+    } else {
+        Arc::new(vec![0u8; total])
+    }
+}
+
+fn recycle_pooled_bgra(pool: &mut Vec<Arc<Vec<u8>>>, arc: &Arc<Vec<u8>>) {
+    if pool.len() < 3 {
+        pool.push(Arc::clone(arc));
+    }
+}
+
+// ============================================================================
+// Media Foundation Stream Reader (HW DXVA + SW Multi-Subtype)
+// ============================================================================
+
 struct MfStreamReader {
     reader: ComPtr,
-    src_w: u32,
-    src_h: u32,
+    dxva: Option<DxvaVideoPipeline>,
+    pixel_fmt: MfPixelFormat,
+    reported_backend: BiliDecodeBackend,
+    coded_w: u32,
+    coded_h: u32,
+    initial_display_w: u32,
+    initial_display_h: u32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
     default_stride: i32,
+    yuv_matrix: u32,
+    nominal_range: u32,
     last_pts_sec: Option<f64>,
     eof: bool,
+    frame_pool: Vec<Arc<Vec<u8>>>,
+    empty_bgra: Arc<Vec<u8>>,
 }
 
 impl MfStreamReader {
-    fn open(mf: &MfVideoRuntime, path: &Path) -> Result<Self, String> {
+    fn open_hw(mf: &MfVideoRuntime, path: &Path, bundle: &DxvaDeviceBundle) -> Result<Self, String> {
+        let pipeline = DxvaVideoPipeline::new(bundle)?;
+        let (reader, pixel_fmt) = Self::create_hw_reader(mf, path, &bundle.mgr.0, true)
+            .or_else(|_| Self::create_hw_reader(mf, path, &bundle.mgr.0, false))?;
+
+        let mut s = Self {
+            reader,
+            dxva: Some(pipeline),
+            pixel_fmt,
+            reported_backend: BiliDecodeBackend::MediaFoundationHardware,
+            coded_w: 0,
+            coded_h: 0,
+            initial_display_w: 0,
+            initial_display_h: 0,
+            crop_x: 0,
+            crop_y: 0,
+            crop_w: 0,
+            crop_h: 0,
+            default_stride: 0,
+            yuv_matrix: 0,
+            nominal_range: 0,
+            last_pts_sec: None,
+            eof: false,
+            frame_pool: Vec::with_capacity(3),
+            empty_bgra: Arc::new(Vec::new()),
+        };
+        s.refresh_geometry()?;
+        s.initial_display_w = s.crop_w;
+        s.initial_display_h = s.crop_h;
+        Ok(s)
+    }
+
+    fn open_sw(mf: &MfVideoRuntime, path: &Path) -> Result<Self, String> {
+        let (reader, pixel_fmt) = Self::create_sw_reader(mf, path, true)
+            .or_else(|_| Self::create_sw_reader(mf, path, false))?;
+
+        let mut s = Self {
+            reader,
+            dxva: None,
+            pixel_fmt,
+            reported_backend: BiliDecodeBackend::MediaFoundationSoftware,
+            coded_w: 0,
+            coded_h: 0,
+            initial_display_w: 0,
+            initial_display_h: 0,
+            crop_x: 0,
+            crop_y: 0,
+            crop_w: 0,
+            crop_h: 0,
+            default_stride: 0,
+            yuv_matrix: 0,
+            nominal_range: 0,
+            last_pts_sec: None,
+            eof: false,
+            frame_pool: Vec::with_capacity(3),
+            empty_bgra: Arc::new(Vec::new()),
+        };
+        s.refresh_geometry()?;
+        s.initial_display_w = s.crop_w;
+        s.initial_display_h = s.crop_h;
+        Ok(s)
+    }
+
+    fn create_hw_reader(
+        mf: &MfVideoRuntime,
+        path: &Path,
+        mgr: &IMFDXGIDeviceManager,
+        enable_advanced_vp: bool,
+    ) -> Result<(ComPtr, MfPixelFormat), String> {
         unsafe {
             let mut attrs_raw: *mut c_void = std::ptr::null_mut();
-            let hr = (mf.fn_create_attributes)(&mut attrs_raw, 1);
+            let hr = (mf.fn_create_attributes)(&mut attrs_raw, 4);
+            let attrs = ComPtr::from_raw_opt(attrs_raw)
+                .ok_or_else(|| format!("MFCreateAttributes 失败: 0x{:08X}", hr.0 as u32))?;
+            let hr_mgr = (attrs.vtbl::<MfAttributesVtbl>().set_unknown)(
+                attrs.as_raw(),
+                &MF_SOURCE_READER_D3D_MANAGER,
+                mgr.as_raw(),
+            );
+            if hr_mgr.is_err() {
+                return Err(format!(
+                    "SetUnknown(MF_SOURCE_READER_D3D_MANAGER) 失败: 0x{:08X}",
+                    hr_mgr.0 as u32
+                ));
+            }
+            let _ = (attrs.vtbl::<MfAttributesVtbl>().set_uint32)(
+                attrs.as_raw(),
+                &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                1,
+            );
+            if enable_advanced_vp {
+                let _ = (attrs.vtbl::<MfAttributesVtbl>().set_uint32)(
+                    attrs.as_raw(),
+                    &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
+                    1,
+                );
+            }
+
+            let wide = encode_wide_null(path);
+            let mut reader_raw: *mut c_void = std::ptr::null_mut();
+            let hr = (mf.fn_create_source_reader)(wide.as_ptr(), attrs.as_raw(), &mut reader_raw);
+            let reader = ComPtr::from_raw_opt(reader_raw).ok_or_else(|| {
+                format!(
+                    "MFCreateSourceReaderFromURL(DXVA) 失败: 0x{:08X}",
+                    hr.0 as u32
+                )
+            })?;
+
+            const HW_FORMATS: [MfPixelFormat; 4] = [
+                MfPixelFormat::Nv12,
+                MfPixelFormat::P010,
+                MfPixelFormat::Rgb32,
+                MfPixelFormat::Argb32,
+            ];
+            let fmt = Self::negotiate_output_subtype(mf, &reader, &HW_FORMATS)?;
+            Ok((reader, fmt))
+        }
+    }
+
+    fn create_sw_reader(
+        mf: &MfVideoRuntime,
+        path: &Path,
+        enable_video_processing: bool,
+    ) -> Result<(ComPtr, MfPixelFormat), String> {
+        unsafe {
+            let mut attrs_raw: *mut c_void = std::ptr::null_mut();
+            let hr = (mf.fn_create_attributes)(&mut attrs_raw, 3);
             let attrs = ComPtr::from_raw_opt(attrs_raw)
                 .ok_or_else(|| format!("MFCreateAttributes 失败: 0x{:08X}", hr.0 as u32))?;
             let _ = (attrs.vtbl::<MfAttributesVtbl>().set_uint32)(
                 attrs.as_raw(),
+                &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                0,
+            );
+            let _ = (attrs.vtbl::<MfAttributesVtbl>().set_uint32)(
+                attrs.as_raw(),
                 &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-                1,
+                u32::from(enable_video_processing),
             );
 
-            let wide: Vec<u16> = path
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let wide = encode_wide_null(path);
             let mut reader_raw: *mut c_void = std::ptr::null_mut();
             let hr = (mf.fn_create_source_reader)(wide.as_ptr(), attrs.as_raw(), &mut reader_raw);
-            let reader = ComPtr::from_raw_opt(reader_raw).ok_or_else(|| {
-                format!("打开视频解码器失败: 0x{:08X}", hr.0 as u32)
-            })?;
+            let reader = ComPtr::from_raw_opt(reader_raw)
+                .ok_or_else(|| format!("打开视频软解解码器失败: 0x{:08X}", hr.0 as u32))?;
 
+            const SW_FORMATS: [MfPixelFormat; 6] = [
+                MfPixelFormat::Rgb32,
+                MfPixelFormat::Argb32,
+                MfPixelFormat::Nv12,
+                MfPixelFormat::Iyuv,
+                MfPixelFormat::Yuy2,
+                MfPixelFormat::P010,
+            ];
+            let fmt = Self::negotiate_output_subtype(mf, &reader, &SW_FORMATS)?;
+            Ok((reader, fmt))
+        }
+    }
+
+    unsafe fn negotiate_output_subtype(
+        mf: &MfVideoRuntime,
+        reader: &ComPtr,
+        candidates: &[MfPixelFormat],
+    ) -> Result<MfPixelFormat, String> {
+        let mut last_hr = HRESULT(0);
+        for &fmt in candidates {
             let mut mtype_raw: *mut c_void = std::ptr::null_mut();
-            let hr = (mf.fn_create_media_type)(&mut mtype_raw);
+            let hr_mt = (mf.fn_create_media_type)(&mut mtype_raw);
             let mtype = ComPtr::from_raw_opt(mtype_raw)
-                .ok_or_else(|| format!("MFCreateMediaType 失败: 0x{:08X}", hr.0 as u32))?;
+                .ok_or_else(|| format!("MFCreateMediaType 失败: 0x{:08X}", hr_mt.0 as u32))?;
             let _ = (mtype.vtbl::<MfAttributesVtbl>().set_guid)(
                 mtype.as_raw(),
                 &MF_MT_MAJOR_TYPE,
                 &MF_MEDIA_TYPE_VIDEO,
             );
+            let subtype = fmt.guid();
             let _ = (mtype.vtbl::<MfAttributesVtbl>().set_guid)(
                 mtype.as_raw(),
                 &MF_MT_SUBTYPE,
-                &MF_VIDEO_FORMAT_RGB32,
+                &subtype,
             );
             let hr = (reader.vtbl::<MfSourceReaderVtbl>().set_current_media_type)(
                 reader.as_raw(),
@@ -870,21 +3407,12 @@ impl MfStreamReader {
                 std::ptr::null(),
                 mtype.as_raw(),
             );
-            if hr.is_err() {
-                return Err(format!("配置视频 RGB32 输出失败: 0x{:08X}", hr.0 as u32));
+            if hr.is_ok() {
+                return Ok(fmt);
             }
-
-            let mut s = Self {
-                reader,
-                src_w: 0,
-                src_h: 0,
-                default_stride: 0,
-                last_pts_sec: None,
-                eof: false,
-            };
-            s.refresh_geometry()?;
-            Ok(s)
+            last_hr = hr;
         }
+        Err(format!("配置视频输出像素格式失败: 0x{:08X}", last_hr.0 as u32))
     }
 
     fn refresh_geometry(&mut self) -> Result<(), String> {
@@ -897,6 +3425,16 @@ impl MfStreamReader {
             );
             let cur = ComPtr::from_raw_opt(cur_raw)
                 .ok_or_else(|| format!("GetCurrentMediaType 失败: 0x{:08X}", hr.0 as u32))?;
+
+            let mut subtype = GUID_NULL;
+            if (cur.vtbl::<MfAttributesVtbl>().get_guid)(cur.as_raw(), &MF_MT_SUBTYPE, &mut subtype)
+                .is_ok()
+            {
+                if let Some(fmt) = MfPixelFormat::from_guid(subtype) {
+                    self.pixel_fmt = fmt;
+                }
+            }
+
             let mut packed = 0u64;
             let hr = (cur.vtbl::<MfAttributesVtbl>().get_uint64)(
                 cur.as_raw(),
@@ -908,10 +3446,23 @@ impl MfStreamReader {
             }
             let w = (packed >> 32) as u32;
             let h = (packed & 0xFFFF_FFFF) as u32;
-            if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            if w == 0 || h == 0 || w > MAX_SOURCE_VIDEO_DIM || h > MAX_SOURCE_VIDEO_DIM {
                 return Err(format!("不支持的视频分辨率: {w}x{h}"));
             }
+
+            let aperture = read_mf_video_area(&cur, &MF_MT_MINIMUM_DISPLAY_APERTURE)
+                .or_else(|| read_mf_video_area(&cur, &MF_MT_GEOMETRIC_APERTURE))
+                .or_else(|| read_mf_video_area(&cur, &MF_MT_PAN_SCAN_APERTURE));
+            let (cx, cy, cw, ch) = compute_clean_display_crop(
+                w,
+                h,
+                aperture,
+                self.initial_display_w,
+                self.initial_display_h,
+            );
+
             let mut stride_u32 = 0u32;
+            let fallback_stride = self.pixel_fmt.default_stride(w);
             let stride = if (cur.vtbl::<MfAttributesVtbl>().get_uint32)(
                 cur.as_raw(),
                 &MF_MT_DEFAULT_STRIDE,
@@ -922,18 +3473,42 @@ impl MfStreamReader {
             {
                 stride_u32 as i32
             } else {
-                (w * 4) as i32
+                fallback_stride
             };
-            self.src_w = w;
-            self.src_h = h;
+
+            let mut yuv_matrix = 0u32;
+            let _ = (cur.vtbl::<MfAttributesVtbl>().get_uint32)(
+                cur.as_raw(),
+                &MF_MT_YUV_MATRIX,
+                &mut yuv_matrix,
+            );
+            let mut nominal_range = 0u32;
+            let _ = (cur.vtbl::<MfAttributesVtbl>().get_uint32)(
+                cur.as_raw(),
+                &MF_MT_VIDEO_NOMINAL_RANGE,
+                &mut nominal_range,
+            );
+
+            self.coded_w = w;
+            self.coded_h = h;
+            self.crop_x = cx;
+            self.crop_y = cy;
+            self.crop_w = cw.max(1);
+            self.crop_h = ch.max(1);
             self.default_stride = stride;
+            self.yuv_matrix = yuv_matrix;
+            self.nominal_range = nominal_range;
+            if let Some(ref mut dxva) = self.dxva {
+                dxva.on_media_type_changed();
+            }
             Ok(())
         }
     }
 
     fn seek_to(&mut self, pos_sec: f64) {
         unsafe {
-            let pos_100ns = (pos_sec.max(0.0) * 10_000_000.0).round() as i64;
+            let clamped = pos_sec.max(0.0);
+            let pos_100ns = (clamped * 10_000_000.0).round() as i64;
             let pv = PropVariantI8 {
                 vt: 20, // VT_I8
                 reserved1: 0,
@@ -952,11 +3527,15 @@ impl MfStreamReader {
                 &pv,
             );
             self.eof = false;
-            self.last_pts_sec = Some(pos_sec.max(0.0));
+            self.last_pts_sec = Some(clamped);
         }
     }
 
-    fn read_frame(&mut self, decode_pixels: bool, seq: u64) -> Result<Option<DecodedVideoFrame>, String> {
+    fn read_frame(
+        &mut self,
+        decode_pixels: bool,
+        seq: u64,
+    ) -> Result<Option<DecodedVideoFrame>, String> {
         unsafe {
             let mut actual_idx = 0u32;
             let mut flags = 0u32;
@@ -976,7 +3555,7 @@ impl MfStreamReader {
             }
             let sample = ComPtr::from_raw_opt(sample_raw);
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0 {
-                let _ = self.refresh_geometry();
+                self.refresh_geometry()?;
             }
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0 {
                 self.eof = true;
@@ -991,129 +3570,932 @@ impl MfStreamReader {
                 return Ok(None);
             }
 
+            let mut first_buf: Option<ComPtr> = None;
+            if self.dxva.is_some() {
+                let mut buf_raw: *mut c_void = std::ptr::null_mut();
+                let hr_buf = (sample.vtbl::<MfSampleVtbl>().get_buffer_by_index)(
+                    sample.as_raw(),
+                    0,
+                    &mut buf_raw,
+                );
+                if hr_buf.is_ok() {
+                    if let Some(buf) = ComPtr::from_raw_opt(buf_raw) {
+                        let mut dxgi_raw: *mut c_void = std::ptr::null_mut();
+                        let hr_qi = (buf.vtbl::<UnknownVtbl>().query_interface)(
+                            buf.as_raw(),
+                            &IMFDXGIBuffer::IID,
+                            &mut dxgi_raw,
+                        );
+                        if hr_qi.is_ok() && !dxgi_raw.is_null() {
+                            let dxgi_buf = IMFDXGIBuffer::from_raw(dxgi_raw);
+                            let mut src_tex_raw: *mut c_void = std::ptr::null_mut();
+                            dxgi_buf
+                                .GetResource(&ID3D11Texture2D::IID, &mut src_tex_raw)
+                                .map_err(|e| format!("IMFDXGIBuffer::GetResource 失败: {e}"))?;
+                            if src_tex_raw.is_null() {
+                                return Err("IMFDXGIBuffer::GetResource 返回空指针".to_string());
+                            }
+                            let src_tex = ID3D11Texture2D::from_raw(src_tex_raw);
+                            let subresource_index = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
+                            let converted = {
+                                let pipe = self.dxva.as_mut().unwrap();
+                                pipe.convert_or_copy(
+                                    &src_tex,
+                                    subresource_index,
+                                    self.crop_x,
+                                    self.crop_y,
+                                    self.crop_w,
+                                    self.crop_h,
+                                    self.yuv_matrix,
+                                    self.nominal_range,
+                                    &mut self.frame_pool,
+                                )?
+                            };
+                            self.reported_backend = BiliDecodeBackend::MediaFoundationHardware;
+                            return Ok(Some(match converted {
+                                DxvaConvertedFrame::GpuTexture {
+                                    texture,
+                                    width,
+                                    height,
+                                } => DecodedVideoFrame {
+                                    width,
+                                    height,
+                                    pts_sec,
+                                    frame_seq: seq,
+                                    bgra: Arc::clone(&self.empty_bgra),
+                                    dxgi_texture: Some(texture),
+                                    backend: BiliDecodeBackend::MediaFoundationHardware,
+                                },
+                                DxvaConvertedFrame::CpuBgra {
+                                    bgra,
+                                    width,
+                                    height,
+                                } => DecodedVideoFrame {
+                                    width,
+                                    height,
+                                    pts_sec,
+                                    frame_seq: seq,
+                                    bgra,
+                                    dxgi_texture: None,
+                                    backend: BiliDecodeBackend::MediaFoundationHardware,
+                                },
+                            }));
+                        }
+                        first_buf = Some(buf);
+                    }
+                }
+                // Media Foundation did not return an `IMFDXGIBuffer` — it decoded on CPU, so
+                // report software honestly rather than claiming hardware acceleration.
+                self.reported_backend = BiliDecodeBackend::MediaFoundationSoftware;
+            }
+
             let mut buf_raw: *mut c_void = std::ptr::null_mut();
             let hr_buf = (sample.vtbl::<MfSampleVtbl>().convert_to_contiguous_buffer)(
                 sample.as_raw(),
                 &mut buf_raw,
             );
-            let buf = ComPtr::from_raw_opt(buf_raw)
-                .ok_or_else(|| format!("转换视频帧缓冲区失败: 0x{:08X}", hr_buf.0 as u32))?;
-
-            let (dst_w, dst_h) = compute_video_output_size(self.src_w, self.src_h, MAX_VIDEO_DECODE_WIDTH);
-            let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-
-            let mut buf2d_raw: *mut c_void = std::ptr::null_mut();
-            let mut copied = false;
-            if (buf.vtbl::<UnknownVtbl>().query_interface)(
-                buf.as_raw(),
-                &IID_IMF2DBUFFER,
-                &mut buf2d_raw,
-            )
-            .is_ok()
-            {
-                if let Some(b2d) = ComPtr::from_raw_opt(buf2d_raw) {
-                    let mut scan0: *mut u8 = std::ptr::null_mut();
-                    let mut pitch: i32 = 0;
-                    if (b2d.vtbl::<Mf2dBufferVtbl>().lock2d)(b2d.as_raw(), &mut scan0, &mut pitch)
-                        .is_ok()
-                    {
-                        if !scan0.is_null() && pitch.unsigned_abs() >= self.src_w * 4 {
-                            copy_scale_rgb32_to_bgra_opaque(
-                                scan0,
-                                pitch as isize,
-                                self.src_w as usize,
-                                self.src_h as usize,
-                                &mut out,
-                                dst_w as usize,
-                                dst_h as usize,
-                            );
-                            copied = true;
-                        }
-                        let _ = (b2d.vtbl::<Mf2dBufferVtbl>().unlock2d)(b2d.as_raw());
-                    }
+            let buf = match ComPtr::from_raw_opt(buf_raw).or(first_buf) {
+                Some(b) => b,
+                None => {
+                    return Err(format!("转换视频帧缓冲区失败: 0x{:08X}", hr_buf.0 as u32));
                 }
-            }
+            };
 
-            if !copied {
-                let mut data_ptr: *mut u8 = std::ptr::null_mut();
-                let mut max_len = 0u32;
-                let mut cur_len = 0u32;
-                if (buf.vtbl::<MfMediaBufferVtbl>().lock)(
+            let cap = compute_sw_decode_cap(self.crop_w);
+            let (dst_w, dst_h) = compute_video_output_size(self.crop_w, self.crop_h, cap);
+            let bt601 = self.yuv_matrix == MFVideoTransferMatrix_BT601.0 as u32;
+            let full_range = self.nominal_range == MFNominalRange_0_255.0 as u32;
+            let pixel_fmt = self.pixel_fmt;
+            let coded_w = self.coded_w as usize;
+            let coded_h = self.coded_h as usize;
+            let crop_x = self.crop_x as usize;
+            let crop_y = self.crop_y as usize;
+            let crop_w = self.crop_w as usize;
+            let crop_h = self.crop_h as usize;
+            let default_stride = self.default_stride;
+
+            let mut out_arc = acquire_pooled_bgra_arc(&mut self.frame_pool, dst_w, dst_h);
+            let copied = {
+                let out = Arc::get_mut(&mut out_arc)
+                    .expect("pooled BGRA buffer must be uniquely owned")
+                    .as_mut_slice();
+                let mut copied = false;
+                let mut buf2d_raw: *mut c_void = std::ptr::null_mut();
+                if (buf.vtbl::<UnknownVtbl>().query_interface)(
                     buf.as_raw(),
-                    &mut data_ptr,
-                    &mut max_len,
-                    &mut cur_len,
+                    &IID_IMF2DBUFFER,
+                    &mut buf2d_raw,
                 )
                 .is_ok()
                 {
-                    let stride = self.default_stride as isize;
-                    let abs_stride = stride.unsigned_abs();
-                    if !data_ptr.is_null() && cur_len as usize >= abs_stride * (self.src_h as usize)
-                    {
-                        let scan0 = if stride < 0 {
-                            data_ptr.add(abs_stride * (self.src_h as usize - 1))
-                        } else {
-                            data_ptr
-                        };
-                        copy_scale_rgb32_to_bgra_opaque(
-                            scan0,
-                            stride,
-                            self.src_w as usize,
-                            self.src_h as usize,
-                            &mut out,
-                            dst_w as usize,
-                            dst_h as usize,
-                        );
+                    if let Some(b2d) = ComPtr::from_raw_opt(buf2d_raw) {
+                        let mut scan0: *mut u8 = std::ptr::null_mut();
+                        let mut pitch: i32 = 0;
+                        if (b2d.vtbl::<Mf2dBufferVtbl>().lock2d)(
+                            b2d.as_raw(),
+                            &mut scan0,
+                            &mut pitch,
+                        )
+                        .is_ok()
+                        {
+                            if !scan0.is_null() && pitch != 0 {
+                                copied = decode_cpu_buffer_to_bgra(
+                                    pixel_fmt,
+                                    scan0,
+                                    pitch as isize,
+                                    None,
+                                    coded_w,
+                                    coded_h,
+                                    crop_x,
+                                    crop_y,
+                                    crop_w,
+                                    crop_h,
+                                    dst_w as usize,
+                                    dst_h as usize,
+                                    bt601,
+                                    full_range,
+                                    out,
+                                );
+                            }
+                            let _ = (b2d.vtbl::<Mf2dBufferVtbl>().unlock2d)(b2d.as_raw());
+                        }
                     }
-                    let _ = (buf.vtbl::<MfMediaBufferVtbl>().unlock)(buf.as_raw());
                 }
+
+                if !copied {
+                    let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                    let mut max_len = 0u32;
+                    let mut cur_len = 0u32;
+                    if (buf.vtbl::<MfMediaBufferVtbl>().lock)(
+                        buf.as_raw(),
+                        &mut data_ptr,
+                        &mut max_len,
+                        &mut cur_len,
+                    )
+                    .is_ok()
+                    {
+                        let stride = if default_stride != 0 {
+                            default_stride as isize
+                        } else {
+                            pixel_fmt.default_stride(coded_w as u32) as isize
+                        };
+                        let avail = cur_len as usize;
+                        let abs_stride = stride.unsigned_abs();
+                        if !data_ptr.is_null() && abs_stride > 0 && avail > 0 {
+                            let (scan0, signed_pitch) = if stride < 0
+                                && matches!(pixel_fmt, MfPixelFormat::Rgb32 | MfPixelFormat::Argb32)
+                            {
+                                if coded_h > 0
+                                    && coded_h
+                                        .checked_mul(abs_stride)
+                                        .is_some_and(|need| need <= avail)
+                                {
+                                    (data_ptr.add(abs_stride * (coded_h - 1)), stride)
+                                } else {
+                                    (std::ptr::null_mut(), 0)
+                                }
+                            } else {
+                                (data_ptr, stride)
+                            };
+                            if !scan0.is_null() && signed_pitch != 0 {
+                                copied = decode_cpu_buffer_to_bgra(
+                                    pixel_fmt,
+                                    scan0,
+                                    signed_pitch,
+                                    Some(avail),
+                                    coded_w,
+                                    coded_h,
+                                    crop_x,
+                                    crop_y,
+                                    crop_w,
+                                    crop_h,
+                                    dst_w as usize,
+                                    dst_h as usize,
+                                    bt601,
+                                    full_range,
+                                    out,
+                                );
+                            }
+                        }
+                        let _ = (buf.vtbl::<MfMediaBufferVtbl>().unlock)(buf.as_raw());
+                    }
+                }
+                copied
+            };
+
+            if !copied {
+                return Err("无法锁定或转换视频帧像素缓冲区".to_string());
             }
+            recycle_pooled_bgra(&mut self.frame_pool, &out_arc);
 
             Ok(Some(DecodedVideoFrame {
                 width: dst_w,
                 height: dst_h,
                 pts_sec,
                 frame_seq: seq,
-                bgra: Arc::new(out),
+                bgra: out_arc,
+                dxgi_texture: None,
+                backend: self.reported_backend,
             }))
         }
     }
 }
 
-unsafe fn copy_scale_rgb32_to_bgra_opaque(
+#[allow(clippy::too_many_arguments)]
+unsafe fn decode_cpu_buffer_to_bgra(
+    fmt: MfPixelFormat,
     scan0: *const u8,
     pitch: isize,
-    src_w: usize,
-    src_h: usize,
-    dst: &mut [u8],
+    avail_bytes: Option<usize>,
+    coded_w: usize,
+    coded_h: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
     dst_w: usize,
     dst_h: usize,
-) {
-    if src_w == dst_w && src_h == dst_h {
-        let row_bytes = dst_w * 4;
-        for y in 0..dst_h {
-            let src_row = scan0.offset(y as isize * pitch);
-            let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
-            std::ptr::copy_nonoverlapping(src_row, dst_row.as_mut_ptr(), row_bytes);
-            for px in dst_row.chunks_exact_mut(4) {
-                px[3] = 0xFF;
+    bt601: bool,
+    full_range: bool,
+    dst: &mut [u8],
+) -> bool {
+    if scan0.is_null() || coded_w == 0 || coded_h == 0 || crop_w == 0 || crop_h == 0 {
+        return false;
+    }
+    let abs_pitch = pitch.unsigned_abs();
+    if abs_pitch < fmt.min_row_bytes(coded_w) {
+        return false;
+    }
+    let cx = crop_x.min(coded_w.saturating_sub(1));
+    let cy = crop_y.min(coded_h.saturating_sub(1));
+    let cw = crop_w.min(coded_w.saturating_sub(cx));
+    let ch = crop_h.min(coded_h.saturating_sub(cy));
+    if cw == 0 || ch == 0 {
+        return false;
+    }
+
+    match fmt {
+        MfPixelFormat::Rgb32 | MfPixelFormat::Argb32 => {
+            if let Some(avail) = avail_bytes {
+                let need = match coded_h.checked_mul(abs_pitch) {
+                    Some(n) => n,
+                    None => return false,
+                };
+                if avail < need {
+                    return false;
+                }
+            }
+            let cropped = scan0.offset(cy as isize * pitch).add(cx * 4);
+            copy_scale_rgb32_to_bgra_opaque(cropped, pitch, cw, ch, dst, dst_w, dst_h, false);
+            true
+        }
+        MfPixelFormat::Nv12 | MfPixelFormat::P010 => {
+            if pitch <= 0 {
+                return false;
+            }
+            let stride = pitch as usize;
+            let chroma_h = div_ceil_2(coded_h);
+            let y_len = match stride.checked_mul(coded_h) {
+                Some(n) => n,
+                None => return false,
+            };
+            let uv_len = match stride.checked_mul(chroma_h) {
+                Some(n) => n,
+                None => return false,
+            };
+            let total = match y_len.checked_add(uv_len) {
+                Some(n) => n,
+                None => return false,
+            };
+            if avail_bytes.is_some_and(|a| a < total) {
+                return false;
+            }
+            let y_plane = std::slice::from_raw_parts(scan0, y_len);
+            let uv_plane = std::slice::from_raw_parts(scan0.add(y_len), uv_len);
+            let ecx = cx & !1;
+            let ecy = cy & !1;
+            let ecw = cw.min(coded_w.saturating_sub(ecx));
+            let ech = ch.min(coded_h.saturating_sub(ecy));
+            if fmt == MfPixelFormat::Nv12 {
+                let y_off = ecy * stride + ecx;
+                let uv_off = (ecy >> 1) * stride + ecx;
+                match (y_plane.get(y_off..), uv_plane.get(uv_off..)) {
+                    (Some(yp), Some(uvp)) => convert_nv12_to_bgra(
+                        yp, uvp, stride, stride, ecw, ech, dst_w, dst_h, bt601, full_range, dst,
+                    ),
+                    _ => false,
+                }
+            } else {
+                let y_off = ecy * stride + ecx * 2;
+                let uv_off = (ecy >> 1) * stride + ecx * 2;
+                match (y_plane.get(y_off..), uv_plane.get(uv_off..)) {
+                    (Some(yp), Some(uvp)) => convert_p010_to_bgra(
+                        yp, uvp, stride, stride, ecw, ech, dst_w, dst_h, bt601, full_range, dst,
+                    ),
+                    _ => false,
+                }
             }
         }
-        return;
-    }
-    for dy in 0..dst_h {
-        let sy = (dy * src_h) / dst_h;
-        let src_row = scan0.offset(sy as isize * pitch);
-        let dst_row = &mut dst[dy * dst_w * 4..(dy + 1) * dst_w * 4];
-        for dx in 0..dst_w {
-            let sx = (dx * src_w) / dst_w;
-            let sp = src_row.add(sx * 4);
-            let dp = dx * 4;
-            dst_row[dp] = *sp;
-            dst_row[dp + 1] = *sp.add(1);
-            dst_row[dp + 2] = *sp.add(2);
-            dst_row[dp + 3] = 0xFF;
+        MfPixelFormat::Iyuv => {
+            if pitch <= 0 {
+                return false;
+            }
+            let y_stride = pitch as usize;
+            let uv_stride = div_ceil_2(y_stride);
+            let chroma_h = div_ceil_2(coded_h);
+            let y_len = match y_stride.checked_mul(coded_h) {
+                Some(n) => n,
+                None => return false,
+            };
+            let uv_len = match uv_stride.checked_mul(chroma_h) {
+                Some(n) => n,
+                None => return false,
+            };
+            let total = match y_len.checked_add(uv_len).and_then(|n| n.checked_add(uv_len)) {
+                Some(n) => n,
+                None => return false,
+            };
+            if avail_bytes.is_some_and(|a| a < total) {
+                return false;
+            }
+            let y_plane = std::slice::from_raw_parts(scan0, y_len);
+            let u_plane = std::slice::from_raw_parts(scan0.add(y_len), uv_len);
+            let v_plane = std::slice::from_raw_parts(scan0.add(y_len + uv_len), uv_len);
+            let ecx = cx & !1;
+            let ecy = cy & !1;
+            let ecw = cw.min(coded_w.saturating_sub(ecx));
+            let ech = ch.min(coded_h.saturating_sub(ecy));
+            let y_off = ecy * y_stride + ecx;
+            let uv_off = (ecy >> 1) * uv_stride + (ecx >> 1);
+            match (
+                y_plane.get(y_off..),
+                u_plane.get(uv_off..),
+                v_plane.get(uv_off..),
+            ) {
+                (Some(yp), Some(up), Some(vp)) => convert_iyuv_to_bgra(
+                    yp, up, vp, y_stride, uv_stride, uv_stride, ecw, ech, dst_w, dst_h, bt601,
+                    full_range, dst,
+                ),
+                _ => false,
+            }
         }
+        MfPixelFormat::Yuy2 => {
+            if pitch <= 0 {
+                return false;
+            }
+            let stride = pitch as usize;
+            let total = match stride.checked_mul(coded_h) {
+                Some(n) => n,
+                None => return false,
+            };
+            if avail_bytes.is_some_and(|a| a < total) {
+                return false;
+            }
+            let plane = std::slice::from_raw_parts(scan0, total);
+            let ecx = cx & !1;
+            let ecw = cw.min(coded_w.saturating_sub(ecx));
+            let off = cy * stride + ecx * 2;
+            plane.get(off..).is_some_and(|p| {
+                convert_yuy2_to_bgra(p, stride, ecw, ch, dst_w, dst_h, bt601, full_range, dst)
+            })
+        }
+    }
+}
+
+// ============================================================================
+// Optional Local `ffmpeg.exe` Software Fallback Reader
+// ============================================================================
+
+struct FfmpegStreamReader {
+    exe: PathBuf,
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    fps: f64,
+    child: Option<Child>,
+    next_pts_sec: f64,
+    last_pts_sec: Option<f64>,
+    eof: bool,
+    ever_produced_frame: bool,
+    frame_pool: Vec<Arc<Vec<u8>>>,
+}
+
+impl FfmpegStreamReader {
+    fn open(exe: PathBuf, path: &Path, hint_w: u32, hint_h: u32) -> Result<Self, String> {
+        let (base_w, base_h) = if hint_w > 0 && hint_h > 0 {
+            (hint_w, hint_h)
+        } else {
+            (1280, 720)
+        };
+        let (mut w, mut h) = compute_video_output_size(base_w, base_h, compute_sw_decode_cap(base_w));
+        if w >= 4 && (w & 1) != 0 {
+            w -= 1;
+        }
+        if h >= 4 && (h & 1) != 0 {
+            h -= 1;
+        }
+        let w = w.max(2);
+        let h = h.max(2);
+
+        let mut reader = Self {
+            exe,
+            path: path.to_path_buf(),
+            width: w,
+            height: h,
+            fps: FFMPEG_FALLBACK_FPS,
+            child: None,
+            next_pts_sec: 0.0,
+            last_pts_sec: None,
+            eof: false,
+            ever_produced_frame: false,
+            frame_pool: Vec::with_capacity(3),
+        };
+        reader.spawn_at(0.0)?;
+        Ok(reader)
+    }
+
+    fn spawn_at(&mut self, pos_sec: f64) -> Result<(), String> {
+        self.kill_child();
+        let start = if pos_sec.is_finite() {
+            pos_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let ss_arg = format!("{start:.3}");
+        let scale_arg = format!("scale={}:{}", self.width, self.height);
+        let fps_arg = format!("{}", self.fps as u32);
+        let child = Command::new(&self.exe)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-v", "error", "-hwaccel", "none", "-ss", &ss_arg, "-i"])
+            .arg(&self.path)
+            .args([
+                "-an", "-sn", "-dn", "-vf", &scale_arg, "-r", &fps_arg, "-f", "rawvideo",
+                "-pix_fmt", "bgra", "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动 ffmpeg.exe 失败: {e}"))?;
+        self.child = Some(child);
+        self.next_pts_sec = start;
+        self.last_pts_sec = Some(start);
+        self.eof = false;
+        Ok(())
+    }
+
+    fn kill_child(&mut self) -> Option<bool> {
+        let mut child = self.child.take()?;
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status.success());
+        }
+        let _ = child.kill();
+        child.wait().ok().map(|s| s.success())
+    }
+
+    fn seek_to(&mut self, pos_sec: f64) {
+        if self.spawn_at(pos_sec).is_err() {
+            self.eof = true;
+        }
+    }
+
+    fn read_frame(
+        &mut self,
+        decode_pixels: bool,
+        seq: u64,
+    ) -> Result<Option<DecodedVideoFrame>, String> {
+        if self.eof {
+            return Ok(None);
+        }
+        let w = self.width;
+        let h = self.height;
+        let mut arc = acquire_pooled_bgra_arc(&mut self.frame_pool, w, h);
+        let read_res = {
+            let buf = Arc::get_mut(&mut arc)
+                .expect("pooled ffmpeg buffer must be uniquely owned")
+                .as_mut_slice();
+            match self.child.as_mut().and_then(|c| c.stdout.as_mut()) {
+                Some(stdout) => stdout.read_exact(buf),
+                None => Err(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "ffmpeg stdout 不可用",
+                )),
+            }
+        };
+
+        match read_res {
+            Ok(()) => {
+                let pts = self.next_pts_sec;
+                self.last_pts_sec = Some(pts);
+                self.next_pts_sec += 1.0 / self.fps;
+                self.ever_produced_frame = true;
+                recycle_pooled_bgra(&mut self.frame_pool, &arc);
+                if !decode_pixels {
+                    return Ok(None);
+                }
+                Ok(Some(DecodedVideoFrame {
+                    width: w,
+                    height: h,
+                    pts_sec: pts,
+                    frame_seq: seq,
+                    bgra: arc,
+                    dxgi_texture: None,
+                    backend: BiliDecodeBackend::FfmpegSoftware,
+                }))
+            }
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                let exited_ok = self.kill_child().unwrap_or(false);
+                if !self.ever_produced_frame && !exited_ok {
+                    return Err("ffmpeg.exe 解码失败（非零退出）".to_string());
+                }
+                self.eof = true;
+                Ok(None)
+            }
+            Err(e) => {
+                self.kill_child();
+                Err(format!("读取 ffmpeg.exe 视频帧失败: {e}"))
+            }
+        }
+    }
+}
+
+impl Drop for FfmpegStreamReader {
+    fn drop(&mut self) {
+        self.kill_child();
+    }
+}
+
+// ============================================================================
+// Unified Active Decoder & Public Single-Frame Probe Helper
+// ============================================================================
+
+enum ActiveDecoder {
+    Mf(MfStreamReader),
+    Ffmpeg(FfmpegStreamReader),
+}
+
+impl ActiveDecoder {
+    fn open_backend(
+        backend: BiliDecodeBackend,
+        mf_opt: Option<&MfVideoRuntime>,
+        path: &Path,
+        hint_w: u32,
+        hint_h: u32,
+        dxva_bundle: Option<&DxvaDeviceBundle>,
+    ) -> Result<Self, String> {
+        match backend {
+            BiliDecodeBackend::MediaFoundationHardware => {
+                let mf = mf_opt.ok_or_else(|| "系统 Media Foundation 初始化失败".to_string())?;
+                let bundle =
+                    dxva_bundle.ok_or_else(|| "DXGI 设备管理器未附加".to_string())?;
+                MfStreamReader::open_hw(mf, path, bundle).map(Self::Mf)
+            }
+            BiliDecodeBackend::MediaFoundationSoftware => {
+                let mf = mf_opt.ok_or_else(|| "系统 Media Foundation 初始化失败".to_string())?;
+                MfStreamReader::open_sw(mf, path).map(Self::Mf)
+            }
+            BiliDecodeBackend::FfmpegSoftware => {
+                let exe = find_ffmpeg_executable()
+                    .ok_or_else(|| "未检测到本地 ffmpeg.exe".to_string())?;
+                let (w, h) = if hint_w > 0 && hint_h > 0 {
+                    (hint_w, hint_h)
+                } else {
+                    mf_opt
+                        .and_then(|mf| probe_mf_native_dimensions(mf, path))
+                        .unwrap_or((1280, 720))
+                };
+                FfmpegStreamReader::open(exe, path, w, h).map(Self::Ffmpeg)
+            }
+        }
+    }
+
+    fn src_size(&self) -> (u32, u32) {
+        match self {
+            Self::Mf(r) => (r.crop_w, r.crop_h),
+            Self::Ffmpeg(r) => (r.width, r.height),
+        }
+    }
+
+    fn last_pts_sec(&self) -> Option<f64> {
+        match self {
+            Self::Mf(r) => r.last_pts_sec,
+            Self::Ffmpeg(r) => r.last_pts_sec,
+        }
+    }
+
+    fn eof(&self) -> bool {
+        match self {
+            Self::Mf(r) => r.eof,
+            Self::Ffmpeg(r) => r.eof,
+        }
+    }
+
+    fn seek_to(&mut self, pos_sec: f64) {
+        match self {
+            Self::Mf(r) => r.seek_to(pos_sec),
+            Self::Ffmpeg(r) => r.seek_to(pos_sec),
+        }
+    }
+
+    fn read_frame(
+        &mut self,
+        decode_pixels: bool,
+        seq: u64,
+    ) -> Result<Option<DecodedVideoFrame>, String> {
+        match self {
+            Self::Mf(r) => r.read_frame(decode_pixels, seq),
+            Self::Ffmpeg(r) => r.read_frame(decode_pixels, seq),
+        }
+    }
+}
+
+fn read_first_verifiable_frame(
+    decoder: &mut ActiveDecoder,
+    seek_pos: f64,
+    frame_seq: &AtomicU64,
+) -> Result<DecodedVideoFrame, String> {
+    let clamped_seek = if seek_pos.is_finite() {
+        seek_pos.max(0.0)
+    } else {
+        0.0
+    };
+    if clamped_seek > 0.5 {
+        decoder.seek_to(clamped_seek);
+    }
+    let mut retried_zero = clamped_seek <= 0.5;
+    for _ in 0..10 {
+        let seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        match decoder.read_frame(true, seq)? {
+            Some(frame) => return Ok(frame),
+            None if decoder.eof() => {
+                if !retried_zero {
+                    retried_zero = true;
+                    decoder.seek_to(0.0);
+                    continue;
+                }
+                return Err("视频文件未产生可解码帧".to_string());
+            }
+            None => continue,
+        }
+    }
+    Err("连续读取 10 个样本后仍未获得视频帧".to_string())
+}
+
+/// Decodes a single verified frame from `path` using `build_decode_attempt_plan`, triggering
+/// automatic backend fallback whenever `open` or lazy first-frame `ReadSample` fails.
+pub fn decode_first_frame_from_file(
+    path: &Path,
+    codec: BiliVideoCodec,
+    allow_hw: bool,
+    mgr: Option<&IMFDXGIDeviceManager>,
+    d3d_dev: Option<&ID3D11Device>,
+) -> Result<(DecodedVideoFrame, BiliDecodeBackend), String> {
+    let _com = ComInitGuard::init_mta();
+    let bundle = match (mgr, d3d_dev) {
+        (Some(m), Some(d)) => {
+            if let Ok(mt) = d.cast::<ID3D11Multithread>() {
+                unsafe {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+            }
+            Some(DxvaDeviceBundle {
+                mgr: SendDxgiDeviceManager(m.clone()),
+                d3d_dev: d.clone(),
+            })
+        }
+        _ => None,
+    };
+    let caps = probe_video_codec_capabilities_for_device(
+        bundle.is_some(),
+        bundle.as_ref().map(|b| &b.d3d_dev),
+    );
+    let plan = build_decode_attempt_plan(codec, caps, allow_hw);
+    let mf_opt = MfVideoRuntime::load().ok();
+    let seq = AtomicU64::new(0);
+    let mut errors: Vec<String> = Vec::new();
+
+    for backend in plan {
+        match ActiveDecoder::open_backend(backend, mf_opt.as_ref(), path, 0, 0, bundle.as_ref()) {
+            Ok(mut decoder) => match read_first_verifiable_frame(&mut decoder, 0.0, &seq) {
+                Ok(frame) => {
+                    let actual = frame.backend;
+                    drop(decoder);
+                    return Ok((frame, actual));
+                }
+                Err(e) => {
+                    drop(decoder);
+                    errors.push(format!("{}: {e}", backend.badge_label()));
+                }
+            },
+            Err(e) => {
+                errors.push(format!("{}: {e}", backend.badge_label()));
+            }
+        }
+    }
+    Err(errors.join("；"))
+}
+
+// ============================================================================
+// Dedicated Background Decoder Worker Loop
+// ============================================================================
+
+struct ActiveSlot {
+    session_id: u64,
+    stream_idx: usize,
+    path: PathBuf,
+    codec: BiliVideoCodec,
+    codecs: String,
+    requested_codec: BiliVideoCodec,
+    attempt_plan: Vec<BiliDecodeBackend>,
+    attempt_idx: usize,
+    decoder: ActiveDecoder,
+    reported_backend: BiliDecodeBackend,
+    hw_requested: bool,
+    dxva_generation: u64,
+    ever_decoded: bool,
+    errors: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_slot_from_attempt(
+    mf_opt: Option<&MfVideoRuntime>,
+    path: &Path,
+    hint_w: u32,
+    hint_h: u32,
+    dxva_bundle: Option<&DxvaDeviceBundle>,
+    attempt_plan: &[BiliDecodeBackend],
+    start_idx: usize,
+    seek_pos: f64,
+    frame_seq: &AtomicU64,
+    shared: &Arc<(Mutex<SharedVideoState>, Condvar)>,
+    sess_id: u64,
+    errors: &mut Vec<String>,
+) -> Option<(usize, ActiveDecoder, DecodedVideoFrame)> {
+    for (idx, &backend) in attempt_plan.iter().enumerate().skip(start_idx) {
+        if !is_session_active(shared, sess_id) {
+            return None;
+        }
+        match ActiveDecoder::open_backend(backend, mf_opt, path, hint_w, hint_h, dxva_bundle) {
+            Ok(mut decoder) => match read_first_verifiable_frame(&mut decoder, seek_pos, frame_seq)
+            {
+                Ok(frame) => return Some((idx, decoder, frame)),
+                Err(e) => {
+                    drop(decoder);
+                    errors.push(format!("{}: {e}", backend.badge_label()));
+                }
+            },
+            Err(e) => {
+                errors.push(format!("{}: {e}", backend.badge_label()));
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_playing_status(
+    shared: &Arc<(Mutex<SharedVideoState>, Condvar)>,
+    wake_hwnd: &Arc<AtomicUsize>,
+    sess_id: u64,
+    width: u32,
+    height: u32,
+    codecs: &str,
+    codec: BiliVideoCodec,
+    requested_codec: BiliVideoCodec,
+    hw_requested: bool,
+    backend: BiliDecodeBackend,
+) {
+    let note = describe_fallback_note(requested_codec, codec, hw_requested, backend);
+    let mut updated = false;
+    if let Ok(mut st) = shared.0.lock() {
+        if st.clock.active && st.clock.session_id == sess_id {
+            st.status = Some(BiliVideoStatus::Playing {
+                width,
+                height,
+                codecs: codecs.to_string(),
+                codec,
+                backend,
+                fallback_note: note,
+            });
+            updated = true;
+        }
+    }
+    if updated {
+        wake_ui(wake_hwnd.load(Ordering::Acquire));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn failover_to_next_stream_or_unavailable(
+    shared: &Arc<(Mutex<SharedVideoState>, Condvar)>,
+    wake_hwnd: &Arc<AtomicUsize>,
+    inflight_download: &Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+    sess_id: u64,
+    failed_stream_idx: usize,
+    failed_codec: BiliVideoCodec,
+    failed_path: &Path,
+    remove_if_corrupt: bool,
+    combined_err: String,
+) {
+    if remove_if_corrupt {
+        let _ = std::fs::remove_file(failed_path);
+    }
+
+    let mut next_download: Option<(
+        tokio::runtime::Handle,
+        usize,
+        String,
+        u64,
+        String,
+        Vec<BiliDashVideoStream>,
+    )> = None;
+    let mut dropped_frame: Option<DecodedVideoFrame> = None;
+
+    if let Ok(mut st) = shared.0.lock() {
+        if !st.clock.active || st.clock.session_id != sess_id {
+            return;
+        }
+        let st = &mut *st;
+        st.clock.mp4_path = None;
+        let next_idx = failed_stream_idx.saturating_add(1);
+        if let Some(ref mut sess) = st.session {
+            if sess.session_id == sess_id {
+                if !sess.tried_codecs.contains(&failed_codec) {
+                    sess.tried_codecs.push(failed_codec);
+                }
+                if !combined_err.is_empty() {
+                    sess.last_error = Some(combined_err.clone());
+                }
+                sess.current_stream_idx = next_idx;
+                if let (Some(next), Some(rt_handle)) =
+                    (sess.ordered_streams.get(next_idx), sess.rt_handle.clone())
+                {
+                    let label = if next.quality_label.is_empty() {
+                        format!(
+                            "{} 解码失败，正在切换 {} 视频流…",
+                            failed_codec.short_label(),
+                            next.codec.short_label()
+                        )
+                    } else {
+                        format!(
+                            "{} 解码失败，正在切换 {} {} 视频流…",
+                            failed_codec.short_label(),
+                            next.codec.short_label(),
+                            next.quality_label
+                        )
+                    };
+                    st.clock.stream_idx = next_idx;
+                    st.clock.codec = next.codec;
+                    st.clock.codecs = next.codecs.clone();
+                    st.clock.stream_width = next.width;
+                    st.clock.stream_height = next.height;
+                    st.status = Some(BiliVideoStatus::Buffering {
+                        progress: Some(0.0),
+                        label,
+                    });
+                    next_download = Some((
+                        rt_handle,
+                        next_idx,
+                        sess.bvid.clone(),
+                        sess.cid,
+                        sess.referer.clone(),
+                        sess.ordered_streams.clone(),
+                    ));
+                } else {
+                    let msg = build_unavailable_message(
+                        &sess.tried_codecs,
+                        sess.last_error.as_deref(),
+                    );
+                    st.status = Some(BiliVideoStatus::Unavailable(msg));
+                    st.clock.active = false;
+                    dropped_frame = st.latest_frame.take();
+                    shared.1.notify_all();
+                }
+            }
+        } else {
+            let msg = build_unavailable_message(&[failed_codec], Some(&combined_err));
+            st.status = Some(BiliVideoStatus::Unavailable(msg));
+            st.clock.active = false;
+            dropped_frame = st.latest_frame.take();
+            shared.1.notify_all();
+        }
+    }
+    drop(dropped_frame);
+    wake_ui(wake_hwnd.load(Ordering::Acquire));
+
+    if let Some((rt_handle, next_idx, bvid, cid, referer, ordered_streams)) = next_download {
+        spawn_stream_download(
+            &rt_handle,
+            sess_id,
+            next_idx,
+            bvid,
+            cid,
+            referer,
+            ordered_streams,
+            Arc::clone(shared),
+            Arc::clone(wake_hwnd),
+            inflight_download,
+        );
     }
 }
 
@@ -1121,109 +4503,200 @@ fn video_decoder_worker_loop(
     shared: Arc<(Mutex<SharedVideoState>, Condvar)>,
     wake_hwnd: Arc<AtomicUsize>,
     frame_seq: Arc<AtomicU64>,
+    inflight_download: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
 ) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let _com = ComInitGuard::init_mta();
     let mf_opt = MfVideoRuntime::load().ok();
-    let mut active_reader: Option<(u64, PathBuf, MfStreamReader)> = None;
+    let mut active_slot: Option<ActiveSlot> = None;
     let mut last_seek_epoch = 0u64;
     let mut last_clock_snapshot_at = Instant::now();
     let mut last_clock_pos = 0.0f64;
 
     loop {
-        let (clock, should_sleep_indefinitely) = {
+        let mut drop_slot_outside_lock = false;
+        let snapshot: Option<(ClockState, Option<DxvaDeviceBundle>, Option<VideoCodecCapabilities>)> = {
             let Ok(mut guard) = shared.0.lock() else {
                 break;
             };
             loop {
                 if guard.clock.shutdown {
-                    drop(active_reader);
-                    unsafe {
-                        CoUninitialize();
-                    }
-                    return;
+                    break None;
                 }
                 let ready = guard.clock.active && guard.clock.mp4_path.is_some();
                 if !ready {
-                    // Drop any active decoder immediately when video stage closes -> 0% idle CPU/VRAM!
-                    active_reader = None;
+                    if active_slot.is_some() {
+                        // Drop DXVA/COM/ffmpeg handles OUTSIDE `shared.0` mutex!
+                        drop_slot_outside_lock = true;
+                        break Some((guard.clock.clone(), None, None));
+                    }
                     guard = match shared.1.wait(guard) {
                         Ok(g) => g,
-                        Err(_) => return,
+                        Err(e) => {
+                            drop(e);
+                            break None;
+                        }
                     };
                     continue;
                 }
-                let paused_with_frame =
-                    !guard.clock.is_playing && guard.latest_frame.is_some() && guard.clock.seek_epoch == last_seek_epoch;
+                let config_changed = active_slot.as_ref().is_some_and(|slot| {
+                    slot.session_id != guard.clock.session_id
+                        || slot.stream_idx != guard.clock.stream_idx
+                        || slot.dxva_generation != guard.clock.dxva_generation
+                        || slot.hw_requested != guard.clock.hw_accel_enabled
+                });
+                let paused_with_frame = !guard.clock.is_playing
+                    && guard.latest_frame.is_some()
+                    && guard.clock.seek_epoch == last_seek_epoch
+                    && active_slot.is_some()
+                    && !config_changed;
                 if paused_with_frame {
                     guard = match shared.1.wait(guard) {
                         Ok(g) => g,
-                        Err(_) => return,
+                        Err(e) => {
+                            drop(e);
+                            break None;
+                        }
                     };
                     continue;
                 }
-                break (guard.clock.clone(), false);
+                let dxva_clone = guard.dxva.clone();
+                let cached_caps = guard.cached_caps;
+                break Some((guard.clock.clone(), dxva_clone, cached_caps));
             }
         };
-        let _ = should_sleep_indefinitely;
 
-        let Some(ref mf) = mf_opt else {
-            if let Ok(mut st) = shared.0.lock() {
-                st.status = Some(BiliVideoStatus::Unavailable(
-                    "系统 Media Foundation 初始化失败".to_string(),
-                ));
-                st.clock.active = false;
-            }
-            wake_ui(wake_hwnd.load(Ordering::Acquire));
+        let Some((clock, dxva_bundle, cached_caps)) = snapshot else {
+            break;
+        };
+        if drop_slot_outside_lock {
+            active_slot = None;
             continue;
-        };
-
+        }
         let Some(ref target_path) = clock.mp4_path else {
+            active_slot = None;
             continue;
         };
 
-        let need_open = match active_reader.as_ref() {
-            Some((sid, p, _)) => *sid != clock.session_id || p != target_path,
+        let need_open = match active_slot.as_ref() {
+            Some(slot) => {
+                slot.session_id != clock.session_id
+                    || slot.stream_idx != clock.stream_idx
+                    || slot.path != *target_path
+                    || slot.dxva_generation != clock.dxva_generation
+                    || slot.hw_requested != clock.hw_accel_enabled
+            }
             None => true,
         };
+
         if need_open {
-            active_reader = None;
-            match MfStreamReader::open(mf, target_path) {
-                Ok(reader) => {
-                    last_clock_pos = clock.position_sec;
-                    last_clock_snapshot_at = Instant::now();
+            // Release any prior decoder (and its D3D11 handles) before opening the next one.
+            let was_same_file_reconfig = active_slot.as_ref().is_some_and(|s| {
+                s.session_id == clock.session_id && s.path == *target_path && s.ever_decoded
+            });
+            active_slot = None;
+
+            let has_dxgi = dxva_bundle.is_some();
+            let caps = match cached_caps {
+                Some(c) if c.has_dxgi_manager == has_dxgi => c,
+                _ => {
+                    let probed = probe_video_codec_capabilities_for_device(
+                        has_dxgi,
+                        dxva_bundle.as_ref().map(|b| &b.d3d_dev),
+                    );
                     if let Ok(mut st) = shared.0.lock() {
-                        if st.clock.session_id == clock.session_id {
-                            st.status = Some(BiliVideoStatus::Playing {
-                                width: reader.src_w,
-                                height: reader.src_h,
-                                codecs: st.clock.codecs.clone(),
-                            });
+                        if st.dxva.is_some() == has_dxgi {
+                            st.cached_caps = Some(probed);
                         }
                     }
-                    active_reader = Some((clock.session_id, target_path.clone(), reader));
-                    wake_ui(wake_hwnd.load(Ordering::Acquire));
+                    probed
                 }
-                Err(err) => {
-                    if let Ok(mut st) = shared.0.lock() {
-                        if st.clock.session_id == clock.session_id {
-                            st.status = Some(BiliVideoStatus::Unavailable(err));
-                            st.clock.active = false;
-                        }
+            };
+            let attempt_plan = build_decode_attempt_plan(clock.codec, caps, clock.hw_accel_enabled);
+            let mut errors = Vec::new();
+            let initial_seek = if clock.position_sec.is_finite() {
+                clock.position_sec.max(0.0)
+            } else {
+                0.0
+            };
+
+            match open_slot_from_attempt(
+                mf_opt.as_ref(),
+                target_path,
+                clock.stream_width,
+                clock.stream_height,
+                dxva_bundle.as_ref(),
+                &attempt_plan,
+                0,
+                initial_seek,
+                &frame_seq,
+                &shared,
+                clock.session_id,
+                &mut errors,
+            ) {
+                Some((attempt_idx, decoder, first_frame)) => {
+                    let (src_w, src_h) = decoder.src_size();
+                    let actual_backend = first_frame.backend;
+                    last_clock_pos = initial_seek;
+                    last_clock_snapshot_at = Instant::now();
+                    last_seek_epoch = clock.seek_epoch;
+                    update_playing_status(
+                        &shared,
+                        &wake_hwnd,
+                        clock.session_id,
+                        src_w,
+                        src_h,
+                        &clock.codecs,
+                        clock.codec,
+                        clock.requested_codec,
+                        clock.hw_accel_enabled,
+                        actual_backend,
+                    );
+                    publish_frame(&shared, &wake_hwnd, clock.session_id, first_frame);
+                    active_slot = Some(ActiveSlot {
+                        session_id: clock.session_id,
+                        stream_idx: clock.stream_idx,
+                        path: target_path.clone(),
+                        codec: clock.codec,
+                        codecs: clock.codecs.clone(),
+                        requested_codec: clock.requested_codec,
+                        attempt_plan,
+                        attempt_idx,
+                        decoder,
+                        reported_backend: actual_backend,
+                        hw_requested: clock.hw_accel_enabled,
+                        dxva_generation: clock.dxva_generation,
+                        ever_decoded: true,
+                        errors,
+                    });
+                }
+                None => {
+                    if is_session_active(&shared, clock.session_id) {
+                        let combined = if errors.is_empty() {
+                            "没有可用的视频解码器".to_string()
+                        } else {
+                            errors.join("；")
+                        };
+                        failover_to_next_stream_or_unavailable(
+                            &shared,
+                            &wake_hwnd,
+                            &inflight_download,
+                            clock.session_id,
+                            clock.stream_idx,
+                            clock.codec,
+                            target_path,
+                            !was_same_file_reconfig,
+                            combined,
+                        );
                     }
-                    wake_ui(wake_hwnd.load(Ordering::Acquire));
-                    continue;
                 }
             }
+            drop(dxva_bundle);
+            continue;
         }
 
-        let Some((_, _, ref mut reader)) = active_reader else {
-            continue;
-        };
-
-        // Extrapolate smooth master audio clock between UI updates while playing
-        if (clock.position_sec - last_clock_pos).abs() > 0.001 || clock.seek_epoch != last_seek_epoch
+        // Extrapolate smooth master audio clock between UI updates while playing.
+        if (clock.position_sec - last_clock_pos).abs() > 0.001
+            || clock.seek_epoch != last_seek_epoch
         {
             last_clock_pos = clock.position_sec;
             last_clock_snapshot_at = Instant::now();
@@ -1239,117 +4712,259 @@ fn video_decoder_worker_loop(
             last_seek_epoch = clock.seek_epoch;
         }
 
-        match evaluate_video_sync_action(reader.last_pts_sec, target_pos, seek_req) {
-            VideoSyncAction::SeekTo(pos) => {
-                reader.seek_to(pos);
-                // Decode up to 24 keyframes/frames to land right on target position
-                let mut landed: Option<DecodedVideoFrame> = None;
-                for _ in 0..24 {
-                    let seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                    match reader.read_frame(true, seq) {
-                        Ok(Some(frame)) => {
-                            let pts = frame.pts_sec;
-                            landed = Some(frame);
-                            if pts >= pos - 0.05 {
-                                break;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(_) => break,
-                    }
-                }
-                if let Some(frame) = landed {
-                    if let Ok(mut st) = shared.0.lock() {
-                        if st.clock.active && st.clock.session_id == clock.session_id {
-                            st.latest_frame = Some(frame);
-                        }
-                    }
-                    wake_ui(wake_hwnd.load(Ordering::Acquire));
-                }
-            }
-            VideoSyncAction::DropBehind => {
-                let mut newest: Option<DecodedVideoFrame> = None;
-                for step in 0..6 {
-                    let seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                    let want_pixels = step == 5;
-                    match reader.read_frame(want_pixels, seq) {
-                        Ok(Some(f)) => {
-                            newest = Some(f);
-                            break;
-                        }
-                        Ok(None) => {
-                            if reader.eof {
-                                break;
-                            }
-                            if reader.last_pts_sec.is_some_and(|p| p >= target_pos - 0.04) {
-                                if let Ok(Some(f)) = reader.read_frame(true, seq + 1) {
-                                    newest = Some(f);
+        let mut decode_err: Option<String> = None;
+        let mut frame_to_publish: Option<DecodedVideoFrame> = None;
+        let mut wait_dur_opt: Option<Duration> = None;
+        let mut backend_changed_info: Option<(u32, u32, BiliDecodeBackend)> = None;
+
+        if let Some(ref mut slot) = active_slot {
+            match evaluate_video_sync_action(slot.decoder.last_pts_sec(), target_pos, seek_req) {
+                VideoSyncAction::SeekTo(pos) => {
+                    slot.decoder.seek_to(pos);
+                    let mut landed: Option<DecodedVideoFrame> = None;
+                    for step in 0..24 {
+                        let seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                        let want_pixels = landed.is_none()
+                            || step == 23
+                            || slot.decoder.last_pts_sec().map_or(true, |p| p >= pos - 0.12);
+                        match slot.decoder.read_frame(want_pixels, seq) {
+                            Ok(Some(frame)) => {
+                                let pts = frame.pts_sec;
+                                let old = landed.replace(frame);
+                                drop(old);
+                                if pts >= pos - 0.05 {
+                                    break;
                                 }
+                            }
+                            Ok(None) => {
+                                if slot.decoder.eof() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                decode_err = Some(err);
                                 break;
                             }
                         }
-                        Err(_) => break,
                     }
+                    frame_to_publish = landed;
                 }
-                if let Some(frame) = newest {
-                    if let Ok(mut st) = shared.0.lock() {
-                        if st.clock.active && st.clock.session_id == clock.session_id {
-                            st.latest_frame = Some(frame);
-                        }
-                    }
-                    wake_ui(wake_hwnd.load(Ordering::Acquire));
-                }
-            }
-            VideoSyncAction::Wait(wait_dur) => {
-                if let Ok(guard) = shared.0.lock() {
-                    let _ = shared.1.wait_timeout(guard, wait_dur);
-                }
-            }
-            VideoSyncAction::PresentNow => {
-                if reader.eof {
-                    if let Ok(guard) = shared.0.lock() {
-                        let _ = shared.1.wait_timeout(guard, Duration::from_millis(80));
-                    }
-                    continue;
-                }
-                let seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                match reader.read_frame(true, seq) {
-                    Ok(Some(frame)) => {
-                        if let Ok(mut st) = shared.0.lock() {
-                            if st.clock.active && st.clock.session_id == clock.session_id {
-                                st.latest_frame = Some(frame);
+                VideoSyncAction::DropBehind => {
+                    let mut newest: Option<DecodedVideoFrame> = None;
+                    for step in 0..6 {
+                        let seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                        let want_pixels = step == 5;
+                        match slot.decoder.read_frame(want_pixels, seq) {
+                            Ok(Some(f)) => {
+                                newest = Some(f);
+                                break;
+                            }
+                            Ok(None) => {
+                                if slot.decoder.eof() {
+                                    break;
+                                }
+                                if slot
+                                    .decoder
+                                    .last_pts_sec()
+                                    .is_some_and(|p| p >= target_pos - 0.04)
+                                {
+                                    let next_seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                                    match slot.decoder.read_frame(true, next_seq) {
+                                        Ok(Some(f)) => newest = Some(f),
+                                        Ok(None) => {}
+                                        Err(err) => decode_err = Some(err),
+                                    }
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                decode_err = Some(err);
+                                break;
                             }
                         }
-                        wake_ui(wake_hwnd.load(Ordering::Acquire));
                     }
-                    Ok(None) => {
-                        if let Ok(guard) = shared.0.lock() {
-                            let _ = shared.1.wait_timeout(guard, Duration::from_millis(20));
-                        }
-                    }
-                    Err(err) => {
-                        if let Ok(mut st) = shared.0.lock() {
-                            if st.clock.session_id == clock.session_id {
-                                st.status = Some(BiliVideoStatus::Unavailable(err));
-                                st.clock.active = false;
+                    frame_to_publish = newest;
+                }
+                VideoSyncAction::Wait(wait_dur) => {
+                    wait_dur_opt = Some(wait_dur);
+                }
+                VideoSyncAction::PresentNow => {
+                    if slot.decoder.eof() {
+                        wait_dur_opt = Some(Duration::from_millis(80));
+                    } else {
+                        let seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                        match slot.decoder.read_frame(true, seq) {
+                            Ok(Some(frame)) => {
+                                frame_to_publish = Some(frame);
+                            }
+                            Ok(None) => {
+                                wait_dur_opt = Some(Duration::from_millis(20));
+                            }
+                            Err(err) => {
+                                decode_err = Some(err);
                             }
                         }
-                        wake_ui(wake_hwnd.load(Ordering::Acquire));
                     }
                 }
+            }
+
+            if let Some(ref f) = frame_to_publish {
+                slot.ever_decoded = true;
+                if f.backend != slot.reported_backend {
+                    slot.reported_backend = f.backend;
+                    let (sw, sh) = slot.decoder.src_size();
+                    backend_changed_info = Some((sw, sh, f.backend));
+                }
+            }
+        }
+
+        if let Some((sw, sh, new_backend)) = backend_changed_info {
+            if let Some(ref slot) = active_slot {
+                update_playing_status(
+                    &shared,
+                    &wake_hwnd,
+                    slot.session_id,
+                    sw,
+                    sh,
+                    &slot.codecs,
+                    slot.codec,
+                    slot.requested_codec,
+                    slot.hw_requested,
+                    new_backend,
+                );
+            }
+        }
+
+        if let Some(frame) = frame_to_publish {
+            publish_frame(&shared, &wake_hwnd, clock.session_id, frame);
+        }
+
+        if let Some(err) = decode_err {
+            if let Some(failed) = active_slot.take() {
+                let ActiveSlot {
+                    session_id,
+                    stream_idx,
+                    path,
+                    codec,
+                    codecs,
+                    requested_codec,
+                    attempt_plan,
+                    attempt_idx,
+                    decoder,
+                    reported_backend,
+                    hw_requested,
+                    dxva_generation,
+                    ever_decoded,
+                    mut errors,
+                } = failed;
+                drop(decoder);
+                errors.push(format!("{}: {err}", reported_backend.badge_label()));
+
+                let next_attempt = attempt_idx.saturating_add(1);
+                if let Some((new_idx, new_decoder, first_frame)) = open_slot_from_attempt(
+                    mf_opt.as_ref(),
+                    &path,
+                    clock.stream_width,
+                    clock.stream_height,
+                    dxva_bundle.as_ref(),
+                    &attempt_plan,
+                    next_attempt,
+                    target_pos,
+                    &frame_seq,
+                    &shared,
+                    session_id,
+                    &mut errors,
+                ) {
+                    let (sw, sh) = new_decoder.src_size();
+                    let actual_backend = first_frame.backend;
+                    update_playing_status(
+                        &shared,
+                        &wake_hwnd,
+                        session_id,
+                        sw,
+                        sh,
+                        &codecs,
+                        codec,
+                        requested_codec,
+                        hw_requested,
+                        actual_backend,
+                    );
+                    publish_frame(&shared, &wake_hwnd, session_id, first_frame);
+                    active_slot = Some(ActiveSlot {
+                        session_id,
+                        stream_idx,
+                        path,
+                        codec,
+                        codecs,
+                        requested_codec,
+                        attempt_plan,
+                        attempt_idx: new_idx,
+                        decoder: new_decoder,
+                        reported_backend: actual_backend,
+                        hw_requested,
+                        dxva_generation,
+                        ever_decoded: true,
+                        errors,
+                    });
+                } else if is_session_active(&shared, session_id) {
+                    let combined = errors.join("；");
+                    failover_to_next_stream_or_unavailable(
+                        &shared,
+                        &wake_hwnd,
+                        &inflight_download,
+                        session_id,
+                        stream_idx,
+                        codec,
+                        &path,
+                        !ever_decoded,
+                        combined,
+                    );
+                }
+            }
+            drop(dxva_bundle);
+            continue;
+        }
+
+        drop(dxva_bundle);
+        if let Some(wait_dur) = wait_dur_opt {
+            if let Ok(guard) = shared.0.lock() {
+                let _ = shared.1.wait_timeout(guard, wait_dur);
             }
         }
     }
 
-    drop(active_reader);
-    unsafe {
-        CoUninitialize();
-    }
+    drop(active_slot);
+    drop(mf_opt);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn make_stream(
+        qn: u32,
+        height: u32,
+        codec: BiliVideoCodec,
+        bandwidth: u64,
+    ) -> BiliDashVideoStream {
+        let codecs = match codec {
+            BiliVideoCodec::Avc => "avc1.640028",
+            BiliVideoCodec::Hevc => "hev1.1.6.L120.90",
+            BiliVideoCodec::Av1 => "av01.0.08M.08",
+        };
+        BiliDashVideoStream {
+            qn,
+            quality_label: format!("{height}P"),
+            width: (height * 16) / 9,
+            height,
+            frame_rate: "30".to_string(),
+            bandwidth,
+            codec,
+            codec_id: codec.codecid(),
+            codecs: codecs.to_string(),
+            urls: vec![format!("https://example.invalid/{qn}_{}.m4s", codec.codecid())],
+        }
+    }
 
     #[test]
     fn video_sync_action_handles_seek_behind_ahead_and_in_sync() {
@@ -1390,21 +5005,375 @@ mod tests {
         assert_eq!(eng.status(), BiliVideoStatus::Idle);
 
         eng.inject_synthetic_frame_for_test(
-            DecodedVideoFrame {
-                width: 64,
-                height: 36,
-                pts_sec: 1.5,
-                frame_seq: 1,
-                bgra: Arc::new(vec![0xFF; 64 * 36 * 4]),
-            },
+            DecodedVideoFrame::from_bgra(64, 36, 1.5, 1, Arc::new(vec![0xFF; 64 * 36 * 4])),
             "avc1.640028",
         );
         assert!(eng.is_active());
         assert!(eng.latest_frame().is_some());
+        assert!(matches!(
+            eng.status(),
+            BiliVideoStatus::Playing {
+                width: 64,
+                height: 36,
+                codec: BiliVideoCodec::Avc,
+                backend: BiliDecodeBackend::MediaFoundationSoftware,
+                fallback_note: None,
+                ..
+            }
+        ));
 
         eng.stop();
         assert!(!eng.is_active());
         assert!(eng.latest_frame().is_none());
         assert_eq!(eng.status(), BiliVideoStatus::Idle);
+    }
+
+    #[test]
+    fn build_decode_attempt_plan_covers_all_codecs_and_capability_modes() {
+        for codec in [BiliVideoCodec::Avc, BiliVideoCodec::Hevc, BiliVideoCodec::Av1] {
+            let cap_hw_sw = CodecDecodeCapability {
+                mf_hardware: true,
+                mf_software: true,
+                ffmpeg_software: true,
+            };
+            let caps_hw_sw = VideoCodecCapabilities {
+                avc: cap_hw_sw,
+                hevc: cap_hw_sw,
+                av1: cap_hw_sw,
+                has_dxgi_manager: true,
+            };
+            assert_eq!(
+                build_decode_attempt_plan(codec, caps_hw_sw, true),
+                vec![
+                    BiliDecodeBackend::MediaFoundationHardware,
+                    BiliDecodeBackend::MediaFoundationSoftware,
+                    BiliDecodeBackend::FfmpegSoftware,
+                ]
+            );
+            // HW disabled by user preference
+            assert_eq!(
+                build_decode_attempt_plan(codec, caps_hw_sw, false),
+                vec![
+                    BiliDecodeBackend::MediaFoundationSoftware,
+                    BiliDecodeBackend::FfmpegSoftware,
+                ]
+            );
+            // No DXGI device manager attached -> skip HW even if mf_hardware is true
+            let mut no_dxgi = caps_hw_sw;
+            no_dxgi.has_dxgi_manager = false;
+            assert_eq!(
+                build_decode_attempt_plan(codec, no_dxgi, true),
+                vec![
+                    BiliDecodeBackend::MediaFoundationSoftware,
+                    BiliDecodeBackend::FfmpegSoftware,
+                ]
+            );
+            // SW-only (no HW, no ffmpeg)
+            let cap_sw = CodecDecodeCapability {
+                mf_hardware: false,
+                mf_software: true,
+                ffmpeg_software: false,
+            };
+            let caps_sw = VideoCodecCapabilities {
+                avc: cap_sw,
+                hevc: cap_sw,
+                av1: cap_sw,
+                has_dxgi_manager: true,
+            };
+            assert_eq!(
+                build_decode_attempt_plan(codec, caps_sw, true),
+                vec![BiliDecodeBackend::MediaFoundationSoftware]
+            );
+            // Neither MF HW nor MF SW + ffmpeg available -> still tries MF SW before ffmpeg
+            let cap_ff = CodecDecodeCapability {
+                mf_hardware: false,
+                mf_software: false,
+                ffmpeg_software: true,
+            };
+            let caps_ff = VideoCodecCapabilities {
+                avc: cap_ff,
+                hevc: cap_ff,
+                av1: cap_ff,
+                has_dxgi_manager: true,
+            };
+            assert_eq!(
+                build_decode_attempt_plan(codec, caps_ff, true),
+                vec![
+                    BiliDecodeBackend::MediaFoundationSoftware,
+                    BiliDecodeBackend::FfmpegSoftware,
+                ]
+            );
+            // Neither MF HW nor MF SW + no ffmpeg -> still tries MF SW as guaranteed attempt
+            let caps_none = VideoCodecCapabilities {
+                has_dxgi_manager: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                build_decode_attempt_plan(codec, caps_none, true),
+                vec![BiliDecodeBackend::MediaFoundationSoftware]
+            );
+        }
+    }
+
+    #[test]
+    fn plan_stream_order_ranks_auto_explicit_and_height_cap() {
+        let streams = vec![
+            make_stream(80, 1080, BiliVideoCodec::Avc, 3_000_000),  // 0
+            make_stream(80, 1080, BiliVideoCodec::Hevc, 2_200_000), // 1
+            make_stream(80, 1080, BiliVideoCodec::Av1, 1_800_000),  // 2
+            make_stream(64, 720, BiliVideoCodec::Avc, 1_500_000),   // 3
+            make_stream(120, 2160, BiliVideoCodec::Hevc, 8_000_000), // 4
+        ];
+
+        let all_hw = VideoCodecCapabilities {
+            avc: CodecDecodeCapability {
+                mf_hardware: true,
+                mf_software: true,
+                ffmpeg_software: false,
+            },
+            hevc: CodecDecodeCapability {
+                mf_hardware: true,
+                mf_software: false,
+                ffmpeg_software: false,
+            },
+            av1: CodecDecodeCapability {
+                mf_hardware: true,
+                mf_software: false,
+                ffmpeg_software: false,
+            },
+            has_dxgi_manager: true,
+        };
+        // Auto + HW: within cap (<=1080), HEVC > AV1 > AVC, then above cap (4K HEVC).
+        let auto_hw = plan_stream_order(&streams, BiliVideoCodecPref::Auto, 1080, all_hw, true);
+        assert_eq!(auto_hw, vec![1, 2, 0, 3, 4]);
+
+        // Auto + SW-only: AVC > HEVC > AV1, with undecodable AV1 below decodable AVC/HEVC.
+        let sw_caps = VideoCodecCapabilities {
+            avc: CodecDecodeCapability {
+                mf_hardware: false,
+                mf_software: true,
+                ffmpeg_software: false,
+            },
+            hevc: CodecDecodeCapability {
+                mf_hardware: false,
+                mf_software: true,
+                ffmpeg_software: false,
+            },
+            av1: CodecDecodeCapability::default(),
+            has_dxgi_manager: true,
+        };
+        let auto_sw = plan_stream_order(&streams, BiliVideoCodecPref::Auto, 1080, sw_caps, false);
+        assert_eq!(auto_sw, vec![0, 3, 1, 2, 4]);
+
+        // Explicit AV1 puts AV1 first, then remaining codecs by capability (AVC SW before HEVC SW).
+        let exp_av1 = plan_stream_order(&streams, BiliVideoCodecPref::Av1, 1080, sw_caps, true);
+        assert_eq!(exp_av1, vec![2, 0, 3, 1, 4]);
+
+        // Explicit HEVC puts 1080p HEVC before 4K HEVC (cap=1080), then remaining codecs.
+        let exp_hevc = plan_stream_order(&streams, BiliVideoCodecPref::Hevc, 1080, sw_caps, true);
+        assert_eq!(exp_hevc, vec![1, 4, 0, 3, 2]);
+
+        // Explicit AVC puts 1080p AVC, 720p AVC, then remaining codecs.
+        let exp_avc = plan_stream_order(&streams, BiliVideoCodecPref::Avc, 1080, all_hw, true);
+        assert_eq!(exp_avc[0..2], [0, 3]);
+        assert_eq!(exp_avc.len(), streams.len());
+
+        // Max height 720 selects 720p AVC before 1080p/2160p streams in Auto SW mode.
+        let cap_720 = plan_stream_order(&streams, BiliVideoCodecPref::Auto, 720, sw_caps, false);
+        assert_eq!(cap_720[0], 3);
+        assert_eq!(cap_720.len(), streams.len());
+    }
+
+    #[test]
+    fn cache_filename_distinguishes_av1_hevc_and_avc() {
+        let avc = cache_filename_for_stream("BV1xx411c7mD", 12345, 80, 1920, 1080, 7, "avc1.640028");
+        let hevc =
+            cache_filename_for_stream("BV1xx411c7mD", 12345, 80, 1920, 1080, 12, "hev1.1.6.L120.90");
+        let av1 =
+            cache_filename_for_stream("BV1xx411c7mD", 12345, 80, 1920, 1080, 13, "av01.0.08M.08");
+        assert_ne!(avc, hevc);
+        assert_ne!(avc, av1);
+        assert_ne!(hevc, av1);
+        assert!(avc.starts_with("bili_") && avc.ends_with(".mp4"));
+    }
+
+    fn assert_pixel_close(actual: &[u8], expected: [u8; 4], tol: u8) {
+        assert_eq!(actual.len(), 4);
+        assert_eq!(actual[3], 0xFF, "alpha must be opaque");
+        for i in 0..3 {
+            let diff = actual[i].abs_diff(expected[i]);
+            assert!(
+                diff <= tol,
+                "channel {i}: actual={} expected={} tol={tol}",
+                actual[i],
+                expected[i]
+            );
+        }
+    }
+
+    #[test]
+    fn yuv_converters_decode_white_black_green_neutral_and_downscale() {
+        // 4x2 BT.601 studio test cases:
+        // white=(235,128,128), black=(16,128,128), green=(145,54,34), neutral=(126,128,128)
+        let cases = [
+            ((235u8, 128u8, 128u8), [255u8, 255, 255, 255]),
+            ((16u8, 128u8, 128u8), [0u8, 0, 0, 255]),
+            ((145u8, 54u8, 34u8), [0u8, 255, 0, 255]),
+            ((126u8, 128u8, 128u8), [128u8, 128, 128, 255]),
+        ];
+
+        for ((y, u, v), expected_bgra) in cases {
+            // NV12 (4x2)
+            let nv_y = vec![y; 4 * 2];
+            let nv_uv = vec![u, v, u, v];
+            let mut dst = vec![0u8; 4 * 2 * 4];
+            assert!(convert_nv12_to_bgra(
+                &nv_y, &nv_uv, 4, 4, 4, 2, 4, 2, true, false, &mut dst
+            ));
+            for px in dst.chunks_exact(4) {
+                assert_pixel_close(px, expected_bgra, 2);
+            }
+            // NV12 downscale 4x2 -> 2x1
+            let mut small = vec![0u8; 2 * 4];
+            assert!(convert_nv12_to_bgra(
+                &nv_y, &nv_uv, 4, 4, 4, 2, 2, 1, true, false, &mut small
+            ));
+            for px in small.chunks_exact(4) {
+                assert_pixel_close(px, expected_bgra, 2);
+            }
+
+            // IYUV (4x2)
+            let iy_y = vec![y; 8];
+            let iy_u = vec![u; 2];
+            let iy_v = vec![v; 2];
+            dst.fill(0);
+            assert!(convert_iyuv_to_bgra(
+                &iy_y, &iy_u, &iy_v, 4, 2, 2, 4, 2, 4, 2, true, false, &mut dst
+            ));
+            for px in dst.chunks_exact(4) {
+                assert_pixel_close(px, expected_bgra, 2);
+            }
+
+            // YUY2 (4x2 -> 8 bytes/row)
+            let yuy2 = vec![y, u, y, v, y, u, y, v, y, u, y, v, y, u, y, v];
+            dst.fill(0);
+            assert!(convert_yuy2_to_bgra(
+                &yuy2, 8, 4, 2, 4, 2, true, false, &mut dst
+            ));
+            for px in dst.chunks_exact(4) {
+                assert_pixel_close(px, expected_bgra, 2);
+            }
+
+            // P010 (4x2 -> little-endian u16 with sample in upper 10 bits)
+            let y16 = (y as u16) << 8 | 0x0040;
+            let u16v = (u as u16) << 8;
+            let v16v = (v as u16) << 8;
+            let mut p010_y = Vec::with_capacity(4 * 2 * 2);
+            for _ in 0..8 {
+                p010_y.extend_from_slice(&y16.to_le_bytes());
+            }
+            let mut p010_uv = Vec::with_capacity(2 * 4);
+            for _ in 0..2 {
+                p010_uv.extend_from_slice(&u16v.to_le_bytes());
+                p010_uv.extend_from_slice(&v16v.to_le_bytes());
+            }
+            dst.fill(0);
+            assert!(convert_p010_to_bgra(
+                &p010_y, &p010_uv, 8, 8, 4, 2, 4, 2, true, false, &mut dst
+            ));
+            for px in dst.chunks_exact(4) {
+                assert_pixel_close(px, expected_bgra, 2);
+            }
+            // P010 downscale 4x2 -> 2x1
+            small.fill(0);
+            assert!(convert_p010_to_bgra(
+                &p010_y, &p010_uv, 8, 8, 4, 2, 2, 1, true, false, &mut small
+            ));
+            for px in small.chunks_exact(4) {
+                assert_pixel_close(px, expected_bgra, 2);
+            }
+        }
+
+        // Bounds check: short buffers return false without panicking.
+        let mut tiny = [0u8; 4];
+        assert!(!convert_nv12_to_bgra(
+            &[0u8; 2], &[0u8; 2], 4, 4, 4, 2, 1, 1, false, false, &mut tiny
+        ));
+        assert!(!convert_p010_to_bgra(
+            &[0u8; 4], &[0u8; 4], 8, 8, 4, 2, 1, 1, false, false, &mut tiny
+        ));
+    }
+
+    #[test]
+    fn probe_video_codec_capabilities_smoke_test() {
+        let caps_no_dxgi = probe_video_codec_capabilities(false);
+        assert!(!caps_no_dxgi.has_dxgi_manager);
+        assert!(!caps_no_dxgi.avc.mf_hardware);
+        assert!(!caps_no_dxgi.hevc.mf_hardware);
+        assert!(!caps_no_dxgi.av1.mf_hardware);
+        assert_eq!(caps_no_dxgi.for_codec(BiliVideoCodec::Avc), caps_no_dxgi.avc);
+        assert_eq!(caps_no_dxgi.for_codec(BiliVideoCodec::Hevc), caps_no_dxgi.hevc);
+        assert_eq!(caps_no_dxgi.for_codec(BiliVideoCodec::Av1), caps_no_dxgi.av1);
+
+        let caps_with_dxgi = probe_video_codec_capabilities(true);
+        assert!(caps_with_dxgi.has_dxgi_manager);
+    }
+
+    #[test]
+    fn describe_fallback_note_reports_hw_downgrade_and_codec_switch() {
+        assert_eq!(
+            describe_fallback_note(
+                BiliVideoCodec::Hevc,
+                BiliVideoCodec::Hevc,
+                true,
+                BiliDecodeBackend::MediaFoundationHardware
+            ),
+            None
+        );
+        assert_eq!(
+            describe_fallback_note(
+                BiliVideoCodec::Avc,
+                BiliVideoCodec::Avc,
+                false,
+                BiliDecodeBackend::MediaFoundationSoftware
+            ),
+            None
+        );
+        assert_eq!(
+            describe_fallback_note(
+                BiliVideoCodec::Avc,
+                BiliVideoCodec::Avc,
+                true,
+                BiliDecodeBackend::MediaFoundationSoftware
+            ),
+            Some("硬解不可用，已切换软解".to_string())
+        );
+        assert_eq!(
+            describe_fallback_note(
+                BiliVideoCodec::Av1,
+                BiliVideoCodec::Av1,
+                true,
+                BiliDecodeBackend::FfmpegSoftware
+            ),
+            Some("硬解与系统软解不可用，已切换 FFmpeg 软解".to_string())
+        );
+        assert_eq!(
+            describe_fallback_note(
+                BiliVideoCodec::Av1,
+                BiliVideoCodec::Avc,
+                true,
+                BiliDecodeBackend::MediaFoundationSoftware
+            ),
+            Some("AV1 缺少解码器，已回退 H.264 软解".to_string())
+        );
+        assert_eq!(
+            describe_fallback_note(
+                BiliVideoCodec::Av1,
+                BiliVideoCodec::Hevc,
+                true,
+                BiliDecodeBackend::MediaFoundationHardware
+            ),
+            Some("AV1 不可用，已切换 H.265 硬解".to_string())
+        );
     }
 }

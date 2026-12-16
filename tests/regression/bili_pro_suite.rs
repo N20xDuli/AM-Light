@@ -171,13 +171,7 @@ fn synth_studio_video_frame_16x9(w: u32, h: u32) -> DecodedVideoFrame {
             ]);
         }
     }
-    DecodedVideoFrame {
-        width: w,
-        height: h,
-        pts_sec: 42.5,
-        frame_seq: 1,
-        bgra: Arc::new(bgra),
-    }
+    DecodedVideoFrame::from_bgra(w, h, 42.5, 1, Arc::new(bgra))
 }
 
 fn sample_bili_danmaku() -> Vec<DanmakuItem> {
