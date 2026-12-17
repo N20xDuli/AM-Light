@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum BiliUiMode {
+    #[default]
+    Video,
+    Music,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum FpsCap {
     Hz60,
@@ -728,6 +735,8 @@ pub struct AppSettings {
     #[serde(default = "default_bili_video_max_height")]
     pub bili_video_max_height: u32,
     #[serde(default)]
+    pub bili_ui_mode: BiliUiMode,
+    #[serde(default)]
     pub spotify_token: String,
     #[serde(default)]
     pub spotify_user_id: String,
@@ -1142,6 +1151,7 @@ impl Default for AppSettings {
             liquid_glass_tint_rgb: None,
             liquid_glass_tint_alpha: default_liquid_glass_tint_alpha(),
             playback_volume: default_playback_volume(),
+            bili_ui_mode: BiliUiMode::Video,
             hidden_sidebar_keys: Vec::new(),
             auto_check_updates: true,
             auto_download_silent_install: false,

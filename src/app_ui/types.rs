@@ -816,6 +816,36 @@ pub enum AsyncMsg {
         bvid: String,
         favored: bool,
     },
+    BiliVideoPageInfoLoaded {
+        epoch: u64,
+        bvid: String,
+        res: Result<crate::bilibili_api::BiliVideoPageInfo, String>,
+    },
+    BiliVideoCommentsLoaded {
+        epoch: u64,
+        sort: crate::comments::CommentSortTab,
+        res: crate::comments::CommentsPageResult,
+    },
+    BiliVideoLikeResult {
+        bvid: String,
+        liked: bool,
+        err: Option<String>,
+    },
+    BiliVideoCoinResult {
+        bvid: String,
+        coined: bool,
+        err: Option<String>,
+    },
+    BiliUpFollowResult {
+        mid: u64,
+        followed: bool,
+        err: Option<String>,
+    },
+    BiliDanmakuSent {
+        cid: u64,
+        item: Option<crate::bili_danmaku::DanmakuItem>,
+        err: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1490,6 +1520,16 @@ pub enum UiAction {
     SetBiliVideoCodecPref(crate::bilibili_api::BiliVideoCodecPref),
     SetBiliVideoMaxHeight(u32),
     ToggleBiliVideoFavorite,
+    ToggleBiliVideoDesc,
+    ToggleBiliVideoCollectionExpand,
+    ToggleBiliVideoLike,
+    ToggleBiliVideoDislike,
+    CoinBiliVideo,
+    ShareBiliVideo,
+    ToggleBiliFollowUp,
+    ToggleBiliVideoCommentSort,
+    FocusBiliDanmakuInput,
+    SubmitBiliDanmaku,
     SelectBiliHomeTab(BiliHomeTab),
     RefreshBiliHomeFeed,
     LoadMoreBiliHomeFeed,
@@ -1499,6 +1539,11 @@ pub enum UiAction {
         track: AgentTrackInput,
         open_stage: bool,
     },
+    PlayBiliVideoQueue {
+        tracks: Vec<AgentTrackInput>,
+        index: usize,
+    },
+    ToggleBiliUiMode,
     AddBiliToView(String),
     SelectBiliMessageTab(crate::bilibili_api::BiliMessageTab),
     RefreshBiliMessages,

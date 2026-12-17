@@ -70,6 +70,22 @@ impl AppUi {
             return;
         }
         if self.bili_video_stage.open {
+            if !self.is_window_fullscreen {
+                let (mx, my) = self.mouse_pos;
+                if self.bili_video_stage.right_scroll_rect.w > 0.0
+                    && self.bili_video_stage.right_scroll_rect.contains(mx, my)
+                {
+                    self.bili_video_stage.right_scroll_y =
+                        (self.bili_video_stage.right_scroll_y - px)
+                            .clamp(0.0, self.bili_video_stage.right_max_scroll_y.max(0.0));
+                } else if self.bili_video_stage.left_scroll_rect.w > 0.0
+                    && self.bili_video_stage.left_scroll_rect.contains(mx, my)
+                {
+                    self.bili_video_stage.left_scroll_y =
+                        (self.bili_video_stage.left_scroll_y - px)
+                            .clamp(0.0, self.bili_video_stage.left_max_scroll_y.max(0.0));
+                }
+            }
             return;
         }
         if self.show_lyrics_overlay {
@@ -538,6 +554,25 @@ impl AppUi {
             }
             return false;
         }
+        if self.bili_video_stage.open && self.bili_video_stage.danmaku_focused {
+            if ch == '\u{1b}' {
+                self.bili_video_stage.danmaku_focused = false;
+                return true;
+            }
+            if ch == '\r' || ch == '\n' {
+                self.execute_action(UiAction::SubmitBiliDanmaku);
+                return true;
+            }
+            if ch == '\u{08}' {
+                self.bili_video_stage.danmaku_input.pop();
+                return true;
+            }
+            if !ch.is_control() && self.bili_video_stage.danmaku_input.len() < 120 {
+                self.bili_video_stage.danmaku_input.push(ch);
+                return true;
+            }
+            return false;
+        }
         if !self.search_focused {
             // Global shortcuts when not typing in search box
             match ch {
@@ -681,6 +716,14 @@ impl AppUi {
         let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
         if clean.is_empty() {
             return false;
+        }
+        if self.bili_video_stage.open && self.bili_video_stage.danmaku_focused {
+            let trimmed = clean.trim();
+            if !trimmed.is_empty() && self.bili_video_stage.danmaku_input.len() + trimmed.len() <= 120
+            {
+                self.bili_video_stage.danmaku_input.push_str(trimmed);
+            }
+            return true;
         }
         if self.route == PageRoute::LocalMusic && self.local_filter_focused {
             let trimmed = clean.trim();
@@ -1082,6 +1125,7 @@ impl AppUi {
         let was_nas = self.nas_editor.focused_field;
         let was_local_filter = self.local_filter_focused;
         let was_cs_url = self.custom_source_ui.url_focused;
+        let was_dm = self.bili_video_stage.danmaku_focused;
         let in_search = self.search_box_rect.contains(x, y);
         let in_search_clear = in_search
             && !self.search_query.is_empty()
@@ -1093,6 +1137,10 @@ impl AppUi {
             self.route == PageRoute::LocalMusic && self.local_filter_rect.contains(x, y);
         self.custom_source_ui.url_focused = self.custom_source_ui.url_box_rect.w > 10.0
             && self.custom_source_ui.url_box_rect.contains(x, y);
+        self.bili_video_stage.danmaku_focused = self.bili_video_stage.open
+            && !self.is_window_fullscreen
+            && self.bili_video_stage.danmaku_input_rect.w > 10.0
+            && self.bili_video_stage.danmaku_input_rect.contains(x, y);
         if self.route == PageRoute::Settings && self.nas_editor.open {
             self.nas_editor.focused_field = self
                 .nas_editor
@@ -1128,6 +1176,7 @@ impl AppUi {
             || was_nas != self.nas_editor.focused_field
             || was_local_filter != self.local_filter_focused
             || was_cs_url != self.custom_source_ui.url_focused
+            || was_dm != self.bili_video_stage.danmaku_focused
     }
 
     pub fn on_mouse_up(&mut self, x: f32, y: f32) -> bool {
@@ -1801,6 +1850,10 @@ impl AppUi {
         }
         if self.has_nas_editor_focus() {
             self.blur_nas_editor();
+            return true;
+        }
+        if self.bili_video_stage.open && self.bili_video_stage.danmaku_focused {
+            self.bili_video_stage.danmaku_focused = false;
             return true;
         }
         if self.is_window_fullscreen {

@@ -647,7 +647,7 @@ impl AppUi {
                 self.failed_art.clear();
                 let cur = self.route.clone();
                 match cur {
-                    PageRoute::Home if self.settings.playback_backend == PlaybackBackend::Bilibili => {
+                    PageRoute::Home if self.is_bili_video_mode() => {
                         let tab = self.bili_home.active_tab;
                         self.bili_home.partition_cache.remove(&tab.cache_key());
                         self.fetch_bili_home_tab(tab, false);
@@ -4241,6 +4241,276 @@ impl AppUi {
                 if open_stage {
                     self.open_bili_video_stage();
                 }
+            }
+            UiAction::PlayBiliVideoQueue { tracks, index } => {
+                if let Some(track) = tracks.get(index).or_else(|| tracks.first()).cloned() {
+                    let clamped_idx = index.min(tracks.len().saturating_sub(1));
+                    self.smtc.title = track.name.clone();
+                    self.smtc.artist = track.artist_name.clone();
+                    self.smtc.album = track.album_name.clone();
+                    self.smtc.adam_id = Some(track.id.clone());
+                    self.smtc.artwork_url = track.artwork_url.clone();
+                    self.smtc.duration_sec = track.duration_sec;
+                    self.smtc.position_sec = 0.0;
+                    self.smtc.backend_mode = "bilibili".to_string();
+                    self.playing_backend = Some(PlaybackBackend::Bilibili);
+                    self.play_tracks_async(tracks, clamped_idx);
+                    if self.is_bili_video_mode() {
+                        self.open_bili_video_stage();
+                    }
+                }
+            }
+            UiAction::ToggleBiliUiMode => {
+                let next_mode = match self.settings.bili_ui_mode {
+                    BiliUiMode::Video => BiliUiMode::Music,
+                    BiliUiMode::Music => BiliUiMode::Video,
+                };
+                self.settings.bili_ui_mode = next_mode;
+                self.scroll_y = 0.0;
+                self.scroll_target_y = 0.0;
+                self.scroll_vel_y = 0.0;
+                if next_mode == BiliUiMode::Music {
+                    if self.bili_video_stage.open {
+                        self.close_bili_video_stage();
+                    }
+                    if matches!(
+                        self.route,
+                        PageRoute::BiliDynamic | PageRoute::BiliMessages | PageRoute::BiliFavorites
+                    ) {
+                        self.navigate_to(PageRoute::Home);
+                    } else if self.route == PageRoute::Home
+                        && self.home_sections.is_empty()
+                        && self.home_albums.is_empty()
+                        && self.home_playlists.is_empty()
+                    {
+                        self.fetch_home_charts();
+                    }
+                    self.set_banner("已切换至纯音乐播放器模式".to_string(), false);
+                } else {
+                    if self.route == PageRoute::Home && self.bili_home.feed_items.is_empty() {
+                        let tab = self.bili_home.active_tab;
+                        self.fetch_bili_home_tab(tab, false);
+                    }
+                    self.set_banner("已切换至 B 站视频模式".to_string(), false);
+                }
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleBiliVideoDesc => {
+                self.bili_video_stage.desc_expanded = !self.bili_video_stage.desc_expanded;
+            }
+            UiAction::ToggleBiliVideoCollectionExpand => {
+                self.bili_video_stage.collection_expanded =
+                    !self.bili_video_stage.collection_expanded;
+            }
+            UiAction::ToggleBiliVideoDislike => {
+                let next = !self.bili_video_stage.disliked;
+                self.bili_video_stage.disliked = next;
+                if next {
+                    self.bili_video_stage.liked = false;
+                }
+            }
+            UiAction::ToggleBiliVideoLike => {
+                let bvid = self.bili_video_stage.active_bvid.clone();
+                if bvid.is_empty() || self.bili_video_stage.like_busy {
+                    return;
+                }
+                let next_like = !self.bili_video_stage.liked;
+                if self.wake_hwnd == 0 {
+                    self.bili_video_stage.liked = next_like;
+                    if next_like {
+                        self.bili_video_stage.disliked = false;
+                    }
+                    if let Some(ref mut info) = self.bili_video_stage.page_info {
+                        if next_like {
+                            info.like = info.like.saturating_add(1);
+                        } else {
+                            info.like = info.like.saturating_sub(1);
+                        }
+                    }
+                    return;
+                }
+                let Some(ck) = non_empty_opt(&self.settings.bili_cookie) else {
+                    self.set_banner("请先在设置中登录 B 站账号后再点赞".to_string(), true);
+                    return;
+                };
+                self.bili_video_stage.like_busy = true;
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = bilibili_api::like_video(&bvid, next_like, &ck).await;
+                    let _ = tx.send(AsyncMsg::BiliVideoLikeResult {
+                        bvid,
+                        liked: next_like,
+                        err: res.err(),
+                    });
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::CoinBiliVideo => {
+                let bvid = self.bili_video_stage.active_bvid.clone();
+                if bvid.is_empty() || self.bili_video_stage.coin_busy || self.bili_video_stage.coined
+                {
+                    return;
+                }
+                if self.wake_hwnd == 0 {
+                    self.bili_video_stage.coined = true;
+                    if let Some(ref mut info) = self.bili_video_stage.page_info {
+                        info.coin = info.coin.saturating_add(1);
+                    }
+                    return;
+                }
+                let Some(ck) = non_empty_opt(&self.settings.bili_cookie) else {
+                    self.set_banner("请先在设置中登录 B 站账号后再投币".to_string(), true);
+                    return;
+                };
+                self.bili_video_stage.coin_busy = true;
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = bilibili_api::coin_video(&bvid, 1, &ck).await;
+                    let _ = tx.send(AsyncMsg::BiliVideoCoinResult {
+                        bvid,
+                        coined: res.is_ok(),
+                        err: res.err(),
+                    });
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::ShareBiliVideo => {
+                let url = if !self.bili_video_stage.active_bvid.trim().is_empty() {
+                    format!(
+                        "https://www.bilibili.com/video/{}",
+                        self.bili_video_stage.active_bvid.trim()
+                    )
+                } else {
+                    self.smtc.title.clone()
+                };
+                if !url.is_empty() {
+                    if self.wake_hwnd != 0 {
+                        let _ = write_clipboard_unicode_text(&url);
+                    }
+                    if let Some(ref mut info) = self.bili_video_stage.page_info {
+                        info.share = info.share.saturating_add(1);
+                    }
+                    self.set_banner(format!("已复制分享链接: {url}"), false);
+                }
+            }
+            UiAction::ToggleBiliFollowUp => {
+                let Some(mid) = self
+                    .bili_video_stage
+                    .page_info
+                    .as_ref()
+                    .map(|p| p.owner_mid)
+                    .filter(|&m| m > 0)
+                else {
+                    return;
+                };
+                if self.bili_video_stage.follow_busy {
+                    return;
+                }
+                let next_follow = !self.bili_video_stage.followed_up;
+                if self.wake_hwnd == 0 {
+                    self.bili_video_stage.followed_up = next_follow;
+                    if let Some(ref mut info) = self.bili_video_stage.page_info {
+                        info.is_following = next_follow;
+                    }
+                    return;
+                }
+                let Some(ck) = non_empty_opt(&self.settings.bili_cookie) else {
+                    self.set_banner("请先在设置中登录 B 站账号后再关注 UP 主".to_string(), true);
+                    return;
+                };
+                self.bili_video_stage.follow_busy = true;
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let res = bilibili_api::modify_up_relation(mid, next_follow, &ck).await;
+                    let _ = tx.send(AsyncMsg::BiliUpFollowResult {
+                        mid,
+                        followed: next_follow,
+                        err: res.err(),
+                    });
+                    Self::post_ui_wake(hwnd);
+                });
+            }
+            UiAction::ToggleBiliVideoCommentSort => {
+                let next = self.bili_video_stage.comments_sort.other();
+                self.bili_video_stage.comments_sort = next;
+                let track_id = self.bili_video_stage.active_track_id.clone();
+                if !track_id.is_empty() {
+                    self.dispatch_bili_video_comments(track_id, next);
+                }
+            }
+            UiAction::FocusBiliDanmakuInput => {
+                self.search_focused = false;
+                self.search_sel_anchor = None;
+                self.bili_video_stage.danmaku_focused = true;
+            }
+            UiAction::SubmitBiliDanmaku => {
+                let msg = self.bili_video_stage.danmaku_input.trim().to_string();
+                if msg.is_empty() || self.bili_video_stage.danmaku_sending {
+                    return;
+                }
+                let cid = self.bili_video_stage.active_cid;
+                let aid = self
+                    .bili_video_stage
+                    .page_info
+                    .as_ref()
+                    .map(|p| p.aid)
+                    .unwrap_or(0);
+                let pos_sec = self.smtc.position_sec.max(0.0);
+                let now_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let dm_item = crate::bili_danmaku::DanmakuItem {
+                    time_sec: pos_sec,
+                    mode: crate::bili_danmaku::DanmakuMode::Scroll,
+                    font_size: 25.0,
+                    color_rgb: 0xFFFFFF,
+                    timestamp: now_ts,
+                    text: msg.clone(),
+                };
+                if self.wake_hwnd == 0 {
+                    self.bili_video_stage.danmaku_items.push(dm_item);
+                    self.bili_video_stage.danmaku_enabled = true;
+                    self.bili_video_stage.danmaku_input.clear();
+                    self.bili_video_stage.danmaku_focused = false;
+                    return;
+                }
+                let Some(ck) = non_empty_opt(&self.settings.bili_cookie) else {
+                    self.set_banner("请先在设置中登录 B 站账号后再发弹幕".to_string(), true);
+                    return;
+                };
+                if cid == 0 {
+                    self.set_banner("视频尚未就绪，暂时无法发送弹幕".to_string(), true);
+                    return;
+                }
+                self.bili_video_stage.danmaku_sending = true;
+                let progress_ms = (pos_sec * 1000.0).round() as u64;
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    match bilibili_api::post_bili_danmaku(aid, cid, &msg, progress_ms, &ck).await {
+                        Ok(()) => {
+                            let _ = tx.send(AsyncMsg::BiliDanmakuSent {
+                                cid,
+                                item: Some(dm_item),
+                                err: None,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AsyncMsg::BiliDanmakuSent {
+                                cid,
+                                item: None,
+                                err: Some(e),
+                            });
+                        }
+                    }
+                    Self::post_ui_wake(hwnd);
+                });
             }
             UiAction::AddBiliToView(bvid) => {
                 let Some(ck) = non_empty_opt(&self.settings.bili_cookie) else {

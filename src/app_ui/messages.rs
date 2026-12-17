@@ -1594,6 +1594,7 @@ impl AppUi {
                                 if is_current {
                                     let had_tracks = !data.tracks.is_empty();
                                     self.detail_loading = false;
+                                    self.detail_error = None;
                                     self.apply_detail_extra_meta(extra_meta);
                                     self.apply_loaded_container_detail(data);
                                     let has_tracks_now = had_tracks
@@ -1615,6 +1616,7 @@ impl AppUi {
                         Err(e) => {
                             if is_current {
                                 self.detail_loading = false;
+                                self.detail_error = Some(e.clone());
                                 self.detail_load_fx
                                     .on_loading_finished(false, self.settings.reduce_motion);
                                 if self.detail_data.is_none() {
@@ -3136,6 +3138,115 @@ impl AppUi {
                     if self.bili_video_stage.active_bvid == bvid {
                         self.bili_video_stage.is_favored = favored;
                         self.bili_video_stage.fav_busy = false;
+                    }
+                }
+                AsyncMsg::BiliVideoPageInfoLoaded { epoch, bvid, res } => {
+                    if self.bili_video_stage.open
+                        && epoch == self.bili_video_stage.resolve_epoch
+                        && (self.bili_video_stage.active_bvid.is_empty()
+                            || self.bili_video_stage.active_bvid == bvid)
+                    {
+                        self.bili_video_stage.page_info_loading = false;
+                        match res {
+                            Ok(info) => {
+                                self.bili_video_stage.followed_up = info.is_following;
+                                self.bili_video_stage.liked = info.is_liked;
+                                self.bili_video_stage.coined = info.is_coined;
+                                if info.is_favored {
+                                    self.bili_video_stage.is_favored = true;
+                                }
+                                self.bili_video_stage.page_info = Some(info);
+                                self.bili_video_stage.page_info_error = None;
+                            }
+                            Err(err) => {
+                                self.bili_video_stage.page_info_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::BiliVideoCommentsLoaded { epoch, sort, res } => {
+                    if self.bili_video_stage.open
+                        && epoch == self.bili_video_stage.comments_epoch
+                        && sort == self.bili_video_stage.comments_sort
+                    {
+                        self.bili_video_stage.comments_loading = false;
+                        self.bili_video_stage.comments_total = res
+                            .tab_total(sort)
+                            .or(res.hot_total)
+                            .or(res.latest_total);
+                        self.bili_video_stage.comments = res.items;
+                        self.bili_video_stage.comments_error = res.error;
+                    }
+                }
+                AsyncMsg::BiliVideoLikeResult { bvid, liked, err } => {
+                    self.bili_video_stage.like_busy = false;
+                    if let Some(e) = err {
+                        self.set_banner(e, true);
+                    } else if self.bili_video_stage.active_bvid == bvid {
+                        let prev = self.bili_video_stage.liked;
+                        self.bili_video_stage.liked = liked;
+                        if liked {
+                            self.bili_video_stage.disliked = false;
+                        }
+                        if prev != liked {
+                            if let Some(ref mut info) = self.bili_video_stage.page_info {
+                                if liked {
+                                    info.like = info.like.saturating_add(1);
+                                } else {
+                                    info.like = info.like.saturating_sub(1);
+                                }
+                            }
+                        }
+                        self.set_banner(
+                            if liked { "已点赞" } else { "已取消点赞" }.to_string(),
+                            false,
+                        );
+                    }
+                }
+                AsyncMsg::BiliVideoCoinResult { bvid, coined, err } => {
+                    self.bili_video_stage.coin_busy = false;
+                    if let Some(e) = err {
+                        self.set_banner(e, true);
+                    } else if self.bili_video_stage.active_bvid == bvid {
+                        if coined && !self.bili_video_stage.coined {
+                            if let Some(ref mut info) = self.bili_video_stage.page_info {
+                                info.coin = info.coin.saturating_add(1);
+                            }
+                        }
+                        self.bili_video_stage.coined = coined;
+                        self.set_banner("已投币支持".to_string(), false);
+                    }
+                }
+                AsyncMsg::BiliUpFollowResult { mid, followed, err } => {
+                    self.bili_video_stage.follow_busy = false;
+                    if let Some(e) = err {
+                        self.set_banner(e, true);
+                    } else {
+                        if let Some(ref mut info) = self.bili_video_stage.page_info {
+                            if info.owner_mid == mid {
+                                self.bili_video_stage.followed_up = followed;
+                                info.is_following = followed;
+                            }
+                        }
+                        self.set_banner(
+                            if followed { "已关注 UP 主" } else { "已取消关注" }.to_string(),
+                            false,
+                        );
+                    }
+                }
+                AsyncMsg::BiliDanmakuSent { cid, item, err } => {
+                    self.bili_video_stage.danmaku_sending = false;
+                    if let Some(e) = err {
+                        self.set_banner(e, true);
+                    } else {
+                        if let Some(dm) = item {
+                            if self.bili_video_stage.active_cid == cid {
+                                self.bili_video_stage.danmaku_items.push(dm);
+                                self.bili_video_stage.danmaku_enabled = true;
+                                self.bili_video_stage.danmaku_input.clear();
+                            }
+                        }
+                        self.set_banner("弹幕发送成功".to_string(), false);
                     }
                 }
             }

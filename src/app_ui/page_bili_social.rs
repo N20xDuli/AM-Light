@@ -3,7 +3,7 @@
 //! Reuses palette tokens, avatar/pill helpers, and 16:9 video card rendering from `page_bili_home`.
 
 use super::page_bili_home::{
-    bili_border, bili_grid_columns, bili_item_from_track, bili_pill_bg, bili_pill_hover,
+    bili_border, bili_grid_columns, bili_pill_bg, bili_pill_hover,
     bili_pink_text, bili_surface, bili_text_muted, bili_text_primary, bili_text_secondary,
     format_bili_count, format_bili_duration, format_bili_pubdate, format_unread_badge, BILI_PINK,
 };
@@ -126,7 +126,7 @@ fn dynamic_card_height(item: &BiliDynamicItem, inner_w: f32) -> f32 {
 
 impl AppUi {
     #[inline]
-    fn bili_is_logged_in(&self) -> bool {
+    pub(in crate::app_ui) fn bili_is_logged_in(&self) -> bool {
         self.bili_account.logged_in || !self.settings.bili_cookie.trim().is_empty()
     }
 
@@ -1069,20 +1069,7 @@ impl AppUi {
         w: f32,
         tracks: &[AgentTrackInput],
     ) -> f32 {
-        let cols = bili_grid_columns(w);
-        let gap_x = 16.0;
-        let gap_y = 20.0;
-        let col_w = ((w - gap_x * (cols - 1) as f32) / cols as f32).max(140.0);
-        let card_h = (col_w * 9.0 / 16.0).round() + 68.0;
-        for (i, track) in tracks.iter().enumerate() {
-            let row = i / cols;
-            let col = i % cols;
-            let cx = x0 + col as f32 * (col_w + gap_x);
-            let cy = y + row as f32 * (card_h + gap_y);
-            let item = bili_item_from_track(track);
-            self.draw_bili_video_card(r, RectF::new(cx, cy, col_w, card_h), &item, None, "bfav");
-        }
-        y + tracks.len().div_ceil(cols) as f32 * (card_h + gap_y)
+        self.draw_bili_video_track_grid(r, x0, y, w, tracks, "bfav")
     }
 
     /// Renders the native Bilibili Favorites (`我的收藏`) page.

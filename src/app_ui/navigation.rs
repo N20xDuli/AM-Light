@@ -1468,6 +1468,7 @@ impl AppUi {
         let expected_id = id.clone();
         let backend = self.settings.playback_backend;
         self.playlist_diff_anim = None;
+        self.detail_error = None;
         if self
             .detail_data
             .as_ref()

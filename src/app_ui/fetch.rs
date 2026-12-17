@@ -3101,8 +3101,8 @@ impl AppUi {
                 BiliHomeTab::Ranking(rid) => {
                     bilibili_api::fetch_ranking_videos(rid, ck.as_deref()).await
                 }
-                BiliHomeTab::Partition { rid, .. } => {
-                    bilibili_api::fetch_region_videos(rid, 24, ck.as_deref()).await
+                BiliHomeTab::Partition { rid, label } => {
+                    bilibili_api::fetch_region_videos_with_label(rid, label, 24, ck.as_deref()).await
                 }
             };
             let _ = tx.send(AsyncMsg::BiliHomeFeedLoaded {

@@ -10,7 +10,8 @@
 use am_light_lib::am_agent::AgentTrackInput;
 use am_light_lib::app_ui::{
     bili_header_visible_labels, bili_home_channel_labels, bili_sidebar_visible_labels, AppSettings,
-    AppThemeMode, AppUi, BiliHomeTab, PageRoute, UiAction,
+    AppThemeMode, AppUi, BiliHomeTab, BiliUiMode, ContainerDetailData, MediaCardItem, PageRoute,
+    UiAction,
 };
 use am_light_lib::backends::PlaybackBackend;
 use am_light_lib::bili_danmaku::{parse_danmaku_xml, DanmakuItem};
@@ -21,8 +22,9 @@ use am_light_lib::bili_video::{
 use am_light_lib::bilibili_api::{
     BiliAccountInfo, BiliCard, BiliDynamicFilter, BiliDynamicItem, BiliDynamicUp,
     BiliFeedVideoItem, BiliMessageItem, BiliMessageTab, BiliMessageUnread, BiliVideoCodec,
-    BiliVideoCodecPref,
+    BiliVideoCodecPref, BiliVideoEpisode, BiliVideoPageInfo,
 };
+use am_light_lib::comments::{CommentSortTab, SongCommentItem};
 use am_light_lib::d2d_renderer::{D2DRenderer, DecodedArtworkCpu};
 use am_light_lib::smtc::SmtcState;
 use am_light_lib::theme::Color;
@@ -252,6 +254,7 @@ fn bili_overhaul_labels_exclude_forbidden_and_settings_compat() {
     assert!(legacy.bili_video_hw_accel);
     assert_eq!(legacy.bili_video_codec_pref, BiliVideoCodecPref::Auto);
     assert_eq!(legacy.bili_video_max_height, 1080);
+    assert_eq!(legacy.bili_ui_mode, BiliUiMode::Video);
 
     // Probe real Media Foundation capabilities without panicking
     let caps_sw = probe_video_codec_capabilities(false);
@@ -381,7 +384,15 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
         ui.bili_home.hot_search_hint = "搜索：AV1 硬件解码与回退".to_string();
         ui.bili_home.has_more = true;
         ui.sidebar_playlists = vec![
-            am_light_lib::app_ui::MediaCardItem {
+            MediaCardItem {
+                id: "toview".to_string(),
+                kind: "bili-toview".to_string(),
+                title: "稍后再看".to_string(),
+                subtitle: "内置列表".to_string(),
+                artwork_url: Some(cover_urls[2].to_string()),
+                ..Default::default()
+            },
+            MediaCardItem {
                 id: "fav1".to_string(),
                 kind: "bili-fav".to_string(),
                 title: "默认收藏夹".to_string(),
@@ -389,7 +400,7 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
                 artwork_url: Some(cover_urls[0].to_string()),
                 ..Default::default()
             },
-            am_light_lib::app_ui::MediaCardItem {
+            MediaCardItem {
                 id: "fav2".to_string(),
                 kind: "bili-fav".to_string(),
                 title: "无损现场与器乐".to_string(),
@@ -398,6 +409,24 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
                 ..Default::default()
             },
         ];
+
+        // Verify sidebar edit toggle and Video <-> Pure Music mode switch pill behavior
+        assert_eq!(ui.settings.bili_ui_mode, BiliUiMode::Video);
+        assert!(ui.is_bili_video_mode());
+        ui.execute_action(UiAction::ToggleSidebarEdit);
+        assert!(ui.sidebar_edit_mode);
+        ui.execute_action(UiAction::ToggleSidebarEdit);
+        assert!(!ui.sidebar_edit_mode);
+        ui.execute_action(UiAction::ToggleBiliUiMode);
+        assert_eq!(ui.settings.bili_ui_mode, BiliUiMode::Music);
+        assert!(!ui.is_bili_video_mode());
+        for _ in 0..2 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        ui.execute_action(UiAction::ToggleBiliUiMode);
+        assert_eq!(ui.settings.bili_ui_mode, BiliUiMode::Video);
+        assert!(ui.is_bili_video_mode());
+        ui.execute_action(UiAction::DismissBanner);
 
         // 1. Light mode Bilibili Home + Sidebar
         for _ in 0..4 {
@@ -576,7 +605,7 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
         renderer.save_backbuffer_to_png(&p6).expect("save p6");
         assert!(p6.metadata().unwrap().len() > 20_000);
 
-        // 7. Video Stage with AV1 software fallback badge, codec/quality pills, and favorite toggle
+        // 7. Two-column windowed HD Video Stage with UP card, Danmaku input, collection & inline comments
         ui.settings.theme_mode = AppThemeMode::Dark;
         ui.settings.bili_video_codec_pref = BiliVideoCodecPref::Av1;
         ui.settings.bili_video_max_height = 1080;
@@ -597,6 +626,8 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
         assert!(ui.bili_video_stage.open);
         ui.execute_action(UiAction::SeekRatio(38.0 / items[2].duration_sec));
         ui.smtc.position_sec = 38.0;
+        ui.bili_video_stage.active_bvid = items[2].bvid.clone();
+        ui.bili_video_stage.active_cid = items[2].cid.unwrap_or(10002);
         ui.bili_video_stage.available_heights = vec![2160, 1080, 720, 480];
         ui.bili_video_stage.danmaku_items = sample_danmaku();
         ui.bili_video_stage.danmaku_enabled = true;
@@ -604,6 +635,83 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
         ui.bili_video_stage.is_favored = true;
         ui.bili_video_stage.open_t = 1.0;
         ui.bili_video_stage.hud_alpha = 1.0;
+        ui.bili_video_stage.page_info = Some(BiliVideoPageInfo {
+            bvid: items[2].bvid.clone(),
+            aid: 900_002,
+            cid: items[2].cid.unwrap_or(10002),
+            title: items[2].title.clone(),
+            desc: "深度解析 AV1 / H.265 / H.264 在 Windows Media Foundation 与 Direct2D 下的流式传输、硬解优先及自动软解回退策略。".to_string(),
+            pubdate: items[2].pubdate,
+            tname: "科技".to_string(),
+            copyright: 1,
+            pic: items[2].cover_url.clone(),
+            owner_mid: items[2].author_mid,
+            owner_name: items[2].author.clone(),
+            owner_face: items[2].author_face.clone(),
+            owner_fans: Some(55_350),
+            is_following: false,
+            view: items[2].play_count as u64,
+            danmaku: items[2].danmaku_count as u64,
+            like: 12_400,
+            coin: 3_120,
+            favorite: 6_600,
+            share: 890,
+            reply: 418,
+            is_liked: false,
+            is_coined: false,
+            is_favored: true,
+            collection_title: Some("编解码与渲染".to_string()),
+            collection_episodes: vec![
+                BiliVideoEpisode {
+                    bvid: items[0].bvid.clone(),
+                    cid: items[0].cid.unwrap_or(10000),
+                    title: "P1 原生 Direct2D 无 WebView 架构".to_string(),
+                    duration_sec: items[0].duration_sec,
+                    cover_url: items[0].cover_url.clone(),
+                    track_input: items[0].track_input.clone(),
+                },
+                BiliVideoEpisode {
+                    bvid: items[2].bvid.clone(),
+                    cid: items[2].cid.unwrap_or(10002),
+                    title: "P2 AV1/HEVC/H264 流式代理与软解回退".to_string(),
+                    duration_sec: items[2].duration_sec,
+                    cover_url: items[2].cover_url.clone(),
+                    track_input: items[2].track_input.clone(),
+                },
+                BiliVideoEpisode {
+                    bvid: items[6].bvid.clone(),
+                    cid: items[6].cid.unwrap_or(10006),
+                    title: "P3 HTTP Range 并发预取与帧同步".to_string(),
+                    duration_sec: items[6].duration_sec,
+                    cover_url: items[6].cover_url.clone(),
+                    track_input: items[6].track_input.clone(),
+                },
+            ],
+            related_videos: items.iter().skip(3).take(5).cloned().collect(),
+        });
+        ui.bili_video_stage.comments_loading = false;
+        ui.bili_video_stage.comments_total = Some(418);
+        ui.bili_video_stage.comments_sort = CommentSortTab::Hot;
+        ui.bili_video_stage.comments = vec![
+            SongCommentItem {
+                id: "c1".to_string(),
+                user_name: "声画同步观察员".to_string(),
+                avatar_url: cover_urls[4].to_string(),
+                content: "流式 Proxy 秒开体验比整包下载快太多了，而且硬解失败还能稳稳切回软解。".to_string(),
+                time_text: "2026/12/17".to_string(),
+                ip_location: "来自上海".to_string(),
+                liked_count: 156,
+            },
+            SongCommentItem {
+                id: "c2".to_string(),
+                user_name: "Direct2D爱好者".to_string(),
+                avatar_url: cover_urls[5].to_string(),
+                content: "双栏布局右边没有推广卡片看起来舒服多了，合集选集也很清楚。".to_string(),
+                time_text: "2026/12/16".to_string(),
+                ip_location: "来自北京".to_string(),
+                liked_count: 89,
+            },
+        ];
         let mut av1_frame = synth_video_frame_bgra(1280, 720);
         av1_frame.backend = BiliDecodeBackend::MediaFoundationSoftware;
         ui.bili_video_engine.inject_synthetic_frame_with_meta_for_test(
@@ -619,7 +727,30 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
         renderer.save_backbuffer_to_png(&p7).expect("save p7");
         assert!(p7.metadata().unwrap().len() > 20_000);
 
-        // Verify codec cycle action and HW accel toggle
+        // Verify two-column interaction controls, danmaku submit, codec switch, and close
+        ui.execute_action(UiAction::ToggleBiliVideoLike);
+        assert!(ui.bili_video_stage.liked);
+        ui.execute_action(UiAction::CoinBiliVideo);
+        assert!(ui.bili_video_stage.coined);
+        ui.execute_action(UiAction::ToggleBiliFollowUp);
+        assert!(ui.bili_video_stage.followed_up);
+        ui.execute_action(UiAction::ToggleBiliVideoDesc);
+        assert!(ui.bili_video_stage.desc_expanded);
+        ui.execute_action(UiAction::ToggleBiliVideoCollectionExpand);
+        assert!(ui.bili_video_stage.collection_expanded);
+        ui.execute_action(UiAction::ToggleBiliVideoCommentSort);
+        assert_eq!(ui.bili_video_stage.comments_sort, CommentSortTab::Latest);
+        ui.execute_action(UiAction::FocusBiliDanmakuInput);
+        assert!(ui.bili_video_stage.danmaku_focused);
+        ui.bili_video_stage.danmaku_input = "测试流式弹幕".to_string();
+        ui.execute_action(UiAction::SubmitBiliDanmaku);
+        assert!(ui.bili_video_stage.danmaku_input.is_empty());
+        assert!(!ui.bili_video_stage.danmaku_focused);
+        assert!(ui
+            .bili_video_stage
+            .danmaku_items
+            .iter()
+            .any(|d| d.text == "测试流式弹幕"));
         ui.execute_action(UiAction::SetBiliVideoCodecPref(BiliVideoCodecPref::Hevc));
         assert_eq!(ui.settings.bili_video_codec_pref, BiliVideoCodecPref::Hevc);
         ui.execute_action(UiAction::ToggleBiliVideoHwAccel);
@@ -628,6 +759,35 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
         assert!(!ui.bili_video_stage.is_favored);
         ui.execute_action(UiAction::CloseBiliVideoStage);
         assert!(!ui.bili_video_stage.open);
+        ui.execute_action(UiAction::DismissBanner);
+
+        // 8. Watch Later (`稍后再看`) 16:9 cover grid in Video Mode
+        ui.settings.theme_mode = AppThemeMode::Dark;
+        ui.navigate_to(PageRoute::ContainerDetail {
+            kind: "bili-toview".to_string(),
+            id: "toview".to_string(),
+            title_hint: "稍后再看".to_string(),
+        });
+        ui.detail_loading = false;
+        ui.detail_error = None;
+        ui.detail_data = Some(ContainerDetailData {
+            id: "toview".to_string(),
+            kind: "bili-toview".to_string(),
+            title: "稍后再看".to_string(),
+            subtitle: "8 个视频 · 16:9 视频封面视图".to_string(),
+            description: "视频模式下所有列表与收藏均采用 16:9 视频封面网格展示。".to_string(),
+            artwork_url: Some(cover_urls[0].to_string()),
+            motion_video_url: None,
+            tracks: items.iter().take(8).map(|v| v.track_input.clone()).collect(),
+            related_albums: Vec::new(),
+            release_sections: Vec::new(),
+        });
+        for _ in 0..4 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        let p8 = out_dir.join("08_bili_toview_16x9_1280x820.png");
+        renderer.save_backbuffer_to_png(&p8).expect("save p8");
+        assert!(p8.metadata().unwrap().len() > 20_000);
 
         // Verify logout clears social state and backend switch leaves Bilibili-only routes
         ui.navigate_to(PageRoute::BiliMessages);

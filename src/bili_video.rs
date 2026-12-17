@@ -14,10 +14,10 @@
 
 use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::mem::ManuallyDrop;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use windows::core::{s, w, Interface, GUID, HRESULT, PCSTR};
 use windows::Win32::Foundation::{
@@ -83,12 +85,20 @@ const MAX_SOURCE_VIDEO_DIM: u32 = 4320;
 const DEFAULT_MAX_VIDEO_HEIGHT: u32 = 1080;
 /// Maximum cached temp video files retained in `%TEMP%\am-light-bili-video\`.
 const MAX_TEMP_VIDEO_FILES: usize = 2;
-/// Hard safety limit on a single cached DASH video file (`320 MiB`).
-const MAX_SINGLE_VIDEO_BYTES: u64 = 320 * 1024 * 1024;
-/// Overall download wall-clock safety cap per mirror URL (`10 min`).
-const DOWNLOAD_OVERALL_TIMEOUT: Duration = Duration::from_secs(600);
-/// Per-connect / per-chunk idle timeout for fast CDN mirror failover (`20 s`).
-const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Initial prefix size prefetched for instant Media Foundation header/moov parsing (`512 KiB`).
+const VIDEO_SEED_BYTES: u64 = 512 * 1024;
+/// Aligned upstream HTTP Range block size for [`VideoRangeProxy`] (`512 KiB`).
+const VIDEO_PROXY_BLOCK_BYTES: u64 = 512 * 1024;
+/// Maximum aligned blocks held in RAM LRU per active video stream (`24 × 512 KiB = 12 MiB`).
+const VIDEO_PROXY_RAM_BLOCKS: usize = 24;
+/// Maximum small `200 OK` (non-Range) body size cached directly in RAM (`12 MiB`).
+const VIDEO_PROXY_MAX_NON_RANGE_BYTES: u64 = VIDEO_PROXY_BLOCK_BYTES * VIDEO_PROXY_RAM_BLOCKS as u64;
+/// Upstream HTTP connect/probe timeout for fast CDN mirror failover (`12 s`).
+const VIDEO_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+/// Per-chunk HTTP read stall timeout (`20 s`).
+const VIDEO_PROXY_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Keep-alive idle timeout on localhost proxy sockets (`60 s`).
+const VIDEO_PROXY_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Resync threshold (seconds): triggers a direct decoder seek when drift exceeds this delta.
 const SEEK_RESYNC_THRESHOLD_SEC: f64 = 1.45;
 /// Catch-up skip threshold (seconds): drops stale decoded frames when behind audio clock.
@@ -476,6 +486,7 @@ pub fn probe_video_codec_capabilities_for_device(
     };
 
     let _com = ComInitGuard::init_mta();
+    let _ = MfVideoRuntime::shared();
     unsafe {
         let Some(mfplat) = DllHandle::load(w!("mfplat.dll")) else {
             return caps;
@@ -491,7 +502,7 @@ pub fn probe_video_codec_capabilities_for_device(
         ) else {
             return caps;
         };
-        if fn_startup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
+        if fn_startup(MF_VERSION, MFSTARTUP_FULL).is_err() {
             return caps;
         }
         let _mf_guard = MfStartupGuard { fn_shutdown };
@@ -708,6 +719,39 @@ fn build_unavailable_message(tried_codecs: &[BiliVideoCodec], last_err: Option<&
 // Engine State & Public API
 // ============================================================================
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VideoMediaSource {
+    LocalFile(PathBuf),
+    HttpStream(String),
+}
+
+impl VideoMediaSource {
+    fn to_mf_url_wide(&self) -> Vec<u16> {
+        match self {
+            Self::LocalFile(p) => p
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect(),
+            Self::HttpStream(u) => u.encode_utf16().chain(std::iter::once(0)).collect(),
+        }
+    }
+
+    fn to_ffmpeg_input(&self) -> String {
+        match self {
+            Self::LocalFile(p) => p.to_string_lossy().into_owned(),
+            Self::HttpStream(u) => u.clone(),
+        }
+    }
+
+    fn local_path(&self) -> Option<&Path> {
+        match self {
+            Self::LocalFile(p) => Some(p.as_path()),
+            Self::HttpStream(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ClockState {
     active: bool,
@@ -715,7 +759,7 @@ struct ClockState {
     position_sec: f64,
     is_playing: bool,
     seek_epoch: u64,
-    mp4_path: Option<PathBuf>,
+    source: Option<VideoMediaSource>,
     stream_idx: usize,
     codecs: String,
     codec: BiliVideoCodec,
@@ -735,7 +779,7 @@ impl Default for ClockState {
             position_sec: 0.0,
             is_playing: false,
             seek_epoch: 0,
-            mp4_path: None,
+            source: None,
             stream_idx: 0,
             codecs: String::new(),
             codec: BiliVideoCodec::Avc,
@@ -764,6 +808,8 @@ struct StreamSession {
 struct SharedVideoState {
     clock: ClockState,
     session: Option<StreamSession>,
+    proxy: Option<VideoRangeProxy>,
+    proxy_paused: Arc<AtomicBool>,
     status: Option<BiliVideoStatus>,
     latest_frame: Option<DecodedVideoFrame>,
     dxva: Option<DxvaDeviceBundle>,
@@ -777,6 +823,8 @@ impl Default for SharedVideoState {
         Self {
             clock: ClockState::default(),
             session: None,
+            proxy: None,
+            proxy_paused: Arc::new(AtomicBool::new(false)),
             status: None,
             latest_frame: None,
             dxva: None,
@@ -930,29 +978,32 @@ impl BiliVideoEngine {
         }
     }
 
-    /// Cancels any active download, drops the decoder & decoded frame immediately,
+    /// Cancels any active stream/proxy, drops the decoder & decoded frame immediately,
     /// and parks the decoder thread on its `Condvar` (0% idle CPU/VRAM).
     pub fn stop(&self) {
         abort_inflight_download(&self.inflight_download);
         let new_sess = self.session_counter.fetch_add(1, Ordering::AcqRel) + 1;
-        let dropped_frame = if let Ok(mut st) = self.shared.0.lock() {
+        let (dropped_frame, dropped_proxy) = if let Ok(mut st) = self.shared.0.lock() {
             st.clock.active = false;
             st.clock.session_id = new_sess;
-            st.clock.mp4_path = None;
+            st.clock.source = None;
             st.clock.stream_idx = 0;
             st.clock.codecs.clear();
             st.session = None;
+            st.proxy_paused.store(true, Ordering::Release);
             st.status = Some(BiliVideoStatus::Idle);
             let old = st.latest_frame.take();
+            let old_proxy = st.proxy.take();
             self.shared.1.notify_all();
-            old
+            (old, old_proxy)
         } else {
-            None
+            (None, None)
         };
+        drop(dropped_proxy);
         drop(dropped_frame);
     }
 
-    /// Begins ordering, downloading, and decoding Bilibili DASH video candidates for `meta` on `rt`.
+    /// Begins ordering, streaming/probing, and decoding Bilibili DASH video candidates for `meta` on `rt`.
     pub fn start_stream(
         &self,
         rt: &tokio::runtime::Runtime,
@@ -1012,10 +1063,10 @@ impl BiliVideoEngine {
             BiliVideoCodecPref::Avc => BiliVideoCodec::Avc,
         };
         let init_label = if first.quality_label.is_empty() {
-            format!("正在缓冲 {} 视频流…", first.codec.short_label())
+            format!("正在连接 {} 视频流…", first.codec.short_label())
         } else {
             format!(
-                "正在缓冲 {} {} 视频流…",
+                "正在连接 {} {} 视频流…",
                 first.codec.short_label(),
                 first.quality_label
             )
@@ -1028,6 +1079,20 @@ impl BiliVideoEngine {
         let cid = meta.cid;
         let referer = meta.referer;
 
+        let cache_dir = bili_video_cache_dir();
+        let cached_first_path = cache_dir.join(cache_filename_for_stream(
+            &bvid,
+            cid,
+            first.qn,
+            first.width,
+            first.height,
+            first.codec_id,
+            &first.codecs,
+        ));
+        let cached_hit = cached_first_path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() >= 16_384);
+
         if let Ok(mut st) = self.shared.0.lock() {
             st.clock.active = true;
             st.clock.session_id = sess_id;
@@ -1037,8 +1102,9 @@ impl BiliVideoEngine {
                 0.0
             };
             st.clock.is_playing = is_playing;
+            st.proxy_paused.store(!is_playing, Ordering::Release);
             st.clock.seek_epoch = st.clock.seek_epoch.wrapping_add(1);
-            st.clock.mp4_path = None;
+            st.clock.source = cached_hit.then(|| VideoMediaSource::LocalFile(cached_first_path.clone()));
             st.clock.stream_idx = 0;
             st.clock.codecs = first.codecs.clone();
             st.clock.codec = first.codec;
@@ -1057,14 +1123,23 @@ impl BiliVideoEngine {
                 rt_handle: Some(rt_handle.clone()),
             });
             st.status = Some(BiliVideoStatus::Buffering {
-                progress: Some(0.0),
-                label: init_label,
+                progress: Some(if cached_hit { 0.85 } else { 0.12 }),
+                label: if cached_hit {
+                    format!("正在初始化 {} 解码器…", first.codec.short_label())
+                } else {
+                    init_label
+                },
             });
             self.shared.1.notify_all();
         }
         wake_ui(self.wake_hwnd.load(Ordering::Acquire));
 
-        spawn_stream_download(
+        if cached_hit {
+            prune_temp_video_cache(&cache_dir, &cached_first_path);
+            return;
+        }
+
+        spawn_stream_start(
             &rt_handle,
             sess_id,
             0,
@@ -1110,6 +1185,7 @@ impl BiliVideoEngine {
             let state_changed = st.clock.is_playing != is_playing;
             st.clock.position_sec = pos;
             st.clock.is_playing = is_playing;
+            st.proxy_paused.store(!is_playing, Ordering::Release);
             if jumped {
                 st.clock.seek_epoch = st.clock.seek_epoch.wrapping_add(1);
             }
@@ -1180,18 +1256,21 @@ impl BiliVideoEngine {
 impl Drop for BiliVideoEngine {
     fn drop(&mut self) {
         abort_inflight_download(&self.inflight_download);
-        let (old_frame, old_dxva) = if let Ok(mut st) = self.shared.0.lock() {
+        let (old_frame, old_dxva, old_proxy) = if let Ok(mut st) = self.shared.0.lock() {
             st.clock.active = false;
             st.clock.shutdown = true;
-            st.clock.mp4_path = None;
+            st.clock.source = None;
             st.session = None;
+            st.proxy_paused.store(true, Ordering::Release);
             let frame = st.latest_frame.take();
             let dxva = st.dxva.take();
+            let proxy = st.proxy.take();
             self.shared.1.notify_all();
-            (frame, dxva)
+            (frame, dxva, proxy)
         } else {
-            (None, None)
+            (None, None, None)
         };
+        drop(old_proxy);
         drop(old_frame);
         drop(old_dxva);
     }
@@ -1304,13 +1383,926 @@ fn prune_temp_video_cache(dir: &Path, keep: &Path) {
     }
 }
 
+#[derive(Default)]
+struct VideoProxyStats {
+    upstream_block_hits: AtomicUsize,
+    mirror_failures: AtomicUsize,
+}
+
+struct SeededVideoStream {
+    urls: Vec<String>,
+    active_idx: usize,
+    referer: String,
+    total_len: Option<u64>,
+    accepts_ranges: bool,
+    initial_blocks: Vec<(u64, Arc<Vec<u8>>)>,
+}
+
+struct BlockCache {
+    map: HashMap<u64, Arc<Vec<u8>>>,
+    lru: VecDeque<u64>,
+}
+
+impl BlockCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            lru: VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, block_idx: u64) -> Option<Arc<Vec<u8>>> {
+        let val = self.map.get(&block_idx).cloned()?;
+        self.touch_lru(block_idx);
+        Some(val)
+    }
+
+    fn insert(&mut self, block_idx: u64, data: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+        if self.map.contains_key(&block_idx) {
+            self.map.insert(block_idx, Arc::clone(&data));
+            self.touch_lru(block_idx);
+            return data;
+        }
+        while self.lru.len() >= VIDEO_PROXY_RAM_BLOCKS {
+            let Some(oldest) = self.lru.pop_front() else {
+                break;
+            };
+            if oldest == 0 && !self.lru.is_empty() {
+                // Keep block 0 (MP4 ftyp/moov header) pinned in RAM for fast reopens/seeks.
+                self.lru.push_back(oldest);
+                continue;
+            }
+            self.map.remove(&oldest);
+        }
+        self.lru.push_back(block_idx);
+        self.map.insert(block_idx, Arc::clone(&data));
+        data
+    }
+
+    fn touch_lru(&mut self, block_idx: u64) {
+        if let Some(pos) = self.lru.iter().position(|&b| b == block_idx) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(block_idx);
+    }
+}
+
+struct ProxyUpstreamState {
+    urls: Vec<String>,
+    active_url_idx: usize,
+    referer: String,
+    total_len: Option<u64>,
+    accepts_ranges: bool,
+    cache: BlockCache,
+    inflight: HashMap<u64, Arc<tokio::sync::Notify>>,
+    prefetching: Option<u64>,
+}
+
+struct InflightGuard {
+    state: Arc<tokio::sync::Mutex<ProxyUpstreamState>>,
+    block_idx: u64,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.try_lock() {
+            if guard
+                .inflight
+                .get(&self.block_idx)
+                .is_some_and(|n| Arc::ptr_eq(n, &self.notify))
+            {
+                guard.inflight.remove(&self.block_idx);
+            }
+            self.notify.notify_waiters();
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let block_idx = self.block_idx;
+        let notify = Arc::clone(&self.notify);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut guard = state.lock().await;
+                if guard
+                    .inflight
+                    .get(&block_idx)
+                    .is_some_and(|n| Arc::ptr_eq(n, &notify))
+                {
+                    guard.inflight.remove(&block_idx);
+                }
+                notify.notify_waiters();
+            });
+        } else {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+struct VideoRangeProxy {
+    local_url: String,
+    stop: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+    accept_abort: tokio::task::AbortHandle,
+    #[allow(dead_code)]
+    stats: Arc<VideoProxyStats>,
+}
+
+impl VideoRangeProxy {
+    fn start(
+        rt: &tokio::runtime::Handle,
+        seeded: SeededVideoStream,
+        paused: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("绑定本地流媒体代理端口失败: {e}"))?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("配置流媒体代理套接字失败: {e}"))?;
+        let local_addr = std_listener
+            .local_addr()
+            .map_err(|e| format!("读取流媒体代理端口失败: {e}"))?;
+        let _guard = rt.enter();
+        let listener = tokio::net::TcpListener::from_std(std_listener)
+            .map_err(|e| format!("创建异步流媒体代理监听器失败: {e}"))?;
+        let local_url = format!("http://127.0.0.1:{}/video.mp4", local_addr.port());
+
+        let mut cache = BlockCache::new();
+        for (idx, bytes) in seeded.initial_blocks {
+            cache.insert(idx, bytes);
+        }
+
+        let state = Arc::new(tokio::sync::Mutex::new(ProxyUpstreamState {
+            urls: seeded.urls,
+            active_url_idx: seeded.active_idx,
+            referer: seeded.referer,
+            total_len: seeded.total_len,
+            accepts_ranges: seeded.accepts_ranges,
+            cache,
+            inflight: HashMap::new(),
+            prefetching: None,
+        }));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let stats = Arc::new(VideoProxyStats::default());
+
+        let stop_accept = Arc::clone(&stop);
+        let notify_accept = Arc::clone(&notify);
+        let state_accept = Arc::clone(&state);
+        let stats_accept = Arc::clone(&stats);
+        let rt_accept = rt.clone();
+
+        let accept_task = rt.spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = wait_proxy_stop(&stop_accept, &notify_accept) => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((stream, _)) = accepted else {
+                    break;
+                };
+                let _ = stream.set_nodelay(true);
+                let state_conn = Arc::clone(&state_accept);
+                let paused_conn = Arc::clone(&paused);
+                let stop_conn = Arc::clone(&stop_accept);
+                let notify_conn = Arc::clone(&notify_accept);
+                let stats_conn = Arc::clone(&stats_accept);
+                let rt_conn = rt_accept.clone();
+                rt_accept.spawn(async move {
+                    serve_proxy_connection(
+                        stream,
+                        state_conn,
+                        paused_conn,
+                        stop_conn,
+                        notify_conn,
+                        stats_conn,
+                        rt_conn,
+                    )
+                    .await;
+                });
+            }
+        });
+
+        Ok(Self {
+            local_url,
+            stop,
+            notify,
+            accept_abort: accept_task.abort_handle(),
+            stats,
+        })
+    }
+
+    fn local_url(&self) -> &str {
+        &self.local_url
+    }
+}
+
+impl Drop for VideoRangeProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+        self.accept_abort.abort();
+    }
+}
+
+async fn wait_proxy_stop(stop: &AtomicBool, notify: &tokio::sync::Notify) {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        notify.notified().await;
+    }
+}
+
+fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let slash = header_val.rfind('/')?;
+    let total_str = header_val[slash + 1..].trim();
+    if total_str == "*" {
+        return None;
+    }
+    total_str.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedHttpRange {
+    None,
+    Satisfiable(u64, u64),
+    Unsatisfiable,
+}
+
+fn parse_http_byte_range(header_val: &str, total_len: Option<u64>) -> ParsedHttpRange {
+    let trimmed = header_val.trim();
+    let Some(spec) = trimmed
+        .strip_prefix("bytes=")
+        .or_else(|| trimmed.strip_prefix("BYTES="))
+    else {
+        return ParsedHttpRange::None;
+    };
+    let first = spec.split(',').next().unwrap_or("").trim();
+    let Some((start_s, end_s)) = first.split_once('-') else {
+        return ParsedHttpRange::Unsatisfiable;
+    };
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+
+    if start_s.is_empty() {
+        let Ok(suffix) = end_s.parse::<u64>() else {
+            return ParsedHttpRange::Unsatisfiable;
+        };
+        if suffix == 0 {
+            return ParsedHttpRange::Unsatisfiable;
+        }
+        let Some(total) = total_len.filter(|&t| t > 0) else {
+            return ParsedHttpRange::None;
+        };
+        let start = total.saturating_sub(suffix);
+        return ParsedHttpRange::Satisfiable(start, total - 1);
+    }
+
+    let Ok(start) = start_s.parse::<u64>() else {
+        return ParsedHttpRange::Unsatisfiable;
+    };
+    let requested_end = if end_s.is_empty() {
+        None
+    } else if let Ok(v) = end_s.parse::<u64>() {
+        Some(v)
+    } else {
+        return ParsedHttpRange::Unsatisfiable;
+    };
+
+    if let Some(total) = total_len {
+        if total == 0 || start >= total {
+            return ParsedHttpRange::Unsatisfiable;
+        }
+        let clamped_end = requested_end
+            .unwrap_or(total - 1)
+            .min(total - 1);
+        if clamped_end < start {
+            return ParsedHttpRange::Unsatisfiable;
+        }
+        ParsedHttpRange::Satisfiable(start, clamped_end)
+    } else if let Some(end) = requested_end {
+        if end < start {
+            return ParsedHttpRange::Unsatisfiable;
+        }
+        ParsedHttpRange::Satisfiable(start, end)
+    } else {
+        ParsedHttpRange::None
+    }
+}
+
+async fn read_http_request_head(
+    stream: &mut tokio::net::TcpStream,
+    stop: &AtomicBool,
+    notify: &tokio::sync::Notify,
+) -> Option<String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..pos + 4]).into_owned();
+            return Some(head);
+        }
+        if buf.len() >= 16 * 1024 {
+            return None;
+        }
+        let read_fut = tokio::time::timeout(VIDEO_PROXY_KEEPALIVE_TIMEOUT, stream.read(&mut tmp));
+        let res = tokio::select! {
+            biased;
+            _ = wait_proxy_stop(stop, notify) => return None,
+            r = read_fut => r,
+        };
+        match res {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
+            Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+}
+
+async fn write_all_cancelable(
+    stream: &mut tokio::net::TcpStream,
+    bytes: &[u8],
+    stop: &AtomicBool,
+    notify: &tokio::sync::Notify,
+) -> bool {
+    let res = tokio::select! {
+        biased;
+        _ = wait_proxy_stop(stop, notify) => return false,
+        r = tokio::time::timeout(VIDEO_PROXY_CHUNK_IDLE_TIMEOUT, stream.write_all(bytes)) => r,
+    };
+    matches!(res, Ok(Ok(())))
+}
+
+async fn fetch_block_from_mirrors(
+    urls: &[String],
+    start_idx: usize,
+    referer: &str,
+    block_idx: u64,
+    total_len: Option<u64>,
+    accepts_ranges: bool,
+    stop: &AtomicBool,
+    notify: &tokio::sync::Notify,
+    stats: &VideoProxyStats,
+) -> Result<(usize, Arc<Vec<u8>>, Option<u64>), String> {
+    if !accepts_ranges {
+        return Err("上游视频节点不支持随机分片范围请求".to_string());
+    }
+    let start_byte = block_idx.saturating_mul(VIDEO_PROXY_BLOCK_BYTES);
+    let mut end_byte = start_byte.saturating_add(VIDEO_PROXY_BLOCK_BYTES - 1);
+    if let Some(total) = total_len {
+        if start_byte >= total {
+            return Ok((start_idx, Arc::new(Vec::new()), Some(total)));
+        }
+        end_byte = end_byte.min(total - 1);
+    }
+
+    let range_hdr = format!("bytes={start_byte}-{end_byte}");
+    let mut last_err = "所有 B 站视频 CDN 节点均不可用".to_string();
+
+    for offset in 0..urls.len() {
+        if stop.load(Ordering::Acquire) {
+            return Err("视频流代理已停止".to_string());
+        }
+        let url_idx = (start_idx + offset) % urls.len();
+        let url = &urls[url_idx];
+        let req = crate::http_client::browser_api()
+            .get(url)
+            .header("Referer", referer)
+            .header("Origin", "https://www.bilibili.com")
+            .header("Range", &range_hdr)
+            .timeout(VIDEO_PROXY_CONNECT_TIMEOUT + VIDEO_PROXY_CHUNK_IDLE_TIMEOUT);
+
+        let send_fut = tokio::time::timeout(VIDEO_PROXY_CONNECT_TIMEOUT, req.send());
+        let resp_res = tokio::select! {
+            biased;
+            _ = wait_proxy_stop(stop, notify) => return Err("视频流代理已停止".to_string()),
+            r = send_fut => r,
+        };
+        let mut resp = match resp_res {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                stats.mirror_failures.fetch_add(1, Ordering::Relaxed);
+                last_err = format!("请求视频分片失败: {e}");
+                continue;
+            }
+            Err(_) => {
+                stats.mirror_failures.fetch_add(1, Ordering::Relaxed);
+                last_err = "连接视频 CDN 分片超时".to_string();
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        if status.as_u16() == 416 {
+            return Ok((url_idx, Arc::new(Vec::new()), total_len));
+        }
+        if !status.is_success() {
+            stats.mirror_failures.fetch_add(1, Ordering::Relaxed);
+            last_err = format!("视频 CDN 返回 HTTP {}", status.as_u16());
+            continue;
+        }
+        if start_byte > 0 && status.as_u16() != 206 {
+            stats.mirror_failures.fetch_add(1, Ordering::Relaxed);
+            last_err = format!("视频 CDN 未响应 206 Range（HTTP {}）", status.as_u16());
+            continue;
+        }
+
+        let discovered_total = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_total)
+            .or(total_len);
+
+        let expected_len = (end_byte - start_byte + 1) as usize;
+        let mut data = Vec::with_capacity(expected_len.min(VIDEO_PROXY_BLOCK_BYTES as usize));
+        let mut chunk_failed = false;
+
+        loop {
+            let chunk_fut = tokio::time::timeout(VIDEO_PROXY_CHUNK_IDLE_TIMEOUT, resp.chunk());
+            let chunk_res = tokio::select! {
+                biased;
+                _ = wait_proxy_stop(stop, notify) => return Err("视频流代理已停止".to_string()),
+                r = chunk_fut => r,
+            };
+            match chunk_res {
+                Ok(Ok(Some(chunk))) => {
+                    data.extend_from_slice(&chunk);
+                    if status.as_u16() == 200 && data.len() > VIDEO_PROXY_BLOCK_BYTES as usize {
+                        data.truncate(VIDEO_PROXY_BLOCK_BYTES as usize);
+                        break;
+                    }
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    stats.mirror_failures.fetch_add(1, Ordering::Relaxed);
+                    last_err = format!("读取视频分片中断: {e}");
+                    chunk_failed = true;
+                    break;
+                }
+                Err(_) => {
+                    stats.mirror_failures.fetch_add(1, Ordering::Relaxed);
+                    last_err = "读取视频分片超时".to_string();
+                    chunk_failed = true;
+                    break;
+                }
+            }
+        }
+
+        if chunk_failed {
+            continue;
+        }
+        stats.upstream_block_hits.fetch_add(1, Ordering::Relaxed);
+        return Ok((url_idx, Arc::new(data), discovered_total));
+    }
+
+    Err(last_err)
+}
+
+async fn get_or_fetch_proxy_block(
+    state: &Arc<tokio::sync::Mutex<ProxyUpstreamState>>,
+    block_idx: u64,
+    stop: &AtomicBool,
+    notify: &tokio::sync::Notify,
+    stats: &VideoProxyStats,
+) -> Result<(Arc<Vec<u8>>, Option<u64>), String> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err("视频流代理已停止".to_string());
+        }
+
+        let (wait_notify, fetch_params) = {
+            let mut guard = state.lock().await;
+            if let Some(cached) = guard.cache.get(block_idx) {
+                return Ok((cached, guard.total_len));
+            }
+            if let Some(total) = guard.total_len {
+                if block_idx.saturating_mul(VIDEO_PROXY_BLOCK_BYTES) >= total {
+                    return Ok((Arc::new(Vec::new()), Some(total)));
+                }
+            }
+            if let Some(existing) = guard.inflight.get(&block_idx) {
+                (Some(Arc::clone(existing)), None)
+            } else {
+                let n = Arc::new(tokio::sync::Notify::new());
+                guard.inflight.insert(block_idx, Arc::clone(&n));
+                (
+                    None,
+                    Some((
+                        n,
+                        guard.urls.clone(),
+                        guard.active_url_idx,
+                        guard.referer.clone(),
+                        guard.total_len,
+                        guard.accepts_ranges,
+                    )),
+                )
+            }
+        };
+
+        if let Some(wait_n) = wait_notify {
+            tokio::select! {
+                biased;
+                _ = wait_proxy_stop(stop, notify) => return Err("视频流代理已停止".to_string()),
+                _ = wait_n.notified() => {}
+            }
+            continue;
+        }
+
+        let (block_notify, urls, active_idx, referer, total_len, accepts_ranges) =
+            fetch_params.expect("fetch_params present when not waiting");
+        let _inflight_guard = InflightGuard {
+            state: Arc::clone(state),
+            block_idx,
+            notify: Arc::clone(&block_notify),
+        };
+
+        let (used_idx, data, discovered_total) = fetch_block_from_mirrors(
+            &urls,
+            active_idx,
+            &referer,
+            block_idx,
+            total_len,
+            accepts_ranges,
+            stop,
+            notify,
+            stats,
+        )
+        .await?;
+
+        let mut guard = state.lock().await;
+        guard.active_url_idx = used_idx;
+        if guard.total_len.is_none() {
+            guard.total_len = discovered_total;
+        }
+        let stored = if !data.is_empty() {
+            guard.cache.insert(block_idx, Arc::clone(&data))
+        } else {
+            data
+        };
+        let out_total = guard.total_len;
+        guard.inflight.remove(&block_idx);
+        block_notify.notify_waiters();
+        return Ok((stored, out_total));
+    }
+}
+
+fn maybe_spawn_next_block_prefetch(
+    rt: &tokio::runtime::Handle,
+    state: &Arc<tokio::sync::Mutex<ProxyUpstreamState>>,
+    next_block: u64,
+    paused: &AtomicBool,
+    stop: &Arc<AtomicBool>,
+    notify: &Arc<tokio::sync::Notify>,
+    stats: &Arc<VideoProxyStats>,
+) {
+    if stop.load(Ordering::Acquire) || paused.load(Ordering::Acquire) {
+        return;
+    }
+    let state_clone = Arc::clone(state);
+    let stop_clone = Arc::clone(stop);
+    let notify_clone = Arc::clone(notify);
+    let stats_clone = Arc::clone(stats);
+    rt.spawn(async move {
+        let should_fetch = {
+            let mut guard = state_clone.lock().await;
+            if let Some(total) = guard.total_len {
+                if next_block.saturating_mul(VIDEO_PROXY_BLOCK_BYTES) >= total {
+                    return;
+                }
+            }
+            if !guard.accepts_ranges
+                || guard.prefetching.is_some()
+                || guard.cache.map.contains_key(&next_block)
+                || guard.inflight.contains_key(&next_block)
+            {
+                false
+            } else {
+                guard.prefetching = Some(next_block);
+                true
+            }
+        };
+        if !should_fetch {
+            return;
+        }
+        let _ = get_or_fetch_proxy_block(
+            &state_clone,
+            next_block,
+            &stop_clone,
+            &notify_clone,
+            &stats_clone,
+        )
+        .await;
+        let mut guard = state_clone.lock().await;
+        if guard.prefetching == Some(next_block) {
+            guard.prefetching = None;
+        }
+    });
+}
+
+async fn serve_proxy_connection(
+    mut stream: tokio::net::TcpStream,
+    state: Arc<tokio::sync::Mutex<ProxyUpstreamState>>,
+    paused: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+    stats: Arc<VideoProxyStats>,
+    rt: tokio::runtime::Handle,
+) {
+    loop {
+        let Some(head) = read_http_request_head(&mut stream, &stop, &notify).await else {
+            break;
+        };
+        let mut lines = head.lines();
+        let req_line = lines.next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("/");
+        if method != "GET" && method != "HEAD" {
+            let resp = b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = write_all_cancelable(&mut stream, resp, &stop, &notify).await;
+            break;
+        }
+        let path_only = target.split('?').next().unwrap_or(target);
+        if path_only != "/video.mp4" && path_only != "/" {
+            let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = write_all_cancelable(&mut stream, resp, &stop, &notify).await;
+            break;
+        }
+
+        let mut range_header: Option<String> = None;
+        let mut conn_close = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let k_low = k.trim().to_ascii_lowercase();
+                if k_low == "range" {
+                    range_header = Some(v.trim().to_string());
+                } else if k_low == "connection" && v.trim().eq_ignore_ascii_case("close") {
+                    conn_close = true;
+                }
+            }
+        }
+
+        let total_len = state.lock().await.total_len;
+        let parsed_range = match range_header.as_deref() {
+            Some(r) => parse_http_byte_range(r, total_len),
+            None => ParsedHttpRange::None,
+        };
+
+        if matches!(parsed_range, ParsedHttpRange::Unsatisfiable) {
+            let hdr = match total_len {
+                Some(total) => format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                None => "HTTP/1.1 416 Range Not Satisfiable\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            };
+            let _ = write_all_cancelable(&mut stream, hdr.as_bytes(), &stop, &notify).await;
+            break;
+        }
+
+        let conn_hdr = if conn_close { "close" } else { "keep-alive" };
+        let (is_partial, range_start, range_end_opt) = match parsed_range {
+            ParsedHttpRange::Satisfiable(s, e) => (true, s, Some(e)),
+            ParsedHttpRange::None => (false, 0, total_len.and_then(|t| t.checked_sub(1))),
+            ParsedHttpRange::Unsatisfiable => unreachable!(),
+        };
+
+        let hdr = match (is_partial, range_end_opt, total_len) {
+            (true, Some(end), Some(total)) => format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {range_start}-{end}/{total}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: {conn_hdr}\r\n\r\n",
+                end - range_start + 1
+            ),
+            (true, Some(end), None) => format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {range_start}-{end}/*\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: {conn_hdr}\r\n\r\n",
+                end - range_start + 1
+            ),
+            (false, Some(_), Some(total)) => format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nCache-Control: no-store\r\nConnection: {conn_hdr}\r\n\r\n"
+            ),
+            _ => "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".to_string(),
+        };
+
+        if !write_all_cancelable(&mut stream, hdr.as_bytes(), &stop, &notify).await {
+            break;
+        }
+        let close_after_unknown_len = range_end_opt.is_none();
+        if method == "HEAD" {
+            if conn_close || close_after_unknown_len {
+                break;
+            }
+            continue;
+        }
+
+        let mut pos = range_start;
+        let mut aborted = false;
+        loop {
+            if let Some(end) = range_end_opt {
+                if pos > end {
+                    break;
+                }
+            }
+            let block_idx = pos / VIDEO_PROXY_BLOCK_BYTES;
+            let block_off = (pos % VIDEO_PROXY_BLOCK_BYTES) as usize;
+
+            let Ok((block_bytes, known_total)) =
+                get_or_fetch_proxy_block(&state, block_idx, &stop, &notify, &stats).await
+            else {
+                aborted = true;
+                break;
+            };
+            if block_bytes.is_empty() || block_off >= block_bytes.len() {
+                break;
+            }
+
+            let avail = block_bytes.len() - block_off;
+            let to_send = match range_end_opt {
+                Some(end) => avail.min((end - pos + 1) as usize),
+                None => avail,
+            };
+            if to_send == 0 {
+                break;
+            }
+
+            if !write_all_cancelable(
+                &mut stream,
+                &block_bytes[block_off..block_off + to_send],
+                &stop,
+                &notify,
+            )
+            .await
+            {
+                aborted = true;
+                break;
+            }
+            pos = pos.saturating_add(to_send as u64);
+
+            if known_total.is_none_or(|t| (block_idx + 1).saturating_mul(VIDEO_PROXY_BLOCK_BYTES) < t) {
+                maybe_spawn_next_block_prefetch(
+                    &rt,
+                    &state,
+                    block_idx + 1,
+                    &paused,
+                    &stop,
+                    &notify,
+                    &stats,
+                );
+            }
+        }
+
+        if aborted || conn_close || close_after_unknown_len {
+            break;
+        }
+    }
+}
+
+async fn probe_and_seed_video_stream(
+    referer: &str,
+    stream: &BiliDashVideoStream,
+    sess_id: u64,
+    shared: &Arc<(Mutex<SharedVideoState>, Condvar)>,
+    wake: &Arc<AtomicUsize>,
+) -> Result<SeededVideoStream, String> {
+    let mut last_err = "所有 B 站视频 CDN 节点均不可用".to_string();
+    let codec_tag = stream.codec.short_label();
+    let seed_range = format!("bytes=0-{}", VIDEO_SEED_BYTES - 1);
+
+    for (idx, url) in stream.urls.iter().enumerate() {
+        if !is_session_active(shared, sess_id) {
+            return Err("已取消视频缓冲".to_string());
+        }
+        let req = crate::http_client::browser_api()
+            .get(url)
+            .header("Referer", referer)
+            .header("Origin", "https://www.bilibili.com")
+            .header("Range", &seed_range)
+            .timeout(VIDEO_PROXY_CONNECT_TIMEOUT + VIDEO_PROXY_CHUNK_IDLE_TIMEOUT);
+        let mut resp = match tokio::time::timeout(VIDEO_PROXY_CONNECT_TIMEOUT, req.send()).await {
+            Ok(Ok(r)) if r.status().is_success() => r,
+            Ok(Ok(r)) => {
+                last_err = format!("B 站视频流返回 HTTP {}", r.status().as_u16());
+                continue;
+            }
+            Ok(Err(e)) => {
+                last_err = format!("连接 B 站视频流失败: {e}");
+                continue;
+            }
+            Err(_) => {
+                last_err = "连接 B 站视频流超时".to_string();
+                continue;
+            }
+        };
+
+        let status = resp.status().as_u16();
+        let accepts_ranges = status == 206;
+        let header_total = if accepts_ranges {
+            resp.headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total)
+        } else {
+            resp.content_length().filter(|&n| n > 0)
+        };
+
+        if !accepts_ranges && header_total.is_some_and(|t| t > VIDEO_PROXY_MAX_NON_RANGE_BYTES) {
+            last_err = "该视频节点不支持分片流式传输，正在尝试其他节点…".to_string();
+            continue;
+        }
+
+        let max_read = if accepts_ranges {
+            VIDEO_SEED_BYTES as usize
+        } else {
+            VIDEO_PROXY_MAX_NON_RANGE_BYTES as usize
+        };
+        let mut buf = Vec::with_capacity((max_read.min(VIDEO_SEED_BYTES as usize)).max(64 * 1024));
+        let mut failed = false;
+
+        while buf.len() < max_read {
+            match tokio::time::timeout(VIDEO_PROXY_CHUNK_IDLE_TIMEOUT, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    if !is_session_active(shared, sess_id) {
+                        return Err("已取消视频缓冲".to_string());
+                    }
+                    let remaining = max_read - buf.len();
+                    let take = chunk.len().min(remaining);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if !accepts_ranges && buf.len() >= VIDEO_PROXY_MAX_NON_RANGE_BYTES as usize {
+                        last_err = "该视频节点不支持分片流式传输".to_string();
+                        failed = true;
+                        break;
+                    }
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    last_err = format!("读取视频流首包中断: {e}");
+                    failed = true;
+                    break;
+                }
+                Err(_) => {
+                    last_err = "读取视频流首包超时".to_string();
+                    failed = true;
+                    break;
+                }
+            }
+        }
+
+        let min_seed = if header_total.is_some_and(|t| t >= 256 && (buf.len() as u64) >= t) {
+            256
+        } else {
+            4096
+        };
+        if failed || buf.len() < min_seed {
+            if !failed {
+                last_err = "视频流首包数据过短".to_string();
+            }
+            continue;
+        }
+
+        if let Ok(mut st) = shared.0.lock() {
+            if st.clock.active && st.clock.session_id == sess_id {
+                st.status = Some(BiliVideoStatus::Buffering {
+                    progress: Some(0.65),
+                    label: format!("已缓冲 {codec_tag} 视频首帧数据，正在连接解码器…"),
+                });
+            }
+        }
+        wake_ui(wake.load(Ordering::Acquire));
+
+        let final_total = if accepts_ranges {
+            header_total.or(if (buf.len() as u64) < VIDEO_SEED_BYTES {
+                Some(buf.len() as u64)
+            } else {
+                None
+            })
+        } else {
+            Some(buf.len() as u64)
+        };
+
+        let mut initial_blocks = Vec::new();
+        for (block_idx, chunk) in buf.chunks(VIDEO_PROXY_BLOCK_BYTES as usize).enumerate() {
+            initial_blocks.push((block_idx as u64, Arc::new(chunk.to_vec())));
+        }
+
+        return Ok(SeededVideoStream {
+            urls: stream.urls.clone(),
+            active_idx: idx,
+            referer: referer.to_string(),
+            total_len: final_total,
+            accepts_ranges,
+            initial_blocks,
+        });
+    }
+
+    Err(last_err)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn spawn_stream_download(
+fn spawn_stream_start(
     rt: &tokio::runtime::Handle,
     sess_id: u64,
     start_idx: usize,
-    bvid: String,
-    cid: u64,
+    _bvid: String,
+    _cid: u64,
     referer: String,
     ordered_streams: Vec<BiliDashVideoStream>,
     shared: Arc<(Mutex<SharedVideoState>, Condvar)>,
@@ -1318,6 +2310,7 @@ fn spawn_stream_download(
     inflight_download: &Arc<Mutex<Option<tokio::task::AbortHandle>>>,
 ) {
     let shared_for_check = Arc::clone(&shared);
+    let rt_clone = rt.clone();
     let handle = rt.spawn(async move {
         let mut idx = start_idx;
         while idx < ordered_streams.len() {
@@ -1325,38 +2318,84 @@ fn spawn_stream_download(
                 return;
             }
             let stream = &ordered_streams[idx];
-            match download_bili_video_to_cache(
-                &bvid, cid, &referer, stream, sess_id, &shared, &wake,
-            )
-            .await
-            {
-                Ok(path) => {
-                    if let Ok(mut st) = shared.0.lock() {
-                        if st.clock.active && st.clock.session_id == sess_id {
-                            st.clock.stream_idx = idx;
-                            st.clock.codec = stream.codec;
-                            st.clock.codecs = stream.codecs.clone();
-                            st.clock.stream_width = stream.width;
-                            st.clock.stream_height = stream.height;
-                            st.clock.mp4_path = Some(path);
-                            if let Some(ref mut sess) = st.session {
-                                if sess.session_id == sess_id {
-                                    sess.current_stream_idx = idx;
+            match probe_and_seed_video_stream(&referer, stream, sess_id, &shared, &wake).await {
+                Ok(seeded) => {
+                    let paused_flag = match shared.0.lock() {
+                        Ok(st) if st.clock.active && st.clock.session_id == sess_id => {
+                            Arc::clone(&st.proxy_paused)
+                        }
+                        _ => return,
+                    };
+                    match VideoRangeProxy::start(&rt_clone, seeded, paused_flag) {
+                        Ok(proxy) => {
+                            let local_url = proxy.local_url().to_string();
+                            let mut old_proxy: Option<VideoRangeProxy> = None;
+                            if let Ok(mut st) = shared.0.lock() {
+                                if st.clock.active && st.clock.session_id == sess_id {
+                                    st.clock.stream_idx = idx;
+                                    st.clock.codec = stream.codec;
+                                    st.clock.codecs = stream.codecs.clone();
+                                    st.clock.stream_width = stream.width;
+                                    st.clock.stream_height = stream.height;
+                                    st.clock.source = Some(VideoMediaSource::HttpStream(local_url));
+                                    old_proxy = st.proxy.replace(proxy);
+                                    if let Some(ref mut sess) = st.session {
+                                        if sess.session_id == sess_id {
+                                            sess.current_stream_idx = idx;
+                                        }
+                                    }
+                                    st.status = Some(BiliVideoStatus::Buffering {
+                                        progress: Some(0.92),
+                                        label: format!(
+                                            "正在初始化 {} 流式解码器…",
+                                            stream.codec.short_label()
+                                        ),
+                                    });
+                                    shared.1.notify_all();
                                 }
                             }
-                            st.status = Some(BiliVideoStatus::Buffering {
-                                progress: Some(1.0),
-                                label: format!("正在初始化 {} 解码器…", stream.codec.short_label()),
-                            });
-                            shared.1.notify_all();
+                            drop(old_proxy);
+                            wake_ui(wake.load(Ordering::Acquire));
+                            return;
+                        }
+                        Err(err) => {
+                            let mut should_stop = false;
+                            let mut dropped_frame: Option<DecodedVideoFrame> = None;
+                            let mut old_proxy: Option<VideoRangeProxy> = None;
+                            if let Ok(mut st) = shared.0.lock() {
+                                if !st.clock.active || st.clock.session_id != sess_id {
+                                    should_stop = true;
+                                } else {
+                                    old_proxy = st.proxy.take();
+                                    if let Some(ref mut sess) = st.session {
+                                        if sess.session_id == sess_id {
+                                            if !sess.tried_codecs.contains(&stream.codec) {
+                                                sess.tried_codecs.push(stream.codec);
+                                            }
+                                            sess.last_error = Some(err.clone());
+                                            sess.current_stream_idx = idx + 1;
+                                        }
+                                    }
+                                    st.status = Some(BiliVideoStatus::Unavailable(err));
+                                    st.clock.active = false;
+                                    dropped_frame = st.latest_frame.take();
+                                    shared.1.notify_all();
+                                    should_stop = true;
+                                }
+                            }
+                            drop(old_proxy);
+                            drop(dropped_frame);
+                            wake_ui(wake.load(Ordering::Acquire));
+                            if should_stop {
+                                return;
+                            }
                         }
                     }
-                    wake_ui(wake.load(Ordering::Acquire));
-                    return;
                 }
                 Err(err) => {
                     let mut should_stop = false;
                     let mut dropped_frame: Option<DecodedVideoFrame> = None;
+                    let mut old_proxy: Option<VideoRangeProxy> = None;
                     if let Ok(mut st) = shared.0.lock() {
                         if !st.clock.active || st.clock.session_id != sess_id {
                             should_stop = true;
@@ -1376,7 +2415,7 @@ fn spawn_stream_download(
                                 st.clock.stream_width = next.width;
                                 st.clock.stream_height = next.height;
                                 st.status = Some(BiliVideoStatus::Buffering {
-                                    progress: Some(0.0),
+                                    progress: Some(0.08),
                                     label: if next.quality_label.is_empty() {
                                         format!("正在切换 {} 视频流…", next.codec.short_label())
                                     } else {
@@ -1392,6 +2431,7 @@ fn spawn_stream_download(
                                     &sess.tried_codecs,
                                     sess.last_error.as_deref(),
                                 );
+                                old_proxy = st.proxy.take();
                                 st.status = Some(BiliVideoStatus::Unavailable(msg));
                                 st.clock.active = false;
                                 dropped_frame = st.latest_frame.take();
@@ -1399,6 +2439,7 @@ fn spawn_stream_download(
                                 should_stop = true;
                             }
                         } else {
+                            old_proxy = st.proxy.take();
                             st.status = Some(BiliVideoStatus::Unavailable(err));
                             st.clock.active = false;
                             dropped_frame = st.latest_frame.take();
@@ -1408,6 +2449,7 @@ fn spawn_stream_download(
                     } else {
                         return;
                     }
+                    drop(old_proxy);
                     drop(dropped_frame);
                     wake_ui(wake.load(Ordering::Acquire));
                     if should_stop {
@@ -1428,162 +2470,6 @@ fn spawn_stream_download(
     if !is_session_active(&shared_for_check, sess_id) {
         abort.abort();
     }
-}
-
-async fn download_bili_video_to_cache(
-    bvid: &str,
-    cid: u64,
-    referer: &str,
-    stream: &BiliDashVideoStream,
-    sess_id: u64,
-    shared: &Arc<(Mutex<SharedVideoState>, Condvar)>,
-    wake: &Arc<AtomicUsize>,
-) -> Result<PathBuf, String> {
-    let dir = bili_video_cache_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let final_path = dir.join(cache_filename_for_stream(
-        bvid,
-        cid,
-        stream.qn,
-        stream.width,
-        stream.height,
-        stream.codec_id,
-        &stream.codecs,
-    ));
-    if final_path
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() >= 16_384)
-    {
-        prune_temp_video_cache(&dir, &final_path);
-        return Ok(final_path);
-    }
-
-    let part_path = final_path.with_extension("mp4.part");
-    let mut last_err = "所有 B 站视频 CDN 节点均不可用".to_string();
-    let codec_tag = stream.codec.short_label();
-
-    for url in &stream.urls {
-        if !is_session_active(shared, sess_id) {
-            return Err("已取消视频缓冲".to_string());
-        }
-        let req = crate::http_client::browser_api()
-            .get(url)
-            .header("Referer", referer)
-            .header("Origin", "https://www.bilibili.com")
-            .timeout(DOWNLOAD_OVERALL_TIMEOUT);
-        let mut resp = match tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, req.send()).await {
-            Ok(Ok(r)) if r.status().is_success() => r,
-            Ok(Ok(r)) => {
-                last_err = format!("B 站视频流返回 HTTP {}", r.status().as_u16());
-                continue;
-            }
-            Ok(Err(e)) => {
-                last_err = format!("请求 B 站视频流失败: {e}");
-                continue;
-            }
-            Err(_) => {
-                last_err = "连接 B 站视频流超时".to_string();
-                continue;
-            }
-        };
-
-        let total = resp.content_length();
-        if total.is_some_and(|t| t > MAX_SINGLE_VIDEO_BYTES) {
-            last_err = "视频文件体积超过内置缓存上限，已保持纯音频播放".to_string();
-            continue;
-        }
-        let mut file = match std::fs::File::create(&part_path) {
-            Ok(f) => f,
-            Err(e) => return Err(format!("创建临时视频缓存失败: {e}")),
-        };
-        let mut written = 0u64;
-        let mut last_pct_ui = 999u32;
-        let mut failed = false;
-
-        loop {
-            match tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, resp.chunk()).await {
-                Ok(Ok(Some(chunk))) => {
-                    if !is_session_active(shared, sess_id) {
-                        drop(file);
-                        let _ = std::fs::remove_file(&part_path);
-                        return Err("已取消视频缓冲".to_string());
-                    }
-                    written = written.saturating_add(chunk.len() as u64);
-                    if written > MAX_SINGLE_VIDEO_BYTES {
-                        last_err = "视频流超出安全缓存上限".to_string();
-                        failed = true;
-                        break;
-                    }
-                    if file.write_all(&chunk).is_err() {
-                        last_err = "写入临时视频缓存失败".to_string();
-                        failed = true;
-                        break;
-                    }
-                    let pct = total
-                        .filter(|&t| t > 0)
-                        .map(|t| ((written as f64 / t as f64) * 100.0).clamp(0.0, 100.0) as u32);
-                    let bucket = pct.unwrap_or((written / (512 * 1024)) as u32);
-                    if bucket != last_pct_ui {
-                        last_pct_ui = bucket;
-                        if let Ok(mut st) = shared.0.lock() {
-                            if st.clock.active && st.clock.session_id == sess_id {
-                                st.status = Some(BiliVideoStatus::Buffering {
-                                    progress: pct.map(|p| p as f32 / 100.0),
-                                    label: match pct {
-                                        Some(p) => format!("正在缓冲 {codec_tag} 视频流 {p}%…"),
-                                        None => format!(
-                                            "正在缓冲 {codec_tag} 视频流 {:.1} MB…",
-                                            written as f64 / (1024.0 * 1024.0)
-                                        ),
-                                    },
-                                });
-                            }
-                        }
-                        wake_ui(wake.load(Ordering::Acquire));
-                    }
-                }
-                Ok(Ok(None)) => break,
-                Ok(Err(e)) => {
-                    last_err = format!("下载 B 站视频流中断: {e}");
-                    failed = true;
-                    break;
-                }
-                Err(_) => {
-                    last_err = "下载 B 站视频流超时".to_string();
-                    failed = true;
-                    break;
-                }
-            }
-        }
-        drop(file);
-
-        if !failed {
-            if let Some(expected) = total {
-                if written < expected {
-                    last_err = format!("视频流下载不完整（{written}/{expected} 字节）");
-                    failed = true;
-                }
-            }
-        }
-        if !failed && written < 4096 {
-            last_err = "视频流数据过短".to_string();
-            failed = true;
-        }
-        if failed {
-            let _ = std::fs::remove_file(&part_path);
-            continue;
-        }
-
-        let _ = std::fs::remove_file(&final_path);
-        if std::fs::rename(&part_path, &final_path).is_ok() {
-            prune_temp_video_cache(&dir, &final_path);
-            return Ok(final_path);
-        }
-        let _ = std::fs::remove_file(&part_path);
-        last_err = "完成临时视频缓存重命名失败".to_string();
-    }
-
-    Err(last_err)
 }
 
 // ============================================================================
@@ -1994,7 +2880,7 @@ unsafe fn copy_scale_rgb32_to_bgra_opaque(
 // ============================================================================
 
 const MF_VERSION: u32 = 0x0002_0070;
-const MFSTARTUP_NOSOCKET: u32 = 0x1;
+const MFSTARTUP_FULL: u32 = 0x0;
 const MF_SOURCE_READER_FIRST_VIDEO_STREAM: u32 = 0xFFFF_FFFC;
 const MF_SOURCE_READERF_ENDOFSTREAM: u32 = 0x0000_0002;
 const MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED: u32 = 0x0000_0020;
@@ -2236,13 +3122,21 @@ type FnMfCreateSourceReaderFromURL =
     unsafe extern "system" fn(*const u16, *mut c_void, *mut *mut c_void) -> HRESULT;
 
 struct MfVideoRuntime {
+    #[allow(dead_code)]
     mfplat: HMODULE,
+    #[allow(dead_code)]
     mfreadwrite: HMODULE,
+    #[allow(dead_code)]
     fn_shutdown: FnMfShutdown,
     fn_create_attributes: FnMfCreateAttributes,
     fn_create_media_type: FnMfCreateMediaType,
     fn_create_source_reader: FnMfCreateSourceReaderFromURL,
 }
+
+unsafe impl Send for MfVideoRuntime {}
+unsafe impl Sync for MfVideoRuntime {}
+
+static MF_VIDEO_RUNTIME: OnceLock<Result<MfVideoRuntime, String>> = OnceLock::new();
 
 unsafe fn load_proc<T>(module: HMODULE, name: PCSTR) -> Option<T> {
     let proc = GetProcAddress(module, name)?;
@@ -2250,6 +3144,13 @@ unsafe fn load_proc<T>(module: HMODULE, name: PCSTR) -> Option<T> {
 }
 
 impl MfVideoRuntime {
+    fn shared() -> Result<&'static Self, String> {
+        MF_VIDEO_RUNTIME
+            .get_or_init(Self::load)
+            .as_ref()
+            .map_err(|e| e.clone())
+    }
+
     fn load() -> Result<Self, String> {
         unsafe {
             let mfplat = LoadLibraryW(w!("mfplat.dll"))
@@ -2292,7 +3193,7 @@ impl MfVideoRuntime {
                 cleanup();
                 return Err("缺少 MFCreateSourceReaderFromURL".to_string());
             };
-            let hr = fn_startup(MF_VERSION, MFSTARTUP_NOSOCKET);
+            let hr = fn_startup(MF_VERSION, MFSTARTUP_FULL);
             if hr.is_err() {
                 cleanup();
                 return Err(format!("MFStartup 失败: 0x{:08X}", hr.0 as u32));
@@ -2307,27 +3208,6 @@ impl MfVideoRuntime {
             })
         }
     }
-}
-
-impl Drop for MfVideoRuntime {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = (self.fn_shutdown)();
-            if !self.mfreadwrite.is_invalid() {
-                let _ = FreeLibrary(self.mfreadwrite);
-            }
-            if !self.mfplat.is_invalid() {
-                let _ = FreeLibrary(self.mfplat);
-            }
-        }
-    }
-}
-
-fn encode_wide_null(path: &Path) -> Vec<u16> {
-    path.to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect()
 }
 
 unsafe fn read_mf_video_area(media_type: &ComPtr, key: &GUID) -> Option<(i16, i16, i32, i32)> {
@@ -2382,9 +3262,9 @@ fn compute_clean_display_crop(
     (0, 0, clean_w, clean_h)
 }
 
-fn probe_mf_native_dimensions(mf: &MfVideoRuntime, path: &Path) -> Option<(u32, u32)> {
+fn probe_mf_native_dimensions(mf: &MfVideoRuntime, source: &VideoMediaSource) -> Option<(u32, u32)> {
     unsafe {
-        let wide = encode_wide_null(path);
+        let wide = source.to_mf_url_wide();
         let mut reader_raw: *mut c_void = std::ptr::null_mut();
         let hr = (mf.fn_create_source_reader)(wide.as_ptr(), std::ptr::null_mut(), &mut reader_raw);
         if hr.is_err() {
@@ -3220,10 +4100,14 @@ struct MfStreamReader {
 }
 
 impl MfStreamReader {
-    fn open_hw(mf: &MfVideoRuntime, path: &Path, bundle: &DxvaDeviceBundle) -> Result<Self, String> {
+    fn open_hw(
+        mf: &MfVideoRuntime,
+        source: &VideoMediaSource,
+        bundle: &DxvaDeviceBundle,
+    ) -> Result<Self, String> {
         let pipeline = DxvaVideoPipeline::new(bundle)?;
-        let (reader, pixel_fmt) = Self::create_hw_reader(mf, path, &bundle.mgr.0, true)
-            .or_else(|_| Self::create_hw_reader(mf, path, &bundle.mgr.0, false))?;
+        let (reader, pixel_fmt) = Self::create_hw_reader(mf, source, &bundle.mgr.0, true)
+            .or_else(|_| Self::create_hw_reader(mf, source, &bundle.mgr.0, false))?;
 
         let mut s = Self {
             reader,
@@ -3252,9 +4136,9 @@ impl MfStreamReader {
         Ok(s)
     }
 
-    fn open_sw(mf: &MfVideoRuntime, path: &Path) -> Result<Self, String> {
-        let (reader, pixel_fmt) = Self::create_sw_reader(mf, path, true)
-            .or_else(|_| Self::create_sw_reader(mf, path, false))?;
+    fn open_sw(mf: &MfVideoRuntime, source: &VideoMediaSource) -> Result<Self, String> {
+        let (reader, pixel_fmt) = Self::create_sw_reader(mf, source, true)
+            .or_else(|_| Self::create_sw_reader(mf, source, false))?;
 
         let mut s = Self {
             reader,
@@ -3285,7 +4169,7 @@ impl MfStreamReader {
 
     fn create_hw_reader(
         mf: &MfVideoRuntime,
-        path: &Path,
+        source: &VideoMediaSource,
         mgr: &IMFDXGIDeviceManager,
         enable_advanced_vp: bool,
     ) -> Result<(ComPtr, MfPixelFormat), String> {
@@ -3318,7 +4202,7 @@ impl MfStreamReader {
                 );
             }
 
-            let wide = encode_wide_null(path);
+            let wide = source.to_mf_url_wide();
             let mut reader_raw: *mut c_void = std::ptr::null_mut();
             let hr = (mf.fn_create_source_reader)(wide.as_ptr(), attrs.as_raw(), &mut reader_raw);
             let reader = ComPtr::from_raw_opt(reader_raw).ok_or_else(|| {
@@ -3341,7 +4225,7 @@ impl MfStreamReader {
 
     fn create_sw_reader(
         mf: &MfVideoRuntime,
-        path: &Path,
+        source: &VideoMediaSource,
         enable_video_processing: bool,
     ) -> Result<(ComPtr, MfPixelFormat), String> {
         unsafe {
@@ -3360,7 +4244,7 @@ impl MfStreamReader {
                 u32::from(enable_video_processing),
             );
 
-            let wide = encode_wide_null(path);
+            let wide = source.to_mf_url_wide();
             let mut reader_raw: *mut c_void = std::ptr::null_mut();
             let hr = (mf.fn_create_source_reader)(wide.as_ptr(), attrs.as_raw(), &mut reader_raw);
             let reader = ComPtr::from_raw_opt(reader_raw)
@@ -3968,7 +4852,7 @@ unsafe fn decode_cpu_buffer_to_bgra(
 
 struct FfmpegStreamReader {
     exe: PathBuf,
-    path: PathBuf,
+    input: String,
     width: u32,
     height: u32,
     fps: f64,
@@ -3981,7 +4865,7 @@ struct FfmpegStreamReader {
 }
 
 impl FfmpegStreamReader {
-    fn open(exe: PathBuf, path: &Path, hint_w: u32, hint_h: u32) -> Result<Self, String> {
+    fn open(exe: PathBuf, input: String, hint_w: u32, hint_h: u32) -> Result<Self, String> {
         let (base_w, base_h) = if hint_w > 0 && hint_h > 0 {
             (hint_w, hint_h)
         } else {
@@ -3999,7 +4883,7 @@ impl FfmpegStreamReader {
 
         let mut reader = Self {
             exe,
-            path: path.to_path_buf(),
+            input,
             width: w,
             height: h,
             fps: FFMPEG_FALLBACK_FPS,
@@ -4027,7 +4911,7 @@ impl FfmpegStreamReader {
         let child = Command::new(&self.exe)
             .creation_flags(CREATE_NO_WINDOW)
             .args(["-v", "error", "-hwaccel", "none", "-ss", &ss_arg, "-i"])
-            .arg(&self.path)
+            .arg(&self.input)
             .args([
                 "-an", "-sn", "-dn", "-vf", &scale_arg, "-r", &fps_arg, "-f", "rawvideo",
                 "-pix_fmt", "bgra", "pipe:1",
@@ -4138,7 +5022,7 @@ impl ActiveDecoder {
     fn open_backend(
         backend: BiliDecodeBackend,
         mf_opt: Option<&MfVideoRuntime>,
-        path: &Path,
+        source: &VideoMediaSource,
         hint_w: u32,
         hint_h: u32,
         dxva_bundle: Option<&DxvaDeviceBundle>,
@@ -4148,11 +5032,11 @@ impl ActiveDecoder {
                 let mf = mf_opt.ok_or_else(|| "系统 Media Foundation 初始化失败".to_string())?;
                 let bundle =
                     dxva_bundle.ok_or_else(|| "DXGI 设备管理器未附加".to_string())?;
-                MfStreamReader::open_hw(mf, path, bundle).map(Self::Mf)
+                MfStreamReader::open_hw(mf, source, bundle).map(Self::Mf)
             }
             BiliDecodeBackend::MediaFoundationSoftware => {
                 let mf = mf_opt.ok_or_else(|| "系统 Media Foundation 初始化失败".to_string())?;
-                MfStreamReader::open_sw(mf, path).map(Self::Mf)
+                MfStreamReader::open_sw(mf, source).map(Self::Mf)
             }
             BiliDecodeBackend::FfmpegSoftware => {
                 let exe = find_ffmpeg_executable()
@@ -4161,10 +5045,10 @@ impl ActiveDecoder {
                     (hint_w, hint_h)
                 } else {
                     mf_opt
-                        .and_then(|mf| probe_mf_native_dimensions(mf, path))
+                        .and_then(|mf| probe_mf_native_dimensions(mf, source))
                         .unwrap_or((1280, 720))
                 };
-                FfmpegStreamReader::open(exe, path, w, h).map(Self::Ffmpeg)
+                FfmpegStreamReader::open(exe, source.to_ffmpeg_input(), w, h).map(Self::Ffmpeg)
             }
         }
     }
@@ -4241,10 +5125,8 @@ fn read_first_verifiable_frame(
     Err("连续读取 10 个样本后仍未获得视频帧".to_string())
 }
 
-/// Decodes a single verified frame from `path` using `build_decode_attempt_plan`, triggering
-/// automatic backend fallback whenever `open` or lazy first-frame `ReadSample` fails.
-pub fn decode_first_frame_from_file(
-    path: &Path,
+fn decode_first_frame_from_source(
+    source: &VideoMediaSource,
     codec: BiliVideoCodec,
     allow_hw: bool,
     mgr: Option<&IMFDXGIDeviceManager>,
@@ -4270,12 +5152,12 @@ pub fn decode_first_frame_from_file(
         bundle.as_ref().map(|b| &b.d3d_dev),
     );
     let plan = build_decode_attempt_plan(codec, caps, allow_hw);
-    let mf_opt = MfVideoRuntime::load().ok();
+    let mf_opt = MfVideoRuntime::shared().ok();
     let seq = AtomicU64::new(0);
     let mut errors: Vec<String> = Vec::new();
 
     for backend in plan {
-        match ActiveDecoder::open_backend(backend, mf_opt.as_ref(), path, 0, 0, bundle.as_ref()) {
+        match ActiveDecoder::open_backend(backend, mf_opt, source, 0, 0, bundle.as_ref()) {
             Ok(mut decoder) => match read_first_verifiable_frame(&mut decoder, 0.0, &seq) {
                 Ok(frame) => {
                     let actual = frame.backend;
@@ -4295,6 +5177,42 @@ pub fn decode_first_frame_from_file(
     Err(errors.join("；"))
 }
 
+/// Decodes a single verified frame from `path` using `build_decode_attempt_plan`, triggering
+/// automatic backend fallback whenever `open` or lazy first-frame `ReadSample` fails.
+pub fn decode_first_frame_from_file(
+    path: &Path,
+    codec: BiliVideoCodec,
+    allow_hw: bool,
+    mgr: Option<&IMFDXGIDeviceManager>,
+    d3d_dev: Option<&ID3D11Device>,
+) -> Result<(DecodedVideoFrame, BiliDecodeBackend), String> {
+    decode_first_frame_from_source(
+        &VideoMediaSource::LocalFile(path.to_path_buf()),
+        codec,
+        allow_hw,
+        mgr,
+        d3d_dev,
+    )
+}
+
+/// Decodes a single verified frame from a local HTTP Range proxy URL using
+/// `build_decode_attempt_plan` and automatic hardware/software fallback.
+pub fn decode_first_frame_from_url(
+    url: &str,
+    codec: BiliVideoCodec,
+    allow_hw: bool,
+    mgr: Option<&IMFDXGIDeviceManager>,
+    d3d_dev: Option<&ID3D11Device>,
+) -> Result<(DecodedVideoFrame, BiliDecodeBackend), String> {
+    decode_first_frame_from_source(
+        &VideoMediaSource::HttpStream(url.to_string()),
+        codec,
+        allow_hw,
+        mgr,
+        d3d_dev,
+    )
+}
+
 // ============================================================================
 // Dedicated Background Decoder Worker Loop
 // ============================================================================
@@ -4302,7 +5220,7 @@ pub fn decode_first_frame_from_file(
 struct ActiveSlot {
     session_id: u64,
     stream_idx: usize,
-    path: PathBuf,
+    source: VideoMediaSource,
     codec: BiliVideoCodec,
     codecs: String,
     requested_codec: BiliVideoCodec,
@@ -4319,7 +5237,7 @@ struct ActiveSlot {
 #[allow(clippy::too_many_arguments)]
 fn open_slot_from_attempt(
     mf_opt: Option<&MfVideoRuntime>,
-    path: &Path,
+    source: &VideoMediaSource,
     hint_w: u32,
     hint_h: u32,
     dxva_bundle: Option<&DxvaDeviceBundle>,
@@ -4335,7 +5253,7 @@ fn open_slot_from_attempt(
         if !is_session_active(shared, sess_id) {
             return None;
         }
-        match ActiveDecoder::open_backend(backend, mf_opt, path, hint_w, hint_h, dxva_bundle) {
+        match ActiveDecoder::open_backend(backend, mf_opt, source, hint_w, hint_h, dxva_bundle) {
             Ok(mut decoder) => match read_first_verifiable_frame(&mut decoder, seek_pos, frame_seq)
             {
                 Ok(frame) => return Some((idx, decoder, frame)),
@@ -4393,12 +5311,14 @@ fn failover_to_next_stream_or_unavailable(
     sess_id: u64,
     failed_stream_idx: usize,
     failed_codec: BiliVideoCodec,
-    failed_path: &Path,
+    failed_source: &VideoMediaSource,
     remove_if_corrupt: bool,
     combined_err: String,
 ) {
     if remove_if_corrupt {
-        let _ = std::fs::remove_file(failed_path);
+        if let Some(p) = failed_source.local_path() {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     let mut next_download: Option<(
@@ -4410,13 +5330,15 @@ fn failover_to_next_stream_or_unavailable(
         Vec<BiliDashVideoStream>,
     )> = None;
     let mut dropped_frame: Option<DecodedVideoFrame> = None;
+    let mut dropped_proxy: Option<VideoRangeProxy> = None;
 
     if let Ok(mut st) = shared.0.lock() {
         if !st.clock.active || st.clock.session_id != sess_id {
             return;
         }
         let st = &mut *st;
-        st.clock.mp4_path = None;
+        st.clock.source = None;
+        dropped_proxy = st.proxy.take();
         let next_idx = failed_stream_idx.saturating_add(1);
         if let Some(ref mut sess) = st.session {
             if sess.session_id == sess_id {
@@ -4480,11 +5402,12 @@ fn failover_to_next_stream_or_unavailable(
             shared.1.notify_all();
         }
     }
+    drop(dropped_proxy);
     drop(dropped_frame);
     wake_ui(wake_hwnd.load(Ordering::Acquire));
 
     if let Some((rt_handle, next_idx, bvid, cid, referer, ordered_streams)) = next_download {
-        spawn_stream_download(
+        spawn_stream_start(
             &rt_handle,
             sess_id,
             next_idx,
@@ -4506,7 +5429,7 @@ fn video_decoder_worker_loop(
     inflight_download: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
 ) {
     let _com = ComInitGuard::init_mta();
-    let mf_opt = MfVideoRuntime::load().ok();
+    let mf_opt = MfVideoRuntime::shared().ok();
     let mut active_slot: Option<ActiveSlot> = None;
     let mut last_seek_epoch = 0u64;
     let mut last_clock_snapshot_at = Instant::now();
@@ -4522,7 +5445,7 @@ fn video_decoder_worker_loop(
                 if guard.clock.shutdown {
                     break None;
                 }
-                let ready = guard.clock.active && guard.clock.mp4_path.is_some();
+                let ready = guard.clock.active && guard.clock.source.is_some();
                 if !ready {
                     if active_slot.is_some() {
                         // Drop DXVA/COM/ffmpeg handles OUTSIDE `shared.0` mutex!
@@ -4572,7 +5495,7 @@ fn video_decoder_worker_loop(
             active_slot = None;
             continue;
         }
-        let Some(ref target_path) = clock.mp4_path else {
+        let Some(ref target_source) = clock.source else {
             active_slot = None;
             continue;
         };
@@ -4581,7 +5504,7 @@ fn video_decoder_worker_loop(
             Some(slot) => {
                 slot.session_id != clock.session_id
                     || slot.stream_idx != clock.stream_idx
-                    || slot.path != *target_path
+                    || slot.source != *target_source
                     || slot.dxva_generation != clock.dxva_generation
                     || slot.hw_requested != clock.hw_accel_enabled
             }
@@ -4590,8 +5513,8 @@ fn video_decoder_worker_loop(
 
         if need_open {
             // Release any prior decoder (and its D3D11 handles) before opening the next one.
-            let was_same_file_reconfig = active_slot.as_ref().is_some_and(|s| {
-                s.session_id == clock.session_id && s.path == *target_path && s.ever_decoded
+            let was_same_source_reconfig = active_slot.as_ref().is_some_and(|s| {
+                s.session_id == clock.session_id && s.source == *target_source && s.ever_decoded
             });
             active_slot = None;
 
@@ -4620,8 +5543,8 @@ fn video_decoder_worker_loop(
             };
 
             match open_slot_from_attempt(
-                mf_opt.as_ref(),
-                target_path,
+                mf_opt,
+                target_source,
                 clock.stream_width,
                 clock.stream_height,
                 dxva_bundle.as_ref(),
@@ -4655,7 +5578,7 @@ fn video_decoder_worker_loop(
                     active_slot = Some(ActiveSlot {
                         session_id: clock.session_id,
                         stream_idx: clock.stream_idx,
-                        path: target_path.clone(),
+                        source: target_source.clone(),
                         codec: clock.codec,
                         codecs: clock.codecs.clone(),
                         requested_codec: clock.requested_codec,
@@ -4683,8 +5606,8 @@ fn video_decoder_worker_loop(
                             clock.session_id,
                             clock.stream_idx,
                             clock.codec,
-                            target_path,
-                            !was_same_file_reconfig,
+                            target_source,
+                            !was_same_source_reconfig,
                             combined,
                         );
                     }
@@ -4844,7 +5767,7 @@ fn video_decoder_worker_loop(
                 let ActiveSlot {
                     session_id,
                     stream_idx,
-                    path,
+                    source,
                     codec,
                     codecs,
                     requested_codec,
@@ -4862,8 +5785,8 @@ fn video_decoder_worker_loop(
 
                 let next_attempt = attempt_idx.saturating_add(1);
                 if let Some((new_idx, new_decoder, first_frame)) = open_slot_from_attempt(
-                    mf_opt.as_ref(),
-                    &path,
+                    mf_opt,
+                    &source,
                     clock.stream_width,
                     clock.stream_height,
                     dxva_bundle.as_ref(),
@@ -4893,7 +5816,7 @@ fn video_decoder_worker_loop(
                     active_slot = Some(ActiveSlot {
                         session_id,
                         stream_idx,
-                        path,
+                        source,
                         codec,
                         codecs,
                         requested_codec,
@@ -4915,7 +5838,7 @@ fn video_decoder_worker_loop(
                         session_id,
                         stream_idx,
                         codec,
-                        &path,
+                        &source,
                         !ever_decoded,
                         combined,
                     );
@@ -4934,7 +5857,6 @@ fn video_decoder_worker_loop(
     }
 
     drop(active_slot);
-    drop(mf_opt);
 }
 
 #[cfg(test)]
@@ -5375,5 +6297,292 @@ mod tests {
             ),
             Some("AV1 不可用，已切换 H.265 硬解".to_string())
         );
+    }
+
+    async fn spawn_mock_range_origin(
+        payload: Arc<Vec<u8>>,
+        always_403: bool,
+    ) -> (
+        String,
+        Arc<AtomicUsize>,
+        tokio::task::AbortHandle,
+    ) {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&payload);
+                let hits_conn = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let stop = AtomicBool::new(false);
+                    let notify = tokio::sync::Notify::new();
+                    let Some(head) = read_http_request_head(&mut sock, &stop, &notify).await else {
+                        return;
+                    };
+                    hits_conn.fetch_add(1, Ordering::Relaxed);
+                    if always_403 {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let total = data.len() as u64;
+                    let range_hdr = head.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    });
+                    match range_hdr.as_deref().map(|r| parse_http_byte_range(r, Some(total))) {
+                        Some(ParsedHttpRange::Satisfiable(s, e)) => {
+                            let len = (e - s + 1) as usize;
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&data[s as usize..=e as usize]).await;
+                        }
+                        Some(ParsedHttpRange::Unsatisfiable) => {
+                            let hdr = format!(
+                                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                        }
+                        _ => {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&data).await;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}/upstream.mp4", addr.port()), hits, task.abort_handle())
+    }
+
+    #[test]
+    fn http_byte_range_parser_covers_open_closed_suffix_and_invalid() {
+        assert_eq!(
+            parse_http_byte_range("bytes=0-99", Some(1000)),
+            ParsedHttpRange::Satisfiable(0, 99)
+        );
+        assert_eq!(
+            parse_http_byte_range("bytes=900-", Some(1000)),
+            ParsedHttpRange::Satisfiable(900, 999)
+        );
+        assert_eq!(
+            parse_http_byte_range("bytes=-128", Some(1000)),
+            ParsedHttpRange::Satisfiable(872, 999)
+        );
+        assert_eq!(
+            parse_http_byte_range("bytes=1000-", Some(1000)),
+            ParsedHttpRange::Unsatisfiable
+        );
+    }
+
+    #[tokio::test]
+    async fn video_range_proxy_serves_seed_range_failover_and_clean_shutdown() {
+        let total_size = 1_400_000usize;
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..total_size)
+                .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
+                .collect(),
+        );
+        let (bad_url, bad_hits, bad_abort) =
+            spawn_mock_range_origin(Arc::clone(&payload), true).await;
+        let (good_url, good_hits, good_abort) =
+            spawn_mock_range_origin(Arc::clone(&payload), false).await;
+
+        let stream = BiliDashVideoStream {
+            qn: 80,
+            quality_label: "1080P".to_string(),
+            width: 1920,
+            height: 1080,
+            frame_rate: "30".to_string(),
+            bandwidth: 2_000_000,
+            codec: BiliVideoCodec::Avc,
+            codec_id: 7,
+            codecs: "avc1.640028".to_string(),
+            urls: vec![bad_url, good_url],
+        };
+        let shared = Arc::new((Mutex::new(SharedVideoState::default()), Condvar::new()));
+        if let Ok(mut st) = shared.0.lock() {
+            st.clock.active = true;
+            st.clock.session_id = 1;
+        }
+        let wake = Arc::new(AtomicUsize::new(0));
+        let seeded = probe_and_seed_video_stream(
+            "https://www.bilibili.com/video/BV1test",
+            &stream,
+            1,
+            &shared,
+            &wake,
+        )
+        .await
+        .expect("seed should succeed via mirror #1 after mirror #0 403");
+
+        assert!(bad_hits.load(Ordering::Relaxed) >= 1);
+        assert_eq!(good_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(seeded.total_len, Some(total_size as u64));
+
+        // Pause prefetch so mid-file range assertion verifies exact demand-fetch hit count.
+        let paused = Arc::new(AtomicBool::new(true));
+        let rt = tokio::runtime::Handle::current();
+        let proxy = VideoRangeProxy::start(&rt, seeded, paused).expect("proxy starts");
+        let proxy_url = proxy.local_url().to_string();
+        let client = reqwest::Client::new();
+
+        let head_resp = client.head(&proxy_url).send().await.expect("HEAD succeeds");
+        assert_eq!(head_resp.status().as_u16(), 200);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some(total_size.to_string().as_str())
+        );
+
+        let r0 = client
+            .get(&proxy_url)
+            .header("Range", "bytes=0-65535")
+            .send()
+            .await
+            .expect("seed range GET succeeds");
+        assert_eq!(r0.status().as_u16(), 206);
+        let b0 = r0.bytes().await.expect("seed bytes");
+        assert_eq!(b0.as_ref(), &payload[0..65536]);
+        // Seeded block 0 must serve 0..64K without an extra upstream hit.
+        assert_eq!(good_hits.load(Ordering::Relaxed), 1);
+
+        let r_mid = client
+            .get(&proxy_url)
+            .header("Range", "bytes=700000-765535")
+            .send()
+            .await
+            .expect("mid range GET succeeds");
+        assert_eq!(r_mid.status().as_u16(), 206);
+        let b_mid = r_mid.bytes().await.expect("mid bytes");
+        assert_eq!(b_mid.as_ref(), &payload[700_000..=765_535]);
+        assert!(good_hits.load(Ordering::Relaxed) >= 2);
+
+        let r_416 = client
+            .get(&proxy_url)
+            .header("Range", format!("bytes={total_size}-"))
+            .send()
+            .await
+            .expect("416 GET succeeds");
+        assert_eq!(r_416.status().as_u16(), 416);
+
+        drop(proxy);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(client.get(&proxy_url).send().await.is_err());
+
+        bad_abort.abort();
+        good_abort.abort();
+    }
+
+    #[test]
+    fn real_mp4_fixtures_decode_over_http_range_proxy() {
+        let Ok(dir) = std::env::var("AM_LIGHT_REAL_MP4_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        if !dir.is_dir() {
+            return;
+        }
+        let fixtures = [
+            ("test_h264.mp4", BiliVideoCodec::Avc),
+            ("test_h265.mp4", BiliVideoCodec::Hevc),
+            ("test_av1.mp4", BiliVideoCodec::Av1),
+        ];
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        for (fname, codec) in fixtures {
+            let path = dir.join(fname);
+            if !path.is_file() {
+                continue;
+            }
+            let raw = Arc::new(std::fs::read(&path).expect("read fixture"));
+            let (proxy, origin_abort) = rt.block_on(async {
+                let (origin_url, _hits, origin_abort) =
+                    spawn_mock_range_origin(Arc::clone(&raw), false).await;
+                let stream = BiliDashVideoStream {
+                    qn: 80,
+                    quality_label: "720P".to_string(),
+                    width: 1280,
+                    height: 720,
+                    frame_rate: "30".to_string(),
+                    bandwidth: 1_500_000,
+                    codec,
+                    codec_id: codec.codecid(),
+                    codecs: codec.short_label().to_string(),
+                    urls: vec![origin_url],
+                };
+                let shared = Arc::new((Mutex::new(SharedVideoState::default()), Condvar::new()));
+                if let Ok(mut st) = shared.0.lock() {
+                    st.clock.active = true;
+                    st.clock.session_id = 1;
+                }
+                let wake = Arc::new(AtomicUsize::new(0));
+                let seeded = probe_and_seed_video_stream(
+                    "https://www.bilibili.com/video/BV1test",
+                    &stream,
+                    1,
+                    &shared,
+                    &wake,
+                )
+                .await
+                .expect("seed fixture");
+                let proxy = VideoRangeProxy::start(
+                    &tokio::runtime::Handle::current(),
+                    seeded,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .expect("proxy start");
+                (proxy, origin_abort)
+            });
+
+            // Test software/fallback path over HTTP URL (always valid on CPU without D3D device).
+            eprintln!("[bili_video_stream_test] {fname} SW start url={}", proxy.local_url());
+            let (frame_sw, backend_sw) =
+                decode_first_frame_from_url(proxy.local_url(), codec, false, None, None)
+                    .unwrap_or_else(|e| panic!("HTTP stream SW decode failed for {fname}: {e}"));
+            eprintln!(
+                "[bili_video_stream_test] {fname} SW ok: {}x{} via {:?}",
+                frame_sw.width, frame_sw.height, backend_sw
+            );
+            assert!(frame_sw.width >= 2 && frame_sw.height >= 2);
+            assert_ne!(backend_sw, BiliDecodeBackend::MediaFoundationHardware);
+
+            // Also verify allow_hw=true transparently decodes (either HW or clean SW fallback).
+            eprintln!("[bili_video_stream_test] {fname} AUTO start");
+            let (frame_auto, backend_auto) =
+                decode_first_frame_from_url(proxy.local_url(), codec, true, None, None)
+                    .unwrap_or_else(|e| panic!("HTTP stream auto decode failed for {fname}: {e}"));
+            eprintln!(
+                "[bili_video_stream_test] {fname} AUTO ok: {}x{} via {:?}",
+                frame_auto.width, frame_auto.height, backend_auto
+            );
+            assert!(frame_auto.width >= 2 && frame_auto.height >= 2);
+
+            drop(proxy);
+            origin_abort.abort();
+        }
     }
 }

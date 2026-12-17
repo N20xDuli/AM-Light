@@ -361,6 +361,7 @@ pub struct AppUi {
     spotify_auth_epoch: u64,
     pub detail_data: Option<ContainerDetailData>,
     pub detail_loading: bool,
+    pub detail_error: Option<String>,
     pub artist_release_tab: usize, // 0 = 全部, 1..=N = specific ArtistReleaseSection
     home_shelves_rev: u64,
     browse_shelves_rev: u64,
@@ -789,6 +790,14 @@ pub struct AppUi {
     netease_personal_fm_gen: u64,
     netease_personal_fm_last_err_at: Option<Instant>,
     pub custom_source_ui: page_custom_sources::CustomSourceUiState,
+}
+
+impl AppUi {
+    /// Returns `true` when browsing Bilibili in video-first card mode (as opposed to Pure Music Player mode).
+    pub fn is_bili_video_mode(&self) -> bool {
+        self.settings.playback_backend == PlaybackBackend::Bilibili
+            && self.settings.bili_ui_mode == BiliUiMode::Video
+    }
 }
 
 #[cfg(test)]

@@ -85,6 +85,13 @@ const CHANNEL_COVER_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 static CHANNEL_COVER_CACHE: Lazy<RwLock<HashMap<String, (String, Instant)>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 
+const PLAYURL_CACHE_TTL: Duration = Duration::from_secs(60);
+const PLAYURL_CACHE_MAX_ENTRIES: usize = 16;
+static PLAYURL_CACHE: Lazy<RwLock<HashMap<(String, u64, u64), (Value, Instant)>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
+static PLAYURL_INFLIGHT_LOCKS: Lazy<std::sync::Mutex<HashMap<(String, u64, u64), std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+    Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+
 static SHORT_LINK_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)https?://(?:b23\.tv|bili2233\.cn)/[0-9A-Za-z_-]+")
         .expect("valid b23 short link regex")
@@ -474,6 +481,47 @@ pub struct BiliDynamicPage {
     pub ups: Vec<BiliDynamicUp>,
     pub next_offset: Option<String>,
     pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BiliVideoEpisode {
+    pub bvid: String,
+    pub cid: u64,
+    pub title: String,
+    pub duration_sec: f64,
+    pub cover_url: Option<String>,
+    pub track_input: AgentTrackInput,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BiliVideoPageInfo {
+    pub bvid: String,
+    pub aid: u64,
+    pub cid: u64,
+    pub title: String,
+    pub desc: String,
+    pub pubdate: i64,
+    pub tname: String,
+    pub copyright: u32,
+    pub pic: Option<String>,
+    pub owner_mid: u64,
+    pub owner_name: String,
+    pub owner_face: Option<String>,
+    pub owner_fans: Option<u64>,
+    pub is_following: bool,
+    pub view: u64,
+    pub danmaku: u64,
+    pub like: u64,
+    pub coin: u64,
+    pub favorite: u64,
+    pub share: u64,
+    pub reply: u64,
+    pub is_liked: bool,
+    pub is_coined: bool,
+    pub is_favored: bool,
+    pub collection_title: Option<String>,
+    pub collection_episodes: Vec<BiliVideoEpisode>,
+    pub related_videos: Vec<BiliFeedVideoItem>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2744,7 +2792,17 @@ fn parse_ranking_video_node(v: &Value) -> Option<ParsedVideoItem> {
     if is_bili_ad_or_excluded_node(v) {
         return None;
     }
-    let bvid = canonical_bvid(v.get("bvid").and_then(Value::as_str)?);
+    let bvid = v
+        .get("bvid")
+        .and_then(Value::as_str)
+        .map(canonical_bvid)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            v.get("aid")
+                .and_then(Value::as_u64)
+                .filter(|&a| a > 0 && a < BV_MAX_AID)
+                .map(av2bv)
+        })?;
     if bvid.is_empty() {
         return None;
     }
@@ -3216,14 +3274,104 @@ pub async fn fetch_home_feed_page(
     Ok(out)
 }
 
+/// Fetches recent videos for a Bilibili region `rid` with multi-endpoint fallback and
+/// optional partition label keyword search fallback (guaranteeing PGC regions like 番剧/国创/纪录片).
+pub async fn fetch_region_videos_with_label(
+    rid: u32,
+    label: &str,
+    ps: u32,
+    cookie: Option<&str>,
+) -> Result<Vec<BiliFeedVideoItem>, String> {
+    let clamped_ps = ps.clamp(1, 50);
+    let mut last_err: Option<String> = None;
+
+    // 1. WBI-signed dynamic/region
+    let wbi_params = [("rid", rid.to_string()), ("ps", clamped_ps.to_string())];
+    match bili_get_wbi_json(
+        "https://api.bilibili.com/x/web-interface/dynamic/region",
+        &wbi_params,
+        cookie,
+    )
+    .await
+    {
+        Ok(json) if json.get("code").and_then(Value::as_i64) == Some(0) => {
+            let items = parse_ranking_video_response(&json, "/data/archives", usize::MAX);
+            if !items.is_empty() {
+                return Ok(items.iter().map(ParsedVideoItem::to_feed_video_item).collect());
+            }
+        }
+        Ok(json) => {
+            let code = json.get("code").and_then(Value::as_i64).unwrap_or(-1);
+            let msg = json.get("message").and_then(Value::as_str).unwrap_or("未知错误");
+            last_err = Some(format_bili_api_error("获取 B 站分区动态", code, msg));
+        }
+        Err(e) => last_err = Some(e),
+    }
+
+    // 2. Unsigned dynamic/region
+    match fetch_music_region_dynamic(rid, clamped_ps, cookie).await {
+        Ok(items) if !items.is_empty() => {
+            return Ok(items.iter().map(ParsedVideoItem::to_feed_video_item).collect());
+        }
+        Ok(_) => {}
+        Err(e) => last_err = Some(e),
+    }
+
+    // 3. Classic region newlist endpoint
+    let newlist_url = format!(
+        "https://api.bilibili.com/x/web-interface/newlist?rid={rid}&pn=1&ps={clamped_ps}"
+    );
+    match bili_get_json(&newlist_url, cookie).await {
+        Ok(json) if json.get("code").and_then(Value::as_i64) == Some(0) => {
+            let items = parse_ranking_video_response(&json, "/data/archives", usize::MAX);
+            if !items.is_empty() {
+                return Ok(items.iter().map(ParsedVideoItem::to_feed_video_item).collect());
+            }
+        }
+        Ok(json) => {
+            let code = json.get("code").and_then(Value::as_i64).unwrap_or(-1);
+            let msg = json.get("message").and_then(Value::as_str).unwrap_or("未知错误");
+            last_err = Some(format_bili_api_error("获取 B 站分区列表", code, msg));
+        }
+        Err(e) => last_err = Some(e),
+    }
+
+    // 4. Region ranking fallback for non-PGC channels
+    if !matches!(rid, 13 | 167 | 177) {
+        match fetch_ranking_by_rid(rid, clamped_ps as usize, cookie).await {
+            Ok(items) if !items.is_empty() => {
+                return Ok(items.iter().map(ParsedVideoItem::to_feed_video_item).collect());
+            }
+            Ok(_) => {}
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    // 5. Keyword search fallback using partition label (handles PGC & restricted regions cleanly)
+    let clean_label = label.trim();
+    if !clean_label.is_empty() {
+        match search_videos_wbi(clean_label, 1, clamped_ps, cookie).await {
+            Ok(items) if !items.is_empty() => {
+                return Ok(items.iter().map(ParsedVideoItem::to_feed_video_item).collect());
+            }
+            Ok(_) => {}
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    match last_err {
+        Some(e) => Err(e),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// Fetches recent videos for a Bilibili region `rid`.
 pub async fn fetch_region_videos(
     rid: u32,
     ps: u32,
     cookie: Option<&str>,
 ) -> Result<Vec<BiliFeedVideoItem>, String> {
-    let items = fetch_music_region_dynamic(rid, ps, cookie).await?;
-    Ok(items.iter().map(ParsedVideoItem::to_feed_video_item).collect())
+    fetch_region_videos_with_label(rid, "", ps, cookie).await
 }
 
 /// Fetches a page of Bilibili popular videos.
@@ -3287,7 +3435,7 @@ async fn fetch_music_region_dynamic(
     let code = json.get("code").and_then(Value::as_i64).unwrap_or(-1);
     if code != 0 {
         let msg = json.get("message").and_then(Value::as_str).unwrap_or("未知错误");
-        return Err(format_bili_api_error("获取 B 站音乐区动态", code, msg));
+        return Err(format_bili_api_error("获取 B 站分区动态", code, msg));
     }
     Ok(parse_ranking_video_response(&json, "/data/archives", usize::MAX))
 }
@@ -4568,17 +4716,7 @@ pub async fn report_playback_history(
     Ok(())
 }
 
-/// Fetches Bilibili Watch Later (`稍后再看`, `/x/v2/history/toview`) as a playable [`BiliDetail`].
-pub async fn fetch_toview(cookie: &str) -> Result<BiliDetail, String> {
-    let norm = normalize_bili_cookie(cookie);
-    if !has_sessdata_cookie(&norm) {
-        return Err("请先登录 B 站账号后再查看「稍后再看」".to_string());
-    }
-    let json = bili_get_json(
-        "https://api.bilibili.com/x/v2/history/toview",
-        Some(&norm),
-    )
-    .await?;
+fn parse_toview_response(json: &Value) -> Result<BiliDetail, String> {
     let code = json.get("code").and_then(Value::as_i64).unwrap_or(-1);
     if code != 0 {
         let msg = json.get("message").and_then(Value::as_str).unwrap_or("未知错误");
@@ -4593,12 +4731,21 @@ pub async fn fetch_toview(cookie: &str) -> Result<BiliDetail, String> {
 
     if let Some(arr) = json.pointer("/data/list").and_then(Value::as_array) {
         for item in arr {
+            if is_bili_ad_or_excluded_node(item) {
+                continue;
+            }
             let bvid = item
                 .get("bvid")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+                .map(canonical_bvid)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    item.get("aid")
+                        .and_then(Value::as_u64)
+                        .filter(|&a| a > 0 && a < BV_MAX_AID)
+                        .map(av2bv)
+                })
+                .unwrap_or_default();
             let title = strip_html_and_unescape(
                 item.get("title").and_then(Value::as_str).unwrap_or_default(),
             );
@@ -4672,13 +4819,33 @@ pub async fn fetch_toview(cookie: &str) -> Result<BiliDetail, String> {
         kind: "bili-toview".to_string(),
         title: "稍后再看".to_string(),
         subtitle: format!("B 站稍后再看队列 · 共 {count_display} 个内容"),
-        description: "同步你在 B 站添加的稍后再看视频，仅提取纯音频流播放。".to_string(),
+        description: "同步你在 B 站添加的稍后再看视频队列。".to_string(),
         artwork_url: cover_art,
         total_track_count: Some(count_display),
         tracks,
         related_cards,
         ..Default::default()
     })
+}
+
+/// Fetches Bilibili Watch Later (`稍后再看`, `/x/v2/history/toview/web` with `/x/v2/history/toview` fallback)
+/// as a playable [`BiliDetail`].
+pub async fn fetch_toview(cookie: &str) -> Result<BiliDetail, String> {
+    let norm = normalize_bili_cookie(cookie);
+    if !has_sessdata_cookie(&norm) {
+        return Err("请先登录 B 站账号后再查看「稍后再看」".to_string());
+    }
+    if let Ok(json) = bili_get_json("https://api.bilibili.com/x/v2/history/toview/web", Some(&norm)).await {
+        if let Ok(detail) = parse_toview_response(&json) {
+            return Ok(detail);
+        }
+    }
+    let json = bili_get_json(
+        "https://api.bilibili.com/x/v2/history/toview",
+        Some(&norm),
+    )
+    .await?;
+    parse_toview_response(&json)
 }
 
 /// Adds a single video (`BV...` / `bili:BV...` / `av...`) to Watch Later (`/x/v2/history/toview/add`).
@@ -4935,6 +5102,493 @@ pub async fn check_video_fav_folders(
         }
     }
     Ok(out)
+}
+
+fn normalize_to_canonical_bvid(bvid_or_track_id: &str) -> Result<String, String> {
+    let (vid, _) = parse_track_id_bvid_cid(bvid_or_track_id)?;
+    if bv2av(&vid).is_some() {
+        Ok(canonical_bvid(&vid))
+    } else if let Some(aid) = vid
+        .strip_prefix("av")
+        .or_else(|| vid.strip_prefix("AV"))
+        .unwrap_or(&vid)
+        .parse::<u64>()
+        .ok()
+        .filter(|&a| a > 0 && a < BV_MAX_AID)
+    {
+        Ok(av2bv(aid))
+    } else {
+        Err(format!("无效的 B 站视频 ID: {bvid_or_track_id}"))
+    }
+}
+
+/// Pure offline parser for `/x/web-interface/view/detail` responses (View + Card + Related + ugc_season / pages).
+pub fn parse_video_page_info_from_detail(
+    json: &Value,
+    current_cid: u64,
+) -> Result<BiliVideoPageInfo, String> {
+    let code = json.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if code != 0 {
+        let msg = json
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("未知错误");
+        return Err(format_bili_api_error("获取 B 站视频页详情", code, msg));
+    }
+    let view = json
+        .pointer("/data/View")
+        .filter(|v| v.is_object())
+        .or_else(|| json.get("data").filter(|v| v.is_object() && v.get("bvid").is_some()))
+        .ok_or_else(|| "B 站视频详情为空".to_string())?;
+
+    let bvid = view
+        .get("bvid")
+        .and_then(Value::as_str)
+        .map(canonical_bvid)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            view.get("aid")
+                .and_then(Value::as_u64)
+                .filter(|&a| a > 0 && a < BV_MAX_AID)
+                .map(av2bv)
+        })
+        .ok_or_else(|| "视频详情缺少 BV 号".to_string())?;
+    let aid = view
+        .get("aid")
+        .and_then(Value::as_u64)
+        .or_else(|| bv2av(&bvid))
+        .unwrap_or(0);
+    let view_cid = view.get("cid").and_then(Value::as_u64).unwrap_or(0);
+    let cid = if current_cid > 0 { current_cid } else { view_cid };
+    if view_cid > 0 {
+        store_cached_cid(&bvid, view_cid);
+    }
+
+    let title = strip_html_and_unescape(view.get("title").and_then(Value::as_str).unwrap_or_default());
+    let desc = strip_html_and_unescape(view.get("desc").and_then(Value::as_str).unwrap_or_default());
+    let pubdate = view.get("pubdate").and_then(Value::as_i64).unwrap_or(0);
+    let tname = strip_html_and_unescape(view.get("tname").and_then(Value::as_str).unwrap_or_default());
+    let copyright = view.get("copyright").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let pic = normalize_bili_cover_url(view.get("pic").and_then(Value::as_str));
+
+    let card_obj = json.pointer("/data/Card");
+    let owner_mid = view
+        .pointer("/owner/mid")
+        .or_else(|| card_obj.and_then(|c| c.pointer("/card/mid")))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let owner_name = strip_html_and_unescape(
+        view.pointer("/owner/name")
+            .or_else(|| card_obj.and_then(|c| c.pointer("/card/name")))
+            .and_then(Value::as_str)
+            .unwrap_or("B 站 UP 主"),
+    );
+    let owner_face = normalize_bili_cover_url(
+        view.pointer("/owner/face")
+            .or_else(|| card_obj.and_then(|c| c.pointer("/card/face")))
+            .and_then(Value::as_str),
+    );
+    let owner_fans = card_obj
+        .and_then(|c| c.get("follower").or_else(|| c.pointer("/card/fans")))
+        .and_then(Value::as_u64);
+    let is_following = card_obj
+        .and_then(|c| c.get("following"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let stat = view.get("stat");
+    let stat_num = |k: &str| -> u64 {
+        stat.and_then(|s| s.get(k))
+            .map(|v| parse_play_count_value(Some(v)))
+            .unwrap_or(0)
+    };
+
+    let mut collection_title: Option<String> = None;
+    let mut collection_episodes: Vec<BiliVideoEpisode> = Vec::new();
+    if let Some(season) = view.get("ugc_season").filter(|v| v.is_object()) {
+        let s_title = strip_html_and_unescape(
+            season.get("title").and_then(Value::as_str).unwrap_or("合集"),
+        );
+        if let Some(sections) = season.get("sections").and_then(Value::as_array) {
+            for sec in sections {
+                if let Some(eps) = sec.get("episodes").and_then(Value::as_array) {
+                    for ep in eps {
+                        let ep_bvid = ep
+                            .get("bvid")
+                            .and_then(Value::as_str)
+                            .map(canonical_bvid)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                ep.get("aid")
+                                    .and_then(Value::as_u64)
+                                    .filter(|&a| a > 0 && a < BV_MAX_AID)
+                                    .map(av2bv)
+                            })
+                            .unwrap_or_default();
+                        if ep_bvid.is_empty() {
+                            continue;
+                        }
+                        let ep_cid = ep
+                            .get("cid")
+                            .or_else(|| ep.pointer("/page/cid"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        if ep_cid > 0 {
+                            store_cached_cid(&ep_bvid, ep_cid);
+                        }
+                        let ep_title = strip_html_and_unescape(
+                            ep.get("title")
+                                .or_else(|| ep.pointer("/arc/title"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("合集分集"),
+                        );
+                        let ep_cover = normalize_bili_cover_url(
+                            ep.pointer("/arc/pic").and_then(Value::as_str),
+                        )
+                        .or_else(|| pic.clone());
+                        let ep_dur = parse_duration_value(
+                            ep.pointer("/arc/duration")
+                                .or_else(|| ep.pointer("/page/duration")),
+                        );
+                        let track_id = if ep_cid > 0 {
+                            format!("bili:{ep_bvid}:{ep_cid}")
+                        } else {
+                            format!("bili:{ep_bvid}")
+                        };
+                        let tr = AgentTrackInput {
+                            id: track_id,
+                            catalog_id: Some(ep_bvid.clone()),
+                            kind: Some("bili-video".to_string()),
+                            name: ep_title.clone(),
+                            artist_name: owner_name.clone(),
+                            album_name: s_title.clone(),
+                            duration_sec: ep_dur,
+                            artwork_url: ep_cover.clone(),
+                            audio_traits: Vec::new(),
+                        };
+                        collection_episodes.push(BiliVideoEpisode {
+                            bvid: ep_bvid,
+                            cid: ep_cid,
+                            title: ep_title,
+                            duration_sec: ep_dur,
+                            cover_url: ep_cover,
+                            track_input: tr,
+                        });
+                    }
+                }
+            }
+        }
+        if !collection_episodes.is_empty() {
+            collection_title = Some(if s_title.is_empty() {
+                "合集".to_string()
+            } else {
+                s_title
+            });
+        }
+    }
+
+    if collection_episodes.is_empty() {
+        if let Some(pages) = view.get("pages").and_then(Value::as_array) {
+            if pages.len() > 1 {
+                collection_title = Some("分P列表".to_string());
+                for (idx, p) in pages.iter().enumerate() {
+                    let p_cid = p.get("cid").and_then(Value::as_u64).unwrap_or(0);
+                    if p_cid == 0 {
+                        continue;
+                    }
+                    let page_num = p
+                        .get("page")
+                        .and_then(Value::as_u64)
+                        .unwrap_or((idx + 1) as u64) as u32;
+                    let part = strip_html_and_unescape(
+                        p.get("part").and_then(Value::as_str).unwrap_or_default(),
+                    );
+                    let p_title = if part.is_empty() {
+                        format!("P{page_num} {title}")
+                    } else {
+                        format!("P{page_num} {part}")
+                    };
+                    let p_dur = parse_duration_value(p.get("duration"));
+                    let p_cover =
+                        normalize_bili_cover_url(p.get("first_frame").and_then(Value::as_str))
+                            .or_else(|| pic.clone());
+                    let tr = AgentTrackInput {
+                        id: format!("bili:{bvid}:{p_cid}"),
+                        catalog_id: Some(bvid.clone()),
+                        kind: Some("bili-video".to_string()),
+                        name: p_title.clone(),
+                        artist_name: owner_name.clone(),
+                        album_name: title.clone(),
+                        duration_sec: p_dur,
+                        artwork_url: p_cover.clone(),
+                        audio_traits: Vec::new(),
+                    };
+                    collection_episodes.push(BiliVideoEpisode {
+                        bvid: bvid.clone(),
+                        cid: p_cid,
+                        title: p_title,
+                        duration_sec: p_dur,
+                        cover_url: p_cover,
+                        track_input: tr,
+                    });
+                }
+            }
+        }
+    }
+
+    let related_videos: Vec<BiliFeedVideoItem> =
+        parse_ranking_video_response(json, "/data/Related", 30)
+            .into_iter()
+            .filter(|it| it.bvid != bvid)
+            .map(|it| it.to_feed_video_item())
+            .collect();
+
+    Ok(BiliVideoPageInfo {
+        bvid,
+        aid,
+        cid,
+        title,
+        desc,
+        pubdate,
+        tname,
+        copyright,
+        pic,
+        owner_mid,
+        owner_name,
+        owner_face,
+        owner_fans,
+        is_following,
+        view: stat_num("view"),
+        danmaku: stat_num("danmaku"),
+        like: stat_num("like"),
+        coin: stat_num("coin"),
+        favorite: stat_num("favorite"),
+        share: stat_num("share"),
+        reply: stat_num("reply"),
+        is_liked: false,
+        is_coined: false,
+        is_favored: false,
+        collection_title,
+        collection_episodes,
+        related_videos,
+    })
+}
+
+/// Fetches full video page metadata (View + Card + Related + ugc_season/pages + like/fav status).
+pub async fn fetch_video_page_info(
+    bvid_or_track_id: &str,
+    cid_opt: Option<u64>,
+    cookie: Option<&str>,
+) -> Result<BiliVideoPageInfo, String> {
+    let (_, parsed_cid) = parse_track_id_bvid_cid(bvid_or_track_id)?;
+    let bvid = normalize_to_canonical_bvid(bvid_or_track_id)?;
+    let eff_cid = cid_opt.or(parsed_cid).unwrap_or(0);
+    let encoded_bv = utf8_percent_encode(&bvid, RFC3986_ENCODE_SET).to_string();
+
+    let detail_url =
+        format!("https://api.bilibili.com/x/web-interface/view/detail?bvid={encoded_bv}");
+    let norm_cookie = cookie.map(normalize_bili_cookie).unwrap_or_default();
+    let authed = has_sessdata_cookie(&norm_cookie);
+
+    let detail_fut = async {
+        match bili_get_json(&detail_url, authed.then_some(norm_cookie.as_str())).await {
+            Ok(j) if j.get("code").and_then(Value::as_i64) == Some(0) => {
+                parse_video_page_info_from_detail(&j, eff_cid)
+            }
+            _ => {
+                let view_url =
+                    format!("https://api.bilibili.com/x/web-interface/view?bvid={encoded_bv}");
+                let rel_url = format!(
+                    "https://api.bilibili.com/x/web-interface/archive/related?bvid={encoded_bv}"
+                );
+                let ck = authed.then_some(norm_cookie.as_str());
+                let (v_res, r_res) =
+                    tokio::join!(bili_get_json(&view_url, ck), bili_get_json(&rel_url, ck));
+                let v_json = v_res?;
+                let v_code = v_json.get("code").and_then(Value::as_i64).unwrap_or(-1);
+                if v_code != 0 {
+                    let msg = v_json
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("未知错误");
+                    return Err(format_bili_api_error("获取 B 站视频详情", v_code, msg));
+                }
+                let view_data = v_json.get("data").cloned().unwrap_or(Value::Null);
+                let rel_data = r_res
+                    .ok()
+                    .filter(|rj| rj.get("code").and_then(Value::as_i64) == Some(0))
+                    .and_then(|rj| rj.get("data").cloned())
+                    .unwrap_or_else(|| Value::Array(Vec::new()));
+                let wrapped = serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "View": view_data,
+                        "Related": rel_data,
+                    }
+                });
+                parse_video_page_info_from_detail(&wrapped, eff_cid)
+            }
+        }
+    };
+
+    let like_fut = async {
+        if !authed {
+            return false;
+        }
+        let url =
+            format!("https://api.bilibili.com/x/web-interface/archive/has/like?bvid={encoded_bv}");
+        bili_get_json(&url, Some(&norm_cookie))
+            .await
+            .ok()
+            .filter(|j| j.get("code").and_then(Value::as_i64) == Some(0))
+            .and_then(|j| j.get("data").and_then(Value::as_i64))
+            .is_some_and(|v| v == 1)
+    };
+
+    let fav_fut = async {
+        if !authed {
+            return false;
+        }
+        check_video_fav_folders(&bvid, &norm_cookie)
+            .await
+            .map(|folders| folders.iter().any(|f| f.contains_video))
+            .unwrap_or(false)
+    };
+
+    let (info_res, is_liked, is_favored) = tokio::join!(detail_fut, like_fut, fav_fut);
+    let mut info = info_res?;
+    if authed {
+        info.is_liked = is_liked;
+        info.is_favored = is_favored;
+    }
+    Ok(info)
+}
+
+/// Likes or unlikes a Bilibili video (`/x/web-interface/archive/like`).
+pub async fn like_video(bvid_or_track_id: &str, like: bool, cookie: &str) -> Result<(), String> {
+    let bvid = normalize_to_canonical_bvid(bvid_or_track_id)?;
+    let params = [
+        ("bvid", bvid),
+        ("like", if like { "1" } else { "2" }.to_string()),
+    ];
+    let json = bili_post_csrf_json(
+        "https://api.bilibili.com/x/web-interface/archive/like",
+        &params,
+        cookie,
+    )
+    .await?;
+    let code = json.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if code != 0 && !(like && code == 65006) {
+        let msg = json
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("未知错误");
+        return Err(format_bili_api_error("B 站点赞操作", code, msg));
+    }
+    Ok(())
+}
+
+/// Throws coins at a Bilibili video (`/x/web-interface/coin/add`).
+pub async fn coin_video(
+    bvid_or_track_id: &str,
+    multiply: u8,
+    cookie: &str,
+) -> Result<(), String> {
+    let bvid = normalize_to_canonical_bvid(bvid_or_track_id)?;
+    let params = [
+        ("bvid", bvid),
+        ("multiply", multiply.clamp(1, 2).to_string()),
+        ("select_like", "0".to_string()),
+    ];
+    let json = bili_post_csrf_json(
+        "https://api.bilibili.com/x/web-interface/coin/add",
+        &params,
+        cookie,
+    )
+    .await?;
+    let code = json.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if code != 0 {
+        let msg = json
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("未知错误");
+        return Err(format_bili_api_error("B 站投币操作", code, msg));
+    }
+    Ok(())
+}
+
+/// Follows or unfollows a Bilibili UP uploader (`/x/relation/modify`).
+pub async fn modify_up_relation(fid: u64, follow: bool, cookie: &str) -> Result<(), String> {
+    if fid == 0 {
+        return Err("无效的 UP 主 UID".to_string());
+    }
+    let params = [
+        ("fid", fid.to_string()),
+        ("act", if follow { "1" } else { "2" }.to_string()),
+        ("re_src", "11".to_string()),
+    ];
+    let json = bili_post_csrf_json(
+        "https://api.bilibili.com/x/relation/modify",
+        &params,
+        cookie,
+    )
+    .await?;
+    let code = json.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if code != 0 {
+        let msg = json
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("未知错误");
+        return Err(format_bili_api_error("B 站关注操作", code, msg));
+    }
+    Ok(())
+}
+
+/// Posts a real-time danmaku comment to a Bilibili video (`/x/v2/dm/post`).
+pub async fn post_bili_danmaku(
+    aid: u64,
+    cid: u64,
+    msg: &str,
+    progress_ms: u64,
+    cookie: &str,
+) -> Result<(), String> {
+    let clean = msg.trim();
+    if clean.is_empty() {
+        return Err("弹幕内容不能为空".to_string());
+    }
+    if cid == 0 {
+        return Err("缺少分 P cid，无法发送弹幕".to_string());
+    }
+    let clipped: String = clean.chars().take(100).collect();
+    let rnd = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros())
+        .unwrap_or(0);
+    let mut params = vec![
+        ("type", "1".to_string()),
+        ("oid", cid.to_string()),
+        ("msg", clipped),
+        ("progress", progress_ms.to_string()),
+        ("color", "16777215".to_string()),
+        ("fontsize", "25".to_string()),
+        ("pool", "0".to_string()),
+        ("mode", "1".to_string()),
+        ("rnd", rnd.to_string()),
+    ];
+    if aid > 0 {
+        params.push(("aid", aid.to_string()));
+    }
+    let json =
+        bili_post_csrf_json("https://api.bilibili.com/x/v2/dm/post", &params, cookie).await?;
+    let code = json.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if code != 0 {
+        let msg = json
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("未知错误");
+        return Err(format_bili_api_error("发送 B 站弹幕", code, msg));
+    }
+    Ok(())
 }
 
 pub async fn fetch_user_favorites(cookie: &str) -> Result<Vec<BiliCard>, String> {
@@ -9154,6 +9808,151 @@ async fn resolve_bvid_and_cid(
     Ok((bvid, cid))
 }
 
+fn playurl_cookie_session_hash(cookie: Option<&str>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let Some(raw) = cookie else {
+        return 0;
+    };
+    let norm = normalize_bili_cookie(raw);
+    if norm.trim().is_empty() {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    norm.hash(&mut h);
+    h.finish()
+}
+
+fn lookup_playurl_cache(key: &(String, u64, u64)) -> Option<Value> {
+    let guard = PLAYURL_CACHE.read().ok()?;
+    let (val, ts) = guard.get(key)?;
+    if ts.elapsed() < PLAYURL_CACHE_TTL {
+        Some(val.clone())
+    } else {
+        None
+    }
+}
+
+fn store_playurl_cache(key: (String, u64, u64), val: Value) {
+    if let Ok(mut guard) = PLAYURL_CACHE.write() {
+        let now = Instant::now();
+        if guard.len() >= PLAYURL_CACHE_MAX_ENTRIES {
+            guard.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < PLAYURL_CACHE_TTL);
+            if guard.len() >= PLAYURL_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(key, (val, now));
+    }
+}
+
+fn playurl_has_dash_streams(json: &Value, need_video: bool) -> bool {
+    if json.get("code").and_then(Value::as_i64).unwrap_or(-1) != 0 {
+        return false;
+    }
+    if need_video {
+        !extract_dash_video_candidates(json).is_empty()
+    } else {
+        !extract_dash_audio_candidates(json).is_empty()
+    }
+}
+
+/// Shared short-TTL cache (60s, max 16 entries) for DASH `playurl` responses (`fnval=4048`, `fourk=1`)
+/// with per-key async lock so simultaneous audio + video startup reuses a single Bilibili API round-trip.
+async fn fetch_playurl_dash_json_cached(
+    bvid: &str,
+    cid: u64,
+    req_qn: u32,
+    qlt_opt: Option<&str>,
+    cookie: Option<&str>,
+    need_video: bool,
+) -> Result<Value, String> {
+    let canon_bv = canonical_bvid(bvid);
+    let sess_hash = playurl_cookie_session_hash(cookie);
+    let key = (canon_bv.clone(), cid, sess_hash);
+    if let Some(cached) = lookup_playurl_cache(&key) {
+        if playurl_has_dash_streams(&cached, need_video) {
+            return Ok(cached);
+        }
+    }
+
+    let key_lock = {
+        let mut map = PLAYURL_INFLIGHT_LOCKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() > 64 {
+            map.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+        }
+        std::sync::Arc::clone(
+            map.entry(key.clone())
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+    let _inflight_guard = key_lock.lock().await;
+
+    if let Some(cached) = lookup_playurl_cache(&key) {
+        if playurl_has_dash_streams(&cached, need_video) {
+            return Ok(cached);
+        }
+    }
+
+    let qn_val = req_qn.max(120).to_string();
+    let qlt_val = qlt_opt.unwrap_or("30251").to_string();
+    let params = [
+        ("bvid", canon_bv.clone()),
+        ("cid", cid.to_string()),
+        ("fnval", "4048".to_string()),
+        ("fnver", "0".to_string()),
+        ("fourk", "1".to_string()),
+        ("qn", qn_val.clone()),
+        ("qlt", qlt_val.clone()),
+        ("voice_balance", "1".to_string()),
+        ("try_look", "1".to_string()),
+    ];
+
+    let wbi_json = bili_get_wbi_json(
+        "https://api.bilibili.com/x/player/wbi/playurl",
+        &params,
+        cookie,
+    )
+    .await
+    .ok();
+
+    if let Some(ref j) = wbi_json {
+        if playurl_has_dash_streams(j, need_video) {
+            store_playurl_cache(key, j.clone());
+            return Ok(j.clone());
+        }
+    }
+
+    let fallback_url = format!(
+        "https://api.bilibili.com/x/player/playurl?bvid={}&cid={cid}&fnval=4048&fnver=0&fourk=1&qn={qn_val}&qlt={qlt_val}&voice_balance=1&try_look=1",
+        utf8_percent_encode(&canon_bv, RFC3986_ENCODE_SET)
+    );
+    match bili_get_json(&fallback_url, cookie).await {
+        Ok(fb_json) => {
+            let fb_code = fb_json.get("code").and_then(Value::as_i64).unwrap_or(0);
+            if fb_code != 0 {
+                let msg = fb_json
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("无法获取媒体流");
+                return Err(format_bili_api_error("获取 B 站媒体流", fb_code, msg));
+            }
+            if playurl_has_dash_streams(&fb_json, need_video) {
+                store_playurl_cache(key, fb_json.clone());
+            }
+            Ok(fb_json)
+        }
+        Err(err) => {
+            if let Some(j) = wbi_json {
+                Ok(j)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 /// Resolves an audio-only DASH stream with full CDN preference, Dolby opt-in, EBU-R128 loudness
 /// (`voice_balance=1`), and signed `deadline=` expiry metadata.
 pub async fn resolve_audio_stream_with_opts(
@@ -9165,64 +9964,21 @@ pub async fn resolve_audio_stream_with_opts(
     let (bvid, cid) = resolve_bvid_and_cid(&raw_vid, cid_opt, cookie).await?;
     let qlt = opts.quality.preferred_dash_id().to_string();
 
-    let params = [
-        ("bvid", bvid.clone()),
-        ("cid", cid.to_string()),
-        ("fnval", "4048".to_string()),
-        ("fnver", "0".to_string()),
-        ("fourk", "1".to_string()),
-        ("qn", "80".to_string()),
-        ("qlt", qlt.clone()),
-        ("voice_balance", "1".to_string()),
-        ("try_look", "1".to_string()),
-    ];
-
-    let mut playurl_json = bili_get_wbi_json(
-        "https://api.bilibili.com/x/player/wbi/playurl",
-        &params,
-        cookie,
-    )
-    .await
-    .ok();
-
-    let mut candidates = playurl_json
-        .as_ref()
-        .map(extract_dash_audio_candidates)
-        .unwrap_or_default();
-
-    // Fallback to unsigned playurl endpoint if WBI endpoint returned empty DASH audio
-    if candidates.is_empty() {
-        let fallback_url = format!(
-            "https://api.bilibili.com/x/player/playurl?bvid={}&cid={cid}&fnval=4048&fnver=0&fourk=1&qn=80&qlt={qlt}&voice_balance=1&try_look=1",
-            utf8_percent_encode(&bvid, RFC3986_ENCODE_SET)
-        );
-        let fb_json = bili_get_json(&fallback_url, cookie).await?;
-        let fb_code = fb_json.get("code").and_then(Value::as_i64).unwrap_or(0);
-        if fb_code != 0 {
-            let msg = fb_json
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("无法获取音频流");
-            return Err(format_bili_api_error("获取 B 站音频流", fb_code, msg));
-        }
-        candidates = extract_dash_audio_candidates(&fb_json);
-        playurl_json = Some(fb_json);
-    }
+    let playurl_json =
+        fetch_playurl_dash_json_cached(&bvid, cid, 120, Some(&qlt), cookie, false).await?;
+    let candidates = extract_dash_audio_candidates(&playurl_json);
 
     let Some(best) =
         select_best_dash_audio_with_dolby(&candidates, opts.quality, opts.prefer_dolby)
     else {
         let api_msg = playurl_json
-            .as_ref()
-            .and_then(|j| j.get("message").and_then(Value::as_str))
+            .get("message")
+            .and_then(Value::as_str)
             .unwrap_or("无可用纯音频 DASH 流");
         return Err(format!("稿件 {bvid} 未返回纯音频流（{api_msg}）"));
     };
 
-    let (loudness_lufs, gain_db) = playurl_json
-        .as_ref()
-        .map(extract_playurl_loudness)
-        .unwrap_or((None, None));
+    let (loudness_lufs, gain_db) = extract_playurl_loudness(&playurl_json);
 
     Ok(dash_candidate_to_stream_ex(
         best,
@@ -9574,41 +10330,9 @@ pub async fn resolve_video_and_danmaku_meta_with_opts(
         16
     };
 
-    let params = [
-        ("bvid", bvid.clone()),
-        ("cid", cid.to_string()),
-        ("fnval", "4048".to_string()),
-        ("fnver", "0".to_string()),
-        ("fourk", "1".to_string()),
-        ("qn", req_qn.to_string()),
-        ("try_look", "1".to_string()),
-    ];
-
-    let mut playurl_json = bili_get_wbi_json(
-        "https://api.bilibili.com/x/player/wbi/playurl",
-        &params,
-        cookie,
-    )
-    .await
-    .ok();
-
-    let mut candidates = playurl_json
-        .as_ref()
-        .map(extract_dash_video_candidates)
-        .unwrap_or_default();
-
-    if candidates.is_empty() {
-        let fallback_url = format!(
-            "https://api.bilibili.com/x/player/playurl?bvid={}&cid={cid}&fnval=4048&fnver=0&fourk=1&qn={req_qn}&try_look=1",
-            utf8_percent_encode(&bvid, RFC3986_ENCODE_SET)
-        );
-        if let Ok(fb_json) = bili_get_json(&fallback_url, cookie).await {
-            if fb_json.get("code").and_then(Value::as_i64).unwrap_or(-1) == 0 {
-                candidates = extract_dash_video_candidates(&fb_json);
-                playurl_json = Some(fb_json);
-            }
-        }
-    }
+    let playurl_json =
+        fetch_playurl_dash_json_cached(&bvid, cid, req_qn, None, cookie, true).await?;
+    let candidates = extract_dash_video_candidates(&playurl_json);
 
     let stream_candidates = build_dash_video_streams(&candidates, cdn_pref);
     let Some(best) = select_initial_dash_stream(&stream_candidates, eff_max_height, codec_pref)
@@ -9632,15 +10356,13 @@ pub async fn resolve_video_and_danmaku_meta_with_opts(
     let qn = best.qn;
     let video_urls = best.urls.clone();
     let duration_sec = playurl_json
-        .as_ref()
-        .and_then(|j| {
-            j.pointer("/data/dash/duration")
+        .pointer("/data/dash/duration")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            playurl_json
+                .pointer("/data/timelength")
                 .and_then(Value::as_f64)
-                .or_else(|| {
-                    j.pointer("/data/timelength")
-                        .and_then(Value::as_f64)
-                        .map(|ms| ms / 1000.0)
-                })
+                .map(|ms| ms / 1000.0)
         })
         .unwrap_or(0.0);
 
@@ -11932,5 +12654,102 @@ Set-Cookie: DedeUserID__ckMd5=deadbeef; Path=/";
         assert_eq!(page.ups.len(), 1);
         assert_eq!(page.ups[0].mid, 10);
         assert!(page.ups[0].has_update);
+    }
+
+    #[test]
+    fn parse_video_page_info_from_detail_parses_season_pages_and_excludes_ads() {
+        let season_json = json!({
+            "code": 0,
+            "data": {
+                "View": {
+                    "bvid": "BV1xx411c7mD",
+                    "aid": 170001,
+                    "cid": 22201,
+                    "title": "全屏绿幕背景素材",
+                    "desc": "测试简介内容",
+                    "pubdate": 1764411420,
+                    "tname": "素材",
+                    "copyright": 1,
+                    "pic": "//i0.hdslb.com/cover.jpg",
+                    "owner": { "mid": 9001, "name": "短视频制作小白", "face": "//i0.hdslb.com/face.jpg" },
+                    "stat": { "view": 8355, "danmaku": 29, "like": 55, "coin": 14, "favorite": 66, "share": 35, "reply": 5 },
+                    "ugc_season": {
+                        "title": "合集 · color",
+                        "sections": [{
+                            "title": "正片",
+                            "episodes": [
+                                { "bvid": "BV1aa411c7m1", "cid": 11101, "title": "红屏高清", "arc": { "pic": "//i0.hdslb.com/e1.jpg", "duration": 60 } },
+                                { "bvid": "BV1xx411c7mD", "cid": 22201, "title": "全屏绿幕", "arc": { "pic": "//i0.hdslb.com/e2.jpg", "duration": 3600 } }
+                            ]
+                        }]
+                    }
+                },
+                "Card": {
+                    "follower": 5535,
+                    "following": true
+                },
+                "Related": [
+                    { "bvid": "BV1ad411c7m9", "title": "格斗广告", "is_ad": true, "owner": { "name": "广告主" } },
+                    { "bvid": "BV1bb411c7m2", "title": "绿色背景扣图素材", "cid": 33301, "duration": 540, "pic": "//i0.hdslb.com/r1.jpg", "owner": { "name": "素材UP" }, "stat": { "view": 5137, "danmaku": 4 } }
+                ]
+            }
+        });
+        let info = parse_video_page_info_from_detail(&season_json, 22201).unwrap();
+        assert_eq!(info.bvid, "BV1xx411c7mD");
+        assert_eq!(info.owner_fans, Some(5535));
+        assert!(info.is_following);
+        assert_eq!(info.like, 55);
+        assert_eq!(info.coin, 14);
+        assert_eq!(info.favorite, 66);
+        assert_eq!(info.share, 35);
+        assert_eq!(info.collection_title.as_deref(), Some("合集 · color"));
+        assert_eq!(info.collection_episodes.len(), 2);
+        assert_eq!(info.collection_episodes[0].title, "红屏高清");
+        assert_eq!(info.related_videos.len(), 1);
+        assert_eq!(info.related_videos[0].bvid, "BV1bb411c7m2");
+
+        // Multi-P fallback when ugc_season is absent
+        let multip_json = json!({
+            "code": 0,
+            "data": {
+                "View": {
+                    "bvid": "BV17x411w7KC",
+                    "aid": 999,
+                    "cid": 5001,
+                    "title": "专辑全曲",
+                    "owner": { "mid": 77, "name": "音乐UP" },
+                    "stat": { "view": 1200 },
+                    "pages": [
+                        { "cid": 5001, "page": 1, "part": "Track 1", "duration": 180 },
+                        { "cid": 5002, "page": 2, "part": "Track 2", "duration": 210 }
+                    ]
+                },
+                "Related": []
+            }
+        });
+        let mp = parse_video_page_info_from_detail(&multip_json, 0).unwrap();
+        assert_eq!(mp.collection_title.as_deref(), Some("分P列表"));
+        assert_eq!(mp.collection_episodes.len(), 2);
+        assert_eq!(mp.collection_episodes[1].cid, 5002);
+        assert_eq!(mp.collection_episodes[1].title, "P2 Track 2");
+
+        // Toview response parsing
+        let tv = parse_toview_response(&json!({
+            "code": 0,
+            "data": {
+                "count": 1,
+                "list": [{
+                    "bvid": "BV17x411w7KC",
+                    "cid": 5001,
+                    "title": "稍后再看测试",
+                    "pic": "//i0.hdslb.com/tv.jpg",
+                    "duration": 125,
+                    "owner": { "name": "UP" },
+                    "stat": { "view": 800 }
+                }]
+            }
+        })).unwrap();
+        assert_eq!(tv.tracks.len(), 1);
+        assert_eq!(tv.related_cards.len(), 1);
     }
 }

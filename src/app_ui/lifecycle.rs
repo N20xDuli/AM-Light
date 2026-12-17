@@ -273,6 +273,7 @@ impl AppUi {
             spotify_auth_epoch: 0,
             detail_data: None,
             detail_loading: false,
+            detail_error: None,
             artist_release_tab: 0,
             home_shelves_rev: 0,
             browse_shelves_rev: 0,
@@ -2611,6 +2612,7 @@ impl AppUi {
         self.settings.language.hash(&mut h);
         Theme::is_light().hash(&mut h);
         backend_to_u8(self.settings.playback_backend).hash(&mut h);
+        self.settings.bili_ui_mode.hash(&mut h);
         backend_to_u8(self.effective_playing_backend()).hash(&mut h);
         self.am_auto_add_pending_count.hash(&mut h);
         self.local_am_upload_running.hash(&mut h);
@@ -2718,7 +2720,7 @@ impl AppUi {
                 self.local_anim.more_popover_t.to_bits().hash(&mut rh);
                 self.local_folder_modal.is_some().hash(&mut rh);
             }
-            PageRoute::Home if self.settings.playback_backend == PlaybackBackend::Bilibili => {
+            PageRoute::Home if self.is_bili_video_mode() => {
                 self.bili_home.active_tab.hash(&mut rh);
                 self.bili_home.feed_items.len().hash(&mut rh);
                 self.bili_home.carousel_idx.hash(&mut rh);
@@ -2764,7 +2766,7 @@ impl AppUi {
             && !self.spotify_status.logged_in
             && !sp_has_auth;
         match &self.route {
-            PageRoute::Home if self.settings.playback_backend == PlaybackBackend::Bilibili => {
+            PageRoute::Home if self.is_bili_video_mode() => {
                 self.bili_account.logged_in.hash(&mut ch);
                 self.bili_home.active_tab.hash(&mut ch);
                 self.bili_home.feed_items.len().hash(&mut ch);
@@ -3922,7 +3924,7 @@ impl AppUi {
         let be = self.settings.playback_backend;
         match &self.route {
             PageRoute::ContainerDetail { .. } => self.detail_loading,
-            PageRoute::Home if be == PlaybackBackend::Bilibili => {
+            PageRoute::Home if self.is_bili_video_mode() => {
                 self.bili_home.feed_items.is_empty()
                     && (self.bili_home.feed_loading
                         || (self.bili_home.active_tab == BiliHomeTab::Recommend

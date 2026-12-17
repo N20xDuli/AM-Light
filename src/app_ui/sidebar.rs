@@ -621,7 +621,7 @@ impl AppUi {
             action: UiAction::SwallowClick,
         });
 
-        if self.settings.playback_backend == PlaybackBackend::Bilibili {
+        if self.is_bili_video_mode() {
             self.draw_bili_sidebar(r, sb, is_floating);
             return;
         }
@@ -634,7 +634,13 @@ impl AppUi {
 
         // Top Header Row: Left `编辑` pill + Right Sidebar Collapse Circle (`sb.x`-relative for smooth slide,
         // concentrically inset & 100% horizontally level with the main-panel top bar!)
-        let edit_pill = RectF::new(x0 + tb_inset, top_y, 58.0, btn_h);
+        let collapse_btn = RectF::new(sb.right() - tb_inset - btn_h, top_y, btn_h, btn_h);
+        let edit_w = if self.settings.playback_backend == PlaybackBackend::Bilibili {
+            54.0
+        } else {
+            58.0
+        };
+        let edit_pill = RectF::new(x0 + tb_inset, top_y, edit_w, btn_h);
         let edit_hov = self.sidebar_header_pill_hovered(edit_pill);
         r.draw_liquid_glass_button(
             edit_pill,
@@ -668,7 +674,43 @@ impl AppUi {
             action: UiAction::ToggleSidebarEdit,
         });
 
-        let collapse_btn = RectF::new(sb.right() - tb_inset - btn_h, top_y, btn_h, btn_h);
+        if self.settings.playback_backend == PlaybackBackend::Bilibili {
+            let mode_x = edit_pill.right() + 6.0;
+            let mode_w = (collapse_btn.x - mode_x - 6.0).clamp(56.0, 76.0);
+            let mode_pill = RectF::new(mode_x, top_y, mode_w, btn_h);
+            let mode_hov = self.sidebar_header_pill_hovered(mode_pill);
+            r.draw_liquid_glass_button(
+                mode_pill,
+                btn_r,
+                GlassBtnVariant::Regular,
+                mode_hov,
+                self.mouse_down,
+                self.mouse_pos,
+                self.glass_off(),
+            );
+            let ic_r = RectF::new(mode_pill.x + 8.0, mode_pill.center_y() - 6.5, 13.0, 13.0);
+            r.draw_icon(SfIcon::BiliTv, ic_r, BILI_PINK);
+            r.draw_text(
+                "视频",
+                RectF::new(
+                    ic_r.right() + 3.0,
+                    mode_pill.y,
+                    (mode_pill.right() - ic_r.right() - 7.0).max(20.0),
+                    mode_pill.h,
+                ),
+                12.4,
+                600,
+                Theme::text_primary(),
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: mode_pill,
+                action: UiAction::ToggleBiliUiMode,
+            });
+        }
+
         let col_hov = self.sidebar_header_pill_hovered(collapse_btn);
         r.draw_liquid_glass_button(
             collapse_btn,
