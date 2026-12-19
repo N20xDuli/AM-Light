@@ -2587,15 +2587,26 @@ impl AppUi {
                     Color::rgb(30, 26, 40),
                     Color::rgb(82, 54, 96),
                 ];
+                let prev_derived = self
+                    .album_bg_expand
+                    .as_ref()
+                    .filter(|a| !a.is_closing)
+                    .map(|a| a.derived);
+                let init_pal = prev_pal.unwrap_or(default_pal);
+                let init_derived =
+                    prev_derived.unwrap_or_else(|| DerivedAlbumBackdrop::from_palette(&init_pal));
                 self.album_bg_expand = Some(AlbumBgExpandState {
                     target_id: id.clone(),
                     artwork_url: art_hint,
                     origin_rect: RectF::new(sb_w + 32.0, 62.0, 228.0, 228.0),
                     origin_radius: 14.0,
                     origin_from_card: false,
-                    palette: prev_pal.unwrap_or(default_pal),
+                    palette: init_pal,
+                    derived: init_derived,
+                    derived_palette_tag: init_pal,
                     palette_resolved: prev_pal.is_some(),
                     underlay_palette: None,
+                    underlay_derived: None,
                     palette_transitioning: false,
                     is_closing: false,
                 });

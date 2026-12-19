@@ -194,21 +194,32 @@ impl AppUi {
                     .as_ref()
                     .filter(|a| !a.is_closing)
                     .map(|a| a.palette);
+                let prev_derived = self
+                    .album_bg_expand
+                    .as_ref()
+                    .filter(|a| !a.is_closing)
+                    .map(|a| a.derived);
                 let default_pal = [
                     Color::rgb(44, 34, 54),
                     Color::rgb(64, 44, 78),
                     Color::rgb(30, 26, 40),
                     Color::rgb(82, 54, 96),
                 ];
+                let init_pal = prev_pal.unwrap_or(default_pal);
+                let init_derived =
+                    prev_derived.unwrap_or_else(|| DerivedAlbumBackdrop::from_palette(&init_pal));
                 self.album_bg_expand = Some(AlbumBgExpandState {
                     target_id: id.clone(),
                     artwork_url: art_hint,
                     origin_rect: RectF::new(Theme::SIDEBAR_WIDTH + 32.0, 62.0, 228.0, 228.0),
                     origin_radius: 14.0,
                     origin_from_card: false,
-                    palette: prev_pal.unwrap_or(default_pal),
+                    palette: init_pal,
+                    derived: init_derived,
+                    derived_palette_tag: init_pal,
                     palette_resolved: prev_pal.is_some(),
                     underlay_palette: None,
+                    underlay_derived: None,
                     palette_transitioning: false,
                     is_closing: false,
                 });
@@ -2570,6 +2581,8 @@ impl AppUi {
                 glow_enabled: self.settings.desktop_lyrics_glow_enabled,
                 glow_intensity: clamp_glow_intensity(self.settings.desktop_lyrics_glow_intensity),
                 multi_vocal_enabled: self.settings.desktop_lyrics_multi_vocal_enabled,
+                line_transition: self.settings.desktop_lyrics_line_transition,
+                reduce_motion: self.settings.reduce_motion,
             },
             fonts: crate::desktop_lyrics::DesktopLyricsFonts {
                 base_path: self

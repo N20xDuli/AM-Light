@@ -4,15 +4,352 @@ use index::Setting;
 use settings_nav::SettingsSectionId as Section;
 
 impl AppUi {
+    #[inline]
+    pub(crate) fn is_lyrics_page_active_for_settings(&self) -> bool {
+        self.show_lyrics_overlay
+            || self.lyrics_open_spring.target > 0.5
+            || self.lyrics_open_spring.value > 0.12
+    }
+
+    pub(crate) fn collect_cache_mem_counts(&self) -> CacheMemCounts {
+        let count_for = |b: PlaybackBackend| {
+            let sidebar_n = PlaylistDiskCache::backend_key(b)
+                .and_then(|k| self.playlist_cache.sidebar_by_backend.get(k))
+                .map_or(0, Vec::len);
+            let detail_n = self
+                .playlist_cache
+                .details
+                .values()
+                .filter(|d| is_sidebar_playlist_kind_for_backend(&d.kind, b))
+                .count();
+            sidebar_n + detail_n
+        };
+        CacheMemCounts {
+            detail_mem_items: self.detail_mem_cache.len(),
+            am_playlists: count_for(PlaybackBackend::AppleMusicNative),
+            netease_playlists: count_for(PlaybackBackend::NetEase),
+            qq_playlists: count_for(PlaybackBackend::QQMusic),
+            kugou_playlists: count_for(PlaybackBackend::KuGou),
+            bili_playlists: count_for(PlaybackBackend::Bilibili),
+            spotify_playlists: count_for(PlaybackBackend::Spotify),
+            local_songs: self.local_songs.len(),
+        }
+    }
+
+    pub(crate) fn request_cache_stats_refresh(&mut self, force: bool) {
+        if self.cache_scan_in_flight {
+            return;
+        }
+        if !force
+            && self
+                .cache_overview
+                .scanned_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15))
+        {
+            return;
+        }
+        self.cache_scan_in_flight = true;
+        self.cache_overview.scanning = true;
+        let mem = self.collect_cache_mem_counts();
+        let tx = self.tx.clone();
+        let wake = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let snapshot = tokio::task::spawn_blocking(move || {
+                cache_stats::scan_all_platform_caches_blocking(mem)
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(AsyncMsg::CacheOverviewLoaded(snapshot));
+            Self::post_ui_wake(wake);
+        });
+    }
+
+    pub(crate) fn open_settings_overlay(&mut self, section: Option<Section>) {
+        if section.is_some() {
+            self.pending_settings_section = section;
+        }
+        // Hide any previously open detached Settings window when switching to the regular overlay.
+        if self.settings_hwnd != 0 {
+            let sh = self.settings_hwnd;
+            self.settings_hwnd = 0;
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(windows::Win32::Foundation::HWND(sh as *mut _)),
+                    windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+            }
+        }
+        self.show_more_popover = false;
+        self.show_queue_popover = false;
+        self.context_menu = None;
+        let mut surface = self
+            .settings_overlay_surface
+            .take()
+            .unwrap_or_else(|| Box::new(SettingsSurface::default()));
+        surface.open(self);
+        surface.trigger_open_transition(self.settings.reduce_motion);
+        self.settings_overlay_surface = Some(surface);
+        self.show_settings_overlay = true;
+        if self.settings.reduce_motion {
+            self.settings_overlay_open_t = 1.0;
+        }
+        self.request_cache_stats_refresh(false);
+    }
+
+    pub(crate) fn close_settings_overlay(&mut self) {
+        if !self.show_settings_overlay {
+            return;
+        }
+        self.show_settings_overlay = false;
+        SettingsSurface::reset_focus(self);
+        if let Some(mut s) = self.settings_overlay_surface.take() {
+            s.cancel_drag(self);
+            s.clear_editor();
+            s.focused = false;
+            self.settings_overlay_surface = Some(s);
+        }
+        if self.settings.reduce_motion {
+            self.settings_overlay_open_t = 0.0;
+        }
+    }
+
     pub(super) fn request_settings_window(&mut self, section: Option<Section>) -> bool {
         if self.wake_hwnd == 0 || self.settings_window_view {
             return false;
         }
-        if section.is_some() {
-            self.pending_settings_section = section;
+        if self.is_lyrics_page_active_for_settings() {
+            // Opened from Lyrics page: use the standalone detached window for side-by-side preview.
+            self.show_settings_overlay = false;
+            self.settings_overlay_open_t = 0.0;
+            if section.is_some() {
+                self.pending_settings_section = section;
+            }
+            Self::post_win_msg(self.wake_hwnd, WM_APP_SETTINGS_WINDOW);
+            return true;
         }
-        Self::post_win_msg(self.wake_hwnd, WM_APP_SETTINGS_WINDOW);
+        // Regular views: open as an in-window floating Settings overlay over the main window.
+        self.open_settings_overlay(section);
         true
+    }
+
+    pub(crate) fn settings_overlay_panel_rect(win_rect: RectF) -> RectF {
+        let max_w = (win_rect.w - 32.0).max(320.0);
+        let max_h = (win_rect.h - 32.0).max(300.0);
+        let pw = (win_rect.w - 84.0).clamp(720.0, 960.0).min(max_w);
+        let ph = (win_rect.h - 68.0).clamp(520.0, 700.0).min(max_h);
+        RectF::new(
+            win_rect.x + (win_rect.w - pw) * 0.5,
+            win_rect.y + (win_rect.h - ph) * 0.5,
+            pw,
+            ph,
+        )
+    }
+
+    pub(crate) fn draw_settings_overlay_modal(&mut self, r: &mut D2DRenderer, win_rect: RectF, dt: f32) {
+        let raw_t = self.settings_overlay_open_t.clamp(0.0, 1.0);
+        if !self.show_settings_overlay && raw_t <= 0.008 {
+            self.settings_overlay_rect = RectF::default();
+            return;
+        }
+        let ease = if self.settings.reduce_motion {
+            if self.show_settings_overlay { 1.0 } else { 0.0 }
+        } else {
+            1.0 - (1.0 - raw_t).powi(3)
+        };
+        if ease <= 0.005 {
+            self.settings_overlay_rect = RectF::default();
+            return;
+        }
+
+        let base_panel = Self::settings_overlay_panel_rect(win_rect);
+        let lift_y = (1.0 - ease) * 12.0;
+        let panel = RectF::new(base_panel.x, base_panel.y + lift_y, base_panel.w, base_panel.h);
+        self.settings_overlay_rect = panel;
+
+        // Soft modal scrim
+        r.fill_rect(win_rect, Theme::scrim(0.36 * ease));
+
+        // Soft diffused shadow under floating panel (zero LocalRegion glass capture -> high FPS!)
+        if self.settings.liquid_glass_shadow_enabled {
+            let shadow_a = if Theme::is_light() { 0.065 * ease } else { 0.24 * ease };
+            r.draw_ambient_shadow(panel, 18.0, Color::rgb(10, 14, 24), shadow_a, 8.0, 16.0);
+        }
+
+        let mut surface = self
+            .settings_overlay_surface
+            .take()
+            .unwrap_or_else(|| Box::new(SettingsSurface::default()));
+        let pushed_fade = ease < 0.995 && r.push_opacity_layer(panel.inset(-2.0, -2.0), ease);
+        let pushed_clip = r.push_rounded_clip(panel, 18.0);
+        r.set_transform(&windows_numerics::Matrix3x2::translation(panel.x, panel.y));
+        surface.draw_embedded(self, r, panel.w, panel.h, dt);
+        r.reset_transform();
+        if pushed_clip {
+            r.pop_layer();
+        }
+        // Subtle perimeter catchlight in dark mode only (keep Light Mode completely borderless)
+        if !Theme::is_light() {
+            r.stroke_rounded_rect(
+                panel.inset(0.5, 0.5),
+                17.5,
+                Color::rgba(255, 255, 255, 0.12 * ease),
+                1.0,
+            );
+        }
+        if pushed_fade {
+            r.pop_layer();
+        }
+        self.settings_overlay_surface = Some(surface);
+    }
+
+    pub(crate) fn settings_overlay_has_child_modal(&self) -> bool {
+        self.show_output_device_popover
+            || self.local_folder_modal.is_some()
+            || self.listen_together.modal_open
+            || self.update_modal.is_some()
+    }
+
+    pub(crate) fn settings_overlay_mouse_move(&mut self, x: f32, y: f32) -> bool {
+        let panel = self.settings_overlay_rect;
+        let lx = x - panel.x;
+        let ly = y - panel.y;
+        let mut surface = self
+            .settings_overlay_surface
+            .take()
+            .unwrap_or_else(|| Box::new(SettingsSurface::default()));
+        let was_int = surface.last_hover_interactive;
+        let was_link = surface.last_hover_link_idx;
+        let was_hit = surface.last_hover_hit_idx;
+        let dragging = surface.drag.is_some();
+        surface.motion(self, lx, ly);
+        let (now_int, now_link, now_hit) = surface.hover_probe(lx, ly);
+        surface.last_hover_interactive = now_int;
+        surface.last_hover_link_idx = now_link;
+        surface.last_hover_hit_idx = now_hit;
+        let changed = dragging
+            || surface.animating
+            || self.has_settling_toggle
+            || now_int != was_int
+            || now_link != was_link
+            || now_hit != was_hit;
+        self.settings_overlay_surface = Some(surface);
+        changed
+    }
+
+    pub(crate) fn settings_overlay_mouse_down(&mut self, x: f32, y: f32) -> bool {
+        let panel = self.settings_overlay_rect;
+        if !panel.contains(x, y) {
+            return true;
+        }
+        let lx = x - panel.x;
+        let ly = y - panel.y;
+        let mut surface = self
+            .settings_overlay_surface
+            .take()
+            .unwrap_or_else(|| Box::new(SettingsSurface::default()));
+        surface.down(self, lx, ly);
+        self.settings_overlay_surface = Some(surface);
+        true
+    }
+
+    pub(crate) fn settings_overlay_mouse_up(&mut self, x: f32, y: f32) -> bool {
+        let panel = self.settings_overlay_rect;
+        let mut surface = self
+            .settings_overlay_surface
+            .take()
+            .unwrap_or_else(|| Box::new(SettingsSurface::default()));
+        let was_pressed = surface.pressed;
+        let was_drag = surface.drag.is_some();
+        if !was_pressed && !was_drag && !panel.contains(x, y) {
+            self.settings_overlay_surface = Some(surface);
+            self.close_settings_overlay();
+            return true;
+        }
+        let lx = x - panel.x;
+        let ly = y - panel.y;
+        surface.up(self, lx, ly);
+        let cmd = surface.take_window_cmd();
+        self.settings_overlay_surface = Some(surface);
+        if matches!(cmd, Some(SettingsWindowCmd::Close)) {
+            self.close_settings_overlay();
+        }
+        true
+    }
+
+    pub(crate) fn settings_overlay_wheel(&mut self, delta: f32) {
+        let mut surface = self
+            .settings_overlay_surface
+            .take()
+            .unwrap_or_else(|| Box::new(SettingsSurface::default()));
+        surface.wheel(self, delta);
+        self.settings_overlay_surface = Some(surface);
+    }
+
+    pub(crate) fn settings_overlay_escape(&mut self) -> bool {
+        let mut surface = self
+            .settings_overlay_surface
+            .take()
+            .unwrap_or_else(|| Box::new(SettingsSurface::default()));
+        let handled = surface.escape(self);
+        self.settings_overlay_surface = Some(surface);
+        if !handled {
+            self.close_settings_overlay();
+        }
+        true
+    }
+
+    pub(crate) fn settings_overlay_text(&mut self, ch: char) -> bool {
+        let mut surface = self
+            .settings_overlay_surface
+            .take()
+            .unwrap_or_else(|| Box::new(SettingsSurface::default()));
+        surface.text(self, ch);
+        self.settings_overlay_surface = Some(surface);
+        true
+    }
+
+    pub(crate) fn settings_overlay_paste(&mut self, txt: &str) -> bool {
+        let mut surface = self
+            .settings_overlay_surface
+            .take()
+            .unwrap_or_else(|| Box::new(SettingsSurface::default()));
+        surface.paste(self, txt);
+        self.settings_overlay_surface = Some(surface);
+        true
+    }
+
+    pub(crate) fn settings_overlay_focus_search(&mut self) -> bool {
+        let mut surface = self
+            .settings_overlay_surface
+            .take()
+            .unwrap_or_else(|| Box::new(SettingsSurface::default()));
+        surface.focus_search(self);
+        self.settings_overlay_surface = Some(surface);
+        true
+    }
+
+    pub(crate) fn settings_overlay_is_interactive_at(&self, x: f32, y: f32) -> bool {
+        let panel = self.settings_overlay_rect;
+        if !panel.contains(x, y) {
+            return false;
+        }
+        self.settings_overlay_surface
+            .as_ref()
+            .is_some_and(|s| s.interactive(x - panel.x, y - panel.y))
+    }
+
+    pub(crate) fn settings_overlay_is_animating(&self) -> bool {
+        let target = if self.show_settings_overlay { 1.0 } else { 0.0 };
+        if (self.settings_overlay_open_t - target).abs() > 0.004 {
+            return true;
+        }
+        self.show_settings_overlay
+            && self
+                .settings_overlay_surface
+                .as_ref()
+                .is_some_and(|s| s.animating)
     }
 }
 
@@ -58,6 +395,10 @@ pub(crate) struct SettingsSurface {
     section_fade_since: Option<Instant>,
     open_fade_since: Option<Instant>,
     pending_window_cmd: Option<SettingsWindowCmd>,
+    last_lyrics_font_style: Option<d2d_renderer::LyricsFontStyle>,
+    pub(crate) last_hover_interactive: bool,
+    pub(crate) last_hover_link_idx: Option<usize>,
+    pub(crate) last_hover_hit_idx: Option<usize>,
     pub(crate) surrogate: Option<u16>,
     pub(crate) animating: bool,
 }
@@ -159,6 +500,7 @@ impl SettingsSurface {
             if ui.recent_playback_mismatches.is_empty() {
                 ui.recent_playback_mismatches = am_agent::recent_playback_mismatches();
             }
+            ui.request_cache_stats_refresh(false);
         }
     }
     fn clear_editor(&mut self) {
@@ -194,6 +536,9 @@ impl SettingsSurface {
             Section::Plugins | Section::Appearance | Section::Lyrics
         ) {
             ui.ensure_plugins_loaded();
+        }
+        if section == Section::Performance {
+            ui.request_cache_stats_refresh(false);
         }
         ui.settings_nav.open_subpage_instant(section);
         self.target = target;
@@ -317,6 +662,24 @@ impl SettingsSurface {
         self.drag = None;
         ui.plugins_ui.active_slider_drag = None;
     }
+    pub(crate) fn hover_probe(&self, x: f32, y: f32) -> (bool, Option<usize>, Option<usize>) {
+        let link_idx = self
+            .links
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (rect, _))| rect.contains(x, y))
+            .map(|(i, _)| i);
+        let hit_idx = self
+            .hits
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, h)| h.rect.contains(x, y) && !matches!(h.action, UiAction::SwallowClick))
+            .map(|(i, _)| i);
+        (link_idx.is_some() || hit_idx.is_some(), link_idx, hit_idx)
+    }
+
     pub(crate) fn interactive(&self, x: f32, y: f32) -> bool {
         self.links.iter().any(|(rect, _)| rect.contains(x, y))
             || self.hits.iter().any(|h| h.rect.contains(x, y))
@@ -407,7 +770,82 @@ impl SettingsSurface {
         self.last_frame_at = Some(now);
         self.scoped(ui, |surface, ui| surface.render(ui, r, maximized, dt));
     }
+
+    pub(crate) fn draw_embedded(
+        &mut self,
+        ui: &mut AppUi,
+        r: &mut D2DRenderer,
+        w: f32,
+        h: f32,
+        dt: f32,
+    ) {
+        self.last_frame_at = Some(Instant::now());
+        self.scoped(ui, |surface, ui| {
+            surface.render_contents(ui, r, w, h, true, false, 0.0, dt);
+        });
+    }
+
     fn render(&mut self, ui: &mut AppUi, r: &mut D2DRenderer, maximized: bool, dt: f32) {
+        let w = r.logical_width();
+        let h = r.logical_height();
+        let frame = RectF::new(0., 0., w, h);
+        let bg = Theme::settings_canvas_bg().with_alpha(1.);
+        let (open_alpha, open_dy) = if !ui.settings.reduce_motion {
+            if let Some(since) = self.open_fade_since {
+                let raw = (since.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
+                if raw >= 1.0 {
+                    self.open_fade_since = None;
+                    (1.0f32, 0.0f32)
+                } else {
+                    let eased = 1.0 - (1.0 - raw).powi(3);
+                    (0.08 + 0.92 * eased, (1.0 - eased) * 6.0)
+                }
+            } else {
+                (1.0, 0.0)
+            }
+        } else {
+            self.open_fade_since = None;
+            (1.0, 0.0)
+        };
+        let use_premul_fade = r.premultiplied_swapchain && open_alpha < 0.995;
+        if use_premul_fade {
+            r.begin_draw(Color::rgba(0, 0, 0, 0.0));
+        } else {
+            r.begin_draw(bg);
+        }
+        let pushed_open_fade = use_premul_fade && r.push_opacity_layer(frame, open_alpha);
+        if use_premul_fade {
+            r.fill_rect(frame, bg);
+        }
+        self.render_contents(ui, r, w, h, false, maximized, open_dy, dt);
+        if open_alpha < 0.995 {
+            self.animating = true;
+        }
+        if pushed_open_fade {
+            r.pop_layer();
+        }
+        let corner_r = if maximized {
+            0.0
+        } else {
+            ui.settings.window_corner_radius.clamp(0.0, 28.0)
+        };
+        r.end_window_draw_and_present_alpha(corner_r, maximized, 0, open_alpha);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_contents(
+        &mut self,
+        ui: &mut AppUi,
+        r: &mut D2DRenderer,
+        w: f32,
+        h: f32,
+        embedded_overlay: bool,
+        maximized: bool,
+        open_dy: f32,
+        dt: f32,
+    ) {
+        let saved_frame_dt = ui.frame_dt;
+        ui.frame_dt = dt;
         if ui.settings.reduce_motion {
             ui.scroll_y = self.scroll_target;
             self.scroll_vel = 0.;
@@ -419,8 +857,6 @@ impl SettingsSurface {
                 dt,
             );
         }
-        let w = r.logical_width();
-        let h = r.logical_height();
         let sidebar = (w * 0.24).clamp(184., 234.);
         let width = (w - sidebar - 48.).min(700.);
         let x = sidebar + (w - sidebar - width) * 0.5;
@@ -429,7 +865,11 @@ impl SettingsSurface {
         r.set_surface_style(ui.surface_style());
         r.set_frosted_glass_opacity(ui.settings.frosted_glass_opacity);
         r.set_frosted_glass_resolution(ui.settings.frosted_glass_resolution);
-        let _ = r.set_lyrics_font_style(&ui.settings.lyrics_font_style);
+        r.set_glass_shadow_enabled(ui.settings.liquid_glass_shadow_enabled);
+        if self.last_lyrics_font_style.as_ref() != Some(&ui.settings.lyrics_font_style) {
+            let _ = r.set_lyrics_font_style(&ui.settings.lyrics_font_style);
+            self.last_lyrics_font_style = Some(ui.settings.lyrics_font_style.clone());
+        }
         let section = ui.settings_nav.active_subpage.unwrap_or(Section::General);
         let searching = !self.query.trim().is_empty();
         let top = if section == Section::Plugins && !searching {
@@ -450,32 +890,7 @@ impl SettingsSurface {
         ui.settings_nav.subpage_trans_spring.snap(1.);
         #[cfg(test)]
         ui.seen_toggle_ids_this_frame.clear();
-        let (open_alpha, open_dy) = if !ui.settings.reduce_motion {
-            if let Some(since) = self.open_fade_since {
-                let raw = (since.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
-                if raw >= 1.0 {
-                    self.open_fade_since = None;
-                    (1.0f32, 0.0f32)
-                } else {
-                    let eased = 1.0 - (1.0 - raw).powi(3);
-                    self.animating = true;
-                    (0.08 + 0.92 * eased, (1.0 - eased) * 6.0)
-                }
-            } else {
-                (1.0, 0.0)
-            }
-        } else {
-            self.open_fade_since = None;
-            (1.0, 0.0)
-        };
-        let use_premul_fade = r.premultiplied_swapchain && open_alpha < 0.995;
-        if use_premul_fade {
-            r.begin_draw(Color::rgba(0, 0, 0, 0.0));
-        } else {
-            r.begin_draw(bg);
-        }
-        let pushed_open_fade = use_premul_fade && r.push_opacity_layer(frame, open_alpha);
-        if use_premul_fade {
+        if embedded_overlay {
             r.fill_rect(frame, bg);
         }
         let title = if searching {
@@ -678,15 +1093,13 @@ impl SettingsSurface {
         );
         let search = RectF::new(12., 61., sidebar - 24., 35.);
         let (mx, my) = ui.mouse_pos;
-        r.draw_liquid_glass_button(
-            search,
-            13.,
-            GlassBtnVariant::Regular,
-            search.contains(mx, my) || self.focused,
-            ui.mouse_down,
-            ui.mouse_pos,
-            ui.glass_off(),
-        );
+        let search_hov = search.contains(mx, my) || self.focused;
+        let search_fill = if light {
+            Color::rgba(15, 23, 42, if search_hov { 0.08 } else { 0.055 })
+        } else {
+            Color::rgba(255, 255, 255, if search_hov { 0.11 } else { 0.075 })
+        };
+        r.fill_rounded_rect(search, 13., search_fill);
         if self.focused {
             r.stroke_rounded_rect(search, 13., Theme::accent(), 1.5);
         }
@@ -756,10 +1169,11 @@ impl SettingsSurface {
             );
             self.links.push((rect, Link::Category(category)));
         }
-        if ui.show_output_device_popover
-            || ui.local_folder_modal.is_some()
-            || ui.listen_together.modal_open
-            || ui.update_modal.is_some()
+        if !embedded_overlay
+            && (ui.show_output_device_popover
+                || ui.local_folder_modal.is_some()
+                || ui.listen_together.modal_open
+                || ui.update_modal.is_some())
         {
             self.links.clear();
             ui.hit_regions.clear();
@@ -796,7 +1210,7 @@ impl SettingsSurface {
                 );
             }
         }
-        // Custom frameless window controls (Minimize / Maximize-Restore / Close)
+        // Custom frameless controls: Close-only in floating overlay; Min/Max/Close in standalone window.
         let ctrl_size = 32.;
         let ctrl_gap = 6.;
         let ctrl_y = 10.;
@@ -817,38 +1231,33 @@ impl SettingsSurface {
             ),
             (close_x, SfIcon::WinClose, SettingsWindowCmd::Close, true),
         ];
-        for (cx, icon, cmd, is_close) in win_controls {
-            let rect = RectF::new(cx, ctrl_y, ctrl_size, ctrl_size);
+        let start_idx = if embedded_overlay { 2 } else { 0 };
+        for (cx, icon, cmd, is_close) in &win_controls[start_idx..] {
+            let rect = RectF::new(*cx, ctrl_y, ctrl_size, ctrl_size);
             let hovered = rect.contains(mx, my);
             if hovered {
-                let fill = if is_close {
+                let fill = if *is_close {
                     Color::rgba(232, 17, 35, if ui.mouse_down { 0.96 } else { 0.86 })
                 } else {
                     Theme::ink(if ui.mouse_down { 0.16 } else { 0.09 })
                 };
                 r.fill_rounded_rect(rect, ctrl_size * 0.5, fill);
             }
-            let icon_col = if is_close && hovered {
+            let icon_col = if *is_close && hovered {
                 Color::rgb(255, 255, 255)
             } else {
                 ink.with_alpha(if hovered { 0.96 } else { 0.72 })
             };
-            r.draw_icon(icon, rect.inset(9.5, 9.5), icon_col);
-            self.links.push((rect, Link::WindowControl(cmd)));
+            r.draw_icon(*icon, rect.inset(9.5, 9.5), icon_col);
+            self.links.push((rect, Link::WindowControl(*cmd)));
         }
-        if pushed_open_fade {
-            r.pop_layer();
-        }
+        ui.decay_unvisited_hover_alphas(dt);
         self.animating |= ui.has_settling_toggle
-            || r.has_active_glass_motion()
+            || ui.has_settling_hover
+            || (!embedded_overlay && r.has_active_glass_motion())
             || (section == Section::Plugins && !searching && ui.plugins_ui.has_settling_anims());
         ui.has_settling_toggle = old_settling;
-        let corner_r = if maximized {
-            0.0
-        } else {
-            ui.settings.window_corner_radius.clamp(0.0, 28.0)
-        };
-        r.end_window_draw_and_present_alpha(corner_r, maximized, 0, open_alpha);
+        ui.frame_dt = saved_frame_dt;
     }
     fn link_row(
         &mut self,

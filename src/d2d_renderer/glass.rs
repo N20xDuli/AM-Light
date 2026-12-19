@@ -5,17 +5,17 @@ impl D2DRenderer {
     /// Gaussian-diffused (`Theme::LIGHT_SHADOW_*`), peak alpha clamped to `0.04..=0.09`.
     /// Strictly suppressed when `UiSurfaceStyle::FrostedGlass` is active.
     pub fn draw_light_ambient_shadow(&self, r: RectF, rad: f32, hover_t: f32, press_t: f32, scale: f32) {
-        if self.surface_style == UiSurfaceStyle::FrostedGlass {
+        if !self.glass_shadow_enabled || self.surface_style == UiSurfaceStyle::FrostedGlass {
             return;
         }
         let s = if scale.is_finite() { scale.clamp(0.0, 1.5) } else { 1.0 };
         if s <= 0.01 {
             return;
         }
-        let a = ((Theme::LIGHT_SHADOW_ALPHA + hover_t * 0.012 - press_t * 0.02) * s.min(1.2))
-            .clamp(0.0, 0.09);
-        let dy = (Theme::LIGHT_SHADOW_DY + hover_t * 0.6 - press_t * 0.8).clamp(1.5, 3.0);
-        let spread = Theme::LIGHT_SHADOW_SPREAD * (0.8 + 0.2 * s.min(1.0)) + hover_t;
+        let a = ((Theme::LIGHT_SHADOW_ALPHA * 0.56 + hover_t * 0.008 - press_t * 0.012) * s.min(1.2))
+            .clamp(0.0, 0.052);
+        let dy = (Theme::LIGHT_SHADOW_DY * 0.80 + hover_t * 0.45 - press_t * 0.6).clamp(1.0, 2.2);
+        let spread = (Theme::LIGHT_SHADOW_SPREAD * 0.78) * (0.8 + 0.2 * s.min(1.0)) + hover_t * 0.6;
         self.draw_ambient_shadow(r, rad, Theme::LIGHT_HAIRLINE_INK, a, dy, spread);
     }
 
@@ -40,26 +40,26 @@ impl D2DRenderer {
         }
     }
 
-    /// Crisp dark outer perimeter border color for `Solid` surfaces (always dark/slate).
+    /// Outer perimeter border color for `Solid` surfaces (transparent in Light Mode to avoid
+    /// spurious dark outlines on Light Mode buttons).
     #[inline]
     pub(in crate::d2d_renderer) fn solid_outer_rim_color(&self, opacity: f32) -> Color {
         let op = opacity.clamp(0.0, 1.0);
         if self.light_mode {
-            Color::rgba(15, 23, 42, 0.22 * op)
+            Color::rgba(0, 0, 0, 0.0)
         } else {
-            Color::rgba(0, 0, 0, 0.42 * op)
+            Color::rgba(0, 0, 0, 0.36 * op)
         }
     }
 
-    /// Single-layer perimeter border color for `FrostedGlass` across all 4 theme × tone combos:
-    /// Dark+Black (`rgba(0,0,0,0.42)`), Dark+Light (`rgba(255,255,255,0.22)`),
-    /// Light+Dark (`rgba(15,23,42,0.22)`), Light+Light (`rgba(255,255,255,0.68)`).
+    /// Single-layer perimeter border color for `FrostedGlass`: Light Mode skips dark outlines
+    /// and only strokes luminous white when `frosted_glass_border_light` is selected.
     #[inline]
     pub(in crate::d2d_renderer) fn frosted_outer_rim_color(&self, opacity: f32) -> Color {
         let op = opacity.clamp(0.0, 1.0);
         if self.frosted_glass_border_light {
             if self.light_mode {
-                Color::rgba(255, 255, 255, 0.68 * op)
+                Color::rgba(255, 255, 255, 0.64 * op)
             } else {
                 Color::rgba(255, 255, 255, 0.22 * op)
             }
@@ -350,65 +350,66 @@ impl D2DRenderer {
                 fill
             };
             if draw_shadow && !is_frosted {
-                if self.light_mode {
-                    self.draw_light_ambient_shadow(
-                        r,
-                        rad,
-                        hover_t * 0.5,
-                        press_t,
-                        self.glass_shadow_scale * 0.65 * op,
-                    );
-                } else {
-                    let sh_s = self.glass_shadow_scale.clamp(0.0, 1.2) * op;
-                    if sh_s > 0.01 {
+                let eff_sh = self.effective_glass_shadow_scale(self.glass_shadow_scale) * op;
+                if eff_sh > 0.01 {
+                    if self.light_mode {
+                        self.draw_light_ambient_shadow(
+                            r,
+                            rad,
+                            hover_t * 0.5,
+                            press_t,
+                            eff_sh * 0.55,
+                        );
+                    } else {
                         self.draw_exterior_glass_shadow(
                             r,
                             rad,
-                            (0.12 + hover_t * 0.05) * sh_s,
-                            (0.05 + hover_t * 0.03) * sh_s,
-                            1.4 + hover_t * 0.5,
+                            (0.07 + hover_t * 0.03) * eff_sh,
+                            (0.03 + hover_t * 0.018) * eff_sh,
+                            1.1 + hover_t * 0.35,
                         );
                     }
                 }
             }
             self.fill_rounded_rect(r, rad, fill.with_alpha(fill.a * op));
             if is_frosted {
-                // Single-layer inset perimeter border for FrostedGlass (eliminating 2-layer white+black collision)
-                let br = r.inset(0.5, 0.5);
-                if br.w > 2.0 && br.h > 2.0 {
-                    self.stroke_rounded_rect(
-                        br,
-                        (rad - 0.5).max(0.0),
-                        self.frosted_outer_rim_color(op),
-                        1.0,
-                    );
+                let rim = self.frosted_outer_rim_color(op);
+                if rim.a > 0.004 {
+                    let br = r.inset(0.5, 0.5);
+                    if br.w > 2.0 && br.h > 2.0 {
+                        self.stroke_rounded_rect(br, (rad - 0.5).max(0.0), rim, 1.0);
+                    }
                 }
                 self.draw_uniform_frosted_hover_highlight(r, rad, hover_t * op, press_t * op, false);
             } else {
-                // Solid keeps its crisp inner bevel + outer perimeter rim + directional hover gradient.
                 let ir = r.inset(1.0, 1.0);
                 if ir.w > 4.0 && ir.h > 4.0 {
                     let inner_col = if self.light_mode {
-                        Color::rgba(255, 255, 255, 0.44 * op)
+                        Color::rgba(255, 255, 255, 0.52 * op)
                     } else {
                         Color::rgba(255, 255, 255, 0.08 * op)
                     };
                     self.stroke_rounded_rect(ir, (rad - 1.0).max(0.0), inner_col, 1.0);
                 }
-                self.stroke_rounded_rect(r, rad, self.solid_outer_rim_color(op), 1.1);
+                let rim = self.solid_outer_rim_color(op);
+                if rim.a > 0.004 {
+                    self.stroke_rounded_rect(r, rad, rim, 1.05);
+                }
                 self.draw_hover_border_gradient_highlight(r, rad, hover_t * op, press_t * op, caustic_pt);
             }
         } else {
-            // 1. Exterior-only contact + ambient shadow (hardware DrawRoundedRectangle, 0 COM allocs)
-            if draw_shadow && self.light_mode {
-                self.draw_light_ambient_shadow(r, rad, hover_t, press_t, self.glass_shadow_scale * op);
-            } else if draw_shadow {
-                let sh_s = self.glass_shadow_scale.clamp(0.0, 1.5) * op;
-                if sh_s > 0.01 {
-                    let sh_close = (0.14 + hover_t * 0.08 - press_t * 0.05).clamp(0.06, 0.24) * sh_s;
-                    let sh_far = (0.06 + hover_t * 0.04 - press_t * 0.02).clamp(0.02, 0.12) * sh_s;
-                    let sh_dy = (1.5 + hover_t * 0.9 - press_t * 0.5) * (0.45 + 0.55 * sh_s);
-                    self.draw_exterior_glass_shadow(r, rad, sh_close, sh_far, sh_dy);
+            // 1. Softened exterior-only contact + ambient shadow (respects `glass_shadow_enabled`)
+            if draw_shadow {
+                let eff_sh = self.effective_glass_shadow_scale(self.glass_shadow_scale) * op;
+                if eff_sh > 0.01 {
+                    if self.light_mode {
+                        self.draw_light_ambient_shadow(r, rad, hover_t, press_t, eff_sh * 0.85);
+                    } else {
+                        let sh_close = (0.075 + hover_t * 0.04 - press_t * 0.025).clamp(0.03, 0.13) * eff_sh;
+                        let sh_far = (0.032 + hover_t * 0.02 - press_t * 0.012).clamp(0.012, 0.065) * eff_sh;
+                        let sh_dy = (1.1 + hover_t * 0.55 - press_t * 0.35) * (0.45 + 0.55 * eff_sh);
+                        self.draw_exterior_glass_shadow(r, rad, sh_close, sh_far, sh_dy);
+                    }
                 }
             }
 
@@ -541,15 +542,10 @@ impl D2DRenderer {
                 }
             }
 
-            // 4. Strictly VERTICAL Top & Bottom Specular Rim + LiquidGlassDeliverable side contour
+            // 4. Strictly VERTICAL Top & Bottom Specular Rim (+ dark contour in Dark Mode only)
             self.draw_vertical_glass_rim(r, rad, hover_t, rim_op * op, dark_sep * op);
-            if style == UiSurfaceStyle::LiquidGlass {
-                let side_dark = if self.light_mode {
-                    Color::rgba(15, 20, 32, 0.065 * op)
-                } else {
-                    Color::rgba(0, 0, 0, 0.24 * op)
-                };
-                self.stroke_rounded_rect(r, rad, side_dark, 1.0);
+            if style == UiSurfaceStyle::LiquidGlass && !self.light_mode {
+                self.stroke_rounded_rect(r, rad, Color::rgba(0, 0, 0, 0.20 * op), 1.0);
             }
         }
 
@@ -775,22 +771,21 @@ impl D2DRenderer {
                 } else {
                     0.0
                 };
-                // Light Mode floating buttons get a whisper-soft diffused ambient (peak <= ~9%)
-                // instead of Dark Mode's deeper contact shadow.
-                let sh_s = self.glass_shadow_scale.clamp(0.0, 1.5);
+                // Softened Liquid Glass edge shadows (disabled completely when `glass_shadow_enabled == false`).
+                let sh_s = self.effective_glass_shadow_scale(self.glass_shadow_scale);
                 let (sh_close, sh_far, sh_dy) = if sh_s <= 0.01 {
                     (0.0, 0.0, 0.0)
                 } else if self.light_mode {
                     (
-                        (0.030 + hover_t * 0.010 - press_t * 0.010).clamp(0.015, 0.04) * sh_s,
-                        (0.045 + hover_t * 0.010 - press_t * 0.010).clamp(0.025, 0.055) * sh_s,
-                        (2.0 + hover_t * 0.6 - press_t * 0.6) * (0.45 + 0.55 * sh_s),
+                        (0.016 + hover_t * 0.006 - press_t * 0.006).clamp(0.008, 0.024) * sh_s,
+                        (0.024 + hover_t * 0.006 - press_t * 0.006).clamp(0.012, 0.032) * sh_s,
+                        (1.5 + hover_t * 0.45 - press_t * 0.45) * (0.45 + 0.55 * sh_s),
                     )
                 } else {
                     (
-                        (0.20 + hover_t * 0.08 - press_t * 0.06).clamp(0.10, 0.30) * sh_s,
-                        (0.10 + hover_t * 0.04 - press_t * 0.03).clamp(0.05, 0.16) * sh_s,
-                        ((1.7 + hover_t * 0.8 - press_t * 0.5) * (0.45 + 0.55 * sh_s)).max(0.3),
+                        (0.105 + hover_t * 0.04 - press_t * 0.03).clamp(0.05, 0.16) * sh_s,
+                        (0.052 + hover_t * 0.022 - press_t * 0.015).clamp(0.025, 0.085) * sh_s,
+                        ((1.3 + hover_t * 0.55 - press_t * 0.35) * (0.45 + 0.55 * sh_s)).max(0.25),
                     )
                 };
                 let params = GlassSurfaceParams {
@@ -836,14 +831,16 @@ impl D2DRenderer {
 
             used_live_backdrop = self.draw_liquid_glass_backdrop_only(r, rad, 14.0, 1.0, false);
             if used_live_backdrop {
-                if self.light_mode {
-                    self.draw_light_ambient_shadow(r, rad, hover_t, press_t, self.glass_shadow_scale);
-                } else {
-                    let sh_s = self.glass_shadow_scale.clamp(0.0, 1.5);
-                    let sc = (0.18 + hover_t * 0.08 - press_t * 0.06).clamp(0.10, 0.28) * sh_s;
-                    let sf = (0.09 + hover_t * 0.04 - press_t * 0.03).clamp(0.05, 0.14) * sh_s;
-                    let sh_dy = (1.6 + hover_t * 0.8 - press_t * 0.5) * (0.45 + 0.55 * sh_s);
-                    self.draw_exterior_glass_shadow(r, rad, sc, sf, sh_dy);
+                let sh_s = self.effective_glass_shadow_scale(self.glass_shadow_scale);
+                if sh_s > 0.01 {
+                    if self.light_mode {
+                        self.draw_light_ambient_shadow(r, rad, hover_t, press_t, sh_s * 0.85);
+                    } else {
+                        let sc = (0.095 + hover_t * 0.04 - press_t * 0.03).clamp(0.045, 0.15) * sh_s;
+                        let sf = (0.048 + hover_t * 0.02 - press_t * 0.015).clamp(0.022, 0.075) * sh_s;
+                        let sh_dy = (1.2 + hover_t * 0.55 - press_t * 0.35) * (0.45 + 0.55 * sh_s);
+                        self.draw_exterior_glass_shadow(r, rad, sc, sf, sh_dy);
+                    }
                 }
                 if !matches!(variant, GlassBtnVariant::ProminentLight) {
                     self.record_live_glass_rect(r);
@@ -3684,12 +3681,10 @@ impl D2DRenderer {
             return;
         }
         let scale = if is_button { 0.78 } else { 1.0 };
-        let side_dark = if self.light_mode {
-            Color::rgba(15, 20, 32, 0.085 * op * scale)
-        } else {
-            Color::rgba(0, 0, 0, 0.30 * op * scale)
-        };
-        self.stroke_rounded_rect(rect, rad, side_dark, if is_button { 1.0 } else { 1.15 });
+        if !self.light_mode {
+            let side_dark = Color::rgba(0, 0, 0, 0.24 * op * scale);
+            self.stroke_rounded_rect(rect, rad, side_dark, if is_button { 1.0 } else { 1.1 });
+        }
 
         let inset = if is_button { 0.75 } else { 0.85 };
         let inner = rect.inset(inset, inset);
@@ -3911,11 +3906,7 @@ impl D2DRenderer {
             return;
         }
         let rad = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
-        let sh_s = if shadow_scale.is_finite() {
-            shadow_scale.clamp(0.0, 1.5)
-        } else {
-            1.0
-        };
+        let sh_s = self.effective_glass_shadow_scale(shadow_scale);
         let style = self.resolve_surface_style(reduce_transparency);
         if style == UiSurfaceStyle::Solid
             || (self.blur_effect.is_none() && self.liquid_glass_gpu.is_none())
@@ -3923,7 +3914,7 @@ impl D2DRenderer {
         {
             if self.light_mode {
                 if rad > 2.0 && sh_s > 0.01 {
-                    self.draw_light_ambient_shadow(rect, rad, 0.0, 0.0, fade_op * sh_s * 0.72);
+                    self.draw_light_ambient_shadow(rect, rad, 0.0, 0.0, fade_op * sh_s * 0.62);
                 }
                 let fill = Theme::bg_elevated().with_alpha(fade_op);
                 self.fill_rounded_rect(rect, rad, fill);
@@ -3936,15 +3927,14 @@ impl D2DRenderer {
                         1.0,
                     );
                 }
-                self.stroke_rounded_rect(rect, rad, self.solid_outer_rim_color(fade_op), 1.1);
             } else {
                 if rad > 2.0 && sh_s > 0.01 {
                     self.draw_exterior_glass_shadow(
                         rect,
                         rad,
-                        0.18 * sh_s * fade_op,
-                        0.08 * sh_s * fade_op,
-                        2.8 * (0.45 + 0.55 * sh_s),
+                        0.10 * sh_s * fade_op,
+                        0.045 * sh_s * fade_op,
+                        2.1 * (0.45 + 0.55 * sh_s),
                     );
                 }
                 let fill = Theme::bg_elevated().lerp(Theme::bg_tertiary(), 0.25).with_alpha(fade_op);
@@ -3958,7 +3948,10 @@ impl D2DRenderer {
                         1.0,
                     );
                 }
-                self.stroke_rounded_rect(rect, rad, self.solid_outer_rim_color(fade_op), 1.1);
+                let rim = self.solid_outer_rim_color(fade_op);
+                if rim.a > 0.004 {
+                    self.stroke_rounded_rect(rect, rad, rim, 1.05);
+                }
             }
             return;
         }
@@ -4028,14 +4021,12 @@ impl D2DRenderer {
                 None => glaze_base,
             };
             self.fill_rounded_rect(rect, rad, glaze);
-            let br = rect.inset(0.5, 0.5);
-            if br.w > 2.0 && br.h > 2.0 {
-                self.stroke_rounded_rect(
-                    br,
-                    (rad - 0.5).max(0.0),
-                    self.frosted_outer_rim_color(fade_op),
-                    1.0,
-                );
+            let rim = self.frosted_outer_rim_color(fade_op);
+            if rim.a > 0.004 {
+                let br = rect.inset(0.5, 0.5);
+                if br.w > 2.0 && br.h > 2.0 {
+                    self.stroke_rounded_rect(br, (rad - 0.5).max(0.0), rim, 1.0);
+                }
             }
             return;
         }
@@ -4044,13 +4035,12 @@ impl D2DRenderer {
         if blend > 0.01 && self.liquid_glass_gpu.is_some() {
             let s = self.dpi_scale.max(1.0);
             let rim_mul = (rim_color.a / 0.44).clamp(0.75, 1.25);
-            // Light Mode: soft diffused ambient (bottom-edge peak ~8.5%) instead of Dark Mode's
-            // deeper ~35% elevation, so white pills/popovers stay airy (`materials.md`).
+            // Softened Liquid Glass edge shadows (zero when `glass_shadow_enabled == false`).
             let (sh_close, sh_far, sh_dy) = if rad > 2.0 && sh_s > 0.01 {
                 if self.light_mode {
-                    (0.035 * sh_s, 0.050 * sh_s, 2.6 * (0.45 + 0.55 * sh_s))
+                    (0.018 * sh_s, 0.026 * sh_s, 1.9 * (0.45 + 0.55 * sh_s))
                 } else {
-                    (0.24 * sh_s, 0.11 * sh_s, 3.6 * (0.45 + 0.55 * sh_s))
+                    (0.125 * sh_s, 0.058 * sh_s, 2.5 * (0.45 + 0.55 * sh_s))
                 }
             } else {
                 (0.0, 0.0, 0.0)
@@ -4102,14 +4092,14 @@ impl D2DRenderer {
         if refracted_drawn {
             self.record_live_glass_rect(rect);
             if self.light_mode && rad > 2.0 && sh_s > 0.01 {
-                self.draw_light_ambient_shadow(rect, rad, 0.0, 0.0, fade_op * sh_s);
+                self.draw_light_ambient_shadow(rect, rad, 0.0, 0.0, fade_op * sh_s * 0.85);
             } else if !self.light_mode && rad > 2.0 && sh_s > 0.01 {
                 self.draw_exterior_glass_shadow(
                     rect,
                     rad,
-                    0.24 * sh_s * fade_op,
-                    0.11 * sh_s * fade_op,
-                    3.6 * (0.45 + 0.55 * sh_s),
+                    0.125 * sh_s * fade_op,
+                    0.058 * sh_s * fade_op,
+                    2.5 * (0.45 + 0.55 * sh_s),
                 );
             }
         }
@@ -4157,12 +4147,12 @@ impl D2DRenderer {
             );
         } else if blend <= 0.01 {
             if self.light_mode && rad > 2.0 && sh_s > 0.01 {
-                self.draw_light_ambient_shadow(rect, rad, 0.0, 0.0, fade_op * sh_s);
+                self.draw_light_ambient_shadow(rect, rad, 0.0, 0.0, fade_op * sh_s * 0.85);
             } else if !self.light_mode && rad > 2.0 && sh_s > 0.01 {
                 self.fill_rounded_rect(
-                    RectF::new(rect.x - 1.0, rect.y + 3.0, rect.w + 2.0, rect.h + 2.0),
+                    RectF::new(rect.x - 1.0, rect.y + 2.0, rect.w + 2.0, rect.h + 1.5),
                     (rad + 1.0).min(rect.h * 0.5 + 1.0),
-                    Color::rgba(0, 0, 0, 0.20 * sh_s * fade_op),
+                    Color::rgba(0, 0, 0, 0.11 * sh_s * fade_op),
                 );
             }
             self.fill_linear_gradient_rect(
@@ -5110,8 +5100,6 @@ impl D2DRenderer {
         let frosted_sb_active =
             !reduce_transparency && self.surface_style == UiSurfaceStyle::FrostedGlass;
         let peak_alpha = if is_light { 0.30f32 } else { 0.44f32 };
-        let f32_key = |v: f32| if v == 0.0 { 0u32 } else { v.to_bits() };
-
         let desired_cache_key = right_content_fp.map(|fp| SidebarReflectBakedKey {
             fp,
             src_x_px,
@@ -5122,15 +5110,6 @@ impl D2DRenderer {
             down_h,
             is_light,
             render_tier: render_tier.as_u8(),
-            surface_style: self.surface_style.as_u8(),
-            sb_base_alpha_bits: f32_key(sb_base_alpha),
-            frosted_res_bits: f32_key(self.frosted_glass_resolution_clamped()),
-            frosted_tint_bits: [
-                f32_key(frosted_tint.r),
-                f32_key(frosted_tint.g),
-                f32_key(frosted_tint.b),
-                f32_key(frosted_tint.a),
-            ],
         });
         let baked_cache_hit = desired_cache_key.is_some()
             && self.sidebar_reflect_baked_key == desired_cache_key
@@ -6114,12 +6093,158 @@ impl D2DRenderer {
     /// from behind `origin_rect` (clicked album cover) and expands smoothly into `area`, matching
     /// iPadOS 26 Apple Music's Zoom Transition (rounded sheet `r: 14 -> 26 -> 0 DIP`, velvet base
     /// `L ∈ [0.095, 0.165]`, luminous cover/header radial glow, zero 8-bit banding!).
+    /// Draws a soft right-edge elevation shadow cast by the docked sidebar onto the lower right
+    /// content plane so the sidebar visually sits one physical layer above the right pane.
+    pub fn draw_sidebar_elevation_shadow(&self, sb: RectF, alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.005 || sb.w <= 2.0 || sb.h <= 2.0 {
+            return;
+        }
+        let peak = if self.light_mode { 0.068 * a } else { 0.26 * a };
+        let strips: [(f32, f32, f32); 5] = [
+            (0.0, 1.5, 1.00),
+            (1.5, 2.5, 0.62),
+            (4.0, 3.5, 0.34),
+            (7.5, 4.5, 0.15),
+            (12.0, 5.0, 0.05),
+        ];
+        for (dx, w, mul) in strips {
+            let col = if self.light_mode {
+                Color::rgba(15, 23, 42, peak * mul)
+            } else {
+                Color::rgba(0, 0, 0, peak * mul)
+            };
+            self.fill_rect(RectF::new(sb.right() + dx, sb.y, w, sb.h), col);
+        }
+    }
+
+    /// Draws a carved-out recessed ("凹") well control punched into an elevated surface
+    /// (sidebar buttons, search bar). Supports both clean solid wells and frosted/liquid glass wells
+    /// with clipped top-left inner drop shadows and subtle bottom-right catchlights (zero outer shadow).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_recessed_well(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        hovered: bool,
+        pressed: bool,
+        active_tint: Option<Color>,
+        use_glass: bool,
+        reduce_transparency: bool,
+    ) {
+        if rect.w <= 4.0 || rect.h <= 4.0 {
+            return;
+        }
+        let rad = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
+        let style = self.resolve_surface_style(reduce_transparency);
+        let glass_active = use_glass && style != UiSurfaceStyle::Solid;
+
+        if glass_active {
+            let _ = self.draw_liquid_glass_backdrop_only(rect, rad, 14.0, 1.0, false);
+        }
+
+        // Recessed interior fill (slightly darker / deeper than the elevated host surface)
+        let base_fill = if let Some(tint) = active_tint {
+            if self.light_mode {
+                tint.with_alpha(if glass_active { 0.80 } else { 0.90 })
+            } else {
+                tint.with_alpha(if glass_active { 0.62 } else { 0.84 })
+            }
+        } else if self.light_mode {
+            let base_a: f32 = if glass_active { 0.052 } else { 0.072 };
+            let hov_a: f32 = if hovered { 0.028 } else { 0.0 } + if pressed { 0.025 } else { 0.0 };
+            Color::rgba(15, 23, 42, (base_a + hov_a).min(0.16))
+        } else {
+            let base_a: f32 = if glass_active { 0.34 } else { 0.44 };
+            let hov_a: f32 = if hovered { 0.07 } else { 0.0 } + if pressed { 0.08 } else { 0.0 };
+            Color::rgba(6, 7, 11, (base_a + hov_a).min(0.64))
+        };
+        let bot_fill = if active_tint.is_some() {
+            base_fill
+        } else if self.light_mode {
+            Color::rgba(255, 255, 255, if glass_active { 0.36 } else { 0.14 })
+        } else {
+            Color::rgba(22, 24, 30, if glass_active { 0.24 } else { 0.30 })
+        };
+        self.fill_linear_gradient_rect(
+            rect,
+            rad,
+            rect.x,
+            rect.y,
+            rect.x,
+            rect.bottom(),
+            base_fill,
+            bot_fill,
+        );
+
+        // Hardware-clipped concave inner top shadow + lower carved lip catchlight (0 offscreen layers).
+        let top_shadow_a = if self.light_mode {
+            if active_tint.is_some() { 0.22 } else { 0.14 }
+        } else {
+            0.48
+        };
+        self.push_clip(RectF::new(rect.x, rect.y, rect.w, rect.h * 0.62));
+        let inner_bands: [(f32, f32, f32); 3] = [
+            (0.65, 1.35, 1.00),
+            (1.75, 1.80, 0.48),
+            (3.10, 2.00, 0.20),
+        ];
+        for (inset, sw, mul) in inner_bands {
+            let ir = rect.inset(inset, inset);
+            if ir.w > 4.0 && ir.h > 4.0 {
+                let sh_col = if self.light_mode {
+                    Color::rgba(15, 23, 42, top_shadow_a * mul)
+                } else {
+                    Color::rgba(0, 0, 0, top_shadow_a * mul)
+                };
+                self.stroke_rounded_rect(ir, (rad - inset).max(0.0), sh_col, sw);
+            }
+        }
+        self.pop_clip();
+
+        self.push_clip(RectF::new(
+            rect.x,
+            rect.y + rect.h * 0.45,
+            rect.w,
+            rect.h * 0.55 + 1.0,
+        ));
+        let catch_col = if self.light_mode {
+            Color::rgba(255, 255, 255, if active_tint.is_some() { 0.36 } else { 0.82 })
+        } else {
+            Color::rgba(255, 255, 255, if active_tint.is_some() { 0.22 } else { 0.14 })
+        };
+        let cr = rect.inset(0.6, 0.6);
+        if cr.w > 4.0 && cr.h > 4.0 {
+            self.stroke_rounded_rect(cr, (rad - 0.6).max(0.0), catch_col, 1.05);
+        }
+        self.pop_clip();
+    }
+
     pub fn draw_album_expand_color_backdrop(
         &mut self,
         area: RectF,
         origin_rect: RectF,
         expand_t: f32,
         palette: [Color; 4],
+        alpha: f32,
+    ) {
+        self.draw_album_expand_derived_backdrop(
+            area,
+            origin_rect,
+            expand_t,
+            DerivedAlbumBackdrop::from_palette(&palette),
+            alpha,
+        );
+    }
+
+    /// Renders the zero-banding GPU-dithered album backdrop from pre-derived colors so smooth
+    /// playlist color transitions never hit discrete HSL argmax / saturation-cliff jumps.
+    pub fn draw_album_expand_derived_backdrop(
+        &mut self,
+        area: RectF,
+        origin_rect: RectF,
+        expand_t: f32,
+        derived: DerivedAlbumBackdrop,
         alpha: f32,
     ) {
         if area.w <= 1.0 || area.h <= 1.0 || !expand_t.is_finite() || !alpha.is_finite() {
@@ -6137,24 +6262,25 @@ impl D2DRenderer {
 
         let (sheet, r_dip) = Self::compute_album_expand_sheet_rect(area, origin_rect, t);
 
-        let (velvet_top, velvet_bot, lum_glow, _) = Self::derive_album_backdrop_colors(&palette);
+        let (velvet_top, velvet_bot, lum_glow) =
+            (derived.velvet_top, derived.velvet_bot, derived.lum_glow);
         let (base_top, base_bot, orb0, orb1, orb2, sheen_a) = if self.light_mode {
             // Apple Music Light Mode: crisp airy pastel wash tinted gently by album hue
             // so `#1D1D1F` ink keeps >= 11:1 contrast across the entire Detail & Sidebar canvas.
             let white = Color::rgb(255, 255, 255);
-            let soft_top = white.lerp(palette[0], 0.14).lerp(white, 0.20);
-            let soft_bot = Color::rgb(248, 248, 252).lerp(palette[1], 0.06);
-            let pastel_0 = white.lerp(palette[0], 0.22).with_alpha(0.38);
-            let pastel_1 = white.lerp(palette[1], 0.18).with_alpha(0.26);
-            let pastel_2 = white.lerp(palette[2], 0.14).with_alpha(0.18);
+            let soft_top = white.lerp(derived.pal0, 0.14).lerp(white, 0.20);
+            let soft_bot = Color::rgb(248, 248, 252).lerp(derived.pal1, 0.06);
+            let pastel_0 = white.lerp(derived.pal0, 0.22).with_alpha(0.38);
+            let pastel_1 = white.lerp(derived.pal1, 0.18).with_alpha(0.26);
+            let pastel_2 = white.lerp(derived.pal2, 0.14).with_alpha(0.18);
             (soft_top, soft_bot, pastel_0, pastel_1, pastel_2, 0.0)
         } else {
             (
                 velvet_top,
                 velvet_bot,
                 lum_glow.with_alpha(0.46),
-                lum_glow.lerp(palette[1], 0.28).with_alpha(0.32),
-                velvet_top.lerp(palette[2], 0.22).with_alpha(0.22),
+                lum_glow.lerp(derived.pal1, 0.28).with_alpha(0.32),
+                velvet_top.lerp(derived.pal2, 0.22).with_alpha(0.22),
                 0.028,
             )
         };

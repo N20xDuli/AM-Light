@@ -116,7 +116,12 @@ impl AppUi {
         let user_idle_30s = self.last_user_interaction_at.elapsed()
             >= std::time::Duration::from_secs(30)
             && !self.has_active_scroll_or_drag();
-        let route_trim_due = route_changed || self.pending_route_mem_trim;
+        let transition_busy = self.has_active_album_bg_motion() || (self.route_trans - 1.0).abs() > 0.005;
+        if route_changed && transition_busy {
+            // Defer heavy WorkingSet/DXGI trim until playlist color/route transition finishes.
+            self.pending_route_mem_trim = true;
+        }
+        let route_trim_due = (route_changed || self.pending_route_mem_trim) && !transition_busy;
         let pending_heavy_now =
             self.pending_heavy_mem_trim || self.perf_policy_engine.is_heavy_trim_pending();
         let min_trim_window = self.is_window_minimized
@@ -159,6 +164,7 @@ impl AppUi {
             }),
         });
         self.last_glass_refraction_blend = r.glass_refraction_blend();
+        r.set_glass_shadow_enabled(self.settings.liquid_glass_shadow_enabled);
         r.set_lyrics_latin_letter_spacing(self.settings.lyrics_latin_letter_spacing);
         r.set_lyrics_aurora_pipeline(self.settings.lyrics_aurora_pipeline);
         r.set_visual_render_tier(self.settings.visual_render_tier);
@@ -561,9 +567,17 @@ impl AppUi {
         ) {
             self.more_popover_submenu_rect = RectF::default();
         }
+        if rm {
+            self.settings_overlay_open_t = if self.show_settings_overlay { 1.0 } else { 0.0 };
+        } else if self.show_settings_overlay {
+            self.settings_overlay_open_t = (self.settings_overlay_open_t + dt / 0.17).min(1.0);
+        } else {
+            self.settings_overlay_open_t = (self.settings_overlay_open_t - dt / 0.12).max(0.0);
+        }
         let _ = Self::step_overlay_spring(
             &mut self.output_device_popover_open_spring,
-            self.show_output_device_popover && self.route == PageRoute::Settings,
+            self.show_output_device_popover
+                && (self.route == PageRoute::Settings || self.show_settings_overlay),
             280.0,
             23.0,
             420.0,
@@ -2016,37 +2030,32 @@ impl AppUi {
             let expand_t = self.album_bg_expand_spring.value.clamp(0.0, 1.0);
             if !ab.is_closing && matches!(self.route, PageRoute::ContainerDetail { .. }) {
                 let backdrop_alpha = if pre_drew_custom_bg { 0.88 } else { 1.0 };
-                // When entering Detail B from an in-page card inside Detail A (e.g. Artist -> Album
-                // or Album -> Recommended Album), keep Detail A's themed backdrop underneath while
-                // Detail B's new color expands outward from behind the clicked card (zero black flash).
-                if expand_t < 0.996 {
-                    if let Some(underlay_pal) = ab.underlay_palette {
-                        r.draw_album_expand_color_backdrop(
-                            win_rect,
-                            win_rect,
-                            1.0,
-                            underlay_pal,
-                            backdrop_alpha,
-                        );
-                    }
+                if let Some(underlay_derived) = ab.underlay_derived.filter(|_| expand_t < 0.996) {
+                    r.draw_album_expand_derived_backdrop(
+                        win_rect,
+                        win_rect,
+                        1.0,
+                        underlay_derived,
+                        backdrop_alpha,
+                    );
                 }
                 if expand_t > 0.004 {
-                    r.draw_album_expand_color_backdrop(
+                    r.draw_album_expand_derived_backdrop(
                         win_rect,
                         ab.origin_rect,
                         expand_t,
-                        ab.palette,
+                        ab.derived,
                         backdrop_alpha,
                     );
                 }
             } else if ab.is_closing && !on_visualizer_page && expand_t > 0.008 {
                 let base_retract_a = if pre_drew_custom_bg { 0.84 } else { 0.92 };
                 let retract_alpha = smoothstep(0.0, 0.35, expand_t) * base_retract_a;
-                r.draw_album_expand_color_backdrop(
+                r.draw_album_expand_derived_backdrop(
                     win_rect,
                     ab.origin_rect,
                     expand_t,
-                    ab.palette,
+                    ab.derived,
                     retract_alpha,
                 );
             }
@@ -2385,8 +2394,11 @@ impl AppUi {
         {
             self.draw_more_popover(r, content_area);
         }
+        if self.show_settings_overlay || self.settings_overlay_open_t > 0.008 {
+            self.draw_settings_overlay_modal(r, win_rect, dt);
+        }
         if (self.show_output_device_popover || self.output_device_popover_open_spring.value > 0.012)
-            && self.route == PageRoute::Settings
+            && (self.route == PageRoute::Settings || self.show_settings_overlay)
         {
             self.draw_output_device_popover(r, win_rect);
         }
@@ -2697,6 +2709,7 @@ impl AppUi {
         let Some(mut ab) = self.album_bg_expand.take() else {
             return;
         };
+        ab.sync_derived_if_palette_mutated();
         if !ab.is_closing && matches!(self.route, PageRoute::ContainerDetail { .. }) {
             let candidate_url = self
                 .detail_data
@@ -2716,22 +2729,25 @@ impl AppUi {
                         self.request_artwork(r, u, true);
                     }
                     if let Some(pal) = r.get_artwork_palette(u) {
-                        if !ab.palette_resolved || self.settings.reduce_motion {
+                        let target_derived = DerivedAlbumBackdrop::from_palette(&pal);
+                        if self.settings.reduce_motion || !ab.palette_resolved {
                             ab.palette = pal;
+                            ab.derived = target_derived;
+                            ab.derived_palette_tag = pal;
                             ab.palette_resolved = true;
                         } else {
-                            let max_delta = (0..4).fold(0.0f32, |acc, i| {
-                                acc.max((ab.palette[i].r - pal[i].r).abs())
-                                    .max((ab.palette[i].g - pal[i].g).abs())
-                                    .max((ab.palette[i].b - pal[i].b).abs())
-                            });
+                            let max_delta = ab.derived.max_delta(target_derived);
                             if max_delta < 0.003 {
                                 ab.palette = pal;
+                                ab.derived = target_derived;
+                                ab.derived_palette_tag = pal;
                             } else {
-                                let k = (1.0 - (-10.0 * self.frame_dt).exp()).clamp(0.08, 1.0);
+                                let k = (1.0 - (-8.5 * self.frame_dt).exp()).clamp(0.05, 0.42);
+                                ab.derived = ab.derived.lerp(target_derived, k);
                                 for i in 0..4 {
                                     ab.palette[i] = ab.palette[i].lerp(pal[i], k);
                                 }
+                                ab.derived_palette_tag = ab.palette;
                                 still_transitioning = true;
                             }
                         }

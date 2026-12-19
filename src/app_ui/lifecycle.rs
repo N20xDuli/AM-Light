@@ -378,6 +378,12 @@ impl AppUi {
             show_lyrics_overlay: false,
             show_queue_popover: false,
             show_more_popover: false,
+            show_settings_overlay: false,
+            settings_overlay_open_t: 0.0,
+            settings_overlay_rect: RectF::default(),
+            settings_overlay_surface: Some(Box::new(SettingsSurface::default())),
+            cache_overview: CacheOverviewSnapshot::default(),
+            cache_scan_in_flight: false,
             accent_rgb_expanded: false,
             glass_tint_rgb_expanded: false,
             active_theme_role: ThemeColorRole::Accent,
@@ -3391,10 +3397,18 @@ impl AppUi {
                     .hash(&mut ch);
                 self.settings.desktop_lyrics_show_translation.hash(&mut ch);
                 self.settings.desktop_lyrics_outline_enabled.hash(&mut ch);
+                self.settings.desktop_lyrics_line_transition.hash(&mut ch);
                 self.settings.desktop_lyrics_sung_color.hash(&mut ch);
                 self.settings.desktop_lyrics_unsung_color.hash(&mut ch);
                 self.settings.desktop_lyrics_font_size.to_bits().hash(&mut ch);
                 self.settings.desktop_lyrics_pos.hash(&mut ch);
+                self.settings.liquid_glass_shadow_enabled.hash(&mut ch);
+                self.settings.sidebar_buttons_recessed.hash(&mut ch);
+                self.settings.search_bar_glass_enabled.hash(&mut ch);
+                self.settings.search_bar_recessed.hash(&mut ch);
+                self.cache_overview.total_bytes.hash(&mut ch);
+                self.cache_overview.total_files.hash(&mut ch);
+                self.cache_overview.scanning.hash(&mut ch);
                 self.settings.reduce_transparency.hash(&mut ch);
                 self.settings.window_corner_radius.to_bits().hash(&mut ch);
                 self.settings.am_exclusive_enabled.hash(&mut ch);
@@ -3950,7 +3964,9 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn has_any_visible_overlay_or_closing(&self) -> bool {
-        self.show_queue_popover
+        self.show_settings_overlay
+            || self.settings_overlay_open_t > 0.012
+            || self.show_queue_popover
             || self.queue_popover_open_spring.value > 0.012
             || self.show_more_popover
             || self.more_popover_open_spring.value > 0.012
@@ -5019,7 +5035,10 @@ impl AppUi {
         {
             return true;
         }
-        if self.has_active_overlay_motion() || self.has_active_album_bg_motion() {
+        if self.settings_overlay_is_animating()
+            || self.has_active_overlay_motion()
+            || self.has_active_album_bg_motion()
+        {
             return true;
         }
         if self
@@ -5301,7 +5320,10 @@ impl AppUi {
         {
             return true;
         }
-        if self.has_active_overlay_motion() || self.has_active_album_bg_motion() {
+        if self.settings_overlay_is_animating()
+            || self.has_active_overlay_motion()
+            || self.has_active_album_bg_motion()
+        {
             return true;
         }
         if self
@@ -5482,6 +5504,12 @@ impl AppUi {
         }
         if self.show_output_device_popover {
             return true;
+        }
+        if self.show_settings_overlay {
+            if self.settings_overlay_has_child_modal() {
+                return true;
+            }
+            return self.settings_overlay_is_interactive_at(lx, ly);
         }
         if self.search_box_rect.contains(lx, ly) {
             return true;

@@ -18,6 +18,10 @@ pub(in crate::app_ui) enum SettingsToggleId {
     AppearanceReduceMotion = 203,
     AppearanceCustomBgGradient = 204,
     PlaybackProxy = 205,
+    AppearanceLiquidGlassShadow = 206,
+    AppearanceSidebarButtonsRecessed = 207,
+    AppearanceSearchBarGlass = 208,
+    AppearanceSearchBarRecessed = 209,
 
     PerfPageCache = 301,
     UpdateProxy = 703,
@@ -247,15 +251,14 @@ impl AppUi {
                 if hov_t > 0.5 { 600 } else { 500 },
             )
         };
-        if self.settings_window_view && !self.glass_off() && !destructive {
-            r.draw_liquid_glass_button(
-                rect, rect.h.min(24.0) * 0.5,
-                accent_opt.map(GlassBtnVariant::Tinted).unwrap_or(GlassBtnVariant::Regular),
-                hov, pressed, self.mouse_pos, false,
-            );
+        // Fast borderless native pill inside Settings (zero scroll-key `glass_anim_states` thrash
+        // and zero spurious Light Mode dark outlines).
+        let pill_r = if self.settings_window_view {
+            rect.h.min(24.0) * 0.5
         } else {
-            r.fill_rounded_rect(rect, 8.5, bg);
-        }
+            8.5
+        };
+        r.fill_rounded_rect(rect, pill_r, bg);
         r.draw_text(
             label,
             rect.inset(4.0, 0.0),
@@ -306,13 +309,10 @@ impl AppUi {
         } else {
             Color::rgba(255, 255, 255, 0.08)
         };
-        let track_border = if is_light {
-            Color::rgba(148, 163, 184, 0.28)
-        } else {
-            Color::rgba(255, 255, 255, 0.12)
-        };
         r.fill_rounded_rect(rect, outer_rad, track_fill);
-        r.stroke_rounded_rect(rect, outer_rad, track_border, 1.0);
+        if !is_light {
+            r.stroke_rounded_rect(rect, outer_rad, Color::rgba(255, 255, 255, 0.12), 1.0);
+        }
 
         if N == 0 {
             return;
@@ -403,7 +403,6 @@ impl AppUi {
                     );
                 }
                 r.fill_rounded_rect(thumb, pill_rad, Color::rgb(255, 255, 255));
-                r.stroke_rounded_rect(thumb, pill_rad, Color::rgba(15, 23, 42, 0.06), 1.0);
             } else {
                 r.fill_rounded_rect(thumb, pill_rad, Color::rgba(255, 255, 255, 0.18));
                 r.stroke_rounded_rect(thumb, pill_rad, Color::rgba(255, 255, 255, 0.22), 1.0);
@@ -595,14 +594,6 @@ impl AppUi {
             );
         }
         r.fill_circle(cx, cy, rad, Color::rgb(255, 255, 255));
-        if is_light {
-            r.stroke_rounded_rect(
-                RectF::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0),
-                rad,
-                Color::rgba(0, 0, 0, 0.12),
-                0.75,
-            );
-        }
         self.hit_regions.push(HitRegion { rect: hit, action });
     }
 
@@ -915,11 +906,7 @@ impl AppUi {
         };
         let on_col = Color::rgb(52, 199, 89);
         let track_col = off_col.lerp(on_col, pos);
-        if self.settings_window_view && !self.glass_off() && hov {
-            r.draw_liquid_glass_button(sw, 14.0, GlassBtnVariant::Tinted(track_col), hov, self.mouse_down, self.mouse_pos, false);
-        } else {
-            r.fill_rounded_rect(sw, 14.0, track_col);
-        }
+        r.fill_rounded_rect(sw, 14.0, track_col);
 
         let knob_x = sw.x + 14.0 + pos * (sw.w - 28.0);
         let knob_y = sw.center_y();

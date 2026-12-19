@@ -3230,6 +3230,25 @@ impl AppUi {
                         }
                     }
                 }
+                AsyncMsg::CacheOverviewLoaded(snapshot) => {
+                    self.cache_scan_in_flight = false;
+                    self.cache_overview = snapshot;
+                }
+                AsyncMsg::PlatformCacheCleared {
+                    category_id,
+                    freed_bytes,
+                    snapshot,
+                } => {
+                    self.cache_scan_in_flight = false;
+                    self.cache_overview = snapshot;
+                    let freed_str = cache_stats::format_cache_bytes(freed_bytes);
+                    let msg = if category_id == "all" {
+                        format!("已清理全部可释放缓存（释放 {freed_str}）")
+                    } else {
+                        format!("已清理缓存（释放 {freed_str}）")
+                    };
+                    self.set_banner(msg, false);
+                }
             }
             // Enforce a 10ms per-frame soft budget after processing at least 1 message so heavy
             // async bursts never hold `UiStage::Drain` across frames.
@@ -3454,7 +3473,8 @@ impl AppUi {
 
     pub(in crate::app_ui) fn format_compat_profile(profile: AmpProfileId) -> &'static str {
         match profile {
-            AmpProfileId::Modern11792Plus => "1.1792+ 标准分支",
+            AmpProfileId::Modern11795Plus => "1.1795+ 最新分支",
+            AmpProfileId::Modern11792Plus => "1.1792 标准分支",
             AmpProfileId::LegacyPre11792 => "旧版兼容模式 (< 1.1792)",
             AmpProfileId::CustomPeExtracted => "自定义静态映射",
         }

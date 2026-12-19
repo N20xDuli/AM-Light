@@ -92,6 +92,10 @@ index! {
         "自定义配色", "主文字 画布色 表面色 强调色 RGB" => SetActiveThemeRole(_),
         "表面材质", "液态玻璃 毛玻璃 纯色 透明度 glass" => SetUiSurfaceStyle(_),
         "液态玻璃底色", "底色浓度 染色" => ToggleThemeColorRgb(ThemeColorTarget::GlassTint),
+        "液态玻璃边缘阴影", "阴影 关闭阴影 玻璃阴影 shadow" => ToggleLiquidGlassShadow,
+        "侧栏按钮凹陷样式", "侧栏 凹 凸 编辑 隐藏侧栏 recessed" => ToggleSidebarButtonsRecessed,
+        "搜索栏开启液态玻璃 / 毛玻璃", "搜索栏 材质 液态玻璃 毛玻璃" => ToggleSearchBarGlass,
+        "搜索栏凹陷样式", "搜索栏 凹 凸 recessed" => ToggleSearchBarRecessed,
         "毛玻璃不透明度", "透明度" => ScrubFrostedGlassOpacity(_),
         "毛玻璃分辨率", "精细度" => ScrubFrostedGlassResolution(_),
         "毛玻璃边框", "亮色 暗色 描边" => SetFrostedGlassBorderLightInDark(_) | SetFrostedGlassBorderLightInLight(_),
@@ -111,6 +115,7 @@ index! {
         "沉浸式窗口边框圆角", "窗口圆角 直角" => ScrubWindowCornerRadius(_),
     }
     Performance, Direct => {
+        "各平台缓存状态与空间占用", "缓存大小 磁盘占用 Apple Music Spotify 网易云 QQ 酷狗 B站 封面 歌词 清理缓存" => RefreshCacheStats | ClearPlatformCache(_),
         "页面缓存与加载加速", "cache" => TogglePageCache,
         "增强内存释放", "内存优化" => ToggleAggressiveMemoryRelease,
         "视觉渲染档位", "画质 节能 渲染质量" => SetVisualRenderTier(_),
@@ -141,7 +146,8 @@ index! {
         "锁定桌面歌词（鼠标穿透）", "解锁" => ToggleDesktopLyricsLocked,
         "置于任务栏上方", "桌面歌词" => ToggleDesktopLyricsAboveTaskbar,
         "桌面歌词字号", "大小" => SetDesktopLyricsFontSize(_),
-        "重置桌面歌词位置", "复位" => ResetDesktopLyricsPos,
+        "重置桌面歌词位置", "桌面歌词 位置 重置" => ResetDesktopLyricsPos,
+        "歌词切换过渡动画", "桌面歌词 动画 滑动淡入 柔和淡化 过渡" => SetDesktopLyricsLineTransition(_),
         "桌面歌词样式与特效", "桌面歌词" => ToggleSettingsDisclosure(Group::DesktopLyricsStyle),
         "歌词页沉浸模式", "隐藏控件" => ToggleLyricsImmersiveMode,
         "显示音质标识", "音质 无损 高解析度 Hi-Res 编码 码率 badge" => ToggleLyricsAudioQualityBadge,

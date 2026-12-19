@@ -7270,17 +7270,25 @@ fn settings_perf_sliders_and_close_window_tray_real_d2d_zero_errors() {
     for _ in 0..3 {
         ui.step_and_render_ex(&mut renderer, 0.016, false);
     }
-    let tray_seg = ui
-        .hit_regions
-        .iter()
-        .find(|hr| {
+    // Appearance is subdivided into 4 cards; scroll down to bring the "背景与窗口行为" card into view.
+    let mut tray_seg_opt = None;
+    for scroll_step in 0..=8 {
+        let sy = (scroll_step as f32) * 160.0;
+        ui.scroll_y = sy.min(ui.max_scroll_y);
+        ui.scroll_target_y = ui.scroll_y;
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+        if let Some(hr) = ui.hit_regions.iter().find(|hr| {
             matches!(
                 hr.action,
                 UiAction::SetCloseWindowAction(CloseWindowAction::MinimizeToTray)
             )
-        })
-        .expect("MinimizeToTray segmented button must be rendered in Appearance section")
-        .rect;
+        }) {
+            tray_seg_opt = Some(hr.rect);
+            break;
+        }
+    }
+    let tray_seg = tray_seg_opt
+        .expect("MinimizeToTray segmented button must be rendered in Appearance section");
     ui.on_mouse_down(tray_seg.center_x(), tray_seg.center_y());
     ui.on_mouse_up(tray_seg.center_x(), tray_seg.center_y());
     assert_eq!(
@@ -20471,6 +20479,226 @@ fn dec18_polish_settings_quality_compact_and_liquid_glass_more_proofs() {
         r.total_d2d_end_draw_errors(),
         err_before,
         "Zero Direct2D EndDraw errors allowed across all offscreen proofs"
+    );
+
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn dec19_browser_open_command_parser_bypasses_apple_music_app() {
+    let url = "https://music.apple.com/cn/browse";
+    let (exe, args) = helpers::parse_browser_open_command(
+        r#""C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --single-argument %1"#,
+        url,
+    )
+    .expect("Edge template must parse");
+    assert_eq!(
+        exe,
+        std::path::PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+    );
+    assert_eq!(args, vec!["--single-argument".to_string(), url.to_string()]);
+
+    let (exe2, args2) = helpers::parse_browser_open_command(
+        r#""C:\Program Files\Google\Chrome\Application\chrome.exe" -- "%1""#,
+        url,
+    )
+    .expect("Chrome template must parse");
+    assert_eq!(
+        exe2,
+        std::path::PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+    );
+    assert_eq!(args2, vec!["--".to_string(), url.to_string()]);
+
+    assert!(
+        helpers::parse_browser_open_command(
+            r#""C:\Program Files\WindowsApps\AppleInc.AppleMusicWin_1.1795.14598.0_x64__nzyj5cx40ttqa\AppleMusic.exe" %1"#,
+            url
+        )
+        .is_none(),
+        "AppleMusic.exe must be rejected so browser launcher never triggers the official client"
+    );
+}
+
+#[test]
+fn dec19_settings_overlay_vs_lyrics_detached_and_popover_order_and_d2d_proofs() {
+    use windows::core::w;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("dec19-polish");
+    let mut ui = AppUi::new(0);
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightDec19Polish"));
+    r.resize(1280, 800, 1.0);
+    let err_before = r.total_d2d_end_draw_errors();
+    let out_dir = std::env::var_os("AM_DEC19_POLISH_PROOF").map(std::path::PathBuf::from);
+    if let Some(d) = &out_dir {
+        let _ = std::fs::create_dir_all(d);
+    }
+
+    // 1. Settings hosting routing: normal page -> floating in-window overlay; Lyrics page -> detached window
+    ui.wake_hwnd = hwnd.0 as usize;
+    ui.show_lyrics_overlay = false;
+    ui.lyrics_open_spring.snap(0.0);
+    assert!(ui.request_settings_window(Some(settings_nav::SettingsSectionId::Performance)));
+    assert!(
+        ui.show_settings_overlay,
+        "Opening Settings from regular views must open the in-window floating overlay"
+    );
+    ui.settings_overlay_open_t = 1.0;
+
+    // Populate deterministic per-platform cache snapshot and render Settings Overlay -> Performance
+    ui.cache_overview = CacheOverviewSnapshot {
+        entries: vec![
+            PlatformCacheEntry {
+                id: "apple_music",
+                label: "Apple Music",
+                status_detail: "动态封面 42.3 MB · 网页缓存 18.6 MB · 歌单 12 项".to_string(),
+                bytes: 63_858_278,
+                file_count: 19,
+                clearable: true,
+            },
+            PlatformCacheEntry {
+                id: "spotify",
+                label: "Spotify",
+                status_detail: "音频分段 84.5 MB (142 文件) · 网页 11.2 MB".to_string(),
+                bytes: 100_348_723,
+                file_count: 158,
+                clearable: true,
+            },
+            PlatformCacheEntry {
+                id: "stream_platforms",
+                label: "网易云 / QQ / 酷狗 / 流媒体",
+                status_detail: "9 个音频缓存 · 歌单: 网易云 8 / QQ 4 / 酷狗 3 / B站 5".to_string(),
+                bytes: 132_120_576,
+                file_count: 9,
+                clearable: true,
+            },
+            PlatformCacheEntry {
+                id: "artwork",
+                label: "封面图片（全平台）",
+                status_detail: "在线封面 28.4 MB (240 张) · 本地封面 6.2 MB (54 张)".to_string(),
+                bytes: 36_280_729,
+                file_count: 294,
+                clearable: true,
+            },
+        ],
+        total_bytes: 332_608_306,
+        total_files: 480,
+        mem_page_items: 14,
+        scanning: false,
+        scanned_at: Some(Instant::now()),
+    };
+    Theme::set_light_mode(false);
+    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    assert!(ui.settings_overlay_rect.w >= 720.0 && ui.settings_overlay_rect.h >= 520.0);
+    if let Some(d) = &out_dir {
+        r.save_backbuffer_to_png(&d.join("01_settings_overlay_cache_dark.png"))
+            .expect("save 01");
+    }
+
+    // Switch Settings overlay to Appearance in Light Mode (verify 4 subdivided cards + borderless buttons)
+    Theme::set_light_mode(true);
+    ui.settings.theme_mode = AppThemeMode::Light;
+    ui.settings.sidebar_buttons_recessed = true;
+    ui.settings.search_bar_glass_enabled = true;
+    ui.settings.search_bar_recessed = true;
+    ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::Appearance));
+    ui.settings_overlay_open_t = 1.0;
+    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    if let Some(d) = &out_dir {
+        r.save_backbuffer_to_png(&d.join("02_settings_overlay_appearance_light.png"))
+            .expect("save 02");
+    }
+
+    // Switch Settings overlay to Lyrics (verify 5 subdivided cards + desktop lyrics transition)
+    ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::Lyrics));
+    ui.settings_overlay_open_t = 1.0;
+    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    if let Some(d) = &out_dir {
+        r.save_backbuffer_to_png(&d.join("03_settings_overlay_lyrics_subdivided_light.png"))
+            .expect("save 03");
+    }
+
+    // Close overlay via Esc and verify Light Mode Sidebar (elevated + recessed Edit/Hide/Search + zero extra button strokes)
+    assert!(ui.handle_escape_key());
+    assert!(!ui.show_settings_overlay, "Esc must close the in-window Settings overlay");
+    ui.settings_overlay_open_t = 0.0;
+    ui.smtc.active = true;
+    ui.smtc.title = "Night Drive".to_string();
+    ui.smtc.artist = "Artist One / Artist Two".to_string();
+    ui.smtc.album = "Midnight LP".to_string();
+    ui.smtc.adam_id = Some("123456789".to_string());
+    ui.smtc.duration_sec = 215.0;
+    ui.smtc.position_sec = 42.0;
+    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    if let Some(d) = &out_dir {
+        r.save_backbuffer_to_png(&d.join("04_light_sidebar_recessed_and_borderless_buttons.png"))
+            .expect("save 04");
+    }
+
+    // 2. Playback controls `•••` popover bottom-to-top ordering proof:
+    //    Bottom -> Top: Volume -> Desktop Lyrics -> (Exclusive) -> Artist/Album/Library -> Sleep Timer -> Settings
+    Theme::set_light_mode(false);
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    ui.show_more_popover = true;
+    ui.more_popover_open_spring.snap(1.0);
+    ui.more_popover_anim_t = 1.0;
+    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    let pop_r = ui.more_popover_rect;
+    assert!(pop_r.w > 180.0 && pop_r.h > 200.0, "More popover rect recorded");
+    let find_y = |pred: fn(&UiAction) -> bool| -> f32 {
+        ui.hit_regions
+            .iter()
+            .rev()
+            .find(|h| pop_r.contains(h.rect.center_x(), h.rect.center_y()) && pred(&h.action))
+            .map(|h| h.rect.center_y())
+            .expect("expected hit region inside more_popover_rect")
+    };
+    let y_vol = find_y(|a| matches!(a, UiAction::ScrubPopoverVolume(_)));
+    let y_dl = find_y(|a| matches!(a, UiAction::ToggleDesktopLyrics));
+    let y_artist = find_y(|a| {
+        matches!(
+            a,
+            UiAction::ToggleMorePopoverArtistSubmenu | UiAction::GoToArtistExact(_)
+        )
+    });
+    let y_sleep = find_y(|a| matches!(a, UiAction::SetSleepTimer(15)));
+    let y_settings = find_y(|a| matches!(a, UiAction::Navigate(PageRoute::Settings)));
+    assert!(
+        y_vol > y_dl && y_dl > y_artist && y_artist > y_sleep && y_sleep > y_settings,
+        "More popover must order bottom-to-top: Volume({y_vol}) > Lyrics({y_dl}) > Artist({y_artist}) > Sleep({y_sleep}) > Settings({y_settings})"
+    );
+    if let Some(d) = &out_dir {
+        r.save_backbuffer_to_png(&d.join("05_more_popover_reordered_dark.png"))
+            .expect("save 05");
+    }
+    ui.show_more_popover = false;
+    ui.more_popover_open_spring.snap(0.0);
+    ui.more_popover_anim_t = 0.0;
+
+    // 3. Opening Settings while Lyrics page is active must NOT open in-window overlay (routes to standalone detached window)
+    ui.show_lyrics_overlay = true;
+    ui.lyrics_open_spring.snap(1.0);
+    assert!(ui.request_settings_window(Some(settings_nav::SettingsSectionId::Lyrics)));
+    assert!(
+        !ui.show_settings_overlay,
+        "Opening Settings from Lyrics page must route to detached standalone window, not in-window overlay"
+    );
+
+    // 4. Glass shadow toggle propagates cleanly to D2DRenderer
+    ui.execute_action(UiAction::ToggleLiquidGlassShadow);
+    assert!(!ui.settings.liquid_glass_shadow_enabled);
+    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    assert!(!r.glass_shadow_enabled());
+
+    assert_eq!(
+        r.total_d2d_end_draw_errors(),
+        err_before,
+        "Zero Direct2D EndDraw errors allowed across Dec 19 visual proofs"
     );
 
     Theme::set_light_mode(prev_light);

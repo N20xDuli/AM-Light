@@ -834,6 +834,40 @@ pub fn title_artist_line(title: &str, artist: &str) -> String {
 // Snapshot (main thread -> overlay thread)
 // ============================================================================================
 
+/// Line-change transition animation style for Desktop Lyrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+pub enum DesktopLyricsLineTransition {
+    /// Smooth vertical glide + crossfade + subtle scale-in settle with staggered secondary reveal.
+    #[default]
+    SlideFade,
+    /// Pure opacity crossfade without vertical displacement.
+    Crossfade,
+    /// Instant line switch with no transition animation.
+    Off,
+}
+
+impl DesktopLyricsLineTransition {
+    pub const ALL: [Self; 3] = [Self::SlideFade, Self::Crossfade, Self::Off];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SlideFade => "滑动淡入",
+            Self::Crossfade => "柔和淡化",
+            Self::Off => "关闭",
+        }
+    }
+
+    #[inline]
+    pub const fn duration_sec(self) -> f32 {
+        match self {
+            Self::SlideFade => 0.34,
+            Self::Crossfade => 0.28,
+            Self::Off => 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DesktopLyricsStyle {
     pub font_size: f32,
@@ -853,6 +887,8 @@ pub struct DesktopLyricsStyle {
     pub glow_enabled: bool,
     pub glow_intensity: f32,
     pub multi_vocal_enabled: bool,
+    pub line_transition: DesktopLyricsLineTransition,
+    pub reduce_motion: bool,
 }
 
 impl Default for DesktopLyricsStyle {
@@ -873,8 +909,107 @@ impl Default for DesktopLyricsStyle {
             glow_enabled: true,
             glow_intensity: GLOW_INTENSITY_DEFAULT,
             multi_vocal_enabled: true,
+            line_transition: DesktopLyricsLineTransition::SlideFade,
+            reduce_motion: false,
         }
     }
+}
+
+/// Pure, unit-testable kinematics for a desktop lyrics line-change transition at normalized
+/// progress `progress ∈ [0, 1]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineTransitionKinematics {
+    pub out_alpha: f32,
+    pub out_dy: f32,
+    pub out_scale: f32,
+    pub in_alpha: f32,
+    pub in_dy: f32,
+    pub in_scale: f32,
+    pub sec_in_alpha: f32,
+    pub sec_in_dy: f32,
+}
+
+#[inline]
+pub fn eval_line_transition_kinematics(
+    progress: f32,
+    direction: i8,
+    mode: DesktopLyricsLineTransition,
+    font_size: f32,
+) -> LineTransitionKinematics {
+    let p = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if mode == DesktopLyricsLineTransition::Off || p >= 0.999 {
+        return LineTransitionKinematics {
+            out_alpha: 0.0,
+            out_dy: 0.0,
+            out_scale: 1.0,
+            in_alpha: 1.0,
+            in_dy: 0.0,
+            in_scale: 1.0,
+            sec_in_alpha: 1.0,
+            sec_in_dy: 0.0,
+        };
+    }
+    let smoothstep = |edge0: f32, edge1: f32, x: f32| -> f32 {
+        let u = ((x - edge0) / (edge1 - edge0).max(1e-4)).clamp(0.0, 1.0);
+        u * u * (3.0 - 2.0 * u)
+    };
+    match mode {
+        DesktopLyricsLineTransition::Crossfade => LineTransitionKinematics {
+            out_alpha: (1.0 - p).powf(1.85),
+            out_dy: 0.0,
+            out_scale: 1.0,
+            in_alpha: smoothstep(0.0, 0.85, p),
+            in_dy: 0.0,
+            in_scale: 1.0,
+            sec_in_alpha: smoothstep(0.06, 0.94, p),
+            sec_in_dy: 0.0,
+        },
+        DesktopLyricsLineTransition::SlideFade => {
+            let dir = match direction.cmp(&0) {
+                std::cmp::Ordering::Less => -1.0f32,
+                std::cmp::Ordering::Greater => 1.0f32,
+                std::cmp::Ordering::Equal => 0.0f32,
+            };
+            let dist = (clamp_font_size(font_size) * 0.44).clamp(9.0, 20.0);
+            let inv = 1.0 - p;
+            let ease_cubic = 1.0 - inv * inv * inv;
+            let ease_quint = 1.0 - inv * inv * inv * inv * inv;
+            let p_sec = ((p - 0.12) / 0.88).clamp(0.0, 1.0);
+            let inv_sec = 1.0 - p_sec;
+            let ease_sec = 1.0 - inv_sec * inv_sec * inv_sec;
+            LineTransitionKinematics {
+                out_alpha: (1.0 - p).powf(2.15),
+                out_dy: -dir * dist * ease_cubic,
+                out_scale: 1.0 - 0.032 * ease_cubic,
+                in_alpha: smoothstep(0.0, 0.76, p),
+                in_dy: dir * dist * (1.0 - ease_quint),
+                in_scale: 0.965 + 0.035 * ease_cubic,
+                sec_in_alpha: smoothstep(0.0, 0.84, p_sec),
+                sec_in_dy: dir * (dist * 0.72) * (1.0 - ease_sec),
+            }
+        }
+        DesktopLyricsLineTransition::Off => unreachable!(),
+    }
+}
+
+/// Optional outgoing-line payload rendered alongside the incoming frame during a line-change transition.
+pub struct LineTransitionDraw<'a> {
+    pub outgoing_primary: &'a str,
+    pub outgoing_secondary: Option<&'a str>,
+    pub outgoing_romaji: Option<&'a str>,
+    pub outgoing_secondary_is_translation: bool,
+    pub outgoing_primary_is_duet_secondary: bool,
+    pub outgoing_primary_is_rtl: bool,
+    pub outgoing_secondary_is_duet_secondary: bool,
+    pub outgoing_secondary_is_rtl: bool,
+    pub outgoing_was_sung: bool,
+    pub progress: f32,
+    pub direction: i8,
+    pub mode: DesktopLyricsLineTransition,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1462,6 +1597,9 @@ pub struct OverlayRenderer {
     primary_layout: Option<CachedLayout>,
     secondary_layout: Option<CachedLayout>,
     romaji_layout: Option<CachedLayout>,
+    outgoing_primary_layout: Option<CachedLayout>,
+    outgoing_secondary_layout: Option<CachedLayout>,
+    outgoing_romaji_layout: Option<CachedLayout>,
     loaded_fonts: Option<LoadedOverlayFonts>,
     end_draw_errors: u64,
 }
@@ -1679,6 +1817,9 @@ enum LayoutSlot {
     Secondary,
     Romaji,
     DuetSecondary,
+    OutgoingPrimary,
+    OutgoingSecondary,
+    OutgoingRomaji,
 }
 
 struct VocalDrawParams<'a> {
@@ -1747,6 +1888,9 @@ impl OverlayRenderer {
                 primary_layout: None,
                 secondary_layout: None,
                 romaji_layout: None,
+                outgoing_primary_layout: None,
+                outgoing_secondary_layout: None,
+                outgoing_romaji_layout: None,
                 end_draw_errors: 0,
             })
         }
@@ -1998,13 +2142,15 @@ impl OverlayRenderer {
         let (font_size, font_weight, format) = {
             let f = self.formats.as_ref().ok_or("formats missing")?;
             match slot_kind {
-                LayoutSlot::Primary => (f.font_size, f.font_weight, f.primary.clone()),
-                LayoutSlot::Secondary => (
+                LayoutSlot::Primary | LayoutSlot::OutgoingPrimary => {
+                    (f.font_size, f.font_weight, f.primary.clone())
+                }
+                LayoutSlot::Secondary | LayoutSlot::OutgoingSecondary => (
                     secondary_font_size(f.font_size),
                     f.font_weight,
                     f.secondary.clone(),
                 ),
-                LayoutSlot::Romaji => (
+                LayoutSlot::Romaji | LayoutSlot::OutgoingRomaji => (
                     romaji_font_size(f.font_size),
                     f.font_weight,
                     f.romaji.clone(),
@@ -2021,6 +2167,9 @@ impl OverlayRenderer {
             LayoutSlot::Primary => &self.primary_layout,
             LayoutSlot::Romaji => &self.romaji_layout,
             LayoutSlot::Secondary | LayoutSlot::DuetSecondary => &self.secondary_layout,
+            LayoutSlot::OutgoingPrimary => &self.outgoing_primary_layout,
+            LayoutSlot::OutgoingSecondary => &self.outgoing_secondary_layout,
+            LayoutSlot::OutgoingRomaji => &self.outgoing_romaji_layout,
         };
         if let Some(c) = slot {
             if c.text == text
@@ -2062,11 +2211,22 @@ impl OverlayRenderer {
             LayoutSlot::Primary => self.primary_layout = Some(entry),
             LayoutSlot::Romaji => self.romaji_layout = Some(entry),
             LayoutSlot::Secondary | LayoutSlot::DuetSecondary => self.secondary_layout = Some(entry),
+            LayoutSlot::OutgoingPrimary => self.outgoing_primary_layout = Some(entry),
+            LayoutSlot::OutgoingSecondary => self.outgoing_secondary_layout = Some(entry),
+            LayoutSlot::OutgoingRomaji => self.outgoing_romaji_layout = Some(entry),
         }
         Ok((layout, word_spans, shaped))
     }
 
     pub fn render(&mut self, inp: &OverlayRenderInput<'_>) -> Result<(), String> {
+        self.render_with_transition(inp, None)
+    }
+
+    pub fn render_with_transition(
+        &mut self,
+        inp: &OverlayRenderInput<'_>,
+        transition: Option<&LineTransitionDraw<'_>>,
+    ) -> Result<(), String> {
         let w = inp.width_px.max(1);
         let h = inp.height_px.max(1);
         let scale = inp.scale.max(0.5);
@@ -2205,6 +2365,96 @@ impl OverlayRenderer {
             }
         };
 
+        let kin = transition
+            .map(|tr| eval_line_transition_kinematics(tr.progress, tr.direction, tr.mode, font_size))
+            .unwrap_or(LineTransitionKinematics {
+                out_alpha: 0.0,
+                out_dy: 0.0,
+                out_scale: 1.0,
+                in_alpha: 1.0,
+                in_dy: 0.0,
+                in_scale: 1.0,
+                sec_in_alpha: 1.0,
+                sec_in_dy: 0.0,
+            });
+
+        // Resolve cached outgoing layouts before borrowing `self.surface`.
+        let outgoing_pack = if let Some(tr) = transition.filter(|_| kin.out_alpha > 0.008) {
+            let out_p_align = resolve_line_align(
+                inp.style.align,
+                duet_split,
+                tr.outgoing_primary_is_duet_secondary,
+                tr.outgoing_primary_is_rtl,
+            );
+            let out_primary = if !tr.outgoing_primary.trim().is_empty() {
+                self.cached_layout(
+                    LayoutSlot::OutgoingPrimary,
+                    tr.outgoing_primary,
+                    text_w,
+                    line1_h,
+                    out_p_align,
+                    &[],
+                    None,
+                    &[],
+                )
+                .ok()
+                .map(|(l, _, _)| l)
+            } else {
+                None
+            };
+            let out_rom = if !inp.style.single_line {
+                tr.outgoing_romaji
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| {
+                        self.cached_layout(
+                            LayoutSlot::OutgoingRomaji,
+                            s,
+                            text_w,
+                            rom_h,
+                            out_p_align,
+                            &[],
+                            None,
+                            &[],
+                        )
+                        .ok()
+                        .map(|(l, _, _)| l)
+                    })
+            } else {
+                None
+            };
+            let out_sec = if !inp.style.single_line {
+                tr.outgoing_secondary
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| {
+                        let s_align = resolve_line_align(
+                            inp.style.align,
+                            duet_split,
+                            tr.outgoing_secondary_is_duet_secondary,
+                            tr.outgoing_secondary_is_rtl,
+                        );
+                        self.cached_layout(
+                            LayoutSlot::OutgoingSecondary,
+                            s,
+                            text_w,
+                            line2_h,
+                            s_align,
+                            &[],
+                            None,
+                            &[],
+                        )
+                        .ok()
+                        .map(|(l, _, _)| l)
+                    })
+            } else {
+                None
+            };
+            Some((out_primary, out_rom, out_sec, tr))
+        } else {
+            None
+        };
+
         let control_format = self.formats.as_ref().map(|f| f.control.clone()).ok_or("formats")?;
         let surface = self.surface.as_ref().ok_or("surface missing")?;
         let rt = &surface.rt;
@@ -2257,179 +2507,280 @@ impl OverlayRenderer {
                 rt.DrawRoundedRectangle(&pill, brush, 1.0, None);
             }
 
-            let outline_r = (font_size * 0.05).max(1.2);
-            let origin1 = v2(PAD_X, line1_y);
-            let cjk_primary = crate::lyrics::cjk_glow_density_scale(inp.frame.primary)
-                .clamp(0.68, 1.0);
-            Self::draw_vocal_line(
-                rt,
-                brush,
-                &VocalDrawParams {
-                    dwrite: &self.dwrite,
-                    layout: &primary,
-                    shaped: primary_shaped.as_deref(),
-                    line_text: inp.frame.primary,
-                    word_spans: &primary_spans,
-                    words: primary_words,
-                    origin: origin1,
-                    w_dip,
-                    h_dip,
-                    font_size,
-                    opacity,
-                    sweep: inp.frame.sweep,
-                    lyric_time_sec: inp.frame.lyric_time_sec,
-                    sung_rgb: primary_sung,
-                    unsung_rgb,
-                    unsung_alpha_mul: 1.0,
-                    sung_alpha_mul: 1.0,
-                    outline_enabled: inp.style.outline_enabled,
-                    outline_r,
-                    float_enabled: inp.style.float_enabled,
-                    float_scale: 1.0,
-                    glow_enabled: inp.style.glow_enabled,
-                    glow_intensity,
-                    glow_scale: 1.0,
-                    cjk_glow_factor: cjk_primary,
-                },
-            );
+            let lyric_clip = D2D_RECT_F {
+                left: 0.0,
+                top: (CONTROL_STRIP_H - 6.0).max(0.0),
+                right: w_dip,
+                bottom: h_dip,
+            };
+            rt.PushAxisAlignedClip(&lyric_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-            if let Some(ref rom_lay) = romaji_layout {
-                let origin_rom = v2(PAD_X, rom_y);
-                Self::draw_legible_text(
-                    rt,
-                    brush,
-                    rom_lay,
-                    origin_rom,
-                    1.0,
-                    opacity,
-                    inp.style.outline_enabled,
-                    None,
-                );
-                brush.SetColor(&color(
-                    unsung_rgb[0],
-                    unsung_rgb[1],
-                    unsung_rgb[2],
-                    0.74 * opacity,
-                ));
-                rt.DrawTextLayout(
-                    origin_rom,
-                    rom_lay,
-                    brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                );
-            }
+            let apply_scale_xf = |rt: &ID2D1RenderTarget, sc: f32, cx: f32, cy: f32| {
+                let xf = windows_numerics::Matrix3x2 {
+                    M11: sc,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: sc,
+                    M31: cx * (1.0 - sc),
+                    M32: cy * (1.0 - sc),
+                };
+                rt.SetTransform(&xf);
+            };
+            let identity_xf = windows_numerics::Matrix3x2::identity();
 
-            if let Some((sec_layout, sec_spans, sec_shaped)) = secondary.as_ref() {
-                let origin2 = v2(PAD_X, line2_y);
-                let sec_txt = inp.frame.secondary.unwrap_or("");
-                let cjk_sec = crate::lyrics::cjk_glow_density_scale(sec_txt).clamp(0.68, 1.0);
-                match inp.frame.secondary_kind {
-                    SecondaryKind::DuetVocal => {
-                        let duet_font_sz = (font_size * 0.78).max(secondary_font_size(font_size));
-                        let sec_sung = if inp.frame.secondary_is_duet_secondary {
-                            duet_secondary_color(base_sung)
-                        } else {
-                            base_sung
-                        };
-                        Self::draw_vocal_line(
-                            rt,
-                            brush,
-                            &VocalDrawParams {
-                                dwrite: &self.dwrite,
-                                layout: sec_layout,
-                                shaped: sec_shaped.as_deref(),
-                                line_text: sec_txt,
-                                word_spans: sec_spans,
-                                words: secondary_words,
-                                origin: origin2,
-                                w_dip,
-                                h_dip,
-                                font_size: duet_font_sz,
-                                opacity,
-                                sweep: inp.frame.secondary_sweep,
-                                lyric_time_sec: inp.frame.lyric_time_sec,
-                                sung_rgb: sec_sung,
-                                unsung_rgb,
-                                unsung_alpha_mul: 0.90,
-                                sung_alpha_mul: 1.0,
-                                outline_enabled: inp.style.outline_enabled,
-                                outline_r: (outline_r * 0.85).max(1.0),
-                                float_enabled: inp.style.float_enabled,
-                                float_scale: 0.85,
-                                glow_enabled: inp.style.glow_enabled,
-                                glow_intensity,
-                                glow_scale: 0.85,
-                                cjk_glow_factor: cjk_sec,
-                            },
-                        );
+            // 1. Outgoing line glide-out + fade-out
+            if let Some((out_p, out_rom, out_sec, tr)) = outgoing_pack {
+                let out_op = (opacity * kin.out_alpha).clamp(0.0, 1.0);
+                if out_op > 0.004 {
+                    if (kin.out_scale - 1.0).abs() > 0.001 {
+                        apply_scale_xf(rt, kin.out_scale, w_dip * 0.5, line1_y + line1_h * 0.5 + kin.out_dy);
                     }
-                    SecondaryKind::BackgroundVocal => {
-                        let bg_font_sz = secondary_font_size(font_size);
-                        let bg_sung = bg_vocal_sung_color(primary_sung);
-                        Self::draw_vocal_line(
-                            rt,
-                            brush,
-                            &VocalDrawParams {
-                                dwrite: &self.dwrite,
-                                layout: sec_layout,
-                                shaped: sec_shaped.as_deref(),
-                                line_text: sec_txt,
-                                word_spans: sec_spans,
-                                words: secondary_words,
-                                origin: origin2,
-                                w_dip,
-                                h_dip,
-                                font_size: bg_font_sz,
-                                opacity,
-                                sweep: inp.frame.secondary_sweep,
-                                lyric_time_sec: inp.frame.lyric_time_sec,
-                                sung_rgb: bg_sung,
-                                unsung_rgb,
-                                unsung_alpha_mul: 0.58,
-                                sung_alpha_mul: 0.88,
-                                outline_enabled: inp.style.outline_enabled,
-                                outline_r: 1.0,
-                                float_enabled: inp.style.float_enabled,
-                                float_scale: 0.72,
-                                glow_enabled: inp.style.glow_enabled,
-                                glow_intensity,
-                                glow_scale: 0.65,
-                                cjk_glow_factor: cjk_sec,
-                            },
-                        );
-                    }
-                    SecondaryKind::Translation | SecondaryKind::NextLine => {
+                    if let Some(ref lay) = out_p {
+                        let orig = v2(PAD_X, line1_y + kin.out_dy);
                         Self::draw_legible_text(
                             rt,
                             brush,
-                            sec_layout,
-                            origin2,
+                            lay,
+                            orig,
                             1.0,
-                            opacity,
+                            out_op,
                             inp.style.outline_enabled,
                             None,
                         );
-                        let a = if inp.frame.secondary_is_translation {
-                            0.88
+                        let rgb = if tr.outgoing_was_sung {
+                            if tr.outgoing_primary_is_duet_secondary {
+                                duet_secondary_color(base_sung)
+                            } else {
+                                base_sung
+                            }
                         } else {
-                            0.64
+                            unsung_rgb
                         };
-                        brush.SetColor(&color(
-                            unsung_rgb[0],
-                            unsung_rgb[1],
-                            unsung_rgb[2],
-                            a * opacity,
-                        ));
+                        brush.SetColor(&color(rgb[0], rgb[1], rgb[2], out_op));
                         rt.DrawTextLayout(
-                            origin2,
-                            sec_layout,
+                            orig,
+                            lay,
                             brush,
-                            D2D1_DRAW_TEXT_OPTIONS_NO_SNAP
-                                | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                            D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                         );
+                    }
+                    if let Some(ref lay) = out_rom {
+                        let orig = v2(PAD_X, line1_y + line1_h - 6.0 + kin.out_dy * 0.85);
+                        Self::draw_legible_text(rt, brush, lay, orig, 1.0, out_op, inp.style.outline_enabled, None);
+                        brush.SetColor(&color(unsung_rgb[0], unsung_rgb[1], unsung_rgb[2], 0.72 * out_op));
+                        rt.DrawTextLayout(
+                            orig,
+                            lay,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                        );
+                    }
+                    if let Some(ref lay) = out_sec {
+                        let orig = v2(PAD_X, line2_y + kin.out_dy * 0.85);
+                        Self::draw_legible_text(rt, brush, lay, orig, 1.0, out_op, inp.style.outline_enabled, None);
+                        let base_a = if tr.outgoing_secondary_is_translation { 0.84 } else { 0.60 };
+                        brush.SetColor(&color(unsung_rgb[0], unsung_rgb[1], unsung_rgb[2], base_a * out_op));
+                        rt.DrawTextLayout(
+                            orig,
+                            lay,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                        );
+                    }
+                    if (kin.out_scale - 1.0).abs() > 0.001 {
+                        rt.SetTransform(&identity_xf);
                     }
                 }
             }
+
+            // 2. Incoming active line glide-in + scale-settle + fade-in
+            let in_op = (opacity * kin.in_alpha).clamp(0.0, 1.0);
+            let outline_r = (font_size * 0.05).max(1.2);
+            if in_op > 0.004 {
+                if (kin.in_scale - 1.0).abs() > 0.001 {
+                    apply_scale_xf(rt, kin.in_scale, w_dip * 0.5, line1_y + line1_h * 0.5 + kin.in_dy);
+                }
+                let origin1 = v2(PAD_X, line1_y + kin.in_dy);
+                let cjk_primary = crate::lyrics::cjk_glow_density_scale(inp.frame.primary)
+                    .clamp(0.68, 1.0);
+                Self::draw_vocal_line(
+                    rt,
+                    brush,
+                    &VocalDrawParams {
+                        dwrite: &self.dwrite,
+                        layout: &primary,
+                        shaped: primary_shaped.as_deref(),
+                        line_text: inp.frame.primary,
+                        word_spans: &primary_spans,
+                        words: primary_words,
+                        origin: origin1,
+                        w_dip,
+                        h_dip,
+                        font_size,
+                        opacity: in_op,
+                        sweep: inp.frame.sweep,
+                        lyric_time_sec: inp.frame.lyric_time_sec,
+                        sung_rgb: primary_sung,
+                        unsung_rgb,
+                        unsung_alpha_mul: 1.0,
+                        sung_alpha_mul: 1.0,
+                        outline_enabled: inp.style.outline_enabled,
+                        outline_r,
+                        float_enabled: inp.style.float_enabled,
+                        float_scale: 1.0,
+                        glow_enabled: inp.style.glow_enabled,
+                        glow_intensity,
+                        glow_scale: 1.0,
+                        cjk_glow_factor: cjk_primary,
+                    },
+                );
+                if (kin.in_scale - 1.0).abs() > 0.001 {
+                    rt.SetTransform(&identity_xf);
+                }
+            }
+
+            let sec_op = (opacity * kin.sec_in_alpha).clamp(0.0, 1.0);
+            if sec_op > 0.004 {
+                if let Some(ref rom_lay) = romaji_layout {
+                    let origin_rom = v2(PAD_X, rom_y + kin.sec_in_dy);
+                    Self::draw_legible_text(
+                        rt,
+                        brush,
+                        rom_lay,
+                        origin_rom,
+                        1.0,
+                        sec_op,
+                        inp.style.outline_enabled,
+                        None,
+                    );
+                    brush.SetColor(&color(
+                        unsung_rgb[0],
+                        unsung_rgb[1],
+                        unsung_rgb[2],
+                        0.74 * sec_op,
+                    ));
+                    rt.DrawTextLayout(
+                        origin_rom,
+                        rom_lay,
+                        brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    );
+                }
+
+                if let Some((sec_layout, sec_spans, sec_shaped)) = secondary.as_ref() {
+                    let origin2 = v2(PAD_X, line2_y + kin.sec_in_dy);
+                    let sec_txt = inp.frame.secondary.unwrap_or("");
+                    let cjk_sec = crate::lyrics::cjk_glow_density_scale(sec_txt).clamp(0.68, 1.0);
+                    match inp.frame.secondary_kind {
+                        SecondaryKind::DuetVocal => {
+                            let duet_font_sz = (font_size * 0.78).max(secondary_font_size(font_size));
+                            let sec_sung = if inp.frame.secondary_is_duet_secondary {
+                                duet_secondary_color(base_sung)
+                            } else {
+                                base_sung
+                            };
+                            Self::draw_vocal_line(
+                                rt,
+                                brush,
+                                &VocalDrawParams {
+                                    dwrite: &self.dwrite,
+                                    layout: sec_layout,
+                                    shaped: sec_shaped.as_deref(),
+                                    line_text: sec_txt,
+                                    word_spans: sec_spans,
+                                    words: secondary_words,
+                                    origin: origin2,
+                                    w_dip,
+                                    h_dip,
+                                    font_size: duet_font_sz,
+                                    opacity: sec_op,
+                                    sweep: inp.frame.secondary_sweep,
+                                    lyric_time_sec: inp.frame.lyric_time_sec,
+                                    sung_rgb: sec_sung,
+                                    unsung_rgb,
+                                    unsung_alpha_mul: 0.90,
+                                    sung_alpha_mul: 1.0,
+                                    outline_enabled: inp.style.outline_enabled,
+                                    outline_r: (outline_r * 0.85).max(1.0),
+                                    float_enabled: inp.style.float_enabled,
+                                    float_scale: 0.85,
+                                    glow_enabled: inp.style.glow_enabled,
+                                    glow_intensity,
+                                    glow_scale: 0.85,
+                                    cjk_glow_factor: cjk_sec,
+                                },
+                            );
+                        }
+                        SecondaryKind::BackgroundVocal => {
+                            let bg_font_sz = secondary_font_size(font_size);
+                            let bg_sung = bg_vocal_sung_color(primary_sung);
+                            Self::draw_vocal_line(
+                                rt,
+                                brush,
+                                &VocalDrawParams {
+                                    dwrite: &self.dwrite,
+                                    layout: sec_layout,
+                                    shaped: sec_shaped.as_deref(),
+                                    line_text: sec_txt,
+                                    word_spans: sec_spans,
+                                    words: secondary_words,
+                                    origin: origin2,
+                                    w_dip,
+                                    h_dip,
+                                    font_size: bg_font_sz,
+                                    opacity: sec_op,
+                                    sweep: inp.frame.secondary_sweep,
+                                    lyric_time_sec: inp.frame.lyric_time_sec,
+                                    sung_rgb: bg_sung,
+                                    unsung_rgb,
+                                    unsung_alpha_mul: 0.58,
+                                    sung_alpha_mul: 0.88,
+                                    outline_enabled: inp.style.outline_enabled,
+                                    outline_r: 1.0,
+                                    float_enabled: inp.style.float_enabled,
+                                    float_scale: 0.72,
+                                    glow_enabled: inp.style.glow_enabled,
+                                    glow_intensity,
+                                    glow_scale: 0.65,
+                                    cjk_glow_factor: cjk_sec,
+                                },
+                            );
+                        }
+                        SecondaryKind::Translation | SecondaryKind::NextLine => {
+                            Self::draw_legible_text(
+                                rt,
+                                brush,
+                                sec_layout,
+                                origin2,
+                                1.0,
+                                sec_op,
+                                inp.style.outline_enabled,
+                                None,
+                            );
+                            let a = if inp.frame.secondary_is_translation {
+                                0.88
+                            } else {
+                                0.64
+                            };
+                            brush.SetColor(&color(
+                                unsung_rgb[0],
+                                unsung_rgb[1],
+                                unsung_rgb[2],
+                                a * sec_op,
+                            ));
+                            rt.DrawTextLayout(
+                                origin2,
+                                sec_layout,
+                                brush,
+                                D2D1_DRAW_TEXT_OPTIONS_NO_SNAP
+                                    | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                            );
+                        }
+                    }
+                }
+            }
+
+            rt.PopAxisAlignedClip();
 
             if hover_t > 0.004 {
                 self.draw_controls(rt, brush, &control_format, inp, w_dip, hover_t);
@@ -3368,6 +3719,30 @@ struct DragState {
     moved: bool,
 }
 
+#[derive(Clone, Debug)]
+struct RenderedLineSnapshot {
+    track_ptr: usize,
+    line_idx: Option<usize>,
+    primary: String,
+    secondary: Option<String>,
+    romaji: Option<String>,
+    secondary_is_translation: bool,
+    primary_is_duet_secondary: bool,
+    primary_is_rtl: bool,
+    secondary_is_duet_secondary: bool,
+    secondary_is_rtl: bool,
+    was_sung: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveLineTransition {
+    outgoing: RenderedLineSnapshot,
+    started_at: Instant,
+    duration_sec: f32,
+    direction: i8,
+    mode: DesktopLyricsLineTransition,
+}
+
 struct OverlayState {
     hwnd: HWND,
     main_hwnd: HWND,
@@ -3390,6 +3765,8 @@ struct OverlayState {
     needs_reclamp: bool,
     dirty: bool,
     last_visual_key: Option<u64>,
+    last_rendered_line: Option<RenderedLineSnapshot>,
+    active_transition: Option<ActiveLineTransition>,
 }
 
 thread_local! {
@@ -3565,6 +3942,8 @@ fn run_overlay(shared: &Arc<Shared>, main_hwnd: usize) {
                 needs_reclamp: false,
                 dirty: true,
                 last_visual_key: None,
+                last_rendered_line: None,
+                active_transition: None,
             });
         });
         with_state(|st| st.tick(Instant::now()));
@@ -3758,6 +4137,9 @@ impl OverlayState {
             || snap.style.single_line != self.snap.style.single_line;
         let above_changed = snap.style.above_taskbar != self.snap.style.above_taskbar;
         let locked = snap.style.locked;
+        if resized || snap.style.reduce_motion || snap.style.line_transition == DesktopLyricsLineTransition::Off {
+            self.active_transition = None;
+        }
         self.snap = snap;
         self.set_locked_style(locked);
         if resized {
@@ -3866,7 +4248,71 @@ impl OverlayState {
             self.snap.style.single_line,
             self.snap.style.multi_vocal_enabled,
         );
-        let key = self.visual_key(&frame, track.as_deref());
+
+        let cur_track_ptr = track.as_deref().map_or(0usize, |tr| tr.lines.as_ptr() as usize);
+        let eff_mode = if self.snap.style.reduce_motion {
+            DesktopLyricsLineTransition::Off
+        } else {
+            self.snap.style.line_transition
+        };
+        let line_changed = self.last_rendered_line.as_ref().is_some_and(|prev| {
+            prev.primary != frame.primary
+                || prev.line_idx != frame.line_idx
+                || prev.track_ptr != cur_track_ptr
+        });
+        if line_changed {
+            if let Some(prev) = self.last_rendered_line.take() {
+                let dur = eff_mode.duration_sec();
+                if eff_mode != DesktopLyricsLineTransition::Off && dur > 0.001 && !prev.primary.trim().is_empty() {
+                    let same_track = prev.track_ptr == cur_track_ptr;
+                    let direction = if eff_mode == DesktopLyricsLineTransition::Crossfade || !same_track {
+                        0
+                    } else {
+                        match (prev.line_idx, frame.line_idx) {
+                            (Some(a), Some(b)) if b < a => -1,
+                            _ => 1,
+                        }
+                    };
+                    self.active_transition = Some(ActiveLineTransition {
+                        outgoing: prev,
+                        started_at: now,
+                        duration_sec: dur,
+                        direction,
+                        mode: eff_mode,
+                    });
+                } else {
+                    self.active_transition = None;
+                }
+            }
+        }
+        self.last_rendered_line = Some(RenderedLineSnapshot {
+            track_ptr: cur_track_ptr,
+            line_idx: frame.line_idx,
+            primary: frame.primary.to_string(),
+            secondary: frame.secondary.map(str::to_owned),
+            romaji: frame.romaji.map(str::to_owned),
+            secondary_is_translation: frame.secondary_is_translation,
+            primary_is_duet_secondary: frame.primary_is_duet_secondary,
+            primary_is_rtl: frame.primary_is_rtl,
+            secondary_is_duet_secondary: frame.secondary_is_duet_secondary,
+            secondary_is_rtl: frame.secondary_is_rtl,
+            was_sung: !matches!(frame.sweep, Sweep::None),
+        });
+
+        let transition_progress = if let Some(ref tr) = self.active_transition {
+            let elapsed = now.saturating_duration_since(tr.started_at).as_secs_f32();
+            let p = (elapsed / tr.duration_sec.max(0.01)).clamp(0.0, 1.0);
+            if p >= 1.0 {
+                self.active_transition = None;
+                None
+            } else {
+                Some(p)
+            }
+        } else {
+            None
+        };
+
+        let key = self.visual_key(&frame, track.as_deref(), transition_progress);
         if !self.dirty && self.last_visual_key == Some(key) {
             return;
         }
@@ -3885,7 +4331,23 @@ impl OverlayState {
             pressed_button: self.pressed_button,
             playing: self.snap.playing,
         };
-        if let Err(e) = self.renderer.render(&inp) {
+        let tr_draw = self.active_transition.as_ref().zip(transition_progress).map(|(tr, p)| {
+            LineTransitionDraw {
+                outgoing_primary: tr.outgoing.primary.as_str(),
+                outgoing_secondary: tr.outgoing.secondary.as_deref(),
+                outgoing_romaji: tr.outgoing.romaji.as_deref(),
+                outgoing_secondary_is_translation: tr.outgoing.secondary_is_translation,
+                outgoing_primary_is_duet_secondary: tr.outgoing.primary_is_duet_secondary,
+                outgoing_primary_is_rtl: tr.outgoing.primary_is_rtl,
+                outgoing_secondary_is_duet_secondary: tr.outgoing.secondary_is_duet_secondary,
+                outgoing_secondary_is_rtl: tr.outgoing.secondary_is_rtl,
+                outgoing_was_sung: tr.outgoing.was_sung,
+                progress: p,
+                direction: tr.direction,
+                mode: tr.mode,
+            }
+        });
+        if let Err(e) = self.renderer.render_with_transition(&inp, tr_draw.as_ref()) {
             crate::logger::warn("desktop_lyrics", &format!("render failed: {e}"));
             self.dirty = true;
             return;
@@ -3893,7 +4355,12 @@ impl OverlayState {
         self.present();
     }
 
-    fn visual_key(&self, frame: &DisplayFrame<'_>, track: Option<&DesktopLyricsTrack>) -> u64 {
+    fn visual_key(
+        &self,
+        frame: &DisplayFrame<'_>,
+        track: Option<&DesktopLyricsTrack>,
+        transition_progress: Option<f32>,
+    ) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         fnv_mix(&mut h, frame.primary.as_bytes());
         fnv_mix(&mut h, &[0xfe]);
@@ -3976,6 +4443,11 @@ impl OverlayState {
                 }
             }
         }
+        if let (Some(tr), Some(p)) = (self.active_transition.as_ref(), transition_progress) {
+            fnv_mix(&mut h, &[0xfb, tr.direction as u8, tr.mode as u8]);
+            fnv_mix(&mut h, &((p * 256.0).round() as u32).to_le_bytes());
+            fnv_mix(&mut h, tr.outgoing.primary.as_bytes());
+        }
         fnv_mix(&mut h, &((self.hover_t * 64.0) as u32).to_le_bytes());
         let btn = |b: Option<OverlayButton>| b.map_or(0xff, |b| b as u8);
         fnv_mix(
@@ -4038,7 +4510,7 @@ impl OverlayState {
         } else {
             0.0
         };
-        let anim_delay = if self.hover_t != target {
+        let anim_delay = if self.hover_t != target || self.active_transition.is_some() {
             Some(FRAME_INTERVAL)
         } else {
             next_frame_delay_ex(
@@ -5382,5 +5854,80 @@ mod tests {
             }
         }
         assert_eq!(renderer.end_draw_errors(), 0, "zero desktop D2D EndDraw errors");
+    }
+
+    #[test]
+    fn desktop_lyrics_line_transition_kinematics_and_midframe_render() {
+        let k0 = eval_line_transition_kinematics(0.0, 1, DesktopLyricsLineTransition::SlideFade, 28.0);
+        let km = eval_line_transition_kinematics(0.5, 1, DesktopLyricsLineTransition::SlideFade, 28.0);
+        let k1 = eval_line_transition_kinematics(1.0, 1, DesktopLyricsLineTransition::SlideFade, 28.0);
+        assert!((k0.out_alpha - 1.0).abs() < 1e-4 && k0.in_alpha < 0.01 && k0.in_dy > 5.0);
+        assert!(km.out_alpha > 0.05 && km.in_alpha > 0.5 && km.out_dy < -2.0 && km.in_dy > 0.0);
+        assert!(k1.out_alpha == 0.0 && (k1.in_alpha - 1.0).abs() < 1e-4 && k1.in_dy == 0.0);
+
+        let kb = eval_line_transition_kinematics(0.25, -1, DesktopLyricsLineTransition::SlideFade, 28.0);
+        assert!(kb.in_dy < 0.0 && kb.out_dy > 0.0, "backward seek must slide in reverse");
+
+        let cf = eval_line_transition_kinematics(0.5, 1, DesktopLyricsLineTransition::Crossfade, 28.0);
+        assert_eq!(cf.in_dy, 0.0);
+        assert_eq!(cf.out_dy, 0.0);
+        assert!(cf.out_alpha > 0.1 && cf.in_alpha > 0.4);
+
+        let off = eval_line_transition_kinematics(0.3, 1, DesktopLyricsLineTransition::Off, 28.0);
+        assert_eq!(off.out_alpha, 0.0);
+        assert_eq!(off.in_alpha, 1.0);
+
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        let mut renderer = OverlayRenderer::new().expect("OverlayRenderer::new");
+        let parsed = ParsedLyrics {
+            lines: vec![
+                word_line(0.0, &[("旧歌词逐渐上移淡出", 0.0, 2.0)], Some("Previous translation")),
+                word_line(2.2, &[("新歌词平滑滑入并点亮", 2.2, 4.5)], Some("Incoming translation")),
+            ],
+            ..Default::default()
+        };
+        let track = DesktopLyricsTrack::from_parsed(&parsed);
+        let fonts = DesktopLyricsFonts::default();
+        let frame = resolve_frame(Some(&track), "Transition Proof", 2.45, true);
+        let tr = LineTransitionDraw {
+            outgoing_primary: "旧歌词逐渐上移淡出",
+            outgoing_secondary: Some("Previous translation"),
+            outgoing_romaji: None,
+            outgoing_secondary_is_translation: true,
+            outgoing_primary_is_duet_secondary: false,
+            outgoing_primary_is_rtl: false,
+            outgoing_secondary_is_duet_secondary: false,
+            outgoing_secondary_is_rtl: false,
+            outgoing_was_sung: true,
+            progress: 0.35,
+            direction: 1,
+            mode: DesktopLyricsLineTransition::SlideFade,
+        };
+        renderer
+            .render_with_transition(
+                &OverlayRenderInput {
+                    width_px: 960,
+                    height_px: 190,
+                    scale: 1.0,
+                    style: DesktopLyricsStyle::default(),
+                    fonts: &fonts,
+                    frame,
+                    track: Some(&track),
+                    hover_t: 0.0,
+                    hovered_button: None,
+                    pressed_button: None,
+                    playing: true,
+                },
+                Some(&tr),
+            )
+            .expect("mid-transition desktop render");
+        let (_, _, px) = renderer.read_pixels().expect("read_pixels");
+        let ink = px.chunks_exact(4).filter(|p| p[3] > 60).count();
+        assert!(ink > 600, "mid-transition render must draw visible pixels, got {ink}");
+        assert_eq!(renderer.end_draw_errors(), 0);
+        drop(renderer);
+        if com_ok {
+            unsafe { CoUninitialize(); }
+        }
     }
 }

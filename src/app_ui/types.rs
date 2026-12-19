@@ -1035,6 +1035,12 @@ pub enum AsyncMsg {
         cid: u64,
         res: Result<Vec<crate::bili_danmaku::DanmakuItem>, String>,
     },
+    CacheOverviewLoaded(CacheOverviewSnapshot),
+    PlatformCacheCleared {
+        category_id: &'static str,
+        freed_bytes: u64,
+        snapshot: CacheOverviewSnapshot,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1746,6 +1752,14 @@ pub enum UiAction {
     SetDesktopLyricsOpacity(f32),
     ScrubDesktopLyricsOpacity(RectF),
     ToggleDesktopLyricsOutline,
+    SetDesktopLyricsLineTransition(crate::desktop_lyrics::DesktopLyricsLineTransition),
+    ToggleLiquidGlassShadow,
+    ToggleSidebarButtonsRecessed,
+    ToggleSearchBarGlass,
+    ToggleSearchBarRecessed,
+    RefreshCacheStats,
+    ClearPlatformCache(&'static str),
+    CloseSettingsOverlay,
     SetLyricsFontScale(f32),
     ScrubLyricsFontScale(RectF),
     SetLyricsFontWeight(d2d_renderer::LyricsFontWeightPreset),
@@ -2440,14 +2454,40 @@ pub struct AlbumBgExpandState {
     pub origin_radius: f32,
     pub origin_from_card: bool,
     pub palette: [Color; 4],
+    pub derived: DerivedAlbumBackdrop,
+    /// Snapshot of `palette` matching `derived`; if `palette` is mutated externally,
+    /// `sync_derived_if_palette_mutated` recomputes `derived` automatically.
+    pub derived_palette_tag: [Color; 4],
     pub palette_resolved: bool,
     /// Outgoing detail backdrop palette retained beneath an in-page card-expand transition
     /// so Detail A -> Detail B card transitions never flash back to black.
     pub underlay_palette: Option<[Color; 4]>,
-    /// True while `palette` is smoothly lerping toward a newly resolved container palette
+    pub underlay_derived: Option<DerivedAlbumBackdrop>,
+    /// True while `derived` is smoothly lerping toward a newly resolved container palette
     /// (e.g. sidebar switch between two detail views with no card-expand replay).
     pub palette_transitioning: bool,
     pub is_closing: bool,
+}
+
+impl AlbumBgExpandState {
+    pub fn sync_derived_if_palette_mutated(&mut self) {
+        let changed = (0..4).any(|i| {
+            (self.palette[i].r - self.derived_palette_tag[i].r).abs() > 1e-5
+                || (self.palette[i].g - self.derived_palette_tag[i].g).abs() > 1e-5
+                || (self.palette[i].b - self.derived_palette_tag[i].b).abs() > 1e-5
+        });
+        if changed {
+            self.derived = DerivedAlbumBackdrop::from_palette(&self.palette);
+            self.derived_palette_tag = self.palette;
+        }
+        if self.underlay_palette.is_none() {
+            self.underlay_derived = None;
+        } else if self.underlay_derived.is_none() {
+            if let Some(up) = self.underlay_palette {
+                self.underlay_derived = Some(DerivedAlbumBackdrop::from_palette(&up));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

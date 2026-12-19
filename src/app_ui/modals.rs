@@ -3268,18 +3268,7 @@ impl AppUi {
         });
 
         // Frosted surface routed strictly through semantic Theme tokens
-        r.draw_liquid_glass_ex(
-            modal,
-            18.0,
-            22.0,
-            Theme::modal_surface(),
-            Theme::glass_rim_light(),
-            1.0,
-            1.0,
-            0.0,
-            self.glass_off(),
-        );
-        r.stroke_rounded_rect(modal, 18.0, Theme::separator(), 1.0);
+        r.draw_liquid_glass_more_popover(modal, 22.0, 1.0, 1.0, 0.0, self.glass_off());
 
         // Top header: centered bold title + top-right close `×`
         let close_r = RectF::new(modal.right() - 42.0, modal.y + 14.0, 28.0, 28.0);
@@ -3465,7 +3454,9 @@ impl AppUi {
                 Theme::bg_tertiary()
             },
         );
-        r.stroke_rounded_rect(add_btn, btn_h * 0.5, Theme::separator(), 1.0);
+        if !Theme::is_light() {
+            r.stroke_rounded_rect(add_btn, btn_h * 0.5, Theme::separator(), 1.0);
+        }
         r.draw_text(
             "添加文件夹",
             add_btn,

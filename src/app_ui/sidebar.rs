@@ -444,6 +444,9 @@ impl AppUi {
         is_light: bool,
     ) -> Option<u64> {
         use std::hash::{Hash, Hasher};
+        let album_expanding = self.album_bg_expand.as_ref().is_some_and(|ab| {
+            Self::overlay_spring_is_animating(&self.album_bg_expand_spring, !ab.is_closing, true, false)
+        });
         if self.route == PageRoute::Visualizer
             || self.has_active_custom_bg_animation
             || r.has_fading_artwork()
@@ -452,9 +455,8 @@ impl AppUi {
                 && r.has_active_motion_textures())
             || self.cover_launch_anim.is_some()
             || self.cover_return_anim.is_some()
-            || self.has_active_album_bg_motion()
+            || album_expanding
             || !self.sidebar_open_spring.is_settled_norm()
-            || (self.route_trans - 1.0).abs() > 0.002
             || self.is_any_cover_flow_active()
             || self.has_settling_toggle
         {
@@ -495,12 +497,14 @@ impl AppUi {
             true.hash(&mut h);
             ab.target_id.hash(&mut h);
             ab.is_closing.hash(&mut h);
-            ((self.album_bg_expand_spring.value * 128.0).round() as i32).hash(&mut h);
-            for c in ab.palette {
-                ((c.r * 255.0).round() as u8).hash(&mut h);
-                ((c.g * 255.0).round() as u8).hash(&mut h);
-                ((c.b * 255.0).round() as u8).hash(&mut h);
-            }
+            // Quantize to 12 coarse buckets during palette lerp so the heavy GaussianBlur
+            // reflection bitmap is not re-baked 120x/sec while the HLSL composite smoothly
+            // animates the sidebar color tint at full refresh rate.
+            let q = if ab.palette_transitioning { 12.0 } else { 48.0 };
+            let st = ab.derived.sidebar_tint;
+            ((st.r * q).round() as u8).hash(&mut h);
+            ((st.g * q).round() as u8).hash(&mut h);
+            ((st.b * q).round() as u8).hash(&mut h);
         } else {
             false.hash(&mut h);
         }
@@ -654,6 +658,11 @@ impl AppUi {
                 r.draw_line(sb.right(), sb.y, sb.right(), sb.bottom(), Theme::separator(), 1.0);
             }
         }
+        // Elevate the docked sidebar one physical layer above the right content plane.
+        if !is_floating {
+            let elev_alpha = self.sidebar_open_spring.value.clamp(0.0, 1.0);
+            r.draw_sidebar_elevation_shadow(sb, elev_alpha);
+        }
         self.hit_regions.push(HitRegion {
             rect: sb,
             action: UiAction::SwallowClick,
@@ -673,19 +682,31 @@ impl AppUi {
         if !layout.sidebar.hide_edit {
             let edit_pill = RectF::new(x0 + tb_inset, top_y, 58.0, btn_h);
             let edit_hov = self.sidebar_header_pill_hovered(edit_pill);
-            r.draw_liquid_glass_button(
-                edit_pill,
-                btn_r,
-                if self.sidebar_edit_mode {
-                    GlassBtnVariant::Tinted(Theme::accent())
-                } else {
-                    GlassBtnVariant::Regular
-                },
-                edit_hov,
-                self.mouse_down,
-                self.mouse_pos,
-                self.glass_off(),
-            );
+            if self.settings.sidebar_buttons_recessed {
+                r.draw_recessed_well(
+                    edit_pill,
+                    btn_r,
+                    edit_hov,
+                    self.mouse_down && edit_hov,
+                    self.sidebar_edit_mode.then(Theme::accent),
+                    !self.glass_off(),
+                    self.glass_off(),
+                );
+            } else {
+                r.draw_liquid_glass_button(
+                    edit_pill,
+                    btn_r,
+                    if self.sidebar_edit_mode {
+                        GlassBtnVariant::Tinted(Theme::accent())
+                    } else {
+                        GlassBtnVariant::Regular
+                    },
+                    edit_hov,
+                    self.mouse_down,
+                    self.mouse_pos,
+                    self.glass_off(),
+                );
+            }
             r.draw_text(
                 if self.sidebar_edit_mode { "完成" } else { "编辑" },
                 edit_pill,
@@ -709,15 +730,27 @@ impl AppUi {
         if !layout.sidebar.hide_collapse {
             let collapse_btn = RectF::new(sb.right() - tb_inset - btn_h, top_y, btn_h, btn_h);
             let col_hov = self.sidebar_header_pill_hovered(collapse_btn);
-            r.draw_liquid_glass_button(
-                collapse_btn,
-                btn_r,
-                GlassBtnVariant::Regular,
-                col_hov,
-                self.mouse_down,
-                self.mouse_pos,
-                self.glass_off(),
-            );
+            if self.settings.sidebar_buttons_recessed {
+                r.draw_recessed_well(
+                    collapse_btn,
+                    btn_r,
+                    col_hov,
+                    self.mouse_down && col_hov,
+                    None,
+                    !self.glass_off(),
+                    self.glass_off(),
+                );
+            } else {
+                r.draw_liquid_glass_button(
+                    collapse_btn,
+                    btn_r,
+                    GlassBtnVariant::Regular,
+                    col_hov,
+                    self.mouse_down,
+                    self.mouse_pos,
+                    self.glass_off(),
+                );
+            }
             r.draw_icon(
                 SfIcon::SidebarLeft,
                 collapse_btn.inset(8.0, 8.0),
@@ -1806,7 +1839,31 @@ impl AppUi {
 
     pub(in crate::app_ui) fn draw_music_search_box(&mut self, r: &mut D2DRenderer, sbox: RectF) {
         self.search_box_rect = sbox;
-        r.fill_rounded_rect(sbox, 18.0, Theme::sidebar_pill());
+        let search_hov = sbox.contains(self.mouse_pos.0, self.mouse_pos.1) || self.search_focused;
+        let use_glass = self.settings.search_bar_glass_enabled && !self.glass_off();
+        if self.settings.search_bar_recessed {
+            r.draw_recessed_well(
+                sbox,
+                18.0,
+                search_hov,
+                false,
+                None,
+                use_glass,
+                !use_glass,
+            );
+        } else if use_glass {
+            r.draw_liquid_glass_button(
+                sbox,
+                18.0,
+                GlassBtnVariant::Regular,
+                search_hov,
+                false,
+                self.mouse_pos,
+                false,
+            );
+        } else {
+            r.fill_rounded_rect(sbox, 18.0, Theme::sidebar_pill());
+        }
         if self.search_focused {
             r.stroke_rounded_rect(sbox, 18.0, Theme::accent().with_alpha(0.70), 1.2);
         }
@@ -1974,7 +2031,7 @@ impl AppUi {
                 hov,
                 self.mouse_down,
                 self.mouse_pos,
-                true,
+                self.glass_off(),
             );
             r.draw_icon(
                 ic,
@@ -2028,7 +2085,7 @@ impl AppUi {
                     back_hov,
                     self.mouse_down,
                     self.mouse_pos,
-                    true,
+                    self.glass_off(),
                 );
                 r.draw_icon(SfIcon::ChevronLeft, back_r.inset(6.5, 6.5), Theme::text_primary());
                 self.hit_regions.push(HitRegion {
@@ -3406,12 +3463,9 @@ impl AppUi {
                     Color::rgba(255, 255, 255, 0.0),
                 );
             }
-            let outer_rim = if is_light {
-                Color::rgba(15, 23, 42, 0.14)
-            } else {
-                Color::rgba(255, 255, 255, 0.28)
-            };
-            r.stroke_rounded_rect(bar, bar_rad, outer_rim, 1.0);
+            if !is_light {
+                r.stroke_rounded_rect(bar, bar_rad, Color::rgba(255, 255, 255, 0.28), 1.0);
+            }
         }
 
         let layout = std::sync::Arc::clone(self.ui_layout.active(

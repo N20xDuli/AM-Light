@@ -1292,7 +1292,9 @@ impl AppUi {
                     self.mouse_pos,
                     self.glass_off(),
                 );
-                r.stroke_rounded_rect(pill_rect, 15.0, accent.with_alpha(0.32), 1.0);
+                if !Theme::is_light() {
+                    r.stroke_rounded_rect(pill_rect, 15.0, accent.with_alpha(0.32), 1.0);
+                }
                 r.draw_text(
                     alpha_bucket_label(b),
                     pill_rect,

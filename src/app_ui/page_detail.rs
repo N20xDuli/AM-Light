@@ -1658,7 +1658,9 @@ impl AppUi {
                 }
                 let cr = RectF::new(tx_chip, y + 90.0, tw, 20.0);
                 r.fill_rounded_rect(cr, 10.0, Theme::control_fill());
-                r.stroke_rounded_rect(cr, 10.0, Theme::control_border(), 1.0);
+                if !Theme::is_light() {
+                    r.stroke_rounded_rect(cr, 10.0, Theme::control_border(), 1.0);
+                }
                 r.draw_text(
                     t,
                     cr.inset(6.0, 0.0),
@@ -2161,7 +2163,7 @@ impl AppUi {
                         Theme::control_fill().lerp(Theme::control_fill_hover(), hov_t)
                     };
                     r.fill_rounded_rect(pill, 15.0, bg);
-                    if !sel {
+                    if !sel && !Theme::is_light() {
                         r.stroke_rounded_rect(
                             pill,
                             15.0,

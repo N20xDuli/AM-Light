@@ -960,17 +960,17 @@ float4 main(PSIn i) : SV_Target {
         }
 
         // Single-layer inset perimeter border sharing `cov` outer silhouette (zero double-ring Moiré!)
-        // Supports all 4 combinations: Dark/Light theme × Dark(black/slate)/Light(white) border stroke.
+        // Light Mode skips dark outer outlines entirely; bright white rim remains opt-in via frostedBorderLight.
         float strokeW = 1.0 * dpr;
         float borderEdge = smoothstep(-strokeW - 0.55, -strokeW + 0.55, d);
         float3 darkStrokeCol = lerp(float3(0.0, 0.0, 0.0), float3(0.059, 0.090, 0.165), lightMode);
-        float darkStrokeA = lerp(0.42, 0.22, lightMode);
+        float darkStrokeA = lerp(0.34, 0.0, lightMode);
         float3 lightStrokeCol = float3(1.0, 1.0, 1.0);
-        float lightStrokeA = lerp(0.22, 0.68, lightMode);
+        float lightStrokeA = lerp(0.22, 0.62, lightMode);
         float3 baseBorderCol = lerp(darkStrokeCol, lightStrokeCol, frostedBorderLight);
         float baseBorderA = lerp(darkStrokeA, lightStrokeA, frostedBorderLight);
-        float3 hovDarkCol = lerp(float3(1.0, 1.0, 1.0), float3(0.118, 0.161, 0.231), lightMode);
-        float hovDarkA = lerp(0.48, 0.34, lightMode);
+        float3 hovDarkCol = float3(1.0, 1.0, 1.0);
+        float hovDarkA = lerp(0.42, 0.0, lightMode);
         float3 hovLightCol = float3(1.0, 1.0, 1.0);
         float hovLightA = lerp(0.44, 0.90, lightMode);
         float3 hovBorderCol = lerp(hovDarkCol, hovLightCol, frostedBorderLight);
@@ -1191,9 +1191,9 @@ float4 main(PSIn i) : SV_Target {
     float3 hairColor = float3(0.0, 0.0, 0.0);
     if (hairline > 0.001) {
         if (lightMode > 0.5 && uExtra.y < 0.5) {
-            // Light Mode cool slate hairline (`rgba(15, 23, 42, 0.075)`) — crisp without gray ring
-            hairColor = float3(0.059, 0.090, 0.165);
-            hairAlpha = clamp(hairline * uOptics3.x * (0.075 + uShapeParams.z * 0.045), 0.0, 0.16);
+            // Light Mode: zero dark outer hairline on buttons/surfaces (keep inner white specular only)
+            hairColor = float3(1.0, 1.0, 1.0);
+            hairAlpha = 0.0;
         } else {
             hairColor = interfaceColor(pt, nrm, preBlur);
             // Top & bottom rims transition hairline smoothly to crisp specular white; left/right stay quiet

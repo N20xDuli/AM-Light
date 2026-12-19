@@ -1356,6 +1356,7 @@ impl D2DRenderer {
                 glass_gpu_bot_h: 0,
                 glass_tuning: LiquidGlassTuning::default(),
                 glass_shadow_scale: 1.0,
+                glass_shadow_enabled: true,
                 surface_style: UiSurfaceStyle::default(),
                 frosted_glass_opacity: DEFAULT_FROSTED_GLASS_OPACITY,
                 frosted_glass_resolution: DEFAULT_FROSTED_GLASS_RESOLUTION,
@@ -1818,6 +1819,28 @@ impl D2DRenderer {
     #[inline]
     pub fn glass_shadow_scale(&self) -> f32 {
         self.glass_shadow_scale
+    }
+
+    /// Enables or disables exterior edge drop shadows on all Liquid Glass surfaces and buttons.
+    pub fn set_glass_shadow_enabled(&mut self, enabled: bool) {
+        self.glass_shadow_enabled = enabled;
+    }
+
+    #[inline]
+    pub fn glass_shadow_enabled(&self) -> bool {
+        self.glass_shadow_enabled
+    }
+
+    #[inline]
+    pub(in crate::d2d_renderer) fn effective_glass_shadow_scale(&self, caller_scale: f32) -> f32 {
+        if !self.glass_shadow_enabled {
+            return 0.0;
+        }
+        if caller_scale.is_finite() {
+            caller_scale.clamp(0.0, 1.5)
+        } else {
+            1.0
+        }
     }
 
     /// Sets the active 3-tier English/Latin lyrics letter spacing mode and invalidates
@@ -4594,15 +4617,11 @@ impl D2DRenderer {
         let op = opacity_mul.clamp(0.0, 1.5);
         let ht = hover_t.clamp(0.0, 1.0);
         if self.light_mode {
-            // Light Mode: subtle cool slate outer hairline + crisp 1px specular white inner rim
-            let sep_a = ((dark_sep_alpha.clamp(0.06, 0.085) + ht * 0.03) * op.min(1.0)).clamp(0.0, 0.14);
-            if sep_a > 0.005 {
-                self.stroke_rounded_rect(r, rad, Theme::LIGHT_HAIRLINE_INK.with_alpha(sep_a), 1.0);
-            }
+            // Light Mode: crisp specular white inner catchlight only — zero dark outer outline.
             let ir = r.inset(1.0, 1.0);
             if ir.w > 6.0 && ir.h > 6.0 {
                 let irad = (rad - 1.0).max(0.0);
-                let inner_a = ((0.84 + ht * 0.12) * op.min(1.0)).clamp(0.0, 0.96);
+                let inner_a = ((0.78 + ht * 0.14) * op.min(1.0)).clamp(0.0, 0.92);
                 if inner_a > 0.005 {
                     self.stroke_rounded_rect(
                         ir,
@@ -5241,7 +5260,7 @@ impl D2DRenderer {
     /// the button's single cached continuous squircle geometry scaled across 3 exterior bands
     /// (0 COM allocations, 0 `CombineWithGeometry` tessellations, 0 extra squircle cache builds).
     pub(in crate::d2d_renderer) fn draw_exterior_glass_shadow(&self, rect: RectF, radius: f32, close_a: f32, far_a: f32, dy: f32) {
-        if self.surface_style == UiSurfaceStyle::FrostedGlass {
+        if !self.glass_shadow_enabled || self.surface_style == UiSurfaceStyle::FrostedGlass {
             return;
         }
         if rect.w <= 2.0 || rect.h <= 2.0 || (close_a <= 0.005 && far_a <= 0.005) {
@@ -5351,6 +5370,13 @@ impl D2DRenderer {
             let lift_a = if self.light_mode { 0.10 } else { 0.048 } * strength;
             self.fill_rounded_rect(r, rad, Color::rgba(255, 255, 255, lift_a));
         }
+        if self.light_mode && !self.frosted_glass_border_light {
+            // Light Mode hover uses clean luminous lift instead of a dark outer ring.
+            if !include_interior_lift {
+                self.fill_rounded_rect(r, rad, Color::rgba(255, 255, 255, 0.14 * strength));
+            }
+            return;
+        }
         let br = r.inset(0.5, 0.5);
         if br.w > 2.0 && br.h > 2.0 {
             let rim_col = if self.frosted_glass_border_light {
@@ -5359,8 +5385,6 @@ impl D2DRenderer {
                 } else {
                     Color::rgba(255, 255, 255, 0.30 * strength)
                 }
-            } else if self.light_mode {
-                Color::rgba(30, 41, 59, 0.30 * strength)
             } else {
                 Color::rgba(255, 255, 255, 0.44 * strength)
             };
@@ -5401,26 +5425,8 @@ impl D2DRenderer {
 
         unsafe {
             if self.light_mode {
-                if let Some(ref br) = self.hover_border_grad_light {
-                    br.SetStartPoint(pt2(sx, sy));
-                    br.SetEndPoint(pt2(ex, ey));
-                    br.SetOpacity(strength);
-                    self.stroke_continuous_rounded_rect_with_brush(r, rad, br, stroke_w);
-                }
-                let ir = r.inset(1.0, 1.0);
-                if ir.w > 4.0 && ir.h > 4.0 {
-                    if let Some(ref inner_br) = self.hover_border_grad_dark {
-                        inner_br.SetStartPoint(pt2(sx, sy));
-                        inner_br.SetEndPoint(pt2(ex, ey));
-                        inner_br.SetOpacity(strength * 0.58);
-                        self.stroke_continuous_rounded_rect_with_brush(
-                            ir,
-                            (rad - 1.0).max(0.0),
-                            inner_br,
-                            1.0,
-                        );
-                    }
-                }
+                // Light Mode Solid buttons keep a clean borderless hover sheen without dark/blue strokes.
+                self.fill_rounded_rect(r, rad, Color::rgba(15, 23, 42, 0.035 * strength));
             } else if let Some(ref br) = self.hover_border_grad_dark {
                 br.SetStartPoint(pt2(sx, sy));
                 br.SetEndPoint(pt2(ex, ey));

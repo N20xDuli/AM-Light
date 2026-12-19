@@ -1488,11 +1488,205 @@ pub(in crate::app_ui) fn write_clipboard_unicode_text(text: &str) -> bool {
     }
 }
 
+/// Parses a Windows registry `shell\open\command` template (e.g.
+/// `"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --single-argument %1`)
+/// into `(exe_path, args)` with `%1` substituted by `url`. Rejects Apple Music app binaries
+/// so opening `music.apple.com` never gets hijacked by Windows App-for-Websites.
+pub(crate) fn parse_browser_open_command(
+    template: &str,
+    url: &str,
+) -> Option<(std::path::PathBuf, Vec<String>)> {
+    let s = template.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (exe_str, rest) = if let Some(after_q) = s.strip_prefix('"') {
+        let end = after_q.find('"')?;
+        (&after_q[..end], after_q[end + 1..].trim())
+    } else {
+        match s.find(|c: char| c.is_ascii_whitespace()) {
+            Some(idx) => (&s[..idx], s[idx..].trim()),
+            None => (s, ""),
+        }
+    };
+    let exe_low = exe_str.to_ascii_lowercase();
+    if exe_str.is_empty()
+        || exe_low.contains("applemusic")
+        || exe_low.contains("appleinc.applemusic")
+    {
+        return None;
+    }
+    let mut args = Vec::new();
+    let mut replaced = false;
+    let mut chars = rest.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut tok = String::new();
+        if c == '"' {
+            chars.next();
+            for ch in chars.by_ref() {
+                if ch == '"' {
+                    break;
+                }
+                tok.push(ch);
+            }
+        } else {
+            while let Some(&ch) = chars.peek() {
+                if ch.is_ascii_whitespace() {
+                    break;
+                }
+                tok.push(ch);
+                chars.next();
+            }
+        }
+        if tok == "%1" || tok == "%L" || tok == "%l" || tok == "%*" {
+            args.push(url.to_string());
+            replaced = true;
+        } else if tok.contains("%1") {
+            args.push(tok.replace("%1", url));
+            replaced = true;
+        } else if !tok.is_empty() {
+            args.push(tok);
+        }
+    }
+    if !replaced {
+        args.push(url.to_string());
+    }
+    Some((std::path::PathBuf::from(exe_str), args))
+}
+
+fn read_reg_sz_value(root: isize, subkey: &str, value_name: Option<&str>) -> Option<String> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            lpsubkey: *const u16,
+            uloptions: u32,
+            samdesired: u32,
+            phkresult: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            lpvaluename: *const u16,
+            lpreserved: *const u32,
+            lptype: *mut u32,
+            lpdata: *mut u8,
+            lpcbdata: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+    const KEY_READ: u32 = 0x20019;
+    let sub_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey: isize = 0;
+    if unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 || hkey == 0 {
+        return None;
+    }
+    let val_w: Option<Vec<u16>> =
+        value_name.map(|n| n.encode_utf16().chain(std::iter::once(0)).collect());
+    let val_ptr = val_w
+        .as_ref()
+        .map_or(std::ptr::null(), |v| v.as_ptr());
+    let mut kind: u32 = 0;
+    let mut cb: u32 = 0;
+    let rc0 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_ptr,
+            std::ptr::null(),
+            &mut kind,
+            std::ptr::null_mut(),
+            &mut cb,
+        )
+    };
+    let out = if rc0 == 0 && cb >= 2 && cb <= 65_536 && (kind == 1 || kind == 2) {
+        let mut buf = vec![0u16; (cb as usize).div_ceil(2)];
+        let mut cb2 = cb;
+        let rc1 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_ptr,
+                std::ptr::null(),
+                &mut kind,
+                buf.as_mut_ptr() as *mut u8,
+                &mut cb2,
+            )
+        };
+        if rc1 == 0 {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let raw = String::from_utf16_lossy(&buf[..len]);
+            (!raw.trim().is_empty()).then_some(raw)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    out
+}
+
+fn launch_default_web_browser_direct(url: &str) -> bool {
+    const HKEY_CLASSES_ROOT: isize = -2_147_483_648;
+    const HKEY_CURRENT_USER: isize = -2_147_483_647;
+    let mut templates = Vec::new();
+    if let Some(prog_id) = read_reg_sz_value(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+        Some("ProgId"),
+    ) {
+        if let Some(cmd) = read_reg_sz_value(
+            HKEY_CLASSES_ROOT,
+            &format!(r"{prog_id}\shell\open\command"),
+            None,
+        ) {
+            templates.push(cmd);
+        }
+    }
+    if let Some(cmd) = read_reg_sz_value(HKEY_CLASSES_ROOT, r"https\shell\open\command", None) {
+        templates.push(cmd);
+    }
+    for tmpl in templates {
+        if let Some((exe, args)) = parse_browser_open_command(&tmpl, url) {
+            if exe.is_file() && std::process::Command::new(&exe).args(&args).spawn().is_ok() {
+                return true;
+            }
+        }
+    }
+    // Fallback to well-known installed desktop browsers (still bypassing Windows App-for-Websites).
+    let fallbacks = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files\Mozilla Firefox\firefox.exe",
+    ];
+    for candidate in fallbacks {
+        let p = std::path::Path::new(candidate);
+        if p.is_file() && std::process::Command::new(p).arg(url).spawn().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 pub(in crate::app_ui) fn open_external_browser(url: &str) {
     let target_url = url.to_string();
     if let Err(err) = std::thread::Builder::new()
         .name("am-open-url".to_string())
         .spawn(move || {
+            // For HTTP(S) URLs (notably `music.apple.com`), launch the user's real default browser
+            // executable directly so Windows App-for-Websites (`windows.appUriHandler`) never
+            // hijacks the URL into opening the official Apple Music UWP client.
+            if (target_url.starts_with("https://") || target_url.starts_with("http://"))
+                && launch_default_web_browser_direct(&target_url)
+            {
+                return;
+            }
             let _com = StaComGuard::init();
             unsafe {
                 use windows::core::HSTRING;

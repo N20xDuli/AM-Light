@@ -1473,12 +1473,11 @@ impl AppUi {
             } else {
                 base_fill.lerp(hover_fill, hov_t)
             };
-            let rim = Theme::card_border().lerp(
-                Theme::ink(if is_light { 0.16 } else { 0.18 }),
-                hov_t,
-            );
             r.fill_rounded_rect(card, SETTINGS_HOME_CARD_RADIUS, fill);
-            r.stroke_rounded_rect(card, SETTINGS_HOME_CARD_RADIUS, rim, 1.0);
+            if !is_light {
+                let rim = Theme::card_border().lerp(Theme::ink(0.18), hov_t);
+                r.stroke_rounded_rect(card, SETTINGS_HOME_CARD_RADIUS, rim, 1.0);
+            }
 
             // Left tinted squircle icon chip
             let chip_sz = 38.0f32;
@@ -1610,13 +1609,15 @@ impl AppUi {
             } else {
                 Color::rgba(255, 255, 255, 0.08 + 0.06 * hov_t)
             };
-            let pill_border = if is_light {
-                Color::rgba(148, 163, 184, 0.28 + 0.10 * hov_t)
-            } else {
-                Color::rgba(255, 255, 255, 0.12 + 0.08 * hov_t)
-            };
             r.fill_rounded_rect(back_r, 16.0, pill_bg);
-            r.stroke_rounded_rect(back_r, 16.0, pill_border, 1.0);
+            if !is_light {
+                r.stroke_rounded_rect(
+                    back_r,
+                    16.0,
+                    Color::rgba(255, 255, 255, 0.12 + 0.08 * hov_t),
+                    1.0,
+                );
+            }
             r.draw_icon(
                 SfIcon::ChevronLeft,
                 RectF::new(back_r.x + 10.0, back_r.center_y() - 6.0, 12.0, 12.0),

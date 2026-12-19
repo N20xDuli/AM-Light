@@ -1039,6 +1039,21 @@ pub struct AppSettings {
     /// Allow dragging onto the Windows taskbar and keep desktop lyrics layered above it (default `false`).
     #[serde(default)]
     pub desktop_lyrics_above_taskbar: bool,
+    /// Desktop lyrics line-change transition animation style (`SlideFade` [default] / `Crossfade` / `Off`).
+    #[serde(default)]
+    pub desktop_lyrics_line_transition: crate::desktop_lyrics::DesktopLyricsLineTransition,
+    /// Enable softened outer edge shadows on Liquid Glass surfaces and buttons (default `true`).
+    #[serde(default = "default_true")]
+    pub liquid_glass_shadow_enabled: bool,
+    /// Render Edit Sidebar & Hide Sidebar buttons as recessed ("凹") wells carved into the elevated sidebar.
+    #[serde(default)]
+    pub sidebar_buttons_recessed: bool,
+    /// Independently enable Liquid Glass / Frosted Glass surface on the sidebar/search bar.
+    #[serde(default)]
+    pub search_bar_glass_enabled: bool,
+    /// Render the search bar as a recessed ("凹") carved-out well instead of a raised/flat pill.
+    #[serde(default)]
+    pub search_bar_recessed: bool,
     /// User-configured track download directory (empty = default `%USERPROFILE%\Music\AM-Light Downloads`).
     #[serde(default)]
     pub download_dir: String,
@@ -1285,6 +1300,12 @@ impl Default for AppSettings {
             desktop_lyrics_unsung_color: None,
             desktop_lyrics_outline_enabled: true,
             desktop_lyrics_above_taskbar: false,
+            desktop_lyrics_line_transition:
+                crate::desktop_lyrics::DesktopLyricsLineTransition::SlideFade,
+            liquid_glass_shadow_enabled: true,
+            sidebar_buttons_recessed: false,
+            search_bar_glass_enabled: false,
+            search_bar_recessed: false,
             download_dir: String::new(),
             custom_source_quality: crate::custom_sources::CustomSourceQuality::K320,
             active_theme_pack_id: None,

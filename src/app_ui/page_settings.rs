@@ -270,7 +270,9 @@ impl AppUi {
                     )
                 };
                 r.fill_rounded_rect(pill_r, 8.0, pill_bg);
-                r.stroke_rounded_rect(pill_r, 8.0, pill_border, 1.0);
+                if !is_light || is_recording || has_conflict {
+                    r.stroke_rounded_rect(pill_r, 8.0, pill_border, 1.0);
+                }
                 if is_recording {
                     r.draw_text(
                         "请按下快捷键…",
@@ -3034,92 +3036,79 @@ impl AppUi {
         };
 
         // --------------------------------------------------------------------
-        // Section 4: 外观与显示 (Theme Mode, Language, Surface Style, 4-Slot Custom Theme, Custom Gradient/Media Bg, Close Action + 高级显示与动效)
+        // Section 4: 外观与显示 — subdivided into 4 independently-culled cards:
+        //   4A 主题与配色 | 4B 界面材质与阴影 | 4C 侧栏与搜索栏样式 | 4D 应用背景与高级动效
         // --------------------------------------------------------------------
+        let adv_open = self
+            .settings_nav
+            .is_disclosure_open(settings_nav::SettingsDisclosureSection::AppearanceAdvanced);
+        let surface_style = self.surface_style();
+        let show_glass_tuning = surface_style == UiSurfaceStyle::LiquidGlass;
+        let frosted_opacity_h = Self::settings_frosted_opacity_hook_height(surface_style);
+        let discovered_theme_plugins: Vec<(String, String)> = self
+            .plugins_ui
+            .plugins
+            .iter()
+            .filter(|p| crate::plugins::theme_and_presets::is_loadable_theme_plugin(p))
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+        let theme_pack_hints = if self.settings.active_theme_pack_id.is_some() {
+            crate::plugins::theme_and_presets::check_palettes_contrast(
+                &self.settings.custom_theme_dark,
+                &self.settings.custom_theme_light,
+            )
+        } else {
+            Vec::new()
+        };
+        let theme_pack_h = 54.0f32
+            + if discovered_theme_plugins.is_empty() { 0.0 } else { 34.0 }
+            + if theme_pack_hints.is_empty() { 0.0 } else { 34.0 };
+        let custom_theme_h = 74.0
+            + theme_pack_h
+            + 48.0
+            + Self::theme_color_block_height(false, self.accent_rgb_expanded);
+        let show_glass_tint_alpha =
+            show_glass_tuning && self.settings.liquid_glass_tint_rgb.is_some();
+        let glass_tint_h = if show_glass_tuning {
+            Self::theme_color_block_height(show_glass_tint_alpha, self.glass_tint_rgb_expanded)
+        } else {
+            0.0
+        };
+        let glass_tuning_h = if show_glass_tuning {
+            52.0 + 62.0 + 62.0
+        } else {
+            0.0
+        };
+        let custom_bg_detail_h = match self.settings.custom_bg_mode {
+            CustomBgMode::Default => 0.0,
+            CustomBgMode::SolidColor => {
+                if self.settings.custom_bg_gradient_enabled {
+                    48.0 + 52.0 + 76.0 + 126.0 + 94.0 + 60.0
+                } else {
+                    48.0 + 76.0 + 126.0 + 60.0
+                }
+            }
+            CustomBgMode::CustomMedia => 76.0 + 60.0 + 60.0,
+        };
+        let custom_bg_h = 52.0 + custom_bg_detail_h;
+        let adv_expanded_h = if adv_open {
+            glass_tuning_h + 48.0 + 82.0
+        } else {
+            0.0
+        };
+        let top_guard = self.settings_top_guard_y();
+
+        // Card 4A: 主题与配色
         {
-            let adv_open = self
-                .settings_nav
-                .is_disclosure_open(settings_nav::SettingsDisclosureSection::AppearanceAdvanced);
-            let surface_style = self.surface_style();
-            let show_glass_tuning = surface_style == UiSurfaceStyle::LiquidGlass;
-            let frosted_opacity_h = Self::settings_frosted_opacity_hook_height(surface_style);
-            let discovered_theme_plugins: Vec<(String, String)> = self
-                .plugins_ui
-                .plugins
-                .iter()
-                .filter(|p| crate::plugins::theme_and_presets::is_loadable_theme_plugin(p))
-                .map(|p| (p.id.clone(), p.name.clone()))
-                .collect();
-            let theme_pack_hints = if self.settings.active_theme_pack_id.is_some() {
-                crate::plugins::theme_and_presets::check_palettes_contrast(
-                    &self.settings.custom_theme_dark,
-                    &self.settings.custom_theme_light,
-                )
-            } else {
-                Vec::new()
-            };
-            let theme_pack_h = 54.0f32
-                + if discovered_theme_plugins.is_empty() {
-                    0.0
-                } else {
-                    34.0
-                }
-                + if theme_pack_hints.is_empty() {
-                    0.0
-                } else {
-                    34.0
-                };
-            let custom_theme_h = 74.0
-                + theme_pack_h
-                + 48.0
-                + Self::theme_color_block_height(false, self.accent_rgb_expanded);
-            let show_glass_tint_alpha =
-                show_glass_tuning && self.settings.liquid_glass_tint_rgb.is_some();
-            let glass_tint_h = if show_glass_tuning {
-                Self::theme_color_block_height(show_glass_tint_alpha, self.glass_tint_rgb_expanded)
-            } else {
-                0.0
-            };
-            let glass_tuning_h = if show_glass_tuning {
-                52.0 + 62.0 + 62.0
-            } else {
-                0.0
-            };
-            let custom_bg_detail_h = match self.settings.custom_bg_mode {
-                CustomBgMode::Default => 0.0,
-                CustomBgMode::SolidColor => {
-                    if self.settings.custom_bg_gradient_enabled {
-                        48.0 + 52.0 + 76.0 + 126.0 + 94.0 + 60.0
-                    } else {
-                        48.0 + 76.0 + 126.0 + 60.0
-                    }
-                }
-                CustomBgMode::CustomMedia => 76.0 + 60.0 + 60.0,
-            };
-            let custom_bg_h = 52.0 + custom_bg_detail_h;
-            let adv_expanded_h = if adv_open {
-                glass_tuning_h + 48.0 + 82.0
-            } else {
-                0.0
-            };
-            let card_h = 56.0
+            let card1_h = 56.0
                 + if self.settings_window_view { 0.0 } else { 54.0 }
-                + custom_theme_h
-                + 56.0
-                + frosted_opacity_h
-                + glass_tint_h
-                + custom_bg_h
-                + if self.settings_window_view { 0.0 } else { 52.0 }
-                + 48.0
-                + adv_expanded_h;
-            let foot_h = 34.0f32;
-            let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
-            if y + sec_h >= -60.0 && y <= view_h + 60.0 {
-                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "外观与显示");
-                let card = RectF::new(cx, cy, cw, card_h);
+                + custom_theme_h;
+            let sec1_h = 27.0 + card1_h + 14.0;
+            if y + sec1_h >= -60.0 && y <= view_h + 60.0 {
+                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "主题与配色");
+                let card = RectF::new(cx, cy, cw, card1_h);
                 Self::draw_ipad_card_box(r, card, false);
                 let mut py = cy;
-                let top_guard = self.settings_top_guard_y();
 
                 // Row 0: Appearance Mode (`外观模式`: 浅色 / 跟随系统 / 深色) with Reference Image 1 pill icons
                 r.draw_text(
@@ -3222,7 +3211,9 @@ impl AppUi {
                             Theme::control_fill()
                         },
                     );
-                    r.stroke_rounded_rect(rst_r, 12.0, Theme::control_border(), 1.0);
+                    if !is_light {
+                        r.stroke_rounded_rect(rst_r, 12.0, Theme::control_border(), 1.0);
+                    }
                     r.draw_text(
                         "重置主题",
                         rst_r,
@@ -3264,16 +3255,18 @@ impl AppUi {
                             Theme::control_fill()
                         },
                     );
-                    r.stroke_rounded_rect(
-                        pr,
-                        9.0,
-                        if active {
-                            Theme::accent().with_alpha(0.65)
-                        } else {
-                            Theme::control_border()
-                        },
-                        if active { 1.2 } else { 1.0 },
-                    );
+                    if active || !is_light {
+                        r.stroke_rounded_rect(
+                            pr,
+                            9.0,
+                            if active {
+                                Theme::accent().with_alpha(0.65)
+                            } else {
+                                Theme::control_border()
+                            },
+                            if active { 1.2 } else { 1.0 },
+                        );
+                    }
                     let dot_rgb = pal_p.effective_rgb(ThemeColorRole::Accent, is_light);
                     let dot_bg = pal_p.effective_rgb(ThemeColorRole::Canvas, is_light);
                     let dot_cx = pr.x + 12.5;
@@ -3398,16 +3391,18 @@ impl AppUi {
                                     Theme::control_fill()
                                 },
                             );
-                            r.stroke_rounded_rect(
-                                cr,
-                                12.0,
-                                if active {
-                                    Theme::accent().with_alpha(0.68)
-                                } else {
-                                    Theme::control_border()
-                                },
-                                if active { 1.2 } else { 1.0 },
-                            );
+                            if active || !is_light {
+                                r.stroke_rounded_rect(
+                                    cr,
+                                    12.0,
+                                    if active {
+                                        Theme::accent().with_alpha(0.68)
+                                    } else {
+                                        Theme::control_border()
+                                    },
+                                    if active { 1.2 } else { 1.0 },
+                                );
+                            }
                             r.draw_text(
                                 pname,
                                 cr.inset(8.0, 0.0),
@@ -3543,9 +3538,21 @@ impl AppUi {
                     false,
                     self.accent_rgb_expanded,
                 );
-                Self::draw_ipad_divider(r, cx, cw, py);
+                debug_assert!((py - (cy + card1_h)).abs() < 0.01);
+            }
+            y += sec1_h;
+        }
 
-                // Row 2: Unified 3-Way Surface Style (`表面材质`: 液态玻璃 | 毛玻璃 | Solid) — 56px with Reference Image 1 pill icons
+        // Card 4B: 界面材质与阴影
+        {
+            let card2_h = 56.0 + frosted_opacity_h + glass_tint_h + 54.0;
+            let sec2_h = 27.0 + card2_h + 14.0;
+            if y + sec2_h >= -60.0 && y <= view_h + 60.0 {
+                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "界面材质与阴影");
+                let card = RectF::new(cx, cy, cw, card2_h);
+                Self::draw_ipad_card_box(r, card, false);
+                let mut py = cy;
+
                 r.draw_text(
                     "表面材质",
                     RectF::new(cx + 18.0, py, 148.0, 56.0),
@@ -3590,7 +3597,6 @@ impl AppUi {
                 py = self.draw_settings_frosted_opacity_hook(r, cx, py, cw, surface_style);
 
                 if show_glass_tuning {
-                    // Row 3: Custom Liquid Glass Base Tint (`液态玻璃底色`: Auto/presets + alpha + RGB + Reset)
                     py = self.draw_theme_color_picker_block(
                         r,
                         cx,
@@ -3604,6 +3610,84 @@ impl AppUi {
                     );
                     Self::draw_ipad_divider(r, cx, cw, py);
                 }
+
+                self.draw_ipad_toggle_row(
+                    r,
+                    RectF::new(cx, py, cw, 54.0),
+                    SettingsToggleId::AppearanceLiquidGlassShadow,
+                    "液态玻璃边缘阴影",
+                    "默认已减轻阴影强度；关闭可完全去除所有液态玻璃外缘阴影",
+                    self.settings.liquid_glass_shadow_enabled,
+                    UiAction::ToggleLiquidGlassShadow,
+                );
+                py += 54.0;
+                debug_assert!((py - (cy + card2_h)).abs() < 0.01);
+            }
+            y += sec2_h;
+        }
+
+        // Card 4C: 侧栏与搜索栏样式
+        {
+            let card3_h = 54.0 * 3.0;
+            let sec3_h = 27.0 + card3_h + 14.0;
+            if y + sec3_h >= -60.0 && y <= view_h + 60.0 {
+                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "侧栏与搜索栏样式");
+                let card = RectF::new(cx, cy, cw, card3_h);
+                Self::draw_ipad_card_box(r, card, false);
+                let mut py = cy;
+
+                self.draw_ipad_toggle_row(
+                    r,
+                    RectF::new(cx, py, cw, 54.0),
+                    SettingsToggleId::AppearanceSidebarButtonsRecessed,
+                    "侧栏按钮凹陷样式",
+                    "将「编辑」与「隐藏侧栏」按钮切换为从高一层侧栏挖出的凹陷样式",
+                    self.settings.sidebar_buttons_recessed,
+                    UiAction::ToggleSidebarButtonsRecessed,
+                );
+                py += 54.0;
+                Self::draw_ipad_divider(r, cx, cw, py);
+
+                self.draw_ipad_toggle_row(
+                    r,
+                    RectF::new(cx, py, cw, 54.0),
+                    SettingsToggleId::AppearanceSearchBarGlass,
+                    "搜索栏开启液态玻璃 / 毛玻璃",
+                    "独立控制侧栏与顶部搜索栏是否启用材质效果，关闭则使用简洁底色",
+                    self.settings.search_bar_glass_enabled,
+                    UiAction::ToggleSearchBarGlass,
+                );
+                py += 54.0;
+                Self::draw_ipad_divider(r, cx, cw, py);
+
+                self.draw_ipad_toggle_row(
+                    r,
+                    RectF::new(cx, py, cw, 54.0),
+                    SettingsToggleId::AppearanceSearchBarRecessed,
+                    "搜索栏凹陷样式",
+                    "开启为凹陷挖空样式，关闭为常规凸起或平面样式",
+                    self.settings.search_bar_recessed,
+                    UiAction::ToggleSearchBarRecessed,
+                );
+                py += 54.0;
+                debug_assert!((py - (cy + card3_h)).abs() < 0.01);
+            }
+            y += sec3_h;
+        }
+
+        // Card 4D: 应用背景与高级动效
+        {
+            let card4_h = custom_bg_h
+                + if self.settings_window_view { 0.0 } else { 52.0 }
+                + 48.0
+                + adv_expanded_h;
+            let foot_h = 34.0f32;
+            let sec4_h = 27.0 + card4_h + 6.0 + foot_h + 14.0;
+            if y + sec4_h >= -60.0 && y <= view_h + 60.0 {
+                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "应用背景与高级动效");
+                let card = RectF::new(cx, cy, cw, card4_h);
+                Self::draw_ipad_card_box(r, card, false);
+                let mut py = cy;
 
                 // Row 4: Custom Background Mode (`应用背景`: 默认深黑 / 纯色 / 渐变 / 图片与矢量)
                 r.draw_text(
@@ -3678,16 +3762,18 @@ impl AppUi {
                                     Theme::control_fill()
                                 },
                             );
-                            r.stroke_rounded_rect(
-                                mid_btn_r,
-                                9.0,
-                                if has_mid {
-                                    Theme::accent().with_alpha(0.50)
-                                } else {
-                                    Theme::control_border()
-                                },
-                                1.0,
-                            );
+                            if has_mid || !is_light {
+                                r.stroke_rounded_rect(
+                                    mid_btn_r,
+                                    9.0,
+                                    if has_mid {
+                                        Theme::accent().with_alpha(0.50)
+                                    } else {
+                                        Theme::control_border()
+                                    },
+                                    1.0,
+                                );
+                            }
                             r.draw_text(
                                 if has_mid { "移除中间色" } else { "+ 中间色" },
                                 mid_btn_r,
@@ -4501,18 +4587,18 @@ impl AppUi {
                     );
                     py += 82.0;
                 }
-                debug_assert!((py - (cy + card_h)).abs() < 0.01);
+                debug_assert!((py - (cy + card4_h)).abs() < 0.01);
 
                 Self::draw_ipad_section_footer(
                     r,
                     cx,
-                    cy + card_h,
+                    cy + card4_h,
                     cw,
                     "液态玻璃默认开启，在主界面与设置页的侧栏和浮层控件上实时折射背景；支持自定义纯色、图片、矢量 SVG 与动态背景。",
                     foot_h,
                 );
             }
-            y += sec_h;
+            y += sec4_h;
         }
         y
     }
@@ -4537,22 +4623,158 @@ impl AppUi {
             Color::rgba(255, 255, 255, 0.56)
         };
 
+        if self.cache_overview.scanned_at.is_none() && !self.cache_scan_in_flight {
+            self.request_cache_stats_refresh(false);
+        }
+
         // --------------------------------------------------------------------
-        // Section 5: 性能与缓存 (SWR Page Cache, Memory Release, Collapsible 性能策略, Refresh, Clear)
+        // Card 5A: 各平台缓存状态与空间占用 (Per-platform disk & memory cache sizes + safe clear)
         // --------------------------------------------------------------------
         {
-            let perf_expanded_h = if self.perf_policy_expanded {
-                72.0 + 318.0 + 274.0 + 44.0
-            } else {
-                0.0
-            };
-            // 3-tier visual render switch row: title + 3-segment control + 1-line description.
-            const VISUAL_TIER_ROW_H: f32 = 106.0;
-            let card_h = 48.0 * 5.0 + VISUAL_TIER_ROW_H + perf_expanded_h;
-            let foot_h = 32.0f32;
+            let entries = self.cache_overview.entries.clone();
+            let row_count = entries.len().max(1);
+            let card_h = 54.0 + (row_count as f32) * 54.0;
+            let foot_h = 28.0f32;
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
             if y + sec_h >= -60.0 && y <= view_h + 60.0 {
-                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "性能与缓存");
+                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "各平台缓存状态与空间占用");
+                let card = RectF::new(cx, cy, cw, card_h);
+                Self::draw_ipad_card_box(r, card, false);
+                let mut py = cy;
+
+                let total_str = cache_stats::format_cache_bytes(self.cache_overview.total_bytes);
+                let status_sub = if self.cache_overview.scanning {
+                    "正在后台统计各平台磁盘缓存...".to_string()
+                } else {
+                    format!(
+                        "共 {} 个文件 · 页面内存缓存 {} 项",
+                        self.cache_overview.total_files,
+                        self.detail_mem_cache.len()
+                    )
+                };
+                let clear_all_r = RectF::new(cx + cw - 18.0 - 76.0, py + 13.0, 76.0, 28.0);
+                let refresh_r = RectF::new(clear_all_r.x - 8.0 - 54.0, py + 13.0, 54.0, 28.0);
+                let title_w = (refresh_r.x - (cx + 18.0) - 10.0).max(120.0);
+                r.draw_text(
+                    &format!("缓存总计  {total_str}"),
+                    RectF::new(cx + 18.0, py + 7.0, title_w, 20.0),
+                    14.2,
+                    600,
+                    Theme::text_primary(),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_text(
+                    &status_sub,
+                    RectF::new(cx + 18.0, py + 29.0, title_w, 16.0),
+                    11.5,
+                    400,
+                    muted_56,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                self.draw_ipad_pill_btn(
+                    r,
+                    refresh_r,
+                    if self.cache_overview.scanning { "统计中" } else { "刷新" },
+                    None,
+                    false,
+                    (!self.cache_overview.scanning).then_some(UiAction::RefreshCacheStats),
+                );
+                self.draw_ipad_pill_btn(
+                    r,
+                    clear_all_r,
+                    "清空全部",
+                    None,
+                    true,
+                    (!self.cache_overview.scanning).then_some(UiAction::ClearPlatformCache("all")),
+                );
+                py += 54.0;
+
+                if entries.is_empty() {
+                    Self::draw_ipad_divider(r, cx, cw, py);
+                    r.draw_text(
+                        "正在扫描各平台缓存目录...",
+                        RectF::new(cx + 18.0, py, cw - 36.0, 54.0),
+                        13.0,
+                        400,
+                        muted_56,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                } else {
+                    for ent in &entries {
+                        Self::draw_ipad_divider(r, cx, cw, py);
+                        let clear_btn_r = RectF::new(cx + cw - 18.0 - 52.0, py + 14.0, 52.0, 26.0);
+                        let size_r = RectF::new(clear_btn_r.x - 86.0, py, 78.0, 54.0);
+                        let lbl_w = (size_r.x - (cx + 18.0) - 8.0).max(110.0);
+                        r.draw_text(
+                            ent.label,
+                            RectF::new(cx + 18.0, py + 7.0, lbl_w, 20.0),
+                            13.8,
+                            500,
+                            Theme::text_primary(),
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        r.draw_text(
+                            &ent.status_detail,
+                            RectF::new(cx + 18.0, py + 29.0, lbl_w, 16.0),
+                            11.2,
+                            400,
+                            muted_56,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        r.draw_mono_text(
+                            &cache_stats::format_cache_bytes(ent.bytes),
+                            size_r,
+                            12.4,
+                            600,
+                            if ent.bytes > 0 { Theme::text_primary() } else { muted_56 },
+                            TextAlign::Right,
+                            true,
+                        );
+                        self.draw_ipad_pill_btn(
+                            r,
+                            clear_btn_r,
+                            "清理",
+                            None,
+                            false,
+                            (ent.clearable && !self.cache_overview.scanning)
+                                .then_some(UiAction::ClearPlatformCache(ent.id)),
+                        );
+                        py += 54.0;
+                    }
+                }
+
+                Self::draw_ipad_section_footer(
+                    r,
+                    cx,
+                    cy + card_h,
+                    cw,
+                    "仅清理可重新生成的媒体、封面、歌词与着色器缓存，不会删除账号登录态或已下载歌曲。",
+                    foot_h,
+                );
+            }
+            y += sec_h;
+        }
+
+        // --------------------------------------------------------------------
+        // Card 5B: 页面加载与渲染档位
+        // --------------------------------------------------------------------
+        {
+            const VISUAL_TIER_ROW_H: f32 = 106.0;
+            let card_h = 48.0 * 4.0 + VISUAL_TIER_ROW_H;
+            let foot_h = 30.0f32;
+            let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
+            if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "页面加载与渲染档位");
                 let card = RectF::new(cx, cy, cw, card_h);
                 Self::draw_ipad_card_box(r, card, false);
                 let mut py = cy;
@@ -4620,7 +4842,58 @@ impl AppUi {
                 py += VISUAL_TIER_ROW_H;
                 Self::draw_ipad_divider(r, cx, cw, py);
 
-                // Collapsible 性能策略 row (collapsed by default, shows active mode + degradation badge)
+                self.draw_ipad_action_link_row(
+                    r,
+                    RectF::new(cx, py, cw, 48.0),
+                    "刷新当前页",
+                    "F5",
+                    ios_blue,
+                    false,
+                    Some(UiAction::RefreshCurrentView),
+                );
+                py += 48.0;
+                Self::draw_ipad_divider(r, cx, cw, py);
+
+                let cache_cnt = format!("已缓存 {} 项", self.detail_mem_cache.len());
+                self.draw_ipad_action_link_row(
+                    r,
+                    RectF::new(cx, py, cw, 48.0),
+                    "清空缓存",
+                    &cache_cnt,
+                    ios_blue,
+                    false,
+                    Some(UiAction::ClearPageCache),
+                );
+
+                Self::draw_ipad_section_footer(
+                    r,
+                    cx,
+                    cy + card_h,
+                    cw,
+                    "开启后自动预热侧栏并秒开歌单/专辑详情（后台静默更新）；关闭则每次重新拉取。",
+                    foot_h,
+                );
+            }
+            y += sec_h;
+        }
+
+        // --------------------------------------------------------------------
+        // Card 5C: 自适应性能策略 (Collapsible 性能策略 + live telemetry)
+        // --------------------------------------------------------------------
+        {
+            let perf_expanded_h = if self.perf_policy_expanded {
+                72.0 + 318.0 + 274.0 + 44.0
+            } else {
+                0.0
+            };
+            let card_h = 48.0 + perf_expanded_h;
+            let sec_h = 27.0 + card_h + 14.0;
+            if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "自适应性能策略");
+                let card = RectF::new(cx, cy, cw, card_h);
+                Self::draw_ipad_card_box(r, card, false);
+                let mut py = cy;
+
                 let pp = self.settings.perf_policy.sanitized();
                 let pd = self.perf_directives;
                 let mode_lbl = match pp.mode {
@@ -5066,40 +5339,7 @@ impl AppUi {
                     );
                     py += 44.0;
                 }
-
-                Self::draw_ipad_divider(r, cx, cw, py);
-
-                self.draw_ipad_action_link_row(
-                    r,
-                    RectF::new(cx, py, cw, 48.0),
-                    "刷新当前页",
-                    "F5",
-                    ios_blue,
-                    false,
-                    Some(UiAction::RefreshCurrentView),
-                );
-                py += 48.0;
-                Self::draw_ipad_divider(r, cx, cw, py);
-
-                let cache_cnt = format!("已缓存 {} 项", self.detail_mem_cache.len());
-                self.draw_ipad_action_link_row(
-                    r,
-                    RectF::new(cx, py, cw, 48.0),
-                    "清空缓存",
-                    &cache_cnt,
-                    ios_blue,
-                    false,
-                    Some(UiAction::ClearPageCache),
-                );
-
-                Self::draw_ipad_section_footer(
-                    r,
-                    cx,
-                    cy + card_h,
-                    cw,
-                    "开启后自动预热侧栏并秒开歌单/专辑详情（后台静默更新）；关闭则每次重新拉取。",
-                    foot_h,
-                );
+                debug_assert!((py - (cy + card_h)).abs() < 0.01);
             }
             y += sec_h;
         }
@@ -5140,128 +5380,117 @@ impl AppUi {
         let lyr_extra = if lyr_custom_open { 40.0f32 } else { 0.0f32 };
 
         // --------------------------------------------------------------------
-        // Section 6: 歌词显示与动效 (Core controls + Collapsible 排版与字体 & 动效与刷新率)
+        // Section 6: 歌词与桌面歌词 — subdivided into 5 independently-culled cards:
+        //   6A 歌词视图与预设 | 6B 桌面悬浮歌词 | 6C 桌面歌词外观与特效
+        //   6D 歌词页音质标识 | 6E 歌词排版、强调与动效
         // --------------------------------------------------------------------
-        {
-            let dl_style_open = self
-                .settings_nav
-                .is_disclosure_open(settings_nav::SettingsDisclosureSection::DesktopLyricsStyle);
-            let typo_open = self
-                .settings_nav
-                .is_disclosure_open(settings_nav::SettingsDisclosureSection::LyricsTypography);
-            let motion_open = self
-                .settings_nav
-                .is_disclosure_open(settings_nav::SettingsDisclosureSection::LyricsMotion);
-            let dl_glow_slider_h = if self.settings.desktop_lyrics_glow_enabled {
-                54.0f32
+        let dl_style_open = self
+            .settings_nav
+            .is_disclosure_open(settings_nav::SettingsDisclosureSection::DesktopLyricsStyle);
+        let typo_open = self
+            .settings_nav
+            .is_disclosure_open(settings_nav::SettingsDisclosureSection::LyricsTypography);
+        let motion_open = self
+            .settings_nav
+            .is_disclosure_open(settings_nav::SettingsDisclosureSection::LyricsMotion);
+        let dl_glow_slider_h = if self.settings.desktop_lyrics_glow_enabled {
+            54.0f32
+        } else {
+            0.0f32
+        };
+        let dl_sung_h = Self::theme_color_block_height(false, self.dl_sung_rgb_expanded);
+        let dl_unsung_h = Self::theme_color_block_height(false, self.dl_unsung_rgb_expanded);
+        let dl_style_expanded_h = if dl_style_open {
+            48.0 * 4.0 + 52.0 * 3.0 + 54.0 * 2.0 + dl_glow_slider_h + dl_sung_h + dl_unsung_h
+        } else {
+            0.0
+        };
+        let typo_expanded_h = if typo_open {
+            78.0 + 48.0 + 54.0 * 2.0 + self.language_font_height(cw) + 52.0 + 48.0
+        } else {
+            0.0
+        };
+        let motion_expanded_h = if motion_open {
+            82.0 + lyr_extra + 48.0 * 8.0 + 52.0 * 3.0
+        } else {
+            0.0
+        };
+        let engine_safe_mode = self
+            .plugins_ui
+            .effective_safe_mode()
+            .bypass_third_party_plugins;
+        let engine_effective = self
+            .settings
+            .lyrics_view_engine
+            .effective_engine(engine_safe_mode);
+        let engine_options =
+            crate::plugins::lyrics_canvas::list_available_engines_from_snapshot(
+                &self.plugins_ui.plugins,
+                engine_safe_mode,
+            );
+        let engine_max_w = (cw - 36.0).max(160.0);
+        let mut engine_chips: Vec<(
+            f32,
+            f32,
+            f32,
+            String,
+            crate::plugins::lyrics_canvas::LyricsViewEngine,
+            bool,
+        )> = Vec::with_capacity(engine_options.len());
+        let mut chip_rx = 0.0f32;
+        let mut chip_ry = 0.0f32;
+        for opt in &engine_options {
+            let selected = opt.engine == engine_effective;
+            let lbl = if opt.is_showcase {
+                format!("{} · 示例", opt.label)
+            } else if opt.engine.is_builtin() {
+                opt.label.clone()
+            } else {
+                format!("{} ({})", opt.label, opt.engine.kind_label_zh())
+            };
+            let tw = r
+                .measure_single_line_text_width(&lbl, 11.8, if selected { 600 } else { 500 })
+                .ceil();
+            let chip_w = (tw + 26.0).min(engine_max_w).max(76.0);
+            if chip_rx > 0.0 && chip_rx + chip_w > engine_max_w {
+                chip_rx = 0.0;
+                chip_ry += 36.0;
+            }
+            engine_chips.push((chip_rx, chip_ry, chip_w, lbl, opt.engine.clone(), selected));
+            chip_rx += chip_w + 8.0;
+        }
+        let engine_chips_h = if engine_chips.is_empty() {
+            0.0
+        } else {
+            chip_ry + 28.0 + 12.0
+        };
+        let engine_safe_note_h =
+            if engine_safe_mode && !self.settings.lyrics_view_engine.is_builtin() {
+                30.0f32
             } else {
                 0.0f32
             };
-            let dl_sung_h = Self::theme_color_block_height(false, self.dl_sung_rgb_expanded);
-            let dl_unsung_h = Self::theme_color_block_height(false, self.dl_unsung_rgb_expanded);
-            let dl_style_expanded_h = if dl_style_open {
-                48.0 * 4.0 + 52.0 * 3.0 + 54.0 * 2.0 + dl_glow_slider_h + dl_sung_h + dl_unsung_h
-            } else {
-                0.0
-            };
-            let typo_expanded_h = if typo_open {
-                78.0 + 48.0 + 54.0 * 2.0 + self.language_font_height(cw) + 52.0 + 48.0
-            } else {
-                0.0
-            };
-            let motion_expanded_h = if motion_open {
-                82.0 + lyr_extra + 48.0 * 8.0 + 52.0 * 3.0
-            } else {
-                0.0
-            };
-            let engine_safe_mode = self
-                .plugins_ui
-                .effective_safe_mode()
-                .bypass_third_party_plugins;
-            let engine_effective = self
-                .settings
-                .lyrics_view_engine
-                .effective_engine(engine_safe_mode);
-            let engine_options =
-                crate::plugins::lyrics_canvas::list_available_engines_from_snapshot(
-                    &self.plugins_ui.plugins,
-                    engine_safe_mode,
-                );
-            let engine_max_w = (cw - 36.0).max(160.0);
-            let mut engine_chips: Vec<(
-                f32,
-                f32,
-                f32,
-                String,
-                crate::plugins::lyrics_canvas::LyricsViewEngine,
-                bool,
-            )> = Vec::with_capacity(engine_options.len());
-            let mut chip_rx = 0.0f32;
-            let mut chip_ry = 0.0f32;
-            for opt in &engine_options {
-                let selected = opt.engine == engine_effective;
-                let lbl = if opt.is_showcase {
-                    format!("{} · 示例", opt.label)
-                } else if opt.engine.is_builtin() {
-                    opt.label.clone()
-                } else {
-                    format!("{} ({})", opt.label, opt.engine.kind_label_zh())
-                };
-                let tw = r
-                    .measure_single_line_text_width(&lbl, 11.8, if selected { 600 } else { 500 })
-                    .ceil();
-                let chip_w = (tw + 26.0).min(engine_max_w).max(76.0);
-                if chip_rx > 0.0 && chip_rx + chip_w > engine_max_w {
-                    chip_rx = 0.0;
-                    chip_ry += 36.0;
-                }
-                engine_chips.push((chip_rx, chip_ry, chip_w, lbl, opt.engine.clone(), selected));
-                chip_rx += chip_w + 8.0;
-            }
-            let engine_chips_h = if engine_chips.is_empty() {
-                0.0
-            } else {
-                chip_ry + 28.0 + 12.0
-            };
-            let engine_safe_note_h =
-                if engine_safe_mode && !self.settings.lyrics_view_engine.is_builtin() {
-                    30.0f32
-                } else {
-                    0.0f32
-                };
-            let engine_switcher_h = 52.0f32 + engine_chips_h + engine_safe_note_h;
-            let discovered_lyrics_plugins: Vec<(String, String)> = self
-                .plugins_ui
-                .plugins
-                .iter()
-                .filter(|p| crate::plugins::theme_and_presets::is_loadable_lyrics_preset_plugin(p))
-                .map(|p| (p.id.clone(), p.name.clone()))
-                .collect();
-            let lyrics_preset_h = 54.0f32
-                + if discovered_lyrics_plugins.is_empty() {
-                    0.0
-                } else {
-                    34.0
-                };
-            let desktop_lyrics_h = 54.0 * 3.0 + 48.0 * 3.0 + dl_style_expanded_h;
-            let quality_badge_h = 48.0 * 9.0;
-            let card_h = engine_switcher_h
-                + lyrics_preset_h
-                + desktop_lyrics_h
-                + quality_badge_h
-                + 48.0 * 4.0
-                + 56.0
-                + 48.0 * 2.0
-                + typo_expanded_h
-                + motion_expanded_h;
-            let foot_h = 44.0f32;
-            let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
-            if y + sec_h >= -60.0 && y <= view_h + 60.0 {
-                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "歌词显示与动效");
-                let card = RectF::new(cx, cy, cw, card_h);
+        let engine_switcher_h = 52.0f32 + engine_chips_h + engine_safe_note_h;
+        let discovered_lyrics_plugins: Vec<(String, String)> = self
+            .plugins_ui
+            .plugins
+            .iter()
+            .filter(|p| crate::plugins::theme_and_presets::is_loadable_lyrics_preset_plugin(p))
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+        let lyrics_preset_h = 54.0f32
+            + if discovered_lyrics_plugins.is_empty() { 0.0 } else { 34.0 };
+        let lyr_top_guard = self.settings_top_guard_y();
+
+        // Card 6A: 歌词视图与预设
+        {
+            let card1_h = engine_switcher_h + lyrics_preset_h;
+            let sec1_h = 27.0 + card1_h + 14.0;
+            if y + sec1_h >= -60.0 && y <= view_h + 60.0 {
+                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "歌词视图与预设");
+                let card = RectF::new(cx, cy, cw, card1_h);
                 Self::draw_ipad_card_box(r, card, false);
                 let mut ry = cy;
-                let lyr_top_guard = self.settings_top_guard_y();
 
                 // Unified Lyrics View Engine switcher (`Builtin` / `Canvas` / `WebView`)
                 {
@@ -5281,7 +5510,9 @@ impl AppUi {
                     );
                     let badge_r = RectF::new(cx + cw - 18.0 - badge_w, ry + 11.0, badge_w, 21.0);
                     r.fill_rounded_rect(badge_r, 10.5, Theme::control_fill());
-                    r.stroke_rounded_rect(badge_r, 10.5, Theme::control_border(), 0.8);
+                    if !is_light {
+                        r.stroke_rounded_rect(badge_r, 10.5, Theme::control_border(), 0.8);
+                    }
                     r.draw_text(
                         badge_txt,
                         badge_r,
@@ -5329,7 +5560,9 @@ impl AppUi {
                             )
                         };
                         r.fill_rounded_rect(cr, 14.0, bg);
-                        r.stroke_rounded_rect(cr, 14.0, border, 1.0);
+                        if selected || !is_light {
+                            r.stroke_rounded_rect(cr, 14.0, border, 1.0);
+                        }
                         r.draw_text(
                             &lbl,
                             cr.inset(10.0, 0.0),
@@ -5446,7 +5679,9 @@ impl AppUi {
                                     Theme::control_fill()
                                 },
                             );
-                            r.stroke_rounded_rect(cr, 12.0, Theme::control_border(), 1.0);
+                            if !is_light {
+                                r.stroke_rounded_rect(cr, 12.0, Theme::control_border(), 1.0);
+                            }
                             r.draw_text(
                                 pname,
                                 cr.inset(8.0, 0.0),
@@ -5466,7 +5701,20 @@ impl AppUi {
                         ry += 34.0;
                     }
                 }
-                Self::draw_ipad_divider(r, cx, cw, ry);
+                debug_assert!((ry - (cy + card1_h)).abs() < 0.01);
+            }
+            y += sec1_h;
+        }
+
+        // Card 6B: 桌面悬浮歌词 (基础开关、位置、字号与切换动画)
+        {
+            let card2_h = 54.0 * 3.0 + 48.0 * 2.0 + 56.0;
+            let sec2_h = 27.0 + card2_h + 14.0;
+            if y + sec2_h >= -60.0 && y <= view_h + 60.0 {
+                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "桌面悬浮歌词");
+                let card = RectF::new(cx, cy, cw, card2_h);
+                Self::draw_ipad_card_box(r, card, false);
+                let mut ry = cy;
 
                 // Desktop Lyrics Overlay: Enable toggle
                 self.draw_ipad_toggle_row(
@@ -5573,8 +5821,65 @@ impl AppUi {
                 );
                 ry += 48.0;
 
-                // Desktop Lyrics Overlay: Progressive Disclosure (`桌面歌词样式与特效`)
+                // Desktop Lyrics Line-Change Transition Animation (`滑动淡入` / `柔和淡化` / `关闭`)
                 Self::draw_ipad_divider(r, cx, cw, ry);
+                r.draw_text(
+                    "歌词切换过渡动画",
+                    RectF::new(cx + 18.0, ry, 168.0, 56.0),
+                    14.2,
+                    400,
+                    Theme::text_primary(),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                let tr_seg_w = (cw - 204.0).clamp(210.0, 310.0);
+                let cur_tr = self.settings.desktop_lyrics_line_transition;
+                self.draw_ipad_segmented(
+                    r,
+                    RectF::new(cx + cw - 18.0 - tr_seg_w, ry + 11.0, tr_seg_w, 34.0),
+                    [
+                        (
+                            crate::desktop_lyrics::DesktopLyricsLineTransition::SlideFade.label(),
+                            cur_tr == crate::desktop_lyrics::DesktopLyricsLineTransition::SlideFade,
+                            UiAction::SetDesktopLyricsLineTransition(
+                                crate::desktop_lyrics::DesktopLyricsLineTransition::SlideFade,
+                            ),
+                        ),
+                        (
+                            crate::desktop_lyrics::DesktopLyricsLineTransition::Crossfade.label(),
+                            cur_tr == crate::desktop_lyrics::DesktopLyricsLineTransition::Crossfade,
+                            UiAction::SetDesktopLyricsLineTransition(
+                                crate::desktop_lyrics::DesktopLyricsLineTransition::Crossfade,
+                            ),
+                        ),
+                        (
+                            crate::desktop_lyrics::DesktopLyricsLineTransition::Off.label(),
+                            cur_tr == crate::desktop_lyrics::DesktopLyricsLineTransition::Off,
+                            UiAction::SetDesktopLyricsLineTransition(
+                                crate::desktop_lyrics::DesktopLyricsLineTransition::Off,
+                            ),
+                        ),
+                    ],
+                    11.8,
+                    false,
+                );
+                ry += 56.0;
+                debug_assert!((ry - (cy + card2_h)).abs() < 0.01);
+            }
+            y += sec2_h;
+        }
+
+        // Card 6C: 桌面歌词外观与特效
+        {
+            let card3_h = 48.0 + dl_style_expanded_h;
+            let sec3_h = 27.0 + card3_h + 14.0;
+            if y + sec3_h >= -60.0 && y <= view_h + 60.0 {
+                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "桌面歌词外观与特效");
+                let card = RectF::new(cx, cy, cw, card3_h);
+                Self::draw_ipad_card_box(r, card, false);
+                let mut ry = cy;
+
                 let dl_mode_zh = if self.settings.desktop_lyrics_single_line {
                     "单行紧凑"
                 } else {
@@ -5901,22 +6206,24 @@ impl AppUi {
                     );
                 }
 
-                // Row 1: Immersive mode toggle (always visible)
-                Self::draw_ipad_divider(r, cx, cw, ry);
-                self.draw_ipad_toggle_row(
-                    r,
-                    RectF::new(cx, ry, cw, 48.0),
-                    SettingsToggleId::LyricsImmersive,
-                    "歌词页沉浸模式",
-                    "",
-                    self.settings.lyrics_immersive_mode,
-                    UiAction::ToggleLyricsImmersiveMode,
-                );
-                ry += 48.0;
+                debug_assert!((ry - (cy + card3_h)).abs() < 0.01);
+            }
+            y += sec3_h;
+        }
+
+        // Card 6D: 歌词页音质标识
+        {
+            let card4_h = 48.0 * 9.0;
+            let sec4_h = 27.0 + card4_h + 14.0;
+            if y + sec4_h >= -60.0 && y <= view_h + 60.0 {
+                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "歌词页音质标识");
+                let card = RectF::new(cx, cy, cw, card4_h);
+                Self::draw_ipad_card_box(r, card, false);
+                let mut ry = cy;
+
                 // Audio Quality Badge section (unified normal & narrow lyrics display)
                 {
                     let qcfg = self.settings.lyrics_audio_quality_badge;
-                    Self::draw_ipad_divider(r, cx, cw, ry);
                     self.draw_ipad_toggle_row(
                         r,
                         RectF::new(cx, ry, cw, 48.0),
@@ -6026,7 +6333,9 @@ impl AppUi {
                                 Theme::control_border()
                             };
                             r.fill_rounded_rect(pr, 9.0, bg);
-                            r.stroke_rounded_rect(pr, 9.0, border, 1.0);
+                            if selected || !is_light {
+                                r.stroke_rounded_rect(pr, 9.0, border, 1.0);
+                            }
                             let icon_col = if selected {
                                 if is_light {
                                     q_accent
@@ -6195,7 +6504,9 @@ impl AppUi {
                             Theme::control_border()
                         };
                         r.fill_rounded_rect(pr, 9.0, bg);
-                        r.stroke_rounded_rect(pr, 9.0, border, 1.0);
+                        if selected || !is_light {
+                            r.stroke_rounded_rect(pr, 9.0, border, 1.0);
+                        }
                         let sw_col = fcol.swatch_color();
                         r.fill_circle(pr.x + 10.0, pr.center_y(), 4.2, sw_col);
                         r.stroke_circle(
@@ -6227,8 +6538,35 @@ impl AppUi {
                     }
                     ry += 48.0;
                 }
+                debug_assert!((ry - (cy + card4_h)).abs() < 0.01);
+            }
+            y += sec4_h;
+        }
 
-                // Row 2: Auto-detect lyrics emphasis toggle (always visible)
+        // Card 6E: 歌词排版、强调与动效
+        {
+            let card5_h = 48.0 * 4.0 + 56.0 + 48.0 * 2.0 + typo_expanded_h + motion_expanded_h;
+            let foot_h = 44.0f32;
+            let sec5_h = 27.0 + card5_h + 6.0 + foot_h + 14.0;
+            if y + sec5_h >= -60.0 && y <= view_h + 60.0 {
+                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "歌词排版、强调与动效");
+                let card = RectF::new(cx, cy, cw, card5_h);
+                Self::draw_ipad_card_box(r, card, false);
+                let mut ry = cy;
+
+                // Row 1: Immersive mode toggle
+                self.draw_ipad_toggle_row(
+                    r,
+                    RectF::new(cx, ry, cw, 48.0),
+                    SettingsToggleId::LyricsImmersive,
+                    "歌词页沉浸模式",
+                    "",
+                    self.settings.lyrics_immersive_mode,
+                    UiAction::ToggleLyricsImmersiveMode,
+                );
+                ry += 48.0;
+
+                // Row 2: Auto-detect lyrics emphasis toggle
                 Self::draw_ipad_divider(r, cx, cw, ry);
                 self.draw_ipad_toggle_row(
                     r,
@@ -6945,18 +7283,18 @@ impl AppUi {
                     );
                     ry += 52.0;
                 }
-                debug_assert!((ry - (cy + card_h)).abs() < 0.01);
+                debug_assert!((ry - (cy + card5_h)).abs() < 0.01);
 
                 Self::draw_ipad_section_footer(
                     r,
                     cx,
-                    cy + card_h,
+                    cy + card5_h,
                     cw,
                     "沉浸模式隐藏歌词页四角控件并在鼠标靠近时自动渐显；旧显卡或核显卡顿时可将背景渲染管线切为「经典轻量」即时降载。",
                     foot_h,
                 );
             }
-            y += sec_h;
+            y += sec5_h;
         }
         y
     }
@@ -7667,7 +8005,9 @@ impl AppUi {
                 12.0,
                 if hov { Theme::control_fill_hover() } else { Theme::control_fill() },
             );
-            r.stroke_rounded_rect(rst_r, 12.0, Theme::control_border(), 1.0);
+            if !is_light {
+                r.stroke_rounded_rect(rst_r, 12.0, Theme::control_border(), 1.0);
+            }
             r.draw_text(
                 "重置",
                 rst_r,
@@ -7699,16 +8039,18 @@ impl AppUi {
                 Theme::control_fill()
             },
         );
-        r.stroke_rounded_rect(
-            rgb_r,
-            12.0,
-            if rgb_expanded {
-                Theme::accent().with_alpha(0.45)
-            } else {
-                Theme::control_border()
-            },
-            1.0,
-        );
+        if rgb_expanded || !is_light {
+            r.stroke_rounded_rect(
+                rgb_r,
+                12.0,
+                if rgb_expanded {
+                    Theme::accent().with_alpha(0.45)
+                } else {
+                    Theme::control_border()
+                },
+                1.0,
+            );
+        }
         r.draw_text(
             if rgb_expanded { "RGB ▴" } else { "RGB ▾" },
             rgb_r,
@@ -7733,7 +8075,9 @@ impl AppUi {
         let pill_w = if is_auto_glass { 64.0f32 } else { 94.0f32 };
         let pill_r = RectF::new(right_x - pill_w, py + 8.0, pill_w, 24.0);
         r.fill_rounded_rect(pill_r, 12.0, Theme::control_fill());
-        r.stroke_rounded_rect(pill_r, 12.0, Theme::control_border(), 1.0);
+        if !is_light {
+            r.stroke_rounded_rect(pill_r, 12.0, Theme::control_border(), 1.0);
+        }
         if is_auto_glass {
             r.draw_text(
                 "自动",

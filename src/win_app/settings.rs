@@ -370,9 +370,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        WM_SIZE => {
-            win_compat::apply_dwm_window_attributes_compat(hwnd, Theme::is_light(), true);
-        }
+        WM_SIZE => {}
         WM_CLOSE => {
             hide(hwnd);
             return LRESULT(0);
@@ -433,7 +431,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 prefs.surface.draw_ex(ui, r, IsZoomed(hwnd).as_bool());
                 if prefs.surface.animating {
-                    Some(8)
+                    Some(16)
                 } else if ui.banner_text.as_ref().is_some_and(|(_, _, time)| {
                     time.elapsed().as_millis() < ui.banner_duration_ms as u128
                 }) || ui.settings_nav.active_subpage
@@ -476,10 +474,30 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 ..Default::default()
             };
             let _ = TrackMouseEvent(&mut tracking);
-            access(|win, ui| win.surface.motion(ui, x, y));
+            let need_paint = access(|win, ui| {
+                let was_int = win.surface.last_hover_interactive;
+                let was_link = win.surface.last_hover_link_idx;
+                let was_hit = win.surface.last_hover_hit_idx;
+                let dragging = win.surface.animating;
+                win.surface.motion(ui, x, y);
+                let (now_int, now_link, now_hit) = win.surface.hover_probe(x, y);
+                win.surface.last_hover_interactive = now_int;
+                win.surface.last_hover_link_idx = now_link;
+                win.surface.last_hover_hit_idx = now_hit;
+                dragging || now_int != was_int || now_link != was_link || now_hit != was_hit
+            })
+            .unwrap_or(false);
+            if !need_paint {
+                return LRESULT(0);
+            }
         }
         WM_MOUSELEAVE_MSG => {
-            access(|win, ui| win.surface.motion(ui, -1000., -1000.));
+            access(|win, ui| {
+                win.surface.motion(ui, -1000., -1000.);
+                win.surface.last_hover_interactive = false;
+                win.surface.last_hover_link_idx = None;
+                win.surface.last_hover_hit_idx = None;
+            });
         }
         WM_LBUTTONDOWN => {
             let _ = SetCapture(hwnd);

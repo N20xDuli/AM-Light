@@ -119,7 +119,7 @@ unsafe fn execute_worker_start_tracks_inner(
         .as_ref()
         .map(|s| s.cmds.start_or_queue_playback)
         .unwrap_or(
-            crate::amp_compat::PlaybackCommandTable::MODERN_11792_PLUS
+            crate::amp_compat::PlaybackCommandTable::MODERN_11795_PLUS
                 .start_or_queue_playback,
         );
     let chosen_mode = if track_uses_store_catalog_id(chosen) {

@@ -147,25 +147,22 @@ impl AppUi {
         } else {
             RectF::new(pop.right() - 28.0, pop.bottom() + 18.0, 32.0, 32.0)
         };
-        let morph = compute_popover_morph(pop, anchor, 18.0, open_t, is_closing, false);
-        r.draw_liquid_glass_ex(
-            morph.rect,
-            morph.radius,
-            20.0,
-            Theme::glass_regular_fill(),
-            Theme::glass_rim_light(),
-            morph.glass_alpha,
-            morph.shadow_scale,
-            morph.blur_boost,
+        let pose = compute_liquid_glass_more_pose(pop, anchor, 26.0, open_t, is_closing);
+        r.draw_liquid_glass_more_popover(
+            pose.rect,
+            pose.radius,
+            pose.alpha,
+            pose.shadow_scale,
+            pose.blur_boost,
             self.glass_off(),
         );
-        if morph.content_alpha <= 0.015 {
+        if pose.alpha <= 0.015 {
             if is_closing {
                 self.hit_regions.truncate(hit_mark);
             }
             return;
         }
-        let morph_guard = self.begin_popover_morph_content(r, pop, &morph);
+        let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
         let playing_be = self.effective_playing_backend();
         let queue_hdr = if self.hybrid_queue_active {
             format!("待播清单（混合队列 · {}）", q.len())
@@ -363,12 +360,16 @@ impl AppUi {
             .min((area.w - 28.0).max(200.0));
         let sleep_sec_h = 102.0;
         let extra_row_h = 38.0;
-        let pop_h = 148.0
-            + exclusive_sec_h
-            + desktop_lyrics_sec_h
+        let extra_sec_h = if extra_rows > 0 {
+            (extra_rows as f32) * extra_row_h + 10.0
+        } else {
+            0.0
+        };
+        let pop_h = 128.0
             + sleep_sec_h
-            + (extra_rows as f32) * extra_row_h
-            + if extra_rows > 0 { 10.0 } else { 0.0 };
+            + extra_sec_h
+            + exclusive_sec_h
+            + desktop_lyrics_sec_h;
         let computed_pop = RectF::new(
             (area.center_x() + Theme::MINI_PLAYER_MAX_WIDTH * 0.5 - pop_w - 40.0)
                 .min(area.right() - pop_w - 24.0),
@@ -424,19 +425,24 @@ impl AppUi {
             Color::rgba(255, 255, 255, 0.08)
         };
 
-        let vol = self
-            .smtc
-            .volume
-            .unwrap_or(self.settings.playback_volume)
-            .clamp(0.0, 1.0) as f32;
+        // Order bottom-to-top: Volume -> Desktop Lyrics -> WASAPI Exclusive -> Artist/Album/Library -> Sleep Timer (-> Settings at top).
+        let mut iy = pop.y + 10.0;
+
+        // Top Settings shortcut
+        let set_btn = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, 38.0);
+        let set_hov = set_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let set_hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "settings"), set_hov);
+        if set_hov_t > 0.005 {
+            r.fill_rounded_rect(set_btn, set_btn.h * 0.5, lgd_hover_pill(set_hov_t));
+        }
         r.draw_icon(
-            SfIcon::Speaker,
-            RectF::new(pop.x + 18.0, pop.y + 18.0, 15.0, 15.0),
-            Theme::text_secondary(),
+            SfIcon::Gear,
+            RectF::new(set_btn.x + 14.0, set_btn.center_y() - 8.5, 17.0, 17.0),
+            Theme::text_primary().with_alpha(0.88),
         );
         r.draw_text(
-            &format!("播放音量  {:.0}%", vol * 100.0),
-            RectF::new(pop.x + 40.0, pop.y + 15.0, pop.w - 58.0, 20.0),
+            "音频与可视化设置...",
+            RectF::new(set_btn.x + 38.0, set_btn.y, set_btn.w - 50.0, set_btn.h),
             13.2,
             600,
             Theme::text_primary(),
@@ -444,164 +450,13 @@ impl AppUi {
             true,
             false,
         );
-
-        let vbar = RectF::new(pop.x + 18.0, pop.y + 46.0, pop.w - 36.0, 6.0);
-        r.fill_rounded_rect(vbar, 3.0, Theme::ink(0.16));
-        r.fill_rounded_rect(
-            RectF::new(vbar.x, vbar.y, (vbar.w * vol).max(6.0), vbar.h),
-            3.0,
-            Theme::text_primary(),
-        );
         self.hit_regions.push(HitRegion {
-            rect: RectF::new(vbar.x, pop.y + 36.0, vbar.w, 26.0),
-            action: UiAction::ScrubPopoverVolume(vbar),
+            rect: set_btn,
+            action: UiAction::Navigate(PageRoute::Settings),
         });
+        iy += 48.0;
 
-        // Optional WASAPI Exclusive (SRC Bypass) toggle for Apple Music Native
-        let mut iy = pop.y + 68.0;
-        if show_am_exclusive {
-            r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
-            let ex_row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, 44.0);
-            let ex_hov = ex_row.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let ex_hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "exclusive"), ex_hov);
-            if ex_hov_t > 0.005 {
-                r.fill_rounded_rect(ex_row, ex_row.h * 0.5, lgd_hover_pill(ex_hov_t));
-            }
-            let (ex_sub, ex_sub_col) = self.am_exclusive_status_summary();
-            r.draw_icon(
-                SfIcon::Speaker,
-                RectF::new(ex_row.x + 12.0, ex_row.center_y() - 8.0, 16.0, 16.0),
-                Theme::text_secondary(),
-            );
-            r.draw_text(
-                "WASAPI 独占输出",
-                RectF::new(ex_row.x + 36.0, ex_row.y + 4.0, ex_row.w - 84.0, 18.0),
-                12.8,
-                600,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            r.draw_text(
-                &ex_sub,
-                RectF::new(ex_row.x + 36.0, ex_row.y + 23.0, ex_row.w - 84.0, 16.0),
-                10.8,
-                if self.settings.am_exclusive_enabled { 500 } else { 400 },
-                ex_sub_col,
-                TextAlign::Left,
-                true,
-                false,
-            );
-            let ex_on = self.settings.am_exclusive_enabled;
-            let sw = RectF::new(ex_row.right() - 44.0, ex_row.center_y() - 9.5, 34.0, 19.0);
-            r.fill_rounded_rect(
-                sw,
-                9.5,
-                if ex_on {
-                    Theme::signal_green().with_alpha(0.92)
-                } else {
-                    Theme::ink(0.18)
-                },
-            );
-            let knob_x = if ex_on { sw.right() - 9.5 } else { sw.x + 9.5 };
-            r.fill_circle(knob_x, sw.center_y(), 7.0, Color::rgb(255, 255, 255));
-            self.hit_regions.push(HitRegion {
-                rect: ex_row,
-                action: UiAction::ToggleAmExclusiveMode,
-            });
-            iy += exclusive_sec_h;
-        }
-
-        // Desktop Lyrics Overlay toggle + quick Unlock pill when locked
-        {
-            r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
-            let dl_on = self.settings.desktop_lyrics_enabled;
-            let dl_locked = self.settings.desktop_lyrics_locked;
-            let show_unlock = dl_on && dl_locked;
-            let dl_row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, 44.0);
-            let sw = RectF::new(dl_row.right() - 44.0, dl_row.center_y() - 9.5, 34.0, 19.0);
-            let unlock_r = RectF::new(sw.x - 50.0, dl_row.center_y() - 11.0, 44.0, 22.0);
-            let unlock_hov = show_unlock && unlock_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let dl_hov = dl_row.contains(self.mouse_pos.0, self.mouse_pos.1) && !unlock_hov;
-            let dl_hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "desktop_lyrics"), dl_hov);
-            if dl_hov_t > 0.005 {
-                r.fill_rounded_rect(dl_row, dl_row.h * 0.5, lgd_hover_pill(dl_hov_t));
-            }
-            r.draw_icon(
-                SfIcon::LyricsBubble,
-                RectF::new(dl_row.x + 12.0, dl_row.center_y() - 8.0, 16.0, 16.0),
-                Theme::text_secondary(),
-            );
-            let right_reserve = if show_unlock { 132.0 } else { 84.0 };
-            r.draw_text(
-                "桌面悬浮歌词",
-                RectF::new(dl_row.x + 36.0, dl_row.y + 4.0, dl_row.w - right_reserve, 18.0),
-                12.8,
-                600,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            let (dl_sub, dl_sub_col) = if show_unlock {
-                ("已锁定（鼠标穿透）", Color::rgb(255, 159, 10))
-            } else if dl_on {
-                ("独立悬浮歌词窗", Theme::signal_green())
-            } else {
-                ("未开启", Theme::text_muted())
-            };
-            r.draw_text(
-                dl_sub,
-                RectF::new(dl_row.x + 36.0, dl_row.y + 23.0, dl_row.w - right_reserve, 16.0),
-                10.8,
-                if dl_on { 500 } else { 400 },
-                dl_sub_col,
-                TextAlign::Left,
-                true,
-                false,
-            );
-            r.fill_rounded_rect(
-                sw,
-                9.5,
-                if dl_on {
-                    Theme::signal_green().with_alpha(0.92)
-                } else {
-                    Theme::ink(0.18)
-                },
-            );
-            let knob_x = if dl_on { sw.right() - 9.5 } else { sw.x + 9.5 };
-            r.fill_circle(knob_x, sw.center_y(), 7.0, Color::rgb(255, 255, 255));
-            self.hit_regions.push(HitRegion {
-                rect: dl_row,
-                action: UiAction::ToggleDesktopLyrics,
-            });
-            if show_unlock {
-                r.fill_rounded_rect(
-                    unlock_r,
-                    11.0,
-                    Color::rgba(255, 159, 10, if unlock_hov { 0.34 } else { 0.22 }),
-                );
-                r.stroke_rounded_rect(unlock_r, 11.0, Color::rgba(255, 159, 10, 0.55), 1.0);
-                r.draw_text(
-                    "解锁",
-                    unlock_r,
-                    11.0,
-                    600,
-                    Theme::text_primary(),
-                    TextAlign::Center,
-                    true,
-                    false,
-                );
-                self.hit_regions.push(HitRegion {
-                    rect: unlock_r,
-                    action: UiAction::SetDesktopLyricsLocked(false),
-                });
-            }
-            iy += desktop_lyrics_sec_h;
-        }
-
-        // Sleep Timer (`定时关闭`)
+        // 5 (top): Sleep Timer (`定时关闭`)
         r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
         let sleep_status = match self.sleep_timer {
             SleepTimerMode::Off => "未开启".to_string(),
@@ -718,8 +573,11 @@ impl AppUi {
             });
         }
         iy += sleep_sec_h;
+
+        // 4: Artist / Album / Library
         if extra_rows > 0 {
             r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
+            iy += 4.0;
             let mut items: Vec<(SfIcon, String, UiAction, bool)> = Vec::new();
             if parsed_artists.len() == 1 {
                 let a = parsed_artists[0].clone();
@@ -804,24 +662,166 @@ impl AppUi {
                 self.hit_regions.push(HitRegion { rect: row, action: act });
                 iy += extra_row_h;
             }
+            iy += 6.0;
         }
 
-        let set_div_y = pop.bottom() - 54.0;
-        r.draw_line(pop.x + 20.0, set_div_y, pop.right() - 20.0, set_div_y, lgd_div_col, 1.0);
-        let set_btn = RectF::new(pop.x + 12.0, pop.bottom() - 48.0, pop.w - 24.0, 38.0);
-        let set_hov = set_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let set_hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "settings"), set_hov);
-        if set_hov_t > 0.005 {
-            r.fill_rounded_rect(set_btn, set_btn.h * 0.5, lgd_hover_pill(set_hov_t));
+        // 3: Optional WASAPI Exclusive (SRC Bypass) toggle
+        if show_am_exclusive {
+            r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
+            let ex_row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, 44.0);
+            let ex_hov = ex_row.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let ex_hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "exclusive"), ex_hov);
+            if ex_hov_t > 0.005 {
+                r.fill_rounded_rect(ex_row, ex_row.h * 0.5, lgd_hover_pill(ex_hov_t));
+            }
+            let (ex_sub, ex_sub_col) = self.am_exclusive_status_summary();
+            r.draw_icon(
+                SfIcon::Speaker,
+                RectF::new(ex_row.x + 12.0, ex_row.center_y() - 8.0, 16.0, 16.0),
+                Theme::text_secondary(),
+            );
+            r.draw_text(
+                "WASAPI 独占输出",
+                RectF::new(ex_row.x + 36.0, ex_row.y + 4.0, ex_row.w - 84.0, 18.0),
+                12.8,
+                600,
+                Theme::text_primary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_text(
+                &ex_sub,
+                RectF::new(ex_row.x + 36.0, ex_row.y + 23.0, ex_row.w - 84.0, 16.0),
+                10.8,
+                if self.settings.am_exclusive_enabled { 500 } else { 400 },
+                ex_sub_col,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            let ex_on = self.settings.am_exclusive_enabled;
+            let sw = RectF::new(ex_row.right() - 44.0, ex_row.center_y() - 9.5, 34.0, 19.0);
+            r.fill_rounded_rect(
+                sw,
+                9.5,
+                if ex_on {
+                    Theme::signal_green().with_alpha(0.92)
+                } else {
+                    Theme::ink(0.18)
+                },
+            );
+            let knob_x = if ex_on { sw.right() - 9.5 } else { sw.x + 9.5 };
+            r.fill_circle(knob_x, sw.center_y(), 7.0, Color::rgb(255, 255, 255));
+            self.hit_regions.push(HitRegion {
+                rect: ex_row,
+                action: UiAction::ToggleAmExclusiveMode,
+            });
+            iy += exclusive_sec_h;
         }
+
+        // 2: Desktop Lyrics Overlay toggle + quick Unlock pill when locked
+        {
+            r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
+            let dl_on = self.settings.desktop_lyrics_enabled;
+            let dl_locked = self.settings.desktop_lyrics_locked;
+            let show_unlock = dl_on && dl_locked;
+            let dl_row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, 44.0);
+            let sw = RectF::new(dl_row.right() - 44.0, dl_row.center_y() - 9.5, 34.0, 19.0);
+            let unlock_r = RectF::new(sw.x - 50.0, dl_row.center_y() - 11.0, 44.0, 22.0);
+            let unlock_hov = show_unlock && unlock_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let dl_hov = dl_row.contains(self.mouse_pos.0, self.mouse_pos.1) && !unlock_hov;
+            let dl_hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "desktop_lyrics"), dl_hov);
+            if dl_hov_t > 0.005 {
+                r.fill_rounded_rect(dl_row, dl_row.h * 0.5, lgd_hover_pill(dl_hov_t));
+            }
+            r.draw_icon(
+                SfIcon::LyricsBubble,
+                RectF::new(dl_row.x + 12.0, dl_row.center_y() - 8.0, 16.0, 16.0),
+                Theme::text_secondary(),
+            );
+            let right_reserve = if show_unlock { 132.0 } else { 84.0 };
+            r.draw_text(
+                "桌面悬浮歌词",
+                RectF::new(dl_row.x + 36.0, dl_row.y + 4.0, dl_row.w - right_reserve, 18.0),
+                12.8,
+                600,
+                Theme::text_primary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            let (dl_sub, dl_sub_col) = if show_unlock {
+                ("已锁定（鼠标穿透）", Color::rgb(255, 159, 10))
+            } else if dl_on {
+                ("独立悬浮歌词窗", Theme::signal_green())
+            } else {
+                ("未开启", Theme::text_muted())
+            };
+            r.draw_text(
+                dl_sub,
+                RectF::new(dl_row.x + 36.0, dl_row.y + 23.0, dl_row.w - right_reserve, 16.0),
+                10.8,
+                if dl_on { 500 } else { 400 },
+                dl_sub_col,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.fill_rounded_rect(
+                sw,
+                9.5,
+                if dl_on {
+                    Theme::signal_green().with_alpha(0.92)
+                } else {
+                    Theme::ink(0.18)
+                },
+            );
+            let knob_x = if dl_on { sw.right() - 9.5 } else { sw.x + 9.5 };
+            r.fill_circle(knob_x, sw.center_y(), 7.0, Color::rgb(255, 255, 255));
+            self.hit_regions.push(HitRegion {
+                rect: dl_row,
+                action: UiAction::ToggleDesktopLyrics,
+            });
+            if show_unlock {
+                r.fill_rounded_rect(
+                    unlock_r,
+                    11.0,
+                    Color::rgba(255, 159, 10, if unlock_hov { 0.34 } else { 0.22 }),
+                );
+                r.draw_text(
+                    "解锁",
+                    unlock_r,
+                    11.0,
+                    600,
+                    Theme::text_primary(),
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: unlock_r,
+                    action: UiAction::SetDesktopLyricsLocked(false),
+                });
+            }
+            iy += desktop_lyrics_sec_h;
+        }
+
+        // 1 (bottom-most): Volume Header & Slider
+        r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
+        let vol = self
+            .smtc
+            .volume
+            .unwrap_or(self.settings.playback_volume)
+            .clamp(0.0, 1.0) as f32;
         r.draw_icon(
-            SfIcon::Gear,
-            RectF::new(set_btn.x + 14.0, set_btn.center_y() - 8.5, 17.0, 17.0),
-            Theme::text_primary().with_alpha(0.88),
+            SfIcon::Speaker,
+            RectF::new(pop.x + 18.0, iy + 8.0, 15.0, 15.0),
+            Theme::text_secondary(),
         );
         r.draw_text(
-            "音频与可视化设置...",
-            RectF::new(set_btn.x + 38.0, set_btn.y, set_btn.w - 50.0, set_btn.h),
+            &format!("播放音量  {:.0}%", vol * 100.0),
+            RectF::new(pop.x + 40.0, iy + 5.0, pop.w - 58.0, 20.0),
             13.2,
             600,
             Theme::text_primary(),
@@ -829,9 +829,16 @@ impl AppUi {
             true,
             false,
         );
+        let vbar = RectF::new(pop.x + 18.0, iy + 36.0, pop.w - 36.0, 6.0);
+        r.fill_rounded_rect(vbar, 3.0, Theme::ink(0.16));
+        r.fill_rounded_rect(
+            RectF::new(vbar.x, vbar.y, (vbar.w * vol).max(6.0), vbar.h),
+            3.0,
+            Theme::text_primary(),
+        );
         self.hit_regions.push(HitRegion {
-            rect: set_btn,
-            action: UiAction::Navigate(PageRoute::Settings),
+            rect: RectF::new(vbar.x, iy + 26.0, vbar.w, 26.0),
+            action: UiAction::ScrubPopoverVolume(vbar),
         });
         Self::end_popover_morph_content(r, morph_guard);
         let sub_want = !is_closing
@@ -969,25 +976,22 @@ impl AppUi {
         } else {
             RectF::new(pop.right() - 44.0, morph_y - 16.0, 36.0, 32.0)
         };
-        let morph = compute_popover_morph(pop, eff_anchor, 18.0, open_t, is_closing, false);
-        r.draw_liquid_glass_ex(
-            morph.rect,
-            morph.radius,
-            20.0,
-            Theme::glass_regular_fill(),
-            Theme::glass_rim_light(),
-            morph.glass_alpha,
-            morph.shadow_scale,
-            morph.blur_boost,
+        let pose = compute_liquid_glass_more_pose(pop, eff_anchor, 24.0, open_t, is_closing);
+        r.draw_liquid_glass_more_popover(
+            pose.rect,
+            pose.radius,
+            pose.alpha,
+            pose.shadow_scale,
+            pose.blur_boost,
             self.glass_off(),
         );
-        if morph.content_alpha <= 0.015 {
+        if pose.alpha <= 0.015 {
             if is_closing {
                 self.hit_regions.truncate(hit_mark);
             }
             return;
         }
-        let morph_guard = self.begin_popover_morph_content(r, pop, &morph);
+        let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
 
         r.draw_text(
             "选择音频输出设备",
@@ -2411,60 +2415,29 @@ impl AppUi {
             });
         }
 
-        let morph_guard = if is_now_playing {
-            let pose = compute_liquid_glass_more_pose(menu_r, live_anchor, 28.0, open_t, is_closing);
-            r.draw_liquid_glass_more_popover(
-                pose.rect,
-                pose.radius,
-                pose.alpha,
-                pose.shadow_scale,
-                pose.blur_boost,
-                self.glass_off(),
-            );
-            if pose.alpha <= 0.015 {
-                if cm.from_lyrics {
-                    r.set_light_mode(prev_r_light);
-                }
-                if is_closing {
-                    self.hit_regions.truncate(hit_mark);
-                    self.closing_context_menu = Some(cm);
-                } else {
-                    self.context_menu = Some(cm);
-                }
-                return;
+        let popover_rad = if is_now_playing { 28.0 } else { 24.0 };
+        let pose = compute_liquid_glass_more_pose(menu_r, live_anchor, popover_rad, open_t, is_closing);
+        r.draw_liquid_glass_more_popover(
+            pose.rect,
+            pose.radius,
+            pose.alpha,
+            pose.shadow_scale,
+            pose.blur_boost,
+            self.glass_off(),
+        );
+        if pose.alpha <= 0.015 {
+            if cm.from_lyrics {
+                r.set_light_mode(prev_r_light);
             }
-            self.begin_liquid_glass_more_content(r, menu_r, &pose)
-        } else {
-            let morph = compute_popover_morph(menu_r, live_anchor, 16.0, open_t, is_closing, false);
-            let sub_fill = Theme::glass_regular_fill().lerp(
-                Theme::popover_surface(),
-                if Theme::is_light() { 0.15 } else { 0.45 },
-            );
-            r.draw_liquid_glass_ex(
-                morph.rect,
-                morph.radius,
-                20.0,
-                sub_fill,
-                Theme::glass_rim_light(),
-                morph.glass_alpha,
-                morph.shadow_scale,
-                morph.blur_boost,
-                self.glass_off(),
-            );
-            if morph.content_alpha <= 0.015 {
-                if cm.from_lyrics {
-                    r.set_light_mode(prev_r_light);
-                }
-                if is_closing {
-                    self.hit_regions.truncate(hit_mark);
-                    self.closing_context_menu = Some(cm);
-                } else {
-                    self.context_menu = Some(cm);
-                }
-                return;
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+                self.closing_context_menu = Some(cm);
+            } else {
+                self.context_menu = Some(cm);
             }
-            self.begin_popover_morph_content(r, menu_r, &morph)
-        };
+            return;
+        }
+        let morph_guard = self.begin_liquid_glass_more_content(r, menu_r, &pose);
         let clip_r = menu_r.inset(0.0, if is_now_playing { 8.0 } else { 4.0 });
         let clipped = cm.max_scroll_y > 0.5;
         let left_pad = if is_now_playing { 10.0 } else { 8.0 };
@@ -2894,14 +2867,18 @@ impl AppUi {
                         hov || submenu_open,
                     );
                     if hov_t > 0.005 {
-                        let cf = Theme::control_fill();
-                        r.fill_rounded_rect(rr, 9.0, cf.with_alpha(cf.a * hov_t));
+                        let pill_col = if Theme::is_light() {
+                            Color::rgba(0, 0, 0, 0.065 * hov_t)
+                        } else {
+                            Color::rgba(255, 255, 255, 0.095 * hov_t)
+                        };
+                        r.fill_rounded_rect(rr, rr.h * 0.5, pill_col);
                     }
-                    if submenu_open {
+                    if submenu_open && !Theme::is_light() {
                         r.stroke_rounded_rect(
                             rr.inset(0.5, 0.5),
-                            8.5,
-                            Theme::ink(if Theme::is_light() { 0.08 } else { 0.12 }),
+                            (rr.h - 1.0) * 0.5,
+                            Theme::ink(0.12),
                             1.0,
                         );
                     }
@@ -3247,19 +3224,19 @@ impl AppUi {
             parent_rect.x - 10.0
         };
         let morph_anchor = RectF::new(edge_x, anchor_row.y, 20.0, anchor_row.h.max(24.0));
-        let morph = compute_popover_morph(sub_r, morph_anchor, 22.0, open_t, is_closing, false);
+        let pose = compute_liquid_glass_more_pose(sub_r, morph_anchor, 24.0, open_t, is_closing);
         r.draw_liquid_glass_more_popover(
-            morph.rect,
-            morph.radius,
-            morph.glass_alpha,
-            morph.shadow_scale,
-            morph.blur_boost,
+            pose.rect,
+            pose.radius,
+            pose.alpha,
+            pose.shadow_scale,
+            pose.blur_boost,
             self.glass_off(),
         );
-        if morph.content_alpha <= 0.015 {
+        if pose.alpha <= 0.015 {
             return (sub_r, max_scroll_y);
         }
-        let morph_guard = self.begin_popover_morph_content(r, sub_r, &morph);
+        let morph_guard = self.begin_liquid_glass_more_content(r, sub_r, &pose);
         let clip_r = sub_r.inset(0.0, 6.0);
         if clipped {
             r.push_clip(clip_r);
@@ -3399,8 +3376,12 @@ impl AppUi {
                         hov,
                     );
                     if hov_t > 0.005 {
-                        let cf = Theme::control_fill();
-                        r.fill_rounded_rect(rr, 8.0, cf.with_alpha(cf.a * hov_t));
+                        let pill_col = if Theme::is_light() {
+                            Color::rgba(0, 0, 0, 0.065 * hov_t)
+                        } else {
+                            Color::rgba(255, 255, 255, 0.10 * hov_t)
+                        };
+                        r.fill_rounded_rect(rr, rr.h * 0.5, pill_col);
                     }
                     if *selected && has_selection_gutter {
                         r.fill_circle(

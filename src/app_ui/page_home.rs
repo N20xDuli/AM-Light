@@ -1843,7 +1843,7 @@ impl AppUi {
                     Theme::control_fill().lerp(Theme::control_fill_hover(), hov_t)
                 },
             );
-            if !sel {
+            if !sel && !Theme::is_light() {
                 r.stroke_rounded_rect(
                     pill,
                     15.0,

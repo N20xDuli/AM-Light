@@ -88,6 +88,10 @@ impl AppUi {
             }
             return;
         }
+        if self.show_settings_overlay && !self.settings_overlay_has_child_modal() {
+            self.settings_overlay_wheel(delta_notches);
+            return;
+        }
         if self.bili_video_stage.open {
             return;
         }
@@ -545,6 +549,9 @@ impl AppUi {
 
     pub fn on_char_input(&mut self, ch: char) -> bool {
         self.note_user_interaction();
+        if self.show_settings_overlay && !self.settings_window_view {
+            return self.settings_overlay_text(ch);
+        }
         if self.language_picker_focused() {
             self.language_picker_input(ch);
             return true;
@@ -742,6 +749,9 @@ impl AppUi {
 
     pub fn on_paste_text(&mut self, pasted: &str) -> bool {
         self.note_user_interaction();
+        if self.show_settings_overlay && !self.settings_window_view {
+            return self.settings_overlay_paste(pasted);
+        }
         if self.language_picker_focused() {
             self.settings_nav.lyrics_font_language_query = pasted.trim().chars()
                 .filter(|c| !c.is_control()).take(24).collect();
@@ -926,6 +936,14 @@ impl AppUi {
                 None
             };
         }
+        if self.show_settings_overlay
+            && !self.settings_window_view
+            && !self.settings_overlay_has_child_modal()
+        {
+            let changed = self.settings_overlay_mouse_move(x, y);
+            self.last_hovered_interactive = self.settings_overlay_is_interactive_at(x, y);
+            return changed || banner_hover_changed;
+        }
         if self.comments_modal.open {
             let hit_idx = if x >= 0.0 && y >= 0.0 {
                 self.hit_regions
@@ -1085,6 +1103,12 @@ impl AppUi {
             || self.comments_modal.open
         {
             return true;
+        }
+        if self.show_settings_overlay
+            && !self.settings_window_view
+            && !self.settings_overlay_has_child_modal()
+        {
+            return self.settings_overlay_mouse_down(x, y);
         }
 
         if self.show_lyrics_overlay {
@@ -1444,6 +1468,12 @@ impl AppUi {
                 }
             }
             return true;
+        }
+        if self.show_settings_overlay
+            && !self.settings_window_view
+            && !self.settings_overlay_has_child_modal()
+        {
+            return self.settings_overlay_mouse_up(x, y);
         }
 
         if self.bili_video_stage.open {
@@ -2057,6 +2087,9 @@ impl AppUi {
                 self.execute_action(UiAction::Comments(CommentsModalAction::Close));
             }
             return true;
+        }
+        if self.show_settings_overlay && !self.settings_window_view {
+            return self.settings_overlay_escape();
         }
         if self.show_queue_popover || self.show_more_popover {
             if self.show_more_popover && self.more_popover_artist_submenu_open {

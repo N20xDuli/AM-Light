@@ -19,9 +19,9 @@ use crate::bilibili_api;
 use crate::binaural_dsp::{self, BinauralConfig, BinauralStatus};
 use crate::custom_bg::{self, CustomBgConfig, CustomBgMediaKind, CustomBgMode};
 use crate::d2d_renderer::{
-    self, D2DRenderer, DirtyFramePlan, GlassBtnVariant, LyricsAuroraPipeline,
-    LyricsLatinLetterSpacing, SfIcon, TextAlign, UiSurfaceStyle, BACKDROP_DIRTY_ALL,
-    BACKDROP_DIRTY_BOTTOM, BACKDROP_DIRTY_TOP,
+    self, D2DRenderer, DerivedAlbumBackdrop, DirtyFramePlan, GlassBtnVariant,
+    LyricsAuroraPipeline, LyricsLatinLetterSpacing, SfIcon, TextAlign, UiSurfaceStyle,
+    BACKDROP_DIRTY_ALL, BACKDROP_DIRTY_BOTTOM, BACKDROP_DIRTY_TOP,
 };
 use crate::liquid_glass_gpu::{GlassUserTint, LiquidGlassStyle, LiquidGlassTuning};
 use crate::downloads::{self, DownloadsOverview};
@@ -208,6 +208,8 @@ mod lifecycle;
 mod messages;
 mod modals;
 mod navigation;
+pub mod cache_stats;
+pub use cache_stats::{CacheMemCounts, CacheOverviewSnapshot, PlatformCacheEntry};
 mod page_bili_video;
 mod page_custom_sources;
 mod page_detail;
@@ -440,6 +442,12 @@ pub struct AppUi {
     pub show_lyrics_overlay: bool,
     pub show_queue_popover: bool,
     pub show_more_popover: bool,
+    pub show_settings_overlay: bool,
+    pub settings_overlay_open_t: f32,
+    pub settings_overlay_rect: RectF,
+    pub(crate) settings_overlay_surface: Option<Box<SettingsSurface>>,
+    pub cache_overview: CacheOverviewSnapshot,
+    cache_scan_in_flight: bool,
 
     pub(in crate::app_ui) accent_rgb_expanded: bool,
     pub(in crate::app_ui) glass_tint_rgb_expanded: bool,

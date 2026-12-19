@@ -444,7 +444,6 @@ struct CommentsPalette {
     control_border_strong: Color,
     disabled_fill: Color,
     menu_fill: Color,
-    menu_border: Color,
     menu_hover: Color,
     avatar_fallback: Color,
     scrollbar: Color,
@@ -466,7 +465,6 @@ fn comments_palette(light: bool) -> CommentsPalette {
         control_border_strong: t.control_border_strong,
         disabled_fill: t.disabled_fill,
         menu_fill: t.menu_fill,
-        menu_border: t.menu_border,
         menu_hover: t.menu_hover,
         avatar_fallback: t.avatar_fallback,
         scrollbar: t.scrollbar,
@@ -754,13 +752,25 @@ impl AppUi {
 
         let pill = shift(lay.platform_pill);
         let pill_hov = pill.contains(mx, my);
-        r.fill_rounded_rect(pill, 10.0, if pill_hov { pal.menu_hover } else { pal.menu_fill.with_alpha(if light { 1.0 } else { 0.0 }) });
-        r.stroke_rounded_rect(
-            pill.inset(0.5, 0.5),
-            9.5,
-            if dropdown_open { pal.control_border_strong } else { pal.control_border },
-            if dropdown_open { 1.4 } else { 1.0 },
+        r.fill_rounded_rect(
+            pill,
+            10.0,
+            if pill_hov {
+                pal.menu_hover
+            } else if light {
+                Color::rgba(15, 23, 42, 0.055)
+            } else {
+                pal.menu_fill.with_alpha(0.0)
+            },
         );
+        if !light || dropdown_open {
+            r.stroke_rounded_rect(
+                pill.inset(0.5, 0.5),
+                9.5,
+                if dropdown_open { pal.control_border_strong } else { pal.control_border },
+                if dropdown_open { 1.4 } else { 1.0 },
+            );
+        }
         r.draw_text(
             self.comments_modal.platform.short_label(),
             RectF::new(pill.x + 14.0, pill.y, pill.w - 44.0, pill.h),
@@ -854,16 +864,7 @@ impl AppUi {
         platforms: &[CommentPlatform],
     ) {
         let (mx, my) = self.mouse_pos;
-        for (i, a) in [(10.0f32, 0.05f32), (4.0, 0.06)] {
-            let spread = menu.inset(-i * 0.5, -i * 0.5);
-            r.fill_rounded_rect(
-                RectF::new(spread.x, spread.y + i * 0.4, spread.w, spread.h),
-                12.0 + i * 0.5,
-                Color::rgba(0, 0, 0, if light { a } else { a * 3.0 }),
-            );
-        }
-        r.fill_rounded_rect(menu, 12.0, pal.menu_fill);
-        r.stroke_rounded_rect(menu.inset(0.5, 0.5), 11.5, pal.menu_border, 1.0);
+        r.draw_liquid_glass_more_popover(menu, 18.0, 1.0, 0.9, 0.0, self.glass_off());
         self.hit_regions.push(HitRegion {
             rect: menu,
             action: UiAction::SwallowClick,
@@ -876,7 +877,12 @@ impl AppUi {
                 COMMENTS_DROPDOWN_ROW_H,
             );
             if row.contains(mx, my) {
-                r.fill_rounded_rect(row, 8.0, pal.menu_hover);
+                let pill_col = if light {
+                    Color::rgba(0, 0, 0, 0.065)
+                } else {
+                    Color::rgba(255, 255, 255, 0.095)
+                };
+                r.fill_rounded_rect(row, row.h * 0.5, pill_col);
             }
             r.draw_text(
                 p.short_label(),

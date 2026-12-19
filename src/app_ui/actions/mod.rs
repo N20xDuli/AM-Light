@@ -178,12 +178,19 @@ impl AppUi {
                     self.cover_launch_anim = None;
                 }
                 if card_rect.w > 10.0 && card_rect.h > 10.0 {
+                    let prev_underlay_derived = self
+                        .album_bg_expand
+                        .as_ref()
+                        .filter(|a| !a.is_closing)
+                        .map(|a| a.derived);
                     let initial_palette = prev_underlay_palette.unwrap_or([
                         Color::rgb(44, 34, 54),
                         Color::rgb(64, 44, 78),
                         Color::rgb(30, 26, 40),
                         Color::rgb(82, 54, 96),
                     ]);
+                    let initial_derived = prev_underlay_derived
+                        .unwrap_or_else(|| DerivedAlbumBackdrop::from_palette(&initial_palette));
                     self.album_bg_expand = Some(AlbumBgExpandState {
                         target_id: id.clone(),
                         artwork_url,
@@ -191,8 +198,11 @@ impl AppUi {
                         origin_radius: card_radius,
                         origin_from_card: true,
                         palette: initial_palette,
+                        derived: initial_derived,
+                        derived_palette_tag: initial_palette,
                         palette_resolved: false,
                         underlay_palette: prev_underlay_palette,
+                        underlay_derived: prev_underlay_derived,
                         palette_transitioning: false,
                         is_closing: false,
                     });
@@ -4231,6 +4241,74 @@ impl AppUi {
                 }
                 self.sync_desktop_lyrics();
             }
+            UiAction::SetDesktopLyricsLineTransition(mode) => {
+                if self.settings.desktop_lyrics_line_transition != mode {
+                    self.settings.desktop_lyrics_line_transition = mode;
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                    }
+                    self.sync_desktop_lyrics();
+                }
+            }
+            UiAction::ToggleLiquidGlassShadow => {
+                self.settings.liquid_glass_shadow_enabled =
+                    !self.settings.liquid_glass_shadow_enabled;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleSidebarButtonsRecessed => {
+                self.settings.sidebar_buttons_recessed = !self.settings.sidebar_buttons_recessed;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleSearchBarGlass => {
+                self.settings.search_bar_glass_enabled = !self.settings.search_bar_glass_enabled;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleSearchBarRecessed => {
+                self.settings.search_bar_recessed = !self.settings.search_bar_recessed;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::RefreshCacheStats => {
+                self.request_cache_stats_refresh(true);
+            }
+            UiAction::ClearPlatformCache(category_id) => {
+                if category_id == "shaders_mem" || category_id == "all" {
+                    self.clear_page_mem_cache();
+                }
+                let mem = self.collect_cache_mem_counts();
+                let tx = self.tx.clone();
+                let wake = self.wake_hwnd;
+                self.cache_overview.scanning = true;
+                self.rt.spawn(async move {
+                    let (freed_bytes, snapshot) = tokio::task::spawn_blocking(move || {
+                        let freed = cache_stats::clear_platform_cache_blocking(category_id);
+                        let snap = cache_stats::scan_all_platform_caches_blocking(mem);
+                        (freed, snap)
+                    })
+                    .await
+                    .unwrap_or_else(|_| (0, CacheOverviewSnapshot::default()));
+                    let _ = tx.send(AsyncMsg::PlatformCacheCleared {
+                        category_id,
+                        freed_bytes,
+                        snapshot,
+                    });
+                    Self::post_ui_wake(wake);
+                });
+            }
+            UiAction::CloseSettingsOverlay => {
+                self.close_settings_overlay();
+            }
             UiAction::SetAppLanguage(lang) => {
                 self.settings.language = lang;
                 i18n::set_active_language(lang);
@@ -5220,6 +5298,7 @@ impl AppUi {
             UiAction::ToggleReduceMotion => {
                 self.settings.reduce_motion = !self.settings.reduce_motion;
                 self.save_settings();
+                self.sync_desktop_lyrics();
             }
             UiAction::ToggleReduceTransparency => {
                 let next = if self.surface_style() == UiSurfaceStyle::Solid {

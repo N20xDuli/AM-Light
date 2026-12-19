@@ -116,8 +116,67 @@ use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetS
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows_numerics::{Matrix3x2, Vector2};
 
-/// Exact cache key for the baked frosted-sidebar right-content reflection bitmap so changes to
-/// surface style, opacity, tint, or frosted resolution never serve a stale cached composite.
+/// Pre-derived velvet/pastel album backdrop colors interpolated directly across playlist switches
+/// so raw RGB lerping never hits discrete HSL argmax / saturation-cliff jumps mid-transition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DerivedAlbumBackdrop {
+    pub velvet_top: Color,
+    pub velvet_bot: Color,
+    pub lum_glow: Color,
+    pub sidebar_tint: Color,
+    pub pal1: Color,
+    pub pal2: Color,
+    pub pal0: Color,
+}
+
+impl DerivedAlbumBackdrop {
+    pub fn from_palette(palette: &[Color; 4]) -> Self {
+        let (velvet_top, velvet_bot, lum_glow, sidebar_tint) =
+            D2DRenderer::derive_album_backdrop_colors(palette);
+        Self {
+            velvet_top,
+            velvet_bot,
+            lum_glow,
+            sidebar_tint,
+            pal0: palette[0],
+            pal1: palette[1],
+            pal2: palette[2],
+        }
+    }
+
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let k = t.clamp(0.0, 1.0);
+        Self {
+            velvet_top: self.velvet_top.lerp(other.velvet_top, k),
+            velvet_bot: self.velvet_bot.lerp(other.velvet_bot, k),
+            lum_glow: self.lum_glow.lerp(other.lum_glow, k),
+            sidebar_tint: self.sidebar_tint.lerp(other.sidebar_tint, k),
+            pal0: self.pal0.lerp(other.pal0, k),
+            pal1: self.pal1.lerp(other.pal1, k),
+            pal2: self.pal2.lerp(other.pal2, k),
+        }
+    }
+
+    pub fn max_delta(self, other: Self) -> f32 {
+        let ch = |a: Color, b: Color| {
+            (a.r - b.r)
+                .abs()
+                .max((a.g - b.g).abs())
+                .max((a.b - b.b).abs())
+        };
+        ch(self.velvet_top, other.velvet_top)
+            .max(ch(self.velvet_bot, other.velvet_bot))
+            .max(ch(self.lum_glow, other.lum_glow))
+            .max(ch(self.sidebar_tint, other.sidebar_tint))
+            .max(ch(self.pal0, other.pal0))
+            .max(ch(self.pal1, other.pal1))
+            .max(ch(self.pal2, other.pal2))
+    }
+}
+
+/// Exact cache key for the baked frosted-sidebar right-content reflection bitmap.
+/// Tint/opacity/glaze are applied dynamically in the cheap HLSL composite pass, so tint
+/// transitions during playlist switches reuse the blurred bitmap without GPU blur stalls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SidebarReflectBakedKey {
     fp: u64,
@@ -129,10 +188,6 @@ struct SidebarReflectBakedKey {
     down_h: u32,
     is_light: bool,
     render_tier: u8,
-    surface_style: u8,
-    sb_base_alpha_bits: u32,
-    frosted_res_bits: u32,
-    frosted_tint_bits: [u32; 4],
 }
 
 /// Official open-source Inter v4.1 Variable Font (SIL OFL 1.1 — `assets/fonts/OFL.txt`).
@@ -516,6 +571,7 @@ pub struct D2DRenderer {
     glass_gpu_bot_h: u32,
     glass_tuning: LiquidGlassTuning,
     glass_shadow_scale: f32,
+    glass_shadow_enabled: bool,
     surface_style: UiSurfaceStyle,
     frosted_glass_opacity: f32,
     frosted_glass_resolution: f32,

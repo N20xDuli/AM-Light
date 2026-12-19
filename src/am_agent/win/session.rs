@@ -434,7 +434,7 @@ impl AgentSession {
         let primary_prefs = report.cmd_table.get_prefs;
         let mut prefs_ok = self.probe_get_prefs_cmd(primary_prefs);
         if !prefs_ok {
-            for &cand in &[5036u32, 5031u32] {
+            for &cand in &[5037u32, 5036u32, 5031u32] {
                 if cand == primary_prefs {
                     continue;
                 }
@@ -443,10 +443,20 @@ impl AgentSession {
                     used_fallback = true;
                     report.cmd_table.get_prefs = cand;
                     report.cmd_table.set_prefs = cand + 1;
-                    if cand == 5031 && report.cmd_table.get_lyrics == 5028 {
-                        report.cmd_table.get_lyrics = 5023;
-                    } else if cand == 5036 && report.cmd_table.get_lyrics == 5023 {
-                        report.cmd_table.get_lyrics = 5028;
+                    match cand {
+                        5037 => {
+                            report.cmd_table.get_lyrics = 5029;
+                            report.cmd_table.set_volume = 5015;
+                        }
+                        5036 => {
+                            report.cmd_table.get_lyrics = 5028;
+                            report.cmd_table.set_volume = 5013;
+                        }
+                        5031 => {
+                            report.cmd_table.get_lyrics = 5023;
+                            report.cmd_table.set_volume = 5013;
+                        }
+                        _ => {}
                     }
                     report.profile_diff_notes.push(format!(
                         "LiveProbeFallback: GetPrefs {primary_prefs} -> {cand}, SetPrefs -> {}",
@@ -468,7 +478,7 @@ impl AgentSession {
             self.probe_get_play_queue_state_cmd(primary_queue);
         let mut queue_ok = primary_q_ok;
         if !primary_q_ok || !primary_q_sections {
-            for &cand in &[5030u32, 5025u32] {
+            for &cand in &[5031u32, 5030u32, 5025u32] {
                 if cand == primary_queue {
                     continue;
                 }

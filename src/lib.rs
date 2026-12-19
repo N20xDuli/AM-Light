@@ -2714,9 +2714,13 @@ mod win_app {
                                 // Left (0x25), Right (0x27), Enter (0x0D) navigation in Cover Flow Easter Egg!
                                 handled = ctx.ui.on_cover_flow_key(vk);
                             } else if ctrl && vk == b'F' as u16 {
-                                ctx.ui.execute_action(UiAction::FocusSearch);
-                                if !ctx.ui.search_query.is_empty() {
-                                    ctx.ui.search_select_all();
+                                if ctx.ui.show_settings_overlay {
+                                    ctx.ui.settings_overlay_focus_search();
+                                } else {
+                                    ctx.ui.execute_action(UiAction::FocusSearch);
+                                    if !ctx.ui.search_query.is_empty() {
+                                        ctx.ui.search_select_all();
+                                    }
                                 }
                                 handled = true;
                             } else if ctrl && vk == VK_OEM_COMMA.0 {

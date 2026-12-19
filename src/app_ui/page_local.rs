@@ -2318,12 +2318,14 @@ impl AppUi {
                 self.mouse_pos,
                 glass_off,
             );
-            r.stroke_rounded_rect(
-                thumb_r,
-                thumb_r.h * 0.5,
-                Theme::accent().with_alpha(if Theme::is_light() { 0.28 } else { 0.36 }),
-                1.0,
-            );
+            if !Theme::is_light() {
+                r.stroke_rounded_rect(
+                    thumb_r,
+                    thumb_r.h * 0.5,
+                    Theme::accent().with_alpha(0.36),
+                    1.0,
+                );
+            }
 
             for (i, (lbl, tab_val)) in tab_specs.iter().enumerate() {
                 let seg_r = seg_rects[i];
@@ -3362,22 +3364,19 @@ impl AppUi {
             });
         }
 
-        let morph = compute_popover_morph(menu_r, anchor, 14.0, open_t, is_closing, false);
-        r.draw_liquid_glass_ex(
-            morph.rect,
-            morph.radius,
-            20.0,
-            Theme::popover_surface(),
-            Theme::glass_rim_light(),
-            morph.glass_alpha,
-            morph.shadow_scale,
-            morph.blur_boost,
+        let pose = compute_liquid_glass_more_pose(menu_r, anchor, 22.0, open_t, is_closing);
+        r.draw_liquid_glass_more_popover(
+            pose.rect,
+            pose.radius,
+            pose.alpha,
+            pose.shadow_scale,
+            pose.blur_boost,
             self.glass_off(),
         );
-        if morph.content_alpha <= 0.015 {
+        if pose.alpha <= 0.015 {
             return;
         }
-        let morph_guard = self.begin_popover_morph_content(r, menu_r, &morph);
+        let morph_guard = self.begin_liquid_glass_more_content(r, menu_r, &pose);
 
         let mut iy = menu_r.y + pad;
         for (icon, lbl, act) in primary_items {
@@ -3385,8 +3384,12 @@ impl AppUi {
             let hov = !is_closing && ir.contains(self.mouse_pos.0, self.mouse_pos.1);
             let hov_t = self.eval_hover_alpha(fnv1a_hover_key("loc_more_p", lbl), hov);
             if hov_t > 0.005 {
-                let rh = Theme::row_hover();
-                r.fill_rounded_rect(ir, 8.5, rh.with_alpha(rh.a * hov_t));
+                let pill_col = if Theme::is_light() {
+                    Color::rgba(0, 0, 0, 0.065 * hov_t)
+                } else {
+                    Color::rgba(255, 255, 255, 0.095 * hov_t)
+                };
+                r.fill_rounded_rect(ir, ir.h * 0.5, pill_col);
             }
             r.draw_icon(
                 icon,
@@ -3428,8 +3431,12 @@ impl AppUi {
             let hov = !is_closing && ir.contains(self.mouse_pos.0, self.mouse_pos.1);
             let hov_t = self.eval_hover_alpha(fnv1a_hover_key("loc_more_s", lbl), hov);
             if hov_t > 0.005 {
-                let rh = Theme::row_hover();
-                r.fill_rounded_rect(ir, 8.5, rh.with_alpha(rh.a * hov_t));
+                let pill_col = if Theme::is_light() {
+                    Color::rgba(0, 0, 0, 0.065 * hov_t)
+                } else {
+                    Color::rgba(255, 255, 255, 0.095 * hov_t)
+                };
+                r.fill_rounded_rect(ir, ir.h * 0.5, pill_col);
             }
             r.draw_icon(
                 icon,
@@ -3505,12 +3512,9 @@ impl AppUi {
             action: UiAction::SwallowClick,
         });
 
-        r.draw_liquid_glass_ex(
+        r.draw_liquid_glass_more_popover(
             menu_r,
-            13.0,
-            20.0,
-            Theme::popover_surface(),
-            Theme::glass_rim_light(),
+            22.0,
             1.0,
             0.9,
             0.0,
@@ -3526,7 +3530,12 @@ impl AppUi {
             );
             let hov = ir.contains(self.mouse_pos.0, self.mouse_pos.1);
             if hov {
-                r.fill_rounded_rect(ir, 8.0, Theme::row_hover());
+                let pill_col = if Theme::is_light() {
+                    Color::rgba(0, 0, 0, 0.065)
+                } else {
+                    Color::rgba(255, 255, 255, 0.095)
+                };
+                r.fill_rounded_rect(ir, ir.h * 0.5, pill_col);
             }
             let icon = if pid.is_none() {
                 SfIcon::QueueList
@@ -3968,7 +3977,7 @@ impl AppUi {
                 Theme::ink(0.065 + 0.055 * hov_t)
             };
             r.fill_rounded_rect(pill, 15.0, bg);
-            if !sel {
+            if !sel && !Theme::is_light() {
                 r.stroke_rounded_rect(
                     pill,
                     15.0,
@@ -4069,7 +4078,9 @@ impl AppUi {
                         14.5,
                         Theme::ink(0.07 + 0.06 * hov_t),
                     );
-                    r.stroke_rounded_rect(chip, 14.5, Theme::ink(0.10), 0.9);
+                    if !Theme::is_light() {
+                        r.stroke_rounded_rect(chip, 14.5, Theme::ink(0.10), 0.9);
+                    }
                     r.draw_text(
                         &q,
                         chip.inset(10.0, 0.0),
@@ -4357,7 +4368,9 @@ impl AppUi {
 
         // Center page status pill
         r.fill_rounded_rect(info_r, pill_h * 0.5, Theme::ink(0.065));
-        r.stroke_rounded_rect(info_r, pill_h * 0.5, Theme::ink(0.11), 0.9);
+        if !Theme::is_light() {
+            r.stroke_rounded_rect(info_r, pill_h * 0.5, Theme::ink(0.11), 0.9);
+        }
         r.draw_text(
             &info_txt,
             info_r,
@@ -4398,7 +4411,9 @@ impl AppUi {
                 Theme::text_primary()
             };
             r.fill_rounded_rect(rect, pill_h * 0.5, bg);
-            r.stroke_rounded_rect(rect, pill_h * 0.5, border, 0.9);
+            if !Theme::is_light() {
+                r.stroke_rounded_rect(rect, pill_h * 0.5, border, 0.9);
+            }
             r.draw_text(label, rect, 13.0, if enabled { 600 } else { 450 }, fg, TextAlign::Center, true, false);
             if enabled {
                 self.hit_regions.push(HitRegion { rect, action });

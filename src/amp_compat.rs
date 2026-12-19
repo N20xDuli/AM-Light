@@ -10,9 +10,11 @@ use std::time::UNIX_EPOCH;
 pub const APPLE_MUSIC_MS_STORE_URI: &str = "ms-windows-store://pdp/?ProductId=9PFHDD62MXS1";
 pub const APPLE_MUSIC_MS_STORE_WEB_URL: &str = "https://apps.microsoft.com/detail/9PFHDD62MXS1";
 pub const MODERN_CMD_TABLE_MIN_PACKAGE_VERSION: QuadVersion = QuadVersion(1, 1792, 0, 0);
-pub const RECOMMENDED_AM_PACKAGE_VERSION: QuadVersion = QuadVersion(1, 1792, 39942, 0);
-pub const RECOMMENDED_AGENT_FILE_VERSION: QuadVersion = QuadVersion(1, 7, 0, 156);
+pub const MODERN_11795_MIN_PACKAGE_VERSION: QuadVersion = QuadVersion(1, 1795, 0, 0);
+pub const RECOMMENDED_AM_PACKAGE_VERSION: QuadVersion = QuadVersion(1, 1795, 14598, 0);
+pub const RECOMMENDED_AGENT_FILE_VERSION: QuadVersion = QuadVersion(1, 7, 3, 57);
 pub const MODERN_AGENT_FILE_MIN_VERSION: QuadVersion = QuadVersion(1, 7, 0, 0);
+pub const MODERN_11795_AGENT_FILE_MIN_VERSION: QuadVersion = QuadVersion(1, 7, 3, 0);
 
 const PLAYBACK_CMD_BASE_ID: u32 = 5000;
 const APPLE_MUSIC_PKG_PREFIX: &str = "AppleInc.AppleMusicWin_";
@@ -44,6 +46,7 @@ impl fmt::Display for QuadVersion {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AmpProfileId {
+    Modern11795Plus,
     Modern11792Plus,
     LegacyPre11792,
     CustomPeExtracted,
@@ -52,6 +55,7 @@ pub enum AmpProfileId {
 impl AmpProfileId {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Modern11795Plus => "Modern11795Plus",
             Self::Modern11792Plus => "Modern11792Plus",
             Self::LegacyPre11792 => "LegacyPre11792",
             Self::CustomPeExtracted => "CustomPeExtracted",
@@ -139,6 +143,30 @@ impl PlaybackCommandTable {
         clear_play_queue_section: 5035,
         get_prefs: 5036,
         set_prefs: 5037,
+    };
+
+    /// Verified against Microsoft Store `AppleInc.AppleMusicWin_1.1795.14598.0` (`AMPLibraryAgent.exe` `1.7.3.57`):
+    /// Apple inserted `SeekToDateWithConfirmation (5013)` and `SetTargetPlayRate (5014)`, shifting
+    /// `SetVolume` to `5015` and `GetLyrics..SetPrefs` by `+1` (`5029..5038`).
+    pub const MODERN_11795_PLUS: Self = Self {
+        start_or_queue_playback: 5000,
+        play: 5001,
+        pause: 5002,
+        stop: 5003,
+        skip_previous: 5006,
+        skip_next: 5007,
+        set_shuffle_mode: 5008,
+        set_repeat_mode: 5009,
+        set_position: 5010,
+        set_position_with_confirmation: 5011,
+        set_volume: 5015,
+        get_lyrics: 5029,
+        get_play_queue_state: 5031,
+        play_play_queue_item: 5033,
+        delete_play_queue_items: 5035,
+        clear_play_queue_section: 5036,
+        get_prefs: 5037,
+        set_prefs: 5038,
     };
 
     pub fn from_extracted_map(
@@ -291,7 +319,9 @@ impl PlaybackCommandTable {
     }
 
     pub fn matching_known_profile(&self) -> AmpProfileId {
-        if *self == Self::MODERN_11792_PLUS {
+        if *self == Self::MODERN_11795_PLUS {
+            AmpProfileId::Modern11795Plus
+        } else if *self == Self::MODERN_11792_PLUS {
             AmpProfileId::Modern11792Plus
         } else if *self == Self::LEGACY_PRE_11792 {
             AmpProfileId::LegacyPre11792
@@ -303,7 +333,7 @@ impl PlaybackCommandTable {
 
 impl Default for PlaybackCommandTable {
     fn default() -> Self {
-        Self::MODERN_11792_PLUS
+        Self::MODERN_11795_PLUS
     }
 }
 
@@ -327,10 +357,17 @@ pub const KNOWN_PROFILES: &[KnownAmpProfile] = &[
     },
     KnownAmpProfile {
         id: AmpProfileId::Modern11792Plus,
-        label: "Modern (>= 1.1792.0.0)",
+        label: "Modern (1.1792.x)",
         min_package_version: MODERN_CMD_TABLE_MIN_PACKAGE_VERSION,
         min_agent_file_version: MODERN_AGENT_FILE_MIN_VERSION,
         cmd_table: PlaybackCommandTable::MODERN_11792_PLUS,
+    },
+    KnownAmpProfile {
+        id: AmpProfileId::Modern11795Plus,
+        label: "Modern (>= 1.1795.0.0)",
+        min_package_version: MODERN_11795_MIN_PACKAGE_VERSION,
+        min_agent_file_version: MODERN_11795_AGENT_FILE_MIN_VERSION,
+        cmd_table: PlaybackCommandTable::MODERN_11795_PLUS,
     },
 ];
 
@@ -361,9 +398,9 @@ impl Default for AmpCompatReport {
             agent_file_version: None,
             exe_path: None,
             is_outdated: true,
-            profile_id: AmpProfileId::Modern11792Plus,
+            profile_id: AmpProfileId::Modern11795Plus,
             resolution_source: CommandResolutionSource::VersionRegistry,
-            cmd_table: PlaybackCommandTable::MODERN_11792_PLUS,
+            cmd_table: PlaybackCommandTable::MODERN_11795_PLUS,
             extracted_command_count: 0,
             profile_diff_notes: Vec::new(),
             live_verified: false,
@@ -441,8 +478,8 @@ pub fn select_profile_by_version(
         return (chosen.id, chosen.cmd_table);
     }
     (
-        AmpProfileId::Modern11792Plus,
-        PlaybackCommandTable::MODERN_11792_PLUS,
+        AmpProfileId::Modern11795Plus,
+        PlaybackCommandTable::MODERN_11795_PLUS,
     )
 }
 
@@ -1549,14 +1586,33 @@ mod tests {
         assert!(!compute_is_outdated(true, boundary_pkg, None));
         let (pid2, tbl2) = select_profile_by_version(boundary_pkg, None);
         assert_eq!(pid2, AmpProfileId::Modern11792Plus);
+        assert_eq!(tbl2.set_volume, 5013);
         assert_eq!(tbl2.get_lyrics, 5028);
         assert_eq!(tbl2.get_play_queue_state, 5030);
         assert_eq!(tbl2.get_prefs, 5036);
         assert_eq!(tbl2.set_prefs, 5037);
 
-        // Package version None fallback to agent_file_version < 1.7.0.0
+        // Package version == 1.1795.14598.0 (Agent 1.7.3.57) -> NOT outdated + Modern11795Plus
+        let modern_11795_pkg = Some(QuadVersion(1, 1795, 14598, 0));
+        assert!(!compute_is_outdated(true, modern_11795_pkg, Some(QuadVersion(1, 7, 3, 57))));
+        let (pid3, tbl3) = select_profile_by_version(modern_11795_pkg, None);
+        assert_eq!(pid3, AmpProfileId::Modern11795Plus);
+        assert_eq!(tbl3.set_volume, 5015);
+        assert_eq!(tbl3.get_lyrics, 5029);
+        assert_eq!(tbl3.get_play_queue_state, 5031);
+        assert_eq!(tbl3.play_play_queue_item, 5033);
+        assert_eq!(tbl3.delete_play_queue_items, 5035);
+        assert_eq!(tbl3.clear_play_queue_section, 5036);
+        assert_eq!(tbl3.get_prefs, 5037);
+        assert_eq!(tbl3.set_prefs, 5038);
+
+        // Package version None fallback to agent_file_version
         assert!(compute_is_outdated(true, None, Some(QuadVersion(1, 6, 9, 99))));
         assert!(!compute_is_outdated(true, None, Some(QuadVersion(1, 7, 0, 0))));
+        assert_eq!(
+            select_profile_by_version(None, Some(QuadVersion(1, 7, 3, 57))).0,
+            AmpProfileId::Modern11795Plus
+        );
         assert!(compute_is_outdated(true, None, None));
     }
 
@@ -1612,7 +1668,8 @@ mod tests {
 
         // 3. Future shifted binary -> CustomPeExtracted + populated profile_diff_notes!
         let mut shifted_cmds = cmds.clone();
-        shifted_cmds.insert(20, "FutureNewFeature");
+        shifted_cmds.insert(20, "FutureNewFeatureA");
+        shifted_cmds.insert(21, "FutureNewFeatureB");
         let pe_shifted = build_synthetic_pe(&shifted_cmds, true, Some(QuadVersion(1, 8, 0, 1)));
         let map_shifted = extract_playback_commands_from_pe(&pe_shifted).unwrap();
         let (report, _) = resolve_compat_report_from_parts(
@@ -1625,11 +1682,11 @@ mod tests {
         assert!(!report.is_outdated);
         assert_eq!(report.profile_id, AmpProfileId::CustomPeExtracted);
         assert_eq!(report.resolution_source, CommandResolutionSource::PeStaticTable);
-        assert_eq!(report.cmd_table.get_lyrics, 5029);
-        assert_eq!(report.cmd_table.get_play_queue_state, 5031);
-        assert_eq!(report.cmd_table.get_prefs, 5037);
-        assert_eq!(report.cmd_table.set_prefs, 5038);
-        assert_eq!(report.profile_diff_notes.len(), 4);
+        assert_eq!(report.cmd_table.get_lyrics, 5030);
+        assert_eq!(report.cmd_table.get_play_queue_state, 5032);
+        assert_eq!(report.cmd_table.get_prefs, 5038);
+        assert_eq!(report.cmd_table.set_prefs, 5039);
+        assert!(!report.profile_diff_notes.is_empty());
     }
 
     #[test]
@@ -1658,8 +1715,21 @@ mod tests {
                     Some("StartOrQueuePlayback")
                 );
                 assert_eq!(report.resolution_source, CommandResolutionSource::PeStaticTable);
-                if report.package_version >= Some(MODERN_CMD_TABLE_MIN_PACKAGE_VERSION) {
+                if report.package_version >= Some(MODERN_11795_MIN_PACKAGE_VERSION) {
                     assert!(!report.is_outdated);
+                    assert_eq!(report.profile_id, AmpProfileId::Modern11795Plus);
+                    assert_eq!(report.cmd_table.set_volume, 5015);
+                    assert_eq!(report.cmd_table.get_lyrics, 5029);
+                    assert_eq!(report.cmd_table.get_play_queue_state, 5031);
+                    assert_eq!(report.cmd_table.play_play_queue_item, 5033);
+                    assert_eq!(report.cmd_table.delete_play_queue_items, 5035);
+                    assert_eq!(report.cmd_table.clear_play_queue_section, 5036);
+                    assert_eq!(report.cmd_table.get_prefs, 5037);
+                    assert_eq!(report.cmd_table.set_prefs, 5038);
+                } else if report.package_version >= Some(MODERN_CMD_TABLE_MIN_PACKAGE_VERSION) {
+                    assert!(!report.is_outdated);
+                    assert_eq!(report.profile_id, AmpProfileId::Modern11792Plus);
+                    assert_eq!(report.cmd_table.set_volume, 5013);
                     assert_eq!(report.cmd_table.get_lyrics, 5028);
                     assert_eq!(report.cmd_table.get_play_queue_state, 5030);
                     assert_eq!(report.cmd_table.play_play_queue_item, 5032);

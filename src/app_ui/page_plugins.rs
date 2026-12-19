@@ -2256,13 +2256,10 @@ impl AppUi {
         } else {
             Color::rgba(255, 255, 255, 0.08)
         };
-        let track_border = if is_light {
-            Color::rgba(148, 163, 184, 0.28)
-        } else {
-            Color::rgba(255, 255, 255, 0.12)
-        };
         r.fill_rounded_rect(rect, outer_rad, track_fill);
-        r.stroke_rounded_rect(rect, outer_rad, track_border, 1.0);
+        if !is_light {
+            r.stroke_rounded_rect(rect, outer_rad, Color::rgba(255, 255, 255, 0.12), 1.0);
+        }
 
         let pad = 3.0f32;
         let n = options.len();
@@ -2320,7 +2317,6 @@ impl AppUi {
                     );
                 }
                 r.fill_rounded_rect(thumb, pill_rad, Color::rgb(255, 255, 255));
-                r.stroke_rounded_rect(thumb, pill_rad, Color::rgba(15, 23, 42, 0.07), 1.0);
             } else {
                 r.fill_rounded_rect(thumb, pill_rad, Color::rgba(255, 255, 255, 0.18));
                 r.stroke_rounded_rect(thumb, pill_rad, Color::rgba(255, 255, 255, 0.22), 1.0);
@@ -2394,7 +2390,9 @@ impl AppUi {
             0.18 + 0.08 * ht
         };
         r.fill_rounded_rect(rect, 8.5, tint.with_alpha(bg_a));
-        r.stroke_rounded_rect(rect, 8.5, tint.with_alpha(if is_light { 0.34 } else { 0.40 }), 0.9);
+        if !is_light {
+            r.stroke_rounded_rect(rect, 8.5, tint.with_alpha(0.40), 0.9);
+        }
         r.draw_text(
             label,
             rect.inset(4.0, 0.0),
