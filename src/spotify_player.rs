@@ -150,8 +150,30 @@ fn retry_after_seconds(value: &str, wall_now: SystemTime) -> Option<u64> {
     Some(target.duration_since(wall_now).map(|d| d.as_secs().saturating_add(u64::from(d.subsec_nanos() != 0))).unwrap_or(0))
 }
 
-static LICENSE_GATE: Lazy<tokio::sync::Mutex<LicenseCooldown>> =
-    Lazy::new(|| tokio::sync::Mutex::new(LicenseCooldown::default()));
+/// Serializes upstream Widevine license network requests without blocking sync state reads.
+static LICENSE_REQUEST_LOCK: Lazy<tokio::sync::Mutex<()>> =
+    Lazy::new(|| tokio::sync::Mutex::new(()));
+/// Fast synchronous cooldown state (never held across `.await`), reset on logout.
+static LICENSE_COOLDOWN: Lazy<Mutex<LicenseCooldown>> =
+    Lazy::new(|| Mutex::new(LicenseCooldown::default()));
+
+fn license_cooldown_remaining(now: Instant) -> Option<u64> {
+    LICENSE_COOLDOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remaining(now)
+}
+
+fn reset_license_cooldown() {
+    LICENSE_COOLDOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_success();
+}
+
+fn format_license_rate_limit_error(wait_secs: u64) -> String {
+    format!("Spotify 播放授权请求过于频繁 (429)，请等待 {wait_secs} 秒后重试")
+}
 
 const RUNTIME_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 const CDP_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -3355,7 +3377,7 @@ async fn handle_micro_http_connection(
                 let gen_id = parse_query_u64(query, "gen").unwrap_or(0);
                 // Serialize upstream requests. Recheck generation after waiting:
                 // a queued request may have been superseded by a track change.
-                let mut gate = LICENSE_GATE.lock().await;
+                let req_guard = LICENSE_REQUEST_LOCK.lock().await;
                 let active = host
                     .gens
                     .lock()
@@ -3363,25 +3385,25 @@ async fn handle_micro_http_connection(
                     .and_then(|m| m.get(&gen_id).cloned());
                 match active {
                     None => {
-                        drop(gate);
+                        drop(req_guard);
                         write_http_response(&mut stream, "410 Gone", "text/plain", b"stale gen")
                             .await
                     }
                     Some(_) if *stop_rx.borrow() => {
-                        drop(gate);
+                        drop(req_guard);
                         write_http_response(&mut stream, "410 Gone", "text/plain", b"stale host")
                             .await
                     }
                     Some(gmedia) => {
-                        if let Some(wait) = gate.remaining(Instant::now()) {
+                        if gmedia.license_rate_limited.load(Ordering::Acquire) {
+                            drop(req_guard);
+                            write_http_response(&mut stream, "410 Gone", "text/plain", b"rejected generation").await
+                        } else if let Some(wait) = license_cooldown_remaining(Instant::now()) {
                             gmedia.license_rate_limited.store(true, Ordering::Release);
-                            drop(gate);
+                            drop(req_guard);
                             crate::logger::info("spotify", &format!("Widevine local cooldown: gen={} remaining={wait}s", gmedia.gen));
                             handle_license_rejection(&gmedia, 429, Some(&wait.to_string()));
                             write_http_response(&mut stream, "429 Too Many Requests", "text/plain", b"authorization cooldown").await
-                        } else if gmedia.license_rate_limited.load(Ordering::Acquire) {
-                            drop(gate);
-                            write_http_response(&mut stream, "410 Gone", "text/plain", b"rejected generation").await
                         } else {
                             let outcome = spotify_api::spclient_post_bytes(
                                 "/widevine-license/v1/audio/license",
@@ -3390,20 +3412,35 @@ async fn handle_micro_http_connection(
                                 gmedia.explicit_cred.as_deref(),
                             )
                             .await;
-                            match &outcome {
-                                Ok((429, _, retry_after)) => {
-                                    gate.record_429(Instant::now(), SystemTime::now(), retry_after.as_deref());
-                                    let wait = gate.remaining(Instant::now()).unwrap_or(1);
-                                    crate::logger::warn("spotify", &format!("Widevine cooldown opened: {wait}s"));
+                            let host_stopped = *stop_rx.borrow();
+                            let remaining = if host_stopped {
+                                None
+                            } else {
+                                let mut cd = LICENSE_COOLDOWN
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                match &outcome {
+                                    Ok((429, _, retry_after)) => {
+                                        cd.record_429(
+                                            Instant::now(),
+                                            SystemTime::now(),
+                                            retry_after.as_deref(),
+                                        );
+                                        let wait = cd.remaining(Instant::now()).unwrap_or(1);
+                                        crate::logger::warn(
+                                            "spotify",
+                                            &format!("Widevine cooldown opened: {wait}s"),
+                                        );
+                                    }
+                                    Ok((200, _, _)) => cd.record_success(),
+                                    _ => {}
                                 }
-                                Ok((200, _, _)) => gate.record_success(),
-                                _ => {}
-                            }
-                            let remaining = gate.remaining(Instant::now());
+                                cd.remaining(Instant::now())
+                            };
                             if remaining.is_some() {
                                 gmedia.license_rate_limited.store(true, Ordering::Release);
                             }
-                            drop(gate);
+                            drop(req_guard);
                             match outcome {
                                 Ok((200, bytes, _)) => {
                                     crate::logger::info(
@@ -4544,6 +4581,30 @@ async fn load_and_play_single_track(
     if clean_id.is_empty() {
         return Err("无效的 Spotify 曲目 ID".to_string());
     }
+    if let Some(wait) = license_cooldown_remaining(Instant::now()) {
+        let err_msg = format_license_rate_limit_error(wait);
+        let snaps = RUNTIME
+            .lock_timeout(
+                RUNTIME_LOCK_TIMEOUT,
+                "spotify_player::load_and_play_single_track.cooldown",
+            )
+            .ok()
+            .map(|mut g| {
+                g.last_error = Some(err_msg.clone());
+                g.is_playing_live = false;
+                g.raw_pos_at = None;
+                g.idle_since = Some(Instant::now());
+                g.last_state.status = "Paused".to_string();
+                g.last_state.sampled_at = None;
+                (g.last_state.clone(), build_status_from_runtime(&g))
+            });
+        if let Some((state_snap, st_snap)) = snaps {
+            update_cached_state(&state_snap);
+            update_cached_status(&st_snap);
+        }
+        wake_ui();
+        return Err(err_msg);
+    }
 
     // Reserve a monotonic `load_seq`, snapshot `LIFECYCLE_GEN`, and clear `idle_since`
     // BEFORE awaiting so idle reaping can never kill the host mid-load and stale/cancelled
@@ -4966,9 +5027,8 @@ pub async fn control(
                         .and_then(|m| m.get(&cur_gen).cloned())
                         .is_some_and(|media| media.license_rate_limited.load(Ordering::Acquire));
                     if rate_limited {
-                        let remaining = LICENSE_GATE.lock().await.remaining(Instant::now());
-                        if let Some(wait) = remaining {
-                            return Err(format!("Spotify 播放授权请求过于频繁 (429)，请等待 {wait} 秒后重试"));
+                        if let Some(wait) = license_cooldown_remaining(Instant::now()) {
+                            return Err(format_license_rate_limit_error(wait));
                         }
                         // A rejected EME session must not be resumed; a user retry
                         // starts a fresh generation and requests normal authorization.
@@ -6073,6 +6133,7 @@ pub async fn shutdown_async() {
 fn clear_logout_state() {
     spotify_api::logout_account();
     FREE_DOWNGRADE_LATCHED.store(false, Ordering::Release);
+    reset_license_cooldown();
     if let Ok(mut s) = DENIED_HIGH_QUALITY_URIS.lock() {
         s.clear();
     }
@@ -7984,5 +8045,50 @@ mod license_cooldown_tests {
         assert_eq!(gate.remaining(start), Some(1));
         assert_eq!(gate.remaining(start + Duration::from_millis(999)), Some(1));
         assert_eq!(gate.remaining(start + Duration::from_secs(1)), None);
+    }
+
+    struct CooldownResetGuard;
+    impl Drop for CooldownResetGuard {
+        fn drop(&mut self) {
+            reset_license_cooldown();
+            if let Ok(mut g) = RUNTIME.lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::cooldown_test.cleanup") {
+                g.last_error = None;
+                g.last_state = SmtcState::default();
+            }
+            update_cached_state(&SmtcState::default());
+            update_cached_status(&SpotifyWebStatus::default());
+        }
+    }
+
+    #[test]
+    fn reset_clears_global_cooldown_and_load_fails_fast_while_active() {
+        let _guard = CooldownResetGuard;
+        reset_license_cooldown();
+        {
+            let mut cd = LICENSE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
+            cd.record_429(Instant::now(), SystemTime::now(), Some("120"));
+        }
+        assert!(license_cooldown_remaining(Instant::now()).is_some());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let track = AgentTrackInput {
+            id: "sp:4cOdK2wGLETKBW3PvgPWqT".to_string(),
+            catalog_id: Some("4cOdK2wGLETKBW3PvgPWqT".to_string()),
+            name: "Cooldown Test Track".to_string(),
+            ..AgentTrackInput::default()
+        };
+        let err = rt
+            .block_on(load_and_play_single_track(track, 0.0, true, None))
+            .expect_err("load_and_play_single_track must fail fast during active cooldown");
+        assert!(
+            err.contains("429"),
+            "expected 429 cooldown message, got: {err}"
+        );
+
+        reset_license_cooldown();
+        assert_eq!(license_cooldown_remaining(Instant::now()), None);
     }
 }
