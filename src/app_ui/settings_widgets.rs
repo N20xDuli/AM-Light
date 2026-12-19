@@ -22,6 +22,8 @@ pub(in crate::app_ui) enum SettingsToggleId {
     AppearanceSidebarButtonsRecessed = 207,
     AppearanceSearchBarGlass = 208,
     AppearanceSearchBarRecessed = 209,
+    AppearanceLiquidGlassButtonHover = 210,
+
 
     PerfPageCache = 301,
     UpdateProxy = 703,

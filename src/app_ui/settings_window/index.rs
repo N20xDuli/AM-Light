@@ -93,6 +93,8 @@ index! {
         "表面材质", "液态玻璃 毛玻璃 纯色 透明度 glass" => SetUiSurfaceStyle(_),
         "液态玻璃底色", "底色浓度 染色" => ToggleThemeColorRgb(ThemeColorTarget::GlassTint),
         "液态玻璃边缘阴影", "阴影 关闭阴影 玻璃阴影 shadow" => ToggleLiquidGlassShadow,
+        "液态玻璃按钮悬停效果", "悬停 鼠标悬停 hover 缩放 高亮 光斑 按钮" => ToggleLiquidGlassButtonHover,
+
         "侧栏按钮凹陷样式", "侧栏 凹 凸 编辑 隐藏侧栏 recessed" => ToggleSidebarButtonsRecessed,
         "搜索栏开启液态玻璃 / 毛玻璃", "搜索栏 材质 液态玻璃 毛玻璃" => ToggleSearchBarGlass,
         "搜索栏凹陷样式", "搜索栏 凹 凸 recessed" => ToggleSearchBarRecessed,

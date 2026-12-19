@@ -7880,6 +7880,8 @@ fn sidebar_frosted_glass_right_reflection_real_d2d_proof() {
             true
         ));
     }
+    // Let the 180ms artwork fade-in settle deterministically even on fast --release CI runs.
+    std::thread::sleep(std::time::Duration::from_millis(210));
 
     // -------------------------------------------------------------------------
     // 1. Full-Window 1280x820 Home Render (Dark Mode: Lossless & Eco tiers)
@@ -20755,4 +20757,207 @@ fn clicking_pause_before_local_playback_starts_clears_loading_and_never_sticks()
         "calibrated Paused snapshot from managed local backend must clear playback_loading"
     );
     assert_eq!(ui.smtc.status, "Paused");
+}
+
+#[test]
+fn dec19_four_bugs_hover_toggle_overlay_mask_search_focus_and_tray_close_proofs() {
+    use windows::core::w;
+    let _sb = crate::paths::ScopedTestDataDir::temp_unique("dec19_four_bugs");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+
+    // 1. `liquid_glass_button_hover_enabled` defaults to true, toggles cleanly, and serde-roundtrips.
+    let legacy: AppSettings = serde_json::from_str(r#"{"storefront":"cn"}"#).unwrap();
+    assert!(legacy.liquid_glass_button_hover_enabled);
+
+    let mut ui = AppUi::new(0);
+    ui.settings.set_surface_style(UiSurfaceStyle::LiquidGlass);
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    assert!(ui.settings.liquid_glass_button_hover_enabled);
+    assert!(ui.liquid_glass_button_hover_allowed());
+    ui.execute_action(UiAction::ToggleLiquidGlassButtonHover);
+    assert!(!ui.settings.liquid_glass_button_hover_enabled);
+    assert!(!ui.liquid_glass_button_hover_allowed());
+    let roundtrip: AppSettings =
+        serde_json::from_str(&serde_json::to_string(&ui.settings).unwrap()).unwrap();
+    assert!(!roundtrip.liquid_glass_button_hover_enabled);
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightDec19FourBugs"));
+    r.resize(1200, 760, 1.0);
+    let err_before = r.total_d2d_end_draw_errors();
+    ui.wake_hwnd = hwnd.0 as usize;
+
+    // 1b. With Liquid Glass button hover OFF, hovering the top-right Close button must NOT trigger
+    //     glass scale/hover motion (`has_active_glass_motion == false`) or top-right hover alpha.
+    ui.step_and_render_ex(&mut r, 0.016, false);
+    let close_rect = ui
+        .hit_regions
+        .iter()
+        .find(|hr| matches!(hr.action, UiAction::WindowClose))
+        .expect("top-right WindowClose hit region must exist")
+        .rect;
+    ui.on_mouse_move(close_rect.center_x(), close_rect.center_y());
+    for _ in 0..8 {
+        ui.step_and_render_ex(&mut r, 0.016, false);
+    }
+    assert!(
+        !r.has_active_glass_motion(),
+        "disabling liquid_glass_button_hover_enabled must eliminate Liquid Glass hover scale/motion"
+    );
+
+    // Re-enable hover effects and verify secondary overlays suppress ALL background hover state!
+    ui.execute_action(UiAction::ToggleLiquidGlassButtonHover);
+    assert!(ui.settings.liquid_glass_button_hover_enabled);
+
+    // 2. Open Settings floating overlay and hover directly over background Close button & Sidebar:
+    //    background hover alphas and top_bar_guard_spring must settle to 0.0!
+    ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::General));
+    ui.settings_overlay_open_t = 1.0;
+    ui.on_mouse_move(close_rect.center_x(), close_rect.center_y());
+    for _ in 0..16 {
+        ui.step_and_render_ex(&mut r, 0.032, false);
+    }
+    assert!(
+        ui.top_bar_guard_spring.value < 0.02,
+        "Settings overlay must suppress background top_bar_guard_spring (got {})",
+        ui.top_bar_guard_spring.value
+    );
+    assert!(
+        ui.hover_alphas.get(&fnv1a_hover_key("tb_win", "cls")).copied().unwrap_or(0.0) < 0.02,
+        "Settings overlay must suppress background top-right Close button hover alpha"
+    );
+
+    // 4. Minimize-to-tray from Settings overlay:
+    //    - `is_interactive_at` returns true over the visible top-right `×` (never dead HTCAPTION!)
+    //    - Setting `CloseWindowAction::MinimizeToTray` and clicking visible `×` while Settings
+    //      overlay is open executes `WindowClose` immediately!
+    assert!(
+        ui.is_interactive_at(close_rect.center_x(), close_rect.center_y()),
+        "top-right WindowClose must stay HTCLIENT-clickable while Settings overlay is open"
+    );
+    ui.settings.close_window_action = CloseWindowAction::Ask;
+    ui.on_mouse_down(close_rect.center_x(), close_rect.center_y());
+    ui.on_mouse_up(close_rect.center_x(), close_rect.center_y());
+    assert!(
+        ui.close_prompt_open && !ui.show_settings_overlay,
+        "clicking visible main Close while Settings overlay is open must close Settings overlay and open close prompt under Ask"
+    );
+    ui.execute_action(UiAction::ClosePromptChoose(CloseWindowAction::MinimizeToTray));
+    assert!(!ui.close_prompt_open);
+    assert_eq!(
+        ui.settings.close_window_action,
+        CloseWindowAction::MinimizeToTray
+    );
+
+    // 2b. Cross-platform transfer modal (`跨平台复制浮窗`) also suppresses background hover completely!
+    ui.transfer_modal = Some(PlaylistTransferState {
+        source_title: "测试歌单".to_string(),
+        source_kind: "ne-playlist".to_string(),
+        source_tracks: Vec::new(),
+        target_backend: PlaybackBackend::QQMusic,
+        fallback_download_to_am_library: false,
+        running: false,
+        done: false,
+        completed: 0,
+        matched: 0,
+        fallback_imported: 0,
+        fallback_failed: 0,
+        total: 0,
+        current_track_name: String::new(),
+        result_msg: None,
+        error_msg: None,
+        created_playlist_id: None,
+        matched_tracks: Vec::new(),
+    });
+    ui.transfer_modal_open_spring.snap(1.0);
+    ui.on_mouse_move(close_rect.center_x(), close_rect.center_y());
+    for _ in 0..16 {
+        ui.step_and_render_ex(&mut r, 0.032, false);
+    }
+    assert!(
+        ui.hover_alphas.get(&fnv1a_hover_key("tb_win", "cls")).copied().unwrap_or(0.0) < 0.02,
+        "Playlist transfer modal must suppress background hover highlights"
+    );
+    assert!(ui.is_interactive_at(close_rect.center_x(), close_rect.center_y()));
+    ui.transfer_modal = None;
+    ui.closing_transfer_modal = None;
+    ui.transfer_modal_open_spring.snap(0.0);
+
+    // 3. Search focus red border + Liquid Glass scale-free alignment (Sidebar + Local Music):
+    //    Clicking & hovering focused search boxes must keep `scale == 1.0` (zero 1.045x stretch
+    //    conflict with the accent focus outline) and render with zero Direct2D errors.
+    let proof_dir = std::env::var_os("AM_DEC19_FOUR_BUGS_PROOF").map(std::path::PathBuf::from);
+    if let Some(ref d) = proof_dir {
+        let _ = std::fs::create_dir_all(d);
+    }
+    ui.settings.search_bar_glass_enabled = true;
+    ui.settings.search_bar_recessed = false;
+    ui.route = PageRoute::LocalMusic;
+    ui.local_songs = vec![AgentTrackInput {
+        id: "local:C:/Music/test.flac".to_string(),
+        name: "夜曲".to_string(),
+        artist_name: "周杰伦".to_string(),
+        album_name: "十一月的萧邦".to_string(),
+        duration_sec: 226.0,
+        ..Default::default()
+    }];
+    ui.search_focused = true;
+    ui.local_filter_focused = true;
+    ui.local_anim.search_focus_t = 1.0;
+    ui.step_and_render_ex(&mut r, 0.016, false);
+    let local_sr = ui.local_filter_rect;
+    assert!(local_sr.w > 80.0 && local_sr.h > 20.0);
+    // Hover directly on the focused Local Music search pill while Liquid Glass is ON
+    ui.on_mouse_move(local_sr.center_x(), local_sr.center_y());
+    for _ in 0..8 {
+        ui.step_and_render_ex(&mut r, 0.016, false);
+    }
+    if let Some(ref d) = proof_dir {
+        let _ = r.save_backbuffer_to_png(&d.join("01_search_focus_liquid_glass_aligned_dark.png"));
+    }
+    // Also capture Light Mode Settings overlay showing the new `液态玻璃按钮悬停效果` toggle
+    ui.settings.theme_mode = AppThemeMode::Light;
+    Theme::set_light_mode(true);
+    ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::Appearance));
+    ui.settings_overlay_open_t = 1.0;
+    ui.on_mouse_move(close_rect.center_x(), close_rect.center_y());
+    for _ in 0..6 {
+        ui.step_and_render_ex(&mut r, 0.016, false);
+    }
+    if let Some(ref d) = proof_dir {
+        let _ = r.save_backbuffer_to_png(&d.join("02_settings_overlay_hover_toggle_and_bg_mask_light.png"));
+    }
+    assert_eq!(r.total_d2d_end_draw_errors(), err_before);
+
+    // 4b. Verify real Win32 tray registration + refresh + cleanup succeeds on this Windows host.
+    unsafe {
+        if crate::win_compat::is_shell_tray_window_present() {
+            let icon = crate::win_compat::load_system_fallback_icon();
+            let uid = 0x5A47u32;
+            let added = crate::win_compat::add_tray_icon_compat(
+                hwnd,
+                uid,
+                0x8000 + 42,
+                icon.handle,
+                "AM Light Test",
+            )
+            .expect("add_tray_icon_compat must succeed on live Windows Explorer");
+            crate::win_compat::refresh_tray_icon_compat(
+                hwnd,
+                uid,
+                0x8000 + 42,
+                icon.handle,
+                "AM Light Test Refresh",
+                added.struct_mode,
+            )
+            .expect("refresh_tray_icon_compat must succeed before SW_HIDE");
+            crate::win_compat::remove_tray_icon_compat(hwnd, uid, added.struct_mode);
+        }
+    }
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
 }

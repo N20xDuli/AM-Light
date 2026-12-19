@@ -914,13 +914,20 @@ impl AppUi {
         }
         if moved
             && !self.mouse_down
+            && !self.show_settings_overlay
             && !self.close_prompt_open
+            && self.transfer_modal.is_none()
+            && self.local_folder_modal.is_none()
+            && !self.listen_together.modal_open
+            && self.update_modal.is_none()
+            && self.whats_new_modal.is_none()
             && self.artist_picker_modal.is_none()
             && !self.comments_modal.open
             && !self.bili_video_stage.open
         {
             self.update_cascading_submenu_hover(x, y);
         }
+
         let was_in_banner = self.banner_hovered;
         let now_in_banner = self.banner_text.is_some()
             && self.banner_toast_rect.w > 0.0

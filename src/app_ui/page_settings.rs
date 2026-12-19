@@ -3545,7 +3545,7 @@ impl AppUi {
 
         // Card 4B: 界面材质与阴影
         {
-            let card2_h = 56.0 + frosted_opacity_h + glass_tint_h + 54.0;
+            let card2_h = 56.0 + frosted_opacity_h + glass_tint_h + 54.0 + 54.0;
             let sec2_h = 27.0 + card2_h + 14.0;
             if y + sec2_h >= -60.0 && y <= view_h + 60.0 {
                 let cy = Self::draw_ipad_section_header(r, cx, y, cw, "界面材质与阴影");
@@ -3619,6 +3619,18 @@ impl AppUi {
                     "默认已减轻阴影强度；关闭可完全去除所有液态玻璃外缘阴影",
                     self.settings.liquid_glass_shadow_enabled,
                     UiAction::ToggleLiquidGlassShadow,
+                );
+                py += 54.0;
+                Self::draw_ipad_divider(r, cx, cw, py);
+
+                self.draw_ipad_toggle_row(
+                    r,
+                    RectF::new(cx, py, cw, 54.0),
+                    SettingsToggleId::AppearanceLiquidGlassButtonHover,
+                    "液态玻璃按钮悬停效果",
+                    "关闭后取消所有液态玻璃按钮的鼠标悬停缩放、高亮与光斑",
+                    self.settings.liquid_glass_button_hover_enabled,
+                    UiAction::ToggleLiquidGlassButtonHover,
                 );
                 py += 54.0;
                 debug_assert!((py - (cy + card2_h)).abs() < 0.01);

@@ -1376,6 +1376,7 @@ mod win_app {
         if tray_ok {
             let _ = KillTimer(Some(hwnd), TRAY_REGISTER_RETRY_TIMER_ID);
             crate::logger::info("tray", "Hiding main window to system tray (SW_HIDE)");
+            settings::hide_if_visible();
             WIN_CTX.with(|cell| {
                 if let Ok(mut borrow) = cell.try_borrow_mut() {
                     if let Some(ctx) = borrow.as_mut() {
@@ -3837,8 +3838,6 @@ mod win_app {
             let mut eco_qos_guard = crate::EcoQosGuard::new();
             let mut msg = MSG::default();
             let mut running = true;
-            let mut settings_prewarmed = false;
-            let boot_ready_at = Instant::now();
 
             // Start the UI watchdog only after cold startup & ShowWindow finish, right before
             // entering the Win32 main message loop so startup init never triggers a false hang.
@@ -4111,13 +4110,7 @@ mod win_app {
                         let _ = KillTimer(Some(hwnd), MARQUEE_WAKE_TIMER_ID);
                     }
 
-                    if !settings_prewarmed
-                        && !is_minimized
-                        && boot_ready_at.elapsed().as_millis() >= 450
-                    {
-                        settings_prewarmed = true;
-                        settings::prewarm(hwnd);
-                    }
+
 
                     // Restore OS default power throttling before blocking in GetMessageW!
                     eco_qos_guard.apply(is_minimized, false);

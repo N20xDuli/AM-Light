@@ -1045,6 +1045,9 @@ pub struct AppSettings {
     /// Enable softened outer edge shadows on Liquid Glass surfaces and buttons (default `true`).
     #[serde(default = "default_true")]
     pub liquid_glass_shadow_enabled: bool,
+    /// Enable mouse hover scale, highlight, and caustic effects on all Liquid Glass buttons (default `true`).
+    #[serde(default = "default_true")]
+    pub liquid_glass_button_hover_enabled: bool,
     /// Render Edit Sidebar & Hide Sidebar buttons as recessed ("凹") wells carved into the elevated sidebar.
     #[serde(default)]
     pub sidebar_buttons_recessed: bool,
@@ -1303,6 +1306,8 @@ impl Default for AppSettings {
             desktop_lyrics_line_transition:
                 crate::desktop_lyrics::DesktopLyricsLineTransition::SlideFade,
             liquid_glass_shadow_enabled: true,
+            liquid_glass_button_hover_enabled: true,
+
             sidebar_buttons_recessed: false,
             search_bar_glass_enabled: false,
             search_bar_recessed: false,

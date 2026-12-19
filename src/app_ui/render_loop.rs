@@ -165,6 +165,7 @@ impl AppUi {
         });
         self.last_glass_refraction_blend = r.glass_refraction_blend();
         r.set_glass_shadow_enabled(self.settings.liquid_glass_shadow_enabled);
+        r.set_glass_button_hover_enabled(self.settings.liquid_glass_button_hover_enabled);
         r.set_lyrics_latin_letter_spacing(self.settings.lyrics_latin_letter_spacing);
         r.set_lyrics_aurora_pipeline(self.settings.lyrics_aurora_pipeline);
         r.set_visual_render_tier(self.settings.visual_render_tier);
@@ -354,6 +355,7 @@ impl AppUi {
             Theme::SIDEBAR_WIDTH * self.sidebar_open_spring.value.clamp(0.0, 1.0)
         };
         let want_tb_guard = if !self.show_lyrics_overlay
+            && !self.has_blocking_secondary_overlay()
             && self.route != PageRoute::Visualizer
             && self.mouse_pos.1 >= 0.0
             && self.mouse_pos.1 < TOP_BAR_GUARD_H
@@ -1534,7 +1536,13 @@ impl AppUi {
             if !r.begin_draw_dirty(Theme::sidebar_opaque(), &min_plan) {
                 return;
             }
+            let min_real_mouse = (self.mouse_pos, self.mouse_down);
+            if self.has_blocking_modal_above_lyrics() {
+                self.mouse_pos = (-9999.0, -9999.0);
+                self.mouse_down = false;
+            }
             self.draw_minimal_mode_window(r, win_rect);
+            (self.mouse_pos, self.mouse_down) = min_real_mouse;
             if self.context_menu.is_some()
                 || (self.closing_context_menu.is_some()
                     && (self.context_menu_open_spring.value > 0.012
@@ -1703,6 +1711,11 @@ impl AppUi {
             self.live_ctx_anchor_this_frame = None;
             let lyr_key = self.current_lyrics_key.clone();
             let backdrop_off = !self.surface_style().uses_live_backdrop();
+            let lyr_real_mouse = (self.mouse_pos, self.mouse_down);
+            if self.has_blocking_modal_above_lyrics() {
+                self.mouse_pos = (-9999.0, -9999.0);
+                self.mouse_down = false;
+            }
             self.draw_lyrics_overlay_surface(
                 r,
                 win_rect,
@@ -1713,6 +1726,7 @@ impl AppUi {
                 lyrics_motion_frame.as_ref(),
             );
             self.draw_bili_video_lyrics_pill(r, win_rect, 1.0, backdrop_off);
+            (self.mouse_pos, self.mouse_down) = lyr_real_mouse;
             if self.context_menu.is_some()
                 || (self.closing_context_menu.is_some()
                     && (self.context_menu_open_spring.value > 0.012
@@ -1836,6 +1850,12 @@ impl AppUi {
         self.hit_regions.clear();
         self.live_ctx_anchor_this_frame = None;
         self.has_settling_motion_fade = false;
+        let bg_real_mouse = (self.mouse_pos, self.mouse_down);
+        let mask_bg_hover = self.has_blocking_secondary_overlay();
+        if mask_bg_hover {
+            self.mouse_pos = (-9999.0, -9999.0);
+            self.mouse_down = false;
+        }
 
         // Pre-bakeAdded/Removed playlist diff rows into offscreen GPU bitmaps at clip/layer depth == 0!
         let mut diff_finished = false;
@@ -2370,6 +2390,9 @@ impl AppUi {
             self.backdrop_fp.valid = false;
         }
 
+        if mask_bg_hover {
+            (self.mouse_pos, self.mouse_down) = bg_real_mouse;
+        }
         // Narrow-window floating sidebar drawer + click-to-dismiss scrim
         if is_narrow && !viz_fullscreen && sb_open_t > 0.003 {
             r.fill_rect(win_rect, Theme::scrim(0.45 * sb_open_t));
@@ -2395,8 +2418,22 @@ impl AppUi {
             self.draw_more_popover(r, content_area);
         }
         if self.show_settings_overlay || self.settings_overlay_open_t > 0.008 {
+            let settings_blocked = self.settings_overlay_has_child_modal()
+                || self.transfer_modal.is_some()
+                || self.close_prompt_open
+                || self.comments_modal.open
+                || self.artist_picker_modal.is_some()
+                || self.whats_new_modal.is_some();
+            if settings_blocked {
+                self.mouse_pos = (-9999.0, -9999.0);
+                self.mouse_down = false;
+            }
             self.draw_settings_overlay_modal(r, win_rect, dt);
+            if settings_blocked {
+                (self.mouse_pos, self.mouse_down) = bg_real_mouse;
+            }
         }
+
         if (self.show_output_device_popover || self.output_device_popover_open_spring.value > 0.012)
             && (self.route == PageRoute::Settings || self.show_settings_overlay)
         {

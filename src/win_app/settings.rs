@@ -40,6 +40,15 @@ pub(super) unsafe fn close() {
     }
 }
 
+pub(super) unsafe fn hide_if_visible() {
+    if let Some(hwnd) = handle() {
+        if IsWindowVisible(hwnd).as_bool() {
+            hide(hwnd);
+        }
+    }
+}
+
+
 pub(super) unsafe fn refresh() {
     if let Some(hwnd) = handle() {
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -155,14 +164,6 @@ unsafe fn create(main: HWND) -> Result<Preferences, String> {
     })
 }
 
-pub(super) unsafe fn prewarm(main: HWND) {
-    if handle().is_some() {
-        return;
-    }
-    if let Ok(prefs) = create(main) {
-        WINDOW.with(|slot| *slot.borrow_mut() = Some(prefs));
-    }
-}
 
 unsafe fn hide(hwnd: HWND) {
     let _ = KillTimer(Some(hwnd), 1);

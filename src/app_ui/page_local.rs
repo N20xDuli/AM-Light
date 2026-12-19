@@ -2126,36 +2126,44 @@ impl AppUi {
                 (row2_y, s_rect, t_rect)
             };
 
-            // 4. Auto-growing Liquid Glass search pill (`🔍 搜索`) with smooth focus morph
+            // 4. Auto-growing scale-free Liquid Glass search pill (`🔍 搜索`) with pixel-aligned focus ring
             self.local_filter_rect = search_r;
             let focus_t = self.local_anim.search_focus_t.clamp(0.0, 1.0);
             let filter_hov = allow_hov && search_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.draw_liquid_glass_button(
-                search_r,
-                btn_h * 0.5,
-                GlassBtnVariant::Subtle,
-                filter_hov,
-                false,
-                self.mouse_pos,
-                glass_off,
-            );
-            if focus_t > 0.01 {
-                let reg_fill = Theme::glass_regular_fill();
-                let tint_a = (reg_fill.a * 0.45 * focus_t).clamp(0.0, 0.28);
-                if tint_a > 0.004 {
-                    r.fill_rounded_rect(
-                        search_r.inset(0.5, 0.5),
-                        (btn_h * 0.5 - 0.5).max(1.0),
-                        reg_fill.with_alpha(tint_a),
-                    );
-                }
-                r.stroke_rounded_rect(
+            let use_local_search_glass = self.settings.search_bar_glass_enabled || !glass_off;
+            if self.settings.search_bar_recessed {
+                r.draw_recessed_well(
                     search_r,
                     btn_h * 0.5,
-                    Theme::accent().with_alpha(0.75 * focus_t),
+                    filter_hov || self.local_filter_focused,
+                    false,
+                    None,
+                    use_local_search_glass && !glass_off,
+                    glass_off || !use_local_search_glass,
+                );
+                if focus_t > 0.01 {
+                    let sw = 1.0 + 0.35 * focus_t;
+                    let half = sw * 0.5;
+                    r.stroke_rounded_rect(
+                        search_r.inset(half, half),
+                        (btn_h * 0.5 - half).max(0.0),
+                        Theme::accent().with_alpha(0.75 * focus_t),
+                        sw,
+                    );
+                }
+            } else {
+                r.draw_liquid_glass_input_field(
+                    search_r,
+                    btn_h * 0.5,
+                    GlassBtnVariant::Subtle,
+                    filter_hov,
+                    self.mouse_pos,
+                    glass_off,
+                    focus_t,
                     1.0 + 0.35 * focus_t,
                 );
             }
+
             r.draw_icon(
                 SfIcon::Search,
                 RectF::new(search_r.x + 12.0, search_r.y + (btn_h - 13.0) * 0.5, 13.0, 13.0),

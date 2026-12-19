@@ -181,11 +181,23 @@ impl AppUi {
             .settings_overlay_surface
             .take()
             .unwrap_or_else(|| Box::new(SettingsSurface::default()));
+        let mask_surface_hover = self.mouse_pos.0 < -9000.0 && self.mouse_pos.1 < -9000.0;
+        let saved_surface_ptr = surface.pointer;
+        let saved_surface_pressed = surface.pressed;
+        if mask_surface_hover {
+            surface.pointer = (-9999.0, -9999.0);
+            surface.pressed = false;
+        }
         let pushed_fade = ease < 0.995 && r.push_opacity_layer(panel.inset(-2.0, -2.0), ease);
         let pushed_clip = r.push_rounded_clip(panel, 18.0);
         r.set_transform(&windows_numerics::Matrix3x2::translation(panel.x, panel.y));
         surface.draw_embedded(self, r, panel.w, panel.h, dt);
         r.reset_transform();
+        if mask_surface_hover {
+            surface.pointer = saved_surface_ptr;
+            surface.pressed = saved_surface_pressed;
+        }
+
         if pushed_clip {
             r.pop_layer();
         }
@@ -264,7 +276,27 @@ impl AppUi {
         let was_drag = surface.drag.is_some();
         if !was_pressed && !was_drag && !panel.contains(x, y) {
             self.settings_overlay_surface = Some(surface);
-            self.close_settings_overlay();
+            // Allow clicking the visible main-window top-right controls (`—`, `□`, `×`) directly
+            // without requiring a separate scrim dismiss click first.
+            let win_ctrl_act = self
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|hr| hr.rect.contains(x, y))
+                .map(|hr| hr.action.clone())
+                .filter(|act| {
+                    matches!(
+                        act,
+                        UiAction::WindowClose
+                            | UiAction::WindowMinimize
+                            | UiAction::WindowToggleMaximize
+                    )
+                });
+            if let Some(act) = win_ctrl_act {
+                self.execute_action(act);
+            } else {
+                self.close_settings_overlay();
+            }
             return true;
         }
         let lx = x - panel.x;
@@ -866,6 +898,8 @@ impl SettingsSurface {
         r.set_frosted_glass_opacity(ui.settings.frosted_glass_opacity);
         r.set_frosted_glass_resolution(ui.settings.frosted_glass_resolution);
         r.set_glass_shadow_enabled(ui.settings.liquid_glass_shadow_enabled);
+        r.set_glass_button_hover_enabled(ui.settings.liquid_glass_button_hover_enabled);
+
         if self.last_lyrics_font_style.as_ref() != Some(&ui.settings.lyrics_font_style) {
             let _ = r.set_lyrics_font_style(&ui.settings.lyrics_font_style);
             self.last_lyrics_font_style = Some(ui.settings.lyrics_font_style.clone());

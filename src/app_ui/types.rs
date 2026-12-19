@@ -1754,6 +1754,8 @@ pub enum UiAction {
     ToggleDesktopLyricsOutline,
     SetDesktopLyricsLineTransition(crate::desktop_lyrics::DesktopLyricsLineTransition),
     ToggleLiquidGlassShadow,
+    ToggleLiquidGlassButtonHover,
+
     ToggleSidebarButtonsRecessed,
     ToggleSearchBarGlass,
     ToggleSearchBarRecessed,

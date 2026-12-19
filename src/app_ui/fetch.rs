@@ -25,10 +25,12 @@ impl AppUi {
                     self.close_prompt_remember = true;
                 }
                 self.close_prompt_open = true;
+                self.close_settings_overlay();
                 self.show_queue_popover = false;
                 self.show_more_popover = false;
                 self.show_output_device_popover = false;
                 self.context_menu = None;
+
                 CloseWindowAction::Ask
             }
             CloseWindowAction::MinimizeToTray => {

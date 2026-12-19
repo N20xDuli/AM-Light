@@ -1357,6 +1357,7 @@ impl D2DRenderer {
                 glass_tuning: LiquidGlassTuning::default(),
                 glass_shadow_scale: 1.0,
                 glass_shadow_enabled: true,
+                glass_button_hover_enabled: true,
                 surface_style: UiSurfaceStyle::default(),
                 frosted_glass_opacity: DEFAULT_FROSTED_GLASS_OPACITY,
                 frosted_glass_resolution: DEFAULT_FROSTED_GLASS_RESOLUTION,
@@ -1829,6 +1830,17 @@ impl D2DRenderer {
     #[inline]
     pub fn glass_shadow_enabled(&self) -> bool {
         self.glass_shadow_enabled
+    }
+
+    /// Enables or disables mouse hover scale, tint brightening, rim lift, and cursor-tracking
+    /// caustic highlights on all Liquid Glass buttons.
+    pub fn set_glass_button_hover_enabled(&mut self, enabled: bool) {
+        self.glass_button_hover_enabled = enabled;
+    }
+
+    #[inline]
+    pub fn glass_button_hover_enabled(&self) -> bool {
+        self.glass_button_hover_enabled
     }
 
     #[inline]
@@ -4525,6 +4537,17 @@ impl D2DRenderer {
         pressed: bool,
         mouse_pos: (f32, f32),
     ) -> (f32, f32, f32, (f32, f32)) {
+        self.sample_glass_anim_ex(rect, hovered, pressed, mouse_pos, true)
+    }
+
+    pub(in crate::d2d_renderer) fn sample_glass_anim_ex(
+        &self,
+        rect: RectF,
+        hovered: bool,
+        pressed: bool,
+        mouse_pos: (f32, f32),
+        allow_scale: bool,
+    ) -> (f32, f32, f32, (f32, f32)) {
         let key = glass_anim_key(rect);
         let mut map = self.glass_anim_states.borrow_mut();
         if map.len() > 64 {
@@ -4532,7 +4555,11 @@ impl D2DRenderer {
             map.retain(|_, v| cur_f.saturating_sub(v.last_frame) <= 60);
         }
         let is_frosted = self.surface_style == UiSurfaceStyle::FrostedGlass;
-        let caustic_in = if is_frosted {
+        let allow_hover_fx =
+            self.glass_button_hover_enabled || self.surface_style != UiSurfaceStyle::LiquidGlass;
+        let eff_hovered = hovered && allow_hover_fx;
+        let pin_caustic = is_frosted || !allow_hover_fx;
+        let caustic_in = if pin_caustic {
             (rect.center_x(), rect.center_y())
         } else {
             mouse_pos
@@ -4551,16 +4578,22 @@ impl D2DRenderer {
             caustic_target_y: caustic_in.1,
             last_frame: self.frame_counter,
         });
-        st.hover_target = if hovered { 1.0 } else { 0.0 };
+        st.hover_target = if eff_hovered { 1.0 } else { 0.0 };
         st.press_target = if pressed && hovered { 1.0 } else { 0.0 };
-        st.scale_target = if pressed && hovered {
-            0.945
-        } else if hovered {
-            1.045
+        if allow_scale {
+            st.scale_target = if pressed && hovered {
+                0.945
+            } else if eff_hovered {
+                1.045
+            } else {
+                1.0
+            };
         } else {
-            1.0
-        };
-        if is_frosted {
+            st.scale = 1.0;
+            st.scale_vel = 0.0;
+            st.scale_target = 1.0;
+        }
+        if pin_caustic {
             st.caustic_x = caustic_in.0;
             st.caustic_y = caustic_in.1;
             st.caustic_target_x = caustic_in.0;
@@ -4572,6 +4605,7 @@ impl D2DRenderer {
         st.last_frame = self.frame_counter;
         (st.scale, st.hover_t, st.press_t, (st.caustic_x, st.caustic_y))
     }
+
 
     #[inline]
     pub(in crate::d2d_renderer) fn record_live_glass_rect(&self, r: RectF) {

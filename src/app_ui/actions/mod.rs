@@ -4258,6 +4258,15 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            UiAction::ToggleLiquidGlassButtonHover => {
+                self.settings.liquid_glass_button_hover_enabled =
+                    !self.settings.liquid_glass_button_hover_enabled;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+
             UiAction::ToggleSidebarButtonsRecessed => {
                 self.settings.sidebar_buttons_recessed = !self.settings.sidebar_buttons_recessed;
                 self.backdrop_fp.valid = false;

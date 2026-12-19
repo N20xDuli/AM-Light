@@ -151,6 +151,57 @@ impl D2DRenderer {
         );
     }
 
+    /// Scale-free Liquid Glass / Frosted Glass / Solid input-field pill (sidebar & Local Music
+    /// search boxes). Renders at exact `1.0x` geometry with zero `1.045x` hover bulge so an
+    /// active accent focus border aligns pixel-for-pixel with the outer glass contour.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_liquid_glass_input_field(
+        &self,
+        rect: RectF,
+        radius: f32,
+        variant: GlassBtnVariant,
+        hovered: bool,
+        mouse_pos: (f32, f32),
+        reduce_transparency: bool,
+        focus_alpha: f32,
+        focus_stroke_w: f32,
+    ) {
+        let (_, hover_t, _, caustic_pt) =
+            self.sample_glass_anim_ex(rect, hovered, false, mouse_pos, false);
+
+        self.draw_liquid_glass_button_impl(
+            rect,
+            radius,
+            variant,
+            hovered,
+            false,
+            mouse_pos,
+            reduce_transparency,
+            true,
+            Some((1.0, hover_t, 0.0, caustic_pt)),
+            1.0,
+        );
+        let fa = if focus_alpha.is_finite() {
+            focus_alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if fa > 0.01 && rect.w > 2.0 && rect.h > 2.0 {
+            let sw = focus_stroke_w.clamp(0.8, 3.0);
+            let rad = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
+            let half = sw * 0.5;
+            let ring_r = rect.inset(half, half);
+            if ring_r.w > 1.0 && ring_r.h > 1.0 {
+                self.stroke_rounded_rect(
+                    ring_r,
+                    (rad - half).max(0.0),
+                    Theme::accent().with_alpha(0.75 * fa),
+                    sw,
+                );
+            }
+        }
+    }
+
     /// Continuous-opacity variant of [`Self::draw_liquid_glass_button`] with zero `PushLayer`
     /// overhead — ideal for hover-revealed play buttons, MiniPlayer controls, and track-row pills
     /// that fade in/out smoothly from `0.0..=1.0`.
@@ -526,7 +577,9 @@ impl D2DRenderer {
 
             // 3. Smooth Cursor-Tracking Luminous Optical Caustic Glow (cached unit-alpha brush!)
             let near_box = r.inset(-40.0, -28.0);
-            if near_box.contains(mouse_pos.0, mouse_pos.1) || hover_t > 0.02 {
+            if (self.glass_button_hover_enabled || style != UiSurfaceStyle::LiquidGlass)
+                && (near_box.contains(mouse_pos.0, mouse_pos.1) || hover_t > 0.02)
+            {
                 let caustic_a = (0.055 + hover_t * 0.16 + press_t * 0.06).clamp(0.0, 0.28) * op;
                 if caustic_a > 0.008 {
                     if let Some(ref cb) = self.glass_caustic_brush {
@@ -765,12 +818,14 @@ impl D2DRenderer {
                     }
                 };
                 let near_box = r.inset(-40.0, -28.0);
-                let caustic_strength = if near_box.contains(mouse_pos.0, mouse_pos.1) || hover_t > 0.02
+                let caustic_strength = if self.glass_button_hover_enabled
+                    && (near_box.contains(mouse_pos.0, mouse_pos.1) || hover_t > 0.02)
                 {
                     (0.055 + hover_t * 0.16 + press_t * 0.07).clamp(0.0, 0.30)
                 } else {
                     0.0
                 };
+
                 // Softened Liquid Glass edge shadows (disabled completely when `glass_shadow_enabled == false`).
                 let sh_s = self.effective_glass_shadow_scale(self.glass_shadow_scale);
                 let (sh_close, sh_far, sh_dy) = if sh_s <= 0.01 {
@@ -6724,8 +6779,35 @@ mod sidebar_banding_tests {
         assert_eq!(st_hit.sidebar_reflect_cache_hits, 1);
         assert_eq!(px_df, px_df2, "cached composite must match freshly baked frame bit-for-bit");
 
-        // Changing opacity with same fp must invalidate the baked cache key and never serve stale pixels
+        // Changing opacity with the same right-content fp must re-composite fresh pixels
+        // (never serving stale opacity) while reusing the cached blurred reflection strip.
         renderer.set_frosted_glass_opacity(0.32);
+        renderer.begin_draw(Theme::BG_PRIMARY);
+        draw_realistic_cards(&mut renderer, false);
+        renderer.draw_frosted_sidebar_with_right_reflection_ex(
+            sb_rect,
+            168.0,
+            false,
+            dark_tint,
+            false,
+            VisualRenderTier::Eco,
+            false,
+            0.0,
+            Some(0x1001),
+            false,
+        );
+        renderer.end_draw_and_present(false);
+        assert_eq!(renderer.frame_stats().sidebar_reflect_cache_hits, 1);
+        assert_eq!(renderer.frame_stats().sidebar_reflect_captures, 0);
+        let (_, _, px_low_op) = renderer.readback_backbuffer_bgra().expect("readback low opacity");
+        assert_ne!(
+            px_low_op, px_df,
+            "changing frosted glass opacity must update composited sidebar pixels immediately"
+        );
+        renderer.set_frosted_glass_opacity(DEFAULT_FROSTED_GLASS_OPACITY);
+
+        // Changing frosted resolution must invalidate the baked reflection strip and recapture.
+        renderer.set_frosted_glass_resolution(0.75);
         renderer.begin_draw(Theme::BG_PRIMARY);
         draw_realistic_cards(&mut renderer, false);
         renderer.draw_frosted_sidebar_with_right_reflection_ex(
@@ -6743,7 +6825,7 @@ mod sidebar_banding_tests {
         renderer.end_draw_and_present(false);
         assert_eq!(renderer.frame_stats().sidebar_reflect_cache_hits, 0);
         assert_eq!(renderer.frame_stats().sidebar_reflect_captures, 1);
-        renderer.set_frosted_glass_opacity(DEFAULT_FROSTED_GLASS_OPACITY);
+        renderer.set_frosted_glass_resolution(DEFAULT_FROSTED_GLASS_RESOLUTION);
 
         // Case 2: Dark Mode + Eco Tier + LiquidGlass
         let (px_dl, m_dl) = run_reflect_case(

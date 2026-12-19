@@ -1839,33 +1839,47 @@ impl AppUi {
 
     pub(in crate::app_ui) fn draw_music_search_box(&mut self, r: &mut D2DRenderer, sbox: RectF) {
         self.search_box_rect = sbox;
-        let search_hov = sbox.contains(self.mouse_pos.0, self.mouse_pos.1) || self.search_focused;
+        let search_hov = sbox.contains(self.mouse_pos.0, self.mouse_pos.1);
         let use_glass = self.settings.search_bar_glass_enabled && !self.glass_off();
         if self.settings.search_bar_recessed {
             r.draw_recessed_well(
                 sbox,
                 18.0,
-                search_hov,
+                search_hov || self.search_focused,
                 false,
                 None,
                 use_glass,
                 !use_glass,
             );
+            if self.search_focused {
+                r.stroke_rounded_rect(
+                    sbox.inset(0.6, 0.6),
+                    17.4,
+                    Theme::accent().with_alpha(0.75),
+                    1.2,
+                );
+            }
         } else if use_glass {
-            r.draw_liquid_glass_button(
+            r.draw_liquid_glass_input_field(
                 sbox,
                 18.0,
                 GlassBtnVariant::Regular,
                 search_hov,
-                false,
                 self.mouse_pos,
                 false,
+                if self.search_focused { 1.0 } else { 0.0 },
+                1.25,
             );
         } else {
             r.fill_rounded_rect(sbox, 18.0, Theme::sidebar_pill());
-        }
-        if self.search_focused {
-            r.stroke_rounded_rect(sbox, 18.0, Theme::accent().with_alpha(0.70), 1.2);
+            if self.search_focused {
+                r.stroke_rounded_rect(
+                    sbox.inset(0.6, 0.6),
+                    17.4,
+                    Theme::accent().with_alpha(0.75),
+                    1.2,
+                );
+            }
         }
         r.draw_icon(
             SfIcon::Search,
@@ -2014,12 +2028,14 @@ impl AppUi {
         let min_r = RectF::new(cls_r.x - 5.0 - btn_sz, btn_y, btn_sz, btn_sz);
         let exp_r = RectF::new(min_r.x - 5.0 - btn_sz, btn_y, btn_sz, btn_sz);
 
+        let btn_hover_fx = self.liquid_glass_button_hover_allowed();
         for (br, ic, is_close, act) in [
             (exp_r, SfIcon::ExpandWindow, false, UiAction::ToggleMinimalMode),
             (min_r, SfIcon::WinMinimize, false, UiAction::WindowMinimize),
             (cls_r, SfIcon::WinClose, true, UiAction::WindowClose),
         ] {
-            let hov = br.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let raw_hov = br.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov = raw_hov && btn_hover_fx;
             r.draw_liquid_glass_button(
                 br,
                 btn_sz * 0.5,
@@ -2028,7 +2044,7 @@ impl AppUi {
                 } else {
                     GlassBtnVariant::Regular
                 },
-                hov,
+                raw_hov,
                 self.mouse_down,
                 self.mouse_pos,
                 self.glass_off(),
@@ -4249,19 +4265,21 @@ impl AppUi {
 
         // Top-right Unified Liquid Glass Window Controls (concentric right & top inset = `tb_inset`)
         let cls_r = RectF::new(area.right() - tb_inset - bh, ty, bh, bh);
+        let btn_hover_fx = self.liquid_glass_button_hover_allowed();
         if self.is_window_fullscreen {
             let min_r = RectF::new(cls_r.x - 8.0 - bh, ty, bh, bh);
             for (btn_key, wr, ic, is_close, act) in [
                 ("fs_min", min_r, SfIcon::WinMinimize, false, UiAction::WindowMinimize),
                 ("fs_cls", cls_r, SfIcon::WinClose, true, UiAction::WindowClose),
             ] {
-                let hov = wr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let raw_hov = wr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let hov = raw_hov && btn_hover_fx;
                 let hov_t = self.eval_hover_alpha(fnv1a_hover_key("tb_win", btn_key), hov);
                 r.draw_liquid_glass_floating_button(
                     wr,
                     br,
                     GlassBtnVariant::Regular,
-                    hov,
+                    raw_hov,
                     self.mouse_down,
                     self.mouse_pos,
                     self.glass_off(),
@@ -4271,7 +4289,7 @@ impl AppUi {
                         wr,
                         br,
                         GlassBtnVariant::Tinted(Theme::accent()),
-                        hov,
+                        raw_hov,
                         self.mouse_down,
                         self.mouse_pos,
                         self.glass_off(),
@@ -4295,13 +4313,14 @@ impl AppUi {
             let txt_w = r.measure_single_line_text_width(exit_lbl.as_ref(), 12.2, 600);
             let pill_w = (txt_w + 16.0 + 6.0 + 26.0).clamp(96.0, 214.0);
             let fs_pill = RectF::new(min_r.x - 14.0 - pill_w, ty, pill_w, bh);
-            let fs_hov = fs_pill.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let fs_raw_hov = fs_pill.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let fs_hov = fs_raw_hov && btn_hover_fx;
             let fs_hov_t = self.eval_hover_alpha(fnv1a_hover_key("tb_win", "fs_exit"), fs_hov);
             r.draw_liquid_glass_floating_button(
                 fs_pill,
                 br,
                 GlassBtnVariant::Regular,
-                fs_hov,
+                fs_raw_hov,
                 self.mouse_down,
                 self.mouse_pos,
                 self.glass_off(),
@@ -4354,13 +4373,14 @@ impl AppUi {
             let wr = RectF::new(win_cursor_r - bh, ty, bh, bh);
             win_cursor_r = wr.x - 8.0;
             win_count += 1;
-            let hov = wr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let raw_hov = wr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov = raw_hov && btn_hover_fx;
             let hov_t = self.eval_hover_alpha(fnv1a_hover_key("tb_win", btn_key), hov);
             r.draw_liquid_glass_floating_button(
                 wr,
                 br,
                 GlassBtnVariant::Regular,
-                hov,
+                raw_hov,
                 self.mouse_down,
                 self.mouse_pos,
                 self.glass_off(),
@@ -4370,13 +4390,14 @@ impl AppUi {
                     wr,
                     br,
                     GlassBtnVariant::Tinted(Theme::accent()),
-                    hov,
+                    raw_hov,
                     self.mouse_down,
                     self.mouse_pos,
                     self.glass_off(),
                     hov_t,
                 );
             }
+
             let ic_col = if is_close {
                 Theme::text_secondary().lerp(Color::rgb(255, 255, 255), hov_t)
             } else {

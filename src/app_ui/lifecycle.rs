@@ -3403,6 +3403,7 @@ impl AppUi {
                 self.settings.desktop_lyrics_font_size.to_bits().hash(&mut ch);
                 self.settings.desktop_lyrics_pos.hash(&mut ch);
                 self.settings.liquid_glass_shadow_enabled.hash(&mut ch);
+                self.settings.liquid_glass_button_hover_enabled.hash(&mut ch);
                 self.settings.sidebar_buttons_recessed.hash(&mut ch);
                 self.settings.search_bar_glass_enabled.hash(&mut ch);
                 self.settings.search_bar_recessed.hash(&mut ch);
@@ -3961,6 +3962,51 @@ impl AppUi {
         } else {
             false
         }
+    }
+
+    /// Returns `true` when hover effects (scale, highlight, tint, caustics) on Liquid Glass buttons
+    /// are enabled for the active surface style.
+    #[inline]
+    pub(in crate::app_ui) fn liquid_glass_button_hover_allowed(&self) -> bool {
+        self.surface_style() != UiSurfaceStyle::LiquidGlass
+            || self.settings.liquid_glass_button_hover_enabled
+    }
+
+    /// Returns `true` when any secondary floating overlay, modal dialog, or popover sits above
+    /// the primary window content and must block background hover highlights & caustics.
+    #[inline]
+    pub(in crate::app_ui) fn has_blocking_secondary_overlay(&self) -> bool {
+        self.show_settings_overlay
+            || self.settings_overlay_open_t > 0.008
+            || self.transfer_modal.is_some()
+            || self.closing_transfer_modal.is_some()
+            || self.close_prompt_open
+            || self.artist_picker_modal.is_some()
+            || self.local_folder_modal.is_some()
+            || self.comments_modal.open
+            || self.listen_together.modal_open
+            || self.update_modal.is_some()
+            || self.whats_new_modal.is_some()
+            || self.show_more_popover
+            || self.show_queue_popover
+            || self.show_output_device_popover
+            || self.context_menu.is_some()
+            || self.local_more_menu_open
+            || self.local_batch.playlist_menu_open
+            || self.narrow_sidebar_overlay_open
+    }
+
+    /// Returns `true` when a secondary modal or popover sits above Lyrics or Minimal Mode.
+    #[inline]
+    pub(in crate::app_ui) fn has_blocking_modal_above_lyrics(&self) -> bool {
+        self.context_menu.is_some()
+            || self.listen_together.modal_open
+            || self.comments_modal.open
+            || self.update_modal.is_some()
+            || self.whats_new_modal.is_some()
+            || self.artist_picker_modal.is_some()
+            || self.close_prompt_open
+            || self.transfer_modal.is_some()
     }
 
     pub(in crate::app_ui) fn has_any_visible_overlay_or_closing(&self) -> bool {
@@ -5502,15 +5548,17 @@ impl AppUi {
                     crate::plugins::lyrics_canvas::LyricsViewEngine::Canvas { .. }
                 ) && self.lyrics_canvas_host.is_interactive_at(lx, ly));
         }
-        if self.show_output_device_popover {
+        if self.show_output_device_popover
+            || self.show_settings_overlay
+            || self.transfer_modal.is_some()
+            || self.local_folder_modal.is_some()
+            || self.listen_together.modal_open
+            || self.update_modal.is_some()
+            || self.whats_new_modal.is_some()
+        {
             return true;
         }
-        if self.show_settings_overlay {
-            if self.settings_overlay_has_child_modal() {
-                return true;
-            }
-            return self.settings_overlay_is_interactive_at(lx, ly);
-        }
+
         if self.search_box_rect.contains(lx, ly) {
             return true;
         }
