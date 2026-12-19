@@ -356,6 +356,20 @@ pub fn eval_lyric_line_render_blur(
     (false, sigma)
 }
 
+/// Evaluates whether a visible lyric line should bake & composite its optical glow slot this frame.
+/// - Word-synced lines glow on the crisp vector layer (`use_vector_layer == true`).
+/// - Line-synced (`!has_word_sync`) lines with non-emphasis glow enabled (`non_emph_fx.glow()`)
+///   ALWAYS remain eligible even while `blur_spring` is gliding between blurred and sharp,
+///   eliminating the ~350 ms glow pop-in delay and abrupt pop-off between consecutive lines.
+#[inline]
+pub fn eval_lyric_line_glow_eligibility(
+    use_vector_layer: bool,
+    has_word_sync: bool,
+    non_emph_fx: NonEmphasisLyricsEffect,
+) -> bool {
+    use_vector_layer || (!has_word_sync && non_emph_fx.glow())
+}
+
 /// Computes integer-second conserved progress timestamps `(elapsed_sec, rem_sec, total_sec)` so
 /// elapsed (`m:ss`) and remaining (`-m:ss`) ALWAYS flip on the exact same frame (`elapsed + rem == total`).
 #[inline]
@@ -5056,7 +5070,7 @@ impl LyricsViewState {
             let mut glow_peak = 0.0f32;
             let main_end_sec = line.main_end_sec();
 
-            if use_vector_layer
+            if eval_lyric_line_glow_eligibility(use_vector_layer, line.has_word_sync, non_emph_fx)
                 && !reduce_motion
                 && active_w > 0.012
                 && next_glow_slot < 2
@@ -5102,12 +5116,13 @@ impl LyricsViewState {
                     // v0.3.0 glow reuse window (16 ms, 0.018 s), decoupled from `VisualRenderTier`.
                     let (glow_ttl, glow_sweep_eps) =
                         Self::glow_reuse_window(r.visual_render_tier());
+                    let active_w_tol: u16 = if line.has_word_sync { 2 } else { 1 };
                     let can_reuse_baked_glow = gc.valid
                         && gc.line_idx == i
                         && gc.content_hash == lyr_content_hash
                         && gc.max_w_q == max_w_q
                         && gc.flags == fx_flags
-                        && gc.active_w_q.abs_diff(active_w_q) <= 2
+                        && gc.active_w_q.abs_diff(active_w_q) <= active_w_tol
                         && (line_t_sweep - gc.last_t_sweep).abs() < glow_sweep_eps
                         && gc.last_baked_at.is_some_and(|t| t.elapsed() < glow_ttl)
                         && r.has_active_lyrics_glow_slot_baked(slot);
@@ -5405,6 +5420,23 @@ impl LyricsViewState {
                 }
                 continue;
             }
+            if let Some(slot) = pl.glow_slot {
+                let inner_sigma = 3.8f32;
+                let inner_alpha = (0.48 + pl.glow_peak * 0.44) * pl.active_w * line_vis_alpha;
+                let outer_sigma = 9.0 + pl.glow_peak * 6.5;
+                let outer_alpha = (0.22 + pl.glow_peak * 0.44) * pl.active_w * line_vis_alpha;
+                r.composite_active_lyrics_glow_slot(
+                    slot,
+                    pl.origin_x,
+                    pl.screen_y,
+                    inner_sigma,
+                    inner_alpha,
+                    outer_sigma,
+                    outer_alpha,
+                );
+                r.set_transform(&line_xform);
+            }
+
             if !pl.use_vector_layer {
                 let sigma = pl.render_sigma;
                 let draw_a =
@@ -5459,22 +5491,6 @@ impl LyricsViewState {
                     );
                 }
             } else {
-                if let Some(slot) = pl.glow_slot {
-                    let inner_sigma = 3.8f32;
-                    let inner_alpha = (0.48 + pl.glow_peak * 0.44) * pl.active_w * line_vis_alpha;
-                    let outer_sigma = 9.0 + pl.glow_peak * 6.5;
-                    let outer_alpha = (0.22 + pl.glow_peak * 0.44) * pl.active_w * line_vis_alpha;
-                    r.composite_active_lyrics_glow_slot(
-                        slot,
-                        pl.origin_x,
-                        pl.screen_y,
-                        inner_sigma,
-                        inner_alpha,
-                        outer_sigma,
-                        outer_alpha,
-                    );
-                    r.set_transform(&line_xform);
-                }
 
                 let sung_a =
                     (inactive_base_alpha + (0.99 - inactive_base_alpha) * pl.active_w) * line_vis_alpha;
@@ -5805,13 +5821,17 @@ impl LyricsViewState {
     ) -> (f32, bool, f32) {
         if char_units.is_empty() {
             if non_emph_fx.glow() {
+                // Keep emission independent of `active_w` because `finish_and_bake_active_lyrics_glow_slot`
+                // already modulates both inner and outer bloom linearly by `vis_mul = active_w * col_alpha`.
+                // Multiplying here too caused `active_w^2` fade-in lag and a `peak <= 0.005` deadzone.
+                let _ = active_w;
                 r.draw_text_layout_subpixel(
                     layout,
                     local_x,
                     local_y,
-                    Color::rgba(255, 255, 255, 0.28 * active_w),
+                    Color::rgba(255, 255, 255, 0.36),
                 );
-                return (0.22 * active_w, true, 0.5);
+                return (0.28, true, 0.5);
             }
             return (0.0, false, 0.0);
         }
@@ -9513,5 +9533,48 @@ mod glow_tier_ttl_tests {
                 CoUninitialize();
             }
         }
+    }
+
+    #[test]
+    fn non_word_synced_line_glow_is_eligible_immediately_during_blur_transition() {
+        // Incoming line-synced (`!has_word_sync`) line right after switching from line N to N+1:
+        // `blur_spring` is still high (`1.4`) so `eval_lyric_line_render_blur` keeps the smooth
+        // blurred-bitmap handoff (`use_vec == false`), yet glow MUST be eligible immediately with
+        // zero 350ms wait when `NonEmphasisLyricsEffect::GlowOnly` / `Both` is enabled!
+        let (use_vec_mid, sigma_mid) =
+            eval_lyric_line_render_blur(false, false, true, false, 0.25, 1.4, false, false, false);
+        assert!(!use_vec_mid && sigma_mid > 1.0);
+        assert!(eval_lyric_line_glow_eligibility(
+            use_vec_mid,
+            false,
+            NonEmphasisLyricsEffect::GlowOnly
+        ));
+        assert!(eval_lyric_line_glow_eligibility(
+            use_vec_mid,
+            false,
+            NonEmphasisLyricsEffect::Both
+        ));
+        // Without non-emphasis glow enabled, line-synced lines stay un-glowed while blurred.
+        assert!(!eval_lyric_line_glow_eligibility(
+            use_vec_mid,
+            false,
+            NonEmphasisLyricsEffect::None
+        ));
+        assert!(!eval_lyric_line_glow_eligibility(
+            use_vec_mid,
+            false,
+            NonEmphasisLyricsEffect::ScaleOnly
+        ));
+        // Word-synced lines follow `use_vector_layer`.
+        assert!(!eval_lyric_line_glow_eligibility(
+            false,
+            true,
+            NonEmphasisLyricsEffect::GlowOnly
+        ));
+        assert!(eval_lyric_line_glow_eligibility(
+            true,
+            true,
+            NonEmphasisLyricsEffect::GlowOnly
+        ));
     }
 }

@@ -35,7 +35,10 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, WaitForSingleObject,
+    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+};
 use windows::Win32::System::Variant::VT_I8;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -64,7 +67,30 @@ static NATIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NATIVE_PAUSED: AtomicBool = AtomicBool::new(false);
 static PENDING_SEEK_ARMED: AtomicBool = AtomicBool::new(false);
 static PLAY_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+/// Session transition generation for which the user clicked Pause BEFORE playback finished opening.
+static PAUSED_TRANSITION_GEN: AtomicU64 = AtomicU64::new(0);
 static MIN_VALID_DOWNLOAD_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Raises the active WASAPI audio thread priority to `THREAD_PRIORITY_ABOVE_NORMAL` so UI/D2D
+/// frames and background scans never preempt audio buffer refills (restoring normal on drop).
+struct AudioThreadPriorityGuard(bool);
+
+impl AudioThreadPriorityGuard {
+    unsafe fn boost() -> Self {
+        let boosted = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL).is_ok();
+        Self(boosted)
+    }
+}
+
+impl Drop for AudioThreadPriorityGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+            }
+        }
+    }
+}
 
 type AutoAdvanceCb = Arc<dyn Fn(String, usize, AgentTrackInput) + Send + Sync>;
 pub type AutoAdvanceGenCb = Arc<dyn Fn(String, usize, AgentTrackInput, u64) + Send + Sync>;
@@ -924,6 +950,7 @@ pub fn insert_next_in_queue(track: AgentTrackInput) -> bool {
 /// `PLAY_SESSION_GEN` immediately stops any outgoing worker even if `PLAYER` is momentarily busy).
 pub fn begin_track_transition_gen() -> u64 {
     let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
     cancel_downloads_older_than_inner(next_gen);
     let (prev_join, proxy_join, snap_update) =
         if let Ok(Some(mut g)) = PLAYER.try_lock_tracked("native_player::begin_track_transition_gen")
@@ -1115,7 +1142,15 @@ fn compute_wasapi_refill_target(
     let min_wasapi_src = buf_frames
         .map(|bf| ((bf as f64) * step_src_per_out.max(0.01)).ceil() as usize + SINC_TAPS * 4)
         .unwrap_or(0);
-    (src_sr as usize / 4).max(SINC_TAPS * 4).max(min_wasapi_src)
+    (src_sr as usize / 2).max(SINC_TAPS * 4).max(min_wasapi_src)
+}
+
+#[inline]
+fn compute_wasapi_urgent_min(buf_frames: Option<u32>, step_src_per_out: f64) -> usize {
+    let min_wasapi_src = buf_frames
+        .map(|bf| ((bf as f64) * step_src_per_out.max(0.01)).ceil() as usize + SINC_TAPS * 4)
+        .unwrap_or(SINC_TAPS * 4);
+    min_wasapi_src.max(SINC_TAPS * 4)
 }
 
 #[inline]
@@ -1486,6 +1521,11 @@ const MF_E_UNSUPPORTED_BYTESTREAM_TYPE: u32 = 0xC00D_36C4;
 
 fn is_ogg_source(source_url_or_path: &str, stream: &ResolvedAudioStream) -> bool {
     crate::ogg_decoder::is_ogg_extension_or_ext(source_url_or_path, &stream.file_ext)
+}
+
+fn is_flac_source(source_url_or_path: &str, stream: &ResolvedAudioStream) -> bool {
+    crate::ogg_decoder::is_flac_extension_or_ext(source_url_or_path, &stream.file_ext)
+        || stream.codec.eq_ignore_ascii_case("flac")
 }
 
 fn format_mf_decode_error(
@@ -4449,6 +4489,9 @@ pub fn start_playback_file_for_gen(
                 return Err(DOWNLOAD_CANCELLED_ERR.to_string());
             }
         }
+        let start_paused = expected_gen
+            .is_some_and(|eg| PAUSED_TRANSITION_GEN.load(Ordering::Acquire) == eg);
+        PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
         if let Some(flag) = g.worker_stop.take() {
             flag.store(true, Ordering::Release);
         }
@@ -4490,9 +4533,9 @@ pub fn start_playback_file_for_gen(
         g.backend_tag = tag_owned;
         g.active = true;
         g.awaiting_pause_settle = false;
-        set_paused_locked(&mut g, false);
+        set_paused_locked(&mut g, start_paused);
         g.switching_track = false;
-        g.resuming_audio_clock = true;
+        g.resuming_audio_clock = !start_paused;
         g.anchor_instant = None;
         g.worker_alive = true;
         g.active_source = Some(active_source_spec);
@@ -4691,6 +4734,9 @@ fn start_playback_range_stream_inner(
                 return Err(DOWNLOAD_CANCELLED_ERR.to_string());
             }
         }
+        let start_paused = expected_gen
+            .is_some_and(|eg| PAUSED_TRANSITION_GEN.load(Ordering::Acquire) == eg);
+        PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
         if let Some(flag) = g.worker_stop.take() {
             flag.store(true, Ordering::Release);
         }
@@ -4737,9 +4783,9 @@ fn start_playback_range_stream_inner(
         g.backend_tag = tag_owned;
         g.active = true;
         g.awaiting_pause_settle = false;
-        set_paused_locked(&mut g, false);
+        set_paused_locked(&mut g, start_paused);
         g.switching_track = false;
-        g.resuming_audio_clock = true;
+        g.resuming_audio_clock = !start_paused;
         g.anchor_instant = None;
         g.worker_alive = true;
         g.active_source = Some(active_source_spec);
@@ -5115,6 +5161,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
     let act = action.trim().to_ascii_lowercase();
     match act.as_str() {
         "play" => {
+            PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
             let mut g = PLAYER
                 .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::control(play)")
                 .map_err(|e| e.to_string())?;
@@ -5156,6 +5203,15 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
             let mut g = PLAYER
                 .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::control(pause)")
                 .map_err(|e| e.to_string())?;
+            if !g.active || g.switching_track {
+                // User clicked Pause while the incoming local/stream track is still opening:
+                // arm `PAUSED_TRANSITION_GEN` so `start_playback_*_for_gen` starts settled in
+                // `Paused` at 0:00 instead of overriding the pause or leaving the UI stuck loading.
+                let cur_gen = PLAY_SESSION_GEN.load(Ordering::Acquire);
+                if cur_gen > 0 {
+                    PAUSED_TRANSITION_GEN.store(cur_gen, Ordering::Release);
+                }
+            }
             if !g.active || g.queue.is_empty() {
                 drop(g);
                 return Ok(SmtcState::default());
@@ -5629,7 +5685,7 @@ unsafe fn open_wasapi_render_session(
             .Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                600_000,
+                1_000_000,
                 0,
                 wfx_ptr,
                 None,
@@ -5646,7 +5702,7 @@ unsafe fn open_wasapi_render_session(
             .Activate(CLSCTX_ALL, None)
             .map_err(|e| format!("激活 WASAPI 输出设备失败: {e}"))?;
         client
-            .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 600_000, 0, wfx_ptr, None)
+            .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, wfx_ptr, None)
             .map_err(|e| format!("WASAPI Initialize 失败: {e}"))?;
     }
 
@@ -5757,9 +5813,20 @@ unsafe fn open_mf_source_reader(
     stream: &ResolvedAudioStream,
 ) -> Result<OpenedMfReader, String> {
     let is_local = !is_http_media_url(Path::new(source_url_or_path));
-    let prefer_builtin_ogg = is_ogg_source(source_url_or_path, stream)
-        || (is_local && crate::ogg_decoder::is_ogg_magic_file(Path::new(source_url_or_path)));
-    if prefer_builtin_ogg {
+    let is_direct_https = source_url_or_path
+        .trim_start()
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|h| h.eq_ignore_ascii_case(b"https://"));
+    // Route both OGG/Opus and FLAC (including seektable-less and ID3v2-prefixed FLAC files)
+    // through pure-Rust Symphonia so FLAC never suffers Windows Media Foundation seek resets
+    // to 0:00 or synchronous COM/MFT decoding stutters.
+    let prefer_builtin = is_ogg_source(source_url_or_path, stream)
+        || (!is_direct_https && is_flac_source(source_url_or_path, stream))
+        || (is_local
+            && (crate::ogg_decoder::is_ogg_magic_file(Path::new(source_url_or_path))
+                || crate::ogg_decoder::is_flac_magic_file(Path::new(source_url_or_path))));
+    if prefer_builtin {
         return open_builtin_ogg_reader(source_url_or_path, stream);
     }
 
@@ -6134,6 +6201,7 @@ fn render_audio_source_pass(
     let mut restart_bp: Option<(f64, Box<bitperfect::LosslessSource>)> = None;
 
     unsafe {
+        let _prio_guard = AudioThreadPriorityGuard::boost();
         let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         struct ComGuard(bool);
         impl Drop for ComGuard {
@@ -6631,7 +6699,11 @@ fn render_audio_source_pass(
                 }
             }
 
-            // 2. Refill decoded PCM ring buffer if below ~0.25s (and align post-seek timestamps BEFORE starting WASAPI!)
+            // 2. Refill decoded PCM ring buffer before feeding WASAPI.
+            //    When WASAPI is already running and `pcm_stereo` holds at least one full WASAPI
+            //    buffer (`urgent_min`), skip synchronous decoding here, top up WASAPI first, and
+            //    refill up to `refill_target` (0.50s) right after `ReleaseBuffer` while the 100ms
+            //    hardware ring is full! Also break immediately if Pause/Seek arrives mid-refill.
             const MAX_CONSECUTIVE_EMPTY_READS: usize = 32;
             const MAX_CONSECUTIVE_STREAM_TICKS: usize = 256;
             const MAX_SEEK_PREROLL_SAMPLES: usize = 2048;
@@ -6642,8 +6714,24 @@ fn render_audio_source_pass(
                 wasapi.as_ref().map(|s| s.buf_frames),
                 step_src_per_out,
             );
-            while !eof && pcm_stereo.len() < refill_target {
+            let urgent_min = compute_wasapi_urgent_min(
+                wasapi.as_ref().map(|s| s.buf_frames),
+                step_src_per_out,
+            );
+            let pre_write_target = if !client_running || pending_seek_align.is_some() {
+                refill_target
+            } else {
+                urgent_min
+            };
+            let mut aborted_for_transport = false;
+            while !eof && pcm_stereo.len() < pre_write_target {
                 if stop.load(Ordering::Acquire) || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen {
+                    break;
+                }
+                if NATIVE_PAUSED.load(Ordering::Acquire)
+                    || PENDING_SEEK_ARMED.load(Ordering::Acquire)
+                {
+                    aborted_for_transport = true;
                     break;
                 }
                 if let AudioSourceReader::OggBuiltIn(ref mut ogg) = reader {
@@ -7168,7 +7256,11 @@ fn render_audio_source_pass(
                 }
             }
 
-            if force_rebind {
+            if force_rebind
+                || aborted_for_transport
+                || NATIVE_PAUSED.load(Ordering::Acquire)
+                || PENDING_SEEK_ARMED.load(Ordering::Acquire)
+            {
                 continue;
             }
 
@@ -7314,6 +7406,101 @@ fn render_audio_source_pass(
             let raw_avail = s.buf_frames.saturating_sub(padding);
             let avail = clamp_wasapi_write_avail(raw_avail, pcm_stereo.len(), step_src_per_out, eof);
             if avail < 64 {
+                // Hardware WASAPI ring is full: opportunistically top up `pcm_stereo` toward 0.50s
+                // in small steps (checking pause/seek/stop between packets) before sleeping!
+                if !eof && pcm_stereo.len() < refill_target && pending_seek_align.is_none() {
+                    if let AudioSourceReader::OggBuiltIn(ref mut ogg) = reader {
+                        for _ in 0..4 {
+                            if pcm_stereo.len() >= refill_target
+                                || stop.load(Ordering::Acquire)
+                                || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+                                || NATIVE_PAUSED.load(Ordering::Acquire)
+                                || PENDING_SEEK_ARMED.load(Ordering::Acquire)
+                            {
+                                break;
+                            }
+                            match ogg.read_interleaved_f32(&mut ogg_pcm_buf) {
+                                Ok(crate::ogg_decoder::OggReadChunk::EndOfStream) => {
+                                    eof = true;
+                                    break;
+                                }
+                                Ok(crate::ogg_decoder::OggReadChunk::Data {
+                                    frames,
+                                    src_sr: buf_sr,
+                                    src_ch: buf_ch,
+                                    ..
+                                }) => {
+                                    if buf_sr != src_sr || buf_ch != src_ch {
+                                        src_sr = buf_sr;
+                                        src_ch = buf_ch;
+                                        step_src_per_out = (src_sr as f64) / (s.out_sr as f64);
+                                        resampler.reconfigure(src_sr, s.out_sr);
+                                        force_rebind = true;
+                                        break;
+                                    }
+                                    for f in 0..frames {
+                                        let base = f * src_ch;
+                                        let Some(&l) = ogg_pcm_buf.get(base) else {
+                                            break;
+                                        };
+                                        let r = if src_ch >= 2 {
+                                            ogg_pcm_buf.get(base + 1).copied().unwrap_or(l)
+                                        } else {
+                                            l
+                                        };
+                                        pcm_stereo.push_back([
+                                            if l.is_finite() { l } else { 0.0 },
+                                            if r.is_finite() { r } else { 0.0 },
+                                        ]);
+                                    }
+                                }
+                                Ok(crate::ogg_decoder::OggReadChunk::FormatChanged {
+                                    src_sr: new_sr,
+                                    src_ch: new_ch,
+                                }) => {
+                                    if new_sr != src_sr || new_ch != src_ch {
+                                        let cur_padding =
+                                            s.client.GetCurrentPadding().unwrap_or(0);
+                                        seek_base_sec = compute_audible_position_sec(
+                                            seek_base_sec,
+                                            played_src_frames,
+                                            cur_padding,
+                                            step_src_per_out,
+                                            src_sr,
+                                        );
+                                        played_src_frames = 0.0;
+                                        pcm_stereo.clear();
+                                        resampler.reset();
+                                        src_sr = new_sr;
+                                        src_ch = new_ch;
+                                        step_src_per_out = (src_sr as f64) / (s.out_sr as f64);
+                                        resampler.reconfigure(src_sr, s.out_sr);
+                                        force_rebind = true;
+                                    }
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if force_rebind {
+                            continue;
+                        }
+                        if stop.load(Ordering::Acquire)
+                            || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+                            || NATIVE_PAUSED.load(Ordering::Acquire)
+                            || PENDING_SEEK_ARMED.load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
+                        // Re-check hardware padding right after opportunistic top-up; avoid sleeping
+                        // if WASAPI drained while we decoded.
+                        if let Ok(new_pad) = s.client.GetCurrentPadding() {
+                            if s.buf_frames.saturating_sub(new_pad) >= 64 {
+                                continue;
+                            }
+                        }
+                    }
+                }
                 if s.use_event_callback {
                     if let Some(ref eg) = s.evt_guard {
                         let _ = WaitForSingleObject(eg.handle, 25);
@@ -9841,6 +10028,12 @@ mod tests {
             target_bt >= 22_050 + SINC_TAPS * 4,
             "refill_target must cover large buf_frames * step, got {target_bt}"
         );
+        // Normal 100ms WASAPI buffer gets a full 0.50s `pcm_stereo` cushion while urgent floor
+        // stays tight at 1x WASAPI buffer so WASAPI is fed first before lookahead decoding.
+        let target_flac_96k = compute_wasapi_refill_target(96_000, Some(4_800), 2.0);
+        assert!(target_flac_96k >= 48_000);
+        let urgent_flac_96k = compute_wasapi_urgent_min(Some(4_800), 2.0);
+        assert!(urgent_flac_96k < target_flac_96k);
         let clamped_avail = clamp_wasapi_write_avail(24_000, 4_000, 44_100.0 / 48_000.0, false);
         assert!(
             clamped_avail < 5_000 && clamped_avail > 4_000,
@@ -10054,5 +10247,66 @@ mod tests {
             assert!((out[0] - 0.4).abs() < 1e-3, "arbitrary L DC drift: {}", out[0]);
             assert!((out[1] + 0.8).abs() < 1e-3, "arbitrary R DC drift: {}", out[1]);
         }
+    }
+
+    #[test]
+    fn pause_before_local_track_starts_settles_paused_and_resumes_cleanly() {
+        struct CleanGuard;
+        impl Drop for CleanGuard {
+            fn drop(&mut self) {
+                let _ = stop_and_clear_timed(Duration::from_millis(500));
+            }
+        }
+        let _guard = CleanGuard;
+
+        // 1. User clicks a local track -> `begin_track_transition_gen` starts transition.
+        let _ = stop_and_clear_timed(Duration::from_millis(500));
+        let t_gen = begin_track_transition_gen();
+
+        // 2. BEFORE `start_playback_file_for_gen` finishes resolving/opening the local file,
+        //    the user clicks Pause.
+        let _ = control("pause", None).expect("pause during track open must succeed");
+        assert_eq!(PAUSED_TRANSITION_GEN.load(Ordering::Acquire), t_gen);
+
+        // 3. Local file open completes for `t_gen`: must start cleanly settled in `Paused` at 0:00
+        //    with `position_is_calibrated = true` (never overriding pause or hanging loading).
+        let dummy_path = std::env::temp_dir().join(format!(
+            "am_light_pause_before_start_{}.flac",
+            std::process::id()
+        ));
+        let _ = std::fs::write(&dummy_path, b"not_a_real_audio_file_for_pause_test");
+        let track = AgentTrackInput {
+            id: format!("local:{}", dummy_path.display()),
+            name: "Local Pause Race".to_string(),
+            artist_name: "Tester".to_string(),
+            duration_sec: 180.0,
+            ..Default::default()
+        };
+        let stream = ResolvedAudioStream {
+            file_ext: "flac".to_string(),
+            codec: "FLAC".to_string(),
+            quality_label: "本地 FLAC".to_string(),
+            local_path: Some(dummy_path.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let snap = start_playback_file_for_gen(
+            "local",
+            Some((vec![track], 0)),
+            None,
+            stream,
+            dummy_path.clone(),
+            Some(t_gen),
+        )
+        .expect("start_playback_file_for_gen must honor pending pause");
+        assert_eq!(snap.status, "Paused");
+        assert!(
+            snap.position_is_calibrated,
+            "pause-before-start snapshot must be calibrated so UI clears playback_loading immediately"
+        );
+        assert!(NATIVE_PAUSED.load(Ordering::Acquire));
+        assert_eq!(PAUSED_TRANSITION_GEN.load(Ordering::Acquire), 0);
+
+        let _ = stop_and_clear_timed(Duration::from_millis(500));
+        let _ = std::fs::remove_file(&dummy_path);
     }
 }

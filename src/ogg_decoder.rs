@@ -22,7 +22,7 @@ use symphonia::core::common::Tier;
 use symphonia::core::errors::Error as SymphError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 use symphonia_opus::OpusDecoder;
@@ -92,6 +92,61 @@ pub fn is_ogg_magic_file(path: &Path) -> bool {
     };
     let mut magic = [0u8; 4];
     f.read_exact(&mut magic).is_ok() && &magic == b"OggS"
+}
+
+/// Returns `true` when either the resolved stream's `file_ext` or the source path/URL extension
+/// identifies a native FLAC container (`.flac`, `.fla`).
+pub fn is_flac_extension_or_ext(source_url_or_path: &str, file_ext: &str) -> bool {
+    let ext = file_ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "flac" | "fla") {
+        return true;
+    }
+    let trimmed = source_url_or_path.trim();
+    let clean = if is_http_url(trimmed) {
+        trimmed.split(['?', '#']).next().unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    Path::new(clean)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("flac") || e.eq_ignore_ascii_case("fla"))
+}
+
+/// Peeks the header of a local file and returns `true` iff it begins with `fLaC`
+/// (either directly at byte 0 or immediately after a prepended ID3v2 tag header).
+pub fn is_flac_magic_file(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 10];
+    if f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    if &head[..4] == b"fLaC" {
+        return true;
+    }
+    if &head[..3] == b"ID3"
+        && head[6] < 0x80
+        && head[7] < 0x80
+        && head[8] < 0x80
+        && head[9] < 0x80
+    {
+        let tag_size = ((head[6] as u64) << 21)
+            | ((head[7] as u64) << 14)
+            | ((head[8] as u64) << 7)
+            | (head[9] as u64);
+        let footer = if (head[5] & 0x10) != 0 { 10 } else { 0 };
+        let offset = 10u64.saturating_add(tag_size).saturating_add(footer);
+        if f.seek(SeekFrom::Start(offset)).is_ok() {
+            let mut magic = [0u8; 4];
+            return f.read_exact(&mut magic).is_ok() && &magic == b"fLaC";
+        }
+    }
+    false
 }
 
 fn build_ogg_codec_registry() -> CodecRegistry {
@@ -199,7 +254,7 @@ pub(crate) struct LoopbackHttpRangeMediaSource {
 }
 
 impl LoopbackHttpRangeMediaSource {
-    const READ_AHEAD_BYTES: u64 = 64 * 1024;
+    const READ_AHEAD_BYTES: u64 = 256 * 1024;
     const IO_TIMEOUT: StdDuration = StdDuration::from_secs(12);
 
     pub(crate) fn open(url: &str) -> Result<Self, String> {
@@ -401,10 +456,15 @@ pub struct OggAudioReader {
 }
 
 impl OggAudioReader {
-    /// Opens a local `.ogg` / `.oga` / `.opus` file or loopback Range-proxy URL.
+    /// Opens a local `.ogg` / `.oga` / `.opus` / `.flac` file or loopback Range-proxy URL.
     pub fn open(source_url_or_path: &str, file_ext_hint: &str) -> Result<Self, String> {
         let trimmed = source_url_or_path.trim();
         let is_http = is_http_url(trimmed);
+        let label = if is_flac_extension_or_ext(trimmed, file_ext_hint) {
+            "FLAC"
+        } else {
+            "OGG"
+        };
 
         let mut hint = Hint::new();
         let ext = file_ext_hint.trim().trim_start_matches('.');
@@ -426,23 +486,36 @@ impl OggAudioReader {
             Self::from_media_source(Box::new(source), &hint, None)
         } else {
             let file = File::open(trimmed)
-                .map_err(|e| format!("无法打开 OGG 音频文件 ({trimmed}): {e}"))?;
+                .map_err(|e| format!("无法打开 {label} 音频文件 ({trimmed}): {e}"))?;
             Self::from_media_source(Box::new(file), &hint, Some(Path::new(trimmed)))
         }
     }
 
-    /// Opens an OGG stream from any `MediaSource` (used by both file/HTTP paths and unit tests).
+    /// Opens an OGG or FLAC stream from any `MediaSource` (used by both file/HTTP paths and unit tests).
     pub fn from_media_source(
         source: Box<dyn MediaSource>,
         hint: &Hint,
         local_path_for_dur: Option<&Path>,
     ) -> Result<Self, String> {
+        let label = if local_path_for_dur
+            .and_then(|p| p.to_str())
+            .is_some_and(|p| is_flac_extension_or_ext(p, ""))
+        {
+            "FLAC"
+        } else {
+            "OGG"
+        };
         let codecs = build_ogg_codec_registry();
-        let mss = MediaSourceStream::new(source, Default::default());
+        let mss = MediaSourceStream::new(
+            source,
+            MediaSourceStreamOptions {
+                buffer_len: 256 * 1024,
+            },
+        );
         let format_opts = FormatOptions::default();
         let format = symphonia::default::get_probe()
             .probe(hint, mss, format_opts, MetadataOptions::default())
-            .map_err(|e| format!("内置 OGG 解封装失败: {e}"))?;
+            .map_err(|e| format!("内置 {label} 解封装失败: {e}"))?;
 
         let track = format
             .default_track(TrackType::Audio)
@@ -452,19 +525,19 @@ impl OggAudioReader {
                     .iter()
                     .find(|t| t.codec_params.as_ref().and_then(|p| p.audio()).is_some())
             })
-            .ok_or_else(|| "OGG 文件中未找到可播放的音频轨".to_string())?
+            .ok_or_else(|| format!("{label} 文件中未找到可播放的音频轨"))?
             .clone();
 
         let audio_params = track
             .codec_params
             .as_ref()
             .and_then(|p| p.audio())
-            .ok_or_else(|| "OGG 音频轨缺少编码参数".to_string())?
+            .ok_or_else(|| format!("{label} 音频轨缺少编码参数"))?
             .clone();
 
         let decoder = codecs
             .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
-            .map_err(|e| format!("内置 OGG 音频解码器初始化失败: {e}"))?;
+            .map_err(|e| format!("内置 {label} 音频解码器初始化失败: {e}"))?;
 
         let (src_sr, src_ch, native_bps, mut file_dur_sec) =
             extract_audio_meta(&track, &audio_params);
@@ -999,5 +1072,179 @@ mod tests {
 
         let _ = std::fs::remove_file(&file_path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    fn flac_crc8(data: &[u8]) -> u8 {
+        let mut crc: u8 = 0;
+        for &b in data {
+            crc ^= b;
+            for _ in 0..8 {
+                if (crc & 0x80) != 0 {
+                    crc = (crc << 1) ^ 0x07;
+                } else {
+                    crc <<= 1;
+                }
+            }
+        }
+        crc
+    }
+
+    fn flac_crc16(data: &[u8]) -> u16 {
+        let mut crc: u16 = 0;
+        for &b in data {
+            crc ^= (b as u16) << 8;
+            for _ in 0..8 {
+                if (crc & 0x8000) != 0 {
+                    crc = (crc << 1) ^ 0x8005;
+                } else {
+                    crc <<= 1;
+                }
+            }
+        }
+        crc
+    }
+
+    fn push_flac_utf8_u64(out: &mut Vec<u8>, val: u64) {
+        if val < 0x80 {
+            out.push(val as u8);
+        } else if val < 0x800 {
+            out.push(0xC0 | ((val >> 6) as u8));
+            out.push(0x80 | ((val & 0x3F) as u8));
+        } else if val < 0x10000 {
+            out.push(0xE0 | ((val >> 12) as u8));
+            out.push(0x80 | (((val >> 6) & 0x3F) as u8));
+            out.push(0x80 | ((val & 0x3F) as u8));
+        } else {
+            out.push(0xF0 | ((val >> 18) as u8));
+            out.push(0x80 | (((val >> 12) & 0x3F) as u8));
+            out.push(0x80 | (((val >> 6) & 0x3F) as u8));
+            out.push(0x80 | ((val & 0x3F) as u8));
+        }
+    }
+
+    /// Synthesizes a standards-compliant 16-bit/44.1kHz stereo FLAC WITHOUT any `SEEKTABLE`
+    /// metadata block (the exact shape Windows Media Foundation fails to seek and resets to 0:00).
+    /// Each frame carries a distinct constant amplitude (`frame_idx`) so post-seek audio identity
+    /// is verified to the exact frame.
+    fn synthesize_seektableless_flac(num_frames: usize, prepend_id3v2: bool) -> Vec<u8> {
+        let block_size: u16 = 4096;
+        let sample_rate: u32 = 44_100;
+        let total_samples: u64 = (num_frames as u64) * (block_size as u64);
+
+        let mut out = Vec::new();
+        if prepend_id3v2 {
+            // Minimal valid ID3v2.3 header with 16 bytes of zeroed padding before `fLaC`.
+            out.extend_from_slice(b"ID3\x03\x00\x00\x00\x00\x00\x10");
+            out.extend_from_slice(&[0u8; 16]);
+        }
+
+        out.extend_from_slice(b"fLaC");
+        // Last metadata block (bit 7 = 1) + STREAMINFO (type 0), length = 34 bytes (NO SEEKTABLE).
+        out.extend_from_slice(&[0x80, 0x00, 0x00, 34]);
+        let mut si = [0u8; 34];
+        si[0..2].copy_from_slice(&block_size.to_be_bytes());
+        si[2..4].copy_from_slice(&block_size.to_be_bytes());
+        // sr (20 bits) | (channels-1) (3 bits = 1) | (bps-1) (5 bits = 15) | total_samples (36 bits)
+        let packed: u64 = ((sample_rate as u64) << 44)
+            | (1u64 << 41)
+            | (15u64 << 36)
+            | (total_samples & 0x000F_FFFF_FFFF);
+        si[10..18].copy_from_slice(&packed.to_be_bytes());
+        out.extend_from_slice(&si);
+
+        for idx in 0..num_frames {
+            let mut frame = Vec::with_capacity(32);
+            // Sync code 0xFFF8 (fixed blocksize), block size code 0xC (4096) | sr code 0x9 (44.1kHz)
+            frame.push(0xFF);
+            frame.push(0xF8);
+            frame.push(0xC9);
+            // Channel assignment 0x1 (stereo independent) | sample size 0x4 (16-bit) | reserved 0
+            frame.push(0x18);
+            push_flac_utf8_u64(&mut frame, idx as u64);
+            let crc8 = flac_crc8(&frame);
+            frame.push(crc8);
+
+            // Two SUBFRAME_CONSTANT channels (each: 0x00 header byte + 16-bit big-endian sample).
+            let amp = (((idx as i32) * 100) + 1000).min(30_000) as i16;
+            frame.push(0x00);
+            frame.extend_from_slice(&amp.to_be_bytes());
+            frame.push(0x00);
+            frame.extend_from_slice(&(-amp).to_be_bytes());
+
+            let crc16 = flac_crc16(&frame);
+            frame.extend_from_slice(&crc16.to_be_bytes());
+            out.extend_from_slice(&frame);
+        }
+        out
+    }
+
+    #[test]
+    fn flac_without_seektable_and_id3_seeks_accurately_never_resets_to_zero() {
+        for prepend_id3 in [false, true] {
+            // 360 frames * 4096 samples / 44100 Hz ~= 33.4 seconds (well past MF's 15s cap!).
+            let flac_bytes = synthesize_seektableless_flac(360, prepend_id3);
+            let dir = std::env::temp_dir().join(format!(
+                "am_light_flac_seek_test_{}_{}",
+                std::process::id(),
+                prepend_id3 as u8
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("no_seektable.flac");
+            std::fs::write(&path, &flac_bytes).expect("write synthetic FLAC");
+
+            assert!(is_flac_extension_or_ext(path.to_str().unwrap(), ""));
+            assert!(is_flac_magic_file(&path));
+
+            let mut reader = OggAudioReader::open(path.to_str().unwrap(), "flac")
+                .expect("Symphonia must open seektable-less FLAC");
+            assert_eq!(reader.src_sr, 44_100);
+            assert_eq!(reader.src_ch, 2);
+            assert_eq!(reader.native_bps, Some(16));
+            assert!(reader.file_dur_sec > 30.0);
+
+            let mut pcm = Vec::new();
+            // Seek forward past 20s (far beyond MF's 15s preroll cutoff): MUST land near 22.0s, never 0.0s!
+            reader.seek_to(22.0).expect("forward seek to 22.0s");
+            match reader
+                .read_interleaved_f32(&mut pcm)
+                .expect("decode after 22s seek")
+            {
+                OggReadChunk::Data {
+                    frames,
+                    sample_start_sec,
+                    ..
+                } => {
+                    assert_eq!(frames, 4096);
+                    assert!(
+                        (sample_start_sec - 22.0).abs() < 0.15,
+                        "expected ~22.0s after seek (id3={prepend_id3}), got {sample_start_sec:.3}s"
+                    );
+                }
+                other => panic!("expected Data chunk after 22s seek, got {other:?}"),
+            }
+
+            // Seek backward to 8.5s: must also land near 8.5s!
+            reader.seek_to(8.5).expect("backward seek to 8.5s");
+            match reader
+                .read_interleaved_f32(&mut pcm)
+                .expect("decode after 8.5s seek")
+            {
+                OggReadChunk::Data {
+                    frames,
+                    sample_start_sec,
+                    ..
+                } => {
+                    assert_eq!(frames, 4096);
+                    assert!(
+                        (sample_start_sec - 8.5).abs() < 0.15,
+                        "expected ~8.5s after backward seek (id3={prepend_id3}), got {sample_start_sec:.3}s"
+                    );
+                }
+                other => panic!("expected Data chunk after 8.5s seek, got {other:?}"),
+            }
+
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_dir(&dir);
+        }
     }
 }

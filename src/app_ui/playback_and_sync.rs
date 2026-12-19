@@ -617,7 +617,7 @@ impl AppUi {
         // BEFORE mutating optimistic UI state or calling `am_agent::notify_optimistic_pause()`
         // so backends never interpret an already-paused optimistic snapshot as resume!
         let effective_act: &str = if action.eq_ignore_ascii_case("toggle") {
-            if self.smtc.status == "Playing" {
+            if self.smtc.status == "Playing" || self.playback_loading {
                 "pause"
             } else {
                 "play"
@@ -808,6 +808,12 @@ impl AppUi {
             }
             frozen_pos = frozen_pos.max(0.0);
 
+            // Clicking Pause before playback starts must immediately exit loading/buffering state
+            // so the play button and progress bar never stay stuck spinning for 14 seconds.
+            self.playback_loading = false;
+            self.playback_loading_started = None;
+            self.playback_loading_track_id = None;
+            self.playback_loading_container_id = None;
             self.smtc.status = "Paused".to_string();
             self.smtc.position_sec = frozen_pos;
             self.playhead_anchor_sec = frozen_pos;

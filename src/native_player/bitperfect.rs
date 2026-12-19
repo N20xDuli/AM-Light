@@ -604,6 +604,15 @@ impl LosslessSource {
                     track_id: Some(self.track_id),
                 },
             )
+            .or_else(|_| {
+                self.format.seek(
+                    SeekMode::Coarse,
+                    SeekTo::Time {
+                        time,
+                        track_id: Some(self.track_id),
+                    },
+                )
+            })
             .map_err(|e| format!("无损定位失败 ({clamped:.2}s): {e}"))?;
         self.decoder.reset();
         self.checksum_eligible = false;
@@ -1806,6 +1815,7 @@ unsafe fn render_bitperfect_inner(
     gen: u64,
     stop: &AtomicBool,
 ) -> Result<Exit, BpError> {
+    let _prio_guard = super::AudioThreadPriorityGuard::boost();
     let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
     struct ComGuard(bool);
     impl Drop for ComGuard {
@@ -2089,6 +2099,9 @@ unsafe fn render_bitperfect_inner(
             if !wait_for_audio(&dec, sink.buf_frames as usize * ch, || {
                 is_session_over(stop, gen) || transport_request_pending()
             }) {
+                continue;
+            }
+            if is_session_over(stop, gen) || transport_request_pending() {
                 continue;
             }
             {

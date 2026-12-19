@@ -3725,17 +3725,28 @@ impl AppUi {
                 let epoch_resolved = live_agent
                     .as_ref()
                     .is_some_and(|(_, _, _, _, ep)| *ep > 0 && *ep >= self.loading_cmd_epoch);
+                let is_native_or_managed = matches!(
+                    st.backend_mode.as_str(),
+                    "netease"
+                        | "qqmusic"
+                        | "kugou"
+                        | "local"
+                        | "am-pending"
+                        | "bilibili"
+                        | "custom-source"
+                        | "web-am"
+                        | "spotify"
+                );
                 let got_match = st.adam_id.as_deref() == Some(want_aid.as_str())
                     || (epoch_resolved && st.backend_mode == "agent")
-                    || (matches!(
-                        st.backend_mode.as_str(),
-                        "netease" | "qqmusic" | "local" | "am-pending" | "bilibili" | "web-am" | "spotify"
-                    )
-                        && st.status == "Playing");
-                if got_match
-                    && st.status == "Playing"
-                    && (st.position_sec > 0.02 || st.position_is_calibrated)
-                {
+                    || (is_native_or_managed
+                        && (st.status == "Playing"
+                            || (st.status == "Paused" && st.position_is_calibrated)));
+                let settled_playing =
+                    st.status == "Playing" && (st.position_sec > 0.02 || st.position_is_calibrated);
+                let settled_paused =
+                    is_native_or_managed && st.status == "Paused" && st.position_is_calibrated;
+                if got_match && (settled_playing || settled_paused) {
                     self.playback_loading = false;
                     self.playback_loading_started = None;
                     self.playback_loading_track_id = None;
@@ -3744,8 +3755,9 @@ impl AppUi {
                     // Ignore stale previous-track polling snapshot while new track is still buffering!
                     return;
                 }
-            } else if st.status == "Playing"
-                && (st.position_sec > 0.02 || st.position_is_calibrated)
+            } else if (st.status == "Playing"
+                && (st.position_sec > 0.02 || st.position_is_calibrated))
+                || (st.status == "Paused" && st.position_is_calibrated)
             {
                 self.playback_loading = false;
                 self.playback_loading_started = None;

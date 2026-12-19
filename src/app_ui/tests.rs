@@ -20706,3 +20706,53 @@ fn dec19_settings_overlay_vs_lyrics_detached_and_popover_order_and_d2d_proofs() 
     drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn clicking_pause_before_local_playback_starts_clears_loading_and_never_sticks() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("pause-before-start");
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.playing_backend = Some(PlaybackBackend::Local);
+    let tr = AgentTrackInput {
+        id: "local:C:\\Music\\sample.flac".to_string(),
+        name: "Sample FLAC".to_string(),
+        artist_name: "Artist".to_string(),
+        duration_sec: 210.0,
+        ..Default::default()
+    };
+
+    // 1. Track click enters optimistic loading (`playback_loading == true`, `status == "Paused"`).
+    ui.begin_optimistic_playback_loading(Some(&tr), None);
+    assert!(ui.playback_loading);
+    assert_eq!(ui.smtc.status, "Paused");
+
+    // 2. Clicking Play/Pause BEFORE local playback starts resolves `"toggle"` -> `"pause"` and
+    //    immediately clears `playback_loading` so the spinner never freezes for 14s!
+    ui.control_player("toggle", None);
+    assert!(
+        !ui.playback_loading,
+        "clicking Pause before local track starts must immediately clear playback_loading"
+    );
+    assert_eq!(ui.smtc.status, "Paused");
+
+    // 3. Even if `start_playback_file_for_gen` returns a calibrated `Paused` snapshot while
+    //    `playback_loading` is still armed, `on_playback_state_changed` clears `playback_loading`.
+    ui.begin_optimistic_playback_loading(Some(&tr), None);
+    assert!(ui.playback_loading);
+    let mut settled_paused = crate::smtc::SmtcState::default();
+    settled_paused.active = true;
+    settled_paused.backend_mode = "local".to_string();
+    settled_paused.adam_id = Some(tr.id.clone());
+    settled_paused.title = tr.name.clone();
+    settled_paused.artist = tr.artist_name.clone();
+    settled_paused.duration_sec = 210.0;
+    settled_paused.position_sec = 0.0;
+    settled_paused.status = "Paused".to_string();
+    settled_paused.position_is_calibrated = true;
+    ui.on_playback_state_changed(settled_paused);
+    assert!(
+        !ui.playback_loading,
+        "calibrated Paused snapshot from managed local backend must clear playback_loading"
+    );
+    assert_eq!(ui.smtc.status, "Paused");
+}
