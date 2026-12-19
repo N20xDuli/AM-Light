@@ -1390,15 +1390,14 @@ enum Released {
 
 /// Waits out a pause after the exclusive stream was closed, so other apps can play meanwhile.
 /// Seeks made while paused move the resume position (same wake protocol as the regular path).
-fn wait_released(gen: u64, stop: &AtomicBool, mut pos: f64) -> Released {
+fn wait_released(gen: u64, stop: &AtomicBool, mut pos: f64, dur_sec: f64) -> Released {
     let (_, cvar) = &*PLAYER_WAKE;
-    let switch_seen = switch_epoch();
     let mut settle_seq = None;
     loop {
         if is_session_over(stop, gen) {
             return Released::Over;
         }
-        if switch_epoch() != switch_seen && !is_enabled() {
+        if !is_enabled() {
             return Released::SwitchedOff(pos);
         }
         let seen_seq = lock_player_wake().0;
@@ -1422,7 +1421,7 @@ fn wait_released(gen: u64, stop: &AtomicBool, mut pos: f64) -> Released {
             if seq > 0 {
                 settle_seq = Some(seq);
             }
-            pos = target.max(0.0);
+            pos = clamp_to_duration(target, dur_sec);
             let _ = sync_audible_clock_and_settle_seek(
                 gen,
                 pos,
@@ -1761,6 +1760,7 @@ pub(super) fn render_bitperfect_loop(
     gen: u64,
     stop: &AtomicBool,
 ) -> Result<BpEnd, String> {
+    let dur_sec = src.dur_sec;
     let res = unsafe {
         render_bitperfect_inner(
             src,
@@ -1780,14 +1780,16 @@ pub(super) fn render_bitperfect_loop(
             Ok(BpEnd::Done)
         }
         Ok(Exit::Switch(pos)) => Ok(BpEnd::SwitchToRegular(pos)),
-        Ok(Exit::Paused(pos)) => Ok(match wait_released(gen, stop, pos) {
-            Released::Over => {
-                clear_status_of(gen);
-                BpEnd::Done
-            }
-            Released::Resume(pos) => BpEnd::Resume(pos),
-            Released::SwitchedOff(pos) => BpEnd::SwitchToRegular(pos),
-        }),
+        Ok(Exit::Paused(pos)) => {
+            // Device is released and nothing is outputting while paused; clear any active
+            // `Status::Playing` notice (e.g. <100% volume warning) so it never stays stale.
+            clear_status_of(gen);
+            Ok(match wait_released(gen, stop, pos, dur_sec) {
+                Released::Over => BpEnd::Done,
+                Released::Resume(pos) => BpEnd::Resume(pos),
+                Released::SwitchedOff(pos) => BpEnd::SwitchToRegular(pos),
+            })
+        }
         Err(e) => {
             let text = e.text();
             set_status(gen, Status::Failed(e));
@@ -1919,6 +1921,46 @@ unsafe fn render_bitperfect_inner(
     let ch = info.ch;
     let sr_f = info.sr as f64;
 
+    publish_decoded_specs(
+        gen,
+        stream,
+        cached_header,
+        proxy_observed,
+        (
+            info.sr,
+            ch.min(u16::MAX as usize) as u16,
+            Some(info.bits as u16),
+        ),
+        info.dur_sec,
+        Some(&l10n(
+            "无损直通",
+            [
+                "無損直通",
+                "Bit-perfect",
+                "ビットパーフェクト",
+                "비트 퍼펙트",
+            ],
+        )),
+    );
+
+    let initial_pos = if initial_seek_sec > 0.05 && initial_seek_sec.is_finite() {
+        clamp_to_duration(initial_seek_sec, info.dur_sec)
+    } else {
+        0.0
+    };
+    let (initial_paused, need_idle_settle) = PLAYER
+        .lock_timeout(PLAYER_LOCK_TIMEOUT, "bitperfect::initial_paused")
+        .map(|g| (g.paused, g.paused && g.awaiting_pause_settle))
+        .unwrap_or((false, false));
+    if initial_paused {
+        // Never open an exclusive WASAPI stream or spawn a decoder thread when starting paused:
+        // other apps keep audio access until the user actually resumes playback.
+        if need_idle_settle {
+            let _ = sync_audible_clock_to_player(gen, initial_pos, true, true, true);
+        }
+        return Ok(Exit::Paused(initial_pos));
+    }
+
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
     let mut last_dev_epoch = audio_viz::output_device_epoch();
@@ -1953,7 +1995,7 @@ unsafe fn render_bitperfect_inner(
         if seq > 0 {
             settle_seq = Some(seq);
         }
-        seek_base_sec = clamp_to_duration(initial_seek_sec, info.dur_sec);
+        seek_base_sec = initial_pos;
         pending_seek = Some(begin_seek(&dec, seek_base_sec, 0.0));
     }
 
@@ -1964,27 +2006,6 @@ unsafe fn render_bitperfect_inner(
         Status::Playing {
             scaled: gain.is_some(),
         },
-    );
-    publish_decoded_specs(
-        gen,
-        stream,
-        cached_header,
-        proxy_observed,
-        (
-            info.sr,
-            ch.min(u16::MAX as usize) as u16,
-            Some(info.bits as u16),
-        ),
-        info.dur_sec,
-        Some(&l10n(
-            "无损直通",
-            [
-                "無損直通",
-                "Bit-perfect",
-                "ビットパーフェクト",
-                "비트 퍼펙트",
-            ],
-        )),
     );
 
     let mut scratch: Vec<i32> = Vec::new();
@@ -2017,13 +2038,7 @@ unsafe fn render_bitperfect_inner(
         base + played.saturating_sub(tl.silence_within(played)) as f64 / sr_f
     };
 
-    let initial_paused = PLAYER
-        .lock_timeout(PLAYER_LOCK_TIMEOUT, "bitperfect::initial_paused")
-        .map(|g| g.paused)
-        .unwrap_or(false);
-    if !initial_paused {
-        let _ = sync_audible_clock_to_player_ex(gen, seek_base_sec, false, true, true, false);
-    }
+    let _ = sync_audible_clock_to_player_ex(gen, seek_base_sec, false, true, true, false);
 
     // Reopens the device and restarts decoding at the current position, or ends playback
     // after repeated failures.
@@ -2497,6 +2512,63 @@ mod tests {
         assert!(Status::NotLossless.text().is_empty());
         assert!(Status::Playing { scaled: false }.text().is_empty());
         assert!(!Status::Playing { scaled: true }.text().is_empty());
+    }
+
+    #[test]
+    fn wait_released_switches_off_without_epoch_race_and_clamps_paused_seek() {
+        let prev_enabled = is_enabled();
+        let prev_gen = PLAY_SESSION_GEN.load(Ordering::Acquire);
+        let test_gen = prev_gen.saturating_add(777);
+        PLAY_SESSION_GEN.store(test_gen, Ordering::Release);
+        let stop = AtomicBool::new(false);
+
+        // 1. Turning bit-perfect off BEFORE wait_released is entered must still exit immediately
+        //    to the regular path (no race window on switch_epoch).
+        set_enabled(false);
+        match wait_released(test_gen, &stop, 42.5, 180.0) {
+            Released::SwitchedOff(pos) => assert!((pos - 42.5).abs() < 1e-6),
+            Released::Over => panic!("expected SwitchedOff, got Over"),
+            Released::Resume(_) => panic!("expected SwitchedOff, got Resume"),
+        }
+
+        // 2. Paused seek while released clamps to track duration, and clearing status on pause
+        //    bumps STATUS_REV and removes stale <100% volume warnings.
+        set_enabled(true);
+        let rev0 = bitperfect_status_rev();
+        set_status(test_gen, Status::Playing { scaled: true });
+        assert!(bitperfect_status_rev() > rev0);
+        assert!(!bitperfect_status_text().is_empty());
+        let rev1 = bitperfect_status_rev();
+        clear_status_of(test_gen);
+        assert!(bitperfect_status_rev() > rev1);
+        assert!(bitperfect_status_text().is_empty());
+
+        let prev_paused = {
+            let mut pg = PLAYER
+                .lock_timeout(PLAYER_LOCK_TIMEOUT, "bitperfect::test_wait_released")
+                .expect("lock PLAYER");
+            let old = pg.paused;
+            pg.paused = false;
+            pg.pending_seek_sec = Some(999.0);
+            old
+        };
+        PENDING_SEEK_ARMED.store(true, Ordering::Release);
+        match wait_released(test_gen, &stop, 10.0, 120.0) {
+            Released::Resume(pos) => assert!(
+                (pos - 119.95).abs() < 1e-3,
+                "paused seek must clamp to dur_sec - 0.05, got {pos}"
+            ),
+            Released::Over => panic!("expected Resume, got Over"),
+            Released::SwitchedOff(_) => panic!("expected Resume, got SwitchedOff"),
+        }
+
+        if let Ok(mut pg) = PLAYER.lock_timeout(PLAYER_LOCK_TIMEOUT, "bitperfect::test_restore") {
+            pg.paused = prev_paused;
+            pg.pending_seek_sec = None;
+        }
+        PENDING_SEEK_ARMED.store(false, Ordering::Release);
+        PLAY_SESSION_GEN.store(prev_gen, Ordering::Release);
+        set_enabled(prev_enabled);
     }
 
     #[test]
