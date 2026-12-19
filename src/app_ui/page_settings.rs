@@ -2696,12 +2696,7 @@ impl AppUi {
             // Full bit-perfect status under its toggle row, wrapped so error guidance and the
             // end-of-track summary are never cut off.
             let bitperfect_status = if self.settings.local_bitperfect_enabled {
-                let s = crate::native_player::bitperfect_status_text();
-                if s.is_empty() {
-                    "等待播放无损音轨".to_string()
-                } else {
-                    s
-                }
+                crate::native_player::bitperfect_status_text()
             } else {
                 String::new()
             };
@@ -2924,7 +2919,7 @@ impl AppUi {
                         RectF::new(cx, ry, cw, 54.0),
                         SettingsToggleId::AudioLocalBitPerfect,
                         "无损直通",
-                        "无损音轨不经系统混音、重采样和音效处理，以原始数据送往设备",
+                        "无损音轨原样送往设备；播放时其他程序无法出声",
                         self.settings.local_bitperfect_enabled,
                         UiAction::ToggleLocalBitPerfect,
                     );
@@ -2934,7 +2929,11 @@ impl AppUi {
                             RectF::new(cx + 18.0, ry + 50.0, (cw - 36.0).max(80.0), bitperfect_detail_h - 6.0),
                             11.6,
                             400,
-                            Theme::text_primary(),
+                            if Theme::is_light() {
+                                Theme::text_secondary()
+                            } else {
+                                Color::rgba(255, 255, 255, 0.46)
+                            },
                             TextAlign::Left,
                             false,
                             true,

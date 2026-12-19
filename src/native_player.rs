@@ -44,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 mod bitperfect;
 pub use bitperfect::{
-    bitperfect_status_text, is_enabled as is_bitperfect_enabled,
+    bitperfect_status_rev, bitperfect_status_text, is_enabled as is_bitperfect_enabled,
     set_enabled as set_bitperfect_enabled,
 };
 
@@ -6118,6 +6118,8 @@ enum PassEnd {
     /// The bit-perfect switch turned on mid-track: play the track again from this position
     /// reusing the already-probed lossless source.
     RestartBitPerfect(f64, Box<bitperfect::LosslessSource>),
+    /// Paused bit-perfect playback released the device and was resumed: play again from here.
+    Restart(f64),
 }
 
 fn render_audio_source_loop(
@@ -6149,6 +6151,9 @@ fn render_audio_source_loop(
             PassEnd::RestartBitPerfect(pos, src) => {
                 seek_sec = pos;
                 preopened_lossless = Some(src);
+            }
+            PassEnd::Restart(pos) => {
+                seek_sec = pos;
             }
         }
     }
@@ -6191,6 +6196,7 @@ fn render_audio_source_pass(
                     bitperfect::BpEnd::Done => return Ok(PassEnd::Done),
                     // Switched off mid-track: continue below from where it was.
                     bitperfect::BpEnd::SwitchToRegular(pos) => initial_seek_sec = pos,
+                    bitperfect::BpEnd::Resume(pos) => return Ok(PassEnd::Restart(pos)),
                 }
             }
             other => bitperfect::note_regular_path(gen, other),

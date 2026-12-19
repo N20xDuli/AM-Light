@@ -3416,7 +3416,7 @@ impl AppUi {
                 self.settings.am_exclusive_hardware_buffer_ms.hash(&mut ch);
                 self.settings.am_exclusive_allow_resampling.hash(&mut ch);
                 self.settings.local_bitperfect_enabled.hash(&mut ch);
-                crate::native_player::bitperfect_status_text().hash(&mut ch);
+                crate::native_player::bitperfect_status_rev().hash(&mut ch);
                 self.settings.global_hotkeys_enabled.hash(&mut ch);
                 self.settings.global_hotkey_play_pause.hash(&mut ch);
                 self.settings.global_hotkey_next.hash(&mut ch);

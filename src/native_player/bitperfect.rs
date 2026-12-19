@@ -57,6 +57,8 @@ const MAX_DEVICE_REOPENS: usize = 3;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Bumped every time the switch changes, so a running track can move to the other path.
 static SWITCH_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Bumped whenever the status changes, so the UI can tell without formatting the text.
+static STATUS_REV: AtomicU64 = AtomicU64::new(0);
 /// `(session generation, status)` of the latest status, so a finishing worker never overwrites
 /// the status of the track that replaced it. The status is kept as data and turned into text
 /// when read, so it always follows the current UI language.
@@ -68,8 +70,6 @@ enum Status {
     NotLossless,
     Unreadable(String),
     Playing {
-        info: SrcInfo,
-        fmt: OutFormat,
         scaled: bool,
     },
     Finished {
@@ -84,15 +84,8 @@ enum Status {
 impl Status {
     fn text(&self) -> String {
         match self {
-            Status::NotLossless => l10n(
-                "非无损格式，使用常规输出",
-                [
-                    "非無損格式，使用一般輸出",
-                    "Not lossless; using regular output",
-                    "ロスレスではないため通常出力を使用",
-                    "무손실 형식이 아니어서 일반 출력을 사용합니다",
-                ],
-            ),
+            // A lossy track on the regular path is expected, not worth a line.
+            Status::NotLossless => String::new(),
             Status::Unreadable(e) => format!(
                 "{}{e}",
                 l10n(
@@ -105,13 +98,15 @@ impl Status {
                     ],
                 )
             ),
-            Status::Playing { info, fmt, scaled } => playing_status(info, *fmt, *scaled),
+            // Normal playback needs no line; only a volume below 100% does.
+            Status::Playing { scaled: true, .. } => volume_notice(),
+            Status::Playing { .. } => String::new(),
             Status::Finished {
                 info,
                 check,
                 skipped_packets,
                 checksum,
-            } => finished_status(info, check, *skipped_packets, *checksum),
+            } => finished_status(info, check, *skipped_packets, *checksum, false),
             Status::Failed(e) => format!(
                 "{}{}",
                 l10n(
@@ -155,9 +150,7 @@ impl BpError {
     fn should_skip_reopen_retry(&self) -> bool {
         matches!(
             self,
-            BpError::DeviceBusy
-                | BpError::ExclusiveNotAllowed
-                | BpError::FormatUnsupported { .. }
+            BpError::DeviceBusy | BpError::ExclusiveNotAllowed | BpError::FormatUnsupported { .. }
         )
     }
 
@@ -191,6 +184,7 @@ pub fn set_enabled(on: bool) {
             Err(_) => false,
         };
         if cleared {
+            STATUS_REV.fetch_add(1, Ordering::AcqRel);
             wake_ui();
         }
     }
@@ -207,6 +201,11 @@ pub fn is_enabled() -> bool {
 
 /// What the bit-perfect path is doing right now, in the current UI language (empty when idle
 /// or disabled).
+/// Changes whenever the status does.
+pub fn bitperfect_status_rev() -> u64 {
+    STATUS_REV.load(Ordering::Acquire)
+}
+
 pub fn bitperfect_status_text() -> String {
     STATUS
         .read()
@@ -224,6 +223,7 @@ fn set_status(gen: u64, status: Status) {
         _ => false,
     };
     if written {
+        STATUS_REV.fetch_add(1, Ordering::AcqRel);
         wake_ui();
     }
 }
@@ -238,6 +238,7 @@ fn clear_status_of(gen: u64) {
         _ => false,
     };
     if cleared {
+        STATUS_REV.fetch_add(1, Ordering::AcqRel);
         wake_ui();
     }
 }
@@ -1045,7 +1046,7 @@ fn format_rate(sr: u32) -> String {
 struct OutputCheck {
     /// Samples written to the device.
     samples: u64,
-    /// Samples whose device bytes do not read back as the intended value.
+    /// Samples whose packed bytes do not unpack to the intended value.
     mismatches: u64,
     /// Samples scaled by a volume below 100 % (not bit-perfect by request).
     scaled: u64,
@@ -1101,6 +1102,9 @@ struct DecState {
     /// The file's own checksum result once the end was reached in one pass.
     checksum: Option<bool>,
     quit: bool,
+    /// The decoder refills once the queue drops below this, in batches rather than one packet
+    /// per device period; the render thread wakes it only then.
+    refill_below: usize,
 }
 
 type DecShared = Arc<(Mutex<DecState>, Condvar)>;
@@ -1160,6 +1164,8 @@ fn run_decoder(
 ) {
     let mut chunk = Vec::new();
     let mut g = lock_dec(&dec);
+    g.refill_below = ahead_samples / 4 * 3;
+    let mut filling = true;
     loop {
         if g.quit {
             return;
@@ -1179,7 +1185,12 @@ fn run_decoder(
             dec.1.notify_all();
             continue;
         }
-        if g.eof || g.error.is_some() || g.queue.len() >= ahead_samples {
+        if g.queue.len() >= ahead_samples {
+            filling = false;
+        } else if g.queue.len() < g.refill_below {
+            filling = true;
+        }
+        if g.eof || g.error.is_some() || !filling {
             g = wait_dec(&dec, g);
             continue;
         }
@@ -1298,6 +1309,7 @@ unsafe fn write_frames(
     gain: Option<f64>,
     check: &mut OutputCheck,
     scratch: &mut Vec<i32>,
+    staging: &mut Vec<u8>,
 ) -> Result<Fed, WriteError> {
     if frames == 0 {
         return Ok(Fed {
@@ -1318,7 +1330,9 @@ unsafe fn write_frames(
         }
         scratch.extend(g.queue.drain(..n * ch));
         let drained = g.eof && g.queue.is_empty();
-        dec.1.notify_all();
+        if g.queue.len() < g.refill_below {
+            dec.1.notify_all();
+        }
         (n, drained)
     };
     let gap = if drained { 0 } else { frames as usize - real };
@@ -1333,19 +1347,16 @@ unsafe fn write_frames(
         check.beyond_declared_bits += scratch.iter().filter(|s| **s & low_mask != 0).count() as u64;
     }
 
-    let ptr = sink
-        .render
-        .GetBuffer(frames)
-        .map_err(|e| WriteError::Device(format!("GetBuffer: {e}")))?;
-    let bytes = std::slice::from_raw_parts_mut(ptr, frames as usize * sink.block_align);
     let cb = sink.fmt.container_bytes;
+    let total_bytes = frames as usize * sink.block_align;
     let real_bytes = real * sink.block_align;
-    pack_samples(scratch, cb, &mut bytes[..real_bytes]);
-    bytes[real_bytes..].fill(0);
+    staging.clear();
+    staging.resize(total_bytes, 0);
+    pack_samples(scratch, cb, &mut staging[..real_bytes]);
 
-    // Read back what is now in the device buffer and compare it with what was meant to go there.
+    // Check the packed bytes against the samples they were made from.
     for (i, s) in scratch.iter().enumerate() {
-        if unpack_sample(&bytes[i * cb..i * cb + cb], cb) != *s {
+        if unpack_sample(&staging[i * cb..i * cb + cb], cb) != *s {
             check.mismatches += 1;
         }
     }
@@ -1353,6 +1364,12 @@ unsafe fn write_frames(
     if gap > 0 {
         check.underruns += 1;
     }
+
+    let ptr = sink
+        .render
+        .GetBuffer(frames)
+        .map_err(|e| WriteError::Device(format!("GetBuffer: {e}")))?;
+    std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, total_bytes);
 
     sink.render
         .ReleaseBuffer(frames, 0)
@@ -1364,25 +1381,67 @@ unsafe fn write_frames(
     })
 }
 
-/// Parks the worker while playback is paused (same wake protocol as the regular path).
-fn park_while_paused(gen: u64, stop: &AtomicBool, switch_seen: u64) {
+/// How a pause with the device released ended.
+enum Released {
+    Over,
+    Resume(f64),
+    SwitchedOff(f64),
+}
+
+/// Waits out a pause after the exclusive stream was closed, so other apps can play meanwhile.
+/// Seeks made while paused move the resume position (same wake protocol as the regular path).
+fn wait_released(gen: u64, stop: &AtomicBool, mut pos: f64) -> Released {
     let (_, cvar) = &*PLAYER_WAKE;
+    let switch_seen = switch_epoch();
+    let mut settle_seq = None;
     loop {
-        if is_session_over(stop, gen) || switch_epoch() != switch_seen {
-            return;
+        if is_session_over(stop, gen) {
+            return Released::Over;
+        }
+        if switch_epoch() != switch_seen && !is_enabled() {
+            return Released::SwitchedOff(pos);
         }
         let seen_seq = lock_player_wake().0;
-        let still_paused = match PLAYER.lock_timeout(PLAYER_LOCK_TIMEOUT, "bitperfect::pause_check")
+        let (paused, seek) = match PLAYER.lock_timeout(PLAYER_LOCK_TIMEOUT, "bitperfect::released")
         {
-            Ok(pg) => pg.paused && pg.pending_seek_sec.is_none(),
-            Err(_) => false,
+            Ok(mut pg) => {
+                let sk = pg.pending_seek_sec.take();
+                if sk.is_some() {
+                    PENDING_SEEK_ARMED.store(false, Ordering::Release);
+                }
+                (pg.paused, sk)
+            }
+            // Busy for a moment: keep the pause and look again rather than end the track.
+            Err(_) => {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
         };
-        if !still_paused {
-            return;
+        if let Some(target) = seek {
+            let seq = SEEK_DISPATCH_SEQ.load(Ordering::Acquire);
+            if seq > 0 {
+                settle_seq = Some(seq);
+            }
+            pos = target.max(0.0);
+            let _ = sync_audible_clock_and_settle_seek(
+                gen,
+                pos,
+                paused,
+                true,
+                true,
+                true,
+                &mut settle_seq,
+            );
+        }
+        if !paused {
+            return Released::Resume(pos);
+        }
+        if seek.is_some() {
+            continue;
         }
         let wg = lock_player_wake();
         if is_session_over(stop, gen) {
-            return;
+            return Released::Over;
         }
         if wg.0 != seen_seq {
             continue;
@@ -1444,125 +1503,102 @@ fn out_desc(fmt: OutFormat) -> String {
     }
 }
 
-fn playing_status(info: &SrcInfo, fmt: OutFormat, scaled: bool) -> String {
-    let mut s = l10n(
-        "正在直通：{src}，设备以 {out} 接收。",
+/// Shown only while the app volume keeps the output from being the original data.
+fn volume_notice() -> String {
+    l10n(
+        "软件音量低于 100%，未原样输出；调到 100% 即可",
         [
-            "正在直通：{src}，裝置以 {out} 接收。",
-            "Bit-perfect: {src}; the device receives {out}.",
-            "ビットパーフェクト再生中：{src}、デバイスは {out} で受信。",
-            "비트 퍼펙트 출력 중: {src}, 장치는 {out}(으)로 수신합니다.",
+            "軟體音量低於 100%，未原樣輸出；調到 100% 即可",
+            "App volume is below 100%, so the output is not bit-perfect; set it to 100%",
+            "アプリの音量が 100% 未満のため無変更出力ではありません。100% にしてください",
+            "앱 볼륨이 100% 미만이라 원본 그대로 출력되지 않습니다. 100%로 설정하세요",
         ],
     )
-    .replace("{src}", &src_desc(info))
-    .replace("{out}", &out_desc(fmt));
-    if scaled {
-        s.push_str(&l10n(
-            "软件音量低于 100%，输出已按音量缩放；调到 100% 即为原始数据。",
-            [
-                "軟體音量低於 100%，輸出已按音量縮放；調到 100% 即為原始資料。",
-                " App volume is below 100%, so the output is scaled; set it to 100% for the original data.",
-                "アプリの音量が 100% 未満のため出力をスケーリング中。100% にすると元のデータになります。",
-                " 앱 볼륨이 100% 미만이라 출력이 볼륨에 맞게 조정됩니다. 100%로 설정하면 원본 데이터가 됩니다.",
-            ],
-        ));
-    }
-    s
 }
 
+/// End-of-track summary. `detailed` (for the log) adds the source and sample counts; the
+/// settings page gets the short form, which lists only what went wrong.
 fn finished_status(
     info: &SrcInfo,
     check: &OutputCheck,
     skipped_packets: u64,
     checksum: Option<bool>,
+    detailed: bool,
 ) -> String {
-    let n = |v: u64| v.to_string();
+    let count = |v: u64, zh: &str, other: [&str; 4]| l10n(zh, other).replace("{}", &v.to_string());
     let mut parts: Vec<String> = Vec::new();
     if check.mismatches > 0 {
-        parts.push(
-            l10n(
-                "{} 个样本写入不一致",
-                [
-                    "{} 個樣本寫入不一致",
-                    "{} samples written incorrectly",
-                    "{} サンプルの書き込み不一致",
-                    "{}개 샘플 기록 불일치",
-                ],
-            )
-            .replace("{}", &n(check.mismatches)),
-        );
-    } else if check.scaled == 0 {
-        parts.push(
-            l10n(
-                "{} 个样本原样输出",
-                [
-                    "{} 個樣本原樣輸出",
-                    "{} samples output unchanged",
-                    "{} サンプルを無変更で出力",
-                    "{}개 샘플 원본 그대로 출력",
-                ],
-            )
-            .replace("{}", &n(check.samples)),
-        );
-    }
-    if check.scaled > 0 {
-        parts.push(
-            l10n(
-                "{} 个样本经音量缩放",
-                [
-                    "{} 個樣本經音量縮放",
-                    "{} samples volume-scaled",
-                    "{} サンプルを音量調整",
-                    "{}개 샘플 볼륨 조정",
-                ],
-            )
-            .replace("{}", &n(check.scaled)),
-        );
+        parts.push(count(
+            check.mismatches,
+            "{} 个样本写入有误",
+            [
+                "{} 個樣本寫入有誤",
+                "{} samples written incorrectly",
+                "{} サンプルの書き込み誤り",
+                "{}개 샘플 기록 오류",
+            ],
+        ));
+    } else if detailed && check.scaled > 0 {
+        parts.push(count(
+            check.scaled,
+            "{} 个样本经音量缩放",
+            [
+                "{} 個樣本經音量縮放",
+                "{} samples volume-scaled",
+                "{} サンプルを音量調整",
+                "{}개 샘플 볼륨 조정",
+            ],
+        ));
+    } else if detailed {
+        parts.push(count(
+            check.samples,
+            "{} 个样本原样输出",
+            [
+                "{} 個樣本原樣輸出",
+                "{} samples output unchanged",
+                "{} サンプルを無変更で出力",
+                "{}개 샘플 원본 그대로 출력",
+            ],
+        ));
     }
     if check.underruns > 0 {
-        parts.push(
-            l10n(
-                "解码延迟 {} 次，以静音填补",
-                [
-                    "解碼延遲 {} 次，以靜音填補",
-                    "{} decoder underruns filled with silence",
-                    "デコード遅延 {} 回（無音で補填）",
-                    "디코딩 지연 {}회, 무음으로 보충",
-                ],
-            )
-            .replace("{}", &n(check.underruns)),
-        );
+        parts.push(count(
+            check.underruns,
+            "解码跟不上 {} 次，以静音填补",
+            [
+                "解碼跟不上 {} 次，以靜音填補",
+                "decoder fell behind {} times, filled with silence",
+                "デコード遅延 {} 回（無音で補填）",
+                "디코딩 지연 {}회, 무음으로 보충",
+            ],
+        ));
     }
     if skipped_packets > 0 {
-        parts.push(
-            l10n(
-                "跳过 {} 个无法解码的音频包，对应音频缺失",
-                [
-                    "跳過 {} 個無法解碼的音訊封包，對應音訊缺失",
-                    "{} undecodable packets skipped; their audio is missing",
-                    "デコードできないパケット {} 個をスキップ（該当部分の音声欠落）",
-                    "디코딩할 수 없는 패킷 {}개 건너뜀, 해당 오디오 누락",
-                ],
-            )
-            .replace("{}", &n(skipped_packets)),
-        );
+        parts.push(count(
+            skipped_packets,
+            "{} 个音频包无法解码，该段缺失",
+            [
+                "{} 個音訊封包無法解碼，該段缺失",
+                "{} undecodable packets skipped; that audio is missing",
+                "デコード不能なパケット {} 個（該当部分欠落）",
+                "디코딩할 수 없는 패킷 {}개, 해당 구간 누락",
+            ],
+        ));
     }
     if check.beyond_declared_bits > 0 {
-        parts.push(
-            l10n(
-                "{} 个样本含超出声明位深的数据",
-                [
-                    "{} 個樣本含超出宣告位元深度的資料",
-                    "{} samples exceed the declared bit depth",
-                    "{} サンプルが宣言ビット深度を超過",
-                    "{}개 샘플이 선언된 비트 깊이 초과",
-                ],
-            )
-            .replace("{}", &n(check.beyond_declared_bits)),
-        );
+        parts.push(count(
+            check.beyond_declared_bits,
+            "{} 个样本超出声明位深",
+            [
+                "{} 個樣本超出宣告位元深度",
+                "{} samples exceed the declared bit depth",
+                "{} サンプルが宣言ビット深度を超過",
+                "{}개 샘플이 선언된 비트 깊이 초과",
+            ],
+        ));
     }
     match checksum {
-        Some(true) => parts.push(l10n(
+        Some(true) if detailed => parts.push(l10n(
             "MD5 校验通过",
             [
                 "MD5 校驗通過",
@@ -1580,15 +1616,23 @@ fn finished_status(
                 "MD5 불일치, 파일 손상 가능",
             ],
         )),
-        None => {}
+        _ => {}
+    }
+    // Nothing went wrong: the settings page shows no line at all.
+    if !detailed && parts.is_empty() {
+        return String::new();
     }
     let head = l10n(
         "上一首：",
         ["上一首：", "Previous track: ", "前の曲：", "이전 곡: "],
     );
     let sep = l10n("，", ["，", ", ", "、", ", "]);
-    let colon = l10n("；", ["；", "; ", "；", "; "]);
-    format!("{head}{}{colon}{}", src_desc(info), parts.join(&sep))
+    if detailed {
+        let colon = l10n("；", ["；", "; ", "；", "; "]);
+        format!("{head}{}{colon}{}", src_desc(info), parts.join(&sep))
+    } else {
+        format!("{head}{}", parts.join(&sep))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1600,6 +1644,8 @@ pub(super) enum BpEnd {
     Done,
     /// The switch was turned off mid-track: continue on the regular path from this position.
     SwitchToRegular(f64),
+    /// Paused with the device released and then resumed: play the track again from here.
+    Resume(f64),
 }
 
 /// How the render loop ended.
@@ -1607,6 +1653,32 @@ enum Exit {
     Natural,
     Stopped,
     Switch(f64),
+    Paused(f64),
+}
+
+/// Registers the render thread with the Multimedia Class Scheduler as "Pro Audio", as Windows
+/// recommends for event-driven exclusive streams, so other work cannot delay buffer refills.
+struct MmcssGuard(Option<HANDLE>);
+
+impl MmcssGuard {
+    fn join_pro_audio() -> Self {
+        use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+        let mut task_index = 0u32;
+        let handle = unsafe {
+            AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut task_index)
+        };
+        Self(handle.ok())
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            unsafe {
+                let _ = windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(h);
+            }
+        }
+    }
 }
 
 /// Sends a copy of what goes to the device to the visualizer, which cannot hear an exclusive
@@ -1654,7 +1726,8 @@ impl VizFeed {
         let (Some(tx), true) = (&self.tx, self.lease.is_some()) else {
             return;
         };
-        if ch == 0 || samples.is_empty() {
+        // Nothing reads it while no visualizer or spectrum icon is showing.
+        if ch == 0 || samples.is_empty() || !audio_viz::is_viz_subscribed() {
             return;
         }
         const FULL_SCALE: f32 = 2_147_483_648.0;
@@ -1707,6 +1780,14 @@ pub(super) fn render_bitperfect_loop(
             Ok(BpEnd::Done)
         }
         Ok(Exit::Switch(pos)) => Ok(BpEnd::SwitchToRegular(pos)),
+        Ok(Exit::Paused(pos)) => Ok(match wait_released(gen, stop, pos) {
+            Released::Over => {
+                clear_status_of(gen);
+                BpEnd::Done
+            }
+            Released::Resume(pos) => BpEnd::Resume(pos),
+            Released::SwitchedOff(pos) => BpEnd::SwitchToRegular(pos),
+        }),
         Err(e) => {
             let text = e.text();
             set_status(gen, Status::Failed(e));
@@ -1816,6 +1897,7 @@ unsafe fn render_bitperfect_inner(
     stop: &AtomicBool,
 ) -> Result<Exit, BpError> {
     let _prio_guard = super::AudioThreadPriorityGuard::boost();
+    let _mmcss = MmcssGuard::join_pro_audio();
     let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
     struct ComGuard(bool);
     impl Drop for ComGuard {
@@ -1880,8 +1962,6 @@ unsafe fn render_bitperfect_inner(
     set_status(
         gen,
         Status::Playing {
-            info: info.clone(),
-            fmt: sink.fmt,
             scaled: gain.is_some(),
         },
     );
@@ -1908,6 +1988,9 @@ unsafe fn render_bitperfect_inner(
     );
 
     let mut scratch: Vec<i32> = Vec::new();
+    // Packed bytes are built and checked here, then copied into the device buffer in one go:
+    // that memory can be uncached, so it is written once and never read back.
+    let mut staging: Vec<u8> = Vec::new();
     let mut check = OutputCheck::default();
     let mut running = false;
     let mut awaiting_onset = true;
@@ -1923,6 +2006,8 @@ unsafe fn render_bitperfect_inner(
     let mut natural_finished = false;
     // Set when the switch is turned off mid-track: the position the regular path continues from.
     let mut switch_out: Option<f64> = None;
+    // Set on pause: the device is released and the track resumes from here.
+    let mut pause_out: Option<f64> = None;
     let switch_seen = switch_epoch();
     let mut viz = VizFeed::new(info.sr, info.bits);
 
@@ -1962,8 +2047,6 @@ unsafe fn render_bitperfect_inner(
             set_status(
                 gen,
                 Status::Playing {
-                    info: info.clone(),
-                    fmt: sink.fmt,
                     scaled: gain.is_some(),
                 },
             );
@@ -1998,8 +2081,6 @@ unsafe fn render_bitperfect_inner(
             set_status(
                 gen,
                 Status::Playing {
-                    info: info.clone(),
-                    fmt: sink.fmt,
                     scaled: new_gain.is_some(),
                 },
             );
@@ -2044,7 +2125,6 @@ unsafe fn render_bitperfect_inner(
         if paused {
             if running {
                 let _ = sink.client.Stop();
-                running = false;
                 last_pos = audible(&sink, seek_base_sec, &mut tl);
                 let _ = sync_audible_clock_to_player(gen, last_pos, true, true, true);
             } else {
@@ -2057,10 +2137,10 @@ unsafe fn render_bitperfect_inner(
                 }
             }
             viz.set_running(false);
-            park_while_paused(gen, stop, switch_seen);
-            awaiting_onset = true;
-            last_feed = Instant::now();
-            continue;
+            // An exclusive stream keeps every other app silent, even while stopped: close it
+            // for the pause and reopen it on resume.
+            pause_out = Some(last_pos);
+            break;
         }
 
         // 2. Output device switched in the app, or the followed Windows default changed.
@@ -2135,7 +2215,16 @@ unsafe fn render_bitperfect_inner(
                 Err(e) => recover_device!(e),
             };
             let free = sink.buf_frames.saturating_sub(padding);
-            match write_frames(&sink, &dec, &info, free, gain, &mut check, &mut scratch) {
+            match write_frames(
+                &sink,
+                &dec,
+                &info,
+                free,
+                gain,
+                &mut check,
+                &mut scratch,
+                &mut staging,
+            ) {
                 Ok(fed) => {
                     tl.record(free, &fed);
                     viz.push(&scratch, ch);
@@ -2173,7 +2262,16 @@ unsafe fn render_bitperfect_inner(
             }
         } else {
             last_feed = Instant::now();
-            match write_frames(&sink, &dec, &info, avail, gain, &mut check, &mut scratch) {
+            match write_frames(
+                &sink,
+                &dec,
+                &info,
+                avail,
+                gain,
+                &mut check,
+                &mut scratch,
+                &mut staging,
+            ) {
                 Ok(fed) => {
                     tl.record(avail, &fed);
                     viz.push(&scratch, ch);
@@ -2234,7 +2332,7 @@ unsafe fn render_bitperfect_inner(
         crate::logger::error(
             "bitperfect",
             &format!(
-                "device buffer did not read back as written: {} / {} samples",
+                "packed output did not match the samples: {} / {} samples",
                 check.mismatches, check.samples
             ),
         );
@@ -2244,7 +2342,7 @@ unsafe fn render_bitperfect_inner(
             let g = lock_dec(&dec);
             (g.checksum, g.skipped_packets)
         };
-        let summary = finished_status(&info, &check, skipped, checksum);
+        let summary = finished_status(&info, &check, skipped, checksum, true);
         crate::logger::info("bitperfect", &format!("{summary} → {}", out_desc(out_fmt)));
         set_status(
             gen,
@@ -2259,6 +2357,8 @@ unsafe fn render_bitperfect_inner(
     }
     Ok(if let Some(pos) = switch_out {
         Exit::Switch(pos)
+    } else if let Some(pos) = pause_out {
+        Exit::Paused(pos)
     } else if natural_finished {
         Exit::Natural
     } else {
@@ -2367,10 +2467,36 @@ mod tests {
             samples: 88_200,
             ..Default::default()
         };
-        let with_skip = finished_status(&info, &check, 3, None);
-        let without = finished_status(&info, &check, 0, None);
+        let with_skip = finished_status(&info, &check, 3, None, true);
+        let without = finished_status(&info, &check, 0, None, true);
         assert!(with_skip.starts_with(&without) && with_skip.len() > without.len());
         assert!(with_skip[without.len()..].contains('3'));
+    }
+
+    #[test]
+    fn settings_line_appears_only_when_something_needs_attention() {
+        let info = SrcInfo {
+            sr: 44_100,
+            ch: 2,
+            bits: 16,
+            dur_sec: 1.0,
+            codec: "FLAC",
+        };
+        let clean = OutputCheck {
+            samples: 88_200,
+            ..Default::default()
+        };
+        assert!(finished_status(&info, &clean, 0, Some(true), false).is_empty());
+        let scaled = OutputCheck {
+            scaled: 88_200,
+            ..clean.clone()
+        };
+        assert!(finished_status(&info, &scaled, 0, Some(true), false).is_empty());
+        assert!(!finished_status(&info, &clean, 2, Some(true), false).is_empty());
+        assert!(!finished_status(&info, &clean, 0, Some(false), false).is_empty());
+        assert!(Status::NotLossless.text().is_empty());
+        assert!(Status::Playing { scaled: false }.text().is_empty());
+        assert!(!Status::Playing { scaled: true }.text().is_empty());
     }
 
     #[test]
