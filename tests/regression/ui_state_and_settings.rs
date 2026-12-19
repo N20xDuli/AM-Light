@@ -820,17 +820,24 @@ fn test_v028_context_menus_playlist_transfer_matcher_and_immersive_lyrics() {
         Some(ContextMenuTarget::NowPlaying)
     ));
 
-    // 4. Live NetEase artist profile + albums resolution check
-    let rt = tokio::runtime::Runtime::new().expect("tokio rt");
-    rt.block_on(async {
-        if let Some((aid, aname)) = netease_api::resolve_artist_by_name("周杰伦", None).await {
-            assert!(!aid.is_empty() && !aname.is_empty());
-            if let Ok(det) = netease_api::fetch_container_detail("ne-artist", &aid, &aname, None).await {
-                assert!(!det.tracks.is_empty(), "NetEase artist top songs must load");
-                assert!(!det.related_albums.is_empty(), "NetEase artist albums must load");
+    // 4. Live NetEase artist profile + albums resolution check (skip under CI where
+    //    overseas datacenter IPs are rate-limited or geo-filtered by music.163.com).
+    if std::env::var_os("CI").is_none() || std::env::var_os("AM_LIGHT_LIVE_NETWORK_TESTS").is_some()
+    {
+        let rt = tokio::runtime::Runtime::new().expect("tokio rt");
+        rt.block_on(async {
+            if let Some((aid, aname)) = netease_api::resolve_artist_by_name("周杰伦", None).await {
+                assert!(!aid.is_empty() && !aname.is_empty());
+                if let Ok(det) =
+                    netease_api::fetch_container_detail("ne-artist", &aid, &aname, None).await
+                {
+                    assert!(!det.tracks.is_empty(), "NetEase artist top songs must load");
+                    assert!(!det.related_albums.is_empty(), "NetEase artist albums must load");
+                }
             }
-        }
-    });
+        });
+    }
+
 }
 
 #[test]
