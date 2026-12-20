@@ -1600,6 +1600,18 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "ロスレス音源を無変更でデバイスへ送ります。再生中は他のアプリの音が出ません",
             "무손실 트랙을 원본 그대로 장치에 보냅니다. 재생 중에는 다른 앱의 소리가 나지 않습니다"
         ]),
+        ("无损音轨绕过系统混音直出硬件", [
+            "無損音軌繞過系統混音直出硬體",
+            "Bypass system mixer for lossless hardware output",
+            "ロスレス音源をシステムミキサー経由せず直接出力",
+            "무손실 트랙을 시스템 믹서 우회로 하드웨어에 직접 출력"
+        ]),
+        ("已开启 · 等待播放无损音轨", [
+            "已開啟 · 等待播放無損音軌",
+            "Enabled · Waiting for a lossless track",
+            "有効 · ロスレス音源の再生待ち",
+            "켜짐 · 무손실 트랙 재생 대기 중"
+        ]),
         ("已开启无损直通", [
             "已開啟無損直通",
             "Bit-perfect output on",

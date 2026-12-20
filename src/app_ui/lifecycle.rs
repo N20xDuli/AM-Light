@@ -1026,6 +1026,47 @@ impl AppUi {
             || self.effective_playing_backend() == PlaybackBackend::AppleMusicNative
     }
 
+    #[inline]
+    pub fn is_local_bitperfect_ui_eligible(&self) -> bool {
+        matches!(
+            self.effective_playing_backend(),
+            PlaybackBackend::NetEase
+                | PlaybackBackend::QQMusic
+                | PlaybackBackend::KuGou
+                | PlaybackBackend::Bilibili
+                | PlaybackBackend::Local
+                | PlaybackBackend::CustomSource
+        )
+    }
+
+    pub fn local_bitperfect_status_summary(&self) -> (String, Color) {
+        if !self.settings.local_bitperfect_enabled {
+            return (
+                "无损音轨绕过系统混音直出硬件".to_string(),
+                Theme::text_muted(),
+            );
+        }
+        let s = crate::native_player::bitperfect_status_text();
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return (
+                "已开启 · 等待播放无损音轨".to_string(),
+                Theme::signal_amber(),
+            );
+        }
+        let is_err = trimmed.contains("失败")
+            || trimmed.contains("无法")
+            || trimmed.contains("不可用")
+            || trimmed.contains("拒绝")
+            || trimmed.contains("占用")
+            || trimmed.contains("不支持");
+        if is_err {
+            (trimmed.to_string(), Theme::accent())
+        } else {
+            (trimmed.to_string(), Theme::signal_green())
+        }
+    }
+
     pub fn sync_am_exclusive_config(&mut self) {
         let is_am_native = self.is_am_exclusive_ui_eligible();
         crate::am_exclusive::sync_config(

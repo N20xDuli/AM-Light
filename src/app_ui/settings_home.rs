@@ -1107,6 +1107,10 @@ impl AppUi {
                     && self.settings.am_exclusive_enabled
                 {
                     format!("{} · {dev}", i18n::translate_ui_text("独占输出"))
+                } else if self.is_local_bitperfect_ui_eligible()
+                    && self.settings.local_bitperfect_enabled
+                {
+                    format!("{} · {dev}", i18n::translate_ui_text("无损直通"))
                 } else {
                     let q_zh = if !self.audio_prefs.lossless_enabled {
                         "AAC"

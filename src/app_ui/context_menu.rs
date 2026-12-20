@@ -350,11 +350,18 @@ impl AppUi {
             extra_rows += 1;
         }
         let show_am_exclusive = self.is_am_exclusive_ui_eligible();
-        if show_am_exclusive {
+        let show_local_bitperfect = !show_am_exclusive && self.is_local_bitperfect_ui_eligible();
+        if show_am_exclusive || show_local_bitperfect {
             content_w = content_w.max(236.0);
         }
-        let exclusive_sec_h = if show_am_exclusive { 52.0 } else { 0.0 };
-        let desktop_lyrics_sec_h = 52.0;
+        let exclusive_sec_h = if show_am_exclusive || show_local_bitperfect {
+            52.0
+        } else {
+            0.0
+        };
+        let dl_show_unlock =
+            self.settings.desktop_lyrics_enabled && self.settings.desktop_lyrics_locked;
+        let desktop_lyrics_sec_h = if dl_show_unlock { 52.0 } else { 44.0 };
         let pop_w = content_w
             .clamp(224.0, 254.0)
             .min((area.w - 28.0).max(200.0));
@@ -458,14 +465,6 @@ impl AppUi {
 
         // 5 (top): Sleep Timer (`定时关闭`)
         r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
-        let sleep_status = match self.sleep_timer {
-            SleepTimerMode::Off => "未开启".to_string(),
-            SleepTimerMode::Minutes { .. } => {
-                let rem = self.sleep_timer.remaining_sec().unwrap_or(0);
-                format!("剩余 {:02}:{:02}", rem / 60, rem % 60)
-            }
-            SleepTimerMode::EndOfTrack { .. } => "播完当前曲目后暂停".to_string(),
-        };
         let sleep_accent = self.settings.playback_backend.accent_color();
         r.draw_icon(
             SfIcon::Clock,
@@ -482,20 +481,26 @@ impl AppUi {
             true,
             false,
         );
-        r.draw_text(
-            &sleep_status,
-            RectF::new(pop.x + 124.0, iy + 3.0, pop.w - 142.0, 18.0),
-            11.4,
-            if self.sleep_timer.is_active() { 600 } else { 400 },
-            if self.sleep_timer.is_active() {
-                sleep_accent
-            } else {
-                Theme::text_muted()
-            },
-            TextAlign::Right,
-            true,
-            false,
-        );
+        if self.sleep_timer.is_active() {
+            let sleep_status = match self.sleep_timer {
+                SleepTimerMode::Off => unreachable!(),
+                SleepTimerMode::Minutes { .. } => {
+                    let rem = self.sleep_timer.remaining_sec().unwrap_or(0);
+                    format!("剩余 {:02}:{:02}", rem / 60, rem % 60)
+                }
+                SleepTimerMode::EndOfTrack { .. } => "播完当前曲目后暂停".to_string(),
+            };
+            r.draw_text(
+                &sleep_status,
+                RectF::new(pop.x + 124.0, iy + 3.0, pop.w - 142.0, 18.0),
+                11.4,
+                600,
+                sleep_accent,
+                TextAlign::Right,
+                true,
+                false,
+            );
+        }
         let pill_specs: [(&str, u32, bool); 6] = [
             ("关闭", 0, matches!(self.sleep_timer, SleepTimerMode::Off)),
             (
@@ -665,8 +670,8 @@ impl AppUi {
             iy += 6.0;
         }
 
-        // 3: Optional WASAPI Exclusive (SRC Bypass) toggle
-        if show_am_exclusive {
+        // 3: Optional WASAPI Exclusive (AM Native) or Lossless Bit-Perfect Pass-Through (other platforms)
+        if show_am_exclusive || show_local_bitperfect {
             r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
             let ex_row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, 44.0);
             let ex_hov = ex_row.contains(self.mouse_pos.0, self.mouse_pos.1);
@@ -674,14 +679,32 @@ impl AppUi {
             if ex_hov_t > 0.005 {
                 r.fill_rounded_rect(ex_row, ex_row.h * 0.5, lgd_hover_pill(ex_hov_t));
             }
-            let (ex_sub, ex_sub_col) = self.am_exclusive_status_summary();
+            let (title, ex_sub, ex_sub_col, ex_on, action) = if show_am_exclusive {
+                let (s, c) = self.am_exclusive_status_summary();
+                (
+                    "WASAPI 独占输出",
+                    s,
+                    c,
+                    self.settings.am_exclusive_enabled,
+                    UiAction::ToggleAmExclusiveMode,
+                )
+            } else {
+                let (s, c) = self.local_bitperfect_status_summary();
+                (
+                    "无损直通",
+                    s,
+                    c,
+                    self.settings.local_bitperfect_enabled,
+                    UiAction::ToggleLocalBitPerfect,
+                )
+            };
             r.draw_icon(
                 SfIcon::Speaker,
                 RectF::new(ex_row.x + 12.0, ex_row.center_y() - 8.0, 16.0, 16.0),
                 Theme::text_secondary(),
             );
             r.draw_text(
-                "WASAPI 独占输出",
+                title,
                 RectF::new(ex_row.x + 36.0, ex_row.y + 4.0, ex_row.w - 84.0, 18.0),
                 12.8,
                 600,
@@ -694,13 +717,12 @@ impl AppUi {
                 &ex_sub,
                 RectF::new(ex_row.x + 36.0, ex_row.y + 23.0, ex_row.w - 84.0, 16.0),
                 10.8,
-                if self.settings.am_exclusive_enabled { 500 } else { 400 },
+                if ex_on { 500 } else { 400 },
                 ex_sub_col,
                 TextAlign::Left,
                 true,
                 false,
             );
-            let ex_on = self.settings.am_exclusive_enabled;
             let sw = RectF::new(ex_row.right() - 44.0, ex_row.center_y() - 9.5, 34.0, 19.0);
             r.fill_rounded_rect(
                 sw,
@@ -715,7 +737,7 @@ impl AppUi {
             r.fill_circle(knob_x, sw.center_y(), 7.0, Color::rgb(255, 255, 255));
             self.hit_regions.push(HitRegion {
                 rect: ex_row,
-                action: UiAction::ToggleAmExclusiveMode,
+                action,
             });
             iy += exclusive_sec_h;
         }
@@ -724,9 +746,9 @@ impl AppUi {
         {
             r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
             let dl_on = self.settings.desktop_lyrics_enabled;
-            let dl_locked = self.settings.desktop_lyrics_locked;
-            let show_unlock = dl_on && dl_locked;
-            let dl_row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, 44.0);
+            let show_unlock = dl_show_unlock;
+            let dl_row_h = if show_unlock { 44.0 } else { 36.0 };
+            let dl_row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, dl_row_h);
             let sw = RectF::new(dl_row.right() - 44.0, dl_row.center_y() - 9.5, 34.0, 19.0);
             let unlock_r = RectF::new(sw.x - 50.0, dl_row.center_y() - 11.0, 44.0, 22.0);
             let unlock_hov = show_unlock && unlock_r.contains(self.mouse_pos.0, self.mouse_pos.1);
@@ -741,33 +763,39 @@ impl AppUi {
                 Theme::text_secondary(),
             );
             let right_reserve = if show_unlock { 132.0 } else { 84.0 };
-            r.draw_text(
-                "桌面悬浮歌词",
-                RectF::new(dl_row.x + 36.0, dl_row.y + 4.0, dl_row.w - right_reserve, 18.0),
-                12.8,
-                600,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            let (dl_sub, dl_sub_col) = if show_unlock {
-                ("已锁定（鼠标穿透）", Color::rgb(255, 159, 10))
-            } else if dl_on {
-                ("独立悬浮歌词窗", Theme::signal_green())
+            if show_unlock {
+                r.draw_text(
+                    "桌面悬浮歌词",
+                    RectF::new(dl_row.x + 36.0, dl_row.y + 4.0, dl_row.w - right_reserve, 18.0),
+                    12.8,
+                    600,
+                    Theme::text_primary(),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_text(
+                    "已锁定（鼠标穿透）",
+                    RectF::new(dl_row.x + 36.0, dl_row.y + 23.0, dl_row.w - right_reserve, 16.0),
+                    10.8,
+                    500,
+                    Color::rgb(255, 159, 10),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
             } else {
-                ("未开启", Theme::text_muted())
-            };
-            r.draw_text(
-                dl_sub,
-                RectF::new(dl_row.x + 36.0, dl_row.y + 23.0, dl_row.w - right_reserve, 16.0),
-                10.8,
-                if dl_on { 500 } else { 400 },
-                dl_sub_col,
-                TextAlign::Left,
-                true,
-                false,
-            );
+                r.draw_text(
+                    "桌面悬浮歌词",
+                    RectF::new(dl_row.x + 36.0, dl_row.y, dl_row.w - right_reserve, dl_row.h),
+                    12.8,
+                    600,
+                    Theme::text_primary(),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+            }
             r.fill_rounded_rect(
                 sw,
                 9.5,
@@ -2018,6 +2046,22 @@ impl AppUi {
                         || !self.am_exclusive_status.last_error_text.trim().is_empty()
                     {
                         let (st_lbl, st_col) = self.am_exclusive_status_summary();
+                        items.push(CtxMenuItem::StatusInfo {
+                            label: st_lbl,
+                            color: st_col,
+                        });
+                    }
+                } else if self.is_local_bitperfect_ui_eligible() {
+                    items.push(CtxMenuItem::IconAction {
+                        icon: SfIcon::Speaker,
+                        label: "无损直通".to_string(),
+                        action: Some(UiAction::ToggleLocalBitPerfect),
+                        accent: false,
+                        toggle_state: Some(self.settings.local_bitperfect_enabled),
+                        disabled: false,
+                    });
+                    if self.settings.local_bitperfect_enabled {
+                        let (st_lbl, st_col) = self.local_bitperfect_status_summary();
                         items.push(CtxMenuItem::StatusInfo {
                             label: st_lbl,
                             color: st_col,

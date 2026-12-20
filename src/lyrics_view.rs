@@ -1618,6 +1618,7 @@ pub struct LyricsViewState {
     pub listen_together_pill: Option<(bool, String)>,
     cached_layout_key: CachedLyricsLayoutKey,
     cached_line_layouts: Vec<CachedLyricLineLayout>,
+    cached_credit_layout: Option<(u64, windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, f32)>,
     last_glass_bg_sig: LyricsGlassBgSig,
     glow_slot_cache: [LyricsGlowSlotCache; 2],
     visible_lines_scratch: Vec<VisibleLineSlot>,
@@ -1738,6 +1739,7 @@ impl Default for LyricsViewState {
             listen_together_pill: None,
             cached_layout_key: CachedLyricsLayoutKey::default(),
             cached_line_layouts: Vec::new(),
+            cached_credit_layout: None,
             last_glass_bg_sig: LyricsGlassBgSig::default(),
             glow_slot_cache: [LyricsGlowSlotCache::default(); 2],
             visible_lines_scratch: Vec::with_capacity(18),
@@ -4412,6 +4414,7 @@ impl LyricsViewState {
     pub fn invalidate_layout_cache(&mut self) {
         self.cached_layout_key = CachedLyricsLayoutKey::default();
         self.cached_line_layouts.clear();
+        self.cached_credit_layout = None;
         self.cached_lyrics_meta = None;
         self.glow_slot_cache = [LyricsGlowSlotCache::default(); 2];
         self.last_glass_bg_sig.valid = false;
@@ -4424,6 +4427,7 @@ impl LyricsViewState {
 
     pub fn release_gpu_caches(&mut self, r: &mut D2DRenderer) {
         if !self.cached_line_layouts.is_empty()
+            || self.cached_credit_layout.is_some()
             || self.cached_layout_key != CachedLyricsLayoutKey::default()
         {
             self.invalidate_layout_cache();
@@ -4431,6 +4435,11 @@ impl LyricsViewState {
         self.glow_slot_cache = [LyricsGlowSlotCache::default(); 2];
         self.last_glass_bg_sig.valid = false;
         r.release_lyrics_gpu_surfaces();
+    }
+
+    #[cfg(test)]
+    pub fn cached_credit_layout_height(&self) -> Option<f32> {
+        self.cached_credit_layout.as_ref().map(|(_, _, h)| *h)
     }
 
     fn query_unit_cells_for_layout(
@@ -5641,15 +5650,51 @@ impl LyricsViewState {
         }
 
         // Songwriters Credit Footer (`Specs.writtenByFont` / `songwritersNamesFont`)
-        if !lyr.songwriters.is_empty() {
-            if let Some(last_st) = self.animator.line_states.last() {
+        if lyr.songwriters.is_empty() {
+            self.cached_credit_layout = None;
+        } else if let Some(last_st) = self.animator.line_states.last() {
+            let raw_credit = format!("词曲作者：{}", lyr.songwriters.join("、"));
+            let credit_txt = crate::i18n::translate_ui_text(&raw_credit);
+            let credit_font_sz = (trans_font_sz * 0.92).clamp(13.5, 22.0);
+            let mut key: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in credit_txt.as_bytes() {
+                key ^= *b as u64;
+                key = key.wrapping_mul(0x0100_0000_01b3);
+            }
+            for v in [
+                (vocal_max_w * 2.0).round() as u32,
+                (credit_font_sz * 10.0).round() as u32,
+            ] {
+                key ^= v as u64;
+                key = key.wrapping_mul(0x0100_0000_01b3);
+            }
+            key ^= r.lyrics_font_revision();
+            key = key.wrapping_mul(0x0100_0000_01b3);
+
+            let needs_rebuild = !matches!(
+                self.cached_credit_layout,
+                Some((cached_key, _, _)) if cached_key == key
+            );
+            if needs_rebuild {
+                self.cached_credit_layout = r
+                    .create_lyrics_text_layout(
+                        &credit_txt,
+                        credit_font_sz,
+                        500,
+                        vocal_max_w,
+                        TextAlign::Left,
+                    )
+                    .map(|(layout, h)| (key, layout, h));
+            }
+
+            if let Some((_, ref credit_layout, measured_h)) = self.cached_credit_layout {
                 let credit_y = right_col.y
                     + last_st.y_spring.value
                     + last_st.measured_height
                     + 42.0
                     - self.animator.user_scroll_offset
                     + reveal_slide_dy;
-                let credit_h = (48.0 * r.lyrics_font_scale()).clamp(40.0, 88.0);
+                let credit_h = (measured_h.ceil() + 8.0).max(28.0);
                 if credit_y < fade_rect.bottom() - 0.5 && credit_y + credit_h > fade_rect.y + 0.5 {
                     let credit_touches_fade = credit_y < fade_rect.y + LYRIC_TOP_FADE_DIP
                         || credit_y + credit_h > fade_rect.bottom() - LYRIC_BOT_FADE_DIP;
@@ -5663,17 +5708,12 @@ impl LyricsViewState {
                     } else {
                         false
                     };
-                    let credit_txt = format!("词曲作者：{}", lyr.songwriters.join("、"));
                     let credit_x = right_col.x + if self.center_axis { 0.0 } else { 16.0 };
-                    r.draw_lyrics_text(
-                        &credit_txt,
-                        RectF::new(credit_x, credit_y, vocal_max_w, credit_h),
-                        (trans_font_sz * 0.92).clamp(13.5, 22.0),
-                        500,
+                    r.draw_text_layout_subpixel(
+                        credit_layout,
+                        credit_x,
+                        credit_y,
                         Color::rgba(255, 255, 255, 0.38 * col_alpha * reveal_opacity_mul),
-                        TextAlign::Left,
-                        false,
-                        true,
                     );
                     if credit_pushed {
                         r.pop_layer();

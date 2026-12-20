@@ -20961,3 +20961,301 @@ fn dec19_four_bugs_hover_toggle_overlay_mask_search_focus_and_tray_close_proofs(
     drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn lyrics_credits_multiline_renders_without_clipping_proof() {
+    use crate::lyrics::{LyricLine, ParsedLyrics};
+    use windows::core::w;
+    let _sb = crate::paths::ScopedTestDataDir::temp_unique("lyrics-credits-multiline");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+    Theme::set_light_mode(false);
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightCreditsMultiline"));
+    r.resize(1280, 800, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    ui.settings.reduce_motion = true;
+    ui.settings.lyrics_free_blur = false;
+    ui.show_lyrics_overlay = true;
+    ui.lyrics_open_spring.snap(1.0);
+    ui.smtc.active = true;
+    ui.smtc.title = "Multiline Credits Proof".to_string();
+    ui.smtc.artist = "Test Artist".to_string();
+    ui.smtc.album = "Test Album".to_string();
+    ui.smtc.status = "Paused".to_string();
+    ui.smtc.duration_sec = 180.0;
+    ui.smtc.position_sec = 14.0;
+    let lyrics = ParsedLyrics {
+        source_name: "Test".to_string(),
+        is_syllable_synced: false,
+        lines: vec![
+            LyricLine {
+                start_sec: 1.0,
+                end_sec: 8.0,
+                text: "First line of the ending chorus".to_string(),
+                ..LyricLine::default()
+            },
+            LyricLine {
+                start_sec: 8.0,
+                end_sec: 16.0,
+                text: "Final sung lyric before long production credits".to_string(),
+                ..LyricLine::default()
+            },
+        ],
+        songwriters: vec![
+            "作词: 方文山".to_string(),
+            "作曲: 周杰伦".to_string(),
+            "编曲: 钟兴民".to_string(),
+            "制作人: 周杰伦".to_string(),
+            "吉他: 黄中岳".to_string(),
+            "贝斯: 丘耘".to_string(),
+            "鼓手: 陈柏州".to_string(),
+            "弦乐编写: 李琪".to_string(),
+            "录音师: 杨瑞代".to_string(),
+            "混音师: 樊乃纲".to_string(),
+            "母带工程: Chris Gehringer".to_string(),
+            "监制: 杨峻荣".to_string(),
+            "统筹: 洪敬尧".to_string(),
+            "发行: 杰威尔音乐".to_string(),
+            "特别鸣谢: 测试管弦乐团全体演奏家与制作团队成员".to_string(),
+        ],
+        source_lang: Some("zh-CN".to_string()),
+    };
+    ui.current_lyrics = Some(lyrics.clone());
+    ui.lyrics_view.animator.bind_lyrics("credits-proof", &lyrics);
+    ui.lyrics_view.animator.reset_layout_snap();
+
+    let err_before = r.total_d2d_end_draw_errors();
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+
+    let measured_h = ui
+        .lyrics_view
+        .cached_credit_layout_height()
+        .expect("multiline songwriters footer must build and cache a DirectWrite layout");
+    assert!(
+        measured_h > 90.0,
+        "15 production credit entries must wrap past 2 lines (>90px) without 48..88px clamping, got {measured_h:.1}"
+    );
+
+    if let Some(dir) = std::env::var_os("AM_PHASE1_PROOF")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+    {
+        let _ = std::fs::create_dir_all(&dir);
+        r.save_backbuffer_to_png(&dir.join("01_lyrics_credits_multiline.png"))
+            .expect("save 01_lyrics_credits_multiline.png");
+    }
+
+    let (bw, bh, px) = r.readback_backbuffer_bgra().expect("read backbuffer BGRA");
+    let mut bright_in_credit_band = 0usize;
+    let x0 = (bw as usize * 52) / 100;
+    let x1 = (bw as usize * 90) / 100;
+    let y0 = (bh as usize * 35) / 100;
+    let y1 = (bh as usize * 85) / 100;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let off = (y * bw as usize + x) * 4;
+            let lum = px[off] as u32 + px[off + 1] as u32 + px[off + 2] as u32;
+            if lum > 240 {
+                bright_in_credit_band += 1;
+            }
+        }
+    }
+    assert!(
+        bright_in_credit_band > 200,
+        "wrapped lyrics credit footer must render visible text pixels, got {bright_in_credit_band}"
+    );
+    assert_eq!(r.total_d2d_end_draw_errors(), err_before);
+
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn non_am_exclusive_bitperfect_and_desktop_lyrics_popover_status_proof() {
+    use windows::core::w;
+    let _sb = crate::paths::ScopedTestDataDir::temp_unique("non-am-bitperfect-dl-status");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+    Theme::set_light_mode(false);
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightBitPerfectPopover"));
+    r.resize(1280, 800, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    ui.settings.reduce_motion = true;
+    ui.settings.local_bitperfect_enabled = false;
+    ui.settings.am_exclusive_enabled = false;
+    ui.settings.desktop_lyrics_enabled = false;
+    ui.settings.desktop_lyrics_locked = false;
+    ui.smtc.active = true;
+    ui.smtc.title = "测试曲目".to_string();
+    ui.smtc.artist = "测试歌手".to_string();
+    ui.smtc.album = "测试专辑".to_string();
+    ui.smtc.status = "Playing".to_string();
+    ui.smtc.volume = Some(0.8);
+
+    let err_before = r.total_d2d_end_draw_errors();
+    let proof_dir = std::env::var_os("AM_PHASE1_PROOF")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(ref dir) = proof_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    for backend in [
+        PlaybackBackend::NetEase,
+        PlaybackBackend::QQMusic,
+        PlaybackBackend::KuGou,
+        PlaybackBackend::Local,
+        PlaybackBackend::Bilibili,
+        PlaybackBackend::CustomSource,
+    ] {
+        ui.settings.playback_backend = backend;
+        ui.playing_backend = Some(backend);
+        ui.show_more_popover = true;
+        ui.more_popover_open_spring.snap(1.0);
+        ui.more_popover_anim_t = 1.0;
+        ui.context_menu = None;
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+
+        let pop_r = ui.more_popover_rect;
+        assert!(
+            ui.hit_regions.iter().any(|hr| pop_r.contains(hr.rect.center_x(), hr.rect.center_y())
+                && matches!(hr.action, UiAction::ToggleLocalBitPerfect)),
+            "{backend:?} playback bar popover must expose ToggleLocalBitPerfect"
+        );
+        assert!(
+            !ui.hit_regions.iter().any(|hr| pop_r.contains(hr.rect.center_x(), hr.rect.center_y())
+                && matches!(hr.action, UiAction::ToggleAmExclusiveMode)),
+            "{backend:?} must not expose AM Native ToggleAmExclusiveMode"
+        );
+
+        let dl_off_h = ui
+            .hit_regions
+            .iter()
+            .rev()
+            .find(|hr| {
+                pop_r.contains(hr.rect.center_x(), hr.rect.center_y())
+                    && matches!(hr.action, UiAction::ToggleDesktopLyrics)
+            })
+            .expect("desktop lyrics toggle must exist in popover")
+            .rect
+            .h;
+        assert!(
+            (dl_off_h - 36.0).abs() < 0.5,
+            "Desktop lyrics row must use compact single-line 36px height when off, got {dl_off_h}"
+        );
+
+        if backend == PlaybackBackend::NetEase {
+            if let Some(ref dir) = proof_dir {
+                r.save_backbuffer_to_png(&dir.join("02_netease_more_popover_bitperfect_off.png"))
+                    .expect("save 02_netease_more_popover_bitperfect_off.png");
+            }
+        }
+
+        ui.show_more_popover = false;
+        ui.context_menu = Some(ContextMenuState::new(
+            RectF::new(900.0, 120.0, 32.0, 32.0),
+            ContextMenuTarget::NowPlaying,
+            true,
+        ));
+        ui.context_menu_open_spring.snap(1.0);
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        assert!(
+            ui.hit_regions
+                .iter()
+                .any(|hr| matches!(hr.action, UiAction::ToggleLocalBitPerfect)),
+            "{backend:?} Lyrics NowPlaying menu must expose ToggleLocalBitPerfect"
+        );
+        ui.context_menu = None;
+    }
+
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.playing_backend = Some(PlaybackBackend::NetEase);
+    ui.show_more_popover = true;
+    ui.more_popover_open_spring.snap(1.0);
+    ui.more_popover_anim_t = 1.0;
+    ui.execute_action(UiAction::ToggleLocalBitPerfect);
+    assert!(ui.settings.local_bitperfect_enabled);
+    ui.settings.desktop_lyrics_enabled = true;
+    ui.settings.desktop_lyrics_locked = false;
+    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    let pop_r = ui.more_popover_rect;
+    let dl_on_unlocked_h = ui
+        .hit_regions
+        .iter()
+        .rev()
+        .find(|hr| {
+            pop_r.contains(hr.rect.center_x(), hr.rect.center_y())
+                && matches!(hr.action, UiAction::ToggleDesktopLyrics)
+        })
+        .expect("desktop lyrics toggle must exist when on+unlocked")
+        .rect
+        .h;
+    assert!(
+        (dl_on_unlocked_h - 36.0).abs() < 0.5,
+        "Desktop lyrics row must remain compact 36px without meaningless substatus when on+unlocked, got {dl_on_unlocked_h}"
+    );
+    if let Some(ref dir) = proof_dir {
+        r.save_backbuffer_to_png(&dir.join("03_netease_more_popover_bitperfect_on_dl_on.png"))
+            .expect("save 03_netease_more_popover_bitperfect_on_dl_on.png");
+    }
+
+    ui.settings.desktop_lyrics_locked = true;
+    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    let pop_r = ui.more_popover_rect;
+    let dl_locked_h = ui
+        .hit_regions
+        .iter()
+        .rev()
+        .find(|hr| {
+            pop_r.contains(hr.rect.center_x(), hr.rect.center_y())
+                && matches!(hr.action, UiAction::ToggleDesktopLyrics)
+        })
+        .expect("desktop lyrics toggle must exist when on+locked")
+        .rect
+        .h;
+    assert!(
+        (dl_locked_h - 44.0).abs() < 0.5,
+        "Desktop lyrics row must expand to 44px to display lock status when locked, got {dl_locked_h}"
+    );
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|hr| matches!(hr.action, UiAction::SetDesktopLyricsLocked(false))),
+        "Desktop lyrics row must expose Unlock action when locked"
+    );
+    if let Some(ref dir) = proof_dir {
+        r.save_backbuffer_to_png(&dir.join("04_netease_more_popover_dl_locked.png"))
+            .expect("save 04_netease_more_popover_dl_locked.png");
+    }
+
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.playing_backend = Some(PlaybackBackend::AppleMusicNative);
+    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    let pop_r = ui.more_popover_rect;
+    assert!(
+        ui.hit_regions.iter().any(|hr| pop_r.contains(hr.rect.center_x(), hr.rect.center_y())
+            && matches!(hr.action, UiAction::ToggleAmExclusiveMode)),
+        "AM Native must keep exposing ToggleAmExclusiveMode"
+    );
+    assert!(
+        !ui.hit_regions.iter().any(|hr| pop_r.contains(hr.rect.center_x(), hr.rect.center_y())
+            && matches!(hr.action, UiAction::ToggleLocalBitPerfect)),
+        "AM Native must not expose ToggleLocalBitPerfect"
+    );
+
+    assert_eq!(r.total_d2d_end_draw_errors(), err_before);
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
