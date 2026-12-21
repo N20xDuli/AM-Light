@@ -21444,8 +21444,8 @@ fn four_items_d2d_visual_proof() {
             let idx = ((y.min(bh - 1) * bw + x.min(bw - 1)) * 4) as usize;
             (bgra[idx + 2] as i32, bgra[idx + 1] as i32, bgra[idx] as i32)
         };
-        // Sample beneath the left side of the panel (over uniform sidebar scrim, clear of MiniPlayer)
-        let chk_x = (panel.x + 40.0).round() as u32;
+        // Sample beneath the panel in the clear gap between sidebar (<=264px) and MiniPlayer (>=390px)
+        let chk_x = (panel.x + 160.0).round() as u32;
         let ref_scrim = px(chk_x, (bh - 8).min(panel.bottom().round() as u32 + 40));
         for dy in [3u32, 8, 14] {
             let y_chk = (panel.bottom().round() as u32 + dy).min(bh - 2);
@@ -21482,7 +21482,7 @@ fn four_items_d2d_visual_proof() {
     }
     save(&r, "appearance-default-theme-pack.png");
 
-    // 3. About & Updates: live supporters card (mock Donor + Contributors with bitmap + monogram)
+    // 3. About & Updates: live supporters card (mock Contributors with bitmap + monogram)
     let avatar_bmp = make_solid_gradient_bmp_bytes(48, 48);
     assert!(r.insert_artwork_bytes(
         "supporter-avatar://gh:n20xduli".to_string(),
@@ -21493,15 +21493,6 @@ fn four_items_d2d_visual_proof() {
     ui.supporters.loading = false;
     ui.supporters.error = None;
     ui.supporters.items = vec![
-        crate::supporters::SupporterEntry {
-            id: "sup:0:alice".to_string(),
-            name: "Alice".to_string(),
-            description: "赞助者".to_string(),
-            avatar_url: None,
-            profile_url: Some("https://afdian.com/a/amlight".to_string()),
-            kind: crate::supporters::SupporterKind::Donor,
-            contributions: None,
-        },
         crate::supporters::SupporterEntry {
             id: "gh:n20xduli".to_string(),
             name: "N20xDuli".to_string(),
@@ -21625,6 +21616,143 @@ fn four_items_d2d_visual_proof() {
         ui.settings_overlay_surface = Some(s);
     }
     save(&r, "hover-borders-settings-rows.png");
+
+    assert_eq!(r.total_d2d_end_draw_errors(), err_before);
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn sidebar_footer_popover_d2d_visual_proof() {
+    use windows::core::w;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("sidebar-footer-popover");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+
+    let proof_dir = std::env::var_os("AM_LIGHT_SIDEBAR_POPOVER_PROOF")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(ref dir) = proof_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightSidebarPopoverProof"));
+    r.resize(1280, 800, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.settings.ui_surface_style = UiSurfaceStyle::LiquidGlass;
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.reduce_transparency = false;
+    ui.settings.reduce_motion = true;
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    ui.settings.sync_theme_globals();
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.route = PageRoute::Home;
+    ui.route_trans = 1.0;
+    ui.sidebar_open_spring.snap(1.0);
+
+    let err_before = r.total_d2d_end_draw_errors();
+
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    let foot_hit = ui
+        .hit_regions
+        .iter()
+        .find(|hr| matches!(hr.action, UiAction::ToggleSidebarFooterPopover))
+        .expect("bottom-left footer must emit ToggleSidebarFooterPopover")
+        .rect;
+    assert!(
+        foot_hit.x < 32.0 && foot_hit.y > 700.0,
+        "footer hit rect must sit in bottom-left sidebar, got {foot_hit:?}"
+    );
+    assert!(
+        !ui.hit_regions
+            .iter()
+            .any(|hr| matches!(hr.action, UiAction::Navigate(PageRoute::Settings)) && hr.rect.y > 700.0),
+        "footer must not directly emit Navigate(PageRoute::Settings)"
+    );
+
+    // Click footer button -> opens popover instead of Settings
+    ui.on_mouse_down(foot_hit.center_x(), foot_hit.center_y());
+    ui.on_mouse_up(foot_hit.center_x(), foot_hit.center_y());
+    assert!(ui.show_sidebar_footer_popover);
+    assert!(!ui.show_settings_overlay);
+    assert_eq!(ui.route, PageRoute::Home);
+
+    ui.backdrop_fp.valid = false;
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    let pop = ui.sidebar_footer_popover_rect;
+    assert!(
+        pop.x < 32.0 && pop.right() <= Theme::SIDEBAR_WIDTH + 8.0,
+        "popover must align inside bottom-left sidebar column, got {pop:?}"
+    );
+    assert!(
+        pop.bottom() <= ui.sidebar_footer_popover_anchor.y,
+        "popover must appear above sidebar footer button: pop={pop:?} anchor={:?}",
+        ui.sidebar_footer_popover_anchor
+    );
+    for be in PlaybackBackend::ALL {
+        assert!(
+            ui.hit_regions
+                .iter()
+                .any(|hr| matches!(hr.action, UiAction::SetPlaybackBackend(b) if b == be)),
+            "popover must expose platform switch for {be:?}"
+        );
+    }
+    assert!(ui
+        .hit_regions
+        .iter()
+        .any(|hr| matches!(hr.action, UiAction::SetThemeMode(AppThemeMode::Light))));
+    assert!(ui
+        .hit_regions
+        .iter()
+        .any(|hr| matches!(hr.action, UiAction::SetThemeMode(AppThemeMode::Dark))));
+    assert!(ui
+        .hit_regions
+        .iter()
+        .any(|hr| matches!(hr.action, UiAction::Navigate(PageRoute::Settings))));
+
+    if let Some(ref dir) = proof_dir {
+        r.save_backbuffer_to_png(&dir.join("sidebar-footer-popover-dark.png"))
+            .expect("save dark popover screenshot");
+    }
+
+    // Switch theme Light -> keeps popover open for live preview
+    ui.execute_action(UiAction::SetThemeMode(AppThemeMode::Light));
+    assert!(Theme::is_light());
+    assert!(ui.show_sidebar_footer_popover);
+    ui.backdrop_fp.valid = false;
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    if let Some(ref dir) = proof_dir {
+        r.save_backbuffer_to_png(&dir.join("sidebar-footer-popover-light.png"))
+            .expect("save light popover screenshot");
+    }
+
+    // Switch platform -> switches backend and closes popover
+    ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
+    assert_eq!(ui.settings.playback_backend, PlaybackBackend::NetEase);
+    assert!(!ui.show_sidebar_footer_popover);
+
+    // Reopen and verify Escape closes cleanly
+    ui.execute_action(UiAction::ToggleSidebarFooterPopover);
+    assert!(ui.show_sidebar_footer_popover);
+    assert!(ui.handle_escape_key());
+    assert!(!ui.show_sidebar_footer_popover);
+
+    // Reopen and click Open Settings -> closes popover and opens Settings overlay
+    ui.execute_action(UiAction::ToggleSidebarFooterPopover);
+    assert!(ui.show_sidebar_footer_popover);
+    ui.execute_action(UiAction::Navigate(PageRoute::Settings));
+    assert!(!ui.show_sidebar_footer_popover);
+    assert!(ui.show_settings_overlay);
 
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);

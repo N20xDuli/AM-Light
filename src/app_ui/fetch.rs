@@ -896,6 +896,7 @@ impl AppUi {
     /// Switches the active browse (and idle playing) backend to a dynamically registered
     /// third-party `MusicSource` plugin [`backends::BackendId`].
     pub fn switch_plugin_backend(&mut self, id: backends::BackendId) {
+        self.show_sidebar_footer_popover = false;
         let Some(handle) = backends::backend_by_id(id) else {
             self.set_banner("该插件音源当前未启用或已卸载".to_string(), true);
             return;
@@ -931,6 +932,7 @@ impl AppUi {
     }
 
     pub fn switch_playback_backend(&mut self, next: PlaybackBackend) {
+        self.show_sidebar_footer_popover = false;
         let prev = self.settings.playback_backend;
         let prev_playing = self.effective_playing_backend();
         if prev == next

@@ -442,6 +442,7 @@ pub struct AppUi {
     pub show_lyrics_overlay: bool,
     pub show_queue_popover: bool,
     pub show_more_popover: bool,
+    pub show_sidebar_footer_popover: bool,
     pub show_settings_overlay: bool,
     pub settings_overlay_open_t: f32,
     pub settings_overlay_rect: RectF,
@@ -779,6 +780,8 @@ pub struct AppUi {
     pub queue_popover_anchor: RectF,
     pub more_popover_anchor: RectF,
     pub more_popover_rect: RectF,
+    pub sidebar_footer_popover_anchor: RectF,
+    pub sidebar_footer_popover_rect: RectF,
     pub more_popover_artist_submenu_open: bool,
     pub more_popover_artist_row_rect: RectF,
     pub more_popover_submenu_rect: RectF,
@@ -789,6 +792,7 @@ pub struct AppUi {
     pub context_submenu_open_spring: lyrics::Spring1D,
     pub queue_popover_open_spring: lyrics::Spring1D,
     pub more_popover_open_spring: lyrics::Spring1D,
+    pub sidebar_footer_popover_open_spring: lyrics::Spring1D,
     pub more_popover_submenu_open_spring: lyrics::Spring1D,
     /// Linear wall-clock animation progress (`0.0..=1.0`, ~520ms open / ~280ms close)
     /// feeding `compute_liquid_glass_more_pose` without double-easing.

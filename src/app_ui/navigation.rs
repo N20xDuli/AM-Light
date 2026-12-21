@@ -2470,6 +2470,7 @@ impl AppUi {
 
     pub(in crate::app_ui) fn navigate_to_internal(&mut self, next: PageRoute, record_history: bool) {
         self.narrow_sidebar_overlay_open = false;
+        self.show_sidebar_footer_popover = false;
         if next == PageRoute::Settings && self.request_settings_window(None) {
             return;
         }

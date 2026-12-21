@@ -1038,6 +1038,7 @@ impl AppUi {
             || self.show_queue_popover
             || self.show_more_popover
             || self.show_output_device_popover
+            || self.show_sidebar_footer_popover
             || self.close_prompt_open
             || self.artist_picker_modal.is_some()
             || self.transfer_modal.is_some()
@@ -1327,6 +1328,7 @@ impl AppUi {
 
         if self.close_prompt_open
             || self.show_output_device_popover
+            || self.show_sidebar_footer_popover
             || self.local_folder_modal.is_some()
         {
             return true;
@@ -1583,6 +1585,7 @@ impl AppUi {
             && !self.show_queue_popover
             && !self.show_more_popover
             && !self.show_output_device_popover
+            && !self.show_sidebar_footer_popover
             && !self.close_prompt_open
             && self.artist_picker_modal.is_none()
             && self.context_menu.is_none()
@@ -1607,6 +1610,7 @@ impl AppUi {
         if self.show_queue_popover
             || self.show_more_popover
             || self.show_output_device_popover
+            || self.show_sidebar_footer_popover
             || self.context_menu.is_some()
             || self.local_more_menu_open
             || self.local_batch.playlist_menu_open
@@ -1615,6 +1619,7 @@ impl AppUi {
             self.show_more_popover = false;
             self.more_popover_artist_submenu_open = false;
             self.show_output_device_popover = false;
+            self.show_sidebar_footer_popover = false;
             self.context_menu = None;
             self.local_more_menu_open = false;
             self.local_batch.playlist_menu_open = false;
@@ -2101,6 +2106,10 @@ impl AppUi {
         }
         if self.show_settings_overlay && !self.settings_window_view {
             return self.settings_overlay_escape();
+        }
+        if self.show_sidebar_footer_popover {
+            self.show_sidebar_footer_popover = false;
+            return true;
         }
         if self.show_queue_popover || self.show_more_popover {
             if self.show_more_popover && self.more_popover_artist_submenu_open {

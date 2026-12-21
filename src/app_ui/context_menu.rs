@@ -1262,6 +1262,417 @@ impl AppUi {
         }
     }
 
+    pub(in crate::app_ui) fn draw_sidebar_footer_popover(
+        &mut self,
+        r: &mut D2DRenderer,
+        win_rect: RectF,
+    ) {
+        let is_closing = !self.show_sidebar_footer_popover;
+        let open_t = if self.settings.reduce_motion {
+            if is_closing { 0.0 } else { 1.0 }
+        } else {
+            self.sidebar_footer_popover_open_spring.value
+        };
+        if open_t <= 0.012 {
+            return;
+        }
+
+        let is_light = Theme::is_light();
+        let active_be = self.settings.playback_backend;
+        let active_bid = get_active_playback_backend_id();
+        let active_is_plugin = active_bid.is_plugin();
+        let plugin_backends = crate::plugins::bridge::list_active_plugin_backends();
+
+        struct PlatformChip {
+            label: String,
+            accent: Color,
+            active: bool,
+            action: UiAction,
+            hover_seed: u64,
+        }
+
+        let mut chips: Vec<PlatformChip> =
+            Vec::with_capacity(PlaybackBackend::ALL.len() + plugin_backends.len());
+        for be in PlaybackBackend::ALL {
+            let short = match be {
+                PlaybackBackend::AppleMusicNative => "Apple Music",
+                PlaybackBackend::AppleMusicWeb => "AM 网页",
+                PlaybackBackend::NetEase => "网易云音乐",
+                PlaybackBackend::QQMusic => "QQ 音乐",
+                PlaybackBackend::KuGou => "酷狗音乐",
+                PlaybackBackend::Local => "本地与 NAS",
+                PlaybackBackend::Bilibili => "B 站音频",
+                PlaybackBackend::Spotify => "Spotify",
+                PlaybackBackend::CustomSource => "自定义音源",
+                PlaybackBackend::ExternalSmtc => "外置 SMTC",
+            };
+            chips.push(PlatformChip {
+                label: short.to_string(),
+                accent: be.accent_color(),
+                active: !active_is_plugin && active_be == be,
+                action: UiAction::SetPlaybackBackend(be),
+                hover_seed: fnv1a_hover_key("sb_pop_be", short),
+            });
+        }
+        for (bid, _pid, name, accent) in plugin_backends {
+            let seed = fnv1a_hover_key("sb_pop_plg", &name) ^ (bid.raw() as u64);
+            chips.push(PlatformChip {
+                label: name,
+                accent,
+                active: active_bid == bid,
+                action: UiAction::SelectPluginBackend(bid),
+                hover_seed: seed,
+            });
+        }
+
+        let pop_w = (Theme::SIDEBAR_WIDTH - sidebar::SIDEBAR_FOOTER_MARGIN * 2.0)
+            .min((win_rect.w - 24.0).max(216.0));
+        let pad_x = 12.0f32;
+        let inner_w = (pop_w - pad_x * 2.0).max(120.0);
+        let chip_gap = 6.0f32;
+        let chip_h = 30.0f32;
+        let rows = chips.len().div_ceil(2);
+        let grid_h = (rows as f32) * chip_h + (rows.saturating_sub(1) as f32) * chip_gap;
+        let has_playback_err = self.playback_mismatch_unread_count > 0;
+        let diag_h = if has_playback_err { 38.0f32 } else { 0.0f32 };
+        let pop_h = 14.0 + 18.0 + 8.0 + grid_h + 14.0 + 34.0 + 12.0 + diag_h + 36.0 + 10.0;
+
+        let anchor = if self.sidebar_footer_popover_anchor.w > 4.0
+            && self.sidebar_footer_popover_anchor.h > 4.0
+        {
+            self.sidebar_footer_popover_anchor
+        } else {
+            RectF::new(
+                win_rect.x + sidebar::SIDEBAR_FOOTER_MARGIN,
+                win_rect.bottom() - sidebar::SIDEBAR_FOOTER_H - sidebar::SIDEBAR_FOOTER_MARGIN,
+                pop_w,
+                sidebar::SIDEBAR_FOOTER_H,
+            )
+        };
+        let min_x = win_rect.x + 8.0;
+        let max_x = (win_rect.right() - pop_w - 8.0).max(min_x);
+        let pop_x = anchor.x.clamp(min_x, max_x);
+        let min_y = win_rect.y + TOP_BAR_GUARD_H + 8.0;
+        let max_y = (win_rect.bottom() - pop_h - 8.0).max(win_rect.y + 8.0);
+        let pop_y = (anchor.y - pop_h - 8.0).clamp(min_y, max_y);
+
+        let computed_pop = RectF::new(pop_x, pop_y, pop_w, pop_h);
+        let pop = if is_closing
+            && self.sidebar_footer_popover_rect.w > 10.0
+            && self.sidebar_footer_popover_rect.h > 10.0
+        {
+            self.sidebar_footer_popover_rect
+        } else {
+            self.sidebar_footer_popover_rect = computed_pop;
+            computed_pop
+        };
+
+        let hit_mark = self.hit_regions.len();
+        if !is_closing {
+            // Outside-click dismiss scrim (pushed before SwallowClick so reverse hit-test favors popover)
+            self.hit_regions.push(HitRegion {
+                rect: win_rect,
+                action: UiAction::CloseSidebarFooterPopover,
+            });
+            self.hit_regions.push(HitRegion {
+                rect: pop,
+                action: UiAction::SwallowClick,
+            });
+        }
+
+        let pose = compute_liquid_glass_more_pose(pop, anchor, 22.0, open_t, is_closing);
+        r.draw_liquid_glass_more_popover(
+            pose.rect,
+            pose.radius,
+            pose.alpha,
+            pose.shadow_scale,
+            pose.blur_boost,
+            self.glass_off(),
+        );
+        if pose.alpha <= 0.015 {
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+            }
+            return;
+        }
+        let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
+        let div_col = if is_light {
+            Color::rgba(0, 0, 0, 0.08)
+        } else {
+            Color::rgba(255, 255, 255, 0.09)
+        };
+        let row_hover_bg = |t: f32| {
+            if is_light {
+                Color::rgba(0, 0, 0, 0.065 * t)
+            } else {
+                Color::rgba(255, 255, 255, 0.095 * t)
+            }
+        };
+
+        // 1. Platform switcher (2-column compact chip grid)
+        let mut iy = pop.y + 14.0;
+        r.draw_text(
+            "切换平台",
+            RectF::new(pop.x + pad_x + 4.0, iy, inner_w - 8.0, 18.0),
+            11.5,
+            600,
+            Theme::text_secondary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        iy += 26.0;
+
+        let chip_w = (inner_w - chip_gap) * 0.5;
+        for (idx, chip) in chips.into_iter().enumerate() {
+            let col = idx % 2;
+            let row = idx / 2;
+            let cr = RectF::new(
+                pop.x + pad_x + (col as f32) * (chip_w + chip_gap),
+                iy + (row as f32) * (chip_h + chip_gap),
+                chip_w,
+                chip_h,
+            );
+            let hov = !is_closing && cr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov_t = self.eval_hover_alpha(chip.hover_seed, !chip.active && hov);
+            let bg = if chip.active {
+                chip.accent.with_alpha(if is_light { 0.14 } else { 0.22 })
+            } else {
+                Theme::control_fill().lerp(Theme::control_fill_hover(), hov_t)
+            };
+            let border = if chip.active {
+                chip.accent.with_alpha(if is_light { 0.45 } else { 0.58 })
+            } else if hov_t > 0.02 {
+                Theme::ink(if is_light {
+                    0.09 * hov_t
+                } else {
+                    0.14 * hov_t
+                })
+            } else {
+                Theme::ink(if is_light { 0.05 } else { 0.07 })
+            };
+            r.fill_rounded_rect(cr, 9.0, bg);
+            r.stroke_rounded_rect_inset(cr, 9.0, border, if chip.active { 1.0 } else { 0.75 });
+            r.fill_circle(cr.x + 11.0, cr.center_y(), 3.5, chip.accent);
+            r.draw_text(
+                &chip.label,
+                RectF::new(cr.x + 20.0, cr.y, cr.w - 25.0, cr.h),
+                11.6,
+                if chip.active { 600 } else { 500 },
+                if chip.active {
+                    Theme::text_primary()
+                } else {
+                    Theme::text_primary().with_alpha(0.88)
+                },
+                TextAlign::Left,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: cr,
+                action: chip.action,
+            });
+        }
+        iy += grid_h;
+
+        // Divider 1
+        r.draw_line(
+            pop.x + pad_x + 4.0,
+            iy + 7.0,
+            pop.right() - pad_x - 4.0,
+            iy + 7.0,
+            div_col,
+            1.0,
+        );
+        iy += 14.0;
+
+        // 2. Theme toggle (Light / Dark 2-segment capsule)
+        let track = RectF::new(pop.x + pad_x, iy, inner_w, 34.0);
+        r.fill_rounded_rect(
+            track,
+            17.0,
+            if is_light {
+                Color::rgba(0, 0, 0, 0.06)
+            } else {
+                Color::rgba(255, 255, 255, 0.08)
+            },
+        );
+        let seg_pad = 3.0f32;
+        let seg_gap = 2.0f32;
+        let seg_w = (track.w - seg_pad * 2.0 - seg_gap) * 0.5;
+        let seg_h = track.h - seg_pad * 2.0;
+        let theme_segs = [
+            (
+                SfIcon::Sun,
+                "浅色模式",
+                is_light,
+                AppThemeMode::Light,
+                "sb_pop_theme_light",
+            ),
+            (
+                SfIcon::Moon,
+                "深色模式",
+                !is_light,
+                AppThemeMode::Dark,
+                "sb_pop_theme_dark",
+            ),
+        ];
+        for (i, (icon, label, active, mode, hkey)) in theme_segs.into_iter().enumerate() {
+            let sr = RectF::new(
+                track.x + seg_pad + (i as f32) * (seg_w + seg_gap),
+                track.y + seg_pad,
+                seg_w,
+                seg_h,
+            );
+            let hov = !is_closing && sr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop_theme", hkey), !active && hov);
+            if active {
+                r.fill_rounded_rect(
+                    sr,
+                    seg_h * 0.5,
+                    if is_light {
+                        Color::rgba(255, 255, 255, 0.94)
+                    } else {
+                        Color::rgba(255, 255, 255, 0.18)
+                    },
+                );
+                r.stroke_rounded_rect_inset(
+                    sr,
+                    seg_h * 0.5,
+                    if is_light {
+                        Color::rgba(0, 0, 0, 0.06)
+                    } else {
+                        Color::rgba(255, 255, 255, 0.14)
+                    },
+                    0.75,
+                );
+            } else if hov_t > 0.005 {
+                r.fill_rounded_rect(sr, seg_h * 0.5, row_hover_bg(hov_t));
+            }
+            let fg = if active {
+                Theme::text_primary()
+            } else {
+                Theme::text_secondary()
+            };
+            r.draw_icon(
+                icon,
+                RectF::new(sr.x + 14.0, sr.center_y() - 7.0, 14.0, 14.0),
+                fg,
+            );
+            r.draw_text(
+                label,
+                RectF::new(sr.x + 31.0, sr.y, sr.w - 37.0, sr.h),
+                12.0,
+                if active { 600 } else { 500 },
+                fg,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: sr,
+                action: UiAction::SetThemeMode(mode),
+            });
+        }
+        iy += 34.0;
+
+        // Divider 2
+        r.draw_line(
+            pop.x + pad_x + 4.0,
+            iy + 6.0,
+            pop.right() - pad_x - 4.0,
+            iy + 6.0,
+            div_col,
+            1.0,
+        );
+        iy += 12.0;
+
+        // Optional Playback Error Diagnostics shortcut
+        if has_playback_err {
+            let dr = RectF::new(pop.x + pad_x, iy, inner_w, 34.0);
+            let dhov = !is_closing && dr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let dhov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop_act", "diag"), dhov);
+            let err_fg = if is_light {
+                Color::rgb(215, 0, 21)
+            } else {
+                Color::rgb(255, 105, 97)
+            };
+            r.fill_rounded_rect(
+                dr,
+                10.0,
+                err_fg.with_alpha(if is_light {
+                    0.10 + 0.06 * dhov_t
+                } else {
+                    0.14 + 0.08 * dhov_t
+                }),
+            );
+            r.draw_text(
+                "播放错误诊断",
+                RectF::new(dr.x + 12.0, dr.y, dr.w - 56.0, dr.h),
+                12.5,
+                600,
+                err_fg,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            let badge_r = RectF::new(dr.right() - 34.0, dr.center_y() - 9.0, 24.0, 18.0);
+            r.fill_rounded_rect(badge_r, 9.0, err_fg.with_alpha(0.20));
+            r.draw_text(
+                &self.playback_mismatch_unread_count.to_string(),
+                badge_r,
+                11.0,
+                700,
+                err_fg,
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: dr,
+                action: UiAction::OpenSettingsToDiagnostics,
+            });
+            iy += diag_h;
+        }
+
+        // 3. Open Settings action row
+        let set_r = RectF::new(pop.x + pad_x, iy, inner_w, 36.0);
+        let shov = !is_closing && set_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let shov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop_act", "settings"), shov);
+        if shov_t > 0.005 {
+            r.fill_rounded_rect(set_r, 10.0, row_hover_bg(shov_t));
+        }
+        r.draw_icon(
+            SfIcon::Gear,
+            RectF::new(set_r.x + 10.0, set_r.center_y() - 8.0, 16.0, 16.0),
+            Theme::text_primary().with_alpha(0.88),
+        );
+        r.draw_text(
+            "打开设置",
+            RectF::new(set_r.x + 34.0, set_r.y, set_r.w - 60.0, set_r.h),
+            13.0,
+            600,
+            Theme::text_primary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.draw_icon(
+            SfIcon::ChevronRight,
+            RectF::new(set_r.right() - 22.0, set_r.center_y() - 6.5, 13.0, 13.0),
+            Theme::text_secondary(),
+        );
+        self.hit_regions.push(HitRegion {
+            rect: set_r,
+            action: UiAction::Navigate(PageRoute::Settings),
+        });
+
+        Self::end_popover_morph_content(r, morph_guard);
+        if is_closing {
+            self.hit_regions.truncate(hit_mark);
+        }
+    }
+
     pub(in crate::app_ui) fn draw_context_menu(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
         let is_closing = self.context_menu.is_none();
         let Some(mut cm) = (if is_closing {

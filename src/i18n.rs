@@ -938,6 +938,13 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("正在检查...", ["正在檢查...", "Checking...", "確認中...", "확인 중..."]),
         ("GitHub 仓库", ["GitHub 儲存庫", "GitHub Repo", "GitHub リポジトリ", "GitHub 저장소"]),
         ("前往下载新版本", ["前往下載新版本", "Download Update", "新版をダウンロード", "업데이트 다운로드"]),
+        ("切换平台", ["切換平台", "Switch Platform", "プラットフォーム切替", "플랫폼 전환"]),
+        ("AM 网页", ["AM 網頁", "AM Web", "AM Web", "AM 웹"]),
+        ("自定义音源", ["自訂音源", "Custom Source", "カスタム音源", "사용자 지정 음원"]),
+        ("浅色模式", ["淺色模式", "Light Mode", "ライトモード", "라이트 모드"]),
+        ("深色模式", ["深色模式", "Dark Mode", "ダークモード", "다크 모드"]),
+        ("打开设置", ["開啟設定", "Open Settings", "設定を開く", "설정 열기"]),
+        ("播放错误诊断", ["播放錯誤診斷", "Playback Diagnostics", "再生エラー診断", "재생 오류 진단"]),
         ("点击「检查更新」向 GitHub Releases 查询最新版本", [
             "點擊「檢查更新」向 GitHub Releases 查詢最新版本",
             "Click 'Check Updates' to query the latest release on GitHub Releases",

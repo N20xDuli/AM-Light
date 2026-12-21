@@ -139,6 +139,7 @@ impl AppUi {
         }
         self.show_more_popover = false;
         self.show_queue_popover = false;
+        self.show_sidebar_footer_popover = false;
         self.context_menu = None;
         let mut surface = self
             .settings_overlay_surface
@@ -500,6 +501,7 @@ impl SettingsSurface {
             ui.narrow_sidebar_overlay_open,
             ui.show_more_popover,
             ui.show_queue_popover,
+            ui.show_sidebar_footer_popover,
         );
         ui.show_lyrics_overlay = false;
         ui.minimal_mode = false;
@@ -507,6 +509,7 @@ impl SettingsSurface {
         ui.narrow_sidebar_overlay_open = false;
         ui.show_more_popover = false;
         ui.show_queue_popover = false;
+        ui.show_sidebar_footer_popover = false;
         ui.settings_window_view = true;
         swap(&mut self.proxy_editor, &mut ui.network_proxy_editor);
         swap(&mut self.plugin_focus, &mut ui.plugins_ui.focused_input);
@@ -543,6 +546,7 @@ impl SettingsSurface {
             ui.narrow_sidebar_overlay_open,
             ui.show_more_popover,
             ui.show_queue_popover,
+            ui.show_sidebar_footer_popover,
         ) = main_flags;
         ui.route = route;
         result

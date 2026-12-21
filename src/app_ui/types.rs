@@ -1797,6 +1797,8 @@ pub enum UiAction {
     ToggleReduceMotion,
     ToggleReduceTransparency,
     CloseNarrowSidebarOverlay,
+    ToggleSidebarFooterPopover,
+    CloseSidebarFooterPopover,
     // Context menus (`•••`), Artist/Album quick nav, Play Next, Add to Playlist, Cross-Platform Transfer
     OpenTrackContextMenu {
         track: AgentTrackInput,

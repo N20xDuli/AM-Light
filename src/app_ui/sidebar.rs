@@ -1330,8 +1330,11 @@ impl AppUi {
             sb.w - SIDEBAR_FOOTER_MARGIN * 2.0,
             SIDEBAR_FOOTER_H,
         );
+        self.sidebar_footer_popover_anchor = foot;
         let foot_radii = self.sidebar_footer_corner_radii(is_floating);
-        let is_set = self.route == PageRoute::Settings;
+        let is_set = self.route == PageRoute::Settings
+            || self.show_settings_overlay
+            || self.show_sidebar_footer_popover;
         let has_playback_err = self.playback_mismatch_unread_count > 0;
         let foot_hov = foot.contains(self.mouse_pos.0, self.mouse_pos.1);
         let foot_hov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_foot", "settings"), foot_hov);
@@ -1531,11 +1534,7 @@ impl AppUi {
         );
         self.hit_regions.push(HitRegion {
             rect: foot,
-            action: if has_playback_err || !self.recent_playback_mismatches.is_empty() {
-                UiAction::OpenSettingsToDiagnostics
-            } else {
-                UiAction::Navigate(PageRoute::Settings)
-            },
+            action: UiAction::ToggleSidebarFooterPopover,
         });
     }
 

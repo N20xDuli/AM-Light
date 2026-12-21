@@ -342,10 +342,10 @@ mod tests {
         let donors_json = json!({
             "supporters": [
                 {
-                    "name": "Alice",
+                    "name": "TestSponsor",
                     "description": "爱发电赞助者",
-                    "avatar_url": "https://example.com/alice.png",
-                    "profile_url": "https://afdian.com/a/alice",
+                    "avatar_url": "https://example.com/sponsor.png",
+                    "profile_url": "https://afdian.com/a/testsponsor",
                     "kind": "donor"
                 },
                 {
@@ -383,7 +383,7 @@ mod tests {
         ];
         let merged = merge_supporters(donors, contributors);
         assert_eq!(merged.len(), 3);
-        assert_eq!(merged[0].name, "Alice");
+        assert_eq!(merged[0].name, "TestSponsor");
         assert_eq!(merged[0].kind, SupporterKind::Donor);
         assert_eq!(merged[1].name, "shiomimio");
         assert_eq!(merged[1].contributions, Some(3));

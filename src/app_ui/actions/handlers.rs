@@ -271,6 +271,7 @@ impl AppUi {
             self.show_queue_popover = false;
             self.show_more_popover = false;
             self.show_output_device_popover = false;
+            self.show_sidebar_footer_popover = false;
             self.context_menu = None;
             if let PageRoute::ContainerDetail {
                 ref id,

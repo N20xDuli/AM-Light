@@ -266,10 +266,16 @@ impl AppUi {
             UiAction::ToggleSidebar => {
                 if self.last_win_w > 0.0 && self.last_win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH {
                     self.narrow_sidebar_overlay_open = !self.narrow_sidebar_overlay_open;
+                    if !self.narrow_sidebar_overlay_open {
+                        self.show_sidebar_footer_popover = false;
+                    }
                     self.sidebar_open_spring.target =
                         if self.narrow_sidebar_overlay_open { 1.0 } else { 0.0 };
                 } else {
                     self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
+                    if self.settings.sidebar_collapsed {
+                        self.show_sidebar_footer_popover = false;
+                    }
                     self.sidebar_open_spring.target = if self.settings.sidebar_collapsed {
                         0.0
                     } else {
@@ -282,6 +288,7 @@ impl AppUi {
             }
             UiAction::CloseNarrowSidebarOverlay => {
                 self.narrow_sidebar_overlay_open = false;
+                self.show_sidebar_footer_popover = false;
                 if self.last_win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH {
                     self.sidebar_open_spring.target = 0.0;
                 }
@@ -596,12 +603,32 @@ impl AppUi {
                 self.show_queue_popover = false;
                 self.show_more_popover = false;
                 self.show_output_device_popover = false;
+                self.show_sidebar_footer_popover = false;
                 self.sync_fullscreen_eligibility();
                 self.update_viz_subscription();
+            }
+            UiAction::ToggleSidebarFooterPopover => {
+                self.show_sidebar_footer_popover = !self.show_sidebar_footer_popover;
+                if self.show_sidebar_footer_popover {
+                    self.show_queue_popover = false;
+                    self.show_more_popover = false;
+                    self.more_popover_artist_submenu_open = false;
+                    self.show_output_device_popover = false;
+                    self.context_menu = None;
+                    self.local_more_menu_open = false;
+                    Self::trigger_open_spring(
+                        &mut self.sidebar_footer_popover_open_spring,
+                        self.settings.reduce_motion,
+                    );
+                }
+            }
+            UiAction::CloseSidebarFooterPopover => {
+                self.show_sidebar_footer_popover = false;
             }
             UiAction::ToggleQueuePopover => {
                 self.show_queue_popover = !self.show_queue_popover;
                 self.show_more_popover = false;
+                self.show_sidebar_footer_popover = false;
                 if self.show_queue_popover {
                     Self::trigger_open_spring(
                         &mut self.queue_popover_open_spring,
@@ -626,6 +653,7 @@ impl AppUi {
             UiAction::ToggleMorePopover => {
                 self.show_more_popover = !self.show_more_popover;
                 self.show_queue_popover = false;
+                self.show_sidebar_footer_popover = false;
                 if self.show_more_popover {
                     self.more_popover_artist_submenu_open = false;
                     self.more_popover_submenu_scroll_y = 0.0;
@@ -2434,6 +2462,7 @@ impl AppUi {
                 open_external_browser(drm_fix::DRM_FIX_REPO_URL);
             }
             UiAction::OpenSettingsToDiagnostics => {
+                self.show_sidebar_footer_popover = false;
                 if self.request_settings_window(Some(settings_nav::SettingsSectionId::Sources)) {
                     self.settings_scroll_to_compat_diag = true;
                     return;
@@ -2768,6 +2797,7 @@ impl AppUi {
                 if self.show_output_device_popover {
                     self.show_queue_popover = false;
                     self.show_more_popover = false;
+                    self.show_sidebar_footer_popover = false;
                     self.context_menu = None;
                     self.output_device_scroll_y = 0.0;
                     self.output_device_scroll_target_y = 0.0;
@@ -4342,6 +4372,7 @@ impl AppUi {
             UiAction::OpenTrackContextMenu { track, anchor } => {
                 self.show_more_popover = false;
                 self.show_queue_popover = false;
+                self.show_sidebar_footer_popover = false;
                 if crate::plugins::bridge::has_extension_hooks() && self.is_plugins_live_io_allowed() {
                     crate::plugins::bridge::refresh_menu_items_with_context_async(
                         crate::plugins::js_host::PluginMenuTarget::Track,
@@ -4369,6 +4400,7 @@ impl AppUi {
                 self.show_more_popover = false;
                 self.more_popover_artist_submenu_open = false;
                 self.show_queue_popover = false;
+                self.show_sidebar_footer_popover = false;
                 let hybrid_tracks = self.detail_tracks_with_hybrid();
                 if let Some(ref det) = self.detail_data {
                     self.context_menu = Some(ContextMenuState::new(
@@ -4394,6 +4426,7 @@ impl AppUi {
                 self.show_more_popover = false;
                 self.more_popover_artist_submenu_open = false;
                 self.show_queue_popover = false;
+                self.show_sidebar_footer_popover = false;
                 let backend = Self::infer_backend_for_container_kind(
                     &card.kind,
                     self.settings.playback_backend,
@@ -5439,6 +5472,7 @@ impl AppUi {
                 }
             }
             UiAction::OpenSettingsSubpage(section) => {
+                self.show_sidebar_footer_popover = false;
                 self.context_menu = None;
                 self.listen_together.modal_open = false;
                 if self.request_settings_window(Some(section)) {

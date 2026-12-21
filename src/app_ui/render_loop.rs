@@ -587,6 +587,20 @@ impl AppUi {
             dt,
             rm,
         );
+        let sb_visible = !self.settings.sidebar_collapsed || self.narrow_sidebar_overlay_open;
+        if !sb_visible || self.show_lyrics_overlay || self.minimal_mode {
+            self.show_sidebar_footer_popover = false;
+        }
+        let _ = Self::step_overlay_spring(
+            &mut self.sidebar_footer_popover_open_spring,
+            self.show_sidebar_footer_popover,
+            280.0,
+            23.0,
+            420.0,
+            40.0,
+            dt,
+            rm,
+        );
         let _ = Self::step_overlay_spring(
             &mut self.lt_modal_open_spring,
             self.listen_together.modal_open,
@@ -1973,7 +1987,8 @@ impl AppUi {
                 || self.context_menu.is_some()
                 || self.show_queue_popover
                 || self.show_more_popover
-                || self.show_output_device_popover;
+                || self.show_output_device_popover
+                || self.show_sidebar_footer_popover;
             let target_a = eval_visualizer_hud_target(
                 win_h,
                 self.mouse_pos,
@@ -2403,8 +2418,21 @@ impl AppUi {
             let sb_x = -(1.0 - sb_open_t) * Theme::SIDEBAR_WIDTH;
             let sb_rect = RectF::new(sb_x, 0.0, Theme::SIDEBAR_WIDTH, win_h);
             self.drawing_sidebar = true;
+            if self.show_sidebar_footer_popover {
+                self.mouse_pos = (-9999.0, -9999.0);
+                self.mouse_down = false;
+            }
             self.draw_ipad_sidebar(r, sb_rect, true, SidebarBackdropMode::Standard);
+            if self.show_sidebar_footer_popover {
+                (self.mouse_pos, self.mouse_down) = bg_real_mouse;
+            }
             self.drawing_sidebar = false;
+        }
+
+        if self.show_sidebar_footer_popover
+            || self.sidebar_footer_popover_open_spring.value > 0.012
+        {
+            self.draw_sidebar_footer_popover(r, win_rect);
         }
 
         if self.show_queue_popover || self.queue_popover_open_spring.value > 0.012 {
@@ -2995,6 +3023,7 @@ impl AppUi {
                                     || self.show_queue_popover
                                     || self.show_more_popover
                                     || self.show_output_device_popover
+                                    || self.show_sidebar_footer_popover
                                     || self.lyrics_open_spring.value < 0.96
                                     || sheet_alpha < 0.95
                                     || bounds.width <= 0

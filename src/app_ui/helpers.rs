@@ -1852,6 +1852,9 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::ToggleOutputDevicePopover | UiAction::CloseOutputDevicePopover => {
             "OutputDevicePopover"
         }
+        UiAction::ToggleSidebarFooterPopover | UiAction::CloseSidebarFooterPopover => {
+            "SidebarFooterPopover"
+        }
         UiAction::StartNetEaseHeartbeatMode { .. } => "StartNetEaseHeartbeatMode",
         UiAction::PlayNextTrack(_) => "PlayNextTrack",
         UiAction::AddTrackToPlaylist { .. } => "AddTrackToPlaylist",
