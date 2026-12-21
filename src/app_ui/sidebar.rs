@@ -3479,8 +3479,8 @@ impl AppUi {
                     Color::rgba(255, 255, 255, 0.0),
                 );
             }
-            if !is_light {
-                r.stroke_rounded_rect(bar, bar_rad, Color::rgba(255, 255, 255, 0.28), 1.0);
+            if style == UiSurfaceStyle::LiquidGlass && !is_light {
+                r.stroke_rounded_rect_inset(bar, bar_rad, Color::rgba(255, 255, 255, 0.28), 1.0);
             }
         }
 

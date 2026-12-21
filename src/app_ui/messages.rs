@@ -3249,6 +3249,22 @@ impl AppUi {
                     };
                     self.set_banner(msg, false);
                 }
+                AsyncMsg::SupportersLoaded(res) => {
+                    self.supporters.loading = false;
+                    self.supporters.fetched_at = Some(Instant::now());
+                    match res {
+                        Ok(items) => {
+                            self.supporters.items = items;
+                            self.supporters.error = None;
+                        }
+                        Err(err) => {
+                            self.supporters.error = Some(err);
+                        }
+                    }
+                }
+                AsyncMsg::SupporterAvatarLoaded { key, bytes } => {
+                    renderer.insert_artwork_bytes(key, &bytes, false);
+                }
             }
             // Enforce a 10ms per-frame soft budget after processing at least 1 message so heavy
             // async bursts never hold `UiStage::Drain` across frames.

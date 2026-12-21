@@ -1432,6 +1432,23 @@ impl AppSettings {
         crate::plugins::theme_and_presets::apply_theme_pack_v2(self, pack)
     }
 
+    /// Applies the built-in default theme pack, restoring palettes, materials, and background.
+    pub fn apply_default_theme_pack(&mut self) {
+        crate::plugins::theme_and_presets::reset_to_default_theme_pack(self);
+    }
+
+    /// Returns `true` when all theme-pack-controlled styling slots match built-in defaults.
+    #[inline]
+    pub fn is_default_theme_styling(&self) -> bool {
+        self.active_theme_pack_id.is_none()
+            && self.custom_theme_dark.is_empty()
+            && self.custom_theme_light.is_empty()
+            && self.custom_accent_rgb.is_none()
+            && self.custom_solid_card_rgb.is_none()
+            && self.liquid_glass_tint_rgb.is_none()
+            && self.custom_bg_mode == CustomBgMode::Default
+    }
+
     /// Exports current appearance settings into a validated `.amtheme.json` v2 pack.
     pub fn export_theme_pack_v2(
         &self,

@@ -448,6 +448,7 @@ pub struct AppUi {
     pub(crate) settings_overlay_surface: Option<Box<SettingsSurface>>,
     pub cache_overview: CacheOverviewSnapshot,
     cache_scan_in_flight: bool,
+    pub supporters: SupportersState,
 
     pub(in crate::app_ui) accent_rgb_expanded: bool,
     pub(in crate::app_ui) glass_tint_rgb_expanded: bool,

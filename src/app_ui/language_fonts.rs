@@ -331,7 +331,7 @@ impl AppUi {
             } else {
                 Theme::control_border()
             };
-            r.stroke_rounded_rect(field, 10.0, border, 1.2);
+            r.stroke_rounded_rect_inset(field, 10.0, border, 1.2);
             r.draw_icon(
                 SfIcon::Search,
                 RectF::new(left + 10.0, y + 13.0, 16.0, 16.0),

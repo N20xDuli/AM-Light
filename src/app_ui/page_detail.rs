@@ -2164,7 +2164,7 @@ impl AppUi {
                     };
                     r.fill_rounded_rect(pill, 15.0, bg);
                     if !sel && !Theme::is_light() {
-                        r.stroke_rounded_rect(
+                        r.stroke_rounded_rect_inset(
                             pill,
                             15.0,
                             Theme::ink(0.08 + 0.08 * hov_t),

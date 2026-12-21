@@ -444,7 +444,7 @@ impl D2DRenderer {
                 }
                 let rim = self.solid_outer_rim_color(op);
                 if rim.a > 0.004 {
-                    self.stroke_rounded_rect(r, rad, rim, 1.05);
+                    self.stroke_rounded_rect_inset(r, rad, rim, 1.0);
                 }
                 self.draw_hover_border_gradient_highlight(r, rad, hover_t * op, press_t * op, caustic_pt);
             }
@@ -4005,7 +4005,7 @@ impl D2DRenderer {
                 }
                 let rim = self.solid_outer_rim_color(fade_op);
                 if rim.a > 0.004 {
-                    self.stroke_rounded_rect(rect, rad, rim, 1.05);
+                    self.stroke_rounded_rect_inset(rect, rad, rim, 1.0);
                 }
             }
             return;

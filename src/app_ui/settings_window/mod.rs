@@ -64,6 +64,62 @@ impl AppUi {
         });
     }
 
+    pub(crate) fn request_supporters_refresh(&mut self, force: bool) {
+        if self.wake_hwnd == 0 || std::env::var_os("AM_LIGHT_TEST_SANDBOX").is_some() {
+            return;
+        }
+        if self.supporters.loading {
+            return;
+        }
+        if !force
+            && !self.supporters.items.is_empty()
+            && self
+                .supporters
+                .fetched_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300))
+        {
+            return;
+        }
+        self.supporters.loading = true;
+        self.supporters.error = None;
+        let tx = self.tx.clone();
+        let wake = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let res = crate::supporters::fetch_supporters_live().await;
+            let _ = tx.send(AsyncMsg::SupportersLoaded(res));
+            Self::post_ui_wake(wake);
+        });
+    }
+
+    pub(crate) fn request_supporter_avatar(
+        &mut self,
+        renderer: &D2DRenderer,
+        key: &str,
+        url: &str,
+    ) {
+        if url.is_empty()
+            || self.wake_hwnd == 0
+            || std::env::var_os("AM_LIGHT_TEST_SANDBOX").is_some()
+            || renderer.has_artwork(key, false)
+            || !self.supporters.requested_avatars.insert(key.to_string())
+        {
+            return;
+        }
+        let key_owned = key.to_string();
+        let url_owned = url.to_string();
+        let tx = self.tx.clone();
+        let wake = self.wake_hwnd;
+        self.rt.spawn(async move {
+            if let Ok(bytes) = crate::supporters::fetch_supporter_avatar_bytes(&url_owned).await {
+                let _ = tx.send(AsyncMsg::SupporterAvatarLoaded {
+                    key: key_owned,
+                    bytes,
+                });
+                Self::post_ui_wake(wake);
+            }
+        });
+    }
+
     pub(crate) fn open_settings_overlay(&mut self, section: Option<Section>) {
         if section.is_some() {
             self.pending_settings_section = section;
@@ -170,12 +226,6 @@ impl AppUi {
 
         // Soft modal scrim
         r.fill_rect(win_rect, Theme::scrim(0.36 * ease));
-
-        // Soft diffused shadow under floating panel (zero LocalRegion glass capture -> high FPS!)
-        if self.settings.liquid_glass_shadow_enabled {
-            let shadow_a = if Theme::is_light() { 0.065 * ease } else { 0.24 * ease };
-            r.draw_ambient_shadow(panel, 18.0, Color::rgb(10, 14, 24), shadow_a, 8.0, 16.0);
-        }
 
         let mut surface = self
             .settings_overlay_surface
@@ -420,7 +470,7 @@ pub(crate) struct SettingsSurface {
     pointer: (f32, f32),
     pressed: bool,
     drag: Option<ActiveDrag>,
-    hits: Vec<HitRegion>,
+    pub(in crate::app_ui) hits: Vec<HitRegion>,
     links: Vec<(RectF, Link)>,
     target: Option<&'static Setting>,
     highlight: Option<(&'static Setting, Instant)>,
@@ -533,6 +583,9 @@ impl SettingsSurface {
                 ui.recent_playback_mismatches = am_agent::recent_playback_mismatches();
             }
             ui.request_cache_stats_refresh(false);
+            if ui.settings_nav.active_subpage == Some(Section::About) {
+                ui.request_supporters_refresh(false);
+            }
         }
     }
     fn clear_editor(&mut self) {
@@ -555,6 +608,10 @@ impl SettingsSurface {
             AppUi::post_win_msg(ui.wake_hwnd, WM_APP_SYNC_GLOBAL_HOTKEYS);
         }
     }
+    #[cfg(test)]
+    pub(in crate::app_ui) fn select_section_for_test(&mut self, ui: &mut AppUi, section: Section) {
+        self.select(ui, section, None);
+    }
     fn select(&mut self, ui: &mut AppUi, section: Section, target: Option<&'static Setting>) {
         let prev_section = ui.settings_nav.active_subpage;
         let nas = ui.settings_scroll_to_local_nas;
@@ -571,6 +628,9 @@ impl SettingsSurface {
         }
         if section == Section::Performance {
             ui.request_cache_stats_refresh(false);
+        }
+        if section == Section::About {
+            ui.request_supporters_refresh(false);
         }
         ui.settings_nav.open_subpage_instant(section);
         self.target = target;
@@ -1061,7 +1121,7 @@ impl SettingsSurface {
             } else if let Some(rect) = setting.anchor(&ui.hit_regions) {
                 let row = RectF::new(x + 4., rect.center_y() - 21., width - 8., 42.);
                 r.fill_rounded_rect(row, 9., Theme::accent().with_alpha(alpha * 0.10));
-                r.stroke_rounded_rect(row, 9., Theme::accent().with_alpha(alpha * 0.8), 1.4);
+                r.stroke_rounded_rect_inset(row, 9., Theme::accent().with_alpha(alpha * 0.8), 1.4);
                 self.animating = true;
             }
         }
@@ -1135,7 +1195,7 @@ impl SettingsSurface {
         };
         r.fill_rounded_rect(search, 13., search_fill);
         if self.focused {
-            r.stroke_rounded_rect(search, 13., Theme::accent(), 1.5);
+            r.stroke_rounded_rect_inset(search, 13., Theme::accent(), 1.5);
         }
         r.draw_icon(SfIcon::Search, RectF::new(23., 71., 15., 15.), muted);
         let label = if self.focused {
@@ -1303,9 +1363,14 @@ impl SettingsSurface {
     ) {
         let hovered = rect.contains(ui.mouse_pos.0, ui.mouse_pos.1);
         if hovered || result {
+            let (fill_r, fill_rad) = if result {
+                (rect, 12.)
+            } else {
+                (rect.inset(4., 4.), 12.)
+            };
             r.fill_rounded_rect(
-                rect.inset(3., 1.),
-                10.,
+                fill_r,
+                fill_rad,
                 if hovered {
                     Theme::row_hover()
                 } else {

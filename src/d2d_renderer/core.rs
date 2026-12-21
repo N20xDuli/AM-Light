@@ -3823,6 +3823,20 @@ impl D2DRenderer {
         }
     }
 
+    /// Strokes a continuous-curvature rounded rectangle strictly inset by half the stroke width
+    /// so its outer edge aligns flush with a `fill_rounded_rect(r, radius, ...)` silhouette.
+    pub fn stroke_rounded_rect_inset(&self, r: RectF, radius: f32, color: Color, width: f32) {
+        if !width.is_finite() || width <= 0.0 {
+            return;
+        }
+        let half = width * 0.5;
+        let ir = r.inset(half, half);
+        if ir.w <= 0.5 || ir.h <= 0.5 {
+            return;
+        }
+        self.stroke_rounded_rect(ir, (radius - half).max(0.0), color, width);
+    }
+
     /// Fills a continuous-curvature rounded rectangle with independent corner radii `[tl, tr, br, bl]`.
     pub fn fill_asymmetric_rounded_rect(&self, r: RectF, radii: [f32; 4], color: Color) {
         if !r.w.is_finite() || !r.h.is_finite() || r.w <= 0.0 || r.h <= 0.0 || color.a <= 0.001 {
@@ -5462,10 +5476,19 @@ impl D2DRenderer {
                 // Light Mode Solid buttons keep a clean borderless hover sheen without dark/blue strokes.
                 self.fill_rounded_rect(r, rad, Color::rgba(15, 23, 42, 0.035 * strength));
             } else if let Some(ref br) = self.hover_border_grad_dark {
-                br.SetStartPoint(pt2(sx, sy));
-                br.SetEndPoint(pt2(ex, ey));
-                br.SetOpacity(strength);
-                self.stroke_continuous_rounded_rect_with_brush(r, rad, br, stroke_w);
+                let half = stroke_w * 0.5;
+                let border_r = r.inset(half, half);
+                if border_r.w > 0.5 && border_r.h > 0.5 {
+                    br.SetStartPoint(pt2(sx, sy));
+                    br.SetEndPoint(pt2(ex, ey));
+                    br.SetOpacity(strength);
+                    self.stroke_continuous_rounded_rect_with_brush(
+                        border_r,
+                        (rad - half).max(0.0),
+                        br,
+                        stroke_w,
+                    );
+                }
             }
         }
     }

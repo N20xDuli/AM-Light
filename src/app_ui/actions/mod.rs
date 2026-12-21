@@ -5414,6 +5414,9 @@ impl AppUi {
                 ) {
                     self.ensure_plugins_loaded();
                 }
+                if section == settings_nav::SettingsSectionId::About {
+                    self.request_supporters_refresh(false);
+                }
                 self.settings_nav.open_subpage(
                     section,
                     &mut self.scroll_y,
@@ -5449,6 +5452,9 @@ impl AppUi {
                 ) {
                     self.ensure_plugins_loaded();
                 }
+                if section == settings_nav::SettingsSectionId::About {
+                    self.request_supporters_refresh(false);
+                }
                 if self.route == PageRoute::Settings {
                     self.settings_nav.open_subpage(
                         section,
@@ -5467,6 +5473,21 @@ impl AppUi {
                 self.backdrop_fp.valid = false;
             }
             // --- Phase 3 Theme & Lyrics Presets ---
+            UiAction::ApplyDefaultThemePack => {
+                self.settings.apply_default_theme_pack();
+                self.backdrop_fp.valid = false;
+                self.settled_home_baseline_valid = false;
+                self.plugins_ui.bump_rev();
+                self.sync_desktop_lyrics();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_WINDOW_THEME);
+                }
+                self.set_banner("已恢复默认主题包".to_string(), false);
+            }
+            UiAction::RefreshSupporters => {
+                self.request_supporters_refresh(true);
+            }
             UiAction::ImportThemePackFile => {
                 if FILE_DIALOG_OPEN
                     .compare_exchange(

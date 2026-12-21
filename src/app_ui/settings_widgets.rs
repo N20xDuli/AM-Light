@@ -164,7 +164,7 @@ impl AppUi {
             r.draw_light_ambient_shadow(rect, rad, 0.0, 0.0, 0.72);
         }
         r.fill_rounded_rect(rect, rad, Theme::card_surface());
-        r.stroke_rounded_rect(rect, rad, Theme::card_border(), 1.0);
+        r.stroke_rounded_rect_inset(rect, rad, Theme::card_border(), 1.0);
     }
 
     pub(in crate::app_ui) fn draw_ipad_divider(r: &mut D2DRenderer, cx: f32, cw: f32, div_y: f32) {
@@ -313,7 +313,7 @@ impl AppUi {
         };
         r.fill_rounded_rect(rect, outer_rad, track_fill);
         if !is_light {
-            r.stroke_rounded_rect(rect, outer_rad, Color::rgba(255, 255, 255, 0.12), 1.0);
+            r.stroke_rounded_rect_inset(rect, outer_rad, Color::rgba(255, 255, 255, 0.12), 1.0);
         }
 
         if N == 0 {
@@ -407,7 +407,7 @@ impl AppUi {
                 r.fill_rounded_rect(thumb, pill_rad, Color::rgb(255, 255, 255));
             } else {
                 r.fill_rounded_rect(thumb, pill_rad, Color::rgba(255, 255, 255, 0.18));
-                r.stroke_rounded_rect(thumb, pill_rad, Color::rgba(255, 255, 255, 0.22), 1.0);
+                r.stroke_rounded_rect_inset(thumb, pill_rad, Color::rgba(255, 255, 255, 0.22), 1.0);
             }
         } else {
             self.seg_slide_anims.remove(&seg_ctrl_key);
@@ -828,8 +828,8 @@ impl AppUi {
             && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
         if hov {
             r.fill_rounded_rect(
-                RectF::new(rect.x + 6.0, rect.y + 3.0, rect.w - 12.0, rect.h - 6.0),
-                10.0,
+                rect.inset(4.0, 4.0),
+                12.0,
                 Theme::row_hover(),
             );
         }
@@ -941,8 +941,8 @@ impl AppUi {
             && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
         if hov {
             r.fill_rounded_rect(
-                RectF::new(rect.x + 6.0, rect.y + 3.0, rect.w - 12.0, rect.h - 6.0),
-                10.0,
+                rect.inset(4.0, 4.0),
+                12.0,
                 Theme::row_hover(),
             );
         }
@@ -1019,8 +1019,8 @@ impl AppUi {
             && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
         if hov {
             r.fill_rounded_rect(
-                RectF::new(rect.x + 6.0, rect.y + 3.0, rect.w - 12.0, rect.h - 6.0),
-                10.0,
+                rect.inset(4.0, 4.0),
+                12.0,
                 Theme::row_hover(),
             );
         }
@@ -1292,7 +1292,7 @@ impl AppUi {
                             Color::rgb(16, 16, 18)
                         },
                     );
-                    r.stroke_rounded_rect(
+                    r.stroke_rounded_rect_inset(
                         fr,
                         9.0,
                         if focused {

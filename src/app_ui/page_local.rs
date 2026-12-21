@@ -404,7 +404,7 @@ fn track_matches_local_query(tr: &AgentTrackInput, ql: &str) -> bool {
         || tr.album_name.to_lowercase().contains(ql)
 }
 
-fn first_avatar_initial(label: &str) -> String {
+pub(in crate::app_ui) fn first_avatar_initial(label: &str) -> String {
     label
         .trim()
         .chars()
@@ -2317,23 +2317,16 @@ impl AppUi {
                 tabs_r.h - 6.0,
             );
             let thumb_hov = allow_hov && thumb_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.draw_liquid_glass_button(
+            r.draw_liquid_glass_input_field(
                 thumb_r,
                 thumb_r.h * 0.5,
                 GlassBtnVariant::Regular,
                 thumb_hov,
-                self.mouse_down && thumb_hov,
                 self.mouse_pos,
                 glass_off,
+                if !Theme::is_light() { 0.48 } else { 0.0 },
+                1.0,
             );
-            if !Theme::is_light() {
-                r.stroke_rounded_rect(
-                    thumb_r,
-                    thumb_r.h * 0.5,
-                    Theme::accent().with_alpha(0.36),
-                    1.0,
-                );
-            }
 
             for (i, (lbl, tab_val)) in tab_specs.iter().enumerate() {
                 let seg_r = seg_rects[i];
@@ -2475,7 +2468,7 @@ impl AppUi {
 
                     if is_sel {
                         r.fill_rounded_rect(item_r, 10.0, Theme::row_active());
-                        r.stroke_rounded_rect(
+                        r.stroke_rounded_rect_inset(
                             item_r,
                             10.0,
                             Theme::accent().with_alpha(0.32),
@@ -2754,7 +2747,7 @@ impl AppUi {
             }
         } else {
             r.fill_rounded_rect(rect, rad, Theme::ink(if hovered { 0.10 } else { 0.04 }));
-            r.stroke_rounded_rect(
+            r.stroke_rounded_rect_inset(
                 rect,
                 rad,
                 if hovered {
@@ -3027,7 +3020,7 @@ impl AppUi {
                     10.0,
                     Theme::accent().with_alpha(if Theme::is_light() { 0.085 } else { 0.13 }),
                 );
-                r.stroke_rounded_rect(
+                r.stroke_rounded_rect_inset(
                     row,
                     10.0,
                     Theme::accent().with_alpha(0.24),
@@ -3986,7 +3979,7 @@ impl AppUi {
             };
             r.fill_rounded_rect(pill, 15.0, bg);
             if !sel && !Theme::is_light() {
-                r.stroke_rounded_rect(
+                r.stroke_rounded_rect_inset(
                     pill,
                     15.0,
                     Theme::ink(0.08 + 0.08 * hov_t),
@@ -4087,7 +4080,7 @@ impl AppUi {
                         Theme::ink(0.07 + 0.06 * hov_t),
                     );
                     if !Theme::is_light() {
-                        r.stroke_rounded_rect(chip, 14.5, Theme::ink(0.10), 0.9);
+                        r.stroke_rounded_rect_inset(chip, 14.5, Theme::ink(0.10), 0.9);
                     }
                     r.draw_text(
                         &q,
@@ -4420,7 +4413,7 @@ impl AppUi {
             };
             r.fill_rounded_rect(rect, pill_h * 0.5, bg);
             if !Theme::is_light() {
-                r.stroke_rounded_rect(rect, pill_h * 0.5, border, 0.9);
+                r.stroke_rounded_rect_inset(rect, pill_h * 0.5, border, 0.9);
             }
             r.draw_text(label, rect, 13.0, if enabled { 600 } else { 450 }, fg, TextAlign::Center, true, false);
             if enabled {

@@ -303,7 +303,7 @@ impl AppUi {
                     Theme::card_border()
                 };
                 r.fill_rounded_rect(input_r, 9.0, input_bg);
-                r.stroke_rounded_rect(
+                r.stroke_rounded_rect_inset(
                     input_r,
                     9.0,
                     input_border,

@@ -173,7 +173,7 @@ impl AppUi {
                 12.0,
                 Theme::ink(if opt_hov { 0.09 } else { 0.055 }),
             );
-            r.stroke_rounded_rect(
+            r.stroke_rounded_rect_inset(
                 opt_r,
                 12.0,
                 if is_on {
@@ -1136,7 +1136,7 @@ impl AppUi {
                 }),
             );
             if hov {
-                r.stroke_rounded_rect(row, 10.0, Theme::ink(0.16), 1.0);
+                r.stroke_rounded_rect_inset(row, 10.0, Theme::ink(0.16), 1.0);
             }
 
             let badge_r = RectF::new(
@@ -1394,7 +1394,7 @@ impl AppUi {
             r.draw_icon(SfIcon::Check, cb_box.inset(3.0, 3.0), Color::rgb(255, 255, 255));
         } else {
             r.fill_rounded_rect(cb_box, 5.0, Theme::ink(0.05));
-            r.stroke_rounded_rect(cb_box, 5.0, Theme::ink(0.32), 1.2);
+            r.stroke_rounded_rect_inset(cb_box, 5.0, Theme::ink(0.32), 1.2);
         }
         r.draw_text(
             "记住我的选择（可在设置中修改）",
@@ -2379,7 +2379,7 @@ impl AppUi {
                     8.0,
                     accent.with_alpha(if is_light { 0.16 } else { 0.32 }),
                 );
-                r.stroke_rounded_rect(
+                r.stroke_rounded_rect_inset(
                     tr,
                     8.0,
                     accent.with_alpha(if is_light { 0.48 } else { 0.65 }),
@@ -3370,7 +3370,7 @@ impl AppUi {
                     r.draw_icon(SfIcon::Check, cb_r.inset(3.2, 3.2), white_fg);
                 } else {
                     r.fill_rounded_rect(cb_r, 5.0, Theme::bg_primary().with_alpha(0.30));
-                    r.stroke_rounded_rect(
+                    r.stroke_rounded_rect_inset(
                         cb_r,
                         5.0,
                         if row_hov {
@@ -3455,7 +3455,7 @@ impl AppUi {
             },
         );
         if !Theme::is_light() {
-            r.stroke_rounded_rect(add_btn, btn_h * 0.5, Theme::separator(), 1.0);
+            r.stroke_rounded_rect_inset(add_btn, btn_h * 0.5, Theme::separator(), 1.0);
         }
         r.draw_text(
             "添加文件夹",

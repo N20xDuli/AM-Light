@@ -88,7 +88,7 @@ index! {
     Appearance, Direct => {
         "外观模式", "浅色 深色 跟随系统 dark light" => SetThemeMode(_),
         "主题预设", "配色 重置主题" => ApplyThemePreset(_),
-        "主题包 (.amtheme.json)", "导入 导出 theme" => ImportThemePackFile,
+        "主题包 (.amtheme.json)", "导入 导出 theme 默认主题包 恢复默认" => ImportThemePackFile | ApplyDefaultThemePack,
         "自定义配色", "主文字 画布色 表面色 强调色 RGB" => SetActiveThemeRole(_),
         "表面材质", "液态玻璃 毛玻璃 纯色 透明度 glass" => SetUiSurfaceStyle(_),
         "液态玻璃底色", "底色浓度 染色" => ToggleThemeColorRgb(ThemeColorTarget::GlassTint),
@@ -221,6 +221,7 @@ index! {
         "检查更新", "版本 GitHub Releases" => CheckForUpdates,
         "运行与崩溃日志", "日志目录 log" => OpenLogsFolder,
         "GitHub 仓库", "开源致谢 AMExclusive" => OpenUrl(_),
+        "支持者与贡献者", "赞助 捐款 贡献者 爱发电 supporters contributors" => RefreshSupporters,
     }
 }
 

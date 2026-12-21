@@ -1480,7 +1480,7 @@ impl AppUi {
             r.fill_rounded_rect(card, SETTINGS_HOME_CARD_RADIUS, fill);
             if !is_light {
                 let rim = Theme::card_border().lerp(Theme::ink(0.18), hov_t);
-                r.stroke_rounded_rect(card, SETTINGS_HOME_CARD_RADIUS, rim, 1.0);
+                r.stroke_rounded_rect_inset(card, SETTINGS_HOME_CARD_RADIUS, rim, 1.0);
             }
 
             // Left tinted squircle icon chip
@@ -1615,7 +1615,7 @@ impl AppUi {
             };
             r.fill_rounded_rect(back_r, 16.0, pill_bg);
             if !is_light {
-                r.stroke_rounded_rect(
+                r.stroke_rounded_rect_inset(
                     back_r,
                     16.0,
                     Color::rgba(255, 255, 255, 0.12 + 0.08 * hov_t),

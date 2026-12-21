@@ -876,7 +876,7 @@ impl AppUi {
                             );
                         }
                     }
-                    r.stroke_rounded_rect(art_r, art_rad, Theme::ink(0.08 + 0.16 * hov_t), 1.0);
+                    r.stroke_rounded_rect_inset(art_r, art_rad, Theme::ink(0.08 + 0.16 * hov_t), 1.0);
 
                     let play_circle =
                         RectF::new(art_r.right() - 40.0, art_r.bottom() - 40.0, 32.0, 32.0);

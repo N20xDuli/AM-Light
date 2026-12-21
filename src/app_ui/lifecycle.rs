@@ -384,6 +384,7 @@ impl AppUi {
             settings_overlay_surface: Some(Box::new(SettingsSurface::default())),
             cache_overview: CacheOverviewSnapshot::default(),
             cache_scan_in_flight: false,
+            supporters: SupportersState::default(),
             accent_rgb_expanded: false,
             glass_tint_rgb_expanded: false,
             active_theme_role: ThemeColorRole::Accent,

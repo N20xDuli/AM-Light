@@ -64,6 +64,8 @@ pub mod smtc;
 #[cfg(feature = "full-app")]
 pub mod spotify_api;
 #[cfg(feature = "full-app")]
+pub mod supporters;
+#[cfg(feature = "full-app")]
 pub mod sync_guard;
 pub mod theme;
 #[cfg(feature = "full-app")]

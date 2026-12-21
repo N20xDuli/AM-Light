@@ -1896,13 +1896,15 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         | UiAction::ScrubCustomBgBlur(_)
         | UiAction::PickCustomBgFile
         | UiAction::ClearCustomBgFile => "CustomBackground",
-        UiAction::ApplyThemePreset(_)
+        UiAction::ApplyDefaultThemePack
+        | UiAction::ApplyThemePreset(_)
         | UiAction::SetActiveThemeRole(_)
         | UiAction::ResetCustomTheme
         | UiAction::SetThemeColor(..)
         | UiAction::ToggleThemeColorRgb(_)
         | UiAction::ScrubThemeColorChannel(..)
         | UiAction::ScrubLiquidGlassTintAlpha(_) => "ThemeColors",
+        UiAction::RefreshSupporters => "RefreshSupporters",
         UiAction::DismissBanner => "DismissBanner",
         _ => "UiAction",
     }

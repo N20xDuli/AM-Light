@@ -406,7 +406,7 @@ impl AppUi {
                                 );
                             }
                         }
-                        r.stroke_rounded_rect(
+                        r.stroke_rounded_rect_inset(
                             card_r,
                             16.0,
                             Theme::ink(0.10 + 0.16 * hov_t),
@@ -587,7 +587,7 @@ impl AppUi {
                                 r.fill_rounded_rect(art_r, 12.0, Theme::bg_elevated());
                             }
                         }
-                        r.stroke_rounded_rect(
+                        r.stroke_rounded_rect_inset(
                             art_r,
                             12.0,
                             Theme::ink(0.09 + 0.16 * hov_t),
@@ -795,7 +795,7 @@ impl AppUi {
                                 false,
                             );
                         }
-                        r.stroke_rounded_rect(
+                        r.stroke_rounded_rect_inset(
                             card_r,
                             14.0,
                             Theme::ink(0.10 + 0.16 * hov_t),
@@ -1260,7 +1260,7 @@ impl AppUi {
                             12.0,
                             Theme::control_fill().lerp(Theme::control_fill_hover(), hov_t),
                         );
-                        r.stroke_rounded_rect(
+                        r.stroke_rounded_rect_inset(
                             card_r,
                             12.0,
                             Theme::ink(0.08 + 0.10 * hov_t),
@@ -1404,7 +1404,7 @@ impl AppUi {
                                 );
                             }
                         }
-                        r.stroke_rounded_rect(
+                        r.stroke_rounded_rect_inset(
                             art_r,
                             rad,
                             Theme::ink(0.10 + 0.16 * hov_t),
@@ -1572,7 +1572,7 @@ impl AppUi {
                                 );
                             }
                         }
-                        r.stroke_rounded_rect(
+                        r.stroke_rounded_rect_inset(
                             art_r,
                             card_rad,
                             Theme::ink(0.08 + 0.16 * hov_t),
@@ -1844,7 +1844,7 @@ impl AppUi {
                 },
             );
             if !sel && !Theme::is_light() {
-                r.stroke_rounded_rect(
+                r.stroke_rounded_rect_inset(
                     pill,
                     15.0,
                     Theme::ink(0.08 + 0.08 * hov_t),
@@ -2442,7 +2442,7 @@ impl AppUi {
                                 false,
                             );
                         }
-                        r.stroke_rounded_rect(
+                        r.stroke_rounded_rect_inset(
                             card_r,
                             16.0,
                             Theme::ink(0.10 + 0.16 * hov_t),
@@ -2611,7 +2611,7 @@ impl AppUi {
                                 r.fill_rounded_rect(art_r, 12.0, Theme::bg_elevated());
                             }
                         }
-                        r.stroke_rounded_rect(
+                        r.stroke_rounded_rect_inset(
                             art_r,
                             12.0,
                             Theme::ink(0.09 + 0.16 * hov_t),
@@ -2803,7 +2803,7 @@ impl AppUi {
                                 false,
                             );
                         }
-                        r.stroke_rounded_rect(
+                        r.stroke_rounded_rect_inset(
                             card_r,
                             14.0,
                             Theme::ink(0.10 + 0.16 * hov_t),
@@ -3107,7 +3107,7 @@ impl AppUi {
                                 false,
                             );
                         }
-                        r.stroke_rounded_rect(
+                        r.stroke_rounded_rect_inset(
                             art_r,
                             art_rad,
                             Theme::ink(0.08 + 0.16 * hov_t),
@@ -3555,7 +3555,7 @@ impl AppUi {
                     );
                 }
             }
-            r.stroke_rounded_rect(
+            r.stroke_rounded_rect_inset(
                 art_r,
                 art_rad,
                 Theme::ink(0.08 + 0.16 * hov_t),

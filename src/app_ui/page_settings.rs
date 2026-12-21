@@ -1962,7 +1962,7 @@ impl AppUi {
                         Color::rgb(16, 16, 18)
                     },
                 );
-                r.stroke_rounded_rect(
+                r.stroke_rounded_rect_inset(
                     tbox,
                     9.0,
                     if self.token_box_focused {
@@ -3060,7 +3060,7 @@ impl AppUi {
             Vec::new()
         };
         let theme_pack_h = 54.0f32
-            + if discovered_theme_plugins.is_empty() { 0.0 } else { 34.0 }
+            + 34.0
             + if theme_pack_hints.is_empty() { 0.0 } else { 34.0 };
         let custom_theme_h = 74.0
             + theme_pack_h
@@ -3211,7 +3211,7 @@ impl AppUi {
                         },
                     );
                     if !is_light {
-                        r.stroke_rounded_rect(rst_r, 12.0, Theme::control_border(), 1.0);
+                        r.stroke_rounded_rect_inset(rst_r, 12.0, Theme::control_border(), 1.0);
                     }
                     r.draw_text(
                         "重置主题",
@@ -3255,7 +3255,7 @@ impl AppUi {
                         },
                     );
                     if active || !is_light {
-                        r.stroke_rounded_rect(
+                        r.stroke_rounded_rect_inset(
                             pr,
                             9.0,
                             if active {
@@ -3300,39 +3300,34 @@ impl AppUi {
                     let btn_gap = 8.0f32;
                     let btns_w = btn_w * 2.0 + btn_gap;
                     let lbl_max_w = (cw - 36.0 - btns_w - 12.0).max(120.0);
-                    if let Some(ref pack_name) = self.settings.active_theme_pack_name {
-                        r.draw_text(
-                            "主题包 (.amtheme.json)",
-                            RectF::new(cx + 18.0, py + 8.0, lbl_max_w, 20.0),
-                            14.2,
-                            400,
-                            Theme::text_primary(),
-                            TextAlign::Left,
-                            true,
-                            false,
-                        );
-                        r.draw_text(
-                            &format!("当前：{pack_name}"),
-                            RectF::new(cx + 18.0, py + 29.0, lbl_max_w, 16.0),
-                            11.4,
-                            400,
-                            Theme::text_secondary(),
-                            TextAlign::Left,
-                            true,
-                            false,
-                        );
+                    let is_default_pack = self.settings.is_default_theme_styling();
+                    let status_line = if let Some(ref pack_name) = self.settings.active_theme_pack_name {
+                        format!("当前：{pack_name}")
+                    } else if is_default_pack {
+                        i18n::translate_ui_text("当前：默认主题包").into_owned()
                     } else {
-                        r.draw_text(
-                            "主题包 (.amtheme.json)",
-                            RectF::new(cx + 18.0, py, lbl_max_w, 54.0),
-                            14.2,
-                            400,
-                            Theme::text_primary(),
-                            TextAlign::Left,
-                            true,
-                            false,
-                        );
-                    }
+                        i18n::translate_ui_text("当前：自定义配置").into_owned()
+                    };
+                    r.draw_text(
+                        "主题包 (.amtheme.json)",
+                        RectF::new(cx + 18.0, py + 8.0, lbl_max_w, 20.0),
+                        14.2,
+                        400,
+                        Theme::text_primary(),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    r.draw_text_raw(
+                        &status_line,
+                        RectF::new(cx + 18.0, py + 29.0, lbl_max_w, 16.0),
+                        11.4,
+                        400,
+                        Theme::text_secondary(),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
                     let export_r = RectF::new(cx + cw - 18.0 - btn_w, py + 13.0, btn_w, 28.0);
                     let import_r = RectF::new(export_r.x - btn_gap - btn_w, py + 13.0, btn_w, 28.0);
                     self.draw_ipad_pill_btn(
@@ -3353,9 +3348,9 @@ impl AppUi {
                     );
                     py += 54.0;
 
-                    if !discovered_theme_plugins.is_empty() {
+                    {
                         r.draw_text(
-                            "已发现",
+                            "可用",
                             RectF::new(cx + 18.0, py + 2.0, 44.0, 24.0),
                             11.4,
                             500,
@@ -3368,17 +3363,19 @@ impl AppUi {
                         let max_x = cx + cw - 18.0;
                         let accent_readable =
                             Theme::accent().contrast_ratio(Theme::bg_elevated()) >= 3.0;
-                        for (pid, pname) in &discovered_theme_plugins {
-                            let tw = r.measure_single_line_text_width(pname, 11.4, 550).ceil();
-                            let chip_w = (tw + 24.0).clamp(58.0, 176.0);
+                        let mut draw_pack_chip = |ui: &mut Self,
+                                                  pname: &str,
+                                                  active: bool,
+                                                  action: UiAction| {
+                            let label = i18n::translate_ui_text(pname);
+                            let tw = r.measure_single_line_text_width(&label, 11.4, 550).ceil();
+                            let chip_w = (tw + 24.0).clamp(64.0, 176.0);
                             if chip_x + chip_w > max_x {
-                                break;
+                                return;
                             }
                             let cr = RectF::new(chip_x, py + 2.0, chip_w, 24.0);
-                            let active =
-                                self.settings.active_theme_pack_id.as_deref() == Some(pid.as_str());
-                            let hov = self.mouse_pos.1 >= top_guard
-                                && cr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                            let hov = ui.mouse_pos.1 >= top_guard
+                                && cr.contains(ui.mouse_pos.0, ui.mouse_pos.1);
                             r.fill_rounded_rect(
                                 cr,
                                 12.0,
@@ -3391,7 +3388,7 @@ impl AppUi {
                                 },
                             );
                             if active || !is_light {
-                                r.stroke_rounded_rect(
+                                r.stroke_rounded_rect_inset(
                                     cr,
                                     12.0,
                                     if active {
@@ -3402,8 +3399,8 @@ impl AppUi {
                                     if active { 1.2 } else { 1.0 },
                                 );
                             }
-                            r.draw_text(
-                                pname,
+                            r.draw_text_raw(
+                                &label,
                                 cr.inset(8.0, 0.0),
                                 11.4,
                                 if active { 600 } else { 500 },
@@ -3416,11 +3413,24 @@ impl AppUi {
                                 true,
                                 false,
                             );
-                            self.hit_regions.push(HitRegion {
-                                rect: cr,
-                                action: UiAction::ApplyDiscoveredThemePlugin(pid.clone()),
-                            });
+                            ui.hit_regions.push(HitRegion { rect: cr, action });
                             chip_x += chip_w + 8.0;
+                        };
+                        draw_pack_chip(
+                            self,
+                            "默认主题包",
+                            is_default_pack,
+                            UiAction::ApplyDefaultThemePack,
+                        );
+                        for (pid, pname) in &discovered_theme_plugins {
+                            let active =
+                                self.settings.active_theme_pack_id.as_deref() == Some(pid.as_str());
+                            draw_pack_chip(
+                                self,
+                                pname,
+                                active,
+                                UiAction::ApplyDiscoveredThemePlugin(pid.clone()),
+                            );
                         }
                         py += 34.0;
                     }
@@ -3774,7 +3784,7 @@ impl AppUi {
                                 },
                             );
                             if has_mid || !is_light {
-                                r.stroke_rounded_rect(
+                                r.stroke_rounded_rect_inset(
                                     mid_btn_r,
                                     9.0,
                                     if has_mid {
@@ -3964,15 +3974,16 @@ impl AppUi {
                                     Theme::card_surface(),
                                 );
                             }
+                            let sw_pad = if selected { 1.5 } else { 0.0 };
                             r.fill_circle(
                                 sr.center_x(),
                                 sr.center_y(),
-                                sw_sz * 0.5 - if selected { 1.5 } else { 0.0 },
+                                sw_sz * 0.5 - sw_pad,
                                 col,
                             );
-                            r.stroke_rounded_rect(
-                                sr,
-                                sw_sz * 0.5,
+                            r.stroke_rounded_rect_inset(
+                                sr.inset(sw_pad, sw_pad),
+                                sw_sz * 0.5 - sw_pad,
                                 if hov && !selected {
                                     Theme::ink(0.65)
                                 } else {
@@ -5691,7 +5702,7 @@ impl AppUi {
                                 },
                             );
                             if !is_light {
-                                r.stroke_rounded_rect(cr, 12.0, Theme::control_border(), 1.0);
+                                r.stroke_rounded_rect_inset(cr, 12.0, Theme::control_border(), 1.0);
                             }
                             r.draw_text(
                                 pname,
@@ -7906,6 +7917,201 @@ impl AppUi {
             y += sec_h;
         }
 
+        // --------------------------------------------------------------------
+        // Section 9b: 支持者与贡献者 (Live GitHub Contributors + Donors)
+        // --------------------------------------------------------------------
+        {
+            if self.supporters.fetched_at.is_none() && !self.supporters.loading {
+                self.request_supporters_refresh(false);
+            }
+            let sup_items = self.supporters.items.clone();
+            let sup_loading = self.supporters.loading;
+            let sup_err = self.supporters.error.clone();
+            let cols: usize = if cw >= 460.0 { 2 } else { 1 };
+            let cell_h = 58.0f32;
+            let cell_gap_x = 10.0f32;
+            let cell_gap_y = 8.0f32;
+            let grid_pad = 12.0f32;
+            let body_h = if sup_items.is_empty() {
+                72.0f32
+            } else {
+                let rows = sup_items.len().div_ceil(cols);
+                grid_pad * 2.0 + (rows as f32) * cell_h + (rows.saturating_sub(1) as f32) * cell_gap_y
+            };
+            let support_row_h = 48.0f32;
+            let sup_card_h = body_h + support_row_h;
+            let sup_sec_h = 30.0 + sup_card_h + 16.0;
+            if y + sup_sec_h >= -60.0 && y <= view_h + 60.0 {
+                let hdr_y = y;
+                let cy = Self::draw_ipad_section_header(r, cx, hdr_y, cw, "支持者与贡献者");
+                let ref_w = 72.0f32;
+                let ref_r = RectF::new(cx + cw - 18.0 - ref_w, hdr_y - 3.0, ref_w, 24.0);
+                self.draw_ipad_pill_btn(
+                    r,
+                    ref_r,
+                    if sup_loading { "加载中..." } else { "刷新" },
+                    None,
+                    false,
+                    (!sup_loading).then_some(UiAction::RefreshSupporters),
+                );
+                let card = RectF::new(cx, cy, cw, sup_card_h);
+                Self::draw_ipad_card_box(r, card, false);
+
+                if sup_items.is_empty() {
+                    let msg = if sup_loading {
+                        i18n::translate_ui_text("正在获取支持者列表...").into_owned()
+                    } else if let Some(ref err) = sup_err {
+                        err.clone()
+                    } else {
+                        i18n::translate_ui_text("暂无支持者数据").into_owned()
+                    };
+                    let btn_w = if !sup_loading { 64.0f32 } else { 0.0f32 };
+                    let text_w = (cw - 36.0 - if btn_w > 0.0 { btn_w + 12.0 } else { 0.0 }).max(100.0);
+                    r.draw_text_raw(
+                        &msg,
+                        RectF::new(cx + 18.0, cy, text_w, body_h),
+                        12.8,
+                        400,
+                        Theme::text_secondary(),
+                        if btn_w > 0.0 {
+                            TextAlign::Left
+                        } else {
+                            TextAlign::Center
+                        },
+                        true,
+                        false,
+                    );
+                    if btn_w > 0.0 {
+                        let retry_r = RectF::new(
+                            cx + cw - 18.0 - btn_w,
+                            cy + (body_h - 28.0) * 0.5,
+                            btn_w,
+                            28.0,
+                        );
+                        self.draw_ipad_pill_btn(
+                            r,
+                            retry_r,
+                            "重试",
+                            None,
+                            false,
+                            Some(UiAction::RefreshSupporters),
+                        );
+                    }
+                } else {
+                    let guard_y = self.settings_top_guard_y();
+                    let cell_w =
+                        ((cw - grid_pad * 2.0 - cell_gap_x * ((cols - 1) as f32)) / (cols as f32))
+                            .max(120.0);
+                    for (idx, entry) in sup_items.iter().enumerate() {
+                        let row_i = idx / cols;
+                        let col_i = idx % cols;
+                        let cell_r = RectF::new(
+                            cx + grid_pad + (col_i as f32) * (cell_w + cell_gap_x),
+                            cy + grid_pad + (row_i as f32) * (cell_h + cell_gap_y),
+                            cell_w,
+                            cell_h,
+                        );
+                        let clickable = entry.profile_url.is_some();
+                        let hov = clickable
+                            && self.mouse_pos.1 >= guard_y
+                            && cell_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        if hov {
+                            r.fill_rounded_rect(cell_r, 12.0, Theme::row_hover());
+                        }
+                        let av_sz = 36.0f32;
+                        let av_r = RectF::new(
+                            cell_r.x + 10.0,
+                            cell_r.center_y() - av_sz * 0.5,
+                            av_sz,
+                            av_sz,
+                        );
+                        let av_key = format!("supporter-avatar://{}", entry.id);
+                        if let Some(ref url) = entry.avatar_url {
+                            self.request_supporter_avatar(r, &av_key, url);
+                        }
+                        let drew_av = r.draw_rounded_artwork(&av_key, false, av_r, 18.0, 1.0);
+                        if !drew_av {
+                            let tint = match entry.kind {
+                                crate::supporters::SupporterKind::Donor => {
+                                    Theme::accent().with_alpha(if is_light { 0.14 } else { 0.22 })
+                                }
+                                crate::supporters::SupporterKind::Contributor => {
+                                    ios_blue.with_alpha(if is_light { 0.14 } else { 0.22 })
+                                }
+                            };
+                            let init_fg = match entry.kind {
+                                crate::supporters::SupporterKind::Donor => Theme::accent(),
+                                crate::supporters::SupporterKind::Contributor => ios_blue,
+                            };
+                            r.fill_circle(av_r.center_x(), av_r.center_y(), av_sz * 0.5, tint);
+                            let init = super::page_local::first_avatar_initial(&entry.name);
+                            r.draw_text_raw(
+                                &init,
+                                av_r,
+                                14.0,
+                                700,
+                                init_fg,
+                                TextAlign::Center,
+                                true,
+                                false,
+                            );
+                        }
+                        r.stroke_rounded_rect_inset(av_r, 18.0, Theme::separator(), 0.9);
+
+                        let tx = av_r.right() + 10.0;
+                        let tw = (cell_r.right() - 10.0 - tx).max(40.0);
+                        r.draw_text_raw(
+                            &entry.name,
+                            RectF::new(tx, cell_r.y + 10.0, tw, 20.0),
+                            13.6,
+                            600,
+                            Theme::text_primary(),
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        let desc_txt = if entry.description == "贡献者"
+                            || entry.description == "赞助者"
+                        {
+                            i18n::translate_ui_text(&entry.description).into_owned()
+                        } else {
+                            entry.description.clone()
+                        };
+                        r.draw_text_raw(
+                            &desc_txt,
+                            RectF::new(tx, cell_r.y + 30.0, tw, 17.0),
+                            11.4,
+                            400,
+                            Theme::text_secondary(),
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                        if let Some(ref url) = entry.profile_url {
+                            self.hit_regions.push(HitRegion {
+                                rect: cell_r,
+                                action: UiAction::OpenUrl(url.clone()),
+                            });
+                        }
+                    }
+                }
+
+                Self::draw_ipad_divider(r, cx, cw, cy + body_h);
+                self.draw_ipad_action_link_row(
+                    r,
+                    RectF::new(cx, cy + body_h, cw, support_row_h),
+                    "通过爱发电支持项目",
+                    "afdian.com/a/amlight",
+                    ios_blue,
+                    true,
+                    Some(UiAction::OpenUrl(
+                        crate::supporters::AFDIAN_SUPPORT_URL.to_string(),
+                    )),
+                );
+            }
+            y += sup_sec_h;
+        }
+
         y
     }
 
@@ -8017,7 +8223,7 @@ impl AppUi {
                 if hov { Theme::control_fill_hover() } else { Theme::control_fill() },
             );
             if !is_light {
-                r.stroke_rounded_rect(rst_r, 12.0, Theme::control_border(), 1.0);
+                r.stroke_rounded_rect_inset(rst_r, 12.0, Theme::control_border(), 1.0);
             }
             r.draw_text(
                 "重置",
@@ -8051,7 +8257,7 @@ impl AppUi {
             },
         );
         if rgb_expanded || !is_light {
-            r.stroke_rounded_rect(
+            r.stroke_rounded_rect_inset(
                 rgb_r,
                 12.0,
                 if rgb_expanded {
@@ -8158,15 +8364,16 @@ impl AppUi {
                     Theme::card_surface(),
                 );
             }
+            let sw_pad = if selected { 1.4 } else { 0.0 };
             r.fill_circle(
                 sr.center_x(),
                 sr.center_y(),
-                sw_sz * 0.5 - if selected { 1.4 } else { 0.0 },
+                sw_sz * 0.5 - sw_pad,
                 col,
             );
-            r.stroke_rounded_rect(
-                sr,
-                sw_sz * 0.5,
+            r.stroke_rounded_rect_inset(
+                sr.inset(sw_pad, sw_pad),
+                sw_sz * 0.5 - sw_pad,
                 if hov && !selected {
                     Theme::ink(0.62)
                 } else {

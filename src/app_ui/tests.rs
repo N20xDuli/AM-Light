@@ -21259,3 +21259,349 @@ fn non_am_exclusive_bitperfect_and_desktop_lyrics_popover_status_proof() {
     drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn default_theme_pack_resets_all_theme_pack_fields() {
+    let _sb = crate::paths::ScopedTestDataDir::temp_unique("default-theme-pack-reset");
+    let def_pack = crate::plugins::theme_and_presets::builtin_default_theme_pack();
+    def_pack.validate().expect("built-in default theme pack must validate");
+    assert_eq!(def_pack.id, crate::plugins::theme_and_presets::BUILTIN_DEFAULT_THEME_PACK_ID);
+
+    let mut s = AppSettings::default();
+    assert!(s.is_default_theme_styling());
+
+    let custom_json = r##"{
+        "schema_version": 2,
+        "id": "test.neon-pack",
+        "name": "Neon Pack",
+        "version": "1.0.0",
+        "dark": {
+            "accent": "#00E5FF",
+            "canvas": "#060B18",
+            "surface": "#101B33",
+            "text": "#F2F7FF",
+            "border": "#2A3E66"
+        },
+        "light": {
+            "accent": "#0077CC",
+            "canvas": "#F0F6FF",
+            "surface": "#FFFFFF",
+            "text": "#122033"
+        },
+        "materials": {
+            "preferred_surface": "solid",
+            "liquid_glass": {
+                "refraction": 1.6,
+                "dispersion": 1.8,
+                "tint_hex": "#3366FF",
+                "tint_alpha": 0.42
+            },
+            "frosted_glass": {
+                "opacity": 0.45,
+                "border_mode": "light"
+            },
+            "solid": {
+                "card_rgb": "#14223D"
+            }
+        },
+        "background": {
+            "use_gradient": true,
+            "gradient_start": "#112244",
+            "gradient_end": "#331155",
+            "gradient_angle_deg": 135.0
+        }
+    }"##;
+    let pack = crate::plugins::theme_and_presets::parse_theme_pack_v2(custom_json)
+        .expect("parse custom v2 theme pack");
+    s.apply_theme_pack_v2(&pack).expect("apply custom pack");
+    assert!(!s.is_default_theme_styling());
+    assert_eq!(s.active_theme_pack_id.as_deref(), Some("test.neon-pack"));
+    assert_eq!(s.effective_surface_style(), UiSurfaceStyle::Solid);
+    assert_eq!(s.custom_bg_mode, CustomBgMode::SolidColor);
+    assert!(s.custom_bg_gradient_enabled);
+    assert_eq!(s.liquid_glass_tint_rgb, Some([0x33, 0x66, 0xFF]));
+    assert_eq!(s.custom_solid_card_rgb, Some([0x14, 0x22, 0x3D]));
+
+    s.apply_default_theme_pack();
+    let expected = AppSettings::default();
+    assert!(s.is_default_theme_styling());
+    assert!(s.active_theme_pack_id.is_none());
+    assert!(s.active_theme_pack_name.is_none());
+    assert!(s.custom_theme_dark.is_empty());
+    assert!(s.custom_theme_light.is_empty());
+    assert_eq!(s.custom_theme_extended_dark, crate::theme::ExtendedThemeTokens::default());
+    assert_eq!(s.custom_theme_extended_light, crate::theme::ExtendedThemeTokens::default());
+    assert_eq!(s.custom_accent_rgb, None);
+    assert_eq!(s.custom_solid_card_rgb, None);
+    assert_eq!(s.effective_surface_style(), expected.effective_surface_style());
+    assert_eq!(s.liquid_glass_refraction, expected.liquid_glass_refraction);
+    assert_eq!(s.liquid_glass_dispersion, expected.liquid_glass_dispersion);
+    assert_eq!(s.liquid_glass_tint_rgb, None);
+    assert_eq!(s.liquid_glass_tint_alpha, expected.liquid_glass_tint_alpha);
+    assert_eq!(s.frosted_glass_opacity, expected.frosted_glass_opacity);
+    assert_eq!(
+        s.frosted_glass_border_light_in_dark,
+        expected.frosted_glass_border_light_in_dark
+    );
+    assert_eq!(
+        s.frosted_glass_border_light_in_light,
+        expected.frosted_glass_border_light_in_light
+    );
+    assert_eq!(s.custom_bg_mode, CustomBgMode::Default);
+    assert!(!s.custom_bg_gradient_enabled);
+    assert_eq!(s.custom_bg_gradient_mid_color, None);
+    assert!(s.custom_bg_path.is_empty());
+}
+
+fn make_solid_gradient_bmp_bytes(w: u32, h: u32) -> Vec<u8> {
+    let row_stride = ((w * 3 + 3) / 4) * 4;
+    let pix_bytes = row_stride * h;
+    let file_size = 54 + pix_bytes;
+    let mut out = Vec::with_capacity(file_size as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&pix_bytes.to_le_bytes());
+    out.extend_from_slice(&2835u32.to_le_bytes());
+    out.extend_from_slice(&2835u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for y in 0..h {
+        let mut row = Vec::with_capacity(row_stride as usize);
+        for x in 0..w {
+            let r_ch = (60 + (x * 180 / w.max(1))) as u8;
+            let g_ch = (95 + (y * 120 / h.max(1))) as u8;
+            let b_ch = 225u8;
+            row.push(b_ch);
+            row.push(g_ch);
+            row.push(r_ch);
+        }
+        row.resize(row_stride as usize, 0);
+        out.extend_from_slice(&row);
+    }
+    out
+}
+
+#[test]
+fn four_items_d2d_visual_proof() {
+    use windows::core::w;
+    let _sb = crate::paths::ScopedTestDataDir::temp_unique("four-items-proof");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightFourItemsProof"));
+    r.resize(1280, 820, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.settings.reduce_motion = true;
+    ui.settings.liquid_glass_shadow_enabled = true;
+    ui.settings.custom_bg_mode = CustomBgMode::SolidColor;
+    ui.settings.custom_bg_color = [232, 238, 246];
+    ui.settings.custom_bg_gradient_enabled = false;
+    ui.settings.sync_theme_globals();
+
+    let proof_dir = std::env::var_os("AM_FOUR_ITEMS_PROOF")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(ref dir) = proof_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let save = |r: &D2DRenderer, name: &str| {
+        if let Some(ref dir) = proof_dir {
+            r.save_backbuffer_to_png(&dir.join(name)).expect("save proof png");
+        }
+    };
+
+    let err_before = r.total_d2d_end_draw_errors();
+
+    // 1. Settings floating overlay: ZERO bottom ambient shadow in Light & Dark modes
+    for (is_light, bg_rgb, fname) in [
+        (true, [235, 240, 246], "settings-overlay-light.png"),
+        (false, [28, 30, 38], "settings-overlay-dark.png"),
+    ] {
+        Theme::set_light_mode(is_light);
+        ui.settings.theme_mode = if is_light {
+            AppThemeMode::Light
+        } else {
+            AppThemeMode::Dark
+        };
+        ui.settings.custom_bg_color = bg_rgb;
+        ui.settings.sync_theme_globals();
+        ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::Appearance));
+        ui.settings_overlay_open_t = 1.0;
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        save(&r, fname);
+        let panel = ui.settings_overlay_rect;
+        let (bw, bh, bgra) = r.readback_backbuffer_bgra().expect("readback overlay");
+        let px = |x: u32, y: u32| -> (i32, i32, i32) {
+            let idx = ((y.min(bh - 1) * bw + x.min(bw - 1)) * 4) as usize;
+            (bgra[idx + 2] as i32, bgra[idx + 1] as i32, bgra[idx] as i32)
+        };
+        // Sample beneath the left side of the panel (over uniform sidebar scrim, clear of MiniPlayer)
+        let chk_x = (panel.x + 40.0).round() as u32;
+        let ref_scrim = px(chk_x, (bh - 8).min(panel.bottom().round() as u32 + 40));
+        for dy in [3u32, 8, 14] {
+            let y_chk = (panel.bottom().round() as u32 + dy).min(bh - 2);
+            let sample = px(chk_x, y_chk);
+            let diff = (sample.0 - ref_scrim.0)
+                .abs()
+                .max((sample.1 - ref_scrim.1).abs())
+                .max((sample.2 - ref_scrim.2).abs());
+            assert!(
+                diff <= 3,
+                "{fname}: expected flat scrim without bottom shadow at x={chk_x} dy={dy}, got {sample:?} vs scrim {ref_scrim:?}"
+            );
+        }
+    }
+
+    // 2. Default Theme Pack chip visible and active inside Appearance settings
+    Theme::set_light_mode(true);
+    ui.settings.theme_mode = AppThemeMode::Light;
+    ui.settings.custom_bg_mode = CustomBgMode::Default;
+    ui.settings.sync_theme_globals();
+    ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::Appearance));
+    ui.settings_overlay_open_t = 1.0;
+    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    {
+        let mut s = ui.settings_overlay_surface.take().unwrap();
+        s.draw(&mut ui, &mut r);
+        assert!(
+            s.hits
+                .iter()
+                .any(|hr| matches!(hr.action, UiAction::ApplyDefaultThemePack)),
+            "Appearance page must expose ApplyDefaultThemePack chip"
+        );
+        ui.settings_overlay_surface = Some(s);
+    }
+    save(&r, "appearance-default-theme-pack.png");
+
+    // 3. About & Updates: live supporters card (mock Donor + Contributors with bitmap + monogram)
+    let avatar_bmp = make_solid_gradient_bmp_bytes(48, 48);
+    assert!(r.insert_artwork_bytes(
+        "supporter-avatar://gh:n20xduli".to_string(),
+        &avatar_bmp,
+        false,
+    ));
+    ui.supporters.fetched_at = Some(Instant::now());
+    ui.supporters.loading = false;
+    ui.supporters.error = None;
+    ui.supporters.items = vec![
+        crate::supporters::SupporterEntry {
+            id: "sup:0:alice".to_string(),
+            name: "Alice".to_string(),
+            description: "赞助者".to_string(),
+            avatar_url: None,
+            profile_url: Some("https://afdian.com/a/amlight".to_string()),
+            kind: crate::supporters::SupporterKind::Donor,
+            contributions: None,
+        },
+        crate::supporters::SupporterEntry {
+            id: "gh:n20xduli".to_string(),
+            name: "N20xDuli".to_string(),
+            description: "贡献者 · 188 次提交".to_string(),
+            avatar_url: None,
+            profile_url: Some("https://github.com/N20xDuli".to_string()),
+            kind: crate::supporters::SupporterKind::Contributor,
+            contributions: Some(188),
+        },
+        crate::supporters::SupporterEntry {
+            id: "gh:shiomimio".to_string(),
+            name: "ShiomiMio".to_string(),
+            description: "贡献者 · 3 次提交".to_string(),
+            avatar_url: None,
+            profile_url: Some("https://github.com/ShiomiMio".to_string()),
+            kind: crate::supporters::SupporterKind::Contributor,
+            contributions: Some(3),
+        },
+        crate::supporters::SupporterEntry {
+            id: "gh:jayjiang511".to_string(),
+            name: "JayJiang511".to_string(),
+            description: "贡献者 · 1 次提交".to_string(),
+            avatar_url: None,
+            profile_url: Some("https://github.com/JayJiang511".to_string()),
+            kind: crate::supporters::SupporterKind::Contributor,
+            contributions: Some(1),
+        },
+    ];
+    for (is_light, fname) in [
+        (true, "about-supporters-light.png"),
+        (false, "about-supporters-dark.png"),
+    ] {
+        Theme::set_light_mode(is_light);
+        ui.settings.theme_mode = if is_light {
+            AppThemeMode::Light
+        } else {
+            AppThemeMode::Dark
+        };
+        ui.settings.sync_theme_globals();
+        let mut s = ui.settings_overlay_surface.take().unwrap();
+        s.select_section_for_test(&mut ui, settings_nav::SettingsSectionId::About);
+        s.draw(&mut ui, &mut r);
+        s.wheel(&mut ui, -6.0);
+        s.draw(&mut ui, &mut r);
+        assert!(
+            s.hits
+                .iter()
+                .any(|hr| matches!(hr.action, UiAction::RefreshSupporters)),
+            "{fname}: About page must expose RefreshSupporters"
+        );
+        assert!(
+            s.hits.iter().any(|hr| matches!(
+                &hr.action,
+                UiAction::OpenUrl(u) if u == "https://github.com/N20xDuli"
+            )),
+            "{fname}: contributor card must be clickable"
+        );
+        assert!(
+            s.hits.iter().any(|hr| matches!(
+                &hr.action,
+                UiAction::OpenUrl(u) if u == crate::supporters::AFDIAN_SUPPORT_URL
+            )),
+            "{fname}: Afdian support row must be clickable"
+        );
+        ui.settings_overlay_surface = Some(s);
+        save(&r, fname);
+    }
+
+    // 4. Hover borders proof: Settings row concentric hover + Dark Solid MiniPlayer capsule hover
+    Theme::set_light_mode(false);
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    ui.settings.set_surface_style(UiSurfaceStyle::Solid);
+    ui.settings.sync_theme_globals();
+    ui.close_settings_overlay();
+    ui.route = PageRoute::Home;
+    ui.mouse_pos = (640.0, 760.0);
+    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    ui.step_and_render_ex(&mut r, 0.25, false);
+    save(&r, "hover-borders-solid-dark.png");
+
+    ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::About));
+    ui.settings_overlay_open_t = 1.0;
+    {
+        let mut s = ui.settings_overlay_surface.take().unwrap();
+        s.draw(&mut ui, &mut r);
+        let row_rect = s
+            .hits
+            .iter()
+            .find(|hr| matches!(hr.action, UiAction::ToggleAutoCheckUpdates))
+            .expect("auto check updates row")
+            .rect;
+        s.motion(&mut ui, row_rect.center_x(), row_rect.center_y());
+        s.draw(&mut ui, &mut r);
+        ui.settings_overlay_surface = Some(s);
+    }
+    save(&r, "hover-borders-settings-rows.png");
+
+    assert_eq!(r.total_d2d_end_draw_errors(), err_before);
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}

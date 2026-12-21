@@ -1041,6 +1041,20 @@ pub enum AsyncMsg {
         freed_bytes: u64,
         snapshot: CacheOverviewSnapshot,
     },
+    SupportersLoaded(Result<Vec<crate::supporters::SupporterEntry>, String>),
+    SupporterAvatarLoaded {
+        key: String,
+        bytes: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SupportersState {
+    pub items: Vec<crate::supporters::SupporterEntry>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub fetched_at: Option<std::time::Instant>,
+    pub requested_avatars: std::collections::HashSet<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1452,12 +1466,14 @@ pub enum UiAction {
     SettingsNavigateRoot,
     OpenSettingsSubpage(settings_nav::SettingsSectionId),
     // --- Phase 3 Theme & Lyrics Presets ---
+    ApplyDefaultThemePack,
     ImportThemePackFile,
     ExportThemePackFile,
     ApplyDiscoveredThemePlugin(String),
     ImportLyricsPresetFile,
     ExportLyricsPresetFile,
     ApplyDiscoveredLyricsPlugin(String),
+    RefreshSupporters,
     // --- Phase 4 Lyrics View Engine ---
     SetLyricsViewEngine(crate::plugins::lyrics_canvas::LyricsViewEngine),
     ToggleSettingsDisclosure(settings_nav::SettingsDisclosureSection),

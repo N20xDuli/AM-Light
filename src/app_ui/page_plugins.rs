@@ -2258,7 +2258,7 @@ impl AppUi {
         };
         r.fill_rounded_rect(rect, outer_rad, track_fill);
         if !is_light {
-            r.stroke_rounded_rect(rect, outer_rad, Color::rgba(255, 255, 255, 0.12), 1.0);
+            r.stroke_rounded_rect_inset(rect, outer_rad, Color::rgba(255, 255, 255, 0.12), 1.0);
         }
 
         let pad = 3.0f32;
@@ -2319,7 +2319,7 @@ impl AppUi {
                 r.fill_rounded_rect(thumb, pill_rad, Color::rgb(255, 255, 255));
             } else {
                 r.fill_rounded_rect(thumb, pill_rad, Color::rgba(255, 255, 255, 0.18));
-                r.stroke_rounded_rect(thumb, pill_rad, Color::rgba(255, 255, 255, 0.22), 1.0);
+                r.stroke_rounded_rect_inset(thumb, pill_rad, Color::rgba(255, 255, 255, 0.22), 1.0);
             }
         } else {
             self.plugins_ui.seg_targets.remove(anim_key);
@@ -2444,8 +2444,8 @@ impl AppUi {
                     && row_r.contains(self.mouse_pos.0, self.mouse_pos.1);
                 if hov {
                     r.fill_rounded_rect(
-                        RectF::new(cx + 6.0, py + 3.0, cw - 12.0, row_h - 6.0),
-                        10.0,
+                        row_r.inset(4.0, 4.0),
+                        12.0,
                         Theme::row_hover(),
                     );
                 }
@@ -2784,7 +2784,7 @@ impl AppUi {
                     Theme::card_border()
                 };
                 r.fill_rounded_rect(box_r, 9.0, input_bg);
-                r.stroke_rounded_rect(box_r, 9.0, border, if focused { 1.4 } else { 1.0 });
+                r.stroke_rounded_rect_inset(box_r, 9.0, border, if focused { 1.4 } else { 1.0 });
 
                 let stored = self
                     .plugins_ui
@@ -2893,7 +2893,7 @@ impl AppUi {
                     Theme::card_border()
                 };
                 r.fill_rounded_rect(box_r, 9.0, input_bg);
-                r.stroke_rounded_rect(box_r, 9.0, border, if focused { 1.4 } else { 1.0 });
+                r.stroke_rounded_rect_inset(box_r, 9.0, border, if focused { 1.4 } else { 1.0 });
 
                 let draft_len = self
                     .plugins_ui
@@ -3454,7 +3454,7 @@ impl AppUi {
                     Theme::card_border()
                 };
                 r.fill_rounded_rect(input_r, 9.0, input_bg);
-                r.stroke_rounded_rect(input_r, 9.0, input_border, if url_focused { 1.4 } else { 1.0 });
+                r.stroke_rounded_rect_inset(input_r, 9.0, input_border, if url_focused { 1.4 } else { 1.0 });
 
                 let (disp_url, url_col) = if self.plugins_ui.url_input.is_empty() {
                     if url_focused {

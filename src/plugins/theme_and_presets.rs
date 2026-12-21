@@ -20,6 +20,8 @@ use crate::theme::{CustomThemePalette, ExtendedThemeTokens, ThemeColorRole};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
+/// Built-in default theme pack identifier (`默认主题包`).
+pub const BUILTIN_DEFAULT_THEME_PACK_ID: &str = "builtin.default";
 /// Current schema version for `.amtheme.json` theme packs.
 pub const AMTHEME_SCHEMA_VERSION: u32 = 2;
 /// Current schema version for `.amlyrics.json` lyrics presets.
@@ -1431,6 +1433,62 @@ mod app_settings_bridge {
         }
     }
 
+    /// Builds the built-in default `.amtheme.json` v2 pack matching `AppSettings::default()`.
+    pub fn builtin_default_theme_pack() -> AmThemePackV2 {
+        AmThemePackV2 {
+            schema_version: AMTHEME_SCHEMA_VERSION,
+            id: BUILTIN_DEFAULT_THEME_PACK_ID.to_string(),
+            name: "默认主题包".to_string(),
+            version: "1.0.0".to_string(),
+            author: "AM Light".to_string(),
+            description: "恢复默认配色、材质与背景设置".to_string(),
+            dark: ThemeAppearanceSpec::builtin_default(false),
+            light: ThemeAppearanceSpec::builtin_default(true),
+            materials: None,
+            background: Some(ThemeBackgroundSpec {
+                use_gradient: false,
+                solid_color: None,
+                gradient_start: None,
+                gradient_end: None,
+                gradient_angle_deg: None,
+            }),
+        }
+    }
+
+    /// Resets all theme-pack-controlled fields back to `AppSettings::default()` and syncs globals.
+    pub fn reset_to_default_theme_pack(settings: &mut AppSettings) {
+        let def = AppSettings::default();
+        settings.active_theme_pack_id = None;
+        settings.active_theme_pack_name = None;
+        settings.custom_theme_dark = CustomThemePalette::default();
+        settings.custom_theme_light = CustomThemePalette::default();
+        settings.custom_theme_extended_dark = ExtendedThemeTokens::default();
+        settings.custom_theme_extended_light = ExtendedThemeTokens::default();
+        settings.custom_accent_rgb = None;
+        settings.custom_solid_card_rgb = None;
+
+        settings.set_surface_style(def.effective_surface_style());
+        settings.liquid_glass_refraction = def.liquid_glass_refraction;
+        settings.liquid_glass_dispersion = def.liquid_glass_dispersion;
+        settings.liquid_glass_tint_rgb = None;
+        settings.liquid_glass_tint_alpha = def.liquid_glass_tint_alpha;
+        settings.frosted_glass_opacity = def.frosted_glass_opacity;
+        settings.frosted_glass_border_light_in_dark = def.frosted_glass_border_light_in_dark;
+        settings.frosted_glass_border_light_in_light = def.frosted_glass_border_light_in_light;
+
+        settings.custom_bg_mode = CustomBgMode::Default;
+        settings.custom_bg_path.clear();
+        settings.custom_bg_color = def.custom_bg_color;
+        settings.custom_bg_gradient_enabled = false;
+        settings.custom_bg_gradient_mid_color = None;
+        settings.custom_bg_gradient_end_color = def.custom_bg_gradient_end_color;
+        settings.custom_bg_gradient_angle_deg = def.custom_bg_gradient_angle_deg;
+        settings.custom_bg_dim = def.custom_bg_dim;
+        settings.custom_bg_blur = def.custom_bg_blur;
+
+        settings.sync_theme_globals();
+    }
+
     /// Exports current appearance settings into a validated `.amtheme.json` v2 theme pack.
     pub fn export_theme_pack_v2(settings: &AppSettings, meta: ThemePackMeta) -> AmThemePackV2 {
         let surface_str = match settings.effective_surface_style() {
@@ -1841,7 +1899,8 @@ mod app_settings_bridge {
 
 #[cfg(target_os = "windows")]
 pub use app_settings_bridge::{
-    apply_lyrics_preset, apply_theme_pack_v2, export_lyrics_preset, export_theme_pack_v2,
+    apply_lyrics_preset, apply_theme_pack_v2, builtin_default_theme_pack, export_lyrics_preset,
+    export_theme_pack_v2, reset_to_default_theme_pack,
 };
 
 // ============================================================================
