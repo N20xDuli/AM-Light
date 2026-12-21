@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum BiliUiMode {
+    #[default]
+    Video,
+    Music,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum FpsCap {
     Hz60,
@@ -135,6 +142,53 @@ impl FpsCap {
 
 pub(in crate::app_ui) fn default_true() -> bool {
     true
+}
+
+/// Video viewport aspect ratio preference modeled after Bilibili's web player settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum BiliVideoAspectMode {
+    #[default]
+    Default,
+    Fill,
+    Ratio16x9,
+    Ratio4x3,
+}
+
+impl BiliVideoAspectMode {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Fill, Self::Ratio16x9, Self::Ratio4x3];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "默认",
+            Self::Fill => "铺满",
+            Self::Ratio16x9 => "16:9",
+            Self::Ratio4x3 => "4:3",
+        }
+    }
+}
+
+pub(in crate::app_ui) fn default_bili_video_max_height() -> u32 {
+    1080
+}
+
+pub(in crate::app_ui) fn default_bili_danmaku_opacity() -> f32 {
+    0.92
+}
+
+pub(in crate::app_ui) fn default_bili_danmaku_font_scale() -> f32 {
+    1.0
+}
+
+pub(in crate::app_ui) fn default_bili_danmaku_area() -> f32 {
+    0.68
+}
+
+pub(in crate::app_ui) fn default_bili_danmaku_speed() -> f32 {
+    1.0
+}
+
+pub(in crate::app_ui) fn default_bili_danmaku_max_visible() -> usize {
+    48
 }
 
 pub(in crate::app_ui) fn default_custom_fps() -> u32 {
@@ -751,6 +805,38 @@ pub struct AppSettings {
     pub bili_prefer_dolby: bool,
     #[serde(default = "default_true")]
     pub bili_report_history: bool,
+    #[serde(default = "default_true")]
+    pub bili_video_hw_accel: bool,
+    #[serde(default)]
+    pub bili_video_codec_pref: crate::bilibili_api::BiliVideoCodecPref,
+    #[serde(default = "default_bili_video_max_height")]
+    pub bili_video_max_height: u32,
+    #[serde(default)]
+    pub bili_ui_mode: BiliUiMode,
+    #[serde(default = "default_bili_danmaku_opacity")]
+    pub bili_danmaku_opacity: f32,
+    #[serde(default = "default_bili_danmaku_font_scale")]
+    pub bili_danmaku_font_scale: f32,
+    #[serde(default = "default_bili_danmaku_area")]
+    pub bili_danmaku_area: f32,
+    #[serde(default = "default_bili_danmaku_speed")]
+    pub bili_danmaku_speed: f32,
+    #[serde(default = "default_bili_danmaku_max_visible")]
+    pub bili_danmaku_max_visible: usize,
+    #[serde(default = "default_true")]
+    pub bili_danmaku_show_scroll: bool,
+    #[serde(default = "default_true")]
+    pub bili_danmaku_show_top: bool,
+    #[serde(default = "default_true")]
+    pub bili_danmaku_show_bottom: bool,
+    #[serde(default = "default_true")]
+    pub bili_danmaku_show_color: bool,
+    #[serde(default = "default_true")]
+    pub bili_danmaku_show_advanced: bool,
+    #[serde(default = "default_true")]
+    pub bili_danmaku_prevent_overlap_hud: bool,
+    #[serde(default)]
+    pub bili_video_aspect_mode: BiliVideoAspectMode,
     #[serde(default)]
     pub spotify_token: String,
     #[serde(default)]
@@ -1188,6 +1274,9 @@ impl Default for AppSettings {
             bili_cdn_pref: BilibiliCdnPref::Auto,
             bili_prefer_dolby: false,
             bili_report_history: true,
+            bili_video_hw_accel: true,
+            bili_video_codec_pref: crate::bilibili_api::BiliVideoCodecPref::Auto,
+            bili_video_max_height: default_bili_video_max_height(),
             spotify_token: String::new(),
             spotify_user_id: String::new(),
             spotify_display_name: String::new(),
@@ -1252,6 +1341,19 @@ impl Default for AppSettings {
             liquid_glass_tint_rgb: None,
             liquid_glass_tint_alpha: default_liquid_glass_tint_alpha(),
             playback_volume: default_playback_volume(),
+            bili_ui_mode: BiliUiMode::Video,
+            bili_danmaku_opacity: default_bili_danmaku_opacity(),
+            bili_danmaku_font_scale: default_bili_danmaku_font_scale(),
+            bili_danmaku_area: default_bili_danmaku_area(),
+            bili_danmaku_speed: default_bili_danmaku_speed(),
+            bili_danmaku_max_visible: default_bili_danmaku_max_visible(),
+            bili_danmaku_show_scroll: true,
+            bili_danmaku_show_top: true,
+            bili_danmaku_show_bottom: true,
+            bili_danmaku_show_color: true,
+            bili_danmaku_show_advanced: true,
+            bili_danmaku_prevent_overlap_hud: true,
+            bili_video_aspect_mode: BiliVideoAspectMode::Default,
             hidden_sidebar_keys: Vec::new(),
             auto_check_updates: true,
             playback_proxy_enabled: false,
@@ -1326,6 +1428,25 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Projects persisted Bilibili danmaku settings into a live [`DanmakuConfig`].
+    #[inline]
+    pub fn to_bili_danmaku_config(&self, enabled: bool) -> crate::bili_danmaku::DanmakuConfig {
+        crate::bili_danmaku::DanmakuConfig {
+            enabled,
+            font_scale: self.bili_danmaku_font_scale.clamp(0.65, 1.65),
+            opacity: self.bili_danmaku_opacity.clamp(0.20, 1.0),
+            max_visible: self.bili_danmaku_max_visible.clamp(8, 96),
+            area_fraction: self.bili_danmaku_area.clamp(0.25, 0.95),
+            speed_scale: self.bili_danmaku_speed.clamp(0.6, 1.6),
+            show_scroll: self.bili_danmaku_show_scroll,
+            show_top: self.bili_danmaku_show_top,
+            show_bottom: self.bili_danmaku_show_bottom,
+            show_color: self.bili_danmaku_show_color,
+            show_advanced: self.bili_danmaku_show_advanced,
+            prevent_overlap_hud: self.bili_danmaku_prevent_overlap_hud,
+        }
+    }
+
     /// Atomically updates `ui_surface_style` and synchronizes legacy `liquid_glass_enabled` &
     /// `reduce_transparency` fields so old readers and `settings_v2.json` stay consistent.
     #[inline]

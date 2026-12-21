@@ -2002,6 +2002,152 @@ impl D2DRenderer {
         true
     }
 
+    /// Draws a zero-copy DXGI `ID3D11Texture2D` (BGRA8) video frame aspect-fit (letterboxed) inside
+    /// `rect`, reusing `motion_textures`'s 2-slot ping-pong `CreateBitmapFromDxgiSurface` cache.
+    #[cfg(feature = "full-app")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_dxgi_video_frame(
+        &mut self,
+        cache_key: &str,
+        width: u32,
+        height: u32,
+        frame_seq: u64,
+        dxgi_tex: &ID3D11Texture2D,
+        rect: RectF,
+        radius: f32,
+        opacity: f32,
+    ) -> Option<RectF> {
+        let a = opacity.clamp(0.0, 1.0);
+        if a <= 0.005 || rect.w <= 1.0 || rect.h <= 1.0 || width == 0 || height == 0 {
+            return None;
+        }
+        self.motion_lru_clock = self.motion_lru_clock.wrapping_add(1);
+        let touch_stamp = self.motion_lru_clock;
+        let tex_ptr = dxgi_tex.as_raw() as usize;
+        let cache_hit = if let Some(entry) = self.motion_textures.get_mut(cache_key) {
+            let matched = entry.dxgi_slots.iter().position(|slot_opt| {
+                slot_opt
+                    .as_ref()
+                    .is_some_and(|s| s.dxgi_tex_ptr == tex_ptr && s.width == width && s.height == height)
+            });
+            if let Some(idx) = matched {
+                entry.active_dxgi_slot = Some(idx);
+                entry.dxgi_next_replace = 1 - idx;
+                entry.cached_seq = frame_seq;
+                entry.last_used_frame = touch_stamp;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !cache_hit {
+            let (bmp, bbrush) = unsafe {
+                let surface = dxgi_tex.cast::<IDXGISurface>().ok()?;
+                let make_props = |alpha_mode| D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: alpha_mode,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                let bmp = self
+                    .dc
+                    .CreateBitmapFromDxgiSurface(&surface, Some(&make_props(D2D1_ALPHA_MODE_IGNORE)))
+                    .or_else(|_| {
+                        self.dc.CreateBitmapFromDxgiSurface(
+                            &surface,
+                            Some(&make_props(D2D1_ALPHA_MODE_PREMULTIPLIED)),
+                        )
+                    })
+                    .ok()?;
+                let b_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                    interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+                };
+                let bbrush = self.dc.CreateBitmapBrush(&bmp, Some(&b_props), None).ok()?;
+                (bmp, bbrush)
+            };
+            let new_slot = MotionDxgiSlot {
+                dxgi_tex_ptr: tex_ptr,
+                width,
+                height,
+                _bitmap: bmp,
+                brush: bbrush,
+                _dxgi_tex_keepalive: dxgi_tex.clone(),
+            };
+            if let Some(entry) = self.motion_textures.get_mut(cache_key) {
+                let target_idx = if entry.dxgi_slots[0].is_none() {
+                    0
+                } else if entry.dxgi_slots[1].is_none() {
+                    1
+                } else {
+                    entry.dxgi_next_replace & 1
+                };
+                entry.dxgi_slots[target_idx] = Some(new_slot);
+                entry.active_dxgi_slot = Some(target_idx);
+                entry.dxgi_next_replace = 1 - target_idx;
+                entry.cpu_surface = None;
+                entry.cached_seq = frame_seq;
+                entry.last_used_frame = touch_stamp;
+                entry.last_bgra_arc = None;
+            } else {
+                self.evict_motion_textures_if_full(cache_key);
+                self.motion_textures.insert(
+                    cache_key.to_string(),
+                    MotionTextureEntry {
+                        dxgi_slots: [Some(new_slot), None],
+                        dxgi_next_replace: 1,
+                        active_dxgi_slot: Some(0),
+                        cpu_surface: None,
+                        cached_seq: frame_seq,
+                        last_used_frame: touch_stamp,
+                        last_bgra_arc: None,
+                    },
+                );
+            }
+            self.gpu_staging_dirty = true;
+        }
+        let entry = self.motion_textures.get(cache_key)?;
+        let slot = entry.dxgi_slots[entry.active_dxgi_slot?].as_ref()?;
+        let fw = (slot.width as f32).max(1.0);
+        let fh = (slot.height as f32).max(1.0);
+        let scale = (rect.w / fw).min(rect.h / fh);
+        let draw_w = fw * scale;
+        let draw_h = fh * scale;
+        let tx = rect.x + (rect.w - draw_w) * 0.5;
+        let ty = rect.y + (rect.h - draw_h) * 0.5;
+        let fit_rect = RectF::new(tx, ty, draw_w, draw_h);
+        unsafe {
+            slot.brush.SetOpacity(a);
+            slot.brush.SetTransform(&Matrix3x2 {
+                M11: scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: scale,
+                M31: tx,
+                M32: ty,
+            });
+            if radius > 0.5 {
+                self.fill_continuous_rounded_rect_with_brush(fit_rect, radius, &slot.brush);
+            } else {
+                let d2d_r = D2D_RECT_F {
+                    left: fit_rect.x,
+                    top: fit_rect.y,
+                    right: fit_rect.right(),
+                    bottom: fit_rect.bottom(),
+                };
+                self.dc.FillRectangle(&d2d_r, &slot.brush);
+            }
+        }
+        Some(fit_rect)
+    }
+
     /// Uploads (or updates in-place via `CopyFromMemory`) a decoded BGRA8 video frame and draws it
     /// aspect-fit (letterboxed) inside `rect` using continuous-curvature squircle rounding (or crisp
     /// edges when `radius <= 0.0`). Returns the exact fitted video rectangle on screen.
@@ -3246,6 +3392,52 @@ impl D2DRenderer {
                 self.draw_line(cx - s * 0.66, cy - s * 0.44, cx + s * 0.66, cy - s * 0.44, color, sw_a);
                 self.draw_line(cx - s * 0.24, cy, cx + s * 0.66, cy, color, sw_a);
                 self.draw_line(cx - s * 0.48, cy + s * 0.44, cx + s * 0.66, cy + s * 0.44, color, sw_a);
+            }
+            SfIcon::Bell => {
+                let sw_b = (s * 0.16).clamp(1.25, 1.90);
+                let dome = RectF::new(cx - s * 0.48, cy - s * 0.58, s * 0.96, s * 0.92);
+                self.stroke_rounded_rect(dome, s * 0.44, color, sw_b);
+                self.draw_line(cx - s * 0.68, cy + s * 0.36, cx + s * 0.68, cy + s * 0.36, color, sw_b);
+                self.draw_line(cx - s * 0.48, cy + s * 0.14, cx - s * 0.64, cy + s * 0.36, color, sw_b);
+                self.draw_line(cx + s * 0.48, cy + s * 0.14, cx + s * 0.64, cy + s * 0.36, color, sw_b);
+                self.fill_circle(cx, cy - s * 0.68, (s * 0.10).max(1.0), color);
+                self.fill_circle(cx, cy + s * 0.60, (s * 0.13).max(1.2), color);
+            }
+            SfIcon::Flame => {
+                let sw_f = (s * 0.16).clamp(1.25, 1.90);
+                let pts = [
+                    (0.02f32, -0.78f32),
+                    (0.42, -0.34),
+                    (0.58, 0.12),
+                    (0.44, 0.54),
+                    (0.08, 0.74),
+                    (-0.34, 0.62),
+                    (-0.56, 0.24),
+                    (-0.46, -0.18),
+                    (-0.18, -0.02),
+                    (-0.22, -0.44),
+                    (0.02, -0.78),
+                ];
+                for w in pts.windows(2) {
+                    self.draw_line(
+                        cx + s * w[0].0,
+                        cy + s * w[0].1,
+                        cx + s * w[1].0,
+                        cy + s * w[1].1,
+                        color,
+                        sw_f,
+                    );
+                }
+                self.fill_circle(cx + s * 0.02, cy + s * 0.34, (s * 0.16).max(1.2), color);
+            }
+            SfIcon::BiliTv => {
+                let sw_tv = (s * 0.175).clamp(1.35, 2.15);
+                let body = RectF::new(cx - s * 0.78, cy - s * 0.40, s * 1.56, s * 1.06);
+                self.stroke_rounded_rect(body, s * 0.26, color, sw_tv);
+                self.draw_line(cx - s * 0.44, cy - s * 0.78, cx - s * 0.16, cy - s * 0.40, color, sw_tv);
+                self.draw_line(cx + s * 0.44, cy - s * 0.78, cx + s * 0.16, cy - s * 0.40, color, sw_tv);
+                self.draw_line(cx - s * 0.40, cy + s * 0.04, cx - s * 0.20, cy + s * 0.18, color, sw_tv);
+                self.draw_line(cx + s * 0.40, cy + s * 0.04, cx + s * 0.20, cy + s * 0.18, color, sw_tv);
             }
         }
         let _ = D2D_SIZE_F::default();

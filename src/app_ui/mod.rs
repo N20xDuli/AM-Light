@@ -210,6 +210,8 @@ mod modals;
 mod navigation;
 pub mod cache_stats;
 pub use cache_stats::{CacheMemCounts, CacheOverviewSnapshot, PlatformCacheEntry};
+mod page_bili_home;
+mod page_bili_social;
 mod page_bili_video;
 mod page_custom_sources;
 mod page_detail;
@@ -234,7 +236,16 @@ mod types;
 pub use alpha_index::*;
 pub use comments_modal::{CommentsModalAction, CommentsModalState};
 pub use helpers::*;
-pub use page_bili_video::{eval_bili_video_hud_target, BiliVideoStageState};
+pub use page_bili_home::{
+    bili_grid_columns, bili_header_visible_labels, bili_home_channel_labels,
+    bili_sidebar_visible_labels, format_bili_count, format_bili_duration, BiliHomeTab,
+    BiliHomeUiState, BILI_BLUE, BILI_CHANNELS, BILI_EXCLUDED_LABELS, BILI_PINK,
+};
+pub use page_bili_social::BiliSocialUiState;
+pub use page_bili_video::{
+    compute_bili_video_two_column_layout, eval_bili_video_hud_target,
+    eval_bili_video_player_hud_target, BiliVideoStageState,
+};
 pub use page_detail::{
     draw_detail_loading_dots, eval_detail_loading_dots, eval_detail_track_row_reveal,
     DetailLoadTransition, DETAIL_LOADER_EXIT_DURATION_SEC, DETAIL_TRACKS_REVEAL_DURATION_SEC,
@@ -384,6 +395,7 @@ pub struct AppUi {
     spotify_auth_epoch: u64,
     pub detail_data: Option<ContainerDetailData>,
     pub detail_loading: bool,
+    pub detail_error: Option<String>,
     pub artist_release_tab: usize, // 0 = 全部, 1..=N = specific ArtistReleaseSection
     pub detail_sort_mode: DetailSortMode,
     detail_sort_overrides: HashMap<String, DetailSortMode>,
@@ -511,6 +523,8 @@ pub struct AppUi {
     pub local_cover_match_running: bool,
     pub local_folder_modal: Option<LocalFolderPickerModalState>,
     pub comments_modal: CommentsModalState,
+    pub bili_home: page_bili_home::BiliHomeUiState,
+    pub bili_social: page_bili_social::BiliSocialUiState,
     pub bili_video_stage: BiliVideoStageState,
     pub bili_video_engine: crate::bili_video::BiliVideoEngine,
     pub local_lyrics_indexed_count: usize,
@@ -722,6 +736,7 @@ pub struct AppUi {
     pub playlists_cover_flow_target: i32,
     pub cover_launch_anim: Option<CoverLaunchAnimState>,
     pub cover_return_anim: Option<CoverReturnAnimState>,
+    pub(in crate::app_ui) last_clicked_hit_rect: Option<RectF>,
     pub win_max_trans: f32,
     pub win_max_going_max: bool,
     pub window_transition: WindowTransitionState,
@@ -869,6 +884,14 @@ pub struct AppUi {
     webview_last_clock_push: Option<Instant>,
     webview_last_audio_push: Option<Instant>,
     webview_fallback_notified: Option<String>,
+}
+
+impl AppUi {
+    /// Returns `true` when browsing Bilibili in video-first card mode (as opposed to Pure Music Player mode).
+    pub fn is_bili_video_mode(&self) -> bool {
+        self.settings.playback_backend == PlaybackBackend::Bilibili
+            && self.settings.bili_ui_mode == BiliUiMode::Video
+    }
 }
 
 #[cfg(test)]

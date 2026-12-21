@@ -1039,6 +1039,17 @@ impl AppUi {
         if next != PlaybackBackend::NetEase {
             self.clear_netease_personal_fm();
         }
+        if next != PlaybackBackend::Bilibili
+            && matches!(
+                self.route,
+                PageRoute::BiliDynamic | PageRoute::BiliMessages | PageRoute::BiliFavorites
+            )
+        {
+            self.route = PageRoute::Home;
+            self.scroll_y = 0.0;
+            self.scroll_target_y = 0.0;
+        }
+        self.sidebar_sel_initialized = false;
 
         if !keep_playing {
             self.playback_loading = false;
@@ -2141,6 +2152,11 @@ impl AppUi {
                     let (_gh, _gb) = (g_home, g_browse);
                     match bilibili_api::fetch_home_bundle(ck.as_deref()).await {
                         Ok(bundle) => {
+                            if !bundle.rcmd_feed.is_empty() {
+                                let _ = tx.send(AsyncMsg::BiliHomeSeeded {
+                                    items: bundle.rcmd_feed.clone(),
+                                });
+                            }
                             if logged_in {
                                 let sidebar_cards =
                                     build_bili_sidebar_playlists(bundle.fav_folders.iter().cloned());
@@ -2149,6 +2165,11 @@ impl AppUi {
                                     epoch: sidebar_epoch,
                                     playlists: sidebar_cards,
                                 });
+                                if let Some(ck_s) = ck.as_deref() {
+                                    if let Ok(unread) = bilibili_api::fetch_message_unread(ck_s).await {
+                                        let _ = tx.send(AsyncMsg::BiliMessageUnreadLoaded(unread));
+                                    }
+                                }
                             }
                             let data = bundle.into_home_page_data();
                             let _ = tx.send(AsyncMsg::BackendHomeSectionsLoaded { backend, data });
@@ -3300,6 +3321,186 @@ impl AppUi {
             .await
             .map(|items| parse_media_cards_slice(&items, "library-playlists"));
             Self::send_sidebar_playlist_result(&tx, hwnd, backend, epoch, manual, res);
+        });
+    }
+
+    pub(in crate::app_ui) fn fetch_bili_home_tab(&mut self, tab: BiliHomeTab, append: bool) {
+        self.bili_home.feed_epoch = self.bili_home.feed_epoch.wrapping_add(1);
+        let epoch = self.bili_home.feed_epoch;
+        self.bili_home.active_tab = tab;
+        self.bili_home.feed_error = None;
+        if self.wake_hwnd == 0 {
+            self.bili_home.feed_loading = false;
+            return;
+        }
+        self.bili_home.feed_loading = true;
+        if matches!(tab, BiliHomeTab::Recommend) {
+            self.bili_home.fresh_idx = if append {
+                self.bili_home.fresh_idx.saturating_add(1).max(1)
+            } else {
+                self.bili_home.fresh_idx.saturating_add(1).max(1)
+            };
+        } else if matches!(tab, BiliHomeTab::Popular) {
+            self.bili_home.popular_page = if append {
+                self.bili_home.popular_page.saturating_add(1).max(1)
+            } else {
+                1
+            };
+        }
+        let fresh_idx = self.bili_home.fresh_idx.max(1);
+        let pop_pn = self.bili_home.popular_page.max(1);
+        let ck = non_empty_opt(&self.settings.bili_cookie);
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let res = match tab {
+                BiliHomeTab::Recommend => {
+                    bilibili_api::fetch_home_feed_page(fresh_idx, 20, ck.as_deref()).await
+                }
+                BiliHomeTab::Popular => {
+                    bilibili_api::fetch_popular_videos_page(pop_pn, 24, ck.as_deref()).await
+                }
+                BiliHomeTab::Ranking(rid) => {
+                    bilibili_api::fetch_ranking_videos(rid, ck.as_deref()).await
+                }
+                BiliHomeTab::Partition { rid, label } => {
+                    bilibili_api::fetch_region_videos_with_label(rid, label, 24, ck.as_deref()).await
+                }
+            };
+            let _ = tx.send(AsyncMsg::BiliHomeFeedLoaded {
+                epoch,
+                tab,
+                append,
+                res,
+            });
+            Self::post_ui_wake(hwnd);
+        });
+    }
+
+    pub(in crate::app_ui) fn fetch_bili_message_unread(&self) {
+        if self.wake_hwnd == 0 {
+            return;
+        }
+        let Some(ck) = non_empty_opt(&self.settings.bili_cookie) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            if let Ok(unread) = bilibili_api::fetch_message_unread(&ck).await {
+                let _ = tx.send(AsyncMsg::BiliMessageUnreadLoaded(unread));
+                Self::post_ui_wake(hwnd);
+            }
+        });
+    }
+
+    pub(in crate::app_ui) fn fetch_bili_messages(&mut self, tab: bilibili_api::BiliMessageTab) {
+        self.bili_social.msg_epoch = self.bili_social.msg_epoch.wrapping_add(1);
+        let epoch = self.bili_social.msg_epoch;
+        self.bili_social.msg_tab = tab;
+        self.bili_social.msg_error = None;
+        if self.wake_hwnd == 0 {
+            self.bili_social.msg_loading = false;
+            return;
+        }
+        let Some(ck) = non_empty_opt(&self.settings.bili_cookie) else {
+            self.bili_social.msg_loading = false;
+            self.bili_social.msg_items.clear();
+            return;
+        };
+        self.bili_social.msg_loading = true;
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let res = bilibili_api::fetch_message_feed(tab, &ck).await;
+            let _ = tx.send(AsyncMsg::BiliMessagesLoaded { epoch, tab, res });
+            Self::post_ui_wake(hwnd);
+        });
+    }
+
+    pub(in crate::app_ui) fn fetch_bili_dynamic_page(&mut self, append: bool) {
+        self.bili_social.dyn_epoch = self.bili_social.dyn_epoch.wrapping_add(1);
+        let epoch = self.bili_social.dyn_epoch;
+        self.bili_social.dyn_error = None;
+        if self.wake_hwnd == 0 {
+            self.bili_social.dyn_loading = false;
+            return;
+        }
+        let Some(ck) = non_empty_opt(&self.settings.bili_cookie) else {
+            self.bili_social.dyn_loading = false;
+            self.bili_social.dyn_items.clear();
+            return;
+        };
+        let filter = self.bili_social.dyn_filter;
+        let host_mid = self.bili_social.dyn_selected_mid;
+        let offset = if append {
+            self.bili_social.dyn_offset.clone()
+        } else {
+            self.bili_social.dyn_offset = None;
+            None
+        };
+        self.bili_social.dyn_loading = true;
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let res =
+                bilibili_api::fetch_dynamic_feed_page(filter, offset.as_deref(), host_mid, &ck)
+                    .await;
+            let _ = tx.send(AsyncMsg::BiliDynamicLoaded { epoch, append, res });
+            Self::post_ui_wake(hwnd);
+        });
+    }
+
+    pub(in crate::app_ui) fn fetch_bili_favorites_overview(&mut self) {
+        self.bili_social.fav_epoch = self.bili_social.fav_epoch.wrapping_add(1);
+        let epoch = self.bili_social.fav_epoch;
+        self.bili_social.fav_error = None;
+        if self.wake_hwnd == 0 {
+            self.bili_social.fav_loading = false;
+            return;
+        }
+        let Some(ck) = non_empty_opt(&self.settings.bili_cookie) else {
+            self.bili_social.fav_loading = false;
+            self.bili_social.fav_folders.clear();
+            self.bili_social.fav_tracks.clear();
+            return;
+        };
+        self.bili_social.fav_loading = true;
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let res = bilibili_api::fetch_user_favorites(&ck).await;
+            let _ = tx.send(AsyncMsg::BiliFavoriteFoldersLoaded { epoch, res });
+            Self::post_ui_wake(hwnd);
+        });
+    }
+
+    pub(in crate::app_ui) fn fetch_bili_favorite_tracks(&mut self, folder_id: String) {
+        self.bili_social.fav_epoch = self.bili_social.fav_epoch.wrapping_add(1);
+        let epoch = self.bili_social.fav_epoch;
+        self.bili_social.fav_selected_id = folder_id.clone();
+        self.bili_social.fav_error = None;
+        if self.wake_hwnd == 0 {
+            self.bili_social.fav_loading = false;
+            return;
+        }
+        let Some(ck) = non_empty_opt(&self.settings.bili_cookie) else {
+            self.bili_social.fav_loading = false;
+            return;
+        };
+        self.bili_social.fav_loading = true;
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let res = bilibili_api::fetch_detail("bili-fav", &folder_id, Some(&ck))
+                .await
+                .map(|d| d.tracks);
+            let _ = tx.send(AsyncMsg::BiliFavoriteTracksLoaded {
+                epoch,
+                folder_id,
+                res,
+            });
+            Self::post_ui_wake(hwnd);
         });
     }
 }

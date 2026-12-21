@@ -671,6 +671,10 @@ impl AppUi {
         let layout = std::sync::Arc::clone(self.ui_layout.active(
             self.plugins_ui.effective_safe_mode().bypass_third_party_plugins,
         ));
+        if self.is_bili_video_mode() {
+            self.draw_bili_sidebar(r, sb, is_floating);
+            return;
+        }
         let x0 = sb.x;
         let (tb_inset, top_y, btn_h) = self.concentric_top_bar_metrics();
         let pad_x = tb_inset;
@@ -679,8 +683,14 @@ impl AppUi {
 
         // Top Header Row: Left `编辑` pill + Right Sidebar Collapse Circle (`sb.x`-relative for smooth slide,
         // concentrically inset & 100% horizontally level with the main-panel top bar!)
+        let collapse_btn = RectF::new(sb.right() - tb_inset - btn_h, top_y, btn_h, btn_h);
         if !layout.sidebar.hide_edit {
-            let edit_pill = RectF::new(x0 + tb_inset, top_y, 58.0, btn_h);
+            let edit_w = if self.settings.playback_backend == PlaybackBackend::Bilibili {
+                54.0
+            } else {
+                58.0
+            };
+            let edit_pill = RectF::new(x0 + tb_inset, top_y, edit_w, btn_h);
             let edit_hov = self.sidebar_header_pill_hovered(edit_pill);
             if self.settings.sidebar_buttons_recessed {
                 r.draw_recessed_well(
@@ -725,6 +735,55 @@ impl AppUi {
                 rect: edit_pill,
                 action: UiAction::ToggleSidebarEdit,
             });
+
+            if self.settings.playback_backend == PlaybackBackend::Bilibili {
+                let mode_x = edit_pill.right() + 6.0;
+                let mode_w = (collapse_btn.x - mode_x - 6.0).clamp(56.0, 76.0);
+                let mode_pill = RectF::new(mode_x, top_y, mode_w, btn_h);
+                let mode_hov = self.sidebar_header_pill_hovered(mode_pill);
+                if self.settings.sidebar_buttons_recessed {
+                    r.draw_recessed_well(
+                        mode_pill,
+                        btn_r,
+                        mode_hov,
+                        self.mouse_down && mode_hov,
+                        None,
+                        !self.glass_off(),
+                        self.glass_off(),
+                    );
+                } else {
+                    r.draw_liquid_glass_button(
+                        mode_pill,
+                        btn_r,
+                        GlassBtnVariant::Regular,
+                        mode_hov,
+                        self.mouse_down,
+                        self.mouse_pos,
+                        self.glass_off(),
+                    );
+                }
+                let ic_r = RectF::new(mode_pill.x + 8.0, mode_pill.center_y() - 6.5, 13.0, 13.0);
+                r.draw_icon(SfIcon::BiliTv, ic_r, BILI_PINK);
+                r.draw_text(
+                    "视频",
+                    RectF::new(
+                        ic_r.right() + 3.0,
+                        mode_pill.y,
+                        (mode_pill.right() - ic_r.right() - 7.0).max(20.0),
+                        mode_pill.h,
+                    ),
+                    12.4,
+                    600,
+                    Theme::text_primary(),
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: mode_pill,
+                    action: UiAction::ToggleBiliUiMode,
+                });
+            }
         }
 
         if !layout.sidebar.hide_collapse {
@@ -1324,30 +1383,55 @@ impl AppUi {
         if layout.sidebar.hide_footer {
             return;
         }
-        let foot = RectF::new(
+        let foot_full = RectF::new(
             x0 + SIDEBAR_FOOTER_MARGIN,
             sb.bottom() - SIDEBAR_FOOTER_H - SIDEBAR_FOOTER_MARGIN,
             sb.w - SIDEBAR_FOOTER_MARGIN * 2.0,
             SIDEBAR_FOOTER_H,
         );
+        let settings_gap = 8.0f32;
+        let settings_sz = SIDEBAR_FOOTER_H;
+        let settings_btn = RectF::new(
+            foot_full.right() - settings_sz,
+            foot_full.y,
+            settings_sz,
+            settings_sz,
+        );
+        let foot = RectF::new(
+            foot_full.x,
+            foot_full.y,
+            (foot_full.w - settings_sz - settings_gap).max(96.0),
+            SIDEBAR_FOOTER_H,
+        );
         self.sidebar_footer_popover_anchor = foot;
-        let foot_radii = self.sidebar_footer_corner_radii(is_floating);
+        let base_radii = self.sidebar_footer_corner_radii(is_floating);
+        let foot_radii = [base_radii[0], base_radii[1], base_radii[1], base_radii[3]];
         self.sidebar_footer_popover_anchor_radius = foot_radii[0];
-        let is_set = self.route == PageRoute::Settings
-            || self.show_settings_overlay
-            || self.show_sidebar_footer_popover;
+        let is_popover_open = self.show_sidebar_footer_popover;
+        let is_settings_open = self.route == PageRoute::Settings || self.show_settings_overlay;
         let has_playback_err = self.playback_mismatch_unread_count > 0;
         let foot_hov = foot.contains(self.mouse_pos.0, self.mouse_pos.1);
         let foot_hov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_foot", "settings"), foot_hov);
-        if has_playback_err {
-            let err_bg = if is_set {
+        let is_light = Theme::is_light();
+        if self.settings.sidebar_buttons_recessed {
+            r.draw_recessed_well(
+                foot,
+                foot_radii[0],
+                foot_hov,
+                self.mouse_down && foot_hov,
+                has_playback_err.then(Theme::accent),
+                !self.glass_off(),
+                self.glass_off(),
+            );
+        } else if has_playback_err {
+            let err_bg = if is_popover_open {
                 Theme::accent().with_alpha(0.22)
             } else {
                 Theme::accent().with_alpha(0.13 + 0.08 * foot_hov_t)
             };
             r.fill_asymmetric_rounded_rect(foot, foot_radii, err_bg);
             r.stroke_asymmetric_rounded_rect(foot, foot_radii, Theme::accent().with_alpha(0.45), 1.0);
-        } else if is_set {
+        } else if is_popover_open {
             r.fill_asymmetric_rounded_rect(foot, foot_radii, Theme::sidebar_selected());
         } else if foot_hov_t > 0.004 {
             let rh = Theme::row_hover();
@@ -1470,23 +1554,25 @@ impl AppUi {
             PlaybackBackend::ExternalSmtc => "外置 SMTC · 设置".to_string(),
             PlaybackBackend::AppleMusicNative => {
                 if let Some(ref name) = self.official_account.display_name {
-                    format!("{name} · {}", self.settings.storefront.to_uppercase())
+                    name.clone()
                 } else if !self.settings.user_token.is_empty() || self.official_account.signed_in {
-                    format!("个人资料库 · {}", self.settings.storefront.to_uppercase())
+                    "Apple Music".to_string()
                 } else {
                     format!("偏好设置 ({})", self.settings.storefront.to_uppercase())
                 }
             }
         };
+        let label_x = foot.x + 44.0;
+        let label_w = (foot.right() - 12.0 - label_x).max(36.0);
         if has_playback_err {
             let err_sub = if self.playback_mismatch_unread_count > 1 {
-                format!("出现错误 ({}) · 点击查看", self.playback_mismatch_unread_count)
+                format!("错误 ({}) · 查看", self.playback_mismatch_unread_count)
             } else {
-                "出现播放错误 · 点击查看".to_string()
+                "播放错误 · 查看".to_string()
             };
             r.draw_text(
                 &acct_label,
-                RectF::new(foot.x + 44.0, foot.y + 4.0, foot.w - 72.0, 19.0),
+                RectF::new(label_x, foot.y + 4.0, label_w, 19.0),
                 12.8,
                 500,
                 Theme::text_primary(),
@@ -1496,10 +1582,10 @@ impl AppUi {
             );
             r.draw_text(
                 &err_sub,
-                RectF::new(foot.x + 44.0, foot.y + 22.0, foot.w - 72.0, 17.0),
+                RectF::new(label_x, foot.y + 22.0, label_w, 17.0),
                 11.0,
                 600,
-                if Theme::is_light() {
+                if is_light {
                     Color::rgb(215, 0, 21)
                 } else {
                     Color::rgb(255, 105, 97)
@@ -1511,7 +1597,7 @@ impl AppUi {
         } else {
             r.draw_text(
                 &acct_label,
-                RectF::new(foot.x + 44.0, foot.y, foot.w - 74.0, foot.h),
+                RectF::new(label_x, foot.y, label_w, foot.h),
                 13.5,
                 500,
                 Theme::text_primary(),
@@ -1520,22 +1606,53 @@ impl AppUi {
                 false,
             );
         }
-        r.draw_icon(
-            SfIcon::Gear,
-            RectF::new(foot.right() - 26.0, foot.center_y() - 8.5, 17.0, 17.0),
-            if has_playback_err {
-                if Theme::is_light() {
-                    Color::rgb(215, 0, 21)
-                } else {
-                    Color::rgb(255, 105, 97)
-                }
-            } else {
-                Theme::text_secondary()
-            },
-        );
         self.hit_regions.push(HitRegion {
             rect: foot,
             action: UiAction::ToggleSidebarFooterPopover,
+        });
+
+        // Right Circular Direct Settings Button (replaces Light/Dark theme switch)
+        let settings_hov = settings_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let settings_hov_t =
+            self.eval_hover_alpha(fnv1a_hover_key("sb_foot", "direct_settings"), settings_hov);
+        let settings_r = settings_sz * 0.5;
+        if self.settings.sidebar_buttons_recessed {
+            r.draw_recessed_well(
+                settings_btn,
+                settings_r,
+                settings_hov,
+                self.mouse_down && settings_hov,
+                is_settings_open.then(Theme::accent),
+                !self.glass_off(),
+                self.glass_off(),
+            );
+        } else if is_settings_open {
+            r.fill_rounded_rect(settings_btn, settings_r, Theme::sidebar_selected());
+        } else {
+            let bg = if is_light {
+                Color::rgba(15, 23, 42, 0.045 + 0.045 * settings_hov_t)
+            } else {
+                Color::rgba(255, 255, 255, 0.06 + 0.06 * settings_hov_t)
+            };
+            r.fill_rounded_rect(settings_btn, settings_r, bg);
+        }
+        r.draw_icon(
+            SfIcon::Gear,
+            RectF::new(
+                settings_btn.center_x() - 9.0,
+                settings_btn.center_y() - 9.0,
+                18.0,
+                18.0,
+            ),
+            if is_settings_open {
+                Theme::accent()
+            } else {
+                Theme::text_primary().with_alpha(0.82 + 0.18 * settings_hov_t)
+            },
+        );
+        self.hit_regions.push(HitRegion {
+            rect: settings_btn,
+            action: UiAction::Navigate(PageRoute::Settings),
         });
     }
 

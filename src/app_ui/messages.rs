@@ -1348,6 +1348,7 @@ impl AppUi {
                             if uid_changed || missing_home {
                                 self.fetch_home_charts();
                             }
+                            self.fetch_bili_message_unread();
                         }
                     }
                     self.bili_account = info;
@@ -1814,6 +1815,7 @@ impl AppUi {
                                 if is_current {
                                     let had_tracks = !data.tracks.is_empty();
                                     self.detail_loading = false;
+                                    self.detail_error = None;
                                     self.apply_detail_extra_meta(extra_meta);
                                     self.apply_loaded_container_detail(data);
                                     let has_tracks_now = had_tracks
@@ -1839,6 +1841,7 @@ impl AppUi {
                                 self.detail_loading = false;
                                 self.detail_refresh_anim.reset();
                                 self.detail_refresh_target_id = None;
+                                self.detail_error = Some(e.clone());
                                 self.detail_load_fx
                                     .on_loading_finished(false, self.settings.reduce_motion);
                                 let recent_manual = self
@@ -3187,6 +3190,7 @@ impl AppUi {
                 AsyncMsg::BiliVideoMetaLoaded {
                     epoch,
                     track_id,
+                    seamless,
                     res,
                 } => {
                     if self.bili_video_stage.open
@@ -3197,18 +3201,28 @@ impl AppUi {
                             Ok(meta) => {
                                 self.bili_video_stage.active_bvid = meta.bvid.clone();
                                 self.bili_video_stage.active_cid = meta.cid;
+                                self.bili_video_stage.available_heights =
+                                    meta.available_heights.clone();
                                 let is_playing =
                                     self.smtc.status == "Playing" && !self.playback_loading;
-                                self.bili_video_engine.start_stream(
-                                    &self.rt,
-                                    meta,
-                                    self.smtc.position_sec,
-                                    is_playing,
-                                );
+                                if seamless && self.bili_video_engine.has_frame() {
+                                    self.bili_video_engine.switch_stream_seamless(&self.rt, meta);
+                                } else {
+                                    self.bili_video_engine.start_stream(
+                                        &self.rt,
+                                        meta,
+                                        self.smtc.position_sec,
+                                        is_playing,
+                                    );
+                                }
                             }
                             Err(err) => {
-                                self.bili_video_stage.danmaku_loading = false;
-                                self.bili_video_engine.mark_unavailable(err);
+                                if seamless && self.bili_video_engine.has_frame() {
+                                    self.set_banner(format!("切换清晰度/编码失败：{err}"), true);
+                                } else {
+                                    self.bili_video_stage.danmaku_loading = false;
+                                    self.bili_video_engine.mark_unavailable(err);
+                                }
                             }
                         }
                     }
@@ -3222,6 +3236,8 @@ impl AppUi {
                         match res {
                             Ok(items) => {
                                 self.bili_video_stage.danmaku_items = items;
+                                self.bili_video_stage.danmaku_rev =
+                                    self.bili_video_stage.danmaku_rev.wrapping_add(1);
                                 self.bili_video_stage.danmaku_error = None;
                             }
                             Err(err) => {
@@ -3292,6 +3308,292 @@ impl AppUi {
                 }
                 AsyncMsg::SupporterAvatarFailed { key } => {
                     self.supporters.requested_avatars.remove(&key);
+                }
+                AsyncMsg::BiliHomeSeeded { items } => {
+                    if !items.is_empty() {
+                        let key = BiliHomeTab::Recommend.cache_key();
+                        if !self.bili_home.partition_cache.contains_key(&key) {
+                            self.bili_home.partition_cache.insert(key, items.clone());
+                        }
+                        if self.bili_home.active_tab == BiliHomeTab::Recommend
+                            && self.bili_home.feed_items.is_empty()
+                        {
+                            self.bili_home.feed_items = items;
+                            self.bili_home.carousel_idx = 0;
+                            self.bili_home.carousel_last_advance = Instant::now();
+                        }
+                    }
+                }
+                AsyncMsg::BiliHomeFeedLoaded {
+                    epoch,
+                    tab,
+                    append,
+                    res,
+                } => {
+                    if epoch == self.bili_home.feed_epoch && tab == self.bili_home.active_tab {
+                        self.bili_home.feed_loading = false;
+                        match res {
+                            Ok(items) => {
+                                self.bili_home.feed_error = None;
+                                if append {
+                                    let mut seen: HashSet<String> = self
+                                        .bili_home
+                                        .feed_items
+                                        .iter()
+                                        .map(|v| v.bvid.clone())
+                                        .collect();
+                                    let mut added = 0usize;
+                                    for it in items {
+                                        if seen.insert(it.bvid.clone()) {
+                                            self.bili_home.feed_items.push(it);
+                                            added += 1;
+                                        }
+                                    }
+                                    if added == 0 && matches!(tab, BiliHomeTab::Popular) {
+                                        self.bili_home.has_more = false;
+                                    }
+                                } else {
+                                    self.bili_home.has_more = matches!(
+                                        tab,
+                                        BiliHomeTab::Recommend | BiliHomeTab::Popular
+                                    ) && !items.is_empty();
+                                    self.bili_home.feed_items = items;
+                                    self.bili_home.carousel_idx = 0;
+                                    self.bili_home.carousel_last_advance = Instant::now();
+                                }
+                                let key = tab.cache_key();
+                                self.bili_home
+                                    .partition_cache
+                                    .insert(key, self.bili_home.feed_items.clone());
+                            }
+                            Err(err) => {
+                                self.bili_home.feed_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::BiliMessageUnreadLoaded(unread) => {
+                    self.bili_social.unread = unread;
+                }
+                AsyncMsg::BiliMessagesLoaded { epoch, tab, res } => {
+                    if epoch == self.bili_social.msg_epoch && tab == self.bili_social.msg_tab {
+                        self.bili_social.msg_loading = false;
+                        match res {
+                            Ok(items) => {
+                                self.bili_social.msg_error = None;
+                                self.bili_social.msg_items = items;
+                            }
+                            Err(err) => {
+                                self.bili_social.msg_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::BiliDynamicLoaded { epoch, append, res } => {
+                    if epoch == self.bili_social.dyn_epoch {
+                        self.bili_social.dyn_loading = false;
+                        match res {
+                            Ok(page) => {
+                                self.bili_social.dyn_error = None;
+                                if !page.ups.is_empty() {
+                                    self.bili_social.dyn_ups = page.ups;
+                                    let vis = self.bili_social.dyn_up_visible_slots.max(1);
+                                    let max_off = self.bili_social.dyn_ups.len().saturating_sub(vis);
+                                    self.bili_social.dyn_up_page_offset =
+                                        self.bili_social.dyn_up_page_offset.min(max_off);
+                                }
+                                self.bili_social.dyn_offset = page.next_offset;
+                                self.bili_social.dyn_has_more = page.has_more;
+                                if append {
+                                    let mut seen: HashSet<String> = self
+                                        .bili_social
+                                        .dyn_items
+                                        .iter()
+                                        .map(|d| d.id.clone())
+                                        .collect();
+                                    for d in page.items {
+                                        if seen.insert(d.id.clone()) {
+                                            self.bili_social.dyn_items.push(d);
+                                        }
+                                    }
+                                } else {
+                                    self.bili_social.dyn_items = page.items;
+                                }
+                            }
+                            Err(err) => {
+                                self.bili_social.dyn_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::BiliFavoriteFoldersLoaded { epoch, res } => {
+                    if epoch == self.bili_social.fav_epoch {
+                        match res {
+                            Ok(folders) => {
+                                self.bili_social.fav_error = None;
+                                let selected = if !self.bili_social.fav_selected_id.is_empty()
+                                    && folders
+                                        .iter()
+                                        .any(|f| f.id == self.bili_social.fav_selected_id)
+                                {
+                                    Some(self.bili_social.fav_selected_id.clone())
+                                } else {
+                                    folders.first().map(|f| f.id.clone())
+                                };
+                                self.bili_social.fav_folders = folders;
+                                if let Some(fid) = selected {
+                                    self.fetch_bili_favorite_tracks(fid);
+                                } else {
+                                    self.bili_social.fav_loading = false;
+                                    self.bili_social.fav_tracks.clear();
+                                }
+                            }
+                            Err(err) => {
+                                self.bili_social.fav_loading = false;
+                                self.bili_social.fav_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::BiliFavoriteTracksLoaded {
+                    epoch,
+                    folder_id,
+                    res,
+                } => {
+                    if epoch == self.bili_social.fav_epoch
+                        && folder_id == self.bili_social.fav_selected_id
+                    {
+                        self.bili_social.fav_loading = false;
+                        match res {
+                            Ok(tracks) => {
+                                self.bili_social.fav_error = None;
+                                self.bili_social.fav_tracks = tracks;
+                            }
+                            Err(err) => {
+                                self.bili_social.fav_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::BiliVideoFavStatusLoaded { bvid, favored } => {
+                    if self.bili_video_stage.active_bvid == bvid {
+                        self.bili_video_stage.is_favored = favored;
+                        self.bili_video_stage.fav_busy = false;
+                    }
+                }
+                AsyncMsg::BiliVideoPageInfoLoaded { epoch, bvid, res } => {
+                    if self.bili_video_stage.open
+                        && epoch == self.bili_video_stage.resolve_epoch
+                        && (self.bili_video_stage.active_bvid.is_empty()
+                            || self.bili_video_stage.active_bvid == bvid)
+                    {
+                        self.bili_video_stage.page_info_loading = false;
+                        match res {
+                            Ok(info) => {
+                                self.bili_video_stage.followed_up = info.is_following;
+                                self.bili_video_stage.liked = info.is_liked;
+                                self.bili_video_stage.coined = info.is_coined;
+                                if info.is_favored {
+                                    self.bili_video_stage.is_favored = true;
+                                }
+                                self.bili_video_stage.page_info = Some(info);
+                                self.bili_video_stage.page_info_error = None;
+                            }
+                            Err(err) => {
+                                self.bili_video_stage.page_info_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::BiliVideoCommentsLoaded { epoch, sort, res } => {
+                    if self.bili_video_stage.open
+                        && epoch == self.bili_video_stage.comments_epoch
+                        && sort == self.bili_video_stage.comments_sort
+                    {
+                        self.bili_video_stage.comments_loading = false;
+                        self.bili_video_stage.comments_total = res
+                            .tab_total(sort)
+                            .or(res.hot_total)
+                            .or(res.latest_total);
+                        self.bili_video_stage.comments = res.items;
+                        self.bili_video_stage.comments_error = res.error;
+                    }
+                }
+                AsyncMsg::BiliVideoLikeResult { bvid, liked, err } => {
+                    self.bili_video_stage.like_busy = false;
+                    if let Some(e) = err {
+                        self.set_banner(e, true);
+                    } else if self.bili_video_stage.active_bvid == bvid {
+                        let prev = self.bili_video_stage.liked;
+                        self.bili_video_stage.liked = liked;
+                        if liked {
+                            self.bili_video_stage.disliked = false;
+                        }
+                        if prev != liked {
+                            if let Some(ref mut info) = self.bili_video_stage.page_info {
+                                if liked {
+                                    info.like = info.like.saturating_add(1);
+                                } else {
+                                    info.like = info.like.saturating_sub(1);
+                                }
+                            }
+                        }
+                        self.set_banner(
+                            if liked { "已点赞" } else { "已取消点赞" }.to_string(),
+                            false,
+                        );
+                    }
+                }
+                AsyncMsg::BiliVideoCoinResult { bvid, coined, err } => {
+                    self.bili_video_stage.coin_busy = false;
+                    if let Some(e) = err {
+                        self.set_banner(e, true);
+                    } else if self.bili_video_stage.active_bvid == bvid {
+                        if coined && !self.bili_video_stage.coined {
+                            if let Some(ref mut info) = self.bili_video_stage.page_info {
+                                info.coin = info.coin.saturating_add(1);
+                            }
+                        }
+                        self.bili_video_stage.coined = coined;
+                        self.set_banner("已投币支持".to_string(), false);
+                    }
+                }
+                AsyncMsg::BiliUpFollowResult { mid, followed, err } => {
+                    self.bili_video_stage.follow_busy = false;
+                    if let Some(e) = err {
+                        self.set_banner(e, true);
+                    } else {
+                        if let Some(ref mut info) = self.bili_video_stage.page_info {
+                            if info.owner_mid == mid {
+                                self.bili_video_stage.followed_up = followed;
+                                info.is_following = followed;
+                            }
+                        }
+                        self.set_banner(
+                            if followed { "已关注 UP 主" } else { "已取消关注" }.to_string(),
+                            false,
+                        );
+                    }
+                }
+                AsyncMsg::BiliDanmakuSent { cid, item, err } => {
+                    self.bili_video_stage.danmaku_sending = false;
+                    if let Some(e) = err {
+                        self.set_banner(e, true);
+                    } else {
+                        if let Some(dm) = item {
+                            if self.bili_video_stage.active_cid == cid {
+                                crate::bili_danmaku::insert_danmaku_sorted(
+                                    &mut self.bili_video_stage.danmaku_items,
+                                    dm,
+                                );
+                                self.bili_video_stage.danmaku_rev =
+                                    self.bili_video_stage.danmaku_rev.wrapping_add(1);
+                                self.bili_video_stage.danmaku_enabled = true;
+                                self.bili_video_stage.danmaku_input.clear();
+                            }
+                        }
+                        self.set_banner("弹幕发送成功".to_string(), false);
+                    }
                 }
             }
             // Enforce a 10ms per-frame soft budget after processing at least 1 message so heavy

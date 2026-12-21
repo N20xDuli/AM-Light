@@ -296,6 +296,12 @@ impl AppUi {
             || self.am_sync_running
             || self.sidebar_playlists_refreshing
             || (self.route == PageRoute::LocalMusic && self.local_scanning)
+            || (self.settings.playback_backend == PlaybackBackend::Bilibili
+                && (self.bili_home.feed_loading
+                    || self.bili_social.msg_loading
+                    || self.bili_social.dyn_loading
+                    || self.bili_social.fav_loading))
+            || self.bili_video_stage.open
         {
             self.spinner_phase = (self.spinner_phase + dt * 1.35) % 100.0;
         }
@@ -1658,9 +1664,12 @@ impl AppUi {
             self.bili_video_stage.pending_release_tex = false;
         }
 
-        // Fast path when Bilibili Video + Danmaku Stage overlay is active (skips painting
-        // Home/Library/Lyrics underneath and renders crisp full-frame cinema stage + Danmaku!)
-        if self.bili_video_stage.open {
+        // Fast path when Bilibili Video + Danmaku Stage overlay is settled (skips painting
+        // Home/Library/Lyrics underneath; during cover-to-player launch animation, lets the page
+        // render underneath and overlays the transitioning video stage right before Present!).
+        let bili_video_launching =
+            self.bili_video_stage.open && self.bili_video_stage.is_launch_anim_active();
+        if self.bili_video_stage.open && !bili_video_launching {
             let _video_dark_guard = ScopedDarkTheme::enter();
             r.set_light_mode(false);
             self.settled_home_baseline_valid = false;
@@ -1900,7 +1909,7 @@ impl AppUi {
                     Theme::SIDEBAR_WIDTH * sb_open_t
                 };
                 let area_w = (win_w - sb_layout_w).max(200.0);
-                let inner_w = (area_w - 64.0).max(200.0);
+                let inner_w = (area_w - 64.0).max(200.0).min(1440.0);
                 let ease_trans = 1.0 - (1.0 - self.route_trans.clamp(0.0, 1.0)).powi(4);
                 let trans_dy = if self.settings.reduce_motion {
                     0.0
@@ -2620,6 +2629,17 @@ impl AppUi {
         }
         if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
             self.draw_close_prompt_modal(r, win_rect);
+        }
+        if bili_video_launching {
+            let _video_dark_guard = ScopedDarkTheme::enter();
+            let prev_light = r.is_light_mode();
+            r.set_light_mode(false);
+            self.hit_regions.clear();
+            self.draw_bili_video_stage(r, win_rect);
+            if self.comments_modal.open {
+                self.draw_comments_modal(r, win_rect);
+            }
+            r.set_light_mode(prev_light);
         }
         self.maybe_dispatch_hover_detail_prefetch();
         self.maybe_flush_viewport_local_covers();

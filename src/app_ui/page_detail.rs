@@ -427,8 +427,9 @@ impl AppUi {
             0.0
         };
         let start_y = MAIN_CONTENT_TOP_Y - self.scroll_y + trans_dy;
-        let inner_w = (area.w - pad_x * 2.0 - extra_right_pad).max(200.0);
-        let x0 = area.x + pad_x;
+        let avail_w = (area.w - pad_x * 2.0 - extra_right_pad).max(200.0);
+        let inner_w = avail_w.min(1440.0);
+        let x0 = area.x + pad_x + ((avail_w - inner_w) * 0.5).max(0.0);
 
         let end_y = match self.route.clone() {
             PageRoute::Home => {
@@ -439,6 +440,13 @@ impl AppUi {
                     self.rendered_home_motion_urls.clear();
                     self.rendered_home_motion_cards.clear();
                     self.draw_custom_sources_home_page(r, x0, start_y, inner_w)
+                } else if self.is_bili_video_mode() {
+                    self.visible_home_motion_urls.clear();
+                    self.visible_home_motion_targets.clear();
+                    self.prefetch_home_motion_targets.clear();
+                    self.rendered_home_motion_urls.clear();
+                    self.rendered_home_motion_cards.clear();
+                    self.draw_bili_home_page(r, x0, start_y, inner_w)
                 } else {
                     let heading = self.settings.playback_backend.home_heading();
                     let allow_motion = self.settings.playback_backend.supports_motion_artwork();
@@ -679,6 +687,9 @@ impl AppUi {
                 }
                 out_y
             }
+            PageRoute::BiliDynamic => self.draw_bili_dynamic_page(r, x0, start_y, inner_w),
+            PageRoute::BiliMessages => self.draw_bili_messages_page(r, x0, start_y, inner_w),
+            PageRoute::BiliFavorites => self.draw_bili_favorites_page(r, x0, start_y, inner_w),
             PageRoute::Settings => self.draw_settings_page(r, x0, start_y, inner_w),
             PageRoute::Visualizer => start_y,
         };
@@ -1215,10 +1226,6 @@ impl AppUi {
         mut y: f32,
         w: f32,
     ) -> f32 {
-        let art_sz = 228.0f32.min(w * 0.34).max(164.0);
-        let art_rect = RectF::new(x0, y, art_sz, art_sz);
-        self.last_detail_hero_rect = Some(art_rect);
-
         // Evaluate active Hero Album/Artist Cover Launch Zoom Animation (`clicked card -> detail hero`)
         let (route_id, route_kind, route_hint) = match &self.route {
             PageRoute::ContainerDetail {
@@ -1238,6 +1245,18 @@ impl AppUi {
                     .detail_data
                     .as_ref()
                     .is_some_and(|d| is_artist_media_kind(&d.kind)));
+        let bili_wide_hero = self.is_bili_video_mode() && !is_route_artist;
+        let (art_w, art_h) = if bili_wide_hero {
+            let aw = 288.0f32.min(w * 0.40).max(210.0);
+            (aw, (aw * 9.0 / 16.0).round())
+        } else {
+            let az = 228.0f32.min(w * 0.34).max(164.0);
+            (az, az)
+        };
+        let art_sz = art_h;
+        let art_rect = RectF::new(x0, y, art_w, art_h);
+        let hero_floor_y = art_rect.bottom().max(y + 188.0);
+        self.last_detail_hero_rect = Some(art_rect);
         let pending_rad = if is_route_artist { art_sz * 0.5 } else { 14.0 };
         self.last_detail_hero_radius = pending_rad;
         self.last_detail_hero_id = route_id.clone();
@@ -1421,7 +1440,7 @@ impl AppUi {
                 5.0,
                 Theme::ink(a2 * 0.9),
             );
-            let skel_btn_y = art_rect.bottom() - 42.0;
+            let skel_btn_y = hero_floor_y - 42.0;
             r.fill_rounded_rect(
                 RectF::new(rx, skel_btn_y, 42.0, 42.0),
                 21.0,
@@ -1432,7 +1451,7 @@ impl AppUi {
                 21.0,
                 Theme::ink(a1 * 1.35),
             );
-            let sep_y = art_rect.bottom() + 26.0;
+            let sep_y = hero_floor_y + 26.0;
             r.draw_line(x0, sep_y, x0 + w, sep_y, Theme::separator(), 1.0);
             let tracks_top_y = sep_y + 2.0;
             let mini_safe_bottom =
@@ -1452,20 +1471,57 @@ impl AppUi {
         }
 
         let Some(detail) = self.detail_data.take() else {
+            let err_msg = self
+                .detail_error
+                .as_deref()
+                .unwrap_or("未能载入内容，请点击重试或检查网络与登录状态。");
+            let card = RectF::new(x0, y + 36.0, w.min(540.0), 144.0);
+            r.fill_rounded_rect(card, 14.0, Theme::bg_elevated());
+            r.stroke_rounded_rect(card, 14.0, Theme::separator(), 1.0);
             r.draw_text(
-                "未能载入内容，请按 F5 或前往设置刷新重试。",
-                RectF::new(x0, y + 60.0, w, 32.0),
-                15.0,
-                500,
-                Theme::text_secondary(),
+                "加载失败",
+                RectF::new(card.x + 20.0, card.y + 18.0, card.w - 40.0, 24.0),
+                16.5,
+                700,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
             );
+            r.draw_text(
+                err_msg,
+                RectF::new(card.x + 20.0, card.y + 48.0, card.w - 40.0, 40.0),
+                13.0,
+                400,
+                Theme::text_secondary(),
+                TextAlign::Left,
+                true,
+                true,
+            );
+            let retry_r = RectF::new(card.x + 20.0, card.bottom() - 44.0, 88.0, 30.0);
+            self.draw_ipad_pill_btn(
+                r,
+                retry_r,
+                "重试",
+                Some(Theme::accent()),
+                false,
+                Some(UiAction::RefreshCurrentView),
+            );
+            if self.settings.playback_backend == PlaybackBackend::Bilibili && !self.bili_is_logged_in() {
+                let login_r = RectF::new(retry_r.right() + 10.0, card.bottom() - 44.0, 124.0, 30.0);
+                self.draw_ipad_pill_btn(
+                    r,
+                    login_r,
+                    "前往设置登录",
+                    None,
+                    false,
+                    Some(UiAction::Navigate(PageRoute::Settings)),
+                );
+            }
             if let Some((cur_r, cur_rad, ref fly_art, _)) = launch_anim_frame {
                 draw_flying_cover(self, r, cur_r, cur_rad, fly_art.as_deref(), None);
             }
-            return y + art_sz + 80.0;
+            return card.bottom() + 80.0;
         };
 
         let is_artist = is_artist_media_kind(&detail.kind);
@@ -1678,7 +1734,7 @@ impl AppUi {
 
         if !detail.description.is_empty() {
             let desc_w = rw.min(560.0);
-            let desc_h = (art_rect.bottom() - 50.0 - desc_y).clamp(24.0, 62.0);
+            let desc_h = (hero_floor_y - 50.0 - desc_y).clamp(24.0, 62.0);
             let desc_rect = RectF::new(rx, desc_y, desc_w, desc_h);
             let full_h = r.measure_wrapped_text_height(&detail.description, desc_w, 13.5, 400);
             let max_sc = (full_h - desc_h + 2.0).max(0.0);
@@ -1733,7 +1789,7 @@ impl AppUi {
         let allow_page_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
         let row_max_x = x0 + w;
         let mut next_bx = rx;
-        let mut btn_y = art_rect.bottom() - 42.0;
+        let mut btn_y = hero_floor_y - 42.0;
         let mut place_hero_btn = |btn_w: f32, gap_after: f32| -> RectF {
             if next_bx > rx && next_bx + btn_w > row_max_x {
                 next_bx = rx;
@@ -2080,15 +2136,19 @@ impl AppUi {
         } else {
             None
         };
-        let mut out_y = self.draw_tracklist_rows_with_fallback(
-            r,
-            x0,
-            y,
-            w,
-            &hybrid_tracks,
-            TrackListSource::DetailTracks,
-            album_fallback_art.as_deref(),
-        );
+        let mut out_y = if self.is_bili_video_mode() {
+            self.draw_bili_video_track_grid(r, x0, y + 6.0, w, &hybrid_tracks, "bdet")
+        } else {
+            self.draw_tracklist_rows_with_fallback(
+                r,
+                x0,
+                y,
+                w,
+                &hybrid_tracks,
+                TrackListSource::DetailTracks,
+                album_fallback_art.as_deref(),
+            )
+        };
 
         if self.detail_load_fx.loader_exit_t < 0.999 && !self.settings.reduce_motion {
             draw_detail_loading_dots(

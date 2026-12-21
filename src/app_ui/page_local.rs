@@ -1511,6 +1511,11 @@ impl AppUi {
             return y + 80.0;
         }
 
+        if self.is_bili_video_mode() {
+            self.alpha_index.visible = false;
+            return self.draw_bili_video_track_grid(r, x0, y, w, &songs, "blib");
+        }
+
         self.draw_alpha_grouped_songs_body(r, x0, y, w, &songs, 48.0)
     }
 
@@ -4260,7 +4265,11 @@ impl AppUi {
             } else {
                 s.len()
             };
-            y = self.draw_tracklist_rows(r, x0, y, w, &s[..lim], TrackListSource::SearchSongs);
+            y = if self.is_bili_video_mode() {
+                self.draw_bili_video_track_grid(r, x0, y, w, &s[..lim], "bsrch")
+            } else {
+                self.draw_tracklist_rows(r, x0, y, w, &s[..lim], TrackListSource::SearchSongs)
+            };
             self.search_songs = s;
             y += 22.0;
         }

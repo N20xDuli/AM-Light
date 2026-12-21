@@ -1,27 +1,42 @@
-//! Bilibili Video + Real-Time Danmaku Stage overlay (`page_bili_video.rs`).
+//! Bilibili Video Playback Page + Real-Time Danmaku Stage (`page_bili_video.rs`).
 //!
-//! Renders an audio-clock-synchronized Bilibili DASH video frame via Direct2D, layered with
-//! real-time outlined scrolling/top/bottom Danmaku (`bili_danmaku::DanmakuScheduler`), auto-hiding
-//! Liquid Glass cinema transport/seek controls, `弹幕` toggle, `评论` modal trigger (`BILI`),
-//! `歌词` switch, and borderless fullscreen support.
+//! Renders a native two-column windowed HD Bilibili video detail page (pinned 16:9 player with
+//! real-time outlined Danmaku, UP card + follow, inline Danmaku input, video stats, 5-action row,
+//! inline comments on the left; expandable collection/multi-P list and related videos on the
+//! right, strictly ad-free) while preserving the borderless fullscreen cinema player.
 
+use super::page_bili_home::{
+    bili_blue_text, bili_border, bili_pill_bg, bili_pill_hover, bili_pink_text, bili_surface,
+    bili_text_muted, bili_text_primary, bili_text_secondary, format_bili_count,
+    format_bili_duration, format_bili_pubdate, BILI_BLUE, BILI_PINK,
+};
 use super::*;
-use crate::bili_danmaku::{DanmakuConfig, DanmakuItem, DanmakuScheduler, PlacedDanmaku};
-use crate::bili_video::BiliVideoStatus;
+use crate::bili_danmaku::{DanmakuConfig, DanmakuItem, DanmakuTimelineCache, PlacedDanmaku};
+use crate::bili_video::{BiliVideoStats, BiliVideoStatus};
+use crate::bilibili_api::{BiliFeedVideoItem, BiliVideoPageInfo};
+use crate::comments::{
+    CommentPlatform, CommentSortTab, CommentTrackQuery, CommentsFetchRequest, SongCommentItem,
+};
 
 pub(in crate::app_ui) const BILI_VIDEO_TEX_KEY: &str = "__bili_video_stage__";
 
-/// Complete UI & Danmaku state for the Bilibili Video Stage overlay.
+/// Complete UI, Danmaku, metadata, and scroll state for the Bilibili Video Stage.
 pub struct BiliVideoStageState {
     pub open: bool,
     pub danmaku_enabled: bool,
     pub danmaku_config: DanmakuConfig,
     pub danmaku_items: Vec<DanmakuItem>,
+    pub danmaku_rev: u64,
+    pub danmaku_cache: DanmakuTimelineCache,
+    pub dm_clock_sec: f64,
     pub danmaku_loading: bool,
     pub danmaku_error: Option<String>,
     pub active_track_id: String,
     pub active_bvid: String,
     pub active_cid: u64,
+    pub available_heights: Vec<u32>,
+    pub is_favored: bool,
+    pub fav_busy: bool,
     pub resolve_epoch: u64,
     pub hud_alpha: f32,
     pub open_t: f32,
@@ -29,6 +44,57 @@ pub struct BiliVideoStageState {
     pub video_fit_rect: RectF,
     pub last_frame_at: Option<Instant>,
     pub pending_release_tex: bool,
+    // Two-column windowed HD page state:
+    pub page_info: Option<BiliVideoPageInfo>,
+    pub page_info_loading: bool,
+    pub page_info_error: Option<String>,
+    pub desc_expanded: bool,
+    pub collection_expanded: bool,
+    pub liked: bool,
+    pub disliked: bool,
+    pub like_busy: bool,
+    pub coined: bool,
+    pub coin_busy: bool,
+    pub followed_up: bool,
+    pub follow_busy: bool,
+    pub comments_sort: CommentSortTab,
+    pub comments: Vec<SongCommentItem>,
+    pub comments_total: Option<u64>,
+    pub comments_loading: bool,
+    pub comments_error: Option<String>,
+    pub comments_epoch: u64,
+    pub danmaku_input: String,
+    pub danmaku_focused: bool,
+    pub danmaku_sending: bool,
+    pub danmaku_input_rect: RectF,
+    pub left_scroll_y: f32,
+    pub left_scroll_target_y: f32,
+    pub left_scroll_vel_y: f32,
+    pub left_max_scroll_y: f32,
+    pub left_scroll_rect: RectF,
+    pub right_scroll_y: f32,
+    pub right_scroll_target_y: f32,
+    pub right_scroll_vel_y: f32,
+    pub right_max_scroll_y: f32,
+    pub right_scroll_rect: RectF,
+    pub active_popover: Option<BiliVideoPopover>,
+    pub popover_anchor: RectF,
+    pub popover_rect: RectF,
+    pub popover_open_t: f32,
+    pub last_nonzero_volume: f64,
+    pub volume_bar_rect: RectF,
+    pub player_rect: RectF,
+    pub last_player_activity_at: Instant,
+    pub pointer_in_player: bool,
+    pub pointer_left_player_at: Option<Instant>,
+    pub show_video_stats: bool,
+    pub last_switch_seq: u64,
+    pub switch_transition_t: f32,
+    pub switch_toast: Option<(String, Instant)>,
+    pub launch_from_rect: Option<RectF>,
+    pub launch_artwork_url: Option<String>,
+    pub launch_started_at: Option<Instant>,
+    pub launch_duration_sec: f32,
 }
 
 impl Default for BiliVideoStageState {
@@ -38,11 +104,17 @@ impl Default for BiliVideoStageState {
             danmaku_enabled: true,
             danmaku_config: DanmakuConfig::default(),
             danmaku_items: Vec::new(),
+            danmaku_rev: 0,
+            danmaku_cache: DanmakuTimelineCache::default(),
+            dm_clock_sec: 0.0,
             danmaku_loading: false,
             danmaku_error: None,
             active_track_id: String::new(),
             active_bvid: String::new(),
             active_cid: 0,
+            available_heights: Vec::new(),
+            is_favored: false,
+            fav_busy: false,
             resolve_epoch: 0,
             hud_alpha: 1.0,
             open_t: 0.0,
@@ -50,22 +122,103 @@ impl Default for BiliVideoStageState {
             video_fit_rect: RectF::default(),
             last_frame_at: None,
             pending_release_tex: false,
+            page_info: None,
+            page_info_loading: false,
+            page_info_error: None,
+            desc_expanded: false,
+            collection_expanded: false,
+            liked: false,
+            disliked: false,
+            like_busy: false,
+            coined: false,
+            coin_busy: false,
+            followed_up: false,
+            follow_busy: false,
+            comments_sort: CommentSortTab::Hot,
+            comments: Vec::new(),
+            comments_total: None,
+            comments_loading: false,
+            comments_error: None,
+            comments_epoch: 0,
+            danmaku_input: String::new(),
+            danmaku_focused: false,
+            danmaku_sending: false,
+            danmaku_input_rect: RectF::default(),
+            left_scroll_y: 0.0,
+            left_scroll_target_y: 0.0,
+            left_scroll_vel_y: 0.0,
+            left_max_scroll_y: 0.0,
+            left_scroll_rect: RectF::default(),
+            right_scroll_y: 0.0,
+            right_scroll_target_y: 0.0,
+            right_scroll_vel_y: 0.0,
+            right_max_scroll_y: 0.0,
+            right_scroll_rect: RectF::default(),
+            active_popover: None,
+            popover_anchor: RectF::default(),
+            popover_rect: RectF::default(),
+            popover_open_t: 0.0,
+            last_nonzero_volume: 0.85,
+            volume_bar_rect: RectF::default(),
+            player_rect: RectF::default(),
+            last_player_activity_at: Instant::now(),
+            pointer_in_player: false,
+            pointer_left_player_at: None,
+            show_video_stats: false,
+            last_switch_seq: 0,
+            switch_transition_t: 0.0,
+            switch_toast: None,
+            launch_from_rect: None,
+            launch_artwork_url: None,
+            launch_started_at: None,
+            launch_duration_sec: 0.34,
         }
     }
 }
 
 impl BiliVideoStageState {
+    pub fn is_launch_anim_active(&self) -> bool {
+        self.open && self.launch_from_rect.is_some() && self.launch_started_at.is_some()
+    }
+
+    pub fn has_active_scroll(&self) -> bool {
+        self.open
+            && ((self.left_scroll_y - self.left_scroll_target_y).abs() > 0.25
+                || self.left_scroll_vel_y.abs() > 1.5
+                || (self.right_scroll_y - self.right_scroll_target_y).abs() > 0.25
+                || self.right_scroll_vel_y.abs() > 1.5)
+    }
+
     pub fn is_animating(&self, video_playing: bool, reduce_motion: bool) -> bool {
         if !self.open {
             return false;
         }
-        if self.open_t < 0.995 && !reduce_motion {
+        if !reduce_motion {
+            if self.is_launch_anim_active() {
+                return true;
+            }
+            if self.open_t < 0.995 {
+                return true;
+            }
+            if self.switch_transition_t > 0.01 {
+                return true;
+            }
+            if (self.active_popover.is_some() && self.popover_open_t < 0.995)
+                || (self.active_popover.is_none() && self.popover_open_t > 0.01)
+            {
+                return true;
+            }
+            if self.has_active_scroll() {
+                return true;
+            }
+        }
+        if self.switch_toast.is_some() {
             return true;
         }
         if video_playing {
             return true;
         }
-        self.danmaku_loading
+        self.danmaku_loading || self.page_info_loading || self.comments_loading
     }
 
     pub fn format_danmaku_count(&self) -> String {
@@ -78,6 +231,89 @@ impl BiliVideoStageState {
     }
 }
 
+/// Unified auto-hide evaluation for both windowed player box and fullscreen video stage.
+/// - Forces `1.0` when paused, seeking/popover open, loading, or under `reduce_motion`.
+/// - When cursor leaves the player area while playing, hides after `0.8s`.
+/// - When cursor idles inside the player area, hides after `2.5s` (`4.5s` near control chrome).
+pub fn eval_bili_video_player_hud_target(
+    in_player: bool,
+    near_controls: bool,
+    idle_in_player_sec: f32,
+    left_player_sec: f32,
+    is_playing: bool,
+    force_visible: bool,
+    reduce_motion: bool,
+) -> f32 {
+    if force_visible || !is_playing || reduce_motion {
+        return 1.0;
+    }
+    if in_player {
+        let limit = if near_controls { 4.5 } else { 2.5 };
+        if idle_in_player_sec < limit {
+            1.0
+        } else {
+            0.0
+        }
+    } else if left_player_sec < 0.8 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Computes balanced, horizontally centered two-column geometry for the windowed Bilibili
+/// video detail page so maximizing to ultrawide/1080p/1440p never stretches the right column.
+/// Returns `(player_rect, left_scroll_rect, right_scroll_rect_opt)`.
+pub fn compute_bili_video_two_column_layout(
+    win_rect: RectF,
+    top_h: f32,
+) -> (RectF, RectF, Option<RectF>) {
+    let body_y = win_rect.y + top_h;
+    let body_h = (win_rect.h - top_h).max(180.0);
+    let pad_x = if win_rect.w >= 1440.0 { 28.0 } else { 18.0 };
+    let col_gap = if win_rect.w >= 1440.0 { 22.0 } else { 18.0 };
+    let container_w = (win_rect.w - pad_x * 2.0).max(320.0).min(1600.0);
+    let origin_x = win_rect.x + ((win_rect.w - container_w) * 0.5).max(pad_x);
+    let two_cols = container_w >= 860.0;
+
+    let (left_w, right_w_opt, max_player_h) = if two_cols {
+        let right_w = (container_w * 0.275).clamp(300.0, 410.0);
+        let lw = (container_w - col_gap - right_w).max(480.0);
+        (lw, Some(right_w), (body_h * 0.68).clamp(240.0, 720.0))
+    } else {
+        (container_w, None, (body_h * 0.44).max(200.0))
+    };
+
+    let player_h = (left_w * 9.0 / 16.0).round().clamp(180.0, max_player_h);
+    let player_r = RectF::new(origin_x, body_y + 10.0, left_w, player_h);
+    let left_scroll_top = player_r.bottom() + 10.0;
+    let left_scroll_rect = RectF::new(
+        origin_x - 4.0,
+        left_scroll_top,
+        left_w + 8.0,
+        (win_rect.bottom() - left_scroll_top).max(60.0),
+    );
+    let right_scroll_rect = right_w_opt.map(|right_w| {
+        RectF::new(
+            origin_x + left_w + col_gap - 4.0,
+            body_y + 10.0,
+            right_w + 8.0,
+            (win_rect.bottom() - (body_y + 10.0)).max(60.0),
+        )
+    });
+    (player_r, left_scroll_rect, right_scroll_rect)
+}
+
+fn normalize_video_launch_cover_rect(rect: RectF) -> RectF {
+    if rect.h > rect.w * 0.68 {
+        RectF::new(rect.x, rect.y, rect.w, (rect.w * 9.0 / 16.0).round().max(24.0))
+    } else if rect.w > rect.h * 2.2 {
+        RectF::new(rect.x, rect.y, (rect.w * 0.38).clamp(136.0, 204.0), rect.h)
+    } else {
+        rect
+    }
+}
+
 /// Evaluates auto-hiding HUD opacity target for the Bilibili Video Stage (`0.0` or `1.0`).
 pub fn eval_bili_video_hud_target(
     win_h: f32,
@@ -87,17 +323,18 @@ pub fn eval_bili_video_hud_target(
     force_visible: bool,
     reduce_motion: bool,
 ) -> f32 {
-    if force_visible || !is_playing || reduce_motion {
-        return 1.0;
-    }
-    let near_chrome = mouse_pos.0 >= 0.0
-        && mouse_pos.1 >= 0.0
-        && (mouse_pos.1 < 92.0 || mouse_pos.1 > (win_h - 136.0).max(0.0));
-    if idle_sec < 3.0 || (near_chrome && idle_sec < 6.0) {
-        1.0
-    } else {
-        0.0
-    }
+    let in_win = mouse_pos.0 >= 0.0 && mouse_pos.1 >= 0.0;
+    let near_chrome =
+        in_win && (mouse_pos.1 < 92.0 || mouse_pos.1 > (win_h - 136.0).max(0.0));
+    eval_bili_video_player_hud_target(
+        in_win,
+        near_chrome,
+        idle_sec,
+        idle_sec,
+        is_playing,
+        force_visible,
+        reduce_motion,
+    )
 }
 
 fn color_from_rgb24(rgb: u32, opacity: f32) -> Color {
@@ -123,6 +360,15 @@ fn format_mmss_video(sec: f64) -> String {
     }
 }
 
+#[inline]
+fn bili_page_canvas(is_light: bool) -> Color {
+    if is_light {
+        Color::rgb(246, 247, 249)
+    } else {
+        Color::rgb(17, 18, 22)
+    }
+}
+
 impl AppUi {
     /// Returns `true` when the currently playing track originates from Bilibili.
     pub fn is_playing_bilibili_track(&self) -> bool {
@@ -136,6 +382,17 @@ impl AppUi {
             .adam_id
             .as_deref()
             .is_some_and(|id| id.trim().starts_with("bili:"))
+    }
+
+    /// Returns `true` when the OS cursor should hide in fullscreen video playback.
+    pub fn should_hide_video_cursor(&self) -> bool {
+        self.bili_video_stage.open
+            && self.is_window_fullscreen
+            && self.smtc.status == "Playing"
+            && !self.playback_loading
+            && self.bili_video_stage.hud_alpha <= 0.02
+            && self.bili_video_stage.active_popover.is_none()
+            && !self.comments_modal.open
     }
 
     pub(in crate::app_ui) fn open_bili_video_stage(&mut self) {
@@ -153,10 +410,27 @@ impl AppUi {
             self.bili_video_stage.open_t = if self.settings.reduce_motion { 1.0 } else { 0.0 };
             self.bili_video_stage.last_frame_at = None;
         }
+        let now = Instant::now();
         self.bili_video_stage.open = true;
         self.bili_video_stage.hud_alpha = 1.0;
+        self.bili_video_stage.active_popover = None;
+        self.bili_video_stage.popover_open_t = 0.0;
+        self.bili_video_stage.popover_rect = RectF::default();
+        self.bili_video_stage.last_player_activity_at = now;
+        self.bili_video_stage.pointer_in_player = true;
+        self.bili_video_stage.pointer_left_player_at = None;
+        self.bili_video_stage.last_switch_seq = self.bili_video_engine.switch_completed_seq();
+        self.bili_video_stage.switch_transition_t = 0.0;
+        self.bili_video_stage.switch_toast = None;
+        self.bili_video_stage.danmaku_config = self
+            .settings
+            .to_bili_danmaku_config(self.bili_video_stage.danmaku_enabled);
+        self.bili_video_stage.dm_clock_sec = self.smtc.position_sec.max(0.0);
+        if self.settings.playback_volume > 0.01 {
+            self.bili_video_stage.last_nonzero_volume = self.settings.playback_volume;
+        }
         self.bili_video_stage.pending_release_tex = false;
-        self.last_mouse_move_at = Instant::now();
+        self.last_mouse_move_at = now;
 
         let track_id = self.smtc.adam_id.clone().unwrap_or_default();
         if !track_id.is_empty() && track_id != self.bili_video_stage.active_track_id {
@@ -170,24 +444,134 @@ impl AppUi {
         }
     }
 
+    pub(in crate::app_ui) fn open_bili_video_stage_from(
+        &mut self,
+        origin_rect: Option<RectF>,
+        artwork_url: Option<String>,
+    ) {
+        let was_open = self.bili_video_stage.open;
+        self.open_bili_video_stage();
+        if self.bili_video_stage.open && !was_open && !self.settings.reduce_motion {
+            if let Some(raw_r) = origin_rect.filter(|rc| rc.w > 20.0 && rc.h > 20.0) {
+                self.bili_video_stage.launch_from_rect =
+                    Some(normalize_video_launch_cover_rect(raw_r));
+                self.bili_video_stage.launch_artwork_url = artwork_url;
+                self.bili_video_stage.launch_started_at = Some(Instant::now());
+                self.bili_video_stage.launch_duration_sec = 0.34;
+            } else {
+                self.bili_video_stage.launch_from_rect = None;
+                self.bili_video_stage.launch_artwork_url = None;
+                self.bili_video_stage.launch_started_at = None;
+            }
+        }
+    }
+
     pub(in crate::app_ui) fn close_bili_video_stage(&mut self) {
+        self.close_bili_video_stage_ex(true);
+    }
+
+    pub(in crate::app_ui) fn close_bili_video_stage_ex(&mut self, stop_audio_in_video_mode: bool) {
         if !self.bili_video_stage.open {
             return;
         }
+        let should_stop_audio =
+            stop_audio_in_video_mode && self.is_bili_video_mode() && self.is_playing_bilibili_track();
         self.bili_video_stage.open = false;
+        self.bili_video_stage.danmaku_focused = false;
+        self.bili_video_stage.danmaku_input_rect = RectF::default();
+        self.bili_video_stage.active_popover = None;
+        self.bili_video_stage.popover_open_t = 0.0;
+        self.bili_video_stage.popover_rect = RectF::default();
+        self.bili_video_stage.volume_bar_rect = RectF::default();
+        self.bili_video_stage.player_rect = RectF::default();
+        self.bili_video_stage.pointer_in_player = false;
+        self.bili_video_stage.pointer_left_player_at = None;
+        self.bili_video_stage.switch_transition_t = 0.0;
+        self.bili_video_stage.switch_toast = None;
+        self.bili_video_stage.launch_from_rect = None;
+        self.bili_video_stage.launch_artwork_url = None;
+        self.bili_video_stage.launch_started_at = None;
         self.bili_video_stage.resolve_epoch = self.bili_video_stage.resolve_epoch.wrapping_add(1);
+        self.bili_video_stage.comments_epoch = self.bili_video_stage.comments_epoch.wrapping_add(1);
         self.bili_video_stage.active_track_id.clear();
         self.bili_video_stage.pending_release_tex = true;
         self.bili_video_engine.stop();
+        if should_stop_audio {
+            self.smtc.status = "Stopped".to_string();
+            self.playback_loading = false;
+            self.playback_loading_started = None;
+            self.optimistic_pause_until =
+                Some(Instant::now() + std::time::Duration::from_millis(1200));
+            if self.wake_hwnd != 0 {
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    if let Ok(Ok(st)) =
+                        tokio::task::spawn_blocking(|| native_player::control("stop", None)).await
+                    {
+                        let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                        Self::post_ui_wake(hwnd);
+                    }
+                });
+            }
+        }
         self.sync_fullscreen_eligibility();
     }
 
     pub(in crate::app_ui) fn toggle_bili_video_stage(&mut self) {
         if self.bili_video_stage.open {
-            self.close_bili_video_stage();
+            self.close_bili_video_stage_ex(true);
         } else {
             self.open_bili_video_stage();
         }
+    }
+
+    pub(in crate::app_ui) fn switch_bili_video_quality_seamless(&mut self) {
+        if !self.bili_video_stage.open {
+            return;
+        }
+        let track_id = self.smtc.adam_id.clone().unwrap_or_default();
+        if track_id.is_empty() {
+            return;
+        }
+        if self.wake_hwnd == 0 {
+            self.bili_video_stage.switch_transition_t =
+                if self.settings.reduce_motion { 0.0 } else { 1.0 };
+            self.bili_video_stage.switch_toast = Some((
+                format!(
+                    "已切换至 {}P · {}",
+                    self.settings.bili_video_max_height.max(360),
+                    self.settings.bili_video_codec_pref.label()
+                ),
+                Instant::now(),
+            ));
+            return;
+        }
+        let epoch = self.bili_video_stage.resolve_epoch;
+        let cookie = non_empty_opt(&self.settings.bili_cookie);
+        let cdn_pref = self.settings.bili_cdn_pref;
+        let max_height = self.settings.bili_video_max_height;
+        let codec_pref = self.settings.bili_video_codec_pref;
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let meta_res = bilibili_api::resolve_video_and_danmaku_meta_with_opts(
+                &track_id,
+                None,
+                cookie.as_deref(),
+                cdn_pref,
+                max_height,
+                codec_pref,
+            )
+            .await;
+            let _ = tx.send(AsyncMsg::BiliVideoMetaLoaded {
+                epoch,
+                track_id,
+                seamless: true,
+                res: meta_res,
+            });
+            Self::post_ui_wake(hwnd);
+        });
     }
 
     pub(in crate::app_ui) fn retry_bili_video_stage(&mut self) {
@@ -196,64 +580,214 @@ impl AppUi {
         }
         let track_id = self.smtc.adam_id.clone().unwrap_or_default();
         if !track_id.is_empty() {
-            self.bili_video_stage.active_track_id.clear();
             self.dispatch_bili_video_and_danmaku(track_id);
         }
     }
 
+    pub(in crate::app_ui) fn dispatch_bili_video_comments(
+        &mut self,
+        track_id: String,
+        sort: CommentSortTab,
+    ) {
+        self.bili_video_stage.comments_epoch = self.bili_video_stage.comments_epoch.wrapping_add(1);
+        let c_epoch = self.bili_video_stage.comments_epoch;
+        self.bili_video_stage.comments_sort = sort;
+        if self.wake_hwnd == 0 {
+            self.bili_video_stage.comments_loading = false;
+            return;
+        }
+        self.bili_video_stage.comments_loading = true;
+        self.bili_video_stage.comments_error = None;
+        let query = CommentTrackQuery::from_now_playing(
+            &self.smtc.title,
+            &self.smtc.artist,
+            self.smtc.duration_sec,
+            Some(&track_id),
+            PlaybackBackend::Bilibili,
+        );
+        let cookie = non_empty_opt(&self.settings.bili_cookie);
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let res = crate::comments::fetch_comments_page(CommentsFetchRequest {
+                query,
+                platform: CommentPlatform::Bili,
+                tab: sort,
+                page: 1,
+                resolved_song_id: None,
+                want_other_total: true,
+                ncm_cookie: None,
+                bili_cookie: cookie,
+            })
+            .await;
+            let _ = tx.send(AsyncMsg::BiliVideoCommentsLoaded {
+                epoch: c_epoch,
+                sort,
+                res,
+            });
+            Self::post_ui_wake(hwnd);
+        });
+    }
+
     pub(in crate::app_ui) fn dispatch_bili_video_and_danmaku(&mut self, track_id: String) {
+        let same_track = !track_id.is_empty() && track_id == self.bili_video_stage.active_track_id;
         self.bili_video_stage.resolve_epoch = self.bili_video_stage.resolve_epoch.wrapping_add(1);
         let epoch = self.bili_video_stage.resolve_epoch;
         self.bili_video_stage.active_track_id = track_id.clone();
-        self.bili_video_stage.danmaku_items.clear();
-        self.bili_video_stage.danmaku_error = None;
-        self.bili_video_stage.danmaku_loading = true;
+        if !same_track {
+            self.bili_video_stage.danmaku_items.clear();
+            self.bili_video_stage.danmaku_cache.clear();
+            self.bili_video_stage.danmaku_rev =
+                self.bili_video_stage.danmaku_rev.wrapping_add(1);
+            self.bili_video_stage.dm_clock_sec = self.smtc.position_sec.max(0.0);
+            self.bili_video_stage.danmaku_error = None;
+            self.bili_video_stage.danmaku_loading = true;
+            self.bili_video_stage.available_heights.clear();
+            self.bili_video_stage.is_favored = false;
+            self.bili_video_stage.fav_busy = false;
+            self.bili_video_stage.page_info = None;
+            self.bili_video_stage.page_info_loading = true;
+            self.bili_video_stage.page_info_error = None;
+            self.bili_video_stage.desc_expanded = false;
+            self.bili_video_stage.collection_expanded = false;
+            self.bili_video_stage.liked = false;
+            self.bili_video_stage.disliked = false;
+            self.bili_video_stage.like_busy = false;
+            self.bili_video_stage.coined = false;
+            self.bili_video_stage.coin_busy = false;
+            self.bili_video_stage.followed_up = false;
+            self.bili_video_stage.follow_busy = false;
+            self.bili_video_stage.comments.clear();
+            self.bili_video_stage.comments_total = None;
+            self.bili_video_stage.comments_error = None;
+            self.bili_video_stage.danmaku_focused = false;
+            self.bili_video_stage.active_popover = None;
+            self.bili_video_stage.popover_open_t = 0.0;
+            self.bili_video_stage.popover_rect = RectF::default();
+            self.bili_video_stage.left_scroll_y = 0.0;
+            self.bili_video_stage.left_scroll_target_y = 0.0;
+            self.bili_video_stage.left_scroll_vel_y = 0.0;
+            self.bili_video_stage.right_scroll_y = 0.0;
+            self.bili_video_stage.right_scroll_target_y = 0.0;
+            self.bili_video_stage.right_scroll_vel_y = 0.0;
+        }
 
+        let mut parsed_cid_opt = None;
         if let Ok((bvid, cid_opt)) = bilibili_api::parse_bili_track_id_bvid_cid(&track_id) {
             self.bili_video_stage.active_bvid = bvid;
             self.bili_video_stage.active_cid = cid_opt.unwrap_or(0);
+            parsed_cid_opt = cid_opt.filter(|&c| c > 0);
         }
 
         // Offscreen / unit-test instances never touch the network.
         if self.wake_hwnd == 0 {
             self.bili_video_stage.danmaku_loading = false;
+            self.bili_video_stage.page_info_loading = false;
+            self.bili_video_stage.comments_loading = false;
             return;
         }
 
+        self.bili_video_engine.set_decode_preferences(
+            self.settings.bili_video_hw_accel,
+            self.settings.bili_video_codec_pref,
+            self.settings.bili_video_max_height,
+        );
         self.bili_video_engine.mark_resolving();
         let cookie = non_empty_opt(&self.settings.bili_cookie);
         let cdn_pref = self.settings.bili_cdn_pref;
+        let max_height = self.settings.bili_video_max_height;
+        let codec_pref = self.settings.bili_video_codec_pref;
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
-        let track_id_clone = track_id.clone();
 
+        // Task A: PlayURL + optional fav check + post-resolve danmaku if cid wasn't known upfront.
+        let tx_a = tx.clone();
+        let ck_a = cookie.clone();
+        let track_a = track_id.clone();
+        let had_initial_cid = parsed_cid_opt.is_some();
         self.rt.spawn(async move {
-            let meta_res = bilibili_api::resolve_video_and_danmaku_meta(
-                &track_id_clone,
+            let meta_res = bilibili_api::resolve_video_and_danmaku_meta_with_opts(
+                &track_a,
                 None,
-                cookie.as_deref(),
+                ck_a.as_deref(),
                 cdn_pref,
+                max_height,
+                codec_pref,
             )
             .await;
             let cid_for_dm = meta_res.as_ref().ok().map(|m| m.cid).filter(|&c| c > 0);
-            let _ = tx.send(AsyncMsg::BiliVideoMetaLoaded {
+            let bvid_for_fav = meta_res.as_ref().ok().map(|m| m.bvid.clone());
+            let _ = tx_a.send(AsyncMsg::BiliVideoMetaLoaded {
                 epoch,
-                track_id: track_id_clone,
+                track_id: track_a,
+                seamless: false,
                 res: meta_res,
             });
             Self::post_ui_wake(hwnd);
 
-            if let Some(cid) = cid_for_dm {
+            if let (Some(bv), Some(ck)) = (bvid_for_fav, ck_a.as_deref()) {
+                if let Ok(folders) = bilibili_api::check_video_fav_folders(&bv, ck).await {
+                    let _ = tx_a.send(AsyncMsg::BiliVideoFavStatusLoaded {
+                        bvid: bv,
+                        favored: folders.iter().any(|f| f.contains_video),
+                    });
+                    Self::post_ui_wake(hwnd);
+                }
+            }
+
+            if !had_initial_cid {
+                if let Some(cid) = cid_for_dm {
+                    let dm_res =
+                        crate::bili_danmaku::fetch_danmaku_for_cid(cid, ck_a.as_deref()).await;
+                    let _ = tx_a.send(AsyncMsg::BiliDanmakuLoaded {
+                        epoch,
+                        cid,
+                        res: dm_res,
+                    });
+                    Self::post_ui_wake(hwnd);
+                }
+            }
+        });
+
+        // Task B: Parallel Danmaku fetch when cid was already present in track_id.
+        if let Some(cid) = parsed_cid_opt {
+            let tx_b = tx.clone();
+            let ck_b = cookie.clone();
+            self.rt.spawn(async move {
                 let dm_res =
-                    crate::bili_danmaku::fetch_danmaku_for_cid(cid, cookie.as_deref()).await;
-                let _ = tx.send(AsyncMsg::BiliDanmakuLoaded {
+                    crate::bili_danmaku::fetch_danmaku_for_cid(cid, ck_b.as_deref()).await;
+                let _ = tx_b.send(AsyncMsg::BiliDanmakuLoaded {
                     epoch,
                     cid,
                     res: dm_res,
                 });
                 Self::post_ui_wake(hwnd);
-            }
+            });
+        }
+
+        // Task C: Parallel rich video page info (stats, UP info, collection/pages, ad-free related).
+        let tx_c = tx;
+        let ck_c = cookie;
+        let track_c = track_id.clone();
+        let bvid_hint = self.bili_video_stage.active_bvid.clone();
+        self.rt.spawn(async move {
+            let res =
+                bilibili_api::fetch_video_page_info(&track_c, parsed_cid_opt, ck_c.as_deref()).await;
+            let resolved_bv = res
+                .as_ref()
+                .map(|p| p.bvid.clone())
+                .unwrap_or(bvid_hint);
+            let _ = tx_c.send(AsyncMsg::BiliVideoPageInfoLoaded {
+                epoch,
+                bvid: resolved_bv,
+                res,
+            });
+            Self::post_ui_wake(hwnd);
         });
+
+        // Task D: Parallel inline Bilibili comments.
+        let sort = self.bili_video_stage.comments_sort;
+        self.dispatch_bili_video_comments(track_id, sort);
     }
 
     /// Keeps the Bilibili video decoder strictly synchronized with the master audio clock and
@@ -263,7 +797,7 @@ impl AppUi {
             return;
         }
         if !self.is_playing_bilibili_track() {
-            self.close_bili_video_stage();
+            self.close_bili_video_stage_ex(false);
             return;
         }
         let cur_tid = self.smtc.adam_id.clone().unwrap_or_default();
@@ -271,6 +805,12 @@ impl AppUi {
             self.dispatch_bili_video_and_danmaku(cur_tid);
         }
         let is_playing = self.smtc.status == "Playing" && !self.playback_loading;
+        let raw_pos = self.smtc.position_sec.max(0.0);
+        if seeked || !is_playing || (raw_pos - self.bili_video_stage.dm_clock_sec).abs() >= 0.25 {
+            self.bili_video_stage.dm_clock_sec = raw_pos;
+        } else if raw_pos >= self.bili_video_stage.dm_clock_sec {
+            self.bili_video_stage.dm_clock_sec = raw_pos;
+        }
         self.bili_video_engine
             .sync_audio_clock(self.smtc.position_sec, is_playing, seeked);
     }
@@ -328,7 +868,12 @@ impl AppUi {
         r.draw_icon(SfIcon::Play, icon_r, fg);
         r.draw_text(
             "视频",
-            RectF::new(icon_r.right() + 3.0, pill.y, pill.right() - icon_r.right() - 10.0, pill.h),
+            RectF::new(
+                icon_r.right() + 3.0,
+                pill.y,
+                pill.right() - icon_r.right() - 10.0,
+                pill.h,
+            ),
             12.8,
             600,
             fg,
@@ -347,9 +892,17 @@ impl AppUi {
         }
     }
 
-    /// Renders the full-window Bilibili Video + Real-Time Danmaku Stage overlay.
+    /// Renders the Bilibili Video Stage (fullscreen cinema mode OR two-column windowed HD page).
     pub(in crate::app_ui) fn draw_bili_video_stage(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
+        self.bili_video_stage.danmaku_input_rect = RectF::default();
+        self.bili_video_stage.volume_bar_rect = RectF::default();
+        self.bili_video_stage.player_rect = RectF::default();
         if !self.bili_video_stage.open {
+            self.bili_video_stage.left_scroll_rect = RectF::default();
+            self.bili_video_stage.right_scroll_rect = RectF::default();
+            self.bili_video_stage.popover_rect = RectF::default();
+            self.bili_video_stage.active_popover = None;
+            self.bili_video_stage.popover_open_t = 0.0;
             if self.bili_video_stage.pending_release_tex {
                 r.release_video_frame_texture(BILI_VIDEO_TEX_KEY);
                 self.bili_video_stage.pending_release_tex = false;
@@ -367,161 +920,2665 @@ impl AppUi {
         self.bili_video_stage.last_frame_at = Some(now);
         let reduce_motion = self.settings.reduce_motion;
         let is_playing = self.smtc.status == "Playing" && !self.playback_loading;
-        let idle_sec = self.last_mouse_move_at.elapsed().as_secs_f32();
+        let status = self.bili_video_engine.status();
+        let active_area = if self.is_window_fullscreen {
+            win_rect
+        } else {
+            self.bili_video_stage.player_rect
+        };
+        let in_player = self.mouse_pos.0 >= 0.0
+            && self.mouse_pos.1 >= 0.0
+            && if active_area.w > 1.0 {
+                active_area.contains(self.mouse_pos.0, self.mouse_pos.1)
+            } else {
+                self.bili_video_stage.pointer_in_player
+            };
+        let near_controls = if !in_player {
+            false
+        } else if self.is_window_fullscreen {
+            self.mouse_pos.1 < 76.0 || self.mouse_pos.1 > (win_rect.bottom() - 84.0).max(0.0)
+        } else {
+            self.mouse_pos.1 >= active_area.bottom() - 64.0
+        };
+        let idle_in_player_sec = self
+            .bili_video_stage
+            .last_player_activity_at
+            .elapsed()
+            .as_secs_f32();
+        let left_player_sec = self
+            .bili_video_stage
+            .pointer_left_player_at
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(if in_player { 0.0 } else { 999.0 });
+        let switching_lbl = self.bili_video_engine.switching_label();
+        let cur_sw_seq = self.bili_video_engine.switch_completed_seq();
+        if cur_sw_seq != self.bili_video_stage.last_switch_seq {
+            let had_prev = self.bili_video_stage.last_switch_seq != 0;
+            self.bili_video_stage.last_switch_seq = cur_sw_seq;
+            if had_prev {
+                let st = self.bili_video_engine.stats();
+                self.bili_video_stage.switch_transition_t = if reduce_motion { 0.0 } else { 1.0 };
+                let q_lbl = if st.height >= 2160 {
+                    "4K".to_string()
+                } else if st.height > 0 {
+                    format!("{}P", st.height)
+                } else {
+                    "新画质".to_string()
+                };
+                self.bili_video_stage.switch_toast = Some((
+                    format!("已切换至 {q_lbl} · {}", st.codec.short_label()),
+                    now,
+                ));
+            }
+        }
+        if reduce_motion {
+            self.bili_video_stage.switch_transition_t = 0.0;
+        } else if self.bili_video_stage.switch_transition_t > 0.0 {
+            self.bili_video_stage.switch_transition_t =
+                (self.bili_video_stage.switch_transition_t - dt / 0.35).max(0.0);
+        }
+        if self
+            .bili_video_stage
+            .switch_toast
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed().as_secs_f32() >= 2.2)
+        {
+            self.bili_video_stage.switch_toast = None;
+        }
         let force_hud = self.mouse_down
             || self.comments_modal.open
+            || self.bili_video_stage.active_popover.is_some()
+            || switching_lbl.is_some()
             || matches!(
-                self.bili_video_engine.status(),
+                status,
                 BiliVideoStatus::Resolving
                     | BiliVideoStatus::Buffering { .. }
                     | BiliVideoStatus::Unavailable(_)
             );
-        let hud_target = eval_bili_video_hud_target(
-            win_rect.h,
-            self.mouse_pos,
-            idle_sec,
+        let hud_target = eval_bili_video_player_hud_target(
+            in_player,
+            near_controls,
+            idle_in_player_sec,
+            left_player_sec,
             is_playing,
             force_hud,
             reduce_motion,
         );
+        let pop_target = if self.bili_video_stage.active_popover.is_some() {
+            1.0f32
+        } else {
+            0.0f32
+        };
         if reduce_motion {
             self.bili_video_stage.open_t = 1.0;
             self.bili_video_stage.hud_alpha = hud_target;
+            self.bili_video_stage.popover_open_t = pop_target;
+            self.bili_video_stage.left_scroll_y = self.bili_video_stage.left_scroll_target_y;
+            self.bili_video_stage.left_scroll_vel_y = 0.0;
+            self.bili_video_stage.right_scroll_y = self.bili_video_stage.right_scroll_target_y;
+            self.bili_video_stage.right_scroll_vel_y = 0.0;
         } else {
             self.bili_video_stage.open_t = (self.bili_video_stage.open_t + dt / 0.22).min(1.0);
             let k = 1.0 - (-10.0 * dt).exp();
-            self.bili_video_stage.hud_alpha +=
-                (hud_target - self.bili_video_stage.hud_alpha) * k;
+            self.bili_video_stage.hud_alpha += (hud_target - self.bili_video_stage.hud_alpha) * k;
             if (self.bili_video_stage.hud_alpha - hud_target).abs() < 0.01 {
                 self.bili_video_stage.hud_alpha = hud_target;
             }
+            let kp = 1.0 - (-20.0 * dt).exp();
+            self.bili_video_stage.popover_open_t +=
+                (pop_target - self.bili_video_stage.popover_open_t) * kp;
+            if (self.bili_video_stage.popover_open_t - pop_target).abs() < 0.01 {
+                self.bili_video_stage.popover_open_t = pop_target;
+            }
+            self.bili_video_stage.left_scroll_target_y = self
+                .bili_video_stage
+                .left_scroll_target_y
+                .clamp(0.0, self.bili_video_stage.left_max_scroll_y.max(0.0));
+            self.bili_video_stage.right_scroll_target_y = self
+                .bili_video_stage
+                .right_scroll_target_y
+                .clamp(0.0, self.bili_video_stage.right_max_scroll_y.max(0.0));
+            step_critically_damped_scroll(
+                &mut self.bili_video_stage.left_scroll_y,
+                &mut self.bili_video_stage.left_scroll_vel_y,
+                self.bili_video_stage.left_scroll_target_y,
+                dt,
+            );
+            step_critically_damped_scroll(
+                &mut self.bili_video_stage.right_scroll_y,
+                &mut self.bili_video_stage.right_scroll_vel_y,
+                self.bili_video_stage.right_scroll_target_y,
+                dt,
+            );
         }
 
         self.bili_video_stage.stage_rect = win_rect;
-        let glass_off = self.glass_off();
-        let (mx, my) = self.mouse_pos;
-        let mouse_down = self.mouse_down;
-        let hud_a = self.bili_video_stage.hud_alpha.clamp(0.0, 1.0);
 
-        // Deep cinema canvas backdrop
-        r.fill_rect(win_rect, Color::rgb(6, 7, 10));
-        r.fill_radial_glow(
-            win_rect.center_x(),
-            win_rect.center_y(),
-            win_rect.w * 0.56,
-            win_rect.h * 0.52,
-            Color::rgba(251, 114, 153, 0.08),
-            Color::rgba(0, 0, 0, 0.0),
-        );
-
-        // Swallow background clicks behind video stage chrome
+        // Swallow background clicks behind the video stage.
         self.hit_regions.push(HitRegion {
             rect: win_rect,
             action: UiAction::SwallowClick,
         });
 
-        let video_bounds = if self.is_window_fullscreen {
-            win_rect
+        let glass_off = self.glass_off();
+        let launch_frame = if let (Some(from_r), Some(started)) = (
+            self.bili_video_stage.launch_from_rect,
+            self.bili_video_stage.launch_started_at,
+        ) {
+            if reduce_motion {
+                self.bili_video_stage.launch_from_rect = None;
+                self.bili_video_stage.launch_artwork_url = None;
+                self.bili_video_stage.launch_started_at = None;
+                None
+            } else {
+                let dur = self.bili_video_stage.launch_duration_sec.max(0.12);
+                let raw_t = (started.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0);
+                if raw_t >= 0.995 {
+                    self.bili_video_stage.launch_from_rect = None;
+                    self.bili_video_stage.launch_artwork_url = None;
+                    self.bili_video_stage.launch_started_at = None;
+                    None
+                } else {
+                    let ease = 1.0 - (1.0 - raw_t).powi(4);
+                    Some((from_r, ease))
+                }
+            }
         } else {
-            RectF::new(
-                win_rect.x + 24.0,
-                win_rect.y + 68.0,
-                (win_rect.w - 48.0).max(240.0),
-                (win_rect.h - 168.0).max(160.0),
-            )
-        };
-        let corner_r = if self.is_window_fullscreen { 0.0 } else { 14.0 };
-
-        // Compute default 16:9 letterboxed stage rect (replaced by exact decoded frame aspect if ready)
-        let default_fit = {
-            let scale = (video_bounds.w / 16.0).min(video_bounds.h / 9.0);
-            let fw = 16.0 * scale;
-            let fh = 9.0 * scale;
-            RectF::new(
-                video_bounds.x + (video_bounds.w - fw) * 0.5,
-                video_bounds.y + (video_bounds.h - fh) * 0.5,
-                fw,
-                fh,
-            )
+            None
         };
 
-        let status = self.bili_video_engine.status();
+        if let Some((from_r, ease)) = launch_frame {
+            let bg_a = smoothstep(0.0, 0.72, ease);
+            let chrome_a = smoothstep(0.22, 1.0, ease);
+            r.fill_rect(win_rect, bili_page_canvas(false).with_alpha(bg_a));
+            let pushed_chrome = chrome_a < 0.995 && r.push_opacity_layer(win_rect, chrome_a);
+            if self.is_window_fullscreen {
+                self.bili_video_stage.left_scroll_rect = RectF::default();
+                self.bili_video_stage.right_scroll_rect = RectF::default();
+                self.draw_bili_video_cinema_fullscreen(r, win_rect, &status, is_playing, true);
+            } else {
+                self.draw_bili_video_windowed_two_column(r, win_rect, &status, is_playing, true);
+            }
+            if pushed_chrome {
+                r.pop_layer();
+            }
+
+            let target_r = if self.is_window_fullscreen {
+                win_rect
+            } else {
+                compute_bili_video_two_column_layout(win_rect, 44.0).0
+            };
+            let cur_r = RectF::new(
+                from_r.x + (target_r.x - from_r.x) * ease,
+                from_r.y + (target_r.y - from_r.y) * ease,
+                from_r.w + (target_r.w - from_r.w) * ease,
+                from_r.h + (target_r.h - from_r.h) * ease,
+            );
+            let cur_rad = if self.is_window_fullscreen {
+                8.0 * (1.0 - ease)
+            } else {
+                8.0 + 2.0 * ease
+            };
+            r.draw_soft_cover_shadow(cur_r, cur_rad, 10.0, 14.0, 0.28 * (1.0 - ease * 0.5));
+            let art_u = self
+                .bili_video_stage
+                .launch_artwork_url
+                .clone()
+                .or_else(|| self.smtc.artwork_url.clone());
+            let mut drew_cov = false;
+            if let Some(ref u) = art_u {
+                let trimmed = u.trim();
+                if !trimmed.is_empty() {
+                    self.request_artwork_sized(r, trimmed, true, 720);
+                    drew_cov = r.draw_rounded_artwork(trimmed, true, cur_r, cur_rad, 1.0);
+                }
+            }
+            if !drew_cov {
+                r.fill_rounded_rect(cur_r, cur_rad, Color::rgb(18, 20, 26));
+                r.draw_icon(
+                    SfIcon::BiliTv,
+                    RectF::new(cur_r.center_x() - 22.0, cur_r.center_y() - 22.0, 44.0, 44.0),
+                    Color::rgba(255, 255, 255, 0.35),
+                );
+            }
+            r.stroke_rounded_rect(cur_r, cur_rad, Color::rgba(255, 255, 255, 0.16), 1.0);
+            return;
+        }
+
+        if self.is_window_fullscreen {
+            self.bili_video_stage.left_scroll_rect = RectF::default();
+            self.bili_video_stage.right_scroll_rect = RectF::default();
+            self.draw_bili_video_cinema_fullscreen(r, win_rect, &status, is_playing, false);
+        } else {
+            self.draw_bili_video_windowed_two_column(r, win_rect, &status, is_playing, false);
+        }
+
+        self.draw_bili_video_popover(r, win_rect, glass_off);
+    }
+
+    fn draw_bili_video_frame_and_danmaku(
+        &mut self,
+        r: &mut D2DRenderer,
+        video_bounds: RectF,
+        corner_r: f32,
+        status: &BiliVideoStatus,
+        glass_off: bool,
+    ) -> RectF {
+        let reduce_motion = self.settings.reduce_motion;
+        let aspect_mode = self.settings.bili_video_aspect_mode;
+        let draw_bounds = match aspect_mode {
+            BiliVideoAspectMode::Default | BiliVideoAspectMode::Fill => video_bounds,
+            BiliVideoAspectMode::Ratio16x9 => {
+                let s = (video_bounds.w / 16.0).min(video_bounds.h / 9.0);
+                let fw = (16.0 * s).max(64.0);
+                let fh = (9.0 * s).max(36.0);
+                RectF::new(
+                    video_bounds.x + (video_bounds.w - fw) * 0.5,
+                    video_bounds.y + (video_bounds.h - fh) * 0.5,
+                    fw,
+                    fh,
+                )
+            }
+            BiliVideoAspectMode::Ratio4x3 => {
+                let s = (video_bounds.w / 4.0).min(video_bounds.h / 3.0);
+                let fw = (4.0 * s).max(64.0);
+                let fh = (3.0 * s).max(48.0);
+                RectF::new(
+                    video_bounds.x + (video_bounds.w - fw) * 0.5,
+                    video_bounds.y + (video_bounds.h - fh) * 0.5,
+                    fw,
+                    fh,
+                )
+            }
+        };
+        let default_fit = draw_bounds;
         let frame_opt = self.bili_video_engine.latest_frame();
         let mut fit_rect = default_fit;
 
         if let Some(ref frame) = frame_opt {
-            if let Some(drawn_rect) = r.draw_bgra_video_frame(
-                BILI_VIDEO_TEX_KEY,
-                frame.width,
-                frame.height,
-                frame.frame_seq,
-                &frame.bgra,
-                video_bounds,
-                corner_r,
-                1.0,
-            ) {
+            let eff_bounds = if aspect_mode == BiliVideoAspectMode::Fill && frame.width > 0 && frame.height > 0 {
+                let fw = frame.width as f32;
+                let fh = frame.height as f32;
+                let cover_scale = (video_bounds.w / fw).max(video_bounds.h / fh);
+                let dw = fw * cover_scale;
+                let dh = fh * cover_scale;
+                RectF::new(
+                    video_bounds.x + (video_bounds.w - dw) * 0.5,
+                    video_bounds.y + (video_bounds.h - dh) * 0.5,
+                    dw,
+                    dh,
+                )
+            } else {
+                draw_bounds
+            };
+            if aspect_mode == BiliVideoAspectMode::Fill {
+                r.push_clip(video_bounds);
+            }
+            let drawn_opt = if let Some(ref dxgi_tex) = frame.dxgi_texture {
+                r.draw_dxgi_video_frame(
+                    BILI_VIDEO_TEX_KEY,
+                    frame.width,
+                    frame.height,
+                    frame.frame_seq,
+                    dxgi_tex,
+                    eff_bounds,
+                    if aspect_mode == BiliVideoAspectMode::Fill { 0.0 } else { corner_r },
+                    1.0,
+                )
+            } else {
+                None
+            }
+            .or_else(|| {
+                r.draw_bgra_video_frame(
+                    BILI_VIDEO_TEX_KEY,
+                    frame.width,
+                    frame.height,
+                    frame.frame_seq,
+                    &frame.bgra,
+                    eff_bounds,
+                    if aspect_mode == BiliVideoAspectMode::Fill { 0.0 } else { corner_r },
+                    1.0,
+                )
+            });
+            if aspect_mode == BiliVideoAspectMode::Fill {
+                r.pop_clip();
+                fit_rect = video_bounds;
+            } else if let Some(drawn_rect) = drawn_opt {
                 fit_rect = drawn_rect;
-                if corner_r > 0.5 {
-                    r.stroke_rounded_rect(
-                        fit_rect,
-                        corner_r,
-                        Color::rgba(255, 255, 255, 0.12),
-                        1.0,
-                    );
-                }
             }
         } else {
-            // Artwork backdrop + crisp loading/unavailable state card
-            r.fill_rounded_rect(fit_rect, corner_r.max(12.0), Color::rgb(14, 16, 22));
+            r.fill_rounded_rect(fit_rect, corner_r, Color::rgb(14, 16, 22));
             if let Some(ref art_u) = self.smtc.artwork_url.clone() {
                 self.request_artwork_sized(r, art_u, true, 720);
-                let _ = r.draw_rounded_artwork(art_u, true, fit_rect, corner_r.max(12.0), 0.28);
+                let _ = r.draw_rounded_artwork(art_u, true, fit_rect, corner_r, 0.28);
             }
-            r.fill_rounded_rect(fit_rect, corner_r.max(12.0), Color::rgba(8, 10, 14, 0.52));
-            r.stroke_rounded_rect(
-                fit_rect,
-                corner_r.max(12.0),
-                Color::rgba(255, 255, 255, 0.12),
-                1.0,
-            );
-            self.draw_bili_video_state_center(r, fit_rect, &status, glass_off);
+            r.fill_rounded_rect(fit_rect, corner_r, Color::rgba(8, 10, 14, 0.52));
+            self.draw_bili_video_state_center(r, fit_rect, status, glass_off);
+        }
+
+        // Seamless resolution/codec switch dissolve veil + indicator pills
+        let sw_t = self.bili_video_stage.switch_transition_t.clamp(0.0, 1.0);
+        if sw_t > 0.01 {
+            r.fill_rounded_rect(fit_rect, corner_r, Color::rgba(255, 255, 255, 0.16 * sw_t));
+            r.stroke_rounded_rect(fit_rect, corner_r, BILI_PINK.with_alpha(0.55 * sw_t), 2.0);
         }
 
         self.bili_video_stage.video_fit_rect = fit_rect;
 
-        // Real-time Direct2D Danmaku Overlay (strictly clipped inside the letterboxed video rect)
+        // Real-time Direct2D Danmaku Overlay clipped inside the player's `video_bounds` so row 0
+        // always aligns flush to the top border of the player (including `1/4屏` mode!).
         if self.bili_video_stage.danmaku_enabled && !self.bili_video_stage.danmaku_items.is_empty()
         {
-            let mut cfg = self.bili_video_stage.danmaku_config;
-            cfg.enabled = true;
-            let scheduler = DanmakuScheduler::new(cfg);
-            let placed = scheduler.layout_frame(
+            let cfg = self
+                .settings
+                .to_bili_danmaku_config(self.bili_video_stage.danmaku_enabled);
+            self.bili_video_stage.danmaku_config = cfg;
+            let dm_pos = self.bili_video_stage.dm_clock_sec;
+            let rev = self.bili_video_stage.danmaku_rev;
+            let placed = self.bili_video_stage.danmaku_cache.layout_frame_cached(
                 &self.bili_video_stage.danmaku_items,
-                self.smtc.position_sec,
-                fit_rect,
+                rev,
+                cfg,
+                dm_pos,
+                video_bounds,
                 reduce_motion,
-                |txt, fs| r.measure_single_line_text_width(txt, fs, 600),
+                |txt, fs| r.measure_single_line_text_width(txt, fs, 700),
             );
             if !placed.is_empty() {
-                r.push_clip(fit_rect);
+                r.push_clip(video_bounds);
                 draw_placed_danmaku_list(r, &placed);
                 r.pop_clip();
             }
         }
 
-        // Clicking on video surface toggles Play/Pause cleanly
+        // Transient seamless-switch progress/completion pill
+        let bar_clearance = if self.is_window_fullscreen { 72.0 } else { 58.0 };
+        if let Some(lbl) = self.bili_video_engine.switching_label() {
+            let pw = (r.measure_single_line_text_width(&lbl, 11.4, 600) + 42.0).clamp(132.0, 260.0);
+            let pr = RectF::new(
+                fit_rect.x + 14.0,
+                (fit_rect.bottom() - bar_clearance - 28.0).max(fit_rect.y + 12.0),
+                pw,
+                28.0,
+            );
+            r.fill_rounded_rect(pr, 14.0, Color::rgba(14, 16, 22, 0.84));
+            r.stroke_rounded_rect(pr, 14.0, BILI_BLUE.with_alpha(0.55), 0.9);
+            r.draw_loading_spinner(pr.x + 15.0, pr.center_y(), 6.0, self.spinner_phase, BILI_BLUE);
+            r.draw_text(
+                &lbl,
+                RectF::new(pr.x + 28.0, pr.y, pr.w - 36.0, pr.h),
+                11.4,
+                600,
+                Color::rgb(245, 246, 250),
+                TextAlign::Left,
+                true,
+                false,
+            );
+        } else if let Some((ref msg, at)) = self.bili_video_stage.switch_toast {
+            let el = at.elapsed().as_secs_f32();
+            let a = if el < 1.6 {
+                1.0
+            } else {
+                ((2.2 - el) / 0.6).clamp(0.0, 1.0)
+            };
+            if a > 0.02 {
+                let pw = (r.measure_single_line_text_width(msg, 11.4, 600) + 28.0).clamp(112.0, 240.0);
+                let pr = RectF::new(
+                    fit_rect.x + 14.0,
+                    (fit_rect.bottom() - bar_clearance - 28.0).max(fit_rect.y + 12.0),
+                    pw,
+                    28.0,
+                );
+                r.fill_rounded_rect(pr, 14.0, Color::rgba(14, 16, 22, 0.82 * a));
+                r.stroke_rounded_rect(pr, 14.0, BILI_PINK.with_alpha(0.52 * a), 0.9);
+                r.draw_text(
+                    msg,
+                    pr,
+                    11.4,
+                    600,
+                    Color::rgba(245, 246, 250, a),
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+            }
+        }
+
+        // Bilibili-style live Video Stats HUD ("视频统计信息")
+        if self.bili_video_stage.show_video_stats {
+            let stats = self.bili_video_engine.stats();
+            let top_off = if self.is_window_fullscreen && self.bili_video_stage.hud_alpha > 0.02 {
+                72.0
+            } else {
+                14.0
+            };
+            self.draw_bili_video_stats_overlay(r, fit_rect, top_off, &stats);
+        }
+
+        fit_rect
+    }
+
+    fn draw_bili_video_cinema_fullscreen(
+        &mut self,
+        r: &mut D2DRenderer,
+        win_rect: RectF,
+        status: &BiliVideoStatus,
+        is_playing: bool,
+        skip_bg_fill: bool,
+    ) {
+        let glass_off = self.glass_off();
+        let (mx, my) = self.mouse_pos;
+        let mouse_down = self.mouse_down;
+        let hud_a = self.bili_video_stage.hud_alpha.clamp(0.0, 1.0);
+
+        if !skip_bg_fill {
+            r.fill_rect(win_rect, Color::rgb(6, 7, 10));
+        }
+        let fit_rect = self.draw_bili_video_frame_and_danmaku(r, win_rect, 0.0, status, glass_off);
+
+        let click_reserve = if hud_a > 0.02 { 56.0 } else { 0.0 };
         self.hit_regions.push(HitRegion {
-            rect: fit_rect,
+            rect: RectF::new(
+                fit_rect.x,
+                fit_rect.y,
+                fit_rect.w,
+                (fit_rect.h - click_reserve).max(40.0),
+            ),
             action: UiAction::TogglePlayPause,
         });
 
-        // Auto-hiding Top Cinema Chrome Bar + Bottom Glass Transport HUD
         if hud_a > 0.02 {
-            self.draw_bili_video_top_bar(r, win_rect, &status, hud_a, mx, my, mouse_down, glass_off);
+            self.draw_bili_video_top_bar(r, win_rect, status, hud_a, mx, my, mouse_down, glass_off);
             self.draw_bili_video_bottom_hud(
                 r, win_rect, hud_a, is_playing, mx, my, mouse_down, glass_off,
             );
         }
+    }
+
+    fn draw_bili_video_windowed_two_column(
+        &mut self,
+        r: &mut D2DRenderer,
+        win_rect: RectF,
+        status: &BiliVideoStatus,
+        is_playing: bool,
+        skip_bg_fill: bool,
+    ) {
+        let is_light = Theme::is_light();
+        let glass_off = self.glass_off();
+        let (mx, my) = self.mouse_pos;
+
+        if !skip_bg_fill {
+            r.fill_rect(win_rect, bili_page_canvas(is_light));
+        }
+
+        // Slim 44px Top Header Bar
+        let top_h = 44.0f32;
+        self.draw_bili_video_windowed_top_bar(r, win_rect, top_h, status);
+
+        let (player_r, left_scroll_rect, right_scroll_rect_opt) =
+            compute_bili_video_two_column_layout(win_rect, top_h);
+        let left_x = player_r.x;
+        let left_w = player_r.w;
+        let two_cols = right_scroll_rect_opt.is_some();
+
+        self.bili_video_stage.player_rect = player_r;
+        r.fill_rounded_rect(player_r, 10.0, Color::rgb(10, 12, 16));
+        let fit_rect =
+            self.draw_bili_video_frame_and_danmaku(r, player_r, 10.0, status, glass_off);
+        r.stroke_rounded_rect(player_r, 10.0, bili_border(is_light), 1.0);
+
+        // Mute badge (clickable to unmute immediately)
+        let bar_h = 46.0f32;
+        let cur_vol = self
+            .smtc
+            .volume
+            .unwrap_or(self.settings.playback_volume)
+            .clamp(0.0, 1.0);
+        if cur_vol <= 0.005 {
+            let mute_r = RectF::new(player_r.x + 12.0, player_r.bottom() - bar_h - 34.0, 128.0, 26.0);
+            let m_hov = mute_r.contains(mx, my);
+            r.fill_rounded_rect(
+                mute_r,
+                6.0,
+                Color::rgba(14, 16, 22, if m_hov { 0.90 } else { 0.78 }),
+            );
+            r.stroke_rounded_rect(
+                mute_r,
+                6.0,
+                Color::rgba(255, 255, 255, if m_hov { 0.28 } else { 0.14 }),
+                0.8,
+            );
+            r.draw_text(
+                "当前已静音 · 点击恢复",
+                mute_r,
+                10.8,
+                500,
+                Color::rgba(245, 245, 247, 0.94),
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: mute_r,
+                action: UiAction::ToggleBiliMute,
+            });
+        }
+
+        // Embedded player control bar inside bottom edge of player_r (auto-hides cleanly to 0!)
+        let player_bar_a = self.bili_video_stage.hud_alpha.clamp(0.0, 1.0);
+        let click_reserve = if player_bar_a > 0.02 { bar_h } else { 0.0 };
+        let video_click_r = RectF::new(
+            fit_rect.x,
+            fit_rect.y,
+            fit_rect.w,
+            (fit_rect.h - click_reserve).max(40.0),
+        );
+        self.hit_regions.push(HitRegion {
+            rect: video_click_r,
+            action: UiAction::TogglePlayPause,
+        });
+        if player_bar_a > 0.02 {
+            let bar_r = RectF::new(player_r.x, player_r.bottom() - bar_h, player_r.w, bar_h);
+            let pushed = player_bar_a < 0.995
+                && r.push_opacity_layer(
+                    RectF::new(bar_r.x, bar_r.y - 18.0, bar_r.w, bar_r.h + 18.0),
+                    player_bar_a,
+                );
+            self.draw_bili_video_embedded_bar(r, bar_r, player_bar_a, is_playing, mx, my);
+            if pushed {
+                r.pop_layer();
+            }
+        }
+
+        // Left Scrollable Pane below pinned player
+        self.bili_video_stage.left_scroll_rect = left_scroll_rect;
+
+        let page_info = self.bili_video_stage.page_info.clone();
+        let comments_snap = self.bili_video_stage.comments.clone();
+
+        r.push_clip(left_scroll_rect);
+        let start_y = left_scroll_rect.y + 4.0 - self.bili_video_stage.left_scroll_y;
+        let mut cy = self.draw_bili_video_left_metadata_and_comments(
+            r,
+            left_x,
+            start_y,
+            left_w,
+            left_scroll_rect,
+            page_info.as_ref(),
+            &comments_snap,
+            is_light,
+        );
+        if !two_cols {
+            self.bili_video_stage.right_scroll_rect = RectF::default();
+            self.bili_video_stage.right_max_scroll_y = 0.0;
+            cy += 12.0;
+            cy = self.draw_bili_video_right_column_contents(
+                r,
+                left_x,
+                cy,
+                left_w,
+                left_scroll_rect,
+                page_info.as_ref(),
+                is_light,
+            );
+        }
+        r.pop_clip();
+
+        let left_content_h = cy - start_y + 24.0;
+        self.bili_video_stage.left_max_scroll_y =
+            (left_content_h - left_scroll_rect.h).max(0.0);
+        self.bili_video_stage.left_scroll_target_y = self
+            .bili_video_stage
+            .left_scroll_target_y
+            .clamp(0.0, self.bili_video_stage.left_max_scroll_y);
+        self.bili_video_stage.left_scroll_y = self
+            .bili_video_stage
+            .left_scroll_y
+            .clamp(0.0, self.bili_video_stage.left_max_scroll_y);
+        draw_bili_column_scrollbar(
+            r,
+            left_scroll_rect,
+            self.bili_video_stage.left_scroll_y,
+            self.bili_video_stage.left_max_scroll_y,
+            left_content_h,
+            left_scroll_rect.contains(mx, my)
+                || self.bili_video_stage.left_scroll_vel_y.abs() > 2.0,
+        );
+
+        // Right Independently Scrollable Column (Desktop >= 860 DIP; capped width when maximized!)
+        if let Some(right_scroll_rect) = right_scroll_rect_opt {
+            let right_x = right_scroll_rect.x + 4.0;
+            let right_w = (right_scroll_rect.w - 8.0).max(240.0);
+            self.bili_video_stage.right_scroll_rect = right_scroll_rect;
+
+            r.push_clip(right_scroll_rect);
+            let r_start_y = right_scroll_rect.y - self.bili_video_stage.right_scroll_y;
+            let r_end_y = self.draw_bili_video_right_column_contents(
+                r,
+                right_x,
+                r_start_y,
+                right_w,
+                right_scroll_rect,
+                page_info.as_ref(),
+                is_light,
+            );
+            r.pop_clip();
+
+            let right_content_h = r_end_y - r_start_y + 24.0;
+            self.bili_video_stage.right_max_scroll_y =
+                (right_content_h - right_scroll_rect.h).max(0.0);
+            self.bili_video_stage.right_scroll_target_y = self
+                .bili_video_stage
+                .right_scroll_target_y
+                .clamp(0.0, self.bili_video_stage.right_max_scroll_y);
+            self.bili_video_stage.right_scroll_y = self
+                .bili_video_stage
+                .right_scroll_y
+                .clamp(0.0, self.bili_video_stage.right_max_scroll_y);
+            draw_bili_column_scrollbar(
+                r,
+                right_scroll_rect,
+                self.bili_video_stage.right_scroll_y,
+                self.bili_video_stage.right_max_scroll_y,
+                right_content_h,
+                right_scroll_rect.contains(mx, my)
+                    || self.bili_video_stage.right_scroll_vel_y.abs() > 2.0,
+            );
+        }
+    }
+
+    fn draw_bili_video_windowed_top_bar(
+        &mut self,
+        r: &mut D2DRenderer,
+        win_rect: RectF,
+        top_h: f32,
+        status: &BiliVideoStatus,
+    ) {
+        let is_light = Theme::is_light();
+        let (mx, my) = self.mouse_pos;
+        let top_rect = RectF::new(win_rect.x, win_rect.y, win_rect.w, top_h);
+        r.fill_rect(top_rect, bili_surface(is_light));
+        r.draw_line(
+            top_rect.x,
+            top_rect.bottom(),
+            top_rect.right(),
+            top_rect.bottom(),
+            bili_border(is_light),
+            1.0,
+        );
+
+        let back_r = RectF::new(win_rect.x + 16.0, win_rect.y + 8.0, 72.0, 28.0);
+        let back_hov = back_r.contains(mx, my);
+        r.fill_rounded_rect(
+            back_r,
+            14.0,
+            if back_hov {
+                bili_pill_hover(is_light)
+            } else {
+                bili_pill_bg(is_light)
+            },
+        );
+        r.draw_icon(
+            SfIcon::ChevronLeft,
+            RectF::new(back_r.x + 9.0, back_r.center_y() - 6.0, 12.0, 12.0),
+            bili_text_primary(is_light),
+        );
+        r.draw_text(
+            "返回",
+            RectF::new(back_r.x + 21.0, back_r.y, back_r.w - 26.0, back_r.h),
+            12.5,
+            600,
+            bili_text_primary(is_light),
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: back_r,
+            action: UiAction::CloseBiliVideoStage,
+        });
+
+        // Right cluster (Window Min/Max/Close + Fullscreen + 歌词 + 弹幕 + Quality badge)
+        let mut rx = win_rect.right() - 14.0;
+        let wbtn_sz = 28.0f32;
+        for (icon, action) in [
+            (SfIcon::WinClose, UiAction::WindowClose),
+            (
+                if self.is_window_maximized {
+                    SfIcon::WinRestore
+                } else {
+                    SfIcon::WinMaximize
+                },
+                UiAction::WindowToggleMaximize,
+            ),
+            (SfIcon::WinMinimize, UiAction::WindowMinimize),
+        ] {
+            let br = RectF::new(rx - wbtn_sz, win_rect.y + 8.0, wbtn_sz, wbtn_sz);
+            let hov = br.contains(mx, my);
+            if hov {
+                r.fill_circle(
+                    br.center_x(),
+                    br.center_y(),
+                    wbtn_sz * 0.5,
+                    if matches!(action, UiAction::WindowClose) {
+                        Color::rgba(232, 17, 35, 0.88)
+                    } else {
+                        bili_pill_hover(is_light)
+                    },
+                );
+            }
+            r.draw_icon(
+                icon,
+                br.inset(8.5, 8.5),
+                if hov && matches!(action, UiAction::WindowClose) {
+                    Color::rgb(255, 255, 255)
+                } else {
+                    bili_text_primary(is_light)
+                },
+            );
+            self.hit_regions.push(HitRegion { rect: br, action });
+            rx = br.x - 4.0;
+        }
+        rx -= 6.0;
+
+        let fs_r = RectF::new(rx - 28.0, win_rect.y + 8.0, 28.0, 28.0);
+        let fs_hov = fs_r.contains(mx, my);
+        r.fill_rounded_rect(
+            fs_r,
+            14.0,
+            if fs_hov {
+                bili_pill_hover(is_light)
+            } else {
+                bili_pill_bg(is_light)
+            },
+        );
+        r.draw_icon(
+            SfIcon::FullscreenEnter,
+            fs_r.inset(7.0, 7.0),
+            bili_text_primary(is_light),
+        );
+        self.hit_regions.push(HitRegion {
+            rect: fs_r,
+            action: UiAction::ToggleFullscreen,
+        });
+        rx = fs_r.x - 8.0;
+
+        let lyr_r = RectF::new(rx - 62.0, win_rect.y + 9.0, 62.0, 26.0);
+        let lyr_hov = lyr_r.contains(mx, my);
+        r.fill_rounded_rect(
+            lyr_r,
+            13.0,
+            if lyr_hov {
+                bili_pill_hover(is_light)
+            } else {
+                bili_pill_bg(is_light)
+            },
+        );
+        r.draw_text(
+            "纯音频",
+            lyr_r,
+            11.8,
+            600,
+            bili_text_primary(is_light),
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: lyr_r,
+            action: UiAction::SwitchBiliVideoToLyrics,
+        });
+        rx = lyr_r.x - 8.0;
+
+        let dm_on = self.bili_video_stage.danmaku_enabled;
+        let dm_lbl = if dm_on { "弹幕 开" } else { "弹幕 关" };
+        let dm_r = RectF::new(rx - 70.0, win_rect.y + 9.0, 70.0, 26.0);
+        r.fill_rounded_rect(
+            dm_r,
+            13.0,
+            if dm_on {
+                BILI_PINK.with_alpha(if is_light { 0.14 } else { 0.22 })
+            } else {
+                bili_pill_bg(is_light)
+            },
+        );
+        r.draw_text(
+            dm_lbl,
+            dm_r,
+            11.8,
+            600,
+            if dm_on {
+                bili_pink_text(is_light)
+            } else {
+                bili_text_secondary(is_light)
+            },
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: dm_r,
+            action: UiAction::ToggleBiliDanmaku,
+        });
+        rx = dm_r.x - 8.0;
+
+        if let BiliVideoStatus::Playing {
+            height,
+            codec,
+            backend,
+            fallback_note,
+            ..
+        } = status
+        {
+            if *height > 0 && rx > back_r.right() + 220.0 {
+                let q_txt = format!("{height}P · {} · {}", codec.short_label(), backend.badge_label());
+                let q_w =
+                    (r.measure_single_line_text_width(&q_txt, 11.2, 600) + 18.0).clamp(90.0, 200.0);
+                let q_r = RectF::new(rx - q_w, win_rect.y + 9.0, q_w, 26.0);
+                let col = if backend.is_hardware() {
+                    BILI_BLUE
+                } else {
+                    BILI_PINK
+                };
+                r.fill_rounded_rect(q_r, 13.0, col.with_alpha(0.14));
+                r.draw_text(
+                    &q_txt,
+                    q_r,
+                    11.2,
+                    600,
+                    if backend.is_hardware() {
+                        bili_blue_text(is_light)
+                    } else {
+                        bili_pink_text(is_light)
+                    },
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+                rx = q_r.x - 8.0;
+                if let Some(note) = fallback_note {
+                    if rx > back_r.right() + 220.0 {
+                        let nw = (r.measure_single_line_text_width(note, 10.6, 500) + 14.0)
+                            .clamp(68.0, 180.0);
+                        let nr = RectF::new(rx - nw, win_rect.y + 9.0, nw, 26.0);
+                        r.fill_rounded_rect(nr, 13.0, Color::rgba(255, 196, 88, 0.16));
+                        r.draw_text(
+                            note,
+                            nr,
+                            10.6,
+                            500,
+                            Color::rgb(212, 136, 6),
+                            TextAlign::Center,
+                            true,
+                            false,
+                        );
+                        rx = nr.x - 8.0;
+                    }
+                }
+            }
+        }
+
+        let title_x = back_r.right() + 12.0;
+        let title_w = (rx - title_x - 8.0).max(80.0);
+        let title_text = self
+            .bili_video_stage
+            .page_info
+            .as_ref()
+            .map(|p| p.title.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.smtc.title);
+        r.push_clip(RectF::new(title_x, win_rect.y, title_w, top_h));
+        r.draw_text(
+            title_text,
+            RectF::new(title_x, win_rect.y, title_w, top_h),
+            13.6,
+            600,
+            bili_text_primary(is_light),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.pop_clip();
+    }
+
+    fn draw_bili_video_embedded_bar(
+        &mut self,
+        r: &mut D2DRenderer,
+        bar_r: RectF,
+        alpha: f32,
+        is_playing: bool,
+        mx: f32,
+        my: f32,
+    ) {
+        r.fill_linear_gradient_rect(
+            RectF::new(bar_r.x, bar_r.y - 16.0, bar_r.w, bar_r.h + 16.0),
+            10.0,
+            bar_r.x,
+            bar_r.y - 16.0,
+            bar_r.x,
+            bar_r.bottom(),
+            Color::rgba(8, 10, 14, 0.0),
+            Color::rgba(8, 10, 14, 0.88 * alpha),
+        );
+        self.hit_regions.push(HitRegion {
+            rect: bar_r,
+            action: UiAction::SwallowClick,
+        });
+
+        // Seek bar along top edge of control bar
+        let pb = RectF::new(bar_r.x + 12.0, bar_r.y + 4.0, (bar_r.w - 24.0).max(80.0), 3.5);
+        r.fill_rounded_rect(pb, 1.75, Color::rgba(255, 255, 255, 0.24));
+        if self.smtc.duration_sec > 0.5 {
+            let frac = (self.smtc.position_sec / self.smtc.duration_sec).clamp(0.0, 1.0) as f32;
+            let fw = (pb.w * frac).max(0.0);
+            if fw > 0.5 {
+                r.fill_rounded_rect(RectF::new(pb.x, pb.y, fw, pb.h), 1.75, BILI_PINK);
+            }
+            r.fill_circle(pb.x + fw, pb.center_y(), 4.5, Color::rgb(255, 255, 255));
+            self.hit_regions.push(HitRegion {
+                rect: RectF::new(pb.x, pb.y - 7.0, pb.w, 16.0),
+                action: UiAction::ScrubMiniPlayerSeek(pb),
+            });
+        }
+
+        let cy = bar_r.y + 27.0;
+        let prev_r = RectF::new(bar_r.x + 12.0, cy - 13.0, 26.0, 26.0);
+        let play_r = RectF::new(prev_r.right() + 6.0, cy - 14.0, 28.0, 28.0);
+        let next_r = RectF::new(play_r.right() + 6.0, cy - 13.0, 26.0, 26.0);
+        for (br, icon, act) in [
+            (prev_r, SfIcon::Prev, UiAction::PrevTrack),
+            (
+                play_r,
+                if is_playing { SfIcon::Pause } else { SfIcon::Play },
+                UiAction::TogglePlayPause,
+            ),
+            (next_r, SfIcon::Next, UiAction::NextTrack),
+        ] {
+            if br.contains(mx, my) {
+                r.fill_circle(br.center_x(), br.center_y(), br.w * 0.5, Color::rgba(255, 255, 255, 0.16));
+            }
+            r.draw_icon(icon, br.inset(6.0, 6.0), Color::rgb(245, 246, 250));
+            self.hit_regions.push(HitRegion { rect: br, action: act });
+        }
+
+        let time_s = format!(
+            "{} / {}",
+            format_mmss_video(self.smtc.position_sec),
+            format_mmss_video(self.smtc.duration_sec)
+        );
+        r.draw_mono_text(
+            &time_s,
+            RectF::new(next_r.right() + 10.0, cy - 8.0, 96.0, 16.0),
+            11.4,
+            500,
+            Color::rgba(240, 242, 248, 0.88),
+            TextAlign::Left,
+            true,
+        );
+
+        // Right controls: Fullscreen / PlayerSettings / Quality / Codec / DanmakuSettings / Volume knob
+        let mut rx = bar_r.right() - 12.0;
+        let fs_r = RectF::new(rx - 26.0, cy - 13.0, 26.0, 26.0);
+        if fs_r.contains(mx, my) {
+            r.fill_circle(fs_r.center_x(), fs_r.center_y(), 13.0, Color::rgba(255, 255, 255, 0.16));
+        }
+        r.draw_icon(SfIcon::FullscreenEnter, fs_r.inset(6.0, 6.0), Color::rgb(245, 246, 250));
+        self.hit_regions.push(HitRegion {
+            rect: fs_r,
+            action: UiAction::ToggleFullscreen,
+        });
+        rx = fs_r.x - 5.0;
+
+        let cfg_r = RectF::new(rx - 26.0, cy - 13.0, 26.0, 26.0);
+        let cfg_open = self.bili_video_stage.active_popover == Some(BiliVideoPopover::PlayerSettings);
+        if cfg_open {
+            self.bili_video_stage.popover_anchor = cfg_r;
+        }
+        if cfg_open || cfg_r.contains(mx, my) {
+            r.fill_circle(
+                cfg_r.center_x(),
+                cfg_r.center_y(),
+                13.0,
+                if cfg_open {
+                    BILI_BLUE.with_alpha(0.36)
+                } else {
+                    Color::rgba(255, 255, 255, 0.16)
+                },
+            );
+        }
+        r.draw_icon(SfIcon::Gear, cfg_r.inset(6.0, 6.0), Color::rgb(245, 246, 250));
+        self.hit_regions.push(HitRegion {
+            rect: cfg_r,
+            action: UiAction::ToggleBiliVideoPopover(BiliVideoPopover::PlayerSettings),
+        });
+        rx = cfg_r.x - 6.0;
+
+        let cur_h = if self.settings.bili_video_max_height == 0 {
+            1080
+        } else {
+            self.settings.bili_video_max_height
+        };
+        let qual_lbl = if cur_h >= 2160 {
+            "4K ▾".to_string()
+        } else {
+            format!("{cur_h}P ▾")
+        };
+        let qual_w =
+            (r.measure_single_line_text_width(&qual_lbl, 11.0, 600) + 18.0).clamp(56.0, 78.0);
+        let qual_r = RectF::new(rx - qual_w, cy - 12.0, qual_w, 24.0);
+        let qual_open = self.bili_video_stage.active_popover == Some(BiliVideoPopover::Quality);
+        if qual_open {
+            self.bili_video_stage.popover_anchor = qual_r;
+        }
+        r.fill_rounded_rect(
+            qual_r,
+            12.0,
+            if qual_open {
+                BILI_PINK.with_alpha(0.38)
+            } else {
+                Color::rgba(255, 255, 255, if qual_r.contains(mx, my) { 0.22 } else { 0.12 })
+            },
+        );
+        r.draw_text(
+            &qual_lbl,
+            qual_r,
+            11.0,
+            600,
+            Color::rgb(245, 246, 250),
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: qual_r,
+            action: UiAction::ToggleBiliVideoPopover(BiliVideoPopover::Quality),
+        });
+        rx = qual_r.x - 6.0;
+
+        let cur_pref = self.settings.bili_video_codec_pref;
+        let codec_lbl = format!("编码 {} ▾", cur_pref.label());
+        let codec_w =
+            (r.measure_single_line_text_width(&codec_lbl, 11.0, 600) + 16.0).clamp(72.0, 106.0);
+        let codec_r = RectF::new(rx - codec_w, cy - 12.0, codec_w, 24.0);
+        let codec_open = self.bili_video_stage.active_popover == Some(BiliVideoPopover::Codec);
+        if codec_open {
+            self.bili_video_stage.popover_anchor = codec_r;
+        }
+        r.fill_rounded_rect(
+            codec_r,
+            12.0,
+            if codec_open || cur_pref != bilibili_api::BiliVideoCodecPref::Auto {
+                BILI_BLUE.with_alpha(if codec_open { 0.48 } else { 0.30 })
+            } else {
+                Color::rgba(255, 255, 255, if codec_r.contains(mx, my) { 0.22 } else { 0.12 })
+            },
+        );
+        r.draw_text(
+            &codec_lbl,
+            codec_r,
+            11.0,
+            600,
+            Color::rgb(245, 246, 250),
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: codec_r,
+            action: UiAction::ToggleBiliVideoPopover(BiliVideoPopover::Codec),
+        });
+        rx = codec_r.x - 6.0;
+
+        let left_end = next_r.right() + 108.0;
+        if rx - 52.0 > left_end {
+            let dm_cfg_r = RectF::new(rx - 52.0, cy - 12.0, 52.0, 24.0);
+            let dm_cfg_open =
+                self.bili_video_stage.active_popover == Some(BiliVideoPopover::DanmakuSettings);
+            if dm_cfg_open {
+                self.bili_video_stage.popover_anchor = dm_cfg_r;
+            }
+            r.fill_rounded_rect(
+                dm_cfg_r,
+                12.0,
+                if dm_cfg_open {
+                    BILI_PINK.with_alpha(0.38)
+                } else {
+                    Color::rgba(255, 255, 255, if dm_cfg_r.contains(mx, my) { 0.22 } else { 0.12 })
+                },
+            );
+            r.draw_text(
+                "弹幕▾",
+                dm_cfg_r,
+                10.8,
+                600,
+                Color::rgb(245, 246, 250),
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: dm_cfg_r,
+                action: UiAction::ToggleBiliVideoPopover(BiliVideoPopover::DanmakuSettings),
+            });
+            rx = dm_cfg_r.x - 8.0;
+        }
+
+        // Speaker mute button + draggable volume slider with round knob
+        let avail_vol_w = rx - left_end;
+        if avail_vol_w >= 84.0 {
+            let slider_w = if avail_vol_w >= 118.0 { 72.0 } else { 50.0 };
+            let total_vol_w = 26.0 + 4.0 + slider_w;
+            self.draw_bili_volume_control(r, rx - total_vol_w, cy, slider_w, mx, my);
+        } else if avail_vol_w >= 28.0 {
+            self.draw_bili_volume_control(r, rx - 26.0, cy, 0.0, mx, my);
+        }
+    }
+
+    fn draw_bili_volume_control(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        cy: f32,
+        slider_w: f32,
+        mx: f32,
+        my: f32,
+    ) {
+        let vol = self
+            .smtc
+            .volume
+            .unwrap_or(self.settings.playback_volume)
+            .clamp(0.0, 1.0) as f32;
+        let muted = vol <= 0.005;
+        let spk_r = RectF::new(x0, cy - 13.0, 26.0, 26.0);
+        if spk_r.contains(mx, my) {
+            r.fill_circle(
+                spk_r.center_x(),
+                spk_r.center_y(),
+                13.0,
+                Color::rgba(255, 255, 255, 0.16),
+            );
+        }
+        r.draw_icon(
+            SfIcon::Speaker,
+            spk_r.inset(6.0, 6.0),
+            if muted {
+                Color::rgba(245, 246, 250, 0.48)
+            } else {
+                Color::rgb(245, 246, 250)
+            },
+        );
+        if muted {
+            r.draw_line(
+                spk_r.x + 6.5,
+                spk_r.y + 6.5,
+                spk_r.right() - 6.5,
+                spk_r.bottom() - 6.5,
+                BILI_PINK,
+                1.8,
+            );
+        }
+        self.hit_regions.push(HitRegion {
+            rect: spk_r,
+            action: UiAction::ToggleBiliMute,
+        });
+
+        if slider_w <= 1.0 {
+            self.bili_video_stage.volume_bar_rect = spk_r;
+            return;
+        }
+
+        let vbar = RectF::new(spk_r.right() + 4.0, cy - 2.0, slider_w, 4.0);
+        let hit_r = RectF::new(vbar.x - 6.0, cy - 13.0, vbar.w + 12.0, 26.0);
+        let dragging = matches!(self.active_drag, Some(ActiveDrag::PopoverVolume(b)) if (b.x - vbar.x).abs() < 1.0 && (b.y - vbar.y).abs() < 1.0);
+        let hovered = hit_r.contains(mx, my) || dragging;
+        self.bili_video_stage.volume_bar_rect =
+            RectF::new(spk_r.x, cy - 13.0, vbar.right() - spk_r.x + 6.0, 26.0);
+
+        r.fill_rounded_rect(vbar, 2.0, Color::rgba(255, 255, 255, 0.24));
+        let fill_w = (vbar.w * vol).max(0.0);
+        if fill_w > 0.5 {
+            r.fill_rounded_rect(
+                RectF::new(vbar.x, vbar.y, fill_w, vbar.h),
+                2.0,
+                if hovered { BILI_PINK } else { Color::rgb(245, 246, 250) },
+            );
+        }
+        let knob_x = vbar.x + fill_w;
+        let knob_r = if hovered { 6.2 } else { 5.0 };
+        r.fill_circle(knob_x, cy, knob_r + 1.0, Color::rgba(0, 0, 0, 0.35));
+        r.fill_circle(knob_x, cy, knob_r, Color::rgb(255, 255, 255));
+        if hovered {
+            let pct_lbl = if muted {
+                "静音".to_string()
+            } else {
+                format!("{:.0}%", vol * 100.0)
+            };
+            let tip_r = RectF::new(knob_x - 21.0, cy - 31.0, 42.0, 18.0);
+            r.fill_rounded_rect(tip_r, 6.0, Color::rgba(14, 16, 22, 0.90));
+            r.stroke_rounded_rect(tip_r, 6.0, Color::rgba(255, 255, 255, 0.14), 0.7);
+            r.draw_mono_text(
+                &pct_lbl,
+                tip_r,
+                10.0,
+                600,
+                Color::rgb(245, 246, 250),
+                TextAlign::Center,
+                true,
+            );
+        }
+        self.hit_regions.push(HitRegion {
+            rect: hit_r,
+            action: UiAction::ScrubPopoverVolume(vbar),
+        });
+    }
+
+    fn draw_bili_video_popover(
+        &mut self,
+        r: &mut D2DRenderer,
+        win_rect: RectF,
+        glass_off: bool,
+    ) {
+        let Some(pop) = self.bili_video_stage.active_popover else {
+            self.bili_video_stage.popover_rect = RectF::default();
+            return;
+        };
+        let t = self.bili_video_stage.popover_open_t.clamp(0.0, 1.0);
+        if t <= 0.02 {
+            self.bili_video_stage.popover_rect = RectF::default();
+            return;
+        }
+        let (mx, my) = self.mouse_pos;
+        let anchor = self.bili_video_stage.popover_anchor;
+        let (pop_w, items_h, title) = match pop {
+            BiliVideoPopover::Quality => {
+                let n = self.normalized_bili_heights().len();
+                (148.0f32, n as f32 * 32.0 + 42.0, "清晰度")
+            }
+            BiliVideoPopover::Codec => {
+                let n = bilibili_api::BiliVideoCodecPref::ALL.len();
+                (224.0f32, n as f32 * 38.0 + 82.0, "视频编码")
+            }
+            BiliVideoPopover::DanmakuSettings => (312.0f32, 368.0f32, "弹幕设置"),
+            BiliVideoPopover::PlayerSettings => (268.0f32, 206.0f32, "播放设置"),
+        };
+        let bounds = if !self.is_window_fullscreen && self.bili_video_stage.player_rect.w >= pop_w + 16.0 {
+            self.bili_video_stage.player_rect
+        } else {
+            win_rect
+        };
+        let px = (anchor.center_x() - pop_w * 0.5)
+            .clamp(bounds.x + 10.0, (bounds.right() - pop_w - 10.0).max(bounds.x + 10.0));
+        let slide = (1.0 - t) * 8.0;
+        let anchor_gap = if self.is_window_fullscreen { 28.0 } else { 14.0 };
+        let mut py = anchor.y - items_h - anchor_gap + slide;
+        if py < win_rect.y + 50.0 {
+            py = (anchor.bottom() + 10.0 - slide)
+                .min((win_rect.bottom() - items_h - 12.0).max(win_rect.y + 12.0));
+        }
+        let pop_r = RectF::new(px, py, pop_w, items_h);
+        self.bili_video_stage.popover_rect = pop_r;
+
+        let pushed = t < 0.995 && r.push_opacity_layer(pop_r.inset(-10.0, -10.0), t);
+        r.draw_liquid_glass_ex(
+            pop_r,
+            12.0,
+            24.0,
+            Color::rgba(22, 24, 32, 0.94),
+            Color::rgba(255, 255, 255, 0.16),
+            1.0,
+            0.70,
+            0.0,
+            glass_off,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: pop_r,
+            action: UiAction::SwallowClick,
+        });
+
+        r.draw_text(
+            title,
+            RectF::new(pop_r.x + 14.0, pop_r.y + 9.0, pop_r.w - 28.0, 20.0),
+            11.4,
+            600,
+            Color::rgba(235, 235, 245, 0.58),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        let mut iy = pop_r.y + 34.0;
+
+        match pop {
+            BiliVideoPopover::Quality => {
+                let cur_h = if self.settings.bili_video_max_height == 0 {
+                    1080
+                } else {
+                    self.settings.bili_video_max_height
+                };
+                for h in self.normalized_bili_heights() {
+                    let row_r = RectF::new(pop_r.x + 6.0, iy, pop_r.w - 12.0, 28.0);
+                    let active = h == cur_h;
+                    let hov = row_r.contains(mx, my);
+                    if active {
+                        r.fill_rounded_rect(row_r, 7.0, BILI_PINK.with_alpha(0.22));
+                    } else if hov {
+                        r.fill_rounded_rect(row_r, 7.0, Color::rgba(255, 255, 255, 0.10));
+                    }
+                    let lbl = if h >= 2160 {
+                        "4K 超清".to_string()
+                    } else if h >= 1080 {
+                        "1080P 高清".to_string()
+                    } else {
+                        format!("{h}P")
+                    };
+                    r.draw_text(
+                        &lbl,
+                        RectF::new(row_r.x + 10.0, row_r.y, row_r.w - 30.0, row_r.h),
+                        12.0,
+                        if active { 600 } else { 500 },
+                        if active { BILI_PINK } else { Color::rgb(245, 246, 250) },
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    if active {
+                        r.draw_icon(
+                            SfIcon::Check,
+                            RectF::new(row_r.right() - 22.0, row_r.center_y() - 6.0, 12.0, 12.0),
+                            BILI_PINK,
+                        );
+                    }
+                    self.hit_regions.push(HitRegion {
+                        rect: row_r,
+                        action: UiAction::SetBiliVideoMaxHeight(h),
+                    });
+                    iy += 32.0;
+                }
+            }
+            BiliVideoPopover::Codec => {
+                let cur_pref = self.settings.bili_video_codec_pref;
+                for pref in bilibili_api::BiliVideoCodecPref::ALL {
+                    let row_r = RectF::new(pop_r.x + 6.0, iy, pop_r.w - 12.0, 34.0);
+                    let active = pref == cur_pref;
+                    let hov = row_r.contains(mx, my);
+                    if active {
+                        r.fill_rounded_rect(row_r, 7.0, BILI_BLUE.with_alpha(0.24));
+                    } else if hov {
+                        r.fill_rounded_rect(row_r, 7.0, Color::rgba(255, 255, 255, 0.10));
+                    }
+                    let hint = match pref {
+                        bilibili_api::BiliVideoCodecPref::Auto => "按设备能力自动优选",
+                        bilibili_api::BiliVideoCodecPref::Av1 => "更省码率，无硬解自动软解",
+                        bilibili_api::BiliVideoCodecPref::Hevc => "画质均衡，无硬解自动软解",
+                        bilibili_api::BiliVideoCodecPref::Avc => "兼容性最佳，适合老旧设备",
+                    };
+                    r.draw_text(
+                        pref.label(),
+                        RectF::new(row_r.x + 10.0, row_r.y + 2.0, row_r.w - 30.0, 16.0),
+                        12.0,
+                        600,
+                        if active { BILI_BLUE } else { Color::rgb(245, 246, 250) },
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    r.draw_text(
+                        hint,
+                        RectF::new(row_r.x + 10.0, row_r.y + 18.0, row_r.w - 30.0, 13.0),
+                        10.2,
+                        400,
+                        Color::rgba(235, 235, 245, 0.54),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    if active {
+                        r.draw_icon(
+                            SfIcon::Check,
+                            RectF::new(row_r.right() - 22.0, row_r.center_y() - 6.0, 12.0, 12.0),
+                            BILI_BLUE,
+                        );
+                    }
+                    self.hit_regions.push(HitRegion {
+                        rect: row_r,
+                        action: UiAction::SetBiliVideoCodecPref(pref),
+                    });
+                    iy += 38.0;
+                }
+                r.draw_line(
+                    pop_r.x + 12.0,
+                    iy + 2.0,
+                    pop_r.right() - 12.0,
+                    iy + 2.0,
+                    Color::rgba(255, 255, 255, 0.10),
+                    1.0,
+                );
+                let hw_r = RectF::new(pop_r.x + 6.0, iy + 8.0, pop_r.w - 12.0, 32.0);
+                let hw_on = self.settings.bili_video_hw_accel;
+                if hw_r.contains(mx, my) {
+                    r.fill_rounded_rect(hw_r, 7.0, Color::rgba(255, 255, 255, 0.10));
+                }
+                r.draw_text(
+                    "硬件加速（不可用自动软解）",
+                    RectF::new(hw_r.x + 10.0, hw_r.y, hw_r.w - 42.0, hw_r.h),
+                    11.4,
+                    500,
+                    Color::rgb(245, 246, 250),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                let pill_r = RectF::new(hw_r.right() - 36.0, hw_r.center_y() - 8.5, 28.0, 17.0);
+                r.fill_rounded_rect(
+                    pill_r,
+                    8.5,
+                    if hw_on { BILI_BLUE } else { Color::rgba(255, 255, 255, 0.22) },
+                );
+                r.fill_circle(
+                    if hw_on { pill_r.right() - 8.5 } else { pill_r.x + 8.5 },
+                    pill_r.center_y(),
+                    6.2,
+                    Color::rgb(255, 255, 255),
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: hw_r,
+                    action: UiAction::ToggleBiliVideoHwAccel,
+                });
+            }
+            BiliVideoPopover::DanmakuSettings => {
+                let x_in = pop_r.x + 14.0;
+                let w_in = pop_r.w - 28.0;
+                // Row 1: Type filter pills (滚动 / 顶部 / 底部 / 彩色 / 高级)
+                r.draw_text(
+                    "显示弹幕类型",
+                    RectF::new(x_in, iy, w_in, 16.0),
+                    11.0,
+                    500,
+                    Color::rgba(235, 235, 245, 0.62),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                iy += 20.0;
+                let filters: [(u8, &str, bool); 5] = [
+                    (0, "滚动", self.settings.bili_danmaku_show_scroll),
+                    (1, "顶部", self.settings.bili_danmaku_show_top),
+                    (2, "底部", self.settings.bili_danmaku_show_bottom),
+                    (3, "彩色", self.settings.bili_danmaku_show_color),
+                    (4, "高级", self.settings.bili_danmaku_show_advanced),
+                ];
+                let f_gap = 6.0f32;
+                let f_w = (w_in - f_gap * 4.0) / 5.0;
+                for (i, (id, lbl, on)) in filters.into_iter().enumerate() {
+                    let fr = RectF::new(x_in + i as f32 * (f_w + f_gap), iy, f_w, 26.0);
+                    let hov = fr.contains(mx, my);
+                    r.fill_rounded_rect(
+                        fr,
+                        7.0,
+                        if on {
+                            BILI_PINK.with_alpha(if hov { 0.34 } else { 0.24 })
+                        } else {
+                            Color::rgba(255, 255, 255, if hov { 0.14 } else { 0.08 })
+                        },
+                    );
+                    if on {
+                        r.stroke_rounded_rect(fr, 7.0, BILI_PINK.with_alpha(0.55), 0.8);
+                    }
+                    r.draw_text(
+                        lbl,
+                        fr,
+                        11.2,
+                        600,
+                        if on { BILI_PINK } else { Color::rgba(235, 235, 245, 0.56) },
+                        TextAlign::Center,
+                        true,
+                        false,
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: fr,
+                        action: UiAction::ToggleBiliDanmakuFilter(id),
+                    });
+                }
+                iy += 36.0;
+
+                // Row 2: Opacity slider
+                let op = self.settings.bili_danmaku_opacity.clamp(0.20, 1.0);
+                r.draw_text(
+                    "不透明度",
+                    RectF::new(x_in, iy, 120.0, 16.0),
+                    11.0,
+                    500,
+                    Color::rgba(235, 235, 245, 0.72),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_mono_text(
+                    &format!("{:.0}%", op * 100.0),
+                    RectF::new(pop_r.right() - 64.0, iy, 50.0, 16.0),
+                    11.0,
+                    600,
+                    BILI_PINK,
+                    TextAlign::Right,
+                    true,
+                );
+                let op_bar = RectF::new(x_in, iy + 22.0, w_in, 5.0);
+                let op_t = ((op - 0.20) / 0.80).clamp(0.0, 1.0);
+                r.fill_rounded_rect(op_bar, 2.5, Color::rgba(255, 255, 255, 0.18));
+                r.fill_rounded_rect(
+                    RectF::new(op_bar.x, op_bar.y, (op_bar.w * op_t).max(5.0), op_bar.h),
+                    2.5,
+                    BILI_PINK,
+                );
+                r.fill_circle(op_bar.x + op_bar.w * op_t, op_bar.center_y(), 6.0, Color::rgb(255, 255, 255));
+                self.hit_regions.push(HitRegion {
+                    rect: RectF::new(op_bar.x - 4.0, op_bar.y - 10.0, op_bar.w + 8.0, 24.0),
+                    action: UiAction::ScrubBiliDanmakuOpacity(op_bar),
+                });
+                iy += 40.0;
+
+                // Row 3: Font scale slider
+                let fs = self.settings.bili_danmaku_font_scale.clamp(0.65, 1.60);
+                r.draw_text(
+                    "字号大小",
+                    RectF::new(x_in, iy, 120.0, 16.0),
+                    11.0,
+                    500,
+                    Color::rgba(235, 235, 245, 0.72),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_mono_text(
+                    &format!("{:.0}%", fs * 100.0),
+                    RectF::new(pop_r.right() - 64.0, iy, 50.0, 16.0),
+                    11.0,
+                    600,
+                    BILI_BLUE,
+                    TextAlign::Right,
+                    true,
+                );
+                let fs_bar = RectF::new(x_in, iy + 22.0, w_in, 5.0);
+                let fs_t = ((fs - 0.65) / 0.95).clamp(0.0, 1.0);
+                r.fill_rounded_rect(fs_bar, 2.5, Color::rgba(255, 255, 255, 0.18));
+                r.fill_rounded_rect(
+                    RectF::new(fs_bar.x, fs_bar.y, (fs_bar.w * fs_t).max(5.0), fs_bar.h),
+                    2.5,
+                    BILI_BLUE,
+                );
+                r.fill_circle(fs_bar.x + fs_bar.w * fs_t, fs_bar.center_y(), 6.0, Color::rgb(255, 255, 255));
+                self.hit_regions.push(HitRegion {
+                    rect: RectF::new(fs_bar.x - 4.0, fs_bar.y - 10.0, fs_bar.w + 8.0, 24.0),
+                    action: UiAction::ScrubBiliDanmakuFontScale(fs_bar),
+                });
+                iy += 40.0;
+
+                // Row 4: Display area pills
+                r.draw_text(
+                    "显示区域",
+                    RectF::new(x_in, iy, w_in, 16.0),
+                    11.0,
+                    500,
+                    Color::rgba(235, 235, 245, 0.62),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                iy += 20.0;
+                let areas: [(&str, f32); 4] = [("1/4屏", 0.28), ("半屏", 0.50), ("3/4屏", 0.72), ("满屏", 0.95)];
+                let a_w = (w_in - 18.0) / 4.0;
+                for (i, (lbl, val)) in areas.into_iter().enumerate() {
+                    let ar = RectF::new(x_in + i as f32 * (a_w + 6.0), iy, a_w, 24.0);
+                    let active = (self.settings.bili_danmaku_area - val).abs() < 0.08;
+                    r.fill_rounded_rect(
+                        ar,
+                        6.0,
+                        if active { BILI_BLUE.with_alpha(0.28) } else { Color::rgba(255, 255, 255, if ar.contains(mx, my) { 0.14 } else { 0.08 }) },
+                    );
+                    r.draw_text(lbl, ar, 10.8, 600, if active { BILI_BLUE } else { Color::rgb(245, 246, 250) }, TextAlign::Center, true, false);
+                    self.hit_regions.push(HitRegion { rect: ar, action: UiAction::SetBiliDanmakuArea(val) });
+                }
+                iy += 34.0;
+
+                // Row 5: Speed pills
+                r.draw_text(
+                    "弹幕速度",
+                    RectF::new(x_in, iy, w_in, 16.0),
+                    11.0,
+                    500,
+                    Color::rgba(235, 235, 245, 0.62),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                iy += 20.0;
+                let speeds: [(&str, f32); 3] = [("慢", 0.75), ("适中", 1.0), ("快", 1.35)];
+                let s_w = (w_in - 12.0) / 3.0;
+                for (i, (lbl, val)) in speeds.into_iter().enumerate() {
+                    let sr = RectF::new(x_in + i as f32 * (s_w + 6.0), iy, s_w, 24.0);
+                    let active = (self.settings.bili_danmaku_speed - val).abs() < 0.12;
+                    r.fill_rounded_rect(
+                        sr,
+                        6.0,
+                        if active { BILI_BLUE.with_alpha(0.28) } else { Color::rgba(255, 255, 255, if sr.contains(mx, my) { 0.14 } else { 0.08 }) },
+                    );
+                    r.draw_text(lbl, sr, 10.8, 600, if active { BILI_BLUE } else { Color::rgb(245, 246, 250) }, TextAlign::Center, true, false);
+                    self.hit_regions.push(HitRegion { rect: sr, action: UiAction::SetBiliDanmakuSpeed(val) });
+                }
+                iy += 34.0;
+
+                // Row 6: Density pills
+                let densities: [(&str, usize); 3] = [("精简", 24), ("适中", 48), ("海量", 84)];
+                for (i, (lbl, val)) in densities.into_iter().enumerate() {
+                    let dr = RectF::new(x_in + i as f32 * (s_w + 6.0), iy, s_w, 24.0);
+                    let active = self.settings.bili_danmaku_max_visible == val;
+                    r.fill_rounded_rect(
+                        dr,
+                        6.0,
+                        if active { BILI_PINK.with_alpha(0.28) } else { Color::rgba(255, 255, 255, if dr.contains(mx, my) { 0.14 } else { 0.08 }) },
+                    );
+                    r.draw_text(
+                        &format!("密度:{lbl}"),
+                        dr,
+                        10.6,
+                        600,
+                        if active { BILI_PINK } else { Color::rgb(245, 246, 250) },
+                        TextAlign::Center,
+                        true,
+                        false,
+                    );
+                    self.hit_regions.push(HitRegion { rect: dr, action: UiAction::SetBiliDanmakuMaxVisible(val) });
+                }
+                iy += 34.0;
+
+                // Row 7: Prevent overlap HUD switch + Reset button
+                let sw_r = RectF::new(x_in, iy, w_in - 80.0, 26.0);
+                let ov_on = self.settings.bili_danmaku_prevent_overlap_hud;
+                r.draw_text(
+                    "防挡底部控制栏",
+                    RectF::new(sw_r.x, sw_r.y, sw_r.w - 36.0, sw_r.h),
+                    11.2,
+                    500,
+                    Color::rgb(245, 246, 250),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                let pill_r = RectF::new(sw_r.right() - 32.0, sw_r.center_y() - 8.0, 28.0, 16.0);
+                r.fill_rounded_rect(pill_r, 8.0, if ov_on { BILI_BLUE } else { Color::rgba(255, 255, 255, 0.22) });
+                r.fill_circle(if ov_on { pill_r.right() - 8.0 } else { pill_r.x + 8.0 }, pill_r.center_y(), 5.8, Color::rgb(255, 255, 255));
+                self.hit_regions.push(HitRegion { rect: sw_r, action: UiAction::ToggleBiliDanmakuFilter(5) });
+
+                let rst_r = RectF::new(pop_r.right() - 82.0, iy, 68.0, 26.0);
+                r.fill_rounded_rect(rst_r, 7.0, Color::rgba(255, 255, 255, if rst_r.contains(mx, my) { 0.16 } else { 0.09 }));
+                r.draw_text("恢复默认", rst_r, 10.8, 600, Color::rgba(245, 246, 250, 0.88), TextAlign::Center, true, false);
+                self.hit_regions.push(HitRegion { rect: rst_r, action: UiAction::ResetBiliDanmakuSettings });
+            }
+            BiliVideoPopover::PlayerSettings => {
+                let x_in = pop_r.x + 14.0;
+                let w_in = pop_r.w - 28.0;
+                r.draw_text(
+                    "画面比例",
+                    RectF::new(x_in, iy, w_in, 16.0),
+                    11.0,
+                    500,
+                    Color::rgba(235, 235, 245, 0.62),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                iy += 20.0;
+                let aw = (w_in - 18.0) / 4.0;
+                for (i, mode) in BiliVideoAspectMode::ALL.into_iter().enumerate() {
+                    let ar = RectF::new(x_in + i as f32 * (aw + 6.0), iy, aw, 26.0);
+                    let active = self.settings.bili_video_aspect_mode == mode;
+                    r.fill_rounded_rect(
+                        ar,
+                        7.0,
+                        if active {
+                            BILI_PINK.with_alpha(0.28)
+                        } else {
+                            Color::rgba(255, 255, 255, if ar.contains(mx, my) { 0.14 } else { 0.08 })
+                        },
+                    );
+                    if active {
+                        r.stroke_rounded_rect(ar, 7.0, BILI_PINK.with_alpha(0.55), 0.8);
+                    }
+                    r.draw_text(
+                        mode.label(),
+                        ar,
+                        11.0,
+                        600,
+                        if active { BILI_PINK } else { Color::rgb(245, 246, 250) },
+                        TextAlign::Center,
+                        true,
+                        false,
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: ar,
+                        action: UiAction::SetBiliVideoAspectMode(mode),
+                    });
+                }
+                iy += 36.0;
+                r.draw_line(x_in, iy, pop_r.right() - 14.0, iy, Color::rgba(255, 255, 255, 0.10), 1.0);
+                iy += 8.0;
+
+                let toggles: [(&str, bool, UiAction); 3] = [
+                    ("洗脑循环", self.repeat_mode == RepeatMode::One, UiAction::ToggleBiliLoopSingle),
+                    ("硬件加速（失败自动软解）", self.settings.bili_video_hw_accel, UiAction::ToggleBiliVideoHwAccel),
+                    ("视频统计信息", self.bili_video_stage.show_video_stats, UiAction::ToggleBiliVideoStats),
+                ];
+                for (lbl, on, act) in toggles {
+                    let rr = RectF::new(pop_r.x + 6.0, iy, pop_r.w - 12.0, 32.0);
+                    if rr.contains(mx, my) {
+                        r.fill_rounded_rect(rr, 7.0, Color::rgba(255, 255, 255, 0.10));
+                    }
+                    r.draw_text(
+                        lbl,
+                        RectF::new(rr.x + 10.0, rr.y, rr.w - 48.0, rr.h),
+                        11.6,
+                        500,
+                        Color::rgb(245, 246, 250),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let pill_r = RectF::new(rr.right() - 36.0, rr.center_y() - 8.5, 28.0, 17.0);
+                    r.fill_rounded_rect(pill_r, 8.5, if on { BILI_BLUE } else { Color::rgba(255, 255, 255, 0.22) });
+                    r.fill_circle(if on { pill_r.right() - 8.5 } else { pill_r.x + 8.5 }, pill_r.center_y(), 6.2, Color::rgb(255, 255, 255));
+                    self.hit_regions.push(HitRegion { rect: rr, action: act });
+                    iy += 36.0;
+                }
+            }
+        }
+
+        if pushed {
+            r.pop_layer();
+        }
+    }
+
+    fn normalized_bili_heights(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = if self.bili_video_stage.available_heights.is_empty() {
+            vec![1080, 720, 480]
+        } else {
+            self.bili_video_stage.available_heights.clone()
+        };
+        out.sort_unstable_by(|a, b| b.cmp(a));
+        out.dedup();
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bili_video_left_metadata_and_comments(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        mut y: f32,
+        w: f32,
+        clip_r: RectF,
+        info_opt: Option<&BiliVideoPageInfo>,
+        comments: &[SongCommentItem],
+        is_light: bool,
+    ) -> f32 {
+        let (mx, my) = self.mouse_pos;
+        let allow_hov = clip_r.contains(mx, my);
+
+        // Row 1: UP profile + Follow pill + Danmaku input bar
+        let up_name = info_opt
+            .map(|p| p.owner_name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.smtc.artist.clone());
+        let up_mid = info_opt.map(|p| p.owner_mid).unwrap_or(0);
+        let up_face = info_opt.and_then(|p| p.owner_face.as_deref());
+        let fans_txt = match info_opt.and_then(|p| p.owner_fans) {
+            Some(f) if f > 0 => format!("{} 粉丝", format_bili_count(f)),
+            _ => info_opt
+                .map(|p| p.tname.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "B 站 UP 主".to_string()),
+        };
+
+        let inline_dm = w >= 540.0;
+        let dm_bar_w = if inline_dm { (w * 0.40).clamp(210.0, 290.0) } else { w };
+        let up_area_w = if inline_dm { w - dm_bar_w - 14.0 } else { w };
+
+        let av_r = RectF::new(x0, y + 2.0, 34.0, 34.0);
+        self.draw_bili_avatar_circle(r, av_r, up_face, &up_name, BILI_PINK, 96);
+
+        let follow_on = self.bili_video_stage.followed_up;
+        let follow_w = 70.0f32;
+        let follow_r = RectF::new(x0 + up_area_w - follow_w, y + 5.0, follow_w, 28.0);
+        let name_x = av_r.right() + 10.0;
+        let name_w = (follow_r.x - name_x - 8.0).max(60.0);
+        let up_card_r = RectF::new(x0, y, (follow_r.x - x0 - 4.0).max(80.0), 38.0);
+        r.push_clip(RectF::new(name_x, y, name_w, 38.0));
+        r.draw_text(
+            &up_name,
+            RectF::new(name_x, y + 1.0, name_w, 19.0),
+            13.8,
+            600,
+            bili_text_primary(is_light),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.draw_text(
+            &fans_txt,
+            RectF::new(name_x, y + 20.0, name_w, 16.0),
+            11.4,
+            400,
+            bili_text_muted(is_light),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.pop_clip();
+        if up_mid > 0 {
+            if let Some(cr) = intersect_rect(up_card_r, clip_r) {
+                self.hit_regions.push(HitRegion {
+                    rect: cr,
+                    action: UiAction::Navigate(PageRoute::ContainerDetail {
+                        kind: "bili-up".to_string(),
+                        id: up_mid.to_string(),
+                        title_hint: up_name.to_string(),
+                    }),
+                });
+            }
+        }
+
+        let f_hov = allow_hov && follow_r.contains(mx, my);
+        r.fill_rounded_rect(
+            follow_r,
+            14.0,
+            if follow_on {
+                if f_hov { bili_pill_hover(is_light) } else { bili_pill_bg(is_light) }
+            } else if f_hov {
+                BILI_PINK.lerp(Color::rgb(255, 255, 255), 0.14)
+            } else {
+                BILI_PINK
+            },
+        );
+        r.draw_text(
+            if follow_on { "已关注" } else { "+ 关注" },
+            follow_r,
+            12.2,
+            600,
+            if follow_on {
+                bili_text_secondary(is_light)
+            } else {
+                Color::rgb(255, 255, 255)
+            },
+            TextAlign::Center,
+            true,
+            false,
+        );
+        if up_mid > 0 {
+            if let Some(cr) = intersect_rect(follow_r, clip_r) {
+                self.hit_regions.push(HitRegion {
+                    rect: cr,
+                    action: UiAction::ToggleBiliFollowUp,
+                });
+            }
+        }
+
+        let dm_bar_r = if inline_dm {
+            RectF::new(x0 + w - dm_bar_w, y + 3.0, dm_bar_w, 32.0)
+        } else {
+            y += 44.0;
+            RectF::new(x0, y, dm_bar_w, 32.0)
+        };
+        let send_w = 52.0f32;
+        let input_r = RectF::new(
+            dm_bar_r.x,
+            dm_bar_r.y,
+            (dm_bar_r.w - send_w - 4.0).max(80.0),
+            dm_bar_r.h,
+        );
+        let send_r = RectF::new(input_r.right() + 4.0, dm_bar_r.y, send_w, dm_bar_r.h);
+        r.fill_rounded_rect(input_r, 16.0, bili_pill_bg(is_light));
+        r.stroke_rounded_rect(
+            input_r,
+            16.0,
+            if self.bili_video_stage.danmaku_focused {
+                BILI_PINK
+            } else {
+                bili_border(is_light)
+            },
+            if self.bili_video_stage.danmaku_focused { 1.4 } else { 1.0 },
+        );
+        let dm_text_r = input_r.inset(12.0, 0.0);
+        r.push_clip(dm_text_r);
+        let dm_display = if self.bili_video_stage.danmaku_input.is_empty() {
+            "点我发弹幕".to_string()
+        } else if self.bili_video_stage.danmaku_focused {
+            format!("{}|", self.bili_video_stage.danmaku_input)
+        } else {
+            self.bili_video_stage.danmaku_input.clone()
+        };
+        r.draw_text(
+            &dm_display,
+            dm_text_r,
+            12.2,
+            400,
+            if self.bili_video_stage.danmaku_input.is_empty() {
+                bili_text_muted(is_light)
+            } else {
+                bili_text_primary(is_light)
+            },
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.pop_clip();
+        if let Some(cr) = intersect_rect(input_r, clip_r) {
+            self.bili_video_stage.danmaku_input_rect = cr;
+            self.hit_regions.push(HitRegion {
+                rect: cr,
+                action: UiAction::FocusBiliDanmakuInput,
+            });
+        }
+
+        let has_dm_txt = !self.bili_video_stage.danmaku_input.trim().is_empty();
+        let s_hov = allow_hov && send_r.contains(mx, my);
+        r.fill_rounded_rect(
+            send_r,
+            16.0,
+            if has_dm_txt {
+                BILI_PINK
+            } else if s_hov {
+                bili_pill_hover(is_light)
+            } else {
+                bili_pill_bg(is_light)
+            },
+        );
+        r.draw_text(
+            if self.bili_video_stage.danmaku_sending { "…" } else { "发送" },
+            send_r,
+            11.8,
+            600,
+            if has_dm_txt {
+                Color::rgb(255, 255, 255)
+            } else {
+                bili_text_secondary(is_light)
+            },
+            TextAlign::Center,
+            true,
+            false,
+        );
+        if let Some(cr) = intersect_rect(send_r, clip_r) {
+            self.hit_regions.push(HitRegion {
+                rect: cr,
+                action: UiAction::SubmitBiliDanmaku,
+            });
+        }
+
+        y = dm_bar_r.bottom() + 12.0;
+
+        // Row 2: Video Title
+        let title_str = info_opt
+            .map(|p| p.title.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.smtc.title)
+            .to_string();
+        let title_h = r
+            .measure_wrapped_text_height(&title_str, w, 17.5, 700)
+            .clamp(24.0, 52.0);
+        r.draw_text(
+            &title_str,
+            RectF::new(x0, y, w, title_h),
+            17.5,
+            700,
+            bili_text_primary(is_light),
+            TextAlign::Left,
+            false,
+            true,
+        );
+        y += title_h + 6.0;
+
+        // Row 3: Views, Danmaku, Pubdate, BV, Collapsible Description Toggle
+        let mut stats_parts: Vec<String> = Vec::new();
+        if let Some(info) = info_opt {
+            stats_parts.push(format!("播放 {}", format_bili_count(info.view)));
+            let dm_cnt = info.danmaku.max(self.bili_video_stage.danmaku_items.len() as u64);
+            stats_parts.push(format!("弹幕 {}", format_bili_count(dm_cnt)));
+            let d = format_bili_pubdate(info.pubdate, None);
+            if !d.is_empty() {
+                stats_parts.push(d);
+            }
+        } else {
+            stats_parts.push(self.bili_video_stage.format_danmaku_count());
+        }
+        if !self.bili_video_stage.active_bvid.is_empty() {
+            stats_parts.push(self.bili_video_stage.active_bvid.clone());
+        }
+        if info_opt.is_some_and(|p| p.copyright == 1) {
+            stats_parts.push("未经作者授权禁止转载".to_string());
+        }
+        let stats_line = stats_parts.join("  ·  ");
+        let desc_has_text = info_opt.is_some_and(|p| !p.desc.trim().is_empty());
+        let desc_btn_w = if desc_has_text { 80.0 } else { 0.0 };
+        r.draw_text(
+            &stats_line,
+            RectF::new(x0, y, (w - desc_btn_w - 8.0).max(120.0), 18.0),
+            11.8,
+            400,
+            bili_text_muted(is_light),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        if desc_has_text {
+            let desc_btn = RectF::new(x0 + w - desc_btn_w, y, desc_btn_w, 18.0);
+            let dhov = allow_hov && desc_btn.contains(mx, my);
+            r.draw_text(
+                if self.bili_video_stage.desc_expanded {
+                    "收起简介 ▴"
+                } else {
+                    "查看简介 ▾"
+                },
+                desc_btn,
+                11.8,
+                500,
+                if dhov {
+                    bili_pink_text(is_light)
+                } else {
+                    bili_text_secondary(is_light)
+                },
+                TextAlign::Right,
+                true,
+                false,
+            );
+            if let Some(cr) = intersect_rect(desc_btn, clip_r) {
+                self.hit_regions.push(HitRegion {
+                    rect: cr,
+                    action: UiAction::ToggleBiliVideoDesc,
+                });
+            }
+        }
+        y += 24.0;
+
+        if self.bili_video_stage.desc_expanded {
+            if let Some(desc) = info_opt.map(|p| p.desc.trim()).filter(|s| !s.is_empty()) {
+                let dh = r.measure_wrapped_text_height(desc, w - 24.0, 12.2, 400).max(20.0);
+                let dcard = RectF::new(x0, y, w, dh + 18.0);
+                r.fill_rounded_rect(dcard, 10.0, bili_surface(is_light));
+                r.stroke_rounded_rect(dcard, 10.0, bili_border(is_light), 1.0);
+                r.draw_text(
+                    desc,
+                    RectF::new(dcard.x + 12.0, dcard.y + 9.0, w - 24.0, dh + 4.0),
+                    12.2,
+                    400,
+                    bili_text_secondary(is_light),
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                y = dcard.bottom() + 10.0;
+            }
+        }
+
+        // Row 4: 5-Action Bar (Like, Dislike, Coin, Favorite, Share)
+        let like_lbl = info_opt
+            .map(|p| p.like)
+            .filter(|&n| n > 0)
+            .map(format_bili_count)
+            .unwrap_or_else(|| "点赞".to_string());
+        let coin_lbl = info_opt
+            .map(|p| p.coin)
+            .filter(|&n| n > 0)
+            .map(format_bili_count)
+            .unwrap_or_else(|| "投币".to_string());
+        let fav_lbl = info_opt
+            .map(|p| p.favorite)
+            .filter(|&n| n > 0)
+            .map(format_bili_count)
+            .unwrap_or_else(|| "收藏".to_string());
+        let share_lbl = info_opt
+            .map(|p| p.share)
+            .filter(|&n| n > 0)
+            .map(format_bili_count)
+            .unwrap_or_else(|| "分享".to_string());
+
+        let actions_bar: [(&str, Option<SfIcon>, &str, bool, UiAction); 5] = [
+            (
+                "点赞",
+                Some(SfIcon::ThumbUp),
+                &like_lbl,
+                self.bili_video_stage.liked,
+                UiAction::ToggleBiliVideoLike,
+            ),
+            (
+                "踩",
+                None,
+                "不喜欢",
+                self.bili_video_stage.disliked,
+                UiAction::ToggleBiliVideoDislike,
+            ),
+            (
+                "币",
+                None,
+                &coin_lbl,
+                self.bili_video_stage.coined,
+                UiAction::CoinBiliVideo,
+            ),
+            (
+                "收藏",
+                Some(SfIcon::Star),
+                &fav_lbl,
+                self.bili_video_stage.is_favored,
+                UiAction::ToggleBiliVideoFavorite,
+            ),
+            (
+                "分享",
+                Some(SfIcon::ExpandWindow),
+                &share_lbl,
+                false,
+                UiAction::ShareBiliVideo,
+            ),
+        ];
+
+        let act_gap = 8.0f32;
+        let act_w = ((w - act_gap * 4.0) / 5.0).max(56.0);
+        let act_h = 46.0f32;
+        for (idx, (glyph_txt, icon_opt, lbl, active, act)) in actions_bar.into_iter().enumerate() {
+            let bx = x0 + idx as f32 * (act_w + act_gap);
+            let br = RectF::new(bx, y, act_w, act_h);
+            let hov = allow_hov && br.contains(mx, my);
+            r.fill_rounded_rect(
+                br,
+                10.0,
+                if active {
+                    BILI_PINK.with_alpha(if is_light { 0.14 } else { 0.22 })
+                } else if hov {
+                    bili_pill_hover(is_light)
+                } else {
+                    bili_pill_bg(is_light)
+                },
+            );
+            let fg = if active {
+                bili_pink_text(is_light)
+            } else {
+                bili_text_secondary(is_light)
+            };
+            if let Some(ic) = icon_opt {
+                r.draw_icon(
+                    ic,
+                    RectF::new(br.center_x() - 8.5, br.y + 6.0, 17.0, 17.0),
+                    fg,
+                );
+            } else {
+                r.draw_text(
+                    glyph_txt,
+                    RectF::new(br.x, br.y + 5.0, br.w, 19.0),
+                    13.5,
+                    700,
+                    fg,
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+            }
+            r.draw_text(
+                lbl,
+                RectF::new(br.x + 2.0, br.y + 25.0, br.w - 4.0, 17.0),
+                11.4,
+                if active { 600 } else { 500 },
+                fg,
+                TextAlign::Center,
+                true,
+                false,
+            );
+            if let Some(cr) = intersect_rect(br, clip_r) {
+                self.hit_regions.push(HitRegion {
+                    rect: cr,
+                    action: act,
+                });
+            }
+        }
+        y += act_h + 14.0;
+
+        // Separator + Comments Section Header
+        r.draw_line(x0, y, x0 + w, y, bili_border(is_light), 1.0);
+        y += 12.0;
+
+        let total_cmt = self
+            .bili_video_stage
+            .comments_total
+            .or_else(|| info_opt.map(|p| p.reply).filter(|&n| n > 0))
+            .unwrap_or(comments.len() as u64);
+        let cmt_hdr = if total_cmt > 0 {
+            format!(
+                "{}  ({})",
+                self.bili_video_stage.comments_sort.label(),
+                format_bili_count(total_cmt)
+            )
+        } else {
+            self.bili_video_stage.comments_sort.label().to_string()
+        };
+        r.draw_text(
+            &cmt_hdr,
+            RectF::new(x0, y, (w - 190.0).max(120.0), 26.0),
+            14.8,
+            700,
+            bili_text_primary(is_light),
+            TextAlign::Left,
+            true,
+            false,
+        );
+
+        let all_cmt_r = RectF::new(x0 + w - 82.0, y, 82.0, 26.0);
+        let sort_r = RectF::new(all_cmt_r.x - 74.0, y, 68.0, 26.0);
+        for (pill_r, txt, act) in [
+            (
+                sort_r,
+                match self.bili_video_stage.comments_sort {
+                    CommentSortTab::Hot => "按热度",
+                    CommentSortTab::Latest => "按时间",
+                },
+                UiAction::ToggleBiliVideoCommentSort,
+            ),
+            (all_cmt_r, "全部评论 ›", UiAction::OpenCommentsModal),
+        ] {
+            let hov = allow_hov && pill_r.contains(mx, my);
+            r.fill_rounded_rect(
+                pill_r,
+                13.0,
+                if hov { bili_pill_hover(is_light) } else { bili_pill_bg(is_light) },
+            );
+            r.draw_text(
+                txt,
+                pill_r,
+                11.6,
+                500,
+                bili_text_secondary(is_light),
+                TextAlign::Center,
+                true,
+                false,
+            );
+            if let Some(cr) = intersect_rect(pill_r, clip_r) {
+                self.hit_regions.push(HitRegion {
+                    rect: cr,
+                    action: act,
+                });
+            }
+        }
+        y += 34.0;
+
+        if self.bili_video_stage.comments_loading && comments.is_empty() {
+            r.draw_loading_spinner(x0 + 18.0, y + 18.0, 9.0, self.spinner_phase, BILI_PINK);
+            r.draw_text(
+                "正在加载评论区…",
+                RectF::new(x0 + 36.0, y + 8.0, w - 40.0, 20.0),
+                12.5,
+                400,
+                bili_text_muted(is_light),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            y += 40.0;
+        } else if let Some(ref err) = self.bili_video_stage.comments_error {
+            if comments.is_empty() {
+                r.draw_text(
+                    err,
+                    RectF::new(x0, y + 4.0, w, 24.0),
+                    12.5,
+                    400,
+                    bili_text_muted(is_light),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                y += 32.0;
+            }
+        } else if comments.is_empty() {
+            r.draw_text(
+                "暂无评论",
+                RectF::new(x0, y + 4.0, w, 24.0),
+                12.5,
+                400,
+                bili_text_muted(is_light),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            y += 32.0;
+        }
+
+        for item in comments.iter().take(20) {
+            let text_x = x0 + 40.0;
+            let text_w = (w - 44.0).max(120.0);
+            let msg_h = r
+                .measure_wrapped_text_height(&item.content, text_w, 13.0, 400)
+                .clamp(18.0, 140.0);
+            let item_h = 22.0 + msg_h + 24.0;
+            if y + item_h >= clip_r.y - 40.0 && y <= clip_r.bottom() + 40.0 {
+                let c_av = RectF::new(x0, y + 2.0, 30.0, 30.0);
+                let av_opt = (!item.avatar_url.trim().is_empty()).then_some(item.avatar_url.as_str());
+                self.draw_bili_avatar_circle(r, c_av, av_opt, &item.user_name, BILI_BLUE, 96);
+
+                r.draw_text(
+                    &item.user_name,
+                    RectF::new(text_x, y, text_w, 18.0),
+                    12.2,
+                    600,
+                    bili_text_secondary(is_light),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_text(
+                    &item.content,
+                    RectF::new(text_x, y + 20.0, text_w, msg_h + 2.0),
+                    13.0,
+                    400,
+                    bili_text_primary(is_light),
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                let meta_y = y + 22.0 + msg_h;
+                let meta_s = match (item.time_text.is_empty(), item.ip_location.is_empty()) {
+                    (false, false) => format!("{}  {}   👍 {}", item.time_text, item.ip_location, format_bili_count(item.liked_count)),
+                    (false, true) => format!("{}   👍 {}", item.time_text, format_bili_count(item.liked_count)),
+                    _ => format!("👍 {}", format_bili_count(item.liked_count)),
+                };
+                r.draw_text(
+                    &meta_s,
+                    RectF::new(text_x, meta_y, text_w, 16.0),
+                    11.2,
+                    400,
+                    bili_text_muted(is_light),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_line(text_x, y + item_h - 1.0, x0 + w, y + item_h - 1.0, bili_border(is_light), 0.7);
+            }
+            y += item_h + 6.0;
+        }
+
+        y
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bili_video_right_column_contents(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        mut y: f32,
+        w: f32,
+        clip_r: RectF,
+        info_opt: Option<&BiliVideoPageInfo>,
+        is_light: bool,
+    ) -> f32 {
+        let (mx, my) = self.mouse_pos;
+        let allow_hov = clip_r.contains(mx, my);
+
+        // Section 1: Expandable Collection / Multi-P card (if >1 episode or page; strictly ZERO ads!)
+        if let Some(info) = info_opt {
+            if info.collection_episodes.len() > 1 {
+                let eps = &info.collection_episodes;
+                let active_idx = eps
+                    .iter()
+                    .position(|ep| {
+                        ep.bvid == self.bili_video_stage.active_bvid
+                            && (ep.cid == 0 || ep.cid == self.bili_video_stage.active_cid)
+                    })
+                    .unwrap_or(0);
+                let expanded = self.bili_video_stage.collection_expanded;
+                let shown_indices: Vec<usize> = if expanded || eps.len() <= 4 {
+                    (0..eps.len()).collect()
+                } else {
+                    let start = active_idx.saturating_sub(1).min(eps.len().saturating_sub(4));
+                    (start..(start + 4).min(eps.len())).collect()
+                };
+
+                let row_h = 34.0f32;
+                let card_h = 44.0 + shown_indices.len() as f32 * row_h + 10.0;
+                let card_r = RectF::new(x0, y, w, card_h);
+                r.fill_rounded_rect(card_r, 12.0, bili_surface(is_light));
+                r.stroke_rounded_rect(card_r, 12.0, bili_border(is_light), 1.0);
+
+                let sec_title = info
+                    .collection_title
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        if s.starts_with("合集") {
+                            format!("{s}  {}/{}", active_idx + 1, eps.len())
+                        } else {
+                            format!("合集 · {s}  {}/{}", active_idx + 1, eps.len())
+                        }
+                    })
+                    .unwrap_or_else(|| format!("视频选集  {}/{}", active_idx + 1, eps.len()));
+                let exp_w = 72.0f32;
+                r.draw_text(
+                    &sec_title,
+                    RectF::new(card_r.x + 14.0, card_r.y + 10.0, (card_r.w - exp_w - 28.0).max(80.0), 22.0),
+                    13.6,
+                    700,
+                    bili_text_primary(is_light),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                if eps.len() > 4 {
+                    let exp_r = RectF::new(card_r.right() - exp_w - 10.0, card_r.y + 10.0, exp_w, 22.0);
+                    let ehov = allow_hov && exp_r.contains(mx, my);
+                    r.draw_text(
+                        if expanded { "收起 ▴" } else { "查看更多 ›" },
+                        exp_r,
+                        11.6,
+                        500,
+                        if ehov { bili_pink_text(is_light) } else { bili_text_muted(is_light) },
+                        TextAlign::Right,
+                        true,
+                        false,
+                    );
+                    if let Some(cr) = intersect_rect(exp_r, clip_r) {
+                        self.hit_regions.push(HitRegion {
+                            rect: cr,
+                            action: UiAction::ToggleBiliVideoCollectionExpand,
+                        });
+                    }
+                }
+
+                let all_tracks: Vec<AgentTrackInput> =
+                    eps.iter().map(|e| e.track_input.clone()).collect();
+                let mut ey = card_r.y + 42.0;
+                for idx in shown_indices {
+                    let ep = &eps[idx];
+                    let is_act = idx == active_idx;
+                    let er = RectF::new(card_r.x + 8.0, ey, card_r.w - 16.0, row_h - 4.0);
+                    let hov = allow_hov && er.contains(mx, my);
+                    if is_act {
+                        r.fill_rounded_rect(
+                            er,
+                            7.0,
+                            BILI_PINK.with_alpha(if is_light { 0.12 } else { 0.18 }),
+                        );
+                        r.fill_rounded_rect(
+                            RectF::new(er.x + 4.0, er.y + 6.0, 3.0, er.h - 12.0),
+                            1.5,
+                            BILI_PINK,
+                        );
+                    } else if hov {
+                        r.fill_rounded_rect(er, 7.0, bili_pill_hover(is_light));
+                    }
+                    let dur_s = format_bili_duration(ep.duration_sec);
+                    r.draw_text(
+                        &ep.title,
+                        RectF::new(er.x + 12.0, er.y, (er.w - 64.0).max(40.0), er.h),
+                        12.4,
+                        if is_act { 600 } else { 400 },
+                        if is_act {
+                            bili_pink_text(is_light)
+                        } else {
+                            bili_text_primary(is_light)
+                        },
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    r.draw_mono_text(
+                        &dur_s,
+                        RectF::new(er.right() - 48.0, er.y, 42.0, er.h),
+                        11.0,
+                        400,
+                        bili_text_muted(is_light),
+                        TextAlign::Right,
+                        true,
+                    );
+                    if let Some(cr) = intersect_rect(er, clip_r) {
+                        self.hit_regions.push(HitRegion {
+                            rect: cr,
+                            action: UiAction::PlayBiliVideoQueue {
+                                tracks: all_tracks.clone(),
+                                index: idx,
+                            },
+                        });
+                    }
+                    ey += row_h;
+                }
+                y = card_r.bottom() + 14.0;
+            }
+        }
+
+        // Section 2: Related Videos (`相关推荐`, compact horizontal 16:9 rows, strictly zero ads)
+        r.draw_text(
+            "相关推荐",
+            RectF::new(x0, y, w, 24.0),
+            14.5,
+            700,
+            bili_text_primary(is_light),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        y += 30.0;
+
+        let related_slice: &[BiliFeedVideoItem] = info_opt
+            .map(|p| p.related_videos.as_slice())
+            .unwrap_or(&[]);
+        if related_slice.is_empty() {
+            let msg = if self.bili_video_stage.page_info_loading {
+                "正在加载相关视频推荐…"
+            } else {
+                "暂无相关推荐视频"
+            };
+            r.draw_text(
+                msg,
+                RectF::new(x0, y + 6.0, w, 22.0),
+                12.2,
+                400,
+                bili_text_muted(is_light),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            return y + 36.0;
+        }
+
+        let thumb_w = 136.0f32.min(w * 0.44);
+        let thumb_h = (thumb_w * 9.0 / 16.0).round();
+        let row_pitch = thumb_h + 12.0;
+
+        for rel in related_slice {
+            let row_r = RectF::new(x0, y, w, thumb_h);
+            if row_r.bottom() >= clip_r.y - 40.0 && row_r.y <= clip_r.bottom() + 40.0 {
+                let hov = allow_hov && row_r.contains(mx, my);
+                if hov {
+                    r.fill_rounded_rect(row_r.inset(-4.0, -4.0), 8.0, bili_pill_bg(is_light));
+                }
+                let thumb_r = RectF::new(x0, y, thumb_w, thumb_h);
+                r.fill_rounded_rect(thumb_r, 6.0, bili_pill_bg(is_light));
+                let mut drew = false;
+                if let Some(ref cov) = rel.cover_url {
+                    let trimmed = cov.trim();
+                    if !trimmed.is_empty() {
+                        self.request_artwork_sized(r, trimmed, false, 320);
+                        drew = r.draw_rounded_artwork(trimmed, false, thumb_r, 6.0, 1.0);
+                    }
+                }
+                if !drew {
+                    r.draw_icon(
+                        SfIcon::BiliTv,
+                        thumb_r.inset(thumb_w * 0.34, thumb_h * 0.3),
+                        bili_text_muted(is_light).with_alpha(0.45),
+                    );
+                }
+                if rel.duration_sec > 0.0 {
+                    let ds = format_bili_duration(rel.duration_sec);
+                    let dw = (r.measure_single_line_text_width(&ds, 10.2, 500) + 10.0).clamp(36.0, 62.0);
+                    let dr = RectF::new(thumb_r.right() - dw - 4.0, thumb_r.bottom() - 19.0, dw, 15.0);
+                    r.fill_rounded_rect(dr, 3.5, Color::rgba(0, 0, 0, 0.72));
+                    r.draw_mono_text(
+                        &ds,
+                        dr,
+                        10.2,
+                        500,
+                        Color::rgb(255, 255, 255),
+                        TextAlign::Center,
+                        true,
+                    );
+                }
+
+                let ix = thumb_r.right() + 10.0;
+                let iw = (row_r.right() - ix).max(60.0);
+                let title_h = (thumb_h - 36.0).max(28.0);
+                r.push_clip(RectF::new(ix, y, iw, title_h));
+                r.draw_text(
+                    &rel.title,
+                    RectF::new(ix, y, iw, title_h),
+                    12.8,
+                    500,
+                    if hov { bili_pink_text(is_light) } else { bili_text_primary(is_light) },
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                r.pop_clip();
+
+                r.draw_text(
+                    &format!("UP  {}", rel.author),
+                    RectF::new(ix, thumb_r.bottom() - 34.0, iw, 16.0),
+                    11.2,
+                    400,
+                    bili_text_muted(is_light),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                let stats_s = format!(
+                    "播放 {}  ·  弹幕 {}",
+                    format_bili_count(rel.play_count),
+                    format_bili_count(rel.danmaku_count)
+                );
+                r.draw_text(
+                    &stats_s,
+                    RectF::new(ix, thumb_r.bottom() - 17.0, iw, 15.0),
+                    10.8,
+                    400,
+                    bili_text_muted(is_light),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+
+                if let Some(cr) = intersect_rect(row_r, clip_r) {
+                    self.hit_regions.push(HitRegion {
+                        rect: cr,
+                        action: UiAction::PlayBiliVideo {
+                            track: rel.track_input.clone(),
+                            open_stage: true,
+                        },
+                    });
+                }
+            }
+            y += row_pitch;
+        }
+
+        y
     }
 
     fn draw_bili_video_state_center(
@@ -534,55 +3591,37 @@ impl AppUi {
         let cx = fit_rect.center_x();
         let cy = fit_rect.center_y();
         match status {
-            BiliVideoStatus::Resolving | BiliVideoStatus::Idle => {
-                r.draw_loading_spinner(cx, cy - 26.0, 14.0, self.spinner_phase, Color::rgb(251, 114, 153));
-                r.draw_text(
-                    "正在解析 B 站 H.264 视频流与弹幕…",
-                    RectF::new(fit_rect.x + 24.0, cy + 4.0, fit_rect.w - 48.0, 26.0),
-                    15.0,
-                    600,
-                    Color::rgb(245, 245, 247),
-                    TextAlign::Center,
-                    true,
-                    false,
-                );
-                r.draw_text(
-                    "音频将继续不间断播放",
-                    RectF::new(fit_rect.x + 24.0, cy + 32.0, fit_rect.w - 48.0, 20.0),
-                    12.8,
-                    400,
-                    Color::rgba(235, 235, 245, 0.65),
-                    TextAlign::Center,
-                    true,
-                    false,
-                );
-            }
-            BiliVideoStatus::Buffering { progress, label } => {
-                r.draw_loading_spinner(cx, cy - 34.0, 14.0, self.spinner_phase, Color::rgb(251, 114, 153));
-                r.draw_text(
-                    label,
-                    RectF::new(fit_rect.x + 24.0, cy - 4.0, fit_rect.w - 48.0, 26.0),
-                    15.0,
-                    600,
-                    Color::rgb(245, 245, 247),
-                    TextAlign::Center,
-                    true,
-                    false,
-                );
-                let bar_w = 240.0f32.min(fit_rect.w - 80.0).max(120.0);
-                let bar = RectF::new(cx - bar_w * 0.5, cy + 32.0, bar_w, 5.0);
-                r.fill_rounded_rect(bar, 2.5, Color::rgba(255, 255, 255, 0.16));
-                if let Some(p) = progress {
-                    let fw = (bar.w * p.clamp(0.04, 1.0)).max(6.0);
-                    r.fill_rounded_rect(
-                        RectF::new(bar.x, bar.y, fw, bar.h),
-                        2.5,
-                        Color::rgb(251, 114, 153),
-                    );
+            BiliVideoStatus::Resolving | BiliVideoStatus::Idle | BiliVideoStatus::Buffering { .. } => {
+                let reduce_motion = self.settings.reduce_motion;
+                let dot_cy = cy - 12.0;
+                let dot_gap = 14.0f32;
+                let dot_r = 3.8f32;
+                for i in 0..3 {
+                    let phase = self.spinner_phase * 4.4 - (i as f32) * 0.95;
+                    let wave = if reduce_motion { 0.0 } else { phase.sin() };
+                    let dy = -wave.max(0.0) * 6.5;
+                    let alpha = if reduce_motion {
+                        0.72
+                    } else {
+                        (0.45 + 0.55 * (wave * 0.5 + 0.5)).clamp(0.35, 1.0)
+                    };
+                    let dx = cx + (i as f32 - 1.0) * dot_gap;
+                    r.fill_circle(dx, dot_cy + dy, dot_r, Color::rgba(245, 246, 250, alpha));
                 }
+                r.draw_text(
+                    "正在缓冲",
+                    RectF::new(fit_rect.x + 24.0, cy + 6.0, fit_rect.w - 48.0, 24.0),
+                    14.0,
+                    500,
+                    Color::rgba(245, 246, 250, 0.90),
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
             }
             BiliVideoStatus::Unavailable(msg) => {
-                let card = RectF::new(cx - 210.0, cy - 78.0, 420.0, 156.0);
+                let card_w = 420.0f32.min((fit_rect.w - 32.0).max(260.0));
+                let card = RectF::new(cx - card_w * 0.5, cy - 78.0, card_w, 156.0);
                 r.draw_liquid_glass_ex(
                     card,
                     16.0,
@@ -616,7 +3655,7 @@ impl AppUi {
                 );
                 let retry_r = RectF::new(cx - 102.0, card.bottom() - 46.0, 94.0, 32.0);
                 let back_r = RectF::new(cx + 8.0, card.bottom() - 46.0, 94.0, 32.0);
-                r.fill_rounded_rect(retry_r, 16.0, Color::rgb(251, 114, 153));
+                r.fill_rounded_rect(retry_r, 16.0, BILI_PINK);
                 r.draw_text(
                     "重试加载",
                     retry_r,
@@ -710,51 +3749,15 @@ impl AppUi {
             action: UiAction::CloseBiliVideoStage,
         });
 
-        // Right-side quality badge + danmaku count badge + window controls
+        // Right-side quality badge + danmaku count badge
         let mut right_cursor = win_rect.right() - 20.0;
-        if !self.is_window_fullscreen {
-            let btn_sz = 30.0f32;
-            let gap = 6.0f32;
-            for (icon, action) in [
-                (SfIcon::WinClose, UiAction::WindowClose),
-                (
-                    if self.is_window_maximized {
-                        SfIcon::WinRestore
-                    } else {
-                        SfIcon::WinMaximize
-                    },
-                    UiAction::WindowToggleMaximize,
-                ),
-                (SfIcon::WinMinimize, UiAction::WindowMinimize),
-            ] {
-                let br = RectF::new(right_cursor - btn_sz, win_rect.y + 17.0, btn_sz, btn_sz);
-                let hov = br.contains(mx, my);
-                if hov {
-                    r.fill_circle(
-                        br.center_x(),
-                        br.center_y(),
-                        btn_sz * 0.5,
-                        if matches!(action, UiAction::WindowClose) {
-                            Color::rgba(232, 17, 35, 0.86)
-                        } else {
-                            Color::rgba(255, 255, 255, 0.16)
-                        },
-                    );
-                }
-                r.draw_icon(icon, br.inset(9.0, 9.0), Color::rgb(245, 245, 247));
-                self.hit_regions.push(HitRegion { rect: br, action });
-                right_cursor = br.x - gap;
-            }
-            right_cursor -= 8.0;
-        }
-
-        // Danmaku count chip
         let dm_txt = if self.bili_video_stage.danmaku_loading {
             "弹幕加载中…".to_string()
         } else {
             self.bili_video_stage.format_danmaku_count()
         };
-        let dm_w = (r.measure_single_line_text_width(&dm_txt, 11.8, 600) + 20.0).clamp(76.0, 130.0);
+        let dm_w =
+            (r.measure_single_line_text_width(&dm_txt, 11.8, 600) + 20.0).clamp(76.0, 130.0);
         let dm_r = RectF::new(right_cursor - dm_w, win_rect.y + 19.0, dm_w, 26.0);
         r.fill_rounded_rect(dm_r, 13.0, Color::rgba(255, 255, 255, 0.10));
         r.stroke_rounded_rect(dm_r, 13.0, Color::rgba(255, 255, 255, 0.16), 0.8);
@@ -770,37 +3773,58 @@ impl AppUi {
         );
         right_cursor = dm_r.x - 8.0;
 
-        // Resolution / codec pill
-        if let BiliVideoStatus::Playing { height, codecs, .. } = status {
+        if let BiliVideoStatus::Playing {
+            height,
+            codec,
+            backend,
+            fallback_note,
+            ..
+        } = status
+        {
             if *height > 0 {
-                let codec_tag = if codecs.to_ascii_lowercase().starts_with("avc") {
-                    "H.264"
-                } else if !codecs.is_empty() {
-                    codecs.split('.').next().unwrap_or("DASH")
-                } else {
-                    "DASH"
-                };
-                let q_txt = format!("{height}P · {codec_tag}");
+                let q_txt = format!("{height}P · {} · {}", codec.short_label(), backend.badge_label());
                 let q_w =
-                    (r.measure_single_line_text_width(&q_txt, 11.6, 600) + 20.0).clamp(74.0, 128.0);
+                    (r.measure_single_line_text_width(&q_txt, 11.4, 600) + 20.0).clamp(96.0, 210.0);
                 let q_r = RectF::new(right_cursor - q_w, win_rect.y + 19.0, q_w, 26.0);
-                r.fill_rounded_rect(q_r, 13.0, Color::rgba(251, 114, 153, 0.24));
-                r.stroke_rounded_rect(q_r, 13.0, Color::rgba(251, 114, 153, 0.52), 0.8);
+                let pill_col = if backend.is_hardware() {
+                    BILI_BLUE
+                } else {
+                    BILI_PINK
+                };
+                r.fill_rounded_rect(q_r, 13.0, pill_col.with_alpha(0.24));
+                r.stroke_rounded_rect(q_r, 13.0, pill_col.with_alpha(0.54), 0.8);
                 r.draw_text(
                     &q_txt,
                     q_r,
-                    11.6,
+                    11.4,
                     600,
-                    Color::rgb(255, 224, 234),
+                    Color::rgb(245, 248, 255),
                     TextAlign::Center,
                     true,
                     false,
                 );
-                right_cursor = q_r.x - 10.0;
+                right_cursor = q_r.x - 8.0;
+                if let Some(note) = fallback_note {
+                    let nw = (r.measure_single_line_text_width(note, 10.8, 500) + 16.0)
+                        .clamp(70.0, 220.0);
+                    let nr = RectF::new(right_cursor - nw, win_rect.y + 19.0, nw, 26.0);
+                    r.fill_rounded_rect(nr, 13.0, Color::rgba(255, 196, 88, 0.18));
+                    r.stroke_rounded_rect(nr, 13.0, Color::rgba(255, 196, 88, 0.45), 0.8);
+                    r.draw_text(
+                        note,
+                        nr,
+                        10.8,
+                        500,
+                        Color::rgb(255, 228, 168),
+                        TextAlign::Center,
+                        true,
+                        false,
+                    );
+                    right_cursor = nr.x - 8.0;
+                }
             }
         }
 
-        // Track title + UP artist metadata
         let meta_x = back_r.right() + 14.0;
         let meta_w = (right_cursor - meta_x - 10.0).max(120.0);
         r.draw_text(
@@ -843,244 +3867,248 @@ impl AppUi {
         is_playing: bool,
         mx: f32,
         my: f32,
-        mouse_down: bool,
-        glass_off: bool,
+        _mouse_down: bool,
+        _glass_off: bool,
     ) {
-        let hud_w = (win_rect.w - 48.0).clamp(540.0, 960.0);
-        let hud_h = 76.0f32;
-        let hud = RectF::new(
-            win_rect.center_x() - hud_w * 0.5,
-            win_rect.bottom() - hud_h - 18.0,
-            hud_w,
-            hud_h,
-        );
-        let pushed = hud_a < 0.995 && r.push_opacity_layer(hud.inset(-12.0, -12.0), hud_a);
+        let bar_h = 56.0f32;
+        let bar_r = RectF::new(win_rect.x, win_rect.bottom() - bar_h, win_rect.w, bar_h);
+        let pushed = hud_a < 0.995
+            && r.push_opacity_layer(
+                RectF::new(bar_r.x, bar_r.y - 28.0, bar_r.w, bar_r.h + 28.0),
+                hud_a,
+            );
 
-        r.draw_liquid_glass_ex(
-            hud,
-            22.0,
-            24.0,
-            Color::rgba(18, 20, 28, 0.72),
-            Color::rgba(255, 255, 255, 0.18),
-            1.0,
-            0.55,
+        // Edge-to-edge translucent gradient scrim matching the windowed embedded control bar
+        r.fill_linear_gradient_rect(
+            RectF::new(bar_r.x, bar_r.y - 28.0, bar_r.w, bar_r.h + 28.0),
             0.0,
-            glass_off,
+            bar_r.x,
+            bar_r.y - 28.0,
+            bar_r.x,
+            bar_r.bottom(),
+            Color::rgba(8, 10, 14, 0.0),
+            Color::rgba(8, 10, 14, 0.90 * hud_a),
         );
         self.hit_regions.push(HitRegion {
-            rect: hud,
+            rect: bar_r,
             action: UiAction::SwallowClick,
         });
 
-        // Row 1: Scrubbable seek progress bar + mono timecode
-        let pos_txt = format_mmss_video(self.smtc.position_sec);
-        let dur_txt = format_mmss_video(self.smtc.duration_sec);
-        let time_y = hud.y + 10.0;
-        r.draw_mono_text(
-            &pos_txt,
-            RectF::new(hud.x + 18.0, time_y, 52.0, 16.0),
-            11.5,
-            500,
-            Color::rgba(245, 245, 247, 0.85),
-            TextAlign::Left,
-            true,
-        );
-        r.draw_mono_text(
-            &dur_txt,
-            RectF::new(hud.right() - 70.0, time_y, 52.0, 16.0),
-            11.5,
-            500,
-            Color::rgba(235, 235, 245, 0.62),
-            TextAlign::Right,
-            true,
-        );
-        let pb = RectF::new(hud.x + 76.0, time_y + 6.0, (hud.w - 152.0).max(120.0), 4.5);
-        r.fill_rounded_rect(pb, 2.25, Color::rgba(255, 255, 255, 0.18));
+        // Full-width sleek seek bar along the top edge
+        let pb = RectF::new(bar_r.x + 18.0, bar_r.y + 6.0, (bar_r.w - 36.0).max(80.0), 4.0);
+        r.fill_rounded_rect(pb, 2.0, Color::rgba(255, 255, 255, 0.24));
         if self.smtc.duration_sec > 0.5 {
             let frac = (self.smtc.position_sec / self.smtc.duration_sec).clamp(0.0, 1.0) as f32;
             let fill_w = (pb.w * frac).max(0.0);
             if fill_w > 0.5 {
-                r.fill_rounded_rect(
-                    RectF::new(pb.x, pb.y, fill_w, pb.h),
-                    2.25,
-                    Color::rgb(251, 114, 153),
-                );
+                r.fill_rounded_rect(RectF::new(pb.x, pb.y, fill_w, pb.h), 2.0, BILI_PINK);
             }
-            let knob_x = pb.x + fill_w;
-            r.fill_circle(knob_x, pb.center_y(), 5.5, Color::rgb(255, 255, 255));
+            r.fill_circle(pb.x + fill_w, pb.center_y(), 5.0, Color::rgb(255, 255, 255));
             self.hit_regions.push(HitRegion {
                 rect: RectF::new(pb.x, pb.y - 8.0, pb.w, 20.0),
                 action: UiAction::ScrubMiniPlayerSeek(pb),
             });
         }
 
-        // Row 2: Left Transport (Prev / Play-Pause / Next) & Right Action Pills (弹幕 / 评论 / 歌词 / 全屏)
-        let row_cy = hud.y + 50.0;
-        let prev_r = RectF::new(hud.x + 18.0, row_cy - 16.0, 32.0, 32.0);
-        let play_r = RectF::new(prev_r.right() + 8.0, row_cy - 18.0, 36.0, 36.0);
-        let next_r = RectF::new(play_r.right() + 8.0, row_cy - 16.0, 32.0, 32.0);
-
-        for (br, icon, action, primary) in [
-            (prev_r, SfIcon::Prev, UiAction::PrevTrack, false),
+        let cy = bar_r.y + 34.0;
+        let prev_r = RectF::new(bar_r.x + 18.0, cy - 14.0, 28.0, 28.0);
+        let play_r = RectF::new(prev_r.right() + 6.0, cy - 16.0, 32.0, 32.0);
+        let next_r = RectF::new(play_r.right() + 6.0, cy - 14.0, 28.0, 28.0);
+        for (br, icon, act) in [
+            (prev_r, SfIcon::Prev, UiAction::PrevTrack),
             (
                 play_r,
                 if is_playing { SfIcon::Pause } else { SfIcon::Play },
                 UiAction::TogglePlayPause,
-                true,
             ),
-            (next_r, SfIcon::Next, UiAction::NextTrack, false),
+            (next_r, SfIcon::Next, UiAction::NextTrack),
         ] {
-            let hov = br.contains(mx, my);
-            if primary {
-                r.fill_circle(
-                    br.center_x(),
-                    br.center_y(),
-                    br.w * 0.5,
-                    if hov {
-                        Color::rgb(255, 255, 255)
-                    } else {
-                        Color::rgba(255, 255, 255, 0.92)
-                    },
-                );
-                r.draw_icon(icon, br.inset(9.5, 9.5), Color::rgb(14, 16, 22));
-            } else {
-                if hov {
-                    r.fill_circle(
-                        br.center_x(),
-                        br.center_y(),
-                        br.w * 0.5,
-                        Color::rgba(255, 255, 255, 0.14),
-                    );
-                }
-                r.draw_icon(icon, br.inset(7.5, 7.5), Color::rgb(245, 245, 247));
+            if br.contains(mx, my) {
+                r.fill_circle(br.center_x(), br.center_y(), br.w * 0.5, Color::rgba(255, 255, 255, 0.16));
             }
-            self.hit_regions.push(HitRegion { rect: br, action });
+            r.draw_icon(icon, br.inset(6.5, 6.5), Color::rgb(245, 246, 250));
+            self.hit_regions.push(HitRegion { rect: br, action: act });
         }
 
-        // Right cluster (laid out right-to-left)
-        let mut rx = hud.right() - 18.0;
+        let time_s = format!(
+            "{} / {}",
+            format_mmss_video(self.smtc.position_sec),
+            format_mmss_video(self.smtc.duration_sec)
+        );
+        r.draw_mono_text(
+            &time_s,
+            RectF::new(next_r.right() + 12.0, cy - 8.0, 108.0, 16.0),
+            12.0,
+            500,
+            Color::rgba(240, 242, 248, 0.90),
+            TextAlign::Left,
+            true,
+        );
+        let left_end_x = next_r.right() + 126.0;
 
-        // 1. Fullscreen icon button
-        let fs_r = RectF::new(rx - 32.0, row_cy - 16.0, 32.0, 32.0);
-        let fs_hov = fs_r.contains(mx, my);
-        r.draw_liquid_glass_button(
-            fs_r,
-            16.0,
-            GlassBtnVariant::Regular,
-            fs_hov,
-            mouse_down && fs_hov,
-            self.mouse_pos,
-            glass_off,
-        );
-        r.draw_icon(
-            if self.is_window_fullscreen {
-                SfIcon::FullscreenExit
-            } else {
-                SfIcon::FullscreenEnter
-            },
-            fs_r.inset(7.5, 7.5),
-            Color::rgb(245, 245, 247),
-        );
+        // Right cluster (flat translucent pills & circular icon hovers matching windowed bar)
+        let mut rx = bar_r.right() - 18.0;
+
+        let fs_r = RectF::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
+        if fs_r.contains(mx, my) {
+            r.fill_circle(fs_r.center_x(), fs_r.center_y(), 14.0, Color::rgba(255, 255, 255, 0.16));
+        }
+        r.draw_icon(SfIcon::FullscreenExit, fs_r.inset(6.5, 6.5), Color::rgb(245, 246, 250));
         self.hit_regions.push(HitRegion {
             rect: fs_r,
             action: UiAction::ToggleFullscreen,
         });
-        rx = fs_r.x - 10.0;
+        rx = fs_r.x - 6.0;
 
-        // 2. 歌词 switch pill
-        let lyr_r = RectF::new(rx - 72.0, row_cy - 16.0, 72.0, 32.0);
-        let lyr_hov = lyr_r.contains(mx, my);
-        r.draw_liquid_glass_button(
-            lyr_r,
-            16.0,
-            GlassBtnVariant::Regular,
-            lyr_hov,
-            mouse_down && lyr_hov,
-            self.mouse_pos,
-            glass_off,
-        );
-        r.draw_icon(
-            SfIcon::LyricsBubble,
-            RectF::new(lyr_r.x + 11.0, lyr_r.center_y() - 7.0, 14.0, 14.0),
-            Color::rgb(245, 245, 247),
-        );
-        r.draw_text(
-            "歌词",
-            RectF::new(lyr_r.x + 28.0, lyr_r.y, lyr_r.w - 34.0, lyr_r.h),
-            12.8,
-            600,
-            Color::rgb(245, 245, 247),
-            TextAlign::Center,
-            true,
-            false,
-        );
+        let cfg_r = RectF::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
+        let cfg_open = self.bili_video_stage.active_popover == Some(BiliVideoPopover::PlayerSettings);
+        if cfg_open {
+            self.bili_video_stage.popover_anchor = cfg_r;
+        }
+        if cfg_open || cfg_r.contains(mx, my) {
+            r.fill_circle(
+                cfg_r.center_x(),
+                cfg_r.center_y(),
+                14.0,
+                if cfg_open {
+                    BILI_BLUE.with_alpha(0.36)
+                } else {
+                    Color::rgba(255, 255, 255, 0.16)
+                },
+            );
+        }
+        r.draw_icon(SfIcon::Gear, cfg_r.inset(6.5, 6.5), Color::rgb(245, 246, 250));
         self.hit_regions.push(HitRegion {
-            rect: lyr_r,
-            action: UiAction::SwitchBiliVideoToLyrics,
+            rect: cfg_r,
+            action: UiAction::ToggleBiliVideoPopover(BiliVideoPopover::PlayerSettings),
         });
-        rx = lyr_r.x - 10.0;
+        rx = cfg_r.x - 8.0;
 
-        // 3. 评论 button (opens Comments Modal on BILI!)
-        let cmt_r = RectF::new(rx - 76.0, row_cy - 16.0, 76.0, 32.0);
-        let cmt_hov = cmt_r.contains(mx, my);
-        r.draw_liquid_glass_button(
-            cmt_r,
-            16.0,
-            if self.comments_modal.open {
-                GlassBtnVariant::Tinted(Color::rgb(251, 114, 153))
+        let cur_h = if self.settings.bili_video_max_height == 0 {
+            1080
+        } else {
+            self.settings.bili_video_max_height
+        };
+        let qual_lbl = if cur_h >= 2160 {
+            "4K ▾".to_string()
+        } else {
+            format!("{cur_h}P ▾")
+        };
+        let qual_w =
+            (r.measure_single_line_text_width(&qual_lbl, 11.4, 600) + 18.0).clamp(58.0, 82.0);
+        let qual_r = RectF::new(rx - qual_w, cy - 13.0, qual_w, 26.0);
+        let qual_open = self.bili_video_stage.active_popover == Some(BiliVideoPopover::Quality);
+        if qual_open {
+            self.bili_video_stage.popover_anchor = qual_r;
+        }
+        r.fill_rounded_rect(
+            qual_r,
+            13.0,
+            if qual_open {
+                BILI_PINK.with_alpha(0.38)
             } else {
-                GlassBtnVariant::Regular
+                Color::rgba(255, 255, 255, if qual_r.contains(mx, my) { 0.22 } else { 0.12 })
             },
-            cmt_hov,
-            mouse_down && cmt_hov,
-            self.mouse_pos,
-            glass_off,
-        );
-        r.draw_icon(
-            SfIcon::Comment,
-            RectF::new(cmt_r.x + 12.0, cmt_r.center_y() - 7.0, 14.0, 14.0),
-            Color::rgb(255, 255, 255),
         );
         r.draw_text(
-            "评论",
-            RectF::new(cmt_r.x + 29.0, cmt_r.y, cmt_r.w - 36.0, cmt_r.h),
-            12.8,
+            &qual_lbl,
+            qual_r,
+            11.4,
             600,
-            Color::rgb(255, 255, 255),
+            Color::rgb(245, 246, 250),
             TextAlign::Center,
             true,
             false,
         );
         self.hit_regions.push(HitRegion {
-            rect: cmt_r,
-            action: UiAction::OpenCommentsModal,
+            rect: qual_r,
+            action: UiAction::ToggleBiliVideoPopover(BiliVideoPopover::Quality),
         });
-        rx = cmt_r.x - 10.0;
+        rx = qual_r.x - 8.0;
 
-        // 4. 弹幕 toggle pill
+        let cur_pref = self.settings.bili_video_codec_pref;
+        let codec_lbl = format!("编码 {} ▾", cur_pref.label());
+        let codec_w =
+            (r.measure_single_line_text_width(&codec_lbl, 11.4, 600) + 18.0).clamp(74.0, 110.0);
+        let codec_r = RectF::new(rx - codec_w, cy - 13.0, codec_w, 26.0);
+        let codec_open = self.bili_video_stage.active_popover == Some(BiliVideoPopover::Codec);
+        if codec_open {
+            self.bili_video_stage.popover_anchor = codec_r;
+        }
+        r.fill_rounded_rect(
+            codec_r,
+            13.0,
+            if codec_open || cur_pref != bilibili_api::BiliVideoCodecPref::Auto {
+                BILI_BLUE.with_alpha(if codec_open { 0.48 } else { 0.30 })
+            } else {
+                Color::rgba(255, 255, 255, if codec_r.contains(mx, my) { 0.22 } else { 0.12 })
+            },
+        );
+        r.draw_text(
+            &codec_lbl,
+            codec_r,
+            11.4,
+            600,
+            Color::rgb(245, 246, 250),
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: codec_r,
+            action: UiAction::ToggleBiliVideoPopover(BiliVideoPopover::Codec),
+        });
+        rx = codec_r.x - 8.0;
+
+        let dm_cfg_r = RectF::new(rx - 54.0, cy - 13.0, 54.0, 26.0);
+        let dm_cfg_open =
+            self.bili_video_stage.active_popover == Some(BiliVideoPopover::DanmakuSettings);
+        if dm_cfg_open {
+            self.bili_video_stage.popover_anchor = dm_cfg_r;
+        }
+        r.fill_rounded_rect(
+            dm_cfg_r,
+            13.0,
+            if dm_cfg_open {
+                BILI_PINK.with_alpha(0.38)
+            } else {
+                Color::rgba(255, 255, 255, if dm_cfg_r.contains(mx, my) { 0.22 } else { 0.12 })
+            },
+        );
+        r.draw_text(
+            "弹幕▾",
+            dm_cfg_r,
+            11.2,
+            600,
+            Color::rgb(245, 246, 250),
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: dm_cfg_r,
+            action: UiAction::ToggleBiliVideoPopover(BiliVideoPopover::DanmakuSettings),
+        });
+        rx = dm_cfg_r.x - 6.0;
+
         let dm_on = self.bili_video_stage.danmaku_enabled;
         let dm_lbl = if dm_on { "弹幕 开" } else { "弹幕 关" };
-        let dm_r = RectF::new(rx - 86.0, row_cy - 16.0, 86.0, 32.0);
-        let dm_hov = dm_r.contains(mx, my);
-        r.draw_liquid_glass_button(
+        let dm_r = RectF::new(rx - 66.0, cy - 13.0, 66.0, 26.0);
+        r.fill_rounded_rect(
             dm_r,
-            16.0,
+            13.0,
             if dm_on {
-                GlassBtnVariant::Tinted(Color::rgb(251, 114, 153))
+                BILI_PINK.with_alpha(if dm_r.contains(mx, my) { 0.42 } else { 0.28 })
             } else {
-                GlassBtnVariant::Regular
+                Color::rgba(255, 255, 255, if dm_r.contains(mx, my) { 0.22 } else { 0.12 })
             },
-            dm_hov,
-            mouse_down && dm_hov,
-            self.mouse_pos,
-            glass_off,
         );
         r.draw_text(
             dm_lbl,
             dm_r,
-            12.8,
+            11.4,
             600,
-            Color::rgb(255, 255, 255),
+            Color::rgb(245, 246, 250),
             TextAlign::Center,
             true,
             false,
@@ -1089,31 +4117,267 @@ impl AppUi {
             rect: dm_r,
             action: UiAction::ToggleBiliDanmaku,
         });
+        rx = dm_r.x - 8.0;
+
+        // Volume speaker + slider knob directly beside the danmaku group
+        let vol_slider_w = if rx - left_end_x >= 320.0 { 74.0 } else if rx - left_end_x >= 180.0 { 52.0 } else { 0.0 };
+        let total_vol_w = 26.0 + if vol_slider_w > 0.0 { 4.0 + vol_slider_w } else { 0.0 };
+        if rx - total_vol_w > left_end_x + 8.0 {
+            self.draw_bili_volume_control(r, rx - total_vol_w, cy, vol_slider_w, mx, my);
+            rx -= total_vol_w + 10.0;
+        }
+
+        // Optional compact utility pills when horizontal room permits
+        if rx - 58.0 > left_end_x + 12.0 {
+            let lyr_r = RectF::new(rx - 58.0, cy - 13.0, 58.0, 26.0);
+            r.fill_rounded_rect(
+                lyr_r,
+                13.0,
+                Color::rgba(255, 255, 255, if lyr_r.contains(mx, my) { 0.22 } else { 0.12 }),
+            );
+            r.draw_text(
+                "纯音频",
+                lyr_r,
+                11.2,
+                600,
+                Color::rgb(245, 246, 250),
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: lyr_r,
+                action: UiAction::SwitchBiliVideoToLyrics,
+            });
+            rx = lyr_r.x - 6.0;
+        }
+        if rx - 52.0 > left_end_x + 12.0 {
+            let cmt_r = RectF::new(rx - 52.0, cy - 13.0, 52.0, 26.0);
+            r.fill_rounded_rect(
+                cmt_r,
+                13.0,
+                if self.comments_modal.open {
+                    BILI_PINK.with_alpha(0.36)
+                } else {
+                    Color::rgba(255, 255, 255, if cmt_r.contains(mx, my) { 0.22 } else { 0.12 })
+                },
+            );
+            r.draw_text(
+                "评论",
+                cmt_r,
+                11.2,
+                600,
+                Color::rgb(245, 246, 250),
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: cmt_r,
+                action: UiAction::OpenCommentsModal,
+            });
+            rx = cmt_r.x - 6.0;
+        }
+        if rx - 52.0 > left_end_x + 12.0 {
+            let fav_on = self.bili_video_stage.is_favored;
+            let fav_r = RectF::new(rx - 52.0, cy - 13.0, 52.0, 26.0);
+            r.fill_rounded_rect(
+                fav_r,
+                13.0,
+                if fav_on {
+                    BILI_PINK.with_alpha(if fav_r.contains(mx, my) { 0.42 } else { 0.28 })
+                } else {
+                    Color::rgba(255, 255, 255, if fav_r.contains(mx, my) { 0.22 } else { 0.12 })
+                },
+            );
+            r.draw_text(
+                if fav_on { "已藏" } else { "收藏" },
+                fav_r,
+                11.2,
+                600,
+                Color::rgb(245, 246, 250),
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: fav_r,
+                action: UiAction::ToggleBiliVideoFavorite,
+            });
+        }
 
         if pushed {
             r.pop_layer();
         }
     }
+
+    fn draw_bili_video_stats_overlay(
+        &mut self,
+        r: &mut D2DRenderer,
+        fit_rect: RectF,
+        top_offset: f32,
+        stats: &BiliVideoStats,
+    ) {
+        let box_w = 342.0f32.min((fit_rect.w - 28.0).max(220.0));
+        let rows: [(&str, String); 8] = [
+            (
+                "Video ID",
+                format!(
+                    "{} / cid {}",
+                    if stats.bvid.is_empty() { "-" } else { &stats.bvid },
+                    stats.cid
+                ),
+            ),
+            (
+                "Resolution",
+                format!(
+                    "{}×{} (上限 {}P)",
+                    stats.width,
+                    stats.height,
+                    stats.target_max_height.max(360)
+                ),
+            ),
+            (
+                "Video Codec",
+                format!(
+                    "{} ({})",
+                    if stats.codecs.is_empty() { "-" } else { &stats.codecs },
+                    stats.codec.short_label()
+                ),
+            ),
+            (
+                "Decode",
+                format!(
+                    "{} · {}",
+                    stats.backend.badge_label(),
+                    stats.fallback_note.as_deref().unwrap_or("正常")
+                ),
+            ),
+            (
+                "Bitrate / FPS",
+                format!(
+                    "{} kbps / {}",
+                    stats.bandwidth_bps / 1000,
+                    if stats.stream_fps.is_empty() { "-" } else { &stats.stream_fps }
+                ),
+            ),
+            ("A/V Sync", format!("{:+} ms", stats.av_sync_ms)),
+            (
+                "Frames",
+                format!("{} decoded / {} dropped", stats.decoded_frames, stats.dropped_frames),
+            ),
+            (
+                "Stream Cache",
+                format!(
+                    "{} blk ({}) · {}",
+                    stats.proxy_blocks_fetched,
+                    stats
+                        .proxy_total_bytes
+                        .map(|b| format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)))
+                        .unwrap_or_else(|| "streaming".to_string()),
+                    if stats.cdn_host.is_empty() { "-" } else { &stats.cdn_host }
+                ),
+            ),
+        ];
+        let box_h = 34.0 + rows.len() as f32 * 18.0 + 10.0;
+        let bx = fit_rect.x + 14.0;
+        let by = (fit_rect.y + top_offset).min((fit_rect.bottom() - box_h - 14.0).max(fit_rect.y + 8.0));
+        let card = RectF::new(bx, by, box_w, box_h);
+        r.fill_rounded_rect(card, 8.0, Color::rgba(10, 12, 18, 0.94));
+        r.stroke_rounded_rect(card, 8.0, Color::rgba(255, 255, 255, 0.18), 0.9);
+        self.hit_regions.push(HitRegion {
+            rect: card,
+            action: UiAction::SwallowClick,
+        });
+        r.draw_text(
+            "视频统计信息",
+            RectF::new(card.x + 12.0, card.y + 7.0, card.w - 44.0, 20.0),
+            11.4,
+            700,
+            Color::rgb(245, 246, 250),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        let close_r = RectF::new(card.right() - 28.0, card.y + 6.0, 22.0, 22.0);
+        r.draw_text(
+            "×",
+            close_r,
+            13.5,
+            600,
+            Color::rgba(235, 235, 245, 0.78),
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: close_r,
+            action: UiAction::ToggleBiliVideoStats,
+        });
+        let mut ry = card.y + 30.0;
+        for (k, v) in rows {
+            r.draw_mono_text(
+                k,
+                RectF::new(card.x + 12.0, ry, 92.0, 16.0),
+                10.2,
+                500,
+                Color::rgba(200, 205, 220, 0.65),
+                TextAlign::Left,
+                true,
+            );
+            r.draw_mono_text(
+                &v,
+                RectF::new(card.x + 106.0, ry, card.w - 118.0, 16.0),
+                10.2,
+                500,
+                Color::rgb(245, 246, 250),
+                TextAlign::Left,
+                true,
+            );
+            ry += 18.0;
+        }
+    }
+}
+
+fn draw_bili_column_scrollbar(
+    r: &mut D2DRenderer,
+    rect: RectF,
+    scroll_y: f32,
+    max_scroll_y: f32,
+    content_h: f32,
+    visible: bool,
+) {
+    if !visible || max_scroll_y <= 1.0 || content_h <= rect.h + 1.0 {
+        return;
+    }
+    let track_h = (rect.h - 12.0).max(24.0);
+    let thumb_h = ((rect.h / content_h) * track_h).clamp(28.0, track_h);
+    let frac = (scroll_y / max_scroll_y).clamp(0.0, 1.0);
+    let thumb_y = rect.y + 6.0 + (track_h - thumb_h) * frac;
+    let thumb_r = RectF::new(rect.right() - 4.0, thumb_y, 3.0, thumb_h);
+    r.fill_rounded_rect(thumb_r, 1.5, Color::rgba(255, 255, 255, 0.24));
 }
 
 /// Renders all scheduled danmaku entries onto Direct2D with a crisp 4-way dark outline for
-/// legibility over both bright and dark video scenes.
+/// legibility over both bright and dark video scenes (honoring mode-7 `outline == false`).
 fn draw_placed_danmaku_list(r: &mut D2DRenderer, placed: &[PlacedDanmaku]) {
     for dm in placed {
         let base_rect = RectF::new(dm.x, dm.y, dm.width + 8.0, dm.height);
-        let stroke_col = Color::rgba(0, 0, 0, (0.86 * dm.opacity).clamp(0.0, 1.0));
         let fill_col = color_from_rgb24(dm.color_rgb, dm.opacity);
-        for (ox, oy) in [(-1.2f32, 0.0f32), (1.2, 0.0), (0.0, -1.2), (0.0, 1.2)] {
-            r.draw_text(
-                &dm.text,
-                RectF::new(base_rect.x + ox, base_rect.y + oy, base_rect.w, base_rect.h),
-                dm.font_size,
-                700,
-                stroke_col,
-                TextAlign::Left,
-                true,
-                false,
-            );
+        if dm.outline {
+            let stroke_col = Color::rgba(0, 0, 0, (0.86 * dm.opacity).clamp(0.0, 1.0));
+            for (ox, oy) in [(-1.2f32, 0.0f32), (1.2, 0.0), (0.0, -1.2), (0.0, 1.2)] {
+                r.draw_text(
+                    &dm.text,
+                    RectF::new(base_rect.x + ox, base_rect.y + oy, base_rect.w, base_rect.h),
+                    dm.font_size,
+                    700,
+                    stroke_col,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+            }
         }
         r.draw_text(
             &dm.text,

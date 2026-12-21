@@ -1,0 +1,3063 @@
+//! Native Direct2D Bilibili homepage & sidebar (`page_bili_home.rs`).
+//!
+//! Modeled directly on `bilibili.com` for both Dark and Light appearances (`Theme::is_light()`),
+//! strictly excluding ads, shopping, VIP/membership promos, and creator-upload entries.
+
+use super::sidebar::{SIDEBAR_FOOTER_H, SIDEBAR_FOOTER_MARGIN};
+use super::*;
+use crate::bilibili_api::BiliFeedVideoItem;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Bilibili signature sakura pink (`#FB7299`).
+pub const BILI_PINK: Color = Color::rgb(251, 114, 153);
+/// Bilibili signature sky blue (`#00AEEC`).
+pub const BILI_BLUE: Color = Color::rgb(0, 174, 236);
+/// Higher-contrast pink for text on light `#FFFFFF` / `#F7F9FC` surfaces.
+pub const BILI_PINK_TEXT_LIGHT: Color = Color::rgb(217, 56, 107);
+
+/// Labels strictly excluded from all Bilibili navigation, badges, and visible copy.
+pub const BILI_EXCLUDED_LABELS: &[&str] = &[
+    "广告",
+    "推广",
+    "会员购",
+    "创作中心",
+    "大会员",
+    "投稿",
+    "下载客户端",
+    "游戏中心",
+];
+
+const BILI_EXTRA_EXCLUDED_TOKENS: &[&str] = &["赞助", "漫展", "周边", "创作者", "B币"];
+const CAROUSEL_AUTO_ADVANCE: Duration = Duration::from_secs(6);
+
+#[inline]
+pub fn bili_surface(is_light: bool) -> Color {
+    if is_light {
+        Color::rgb(255, 255, 255)
+    } else {
+        Color::rgb(24, 25, 30)
+    }
+}
+
+#[inline]
+pub fn bili_pill_bg(is_light: bool) -> Color {
+    if is_light {
+        Color::rgb(241, 242, 243)
+    } else {
+        Color::rgb(34, 36, 42)
+    }
+}
+
+#[inline]
+pub fn bili_pill_hover(is_light: bool) -> Color {
+    if is_light {
+        Color::rgb(227, 229, 231)
+    } else {
+        Color::rgb(46, 49, 58)
+    }
+}
+
+#[inline]
+pub fn bili_border(is_light: bool) -> Color {
+    if is_light {
+        Color::rgba(15, 23, 42, 0.09)
+    } else {
+        Color::rgba(255, 255, 255, 0.09)
+    }
+}
+
+#[inline]
+pub fn bili_text_primary(is_light: bool) -> Color {
+    if is_light {
+        Color::rgb(24, 25, 28)
+    } else {
+        Color::rgb(242, 243, 245)
+    }
+}
+
+#[inline]
+pub fn bili_text_secondary(is_light: bool) -> Color {
+    if is_light {
+        Color::rgb(82, 87, 96)
+    } else {
+        Color::rgb(174, 178, 188)
+    }
+}
+
+#[inline]
+pub fn bili_text_muted(is_light: bool) -> Color {
+    if is_light {
+        Color::rgb(104, 110, 118)
+    } else {
+        Color::rgb(138, 143, 154)
+    }
+}
+
+#[inline]
+pub(in crate::app_ui) fn bili_pink_text(is_light: bool) -> Color {
+    if is_light {
+        BILI_PINK_TEXT_LIGHT
+    } else {
+        BILI_PINK
+    }
+}
+
+#[inline]
+pub(in crate::app_ui) fn bili_blue_text(is_light: bool) -> Color {
+    if is_light {
+        Color::rgb(0, 128, 184)
+    } else {
+        BILI_BLUE
+    }
+}
+
+/// Active feed view inside the Bilibili homepage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum BiliHomeTab {
+    #[default]
+    Recommend,
+    Popular,
+    Ranking(u32),
+    Partition {
+        rid: u32,
+        label: &'static str,
+    },
+}
+
+impl BiliHomeTab {
+    pub fn cache_key(self) -> String {
+        match self {
+            Self::Recommend => "recommend".to_string(),
+            Self::Popular => "popular".to_string(),
+            Self::Ranking(rid) => format!("ranking:{rid}"),
+            Self::Partition { rid, .. } => format!("partition:{rid}"),
+        }
+    }
+
+    pub fn heading(self) -> String {
+        match self {
+            Self::Recommend => "为你推荐".to_string(),
+            Self::Popular => "全站热门".to_string(),
+            Self::Ranking(0) => "全站排行榜".to_string(),
+            Self::Ranking(rid) => {
+                let name = BILI_RANKING_TABS
+                    .iter()
+                    .find_map(|&(lbl, id)| (id == rid).then_some(lbl))
+                    .unwrap_or("分区");
+                format!("{name}排行榜")
+            }
+            Self::Partition { label, .. } => format!("{label}分区"),
+        }
+    }
+}
+
+/// Partition entry in the 2-row homepage channel bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BiliChannelSpec {
+    pub label: &'static str,
+    pub rid: u32,
+}
+
+/// 18 clean Bilibili partitions matching `bilibili.com` (2 rows × 9 columns on wide viewports).
+pub const BILI_CHANNELS: &[BiliChannelSpec] = &[
+    BiliChannelSpec { label: "番剧", rid: 13 },
+    BiliChannelSpec { label: "国创", rid: 167 },
+    BiliChannelSpec { label: "动画", rid: 1 },
+    BiliChannelSpec { label: "音乐", rid: 3 },
+    BiliChannelSpec { label: "舞蹈", rid: 129 },
+    BiliChannelSpec { label: "游戏", rid: 4 },
+    BiliChannelSpec { label: "知识", rid: 36 },
+    BiliChannelSpec { label: "科技", rid: 188 },
+    BiliChannelSpec { label: "运动", rid: 234 },
+    BiliChannelSpec { label: "汽车", rid: 223 },
+    BiliChannelSpec { label: "生活", rid: 160 },
+    BiliChannelSpec { label: "美食", rid: 211 },
+    BiliChannelSpec { label: "动物圈", rid: 217 },
+    BiliChannelSpec { label: "鬼畜", rid: 119 },
+    BiliChannelSpec { label: "时尚", rid: 155 },
+    BiliChannelSpec { label: "娱乐", rid: 5 },
+    BiliChannelSpec { label: "影视", rid: 181 },
+    BiliChannelSpec { label: "纪录片", rid: 177 },
+];
+
+const BILI_RANKING_TABS: &[(&str, u32)] = &[
+    ("全站", 0),
+    ("动画", 1),
+    ("音乐", 3),
+    ("舞蹈", 129),
+    ("游戏", 4),
+    ("知识", 36),
+    ("科技", 188),
+    ("生活", 160),
+    ("美食", 211),
+    ("影视", 181),
+    ("鬼畜", 119),
+];
+
+const BILI_HEADER_NAV: &[(&str, BiliHomeTab)] = &[
+    ("首页", BiliHomeTab::Recommend),
+    ("番剧", BiliHomeTab::Partition { rid: 13, label: "番剧" }),
+    ("国创", BiliHomeTab::Partition { rid: 167, label: "国创" }),
+    ("音乐", BiliHomeTab::Partition { rid: 3, label: "音乐" }),
+    ("科技", BiliHomeTab::Partition { rid: 188, label: "科技" }),
+    ("知识", BiliHomeTab::Partition { rid: 36, label: "知识" }),
+    ("热门", BiliHomeTab::Popular),
+];
+
+const BILI_HEADER_QUICK_LABELS: &[&str] = &["消息", "动态", "收藏", "历史"];
+const BILI_SIDEBAR_PRIMARY_LABELS: &[&str] = &["首页", "热门", "动态", "消息"];
+const BILI_SIDEBAR_MINE_LABELS: &[&str] = &[
+    "收藏",
+    "历史记录",
+    "稍后再看",
+    "音乐专区",
+    "音乐电台",
+    "可视化",
+];
+
+pub fn bili_sidebar_visible_labels() -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(
+        BILI_SIDEBAR_PRIMARY_LABELS.len() + BILI_SIDEBAR_MINE_LABELS.len() + 2,
+    );
+    out.extend_from_slice(BILI_SIDEBAR_PRIMARY_LABELS);
+    out.push("我的");
+    out.extend_from_slice(BILI_SIDEBAR_MINE_LABELS);
+    out.push("收藏夹");
+    out
+}
+
+pub fn bili_home_channel_labels() -> Vec<&'static str> {
+    BILI_CHANNELS.iter().map(|c| c.label).collect()
+}
+
+pub fn bili_header_visible_labels() -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(BILI_HEADER_NAV.len() + BILI_HEADER_QUICK_LABELS.len());
+    out.extend(BILI_HEADER_NAV.iter().map(|&(label, _)| label));
+    out.extend_from_slice(BILI_HEADER_QUICK_LABELS);
+    out
+}
+
+/// UI state for the native Bilibili homepage feed & hero carousel.
+#[derive(Clone, Debug)]
+pub struct BiliHomeUiState {
+    pub active_tab: BiliHomeTab,
+    pub feed_items: Vec<BiliFeedVideoItem>,
+    pub feed_loading: bool,
+    pub feed_error: Option<String>,
+    pub fresh_idx: u32,
+    pub popular_page: u32,
+    pub has_more: bool,
+    pub carousel_idx: usize,
+    pub carousel_last_advance: Instant,
+    pub carousel_hovered: bool,
+    pub hot_search_hint: String,
+    pub feed_epoch: u64,
+    pub partition_cache: HashMap<String, Vec<BiliFeedVideoItem>>,
+}
+
+impl Default for BiliHomeUiState {
+    fn default() -> Self {
+        Self {
+            active_tab: BiliHomeTab::Recommend,
+            feed_items: Vec::new(),
+            feed_loading: false,
+            feed_error: None,
+            fresh_idx: 1,
+            popular_page: 1,
+            has_more: true,
+            carousel_idx: 0,
+            carousel_last_advance: Instant::now(),
+            carousel_hovered: false,
+            hot_search_hint: String::new(),
+            feed_epoch: 0,
+            partition_cache: HashMap::new(),
+        }
+    }
+}
+
+/// Formats play/danmaku/like counts using Bilibili's `万` / `亿` shorthand.
+pub fn format_bili_count(n: u64) -> String {
+    if n >= 100_000_000 {
+        let s = format!("{:.1}", n as f64 / 100_000_000.0);
+        format!("{}亿", s.strip_suffix(".0").unwrap_or(&s))
+    } else if n >= 10_000 {
+        let s = format!("{:.1}", n as f64 / 10_000.0);
+        format!("{}万", s.strip_suffix(".0").unwrap_or(&s))
+    } else {
+        n.to_string()
+    }
+}
+
+/// Formats video duration in seconds as `MM:SS` or `H:MM:SS`.
+pub fn format_bili_duration(sec: f64) -> String {
+    let total = if sec.is_finite() && sec > 0.0 {
+        sec.floor() as u64
+    } else {
+        0
+    };
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+fn unix_ts_to_ymd_cst(ts: i64) -> (i64, u32, u32) {
+    // UTC+8 matches bilibili.com web dates without pulling in a timezone crate.
+    let days = ts.saturating_add(8 * 3600).div_euclid(86_400);
+    // Howard Hinnant's proleptic Gregorian `civil_from_days`.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+/// Formats a Unix timestamp as `MM-DD` (current year) or `YYYY-MM-DD` (earlier years).
+pub fn format_bili_pubdate(ts: i64, _reason: Option<&str>) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    let (y, m, d) = unix_ts_to_ymd_cst(ts);
+    let cur_year = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|dur| unix_ts_to_ymd_cst(dur.as_secs() as i64).0);
+    if cur_year == Some(y) {
+        format!("{m:02}-{d:02}")
+    } else {
+        format!("{y}-{m:02}-{d:02}")
+    }
+}
+
+/// Responsive 16:9 video card grid column count for the Bilibili homepage & social grids.
+pub fn bili_grid_columns(inner_w: f32) -> usize {
+    if inner_w >= 1220.0 {
+        5
+    } else if inner_w >= 840.0 {
+        4
+    } else if inner_w >= 580.0 {
+        3
+    } else {
+        2
+    }
+}
+
+#[inline]
+pub(in crate::app_ui) fn format_unread_badge(count: u32) -> String {
+    if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    }
+}
+
+#[inline]
+pub(in crate::app_ui) fn bili_badge_is_excluded(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    BILI_EXCLUDED_LABELS.iter().any(|k| trimmed.contains(k))
+        || BILI_EXTRA_EXCLUDED_TOKENS
+            .iter()
+            .any(|k| trimmed.contains(k))
+}
+
+#[inline]
+fn extract_bvid_and_cid(raw_id: &str, catalog_id: Option<&str>) -> (String, Option<u64>) {
+    let source = if let Some(rest) = raw_id.trim().strip_prefix("bili:") {
+        rest
+    } else if !raw_id.trim().is_empty() {
+        raw_id.trim()
+    } else {
+        catalog_id.map(str::trim).unwrap_or("")
+    };
+    if let Some((bv, cid_s)) = source.split_once(':') {
+        (bv.trim().to_string(), cid_s.trim().parse::<u64>().ok())
+    } else {
+        (source.to_string(), None)
+    }
+}
+
+pub(in crate::app_ui) fn bili_item_from_track(track: &AgentTrackInput) -> BiliFeedVideoItem {
+    let (bvid, cid) = extract_bvid_and_cid(&track.id, track.catalog_id.as_deref());
+    BiliFeedVideoItem {
+        bvid,
+        cid,
+        title: track.name.clone(),
+        author: track.artist_name.clone(),
+        author_mid: 0,
+        author_face: None,
+        cover_url: track.artwork_url.clone(),
+        duration_sec: track.duration_sec,
+        play_count: 0,
+        danmaku_count: 0,
+        pubdate: 0,
+        reason: None,
+        typename: String::new(),
+        track_input: track.clone(),
+    }
+}
+
+fn bili_item_from_platform_card(card: &PlatformCard) -> Option<BiliFeedVideoItem> {
+    if card.kind != "bili-video" || card.title.contains("会员购") {
+        return None;
+    }
+    if let Some(ref badge) = card.badge {
+        if !badge.trim().is_empty() && bili_badge_is_excluded(badge) {
+            return None;
+        }
+    }
+    let track_input = match card.track_input.clone() {
+        Some(t) => t,
+        None => {
+            let trimmed = card.id.trim();
+            let id = if trimmed.starts_with("bili:") {
+                trimmed.to_string()
+            } else {
+                format!("bili:{trimmed}")
+            };
+            AgentTrackInput {
+                id,
+                catalog_id: Some(trimmed.to_string()),
+                kind: Some("bili-video".to_string()),
+                name: card.title.clone(),
+                artist_name: card.subtitle.clone(),
+                artwork_url: card.artwork_url.clone(),
+                ..Default::default()
+            }
+        }
+    };
+    let (bvid, cid) = extract_bvid_and_cid(
+        if card.id.trim().is_empty() {
+            &track_input.id
+        } else {
+            &card.id
+        },
+        track_input.catalog_id.as_deref(),
+    );
+    let reason = card
+        .badge
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !bili_badge_is_excluded(s))
+        .map(str::to_string);
+    Some(BiliFeedVideoItem {
+        bvid,
+        cid,
+        title: card.title.clone(),
+        author: card.subtitle.clone(),
+        author_mid: 0,
+        author_face: None,
+        cover_url: card.artwork_url.clone(),
+        duration_sec: track_input.duration_sec,
+        play_count: card.play_count.unwrap_or(0),
+        danmaku_count: 0,
+        pubdate: 0,
+        reason,
+        typename: String::new(),
+        track_input,
+    })
+}
+
+fn draw_unread_pill(r: &mut D2DRenderer, right_x: f32, cy: f32, count: u32) {
+    if count == 0 {
+        return;
+    }
+    let label = format_unread_badge(count);
+    let tw = r.measure_single_line_text_width(&label, 10.5, 700);
+    let pw = (tw + 10.0).max(18.0);
+    let ph = 18.0;
+    let rect = RectF::new(right_x - pw, cy - ph * 0.5, pw, ph);
+    r.fill_rounded_rect(rect, ph * 0.5, BILI_PINK);
+    r.draw_text(
+        &label,
+        rect,
+        10.5,
+        700,
+        Color::rgb(255, 255, 255),
+        TextAlign::Center,
+        true,
+        false,
+    );
+}
+
+#[inline]
+fn avatar_initial(name: &str, fallback: &str) -> String {
+    name.trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+impl AppUi {
+    /// Renders a circular Bilibili user/UP avatar with graceful fallback initial.
+    pub(in crate::app_ui) fn draw_bili_avatar_circle(
+        &mut self,
+        r: &mut D2DRenderer,
+        rect: RectF,
+        url: Option<&str>,
+        fallback_name: &str,
+        fallback_bg: Color,
+        target_px: u32,
+    ) {
+        let radius = rect.w.min(rect.h) * 0.5;
+        let mut drew = false;
+        if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
+            self.request_artwork_sized(r, u, false, target_px);
+            drew = r.draw_rounded_artwork(u, false, rect, radius, 1.0);
+        }
+        if !drew {
+            r.fill_circle(rect.center_x(), rect.center_y(), radius, fallback_bg);
+            let ch = avatar_initial(fallback_name, "B");
+            r.draw_text(
+                &ch,
+                rect,
+                (radius * 0.86).clamp(10.0, 18.0),
+                700,
+                Color::rgb(255, 255, 255),
+                TextAlign::Center,
+                true,
+                false,
+            );
+        }
+    }
+
+    /// Renders a compact bordered/tinted rounded pill button used across Bilibili pages.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app_ui) fn draw_bili_pill_button(
+        &mut self,
+        r: &mut D2DRenderer,
+        rect: RectF,
+        hover_ns: &str,
+        hover_id: &str,
+        icon: Option<SfIcon>,
+        label: &str,
+        active: bool,
+        action: UiAction,
+    ) {
+        let is_light = Theme::is_light();
+        let hov = rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let hov_t = self.eval_hover_alpha(fnv1a_hover_key(hover_ns, hover_id), hov);
+        let radius = (rect.h * 0.5).min(8.0);
+        let bg = if active {
+            BILI_PINK.with_alpha(if is_light { 0.13 } else { 0.22 })
+        } else {
+            bili_surface(is_light).lerp(bili_pill_hover(is_light), hov_t)
+        };
+        let border = if active {
+            BILI_PINK.with_alpha(0.55)
+        } else {
+            bili_border(is_light)
+        };
+        let fg = if active {
+            bili_pink_text(is_light)
+        } else {
+            bili_text_secondary(is_light).lerp(bili_text_primary(is_light), hov_t)
+        };
+        r.fill_rounded_rect(rect, radius, bg);
+        r.stroke_rounded_rect(rect, radius, border, 1.0);
+        if let Some(ic) = icon {
+            let ic_sz = 13.0;
+            let tw = r.measure_single_line_text_width(label, 12.2, if active { 600 } else { 500 });
+            let total = ic_sz + 5.0 + tw;
+            let sx = (rect.center_x() - total * 0.5).max(rect.x + 8.0);
+            r.draw_icon(
+                ic,
+                RectF::new(sx, rect.center_y() - ic_sz * 0.5, ic_sz, ic_sz),
+                fg,
+            );
+            let tr = RectF::new(sx + ic_sz + 5.0, rect.y, (rect.right() - sx - ic_sz - 11.0).max(8.0), rect.h);
+            r.push_clip(tr);
+            r.draw_text(label, tr, 12.2, if active { 600 } else { 500 }, fg, TextAlign::Left, true, false);
+            r.pop_clip();
+        } else {
+            let tr = rect.inset(8.0, 0.0);
+            r.push_clip(tr);
+            r.draw_text(label, tr, 12.2, if active { 600 } else { 500 }, fg, TextAlign::Center, true, false);
+            r.pop_clip();
+        }
+        self.hit_regions.push(HitRegion { rect, action });
+    }
+
+    /// Renders an inline error banner or card with a `重试` action button.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app_ui) fn draw_bili_error_card(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        y: f32,
+        w: f32,
+        err: &str,
+        compact: bool,
+        retry_action: UiAction,
+    ) -> f32 {
+        let is_light = Theme::is_light();
+        let err_col = if is_light {
+            Color::rgb(196, 36, 48)
+        } else {
+            Color::rgb(255, 118, 112)
+        };
+        if compact {
+            let h = 42.0;
+            let card = RectF::new(x0, y, w, h);
+            r.fill_rounded_rect(card, 9.0, err_col.with_alpha(if is_light { 0.08 } else { 0.12 }));
+            r.stroke_rounded_rect(card, 9.0, err_col.with_alpha(0.32), 1.0);
+            let btn = RectF::new(card.right() - 78.0, card.y + 7.0, 68.0, 28.0);
+            let tr = RectF::new(card.x + 14.0, card.y, (btn.x - card.x - 22.0).max(60.0), card.h);
+            r.push_clip(tr);
+            r.draw_text(err, tr, 12.5, 500, bili_text_primary(is_light), TextAlign::Left, true, false);
+            r.pop_clip();
+            self.draw_bili_pill_button(r, btn, "bili_err", "retry_c", None, "重试", false, retry_action);
+            return y + h + 12.0;
+        }
+        let card_w = w.min(460.0);
+        let card_h = 152.0;
+        let card = RectF::new(x0 + (w - card_w) * 0.5, y + 28.0, card_w, card_h);
+        r.fill_rounded_rect(card, 12.0, bili_surface(is_light));
+        r.stroke_rounded_rect(card, 12.0, bili_border(is_light), 1.0);
+        r.draw_text(
+            "加载失败",
+            RectF::new(card.x + 20.0, card.y + 24.0, card.w - 40.0, 24.0),
+            16.0,
+            700,
+            bili_text_primary(is_light),
+            TextAlign::Center,
+            true,
+            false,
+        );
+        let msg_r = RectF::new(card.x + 24.0, card.y + 52.0, card.w - 48.0, 38.0);
+        r.push_clip(msg_r);
+        r.draw_text(
+            err,
+            msg_r,
+            12.8,
+            400,
+            bili_text_secondary(is_light),
+            TextAlign::Center,
+            true,
+            true,
+        );
+        r.pop_clip();
+        let btn = RectF::new(card.center_x() - 48.0, card.y + 100.0, 96.0, 32.0);
+        let hov = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_err", "retry"), hov);
+        r.fill_rounded_rect(
+            btn,
+            16.0,
+            BILI_PINK.lerp(Color::rgb(255, 134, 168), hov_t),
+        );
+        r.draw_text(
+            "重试",
+            btn,
+            13.0,
+            600,
+            Color::rgb(255, 255, 255),
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: btn,
+            action: retry_action,
+        });
+        card.bottom() + 24.0
+    }
+
+    /// Renders a responsive 16:9 skeleton placeholder grid matching Bilibili video cards.
+    pub(in crate::app_ui) fn draw_bili_skeleton_grid(
+        &self,
+        r: &D2DRenderer,
+        x0: f32,
+        y: f32,
+        w: f32,
+        rows: usize,
+    ) -> f32 {
+        let cols = bili_grid_columns(w);
+        let gap_x = 16.0;
+        let gap_y = 20.0;
+        let col_w = ((w - gap_x * (cols - 1) as f32) / cols as f32).max(140.0);
+        let cover_h = (col_w * 9.0 / 16.0).round();
+        let card_h = cover_h + 68.0;
+        let win_h = r.logical_height();
+        let mut cur_y = y;
+        for row in 0..rows {
+            if cur_y + card_h >= -60.0 && cur_y <= win_h + 80.0 {
+                for col in 0..cols {
+                    let cx = x0 + col as f32 * (col_w + gap_x);
+                    let a = self.skeleton_pulse_alpha(row as f32 * 0.42 + col as f32 * 0.22);
+                    let cover = RectF::new(cx, cur_y, col_w, cover_h);
+                    r.fill_rounded_rect(cover, 8.0, Theme::ink(a));
+                    let t1_w = (col_w * (0.76 + ((row * 3 + col) % 3) as f32 * 0.07)).min(col_w);
+                    r.fill_rounded_rect(
+                        RectF::new(cx, cover.bottom() + 10.0, t1_w, 13.0),
+                        4.0,
+                        Theme::ink(a * 0.9),
+                    );
+                    r.fill_rounded_rect(
+                        RectF::new(cx, cover.bottom() + 29.0, col_w * 0.54, 13.0),
+                        4.0,
+                        Theme::ink(a * 0.78),
+                    );
+                    r.fill_rounded_rect(
+                        RectF::new(cx, cover.bottom() + 50.0, col_w * 0.36, 11.0),
+                        4.0,
+                        Theme::ink(a * 0.62),
+                    );
+                }
+            }
+            cur_y += card_h + gap_y;
+        }
+        cur_y
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bili_sidebar_nav_row(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        sb_w: f32,
+        y: f32,
+        nav_clip: RectF,
+        key: &str,
+        hide_key: &str,
+        label: &str,
+        icon: SfIcon,
+        active: bool,
+        badge_count: u32,
+        hidden: bool,
+        edit_t: f32,
+        action: UiAction,
+    ) -> f32 {
+        let step_h = if hidden { 37.0 * edit_t } else { 37.0 };
+        let row = RectF::new(x0 + 10.0, y, sb_w - 20.0, 36.0);
+        if row.bottom() < nav_clip.y || row.y > nav_clip.bottom() || nav_clip.h <= 0.5 {
+            return y + step_h;
+        }
+        let is_light = Theme::is_light();
+        let hideable = key != "home";
+        let is_hov = nav_clip.contains(self.mouse_pos.0, self.mouse_pos.1)
+            && row.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_sb_row", key), is_hov);
+        if (!active || edit_t > 0.05) && hov_t > 0.005 {
+            let rh = Theme::row_hover();
+            r.fill_rounded_rect(row, 9.0, rh.with_alpha(rh.a * hov_t));
+        }
+
+        let vis_alpha = if hidden { 0.38 * edit_t } else { 1.0 };
+        let ic_rect = RectF::new(row.x + 10.0, row.y + 8.5, 19.0, 19.0);
+        if icon == SfIcon::Visualizer {
+            self.last_sidebar_eq_rect = intersect_rect(ic_rect.inset(-2.5, -2.5), nav_clip);
+        }
+        let show_live_viz = (self.route == PageRoute::Visualizer || self.settings.live_eq_icon_spectrum)
+            && self.eq_bars_smooth.iter().any(|&v| v > 0.02);
+        let ic_col = if active {
+            BILI_PINK.with_alpha(vis_alpha)
+        } else {
+            bili_text_secondary(is_light)
+                .lerp(BILI_PINK, hov_t * 0.55)
+                .with_alpha(vis_alpha)
+        };
+        if icon == SfIcon::Visualizer && show_live_viz {
+            let eq5 = self.eq_bars_smooth;
+            r.draw_live_equalizer_bars(ic_rect.inset(1.0, 1.5), ic_col, &eq5, true);
+        } else {
+            r.draw_icon(icon, ic_rect, ic_col);
+        }
+
+        let right_pad = if edit_t > 0.02 {
+            34.0
+        } else if badge_count > 0 {
+            44.0
+        } else {
+            14.0
+        };
+        let text_r = RectF::new(row.x + 38.0, row.y, (row.w - 38.0 - right_pad).max(32.0), row.h);
+        r.push_clip(text_r);
+        r.draw_text(
+            label,
+            text_r,
+            14.0,
+            if active { 600 } else { 400 },
+            if active {
+                bili_pink_text(is_light).with_alpha(vis_alpha)
+            } else {
+                bili_text_primary(is_light).with_alpha(vis_alpha)
+            },
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.pop_clip();
+
+        if badge_count > 0 && edit_t <= 0.05 {
+            draw_unread_pill(r, row.right() - 10.0, row.center_y(), badge_count);
+        }
+        if edit_t > 0.02 && hideable {
+            let s = 0.65 + 0.35 * edit_t;
+            let chk = RectF::new(row.right() - 26.0, row.y + 9.0, 18.0, 18.0);
+            if !hidden {
+                r.fill_circle(
+                    chk.center_x(),
+                    chk.center_y(),
+                    9.0 * s,
+                    BILI_PINK.with_alpha(edit_t),
+                );
+                r.draw_icon(
+                    SfIcon::Check,
+                    chk.inset(9.0 - 5.5 * s, 9.0 - 5.5 * s),
+                    Color::rgba(255, 255, 255, edit_t),
+                );
+            } else {
+                r.stroke_circle(
+                    chk.center_x(),
+                    chk.center_y(),
+                    8.5 * s,
+                    bili_text_muted(is_light).with_alpha(edit_t),
+                    1.2,
+                );
+            }
+        }
+
+        if let Some(clipped) = intersect_rect(row, nav_clip) {
+            if self.sidebar_edit_mode && hideable {
+                self.hit_regions.push(HitRegion {
+                    rect: clipped,
+                    action: UiAction::ToggleSidebarItemHidden(hide_key.to_string()),
+                });
+            } else if !hidden {
+                self.hit_regions.push(HitRegion {
+                    rect: clipped,
+                    action,
+                });
+            }
+        }
+        y + step_h
+    }
+
+    /// Renders the native Bilibili sidebar contents after `draw_ipad_sidebar` paints the backdrop.
+    pub(in crate::app_ui) fn draw_bili_sidebar(
+        &mut self,
+        r: &mut D2DRenderer,
+        sb: RectF,
+        is_floating: bool,
+    ) {
+        let is_light = Theme::is_light();
+        let x0 = sb.x;
+        let (tb_inset, top_y, btn_h) = self.concentric_top_bar_metrics();
+        let pad_x = tb_inset;
+        let btn_r = btn_h * 0.5;
+        let edit_t = self.sidebar_edit_spring.value.clamp(0.0, 1.0);
+
+        // Top Header Row: Left `编辑` pill + `纯音乐` mode switch + Right Sidebar Collapse Circle.
+        let collapse_btn = RectF::new(sb.right() - tb_inset - btn_h, top_y, btn_h, btn_h);
+        let edit_pill = RectF::new(x0 + tb_inset, top_y, 54.0, btn_h);
+        let edit_hov = self.sidebar_header_pill_hovered(edit_pill);
+        r.draw_liquid_glass_button(
+            edit_pill,
+            btn_r,
+            if self.sidebar_edit_mode {
+                GlassBtnVariant::Tinted(BILI_PINK)
+            } else {
+                GlassBtnVariant::Regular
+            },
+            edit_hov,
+            self.mouse_down,
+            self.mouse_pos,
+            self.glass_off(),
+        );
+        r.draw_text(
+            if self.sidebar_edit_mode { "完成" } else { "编辑" },
+            edit_pill,
+            13.0,
+            600,
+            if self.sidebar_edit_mode {
+                Color::rgb(255, 255, 255)
+            } else {
+                bili_text_primary(is_light)
+            },
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: edit_pill,
+            action: UiAction::ToggleSidebarEdit,
+        });
+
+        let mode_x = edit_pill.right() + 6.0;
+        let mode_w = (collapse_btn.x - mode_x - 6.0).clamp(58.0, 82.0);
+        let mode_pill = RectF::new(mode_x, top_y, mode_w, btn_h);
+        let mode_hov = self.sidebar_header_pill_hovered(mode_pill);
+        r.draw_liquid_glass_button(
+            mode_pill,
+            btn_r,
+            GlassBtnVariant::Regular,
+            mode_hov,
+            self.mouse_down,
+            self.mouse_pos,
+            self.glass_off(),
+        );
+        let mode_ic = RectF::new(mode_pill.x + 8.0, mode_pill.center_y() - 6.5, 13.0, 13.0);
+        r.draw_icon(SfIcon::MusicNote, mode_ic, BILI_PINK);
+        r.draw_text(
+            "纯音乐",
+            RectF::new(
+                mode_ic.right() + 3.0,
+                mode_pill.y,
+                (mode_pill.right() - mode_ic.right() - 7.0).max(24.0),
+                mode_pill.h,
+            ),
+            12.2,
+            600,
+            bili_text_primary(is_light),
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: mode_pill,
+            action: UiAction::ToggleBiliUiMode,
+        });
+
+        let col_hov = self.sidebar_header_pill_hovered(collapse_btn);
+        r.draw_liquid_glass_button(
+            collapse_btn,
+            btn_r,
+            GlassBtnVariant::Regular,
+            col_hov,
+            self.mouse_down,
+            self.mouse_pos,
+            self.glass_off(),
+        );
+        r.draw_icon(
+            SfIcon::SidebarLeft,
+            collapse_btn.inset(8.0, 8.0),
+            bili_text_primary(is_light),
+        );
+        self.hit_regions.push(HitRegion {
+            rect: collapse_btn,
+            action: UiAction::ToggleSidebar,
+        });
+
+        let mut y = top_y + btn_h + 12.0;
+
+        // Search Bar Capsule (mirrors sidebar.rs:690-802 so typing, IME, selection & Ctrl+F match).
+        let sbox = RectF::new(x0 + pad_x, y, sb.w - pad_x * 2.0, 36.0);
+        self.search_box_rect = sbox;
+        r.fill_rounded_rect(sbox, 18.0, Theme::sidebar_pill());
+        if self.search_focused {
+            r.stroke_rounded_rect(sbox, 18.0, BILI_PINK.with_alpha(0.75), 1.2);
+        } else {
+            r.stroke_rounded_rect(sbox, 18.0, bili_border(is_light), 0.75);
+        }
+        r.draw_icon(
+            SfIcon::Search,
+            RectF::new(sbox.x + 12.0, sbox.y + 9.5, 17.0, 17.0),
+            BILI_PINK,
+        );
+
+        let text_vp = RectF::new(sbox.x + 36.0, sbox.y, (sbox.w - 64.0).max(24.0), sbox.h);
+        self.search_cursor = self.clamp_search_byte_idx(self.search_cursor);
+        if self.search_char_xs_query != self.search_query {
+            self.search_char_xs = r.compute_single_line_char_xs(&self.search_query, 14.0, 400);
+            self.search_char_xs_query = self.search_query.clone();
+        }
+        let total_text_w = self.search_char_xs.last().map(|&(_, x)| x).unwrap_or(0.0);
+        let caret_rel_x = self.search_byte_to_x(self.search_cursor);
+        let max_scroll = (total_text_w - text_vp.w + 6.0).max(0.0);
+        if total_text_w <= text_vp.w - 4.0 {
+            self.search_scroll_x = 0.0;
+        } else {
+            if caret_rel_x - self.search_scroll_x > text_vp.w - 6.0 {
+                self.search_scroll_x = caret_rel_x - (text_vp.w - 6.0);
+            } else if caret_rel_x - self.search_scroll_x < 2.0 {
+                self.search_scroll_x = (caret_rel_x - 2.0).max(0.0);
+            }
+            self.search_scroll_x = self.search_scroll_x.clamp(0.0, max_scroll);
+        }
+
+        r.push_clip(text_vp);
+        if self.search_query.is_empty() {
+            r.draw_text(
+                "搜索视频、UP 主或 BV 号",
+                text_vp,
+                13.0,
+                400,
+                if self.search_focused {
+                    bili_text_muted(is_light)
+                } else {
+                    bili_text_secondary(is_light)
+                },
+                TextAlign::Left,
+                true,
+                false,
+            );
+        } else {
+            if self.search_focused {
+                if let Some((s0, s1)) = self.search_selection_range() {
+                    let sx0 = text_vp.x + self.search_byte_to_x(s0) - self.search_scroll_x;
+                    let sx1 = text_vp.x + self.search_byte_to_x(s1) - self.search_scroll_x;
+                    let sel_h = 20.0;
+                    let sel_y = sbox.y + (sbox.h - sel_h) * 0.5;
+                    r.fill_rounded_rect(
+                        RectF::new(sx0, sel_y, (sx1 - sx0).max(2.0), sel_h),
+                        4.0,
+                        BILI_PINK.with_alpha(0.32),
+                    );
+                }
+            }
+            let draw_w = total_text_w.max(text_vp.w) + 12.0;
+            r.draw_text(
+                &self.search_query,
+                RectF::new(text_vp.x - self.search_scroll_x, text_vp.y, draw_w, text_vp.h),
+                14.0,
+                400,
+                bili_text_primary(is_light),
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
+        if self.search_focused {
+            let caret_h = 17.0f32;
+            let caret_y = sbox.y + (sbox.h - caret_h) * 0.5;
+            let caret_x = (text_vp.x + caret_rel_x - self.search_scroll_x)
+                .clamp(text_vp.x, text_vp.right() - 1.6);
+            self.search_caret_screen_x = caret_x;
+            r.fill_rounded_rect(RectF::new(caret_x, caret_y, 1.6, caret_h), 0.8, BILI_PINK);
+        }
+        r.pop_clip();
+
+        self.hit_regions.push(HitRegion {
+            rect: sbox,
+            action: UiAction::FocusSearch,
+        });
+        if !self.search_query.is_empty() {
+            let clr = RectF::new(sbox.right() - 28.0, sbox.y + 6.0, 22.0, 24.0);
+            r.draw_text(
+                "×",
+                clr,
+                15.0,
+                600,
+                bili_text_secondary(is_light),
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: clr,
+                action: UiAction::ClearSearch,
+            });
+        }
+
+        y += 46.0;
+
+        // Scrollable navigation list (reserve 58px for bottom account/settings footer).
+        let nav_clip = RectF::new(x0, y, sb.w - 1.0, (sb.h - y - 58.0).max(80.0));
+        self.sidebar_nav_rect = nav_clip;
+        r.push_clip(nav_clip);
+
+        let nav_origin_y = y;
+        y -= self.sidebar_scroll_y;
+
+        // Gliding pink-tinted active-row selection pill.
+        let sel_pill_alpha = self.sidebar_sel_alpha_spring.value.clamp(0.0, 1.0);
+        if self.sidebar_sel_initialized && sel_pill_alpha > 0.008 {
+            let sel_y = nav_origin_y + self.sidebar_sel_y_spring.value - self.sidebar_scroll_y;
+            let sel_pill = RectF::new(x0 + 10.0, sel_y, sb.w - 20.0, 36.0);
+            if sel_pill.bottom() >= nav_clip.y && sel_pill.y <= nav_clip.bottom() {
+                let base_a = if is_light { 0.13 } else { 0.19 };
+                r.fill_rounded_rect(sel_pill, 9.0, BILI_PINK.with_alpha(base_a * sel_pill_alpha));
+            }
+        }
+
+        let mut found_sel_rel_y: Option<f32> = None;
+        let is_pop_or_rank = matches!(
+            self.bili_home.active_tab,
+            BiliHomeTab::Popular | BiliHomeTab::Ranking(_)
+        );
+        let unread_total = self.bili_social.unread.total();
+
+        let primary_rows = [
+            (
+                "home",
+                "首页",
+                SfIcon::House,
+                self.route == PageRoute::Home && !is_pop_or_rank,
+                0u32,
+                UiAction::SelectBiliHomeTab(BiliHomeTab::Recommend),
+            ),
+            (
+                "popular",
+                "热门",
+                SfIcon::Flame,
+                self.route == PageRoute::Home && is_pop_or_rank,
+                0u32,
+                UiAction::SelectBiliHomeTab(BiliHomeTab::Popular),
+            ),
+            (
+                "dynamic",
+                "动态",
+                SfIcon::Sparkles,
+                self.route == PageRoute::BiliDynamic,
+                0u32,
+                UiAction::Navigate(PageRoute::BiliDynamic),
+            ),
+            (
+                "messages",
+                "消息",
+                SfIcon::Bell,
+                self.route == PageRoute::BiliMessages,
+                unread_total,
+                UiAction::Navigate(PageRoute::BiliMessages),
+            ),
+        ];
+        for (key, label, icon, active, badge, action) in primary_rows {
+            let hide_key = format!("bili_{key}");
+            let hidden =
+                key != "home" && self.settings.hidden_sidebar_keys.iter().any(|k| k == &hide_key);
+            if hidden && edit_t <= 0.005 {
+                continue;
+            }
+            let vis_act = active && !hidden && !self.sidebar_edit_mode;
+            if vis_act {
+                found_sel_rel_y = Some(y - nav_origin_y + self.sidebar_scroll_y);
+            }
+            y = self.draw_bili_sidebar_nav_row(
+                r,
+                x0,
+                sb.w,
+                y,
+                nav_clip,
+                key,
+                &hide_key,
+                label,
+                icon,
+                vis_act,
+                badge,
+                hidden,
+                edit_t,
+                action,
+            );
+        }
+
+        y += 10.0;
+        let mine_hdr = RectF::new(x0 + pad_x + 4.0, y, sb.w - pad_x * 2.0 - 8.0, 24.0);
+        if mine_hdr.bottom() >= nav_clip.y && mine_hdr.y <= nav_clip.bottom() {
+            r.draw_text(
+                "我的",
+                mine_hdr,
+                12.0,
+                600,
+                bili_text_muted(is_light),
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
+        y += 26.0;
+
+        let is_toview = matches!(
+            &self.route,
+            PageRoute::ContainerDetail { kind, .. } if kind == "bili-toview"
+        );
+        let mine_rows = [
+            (
+                "fav",
+                "收藏",
+                SfIcon::Star,
+                self.route == PageRoute::BiliFavorites,
+                UiAction::Navigate(PageRoute::BiliFavorites),
+            ),
+            (
+                "recent",
+                "历史记录",
+                SfIcon::Clock,
+                self.route == PageRoute::LibRecent,
+                UiAction::Navigate(PageRoute::LibRecent),
+            ),
+            (
+                "toview",
+                "稍后再看",
+                SfIcon::PlaylistGrid,
+                is_toview,
+                UiAction::Navigate(PageRoute::ContainerDetail {
+                    kind: "bili-toview".to_string(),
+                    id: "toview".to_string(),
+                    title_hint: "稍后再看".to_string(),
+                }),
+            ),
+            (
+                "browse",
+                "音乐专区",
+                SfIcon::MusicNote,
+                self.route == PageRoute::Browse,
+                UiAction::Navigate(PageRoute::Browse),
+            ),
+            (
+                "radio",
+                "音乐电台",
+                SfIcon::Radio,
+                self.route == PageRoute::Radio,
+                UiAction::Navigate(PageRoute::Radio),
+            ),
+            (
+                "viz",
+                "可视化",
+                SfIcon::Visualizer,
+                self.route == PageRoute::Visualizer,
+                UiAction::Navigate(PageRoute::Visualizer),
+            ),
+        ];
+        for (key, label, icon, active, action) in mine_rows {
+            let hide_key = format!("bili_{key}");
+            let hidden = self.settings.hidden_sidebar_keys.iter().any(|k| k == &hide_key);
+            if hidden && edit_t <= 0.005 {
+                continue;
+            }
+            let vis_act = active && !hidden && !self.sidebar_edit_mode;
+            if vis_act {
+                found_sel_rel_y = Some(y - nav_origin_y + self.sidebar_scroll_y);
+            }
+            y = self.draw_bili_sidebar_nav_row(
+                r,
+                x0,
+                sb.w,
+                y,
+                nav_clip,
+                key,
+                &hide_key,
+                label,
+                icon,
+                vis_act,
+                0,
+                hidden,
+                edit_t,
+                action,
+            );
+        }
+
+        // Collapsible `收藏夹` quick list (up to 12 folders from `sidebar_playlists`).
+        y += 10.0;
+        let pl_t = self.sec_playlists_spring.value.clamp(0.0, 1.0);
+        let pl_hdr = RectF::new(x0 + pad_x, y, sb.w - pad_x * 2.0, 28.0);
+        if pl_hdr.bottom() >= nav_clip.y && pl_hdr.y <= nav_clip.bottom() {
+            let ph_hov = nav_clip.contains(self.mouse_pos.0, self.mouse_pos.1)
+                && pl_hdr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let ph_t = self.eval_hover_alpha(fnv1a_hover_key("bili_sb_hdr", "favs"), ph_hov);
+            if ph_t > 0.01 {
+                let rh = Theme::row_hover();
+                r.fill_rounded_rect(
+                    RectF::new(x0 + 10.0, pl_hdr.y, sb.w - 20.0, pl_hdr.h),
+                    7.0,
+                    rh.with_alpha(rh.a * 0.65 * ph_t),
+                );
+            }
+            let hdr_col = bili_text_muted(is_light).lerp(bili_text_primary(is_light), ph_t * 0.65);
+            r.draw_text(
+                "收藏夹",
+                RectF::new(pl_hdr.x + 4.0, pl_hdr.y, 120.0, 28.0),
+                12.0,
+                600,
+                hdr_col,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_chevron_morph(
+                RectF::new(pl_hdr.right() - 18.0, pl_hdr.y + 7.5, 13.0, 13.0),
+                pl_t,
+                hdr_col,
+            );
+            if let Some(clipped) = intersect_rect(pl_hdr, nav_clip) {
+                self.hit_regions.push(HitRegion {
+                    rect: clipped,
+                    action: UiAction::ToggleSectionPlaylists,
+                });
+            }
+        }
+        y += 30.0;
+
+        if pl_t > 0.004 {
+            let pls_own = std::mem::take(&mut self.sidebar_playlists);
+            let fav_indices: Vec<usize> = pls_own
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| {
+                    !matches!(
+                        p.kind.as_str(),
+                        "bili-toview" | "bili-history" | "bili-dynamic"
+                    )
+                })
+                .take(12)
+                .map(|(i, _)| i)
+                .collect();
+            let shown = fav_indices.len();
+            let full_h = if shown == 0 { 28.0 } else { shown as f32 * 37.0 };
+            let vis_h = full_h * pl_t;
+            let sec_box = RectF::new(x0, y, sb.w - 1.0, vis_h);
+            let sec_clip = intersect_rect(sec_box, nav_clip).unwrap_or_default();
+            let pushed_sec = pl_t < 0.996;
+            if pushed_sec && sec_clip.h > 0.5 {
+                r.push_clip(sec_clip);
+            }
+            let active_clip = if pushed_sec { sec_clip } else { nav_clip };
+            let row_alpha = pl_t.powf(0.65);
+            let mut inner_y = y - (1.0 - pl_t) * 6.0;
+
+            if !pushed_sec || sec_clip.h > 0.5 {
+                if shown == 0 {
+                    r.draw_text(
+                        "暂无收藏夹",
+                        RectF::new(x0 + pad_x + 4.0, inner_y, sb.w - pad_x * 2.0, 26.0),
+                        12.0,
+                        400,
+                        bili_text_muted(is_light).with_alpha(row_alpha),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                } else {
+                    for &idx in &fav_indices {
+                        let pl = &pls_own[idx];
+                        let row = RectF::new(x0 + 10.0, inner_y, sb.w - 20.0, 36.0);
+                        let is_sel = matches!(
+                            &self.route,
+                            PageRoute::ContainerDetail { kind, id, .. }
+                                if (kind == "bili-fav" || kind == &pl.kind) && id == &pl.id
+                        );
+                        if is_sel && pl_t > 0.45 {
+                            found_sel_rel_y = Some(inner_y - nav_origin_y + self.sidebar_scroll_y);
+                        }
+                        if row.bottom() >= active_clip.y && row.y <= active_clip.bottom() {
+                            let is_hov = active_clip.h > 1.0
+                                && active_clip.contains(self.mouse_pos.0, self.mouse_pos.1)
+                                && row.contains(self.mouse_pos.0, self.mouse_pos.1);
+                            let hov_t =
+                                self.eval_hover_alpha(fnv1a_hover_key("bili_sb_pl", &pl.id), is_hov);
+                            if !is_sel && hov_t > 0.005 {
+                                let rh = Theme::row_hover();
+                                r.fill_rounded_rect(row, 9.0, rh.with_alpha(rh.a * hov_t * row_alpha));
+                            }
+                            let ic_r = RectF::new(row.x + 11.0, row.center_y() - 8.0, 16.0, 16.0);
+                            r.draw_icon(
+                                SfIcon::Folder,
+                                ic_r,
+                                if is_sel {
+                                    BILI_PINK.with_alpha(row_alpha)
+                                } else {
+                                    bili_text_muted(is_light).with_alpha(row_alpha)
+                                },
+                            );
+                            let show_dots = pl_t > 0.55 && hov_t > 0.05;
+                            let tr = RectF::new(
+                                row.x + 36.0,
+                                row.y,
+                                (row.w - if show_dots { 64.0 } else { 44.0 }).max(32.0),
+                                row.h,
+                            );
+                            r.push_clip(tr);
+                            r.draw_text(
+                                &pl.title,
+                                tr,
+                                13.2,
+                                if is_sel { 600 } else { 400 },
+                                if is_sel {
+                                    bili_pink_text(is_light).with_alpha(row_alpha)
+                                } else {
+                                    bili_text_primary(is_light).with_alpha(row_alpha)
+                                },
+                                TextAlign::Left,
+                                true,
+                                false,
+                            );
+                            r.pop_clip();
+
+                            let dots_r = RectF::new(row.right() - 26.0, row.center_y() - 12.0, 24.0, 24.0);
+                            if show_dots {
+                                let d_hov = dots_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                                if d_hov {
+                                    r.fill_rounded_rect(dots_r, 12.0, Theme::ink(0.10 * row_alpha));
+                                }
+                                r.draw_icon(
+                                    SfIcon::MoreDots,
+                                    dots_r.inset(4.5, 4.5),
+                                    bili_text_secondary(is_light).with_alpha(hov_t * row_alpha),
+                                );
+                            }
+                            if pl_t > 0.55 {
+                                if let Some(clipped) = intersect_rect(row, active_clip) {
+                                    self.hit_regions.push(HitRegion {
+                                        rect: clipped,
+                                        action: UiAction::Navigate(PageRoute::ContainerDetail {
+                                            kind: pl.kind.clone(),
+                                            id: pl.id.clone(),
+                                            title_hint: pl.title.clone(),
+                                        }),
+                                    });
+                                }
+                                if show_dots {
+                                    if let Some(d_clip) = intersect_rect(dots_r, active_clip) {
+                                        self.hit_regions.push(HitRegion {
+                                            rect: d_clip,
+                                            action: UiAction::OpenPlaylistCardContextMenu {
+                                                card: pl.clone(),
+                                                anchor: dots_r,
+                                            },
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        inner_y += 37.0;
+                    }
+                }
+            }
+            self.sidebar_playlists = pls_own;
+            if pushed_sec && sec_clip.h > 0.5 {
+                r.pop_clip();
+            }
+            y += vis_h;
+        }
+
+        // Update sliding selection pill spring target.
+        if let Some(rel_y) = found_sel_rel_y {
+            if !self.sidebar_sel_initialized
+                || self.sidebar_sel_alpha_spring.value < 0.08
+                || self.settings.reduce_motion
+            {
+                self.sidebar_sel_y_spring.snap(rel_y);
+                self.sidebar_sel_initialized = true;
+            } else {
+                self.sidebar_sel_y_spring.target = rel_y;
+            }
+            self.sidebar_sel_alpha_spring.target = 1.0;
+            if self.settings.reduce_motion {
+                self.sidebar_sel_alpha_spring.snap(1.0);
+            }
+        } else {
+            self.sidebar_sel_alpha_spring.target = 0.0;
+            if self.settings.reduce_motion {
+                self.sidebar_sel_alpha_spring.snap(0.0);
+            }
+        }
+
+        let nav_total_h = (y + self.sidebar_scroll_y) - nav_origin_y + 8.0;
+        self.sidebar_max_scroll_y = (nav_total_h - nav_clip.h).max(0.0);
+        if self.sidebar_scroll_target_y > self.sidebar_max_scroll_y {
+            self.sidebar_scroll_target_y = self.sidebar_max_scroll_y;
+        }
+        if self.sidebar_scroll_y > self.sidebar_max_scroll_y {
+            self.sidebar_scroll_y = self.sidebar_max_scroll_y;
+        }
+        r.pop_clip();
+
+        // Bottom account/settings footer (concentric corner radii, zero VIP tags).
+        let layout = std::sync::Arc::clone(self.ui_layout.active(
+            self.plugins_ui.effective_safe_mode().bypass_third_party_plugins,
+        ));
+        if layout.sidebar.hide_footer {
+            return;
+        }
+        let foot_full = RectF::new(
+            x0 + SIDEBAR_FOOTER_MARGIN,
+            sb.bottom() - SIDEBAR_FOOTER_H - SIDEBAR_FOOTER_MARGIN,
+            sb.w - SIDEBAR_FOOTER_MARGIN * 2.0,
+            SIDEBAR_FOOTER_H,
+        );
+        let settings_gap = 8.0f32;
+        let settings_sz = SIDEBAR_FOOTER_H;
+        let settings_btn = RectF::new(
+            foot_full.right() - settings_sz,
+            foot_full.y,
+            settings_sz,
+            settings_sz,
+        );
+        let foot = RectF::new(
+            foot_full.x,
+            foot_full.y,
+            (foot_full.w - settings_sz - settings_gap).max(96.0),
+            SIDEBAR_FOOTER_H,
+        );
+        self.sidebar_footer_popover_anchor = foot;
+        let base_radii = self.sidebar_footer_corner_radii(is_floating);
+        let foot_radii = [base_radii[0], base_radii[1], base_radii[1], base_radii[3]];
+        self.sidebar_footer_popover_anchor_radius = foot_radii[0];
+        let is_popover_open = self.show_sidebar_footer_popover;
+        let is_settings_open = self.route == PageRoute::Settings || self.show_settings_overlay;
+        let has_playback_err = self.playback_mismatch_unread_count > 0;
+        let foot_hov = foot.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let foot_hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_sb_foot", "settings"), foot_hov);
+        let err_red = if is_light {
+            Color::rgb(215, 0, 21)
+        } else {
+            Color::rgb(255, 105, 97)
+        };
+        if self.settings.sidebar_buttons_recessed {
+            r.draw_recessed_well(
+                foot,
+                foot_radii[0],
+                foot_hov,
+                self.mouse_down && foot_hov,
+                has_playback_err.then_some(err_red),
+                !self.glass_off(),
+                self.glass_off(),
+            );
+        } else if has_playback_err {
+            let err_bg = if is_popover_open {
+                err_red.with_alpha(0.20)
+            } else {
+                err_red.with_alpha(0.11 + 0.07 * foot_hov_t)
+            };
+            r.fill_asymmetric_rounded_rect(foot, foot_radii, err_bg);
+            r.stroke_asymmetric_rounded_rect(foot, foot_radii, err_red.with_alpha(0.45), 1.0);
+        } else if is_popover_open {
+            r.fill_asymmetric_rounded_rect(foot, foot_radii, BILI_PINK.with_alpha(if is_light { 0.13 } else { 0.19 }));
+        } else if foot_hov_t > 0.004 {
+            let rh = Theme::row_hover();
+            r.fill_asymmetric_rounded_rect(foot, foot_radii, rh.with_alpha(rh.a * foot_hov_t));
+        }
+
+        let av_r = RectF::new(foot.x + 8.0, foot.center_y() - 14.0, 28.0, 28.0);
+        let avatar_url = self.bili_account.avatar_url.clone();
+        self.draw_bili_avatar_circle(r, av_r, avatar_url.as_deref(), "B", BILI_PINK, 128);
+        if has_playback_err {
+            r.stroke_circle(av_r.center_x(), av_r.center_y(), 14.5, err_red.with_alpha(0.85), 1.25);
+        }
+
+        let acct_label = if self.bili_account.logged_in
+            && !self.bili_account.nickname.trim().is_empty()
+        {
+            self.bili_account.nickname.clone()
+        } else if !self.settings.bili_nickname.trim().is_empty() {
+            self.settings.bili_nickname.clone()
+        } else {
+            "登录 B 站".to_string()
+        };
+        let label_x = foot.x + 44.0;
+        let label_w = (foot.right() - 12.0 - label_x).max(24.0);
+        if has_playback_err {
+            let err_sub = if self.playback_mismatch_unread_count > 1 {
+                format!("错误 ({}) · 查看", self.playback_mismatch_unread_count)
+            } else {
+                "播放错误 · 查看".to_string()
+            };
+            r.draw_text(
+                &acct_label,
+                RectF::new(label_x, foot.y + 4.0, label_w, 19.0),
+                12.8,
+                500,
+                bili_text_primary(is_light),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_text(
+                &err_sub,
+                RectF::new(label_x, foot.y + 22.0, label_w, 17.0),
+                11.0,
+                600,
+                err_red,
+                TextAlign::Left,
+                true,
+                false,
+            );
+        } else {
+            let tr = RectF::new(label_x, foot.y, label_w, foot.h);
+            r.push_clip(tr);
+            r.draw_text(
+                &acct_label,
+                tr,
+                13.5,
+                500,
+                bili_text_primary(is_light),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.pop_clip();
+        }
+        self.hit_regions.push(HitRegion {
+            rect: foot,
+            action: UiAction::ToggleSidebarFooterPopover,
+        });
+
+        let settings_hov = settings_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let settings_hov_t =
+            self.eval_hover_alpha(fnv1a_hover_key("bili_sb_foot", "direct_settings"), settings_hov);
+        let settings_r = settings_sz * 0.5;
+        if self.settings.sidebar_buttons_recessed {
+            r.draw_recessed_well(
+                settings_btn,
+                settings_r,
+                settings_hov,
+                self.mouse_down && settings_hov,
+                is_settings_open.then_some(BILI_PINK),
+                !self.glass_off(),
+                self.glass_off(),
+            );
+        } else if is_settings_open {
+            r.fill_rounded_rect(
+                settings_btn,
+                settings_r,
+                BILI_PINK.with_alpha(if is_light { 0.13 } else { 0.19 }),
+            );
+        } else {
+            let bg = if is_light {
+                Color::rgba(15, 23, 42, 0.045 + 0.045 * settings_hov_t)
+            } else {
+                Color::rgba(255, 255, 255, 0.06 + 0.06 * settings_hov_t)
+            };
+            r.fill_rounded_rect(settings_btn, settings_r, bg);
+        }
+        r.draw_icon(
+            SfIcon::Gear,
+            RectF::new(
+                settings_btn.center_x() - 9.0,
+                settings_btn.center_y() - 9.0,
+                18.0,
+                18.0,
+            ),
+            if is_settings_open {
+                BILI_PINK
+            } else {
+                bili_text_primary(is_light).with_alpha(0.82 + 0.18 * settings_hov_t)
+            },
+        );
+        self.hit_regions.push(HitRegion {
+            rect: settings_btn,
+            action: UiAction::Navigate(PageRoute::Settings),
+        });
+    }
+
+    fn draw_bili_home_header(&mut self, r: &mut D2DRenderer, x0: f32, y: f32, w: f32) -> f32 {
+        let is_light = Theme::is_light();
+        let h = 46.0;
+        let bar = RectF::new(x0, y, w, h);
+        r.fill_rounded_rect(bar, 10.0, bili_surface(is_light));
+        r.stroke_rounded_rect(bar, 10.0, bili_border(is_light), 1.0);
+
+        let pad = 12.0;
+        let inner_l = bar.x + pad;
+        let inner_r = bar.right() - pad;
+        let compact_right = w < 820.0;
+        let q_btn_w = if compact_right { 32.0 } else { 40.0 };
+        let q_gap = 4.0;
+        let av_sz = 28.0;
+        let right_w = 4.0 * q_btn_w + 3.0 * q_gap + 10.0 + av_sz;
+        let right_x = inner_r - right_w;
+
+        // Measure how many left navigation links fit alongside the search trigger pill.
+        let active_tab = self.bili_home.active_tab;
+        let nav_gap = 4.0;
+        let mut nav_widths = [0.0f32; BILI_HEADER_NAV.len()];
+        for (i, &(label, _)) in BILI_HEADER_NAV.iter().enumerate() {
+            nav_widths[i] = r.measure_single_line_text_width(label, 13.5, 600) + 14.0;
+        }
+        let min_search_w = if w >= 720.0 { 180.0 } else { 120.0 };
+        let max_left_w = (right_x - inner_l - min_search_w - 28.0).max(52.0);
+        let mut shown_nav = 0usize;
+        let mut used_left_w = 0.0f32;
+        for &nw in &nav_widths {
+            let next = if shown_nav == 0 { nw } else { used_left_w + nav_gap + nw };
+            if next <= max_left_w || shown_nav == 0 {
+                used_left_w = next;
+                shown_nav += 1;
+            } else {
+                break;
+            }
+        }
+
+        let mut nx = inner_l;
+        for (i, &(label, tab)) in BILI_HEADER_NAV.iter().take(shown_nav).enumerate() {
+            let nw = nav_widths[i];
+            let nr = RectF::new(nx, bar.y + 4.0, nw, bar.h - 8.0);
+            let is_act = match (tab, active_tab) {
+                (BiliHomeTab::Popular, BiliHomeTab::Popular | BiliHomeTab::Ranking(_)) => true,
+                _ => tab == active_tab,
+            };
+            let hov = nr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_hdr_nav", label), hov);
+            let col = if is_act {
+                bili_pink_text(is_light)
+            } else {
+                bili_text_primary(is_light).lerp(bili_pink_text(is_light), hov_t)
+            };
+            r.draw_text(
+                label,
+                nr,
+                13.5,
+                if is_act { 600 } else { 500 },
+                col,
+                TextAlign::Center,
+                true,
+                false,
+            );
+            if is_act {
+                r.fill_rounded_rect(
+                    RectF::new(nr.center_x() - 10.0, bar.bottom() - 4.0, 20.0, 2.5),
+                    1.25,
+                    BILI_PINK,
+                );
+            }
+            self.hit_regions.push(HitRegion {
+                rect: nr,
+                action: UiAction::SelectBiliHomeTab(tab),
+            });
+            nx += nw + nav_gap;
+        }
+
+        // Center search trigger pill (dispatches FocusSearch to reuse sidebar IME input).
+        let mid_l = inner_l + used_left_w + 14.0;
+        let mid_avail = (right_x - mid_l - 14.0).max(0.0);
+        if mid_avail >= 96.0 {
+            let sw = mid_avail.clamp(96.0, 400.0);
+            let sx = mid_l + (mid_avail - sw) * 0.5;
+            let sr = RectF::new(sx, bar.center_y() - 16.0, sw, 32.0);
+            let s_hov = sr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let s_hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_hdr", "search"), s_hov);
+            r.fill_rounded_rect(
+                sr,
+                16.0,
+                bili_pill_bg(is_light).lerp(bili_pill_hover(is_light), s_hov_t * 0.7),
+            );
+            r.stroke_rounded_rect(sr, 16.0, bili_border(is_light), 1.0);
+            let hint = if !self.search_query.is_empty() {
+                self.search_query.clone()
+            } else if !self.bili_home.hot_search_hint.trim().is_empty() {
+                self.bili_home.hot_search_hint.clone()
+            } else {
+                "搜索你想看的内容".to_string()
+            };
+            let hint_r = RectF::new(sr.x + 14.0, sr.y, (sr.w - 42.0).max(20.0), sr.h);
+            r.push_clip(hint_r);
+            r.draw_text(
+                &hint,
+                hint_r,
+                12.8,
+                400,
+                if !self.search_query.is_empty() {
+                    bili_text_primary(is_light)
+                } else {
+                    bili_text_muted(is_light)
+                },
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.pop_clip();
+            r.draw_icon(
+                SfIcon::Search,
+                RectF::new(sr.right() - 26.0, sr.center_y() - 7.5, 15.0, 15.0),
+                bili_text_secondary(is_light).lerp(BILI_PINK, s_hov_t),
+            );
+            self.hit_regions.push(HitRegion {
+                rect: sr,
+                action: UiAction::FocusSearch,
+            });
+        }
+
+        // Right quick action cluster (strictly filtered: 消息 / 动态 / 收藏 / 历史 / Avatar).
+        let unread_total = self.bili_social.unread.total();
+        let quick_items = [
+            ("消息", SfIcon::Bell, unread_total, PageRoute::BiliMessages),
+            ("动态", SfIcon::Sparkles, 0, PageRoute::BiliDynamic),
+            ("收藏", SfIcon::Star, 0, PageRoute::BiliFavorites),
+            ("历史", SfIcon::Clock, 0, PageRoute::LibRecent),
+        ];
+        let mut qx = right_x;
+        for (label, icon, badge, route) in quick_items {
+            let qr = RectF::new(qx, bar.y + 4.0, q_btn_w, bar.h - 8.0);
+            let q_hov = qr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let q_hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_hdr_q", label), q_hov);
+            if q_hov_t > 0.01 {
+                r.fill_rounded_rect(qr, 7.0, Theme::ink(0.05 * q_hov_t));
+            }
+            let fg = bili_text_secondary(is_light).lerp(bili_pink_text(is_light), q_hov_t);
+            if compact_right {
+                r.draw_icon(icon, RectF::new(qr.center_x() - 8.0, qr.center_y() - 8.0, 16.0, 16.0), fg);
+            } else {
+                r.draw_icon(icon, RectF::new(qr.center_x() - 7.5, qr.y + 4.0, 15.0, 15.0), fg);
+                r.draw_text(
+                    label,
+                    RectF::new(qr.x, qr.y + 21.0, qr.w, 14.0),
+                    10.5,
+                    500,
+                    fg,
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+            }
+            if badge > 0 {
+                let badge_str = format_unread_badge(badge);
+                let bw = (r.measure_single_line_text_width(&badge_str, 8.8, 700) + 6.0).max(13.0);
+                let br = RectF::new(qr.right() - bw + 2.0, qr.y + 1.0, bw, 13.0);
+                r.fill_rounded_rect(br, 6.5, BILI_PINK);
+                r.draw_text(
+                    &badge_str,
+                    br,
+                    8.8,
+                    700,
+                    Color::rgb(255, 255, 255),
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+            }
+            self.hit_regions.push(HitRegion {
+                rect: qr,
+                action: UiAction::Navigate(route),
+            });
+            qx += q_btn_w + q_gap;
+        }
+
+        let av_r = RectF::new(inner_r - av_sz, bar.center_y() - av_sz * 0.5, av_sz, av_sz);
+        let logged_in = self.bili_account.logged_in || !self.settings.bili_cookie.trim().is_empty();
+        if logged_in {
+            let av_url = self.bili_account.avatar_url.clone();
+            let nick = if !self.bili_account.nickname.trim().is_empty() {
+                self.bili_account.nickname.clone()
+            } else {
+                self.settings.bili_nickname.clone()
+            };
+            self.draw_bili_avatar_circle(r, av_r, av_url.as_deref(), &nick, BILI_PINK, 96);
+        } else {
+            r.fill_circle(
+                av_r.center_x(),
+                av_r.center_y(),
+                av_sz * 0.5,
+                BILI_PINK.with_alpha(if is_light { 0.14 } else { 0.24 }),
+            );
+            r.stroke_circle(av_r.center_x(), av_r.center_y(), av_sz * 0.5, BILI_PINK.with_alpha(0.55), 1.0);
+            r.draw_text(
+                "登录",
+                av_r,
+                9.5,
+                700,
+                bili_pink_text(is_light),
+                TextAlign::Center,
+                true,
+                false,
+            );
+        }
+        self.hit_regions.push(HitRegion {
+            rect: av_r,
+            action: UiAction::Navigate(PageRoute::Settings),
+        });
+
+        y + h + 16.0
+    }
+
+    fn draw_bili_channel_strip(&mut self, r: &mut D2DRenderer, x0: f32, y: f32, w: f32) -> f32 {
+        let is_light = Theme::is_light();
+        let strip_h = 62.0;
+
+        // Left 3 circular quick-entry icons: 动态 / 热门 / 榜单.
+        let quick_entries = [
+            (
+                "动态",
+                Color::rgb(240, 119, 117),
+                SfIcon::Sparkles,
+                UiAction::Navigate(PageRoute::BiliDynamic),
+            ),
+            (
+                "热门",
+                Color::rgb(255, 112, 67),
+                SfIcon::Flame,
+                UiAction::SelectBiliHomeTab(BiliHomeTab::Popular),
+            ),
+            (
+                "榜单",
+                Color::rgb(89, 202, 115),
+                SfIcon::Grid,
+                UiAction::SelectBiliHomeTab(BiliHomeTab::Ranking(0)),
+            ),
+        ];
+        let entry_w = 46.0;
+        let entry_gap = 12.0;
+        let mut ex = x0;
+        for (label, bg, icon, action) in quick_entries {
+            let er = RectF::new(ex, y + 1.0, entry_w, strip_h - 2.0);
+            let hov = er.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_ch_q", label), hov);
+            let cr = RectF::new(er.center_x() - 20.0, er.y, 40.0, 40.0);
+            r.fill_circle(
+                cr.center_x(),
+                cr.center_y(),
+                20.0,
+                bg.lerp(Color::rgb(255, 255, 255), hov_t * 0.14),
+            );
+            r.draw_icon(icon, cr.inset(10.0, 10.0), Color::rgb(255, 255, 255));
+            r.draw_text(
+                label,
+                RectF::new(er.x, cr.bottom() + 4.0, er.w, 16.0),
+                12.0,
+                500,
+                bili_text_primary(is_light).lerp(bili_pink_text(is_light), hov_t),
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion { rect: er, action });
+            ex += entry_w + entry_gap;
+        }
+        let left_end = x0 + 3.0 * entry_w + 2.0 * entry_gap;
+
+        // Right utility column: `换一换`, `稍后再看` (plus `Hi-Res` on wide screens).
+        let show_hires = w >= 1160.0;
+        let util_w = if show_hires { 140.0 } else { 104.0 };
+        let util_x = x0 + w - util_w;
+        let div_x = util_x - 14.0;
+        r.draw_line(div_x, y + 8.0, div_x, y + strip_h - 8.0, bili_border(is_light), 1.0);
+
+        let refresh_r = RectF::new(util_x, y + 3.0, util_w, 28.0);
+        self.draw_bili_pill_button(
+            r,
+            refresh_r,
+            "bili_ch_u",
+            "refresh",
+            Some(SfIcon::Refresh),
+            "换一换",
+            false,
+            UiAction::RefreshBiliHomeFeed,
+        );
+
+        let sub_y = y + 36.0;
+        let toview_w = if show_hires { 76.0 } else { util_w };
+        let toview_r = RectF::new(util_x, sub_y - 1.0, toview_w, 26.0);
+        let tv_hov = toview_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let tv_hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_ch_u", "toview"), tv_hov);
+        let tv_bg = bili_pill_bg(is_light).lerp(BILI_PINK.with_alpha(0.14), tv_hov_t);
+        let tv_bd = bili_border(is_light).lerp(BILI_PINK.with_alpha(0.45), tv_hov_t);
+        r.fill_rounded_rect(toview_r, 6.0, tv_bg);
+        r.stroke_rounded_rect(toview_r, 6.0, tv_bd, 1.0);
+        let tv_fg = bili_text_secondary(is_light).lerp(bili_pink_text(is_light), tv_hov_t);
+        if show_hires {
+            r.draw_text("稍后再看", toview_r, 11.8, 500, tv_fg, TextAlign::Center, true, false);
+        } else {
+            let tw = r.measure_single_line_text_width("稍后再看", 12.0, 500);
+            let sx = toview_r.center_x() - (tw + 16.0) * 0.5;
+            r.draw_icon(
+                SfIcon::PlaylistGrid,
+                RectF::new(sx, toview_r.center_y() - 6.0, 12.0, 12.0),
+                tv_fg,
+            );
+            r.draw_text(
+                "稍后再看",
+                RectF::new(sx + 16.0, toview_r.y, tw + 4.0, toview_r.h),
+                12.0,
+                500,
+                tv_fg,
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
+        self.hit_regions.push(HitRegion {
+            rect: toview_r,
+            action: UiAction::Navigate(PageRoute::ContainerDetail {
+                kind: "bili-toview".to_string(),
+                id: "toview".to_string(),
+                title_hint: "稍后再看".to_string(),
+            }),
+        });
+
+        if show_hires {
+            let hr_r = RectF::new(util_x + 82.0, sub_y + 1.0, 58.0, 22.0);
+            self.draw_bili_pill_button(
+                r,
+                hr_r,
+                "bili_ch_u",
+                "hires",
+                None,
+                "Hi-Res",
+                false,
+                UiAction::Navigate(PageRoute::ContainerDetail {
+                    kind: "bili-hires".to_string(),
+                    id: "default".to_string(),
+                    title_hint: "Hi-Res 音乐".to_string(),
+                }),
+            );
+        }
+
+        // Middle 2-row partition grid (9×2 wide, 6×2 medium, 4×2 compact).
+        let grid_x = left_end + 18.0;
+        let grid_w = (div_x - 14.0 - grid_x).max(0.0);
+        if grid_w >= 160.0 {
+            let ch_cols = if grid_w >= 540.0 {
+                9
+            } else if grid_w >= 340.0 {
+                6
+            } else {
+                4
+            };
+            let gap = 6.0;
+            let pill_h = 26.0;
+            let pill_w = (grid_w - gap * (ch_cols - 1) as f32) / ch_cols as f32;
+            let active_tab = self.bili_home.active_tab;
+            for (idx, ch) in BILI_CHANNELS.iter().take(ch_cols * 2).enumerate() {
+                let row = idx / ch_cols;
+                let col = idx % ch_cols;
+                let pr = RectF::new(
+                    grid_x + col as f32 * (pill_w + gap),
+                    y + 2.0 + row as f32 * (pill_h + gap),
+                    pill_w,
+                    pill_h,
+                );
+                let is_act = matches!(active_tab, BiliHomeTab::Partition { rid, .. } if rid == ch.rid);
+                let hov = pr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_ch", ch.label), hov);
+                let bg = if is_act {
+                    BILI_PINK.with_alpha(if is_light { 0.13 } else { 0.22 })
+                } else {
+                    bili_pill_bg(is_light).lerp(bili_pill_hover(is_light), hov_t)
+                };
+                r.fill_rounded_rect(pr, 6.0, bg);
+                r.stroke_rounded_rect(
+                    pr,
+                    6.0,
+                    if is_act {
+                        BILI_PINK.with_alpha(0.55)
+                    } else {
+                        bili_border(is_light)
+                    },
+                    0.85,
+                );
+                let tr = pr.inset(3.0, 0.0);
+                r.push_clip(tr);
+                r.draw_text(
+                    ch.label,
+                    tr,
+                    12.5,
+                    if is_act { 600 } else { 400 },
+                    if is_act {
+                        bili_pink_text(is_light)
+                    } else {
+                        bili_text_secondary(is_light).lerp(bili_text_primary(is_light), hov_t)
+                    },
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+                r.pop_clip();
+                self.hit_regions.push(HitRegion {
+                    rect: pr,
+                    action: UiAction::SelectBiliHomeTab(BiliHomeTab::Partition {
+                        rid: ch.rid,
+                        label: ch.label,
+                    }),
+                });
+            }
+        }
+
+        y + strip_h + 18.0
+    }
+
+    fn draw_bili_tab_subbar(&mut self, r: &mut D2DRenderer, x0: f32, mut y: f32, w: f32) -> f32 {
+        let active_tab = self.bili_home.active_tab;
+        if active_tab == BiliHomeTab::Recommend {
+            return y;
+        }
+        let is_light = Theme::is_light();
+        let heading = active_tab.heading();
+        r.draw_text(
+            &heading,
+            RectF::new(x0, y, (w - 190.0).max(120.0), 30.0),
+            19.0,
+            700,
+            bili_text_primary(is_light),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        let ref_r = RectF::new(x0 + w - 78.0, y + 1.0, 78.0, 28.0);
+        let back_r = RectF::new(ref_r.x - 94.0, y + 1.0, 86.0, 28.0);
+        self.draw_bili_pill_button(
+            r,
+            back_r,
+            "bili_sub",
+            "back_rcmd",
+            None,
+            "返回推荐",
+            false,
+            UiAction::SelectBiliHomeTab(BiliHomeTab::Recommend),
+        );
+        self.draw_bili_pill_button(
+            r,
+            ref_r,
+            "bili_sub",
+            "refresh",
+            Some(SfIcon::Refresh),
+            "刷新",
+            false,
+            UiAction::RefreshBiliHomeFeed,
+        );
+        y += 38.0;
+
+        if let BiliHomeTab::Ranking(active_rid) = active_tab {
+            let mut px = x0;
+            let row_h = 26.0;
+            let gap = 8.0;
+            for &(label, rid) in BILI_RANKING_TABS {
+                let pw = (r.measure_single_line_text_width(label, 12.2, 600) + 22.0).max(52.0);
+                if px > x0 && px + pw > x0 + w {
+                    px = x0;
+                    y += row_h + 6.0;
+                }
+                self.draw_bili_pill_button(
+                    r,
+                    RectF::new(px, y, pw, row_h),
+                    "bili_rk",
+                    label,
+                    None,
+                    label,
+                    rid == active_rid,
+                    UiAction::SelectBiliHomeTab(BiliHomeTab::Ranking(rid)),
+                );
+                px += pw + gap;
+            }
+            y += row_h + 14.0;
+        }
+        y
+    }
+
+    fn draw_bili_hero_carousel(
+        &mut self,
+        r: &mut D2DRenderer,
+        hero: RectF,
+        slides: &[BiliFeedVideoItem],
+    ) {
+        if slides.is_empty() {
+            return;
+        }
+        let is_light = Theme::is_light();
+        let slide_count = slides.len();
+        let hov = hero.contains(self.mouse_pos.0, self.mouse_pos.1);
+        self.bili_home.carousel_hovered = hov;
+        if slide_count > 1
+            && !self.settings.reduce_motion
+            && !hov
+            && self.bili_home.carousel_last_advance.elapsed() >= CAROUSEL_AUTO_ADVANCE
+        {
+            self.bili_home.carousel_idx = (self.bili_home.carousel_idx + 1) % slide_count;
+            self.bili_home.carousel_last_advance = Instant::now();
+        }
+        let idx = self.bili_home.carousel_idx % slide_count;
+        let slide = &slides[idx];
+
+        let radius = 10.0;
+        r.fill_rounded_rect(hero, radius, Color::rgb(18, 20, 26));
+        let mut drew = false;
+        if let Some(ref u) = slide.cover_url {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() {
+                self.request_artwork_sized(r, trimmed, true, 960);
+                drew = r.draw_rounded_artwork(trimmed, true, hero, radius, 1.0);
+            }
+        }
+        if !drew {
+            r.draw_icon(
+                SfIcon::BiliTv,
+                RectF::new(hero.center_x() - 28.0, hero.center_y() - 36.0, 56.0, 56.0),
+                Color::rgba(255, 255, 255, 0.22),
+            );
+        }
+
+        let scrim_h = (hero.h * 0.44).clamp(112.0, 160.0);
+        let scrim = RectF::new(hero.x, hero.bottom() - scrim_h, hero.w, scrim_h);
+        r.fill_linear_gradient_rect(
+            scrim,
+            radius,
+            scrim.x,
+            scrim.y,
+            scrim.x,
+            scrim.bottom(),
+            Color::rgba(10, 12, 16, 0.0),
+            Color::rgba(10, 12, 16, 0.90),
+        );
+        r.stroke_rounded_rect(hero, radius, bili_border(is_light), 0.9);
+
+        let title_r = RectF::new(hero.x + 16.0, hero.bottom() - 72.0, (hero.w - 32.0).max(60.0), 24.0);
+        r.push_clip(title_r);
+        r.draw_text(
+            &slide.title,
+            title_r,
+            16.5,
+            700,
+            Color::rgb(255, 255, 255),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.pop_clip();
+
+        let sub = if slide.play_count > 0 && !slide.author.trim().is_empty() {
+            format!("{} · {}播放", slide.author.trim(), format_bili_count(slide.play_count))
+        } else if !slide.author.trim().is_empty() {
+            slide.author.trim().to_string()
+        } else if slide.play_count > 0 {
+            format!("{}播放", format_bili_count(slide.play_count))
+        } else {
+            String::new()
+        };
+        if !sub.is_empty() {
+            let sub_r = RectF::new(hero.x + 16.0, hero.bottom() - 48.0, (hero.w - 110.0).max(60.0), 18.0);
+            r.push_clip(sub_r);
+            r.draw_text(
+                &sub,
+                sub_r,
+                12.0,
+                400,
+                Color::rgba(255, 255, 255, 0.78),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.pop_clip();
+        }
+
+        // Push slide body hit region first so reverse hit-testing prioritizes dots & arrows.
+        self.hit_regions.push(HitRegion {
+            rect: hero,
+            action: UiAction::PlayBiliVideo {
+                track: slide.track_input.clone(),
+                open_stage: true,
+            },
+        });
+
+        // Bottom-left pagination dots.
+        let mut dx = hero.x + 16.0;
+        let dot_cy = hero.bottom() - 20.0;
+        for i in 0..slide_count {
+            let active = i == idx;
+            let dw = if active { 18.0 } else { 7.0 };
+            let dh = 7.0;
+            let dr = RectF::new(dx, dot_cy - dh * 0.5, dw, dh);
+            r.fill_rounded_rect(
+                dr,
+                3.5,
+                if active {
+                    Color::rgb(255, 255, 255)
+                } else {
+                    Color::rgba(255, 255, 255, 0.42)
+                },
+            );
+            self.hit_regions.push(HitRegion {
+                rect: RectF::new(dr.x - 4.0, dot_cy - 10.0, dw + 8.0, 20.0),
+                action: UiAction::BiliCarouselSelect(i),
+            });
+            dx += dw + 7.0;
+        }
+
+        // Bottom-right prev/next arrows.
+        if slide_count > 1 {
+            let btn_sz = 28.0;
+            let next_r = RectF::new(hero.right() - 14.0 - btn_sz, hero.bottom() - 12.0 - btn_sz, btn_sz, btn_sz);
+            let prev_r = RectF::new(next_r.x - 8.0 - btn_sz, next_r.y, btn_sz, btn_sz);
+            for (br, icon, key, step) in [
+                (prev_r, SfIcon::ChevronLeft, "prev", -1i32),
+                (next_r, SfIcon::ChevronRight, "next", 1i32),
+            ] {
+                let bh = br.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let bt = self.eval_hover_alpha(fnv1a_hover_key("bili_car", key), bh);
+                r.fill_rounded_rect(br, 8.0, Color::rgba(255, 255, 255, 0.14 + 0.16 * bt));
+                r.draw_icon(icon, br.inset(7.0, 7.0), Color::rgb(255, 255, 255));
+                self.hit_regions.push(HitRegion {
+                    rect: br,
+                    action: UiAction::BiliCarouselStep(step),
+                });
+            }
+        }
+    }
+
+    fn draw_bili_home_feed_body(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        mut y: f32,
+        w: f32,
+        items: &[BiliFeedVideoItem],
+    ) -> f32 {
+        let is_light = Theme::is_light();
+        let active_tab = self.bili_home.active_tab;
+        let is_ranking = matches!(active_tab, BiliHomeTab::Ranking(_));
+        let loading = self.bili_home.feed_loading;
+        let err_opt = self.bili_home.feed_error.clone();
+
+        if items.is_empty() {
+            if loading {
+                return self.draw_bili_skeleton_grid(r, x0, y, w, 3);
+            }
+            if let Some(ref err) = err_opt {
+                return self.draw_bili_error_card(
+                    r,
+                    x0,
+                    y,
+                    w,
+                    err,
+                    false,
+                    UiAction::RefreshBiliHomeFeed,
+                );
+            }
+            let empty_r = RectF::new(x0, y + 48.0, w, 64.0);
+            r.draw_text(
+                "暂无推荐视频",
+                empty_r,
+                14.5,
+                500,
+                bili_text_muted(is_light),
+                TextAlign::Center,
+                true,
+                false,
+            );
+            return empty_r.bottom() + 24.0;
+        }
+
+        if let Some(ref err) = err_opt {
+            y = self.draw_bili_error_card(r, x0, y, w, err, true, UiAction::RefreshBiliHomeFeed);
+        }
+
+        let cols = bili_grid_columns(w);
+        let gap_x = 16.0;
+        let gap_y = 20.0;
+        let col_w = ((w - gap_x * (cols - 1) as f32) / cols as f32).max(140.0);
+        let cover_h = (col_w * 9.0 / 16.0).round();
+        let card_meta_h = 68.0;
+        let card_h = cover_h + card_meta_h;
+
+        let mut next_idx = 0usize;
+        if active_tab == BiliHomeTab::Recommend && cols >= 4 && items.len() >= 5 {
+            let slide_count = items.len().min(5);
+            let right_cols = cols - 2;
+            let right_slots = right_cols * 2;
+            // Align carousel bottom flush with row 2's cover bottom (constant ~79px caption room).
+            let hero_w = col_w * 2.0 + gap_x;
+            let hero_h = card_h + gap_y + cover_h;
+            let hero = RectF::new(x0, y, hero_w, hero_h);
+            self.draw_bili_hero_carousel(r, hero, &items[..slide_count]);
+
+            let grid_start = if items.len() >= slide_count + right_slots {
+                slide_count
+            } else {
+                0
+            };
+            let right_end = (grid_start + right_slots).min(items.len());
+            for (slot, item) in items[grid_start..right_end].iter().enumerate() {
+                let row = slot / right_cols;
+                let col = slot % right_cols;
+                let cx = x0 + (2 + col) as f32 * (col_w + gap_x);
+                let cy = y + row as f32 * (card_h + gap_y);
+                self.draw_bili_video_card(r, RectF::new(cx, cy, col_w, card_h), item, None, "bh_hero");
+            }
+            y += card_h * 2.0 + gap_y * 2.0;
+            next_idx = right_end;
+        } else {
+            self.bili_home.carousel_hovered = false;
+        }
+
+        let rem = &items[next_idx..];
+        if !rem.is_empty() {
+            for (i, item) in rem.iter().enumerate() {
+                let row = i / cols;
+                let col = i % cols;
+                let cx = x0 + col as f32 * (col_w + gap_x);
+                let cy = y + row as f32 * (card_h + gap_y);
+                let rank = is_ranking.then_some(next_idx + i + 1);
+                self.draw_bili_video_card(r, RectF::new(cx, cy, col_w, card_h), item, rank, "bh_grid");
+            }
+            let total_rows = rem.len().div_ceil(cols);
+            y += total_rows as f32 * (card_h + gap_y);
+        }
+
+        // Bottom pagination footer.
+        if loading || self.bili_home.has_more || active_tab == BiliHomeTab::Recommend {
+            y += 6.0;
+            let btn_w = 180.0;
+            let btn_h = 38.0;
+            let btn = RectF::new(x0 + (w - btn_w) * 0.5, y, btn_w, btn_h);
+            let hov = !loading && btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_home", "load_more"), hov);
+            r.fill_rounded_rect(
+                btn,
+                19.0,
+                bili_surface(is_light).lerp(bili_pill_hover(is_light), hov_t),
+            );
+            r.stroke_rounded_rect(btn, 19.0, bili_border(is_light), 1.0);
+            if loading {
+                r.draw_loading_spinner(btn.center_x() - 34.0, btn.center_y(), 7.5, self.spinner_phase, BILI_PINK);
+                r.draw_text(
+                    "正在加载…",
+                    RectF::new(btn.center_x() - 20.0, btn.y, 92.0, btn.h),
+                    13.0,
+                    500,
+                    bili_text_secondary(is_light),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+            } else {
+                let lbl = if active_tab == BiliHomeTab::Recommend {
+                    "换一换 / 加载更多"
+                } else {
+                    "加载更多"
+                };
+                r.draw_text(
+                    lbl,
+                    btn,
+                    13.0,
+                    500,
+                    bili_text_primary(is_light),
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: btn,
+                    action: UiAction::LoadMoreBiliHomeFeed,
+                });
+            }
+            y += btn_h + 14.0;
+        }
+        y
+    }
+
+    /// Renders the complete native Bilibili homepage (header bar, channel strip, hero, feed grid).
+    pub(in crate::app_ui) fn draw_bili_home_page(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        mut y: f32,
+        w: f32,
+    ) -> f32 {
+        y = self.draw_bili_home_header(r, x0, y, w);
+        y = self.draw_bili_channel_strip(r, x0, y, w);
+        y = self.draw_bili_tab_subbar(r, x0, y, w);
+
+        if !self.bili_home.feed_items.is_empty() {
+            let owned = std::mem::take(&mut self.bili_home.feed_items);
+            y = self.draw_bili_home_feed_body(r, x0, y, w, &owned);
+            self.bili_home.feed_items = owned;
+        } else if self.bili_home.active_tab == BiliHomeTab::Recommend {
+            let fallback: Vec<BiliFeedVideoItem> = self
+                .home_sections
+                .iter()
+                .flat_map(|sec| sec.items.iter())
+                .filter_map(bili_item_from_platform_card)
+                .collect();
+            y = self.draw_bili_home_feed_body(r, x0, y, w, &fallback);
+        } else {
+            y = self.draw_bili_home_feed_body(r, x0, y, w, &[]);
+        }
+
+        // Extra bottom clearance for the floating MiniPlayer capsule.
+        y + 110.0
+    }
+
+    /// Renders a single Bilibili 16:9 video card with scrim telemetry, hover actions, and UP meta.
+    pub(in crate::app_ui) fn draw_bili_video_card(
+        &mut self,
+        r: &mut D2DRenderer,
+        card_rect: RectF,
+        item: &BiliFeedVideoItem,
+        rank_badge: Option<usize>,
+        key_prefix: &str,
+    ) {
+        self.draw_bili_video_card_with_action(r, card_rect, item, rank_badge, key_prefix, None);
+    }
+
+    pub(in crate::app_ui) fn draw_bili_video_card_with_action(
+        &mut self,
+        r: &mut D2DRenderer,
+        card_rect: RectF,
+        item: &BiliFeedVideoItem,
+        rank_badge: Option<usize>,
+        key_prefix: &str,
+        custom_action: Option<UiAction>,
+    ) {
+        if card_rect.bottom() < -80.0 || card_rect.y > r.logical_height() + 120.0 {
+            return;
+        }
+        let is_light = Theme::is_light();
+        let cover_h = (card_rect.w * 9.0 / 16.0).round();
+        let cover = RectF::new(card_rect.x, card_rect.y, card_rect.w, cover_h);
+        let key_id = if item.bvid.is_empty() {
+            item.track_input.id.as_str()
+        } else {
+            item.bvid.as_str()
+        };
+        let card_hov = card_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let cover_hov = cover.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let cov_t = self.eval_hover_alpha(fnv1a_hover_key(key_prefix, key_id), cover_hov);
+        let ttl_t = self.eval_hover_alpha(fnv1a_hover_key("bv_ttl", key_id), card_hov);
+
+        // 16:9 cover image.
+        r.fill_rounded_rect(cover, 8.0, bili_pill_bg(is_light));
+        let mut drew = false;
+        if let Some(ref u) = item.cover_url {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() {
+                self.request_artwork_sized(r, trimmed, false, 480);
+                drew = r.draw_rounded_artwork(trimmed, false, cover, 8.0, 1.0);
+            }
+        }
+        if !drew {
+            r.draw_icon(
+                SfIcon::BiliTv,
+                RectF::new(cover.center_x() - 16.0, cover.center_y() - 16.0, 32.0, 32.0),
+                bili_text_muted(is_light).with_alpha(0.38),
+            );
+        }
+
+        // Bottom gradient scrim with play/danmaku counts and duration.
+        let show_stats = item.play_count > 0 || item.danmaku_count > 0;
+        let show_dur = item.duration_sec > 0.0;
+        if show_stats || show_dur {
+            let scrim = RectF::new(cover.x, cover.bottom() - 34.0, cover.w, 34.0);
+            r.fill_linear_gradient_rect(
+                scrim,
+                8.0,
+                scrim.x,
+                scrim.y,
+                scrim.x,
+                scrim.bottom(),
+                Color::rgba(0, 0, 0, 0.0),
+                Color::rgba(0, 0, 0, 0.72),
+            );
+            let white = Color::rgba(255, 255, 255, 0.94);
+            let stat_y = cover.bottom() - 21.0;
+            let mut sx = cover.x + 8.0;
+            if show_stats {
+                let play_s = format_bili_count(item.play_count);
+                let pw = r.measure_single_line_text_width(&play_s, 11.2, 500);
+                r.draw_icon(SfIcon::Play, RectF::new(sx, stat_y + 2.5, 11.0, 11.0), white);
+                r.draw_text(
+                    &play_s,
+                    RectF::new(sx + 13.5, stat_y, pw + 2.0, 16.0),
+                    11.2,
+                    500,
+                    white,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                sx += 13.5 + pw + 9.0;
+            }
+            if item.danmaku_count > 0 && sx + 48.0 < cover.right() - if show_dur { 44.0 } else { 8.0 } {
+                let dm_s = format_bili_count(item.danmaku_count);
+                let dw = r.measure_single_line_text_width(&dm_s, 11.2, 500);
+                r.draw_icon(SfIcon::Comment, RectF::new(sx, stat_y + 2.5, 11.0, 11.0), white);
+                r.draw_text(
+                    &dm_s,
+                    RectF::new(sx + 13.5, stat_y, dw + 2.0, 16.0),
+                    11.2,
+                    500,
+                    white,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+            }
+            if show_dur {
+                let dur_s = format_bili_duration(item.duration_sec);
+                r.draw_mono_text(
+                    &dur_s,
+                    RectF::new(cover.right() - 62.0, stat_y, 54.0, 16.0),
+                    11.0,
+                    500,
+                    white,
+                    TextAlign::Right,
+                    true,
+                );
+            }
+        }
+
+        // Optional top-left ranking medal badge.
+        if let Some(rank) = rank_badge {
+            let badge_bg = match rank {
+                1 => Color::rgb(255, 176, 39),
+                2 => Color::rgb(154, 164, 178),
+                3 => Color::rgb(217, 130, 69),
+                _ => Color::rgba(20, 22, 28, 0.78),
+            };
+            let br = RectF::new(cover.x + 6.0, cover.y + 6.0, 24.0, 24.0);
+            r.fill_rounded_rect(br, 6.0, badge_bg);
+            r.draw_text(
+                &rank.to_string(),
+                br,
+                11.8,
+                700,
+                Color::rgb(255, 255, 255),
+                TextAlign::Center,
+                true,
+                false,
+            );
+        }
+
+        if cov_t > 0.01 {
+            r.fill_rounded_rect(cover, 8.0, Color::rgba(0, 0, 0, 0.14 * cov_t));
+        }
+        r.stroke_rounded_rect(cover, 8.0, bili_border(is_light), 0.75);
+
+        // Push cover + title click region before top-right corner buttons (reverse hit-testing).
+        self.hit_regions.push(HitRegion {
+            rect: RectF::new(card_rect.x, card_rect.y, card_rect.w, cover_h + 46.0),
+            action: custom_action.unwrap_or_else(|| UiAction::PlayBiliVideo {
+                track: item.track_input.clone(),
+                open_stage: true,
+            }),
+        });
+
+        // Subtle hover overlay buttons: audio-only (`♫`) and Watch Later (`+`).
+        if cov_t > 0.01 {
+            let (bvid, _) = if !item.bvid.trim().is_empty() {
+                (item.bvid.trim().to_string(), item.cid)
+            } else {
+                extract_bvid_and_cid(&item.track_input.id, item.track_input.catalog_id.as_deref())
+            };
+            let has_bvid = !bvid.is_empty();
+            let btn_sz = 26.0;
+            let add_r = RectF::new(cover.right() - 6.0 - btn_sz, cover.y + 6.0, btn_sz, btn_sz);
+            let audio_r = if has_bvid {
+                RectF::new(add_r.x - 6.0 - btn_sz, add_r.y, btn_sz, btn_sz)
+            } else {
+                add_r
+            };
+            let a_hov = audio_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            r.fill_rounded_rect(
+                audio_r,
+                6.0,
+                Color::rgba(14, 16, 22, (if a_hov { 0.86 } else { 0.68 }) * cov_t),
+            );
+            r.draw_icon(
+                SfIcon::MusicNote,
+                audio_r.inset(6.0, 6.0),
+                Color::rgba(255, 255, 255, 0.96 * cov_t),
+            );
+            if cover_hov {
+                self.hit_regions.push(HitRegion {
+                    rect: audio_r,
+                    action: UiAction::PlayBiliVideo {
+                        track: item.track_input.clone(),
+                        open_stage: false,
+                    },
+                });
+            }
+            if has_bvid {
+                let p_hov = add_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                r.fill_rounded_rect(
+                    add_r,
+                    6.0,
+                    Color::rgba(14, 16, 22, (if p_hov { 0.86 } else { 0.68 }) * cov_t),
+                );
+                r.draw_icon(
+                    SfIcon::Plus,
+                    add_r.inset(6.0, 6.0),
+                    Color::rgba(255, 255, 255, 0.96 * cov_t),
+                );
+                if cover_hov {
+                    self.hit_regions.push(HitRegion {
+                        rect: add_r,
+                        action: UiAction::AddBiliToView(bvid),
+                    });
+                }
+            }
+        }
+
+        // 2-line wrapped video title (clipped so long titles never bleed into the meta row).
+        let title_r = RectF::new(card_rect.x, cover.bottom() + 8.0, card_rect.w, 38.0);
+        let title_col = bili_text_primary(is_light).lerp(
+            if is_light { bili_blue_text(true) } else { BILI_PINK },
+            ttl_t,
+        );
+        r.push_clip(title_r);
+        r.draw_text(
+            &item.title,
+            title_r,
+            13.8,
+            500,
+            title_col,
+            TextAlign::Left,
+            false,
+            true,
+        );
+        r.pop_clip();
+
+        // Meta row: optional reason pill + outlined `UP` tag + author + optional date.
+        let meta_r = RectF::new(card_rect.x, title_r.bottom() + 4.0, card_rect.w, 18.0);
+        r.push_clip(meta_r);
+        let mut mx = meta_r.x;
+        let mut drew_reason = false;
+        if let Some(reason) = item
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !bili_badge_is_excluded(s))
+        {
+            let tw = r.measure_single_line_text_width(reason, 10.0, 600);
+            let pw = (tw + 12.0).min(80.0);
+            let pr = RectF::new(mx, meta_r.y, pw, 18.0);
+            r.fill_rounded_rect(pr, 4.0, Color::rgba(255, 127, 36, 0.14));
+            let ptr = pr.inset(4.0, 0.0);
+            r.push_clip(ptr);
+            r.draw_text(
+                reason,
+                ptr,
+                10.0,
+                600,
+                if is_light {
+                    Color::rgb(212, 86, 0)
+                } else {
+                    Color::rgb(255, 159, 67)
+                },
+                TextAlign::Center,
+                true,
+                false,
+            );
+            r.pop_clip();
+            mx += pw + 5.0;
+            drew_reason = true;
+        }
+
+        let muted = bili_text_muted(is_light);
+        let up_r = RectF::new(mx, meta_r.y + 2.0, 20.0, 14.0);
+        r.stroke_rounded_rect(up_r, 3.0, muted.with_alpha(0.65), 1.0);
+        r.draw_text("UP", up_r, 8.8, 600, muted, TextAlign::Center, true, false);
+        mx += 24.0;
+
+        let rem_w = (meta_r.right() - mx).max(0.0);
+        if rem_w > 12.0 {
+            let date_s = if !drew_reason && item.pubdate > 0 && rem_w > 76.0 {
+                format_bili_pubdate(item.pubdate, None)
+            } else {
+                String::new()
+            };
+            let author = item.author.trim();
+            let meta_text = if !date_s.is_empty() && !author.is_empty() {
+                format!("{author} · {date_s}")
+            } else if !author.is_empty() {
+                author.to_string()
+            } else {
+                date_s
+            };
+            r.draw_text(
+                &meta_text,
+                RectF::new(mx, meta_r.y, rem_w, meta_r.h),
+                12.0,
+                400,
+                muted,
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
+        r.pop_clip();
+    }
+
+    /// Renders a responsive 16:9 grid of Bilibili track/video items, queuing the full slice on click.
+    pub(in crate::app_ui) fn draw_bili_video_track_grid(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        y: f32,
+        w: f32,
+        tracks: &[AgentTrackInput],
+        key_prefix: &str,
+    ) -> f32 {
+        if tracks.is_empty() {
+            return y;
+        }
+        let cols = bili_grid_columns(w);
+        let gap_x = 16.0;
+        let gap_y = 20.0;
+        let col_w = ((w - gap_x * (cols - 1) as f32) / cols as f32).max(140.0);
+        let cover_h = (col_w * 9.0 / 16.0).round();
+        let card_h = cover_h + 68.0;
+        let win_h = r.logical_height();
+        let cur_aid = self.smtc.adam_id.clone().unwrap_or_default();
+
+        for (i, track) in tracks.iter().enumerate() {
+            let row = i / cols;
+            let col = i % cols;
+            let cx = x0 + col as f32 * (col_w + gap_x);
+            let cy = y + row as f32 * (card_h + gap_y);
+            if cy + card_h < -80.0 || cy > win_h + 120.0 {
+                continue;
+            }
+            let item = bili_item_from_track(track);
+            let card_r = RectF::new(cx, cy, col_w, card_h);
+            let act = UiAction::PlayBiliVideoQueue {
+                tracks: tracks.to_vec(),
+                index: i,
+            };
+            self.draw_bili_video_card_with_action(r, card_r, &item, None, key_prefix, Some(act));
+            let is_playing_card =
+                !cur_aid.is_empty() && track.effective_adam_id_str() == cur_aid.as_str();
+            if is_playing_card {
+                r.stroke_rounded_rect(RectF::new(cx, cy, col_w, cover_h), 8.0, BILI_PINK, 2.0);
+            }
+        }
+        y + tracks.len().div_ceil(cols) as f32 * (card_h + gap_y)
+    }
+
+    /// Renders `MediaCardItem` collections/playlists/videos as 16:9 cover cards in Bilibili Video Mode,
+    /// while preserving circular avatars for artist (`bili-up`) entries.
+    pub(in crate::app_ui) fn draw_bili_media_card_grid_16x9(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        y: f32,
+        w: f32,
+        items: &[MediaCardItem],
+    ) -> f32 {
+        if items.is_empty() {
+            return y;
+        }
+        let is_light = Theme::is_light();
+        let cols = bili_grid_columns(w);
+        let gap_x = 16.0;
+        let gap_y = 20.0;
+        let col_w = ((w - gap_x * (cols - 1) as f32) / cols as f32).max(140.0);
+        let cover_h = (col_w * 9.0 / 16.0).round();
+        let card_h = cover_h + 54.0;
+        let win_h = r.logical_height();
+
+        for (i, item) in items.iter().enumerate() {
+            let row = i / cols;
+            let col = i % cols;
+            let cx = x0 + col as f32 * (col_w + gap_x);
+            let cy = y + row as f32 * (card_h + gap_y);
+            if cy + card_h < -80.0 || cy > win_h + 120.0 {
+                continue;
+            }
+            let is_artist = is_artist_media_kind(&item.kind);
+            let art_r = if is_artist {
+                let d = cover_h.min(col_w);
+                RectF::new(cx + (col_w - d) * 0.5, cy, d, d)
+            } else {
+                RectF::new(cx, cy, col_w, cover_h)
+            };
+            let full_r = RectF::new(cx, cy, col_w, card_h);
+            let is_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
+                && full_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov_t = self.eval_hover_alpha(
+                fnv1a_hover_key("bcard16", &item.id) ^ ((i as u64) << 32),
+                is_hov,
+            );
+            let art_rad = if is_artist { art_r.w * 0.5 } else { 8.0 };
+
+            if hov_t > 0.008 {
+                r.fill_rounded_rect(
+                    full_r.inset(-5.0, -5.0),
+                    12.0,
+                    Theme::ink(0.045 * hov_t),
+                );
+            }
+
+            let mut drew = false;
+            if let Some(ref u) = item.artwork_url {
+                let trimmed = u.trim();
+                if !trimmed.is_empty() {
+                    self.request_artwork_with_priority(r, trimmed, false, true);
+                    drew = r.draw_rounded_artwork(trimmed, false, art_r, art_rad, 1.0);
+                }
+            }
+            if !drew {
+                r.fill_rounded_rect(art_r, art_rad, bili_pill_bg(is_light));
+                r.draw_icon(
+                    if is_artist {
+                        SfIcon::PersonSquare
+                    } else {
+                        SfIcon::BiliTv
+                    },
+                    art_r.inset(art_r.w * 0.34, art_r.h * 0.28),
+                    bili_text_muted(is_light).with_alpha(0.45),
+                );
+            }
+            r.stroke_rounded_rect(
+                art_r,
+                art_rad,
+                bili_border(is_light).lerp(BILI_PINK.with_alpha(0.35), hov_t),
+                0.85,
+            );
+
+            let badge_txt = if !is_artist {
+                match item.kind.as_str() {
+                    "bili-season" => Some("合集"),
+                    "bili-series" => Some("系列"),
+                    "bili-fav" => Some("收藏夹"),
+                    "bili-toview" => Some("稍后再看"),
+                    "bili-radio" | "bili-hires" => Some("专区"),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(btxt) = badge_txt {
+                let bw = (r.measure_single_line_text_width(btxt, 10.0, 600) + 12.0).clamp(36.0, 74.0);
+                let br = RectF::new(art_r.x + 6.0, art_r.y + 6.0, bw, 18.0);
+                r.fill_rounded_rect(br, 4.0, Color::rgba(14, 16, 22, 0.72));
+                r.draw_text(
+                    btxt,
+                    br,
+                    10.0,
+                    600,
+                    Color::rgb(255, 255, 255),
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+            }
+
+            let play_circle = RectF::new(art_r.right() - 36.0, art_r.bottom() - 36.0, 28.0, 28.0);
+            self.draw_card_hover_action_circle(r, play_circle, SfIcon::Play, 7.0, hov_t);
+
+            let title_r = RectF::new(cx, cy + cover_h + 7.0, col_w, 20.0);
+            r.draw_text(
+                &item.title,
+                title_r,
+                13.4,
+                600,
+                if hov_t > 0.5 {
+                    bili_pink_text(is_light)
+                } else {
+                    bili_text_primary(is_light)
+                },
+                if is_artist {
+                    TextAlign::Center
+                } else {
+                    TextAlign::Left
+                },
+                true,
+                false,
+            );
+            r.draw_text(
+                &item.subtitle,
+                RectF::new(cx, cy + cover_h + 28.0, col_w, 17.0),
+                11.8,
+                400,
+                bili_text_muted(is_light),
+                if is_artist {
+                    TextAlign::Center
+                } else {
+                    TextAlign::Left
+                },
+                true,
+                false,
+            );
+
+            let click_act = if let Some(ref tr) = item.track_input {
+                UiAction::PlayBiliVideo {
+                    track: tr.clone(),
+                    open_stage: true,
+                }
+            } else {
+                UiAction::OpenContainerFromCard {
+                    kind: item.kind.clone(),
+                    id: item.id.clone(),
+                    title_hint: item.title.clone(),
+                    artwork_url: item.artwork_url.clone(),
+                    motion_video_url: None,
+                    card_rect: art_r,
+                    card_radius: art_rad,
+                }
+            };
+            self.hit_regions.push(HitRegion {
+                rect: full_r,
+                action: click_act,
+            });
+            if item.track_input.is_none() {
+                self.hit_regions.push(HitRegion {
+                    rect: play_circle,
+                    action: UiAction::PlayContainer {
+                        kind: item.kind.clone(),
+                        id: item.id.clone(),
+                        shuffle: false,
+                    },
+                });
+            }
+        }
+        y + items.len().div_ceil(cols) as f32 * (card_h + gap_y)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_bili_count_tiers() {
+        assert_eq!(format_bili_count(0), "0");
+        assert_eq!(format_bili_count(842), "842");
+        assert_eq!(format_bili_count(10_000), "1万");
+        assert_eq!(format_bili_count(12_500), "1.2万");
+        assert_eq!(format_bili_count(12_600), "1.3万");
+        assert_eq!(format_bili_count(100_000_000), "1亿");
+        assert_eq!(format_bili_count(250_000_000), "2.5亿");
+    }
+
+    #[test]
+    fn format_bili_duration_formats_cleanly() {
+        assert_eq!(format_bili_duration(0.0), "00:00");
+        assert_eq!(format_bili_duration(f64::NAN), "00:00");
+        assert_eq!(format_bili_duration(65.0), "01:05");
+        assert_eq!(format_bili_duration(3661.0), "1:01:01");
+    }
+
+    #[test]
+    fn format_bili_pubdate_handles_invalid_and_epoch() {
+        assert_eq!(format_bili_pubdate(0, None), "");
+        assert_eq!(format_bili_pubdate(-42, None), "");
+        // 2020-01-01 00:00:00 UTC -> 2020-01-01 08:00:00 CST.
+        assert_eq!(format_bili_pubdate(1_577_836_800, None), "2020-01-01");
+    }
+
+    #[test]
+    fn bili_grid_columns_breakpoints() {
+        assert_eq!(bili_grid_columns(420.0), 2);
+        assert_eq!(bili_grid_columns(580.0), 3);
+        assert_eq!(bili_grid_columns(840.0), 4);
+        assert_eq!(bili_grid_columns(1220.0), 5);
+    }
+
+    #[test]
+    fn visible_labels_exclude_forbidden_entries() {
+        assert_eq!(BILI_CHANNELS.len(), 18);
+        let forbidden = [
+            "广告", "推广", "赞助", "会员购", "漫展", "周边", "创作中心", "投稿", "创作者",
+            "大会员", "游戏中心", "下载客户端", "B币", "漫画",
+        ];
+        for label in bili_sidebar_visible_labels()
+            .into_iter()
+            .chain(bili_home_channel_labels())
+            .chain(bili_header_visible_labels())
+        {
+            for bad in forbidden {
+                assert!(!label.contains(bad), "label `{label}` matched excluded `{bad}`");
+            }
+        }
+    }
+
+    #[test]
+    fn home_tab_cache_keys_are_distinct() {
+        assert_eq!(BiliHomeTab::Recommend.cache_key(), "recommend");
+        assert_eq!(BiliHomeTab::Popular.cache_key(), "popular");
+        assert_eq!(BiliHomeTab::Ranking(3).cache_key(), "ranking:3");
+        assert_eq!(
+            BiliHomeTab::Partition { rid: 3, label: "音乐" }.cache_key(),
+            "partition:3"
+        );
+    }
+}

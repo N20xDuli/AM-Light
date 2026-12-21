@@ -262,6 +262,38 @@ impl AppUi {
                 }
             }
 
+            if self.is_bili_video_mode() {
+                if !sec.tracks.is_empty() {
+                    let lim = if is_expanded {
+                        sec.tracks.len()
+                    } else {
+                        sec.tracks.len().min(12)
+                    };
+                    y = self.draw_bili_video_track_grid(r, x0, y, w, &sec.tracks[..lim], "bsec")
+                        + 12.0;
+                } else if !sec.items.is_empty() {
+                    let lim = if is_expanded {
+                        sec.items.len()
+                    } else {
+                        sec.items.len().min(12)
+                    };
+                    let slice = &sec.items[..lim];
+                    if slice.iter().all(|it| it.track_input.is_some()) {
+                        let tracks: Vec<AgentTrackInput> =
+                            slice.iter().filter_map(|it| it.track_input.clone()).collect();
+                        y = self.draw_bili_video_track_grid(r, x0, y, w, &tracks, "bsec") + 12.0;
+                    } else {
+                        let cards: Vec<MediaCardItem> = slice
+                            .iter()
+                            .cloned()
+                            .map(platform_card_to_media_card)
+                            .collect();
+                        y = self.draw_bili_media_card_grid_16x9(r, x0, y, w, &cards) + 12.0;
+                    }
+                }
+                continue;
+            }
+
             match sec.layout {
                 HomeSectionLayout::HomeTopPicks => {
                     let gap = 18.0;
@@ -1982,6 +2014,18 @@ impl AppUi {
         let cur_title = self.smtc.title.clone();
         let cur_aid = self.smtc.adam_id.clone();
 
+        if self.is_bili_video_mode() {
+            let tracks: Vec<AgentTrackInput> = entries.iter().map(|e| e.track.clone()).collect();
+            let out_y = self.draw_bili_video_track_grid(r, x0, y + 4.0, w, &tracks, "bhist");
+            match active_tab {
+                PlayHistoryTab::RecentTracks => self.cached_merged_recent_tracks = entries,
+                PlayHistoryTab::TopWeek => self.recent_history_bundle.top_week = entries,
+                PlayHistoryTab::TopAllTime => self.recent_history_bundle.top_all_time = entries,
+                PlayHistoryTab::RecentContainers => {}
+            }
+            return out_y + 20.0;
+        }
+
         let total = entries.len();
         let first_vis = (((-y - 120.0) / row_h).floor().max(0.0) as usize).min(total);
         let last_vis =
@@ -2306,6 +2350,26 @@ impl AppUi {
                     false,
                 );
                 y += 34.0;
+            }
+
+            if self.is_bili_video_mode() {
+                let cards: Vec<MediaCardItem> = shelf
+                    .items
+                    .iter()
+                    .take(12)
+                    .map(|it| MediaCardItem {
+                        id: it.id.clone(),
+                        kind: it.kind.clone(),
+                        title: it.title.clone(),
+                        subtitle: it.subtitle.clone(),
+                        description: String::new(),
+                        artwork_url: (!it.artwork_url.is_empty()).then(|| it.artwork_url.clone()),
+                        badge: (!it.badge.is_empty()).then(|| it.badge.clone()),
+                        track_input: None,
+                    })
+                    .collect();
+                y = self.draw_bili_media_card_grid_16x9(r, x0, y, w, &cards) + 12.0;
+                continue;
             }
 
             match shelf.kind {
@@ -3428,7 +3492,11 @@ impl AppUi {
             );
             y += 34.0;
             let songs = std::mem::take(&mut self.home_songs);
-            y = self.draw_tracklist_rows(r, x0, y, w, &songs, TrackListSource::HomeSongs);
+            y = if self.is_bili_video_mode() {
+                self.draw_bili_video_track_grid(r, x0, y, w, &songs, "bhome")
+            } else {
+                self.draw_tracklist_rows(r, x0, y, w, &songs, TrackListSource::HomeSongs)
+            };
             self.home_songs = songs;
         }
 
@@ -3443,6 +3511,9 @@ impl AppUi {
         w: f32,
         items: &[MediaCardItem],
     ) -> f32 {
+        if self.is_bili_video_mode() {
+            return self.draw_bili_media_card_grid_16x9(r, x0, y, w, items);
+        }
         let gap = 18.0;
         let cols = ((w + gap) / 184.0).floor().clamp(2.0, 7.0) as usize;
         let card_w = (w - gap * ((cols - 1) as f32)) / (cols as f32);

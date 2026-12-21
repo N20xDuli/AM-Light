@@ -19042,6 +19042,7 @@ fn round6_frosted_4way_border_switch_and_bili_sidebar_overhaul() {
     ui.settings.frosted_glass_border_light_in_dark = true;
     ui.settings.bili_cookie = "SESSDATA=ok; DedeUserID=999".to_string();
     ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Bilibili));
+    ui.settings.bili_ui_mode = BiliUiMode::Music;
     let lib_labels: Vec<&str> = ui
         .sidebar_library_items_for()
         .into_iter()
@@ -21712,12 +21713,27 @@ fn sidebar_footer_popover_d2d_visual_proof() {
         foot_hit.x < 32.0 && foot_hit.y > 700.0,
         "footer hit rect must sit in bottom-left sidebar, got {foot_hit:?}"
     );
+    let settings_btn = ui
+        .hit_regions
+        .iter()
+        .find(|hr| matches!(hr.action, UiAction::Navigate(PageRoute::Settings)) && hr.rect.y > 700.0)
+        .expect("bottom-left sidebar footer must expose direct circular Settings gear button")
+        .rect;
     assert!(
-        !ui.hit_regions
-            .iter()
-            .any(|hr| matches!(hr.action, UiAction::Navigate(PageRoute::Settings)) && hr.rect.y > 700.0),
-        "footer must not directly emit Navigate(PageRoute::Settings)"
+        settings_btn.x >= foot_hit.right() && (settings_btn.w - settings_btn.h).abs() < 1.0,
+        "direct Settings gear button must sit cleanly to the right of footer pill: foot={foot_hit:?}, gear={settings_btn:?}"
     );
+    ui.on_mouse_down(settings_btn.center_x(), settings_btn.center_y());
+    ui.on_mouse_up(settings_btn.center_x(), settings_btn.center_y());
+    assert!(
+        ui.show_settings_overlay && !ui.show_sidebar_footer_popover,
+        "clicking footer gear button must open Settings directly without opening popover"
+    );
+    ui.close_settings_overlay();
+    ui.settings_overlay_open_t = 0.0;
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
 
     // Click footer button -> opens Liquid Rust morph popover instead of Settings
     ui.on_mouse_down(foot_hit.center_x(), foot_hit.center_y());

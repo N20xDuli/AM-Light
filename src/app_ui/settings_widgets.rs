@@ -73,6 +73,7 @@ pub(in crate::app_ui) enum SettingsToggleId {
     BackendNetEaseScrobble = 801,
     BackendBiliPreferDolby = 802,
     BackendBiliSyncHistory = 803,
+    BackendBiliVideoHwAccel = 804,
 
     CompanionGateway = 901,
 }

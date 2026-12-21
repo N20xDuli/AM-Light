@@ -15,6 +15,9 @@ pub enum PageRoute {
     LibDownloads,
     LocalMusic,
     LibPlaylists,
+    BiliDynamic,
+    BiliMessages,
+    BiliFavorites,
     ContainerDetail {
         kind: String, // "albums", "playlists", "library-albums", "library-playlists"
         id: String,
@@ -1028,6 +1031,7 @@ pub enum AsyncMsg {
     BiliVideoMetaLoaded {
         epoch: u64,
         track_id: String,
+        seamless: bool,
         res: Result<crate::bilibili_api::BiliVideoAndDanmakuMeta, String>,
     },
     BiliDanmakuLoaded {
@@ -1048,6 +1052,69 @@ pub enum AsyncMsg {
     },
     SupporterAvatarFailed {
         key: String,
+    },
+    BiliHomeFeedLoaded {
+        epoch: u64,
+        tab: BiliHomeTab,
+        append: bool,
+        res: Result<Vec<crate::bilibili_api::BiliFeedVideoItem>, String>,
+    },
+    BiliHomeSeeded {
+        items: Vec<crate::bilibili_api::BiliFeedVideoItem>,
+    },
+    BiliMessageUnreadLoaded(crate::bilibili_api::BiliMessageUnread),
+    BiliMessagesLoaded {
+        epoch: u64,
+        tab: crate::bilibili_api::BiliMessageTab,
+        res: Result<Vec<crate::bilibili_api::BiliMessageItem>, String>,
+    },
+    BiliDynamicLoaded {
+        epoch: u64,
+        append: bool,
+        res: Result<crate::bilibili_api::BiliDynamicPage, String>,
+    },
+    BiliFavoriteFoldersLoaded {
+        epoch: u64,
+        res: Result<Vec<crate::bilibili_api::BiliCard>, String>,
+    },
+    BiliFavoriteTracksLoaded {
+        epoch: u64,
+        folder_id: String,
+        res: Result<Vec<AgentTrackInput>, String>,
+    },
+    BiliVideoFavStatusLoaded {
+        bvid: String,
+        favored: bool,
+    },
+    BiliVideoPageInfoLoaded {
+        epoch: u64,
+        bvid: String,
+        res: Result<crate::bilibili_api::BiliVideoPageInfo, String>,
+    },
+    BiliVideoCommentsLoaded {
+        epoch: u64,
+        sort: crate::comments::CommentSortTab,
+        res: crate::comments::CommentsPageResult,
+    },
+    BiliVideoLikeResult {
+        bvid: String,
+        liked: bool,
+        err: Option<String>,
+    },
+    BiliVideoCoinResult {
+        bvid: String,
+        coined: bool,
+        err: Option<String>,
+    },
+    BiliUpFollowResult {
+        mid: u64,
+        followed: bool,
+        err: Option<String>,
+    },
+    BiliDanmakuSent {
+        cid: u64,
+        item: Option<crate::bili_danmaku::DanmakuItem>,
+        err: Option<String>,
     },
 }
 
@@ -1103,12 +1170,22 @@ pub struct CachedSmtcEnrichment {
     pub validated_with_dur: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BiliVideoPopover {
+    Quality,
+    Codec,
+    DanmakuSettings,
+    PlayerSettings,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum ActiveDrag {
     LyricsSeek(RectF),
     LyricsVolume(RectF),
     MiniPlayerSeek(RectF),
     PopoverVolume(RectF),
+    BiliDanmakuOpacity(RectF),
+    BiliDanmakuFontScale(RectF),
     BinauralWidth(RectF),
     BinauralRoom(RectF),
     WindowCornerRadius(RectF),
@@ -1882,6 +1959,59 @@ pub enum UiAction {
     RetryBiliVideoStage,
     ToggleBiliDanmaku,
     SwitchBiliVideoToLyrics,
+    ToggleBiliVideoHwAccel,
+    SetBiliVideoCodecPref(crate::bilibili_api::BiliVideoCodecPref),
+    SetBiliVideoMaxHeight(u32),
+    ToggleBiliVideoPopover(BiliVideoPopover),
+    CloseBiliVideoPopover,
+    ScrubBiliDanmakuOpacity(RectF),
+    ScrubBiliDanmakuFontScale(RectF),
+    SetBiliDanmakuOpacity(f32),
+    SetBiliDanmakuFontScale(f32),
+    SetBiliDanmakuArea(f32),
+    SetBiliDanmakuSpeed(f32),
+    SetBiliDanmakuMaxVisible(usize),
+    ToggleBiliDanmakuFilter(u8),
+    ResetBiliDanmakuSettings,
+    SetBiliVideoAspectMode(BiliVideoAspectMode),
+    ToggleBiliVideoStats,
+    ToggleBiliLoopSingle,
+    ToggleBiliMute,
+    ToggleBiliVideoFavorite,
+    ToggleBiliVideoDesc,
+    ToggleBiliVideoCollectionExpand,
+    ToggleBiliVideoLike,
+    ToggleBiliVideoDislike,
+    CoinBiliVideo,
+    ShareBiliVideo,
+    ToggleBiliFollowUp,
+    ToggleBiliVideoCommentSort,
+    FocusBiliDanmakuInput,
+    SubmitBiliDanmaku,
+    SelectBiliHomeTab(BiliHomeTab),
+    RefreshBiliHomeFeed,
+    LoadMoreBiliHomeFeed,
+    BiliCarouselStep(i32),
+    BiliCarouselSelect(usize),
+    PlayBiliVideo {
+        track: AgentTrackInput,
+        open_stage: bool,
+    },
+    PlayBiliVideoQueue {
+        tracks: Vec<AgentTrackInput>,
+        index: usize,
+    },
+    ToggleBiliUiMode,
+    AddBiliToView(String),
+    SelectBiliMessageTab(crate::bilibili_api::BiliMessageTab),
+    RefreshBiliMessages,
+    SelectBiliDynamicFilter(crate::bilibili_api::BiliDynamicFilter),
+    SelectBiliDynamicUp(Option<u64>),
+    StepBiliDynamicUpStrip(i32),
+    LoadMoreBiliDynamic,
+    RefreshBiliDynamic,
+    SelectBiliFavoriteFolder(String),
+    RefreshBiliFavorites,
     LtCreateRoom,
     LtJoinFromClipboard,
     LtJoinInvite {

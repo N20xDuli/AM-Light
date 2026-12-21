@@ -199,6 +199,9 @@ pub fn route_supports_page_scrollbar(route: &PageRoute, cover_flow_active: bool)
         | PageRoute::LibSongs
         | PageRoute::LibForYou
         | PageRoute::LibDownloads
+        | PageRoute::BiliDynamic
+        | PageRoute::BiliMessages
+        | PageRoute::BiliFavorites
         | PageRoute::Settings => true,
     }
 }
