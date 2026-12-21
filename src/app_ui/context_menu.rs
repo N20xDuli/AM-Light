@@ -1290,8 +1290,9 @@ impl AppUi {
         let min_x = win_rect.x + 8.0;
         let max_x = (win_rect.right() - pop_w - 8.0).max(min_x);
         let pop_x = anchor.x.clamp(min_x, max_x);
-        let min_y = win_rect.y + TOP_BAR_GUARD_H + 8.0;
+        let desired_min_y = win_rect.y + TOP_BAR_GUARD_H + 8.0;
         let max_y = (win_rect.bottom() - pop_h - 8.0).max(win_rect.y + 8.0);
+        let min_y = desired_min_y.min(max_y);
         let pop_y = (anchor.y - pop_h - 8.0).clamp(min_y, max_y);
         let anchor_r = self
             .sidebar_footer_popover_anchor_radius
