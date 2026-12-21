@@ -3263,7 +3263,35 @@ impl AppUi {
                     }
                 }
                 AsyncMsg::SupporterAvatarLoaded { key, bytes } => {
-                    renderer.insert_artwork_bytes(key, &bytes, false);
+                    const MAX_SUPPORTER_AVATARS: usize = 64;
+                    if !self.supporters.avatar_bytes.contains_key(&key)
+                        && self.supporters.avatar_bytes.len() >= MAX_SUPPORTER_AVATARS
+                    {
+                        if let Some(evict) = self.supporters.avatar_bytes.keys().next().cloned() {
+                            self.supporters.avatar_bytes.remove(&evict);
+                        }
+                    }
+                    self.supporters.avatar_bytes.insert(key.clone(), bytes.clone());
+                    if renderer.insert_artwork_bytes(key, &bytes, false)
+                        && renderer.has_fading_artwork()
+                    {
+                        self.art_fading_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(210));
+                    }
+                    if self.settings_hwnd != 0 {
+                        unsafe {
+                            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                                Some(windows::Win32::Foundation::HWND(
+                                    self.settings_hwnd as *mut _,
+                                )),
+                                None,
+                                false,
+                            );
+                        }
+                    }
+                }
+                AsyncMsg::SupporterAvatarFailed { key } => {
+                    self.supporters.requested_avatars.remove(&key);
                 }
             }
             // Enforce a 10ms per-frame soft budget after processing at least 1 message so heavy

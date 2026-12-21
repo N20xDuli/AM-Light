@@ -1046,6 +1046,9 @@ pub enum AsyncMsg {
         key: String,
         bytes: Vec<u8>,
     },
+    SupporterAvatarFailed {
+        key: String,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1055,6 +1058,7 @@ pub struct SupportersState {
     pub error: Option<String>,
     pub fetched_at: Option<std::time::Instant>,
     pub requested_avatars: std::collections::HashSet<String>,
+    pub avatar_bytes: std::collections::HashMap<String, Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Default)]

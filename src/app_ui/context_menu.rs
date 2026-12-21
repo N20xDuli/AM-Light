@@ -1262,20 +1262,68 @@ impl AppUi {
         }
     }
 
+    pub(in crate::app_ui) fn compute_sidebar_footer_popover_geometry(
+        &self,
+        win_rect: RectF,
+    ) -> (RectF, RectF, f32) {
+        let plugin_count = crate::plugins::bridge::list_active_plugin_backends().len();
+        let total = PlaybackBackend::ALL.len() + plugin_count;
+        let pop_w = (Theme::SIDEBAR_WIDTH - sidebar::SIDEBAR_FOOTER_MARGIN * 2.0)
+            .min((win_rect.w - 24.0).max(216.0));
+        let chip_gap = 6.0f32;
+        let chip_h = 30.0f32;
+        let rows = total.div_ceil(2);
+        let grid_h = (rows as f32) * chip_h + (rows.saturating_sub(1) as f32) * chip_gap;
+        let diag_h = if self.playback_mismatch_unread_count > 0 {
+            38.0f32
+        } else {
+            0.0f32
+        };
+        let pop_h = 14.0 + 18.0 + 8.0 + grid_h + 14.0 + 34.0 + 12.0 + diag_h + 36.0 + 10.0;
+        let anchor = if self.sidebar_footer_popover_anchor.w > 4.0
+            && self.sidebar_footer_popover_anchor.h > 4.0
+        {
+            self.sidebar_footer_popover_anchor
+        } else {
+            RectF::new(
+                win_rect.x + sidebar::SIDEBAR_FOOTER_MARGIN,
+                win_rect.bottom() - sidebar::SIDEBAR_FOOTER_H - sidebar::SIDEBAR_FOOTER_MARGIN,
+                pop_w,
+                sidebar::SIDEBAR_FOOTER_H,
+            )
+        };
+        let min_x = win_rect.x + 8.0;
+        let max_x = (win_rect.right() - pop_w - 8.0).max(min_x);
+        let pop_x = anchor.x.clamp(min_x, max_x);
+        let min_y = win_rect.y + TOP_BAR_GUARD_H + 8.0;
+        let max_y = (win_rect.bottom() - pop_h - 8.0).max(win_rect.y + 8.0);
+        let pop_y = (anchor.y - pop_h - 8.0).clamp(min_y, max_y);
+        let anchor_r = self
+            .sidebar_footer_popover_anchor_radius
+            .clamp(0.0, anchor.h * 0.5);
+        (anchor, RectF::new(pop_x, pop_y, pop_w, pop_h), anchor_r)
+    }
+
     pub(in crate::app_ui) fn draw_sidebar_footer_popover(
         &mut self,
         r: &mut D2DRenderer,
         win_rect: RectF,
     ) {
         let is_closing = !self.show_sidebar_footer_popover;
-        let open_t = if self.settings.reduce_motion {
-            if is_closing { 0.0 } else { 1.0 }
-        } else {
-            self.sidebar_footer_popover_open_spring.value
-        };
-        if open_t <= 0.012 {
-            return;
+        let (anchor, computed_pop, anchor_r) =
+            self.compute_sidebar_footer_popover_geometry(win_rect);
+        if self.show_sidebar_footer_popover && !self.sidebar_footer_popover_morph.is_open {
+            self.sidebar_footer_popover_morph.expand_from(
+                anchor,
+                anchor_r,
+                computed_pop,
+                22.0,
+                self.settings.reduce_motion,
+            );
         }
+        let Some(pose) = self.sidebar_footer_popover_morph.pose() else {
+            return;
+        };
 
         let is_light = Theme::is_light();
         let active_be = self.settings.playback_backend;
@@ -1325,8 +1373,7 @@ impl AppUi {
             });
         }
 
-        let pop_w = (Theme::SIDEBAR_WIDTH - sidebar::SIDEBAR_FOOTER_MARGIN * 2.0)
-            .min((win_rect.w - 24.0).max(216.0));
+        let pop_w = computed_pop.w;
         let pad_x = 12.0f32;
         let inner_w = (pop_w - pad_x * 2.0).max(120.0);
         let chip_gap = 6.0f32;
@@ -1335,28 +1382,7 @@ impl AppUi {
         let grid_h = (rows as f32) * chip_h + (rows.saturating_sub(1) as f32) * chip_gap;
         let has_playback_err = self.playback_mismatch_unread_count > 0;
         let diag_h = if has_playback_err { 38.0f32 } else { 0.0f32 };
-        let pop_h = 14.0 + 18.0 + 8.0 + grid_h + 14.0 + 34.0 + 12.0 + diag_h + 36.0 + 10.0;
 
-        let anchor = if self.sidebar_footer_popover_anchor.w > 4.0
-            && self.sidebar_footer_popover_anchor.h > 4.0
-        {
-            self.sidebar_footer_popover_anchor
-        } else {
-            RectF::new(
-                win_rect.x + sidebar::SIDEBAR_FOOTER_MARGIN,
-                win_rect.bottom() - sidebar::SIDEBAR_FOOTER_H - sidebar::SIDEBAR_FOOTER_MARGIN,
-                pop_w,
-                sidebar::SIDEBAR_FOOTER_H,
-            )
-        };
-        let min_x = win_rect.x + 8.0;
-        let max_x = (win_rect.right() - pop_w - 8.0).max(min_x);
-        let pop_x = anchor.x.clamp(min_x, max_x);
-        let min_y = win_rect.y + TOP_BAR_GUARD_H + 8.0;
-        let max_y = (win_rect.bottom() - pop_h - 8.0).max(win_rect.y + 8.0);
-        let pop_y = (anchor.y - pop_h - 8.0).clamp(min_y, max_y);
-
-        let computed_pop = RectF::new(pop_x, pop_y, pop_w, pop_h);
         let pop = if is_closing
             && self.sidebar_footer_popover_rect.w > 10.0
             && self.sidebar_footer_popover_rect.h > 10.0
@@ -1380,7 +1406,6 @@ impl AppUi {
             });
         }
 
-        let pose = compute_liquid_glass_more_pose(pop, anchor, 22.0, open_t, is_closing);
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,
@@ -1389,13 +1414,34 @@ impl AppUi {
             pose.blur_boost,
             self.glass_off(),
         );
-        if pose.alpha <= 0.015 {
+        if pose.alpha <= 0.015 || pose.content_alpha <= 0.01 {
             if is_closing {
                 self.hit_regions.truncate(hit_mark);
             }
             return;
         }
-        let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
+        let morph_guard = if pose.is_settled {
+            (false, false)
+        } else {
+            let pushed_layer = r.push_rounded_opacity_layer(
+                pose.rect,
+                pose.radius,
+                pose.content_alpha.clamp(0.0, 1.0),
+            );
+            let prog = ((pose.rect.h - anchor.h) / (pop.h - anchor.h).max(1.0)).clamp(0.0, 1.0);
+            let s = 0.94 + 0.06 * prog;
+            let tx = pose.rect.center_x() - s * pop.center_x();
+            let ty = pose.rect.bottom() - s * pop.bottom();
+            r.set_transform(&windows_numerics::Matrix3x2 {
+                M11: s,
+                M12: 0.0,
+                M21: 0.0,
+                M22: s,
+                M31: tx,
+                M32: ty,
+            });
+            (pushed_layer, true)
+        };
         let div_col = if is_light {
             Color::rgba(0, 0, 0, 0.08)
         } else {

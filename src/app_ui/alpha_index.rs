@@ -1283,7 +1283,7 @@ impl AppUi {
                 } else {
                     false
                 };
-                r.draw_liquid_glass_button(
+                r.draw_liquid_glass_floating_button(
                     pill_rect,
                     15.0,
                     GlassBtnVariant::Regular,

@@ -699,6 +699,7 @@ impl AppUi {
             more_popover_anchor: RectF::default(),
             more_popover_rect: RectF::default(),
             sidebar_footer_popover_anchor: RectF::default(),
+            sidebar_footer_popover_anchor_radius: 10.0,
             sidebar_footer_popover_rect: RectF::default(),
             more_popover_artist_submenu_open: false,
             more_popover_artist_row_rect: RectF::default(),
@@ -710,7 +711,7 @@ impl AppUi {
             context_submenu_open_spring: lyrics::Spring1D::new(0.0, 1.0, 380.0, 29.0),
             queue_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0),
             more_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0),
-            sidebar_footer_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0),
+            sidebar_footer_popover_morph: crate::popover_morph::LrPopoverMorph::new(),
             more_popover_submenu_open_spring: lyrics::Spring1D::new(0.0, 1.0, 380.0, 29.0),
             more_popover_anim_t: 0.0,
             context_menu_anim_t: 0.0,
@@ -3950,12 +3951,7 @@ impl AppUi {
             self.show_output_device_popover,
             true,
             rm,
-        ) || Self::overlay_spring_is_animating(
-            &self.sidebar_footer_popover_open_spring,
-            self.show_sidebar_footer_popover,
-            true,
-            rm,
-        ) || Self::overlay_spring_is_animating(
+        ) || self.sidebar_footer_popover_morph.is_animating(rm) || Self::overlay_spring_is_animating(
             &self.lt_modal_open_spring,
             self.listen_together.modal_open,
             true,
@@ -4071,7 +4067,7 @@ impl AppUi {
             || self.show_output_device_popover
             || self.output_device_popover_open_spring.value > 0.012
             || self.show_sidebar_footer_popover
-            || self.sidebar_footer_popover_open_spring.value > 0.012
+            || self.sidebar_footer_popover_morph.is_visible()
             || self.close_prompt_open
             || self.close_prompt_open_spring.value > 0.012
             || self.artist_picker_modal.is_some()

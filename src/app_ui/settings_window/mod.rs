@@ -80,6 +80,10 @@ impl AppUi {
         {
             return;
         }
+        if force {
+            self.supporters.requested_avatars.clear();
+            self.supporters.avatar_bytes.clear();
+        }
         self.supporters.loading = true;
         self.supporters.error = None;
         let tx = self.tx.clone();
@@ -101,6 +105,7 @@ impl AppUi {
             || self.wake_hwnd == 0
             || std::env::var_os("AM_LIGHT_TEST_SANDBOX").is_some()
             || renderer.has_artwork(key, false)
+            || self.supporters.avatar_bytes.contains_key(key)
             || !self.supporters.requested_avatars.insert(key.to_string())
         {
             return;
@@ -110,13 +115,22 @@ impl AppUi {
         let tx = self.tx.clone();
         let wake = self.wake_hwnd;
         self.rt.spawn(async move {
-            if let Ok(bytes) = crate::supporters::fetch_supporter_avatar_bytes(&url_owned).await {
-                let _ = tx.send(AsyncMsg::SupporterAvatarLoaded {
-                    key: key_owned,
-                    bytes,
-                });
-                Self::post_ui_wake(wake);
+            match crate::supporters::fetch_supporter_avatar_bytes(&url_owned).await {
+                Ok(bytes) => {
+                    let _ = tx.send(AsyncMsg::SupporterAvatarLoaded {
+                        key: key_owned,
+                        bytes,
+                    });
+                }
+                Err(err) => {
+                    crate::logger::warn(
+                        "supporters",
+                        &format!("avatar fetch failed for {key_owned} ({url_owned}): {err}"),
+                    );
+                    let _ = tx.send(AsyncMsg::SupporterAvatarFailed { key: key_owned });
+                }
             }
+            Self::post_ui_wake(wake);
         });
     }
 

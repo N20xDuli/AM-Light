@@ -21482,13 +21482,56 @@ fn four_items_d2d_visual_proof() {
     }
     save(&r, "appearance-default-theme-pack.png");
 
-    // 3. About & Updates: live supporters card (mock Contributors with bitmap + monogram)
-    let avatar_bmp = make_solid_gradient_bmp_bytes(48, 48);
-    assert!(r.insert_artwork_bytes(
-        "supporter-avatar://gh:n20xduli".to_string(),
-        &avatar_bmp,
-        false,
-    ));
+    // 3. About & Updates: live supporters card routed through AsyncMsg::SupporterAvatarLoaded
+    let make_avatar_bmp = |shift: u8| {
+        let mut bytes = make_solid_gradient_bmp_bytes(48, 48);
+        for px in bytes[54..].chunks_exact_mut(3) {
+            px[0] = px[0].wrapping_add(shift);
+            px[2] = px[2].wrapping_sub(shift);
+        }
+        bytes
+    };
+    let av1 = make_avatar_bmp(0);
+    let av2 = make_avatar_bmp(90);
+    let av3 = make_avatar_bmp(180);
+    let _ = ui.tx.send(AsyncMsg::SupporterAvatarLoaded {
+        key: "supporter-avatar://gh:n20xduli".to_string(),
+        bytes: av1,
+    });
+    let _ = ui.tx.send(AsyncMsg::SupporterAvatarLoaded {
+        key: "supporter-avatar://gh:shiomimio".to_string(),
+        bytes: av2,
+    });
+    let _ = ui.tx.send(AsyncMsg::SupporterAvatarLoaded {
+        key: "supporter-avatar://gh:jayjiang511".to_string(),
+        bytes: av3,
+    });
+    assert!(ui.drain_messages(&mut r));
+    assert_eq!(ui.supporters.avatar_bytes.len(), 3);
+    assert!(
+        ui.art_fading_until.is_some(),
+        "SupporterAvatarLoaded must arm art_fading_until so brand-new avatars never stall at ~8% opacity"
+    );
+    assert!(r.has_artwork("supporter-avatar://gh:n20xduli", false));
+    assert!(r.has_artwork("supporter-avatar://gh:shiomimio", false));
+    assert!(r.has_artwork("supporter-avatar://gh:jayjiang511", false));
+
+    // Failed avatar download must remove key from requested_avatars so retry can proceed
+    ui.supporters
+        .requested_avatars
+        .insert("supporter-avatar://gh:retry-me".to_string());
+    let _ = ui.tx.send(AsyncMsg::SupporterAvatarFailed {
+        key: "supporter-avatar://gh:retry-me".to_string(),
+    });
+    assert!(ui.drain_messages(&mut r));
+    assert!(
+        !ui.supporters
+            .requested_avatars
+            .contains("supporter-avatar://gh:retry-me"),
+        "SupporterAvatarFailed must clear requested_avatars so refresh/retry works"
+    );
+    // Wait past the 180ms artwork fade-in so all 3 avatars render at full opacity in PNG proofs
+    std::thread::sleep(std::time::Duration::from_millis(220));
     ui.supporters.fetched_at = Some(Instant::now());
     ui.supporters.loading = false;
     ui.supporters.error = None;
@@ -21645,7 +21688,7 @@ fn sidebar_footer_popover_d2d_visual_proof() {
     ui.settings.ui_surface_style = UiSurfaceStyle::LiquidGlass;
     ui.settings.liquid_glass_enabled = true;
     ui.settings.reduce_transparency = false;
-    ui.settings.reduce_motion = true;
+    ui.settings.reduce_motion = false;
     ui.settings.theme_mode = AppThemeMode::Dark;
     Theme::set_light_mode(false);
     ui.settings.sync_theme_globals();
@@ -21676,17 +21719,44 @@ fn sidebar_footer_popover_d2d_visual_proof() {
         "footer must not directly emit Navigate(PageRoute::Settings)"
     );
 
-    // Click footer button -> opens popover instead of Settings
+    // Click footer button -> opens Liquid Rust morph popover instead of Settings
     ui.on_mouse_down(foot_hit.center_x(), foot_hit.center_y());
     ui.on_mouse_up(foot_hit.center_x(), foot_hit.center_y());
     assert!(ui.show_sidebar_footer_popover);
     assert!(!ui.show_settings_overlay);
     assert_eq!(ui.route, PageRoute::Home);
 
+    // Step 120ms (12 * 10ms) to verify smooth unhurried mid-open Liquid Rust morph pose
     ui.backdrop_fp.valid = false;
-    for _ in 0..3 {
+    for _ in 0..12 {
+        ui.step_and_render_ex(&mut r, 0.01, false);
+    }
+    let mid_pose = ui
+        .sidebar_footer_popover_morph
+        .pose()
+        .expect("morph pose must be visible at 120ms");
+    let target_pop = ui.sidebar_footer_popover_rect;
+    assert!(
+        mid_pose.rect.h > foot_hit.h + 40.0 && mid_pose.rect.h < target_pop.h - 20.0,
+        "at 120ms popover must be smoothly mid-expansion: mid_h={:.1}, foot_h={:.1}, target_h={:.1}",
+        mid_pose.rect.h,
+        foot_hit.h,
+        target_pop.h
+    );
+    if let Some(ref dir) = proof_dir {
+        r.save_backbuffer_to_png(&dir.join("sidebar-footer-popover-opening-mid.png"))
+            .expect("save mid-open popover screenshot");
+    }
+
+    // Settle expansion fully (~1.0s simulated)
+    for _ in 0..85 {
         ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
     }
+    let settled_pose = ui
+        .sidebar_footer_popover_morph
+        .pose()
+        .expect("morph pose must stay visible when settled");
+    assert!(settled_pose.is_settled, "popover must settle cleanly");
     let pop = ui.sidebar_footer_popover_rect;
     assert!(
         pop.x < 32.0 && pop.right() <= Theme::SIDEBAR_WIDTH + 8.0,
@@ -21736,10 +21806,17 @@ fn sidebar_footer_popover_d2d_visual_proof() {
             .expect("save light popover screenshot");
     }
 
-    // Switch platform -> switches backend and closes popover
+    // Switch platform -> switches backend and triggers smooth collapse
     ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
     assert_eq!(ui.settings.playback_backend, PlaybackBackend::NetEase);
     assert!(!ui.show_sidebar_footer_popover);
+    for _ in 0..45 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(
+        !ui.sidebar_footer_popover_morph.is_visible(),
+        "popover must finish collapsing cleanly"
+    );
 
     // Reopen and verify Escape closes cleanly
     ui.execute_action(UiAction::ToggleSidebarFooterPopover);

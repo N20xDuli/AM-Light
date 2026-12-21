@@ -128,7 +128,7 @@ impl D2DRenderer {
 
     #[allow(clippy::too_many_arguments)]
     pub fn draw_liquid_glass_button(
-        &self,
+        &mut self,
         rect: RectF,
         radius: f32,
         variant: GlassBtnVariant,
@@ -137,7 +137,7 @@ impl D2DRenderer {
         mouse_pos: (f32, f32),
         reduce_transparency: bool,
     ) {
-        self.draw_liquid_glass_button_impl(
+        self.draw_liquid_glass_button_alpha(
             rect,
             radius,
             variant,
@@ -145,8 +145,6 @@ impl D2DRenderer {
             pressed,
             mouse_pos,
             reduce_transparency,
-            true,
-            None,
             1.0,
         );
     }
@@ -156,7 +154,7 @@ impl D2DRenderer {
     /// active accent focus border aligns pixel-for-pixel with the outer glass contour.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_liquid_glass_input_field(
-        &self,
+        &mut self,
         rect: RectF,
         radius: f32,
         variant: GlassBtnVariant,
@@ -169,18 +167,132 @@ impl D2DRenderer {
         let (_, hover_t, _, caustic_pt) =
             self.sample_glass_anim_ex(rect, hovered, false, mouse_pos, false);
 
-        self.draw_liquid_glass_button_impl(
-            rect,
-            radius,
-            variant,
-            hovered,
-            false,
-            mouse_pos,
-            reduce_transparency,
-            true,
-            Some((1.0, hover_t, 0.0, caustic_pt)),
-            1.0,
-        );
+        let style = self.resolve_surface_style(reduce_transparency);
+        let mut drew_gpu = false;
+        if style == UiSurfaceStyle::LiquidGlass
+            && self.glass_refraction_blend > 0.01
+            && self.liquid_glass_gpu.is_some()
+            && rect.w > 2.0
+            && rect.h > 2.0
+        {
+            let rad = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
+            let s = self.dpi_scale.max(1.0);
+            let (tint, rim_mul, is_prominent) = if self.light_mode {
+                match variant {
+                    GlassBtnVariant::ProminentLight => (
+                        Color::rgba(29, 29, 31, (0.94 + hover_t * 0.04).min(0.99)),
+                        1.05,
+                        true,
+                    ),
+                    GlassBtnVariant::Tinted(t) => (
+                        t.lerp(Color::rgb(255, 255, 255), 0.04 + hover_t * 0.06)
+                            .with_alpha((0.82 + hover_t * 0.10).min(0.94)),
+                        1.04,
+                        false,
+                    ),
+                    GlassBtnVariant::Regular => (
+                        Color::rgba(255, 255, 255, (0.68 + hover_t * 0.14).min(0.88)),
+                        1.05,
+                        false,
+                    ),
+                    GlassBtnVariant::Subtle => (
+                        Color::rgba(255, 255, 255, (0.58 + hover_t * 0.14).min(0.82)),
+                        0.95,
+                        false,
+                    ),
+                }
+            } else {
+                match variant {
+                    GlassBtnVariant::ProminentLight => (
+                        Color::rgba(248, 249, 253, (0.93 + hover_t * 0.04).min(0.98)),
+                        1.15,
+                        true,
+                    ),
+                    GlassBtnVariant::Tinted(t) => (
+                        t.lerp(Color::rgb(255, 255, 255), 0.06 + hover_t * 0.08)
+                            .with_alpha((0.58 + hover_t * 0.10).min(0.84)),
+                        1.08,
+                        false,
+                    ),
+                    GlassBtnVariant::Regular => (
+                        Color::rgba(48, 50, 56, (0.36 + hover_t * 0.08).min(0.54)),
+                        1.08,
+                        false,
+                    ),
+                    GlassBtnVariant::Subtle => (
+                        Color::rgba(48, 50, 56, (0.28 + hover_t * 0.07).min(0.46)),
+                        0.96,
+                        false,
+                    ),
+                }
+            };
+            let near_box = rect.inset(-40.0, -28.0);
+            let caustic_strength = if self.glass_button_hover_enabled
+                && (near_box.contains(mouse_pos.0, mouse_pos.1) || hover_t > 0.02)
+            {
+                (0.055 + hover_t * 0.16).clamp(0.0, 0.24)
+            } else {
+                0.0
+            };
+            let sh_s = self.effective_glass_shadow_scale(self.glass_shadow_scale);
+            let (sh_close, sh_far, sh_dy) = if sh_s <= 0.01 {
+                (0.0, 0.0, 0.0)
+            } else if self.light_mode {
+                (0.018 * sh_s, 0.026 * sh_s, 1.5 * sh_s)
+            } else {
+                (0.10 * sh_s, 0.05 * sh_s, 1.4 * sh_s)
+            };
+            let params = GlassSurfaceParams {
+                rect_px: RectF::new(rect.x * s, rect.y * s, rect.w * s, rect.h * s),
+                radius_px: rad * s,
+                dpr: s,
+                sigma_dip: 14.0,
+                tint,
+                rim_mul,
+                refraction_blend: self.glass_refraction_blend.clamp(0.0, 1.0),
+                hover_t,
+                press_t: 0.0,
+                caustic_px: (caustic_pt.0 * s, caustic_pt.1 * s),
+                caustic_strength,
+                shadow_close_a: sh_close,
+                shadow_far_a: sh_far,
+                shadow_dy_dip: sh_dy,
+                is_button: true,
+                is_prominent_light: is_prominent,
+                solid_bg: None,
+                blur_boost: 0.0,
+                tuning: if matches!(variant, GlassBtnVariant::Regular | GlassBtnVariant::Subtle) {
+                    self.glass_tuning
+                } else {
+                    LiquidGlassTuning {
+                        user_tint: None,
+                        ..self.glass_tuning
+                    }
+                },
+                light_mode: self.light_mode,
+                frosted_only: false,
+            };
+            if self.try_draw_gpu_liquid_glass_surface_ex(params, 1.0, false) {
+                if !is_prominent {
+                    self.record_live_glass_rect(rect);
+                }
+                drew_gpu = true;
+            }
+        }
+        if !drew_gpu {
+            self.draw_liquid_glass_button_impl(
+                rect,
+                radius,
+                variant,
+                hovered,
+                false,
+                mouse_pos,
+                reduce_transparency,
+                true,
+                Some((1.0, hover_t, 0.0, caustic_pt)),
+                1.0,
+            );
+        }
         let fa = if focus_alpha.is_finite() {
             focus_alpha.clamp(0.0, 1.0)
         } else {
@@ -203,11 +315,11 @@ impl D2DRenderer {
     }
 
     /// Continuous-opacity variant of [`Self::draw_liquid_glass_button`] with zero `PushLayer`
-    /// overhead — ideal for hover-revealed play buttons, MiniPlayer controls, and track-row pills
-    /// that fade in/out smoothly from `0.0..=1.0`.
+    /// overhead — routes through the GPU shader whenever an active cached backdrop covers the
+    /// button, avoiding extra mid-frame snapshot flushes for inline list/card buttons.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_liquid_glass_button_alpha(
-        &self,
+        &mut self,
         rect: RectF,
         radius: f32,
         variant: GlassBtnVariant,
@@ -222,8 +334,131 @@ impl D2DRenderer {
         } else {
             0.0
         };
-        if op <= 0.004 {
+        if op <= 0.004 || rect.w <= 1.0 || rect.h <= 1.0 {
             return;
+        }
+        let style = self.resolve_surface_style(reduce_transparency);
+        let mut anim_sample = None;
+        if style == UiSurfaceStyle::LiquidGlass
+            && self.glass_refraction_blend > 0.01
+            && self.liquid_glass_gpu.is_some()
+            && rect.w > 2.0
+            && rect.h > 2.0
+        {
+            let anim = self.sample_glass_anim(rect, hovered, pressed, mouse_pos);
+            let (scale, hover_t, press_t, caustic_pt) = anim;
+            anim_sample = Some(anim);
+            let dx = rect.w * (scale - 1.0) * 0.5;
+            let dy = rect.h * (scale - 1.0) * 0.5;
+            let r = RectF::new(
+                rect.x - dx,
+                rect.y - dy,
+                (rect.w + dx * 2.0).max(2.0),
+                (rect.h + dy * 2.0).max(2.0),
+            );
+            let rad = (radius * scale).min(r.w * 0.5).min(r.h * 0.5).max(0.0);
+            let s = self.dpi_scale.max(1.0);
+            let (tint, rim_mul, is_prominent) = if self.light_mode {
+                match variant {
+                    GlassBtnVariant::ProminentLight => (
+                        Color::rgba(29, 29, 31, (0.94 + hover_t * 0.04).min(0.99)),
+                        1.05,
+                        true,
+                    ),
+                    GlassBtnVariant::Tinted(t) => (
+                        t.lerp(Color::rgb(255, 255, 255), 0.04 + hover_t * 0.06)
+                            .with_alpha((0.82 + hover_t * 0.10).min(0.94)),
+                        1.04,
+                        false,
+                    ),
+                    GlassBtnVariant::Regular => (
+                        Color::rgba(255, 255, 255, (0.68 + hover_t * 0.14).min(0.88)),
+                        1.05,
+                        false,
+                    ),
+                    GlassBtnVariant::Subtle => (
+                        Color::rgba(255, 255, 255, (0.58 + hover_t * 0.14).min(0.82)),
+                        0.95,
+                        false,
+                    ),
+                }
+            } else {
+                match variant {
+                    GlassBtnVariant::ProminentLight => (
+                        Color::rgba(248, 249, 253, (0.93 + hover_t * 0.04).min(0.98)),
+                        1.15,
+                        true,
+                    ),
+                    GlassBtnVariant::Tinted(t) => (
+                        t.lerp(Color::rgb(255, 255, 255), 0.06 + hover_t * 0.08)
+                            .with_alpha((0.58 + hover_t * 0.10).min(0.84)),
+                        1.08,
+                        false,
+                    ),
+                    GlassBtnVariant::Regular => (
+                        Color::rgba(48, 50, 56, (0.36 + hover_t * 0.08).min(0.54)),
+                        1.08,
+                        false,
+                    ),
+                    GlassBtnVariant::Subtle => (
+                        Color::rgba(48, 50, 56, (0.28 + hover_t * 0.07).min(0.46)),
+                        0.96,
+                        false,
+                    ),
+                }
+            };
+            let near_box = r.inset(-40.0, -28.0);
+            let caustic_strength = if self.glass_button_hover_enabled
+                && (near_box.contains(mouse_pos.0, mouse_pos.1) || hover_t > 0.02)
+            {
+                (0.055 + hover_t * 0.16 + press_t * 0.07).clamp(0.0, 0.30)
+            } else {
+                0.0
+            };
+            let sh_s = self.effective_glass_shadow_scale(self.glass_shadow_scale);
+            let (sh_close, sh_far, sh_dy) = if sh_s <= 0.01 {
+                (0.0, 0.0, 0.0)
+            } else if self.light_mode {
+                (0.018 * sh_s, 0.026 * sh_s, 1.5 * sh_s)
+            } else {
+                (0.10 * sh_s, 0.05 * sh_s, 1.4 * sh_s)
+            };
+            let params = GlassSurfaceParams {
+                rect_px: RectF::new(r.x * s, r.y * s, (r.w * s).max(2.0), (r.h * s).max(2.0)),
+                radius_px: rad * s,
+                dpr: s,
+                sigma_dip: 14.0,
+                tint,
+                rim_mul,
+                refraction_blend: self.glass_refraction_blend.clamp(0.0, 1.0),
+                hover_t,
+                press_t,
+                caustic_px: (caustic_pt.0 * s, caustic_pt.1 * s),
+                caustic_strength,
+                shadow_close_a: sh_close,
+                shadow_far_a: sh_far,
+                shadow_dy_dip: sh_dy,
+                is_button: true,
+                is_prominent_light: is_prominent,
+                solid_bg: None,
+                blur_boost: 0.0,
+                tuning: if matches!(variant, GlassBtnVariant::Regular | GlassBtnVariant::Subtle) {
+                    self.glass_tuning
+                } else {
+                    LiquidGlassTuning {
+                        user_tint: None,
+                        ..self.glass_tuning
+                    }
+                },
+                light_mode: self.light_mode,
+                frosted_only: false,
+            };
+            if self.try_draw_gpu_liquid_glass_surface_ex(params, op, false) {
+                if !is_prominent {
+                    self.record_live_glass_rect(r);
+                }
+                return;
+            }
         }
         self.draw_liquid_glass_button_impl(
             rect,
@@ -234,7 +469,7 @@ impl D2DRenderer {
             mouse_pos,
             reduce_transparency,
             true,
-            None,
+            anim_sample,
             op,
         );
     }
@@ -3530,8 +3765,17 @@ impl D2DRenderer {
     /// space (honoring active D2D transforms, dirty clips, and opacity layers with 0 PushLayers).
     pub(in crate::d2d_renderer) fn try_draw_gpu_liquid_glass_surface(
         &mut self,
+        params: GlassSurfaceParams,
+        composite_opacity: f32,
+    ) -> bool {
+        self.try_draw_gpu_liquid_glass_surface_ex(params, composite_opacity, true)
+    }
+
+    pub(in crate::d2d_renderer) fn try_draw_gpu_liquid_glass_surface_ex(
+        &mut self,
         mut params: GlassSurfaceParams,
         composite_opacity: f32,
+        allow_local_capture: bool,
     ) -> bool {
         if self.liquid_glass_gpu.is_none()
             || self.in_lyrics_transition_sheet
@@ -3614,6 +3858,9 @@ impl D2DRenderer {
 
         // 2. Local capture fallback for popovers / context menus / floating sidebar / modals
         if slot == GlassBackdropSlot::LocalRegion {
+            if !allow_local_capture {
+                return false;
+            }
             let Some(active_tgt) = self.active_draw_target().cloned() else {
                 return false;
             };

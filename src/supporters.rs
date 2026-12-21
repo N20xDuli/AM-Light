@@ -250,12 +250,19 @@ async fn fetch_remote_donors_inner(client: &reqwest::Client) -> Vec<SupporterEnt
 }
 
 /// Concurrently fetches live GitHub contributors and optional repo-hosted `supporters.json`.
+/// Retries via the playback proxy-aware browser pool if the updater pool cannot reach GitHub.
 pub async fn fetch_supporters_live() -> Result<Vec<SupporterEntry>, String> {
     let client = crate::http_client::updater_client()?;
-    let (donors, contrib_res) = tokio::join!(
+    let (donors, mut contrib_res) = tokio::join!(
         fetch_remote_donors_inner(&client),
         fetch_contributors_inner(&client)
     );
+    if contrib_res.is_err() {
+        let fallback_client = crate::http_client::browser_api();
+        if let Ok(items) = fetch_contributors_inner(&fallback_client).await {
+            contrib_res = Ok(items);
+        }
+    }
     match contrib_res {
         Ok(contributors) => Ok(merge_supporters(donors, contributors)),
         Err(err) => {
@@ -268,13 +275,14 @@ pub async fn fetch_supporters_live() -> Result<Vec<SupporterEntry>, String> {
     }
 }
 
-/// Downloads supporter avatar bytes via the updater HTTP pool (bounded to 2 MiB).
-pub async fn fetch_supporter_avatar_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let safe_url = sanitize_http_url(Some(url)).ok_or_else(|| "无效的头像地址".to_string())?;
-    let client = crate::http_client::updater_client()?;
+async fn download_avatar_with_client(
+    client: &reqwest::Client,
+    safe_url: &str,
+) -> Result<Vec<u8>, String> {
     let resp = client
-        .get(&safe_url)
-        .timeout(Duration::from_secs(10))
+        .get(safe_url)
+        .timeout(Duration::from_secs(15))
+        .header("Accept", "image/png,image/jpeg,image/webp,image/*;q=0.8")
         .send()
         .await
         .map_err(|e| format!("下载头像失败: {e}"))?;
@@ -292,6 +300,23 @@ pub async fn fetch_supporter_avatar_bytes(url: &str) -> Result<Vec<u8>, String> 
         return Err("头像数据长度无效".to_string());
     }
     Ok(bytes.to_vec())
+}
+
+/// Downloads supporter avatar bytes via the updater HTTP pool, falling back to the zero-cookie
+/// CDN pool (which honors playback proxy settings) if the updater route fails (bounded to 2 MiB).
+pub async fn fetch_supporter_avatar_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let safe_url = sanitize_http_url(Some(url)).ok_or_else(|| "无效的头像地址".to_string())?;
+    let primary_err = match crate::http_client::updater_client() {
+        Ok(client) => match download_avatar_with_client(&client, &safe_url).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => err,
+        },
+        Err(err) => err,
+    };
+    let fallback = crate::http_client::cdn_media();
+    download_avatar_with_client(&fallback, &safe_url)
+        .await
+        .map_err(|fb_err| format!("{primary_err}; fallback: {fb_err}"))
 }
 
 #[cfg(test)]

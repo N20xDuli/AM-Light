@@ -7,7 +7,7 @@ impl AppUi {
     /// the pointer leaves a card, opacity and scale begin gliding smoothly to `0.0`.
     pub(in crate::app_ui) fn draw_card_hover_action_circle(
         &self,
-        r: &D2DRenderer,
+        r: &mut D2DRenderer,
         base_rect: RectF,
         icon: SfIcon,
         icon_inset: f32,

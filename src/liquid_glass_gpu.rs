@@ -1109,55 +1109,97 @@ float4 main(PSIn i) : SV_Target {
     float vFrac = saturate((pt.y - (center.y - hs.y)) / max(hs.y * 2.0, 1.0));
     color += float3(1.0, 1.0, 1.0) * (1.0 - vFrac) * lerp(0.022, 0.048, lightMode) * (1.0 - uExtra.y);
 
-    // 4. Real-backdrop environment rim reflection + Strictly VERTICAL Top & Bottom Specular Arcs + Echo
+    // 4. Rim Reflection (Liquid Rust surrounding-color specular rim + scene-richness scaling) & 5. Restrained Outer Hairline
     float mask = 1.0 - smoothstep(-0.35 * edgeAA, 1.05 * edgeAA, d);
-    float thinRim = exp(-pow((d + 0.65 * dpr) / (1.45 * dpr), 2.0));
-    float innerRim = exp(-pow((d + 6.2 * dpr) / (3.8 * dpr), 2.0));
     float fresnel = pow(clamp(edgeCurve, 0.0, 1.0), 0.72);
     float2 lightDir = normalize(uLightCaustic.xy + float2(0.0, -1e-6));
-    float hoverBoost = 1.0 + uShapeParams.z * 0.38;
+    float lineWidth = lerp(0.45, 1.18, clamp(uOptics3.y, 0.0, 1.0)) * dpr;
+    float strokeDist = abs(d + 0.15 * dpr) - lineWidth * 0.5;
+    float hairline = 1.0 - smoothstep(-edgeAA * 0.72, edgeAA * 0.72, strokeDist);
+    float hairAlpha = 0.0;
+    float3 hairColor = float3(0.0, 0.0, 0.0);
 
-    // Strictly vertical top (`-nrm.y`) & bottom (`+nrm.y`) alignment tapering smoothly to quiet sides (`nrm.y == 0`)
-    // Calibrated to iPadOS 26 reference (~46:1 top/bottom vs left/right specular contrast, zero diagonal bias!)
-    float topAlign = max(dot(nrm, lightDir), 0.0);
-    float botAlign = max(dot(nrm, -lightDir), 0.0);
-    float keyArc = pow(topAlign, 4.0) * (thinRim * 0.62 + fresnel * 0.56);
-    float oppArc = pow(botAlign, 4.0) * (innerRim * 0.52 + thinRim * 0.54 + fresnel * 0.26);
-
-    // Modulate rim reflection strongly by |nrm.y| so vertical sides remain quiet while top & bottom gleam
-    float vertWeight = 0.14 + 0.86 * pow(max(topAlign, botAlign), 1.6);
-    float rimMix = clamp((thinRim * 0.40 + innerRim * 0.16 + fresnel * 0.10)
-                         * uOptics2.x * uOptics2.y * hoverBoost * vertWeight, 0.0, 0.72);
-    if (rimMix > 0.0005 && uSolidBg.a <= 0.5) {
-        float2 reflUv = (pt + nrm * (8.0 * dpr + refr * 0.17)) / res;
-        float reflRadius = max(5.2 * dpr, preBlur);
-        float3 refl;
+    float3 envNear = float3(0.0, 0.0, 0.0);
+    float3 envVivid = float3(0.0, 0.0, 0.0);
+    float envLum = 0.0;
+    float envChroma = 0.0;
+    float sceneRichness = 0.0;
+    [branch]
+    if (uSolidBg.a <= 0.5) {
+        float2 nearUv = clamp((pt + nrm * (7.5 * dpr)) / res, 0.0, 1.0);
+        float2 farUv = clamp((pt + nrm * (18.5 * dpr)) / res, 0.0, 1.0);
+        float2 ctrUv = clamp(pt / res, 0.0, 1.0);
+        float3 envFar;
+        float3 bgFine;
+        float3 bgCoarse;
         [branch]
         if (liteTaps) {
-            refl = softBackdropLite(reflUv, reflRadius);
+            envNear = softBackdropLite(nearUv, 4.5 * dpr);
+            envFar = softBackdropLite(farUv, 10.5 * dpr);
+            bgFine = softBackdropLite(ctrUv, 4.0 * dpr);
+            bgCoarse = softBackdropLite(ctrUv, 18.0 * dpr);
         } else {
-            refl = softBackdrop(reflUv, reflRadius);
+            envNear = softBackdrop(nearUv, 4.5 * dpr);
+            envFar = softBackdrop(farUv, 10.5 * dpr);
+            bgFine = softBackdrop(ctrUv, 4.0 * dpr);
+            bgCoarse = softBackdrop(ctrUv, 18.0 * dpr);
         }
-        float3 darkRim = refl * 1.45 + float3(0.06, 0.04, 0.08);
-        darkRim = lerp(darkRim, float3(0.96, 0.97, 1.0), 0.26);
-        darkRim = lerp(darkRim, float3(0.035, 0.028, 0.045),
-                       smoothstep(0.78, 0.98, luminance(refl)) * 0.48);
-        float3 lightRim = lerp(refl * 1.08 + float3(0.05, 0.055, 0.06), float3(1.0, 1.0, 1.0), 0.74);
-        float3 adaptiveRim = lerp(darkRim, lightRim, lightMode);
-        color = lerp(color, adaptiveRim, rimMix);
-    } else if (rimMix > 0.0005) {
-        color = lerp(color, lerp(float3(0.84, 0.87, 0.94), float3(1.0, 1.0, 1.0), lightMode), rimMix * 0.36);
+        float3 envCol = envNear * 0.62 + envFar * 0.38;
+        envLum = luminance(envCol);
+        float envMax = max(envCol.r, max(envCol.g, envCol.b));
+        float envMin = min(envCol.r, min(envCol.g, envCol.b));
+        envChroma = saturate((envMax - envMin) / max(envMax, 0.08));
+        envVivid = saturate(float3(envLum, envLum, envLum)
+            + (envCol - float3(envLum, envLum, envLum)) * 1.55);
+        float bevelGlow = exp(d / (4.8 * dpr)) * smoothstep(16.0 * dpr, 0.0, -d);
+        float envStrength = lerp(0.30, 0.16, lightMode)
+            * (0.35 + 0.65 * envChroma)
+            * (0.45 + 0.55 * smoothstep(0.06, 0.45, envLum));
+        color = saturate(color + envVivid * bevelGlow * envStrength * (1.0 - color * 0.68));
+
+        float bgDetail = smoothstep(0.015, 0.14, length(bgFine - bgCoarse));
+        float envContrast = smoothstep(0.03, 0.25, length(envNear - color));
+        float colorEnergy = smoothstep(0.06, 0.35, envChroma) * smoothstep(0.05, 0.35, envLum);
+        sceneRichness = saturate(max(max(bgDetail, envContrast), colorEnergy));
     }
 
-    // Strictly vertical TOP primary specular arc + symmetric BOTTOM reflection bounce arc
-    color += float3(1.0, 0.99, 1.0) * keyArc * 0.48 * uOptics2.x * uOptics2.z * hoverBoost;
-    color += float3(0.95, 0.98, 1.0) * oppArc * 0.36 * uOptics2.x * uOptics2.z * uExtra.z * hoverBoost;
+    float interactiveLift = clamp(uShapeParams.w * 0.45 + uShapeParams.z * 0.25, 0.0, 0.45);
+    float lrStrokeW = max(1.05 * dpr, 1.10);
+    float lrStrokeCtr = -0.55 * max(dpr, 1.0);
+    float lrStrokeDist = abs(d - lrStrokeCtr) - lrStrokeW * 0.5;
+    float rimStrokeMask = 1.0 - smoothstep(-0.65, 0.65, lrStrokeDist);
+    float facing = dot(nrm, lightDir);
+    float topArcLr = pow(max(facing, 0.0), 2.1);
+    float botArcLr = 0.60 * pow(max(-facing, 0.0), 2.1);
+    float sideBase = lerp(0.11, 0.22, sceneRichness);
+    float envBoost = 0.48 * envChroma * smoothstep(0.06, 0.45, envLum);
+    float rimDir = saturate(sideBase + max(topArcLr, botArcLr) * (0.89 - sideBase + 0.16 * 0.45) + envBoost);
+    float intensityScale = lerp(0.38, 0.92, saturate(sceneRichness + interactiveLift));
+    float lumC = luminance(color);
+    float3 vividC = saturate(float3(lumC, lumC, lumC) + (color - float3(lumC, lumC, lumC)) * 2.0);
+    float3 rimBase = (uSolidBg.a <= 0.5) ? lerp(vividC, envVivid, 0.65) : vividC;
+    float3 darkRimCol = saturate(lerp(
+        rimBase * 1.25 + float3(0.13, 0.14, 0.16),
+        float3(0.88, 0.91, 0.96),
+        lerp(0.28, 0.10, envChroma)
+    ));
+    float3 lightRimCol = saturate(lerp(
+        float3(1.0, 1.0, 1.0),
+        rimBase * 0.35 + float3(0.65, 0.65, 0.65),
+        envChroma * 0.45
+    ));
+    float3 rimStrokeCol = lerp(darkRimCol, lightRimCol, lightMode);
+    float rimStrokeAlpha = clamp(rimStrokeMask * rimDir * (0.48 + 0.35 * 0.95) * intensityScale, 0.0, 0.78);
+    if (lightMode < 0.5) {
+        color = saturate(color + rimStrokeCol * rimStrokeAlpha * (1.0 - color * 0.48));
+    } else {
+        color = lerp(color, rimStrokeCol, rimStrokeAlpha * lerp(0.55, 0.85, sceneRichness));
+    }
 
-    // Light Mode bright crisp 1px inner specular rim just inside the cool slate hairline
-    if (lightMode > 0.5 && uExtra.y < 0.5) {
-        float innerBevel = exp(-pow((d + 1.40 * dpr) / (0.95 * dpr), 2.0));
-        float bevelBoost = 0.45 + 0.50 * max(pow(topAlign, 2.2), pow(botAlign, 2.6));
-        color = lerp(color, float3(1.0, 1.0, 1.0), saturate(innerBevel * bevelBoost * 0.85));
+    // Restrained subtle outer hairline edge (matches Liquid Rust calibration)
+    if (hairline > 0.001) {
+        hairColor = lerp(float3(0.0, 0.0, 0.0), float3(0.08, 0.10, 0.14), lightMode);
+        hairAlpha = hairline * lerp(0.12, 0.055, lightMode);
     }
 
     // Internal reflection echo
@@ -1179,30 +1221,6 @@ float4 main(PSIn i) : SV_Target {
         float distC = length(pt - uLightCaustic.zw) / max(cRad, 1.0);
         float cGlow = pow(saturate(1.0 - distC), 2.2) * uExtra.x;
         color += float3(1.0, 0.98, 1.0) * cGlow * (0.72 + 0.28 * fresnel);
-    }
-
-    // 5. Per-pixel Adaptive Contrast Interface Hairline + Strictly VERTICAL Top & Bottom Specular Rim
-    float lineWidth = lerp(0.45, 1.18, clamp(uOptics3.y, 0.0, 1.0)) * dpr;
-    float strokeDist = abs(d + 0.15 * dpr) - lineWidth * 0.5;
-    float hairline = 1.0 - smoothstep(-edgeAA * 0.72, edgeAA * 0.72, strokeDist);
-    // Whisper-quiet vertical sides (`~0.08..0.11`), gleaming top & bottom specular arcs (`~0.68..0.88`)
-    float baseHairAlpha = clamp(hairline * uOptics3.x * (0.06 + uOptics2.x * 0.06) * hoverBoost, 0.0, 1.0);
-    float hairAlpha = baseHairAlpha;
-    float3 hairColor = float3(0.0, 0.0, 0.0);
-    if (hairline > 0.001) {
-        if (lightMode > 0.5 && uExtra.y < 0.5) {
-            // Light Mode: zero dark outer hairline on buttons/surfaces (keep inner white specular only)
-            hairColor = float3(1.0, 1.0, 1.0);
-            hairAlpha = 0.0;
-        } else {
-            hairColor = interfaceColor(pt, nrm, preBlur);
-            // Top & bottom rims transition hairline smoothly to crisp specular white; left/right stay quiet
-            float arcKey = clamp(pow(topAlign, 3.4) * uOptics2.z * 2.15 * (0.65 + uOptics2.x * 0.65), 0.0, 0.98);
-            float arcOpp = clamp(pow(botAlign, 3.6) * uOptics2.z * 1.72 * uExtra.z * (0.65 + uOptics2.x * 0.60), 0.0, 0.90);
-            float rimLit = max(arcKey, arcOpp);
-            hairColor = lerp(hairColor, float3(0.99, 0.995, 1.0), rimLit);
-            hairAlpha = clamp(baseHairAlpha + hairline * rimLit * 0.64 * hoverBoost, 0.0, 0.98);
-        }
     }
 
     // 6. Premultiplied composition with sub-LSB triangular dither & exterior drop shadow
@@ -4817,5 +4835,110 @@ mod tests {
         prom_neutral_p.is_prominent_light = true;
         let prom_neutral = resolve_glass_optics(&prom_neutral_p);
         assert_eq!(prom_tinted.tint_rgb, prom_neutral.tint_rgb);
+    }
+
+    #[test]
+    fn surrounding_color_reflects_onto_liquid_glass_bevel() {
+        let make_backdrop = |with_red_block: bool| -> TestEnv {
+            let env = make_env(320, 160);
+            let mut pixels = vec![0u8; (320 * 160 * 4) as usize];
+            for y in 0..160u32 {
+                for x in 0..320u32 {
+                    let i = ((y * 320 + x) * 4) as usize;
+                    let is_red = with_red_block && (190..260).contains(&x) && (30..130).contains(&y);
+                    if is_red {
+                        // BGRA vivid red/magenta block placed ~10 px outside button's right edge (x = 180)
+                        pixels[i] = 60;
+                        pixels[i + 1] = 24;
+                        pixels[i + 2] = 248;
+                        pixels[i + 3] = 255;
+                    } else {
+                        pixels[i] = 36;
+                        pixels[i + 1] = 32;
+                        pixels[i + 2] = 30;
+                        pixels[i + 3] = 255;
+                    }
+                }
+            }
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let target = unsafe {
+                env.dc
+                    .CreateBitmap(
+                        D2D_SIZE_U { width: 320, height: 160 },
+                        Some(pixels.as_ptr() as *const c_void),
+                        320 * 4,
+                        &props,
+                    )
+                    .expect("backdrop bitmap")
+            };
+            TestEnv { target, ..env }
+        };
+
+        let sample_rb = |with_red_block: bool| -> (f32, f32) {
+            let env = make_backdrop(with_red_block);
+            let mut gpu = LiquidGlassGpu::new(&env.device, &env.dc).expect("LiquidGlassGpu::new");
+            assert!(gpu.capture_and_build_pyramid(
+                GlassBackdropSlot::FullWindow,
+                &env.target,
+                0,
+                0,
+                320,
+                160,
+            ));
+            let mut p = pill_params(60.0, 52.0, 120.0, 56.0);
+            p.is_button = true;
+            p.hover_t = 0.0;
+            p.caustic_strength = 0.0;
+            let tile = gpu
+                .render_surface(&env.dc, GlassBackdropSlot::FullWindow, &p, 1)
+                .expect("render_surface");
+            let px = atlas_tile_pixels(&env, &gpu, &tile);
+            let tw = tile.src_px.w as usize;
+            let th = tile.src_px.h as usize;
+            let pad_x = (p.rect_px.x - tile.dst_px.x).round() as usize;
+            let pad_y = (p.rect_px.y - tile.dst_px.y).round() as usize;
+            let mid_y = pad_y + 28;
+            let mut right_rb = 0.0f32;
+            let mut right_n = 0.0f32;
+            for x in (pad_x + 114)..(pad_x + 120).min(tw) {
+                for y in (mid_y - 4)..(mid_y + 4).min(th) {
+                    let off = (y * tw + x) * 4;
+                    right_rb += px[off + 2] as f32 - px[off] as f32;
+                    right_n += 1.0;
+                }
+            }
+            let mut center_rb = 0.0f32;
+            let mut center_n = 0.0f32;
+            for x in (pad_x + 56)..(pad_x + 64).min(tw) {
+                for y in (mid_y - 4)..(mid_y + 4).min(th) {
+                    let off = (y * tw + x) * 4;
+                    center_rb += px[off + 2] as f32 - px[off] as f32;
+                    center_n += 1.0;
+                }
+            }
+            (right_rb / right_n.max(1.0), center_rb / center_n.max(1.0))
+        };
+
+        let (neutral_right, neutral_center) = sample_rb(false);
+        let (red_right, red_center) = sample_rb(true);
+        let right_delta = red_right - neutral_right;
+        let center_delta = red_center - neutral_center;
+        assert!(
+            right_delta > 10.0,
+            "Right bevel must catch red reflection from 10px away (neutral={neutral_right:.2}, red={red_right:.2}, delta={right_delta:.2})"
+        );
+        assert!(
+            right_delta > center_delta * 2.5 + 6.0,
+            "Reflection must concentrate near the bevel instead of tinting the center (right_delta={right_delta:.2}, center_delta={center_delta:.2})"
+        );
     }
 }

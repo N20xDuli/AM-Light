@@ -1332,6 +1332,7 @@ impl AppUi {
         );
         self.sidebar_footer_popover_anchor = foot;
         let foot_radii = self.sidebar_footer_corner_radii(is_floating);
+        self.sidebar_footer_popover_anchor_radius = foot_radii[0];
         let is_set = self.route == PageRoute::Settings
             || self.show_settings_overlay
             || self.show_sidebar_footer_popover;

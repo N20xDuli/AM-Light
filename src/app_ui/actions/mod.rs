@@ -616,10 +616,6 @@ impl AppUi {
                     self.show_output_device_popover = false;
                     self.context_menu = None;
                     self.local_more_menu_open = false;
-                    Self::trigger_open_spring(
-                        &mut self.sidebar_footer_popover_open_spring,
-                        self.settings.reduce_motion,
-                    );
                 }
             }
             UiAction::CloseSidebarFooterPopover => {

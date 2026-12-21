@@ -591,16 +591,26 @@ impl AppUi {
         if !sb_visible || self.show_lyrics_overlay || self.minimal_mode {
             self.show_sidebar_footer_popover = false;
         }
-        let _ = Self::step_overlay_spring(
-            &mut self.sidebar_footer_popover_open_spring,
-            self.show_sidebar_footer_popover,
-            280.0,
-            23.0,
-            420.0,
-            40.0,
-            dt,
-            rm,
-        );
+        let (sb_pop_anchor, sb_pop_target, sb_pop_anchor_r) =
+            self.compute_sidebar_footer_popover_geometry(win_rect);
+        if self.show_sidebar_footer_popover {
+            if !self.sidebar_footer_popover_morph.is_open {
+                self.sidebar_footer_popover_morph.expand_from(
+                    sb_pop_anchor,
+                    sb_pop_anchor_r,
+                    sb_pop_target,
+                    22.0,
+                    rm,
+                );
+            } else {
+                self.sidebar_footer_popover_morph
+                    .retarget_layout(sb_pop_target, 22.0);
+            }
+        } else if self.sidebar_footer_popover_morph.is_open {
+            self.sidebar_footer_popover_morph
+                .collapse_into(sb_pop_anchor, sb_pop_anchor_r, rm);
+        }
+        let _ = self.sidebar_footer_popover_morph.step(dt);
         let _ = Self::step_overlay_spring(
             &mut self.lt_modal_open_spring,
             self.listen_together.modal_open,
@@ -2430,7 +2440,7 @@ impl AppUi {
         }
 
         if self.show_sidebar_footer_popover
-            || self.sidebar_footer_popover_open_spring.value > 0.012
+            || self.sidebar_footer_popover_morph.is_visible()
         {
             self.draw_sidebar_footer_popover(r, win_rect);
         }

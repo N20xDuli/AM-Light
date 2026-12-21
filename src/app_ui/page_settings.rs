@@ -8116,8 +8116,20 @@ impl AppUi {
                             av_sz,
                         );
                         let av_key = format!("supporter-avatar://{}", entry.id);
-                        if let Some(ref url) = entry.avatar_url {
-                            self.request_supporter_avatar(r, &av_key, url);
+                        if !r.has_artwork(&av_key, false) {
+                            if let Some(cached_bytes) =
+                                self.supporters.avatar_bytes.get(&av_key).cloned()
+                            {
+                                if r.insert_artwork_bytes(av_key.clone(), &cached_bytes, false)
+                                    && r.has_fading_artwork()
+                                {
+                                    self.art_fading_until = Some(
+                                        Instant::now() + std::time::Duration::from_millis(210),
+                                    );
+                                }
+                            } else if let Some(ref url) = entry.avatar_url {
+                                self.request_supporter_avatar(r, &av_key, url);
+                            }
                         }
                         let drew_av = r.draw_rounded_artwork(&av_key, false, av_r, 18.0, 1.0);
                         if !drew_av {
