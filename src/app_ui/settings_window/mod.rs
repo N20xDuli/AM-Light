@@ -719,6 +719,11 @@ impl SettingsSurface {
             ui.settings_nav.close_language_picker();
             return true;
         }
+        if ui.settings_nav.about_supporters_open {
+            ui.settings_nav.close_about_supporters();
+            self.reset_scroll();
+            return true;
+        }
         if ui.show_output_device_popover
             || ui.recording_global_hotkey.is_some()
             || ui.local_folder_modal.is_some()
@@ -838,6 +843,15 @@ impl SettingsSurface {
             Some(
                 UiAction::SettingsJumpSection(section) | UiAction::OpenSettingsSubpage(section),
             ) => self.select(ui, section, None),
+            Some(
+                action @ (UiAction::OpenAboutSupportersPage | UiAction::CloseAboutSupportersPage),
+            ) => {
+                self.scoped(ui, |_, ui| ui.execute_action(action));
+                self.reset_scroll();
+                if !ui.settings.reduce_motion {
+                    self.section_fade_since = Some(Instant::now());
+                }
+            }
             Some(
                 action @ (UiAction::SetPlaybackBackend(_)
                 | UiAction::SelectPluginBackend(_)
@@ -987,8 +1001,12 @@ impl SettingsSurface {
         if embedded_overlay {
             r.fill_rect(frame, bg);
         }
+        let in_supporters_subpage =
+            !searching && section == Section::About && ui.settings_nav.about_supporters_open;
         let title = if searching {
             "搜索结果"
+        } else if in_supporters_subpage {
+            "支持者与贡献者"
         } else {
             section.full_title()
         };
@@ -1066,24 +1084,26 @@ impl SettingsSurface {
             ui.settings_locating = self.target.is_some();
             y = ui.draw_settings_page(r, x, y, width) + 6.;
             ui.settings_locating = false;
-            r.draw_text(
-                "您可能在找",
-                RectF::new(x + 12., y, width - 24., 32.),
-                14.,
-                600,
-                muted,
-                TextAlign::Left,
-                true,
-                false,
-            );
-            y += 34.;
-            AppUi::draw_ipad_card_box(r, RectF::new(x, y, width, 3. * 44.), false);
-            for (i, setting) in index::related(section).into_iter().enumerate() {
-                if i > 0 {
-                    AppUi::draw_ipad_divider(r, x, width, y);
+            if !in_supporters_subpage {
+                r.draw_text(
+                    "您可能在找",
+                    RectF::new(x + 12., y, width - 24., 32.),
+                    14.,
+                    600,
+                    muted,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                y += 34.;
+                AppUi::draw_ipad_card_box(r, RectF::new(x, y, width, 3. * 44.), false);
+                for (i, setting) in index::related(section).into_iter().enumerate() {
+                    if i > 0 {
+                        AppUi::draw_ipad_divider(r, x, width, y);
+                    }
+                    self.link_row(ui, r, RectF::new(x, y, width, 44.), setting, false);
+                    y += 44.;
                 }
-                self.link_row(ui, r, RectF::new(x, y, width, 44.), setting, false);
-                y += 44.;
             }
         }
         ui.max_scroll_y = (y - section_dy - open_dy + 32. + ui.scroll_y - h).max(0.);

@@ -2026,6 +2026,10 @@ impl AppUi {
             self.execute_action(UiAction::ToggleLyricsLanguageFontPicker);
             return true;
         }
+        if self.route == PageRoute::Settings && self.settings_nav.about_supporters_open {
+            self.execute_action(UiAction::CloseAboutSupportersPage);
+            return true;
+        }
         if self.recording_global_hotkey.is_some() {
             self.recording_global_hotkey = None;
             if self.wake_hwnd != 0 {

@@ -21544,13 +21544,34 @@ fn four_items_d2d_visual_proof() {
         let mut s = ui.settings_overlay_surface.take().unwrap();
         s.select_section_for_test(&mut ui, settings_nav::SettingsSectionId::About);
         s.draw(&mut ui, &mut r);
-        s.wheel(&mut ui, -6.0);
+        let entry_rect = s
+            .hits
+            .iter()
+            .find(|hr| matches!(hr.action, UiAction::OpenAboutSupportersPage))
+            .expect("About page must expose OpenAboutSupportersPage row")
+            .rect;
+        if is_light {
+            save(&r, "about-main-entry-light.png");
+        }
+        // Click into the Level-2 Supporters subpage
+        s.down(&mut ui, entry_rect.center_x(), entry_rect.center_y());
+        s.up(&mut ui, entry_rect.center_x(), entry_rect.center_y());
+        assert!(
+            ui.settings_nav.about_supporters_open,
+            "{fname}: clicking row must open Level-2 Supporters subpage"
+        );
         s.draw(&mut ui, &mut r);
         assert!(
             s.hits
                 .iter()
+                .any(|hr| matches!(hr.action, UiAction::CloseAboutSupportersPage)),
+            "{fname}: Supporters subpage must expose CloseAboutSupportersPage back button"
+        );
+        assert!(
+            s.hits
+                .iter()
                 .any(|hr| matches!(hr.action, UiAction::RefreshSupporters)),
-            "{fname}: About page must expose RefreshSupporters"
+            "{fname}: Supporters subpage must expose RefreshSupporters"
         );
         assert!(
             s.hits.iter().any(|hr| matches!(
@@ -21566,8 +21587,14 @@ fn four_items_d2d_visual_proof() {
             )),
             "{fname}: Afdian support row must be clickable"
         );
-        ui.settings_overlay_surface = Some(s);
         save(&r, fname);
+        // Verify Escape returns cleanly to About root
+        assert!(s.escape(&mut ui));
+        assert!(
+            !ui.settings_nav.about_supporters_open,
+            "{fname}: Escape must close Level-2 Supporters subpage"
+        );
+        ui.settings_overlay_surface = Some(s);
     }
 
     // 4. Hover borders proof: Settings row concentric hover + Dark Solid MiniPlayer capsule hover

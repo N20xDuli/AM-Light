@@ -257,6 +257,7 @@ pub struct SettingsNavState {
     pub lyrics_font_show_all: bool,
     pub lyrics_font_language_query: String,
     pub lyrics_font_language_search_focused: bool,
+    pub about_supporters_open: bool,
 }
 
 impl Default for SettingsNavState {
@@ -282,6 +283,7 @@ impl SettingsNavState {
             lyrics_font_show_all: false,
             lyrics_font_language_query: String::new(),
             lyrics_font_language_search_focused: false,
+            about_supporters_open: false,
         }
     }
 
@@ -319,6 +321,14 @@ impl SettingsNavState {
         self.lyrics_font_show_all = false;
         self.lyrics_font_language_search_focused = false;
         self.lyrics_font_language_query.clear();
+    }
+
+    pub fn open_about_supporters(&mut self) {
+        self.about_supporters_open = true;
+    }
+
+    pub fn close_about_supporters(&mut self) {
+        self.about_supporters_open = false;
     }
 
     /// Computes the Settings Home category grid layout, indexed by `SettingsSectionId::index()`
@@ -400,6 +410,7 @@ impl SettingsNavState {
         }
         let changed = self.active_subpage != Some(section);
         self.close_language_picker();
+        self.about_supporters_open = false;
         self.active_subpage = Some(section);
         *scroll_y = 0.0;
         *scroll_target_y = 0.0;
@@ -415,6 +426,7 @@ impl SettingsNavState {
 
     pub fn open_subpage_instant(&mut self, section: SettingsSectionId) {
         self.close_language_picker();
+        self.about_supporters_open = false;
         self.active_subpage = Some(section);
         self.subpage_trans_dir = 1.0;
         self.subpage_trans_spring.snap(1.0);
@@ -433,6 +445,7 @@ impl SettingsNavState {
         self.active_subpage = None;
         let restored = self.home_scroll_y.max(0.0);
         self.close_language_picker();
+        self.about_supporters_open = false;
         *scroll_y = restored;
         *scroll_target_y = restored;
         *scroll_vel_y = 0.0;

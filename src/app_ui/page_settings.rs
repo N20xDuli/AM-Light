@@ -7742,6 +7742,9 @@ impl AppUi {
         cw: f32,
         view_h: f32,
     ) -> f32 {
+        if self.settings_nav.about_supporters_open {
+            return self.draw_settings_subpage_about_supporters(r, cx, y, cw, view_h);
+        }
         let is_light = Theme::is_light();
         let ios_blue = if is_light {
             Color::rgb(0, 113, 227)
@@ -7754,7 +7757,7 @@ impl AppUi {
         // --------------------------------------------------------------------
         {
             let has_dl = self.latest_release_info.is_some() || self.update_latest_url.is_some();
-            let row_count = (if self.settings_window_view { 7 } else { 11 }) + usize::from(has_dl);
+            let row_count = (if self.settings_window_view { 8 } else { 12 }) + usize::from(has_dl);
             let card_h = 48.0 * (row_count as f32);
             let foot_h = 42.0f32;
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
@@ -7904,6 +7907,23 @@ impl AppUi {
                         "https://github.com/AntiOblivionis/AMExclusive".to_string(),
                     )),
                 );
+                ay += 48.0;
+
+                Self::draw_ipad_divider(r, cx, cw, ay);
+                let sup_detail = if !self.supporters.items.is_empty() {
+                    format!("{} 位支持者", self.supporters.items.len())
+                } else {
+                    i18n::translate_ui_text("查看列表").into_owned()
+                };
+                self.draw_ipad_action_link_row(
+                    r,
+                    RectF::new(cx, ay, cw, 48.0),
+                    "支持者与贡献者",
+                    &sup_detail,
+                    ios_blue,
+                    true,
+                    Some(UiAction::OpenAboutSupportersPage),
+                );
 
                 Self::draw_ipad_section_footer(
                     r,
@@ -7917,44 +7937,114 @@ impl AppUi {
             y += sec_h;
         }
 
-        // --------------------------------------------------------------------
-        // Section 9b: 支持者与贡献者 (Live GitHub Contributors + Donors)
-        // --------------------------------------------------------------------
-        {
-            if self.supporters.fetched_at.is_none() && !self.supporters.loading {
-                self.request_supporters_refresh(false);
+        y
+    }
+
+    fn draw_settings_subpage_about_supporters(
+        &mut self,
+        r: &mut D2DRenderer,
+        cx: f32,
+        mut y: f32,
+        cw: f32,
+        view_h: f32,
+    ) -> f32 {
+        let is_light = Theme::is_light();
+        let ios_blue = if is_light {
+            Color::rgb(0, 113, 227)
+        } else {
+            Color::rgb(10, 132, 255)
+        };
+        if self.supporters.fetched_at.is_none() && !self.supporters.loading {
+            self.request_supporters_refresh(false);
+        }
+        let sup_items = self.supporters.items.clone();
+        let sup_loading = self.supporters.loading;
+        let sup_err = self.supporters.error.clone();
+        let guard_y = self.settings_top_guard_y();
+
+        // Top secondary-page navigation bar: `< 关于与更新` back pill + right `刷新` pill
+        let nav_h = 44.0f32;
+        if y + nav_h >= -60.0 && y <= view_h + 60.0 {
+            let back_txt = i18n::translate_ui_text("关于与更新");
+            let back_tw = r.measure_single_line_text_width(&back_txt, 13.0, 600);
+            let back_w = (back_tw + 38.0).clamp(100.0, 210.0);
+            let back_r = RectF::new(cx, y + (nav_h - 30.0) * 0.5, back_w, 30.0);
+            let hov = self.mouse_pos.1 >= guard_y
+                && back_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let pressed = hov && self.mouse_down;
+            let hov_t = self.eval_hover_alpha(fnv1a_hover_key("sup_back", "about"), hov);
+            let pill_bg = if is_light {
+                if pressed {
+                    Color::rgba(226, 232, 240, 0.96)
+                } else {
+                    Color::rgba(238, 242, 247, 0.92).lerp(Color::rgb(255, 255, 255), hov_t)
+                }
+            } else if pressed {
+                Color::rgba(255, 255, 255, 0.16)
+            } else {
+                Color::rgba(255, 255, 255, 0.08 + 0.06 * hov_t)
+            };
+            r.fill_rounded_rect(back_r, 15.0, pill_bg);
+            if !is_light {
+                r.stroke_rounded_rect_inset(
+                    back_r,
+                    15.0,
+                    Color::rgba(255, 255, 255, 0.12 + 0.08 * hov_t),
+                    1.0,
+                );
             }
-            let sup_items = self.supporters.items.clone();
-            let sup_loading = self.supporters.loading;
-            let sup_err = self.supporters.error.clone();
+            r.draw_icon(
+                SfIcon::ChevronLeft,
+                RectF::new(back_r.x + 10.0, back_r.center_y() - 6.0, 12.0, 12.0),
+                Theme::text_primary(),
+            );
+            r.draw_text_raw(
+                &back_txt,
+                RectF::new(back_r.x + 25.0, back_r.y, back_r.w - 31.0, back_r.h),
+                13.0,
+                600,
+                Theme::text_primary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: back_r,
+                action: UiAction::CloseAboutSupportersPage,
+            });
+
+            let ref_w = 78.0f32;
+            let ref_r = RectF::new(cx + cw - ref_w, y + (nav_h - 30.0) * 0.5, ref_w, 30.0);
+            self.draw_ipad_pill_btn(
+                r,
+                ref_r,
+                if sup_loading { "加载中..." } else { "刷新" },
+                None,
+                false,
+                (!sup_loading).then_some(UiAction::RefreshSupporters),
+            );
+        }
+        y += nav_h + 10.0;
+
+        // Supporters & Contributors Grid Card
+        {
             let cols: usize = if cw >= 460.0 { 2 } else { 1 };
             let cell_h = 58.0f32;
             let cell_gap_x = 10.0f32;
             let cell_gap_y = 8.0f32;
             let grid_pad = 12.0f32;
             let body_h = if sup_items.is_empty() {
-                72.0f32
+                84.0f32
             } else {
                 let rows = sup_items.len().div_ceil(cols);
-                grid_pad * 2.0 + (rows as f32) * cell_h + (rows.saturating_sub(1) as f32) * cell_gap_y
+                grid_pad * 2.0
+                    + (rows as f32) * cell_h
+                    + (rows.saturating_sub(1) as f32) * cell_gap_y
             };
-            let support_row_h = 48.0f32;
-            let sup_card_h = body_h + support_row_h;
-            let sup_sec_h = 30.0 + sup_card_h + 16.0;
+            let sup_sec_h = 27.0 + body_h + 18.0;
             if y + sup_sec_h >= -60.0 && y <= view_h + 60.0 {
-                let hdr_y = y;
-                let cy = Self::draw_ipad_section_header(r, cx, hdr_y, cw, "支持者与贡献者");
-                let ref_w = 72.0f32;
-                let ref_r = RectF::new(cx + cw - 18.0 - ref_w, hdr_y - 3.0, ref_w, 24.0);
-                self.draw_ipad_pill_btn(
-                    r,
-                    ref_r,
-                    if sup_loading { "加载中..." } else { "刷新" },
-                    None,
-                    false,
-                    (!sup_loading).then_some(UiAction::RefreshSupporters),
-                );
-                let card = RectF::new(cx, cy, cw, sup_card_h);
+                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "支持者与贡献者");
+                let card = RectF::new(cx, cy, cw, body_h);
                 Self::draw_ipad_card_box(r, card, false);
 
                 if sup_items.is_empty() {
@@ -7966,7 +8056,8 @@ impl AppUi {
                         i18n::translate_ui_text("暂无支持者数据").into_owned()
                     };
                     let btn_w = if !sup_loading { 64.0f32 } else { 0.0f32 };
-                    let text_w = (cw - 36.0 - if btn_w > 0.0 { btn_w + 12.0 } else { 0.0 }).max(100.0);
+                    let text_w =
+                        (cw - 36.0 - if btn_w > 0.0 { btn_w + 12.0 } else { 0.0 }).max(100.0);
                     r.draw_text_raw(
                         &msg,
                         RectF::new(cx + 18.0, cy, text_w, body_h),
@@ -7998,7 +8089,6 @@ impl AppUi {
                         );
                     }
                 } else {
-                    let guard_y = self.settings_top_guard_y();
                     let cell_w =
                         ((cw - grid_pad * 2.0 - cell_gap_x * ((cols - 1) as f32)) / (cols as f32))
                             .max(120.0);
@@ -8095,11 +8185,21 @@ impl AppUi {
                         }
                     }
                 }
+            }
+            y += sup_sec_h;
+        }
 
-                Self::draw_ipad_divider(r, cx, cw, cy + body_h);
+        // Support the Project Card
+        {
+            let card_h = 96.0f32;
+            let sec_h = 27.0 + card_h + 16.0;
+            if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "支持项目");
+                let card = RectF::new(cx, cy, cw, card_h);
+                Self::draw_ipad_card_box(r, card, false);
                 self.draw_ipad_action_link_row(
                     r,
-                    RectF::new(cx, cy + body_h, cw, support_row_h),
+                    RectF::new(cx, cy, cw, 48.0),
                     "通过爱发电支持项目",
                     "afdian.com/a/amlight",
                     ios_blue,
@@ -8108,8 +8208,20 @@ impl AppUi {
                         crate::supporters::AFDIAN_SUPPORT_URL.to_string(),
                     )),
                 );
+                Self::draw_ipad_divider(r, cx, cw, cy + 48.0);
+                self.draw_ipad_action_link_row(
+                    r,
+                    RectF::new(cx, cy + 48.0, cw, 48.0),
+                    "GitHub 仓库",
+                    "N20xDuli/AM-Light",
+                    ios_blue,
+                    true,
+                    Some(UiAction::OpenUrl(
+                        "https://github.com/N20xDuli/AM-Light".to_string(),
+                    )),
+                );
             }
-            y += sup_sec_h;
+            y += sec_h;
         }
 
         y

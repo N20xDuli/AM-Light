@@ -221,7 +221,7 @@ index! {
         "检查更新", "版本 GitHub Releases" => CheckForUpdates,
         "运行与崩溃日志", "日志目录 log" => OpenLogsFolder,
         "GitHub 仓库", "开源致谢 AMExclusive" => OpenUrl(_),
-        "支持者与贡献者", "赞助 捐款 贡献者 爱发电 supporters contributors" => RefreshSupporters,
+        "支持者与贡献者", "赞助 捐款 贡献者 爱发电 supporters contributors" => OpenAboutSupportersPage | RefreshSupporters,
     }
 }
 

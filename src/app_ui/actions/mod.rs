@@ -5485,6 +5485,21 @@ impl AppUi {
                 }
                 self.set_banner("已恢复默认主题包".to_string(), false);
             }
+            UiAction::OpenAboutSupportersPage => {
+                self.settings_nav.open_about_supporters();
+                self.scroll_y = 0.0;
+                self.scroll_target_y = 0.0;
+                self.scroll_vel_y = 0.0;
+                self.request_supporters_refresh(false);
+                self.backdrop_fp.valid = false;
+            }
+            UiAction::CloseAboutSupportersPage => {
+                self.settings_nav.close_about_supporters();
+                self.scroll_y = 0.0;
+                self.scroll_target_y = 0.0;
+                self.scroll_vel_y = 0.0;
+                self.backdrop_fp.valid = false;
+            }
             UiAction::RefreshSupporters => {
                 self.request_supporters_refresh(true);
             }

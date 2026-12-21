@@ -1904,6 +1904,8 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         | UiAction::ToggleThemeColorRgb(_)
         | UiAction::ScrubThemeColorChannel(..)
         | UiAction::ScrubLiquidGlassTintAlpha(_) => "ThemeColors",
+        UiAction::OpenAboutSupportersPage => "OpenAboutSupportersPage",
+        UiAction::CloseAboutSupportersPage => "CloseAboutSupportersPage",
         UiAction::RefreshSupporters => "RefreshSupporters",
         UiAction::DismissBanner => "DismissBanner",
         _ => "UiAction",
