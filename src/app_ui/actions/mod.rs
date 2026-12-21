@@ -432,6 +432,9 @@ impl AppUi {
                 };
                 self.settings.playback_volume = v;
                 self.smtc.volume = Some(v);
+                if v > 0.01 {
+                    self.bili_video_stage.last_nonzero_volume = v;
+                }
                 am_agent::set_saved_volume(v);
                 native_player::set_saved_volume(v);
                 web_am_player::set_saved_volume(v);
@@ -4083,6 +4086,7 @@ impl AppUi {
             }
             UiAction::SetBiliVideoCodecPref(pref) => {
                 self.settings.bili_video_codec_pref = pref;
+                self.bili_video_stage.active_popover = None;
                 self.bili_video_engine.set_decode_preferences(
                     self.settings.bili_video_hw_accel,
                     self.settings.bili_video_codec_pref,
@@ -4097,6 +4101,7 @@ impl AppUi {
             UiAction::SetBiliVideoMaxHeight(h) => {
                 let norm_h = if h == 0 { 1080 } else { h.clamp(360, 2160) };
                 self.settings.bili_video_max_height = norm_h;
+                self.bili_video_stage.active_popover = None;
                 self.bili_video_engine.set_decode_preferences(
                     self.settings.bili_video_hw_accel,
                     self.settings.bili_video_codec_pref,
@@ -4105,6 +4110,33 @@ impl AppUi {
                 self.save_settings();
                 if self.bili_video_stage.open {
                     self.retry_bili_video_stage();
+                }
+            }
+            UiAction::ToggleBiliVideoPopover(pop) => {
+                if self.bili_video_stage.active_popover == Some(pop) {
+                    self.bili_video_stage.active_popover = None;
+                } else {
+                    self.bili_video_stage.active_popover = Some(pop);
+                    self.bili_video_stage.popover_open_t =
+                        if self.settings.reduce_motion { 1.0 } else { 0.18 };
+                    self.bili_video_stage.danmaku_focused = false;
+                }
+            }
+            UiAction::CloseBiliVideoPopover => {
+                self.bili_video_stage.active_popover = None;
+            }
+            UiAction::ToggleBiliMute => {
+                let cur = self
+                    .smtc
+                    .volume
+                    .unwrap_or(self.settings.playback_volume)
+                    .clamp(0.0, 1.0);
+                if cur > 0.005 {
+                    self.bili_video_stage.last_nonzero_volume = cur;
+                    self.execute_action(UiAction::SetVolumeRatio(0.0));
+                } else {
+                    let restore = self.bili_video_stage.last_nonzero_volume.clamp(0.05, 1.0);
+                    self.execute_action(UiAction::SetVolumeRatio(restore));
                 }
             }
             UiAction::ToggleBiliVideoFavorite => {
@@ -4474,7 +4506,12 @@ impl AppUi {
                     text: msg.clone(),
                 };
                 if self.wake_hwnd == 0 {
-                    self.bili_video_stage.danmaku_items.push(dm_item);
+                    crate::bili_danmaku::insert_danmaku_sorted(
+                        &mut self.bili_video_stage.danmaku_items,
+                        dm_item,
+                    );
+                    self.bili_video_stage.danmaku_rev =
+                        self.bili_video_stage.danmaku_rev.wrapping_add(1);
                     self.bili_video_stage.danmaku_enabled = true;
                     self.bili_video_stage.danmaku_input.clear();
                     self.bili_video_stage.danmaku_focused = false;

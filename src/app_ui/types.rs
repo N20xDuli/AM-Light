@@ -890,6 +890,12 @@ pub struct CachedSmtcEnrichment {
     pub validated_with_dur: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BiliVideoPopover {
+    Quality,
+    Codec,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum ActiveDrag {
     LyricsSeek(RectF),
@@ -1519,6 +1525,9 @@ pub enum UiAction {
     ToggleBiliVideoHwAccel,
     SetBiliVideoCodecPref(crate::bilibili_api::BiliVideoCodecPref),
     SetBiliVideoMaxHeight(u32),
+    ToggleBiliVideoPopover(BiliVideoPopover),
+    CloseBiliVideoPopover,
+    ToggleBiliMute,
     ToggleBiliVideoFavorite,
     ToggleBiliVideoDesc,
     ToggleBiliVideoCollectionExpand,

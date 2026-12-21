@@ -10,8 +10,8 @@
 use am_light_lib::am_agent::AgentTrackInput;
 use am_light_lib::app_ui::{
     bili_header_visible_labels, bili_home_channel_labels, bili_sidebar_visible_labels, AppSettings,
-    AppThemeMode, AppUi, BiliHomeTab, BiliUiMode, ContainerDetailData, MediaCardItem, PageRoute,
-    UiAction,
+    AppThemeMode, AppUi, BiliHomeTab, BiliUiMode, BiliVideoPopover, ContainerDetailData,
+    MediaCardItem, PageRoute, UiAction,
 };
 use am_light_lib::backends::PlaybackBackend;
 use am_light_lib::bili_danmaku::{parse_danmaku_xml, DanmakuItem};
@@ -727,6 +727,54 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
         renderer.save_backbuffer_to_png(&p7).expect("save p7");
         assert!(p7.metadata().unwrap().len() > 20_000);
 
+        // Verify volume adjustment, mute/restore, smooth scrolling, and floating codec/quality popovers
+        ui.execute_action(UiAction::SetVolumeRatio(0.42));
+        assert!((ui.settings.playback_volume - 0.42).abs() < 1e-4);
+        ui.execute_action(UiAction::ToggleBiliMute);
+        assert!(ui.settings.playback_volume < 0.01);
+        ui.execute_action(UiAction::ToggleBiliMute);
+        assert!((ui.settings.playback_volume - 0.42).abs() < 1e-4);
+
+        // Smooth scrolling updates target without snapping immediately when reduce_motion is false
+        ui.settings.reduce_motion = false;
+        ui.bili_video_stage.left_max_scroll_y = 600.0;
+        ui.bili_video_stage.left_scroll_y = 0.0;
+        ui.bili_video_stage.left_scroll_target_y = 0.0;
+        ui.bili_video_stage.left_scroll_vel_y = 0.0;
+        ui.mouse_pos = (
+            ui.bili_video_stage.left_scroll_rect.center_x(),
+            ui.bili_video_stage.left_scroll_rect.center_y(),
+        );
+        ui.on_wheel(-2.0);
+        assert!(ui.bili_video_stage.left_scroll_target_y > 100.0);
+        assert!(ui.bili_video_stage.left_scroll_y < ui.bili_video_stage.left_scroll_target_y);
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+        assert!(
+            ui.bili_video_stage.left_scroll_y > 0.5
+                && ui.bili_video_stage.left_scroll_y < ui.bili_video_stage.left_scroll_target_y,
+            "video page left column must interpolate smoothly instead of jumping"
+        );
+        ui.settings.reduce_motion = true;
+        ui.bili_video_stage.left_scroll_target_y = 0.0;
+        ui.bili_video_stage.left_scroll_y = 0.0;
+        ui.bili_video_stage.left_scroll_vel_y = 0.0;
+
+        // Open codec popover, verify floating popover screenshot, and close via selection
+        ui.execute_action(UiAction::ToggleBiliVideoPopover(BiliVideoPopover::Quality));
+        assert_eq!(ui.bili_video_stage.active_popover, Some(BiliVideoPopover::Quality));
+        ui.execute_action(UiAction::ToggleBiliVideoPopover(BiliVideoPopover::Codec));
+        assert_eq!(ui.bili_video_stage.active_popover, Some(BiliVideoPopover::Codec));
+        for _ in 0..3 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        let p9 = out_dir.join("09_bili_video_codec_popover_1280x820.png");
+        renderer.save_backbuffer_to_png(&p9).expect("save p9");
+        assert!(p9.metadata().unwrap().len() > 20_000);
+        ui.execute_action(UiAction::SetBiliVideoCodecPref(BiliVideoCodecPref::Hevc));
+        assert_eq!(ui.bili_video_stage.active_popover, None);
+        assert_eq!(ui.settings.bili_video_codec_pref, BiliVideoCodecPref::Hevc);
+        ui.execute_action(UiAction::DismissBanner);
+
         // Verify two-column interaction controls, danmaku submit, codec switch, and close
         ui.execute_action(UiAction::ToggleBiliVideoLike);
         assert!(ui.bili_video_stage.liked);
@@ -751,8 +799,6 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
             .danmaku_items
             .iter()
             .any(|d| d.text == "测试流式弹幕"));
-        ui.execute_action(UiAction::SetBiliVideoCodecPref(BiliVideoCodecPref::Hevc));
-        assert_eq!(ui.settings.bili_video_codec_pref, BiliVideoCodecPref::Hevc);
         ui.execute_action(UiAction::ToggleBiliVideoHwAccel);
         assert!(!ui.settings.bili_video_hw_accel);
         ui.execute_action(UiAction::ToggleBiliVideoFavorite);

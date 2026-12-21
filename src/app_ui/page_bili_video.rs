@@ -11,7 +11,7 @@ use super::page_bili_home::{
     format_bili_duration, format_bili_pubdate, BILI_BLUE, BILI_PINK,
 };
 use super::*;
-use crate::bili_danmaku::{DanmakuConfig, DanmakuItem, DanmakuScheduler, PlacedDanmaku};
+use crate::bili_danmaku::{DanmakuConfig, DanmakuItem, DanmakuTimelineCache, PlacedDanmaku};
 use crate::bili_video::BiliVideoStatus;
 use crate::bilibili_api::{BiliFeedVideoItem, BiliVideoPageInfo};
 use crate::comments::{
@@ -26,6 +26,9 @@ pub struct BiliVideoStageState {
     pub danmaku_enabled: bool,
     pub danmaku_config: DanmakuConfig,
     pub danmaku_items: Vec<DanmakuItem>,
+    pub danmaku_rev: u64,
+    pub danmaku_cache: DanmakuTimelineCache,
+    pub dm_clock_sec: f64,
     pub danmaku_loading: bool,
     pub danmaku_error: Option<String>,
     pub active_track_id: String,
@@ -65,11 +68,22 @@ pub struct BiliVideoStageState {
     pub danmaku_sending: bool,
     pub danmaku_input_rect: RectF,
     pub left_scroll_y: f32,
+    pub left_scroll_target_y: f32,
+    pub left_scroll_vel_y: f32,
     pub left_max_scroll_y: f32,
     pub left_scroll_rect: RectF,
     pub right_scroll_y: f32,
+    pub right_scroll_target_y: f32,
+    pub right_scroll_vel_y: f32,
     pub right_max_scroll_y: f32,
     pub right_scroll_rect: RectF,
+    pub active_popover: Option<BiliVideoPopover>,
+    pub popover_anchor: RectF,
+    pub popover_rect: RectF,
+    pub popover_open_t: f32,
+    pub last_nonzero_volume: f64,
+    pub volume_bar_rect: RectF,
+    pub player_rect: RectF,
 }
 
 impl Default for BiliVideoStageState {
@@ -79,6 +93,9 @@ impl Default for BiliVideoStageState {
             danmaku_enabled: true,
             danmaku_config: DanmakuConfig::default(),
             danmaku_items: Vec::new(),
+            danmaku_rev: 0,
+            danmaku_cache: DanmakuTimelineCache::default(),
+            dm_clock_sec: 0.0,
             danmaku_loading: false,
             danmaku_error: None,
             active_track_id: String::new(),
@@ -117,22 +134,51 @@ impl Default for BiliVideoStageState {
             danmaku_sending: false,
             danmaku_input_rect: RectF::default(),
             left_scroll_y: 0.0,
+            left_scroll_target_y: 0.0,
+            left_scroll_vel_y: 0.0,
             left_max_scroll_y: 0.0,
             left_scroll_rect: RectF::default(),
             right_scroll_y: 0.0,
+            right_scroll_target_y: 0.0,
+            right_scroll_vel_y: 0.0,
             right_max_scroll_y: 0.0,
             right_scroll_rect: RectF::default(),
+            active_popover: None,
+            popover_anchor: RectF::default(),
+            popover_rect: RectF::default(),
+            popover_open_t: 0.0,
+            last_nonzero_volume: 0.85,
+            volume_bar_rect: RectF::default(),
+            player_rect: RectF::default(),
         }
     }
 }
 
 impl BiliVideoStageState {
+    pub fn has_active_scroll(&self) -> bool {
+        self.open
+            && ((self.left_scroll_y - self.left_scroll_target_y).abs() > 0.25
+                || self.left_scroll_vel_y.abs() > 1.5
+                || (self.right_scroll_y - self.right_scroll_target_y).abs() > 0.25
+                || self.right_scroll_vel_y.abs() > 1.5)
+    }
+
     pub fn is_animating(&self, video_playing: bool, reduce_motion: bool) -> bool {
         if !self.open {
             return false;
         }
-        if self.open_t < 0.995 && !reduce_motion {
-            return true;
+        if !reduce_motion {
+            if self.open_t < 0.995 {
+                return true;
+            }
+            if (self.active_popover.is_some() && self.popover_open_t < 0.995)
+                || (self.active_popover.is_none() && self.popover_open_t > 0.01)
+            {
+                return true;
+            }
+            if self.has_active_scroll() {
+                return true;
+            }
         }
         if video_playing {
             return true;
@@ -236,6 +282,13 @@ impl AppUi {
         }
         self.bili_video_stage.open = true;
         self.bili_video_stage.hud_alpha = 1.0;
+        self.bili_video_stage.active_popover = None;
+        self.bili_video_stage.popover_open_t = 0.0;
+        self.bili_video_stage.popover_rect = RectF::default();
+        self.bili_video_stage.dm_clock_sec = self.smtc.position_sec.max(0.0);
+        if self.settings.playback_volume > 0.01 {
+            self.bili_video_stage.last_nonzero_volume = self.settings.playback_volume;
+        }
         self.bili_video_stage.pending_release_tex = false;
         self.last_mouse_move_at = Instant::now();
 
@@ -258,6 +311,11 @@ impl AppUi {
         self.bili_video_stage.open = false;
         self.bili_video_stage.danmaku_focused = false;
         self.bili_video_stage.danmaku_input_rect = RectF::default();
+        self.bili_video_stage.active_popover = None;
+        self.bili_video_stage.popover_open_t = 0.0;
+        self.bili_video_stage.popover_rect = RectF::default();
+        self.bili_video_stage.volume_bar_rect = RectF::default();
+        self.bili_video_stage.player_rect = RectF::default();
         self.bili_video_stage.resolve_epoch = self.bili_video_stage.resolve_epoch.wrapping_add(1);
         self.bili_video_stage.comments_epoch = self.bili_video_stage.comments_epoch.wrapping_add(1);
         self.bili_video_stage.active_track_id.clear();
@@ -336,6 +394,10 @@ impl AppUi {
         self.bili_video_stage.active_track_id = track_id.clone();
         if !same_track {
             self.bili_video_stage.danmaku_items.clear();
+            self.bili_video_stage.danmaku_cache.clear();
+            self.bili_video_stage.danmaku_rev =
+                self.bili_video_stage.danmaku_rev.wrapping_add(1);
+            self.bili_video_stage.dm_clock_sec = self.smtc.position_sec.max(0.0);
             self.bili_video_stage.danmaku_error = None;
             self.bili_video_stage.danmaku_loading = true;
             self.bili_video_stage.available_heights.clear();
@@ -357,8 +419,15 @@ impl AppUi {
             self.bili_video_stage.comments_total = None;
             self.bili_video_stage.comments_error = None;
             self.bili_video_stage.danmaku_focused = false;
+            self.bili_video_stage.active_popover = None;
+            self.bili_video_stage.popover_open_t = 0.0;
+            self.bili_video_stage.popover_rect = RectF::default();
             self.bili_video_stage.left_scroll_y = 0.0;
+            self.bili_video_stage.left_scroll_target_y = 0.0;
+            self.bili_video_stage.left_scroll_vel_y = 0.0;
             self.bili_video_stage.right_scroll_y = 0.0;
+            self.bili_video_stage.right_scroll_target_y = 0.0;
+            self.bili_video_stage.right_scroll_vel_y = 0.0;
         }
 
         let mut parsed_cid_opt = None;
@@ -493,6 +562,12 @@ impl AppUi {
             self.dispatch_bili_video_and_danmaku(cur_tid);
         }
         let is_playing = self.smtc.status == "Playing" && !self.playback_loading;
+        let raw_pos = self.smtc.position_sec.max(0.0);
+        if seeked || !is_playing || (raw_pos - self.bili_video_stage.dm_clock_sec).abs() >= 0.25 {
+            self.bili_video_stage.dm_clock_sec = raw_pos;
+        } else if raw_pos >= self.bili_video_stage.dm_clock_sec {
+            self.bili_video_stage.dm_clock_sec = raw_pos;
+        }
         self.bili_video_engine
             .sync_audio_clock(self.smtc.position_sec, is_playing, seeked);
     }
@@ -577,9 +652,14 @@ impl AppUi {
     /// Renders the Bilibili Video Stage (fullscreen cinema mode OR two-column windowed HD page).
     pub(in crate::app_ui) fn draw_bili_video_stage(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
         self.bili_video_stage.danmaku_input_rect = RectF::default();
+        self.bili_video_stage.volume_bar_rect = RectF::default();
+        self.bili_video_stage.player_rect = RectF::default();
         if !self.bili_video_stage.open {
             self.bili_video_stage.left_scroll_rect = RectF::default();
             self.bili_video_stage.right_scroll_rect = RectF::default();
+            self.bili_video_stage.popover_rect = RectF::default();
+            self.bili_video_stage.active_popover = None;
+            self.bili_video_stage.popover_open_t = 0.0;
             if self.bili_video_stage.pending_release_tex {
                 r.release_video_frame_texture(BILI_VIDEO_TEX_KEY);
                 self.bili_video_stage.pending_release_tex = false;
@@ -601,6 +681,7 @@ impl AppUi {
         let status = self.bili_video_engine.status();
         let force_hud = self.mouse_down
             || self.comments_modal.open
+            || self.bili_video_stage.active_popover.is_some()
             || matches!(
                 status,
                 BiliVideoStatus::Resolving
@@ -615,9 +696,19 @@ impl AppUi {
             force_hud,
             reduce_motion,
         );
+        let pop_target = if self.bili_video_stage.active_popover.is_some() {
+            1.0f32
+        } else {
+            0.0f32
+        };
         if reduce_motion {
             self.bili_video_stage.open_t = 1.0;
             self.bili_video_stage.hud_alpha = hud_target;
+            self.bili_video_stage.popover_open_t = pop_target;
+            self.bili_video_stage.left_scroll_y = self.bili_video_stage.left_scroll_target_y;
+            self.bili_video_stage.left_scroll_vel_y = 0.0;
+            self.bili_video_stage.right_scroll_y = self.bili_video_stage.right_scroll_target_y;
+            self.bili_video_stage.right_scroll_vel_y = 0.0;
         } else {
             self.bili_video_stage.open_t = (self.bili_video_stage.open_t + dt / 0.22).min(1.0);
             let k = 1.0 - (-10.0 * dt).exp();
@@ -625,6 +716,32 @@ impl AppUi {
             if (self.bili_video_stage.hud_alpha - hud_target).abs() < 0.01 {
                 self.bili_video_stage.hud_alpha = hud_target;
             }
+            let kp = 1.0 - (-20.0 * dt).exp();
+            self.bili_video_stage.popover_open_t +=
+                (pop_target - self.bili_video_stage.popover_open_t) * kp;
+            if (self.bili_video_stage.popover_open_t - pop_target).abs() < 0.01 {
+                self.bili_video_stage.popover_open_t = pop_target;
+            }
+            self.bili_video_stage.left_scroll_target_y = self
+                .bili_video_stage
+                .left_scroll_target_y
+                .clamp(0.0, self.bili_video_stage.left_max_scroll_y.max(0.0));
+            self.bili_video_stage.right_scroll_target_y = self
+                .bili_video_stage
+                .right_scroll_target_y
+                .clamp(0.0, self.bili_video_stage.right_max_scroll_y.max(0.0));
+            step_critically_damped_scroll(
+                &mut self.bili_video_stage.left_scroll_y,
+                &mut self.bili_video_stage.left_scroll_vel_y,
+                self.bili_video_stage.left_scroll_target_y,
+                dt,
+            );
+            step_critically_damped_scroll(
+                &mut self.bili_video_stage.right_scroll_y,
+                &mut self.bili_video_stage.right_scroll_vel_y,
+                self.bili_video_stage.right_scroll_target_y,
+                dt,
+            );
         }
 
         self.bili_video_stage.stage_rect = win_rect;
@@ -635,6 +752,7 @@ impl AppUi {
             action: UiAction::SwallowClick,
         });
 
+        let glass_off = self.glass_off();
         if self.is_window_fullscreen {
             self.bili_video_stage.left_scroll_rect = RectF::default();
             self.bili_video_stage.right_scroll_rect = RectF::default();
@@ -642,6 +760,8 @@ impl AppUi {
         } else {
             self.draw_bili_video_windowed_two_column(r, win_rect, &status, is_playing);
         }
+
+        self.draw_bili_video_popover(r, win_rect, glass_off);
     }
 
     fn draw_bili_video_frame_and_danmaku(
@@ -710,17 +830,22 @@ impl AppUi {
         self.bili_video_stage.video_fit_rect = fit_rect;
 
         // Real-time Direct2D Danmaku Overlay clipped inside the fitted video rect.
+        // Uses persistent timeline lane cache + matching weight 700 + jitter-clamped clock so
+        // danmaku never jump rows, flicker, or twitch backward.
         if self.bili_video_stage.danmaku_enabled && !self.bili_video_stage.danmaku_items.is_empty()
         {
             let mut cfg = self.bili_video_stage.danmaku_config;
             cfg.enabled = true;
-            let scheduler = DanmakuScheduler::new(cfg);
-            let placed = scheduler.layout_frame(
+            let dm_pos = self.bili_video_stage.dm_clock_sec;
+            let rev = self.bili_video_stage.danmaku_rev;
+            let placed = self.bili_video_stage.danmaku_cache.layout_frame_cached(
                 &self.bili_video_stage.danmaku_items,
-                self.smtc.position_sec,
+                rev,
+                cfg,
+                dm_pos,
                 fit_rect,
                 reduce_motion,
-                |txt, fs| r.measure_single_line_text_width(txt, fs, 600),
+                |txt, fs| r.measure_single_line_text_width(txt, fs, 700),
             );
             if !placed.is_empty() {
                 r.push_clip(fit_rect);
@@ -800,27 +925,47 @@ impl AppUi {
         };
         let player_h = (left_w * 9.0 / 16.0).round().clamp(180.0, max_player_h);
         let player_r = RectF::new(left_x, body_y + 10.0, left_w, player_h);
+        self.bili_video_stage.player_rect = player_r;
         r.fill_rounded_rect(player_r, 10.0, Color::rgb(10, 12, 16));
         let fit_rect =
             self.draw_bili_video_frame_and_danmaku(r, player_r, 10.0, status, glass_off);
         r.stroke_rounded_rect(player_r, 10.0, bili_border(is_light), 1.0);
 
-        // Mute badge (modeled on reference screenshot bottom-left overlay)
+        // Mute badge (clickable to unmute immediately)
         let bar_h = 46.0f32;
-        if self.settings.playback_volume <= 0.01 {
-            let mute_r = RectF::new(player_r.x + 12.0, player_r.bottom() - bar_h - 34.0, 124.0, 26.0);
-            r.fill_rounded_rect(mute_r, 6.0, Color::rgba(14, 16, 22, 0.78));
-            r.stroke_rounded_rect(mute_r, 6.0, Color::rgba(255, 255, 255, 0.14), 0.8);
-            r.draw_text(
-                "当前处于静音状态",
+        let cur_vol = self
+            .smtc
+            .volume
+            .unwrap_or(self.settings.playback_volume)
+            .clamp(0.0, 1.0);
+        if cur_vol <= 0.005 {
+            let mute_r = RectF::new(player_r.x + 12.0, player_r.bottom() - bar_h - 34.0, 128.0, 26.0);
+            let m_hov = mute_r.contains(mx, my);
+            r.fill_rounded_rect(
                 mute_r,
-                11.2,
+                6.0,
+                Color::rgba(14, 16, 22, if m_hov { 0.90 } else { 0.78 }),
+            );
+            r.stroke_rounded_rect(
+                mute_r,
+                6.0,
+                Color::rgba(255, 255, 255, if m_hov { 0.28 } else { 0.14 }),
+                0.8,
+            );
+            r.draw_text(
+                "当前已静音 · 点击恢复",
+                mute_r,
+                10.8,
                 500,
-                Color::rgba(245, 245, 247, 0.92),
+                Color::rgba(245, 245, 247, 0.94),
                 TextAlign::Center,
                 true,
                 false,
             );
+            self.hit_regions.push(HitRegion {
+                rect: mute_r,
+                action: UiAction::ToggleBiliMute,
+            });
         }
 
         // Click video area above bottom control bar toggles play/pause
@@ -888,10 +1033,23 @@ impl AppUi {
         let left_content_h = cy - start_y + 24.0;
         self.bili_video_stage.left_max_scroll_y =
             (left_content_h - left_scroll_rect.h).max(0.0);
+        self.bili_video_stage.left_scroll_target_y = self
+            .bili_video_stage
+            .left_scroll_target_y
+            .clamp(0.0, self.bili_video_stage.left_max_scroll_y);
         self.bili_video_stage.left_scroll_y = self
             .bili_video_stage
             .left_scroll_y
             .clamp(0.0, self.bili_video_stage.left_max_scroll_y);
+        draw_bili_column_scrollbar(
+            r,
+            left_scroll_rect,
+            self.bili_video_stage.left_scroll_y,
+            self.bili_video_stage.left_max_scroll_y,
+            left_content_h,
+            left_scroll_rect.contains(mx, my)
+                || self.bili_video_stage.left_scroll_vel_y.abs() > 2.0,
+        );
 
         // Right Independently Scrollable Column (Desktop >= 860 DIP; zero ads!)
         if two_cols {
@@ -921,10 +1079,23 @@ impl AppUi {
             let right_content_h = r_end_y - r_start_y + 24.0;
             self.bili_video_stage.right_max_scroll_y =
                 (right_content_h - right_scroll_rect.h).max(0.0);
+            self.bili_video_stage.right_scroll_target_y = self
+                .bili_video_stage
+                .right_scroll_target_y
+                .clamp(0.0, self.bili_video_stage.right_max_scroll_y);
             self.bili_video_stage.right_scroll_y = self
                 .bili_video_stage
                 .right_scroll_y
                 .clamp(0.0, self.bili_video_stage.right_max_scroll_y);
+            draw_bili_column_scrollbar(
+                r,
+                right_scroll_rect,
+                self.bili_video_stage.right_scroll_y,
+                self.bili_video_stage.right_max_scroll_y,
+                right_content_h,
+                right_scroll_rect.contains(mx, my)
+                    || self.bili_video_stage.right_scroll_vel_y.abs() > 2.0,
+            );
         }
     }
 
@@ -1249,7 +1420,7 @@ impl AppUi {
         );
         r.draw_mono_text(
             &time_s,
-            RectF::new(next_r.right() + 10.0, cy - 8.0, 128.0, 16.0),
+            RectF::new(next_r.right() + 10.0, cy - 8.0, 96.0, 16.0),
             11.4,
             500,
             Color::rgba(240, 242, 248, 0.88),
@@ -1257,7 +1428,7 @@ impl AppUi {
             true,
         );
 
-        // Right controls: Fullscreen / Quality / Codec
+        // Right controls: Fullscreen / Quality popover / Codec popover / Volume knob
         let mut rx = bar_r.right() - 12.0;
         let fs_r = RectF::new(rx - 26.0, cy - 13.0, 26.0, 26.0);
         if fs_r.contains(mx, my) {
@@ -1275,25 +1446,26 @@ impl AppUi {
         } else {
             self.settings.bili_video_max_height
         };
-        let heights: &[u32] = if self.bili_video_stage.available_heights.is_empty() {
-            &[1080, 720, 480]
-        } else {
-            &self.bili_video_stage.available_heights
-        };
-        let next_h = {
-            let idx = heights.iter().position(|&h| h <= cur_h).unwrap_or(0);
-            heights[(idx + 1) % heights.len()]
-        };
         let qual_lbl = if cur_h >= 2160 {
-            "4K".to_string()
+            "4K ▾".to_string()
         } else {
-            format!("{cur_h}P")
+            format!("{cur_h}P ▾")
         };
-        let qual_r = RectF::new(rx - 48.0, cy - 12.0, 48.0, 24.0);
+        let qual_w =
+            (r.measure_single_line_text_width(&qual_lbl, 11.0, 600) + 18.0).clamp(56.0, 78.0);
+        let qual_r = RectF::new(rx - qual_w, cy - 12.0, qual_w, 24.0);
+        let qual_open = self.bili_video_stage.active_popover == Some(BiliVideoPopover::Quality);
+        if qual_open {
+            self.bili_video_stage.popover_anchor = qual_r;
+        }
         r.fill_rounded_rect(
             qual_r,
             12.0,
-            Color::rgba(255, 255, 255, if qual_r.contains(mx, my) { 0.22 } else { 0.12 }),
+            if qual_open {
+                BILI_PINK.with_alpha(0.38)
+            } else {
+                Color::rgba(255, 255, 255, if qual_r.contains(mx, my) { 0.22 } else { 0.12 })
+            },
         );
         r.draw_text(
             &qual_lbl,
@@ -1307,25 +1479,24 @@ impl AppUi {
         );
         self.hit_regions.push(HitRegion {
             rect: qual_r,
-            action: UiAction::SetBiliVideoMaxHeight(next_h),
+            action: UiAction::ToggleBiliVideoPopover(BiliVideoPopover::Quality),
         });
         rx = qual_r.x - 8.0;
 
         let cur_pref = self.settings.bili_video_codec_pref;
-        let next_pref = {
-            let all = bilibili_api::BiliVideoCodecPref::ALL;
-            let idx = all.iter().position(|&p| p == cur_pref).unwrap_or(0);
-            all[(idx + 1) % all.len()]
-        };
-        let codec_lbl = format!("编码 {}", cur_pref.label());
+        let codec_lbl = format!("编码 {} ▾", cur_pref.label());
         let codec_w =
-            (r.measure_single_line_text_width(&codec_lbl, 11.0, 600) + 16.0).clamp(62.0, 92.0);
+            (r.measure_single_line_text_width(&codec_lbl, 11.0, 600) + 18.0).clamp(74.0, 108.0);
         let codec_r = RectF::new(rx - codec_w, cy - 12.0, codec_w, 24.0);
+        let codec_open = self.bili_video_stage.active_popover == Some(BiliVideoPopover::Codec);
+        if codec_open {
+            self.bili_video_stage.popover_anchor = codec_r;
+        }
         r.fill_rounded_rect(
             codec_r,
             12.0,
-            if cur_pref != bilibili_api::BiliVideoCodecPref::Auto {
-                BILI_BLUE.with_alpha(0.32)
+            if codec_open || cur_pref != bilibili_api::BiliVideoCodecPref::Auto {
+                BILI_BLUE.with_alpha(if codec_open { 0.48 } else { 0.30 })
             } else {
                 Color::rgba(255, 255, 255, if codec_r.contains(mx, my) { 0.22 } else { 0.12 })
             },
@@ -1342,8 +1513,340 @@ impl AppUi {
         );
         self.hit_regions.push(HitRegion {
             rect: codec_r,
-            action: UiAction::SetBiliVideoCodecPref(next_pref),
+            action: UiAction::ToggleBiliVideoPopover(BiliVideoPopover::Codec),
         });
+        rx = codec_r.x - 10.0;
+
+        // Speaker mute button + draggable volume slider with round knob
+        let left_end = next_r.right() + 112.0;
+        let avail_vol_w = rx - left_end;
+        if avail_vol_w >= 86.0 {
+            let slider_w = if avail_vol_w >= 120.0 { 74.0 } else { 52.0 };
+            let total_vol_w = 26.0 + 4.0 + slider_w;
+            self.draw_bili_volume_control(r, rx - total_vol_w, cy, slider_w, mx, my);
+        } else if avail_vol_w >= 30.0 {
+            self.draw_bili_volume_control(r, rx - 26.0, cy, 0.0, mx, my);
+        }
+    }
+
+    fn draw_bili_volume_control(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        cy: f32,
+        slider_w: f32,
+        mx: f32,
+        my: f32,
+    ) {
+        let vol = self
+            .smtc
+            .volume
+            .unwrap_or(self.settings.playback_volume)
+            .clamp(0.0, 1.0) as f32;
+        let muted = vol <= 0.005;
+        let spk_r = RectF::new(x0, cy - 13.0, 26.0, 26.0);
+        if spk_r.contains(mx, my) {
+            r.fill_circle(
+                spk_r.center_x(),
+                spk_r.center_y(),
+                13.0,
+                Color::rgba(255, 255, 255, 0.16),
+            );
+        }
+        r.draw_icon(
+            SfIcon::Speaker,
+            spk_r.inset(6.0, 6.0),
+            if muted {
+                Color::rgba(245, 246, 250, 0.48)
+            } else {
+                Color::rgb(245, 246, 250)
+            },
+        );
+        if muted {
+            r.draw_line(
+                spk_r.x + 6.5,
+                spk_r.y + 6.5,
+                spk_r.right() - 6.5,
+                spk_r.bottom() - 6.5,
+                BILI_PINK,
+                1.8,
+            );
+        }
+        self.hit_regions.push(HitRegion {
+            rect: spk_r,
+            action: UiAction::ToggleBiliMute,
+        });
+
+        if slider_w <= 1.0 {
+            self.bili_video_stage.volume_bar_rect = spk_r;
+            return;
+        }
+
+        let vbar = RectF::new(spk_r.right() + 4.0, cy - 2.0, slider_w, 4.0);
+        let hit_r = RectF::new(vbar.x - 6.0, cy - 13.0, vbar.w + 12.0, 26.0);
+        let dragging = matches!(self.active_drag, Some(ActiveDrag::PopoverVolume(b)) if (b.x - vbar.x).abs() < 1.0 && (b.y - vbar.y).abs() < 1.0);
+        let hovered = hit_r.contains(mx, my) || dragging;
+        self.bili_video_stage.volume_bar_rect =
+            RectF::new(spk_r.x, cy - 13.0, vbar.right() - spk_r.x + 6.0, 26.0);
+
+        r.fill_rounded_rect(vbar, 2.0, Color::rgba(255, 255, 255, 0.24));
+        let fill_w = (vbar.w * vol).max(0.0);
+        if fill_w > 0.5 {
+            r.fill_rounded_rect(
+                RectF::new(vbar.x, vbar.y, fill_w, vbar.h),
+                2.0,
+                if hovered { BILI_PINK } else { Color::rgb(245, 246, 250) },
+            );
+        }
+        let knob_x = vbar.x + fill_w;
+        let knob_r = if hovered { 6.2 } else { 5.0 };
+        r.fill_circle(knob_x, cy, knob_r + 1.0, Color::rgba(0, 0, 0, 0.35));
+        r.fill_circle(knob_x, cy, knob_r, Color::rgb(255, 255, 255));
+        if hovered {
+            let pct_lbl = if muted {
+                "静音".to_string()
+            } else {
+                format!("{:.0}%", vol * 100.0)
+            };
+            let tip_r = RectF::new(knob_x - 21.0, cy - 31.0, 42.0, 18.0);
+            r.fill_rounded_rect(tip_r, 6.0, Color::rgba(14, 16, 22, 0.90));
+            r.stroke_rounded_rect(tip_r, 6.0, Color::rgba(255, 255, 255, 0.14), 0.7);
+            r.draw_mono_text(
+                &pct_lbl,
+                tip_r,
+                10.0,
+                600,
+                Color::rgb(245, 246, 250),
+                TextAlign::Center,
+                true,
+            );
+        }
+        self.hit_regions.push(HitRegion {
+            rect: hit_r,
+            action: UiAction::ScrubPopoverVolume(vbar),
+        });
+    }
+
+    fn draw_bili_video_popover(
+        &mut self,
+        r: &mut D2DRenderer,
+        win_rect: RectF,
+        glass_off: bool,
+    ) {
+        let Some(pop) = self.bili_video_stage.active_popover else {
+            self.bili_video_stage.popover_rect = RectF::default();
+            return;
+        };
+        let t = self.bili_video_stage.popover_open_t.clamp(0.0, 1.0);
+        if t <= 0.02 {
+            self.bili_video_stage.popover_rect = RectF::default();
+            return;
+        }
+        let (mx, my) = self.mouse_pos;
+        let anchor = self.bili_video_stage.popover_anchor;
+        let (pop_w, items_h, title) = match pop {
+            BiliVideoPopover::Quality => {
+                let n = self.normalized_bili_heights().len();
+                (148.0f32, n as f32 * 32.0 + 42.0, "清晰度")
+            }
+            BiliVideoPopover::Codec => {
+                let n = bilibili_api::BiliVideoCodecPref::ALL.len();
+                (224.0f32, n as f32 * 38.0 + 82.0, "视频编码")
+            }
+        };
+        let px = (anchor.center_x() - pop_w * 0.5)
+            .clamp(win_rect.x + 12.0, (win_rect.right() - pop_w - 12.0).max(win_rect.x + 12.0));
+        let slide = (1.0 - t) * 8.0;
+        let mut py = anchor.y - items_h - 10.0 + slide;
+        if py < win_rect.y + 50.0 {
+            py = (anchor.bottom() + 10.0 - slide)
+                .min((win_rect.bottom() - items_h - 12.0).max(win_rect.y + 12.0));
+        }
+        let pop_r = RectF::new(px, py, pop_w, items_h);
+        self.bili_video_stage.popover_rect = pop_r;
+
+        let pushed = t < 0.995 && r.push_opacity_layer(pop_r.inset(-10.0, -10.0), t);
+        r.draw_liquid_glass_ex(
+            pop_r,
+            12.0,
+            24.0,
+            Color::rgba(22, 24, 32, 0.94),
+            Color::rgba(255, 255, 255, 0.16),
+            1.0,
+            0.70,
+            0.0,
+            glass_off,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: pop_r,
+            action: UiAction::SwallowClick,
+        });
+
+        r.draw_text(
+            title,
+            RectF::new(pop_r.x + 14.0, pop_r.y + 9.0, pop_r.w - 28.0, 20.0),
+            11.4,
+            600,
+            Color::rgba(235, 235, 245, 0.58),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        let mut iy = pop_r.y + 34.0;
+
+        match pop {
+            BiliVideoPopover::Quality => {
+                let cur_h = if self.settings.bili_video_max_height == 0 {
+                    1080
+                } else {
+                    self.settings.bili_video_max_height
+                };
+                for h in self.normalized_bili_heights() {
+                    let row_r = RectF::new(pop_r.x + 6.0, iy, pop_r.w - 12.0, 28.0);
+                    let active = h == cur_h;
+                    let hov = row_r.contains(mx, my);
+                    if active {
+                        r.fill_rounded_rect(row_r, 7.0, BILI_PINK.with_alpha(0.22));
+                    } else if hov {
+                        r.fill_rounded_rect(row_r, 7.0, Color::rgba(255, 255, 255, 0.10));
+                    }
+                    let lbl = if h >= 2160 {
+                        "4K 超清".to_string()
+                    } else if h >= 1080 {
+                        "1080P 高清".to_string()
+                    } else {
+                        format!("{h}P")
+                    };
+                    r.draw_text(
+                        &lbl,
+                        RectF::new(row_r.x + 10.0, row_r.y, row_r.w - 30.0, row_r.h),
+                        12.0,
+                        if active { 600 } else { 500 },
+                        if active { BILI_PINK } else { Color::rgb(245, 246, 250) },
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    if active {
+                        r.draw_icon(
+                            SfIcon::Check,
+                            RectF::new(row_r.right() - 22.0, row_r.center_y() - 6.0, 12.0, 12.0),
+                            BILI_PINK,
+                        );
+                    }
+                    self.hit_regions.push(HitRegion {
+                        rect: row_r,
+                        action: UiAction::SetBiliVideoMaxHeight(h),
+                    });
+                    iy += 32.0;
+                }
+            }
+            BiliVideoPopover::Codec => {
+                let cur_pref = self.settings.bili_video_codec_pref;
+                for pref in bilibili_api::BiliVideoCodecPref::ALL {
+                    let row_r = RectF::new(pop_r.x + 6.0, iy, pop_r.w - 12.0, 34.0);
+                    let active = pref == cur_pref;
+                    let hov = row_r.contains(mx, my);
+                    if active {
+                        r.fill_rounded_rect(row_r, 7.0, BILI_BLUE.with_alpha(0.24));
+                    } else if hov {
+                        r.fill_rounded_rect(row_r, 7.0, Color::rgba(255, 255, 255, 0.10));
+                    }
+                    let hint = match pref {
+                        bilibili_api::BiliVideoCodecPref::Auto => "按设备能力自动优选",
+                        bilibili_api::BiliVideoCodecPref::Av1 => "更省码率，无硬解自动软解",
+                        bilibili_api::BiliVideoCodecPref::Hevc => "画质均衡，无硬解自动软解",
+                        bilibili_api::BiliVideoCodecPref::Avc => "兼容性最佳，适合老旧设备",
+                    };
+                    r.draw_text(
+                        pref.label(),
+                        RectF::new(row_r.x + 10.0, row_r.y + 2.0, row_r.w - 30.0, 16.0),
+                        12.0,
+                        600,
+                        if active { BILI_BLUE } else { Color::rgb(245, 246, 250) },
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    r.draw_text(
+                        hint,
+                        RectF::new(row_r.x + 10.0, row_r.y + 18.0, row_r.w - 30.0, 13.0),
+                        10.2,
+                        400,
+                        Color::rgba(235, 235, 245, 0.54),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    if active {
+                        r.draw_icon(
+                            SfIcon::Check,
+                            RectF::new(row_r.right() - 22.0, row_r.center_y() - 6.0, 12.0, 12.0),
+                            BILI_BLUE,
+                        );
+                    }
+                    self.hit_regions.push(HitRegion {
+                        rect: row_r,
+                        action: UiAction::SetBiliVideoCodecPref(pref),
+                    });
+                    iy += 38.0;
+                }
+                r.draw_line(
+                    pop_r.x + 12.0,
+                    iy + 2.0,
+                    pop_r.right() - 12.0,
+                    iy + 2.0,
+                    Color::rgba(255, 255, 255, 0.10),
+                    1.0,
+                );
+                let hw_r = RectF::new(pop_r.x + 6.0, iy + 8.0, pop_r.w - 12.0, 32.0);
+                let hw_on = self.settings.bili_video_hw_accel;
+                if hw_r.contains(mx, my) {
+                    r.fill_rounded_rect(hw_r, 7.0, Color::rgba(255, 255, 255, 0.10));
+                }
+                r.draw_text(
+                    "硬件加速（不可用自动软解）",
+                    RectF::new(hw_r.x + 10.0, hw_r.y, hw_r.w - 42.0, hw_r.h),
+                    11.4,
+                    500,
+                    Color::rgb(245, 246, 250),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                let pill_r = RectF::new(hw_r.right() - 36.0, hw_r.center_y() - 8.5, 28.0, 17.0);
+                r.fill_rounded_rect(
+                    pill_r,
+                    8.5,
+                    if hw_on { BILI_BLUE } else { Color::rgba(255, 255, 255, 0.22) },
+                );
+                r.fill_circle(
+                    if hw_on { pill_r.right() - 8.5 } else { pill_r.x + 8.5 },
+                    pill_r.center_y(),
+                    6.2,
+                    Color::rgb(255, 255, 255),
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: hw_r,
+                    action: UiAction::ToggleBiliVideoHwAccel,
+                });
+            }
+        }
+
+        if pushed {
+            r.pop_layer();
+        }
+    }
+
+    fn normalized_bili_heights(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = if self.bili_video_stage.available_heights.is_empty() {
+            vec![1080, 720, 480]
+        } else {
+            self.bili_video_stage.available_heights.clone()
+        };
+        out.sort_unstable_by(|a, b| b.cmp(a));
+        out.dedup();
+        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2629,6 +3132,10 @@ impl AppUi {
             self.hit_regions.push(HitRegion { rect: br, action });
         }
 
+        let vol_slider_w = if hud.w >= 760.0 { 76.0 } else if hud.w >= 620.0 { 52.0 } else { 0.0 };
+        self.draw_bili_volume_control(r, next_r.right() + 10.0, row_cy, vol_slider_w, mx, my);
+        let left_end_x = next_r.right() + 10.0 + 26.0 + if vol_slider_w > 0.0 { 4.0 + vol_slider_w } else { 0.0 };
+
         let mut rx = hud.right() - 18.0;
 
         let fs_r = RectF::new(rx - 32.0, row_cy - 16.0, 32.0, 32.0);
@@ -2759,25 +3266,24 @@ impl AppUi {
         rx = dm_r.x - 8.0;
 
         let cur_pref = self.settings.bili_video_codec_pref;
-        let next_pref = {
-            let all = bilibili_api::BiliVideoCodecPref::ALL;
-            let idx = all.iter().position(|&p| p == cur_pref).unwrap_or(0);
-            all[(idx + 1) % all.len()]
-        };
-        let codec_lbl = format!("编码 {}", cur_pref.label());
+        let codec_lbl = format!("编码 {} ▾", cur_pref.label());
         let codec_w =
-            (r.measure_single_line_text_width(&codec_lbl, 11.8, 600) + 20.0).clamp(68.0, 96.0);
+            (r.measure_single_line_text_width(&codec_lbl, 11.8, 600) + 20.0).clamp(78.0, 114.0);
         let codec_r = RectF::new(rx - codec_w, row_cy - 16.0, codec_w, 32.0);
         let codec_hov = codec_r.contains(mx, my);
+        let codec_open = self.bili_video_stage.active_popover == Some(BiliVideoPopover::Codec);
+        if codec_open {
+            self.bili_video_stage.popover_anchor = codec_r;
+        }
         r.draw_liquid_glass_button(
             codec_r,
             16.0,
-            if cur_pref != bilibili_api::BiliVideoCodecPref::Auto {
+            if codec_open || cur_pref != bilibili_api::BiliVideoCodecPref::Auto {
                 GlassBtnVariant::Tinted(BILI_BLUE)
             } else {
                 GlassBtnVariant::Regular
             },
-            codec_hov,
+            codec_hov || codec_open,
             mouse_down && codec_hov,
             self.mouse_pos,
             glass_off,
@@ -2794,7 +3300,7 @@ impl AppUi {
         );
         self.hit_regions.push(HitRegion {
             rect: codec_r,
-            action: UiAction::SetBiliVideoCodecPref(next_pref),
+            action: UiAction::ToggleBiliVideoPopover(BiliVideoPopover::Codec),
         });
         rx = codec_r.x - 8.0;
 
@@ -2803,27 +3309,28 @@ impl AppUi {
         } else {
             self.settings.bili_video_max_height
         };
-        let heights: &[u32] = if self.bili_video_stage.available_heights.is_empty() {
-            &[1080, 720, 480]
-        } else {
-            &self.bili_video_stage.available_heights
-        };
-        let next_h = {
-            let idx = heights.iter().position(|&h| h <= cur_h).unwrap_or(0);
-            heights[(idx + 1) % heights.len()]
-        };
         let qual_lbl = if cur_h >= 2160 {
-            "4K".to_string()
+            "4K ▾".to_string()
         } else {
-            format!("{cur_h}P")
+            format!("{cur_h}P ▾")
         };
-        let qual_r = RectF::new(rx - 54.0, row_cy - 16.0, 54.0, 32.0);
+        let qual_w =
+            (r.measure_single_line_text_width(&qual_lbl, 11.8, 600) + 20.0).clamp(62.0, 86.0);
+        let qual_r = RectF::new(rx - qual_w, row_cy - 16.0, qual_w, 32.0);
         let qual_hov = qual_r.contains(mx, my);
+        let qual_open = self.bili_video_stage.active_popover == Some(BiliVideoPopover::Quality);
+        if qual_open {
+            self.bili_video_stage.popover_anchor = qual_r;
+        }
         r.draw_liquid_glass_button(
             qual_r,
             16.0,
-            GlassBtnVariant::Regular,
-            qual_hov,
+            if qual_open {
+                GlassBtnVariant::Tinted(BILI_PINK)
+            } else {
+                GlassBtnVariant::Regular
+            },
+            qual_hov || qual_open,
             mouse_down && qual_hov,
             self.mouse_pos,
             glass_off,
@@ -2840,11 +3347,11 @@ impl AppUi {
         );
         self.hit_regions.push(HitRegion {
             rect: qual_r,
-            action: UiAction::SetBiliVideoMaxHeight(next_h),
+            action: UiAction::ToggleBiliVideoPopover(BiliVideoPopover::Quality),
         });
         rx = qual_r.x - 8.0;
 
-        if rx - 66.0 > next_r.right() + 12.0 {
+        if rx - 66.0 > left_end_x + 12.0 {
             let fav_on = self.bili_video_stage.is_favored;
             let fav_r = RectF::new(rx - 66.0, row_cy - 16.0, 66.0, 32.0);
             let fav_hov = fav_r.contains(mx, my);
@@ -2883,7 +3390,7 @@ impl AppUi {
             rx = fav_r.x - 8.0;
         }
 
-        if rx - 32.0 > next_r.right() + 12.0 && !self.bili_video_stage.active_bvid.is_empty() {
+        if rx - 32.0 > left_end_x + 12.0 && !self.bili_video_stage.active_bvid.is_empty() {
             let tv_r = RectF::new(rx - 32.0, row_cy - 16.0, 32.0, 32.0);
             let tv_hov = tv_r.contains(mx, my);
             r.draw_liquid_glass_button(
@@ -2906,6 +3413,25 @@ impl AppUi {
             r.pop_layer();
         }
     }
+}
+
+fn draw_bili_column_scrollbar(
+    r: &mut D2DRenderer,
+    rect: RectF,
+    scroll_y: f32,
+    max_scroll_y: f32,
+    content_h: f32,
+    visible: bool,
+) {
+    if !visible || max_scroll_y <= 1.0 || content_h <= rect.h + 1.0 {
+        return;
+    }
+    let track_h = (rect.h - 12.0).max(24.0);
+    let thumb_h = ((rect.h / content_h) * track_h).clamp(28.0, track_h);
+    let frac = (scroll_y / max_scroll_y).clamp(0.0, 1.0);
+    let thumb_y = rect.y + 6.0 + (track_h - thumb_h) * frac;
+    let thumb_r = RectF::new(rect.right() - 4.0, thumb_y, 3.0, thumb_h);
+    r.fill_rounded_rect(thumb_r, 1.5, Color::rgba(255, 255, 255, 0.24));
 }
 
 /// Renders all scheduled danmaku entries onto Direct2D with a crisp 4-way dark outline for

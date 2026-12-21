@@ -629,6 +629,433 @@ pub async fn fetch_danmaku_for_cid(
 // Collision-Free Danmaku Lane Scheduler
 // ============================================================================
 
+/// Inserts a danmaku entry while preserving ascending `time_sec` order required by binary search.
+pub fn insert_danmaku_sorted(items: &mut Vec<DanmakuItem>, item: DanmakuItem) {
+    let idx = items.partition_point(|d| d.time_sec <= item.time_sec);
+    items.insert(idx, item);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DanmakuCacheKey {
+    rev: u64,
+    items_len: usize,
+    items_sig: u64,
+    vp_w_px: i32,
+    vp_h_px: i32,
+    font_scale_q: i32,
+    area_frac_q: i32,
+    max_visible: usize,
+    reduce_motion: bool,
+}
+
+fn danmaku_items_fingerprint(items: &[DanmakuItem]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, items.len() as u64);
+    for idx in [0usize, items.len() / 2, items.len().saturating_sub(1)] {
+        if let Some(it) = items.get(idx) {
+            mix(&mut h, it.time_sec.to_bits());
+            mix(&mut h, it.mode as u64);
+            mix(&mut h, it.color_rgb as u64);
+            for b in it.text.bytes().take(16) {
+                mix(&mut h, b as u64);
+            }
+        }
+    }
+    h
+}
+
+#[derive(Clone, Debug)]
+struct CachedDanmakuEntry {
+    time_sec: f64,
+    end_time: f64,
+    mode: DanmakuMode,
+    lane: usize,
+    y_offset: f32,
+    height: f32,
+    font_size: f32,
+    width: f32,
+    speed: f32,
+    color_rgb: u32,
+    text: String,
+}
+
+/// Persistent timeline-level danmaku lane cache.
+///
+/// Assigns each danmaku's lane ONCE across the entire sorted video timeline rather than re-running
+/// greedy lane allocation inside a sliding per-frame window. This guarantees that:
+/// - Active danmaku never jump vertically between lanes when older entries expire.
+/// - Active danmaku never pop into existence mid-screen.
+/// - Scrolling rows never shift vertically when top-fixed banners appear or disappear.
+/// - Text widths are measured once per `(rev, font_scale)` instead of every frame.
+#[derive(Clone, Debug, Default)]
+pub struct DanmakuTimelineCache {
+    key: Option<DanmakuCacheKey>,
+    width_cache_sig: u64,
+    width_cache_rev: u64,
+    width_cache_font_q: i32,
+    width_cache: Vec<f32>,
+    entries: Vec<CachedDanmakuEntry>,
+    max_dur: f64,
+    base_opacity: f32,
+    max_visible: usize,
+}
+
+impl DanmakuTimelineCache {
+    pub fn clear(&mut self) {
+        self.key = None;
+        self.width_cache.clear();
+        self.entries.clear();
+        self.max_dur = 0.0;
+    }
+
+    pub fn layout_frame_cached<F>(
+        &mut self,
+        items: &[DanmakuItem],
+        rev: u64,
+        config: DanmakuConfig,
+        position_sec: f64,
+        viewport: RectF,
+        reduce_motion: bool,
+        mut measure_width: F,
+    ) -> Vec<PlacedDanmaku>
+    where
+        F: FnMut(&str, f32) -> f32,
+    {
+        if !config.enabled
+            || items.is_empty()
+            || !position_sec.is_finite()
+            || viewport.w < 80.0
+            || viewport.h < 60.0
+        {
+            return Vec::new();
+        }
+
+        let font_scale = config.font_scale.clamp(0.65, 1.65);
+        let base_opacity = config.opacity.clamp(0.15, 1.0);
+        let area_frac = config.area_fraction.clamp(0.25, 0.88);
+        let max_visible = config.max_visible.clamp(1, 96);
+        let items_sig = danmaku_items_fingerprint(items);
+
+        let key = DanmakuCacheKey {
+            rev,
+            items_len: items.len(),
+            items_sig,
+            vp_w_px: (viewport.w / 8.0).round() as i32 * 8,
+            vp_h_px: (viewport.h / 8.0).round() as i32 * 8,
+            font_scale_q: (font_scale * 100.0).round() as i32,
+            area_frac_q: (area_frac * 100.0).round() as i32,
+            max_visible,
+            reduce_motion,
+        };
+
+        if self.key != Some(key) {
+            self.rebuild(
+                items,
+                rev,
+                key,
+                viewport,
+                font_scale,
+                area_frac,
+                max_visible,
+                reduce_motion,
+                &mut measure_width,
+            );
+            self.base_opacity = base_opacity;
+            self.max_visible = max_visible;
+        } else {
+            self.base_opacity = base_opacity;
+            self.max_visible = max_visible;
+        }
+
+        let window_start = (position_sec - self.max_dur).max(0.0);
+        let start_idx = self.entries.partition_point(|e| e.time_sec < window_start);
+        let bottom_hud_reserve = 86.0f32.min(viewport.h * 0.28);
+        let mut out = Vec::with_capacity(max_visible.min(32));
+
+        for e in &self.entries[start_idx..] {
+            if e.time_sec > position_sec {
+                break;
+            }
+            if out.len() >= self.max_visible {
+                break;
+            }
+            if position_sec > e.end_time {
+                continue;
+            }
+            let age = position_sec - e.time_sec;
+            let (x, y, alpha_mul) = match e.mode {
+                DanmakuMode::Scroll if !reduce_motion => (
+                    viewport.right() - e.speed * (age as f32),
+                    viewport.y + e.y_offset,
+                    1.0f32,
+                ),
+                DanmakuMode::Scroll => {
+                    let dur = (e.end_time - e.time_sec).max(0.1);
+                    let fade_in = (age / 0.25).clamp(0.0, 1.0) as f32;
+                    let fade_out = ((dur - age) / 0.35).clamp(0.0, 1.0) as f32;
+                    let cx = (viewport.center_x() - e.width * 0.5).clamp(
+                        viewport.x + 12.0,
+                        (viewport.right() - e.width - 12.0).max(viewport.x + 12.0),
+                    );
+                    (cx, viewport.y + e.y_offset, fade_in.min(fade_out))
+                }
+                DanmakuMode::Top => (
+                    viewport.center_x() - e.width * 0.5,
+                    viewport.y + e.y_offset,
+                    1.0f32,
+                ),
+                DanmakuMode::Bottom => {
+                    let base_bottom = viewport.bottom() - bottom_hud_reserve - e.height;
+                    let by = (base_bottom - (e.lane as f32) * e.height).max(viewport.y + 14.0);
+                    (viewport.center_x() - e.width * 0.5, by, 1.0f32)
+                }
+            };
+            out.push(PlacedDanmaku {
+                text: e.text.clone(),
+                x,
+                y,
+                width: e.width,
+                height: e.height,
+                font_size: e.font_size,
+                color_rgb: e.color_rgb,
+                opacity: (self.base_opacity * alpha_mul).clamp(0.0, 1.0),
+                mode: e.mode,
+                lane: e.lane,
+            });
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild<F>(
+        &mut self,
+        items: &[DanmakuItem],
+        rev: u64,
+        key: DanmakuCacheKey,
+        viewport: RectF,
+        font_scale: f32,
+        area_frac: f32,
+        max_visible: usize,
+        reduce_motion: bool,
+        measure_width: &mut F,
+    ) where
+        F: FnMut(&str, f32) -> f32,
+    {
+        let scroll_dur = 8.4f64;
+        let fixed_dur = 4.2f64;
+        let max_dur = scroll_dur.max(fixed_dur);
+
+        let vp_w = (key.vp_w_px as f32).max(80.0);
+        let vp_h = (key.vp_h_px as f32).max(60.0);
+        let top_pad = 14.0f32;
+        let bottom_hud_reserve = 86.0f32.min(vp_h * 0.28);
+        let usable_h = (vp_h - top_pad - bottom_hud_reserve).max(40.0);
+        let lane_h = (29.0 * font_scale).clamp(22.0, 44.0);
+        let total_scroll_band_lanes = ((usable_h * area_frac) / lane_h).floor().max(1.0) as usize;
+        let fixed_lanes = ((usable_h * 0.45) / lane_h).floor().max(1.0) as usize;
+        let max_top_cap = if vp_h < 480.0 { 2usize } else { 4usize };
+        let top_max_lanes = fixed_lanes
+            .min(max_top_cap)
+            .min(total_scroll_band_lanes.saturating_sub(1).max(1));
+        let bottom_max_lanes = fixed_lanes.min(4);
+
+        if self.width_cache_rev != rev
+            || self.width_cache_sig != key.items_sig
+            || self.width_cache_font_q != key.font_scale_q
+            || self.width_cache.len() != items.len()
+        {
+            self.width_cache.clear();
+            self.width_cache.reserve(items.len());
+            for item in items {
+                let fs = (item.font_size * 0.84 * font_scale).clamp(14.0, 30.0);
+                self.width_cache.push(measure_width(&item.text, fs).max(24.0));
+            }
+            self.width_cache_rev = rev;
+            self.width_cache_sig = key.items_sig;
+            self.width_cache_font_q = key.font_scale_q;
+        }
+
+        // Fixed pass 1: assign stable non-overlapping rows for Top-fixed banners to determine the
+        // constant top band height so scrolling lanes NEVER shift vertically when Top items come/go.
+        let mut top_lane_until: Vec<f64> = vec![f64::NEG_INFINITY; top_max_lanes];
+        let mut max_top_lane_used = 0usize;
+        let mut top_assigned: Vec<Option<usize>> = vec![None; items.len()];
+        for (idx, item) in items.iter().enumerate() {
+            if item.mode == DanmakuMode::Top {
+                if let Some(lane) = top_lane_until.iter().position(|&until| item.time_sec >= until)
+                {
+                    top_lane_until[lane] = item.time_sec + fixed_dur;
+                    top_assigned[idx] = Some(lane);
+                    max_top_lane_used = max_top_lane_used.max(lane + 1);
+                }
+            }
+        }
+
+        let top_rows_reserved = max_top_lane_used.min(top_max_lanes);
+        let scroll_lanes = total_scroll_band_lanes
+            .saturating_sub(top_rows_reserved)
+            .max(1);
+        let max_static_rows = ((usable_h * 0.36) / lane_h)
+            .floor()
+            .max(2.0)
+            .min(scroll_lanes as f32) as usize;
+        let horizontal_gap = 28.0f32;
+
+        #[derive(Clone, Copy)]
+        struct ScrollLaneOccupant {
+            enter_time: f64,
+            width: f32,
+            speed: f32,
+        }
+
+        let mut scroll_lane_state: Vec<Option<ScrollLaneOccupant>> = vec![None; scroll_lanes];
+        let mut static_lane_until: Vec<f64> = vec![f64::NEG_INFINITY; max_static_rows];
+        let mut bottom_lane_until: Vec<f64> = vec![f64::NEG_INFINITY; bottom_max_lanes];
+
+        self.entries.clear();
+        self.entries.reserve(items.len());
+
+        for (idx, item) in items.iter().enumerate() {
+            if !item.time_sec.is_finite() || item.time_sec < 0.0 {
+                continue;
+            }
+            let font_size = (item.font_size * 0.84 * font_scale).clamp(14.0, 30.0);
+            let text_w = self.width_cache.get(idx).copied().unwrap_or(24.0);
+
+            match item.mode {
+                DanmakuMode::Scroll if reduce_motion => {
+                    let Some(rel_lane) = static_lane_until
+                        .iter()
+                        .position(|&until| item.time_sec >= until)
+                    else {
+                        continue;
+                    };
+                    static_lane_until[rel_lane] = item.time_sec + fixed_dur;
+                    let lane = top_rows_reserved + rel_lane;
+                    self.entries.push(CachedDanmakuEntry {
+                        time_sec: item.time_sec,
+                        end_time: item.time_sec + fixed_dur,
+                        mode: DanmakuMode::Scroll,
+                        lane,
+                        y_offset: top_pad + (lane as f32) * lane_h,
+                        height: lane_h,
+                        font_size,
+                        width: text_w,
+                        speed: 0.0,
+                        color_rgb: item.color_rgb,
+                        text: item.text.clone(),
+                    });
+                }
+                DanmakuMode::Scroll => {
+                    let speed = ((vp_w + text_w) as f64 / scroll_dur) as f32;
+                    let chosen_lane = scroll_lane_state.iter().position(|occ_opt| {
+                        let Some(occ) = occ_opt else {
+                            return true;
+                        };
+                        let dt_spawn = (item.time_sec - occ.enter_time) as f32;
+                        if dt_spawn <= 0.0 {
+                            return false;
+                        }
+                        if item.time_sec >= occ.enter_time + scroll_dur {
+                            return true;
+                        }
+                        let prev_right_at_spawn = vp_w - occ.speed * dt_spawn + occ.width;
+                        if prev_right_at_spawn + horizontal_gap > vp_w {
+                            return false;
+                        }
+                        if speed > occ.speed {
+                            let prev_exit_time =
+                                occ.enter_time + (vp_w + occ.width) as f64 / occ.speed as f64;
+                            let remain_for_new = (prev_exit_time - item.time_sec) as f32;
+                            if remain_for_new > 0.0 {
+                                let new_left_at_prev_exit = vp_w - speed * remain_for_new;
+                                if new_left_at_prev_exit < horizontal_gap {
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    });
+                    let Some(lane_rel) = chosen_lane else {
+                        continue;
+                    };
+                    scroll_lane_state[lane_rel] = Some(ScrollLaneOccupant {
+                        enter_time: item.time_sec,
+                        width: text_w,
+                        speed,
+                    });
+                    let lane = top_rows_reserved + lane_rel;
+                    let actual_speed = ((viewport.w + text_w) as f64 / scroll_dur) as f32;
+                    self.entries.push(CachedDanmakuEntry {
+                        time_sec: item.time_sec,
+                        end_time: item.time_sec + scroll_dur,
+                        mode: DanmakuMode::Scroll,
+                        lane,
+                        y_offset: top_pad + (lane as f32) * lane_h,
+                        height: lane_h,
+                        font_size,
+                        width: text_w,
+                        speed: actual_speed,
+                        color_rgb: item.color_rgb,
+                        text: item.text.clone(),
+                    });
+                }
+                DanmakuMode::Top => {
+                    let Some(lane) = top_assigned[idx] else {
+                        continue;
+                    };
+                    self.entries.push(CachedDanmakuEntry {
+                        time_sec: item.time_sec,
+                        end_time: item.time_sec + fixed_dur,
+                        mode: DanmakuMode::Top,
+                        lane,
+                        y_offset: top_pad + (lane as f32) * lane_h,
+                        height: lane_h,
+                        font_size,
+                        width: text_w,
+                        speed: 0.0,
+                        color_rgb: item.color_rgb,
+                        text: item.text.clone(),
+                    });
+                }
+                DanmakuMode::Bottom => {
+                    let Some(lane) = bottom_lane_until
+                        .iter()
+                        .position(|&until| item.time_sec >= until)
+                    else {
+                        continue;
+                    };
+                    bottom_lane_until[lane] = item.time_sec + fixed_dur;
+                    let base_bottom_off = vp_h - bottom_hud_reserve - lane_h;
+                    let y_offset = (base_bottom_off - (lane as f32) * lane_h).max(top_pad);
+                    self.entries.push(CachedDanmakuEntry {
+                        time_sec: item.time_sec,
+                        end_time: item.time_sec + fixed_dur,
+                        mode: DanmakuMode::Bottom,
+                        lane,
+                        y_offset,
+                        height: lane_h,
+                        font_size,
+                        width: text_w,
+                        speed: 0.0,
+                        color_rgb: item.color_rgb,
+                        text: item.text.clone(),
+                    });
+                }
+            }
+        }
+
+        // Preserve stable sorted order by `time_sec` (already guaranteed since `items` is sorted).
+        self.key = Some(key);
+        self.max_dur = max_dur;
+        self.max_visible = max_visible;
+    }
+}
+
 /// Pure deterministic scheduler that maps a sorted `DanmakuItem` timeline onto non-overlapping
 /// horizontal scrolling, top-fixed, and bottom-fixed screen-space lanes for any playback timestamp.
 #[derive(Clone, Debug, Default)]
@@ -1018,19 +1445,104 @@ mod tests {
             .iter()
             .find(|p| p.text == "第一条滚动弹幕")
             .unwrap();
-        let r_top = reduced_t1
-            .iter()
-            .find(|p| p.mode == DanmakuMode::Top)
-            .unwrap();
-        assert!(
-            r1.y >= r_top.y + r_top.height - 0.5,
-            "reduce_motion scroll row must sit below active top-fixed banner"
-        );
-        assert!(
-            (r1.x - r2.x).abs() < 0.01,
-            "reduce_motion danmaku must stay stationary horizontally"
-        );
-    }
+            let r_top = reduced_t1
+                .iter()
+                .find(|p| p.mode == DanmakuMode::Top)
+                .unwrap();
+            assert!(
+                r1.y >= r_top.y + r_top.height - 0.5,
+                "reduce_motion scroll row must sit below active top-fixed banner"
+            );
+            assert!(
+                (r1.x - r2.x).abs() < 0.01,
+                "reduce_motion danmaku must stay stationary horizontally"
+            );
+        }
+
+        #[test]
+        fn danmaku_timeline_cache_keeps_lanes_stable_as_window_advances() {
+            let mut items = vec![
+                DanmakuItem {
+                    time_sec: 1.0,
+                    mode: DanmakuMode::Scroll,
+                    font_size: 25.0,
+                    color_rgb: 0xFFFFFF,
+                    timestamp: 1,
+                    text: "旧弹幕占用第一行".to_string(),
+                },
+                DanmakuItem {
+                    time_sec: 2.0,
+                    mode: DanmakuMode::Scroll,
+                    font_size: 25.0,
+                    color_rgb: 0xFFCC00,
+                    timestamp: 2,
+                    text: "应该保持稳定行号".to_string(),
+                },
+                DanmakuItem {
+                    time_sec: 10.2,
+                    mode: DanmakuMode::Top,
+                    font_size: 25.0,
+                    color_rgb: 0x66CCFF,
+                    timestamp: 3,
+                    text: "中途出现的顶部弹幕".to_string(),
+                },
+            ];
+            insert_danmaku_sorted(
+                &mut items,
+                DanmakuItem {
+                    time_sec: 5.0,
+                    mode: DanmakuMode::Scroll,
+                    font_size: 25.0,
+                    color_rgb: 0x66FF99,
+                    timestamp: 4,
+                    text: "后插入仍保持有序".to_string(),
+                },
+            );
+            assert!(items.windows(2).all(|w| w[0].time_sec <= w[1].time_sec));
+
+            let mut cache = DanmakuTimelineCache::default();
+            let cfg = DanmakuConfig::default();
+            let vp = RectF::new(0.0, 0.0, 960.0, 540.0);
+            let measure_calls = std::cell::Cell::new(0usize);
+            let mut measure = |s: &str, fs: f32| {
+                measure_calls.set(measure_calls.get() + 1);
+                s.chars().count() as f32 * fs * 0.9
+            };
+
+            let p_early = cache.layout_frame_cached(&items, 1, cfg, 6.0, vp, false, &mut measure);
+            let calls_after_first = measure_calls.get();
+            assert!(calls_after_first >= items.len());
+            let y_early = p_early
+                .iter()
+                .find(|p| p.text == "应该保持稳定行号")
+                .unwrap()
+                .y;
+            let x_early = p_early
+                .iter()
+                .find(|p| p.text == "应该保持稳定行号")
+                .unwrap()
+                .x;
+
+            // After item@1.0 leaves the 8.4s window (at t=9.8s) AND before/after Top@10.2 spawns,
+            // the active scroll item MUST stay on the exact same row and move monotonically left.
+            let p_after_expire =
+                cache.layout_frame_cached(&items, 1, cfg, 9.8, vp, false, &mut measure);
+            assert_eq!(measure_calls.get(), calls_after_first, "cache must avoid re-measuring text");
+            let d_after = p_after_expire
+                .iter()
+                .find(|p| p.text == "应该保持稳定行号")
+                .unwrap();
+            assert!((d_after.y - y_early).abs() < 0.001, "scroll lane jumped after prior item expired");
+            assert!(d_after.x < x_early, "scroll danmaku must progress smoothly leftward");
+
+            let p_with_top =
+                cache.layout_frame_cached(&items, 1, cfg, 10.3, vp, false, &mut measure);
+            let d_top_check = p_with_top
+                .iter()
+                .find(|p| p.text == "应该保持稳定行号")
+                .unwrap();
+            assert!((d_top_check.y - y_early).abs() < 0.001, "scroll lane shifted when Top danmaku appeared");
+        }
 
     #[test]
     fn danmaku_scheduler_enforces_density_cap_and_fixed_huffman_deflate() {

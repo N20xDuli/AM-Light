@@ -1382,6 +1382,7 @@ impl AppUi {
             || self.local_master_scroll_vel_y.abs() > 1.5
             || self.has_active_queue_popover_scroll()
             || self.has_active_listen_together_scroll()
+            || self.bili_video_stage.has_active_scroll()
             || self.lyrics_view.has_active_queue_scroll()
             || self.lyrics_view.animator.user_scroll_offset.abs() > 0.25
             || self.lyrics_view.animator.user_scroll_vel.abs() > 0.5
@@ -4469,7 +4470,10 @@ impl AppUi {
             || self.has_active_listen_together_scroll()
             || self.comments_modal.is_animating()
             || self.bili_video_stage.is_animating(
-                self.smtc.status == "Playing" && self.bili_video_engine.is_active(),
+                self.smtc.status == "Playing"
+                    && (self.bili_video_engine.is_active()
+                        || (self.bili_video_stage.danmaku_enabled
+                            && !self.bili_video_stage.danmaku_items.is_empty())),
                 self.settings.reduce_motion,
             )
             || (self.settings.playback_backend == PlaybackBackend::Bilibili
@@ -4719,7 +4723,10 @@ impl AppUi {
             || self.has_active_listen_together_scroll()
             || self.comments_modal.is_animating()
             || self.bili_video_stage.is_animating(
-                self.smtc.status == "Playing" && self.bili_video_engine.is_active(),
+                self.smtc.status == "Playing"
+                    && (self.bili_video_engine.is_active()
+                        || (self.bili_video_stage.danmaku_enabled
+                            && !self.bili_video_stage.danmaku_items.is_empty())),
                 self.settings.reduce_motion,
             )
             || (self.settings.playback_backend == PlaybackBackend::Bilibili

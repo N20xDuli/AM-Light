@@ -2964,6 +2964,8 @@ impl AppUi {
                         match res {
                             Ok(items) => {
                                 self.bili_video_stage.danmaku_items = items;
+                                self.bili_video_stage.danmaku_rev =
+                                    self.bili_video_stage.danmaku_rev.wrapping_add(1);
                                 self.bili_video_stage.danmaku_error = None;
                             }
                             Err(err) => {
@@ -3241,7 +3243,12 @@ impl AppUi {
                     } else {
                         if let Some(dm) = item {
                             if self.bili_video_stage.active_cid == cid {
-                                self.bili_video_stage.danmaku_items.push(dm);
+                                crate::bili_danmaku::insert_danmaku_sorted(
+                                    &mut self.bili_video_stage.danmaku_items,
+                                    dm,
+                                );
+                                self.bili_video_stage.danmaku_rev =
+                                    self.bili_video_stage.danmaku_rev.wrapping_add(1);
                                 self.bili_video_stage.danmaku_enabled = true;
                                 self.bili_video_stage.danmaku_input.clear();
                             }
