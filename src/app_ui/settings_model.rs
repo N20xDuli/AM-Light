@@ -144,6 +144,10 @@ pub(in crate::app_ui) fn default_true() -> bool {
     true
 }
 
+pub(in crate::app_ui) fn default_local_music_sort_mode() -> LocalMusicSortMode {
+    LocalMusicSortMode::TitleAsc
+}
+
 /// Video viewport aspect ratio preference modeled after Bilibili's web player settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum BiliVideoAspectMode {
@@ -980,6 +984,9 @@ pub struct AppSettings {
     pub liquid_glass_tint_alpha: f32,
     #[serde(default = "default_playback_volume")]
     pub playback_volume: f64,
+    /// Persisted sort mode for Local Music (defaults to alphabetical `TitleAsc`).
+    #[serde(default = "default_local_music_sort_mode")]
+    pub local_music_sort_mode: LocalMusicSortMode,
     pub hidden_sidebar_keys: Vec<String>,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
@@ -1341,6 +1348,7 @@ impl Default for AppSettings {
             liquid_glass_tint_rgb: None,
             liquid_glass_tint_alpha: default_liquid_glass_tint_alpha(),
             playback_volume: default_playback_volume(),
+            local_music_sort_mode: default_local_music_sort_mode(),
             bili_ui_mode: BiliUiMode::Video,
             bili_danmaku_opacity: default_bili_danmaku_opacity(),
             bili_danmaku_font_scale: default_bili_danmaku_font_scale(),

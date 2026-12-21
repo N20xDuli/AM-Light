@@ -3674,6 +3674,46 @@ impl D2DRenderer {
         }
     }
 
+    /// Draws the split concentric Light/Dark contrast disc icon for the sidebar footer theme
+    /// toggle: solid outer half with inverted inner half on one side, outlined outer ring with
+    /// solid inner half on the opposite side (mirrors cleanly between Light and Dark modes).
+    pub fn draw_theme_contrast_disc(&self, cx: f32, cy: f32, radius: f32, light_mode: bool) {
+        let r = radius.max(5.0);
+        let r_in = r * 0.42;
+        let ring_sw = (r * 0.15).clamp(1.25, 2.4);
+        let fg = if light_mode {
+            Color::rgb(18, 20, 24)
+        } else {
+            Color::rgb(245, 246, 250)
+        };
+        let bg = if light_mode {
+            Color::rgb(255, 255, 255)
+        } else {
+            Color::rgb(18, 20, 24)
+        };
+
+        let left_clip = RectF::new(cx - r - 2.0, cy - r - 2.0, r + 2.0, (r + 2.0) * 2.0);
+        let right_clip = RectF::new(cx, cy - r - 2.0, r + 2.0, (r + 2.0) * 2.0);
+        let (solid_clip, ring_clip) = if light_mode {
+            (left_clip, right_clip)
+        } else {
+            (right_clip, left_clip)
+        };
+
+        // Filled half: solid outer semicircle + inverted inner semicircle
+        self.push_clip(solid_clip);
+        self.fill_circle(cx, cy, r, fg);
+        self.fill_circle(cx, cy, r_in, bg);
+        self.pop_clip();
+
+        // Outlined half: subtle contrast backing + outer ring + solid inner semicircle
+        self.push_clip(ring_clip);
+        self.fill_circle(cx, cy, r - ring_sw * 0.35, bg);
+        self.stroke_circle(cx, cy, (r - ring_sw * 0.5).max(1.0), fg, ring_sw);
+        self.fill_circle(cx, cy, r_in, fg);
+        self.pop_clip();
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_bgra_surface(
         &mut self,

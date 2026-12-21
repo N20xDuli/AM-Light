@@ -2146,7 +2146,7 @@ pub struct DetailSortMode {
     pub descending: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 pub enum LocalMusicSortMode {
     #[default]
     Default,

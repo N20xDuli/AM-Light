@@ -617,6 +617,15 @@ impl AppUi {
                 .collapse_into(sb_pop_anchor, sb_pop_anchor_r, rm);
         }
         let _ = self.sidebar_footer_popover_morph.step(dt);
+        if self.compact_tab_init {
+            if rm {
+                self.compact_tab_x.snap(self.compact_tab_x.target);
+                self.compact_tab_w.snap(self.compact_tab_w.target);
+            } else {
+                let _ = self.compact_tab_x.step(dt);
+                let _ = self.compact_tab_w.step(dt);
+            }
+        }
         let _ = Self::step_overlay_spring(
             &mut self.lt_modal_open_spring,
             self.listen_together.modal_open,
@@ -2369,25 +2378,54 @@ impl AppUi {
                     top_bar_solid_bg.is_some(),
                 );
                 {
-                    let pill_w = (content_area.w - 48.0).clamp(380.0, Theme::MINI_PLAYER_MAX_WIDTH);
-                    let pill_x = content_area.center_x() - pill_w * 0.5;
-                    let top_spans = [
-                        (
-                            content_area.x + (tb_inset - 4.0).max(0.0),
-                            content_area.x + tb_inset + tb_btn_h * 2.0 + 18.0,
-                        ),
-                        (
-                            content_area.right() - 420.0,
-                            content_area.right() - (tb_inset - 4.0).max(0.0),
-                        ),
-                    ];
-                    r.set_glass_snapshot_x_rois(
-                        top_spans,
-                        2u8,
-                        Some((pill_x - 4.0, pill_x + pill_w + 4.0)),
-                    );
+                    let (top_spans, top_span_count, bottom_roi) = if compact {
+                        let full = (
+                            (content_area.x + 10.0).max(0.0),
+                            (content_area.right() - 10.0).max(12.0),
+                        );
+                        let top_span = if self.route == PageRoute::Search {
+                            [full, (0.0, 0.0)]
+                        } else {
+                            [
+                                (
+                                    content_area.x + (tb_inset - 4.0).max(0.0),
+                                    content_area.x + tb_inset + tb_btn_h * 2.0 + 18.0,
+                                ),
+                                (
+                                    content_area.right() - 420.0,
+                                    content_area.right() - (tb_inset - 4.0).max(0.0),
+                                ),
+                            ]
+                        };
+                        let count = if self.route == PageRoute::Search {
+                            1u8
+                        } else {
+                            2u8
+                        };
+                        (top_span, count, Some(full))
+                    } else {
+                        let pill_w =
+                            (content_area.w - 48.0).clamp(380.0, Theme::MINI_PLAYER_MAX_WIDTH);
+                        let pill_x = content_area.center_x() - pill_w * 0.5;
+                        let spans = [
+                            (
+                                content_area.x + (tb_inset - 4.0).max(0.0),
+                                content_area.x + tb_inset + tb_btn_h * 2.0 + 18.0,
+                            ),
+                            (
+                                content_area.right() - 420.0,
+                                content_area.right() - (tb_inset - 4.0).max(0.0),
+                            ),
+                        ];
+                        (spans, 2u8, Some((pill_x - 4.0, pill_x + pill_w + 4.0)))
+                    };
+                    r.set_glass_snapshot_x_rois(top_spans, top_span_count, bottom_roi);
                 }
-                let top_strip_dip = (tb_top_y + tb_btn_h + 10.0).max(54.0);
+                let top_strip_dip = if compact && self.route == PageRoute::Search {
+                    104.0
+                } else {
+                    (tb_top_y + tb_btn_h + 10.0).max(54.0)
+                };
                 r.begin_glass_backdrop_snapshot_strips_ex(
                     false,
                     top_strip_dip,

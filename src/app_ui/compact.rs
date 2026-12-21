@@ -19,9 +19,12 @@ impl AppUi {
         let route = self.route.clone();
         let search = route == PageRoute::Search;
         let top = if search { 106.0 } else { TOP_BAR_GUARD_H };
-        let clip = RectF::new(0.0, top, win.w, (win.h - top - DOCK_HEIGHT).max(1.0));
+        let safe_band = RectF::new(0.0, top, win.w, (win.h - top - DOCK_HEIGHT).max(1.0));
         let begin = self.hit_regions.len();
-        r.push_clip(clip);
+        // Clip visually to the entire window so scrolling content bleeds beneath both the top
+        // floating controls (and compact Search bar) and the bottom dock. Hit testing stays
+        // restricted to `safe_band`.
+        r.push_clip(win);
         let origin = top - self.scroll_y;
         let mut y = origin;
         let custom = matches!(route, PageRoute::Home | PageRoute::Browse)
@@ -49,11 +52,11 @@ impl AppUi {
             _ if custom => y = self.draw_custom_sources_home_page(r, 14.0, y, win.w - 28.0),
             PageRoute::ContainerDetail { .. } => {
                 if let Some(detail) = self.detail_data.take() {
-                    y = self.compact_detail(r, clip, y, &detail);
+                    y = self.compact_detail(r, win, safe_band, y, &detail);
                     self.detail_data = Some(detail);
                 }
             }
-            PageRoute::Search => y = self.compact_search(r, clip, y),
+            PageRoute::Search => y = self.compact_search(r, win, safe_band, y),
             PageRoute::LibPlaylists => {
                 for (_, label, icon, dest) in self.sidebar_library_items_for() {
                     let row = RectF::new(14.0, y, win.w - 28.0, 42.0);
@@ -105,12 +108,12 @@ impl AppUi {
                     .unwrap_or(&self.sidebar_playlists);
                 let extras = self.sidebar_virtual_playlist_extras(cards);
                 let count = cards.len();
-                let visible = visible_rows(y, count, clip);
+                let visible = visible_rows(y, count, win);
                 let offset = visible.start;
                 let shown = cards[visible].to_vec();
-                self.compact_cards(r, clip, y + offset as f32 * ROW, &shown);
+                self.compact_cards(r, win, y + offset as f32 * ROW, &shown);
                 y += count as f32 * ROW;
-                y = self.compact_cards(r, clip, y, &extras);
+                y = self.compact_cards(r, win, y, &extras);
             }
             PageRoute::Home | PageRoute::Browse
                 if (route == PageRoute::Home && !self.home_sections.is_empty())
@@ -136,11 +139,11 @@ impl AppUi {
                         y += 36.0;
                     }
                     if !section.tracks.is_empty() {
-                        y = self.compact_tracks(r, clip, y, &section.tracks, None);
+                        y = self.compact_tracks(r, win, y, &section.tracks, None);
                     } else {
-                        for index in visible_rows(y, section.items.len(), clip) {
+                        for index in visible_rows(y, section.items.len(), win) {
                             let card = platform_card_to_media_card(section.items[index].clone());
-                            self.compact_card(r, clip, y + index as f32 * ROW, &card);
+                            self.compact_card(r, win, y + index as f32 * ROW, &card);
                         }
                         y += section.items.len() as f32 * ROW;
                     }
@@ -153,19 +156,19 @@ impl AppUi {
             }
             PageRoute::Home if self.home_shelves.is_empty() && !self.home_songs.is_empty() => {
                 let songs = std::mem::take(&mut self.home_songs);
-                y = self.compact_tracks(r, clip, y, &songs, Some(TrackListSource::HomeSongs));
+                y = self.compact_tracks(r, win, y, &songs, Some(TrackListSource::HomeSongs));
                 self.home_songs = songs;
             }
             PageRoute::LibSongs => {
                 let songs = std::mem::take(&mut self.lib_songs);
-                y = self.compact_tracks(r, clip, y, &songs, Some(TrackListSource::LibrarySongs));
+                y = self.compact_tracks(r, win, y, &songs, Some(TrackListSource::LibrarySongs));
                 self.lib_songs = songs;
             }
             PageRoute::LocalMusic => {
-                let tracks = self.filtered_local_songs_arc();
+                let tracks = self.current_local_visible_tracks_arc();
                 y = self.compact_tracks(
                     r,
-                    clip,
+                    win,
                     y,
                     &tracks,
                     Some(TrackListSource::LocalMusicSongs),
@@ -178,10 +181,10 @@ impl AppUi {
                     self.cached_merged_recent_key = key;
                 }
                 let recent = std::mem::take(&mut self.cached_merged_recent_tracks);
-                for index in visible_rows(y, recent.len(), clip) {
+                for index in visible_rows(y, recent.len(), win) {
                     self.compact_track(
                         r,
-                        clip,
+                        win,
                         y + index as f32 * ROW,
                         &recent[index].track,
                         None,
@@ -195,9 +198,8 @@ impl AppUi {
             _ => {
                 // The square player's editorial renderer already understands backend-specific routes.
                 let saved_scroll = self.minimal_scroll_y;
-                self.minimal_scroll_y = self.scroll_y;
-                self.minimal_scroll_y -= start - origin;
-                let height = self.draw_minimal_list_view(r, clip, &route);
+                self.minimal_scroll_y = -start;
+                let height = self.draw_minimal_list_view(r, win, &route);
                 self.minimal_scroll_y = saved_scroll;
                 y += height;
                 for hit in &mut self.hit_regions[begin..] {
@@ -215,7 +217,7 @@ impl AppUi {
             };
             r.draw_text(
                 message,
-                clip,
+                safe_band,
                 15.0,
                 500,
                 Theme::text_secondary(),
@@ -227,18 +229,15 @@ impl AppUi {
         r.pop_clip();
         let mut next = begin;
         for i in begin..self.hit_regions.len() {
-            if let Some(rect) = intersect_rect(clip, self.hit_regions[i].rect) {
+            if let Some(rect) = intersect_rect(safe_band, self.hit_regions[i].rect) {
                 self.hit_regions[i].rect = rect;
                 self.hit_regions.swap(next, i);
                 next += 1;
             }
         }
         self.hit_regions.truncate(next);
-        self.max_scroll_y = (y - origin + 16.0 - clip.h).max(0.0);
+        self.max_scroll_y = (y - origin + 16.0 - safe_band.h).max(0.0);
         self.scroll_target_y = self.scroll_target_y.min(self.max_scroll_y);
-        if search {
-            self.draw_music_search_box(r, RectF::new(16.0, 60.0, win.w - 32.0, 36.0));
-        }
     }
 
     fn compact_art(&mut self, r: &mut D2DRenderer, url: Option<&str>, rect: RectF) {
@@ -442,10 +441,11 @@ impl AppUi {
         &mut self,
         r: &mut D2DRenderer,
         clip: RectF,
+        safe_band: RectF,
         mut y: f32,
         detail: &ContainerDetailData,
     ) -> f32 {
-        let side = (clip.h * 0.39).clamp(128.0, clip.w * 0.53);
+        let side = (safe_band.h * 0.39).clamp(128.0, clip.w * 0.53);
         let art = RectF::new(clip.center_x() - side * 0.5, y + 8.0, side, side);
         if art.bottom() > clip.y {
             self.compact_art(r, detail.artwork_url.as_deref(), art);
@@ -546,7 +546,13 @@ impl AppUi {
         y
     }
 
-    fn compact_search(&mut self, r: &mut D2DRenderer, clip: RectF, mut y: f32) -> f32 {
+    fn compact_search(
+        &mut self,
+        r: &mut D2DRenderer,
+        clip: RectF,
+        safe_band: RectF,
+        mut y: f32,
+    ) -> f32 {
         if self.search_query.trim().is_empty() {
             for query in &self.search_recent_queries {
                 let row = RectF::new(20.0, y, clip.w - 40.0, 40.0);
@@ -634,7 +640,7 @@ impl AppUi {
             };
             r.draw_text(
                 status,
-                clip,
+                safe_band,
                 14.0,
                 500,
                 Theme::text_secondary(),
@@ -651,6 +657,9 @@ impl AppUi {
     }
 
     pub(super) fn draw_compact_dock(&mut self, r: &mut D2DRenderer, win: RectF) {
+        if self.route == PageRoute::Search {
+            self.draw_music_search_box(r, RectF::new(16.0, 60.0, win.w - 32.0, 36.0));
+        }
         let now = RectF::new(14.0, win.bottom() - DOCK_HEIGHT + 5.0, win.w - 28.0, 56.0);
         let tabs = RectF::new(14.0, now.bottom() + 7.0, now.w, 56.0);
         for rect in [now, tabs] {
@@ -658,7 +667,7 @@ impl AppUi {
                 rect,
                 rect.h * 0.5,
                 20.0,
-                Theme::sidebar_opaque().with_alpha(0.84),
+                Theme::glass_regular_fill(),
                 Theme::glass_rim_light(),
                 self.glass_off(),
             );
@@ -724,28 +733,79 @@ impl AppUi {
             r.draw_icon(icon, rect.inset(10.0, 10.0), Theme::text_primary());
             self.hit_regions.push(HitRegion { rect, action });
         }
+        self.hit_regions.push(HitRegion {
+            rect: tabs,
+            action: UiAction::SwallowClick,
+        });
         let col = (tabs.w - 12.0) / 5.0;
         let radio = backends::backend_for(self.settings.playback_backend).sidebar_radio_label();
-        for (i, (label, icon, route)) in [
+        let tab_items = [
             ("主页", SfIcon::House, PageRoute::Home),
             ("新发现", SfIcon::Grid, PageRoute::Browse),
             (radio, SfIcon::Radio, PageRoute::Radio),
             ("资料库", SfIcon::MusicNote, PageRoute::LibPlaylists),
             ("搜索", SfIcon::Search, PageRoute::Search),
-        ]
-        .into_iter()
-        .enumerate()
+        ];
+        let active_idx = tab_items
+            .iter()
+            .position(|(_, _, route)| {
+                self.route == *route
+                    || (*route == PageRoute::LibPlaylists
+                        && !matches!(
+                            self.route,
+                            PageRoute::Home
+                                | PageRoute::Browse
+                                | PageRoute::Radio
+                                | PageRoute::Search
+                        ))
+            })
+            .unwrap_or(0);
+        let active_rect = RectF::new(tabs.x + 6.0 + active_idx as f32 * col, tabs.y + 4.0, col, 48.0);
+        let lens_spring = crate::popover_morph::LrSpring::new(0.38, 0.18);
+        if !self.compact_tab_init || self.settings.reduce_motion {
+            self.compact_tab_x.snap(active_rect.x);
+            self.compact_tab_w.snap(active_rect.w);
+            self.compact_tab_init = true;
+        } else if (self.compact_tab_x.target - active_rect.x).abs() > 0.1
+            || (self.compact_tab_w.target - active_rect.w).abs() > 0.1
         {
+            self.compact_tab_x.animate_to(active_rect.x, lens_spring);
+            self.compact_tab_w.animate_to(active_rect.w, lens_spring);
+        }
+        let raw_lens = RectF::new(
+            self.compact_tab_x.value,
+            tabs.y + 4.0,
+            self.compact_tab_w.value.max(24.0),
+            48.0,
+        );
+        let lens_hov = raw_lens.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let lens_pressed = lens_hov && self.mouse_down;
+        let lens_dy = if lens_pressed {
+            -1.5
+        } else if lens_hov {
+            -1.0
+        } else {
+            0.0
+        };
+        let lens_rect = RectF::new(raw_lens.x, raw_lens.y + lens_dy, raw_lens.w, raw_lens.h);
+        r.draw_liquid_glass_tab_lens(
+            lens_rect,
+            24.0,
+            lens_hov,
+            lens_pressed,
+            self.mouse_pos,
+            self.glass_off(),
+        );
+        for (i, (label, icon, route)) in tab_items.into_iter().enumerate() {
             let rect = RectF::new(tabs.x + 6.0 + i as f32 * col, tabs.y + 4.0, col, 48.0);
-            let current = self.route == route
-                || (route == PageRoute::LibPlaylists
-                    && !matches!(
-                        self.route,
-                        PageRoute::Home | PageRoute::Browse | PageRoute::Radio | PageRoute::Search
-                    ));
-            if current || rect.contains(self.mouse_pos.0, self.mouse_pos.1) {
-                r.fill_rounded_rect(rect, 24.0, Theme::control_fill_hover());
+            let current = i == active_idx;
+            let hov = !current && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov_t = self.eval_hover_alpha(fnv1a_hover_key("compact_tab", label), hov);
+            if !current && hov_t > 0.005 {
+                let fill = Theme::control_fill_hover();
+                r.fill_rounded_rect(rect, 24.0, fill.with_alpha(fill.a * 0.45 * hov_t));
             }
+            let dy = if current { lens_dy } else { 0.0 };
             let color = if current {
                 Theme::accent()
             } else {
@@ -753,12 +813,12 @@ impl AppUi {
             };
             r.draw_icon(
                 icon,
-                RectF::new(rect.center_x() - 10.0, rect.y + 5.0, 20.0, 20.0),
+                RectF::new(rect.center_x() - 10.0, rect.y + 5.0 + dy, 20.0, 20.0),
                 color,
             );
             r.draw_text(
                 label,
-                RectF::new(rect.x, rect.y + 26.0, col, 18.0),
+                RectF::new(rect.x, rect.y + 26.0 + dy, col, 18.0),
                 11.5,
                 600,
                 color,

@@ -1274,12 +1274,7 @@ impl AppUi {
         let chip_h = 30.0f32;
         let rows = total.div_ceil(2);
         let grid_h = (rows as f32) * chip_h + (rows.saturating_sub(1) as f32) * chip_gap;
-        let diag_h = if self.playback_mismatch_unread_count > 0 {
-            38.0f32
-        } else {
-            0.0f32
-        };
-        let pop_h = 14.0 + 18.0 + 8.0 + grid_h + 14.0 + 34.0 + 12.0 + diag_h + 36.0 + 10.0;
+        let pop_h = 14.0 + 18.0 + 8.0 + grid_h + 14.0 + 36.0 + 10.0;
         let anchor = if self.sidebar_footer_popover_anchor.w > 4.0
             && self.sidebar_footer_popover_anchor.h > 4.0
         {
@@ -1381,7 +1376,6 @@ impl AppUi {
         let rows = chips.len().div_ceil(2);
         let grid_h = (rows as f32) * chip_h + (rows.saturating_sub(1) as f32) * chip_gap;
         let has_playback_err = self.playback_mismatch_unread_count > 0;
-        let diag_h = if has_playback_err { 38.0f32 } else { 0.0f32 };
 
         let pop = if is_closing
             && self.sidebar_footer_popover_rect.w > 10.0
@@ -1446,13 +1440,6 @@ impl AppUi {
             Color::rgba(0, 0, 0, 0.08)
         } else {
             Color::rgba(255, 255, 255, 0.09)
-        };
-        let row_hover_bg = |t: f32| {
-            if is_light {
-                Color::rgba(0, 0, 0, 0.065 * t)
-            } else {
-                Color::rgba(255, 255, 255, 0.095 * t)
-            }
         };
 
         // 1. Platform switcher (2-column compact chip grid)
@@ -1532,110 +1519,15 @@ impl AppUi {
         );
         iy += 14.0;
 
-        // 2. Theme toggle (Light / Dark 2-segment capsule)
-        let track = RectF::new(pop.x + pad_x, iy, inner_w, 34.0);
-        r.fill_rounded_rect(
-            track,
-            17.0,
-            if is_light {
-                Color::rgba(0, 0, 0, 0.06)
-            } else {
-                Color::rgba(255, 255, 255, 0.08)
-            },
-        );
-        let seg_pad = 3.0f32;
-        let seg_gap = 2.0f32;
-        let seg_w = (track.w - seg_pad * 2.0 - seg_gap) * 0.5;
-        let seg_h = track.h - seg_pad * 2.0;
-        let theme_segs = [
-            (
-                SfIcon::Sun,
-                "浅色模式",
-                is_light,
-                AppThemeMode::Light,
-                "sb_pop_theme_light",
-            ),
-            (
-                SfIcon::Moon,
-                "深色模式",
-                !is_light,
-                AppThemeMode::Dark,
-                "sb_pop_theme_dark",
-            ),
-        ];
-        for (i, (icon, label, active, mode, hkey)) in theme_segs.into_iter().enumerate() {
-            let sr = RectF::new(
-                track.x + seg_pad + (i as f32) * (seg_w + seg_gap),
-                track.y + seg_pad,
-                seg_w,
-                seg_h,
-            );
-            let hov = !is_closing && sr.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let hov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop_theme", hkey), !active && hov);
-            if active {
-                r.fill_rounded_rect(
-                    sr,
-                    seg_h * 0.5,
-                    if is_light {
-                        Color::rgba(255, 255, 255, 0.94)
-                    } else {
-                        Color::rgba(255, 255, 255, 0.18)
-                    },
-                );
-                r.stroke_rounded_rect_inset(
-                    sr,
-                    seg_h * 0.5,
-                    if is_light {
-                        Color::rgba(0, 0, 0, 0.06)
-                    } else {
-                        Color::rgba(255, 255, 255, 0.14)
-                    },
-                    0.75,
-                );
-            } else if hov_t > 0.005 {
-                r.fill_rounded_rect(sr, seg_h * 0.5, row_hover_bg(hov_t));
-            }
-            let fg = if active {
-                Theme::text_primary()
-            } else {
-                Theme::text_secondary()
-            };
-            r.draw_icon(
-                icon,
-                RectF::new(sr.x + 14.0, sr.center_y() - 7.0, 14.0, 14.0),
-                fg,
-            );
-            r.draw_text(
-                label,
-                RectF::new(sr.x + 31.0, sr.y, sr.w - 37.0, sr.h),
-                12.0,
-                if active { 600 } else { 500 },
-                fg,
-                TextAlign::Left,
-                true,
-                false,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: sr,
-                action: UiAction::SetThemeMode(mode),
-            });
-        }
-        iy += 34.0;
-
-        // Divider 2
-        r.draw_line(
-            pop.x + pad_x + 4.0,
-            iy + 6.0,
-            pop.right() - pad_x - 4.0,
-            iy + 6.0,
-            div_col,
-            1.0,
-        );
-        iy += 12.0;
-
-        // Optional Playback Error Diagnostics shortcut
+        // 2. Compact bottom action row: optional diagnostics pill on left + circular theme toggle on right
+        let theme_btn = RectF::new(pop.right() - pad_x - 34.0, iy + 1.0, 34.0, 34.0);
         if has_playback_err {
-            let dr = RectF::new(pop.x + pad_x, iy, inner_w, 34.0);
+            let dr = RectF::new(
+                pop.x + pad_x,
+                iy + 1.0,
+                (theme_btn.x - (pop.x + pad_x) - 8.0).max(120.0),
+                34.0,
+            );
             let dhov = !is_closing && dr.contains(self.mouse_pos.0, self.mouse_pos.1);
             let dhov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop_act", "diag"), dhov);
             let err_fg = if is_light {
@@ -1654,15 +1546,15 @@ impl AppUi {
             );
             r.draw_text(
                 "播放错误诊断",
-                RectF::new(dr.x + 12.0, dr.y, dr.w - 56.0, dr.h),
-                12.5,
+                RectF::new(dr.x + 12.0, dr.y, dr.w - 48.0, dr.h),
+                12.2,
                 600,
                 err_fg,
                 TextAlign::Left,
                 true,
                 false,
             );
-            let badge_r = RectF::new(dr.right() - 34.0, dr.center_y() - 9.0, 24.0, 18.0);
+            let badge_r = RectF::new(dr.right() - 32.0, dr.center_y() - 9.0, 24.0, 18.0);
             r.fill_rounded_rect(badge_r, 9.0, err_fg.with_alpha(0.20));
             r.draw_text(
                 &self.playback_mismatch_unread_count.to_string(),
@@ -1678,39 +1570,34 @@ impl AppUi {
                 rect: dr,
                 action: UiAction::OpenSettingsToDiagnostics,
             });
-            iy += diag_h;
         }
 
-        // 3. Open Settings action row
-        let set_r = RectF::new(pop.x + pad_x, iy, inner_w, 36.0);
-        let shov = !is_closing && set_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let shov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop_act", "settings"), shov);
-        if shov_t > 0.005 {
-            r.fill_rounded_rect(set_r, 10.0, row_hover_bg(shov_t));
-        }
-        r.draw_icon(
-            SfIcon::Gear,
-            RectF::new(set_r.x + 10.0, set_r.center_y() - 8.0, 16.0, 16.0),
-            Theme::text_primary().with_alpha(0.88),
+        let thov = !is_closing && theme_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let thov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop_theme", "disc"), thov);
+        let next_mode = if is_light {
+            AppThemeMode::Dark
+        } else {
+            AppThemeMode::Light
+        };
+        r.fill_rounded_rect(
+            theme_btn,
+            17.0,
+            Theme::control_fill().lerp(Theme::control_fill_hover(), thov_t),
         );
-        r.draw_text(
-            "打开设置",
-            RectF::new(set_r.x + 34.0, set_r.y, set_r.w - 60.0, set_r.h),
-            13.0,
-            600,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
+        r.stroke_rounded_rect_inset(
+            theme_btn,
+            17.0,
+            Theme::ink(if is_light {
+                0.08 + 0.08 * thov_t
+            } else {
+                0.10 + 0.10 * thov_t
+            }),
+            0.75,
         );
-        r.draw_icon(
-            SfIcon::ChevronRight,
-            RectF::new(set_r.right() - 22.0, set_r.center_y() - 6.5, 13.0, 13.0),
-            Theme::text_secondary(),
-        );
+        r.draw_theme_contrast_disc(theme_btn.center_x(), theme_btn.center_y(), 8.5, is_light);
         self.hit_regions.push(HitRegion {
-            rect: set_r,
-            action: UiAction::Navigate(PageRoute::Settings),
+            rect: theme_btn,
+            action: UiAction::SetThemeMode(next_mode),
         });
 
         Self::end_popover_morph_content(r, morph_guard);

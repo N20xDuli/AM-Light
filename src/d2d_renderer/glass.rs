@@ -474,6 +474,112 @@ impl D2DRenderer {
         );
     }
 
+    /// Draws the active sliding lens pill inside a Liquid Rust–style bottom tab bar:
+    /// clear refractive glass with zero exterior drop shadow and subtle specular rim.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_liquid_glass_tab_lens(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        hovered: bool,
+        pressed: bool,
+        mouse_pos: (f32, f32),
+        reduce_transparency: bool,
+    ) {
+        if rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let rad = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
+        let style = self.resolve_surface_style(reduce_transparency);
+        if style == UiSurfaceStyle::LiquidGlass
+            && self.glass_refraction_blend > 0.01
+            && self.liquid_glass_gpu.is_some()
+            && rect.w > 2.0
+            && rect.h > 2.0
+        {
+            let (_, hover_t, press_t, caustic_pt) =
+                self.sample_glass_anim(rect, hovered, pressed, mouse_pos);
+            let s = self.dpi_scale.max(1.0);
+            let tint = if self.light_mode {
+                Color::rgba(
+                    255,
+                    255,
+                    255,
+                    (0.52 + hover_t * 0.10 + press_t * 0.06).min(0.68),
+                )
+            } else {
+                Color::rgba(
+                    255,
+                    255,
+                    255,
+                    (0.14 + hover_t * 0.06 + press_t * 0.04).min(0.24),
+                )
+            };
+            let caustic_strength = if self.glass_button_hover_enabled
+                && (rect.inset(-32.0, -24.0).contains(mouse_pos.0, mouse_pos.1) || hover_t > 0.02)
+            {
+                (0.06 + hover_t * 0.14 + press_t * 0.08).clamp(0.0, 0.28)
+            } else {
+                0.0
+            };
+            let params = GlassSurfaceParams {
+                rect_px: RectF::new(
+                    rect.x * s,
+                    rect.y * s,
+                    (rect.w * s).max(2.0),
+                    (rect.h * s).max(2.0),
+                ),
+                radius_px: rad * s,
+                dpr: s,
+                sigma_dip: 8.0,
+                tint,
+                rim_mul: if self.light_mode { 1.05 } else { 1.15 },
+                refraction_blend: self.glass_refraction_blend.clamp(0.0, 1.0),
+                hover_t,
+                press_t,
+                caustic_px: (caustic_pt.0 * s, caustic_pt.1 * s),
+                caustic_strength,
+                shadow_close_a: 0.0,
+                shadow_far_a: 0.0,
+                shadow_dy_dip: 0.0,
+                is_button: true,
+                is_prominent_light: false,
+                solid_bg: None,
+                blur_boost: 0.0,
+                tuning: LiquidGlassTuning {
+                    style: crate::liquid_glass_gpu::LiquidGlassStyle::Clear,
+                    user_tint: None,
+                    ..self.glass_tuning
+                },
+                light_mode: self.light_mode,
+                frosted_only: false,
+            };
+            if self.try_draw_gpu_liquid_glass_surface_ex(params, 1.0, false) {
+                self.record_live_glass_rect(rect);
+                return;
+            }
+        }
+        let is_solid = style == UiSurfaceStyle::Solid;
+        let fill = if self.light_mode {
+            if is_solid {
+                Theme::bg_elevated()
+            } else {
+                Color::rgba(255, 255, 255, if hovered { 0.84 } else { 0.74 })
+            }
+        } else if is_solid {
+            Theme::bg_elevated()
+        } else {
+            Color::rgba(255, 255, 255, if hovered { 0.19 } else { 0.14 })
+        };
+        let border = if self.light_mode {
+            Color::rgba(0, 0, 0, 0.08)
+        } else {
+            Color::rgba(255, 255, 255, 0.20)
+        };
+        self.fill_rounded_rect(rect, rad, fill);
+        self.stroke_rounded_rect_inset(rect, rad, border, 0.75);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::d2d_renderer) fn draw_liquid_glass_button_impl(
         &self,

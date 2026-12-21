@@ -71,8 +71,18 @@ pub fn natural_cmp_ci(a: &str, b: &str) -> std::cmp::Ordering {
         .then_with(|| a.cmp(b))
 }
 
-/// Sorts a slice of local tracks stably according to `mode` using natural case-insensitive
-/// collation for text fields, finite duration comparison, and O(N) pre-fetched file size keys.
+/// Alphabetical natural case-insensitive collation with Chinese Pinyin, Kana, Hangul, and
+/// accented-Latin bucket ordering (`A..=Z`, digits/symbols `#` last), breaking ties within
+/// each bucket via [`natural_cmp_ci`].
+pub fn alpha_natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let ba = alpha_index::alpha_bucket_for_label(a);
+    let bb = alpha_index::alpha_bucket_for_label(b);
+    ba.cmp(&bb).then_with(|| natural_cmp_ci(a, b))
+}
+
+/// Sorts a slice of local tracks stably according to `mode` using alphabetical (Pinyin + natural
+/// case-insensitive) collation for text fields, finite duration comparison, and O(N) pre-fetched
+/// file size keys.
 pub fn sort_local_tracks_in_place<F>(
     tracks: &mut [AgentTrackInput],
     mode: LocalMusicSortMode,
@@ -87,9 +97,9 @@ pub fn sort_local_tracks_in_place<F>(
     }
 
     let cmp_name = |a: &AgentTrackInput, b: &AgentTrackInput| -> Ordering {
-        natural_cmp_ci(a.name.trim(), b.name.trim())
-            .then_with(|| natural_cmp_ci(a.artist_name.trim(), b.artist_name.trim()))
-            .then_with(|| natural_cmp_ci(a.album_name.trim(), b.album_name.trim()))
+        alpha_natural_cmp(a.name.trim(), b.name.trim())
+            .then_with(|| alpha_natural_cmp(a.artist_name.trim(), b.artist_name.trim()))
+            .then_with(|| alpha_natural_cmp(a.album_name.trim(), b.album_name.trim()))
     };
 
     match mode {
@@ -99,9 +109,9 @@ pub fn sort_local_tracks_in_place<F>(
         }
         LocalMusicSortMode::TitleDesc => {
             tracks.sort_by(|a, b| {
-                natural_cmp_ci(b.name.trim(), a.name.trim())
-                    .then_with(|| natural_cmp_ci(a.artist_name.trim(), b.artist_name.trim()))
-                    .then_with(|| natural_cmp_ci(a.album_name.trim(), b.album_name.trim()))
+                alpha_natural_cmp(b.name.trim(), a.name.trim())
+                    .then_with(|| alpha_natural_cmp(a.artist_name.trim(), b.artist_name.trim()))
+                    .then_with(|| alpha_natural_cmp(a.album_name.trim(), b.album_name.trim()))
             });
         }
         LocalMusicSortMode::ArtistAsc => {
@@ -110,7 +120,7 @@ pub fn sort_local_tracks_in_place<F>(
                 let tb = b.artist_name.trim();
                 ta.is_empty()
                     .cmp(&tb.is_empty())
-                    .then_with(|| natural_cmp_ci(ta, tb))
+                    .then_with(|| alpha_natural_cmp(ta, tb))
                     .then_with(|| cmp_name(a, b))
             });
         }
@@ -120,7 +130,7 @@ pub fn sort_local_tracks_in_place<F>(
                 let tb = b.artist_name.trim();
                 ta.is_empty()
                     .cmp(&tb.is_empty())
-                    .then_with(|| natural_cmp_ci(tb, ta))
+                    .then_with(|| alpha_natural_cmp(tb, ta))
                     .then_with(|| cmp_name(a, b))
             });
         }
@@ -130,7 +140,7 @@ pub fn sort_local_tracks_in_place<F>(
                 let tb = b.album_name.trim();
                 ta.is_empty()
                     .cmp(&tb.is_empty())
-                    .then_with(|| natural_cmp_ci(ta, tb))
+                    .then_with(|| alpha_natural_cmp(ta, tb))
                     .then_with(|| cmp_name(a, b))
             });
         }
@@ -140,7 +150,7 @@ pub fn sort_local_tracks_in_place<F>(
                 let tb = b.album_name.trim();
                 ta.is_empty()
                     .cmp(&tb.is_empty())
-                    .then_with(|| natural_cmp_ci(tb, ta))
+                    .then_with(|| alpha_natural_cmp(tb, ta))
                     .then_with(|| cmp_name(a, b))
             });
         }
@@ -464,8 +474,8 @@ pub fn group_local_tracks_by_artist(
         let b_unk = b.label == "未知艺人";
         a_unk
             .cmp(&b_unk)
+            .then_with(|| alpha_natural_cmp(&a.label, &b.label))
             .then_with(|| a.key.cmp(&b.key))
-            .then_with(|| a.label.cmp(&b.label))
     });
     groups
 }
@@ -521,8 +531,8 @@ pub fn group_local_tracks_by_album(
         let b_unk = b.label == "未知专辑";
         a_unk
             .cmp(&b_unk)
+            .then_with(|| alpha_natural_cmp(&a.label, &b.label))
             .then_with(|| a.key.cmp(&b.key))
-            .then_with(|| a.label.cmp(&b.label))
     });
     groups
 }
@@ -1015,6 +1025,8 @@ impl AppUi {
     pub(in crate::app_ui) fn handle_local_set_sort_mode(&mut self, mode: LocalMusicSortMode) {
         if self.local_sort_mode != mode {
             self.local_sort_mode = mode;
+            self.settings.local_music_sort_mode = mode;
+            self.save_settings();
             self.local_more_menu_open = false;
             self.local_batch.playlist_menu_open = false;
             self.local_anim.sort_reveal_t = if self.settings.reduce_motion {
@@ -2329,7 +2341,7 @@ impl AppUi {
                 thumb_hov,
                 self.mouse_pos,
                 glass_off,
-                if !Theme::is_light() { 0.48 } else { 0.0 },
+                0.0,
                 1.0,
             );
 
@@ -2351,7 +2363,7 @@ impl AppUi {
                     12.5,
                     if is_sel { 600 } else { 500 },
                     if is_sel {
-                        Theme::accent()
+                        Theme::text_primary()
                     } else {
                         Theme::text_secondary().lerp(Theme::text_primary(), seg_hov_t)
                     },

@@ -8353,9 +8353,9 @@ fn local_music_redesign_grouping_file_size_and_search_filtering() {
 
     let albums = group_local_tracks_by_album(&tracks, "");
     assert_eq!(albums.len(), 3);
-    assert_eq!(albums[0].label, "Return");
-    assert_eq!(albums[1].label, "第二天堂");
-    assert_eq!(albums[1].track_count, 2);
+    assert_eq!(albums[0].label, "第二天堂");
+    assert_eq!(albums[0].track_count, 2);
+    assert_eq!(albums[1].label, "Return");
     assert_eq!(albums[2].label, "未知专辑", "unknown album must sort last");
 
     let folders = group_local_tracks_by_folder(&tracks, &folder_paths, "");
@@ -10764,11 +10764,30 @@ fn theme_glass_porcelain_custom_tint_and_hires_badges_real_d2d_proof() {
 fn local_music_all_11_sort_modes_natural_collation_split_views_and_cache() {
     use std::cmp::Ordering;
 
-    // 1. Natural case-insensitive collation checks
+    // 1. Natural case-insensitive + Pinyin alphabetical collation checks
     assert_eq!(natural_cmp_ci("Track 2", "Track 10"), Ordering::Less);
     assert_eq!(natural_cmp_ci("5:20AM", "12:00AM"), Ordering::Less);
     assert_eq!(natural_cmp_ci("alpha", "Beta"), Ordering::Less);
     assert_eq!(natural_cmp_ci("SONG 01", "song 2"), Ordering::Less);
+    assert_eq!(page_local::alpha_natural_cmp("安静", "稻香"), Ordering::Less);
+    assert_eq!(page_local::alpha_natural_cmp("稻香", "晴天"), Ordering::Less);
+    assert_eq!(page_local::alpha_natural_cmp("晴天", "100天"), Ordering::Less);
+    assert_eq!(
+        AppSettings::default().local_music_sort_mode,
+        LocalMusicSortMode::TitleAsc
+    );
+    let legacy_settings: AppSettings = serde_json::from_str("{}").expect("legacy settings deser");
+    assert_eq!(
+        legacy_settings.local_music_sort_mode,
+        LocalMusicSortMode::TitleAsc
+    );
+    let rt_settings = AppSettings {
+        local_music_sort_mode: LocalMusicSortMode::SizeDesc,
+        ..AppSettings::default()
+    };
+    let rt_json = serde_json::to_string(&rt_settings).expect("serialize sort mode");
+    let rt_back: AppSettings = serde_json::from_str(&rt_json).expect("deserialize sort mode");
+    assert_eq!(rt_back.local_music_sort_mode, LocalMusicSortMode::SizeDesc);
 
     // 2. Column header cycle state machine & compact indicators
     let mut mode = LocalMusicSortMode::Default;
@@ -11160,6 +11179,7 @@ fn local_music_overhaul_liquid_glass_sort_batch_popover_real_d2d_zero_errors() {
         let _ = renderer.upload_decoded_artwork((*u).to_string(), make_cover(*c0, *c1, *ac), true);
     }
 
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("local-overhaul-sort");
     let mut ui = AppUi::new(0);
     ui.settings.language = AppLanguage::ZhCn;
     i18n::set_active_language(AppLanguage::ZhCn);
@@ -11206,22 +11226,11 @@ fn local_music_overhaul_liquid_glass_sort_batch_popover_real_d2d_zero_errors() {
     ui.smtc.position_sec = 92.0;
     ui.smtc.artwork_url = Some(cover_urls[2].to_string());
 
-    // 1. Normal Dark Mode with active sort (`标题 ↑` via clicking rendered column header!)
+    // 1. Normal Dark Mode starts at default alphabetical sort (`TitleAsc`, `标题 ↑`)
+    assert_eq!(ui.local_sort_mode, LocalMusicSortMode::TitleAsc);
     Theme::set_light_mode(false);
     renderer.set_light_mode(false);
     ui.settings.theme_mode = AppThemeMode::Dark;
-    for _ in 0..3 {
-        ui.step_and_render_ex(&mut renderer, 0.016, false);
-    }
-    let title_hdr_hit = ui
-        .hit_regions
-        .iter()
-        .find(|hr| matches!(hr.action, UiAction::CycleLocalSortColumn(LocalMusicSortColumn::Title)))
-        .expect("sortable 标题 header hit region must exist")
-        .rect;
-    ui.on_mouse_down(title_hdr_hit.center_x(), title_hdr_hit.center_y());
-    ui.on_mouse_up(title_hdr_hit.center_x(), title_hdr_hit.center_y());
-    assert_eq!(ui.local_sort_mode, LocalMusicSortMode::TitleAsc);
     for _ in 0..3 {
         ui.step_and_render_ex(&mut renderer, 0.016, false);
     }
@@ -11230,6 +11239,20 @@ fn local_music_overhaul_liquid_glass_sort_batch_popover_real_d2d_zero_errors() {
             .save_backbuffer_to_png(&d.join("local_overhaul_normal_dark_1280x820.png"))
             .expect("save local_overhaul_normal_dark_1280x820.png");
     }
+    // Clicking rendered `标题` column header cycles `TitleAsc -> TitleDesc` and persists
+    let title_hdr_hit = ui
+        .hit_regions
+        .iter()
+        .find(|hr| matches!(hr.action, UiAction::CycleLocalSortColumn(LocalMusicSortColumn::Title)))
+        .expect("sortable 标题 header hit region must exist")
+        .rect;
+    ui.on_mouse_down(title_hdr_hit.center_x(), title_hdr_hit.center_y());
+    ui.on_mouse_up(title_hdr_hit.center_x(), title_hdr_hit.center_y());
+    assert_eq!(ui.local_sort_mode, LocalMusicSortMode::TitleDesc);
+    assert_eq!(
+        ui.settings.local_music_sort_mode,
+        LocalMusicSortMode::TitleDesc
+    );
 
     // 2. Normal Light Mode with `歌手 ↓` indicator
     Theme::set_light_mode(true);
@@ -21791,26 +21814,37 @@ fn sidebar_footer_popover_d2d_visual_proof() {
             "popover must expose platform switch for {be:?}"
         );
     }
-    assert!(ui
+    let theme_hits_in_pop: Vec<_> = ui
         .hit_regions
         .iter()
-        .any(|hr| matches!(hr.action, UiAction::SetThemeMode(AppThemeMode::Light))));
-    assert!(ui
-        .hit_regions
-        .iter()
-        .any(|hr| matches!(hr.action, UiAction::SetThemeMode(AppThemeMode::Dark))));
-    assert!(ui
-        .hit_regions
-        .iter()
-        .any(|hr| matches!(hr.action, UiAction::Navigate(PageRoute::Settings))));
+        .filter(|hr| matches!(hr.action, UiAction::SetThemeMode(_)))
+        .collect();
+    assert_eq!(
+        theme_hits_in_pop.len(),
+        1,
+        "popover must expose a single circular Light/Dark contrast-disc toggle"
+    );
+    assert!(matches!(
+        theme_hits_in_pop[0].action,
+        UiAction::SetThemeMode(AppThemeMode::Light)
+    ));
+    assert!(
+        !ui.hit_regions.iter().any(|hr| matches!(
+            hr.action,
+            UiAction::Navigate(PageRoute::Settings)
+        ) && pop.contains(hr.rect.center_x(), hr.rect.center_y())),
+        "popover must NOT duplicate the footer gear Settings entry inside the popover"
+    );
 
     if let Some(ref dir) = proof_dir {
         r.save_backbuffer_to_png(&dir.join("sidebar-footer-popover-dark.png"))
             .expect("save dark popover screenshot");
     }
 
-    // Switch theme Light -> keeps popover open for live preview
-    ui.execute_action(UiAction::SetThemeMode(AppThemeMode::Light));
+    // Switch theme Light via circular contrast disc -> keeps popover open for live preview
+    let disc_rect = theme_hits_in_pop[0].rect;
+    ui.on_mouse_down(disc_rect.center_x(), disc_rect.center_y());
+    ui.on_mouse_up(disc_rect.center_x(), disc_rect.center_y());
     assert!(Theme::is_light());
     assert!(ui.show_sidebar_footer_popover);
     ui.backdrop_fp.valid = false;
@@ -21840,12 +21874,249 @@ fn sidebar_footer_popover_d2d_visual_proof() {
     assert!(ui.handle_escape_key());
     assert!(!ui.show_sidebar_footer_popover);
 
-    // Reopen and click Open Settings -> closes popover and opens Settings overlay
+    // Reopen and click footer Settings gear -> closes popover and opens Settings overlay
     ui.execute_action(UiAction::ToggleSidebarFooterPopover);
     assert!(ui.show_sidebar_footer_popover);
     ui.execute_action(UiAction::Navigate(PageRoute::Settings));
     assert!(!ui.show_sidebar_footer_popover);
     assert!(ui.show_settings_overlay);
+
+    assert_eq!(r.total_d2d_end_draw_errors(), err_before);
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn compact_narrow_fullbleed_and_liquid_rust_tabbar_proof() {
+    use windows::core::w;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("compact-fullbleed");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+
+    let proof_dir = std::env::var_os("AM_LIGHT_COMPACT_PROOF")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(ref dir) = proof_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let make_cover = |c0: [u8; 3], c1: [u8; 3], accent: [u8; 3]| -> d2d_renderer::DecodedArtworkCpu {
+        let w = 96u32;
+        let h = 96u32;
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let fy = y as f32 / (h - 1) as f32;
+            for x in 0..w {
+                let fx = x as f32 / (w - 1) as f32;
+                let t = (fx * 0.6 + fy * 0.4).clamp(0.0, 1.0);
+                let idx = ((y * w + x) * 4) as usize;
+                let mut r = c0[0] as f32 * (1.0 - t) + c1[0] as f32 * t;
+                let mut g = c0[1] as f32 * (1.0 - t) + c1[1] as f32 * t;
+                let mut b = c0[2] as f32 * (1.0 - t) + c1[2] as f32 * t;
+                let dx = fx - 0.5;
+                let dy = fy - 0.5;
+                let d = (dx * dx + dy * dy).sqrt();
+                let ring = (1.0 - ((d - 0.24).abs() / 0.14)).clamp(0.0, 1.0);
+                r = r * (1.0 - ring * 0.72) + accent[0] as f32 * ring * 0.72;
+                g = g * (1.0 - ring * 0.72) + accent[1] as f32 * ring * 0.72;
+                b = b * (1.0 - ring * 0.72) + accent[2] as f32 * ring * 0.72;
+                pixels[idx] = b.clamp(0.0, 255.0) as u8;
+                pixels[idx + 1] = g.clamp(0.0, 255.0) as u8;
+                pixels[idx + 2] = r.clamp(0.0, 255.0) as u8;
+                pixels[idx + 3] = 255;
+            }
+        }
+        d2d_renderer::DecodedArtworkCpu {
+            pixels,
+            width: w,
+            height: h,
+            palette: [
+                Color::rgb(c0[0], c0[1], c0[2]),
+                Color::rgb(c1[0], c1[1], c1[2]),
+                Color::rgb(accent[0], accent[1], accent[2]),
+                Color::rgb(28, 30, 38),
+            ],
+        }
+    };
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightCompactFullbleedProof"));
+    r.resize(460, 780, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.settings.ui_surface_style = UiSurfaceStyle::LiquidGlass;
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.reduce_transparency = false;
+    ui.settings.reduce_motion = false;
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    r.set_light_mode(false);
+    ui.settings.sync_theme_globals();
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.route = PageRoute::LocalMusic;
+    ui.route_trans = 1.0;
+    ui.sidebar_open_spring.snap(0.0);
+
+    let cover_urls = [
+        "local-art://cmp-0",
+        "local-art://cmp-1",
+        "local-art://cmp-2",
+        "local-art://cmp-3",
+        "local-art://cmp-4",
+    ];
+    let palettes = [
+        ([236, 72, 132], [116, 28, 128], [255, 206, 228]),
+        ([24, 178, 196], [14, 82, 128], [172, 246, 255]),
+        ([244, 158, 36], [148, 70, 16], [255, 236, 162]),
+        ([76, 132, 246], [30, 52, 138], [192, 220, 255]),
+        ([54, 192, 130], [20, 92, 64], [182, 252, 218]),
+    ];
+    for (u, (c0, c1, ac)) in cover_urls.iter().zip(palettes.iter()) {
+        let _ = r.upload_decoded_artwork((*u).to_string(), make_cover(*c0, *c1, *ac), false);
+        let _ = r.upload_decoded_artwork((*u).to_string(), make_cover(*c0, *c1, *ac), true);
+    }
+
+    let titles = [
+        "晴天", "安静", "稻香", "夜曲", "七里香",
+        "青花瓷", "搁浅", "告白气球", "简单爱", "珊瑚海",
+        "反方向的钟", "枫", "借口", "轨迹", "蒲公英的约定",
+        "花海", "一路向北", "不能说的秘密", "最长的电影", "100天",
+    ];
+    for (i, title) in titles.iter().enumerate() {
+        ui.local_songs.push(AgentTrackInput {
+            id: format!("local:cmp-{i:02}"),
+            kind: Some("local-song".to_string()),
+            name: (*title).to_string(),
+            artist_name: format!("艺人 {:02}", i + 1),
+            album_name: "紧凑全屏测试".to_string(),
+            duration_sec: 210.0 + i as f64 * 3.0,
+            artwork_url: Some(cover_urls[i % cover_urls.len()].to_string()),
+            ..Default::default()
+        });
+    }
+    ui.local_lib_rev = 1;
+    let visible = ui.current_local_visible_tracks_arc();
+    assert_eq!(visible[0].name, "安静", "compact LocalMusic must default to Pinyin alphabetical sort");
+    assert_eq!(visible.last().unwrap().name, "100天");
+
+    ui.smtc.active = true;
+    ui.smtc.status = "Playing".to_string();
+    ui.smtc.title = "安静".to_string();
+    ui.smtc.artist = "艺人 02".to_string();
+    ui.smtc.artwork_url = Some(cover_urls[1].to_string());
+
+    let err_before = r.total_d2d_end_draw_errors();
+    ui.scroll_y = 140.0;
+    ui.scroll_target_y = 140.0;
+    ui.backdrop_fp.valid = false;
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+
+    // Verify hit regions for scrolled track rows remain clipped to safe_band
+    let mut track_hits = 0usize;
+    for hr in &ui.hit_regions {
+        if matches!(
+            hr.action,
+            UiAction::PlayTrackList {
+                source: TrackListSource::LocalMusicSongs,
+                ..
+            }
+        ) {
+            track_hits += 1;
+            assert!(
+                hr.rect.y >= TOP_BAR_GUARD_H - 0.1 && hr.rect.bottom() <= 780.0 - 136.0 + 0.1,
+                "track hit region escaped safe_band: {:?}",
+                hr.rect
+            );
+        }
+    }
+    assert!(track_hits >= 5, "expected visible LocalMusic track hit regions, got {track_hits}");
+
+    // Verify pixels bleed visually behind top controls (y=6..48) and bottom dock (y=650..766)
+    let (w, h, bgra) = r.readback_backbuffer_bgra().expect("readback compact dark");
+    assert_eq!((w, h), (460, 780));
+    let bg = Theme::bg_primary();
+    let max_dist_from_bg = |x0: u32, y0: u32, x1: u32, y1: u32| -> u32 {
+        let mut best = 0u32;
+        for yy in y0..y1 {
+            for xx in x0..x1 {
+                let idx = ((yy * w + xx) * 4) as usize;
+                let dr = (bgra[idx + 2] as i32 - bg.r.round() as i32).unsigned_abs();
+                let dg = (bgra[idx + 1] as i32 - bg.g.round() as i32).unsigned_abs();
+                let db = (bgra[idx] as i32 - bg.b.round() as i32).unsigned_abs();
+                best = best.max(dr + dg + db);
+            }
+        }
+        best
+    };
+    let top_dist = max_dist_from_bg(12, 8, 96, 48);
+    let bottom_dist = max_dist_from_bg(18, 652, 84, 760);
+    assert!(
+        top_dist > 30,
+        "expected full-bleed content pixels behind top bar region, max RGB dist={top_dist}"
+    );
+    assert!(
+        bottom_dist > 30,
+        "expected full-bleed content pixels behind bottom dock region, max RGB dist={bottom_dist}"
+    );
+    if let Some(ref dir) = proof_dir {
+        r.save_backbuffer_to_png(&dir.join("compact-fullbleed-dark.png"))
+            .expect("save compact-fullbleed-dark.png");
+    }
+
+    // Light mode full-bleed capture
+    ui.settings.theme_mode = AppThemeMode::Light;
+    Theme::set_light_mode(true);
+    r.set_light_mode(true);
+    ui.settings.sync_theme_globals();
+    ui.backdrop_fp.valid = false;
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    if let Some(ref dir) = proof_dir {
+        r.save_backbuffer_to_png(&dir.join("compact-fullbleed-light.png"))
+            .expect("save compact-fullbleed-light.png");
+    }
+
+    // Verify sliding Liquid Rust tab lens animates smoothly from 资料库 (idx 3) -> 主页 (idx 0)
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    r.set_light_mode(false);
+    ui.settings.sync_theme_globals();
+    ui.backdrop_fp.valid = false;
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    let start_x = ui.compact_tab_x.value;
+    ui.execute_action(UiAction::Navigate(PageRoute::Home));
+    for _ in 0..6 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    let mid_x = ui.compact_tab_x.value;
+    let target_x = ui.compact_tab_x.target;
+    assert!(
+        mid_x < start_x - 10.0 && mid_x > target_x + 10.0,
+        "expected sliding tab lens mid-flight: start={start_x:.1}, mid={mid_x:.1}, target={target_x:.1}"
+    );
+
+    // Compact Search full-bleed capture with scrolled colorful results and settled Search lens
+    ui.route = PageRoute::Search;
+    ui.search_query = "a".to_string();
+    ui.search_filter = 0;
+    ui.search_songs = ui.local_songs.clone();
+    ui.scroll_y = 140.0;
+    ui.scroll_target_y = 140.0;
+    ui.backdrop_fp.valid = false;
+    for _ in 0..45 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(ui.search_box_rect.h > 20.0, "compact search box must render inside dock snapshot pass");
+    if let Some(ref dir) = proof_dir {
+        r.save_backbuffer_to_png(&dir.join("compact-search-dark.png"))
+            .expect("save compact-search-dark.png");
+    }
 
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);

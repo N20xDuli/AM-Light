@@ -3417,7 +3417,7 @@ impl AppUi {
             PageRoute::LocalMusic => {
                 let origin_y = clip.y + 6.0;
                 let y0 = origin_y - self.minimal_scroll_y;
-                let songs = self.filtered_local_songs_arc();
+                let songs = self.current_local_visible_tracks_arc();
                 let row_stride = 40.0f32;
                 let total = songs.len();
                 if total == 0 {

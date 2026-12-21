@@ -179,6 +179,7 @@ impl AppUi {
         };
         sync_am_pending_runtime_paths(&init_pending_sync);
         let init_volume = settings.playback_volume.clamp(0.0, 1.0);
+        let init_local_sort_mode = settings.local_music_sort_mode;
         let init_latched_uncompressed = should_disable_lyrics_cover_compression(
             settings.lyrics_cover_clarity,
             (1920, 1080),
@@ -441,7 +442,7 @@ impl AppUi {
             local_more_menu_open: false,
             local_more_btn_rect: RectF::default(),
             local_more_menu_rect: RectF::default(),
-            local_sort_mode: LocalMusicSortMode::Default,
+            local_sort_mode: init_local_sort_mode,
             local_batch: LocalBatchState::default(),
             local_anim: LocalUiAnimState::default(),
             local_cover_match_running: false,
@@ -716,6 +717,15 @@ impl AppUi {
             queue_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0),
             more_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0),
             sidebar_footer_popover_morph: crate::popover_morph::LrPopoverMorph::new(),
+            compact_tab_x: crate::popover_morph::LrAnimated::new(
+                0.0,
+                crate::popover_morph::LrSpring::new(0.38, 0.18),
+            ),
+            compact_tab_w: crate::popover_morph::LrAnimated::new(
+                0.0,
+                crate::popover_morph::LrSpring::new(0.38, 0.18),
+            ),
+            compact_tab_init: false,
             more_popover_submenu_open_spring: lyrics::Spring1D::new(0.0, 1.0, 380.0, 29.0),
             more_popover_anim_t: 0.0,
             context_menu_anim_t: 0.0,
@@ -5203,6 +5213,11 @@ impl AppUi {
         if (self.scroll_y - self.scroll_target_y).abs() > 0.25 || self.scroll_vel_y.abs() > 1.5 {
             return true;
         }
+        if self.compact_tab_init
+            && (!self.compact_tab_x.is_at_rest() || !self.compact_tab_w.is_at_rest())
+        {
+            return true;
+        }
         if (self.sidebar_scroll_y - self.sidebar_scroll_target_y).abs() > 0.25
             || self.sidebar_scroll_vel_y.abs() > 1.5
             || (self.local_master_scroll_y - self.local_master_scroll_target_y).abs() > 0.25
@@ -5479,6 +5494,11 @@ impl AppUi {
             return true;
         }
         if (self.scroll_y - self.scroll_target_y).abs() > 0.25 || self.scroll_vel_y.abs() > 1.5 {
+            return true;
+        }
+        if self.compact_tab_init
+            && (!self.compact_tab_x.is_at_rest() || !self.compact_tab_w.is_at_rest())
+        {
             return true;
         }
         if (self.sidebar_scroll_y - self.sidebar_scroll_target_y).abs() > 0.25
