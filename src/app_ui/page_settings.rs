@@ -1888,7 +1888,7 @@ impl AppUi {
                 );
                 Self::draw_ipad_divider(r, cx, cw, cy + 54.0);
 
-                // Row 2: Storefront 8-segment control
+                // Row 2: Storefront 9-segment control (includes TR)
                 r.draw_text(
                     "内容地区",
                     RectF::new(cx + 18.0, cy + 54.0, 108.0, 52.0),
@@ -1899,7 +1899,7 @@ impl AppUi {
                     true,
                     false,
                 );
-                let regions: [(&str, &str); 8] = [
+                let regions: [(&str, &str); 9] = [
                     ("cn", "CN"),
                     ("hk", "HK"),
                     ("tw", "TW"),
@@ -1908,8 +1908,9 @@ impl AppUi {
                     ("us", "US"),
                     ("gb", "GB"),
                     ("sg", "SG"),
+                    ("tr", "TR"),
                 ];
-                let reg_items: [(&str, bool, UiAction); 8] = std::array::from_fn(|i| {
+                let reg_items: [(&str, bool, UiAction); 9] = std::array::from_fn(|i| {
                     let (code, lbl) = regions[i];
                     (
                         lbl,
@@ -1917,12 +1918,12 @@ impl AppUi {
                         UiAction::SetStorefront(code.to_string()),
                     )
                 });
-                let reg_w = (cw - 144.0).min(384.0).max(260.0);
+                let reg_w = (cw - 144.0).min(420.0).max(288.0);
                 self.draw_ipad_segmented(
                     r,
                     RectF::new(cx + cw - 18.0 - reg_w, cy + 64.0, reg_w, 32.0),
                     reg_items,
-                    11.4,
+                    11.2,
                     true,
                 );
                 Self::draw_ipad_divider(r, cx, cw, cy + 106.0);
@@ -5417,6 +5418,7 @@ impl AppUi {
         let mon_hz = self.current_monitor_hz.clamp(30, 500);
         let lyr_custom_open = self.settings.lyrics_fps_cap == FpsCap::Custom;
         let lyr_extra = if lyr_custom_open { 40.0f32 } else { 0.0f32 };
+        let sec6_base_y = y;
 
         // --------------------------------------------------------------------
         // Section 6: 歌词与桌面歌词 — subdivided into 5 independently-culled cards:
@@ -5747,6 +5749,15 @@ impl AppUi {
 
         // Card 6B: 桌面悬浮歌词 (基础开关、位置、字号与切换动画)
         {
+            if self.settings_scroll_to_desktop_lyrics {
+                self.settings_scroll_to_desktop_lyrics = false;
+                let dl_rel_y = (y - sec6_base_y - 10.0).max(0.0);
+                self.scroll_target_y = dl_rel_y;
+                if self.settings.reduce_motion {
+                    self.scroll_y = dl_rel_y;
+                    self.scroll_vel_y = 0.0;
+                }
+            }
             let card2_h = 54.0 * 3.0 + 48.0 * 2.0 + 56.0;
             let sec2_h = 27.0 + card2_h + 14.0;
             if y + sec2_h >= -60.0 && y <= view_h + 60.0 {

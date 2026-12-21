@@ -2638,6 +2638,28 @@ impl AppUi {
             DesktopLyricsCommand::Lock => {
                 self.execute_action(UiAction::SetDesktopLyricsLocked(true));
             }
+            DesktopLyricsCommand::Unlock => {
+                self.execute_action(UiAction::SetDesktopLyricsLocked(false));
+            }
+            DesktopLyricsCommand::OpenSettings => {
+                if self.wake_hwnd != 0 {
+                    Self::post_win_msg(self.wake_hwnd, WM_APP_TRAY_RESTORE_WINDOW);
+                }
+                self.settings_scroll_to_desktop_lyrics = true;
+                self.settings_nav.set_disclosure_open(
+                    settings_nav::SettingsDisclosureSection::DesktopLyricsStyle,
+                    true,
+                );
+                if !self.request_settings_window(Some(settings_nav::SettingsSectionId::Lyrics)) {
+                    self.navigate_to(PageRoute::Settings);
+                    self.settings_nav
+                        .open_subpage_instant(settings_nav::SettingsSectionId::Lyrics);
+                    self.scroll_y = 0.0;
+                    self.scroll_target_y = 0.0;
+                    self.scroll_vel_y = 0.0;
+                    self.backdrop_fp.valid = false;
+                }
+            }
             DesktopLyricsCommand::Close => {
                 if self.settings.desktop_lyrics_enabled {
                     self.execute_action(UiAction::ToggleDesktopLyrics);

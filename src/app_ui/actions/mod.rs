@@ -611,19 +611,37 @@ impl AppUi {
                 self.update_viz_subscription();
             }
             UiAction::ToggleSidebarFooterPopover => {
-                self.show_sidebar_footer_popover = !self.show_sidebar_footer_popover;
-                if self.show_sidebar_footer_popover {
-                    self.show_queue_popover = false;
-                    self.show_more_popover = false;
-                    self.more_popover_artist_submenu_open = false;
-                    self.show_output_device_popover = false;
-                    self.context_menu = None;
-                    self.local_more_menu_open = false;
+                let is_dbl_click = self.show_sidebar_footer_popover
+                    && self
+                        .last_sidebar_footer_click_at
+                        .is_some_and(|t| t.elapsed() <= std::time::Duration::from_millis(380));
+                if is_dbl_click {
+                    self.last_sidebar_footer_click_at = None;
+                    self.show_sidebar_footer_popover = false;
+                    self.sidebar_footer_popover_morph = crate::popover_morph::LrPopoverMorph::new();
+                    self.execute_action(UiAction::Navigate(PageRoute::Settings));
+                } else {
+                    self.show_sidebar_footer_popover = !self.show_sidebar_footer_popover;
+                    self.last_sidebar_footer_click_at = if self.show_sidebar_footer_popover {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
+                    if self.show_sidebar_footer_popover {
+                        self.show_queue_popover = false;
+                        self.show_more_popover = false;
+                        self.more_popover_artist_submenu_open = false;
+                        self.show_output_device_popover = false;
+                        self.context_menu = None;
+                        self.local_more_menu_open = false;
+                    }
                 }
             }
             UiAction::CloseSidebarFooterPopover => {
                 self.show_sidebar_footer_popover = false;
+                self.last_sidebar_footer_click_at = None;
             }
+            UiAction::CompactTabPress { .. } => {}
             UiAction::ToggleQueuePopover => {
                 self.show_queue_popover = !self.show_queue_popover;
                 self.show_more_popover = false;

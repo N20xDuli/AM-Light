@@ -3674,9 +3674,9 @@ impl D2DRenderer {
         }
     }
 
-    /// Draws the split concentric Light/Dark contrast disc icon for the sidebar footer theme
-    /// toggle: solid outer half with inverted inner half on one side, outlined outer ring with
-    /// solid inner half on the opposite side (mirrors cleanly between Light and Dark modes).
+    /// Draws the split concentric Light/Dark contrast disc icon with true transparent cutouts:
+    /// solid outer half with transparent inner cutout on one side, outlined outer ring with
+    /// transparent gap and solid inner dot on the opposite side (mirrors cleanly between Light and Dark).
     pub fn draw_theme_contrast_disc(&self, cx: f32, cy: f32, radius: f32, light_mode: bool) {
         let r = radius.max(5.0);
         let r_in = r * 0.42;
@@ -3685,11 +3685,6 @@ impl D2DRenderer {
             Color::rgb(18, 20, 24)
         } else {
             Color::rgb(245, 246, 250)
-        };
-        let bg = if light_mode {
-            Color::rgb(255, 255, 255)
-        } else {
-            Color::rgb(18, 20, 24)
         };
 
         let left_clip = RectF::new(cx - r - 2.0, cy - r - 2.0, r + 2.0, (r + 2.0) * 2.0);
@@ -3700,15 +3695,13 @@ impl D2DRenderer {
             (right_clip, left_clip)
         };
 
-        // Filled half: solid outer semicircle + inverted inner semicircle
+        // Filled half: annular stroke covering [r_in, r], leaving < r_in transparent.
         self.push_clip(solid_clip);
-        self.fill_circle(cx, cy, r, fg);
-        self.fill_circle(cx, cy, r_in, bg);
+        self.stroke_circle(cx, cy, (r + r_in) * 0.5, fg, (r - r_in).max(1.0));
         self.pop_clip();
 
-        // Outlined half: subtle contrast backing + outer ring + solid inner semicircle
+        // Outlined half: outer ring + solid inner dot, leaving the ring gap transparent.
         self.push_clip(ring_clip);
-        self.fill_circle(cx, cy, r - ring_sw * 0.35, bg);
         self.stroke_circle(cx, cy, (r - ring_sw * 0.5).max(1.0), fg, ring_sw);
         self.fill_circle(cx, cy, r_in, fg);
         self.pop_clip();

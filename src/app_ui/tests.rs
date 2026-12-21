@@ -11951,6 +11951,15 @@ fn desktop_lyrics_actions_commands_and_bridge_sync() {
 
     ui.handle_desktop_lyrics_command(DesktopLyricsCommand::Lock, 0);
     assert!(ui.settings.desktop_lyrics_locked);
+    ui.handle_desktop_lyrics_command(DesktopLyricsCommand::Unlock, 0);
+    assert!(!ui.settings.desktop_lyrics_locked);
+    ui.handle_desktop_lyrics_command(DesktopLyricsCommand::OpenSettings, 0);
+    assert!(ui.show_settings_overlay || ui.route == PageRoute::Settings);
+    assert_eq!(
+        ui.settings_nav.active_subpage(),
+        Some(settings_nav::SettingsSectionId::Lyrics)
+    );
+    ui.close_settings_overlay();
     ui.execute_action(UiAction::SetDesktopLyricsLocked(false));
     assert!(!ui.settings.desktop_lyrics_locked);
 
@@ -21736,27 +21745,32 @@ fn sidebar_footer_popover_d2d_visual_proof() {
         foot_hit.x < 32.0 && foot_hit.y > 700.0,
         "footer hit rect must sit in bottom-left sidebar, got {foot_hit:?}"
     );
-    let settings_btn = ui
+    let theme_btn = ui
         .hit_regions
         .iter()
-        .find(|hr| matches!(hr.action, UiAction::Navigate(PageRoute::Settings)) && hr.rect.y > 700.0)
-        .expect("bottom-left sidebar footer must expose direct circular Settings gear button")
+        .find(|hr| matches!(hr.action, UiAction::SetThemeMode(AppThemeMode::Light)) && hr.rect.y > 700.0)
+        .expect("bottom-left sidebar footer must expose circular Light/Dark theme toggle button")
         .rect;
     assert!(
-        settings_btn.x >= foot_hit.right() && (settings_btn.w - settings_btn.h).abs() < 1.0,
-        "direct Settings gear button must sit cleanly to the right of footer pill: foot={foot_hit:?}, gear={settings_btn:?}"
+        theme_btn.x >= foot_hit.right() && (theme_btn.w - theme_btn.h).abs() < 1.0,
+        "theme button must sit cleanly to the right of footer pill: foot={foot_hit:?}, theme={theme_btn:?}"
     );
-    ui.on_mouse_down(settings_btn.center_x(), settings_btn.center_y());
-    ui.on_mouse_up(settings_btn.center_x(), settings_btn.center_y());
-    assert!(
-        ui.show_settings_overlay && !ui.show_sidebar_footer_popover,
-        "clicking footer gear button must open Settings directly without opening popover"
-    );
-    ui.close_settings_overlay();
-    ui.settings_overlay_open_t = 0.0;
-    for _ in 0..2 {
+    // Click footer theme toggle -> switches to Light with smooth crossfade transition
+    ui.on_mouse_down(theme_btn.center_x(), theme_btn.center_y());
+    ui.on_mouse_up(theme_btn.center_x(), theme_btn.center_y());
+    assert!(Theme::is_light());
+    assert!(ui.theme_crossfade_pending_capture || ui.theme_crossfade_t > 0.5);
+    assert!(!ui.show_sidebar_footer_popover);
+    for _ in 0..24 {
         ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
     }
+    assert!(ui.theme_crossfade_t <= 0.004, "theme crossfade must settle cleanly");
+    // Toggle back to Dark so popover dark capture runs cleanly
+    ui.execute_action(UiAction::SetThemeMode(AppThemeMode::Dark));
+    for _ in 0..24 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(!Theme::is_light());
 
     // Click footer button -> opens Liquid Rust morph popover instead of Settings
     ui.on_mouse_down(foot_hit.center_x(), foot_hit.center_y());
@@ -21814,26 +21828,22 @@ fn sidebar_footer_popover_d2d_visual_proof() {
             "popover must expose platform switch for {be:?}"
         );
     }
-    let theme_hits_in_pop: Vec<_> = ui
-        .hit_regions
-        .iter()
-        .filter(|hr| matches!(hr.action, UiAction::SetThemeMode(_)))
-        .collect();
-    assert_eq!(
-        theme_hits_in_pop.len(),
-        1,
-        "popover must expose a single circular Light/Dark contrast-disc toggle"
-    );
-    assert!(matches!(
-        theme_hits_in_pop[0].action,
-        UiAction::SetThemeMode(AppThemeMode::Light)
-    ));
     assert!(
         !ui.hit_regions.iter().any(|hr| matches!(
             hr.action,
-            UiAction::Navigate(PageRoute::Settings)
+            UiAction::SetThemeMode(_)
         ) && pop.contains(hr.rect.center_x(), hr.rect.center_y())),
-        "popover must NOT duplicate the footer gear Settings entry inside the popover"
+        "popover must NOT contain theme toggle (moved to bottom-left footer circle)"
+    );
+    let pop_settings_btn = ui
+        .hit_regions
+        .iter()
+        .find(|hr| matches!(hr.action, UiAction::Navigate(PageRoute::Settings)) && pop.contains(hr.rect.center_x(), hr.rect.center_y()))
+        .expect("popover must expose full-width long-capsule Open Settings button")
+        .rect;
+    assert!(
+        pop_settings_btn.w >= pop.w - 30.0 && pop_settings_btn.h >= 44.0,
+        "Open Settings capsule inside popover must be full-width and tall enough for subtitle: {pop_settings_btn:?}"
     );
 
     if let Some(ref dir) = proof_dir {
@@ -21841,14 +21851,12 @@ fn sidebar_footer_popover_d2d_visual_proof() {
             .expect("save dark popover screenshot");
     }
 
-    // Switch theme Light via circular contrast disc -> keeps popover open for live preview
-    let disc_rect = theme_hits_in_pop[0].rect;
-    ui.on_mouse_down(disc_rect.center_x(), disc_rect.center_y());
-    ui.on_mouse_up(disc_rect.center_x(), disc_rect.center_y());
+    // Switch theme Light via SetThemeMode while popover is open -> keeps popover open for live preview
+    ui.execute_action(UiAction::SetThemeMode(AppThemeMode::Light));
     assert!(Theme::is_light());
     assert!(ui.show_sidebar_footer_popover);
     ui.backdrop_fp.valid = false;
-    for _ in 0..3 {
+    for _ in 0..24 {
         ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
     }
     if let Some(ref dir) = proof_dir {
@@ -21874,10 +21882,10 @@ fn sidebar_footer_popover_d2d_visual_proof() {
     assert!(ui.handle_escape_key());
     assert!(!ui.show_sidebar_footer_popover);
 
-    // Reopen and click footer Settings gear -> closes popover and opens Settings overlay
+    // Double-click bottom-left platform pill opens Settings directly
     ui.execute_action(UiAction::ToggleSidebarFooterPopover);
     assert!(ui.show_sidebar_footer_popover);
-    ui.execute_action(UiAction::Navigate(PageRoute::Settings));
+    ui.execute_action(UiAction::ToggleSidebarFooterPopover);
     assert!(!ui.show_sidebar_footer_popover);
     assert!(ui.show_settings_overlay);
 
@@ -22118,9 +22126,111 @@ fn compact_narrow_fullbleed_and_liquid_rust_tabbar_proof() {
             .expect("save compact-search-dark.png");
     }
 
+    // Verify press-and-drag across compact bottom tabs lifts crystal dispersion lens and navigates
+    ui.route = PageRoute::LocalMusic;
+    ui.scroll_y = 140.0;
+    ui.scroll_target_y = 140.0;
+    ui.backdrop_fp.valid = false;
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    let tab3 = ui
+        .hit_regions
+        .iter()
+        .find(|hr| matches!(hr.action, UiAction::CompactTabPress { tab_idx: 3, .. }))
+        .expect("compact tab 3 hit region must exist")
+        .rect;
+    let tab1 = ui
+        .hit_regions
+        .iter()
+        .find(|hr| matches!(hr.action, UiAction::CompactTabPress { tab_idx: 1, .. }))
+        .expect("compact tab 1 hit region must exist")
+        .rect;
+    ui.on_mouse_down(tab3.center_x(), tab3.center_y());
+    ui.on_mouse_move(tab1.center_x() + 18.0, tab1.center_y());
+    assert!(ui.compact_tab_drag_active, "dragging >4px must activate drag scrub mode");
+    for _ in 0..16 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(
+        ui.compact_tab_drag_lift.value > 0.5,
+        "drag lift spring must elevate lens, got {:.2}",
+        ui.compact_tab_drag_lift.value
+    );
+    if let Some(ref dir) = proof_dir {
+        r.save_backbuffer_to_png(&dir.join("compact-tab-drag-dark.png"))
+            .expect("save compact-tab-drag-dark.png");
+    }
+    ui.settings.theme_mode = AppThemeMode::Light;
+    Theme::set_light_mode(true);
+    r.set_light_mode(true);
+    ui.settings.sync_theme_globals();
+    ui.backdrop_fp.valid = false;
+    for _ in 0..24 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    if let Some(ref dir) = proof_dir {
+        r.save_backbuffer_to_png(&dir.join("compact-tab-drag-light.png"))
+            .expect("save compact-tab-drag-light.png");
+    }
+    ui.on_mouse_up(tab1.center_x(), tab1.center_y());
+    assert!(!ui.compact_tab_drag_active);
+    assert_eq!(ui.route, PageRoute::Browse, "releasing drag over tab 1 must navigate to Browse");
+
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn dispersion_default_zero_migration_and_turkey_storefront_support() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("disp-tr");
+    assert_eq!(AppSettings::default().liquid_glass_dispersion, 0.0);
+    assert!(AppSettings::default().liquid_glass_dispersion_zero_migrated);
+
+    // One-time forced migration resets legacy non-zero dispersion to 0.0
+    let legacy_path = _sandbox.root().join("legacy_settings.json");
+    std::fs::write(&legacy_path, r#"{"liquid_glass_dispersion": 1.25}"#).unwrap();
+    let migrated =
+        AppSettings::load_from_paths(&[legacy_path.clone()]).expect("load legacy settings");
+    assert_eq!(migrated.liquid_glass_dispersion, 0.0);
+    assert!(migrated.liquid_glass_dispersion_zero_migrated);
+
+    // Subsequent explicit user override is preserved once migration flag is true
+    let custom_path = _sandbox.root().join("custom_settings.json");
+    std::fs::write(
+        &custom_path,
+        r#"{"liquid_glass_dispersion": 0.8, "liquid_glass_dispersion_zero_migrated": true}"#,
+    )
+    .unwrap();
+    let kept = AppSettings::load_from_paths(&[custom_path]).expect("load migrated settings");
+    assert!((kept.liquid_glass_dispersion - 0.8).abs() < 1e-4);
+
+    // Turkey storefront mapping & Settings UI hit region
+    assert_eq!(
+        crate::am_api::apple_storefront_id_to_code("143480").as_deref(),
+        Some("tr")
+    );
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(windows::core::w!("AMLightTRStorefrontProof"));
+    r.resize(1280, 820, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.route = PageRoute::Settings;
+    ui.route_trans = 1.0;
+    ui.settings_nav.open_subpage_instant(settings_nav::SettingsSectionId::Sources);
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|hr| matches!(&hr.action, UiAction::SetStorefront(c) if c == "tr")),
+        "Settings Apple Music storefront control must expose TR segment"
+    );
+    ui.execute_action(UiAction::SetStorefront("tr".to_string()));
+    assert_eq!(ui.settings.storefront, "tr");
     drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
 }

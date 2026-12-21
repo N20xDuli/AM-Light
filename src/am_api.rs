@@ -4004,6 +4004,7 @@ pub fn apple_storefront_id_to_code(raw: &str) -> Option<String> {
         "143474" => "ph",
         "143476" => "id",
         "143471" => "vn",
+        "143480" => "tr",
         "143503" => "br",
         "143468" => "mx",
         _ => return None,

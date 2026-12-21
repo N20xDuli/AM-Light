@@ -1594,51 +1594,43 @@ impl AppUi {
             action: UiAction::ToggleSidebarFooterPopover,
         });
 
-        let settings_hov = settings_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let settings_hov_t =
-            self.eval_hover_alpha(fnv1a_hover_key("bili_sb_foot", "direct_settings"), settings_hov);
-        let settings_r = settings_sz * 0.5;
+        let _ = is_settings_open;
+        let theme_hov = settings_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let theme_hov_t =
+            self.eval_hover_alpha(fnv1a_hover_key("bili_sb_foot", "theme_toggle"), theme_hov);
+        let theme_r = settings_sz * 0.5;
+        let next_mode = if is_light {
+            AppThemeMode::Dark
+        } else {
+            AppThemeMode::Light
+        };
         if self.settings.sidebar_buttons_recessed {
             r.draw_recessed_well(
                 settings_btn,
-                settings_r,
-                settings_hov,
-                self.mouse_down && settings_hov,
-                is_settings_open.then_some(BILI_PINK),
+                theme_r,
+                theme_hov,
+                self.mouse_down && theme_hov,
+                None,
                 !self.glass_off(),
                 self.glass_off(),
             );
-        } else if is_settings_open {
-            r.fill_rounded_rect(
-                settings_btn,
-                settings_r,
-                BILI_PINK.with_alpha(if is_light { 0.13 } else { 0.19 }),
-            );
         } else {
             let bg = if is_light {
-                Color::rgba(15, 23, 42, 0.045 + 0.045 * settings_hov_t)
+                Color::rgba(15, 23, 42, 0.045 + 0.055 * theme_hov_t)
             } else {
-                Color::rgba(255, 255, 255, 0.06 + 0.06 * settings_hov_t)
+                Color::rgba(255, 255, 255, 0.06 + 0.07 * theme_hov_t)
             };
-            r.fill_rounded_rect(settings_btn, settings_r, bg);
+            r.fill_rounded_rect(settings_btn, theme_r, bg);
         }
-        r.draw_icon(
-            SfIcon::Gear,
-            RectF::new(
-                settings_btn.center_x() - 9.0,
-                settings_btn.center_y() - 9.0,
-                18.0,
-                18.0,
-            ),
-            if is_settings_open {
-                BILI_PINK
-            } else {
-                bili_text_primary(is_light).with_alpha(0.82 + 0.18 * settings_hov_t)
-            },
+        r.draw_theme_contrast_disc(
+            settings_btn.center_x(),
+            settings_btn.center_y(),
+            9.0,
+            is_light,
         );
         self.hit_regions.push(HitRegion {
             rect: settings_btn,
-            action: UiAction::Navigate(PageRoute::Settings),
+            action: UiAction::SetThemeMode(next_mode),
         });
     }
 

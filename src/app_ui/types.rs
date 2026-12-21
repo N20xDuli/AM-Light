@@ -1215,6 +1215,13 @@ pub enum ActiveDrag {
         grab_offset_y: f32,
     },
     AlphaIndexScrub(RectF),
+    CompactTabBar {
+        track: RectF,
+        press_x: f32,
+        press_at: std::time::Instant,
+        initial_tab_idx: usize,
+        dragged: bool,
+    },
     SearchTextSelect,
 }
 
@@ -1880,6 +1887,10 @@ pub enum UiAction {
     CloseNarrowSidebarOverlay,
     ToggleSidebarFooterPopover,
     CloseSidebarFooterPopover,
+    CompactTabPress {
+        track: RectF,
+        tab_idx: usize,
+    },
     // Context menus (`•••`), Artist/Album quick nav, Play Next, Add to Playlist, Cross-Platform Transfer
     OpenTrackContextMenu {
         track: AgentTrackInput,

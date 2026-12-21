@@ -617,6 +617,29 @@ impl AppUi {
                 .collapse_into(sb_pop_anchor, sb_pop_anchor_r, rm);
         }
         let _ = self.sidebar_footer_popover_morph.step(dt);
+        if let Some(ActiveDrag::CompactTabBar { press_at, .. }) = self.active_drag {
+            if !self.compact_tab_drag_active
+                && press_at.elapsed() >= std::time::Duration::from_millis(120)
+            {
+                self.compact_tab_drag_active = true;
+            }
+        }
+        let drag_lift_target = if self.compact_tab_drag_active {
+            1.0
+        } else {
+            0.0
+        };
+        if rm {
+            self.compact_tab_drag_lift.snap(drag_lift_target);
+        } else {
+            if (self.compact_tab_drag_lift.target - drag_lift_target).abs() > 0.01 {
+                self.compact_tab_drag_lift.animate_to(
+                    drag_lift_target,
+                    crate::popover_morph::LrSpring::new(0.28, 0.22),
+                );
+            }
+            let _ = self.compact_tab_drag_lift.step(dt);
+        }
         if self.compact_tab_init {
             if rm {
                 self.compact_tab_x.snap(self.compact_tab_x.target);
@@ -624,6 +647,22 @@ impl AppUi {
             } else {
                 let _ = self.compact_tab_x.step(dt);
                 let _ = self.compact_tab_w.step(dt);
+            }
+        }
+        if self.theme_crossfade_pending_capture {
+            if !r.capture_theme_crossfade_snapshot() {
+                self.theme_crossfade_t = 0.0;
+            }
+            self.theme_crossfade_pending_capture = false;
+        } else if self.theme_crossfade_t > 0.0 {
+            self.theme_crossfade_t = if rm {
+                0.0
+            } else {
+                (self.theme_crossfade_t - dt / 0.30).max(0.0)
+            };
+            if self.theme_crossfade_t <= 0.004 {
+                self.theme_crossfade_t = 0.0;
+                r.clear_theme_crossfade_snapshot();
             }
         }
         let _ = Self::step_overlay_spring(
@@ -1625,6 +1664,11 @@ impl AppUi {
             }
             self.decay_unvisited_hover_alphas(dt);
             self.has_active_glass_motion = r.has_active_glass_motion();
+            if self.theme_crossfade_t > 0.004 {
+                let t = self.theme_crossfade_t.clamp(0.0, 1.0);
+                let ease = t * t * (3.0 - 2.0 * t);
+                r.draw_theme_crossfade_overlay(ease);
+            }
             self.sync_window_transition_to_renderer(r);
             let sync_int = if live_resize_no_vsync {
                 0
@@ -1875,7 +1919,7 @@ impl AppUi {
         } else {
             Theme::bg_primary()
         };
-        let dirty_plan = if was_settled_home_candidate {
+        let dirty_plan = if was_settled_home_candidate && self.theme_crossfade_t <= 0.004 {
             DirtyFramePlan {
                 dirty_rects_dip: dirty_rects,
                 force_full: false,
@@ -2682,6 +2726,11 @@ impl AppUi {
         self.maybe_dispatch_hover_detail_prefetch();
         self.maybe_flush_viewport_local_covers();
 
+        if self.theme_crossfade_t > 0.004 {
+            let t = self.theme_crossfade_t.clamp(0.0, 1.0);
+            let ease = t * t * (3.0 - 2.0 * t);
+            r.draw_theme_crossfade_overlay(ease);
+        }
         // Never combine Present(1..=4, 0) VBlank block with explicit hr_timer wait!
         self.has_active_glass_motion = r.has_active_glass_motion();
         self.sync_window_transition_to_renderer(r);

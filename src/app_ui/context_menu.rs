@@ -1274,7 +1274,12 @@ impl AppUi {
         let chip_h = 30.0f32;
         let rows = total.div_ceil(2);
         let grid_h = (rows as f32) * chip_h + (rows.saturating_sub(1) as f32) * chip_gap;
-        let pop_h = 14.0 + 18.0 + 8.0 + grid_h + 14.0 + 36.0 + 10.0;
+        let diag_h = if self.playback_mismatch_unread_count > 0 {
+            40.0f32
+        } else {
+            0.0f32
+        };
+        let pop_h = 14.0 + 18.0 + 8.0 + grid_h + 14.0 + diag_h + 46.0 + 10.0;
         let anchor = if self.sidebar_footer_popover_anchor.w > 4.0
             && self.sidebar_footer_popover_anchor.h > 4.0
         {
@@ -1520,15 +1525,9 @@ impl AppUi {
         );
         iy += 14.0;
 
-        // 2. Compact bottom action row: optional diagnostics pill on left + circular theme toggle on right
-        let theme_btn = RectF::new(pop.right() - pad_x - 34.0, iy + 1.0, 34.0, 34.0);
+        // 2. Optional playback diagnostics pill + full-width long-capsule Open Settings button
         if has_playback_err {
-            let dr = RectF::new(
-                pop.x + pad_x,
-                iy + 1.0,
-                (theme_btn.x - (pop.x + pad_x) - 8.0).max(120.0),
-                34.0,
-            );
+            let dr = RectF::new(pop.x + pad_x, iy, inner_w, 34.0);
             let dhov = !is_closing && dr.contains(self.mouse_pos.0, self.mouse_pos.1);
             let dhov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop_act", "diag"), dhov);
             let err_fg = if is_light {
@@ -1538,7 +1537,7 @@ impl AppUi {
             };
             r.fill_rounded_rect(
                 dr,
-                10.0,
+                17.0,
                 err_fg.with_alpha(if is_light {
                     0.10 + 0.06 * dhov_t
                 } else {
@@ -1547,7 +1546,7 @@ impl AppUi {
             );
             r.draw_text(
                 "播放错误诊断",
-                RectF::new(dr.x + 12.0, dr.y, dr.w - 48.0, dr.h),
+                RectF::new(dr.x + 14.0, dr.y, dr.w - 52.0, dr.h),
                 12.2,
                 600,
                 err_fg,
@@ -1555,7 +1554,7 @@ impl AppUi {
                 true,
                 false,
             );
-            let badge_r = RectF::new(dr.right() - 32.0, dr.center_y() - 9.0, 24.0, 18.0);
+            let badge_r = RectF::new(dr.right() - 34.0, dr.center_y() - 9.0, 24.0, 18.0);
             r.fill_rounded_rect(badge_r, 9.0, err_fg.with_alpha(0.20));
             r.draw_text(
                 &self.playback_mismatch_unread_count.to_string(),
@@ -1571,34 +1570,60 @@ impl AppUi {
                 rect: dr,
                 action: UiAction::OpenSettingsToDiagnostics,
             });
+            iy += 40.0;
         }
 
-        let thov = !is_closing && theme_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let thov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop_theme", "disc"), thov);
-        let next_mode = if is_light {
-            AppThemeMode::Dark
-        } else {
-            AppThemeMode::Light
-        };
+        let set_r = RectF::new(pop.x + pad_x, iy, inner_w, 46.0);
+        let shov = !is_closing && set_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let shov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop_act", "settings_capsule"), shov);
         r.fill_rounded_rect(
-            theme_btn,
-            17.0,
-            Theme::control_fill().lerp(Theme::control_fill_hover(), thov_t),
+            set_r,
+            23.0,
+            Theme::control_fill().lerp(Theme::control_fill_hover(), shov_t),
         );
         r.stroke_rounded_rect_inset(
-            theme_btn,
-            17.0,
+            set_r,
+            23.0,
             Theme::ink(if is_light {
-                0.08 + 0.08 * thov_t
+                0.06 + 0.08 * shov_t
             } else {
-                0.10 + 0.10 * thov_t
+                0.08 + 0.10 * shov_t
             }),
             0.75,
         );
-        r.draw_theme_contrast_disc(theme_btn.center_x(), theme_btn.center_y(), 8.5, is_light);
+        r.draw_icon(
+            SfIcon::Gear,
+            RectF::new(set_r.x + 15.0, set_r.center_y() - 8.0, 16.0, 16.0),
+            Theme::text_primary().with_alpha(0.90),
+        );
+        r.draw_text(
+            "打开设置",
+            RectF::new(set_r.x + 40.0, set_r.y + 6.0, set_r.w - 64.0, 19.0),
+            13.0,
+            600,
+            Theme::text_primary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.draw_text(
+            "双击左下角入口也可打开",
+            RectF::new(set_r.x + 40.0, set_r.y + 24.0, set_r.w - 64.0, 15.0),
+            10.5,
+            400,
+            Theme::text_secondary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.draw_icon(
+            SfIcon::ChevronRight,
+            RectF::new(set_r.right() - 22.0, set_r.center_y() - 6.0, 12.0, 12.0),
+            Theme::text_secondary(),
+        );
         self.hit_regions.push(HitRegion {
-            rect: theme_btn,
-            action: UiAction::SetThemeMode(next_mode),
+            rect: set_r,
+            action: UiAction::Navigate(PageRoute::Settings),
         });
 
         Self::end_popover_morph_content(r, morph_guard);

@@ -1196,6 +1196,8 @@ impl D2DRenderer {
                 needs_dcomp_commit: false,
                 swap_buffer_count,
                 target_bitmap: None,
+                theme_crossfade_bmp: None,
+                has_presented_frame: false,
                 dwrite,
                 custom_font_collection,
                 system_font_fallback,
@@ -2432,6 +2434,7 @@ impl D2DRenderer {
         self.unbind_glass_effect_inputs();
         self.invalidate_dirty_history_full();
         self.in_lyrics_transition_sheet = false;
+        self.theme_crossfade_bmp = None;
         self.backbuffer_rotated_after_present.set(false);
         unsafe {
             self.dc.SetTarget(None);
@@ -3170,6 +3173,7 @@ impl D2DRenderer {
             };
             if hr_end.is_ok() && hr_pres.as_ref().is_some_and(|h| h.is_ok()) {
                 self.backbuffer_rotated_after_present.set(true);
+                self.has_presented_frame = true;
             }
             if self.needs_dcomp_commit {
                 self.needs_dcomp_commit = false;
@@ -3188,6 +3192,122 @@ impl D2DRenderer {
                 let _ = self.recreate_backbuffer_target();
             }
         }
+    }
+
+    /// Captures the last presented swapchain buffer on the GPU into `theme_crossfade_bmp`
+    /// so Light/Dark theme toggles can crossfade smoothly without stalling on CPU readback.
+    pub fn capture_theme_crossfade_snapshot(&mut self) -> bool {
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Resource, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_DEFAULT,
+        };
+        if !self.has_presented_frame {
+            self.theme_crossfade_bmp = None;
+            return false;
+        }
+        unsafe {
+            let buf_idx =
+                if self.backbuffer_rotated_after_present.get() && self.swap_buffer_count > 1 {
+                    self.swap_buffer_count - 1
+                } else {
+                    0
+                };
+            let Ok(backbuf) = self.swap_chain.GetBuffer::<ID3D11Texture2D>(buf_idx) else {
+                return false;
+            };
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            backbuf.GetDesc(&mut desc);
+            if desc.Width == 0 || desc.Height == 0 {
+                return false;
+            }
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+
+            let Ok(d3d_dev) = self.dxgi_device.cast::<ID3D11Device>() else {
+                return false;
+            };
+            let Ok(d3d_ctx) = d3d_dev.GetImmediateContext() else {
+                return false;
+            };
+            let mut copy_opt: Option<ID3D11Texture2D> = None;
+            if d3d_dev
+                .CreateTexture2D(&desc, None, Some(&mut copy_opt))
+                .is_err()
+            {
+                return false;
+            }
+            let Some(copy_tex) = copy_opt else {
+                return false;
+            };
+            let (Ok(dst_res), Ok(src_res)) = (
+                copy_tex.cast::<ID3D11Resource>(),
+                backbuf.cast::<ID3D11Resource>(),
+            ) else {
+                return false;
+            };
+            d3d_ctx.CopyResource(&dst_res, &src_res);
+            let Ok(surface) = copy_tex.cast::<IDXGISurface>() else {
+                return false;
+            };
+            let dpi = 96.0 * self.dpi_scale;
+            let alpha_mode = if self.premultiplied_swapchain {
+                D2D1_ALPHA_MODE_PREMULTIPLIED
+            } else {
+                D2D1_ALPHA_MODE_IGNORE
+            };
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: alpha_mode,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let Ok(bmp) = self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) else {
+                return false;
+            };
+            self.theme_crossfade_bmp = Some(bmp);
+            true
+        }
+    }
+
+    pub fn draw_theme_crossfade_overlay(&mut self, alpha: f32) {
+        let a = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if a <= 0.002 {
+            return;
+        }
+        let Some(ref bmp) = self.theme_crossfade_bmp else {
+            return;
+        };
+        let dst = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: self.logical_width(),
+            bottom: self.logical_height(),
+        };
+        unsafe {
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.DrawBitmap(
+                bmp,
+                Some(&dst),
+                a,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+        }
+    }
+
+    pub fn clear_theme_crossfade_snapshot(&mut self) {
+        self.theme_crossfade_bmp = None;
     }
 
     /// Reads back the finished DXGI swapchain backbuffer via a D3D11 staging texture into an

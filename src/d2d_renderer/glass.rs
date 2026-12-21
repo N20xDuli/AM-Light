@@ -476,6 +476,8 @@ impl D2DRenderer {
 
     /// Draws the active sliding lens pill inside a Liquid Rust–style bottom tab bar:
     /// clear refractive glass with zero exterior drop shadow and subtle specular rim.
+    /// When `drag_lift > 0` (long-press / drag scrub), expands into an iOS 26 crystal droplet
+    /// with boosted edge refraction and rainbow chromatic dispersion.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_liquid_glass_tab_lens(
         &mut self,
@@ -483,12 +485,18 @@ impl D2DRenderer {
         radius: f32,
         hovered: bool,
         pressed: bool,
+        drag_lift: f32,
         mouse_pos: (f32, f32),
         reduce_transparency: bool,
     ) {
         if rect.w <= 1.0 || rect.h <= 1.0 {
             return;
         }
+        let lift = if drag_lift.is_finite() {
+            drag_lift.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let rad = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
         let style = self.resolve_surface_style(reduce_transparency);
         if style == UiSurfaceStyle::LiquidGlass
@@ -501,27 +509,29 @@ impl D2DRenderer {
                 self.sample_glass_anim(rect, hovered, pressed, mouse_pos);
             let s = self.dpi_scale.max(1.0);
             let tint = if self.light_mode {
-                Color::rgba(
-                    255,
-                    255,
-                    255,
-                    (0.52 + hover_t * 0.10 + press_t * 0.06).min(0.68),
-                )
+                let base_a = (0.52 + hover_t * 0.10 + press_t * 0.06).min(0.68);
+                Color::rgba(255, 255, 255, base_a * (1.0 - lift) + 0.26 * lift)
             } else {
-                Color::rgba(
-                    255,
-                    255,
-                    255,
-                    (0.14 + hover_t * 0.06 + press_t * 0.04).min(0.24),
-                )
+                let base_a = (0.14 + hover_t * 0.06 + press_t * 0.04).min(0.24);
+                Color::rgba(255, 255, 255, base_a * (1.0 - lift) + 0.08 * lift)
             };
-            let caustic_strength = if self.glass_button_hover_enabled
+            let caustic_strength = if lift > 0.01 {
+                (0.18 + 0.12 * lift).clamp(0.0, 0.32)
+            } else if self.glass_button_hover_enabled
                 && (rect.inset(-32.0, -24.0).contains(mouse_pos.0, mouse_pos.1) || hover_t > 0.02)
             {
                 (0.06 + hover_t * 0.14 + press_t * 0.08).clamp(0.0, 0.28)
             } else {
                 0.0
             };
+            let base_rim = if self.light_mode { 1.05 } else { 1.15 };
+            let rim_mul = base_rim + (1.32 - base_rim) * lift;
+            let disp = if lift > 0.01 {
+                self.glass_tuning.dispersion_strength.max(1.55 * lift)
+            } else {
+                self.glass_tuning.dispersion_strength
+            };
+            let refr = (self.glass_tuning.refraction_strength * (1.0 + 0.35 * lift)).clamp(0.0, 1.8);
             let params = GlassSurfaceParams {
                 rect_px: RectF::new(
                     rect.x * s,
@@ -531,9 +541,9 @@ impl D2DRenderer {
                 ),
                 radius_px: rad * s,
                 dpr: s,
-                sigma_dip: 8.0,
+                sigma_dip: 8.0 * (1.0 - 0.35 * lift),
                 tint,
-                rim_mul: if self.light_mode { 1.05 } else { 1.15 },
+                rim_mul,
                 refraction_blend: self.glass_refraction_blend.clamp(0.0, 1.0),
                 hover_t,
                 press_t,
@@ -548,8 +558,9 @@ impl D2DRenderer {
                 blur_boost: 0.0,
                 tuning: LiquidGlassTuning {
                     style: crate::liquid_glass_gpu::LiquidGlassStyle::Clear,
+                    refraction_strength: refr,
+                    dispersion_strength: disp,
                     user_tint: None,
-                    ..self.glass_tuning
                 },
                 light_mode: self.light_mode,
                 frosted_only: false,

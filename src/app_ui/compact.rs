@@ -760,46 +760,75 @@ impl AppUi {
                         ))
             })
             .unwrap_or(0);
-        let active_rect = RectF::new(tabs.x + 6.0 + active_idx as f32 * col, tabs.y + 4.0, col, 48.0);
-        let lens_spring = crate::popover_morph::LrSpring::new(0.38, 0.18);
+        let drag_active = self.compact_tab_drag_active;
+        let drag_px = self.compact_tab_drag_x.unwrap_or(self.mouse_pos.0);
+        let min_cx = tabs.x + 6.0 - 6.0;
+        let max_cx = tabs.right() - 6.0 + 6.0;
+        let clamped_px = drag_px.clamp(min_cx, max_cx);
+        let display_idx = if drag_active {
+            (((clamped_px - (tabs.x + 6.0)) / col.max(1.0)).floor() as isize).clamp(0, 4) as usize
+        } else {
+            active_idx
+        };
+        let target_x = if drag_active {
+            (clamped_px - col * 0.5).clamp(tabs.x + 6.0 - 6.0, tabs.right() - 6.0 - col + 6.0)
+        } else {
+            tabs.x + 6.0 + active_idx as f32 * col
+        };
+        let lens_spring = if drag_active {
+            crate::popover_morph::LrSpring::new(0.10, 0.0)
+        } else {
+            crate::popover_morph::LrSpring::new(0.38, 0.18)
+        };
         if !self.compact_tab_init || self.settings.reduce_motion {
-            self.compact_tab_x.snap(active_rect.x);
-            self.compact_tab_w.snap(active_rect.w);
+            self.compact_tab_x.snap(target_x);
+            self.compact_tab_w.snap(col);
             self.compact_tab_init = true;
-        } else if (self.compact_tab_x.target - active_rect.x).abs() > 0.1
-            || (self.compact_tab_w.target - active_rect.w).abs() > 0.1
+        } else if (self.compact_tab_x.target - target_x).abs() > 0.1
+            || (self.compact_tab_w.target - col).abs() > 0.1
         {
-            self.compact_tab_x.animate_to(active_rect.x, lens_spring);
-            self.compact_tab_w.animate_to(active_rect.w, lens_spring);
+            self.compact_tab_x.animate_to(target_x, lens_spring);
+            self.compact_tab_w.animate_to(col, lens_spring);
         }
+        let lift = self.compact_tab_drag_lift.value.clamp(0.0, 1.0);
         let raw_lens = RectF::new(
             self.compact_tab_x.value,
             tabs.y + 4.0,
             self.compact_tab_w.value.max(24.0),
             48.0,
         );
-        let lens_hov = raw_lens.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let lens_pressed = lens_hov && self.mouse_down;
-        let lens_dy = if lens_pressed {
+        let lens_hov = drag_active || raw_lens.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let lens_pressed = drag_active || (lens_hov && self.mouse_down);
+        let lens_dy = if drag_active {
+            0.0
+        } else if lens_pressed {
             -1.5
         } else if lens_hov {
             -1.0
         } else {
             0.0
         };
-        let lens_rect = RectF::new(raw_lens.x, raw_lens.y + lens_dy, raw_lens.w, raw_lens.h);
+        let expand_x = 9.0 * lift;
+        let expand_y = 7.0 * lift;
+        let lens_rect = RectF::new(
+            raw_lens.x - expand_x,
+            raw_lens.y + lens_dy - expand_y,
+            raw_lens.w + expand_x * 2.0,
+            raw_lens.h + expand_y * 2.0,
+        );
         r.draw_liquid_glass_tab_lens(
             lens_rect,
-            24.0,
+            lens_rect.h * 0.5,
             lens_hov,
             lens_pressed,
+            lift,
             self.mouse_pos,
             self.glass_off(),
         );
-        for (i, (label, icon, route)) in tab_items.into_iter().enumerate() {
+        for (i, (label, icon, _route)) in tab_items.into_iter().enumerate() {
             let rect = RectF::new(tabs.x + 6.0 + i as f32 * col, tabs.y + 4.0, col, 48.0);
-            let current = i == active_idx;
-            let hov = !current && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let current = i == display_idx;
+            let hov = !drag_active && !current && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
             let hov_t = self.eval_hover_alpha(fnv1a_hover_key("compact_tab", label), hov);
             if !current && hov_t > 0.005 {
                 let fill = Theme::control_fill_hover();
@@ -826,12 +855,13 @@ impl AppUi {
                 true,
                 false,
             );
-            let action = if route == PageRoute::Search {
-                UiAction::FocusSearch
-            } else {
-                UiAction::Navigate(route)
-            };
-            self.hit_regions.push(HitRegion { rect, action });
+            self.hit_regions.push(HitRegion {
+                rect,
+                action: UiAction::CompactTabPress {
+                    track: tabs,
+                    tab_idx: i,
+                },
+            });
         }
     }
 

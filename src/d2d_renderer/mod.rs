@@ -411,6 +411,8 @@ pub struct D2DRenderer {
     pub needs_dcomp_commit: bool,
     pub swap_buffer_count: u32,
     pub target_bitmap: Option<ID2D1Bitmap1>,
+    theme_crossfade_bmp: Option<ID2D1Bitmap1>,
+    has_presented_frame: bool,
     pub dwrite: IDWriteFactory,
     custom_font_collection: Option<IDWriteFontCollection>,
     system_font_fallback: Option<IDWriteFontFallback>,

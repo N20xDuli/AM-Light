@@ -625,6 +625,7 @@ impl AppUi {
             recent_playback_mismatches: Vec::new(),
             settings_scroll_to_compat_diag: false,
             settings_scroll_to_local_nas: false,
+            settings_scroll_to_desktop_lyrics: false,
             settings_nav: settings_nav::SettingsNavState::new(),
             settings_window_view: false,
             settings_locating: false,
@@ -726,6 +727,15 @@ impl AppUi {
                 crate::popover_morph::LrSpring::new(0.38, 0.18),
             ),
             compact_tab_init: false,
+            compact_tab_drag_lift: crate::popover_morph::LrAnimated::new(
+                0.0,
+                crate::popover_morph::LrSpring::new(0.28, 0.22),
+            ),
+            compact_tab_drag_active: false,
+            compact_tab_drag_x: None,
+            last_sidebar_footer_click_at: None,
+            theme_crossfade_t: 0.0,
+            theme_crossfade_pending_capture: false,
             more_popover_submenu_open_spring: lyrics::Spring1D::new(0.0, 1.0, 380.0, 29.0),
             more_popover_anim_t: 0.0,
             context_menu_anim_t: 0.0,
@@ -1175,10 +1185,15 @@ impl AppUi {
     }
 
     pub fn apply_theme_mode(&mut self, mode: AppThemeMode) {
+        let prev_light = Theme::is_light();
         self.settings.theme_mode = mode;
         let is_light = mode.resolve_is_light();
         Theme::set_light_mode(is_light);
         self.settings.sync_theme_globals();
+        if is_light != prev_light && !self.settings.reduce_motion {
+            self.theme_crossfade_pending_capture = true;
+            self.theme_crossfade_t = 1.0;
+        }
         self.backdrop_fp.valid = false;
         self.settled_home_baseline_valid = false;
         if self.wake_hwnd != 0 {
@@ -1204,6 +1219,10 @@ impl AppUi {
         Theme::set_light_mode(next_light);
         self.settings.sync_theme_globals();
         if next_light != prev_light {
+            if !self.settings.reduce_motion {
+                self.theme_crossfade_pending_capture = true;
+                self.theme_crossfade_t = 1.0;
+            }
             self.backdrop_fp.valid = false;
             self.settled_home_baseline_valid = false;
             true
@@ -5213,8 +5232,12 @@ impl AppUi {
         if (self.scroll_y - self.scroll_target_y).abs() > 0.25 || self.scroll_vel_y.abs() > 1.5 {
             return true;
         }
-        if self.compact_tab_init
-            && (!self.compact_tab_x.is_at_rest() || !self.compact_tab_w.is_at_rest())
+        if (self.compact_tab_init
+            && (!self.compact_tab_x.is_at_rest() || !self.compact_tab_w.is_at_rest()))
+            || !self.compact_tab_drag_lift.is_at_rest()
+            || matches!(self.active_drag, Some(ActiveDrag::CompactTabBar { .. }))
+            || self.theme_crossfade_t > 0.004
+            || self.theme_crossfade_pending_capture
         {
             return true;
         }
@@ -5496,8 +5519,12 @@ impl AppUi {
         if (self.scroll_y - self.scroll_target_y).abs() > 0.25 || self.scroll_vel_y.abs() > 1.5 {
             return true;
         }
-        if self.compact_tab_init
-            && (!self.compact_tab_x.is_at_rest() || !self.compact_tab_w.is_at_rest())
+        if (self.compact_tab_init
+            && (!self.compact_tab_x.is_at_rest() || !self.compact_tab_w.is_at_rest()))
+            || !self.compact_tab_drag_lift.is_at_rest()
+            || matches!(self.active_drag, Some(ActiveDrag::CompactTabBar { .. }))
+            || self.theme_crossfade_t > 0.004
+            || self.theme_crossfade_pending_capture
         {
             return true;
         }

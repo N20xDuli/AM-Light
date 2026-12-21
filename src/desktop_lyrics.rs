@@ -33,8 +33,8 @@ use windows::Win32::Foundation::{
     CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
     D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
@@ -90,10 +90,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
     QS_ALLINPUT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS, WM_APP, WM_CAPTURECHANGED, WM_DESTROY,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS, WM_APP, WM_CAPTURECHANGED, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_QUIT, WM_SETCURSOR, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_NCHITTEST, WM_QUIT, WM_SETCURSOR, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, HTCLIENT,
+    HTTRANSPARENT,
 };
 
 // ============================================================================================
@@ -229,10 +230,12 @@ pub enum DesktopLyricsCommand {
     Lock = 6,
     Close = 7,
     Moved = 8,
+    Unlock = 9,
+    OpenSettings = 10,
 }
 
 impl DesktopLyricsCommand {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Prev,
         Self::PlayPause,
         Self::Next,
@@ -241,6 +244,8 @@ impl DesktopLyricsCommand {
         Self::Lock,
         Self::Close,
         Self::Moved,
+        Self::Unlock,
+        Self::OpenSettings,
     ];
 
     pub fn from_wparam(w: usize) -> Option<Self> {
@@ -1231,10 +1236,11 @@ impl DipRect {
 }
 
 const PAD_X: f32 = 22.0;
-const CONTROL_STRIP_H: f32 = 40.0;
-const BUTTON_SIZE: f32 = 30.0;
-const BUTTON_GAP: f32 = 6.0;
-const BUTTON_GROUP_GAP: f32 = 16.0;
+const CONTROL_STRIP_H: f32 = 44.0;
+const BUTTON_SIZE: f32 = 32.0;
+const BUTTON_GAP: f32 = 10.0;
+const UNLOCK_BADGE_PAD_X: f32 = 14.0;
+const UNLOCK_BADGE_TOP: f32 = 6.0;
 const BOTTOM_PAD: f32 = 12.0;
 
 #[inline]
@@ -1345,21 +1351,17 @@ pub enum OverlayButton {
     Prev,
     PlayPause,
     Next,
-    FontDown,
-    FontUp,
+    Settings,
     Lock,
-    Close,
 }
 
 impl OverlayButton {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 5] = [
         Self::Prev,
         Self::PlayPause,
         Self::Next,
-        Self::FontDown,
-        Self::FontUp,
+        Self::Settings,
         Self::Lock,
-        Self::Close,
     ];
 
     pub fn command(self) -> DesktopLyricsCommand {
@@ -1367,46 +1369,72 @@ impl OverlayButton {
             Self::Prev => DesktopLyricsCommand::Prev,
             Self::PlayPause => DesktopLyricsCommand::PlayPause,
             Self::Next => DesktopLyricsCommand::Next,
-            Self::FontDown => DesktopLyricsCommand::FontDown,
-            Self::FontUp => DesktopLyricsCommand::FontUp,
+            Self::Settings => DesktopLyricsCommand::OpenSettings,
             Self::Lock => DesktopLyricsCommand::Lock,
-            Self::Close => DesktopLyricsCommand::Close,
-        }
-    }
-
-    fn group(self) -> u8 {
-        match self {
-            Self::Prev | Self::PlayPause | Self::Next => 0,
-            Self::FontDown | Self::FontUp => 1,
-            Self::Lock | Self::Close => 2,
         }
     }
 }
 
-/// Hover mini-control strip, centred at the top of the overlay.
-pub fn button_rects(width_dip: f32) -> [(OverlayButton, DipRect); 7] {
-    let total = BUTTON_SIZE * 7.0 + BUTTON_GAP * 4.0 + BUTTON_GROUP_GAP * 2.0;
-    let mut x = (width_dip - total) * 0.5;
-    let y = (CONTROL_STRIP_H - BUTTON_SIZE) * 0.5 + 1.0;
-    let mut prev_group = 0u8;
-    OverlayButton::ALL.map(|b| {
-        if b != OverlayButton::Prev {
-            x += if b.group() != prev_group {
-                BUTTON_GROUP_GAP
-            } else {
-                BUTTON_GAP
-            };
-        }
-        prev_group = b.group();
-        let r = DipRect {
-            x,
-            y,
-            w: BUTTON_SIZE,
-            h: BUTTON_SIZE,
-        };
-        x += BUTTON_SIZE;
-        (b, r)
-    })
+/// Top-right padlock badge rect (shared by unlocked toolbar `Lock` and locked quick-unlock).
+#[inline]
+pub fn unlock_badge_rect(width_dip: f32) -> DipRect {
+    DipRect {
+        x: (width_dip - UNLOCK_BADGE_PAD_X - BUTTON_SIZE).max(0.0),
+        y: UNLOCK_BADGE_TOP,
+        w: BUTTON_SIZE,
+        h: BUTTON_SIZE,
+    }
+}
+
+#[inline]
+pub fn hit_test_locked_unlock(width_dip: f32, x: f32, y: f32) -> bool {
+    unlock_badge_rect(width_dip).contains(x, y)
+}
+
+/// Minimal video-style hover toolbar: centered transport (`Prev`, `PlayPause`, `Next`)
+/// and right-aligned utility cluster (`Settings`, `Lock`).
+pub fn button_rects(width_dip: f32) -> [(OverlayButton, DipRect); 5] {
+    let transport_w = BUTTON_SIZE * 3.0 + BUTTON_GAP * 2.0;
+    let tx = (width_dip - transport_w) * 0.5;
+    let y = UNLOCK_BADGE_TOP;
+    let lock_r = unlock_badge_rect(width_dip);
+    let settings_r = DipRect {
+        x: (lock_r.x - BUTTON_GAP - BUTTON_SIZE).max(0.0),
+        y,
+        w: BUTTON_SIZE,
+        h: BUTTON_SIZE,
+    };
+    [
+        (
+            OverlayButton::Prev,
+            DipRect {
+                x: tx,
+                y,
+                w: BUTTON_SIZE,
+                h: BUTTON_SIZE,
+            },
+        ),
+        (
+            OverlayButton::PlayPause,
+            DipRect {
+                x: tx + BUTTON_SIZE + BUTTON_GAP,
+                y,
+                w: BUTTON_SIZE,
+                h: BUTTON_SIZE,
+            },
+        ),
+        (
+            OverlayButton::Next,
+            DipRect {
+                x: tx + (BUTTON_SIZE + BUTTON_GAP) * 2.0,
+                y,
+                w: BUTTON_SIZE,
+                h: BUTTON_SIZE,
+            },
+        ),
+        (OverlayButton::Settings, settings_r),
+        (OverlayButton::Lock, lock_r),
+    ]
 }
 
 pub fn hit_test_button(width_dip: f32, x: f32, y: f32) -> Option<OverlayButton> {
@@ -1430,6 +1458,8 @@ pub struct OverlayRenderInput<'a> {
     pub track: Option<&'a DesktopLyricsTrack>,
     /// 0..1 hover reveal (backing pill + mini controls).
     pub hover_t: f32,
+    /// 0..1 hover reveal for the top-right quick-unlock badge while locked.
+    pub unlock_hover_t: f32,
     pub hovered_button: Option<OverlayButton>,
     pub pressed_button: Option<OverlayButton>,
     pub playing: bool,
@@ -2490,7 +2520,7 @@ impl OverlayRenderer {
                 );
             }
 
-            if hover_t > 0.004 {
+            if !inp.style.locked && hover_t > 0.004 {
                 let pill = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: 1.0,
@@ -2498,12 +2528,12 @@ impl OverlayRenderer {
                         right: w_dip - 1.0,
                         bottom: h_dip - 1.0,
                     },
-                    radiusX: 18.0,
-                    radiusY: 18.0,
+                    radiusX: 14.0,
+                    radiusY: 14.0,
                 };
-                brush.SetColor(&color(0.07, 0.07, 0.09, 0.58 * hover_t));
+                brush.SetColor(&color(0.06, 0.07, 0.10, 0.52 * hover_t));
                 rt.FillRoundedRectangle(&pill, brush);
-                brush.SetColor(&color(1.0, 1.0, 1.0, 0.14 * hover_t));
+                brush.SetColor(&color(1.0, 1.0, 1.0, 0.12 * hover_t));
                 rt.DrawRoundedRectangle(&pill, brush, 1.0, None);
             }
 
@@ -2578,7 +2608,7 @@ impl OverlayRenderer {
                     if let Some(ref lay) = out_sec {
                         let orig = v2(PAD_X, line2_y + kin.out_dy * 0.85);
                         Self::draw_legible_text(rt, brush, lay, orig, 1.0, out_op, inp.style.outline_enabled, None);
-                        let base_a = if tr.outgoing_secondary_is_translation { 0.84 } else { 0.60 };
+                        let base_a = if tr.outgoing_secondary_is_translation { 0.88 } else { 0.88 };
                         brush.SetColor(&color(unsung_rgb[0], unsung_rgb[1], unsung_rgb[2], base_a * out_op));
                         rt.DrawTextLayout(
                             orig,
@@ -2760,7 +2790,7 @@ impl OverlayRenderer {
                             let a = if inp.frame.secondary_is_translation {
                                 0.88
                             } else {
-                                0.64
+                                0.88
                             };
                             brush.SetColor(&color(
                                 unsung_rgb[0],
@@ -2782,7 +2812,9 @@ impl OverlayRenderer {
 
             rt.PopAxisAlignedClip();
 
-            if hover_t > 0.004 {
+            if inp.style.locked {
+                self.draw_locked_unlock_badge(rt, brush, w_dip, inp.unlock_hover_t.clamp(0.0, 1.0));
+            } else if hover_t > 0.004 {
                 self.draw_controls(rt, brush, &control_format, inp, w_dip, hover_t);
             }
 
@@ -3399,7 +3431,7 @@ impl OverlayRenderer {
         &self,
         rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
-        control_format: &IDWriteTextFormat,
+        _control_format: &IDWriteTextFormat,
         inp: &OverlayRenderInput<'_>,
         w_dip: f32,
         hover_t: f32,
@@ -3408,119 +3440,208 @@ impl OverlayRenderer {
             let hovered = inp.hovered_button == Some(btn);
             let pressed = inp.pressed_button == Some(btn);
             if hovered || pressed {
-                brush.SetColor(&color(1.0, 1.0, 1.0, if pressed { 0.30 } else { 0.18 } * hover_t));
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: v2(r.cx(), r.cy()),
-                        radiusX: r.w * 0.5,
-                        radiusY: r.h * 0.5,
+                brush.SetColor(&color(1.0, 1.0, 1.0, if pressed { 0.28 } else { 0.16 } * hover_t));
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: r.x,
+                            top: r.y,
+                            right: r.x + r.w,
+                            bottom: r.y + r.h,
+                        },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
                     },
                     brush,
                 );
             }
-            brush.SetColor(&color(1.0, 1.0, 1.0, 0.95 * hover_t));
             let (cx, cy) = (r.cx(), r.cy());
+            let a = 0.94 * hover_t;
             match btn {
                 OverlayButton::Prev | OverlayButton::Next => {
                     let s = if btn == OverlayButton::Next { 1.0 } else { -1.0 };
-                    self.fill_polygon(
+                    brush.SetColor(&color(1.0, 1.0, 1.0, a));
+                    self.stroke_polygon(
                         rt,
                         brush,
-                        &[(cx - 4.0 * s, cy - 6.0), (cx + 4.5 * s, cy), (cx - 4.0 * s, cy + 6.0)],
+                        &[
+                            (cx - 5.0 * s, cy - 6.0),
+                            (cx + 3.2 * s, cy),
+                            (cx - 5.0 * s, cy + 6.0),
+                        ],
+                        1.7,
                     );
-                    let bar_x = cx + 5.0 * s;
-                    rt.FillRectangle(
-                        &D2D_RECT_F {
-                            left: bar_x.min(bar_x + 2.0 * s),
-                            top: cy - 6.0,
-                            right: bar_x.max(bar_x + 2.0 * s),
-                            bottom: cy + 6.0,
-                        },
-                        brush,
-                    );
+                    let bar_x = cx + 5.8 * s;
+                    rt.DrawLine(v2(bar_x, cy - 6.0), v2(bar_x, cy + 6.0), brush, 1.7, None);
                 }
                 OverlayButton::PlayPause => {
+                    brush.SetColor(&color(1.0, 1.0, 1.0, a));
                     if inp.playing {
-                        for dx in [-4.5f32, 1.5] {
-                            rt.FillRectangle(
-                                &D2D_RECT_F {
-                                    left: cx + dx,
-                                    top: cy - 6.5,
-                                    right: cx + dx + 3.0,
-                                    bottom: cy + 6.5,
-                                },
+                        for dx in [-3.4f32, 3.4] {
+                            rt.DrawLine(
+                                v2(cx + dx, cy - 6.5),
+                                v2(cx + dx, cy + 6.5),
                                 brush,
+                                1.85,
+                                None,
                             );
                         }
                     } else {
-                        self.fill_polygon(
+                        self.stroke_polygon(
                             rt,
                             brush,
-                            &[(cx - 4.0, cy - 7.0), (cx + 6.5, cy), (cx - 4.0, cy + 7.0)],
+                            &[(cx - 4.2, cy - 6.8), (cx + 6.2, cy), (cx - 4.2, cy + 6.8)],
+                            1.75,
                         );
                     }
                 }
-                OverlayButton::FontDown | OverlayButton::FontUp => {
-                    let label = if btn == OverlayButton::FontUp { "A+" } else { "A-" };
-                    let wide: Vec<u16> = label.encode_utf16().collect();
-                    if let Ok(layout) =
-                        self.dwrite.CreateTextLayout(&wide, control_format, r.w, r.h)
-                    {
-                        let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                        let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                        rt.DrawTextLayout(v2(r.x, r.y), &layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                    }
+                OverlayButton::Settings => {
+                    self.draw_gear_outline(rt, brush, cx, cy, a);
                 }
                 OverlayButton::Lock => {
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: cx - 5.5,
-                                top: cy - 1.0,
-                                right: cx + 5.5,
-                                bottom: cy + 7.0,
-                            },
-                            radiusX: 1.5,
-                            radiusY: 1.5,
-                        },
-                        brush,
-                    );
-                    if let Ok(geo) = self.d2d.CreatePathGeometry() {
-                        if let Ok(sink) = geo.Open() {
-                            sink.BeginFigure(v2(cx - 3.5, cy - 1.0), D2D1_FIGURE_BEGIN_HOLLOW);
-                            sink.AddLine(v2(cx - 3.5, cy - 3.5));
-                            sink.AddArc(&D2D1_ARC_SEGMENT {
-                                point: v2(cx + 3.5, cy - 3.5),
-                                size: D2D_SIZE_F {
-                                    width: 3.5,
-                                    height: 3.5,
-                                },
-                                rotationAngle: 0.0,
-                                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                                arcSize: D2D1_ARC_SIZE_SMALL,
-                            });
-                            sink.AddLine(v2(cx + 3.5, cy - 1.0));
-                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                            if sink.Close().is_ok() {
-                                rt.DrawGeometry(&geo, brush, 1.8, None);
-                            }
-                        }
-                    }
-                }
-                OverlayButton::Close => {
-                    for (a, b) in [((-5.0, -5.0), (5.0, 5.0)), ((5.0, -5.0), (-5.0, 5.0))] {
-                        rt.DrawLine(v2(cx + a.0, cy + a.1), v2(cx + b.0, cy + b.1), brush, 1.8, None);
-                    }
+                    self.draw_padlock_outline(rt, brush, cx, cy, false, a);
                 }
             }
         }
     }
 
-    unsafe fn fill_polygon(
+    unsafe fn draw_locked_unlock_badge(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        w_dip: f32,
+        unlock_hover_t: f32,
+    ) {
+        let r = unlock_badge_rect(w_dip);
+        if unlock_hover_t > 0.004 {
+            let pill = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: r.x,
+                    top: r.y,
+                    right: r.x + r.w,
+                    bottom: r.y + r.h,
+                },
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            brush.SetColor(&color(0.08, 0.09, 0.12, 0.42 * unlock_hover_t));
+            rt.FillRoundedRectangle(&pill, brush);
+            brush.SetColor(&color(1.0, 1.0, 1.0, 0.20 * unlock_hover_t));
+            rt.FillRoundedRectangle(&pill, brush);
+            brush.SetColor(&color(1.0, 1.0, 1.0, 0.34 * unlock_hover_t));
+            rt.DrawRoundedRectangle(&pill, brush, 1.0, None);
+        }
+        let icon_a = 0.56 + 0.42 * unlock_hover_t;
+        self.draw_padlock_outline(rt, brush, r.cx(), r.cy(), true, icon_a);
+    }
+
+    unsafe fn draw_padlock_outline(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        cx: f32,
+        cy: f32,
+        closed: bool,
+        alpha: f32,
+    ) {
+        let pass = |ox: f32, oy: f32| {
+            let body = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: cx + ox - 5.4,
+                    top: cy + oy - 0.8,
+                    right: cx + ox + 5.4,
+                    bottom: cy + oy + 6.8,
+                },
+                radiusX: 1.8,
+                radiusY: 1.8,
+            };
+            rt.DrawRoundedRectangle(&body, brush, 1.6, None);
+            if let Ok(geo) = self.d2d.CreatePathGeometry() {
+                if let Ok(sink) = geo.Open() {
+                    let lift = if closed { 0.0 } else { 2.8 };
+                    sink.BeginFigure(v2(cx + ox - 3.3, cy + oy - 0.8), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLine(v2(cx + ox - 3.3, cy + oy - 3.6 - lift * 0.35));
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: v2(cx + ox + 3.3, cy + oy - 3.6 - lift * 0.35),
+                        size: D2D_SIZE_F {
+                            width: 3.3,
+                            height: 3.3,
+                        },
+                        rotationAngle: 0.0,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_SMALL,
+                    });
+                    if closed {
+                        sink.AddLine(v2(cx + ox + 3.3, cy + oy - 0.8));
+                    } else {
+                        sink.AddLine(v2(cx + ox + 3.3, cy + oy - 0.8 - lift));
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    if sink.Close().is_ok() {
+                        rt.DrawGeometry(&geo, brush, 1.6, None);
+                    }
+                }
+            }
+        };
+        brush.SetColor(&color(0.0, 0.0, 0.0, 0.40 * alpha));
+        pass(0.0, 0.8);
+        brush.SetColor(&color(1.0, 1.0, 1.0, alpha));
+        pass(0.0, 0.0);
+    }
+
+    unsafe fn draw_gear_outline(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        cx: f32,
+        cy: f32,
+        alpha: f32,
+    ) {
+        let pass = |ox: f32, oy: f32| {
+            rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: v2(cx + ox, cy + oy),
+                    radiusX: 2.8,
+                    radiusY: 2.8,
+                },
+                brush,
+                1.6,
+                None,
+            );
+            rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: v2(cx + ox, cy + oy),
+                    radiusX: 5.5,
+                    radiusY: 5.5,
+                },
+                brush,
+                1.6,
+                None,
+            );
+            for i in 0..8 {
+                let ang = (i as f32) * (std::f32::consts::TAU / 8.0);
+                let (sn, cs) = ang.sin_cos();
+                rt.DrawLine(
+                    v2(cx + ox + cs * 5.5, cy + oy + sn * 5.5),
+                    v2(cx + ox + cs * 7.6, cy + oy + sn * 7.6),
+                    brush,
+                    1.7,
+                    None,
+                );
+            }
+        };
+        brush.SetColor(&color(0.0, 0.0, 0.0, 0.36 * alpha));
+        pass(0.0, 0.7);
+        brush.SetColor(&color(1.0, 1.0, 1.0, alpha));
+        pass(0.0, 0.0);
+    }
+
+    unsafe fn stroke_polygon(
         &self,
         rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pts: &[(f32, f32)],
+        stroke_w: f32,
     ) {
         let Some(&(x0, y0)) = pts.first() else {
             return;
@@ -3531,13 +3652,13 @@ impl OverlayRenderer {
         let Ok(sink) = geo.Open() else {
             return;
         };
-        sink.BeginFigure(v2(x0, y0), D2D1_FIGURE_BEGIN_FILLED);
+        sink.BeginFigure(v2(x0, y0), D2D1_FIGURE_BEGIN_HOLLOW);
         for &(x, y) in &pts[1..] {
             sink.AddLine(v2(x, y));
         }
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         if sink.Close().is_ok() {
-            rt.FillGeometry(&geo, brush, None);
+            rt.DrawGeometry(&geo, brush, stroke_w, None);
         }
     }
 
@@ -3754,8 +3875,12 @@ struct OverlayState {
     size: (i32, i32),
     pos: [i32; 2],
     applied_locked: bool,
+    applied_click_through: bool,
     hover: bool,
     hover_t: f32,
+    unlock_hovered: bool,
+    unlock_pressed: bool,
+    unlock_hover_t: f32,
     last_tick: Instant,
     last_zorder_watch: Instant,
     hovered_button: Option<OverlayButton>,
@@ -3931,8 +4056,12 @@ fn run_overlay(shared: &Arc<Shared>, main_hwnd: usize) {
                 size,
                 pos,
                 applied_locked: locked,
+                applied_click_through: locked,
                 hover: false,
                 hover_t: 0.0,
+                unlock_hovered: false,
+                unlock_pressed: false,
+                unlock_hover_t: 0.0,
                 last_tick: now_init,
                 last_zorder_watch: now_init,
                 hovered_button: None,
@@ -4077,15 +4206,15 @@ impl OverlayState {
         }
     }
 
-    fn set_locked_style(&mut self, locked: bool) {
-        if self.applied_locked == locked {
+    fn set_click_through(&mut self, click_through: bool) {
+        if self.applied_click_through == click_through {
             return;
         }
-        self.applied_locked = locked;
+        self.applied_click_through = click_through;
         unsafe {
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             let t = WS_EX_TRANSPARENT.0 as isize;
-            let next = if locked { ex | t } else { ex & !t };
+            let next = if click_through { ex | t } else { ex & !t };
             let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
             let _ = SetWindowPos(
                 self.hwnd,
@@ -4097,6 +4226,14 @@ impl OverlayState {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
+    }
+
+    fn set_locked_style(&mut self, locked: bool) {
+        if self.applied_locked == locked {
+            return;
+        }
+        self.applied_locked = locked;
+        self.set_click_through(locked);
         if locked {
             self.hover = false;
             self.hover_t = 0.0;
@@ -4107,6 +4244,10 @@ impl OverlayState {
                     let _ = ReleaseCapture();
                 }
             }
+        } else {
+            self.unlock_hovered = false;
+            self.unlock_pressed = false;
+            self.unlock_hover_t = 0.0;
         }
         self.dirty = true;
     }
@@ -4224,6 +4365,42 @@ impl OverlayState {
 
         let dt = now.saturating_duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
+        if self.snap.style.locked {
+            let cur = cursor_screen_pos();
+            let lx = (cur[0] - self.pos[0]) as f32 / self.scale;
+            let ly = (cur[1] - self.pos[1]) as f32 / self.scale;
+            let badge = unlock_badge_rect(self.width_dip());
+            let hit_badge = if self.unlock_hovered || self.unlock_pressed {
+                DipRect {
+                    x: badge.x - 2.0,
+                    y: badge.y - 2.0,
+                    w: badge.w + 4.0,
+                    h: badge.h + 4.0,
+                }
+                .contains(lx, ly)
+            } else {
+                badge.contains(lx, ly)
+            };
+            self.unlock_hovered = hit_badge;
+            self.set_click_through(!(hit_badge || self.unlock_pressed));
+            let utgt = if hit_badge || self.unlock_pressed {
+                1.0
+            } else {
+                0.0
+            };
+            if self.unlock_hover_t != utgt {
+                let step = dt / HOVER_FADE_SEC;
+                self.unlock_hover_t = if utgt > self.unlock_hover_t {
+                    (self.unlock_hover_t + step).min(utgt)
+                } else {
+                    (self.unlock_hover_t - step).max(utgt)
+                };
+            }
+        } else if self.unlock_hover_t != 0.0 || self.unlock_hovered || self.unlock_pressed {
+            self.unlock_hover_t = 0.0;
+            self.unlock_hovered = false;
+            self.unlock_pressed = false;
+        }
         let target = if self.hover && !self.snap.style.locked {
             1.0
         } else {
@@ -4327,6 +4504,7 @@ impl OverlayState {
             frame,
             track: track.as_deref(),
             hover_t: self.hover_t,
+            unlock_hover_t: self.unlock_hover_t,
             hovered_button: self.hovered_button,
             pressed_button: self.pressed_button,
             playing: self.snap.playing,
@@ -4449,6 +4627,7 @@ impl OverlayState {
             fnv_mix(&mut h, tr.outgoing.primary.as_bytes());
         }
         fnv_mix(&mut h, &((self.hover_t * 64.0) as u32).to_le_bytes());
+        fnv_mix(&mut h, &((self.unlock_hover_t * 64.0) as u32).to_le_bytes());
         let btn = |b: Option<OverlayButton>| b.map_or(0xff, |b| b as u8);
         fnv_mix(
             &mut h,
@@ -4456,6 +4635,8 @@ impl OverlayState {
                 btn(self.hovered_button),
                 btn(self.pressed_button),
                 self.snap.playing as u8,
+                self.snap.style.locked as u8,
+                self.unlock_pressed as u8,
             ],
         );
         h
@@ -4510,17 +4691,31 @@ impl OverlayState {
         } else {
             0.0
         };
-        let anim_delay = if self.hover_t != target || self.active_transition.is_some() {
+        let utgt = if self.unlock_hovered || self.unlock_pressed {
+            1.0
+        } else {
+            0.0
+        };
+        let anim_delay = if self.hover_t != target
+            || (self.snap.style.locked && self.unlock_hover_t != utgt)
+            || self.active_transition.is_some()
+        {
             Some(FRAME_INTERVAL)
         } else {
-            next_frame_delay_ex(
+            let base = next_frame_delay_ex(
                 self.snap.track.as_deref(),
                 self.snap.position_at(now),
                 self.snap.playing,
                 self.snap.style.float_enabled,
                 self.snap.style.multi_vocal_enabled,
                 self.snap.style.single_line,
-            )
+            );
+            if self.snap.style.locked {
+                let poll = Duration::from_millis(50);
+                Some(base.map_or(poll, |d| d.min(poll)))
+            } else {
+                base
+            }
         };
         effective_overlay_wait_delay(anim_delay, self.snap.style.above_taskbar, self.hidden)
     }
@@ -4537,6 +4732,20 @@ impl OverlayState {
 
     fn on_mouse_move(&mut self, lparam: LPARAM) {
         if self.snap.style.locked {
+            let (x, y) = self.local_dip(lparam);
+            let badge = unlock_badge_rect(self.width_dip());
+            let in_badge = if self.unlock_hovered || self.unlock_pressed {
+                DipRect {
+                    x: badge.x - 2.0,
+                    y: badge.y - 2.0,
+                    w: badge.w + 4.0,
+                    h: badge.h + 4.0,
+                }
+                .contains(x, y)
+            } else {
+                badge.contains(x, y)
+            };
+            self.unlock_hovered = in_badge;
             return;
         }
         if !self.hover {
@@ -4590,10 +4799,17 @@ impl OverlayState {
     }
 
     fn on_lbutton_down(&mut self, lparam: LPARAM) {
+        let (x, y) = self.local_dip(lparam);
         if self.snap.style.locked {
+            if hit_test_locked_unlock(self.width_dip(), x, y) {
+                self.unlock_pressed = true;
+                self.unlock_hovered = true;
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
             return;
         }
-        let (x, y) = self.local_dip(lparam);
         if let Some(b) = hit_test_button(self.width_dip(), x, y) {
             self.pressed_button = Some(b);
             return;
@@ -4634,6 +4850,31 @@ impl OverlayState {
     }
 
     fn on_lbutton_up(&mut self, lparam: LPARAM) {
+        if self.unlock_pressed {
+            self.unlock_pressed = false;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let (x, y) = self.local_dip(lparam);
+            let badge = unlock_badge_rect(self.width_dip());
+            let hit = DipRect {
+                x: badge.x - 2.0,
+                y: badge.y - 2.0,
+                w: badge.w + 4.0,
+                h: badge.h + 4.0,
+            }
+            .contains(x, y);
+            if hit {
+                self.snap.style.locked = false;
+                self.set_locked_style(false);
+                self.hover = true;
+                self.unlock_hover_t = 0.0;
+                self.unlock_hovered = false;
+                self.dirty = true;
+                self.post_main(DesktopLyricsCommand::Unlock, 0);
+            }
+            return;
+        }
         if let Some(pressed) = self.pressed_button.take() {
             let (x, y) = self.local_dip(lparam);
             if hit_test_button(self.width_dip(), x, y) == Some(pressed) {
@@ -4651,12 +4892,9 @@ impl OverlayState {
 
     fn activate(&mut self, b: OverlayButton) {
         match b {
-            OverlayButton::Lock => self.set_locked_style(true),
-            OverlayButton::Close => {
-                self.hidden = true;
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
-                }
+            OverlayButton::Lock => {
+                self.snap.style.locked = true;
+                self.set_locked_style(true);
             }
             _ => {}
         }
@@ -4707,8 +4945,38 @@ unsafe extern "system" fn overlay_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_NCHITTEST => {
+            let locked_hit = with_state(|st| {
+                if !st.snap.style.locked {
+                    return None;
+                }
+                let pt = unpack_screen_pos(lparam.0);
+                let lx = (pt[0] - st.pos[0]) as f32 / st.scale;
+                let ly = (pt[1] - st.pos[1]) as f32 / st.scale;
+                let badge = unlock_badge_rect(st.width_dip());
+                let in_badge = if st.unlock_hovered || st.unlock_pressed {
+                    DipRect {
+                        x: badge.x - 2.0,
+                        y: badge.y - 2.0,
+                        w: badge.w + 4.0,
+                        h: badge.h + 4.0,
+                    }
+                    .contains(lx, ly)
+                } else {
+                    badge.contains(lx, ly)
+                };
+                Some(in_badge)
+            })
+            .flatten();
+            match locked_hit {
+                Some(true) => LRESULT(HTCLIENT as isize),
+                Some(false) => LRESULT(HTTRANSPARENT as isize),
+                None => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
         WM_SETCURSOR => {
-            let over_button = with_state(|st| st.hovered_button.is_some()).unwrap_or(false);
+            let over_button =
+                with_state(|st| st.hovered_button.is_some() || st.unlock_hovered).unwrap_or(false);
             let cursor = LoadCursorW(None, if over_button { IDC_HAND } else { IDC_SIZEALL });
             if let Ok(c) = cursor {
                 SetCursor(Some(c));
@@ -5030,12 +5298,18 @@ mod tests {
     fn desktop_lyrics_buttons_hit_test_by_center_and_miss_gaps() {
         let (w, _) = overlay_size_dip(FONT_SIZE_DEFAULT);
         let rects = button_rects(w);
+        assert_eq!(rects.len(), 5);
         for (b, r) in rects {
             assert_eq!(hit_test_button(w, r.cx(), r.cy()), Some(b));
         }
-        let gap_x = rects[2].1.x + rects[2].1.w + BUTTON_GROUP_GAP * 0.5;
+        // Gap between transport cluster and top-right utility cluster
+        let gap_x = (rects[2].1.x + rects[2].1.w + rects[3].1.x) * 0.5;
         assert_eq!(hit_test_button(w, gap_x, rects[2].1.cy()), None);
         assert_eq!(hit_test_button(w, w * 0.5, CONTROL_STRIP_H + 20.0), None, "lyric area drags");
+        let badge = unlock_badge_rect(w);
+        assert_eq!(badge, rects[4].1, "unlocked Lock and locked unlock badge share top-right rect");
+        assert!(hit_test_locked_unlock(w, badge.cx(), badge.cy()));
+        assert!(!hit_test_locked_unlock(w, w * 0.5, CONTROL_STRIP_H + 20.0));
         let uniq: std::collections::HashSet<_> = OverlayButton::ALL.iter().map(|b| b.command()).collect();
         assert_eq!(uniq.len(), OverlayButton::ALL.len());
     }
@@ -5166,6 +5440,7 @@ mod tests {
                 frame,
                 track: Some(&track),
                 hover_t,
+                unlock_hover_t: 0.0,
                 hovered_button: hovered,
                 pressed_button: None,
                 playing: true,
@@ -5222,26 +5497,37 @@ mod tests {
             }
         }
 
-        // Locked overlays are click-through: corners stay fully transparent.
+        // Locked overlays are click-through: corners stay fully transparent while top-right
+        // quick-unlock badge renders cleanly in idle and hovered states.
         let frame = resolve_frame(Some(&track), ta, 18.0, true);
-        renderer
-            .render(&OverlayRenderInput {
-                width_px: w as u32,
-                height_px: h as u32,
-                scale,
-                style: DesktopLyricsStyle { locked: true, ..style },
-                fonts: &fonts,
-                frame,
-                track: Some(&track),
-                hover_t: 0.0,
-                hovered_button: None,
-                pressed_button: None,
-                playing: true,
-            })
-            .expect("locked render");
-        let (pw, _, px) = renderer.read_pixels().unwrap();
-        assert_eq!(px[3], 0, "locked top-left corner must be transparent");
-        assert_eq!(px[((pw - 1) * 4 + 3) as usize], 0);
+        for (lname, uhov) in [("locked_idle", 0.0f32), ("locked_hover", 1.0f32)] {
+            renderer
+                .render(&OverlayRenderInput {
+                    width_px: w as u32,
+                    height_px: h as u32,
+                    scale,
+                    style: DesktopLyricsStyle { locked: true, ..style },
+                    fonts: &fonts,
+                    frame,
+                    track: Some(&track),
+                    hover_t: 0.0,
+                    unlock_hover_t: uhov,
+                    hovered_button: None,
+                    pressed_button: None,
+                    playing: true,
+                })
+                .expect("locked render");
+            let (pw, ph, px) = renderer.read_pixels().unwrap();
+            assert_eq!(px[3], 0, "{lname}: top-left corner must be transparent");
+            assert_eq!(px[((pw - 1) * 4 + 3) as usize], 0, "{lname}: top-right corner must be transparent");
+            for (bg_name, bg) in [("dark", [16u8, 16, 20]), ("light", [244u8, 244, 246])] {
+                if lname == "locked_idle" && bg_name == "dark" {
+                    continue;
+                }
+                let comp = composite(&px, bg);
+                write_png(&out_dir.join(format!("desktop_lyrics_{lname}_{bg_name}.png")), pw, ph, &comp);
+            }
+        }
 
         assert_eq!(renderer.end_draw_errors(), 0, "zero D2D EndDraw errors");
         eprintln!("desktop lyrics render cost per frame: {timings:?}; PNGs in {}", out_dir.display());
@@ -5304,6 +5590,7 @@ mod tests {
                 frame,
                 track: Some(&track),
                 hover_t: 0.0,
+                unlock_hover_t: 0.0,
                 hovered_button: None,
                 pressed_button: None,
                 playing: true,
@@ -5586,6 +5873,7 @@ mod tests {
                 frame,
                 track: Some(&track),
                 hover_t: 0.0,
+                unlock_hover_t: 0.0,
                 hovered_button: None,
                 pressed_button: None,
                 playing: true,
@@ -5841,6 +6129,7 @@ mod tests {
                     frame,
                     track: Some(&track),
                     hover_t: 0.0,
+                    unlock_hover_t: 0.0,
                     hovered_button: None,
                     pressed_button: None,
                     playing: true,
@@ -5914,6 +6203,7 @@ mod tests {
                     frame,
                     track: Some(&track),
                     hover_t: 0.0,
+                    unlock_hover_t: 0.0,
                     hovered_button: None,
                     pressed_button: None,
                     playing: true,

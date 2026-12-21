@@ -1317,6 +1317,18 @@ impl AppUi {
                     self.apply_drag_at_xy(x, y, false);
                     return true;
                 }
+                UiAction::CompactTabPress { track, tab_idx } => {
+                    self.active_drag = Some(ActiveDrag::CompactTabBar {
+                        track,
+                        press_x: x,
+                        press_at: Instant::now(),
+                        initial_tab_idx: tab_idx,
+                        dragged: false,
+                    });
+                    self.compact_tab_drag_x = Some(x);
+                    self.compact_tab_drag_active = false;
+                    return true;
+                }
                 UiAction::ScrubBinauralWidth(bar_r) => {
                     self.active_drag = Some(ActiveDrag::BinauralWidth(bar_r));
                     self.apply_drag_at(x, false);
@@ -1941,6 +1953,46 @@ impl AppUi {
                 self.settings.liquid_glass_dispersion = v.clamp(0.0, 2.0);
                 if commit && self.wake_hwnd != 0 {
                     self.save_settings();
+                }
+            }
+            ActiveDrag::CompactTabBar {
+                track,
+                press_x,
+                press_at,
+                initial_tab_idx,
+                dragged,
+            } => {
+                self.compact_tab_drag_x = Some(x);
+                let now_dragged = dragged || (x - press_x).abs() > 4.0;
+                if !commit {
+                    if now_dragged {
+                        self.compact_tab_drag_active = true;
+                    }
+                    self.active_drag = Some(ActiveDrag::CompactTabBar {
+                        track,
+                        press_x,
+                        press_at,
+                        initial_tab_idx,
+                        dragged: now_dragged,
+                    });
+                } else {
+                    let was_scrub = now_dragged || self.compact_tab_drag_active;
+                    self.compact_tab_drag_active = false;
+                    self.compact_tab_drag_x = None;
+                    let col = ((track.w - 12.0) / 5.0).max(1.0);
+                    let target_idx = if was_scrub {
+                        (((x - (track.x + 6.0)) / col).floor() as isize).clamp(0, 4) as usize
+                    } else {
+                        initial_tab_idx.min(4)
+                    };
+                    let act = match target_idx {
+                        0 => UiAction::Navigate(PageRoute::Home),
+                        1 => UiAction::Navigate(PageRoute::Browse),
+                        2 => UiAction::Navigate(PageRoute::Radio),
+                        3 => UiAction::Navigate(PageRoute::LibPlaylists),
+                        _ => UiAction::FocusSearch,
+                    };
+                    self.execute_action(act);
                 }
             }
             ActiveDrag::FrostedGlassOpacity(bar) => {

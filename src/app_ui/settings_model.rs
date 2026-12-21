@@ -216,7 +216,7 @@ pub(in crate::app_ui) fn default_liquid_glass_refraction() -> f32 {
 }
 
 pub(in crate::app_ui) fn default_liquid_glass_dispersion() -> f32 {
-    1.0
+    0.0
 }
 
 pub(in crate::app_ui) fn default_liquid_glass_tint_alpha() -> f32 {
@@ -883,6 +883,9 @@ pub struct AppSettings {
     pub frosted_glass_border_light_in_light: bool,
     #[serde(default)]
     pub liquid_glass_v2_migrated: bool,
+    /// One-time migration resetting legacy non-zero chromatic dispersion to `0.0`.
+    #[serde(default)]
+    pub liquid_glass_dispersion_zero_migrated: bool,
     /// One-time migration ensuring existing upgrades do not auto-enable the lyrics audio quality badge
     /// unless the user explicitly turns it on afterwards.
     #[serde(default)]
@@ -1304,6 +1307,7 @@ impl Default for AppSettings {
             frosted_glass_border_light_in_dark: false,
             frosted_glass_border_light_in_light: false,
             liquid_glass_v2_migrated: true,
+            liquid_glass_dispersion_zero_migrated: true,
             lyrics_quality_badge_default_off_migrated: true,
             liquid_glass_style: LiquidGlassStyle::Auto,
             liquid_glass_refraction: default_liquid_glass_refraction(),
@@ -1772,6 +1776,10 @@ impl AppSettings {
             }
             s.liquid_glass_v2_migrated = true;
         }
+        if !s.liquid_glass_dispersion_zero_migrated {
+            s.liquid_glass_dispersion = 0.0;
+            s.liquid_glass_dispersion_zero_migrated = true;
+        }
         if !s.lyrics_quality_badge_default_off_migrated {
             s.lyrics_audio_quality_badge.enabled = false;
             s.lyrics_quality_badge_default_off_migrated = true;
@@ -1830,6 +1838,11 @@ impl AppSettings {
                 s.set_surface_style(UiSurfaceStyle::LiquidGlass);
             }
             s.liquid_glass_v2_migrated = true;
+            dirty = true;
+        }
+        if !s.liquid_glass_dispersion_zero_migrated {
+            s.liquid_glass_dispersion = 0.0;
+            s.liquid_glass_dispersion_zero_migrated = true;
             dirty = true;
         }
         if !s.lyrics_quality_badge_default_off_migrated {
@@ -1891,6 +1904,11 @@ impl AppSettings {
                 s.set_surface_style(UiSurfaceStyle::LiquidGlass);
             }
             s.liquid_glass_v2_migrated = true;
+            dirty = true;
+        }
+        if !s.liquid_glass_dispersion_zero_migrated {
+            s.liquid_glass_dispersion = 0.0;
+            s.liquid_glass_dispersion_zero_migrated = true;
             dirty = true;
         }
         if !s.lyrics_quality_badge_default_off_migrated {
