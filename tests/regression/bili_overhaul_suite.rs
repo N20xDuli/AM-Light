@@ -9,9 +9,9 @@
 
 use am_light_lib::am_agent::AgentTrackInput;
 use am_light_lib::app_ui::{
-    bili_header_visible_labels, bili_home_channel_labels, bili_sidebar_visible_labels, AppSettings,
-    AppThemeMode, AppUi, BiliHomeTab, BiliUiMode, BiliVideoPopover, ContainerDetailData,
-    MediaCardItem, PageRoute, UiAction,
+    bili_header_visible_labels, bili_home_channel_labels, bili_sidebar_visible_labels,
+    eval_bili_video_player_hud_target, AppSettings, AppThemeMode, AppUi, BiliHomeTab, BiliUiMode,
+    BiliVideoAspectMode, BiliVideoPopover, ContainerDetailData, MediaCardItem, PageRoute, UiAction,
 };
 use am_light_lib::backends::PlaybackBackend;
 use am_light_lib::bili_danmaku::{parse_danmaku_xml, DanmakuItem};
@@ -196,6 +196,8 @@ fn sample_danmaku() -> Vec<DanmakuItem> {
         <d p="35.2,1,25,6737151,1700000002,0,u2,2">原生 Direct2D 画面非常清晰</d>
         <d p="36.0,5,25,16766720,1700000003,0,u3,3">无广告无会员购的 B 站首页真清爽</d>
         <d p="37.1,1,25,16777215,1700000004,0,u4,4">前排打卡 收藏了</d>
+        <d p="36.4,6,25,16744576,1700000005,0,u5,5">逆向滚动弹幕测试 ←</d>
+        <d p="36.8,7,26,65535,1700000006,0,u6,6">[0.14,0.34,"0.95-0.25",4.2,"高级定位弹幕 · 透明渐变",0,0,0.42,0.48,2000,0,1]</d>
     </i>"#;
     parse_danmaku_xml(xml)
 }
@@ -255,6 +257,18 @@ fn bili_overhaul_labels_exclude_forbidden_and_settings_compat() {
     assert_eq!(legacy.bili_video_codec_pref, BiliVideoCodecPref::Auto);
     assert_eq!(legacy.bili_video_max_height, 1080);
     assert_eq!(legacy.bili_ui_mode, BiliUiMode::Video);
+    assert!((legacy.bili_danmaku_opacity - 0.92).abs() < 1e-4);
+    assert!((legacy.bili_danmaku_font_scale - 1.0).abs() < 1e-4);
+    assert!((legacy.bili_danmaku_area - 0.68).abs() < 1e-4);
+    assert!((legacy.bili_danmaku_speed - 1.0).abs() < 1e-4);
+    assert_eq!(legacy.bili_danmaku_max_visible, 48);
+    assert!(legacy.bili_danmaku_show_scroll);
+    assert!(legacy.bili_danmaku_show_top);
+    assert!(legacy.bili_danmaku_show_bottom);
+    assert!(legacy.bili_danmaku_show_color);
+    assert!(legacy.bili_danmaku_show_advanced);
+    assert!(legacy.bili_danmaku_prevent_overlap_hud);
+    assert_eq!(legacy.bili_video_aspect_mode, BiliVideoAspectMode::Default);
 
     // Probe real Media Foundation capabilities without panicking
     let caps_sw = probe_video_codec_capabilities(false);
@@ -773,7 +787,79 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
         ui.execute_action(UiAction::SetBiliVideoCodecPref(BiliVideoCodecPref::Hevc));
         assert_eq!(ui.bili_video_stage.active_popover, None);
         assert_eq!(ui.settings.bili_video_codec_pref, BiliVideoCodecPref::Hevc);
+        assert!(
+            ui.bili_video_engine.has_frame(),
+            "seamless codec switch must keep current frame alive"
+        );
+        ui.execute_action(UiAction::SetBiliVideoMaxHeight(720));
+        assert_eq!(ui.settings.bili_video_max_height, 720);
+        assert!(
+            ui.bili_video_engine.has_frame(),
+            "seamless resolution switch must keep current frame alive"
+        );
         ui.execute_action(UiAction::DismissBanner);
+
+        // Verify unified player HUD auto-hide policy (windowed + fullscreen)
+        assert_eq!(eval_bili_video_player_hud_target(true, false, 1.0, 0.0, true, false, false), 1.0);
+        assert_eq!(eval_bili_video_player_hud_target(true, false, 2.6, 0.0, true, false, false), 0.0);
+        assert_eq!(eval_bili_video_player_hud_target(true, true, 3.0, 0.0, true, false, false), 1.0);
+        assert_eq!(eval_bili_video_player_hud_target(true, true, 4.6, 0.0, true, false, false), 0.0);
+        assert_eq!(eval_bili_video_player_hud_target(false, false, 0.0, 0.5, true, false, false), 1.0);
+        assert_eq!(eval_bili_video_player_hud_target(false, false, 0.0, 0.9, true, false, false), 0.0);
+        assert_eq!(eval_bili_video_player_hud_target(false, false, 0.0, 5.0, false, false, false), 1.0);
+        assert_eq!(eval_bili_video_player_hud_target(false, false, 0.0, 5.0, true, true, false), 1.0);
+        assert_eq!(eval_bili_video_player_hud_target(false, false, 0.0, 5.0, true, false, true), 1.0);
+
+        // 10. Fullscreen cinema mode + DanmakuSettings popover + cursor hiding gate
+        ui.is_window_fullscreen = true;
+        ui.bili_video_stage.active_popover = None;
+        ui.bili_video_stage.hud_alpha = 0.0;
+        ui.smtc.status = "Playing".to_string();
+        assert!(ui.should_hide_video_cursor());
+        ui.bili_video_stage.hud_alpha = 0.5;
+        assert!(!ui.should_hide_video_cursor());
+        ui.bili_video_stage.hud_alpha = 1.0;
+        ui.execute_action(UiAction::SetBiliDanmakuOpacity(0.75));
+        assert!((ui.settings.bili_danmaku_opacity - 0.75).abs() < 1e-4);
+        ui.execute_action(UiAction::ToggleBiliVideoPopover(BiliVideoPopover::DanmakuSettings));
+        assert_eq!(
+            ui.bili_video_stage.active_popover,
+            Some(BiliVideoPopover::DanmakuSettings)
+        );
+        ui.bili_video_stage.hud_alpha = 0.0;
+        assert!(!ui.should_hide_video_cursor());
+        ui.bili_video_stage.hud_alpha = 1.0;
+        for _ in 0..3 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        let p10 = out_dir.join("10_bili_video_fullscreen_danmaku_settings_1280x820.png");
+        renderer.save_backbuffer_to_png(&p10).expect("save p10");
+        assert!(p10.metadata().unwrap().len() > 20_000);
+        ui.execute_action(UiAction::ResetBiliDanmakuSettings);
+        assert!((ui.settings.bili_danmaku_opacity - 0.92).abs() < 1e-4);
+        ui.bili_video_stage.active_popover = None;
+        ui.is_window_fullscreen = false;
+
+        // 11. Windowed Video Stats HUD overlay + PlayerSettings popover
+        ui.bili_video_stage.show_video_stats = false;
+        ui.execute_action(UiAction::ToggleBiliVideoStats);
+        assert!(ui.bili_video_stage.show_video_stats);
+        ui.execute_action(UiAction::ToggleBiliVideoPopover(BiliVideoPopover::PlayerSettings));
+        assert_eq!(
+            ui.bili_video_stage.active_popover,
+            Some(BiliVideoPopover::PlayerSettings)
+        );
+        for _ in 0..3 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        let p11 = out_dir.join("11_bili_video_stats_and_settings_1280x820.png");
+        renderer.save_backbuffer_to_png(&p11).expect("save p11");
+        assert!(p11.metadata().unwrap().len() > 20_000);
+        ui.execute_action(UiAction::SetBiliVideoAspectMode(BiliVideoAspectMode::Ratio16x9));
+        assert_eq!(ui.settings.bili_video_aspect_mode, BiliVideoAspectMode::Ratio16x9);
+        ui.execute_action(UiAction::ToggleBiliVideoStats);
+        assert!(!ui.bili_video_stage.show_video_stats);
+        ui.bili_video_stage.active_popover = None;
 
         // Verify two-column interaction controls, danmaku submit, codec switch, and close
         ui.execute_action(UiAction::ToggleBiliVideoLike);
@@ -803,8 +889,18 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
         assert!(!ui.settings.bili_video_hw_accel);
         ui.execute_action(UiAction::ToggleBiliVideoFavorite);
         assert!(!ui.bili_video_stage.is_favored);
+
+        // Switching to lyrics keeps audio playing; closing video page in Video Mode stops audio
+        ui.smtc.status = "Playing".to_string();
+        ui.execute_action(UiAction::SwitchBiliVideoToLyrics);
+        assert!(!ui.bili_video_stage.open);
+        assert_eq!(ui.smtc.status, "Playing");
+        ui.execute_action(UiAction::OpenBiliVideoStage);
+        assert!(ui.bili_video_stage.open);
+        assert_eq!(ui.settings.bili_ui_mode, BiliUiMode::Video);
         ui.execute_action(UiAction::CloseBiliVideoStage);
         assert!(!ui.bili_video_stage.open);
+        assert_eq!(ui.smtc.status, "Stopped");
         ui.execute_action(UiAction::DismissBanner);
 
         // 8. Watch Later (`稍后再看`) 16:9 cover grid in Video Mode

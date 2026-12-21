@@ -2927,6 +2927,7 @@ impl AppUi {
                 AsyncMsg::BiliVideoMetaLoaded {
                     epoch,
                     track_id,
+                    seamless,
                     res,
                 } => {
                     if self.bili_video_stage.open
@@ -2941,16 +2942,24 @@ impl AppUi {
                                     meta.available_heights.clone();
                                 let is_playing =
                                     self.smtc.status == "Playing" && !self.playback_loading;
-                                self.bili_video_engine.start_stream(
-                                    &self.rt,
-                                    meta,
-                                    self.smtc.position_sec,
-                                    is_playing,
-                                );
+                                if seamless && self.bili_video_engine.has_frame() {
+                                    self.bili_video_engine.switch_stream_seamless(&self.rt, meta);
+                                } else {
+                                    self.bili_video_engine.start_stream(
+                                        &self.rt,
+                                        meta,
+                                        self.smtc.position_sec,
+                                        is_playing,
+                                    );
+                                }
                             }
                             Err(err) => {
-                                self.bili_video_stage.danmaku_loading = false;
-                                self.bili_video_engine.mark_unavailable(err);
+                                if seamless && self.bili_video_engine.has_frame() {
+                                    self.set_banner(format!("切换清晰度/编码失败：{err}"), true);
+                                } else {
+                                    self.bili_video_stage.danmaku_loading = false;
+                                    self.bili_video_engine.mark_unavailable(err);
+                                }
                             }
                         }
                     }

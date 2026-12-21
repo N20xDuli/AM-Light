@@ -90,6 +90,9 @@ impl AppUi {
                 || (self.bili_video_stage.player_rect.w > 0.0
                     && self.bili_video_stage.player_rect.contains(mx, my));
             if in_vol || in_player {
+                self.bili_video_stage.pointer_in_player = true;
+                self.bili_video_stage.pointer_left_player_at = None;
+                self.bili_video_stage.last_player_activity_at = now;
                 let delta = (delta_notches * 0.05).clamp(-0.20, 0.20) as f64;
                 let cur = self
                     .smtc
@@ -873,7 +876,24 @@ impl AppUi {
             return over || changed || self.comments_modal.modal_rect.contains(x, y);
         }
         if self.bili_video_stage.open {
-            self.last_mouse_move_at = Instant::now();
+            let now = Instant::now();
+            self.last_mouse_move_at = now;
+            let active_area = if self.is_window_fullscreen {
+                self.bili_video_stage.stage_rect
+            } else {
+                self.bili_video_stage.player_rect
+            };
+            let in_player = x >= 0.0 && y >= 0.0 && active_area.w > 1.0 && active_area.contains(x, y);
+            if in_player {
+                self.bili_video_stage.pointer_in_player = true;
+                self.bili_video_stage.pointer_left_player_at = None;
+                if moved {
+                    self.bili_video_stage.last_player_activity_at = now;
+                }
+            } else if self.bili_video_stage.pointer_in_player {
+                self.bili_video_stage.pointer_in_player = false;
+                self.bili_video_stage.pointer_left_player_at = Some(now);
+            }
             let over = x >= 0.0 && y >= 0.0 && self.is_interactive_at(x, y);
             self.last_hovered_interactive = over;
             return true;
@@ -959,6 +979,12 @@ impl AppUi {
             || self.top_bar_guard_spring.value > 0.004;
         self.mouse_pos = (-9999.0, -9999.0);
         self.last_hovered_interactive = false;
+        if self.bili_video_stage.open {
+            self.bili_video_stage.pointer_in_player = false;
+            self.bili_video_stage
+                .pointer_left_player_at
+                .get_or_insert_with(Instant::now);
+        }
         was_inside || has_active_hover
     }
 
@@ -1032,6 +1058,16 @@ impl AppUi {
                 }
                 UiAction::ScrubPopoverVolume(bar_r) => {
                     self.active_drag = Some(ActiveDrag::PopoverVolume(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubBiliDanmakuOpacity(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::BiliDanmakuOpacity(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubBiliDanmakuFontScale(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::BiliDanmakuFontScale(bar_r));
                     self.apply_drag_at(x, false);
                     return true;
                 }
@@ -1333,6 +1369,18 @@ impl AppUi {
                             | UiAction::SetBiliVideoMaxHeight(_)
                             | UiAction::SetBiliVideoCodecPref(_)
                             | UiAction::ToggleBiliVideoHwAccel
+                            | UiAction::ScrubBiliDanmakuOpacity(_)
+                            | UiAction::ScrubBiliDanmakuFontScale(_)
+                            | UiAction::SetBiliDanmakuOpacity(_)
+                            | UiAction::SetBiliDanmakuFontScale(_)
+                            | UiAction::SetBiliDanmakuArea(_)
+                            | UiAction::SetBiliDanmakuSpeed(_)
+                            | UiAction::SetBiliDanmakuMaxVisible(_)
+                            | UiAction::ToggleBiliDanmakuFilter(_)
+                            | UiAction::ResetBiliDanmakuSettings
+                            | UiAction::SetBiliVideoAspectMode(_)
+                            | UiAction::ToggleBiliVideoStats
+                            | UiAction::ToggleBiliLoopSingle
                     );
                     if is_pop_action {
                         self.execute_action(act);
@@ -1534,6 +1582,28 @@ impl AppUi {
                     self.last_drag_ipc = Instant::now();
                     self.execute_action(UiAction::SetVolumeRatio(ratio));
                 }
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::BiliDanmakuOpacity(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = (0.20 + t * 0.80).clamp(0.20, 1.0);
+                self.settings.bili_danmaku_opacity = v;
+                self.bili_video_stage.danmaku_config = self
+                    .settings
+                    .to_bili_danmaku_config(self.bili_video_stage.danmaku_enabled);
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::BiliDanmakuFontScale(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = (0.65 + t * 0.95).clamp(0.65, 1.60);
+                self.settings.bili_danmaku_font_scale = v;
+                self.bili_video_stage.danmaku_config = self
+                    .settings
+                    .to_bili_danmaku_config(self.bili_video_stage.danmaku_enabled);
                 if commit && self.wake_hwnd != 0 {
                     self.save_settings();
                 }
@@ -1933,7 +2003,7 @@ impl AppUi {
             return true;
         }
         if self.bili_video_stage.open {
-            self.close_bili_video_stage();
+            self.close_bili_video_stage_ex(true);
             return true;
         }
         if self.show_lyrics_overlay {

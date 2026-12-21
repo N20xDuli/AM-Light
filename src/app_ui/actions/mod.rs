@@ -4047,7 +4047,7 @@ impl AppUi {
                 self.open_bili_video_stage();
             }
             UiAction::CloseBiliVideoStage => {
-                self.close_bili_video_stage();
+                self.close_bili_video_stage_ex(true);
             }
             UiAction::RetryBiliVideoStage => {
                 self.retry_bili_video_stage();
@@ -4058,7 +4058,7 @@ impl AppUi {
                     self.bili_video_stage.danmaku_enabled;
             }
             UiAction::SwitchBiliVideoToLyrics => {
-                self.close_bili_video_stage();
+                self.close_bili_video_stage_ex(false);
                 if !self.show_lyrics_overlay {
                     self.show_lyrics_overlay = true;
                     self.update_viz_subscription();
@@ -4072,7 +4072,10 @@ impl AppUi {
                     self.settings.bili_video_max_height,
                 );
                 self.save_settings();
-                if self.bili_video_stage.open {
+                if self.bili_video_stage.open
+                    && !self.bili_video_engine.has_frame()
+                    && !self.bili_video_engine.is_active()
+                {
                     self.retry_bili_video_stage();
                 }
                 self.set_banner(
@@ -4094,7 +4097,11 @@ impl AppUi {
                 );
                 self.save_settings();
                 if self.bili_video_stage.open {
-                    self.retry_bili_video_stage();
+                    if self.bili_video_engine.has_frame() || self.bili_video_engine.is_active() {
+                        self.switch_bili_video_quality_seamless();
+                    } else {
+                        self.retry_bili_video_stage();
+                    }
                 }
                 self.set_banner(format!("B 站视频编码偏好已设为：{}", pref.label()), false);
             }
@@ -4109,7 +4116,11 @@ impl AppUi {
                 );
                 self.save_settings();
                 if self.bili_video_stage.open {
-                    self.retry_bili_video_stage();
+                    if self.bili_video_engine.has_frame() || self.bili_video_engine.is_active() {
+                        self.switch_bili_video_quality_seamless();
+                    } else {
+                        self.retry_bili_video_stage();
+                    }
                 }
             }
             UiAction::ToggleBiliVideoPopover(pop) => {
@@ -4124,6 +4135,114 @@ impl AppUi {
             }
             UiAction::CloseBiliVideoPopover => {
                 self.bili_video_stage.active_popover = None;
+            }
+            UiAction::ScrubBiliDanmakuOpacity(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = (0.20 + t * 0.80).clamp(0.20, 1.0);
+                self.execute_action(UiAction::SetBiliDanmakuOpacity(v));
+            }
+            UiAction::ScrubBiliDanmakuFontScale(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = (0.65 + t * 0.95).clamp(0.65, 1.60);
+                self.execute_action(UiAction::SetBiliDanmakuFontScale(v));
+            }
+            UiAction::SetBiliDanmakuOpacity(v) => {
+                self.settings.bili_danmaku_opacity = v.clamp(0.20, 1.0);
+                self.bili_video_stage.danmaku_config = self
+                    .settings
+                    .to_bili_danmaku_config(self.bili_video_stage.danmaku_enabled);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetBiliDanmakuFontScale(v) => {
+                self.settings.bili_danmaku_font_scale = v.clamp(0.65, 1.60);
+                self.bili_video_stage.danmaku_config = self
+                    .settings
+                    .to_bili_danmaku_config(self.bili_video_stage.danmaku_enabled);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetBiliDanmakuArea(v) => {
+                self.settings.bili_danmaku_area = v.clamp(0.25, 0.95);
+                self.bili_video_stage.danmaku_config = self
+                    .settings
+                    .to_bili_danmaku_config(self.bili_video_stage.danmaku_enabled);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetBiliDanmakuSpeed(v) => {
+                self.settings.bili_danmaku_speed = v.clamp(0.6, 1.6);
+                self.bili_video_stage.danmaku_config = self
+                    .settings
+                    .to_bili_danmaku_config(self.bili_video_stage.danmaku_enabled);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetBiliDanmakuMaxVisible(n) => {
+                self.settings.bili_danmaku_max_visible = n.clamp(8, 96);
+                self.bili_video_stage.danmaku_config = self
+                    .settings
+                    .to_bili_danmaku_config(self.bili_video_stage.danmaku_enabled);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleBiliDanmakuFilter(idx) => {
+                match idx {
+                    0 => self.settings.bili_danmaku_show_scroll = !self.settings.bili_danmaku_show_scroll,
+                    1 => self.settings.bili_danmaku_show_top = !self.settings.bili_danmaku_show_top,
+                    2 => self.settings.bili_danmaku_show_bottom = !self.settings.bili_danmaku_show_bottom,
+                    3 => self.settings.bili_danmaku_show_color = !self.settings.bili_danmaku_show_color,
+                    4 => self.settings.bili_danmaku_show_advanced = !self.settings.bili_danmaku_show_advanced,
+                    5 => self.settings.bili_danmaku_prevent_overlap_hud = !self.settings.bili_danmaku_prevent_overlap_hud,
+                    _ => {}
+                }
+                self.bili_video_stage.danmaku_config = self
+                    .settings
+                    .to_bili_danmaku_config(self.bili_video_stage.danmaku_enabled);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ResetBiliDanmakuSettings => {
+                self.settings.bili_danmaku_opacity = default_bili_danmaku_opacity();
+                self.settings.bili_danmaku_font_scale = default_bili_danmaku_font_scale();
+                self.settings.bili_danmaku_area = default_bili_danmaku_area();
+                self.settings.bili_danmaku_speed = default_bili_danmaku_speed();
+                self.settings.bili_danmaku_max_visible = default_bili_danmaku_max_visible();
+                self.settings.bili_danmaku_show_scroll = true;
+                self.settings.bili_danmaku_show_top = true;
+                self.settings.bili_danmaku_show_bottom = true;
+                self.settings.bili_danmaku_show_color = true;
+                self.settings.bili_danmaku_show_advanced = true;
+                self.settings.bili_danmaku_prevent_overlap_hud = true;
+                self.bili_video_stage.danmaku_config = self
+                    .settings
+                    .to_bili_danmaku_config(self.bili_video_stage.danmaku_enabled);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetBiliVideoAspectMode(mode) => {
+                self.settings.bili_video_aspect_mode = mode;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleBiliVideoStats => {
+                self.bili_video_stage.show_video_stats = !self.bili_video_stage.show_video_stats;
+            }
+            UiAction::ToggleBiliLoopSingle => {
+                let next = if self.repeat_mode == RepeatMode::One {
+                    RepeatMode::Off
+                } else {
+                    RepeatMode::One
+                };
+                self.apply_repeat_mode(next);
             }
             UiAction::ToggleBiliMute => {
                 let cur = self
@@ -4504,6 +4623,7 @@ impl AppUi {
                     color_rgb: 0xFFFFFF,
                     timestamp: now_ts,
                     text: msg.clone(),
+                    advanced: None,
                 };
                 if self.wake_hwnd == 0 {
                     crate::bili_danmaku::insert_danmaku_sorted(

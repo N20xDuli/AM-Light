@@ -223,6 +223,47 @@ pub enum BiliVideoStatus {
     Unavailable(String),
 }
 
+/// Live playback, decoder, sync, and stream-proxy telemetry for Bilibili "视频统计信息".
+#[derive(Clone, Debug, Default)]
+pub struct BiliVideoStats {
+    pub bvid: String,
+    pub cid: u64,
+    pub width: u32,
+    pub height: u32,
+    pub target_max_height: u32,
+    pub codecs: String,
+    pub codec: BiliVideoCodec,
+    pub backend: BiliDecodeBackend,
+    pub fallback_note: Option<String>,
+    pub bandwidth_bps: u64,
+    pub stream_fps: String,
+    pub decoded_frames: u64,
+    pub dropped_frames: u64,
+    pub av_sync_ms: i32,
+    pub proxy_blocks_fetched: usize,
+    pub proxy_mirror_failures: usize,
+    pub proxy_total_bytes: Option<u64>,
+    pub cdn_host: String,
+    pub switching_label: Option<String>,
+    pub switch_completed_seq: u64,
+}
+
+fn extract_url_host(url: &str) -> String {
+    let trimmed = url.trim();
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    host_port
+        .split(':')
+        .next()
+        .unwrap_or(host_port)
+        .trim()
+        .to_string()
+}
+
 /// Thread-safe wrapper around `IMFDXGIDeviceManager` (documented by Media Foundation as safe to
 /// share across worker and render threads when synchronized via `LockDevice` / `UnlockDevice`).
 #[derive(Clone)]
@@ -805,11 +846,40 @@ struct StreamSession {
     rt_handle: Option<tokio::runtime::Handle>,
 }
 
+struct PendingSeamlessSwitch {
+    session_id: u64,
+    switch_id: u64,
+    stream_idx: usize,
+    ordered_streams: Vec<BiliDashVideoStream>,
+    source: VideoMediaSource,
+    proxy: VideoRangeProxy,
+    codec: BiliVideoCodec,
+    codecs: String,
+    width: u32,
+    height: u32,
+    bandwidth_bps: u64,
+    frame_rate: String,
+    cdn_host: String,
+    requested_codec: BiliVideoCodec,
+    referer: String,
+    bvid: String,
+    cid: u64,
+}
+
 struct SharedVideoState {
     clock: ClockState,
     session: Option<StreamSession>,
     proxy: Option<VideoRangeProxy>,
     proxy_paused: Arc<AtomicBool>,
+    pending_switch: Option<PendingSeamlessSwitch>,
+    switching_label: Option<String>,
+    switch_completed_seq: u64,
+    bandwidth_bps: u64,
+    stream_fps: String,
+    cdn_host: String,
+    decoded_frames: u64,
+    dropped_frames: u64,
+    av_sync_ms: i32,
     status: Option<BiliVideoStatus>,
     latest_frame: Option<DecodedVideoFrame>,
     dxva: Option<DxvaDeviceBundle>,
@@ -825,6 +895,15 @@ impl Default for SharedVideoState {
             session: None,
             proxy: None,
             proxy_paused: Arc::new(AtomicBool::new(false)),
+            pending_switch: None,
+            switching_label: None,
+            switch_completed_seq: 0,
+            bandwidth_bps: 0,
+            stream_fps: String::new(),
+            cdn_host: String::new(),
+            decoded_frames: 0,
+            dropped_frames: 0,
+            av_sync_ms: 0,
             status: None,
             latest_frame: None,
             dxva: None,
@@ -841,8 +920,10 @@ pub struct BiliVideoEngine {
     wake_hwnd: Arc<AtomicUsize>,
     worker_started: AtomicBool,
     session_counter: AtomicU64,
+    switch_counter: AtomicU64,
     frame_seq_counter: Arc<AtomicU64>,
     inflight_download: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+    inflight_switch: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
 }
 
 impl Default for BiliVideoEngine {
@@ -858,8 +939,10 @@ impl BiliVideoEngine {
             wake_hwnd: Arc::new(AtomicUsize::new(0)),
             worker_started: AtomicBool::new(false),
             session_counter: AtomicU64::new(0),
+            switch_counter: AtomicU64::new(0),
             frame_seq_counter: Arc::new(AtomicU64::new(0)),
             inflight_download: Arc::new(Mutex::new(None)),
+            inflight_switch: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -982,23 +1065,33 @@ impl BiliVideoEngine {
     /// and parks the decoder thread on its `Condvar` (0% idle CPU/VRAM).
     pub fn stop(&self) {
         abort_inflight_download(&self.inflight_download);
+        abort_inflight_download(&self.inflight_switch);
         let new_sess = self.session_counter.fetch_add(1, Ordering::AcqRel) + 1;
-        let (dropped_frame, dropped_proxy) = if let Ok(mut st) = self.shared.0.lock() {
+        let (dropped_frame, dropped_proxy, dropped_pending) = if let Ok(mut st) = self.shared.0.lock() {
             st.clock.active = false;
             st.clock.session_id = new_sess;
             st.clock.source = None;
             st.clock.stream_idx = 0;
             st.clock.codecs.clear();
             st.session = None;
+            st.switching_label = None;
+            st.bandwidth_bps = 0;
+            st.stream_fps.clear();
+            st.cdn_host.clear();
+            st.decoded_frames = 0;
+            st.dropped_frames = 0;
+            st.av_sync_ms = 0;
             st.proxy_paused.store(true, Ordering::Release);
             st.status = Some(BiliVideoStatus::Idle);
             let old = st.latest_frame.take();
             let old_proxy = st.proxy.take();
+            let old_pending = st.pending_switch.take();
             self.shared.1.notify_all();
-            (old, old_proxy)
+            (old, old_proxy, old_pending)
         } else {
-            (None, None)
+            (None, None, None)
         };
+        drop(dropped_pending);
         drop(dropped_proxy);
         drop(dropped_frame);
     }
@@ -1111,6 +1204,18 @@ impl BiliVideoEngine {
             st.clock.stream_width = first.width;
             st.clock.stream_height = first.height;
             st.clock.requested_codec = requested_codec;
+            st.bandwidth_bps = first.bandwidth;
+            st.stream_fps = first.frame_rate.clone();
+            st.cdn_host = first
+                .urls
+                .first()
+                .map(|u| extract_url_host(u))
+                .unwrap_or_default();
+            st.decoded_frames = 0;
+            st.dropped_frames = 0;
+            st.av_sync_ms = 0;
+            st.switching_label = None;
+            st.pending_switch = None;
             st.session = Some(StreamSession {
                 session_id: sess_id,
                 bvid: bvid.clone(),
@@ -1151,6 +1256,171 @@ impl BiliVideoEngine {
             Arc::clone(&self.wake_hwnd),
             &self.inflight_download,
         );
+    }
+
+    /// Smoothly prepares a new resolution/codec stream in the background and swaps the decoder
+    /// atomically without interrupting playback or clearing the currently rendered frame.
+    pub fn switch_stream_seamless(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        meta: BiliVideoAndDanmakuMeta,
+    ) {
+        let (has_live, active_sess, init_pos, is_playing, hw_accel_enabled, codec_pref, max_height) =
+            match self.shared.0.lock() {
+                Ok(st) => (
+                    st.clock.active && st.latest_frame.is_some(),
+                    st.clock.session_id,
+                    st.clock.position_sec,
+                    st.clock.is_playing,
+                    st.clock.hw_accel_enabled,
+                    st.codec_pref,
+                    st.max_height,
+                ),
+                Err(_) => return,
+            };
+        if !has_live {
+            self.start_stream(rt, meta, init_pos, is_playing);
+            return;
+        }
+
+        let mut candidates: Vec<BiliDashVideoStream> = meta
+            .stream_candidates
+            .into_iter()
+            .filter(|s| !s.urls.is_empty())
+            .collect();
+        if candidates.is_empty() && !meta.video_urls.is_empty() {
+            let quality_label = if meta.height > 0 {
+                format!("{}P", meta.height)
+            } else {
+                format!("{}", meta.qn)
+            };
+            candidates.push(BiliDashVideoStream {
+                qn: meta.qn,
+                quality_label,
+                width: meta.width,
+                height: meta.height,
+                frame_rate: String::new(),
+                bandwidth: 0,
+                codec: meta.codec,
+                codec_id: meta.codec.codecid(),
+                codecs: meta.codecs.clone(),
+                urls: meta.video_urls,
+            });
+        }
+        if candidates.is_empty() {
+            return;
+        }
+
+        let caps = self.capabilities();
+        let order = plan_stream_order(&candidates, codec_pref, max_height, caps, hw_accel_enabled);
+        let ordered_streams: Vec<BiliDashVideoStream> =
+            order.into_iter().map(|i| candidates[i].clone()).collect();
+        let first = ordered_streams[0].clone();
+        let requested_codec = match codec_pref {
+            BiliVideoCodecPref::Auto => first.codec,
+            BiliVideoCodecPref::Av1 => BiliVideoCodec::Av1,
+            BiliVideoCodecPref::Hevc => BiliVideoCodec::Hevc,
+            BiliVideoCodecPref::Avc => BiliVideoCodec::Avc,
+        };
+        let label = if first.quality_label.is_empty() {
+            format!("正在切换至 {}…", first.codec.short_label())
+        } else {
+            format!(
+                "正在切换至 {} · {}…",
+                first.quality_label,
+                first.codec.short_label()
+            )
+        };
+        let switch_id = self.switch_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut st) = self.shared.0.lock() {
+            if st.clock.active && st.clock.session_id == active_sess {
+                st.switching_label = Some(label);
+                st.pending_switch = None;
+            } else {
+                return;
+            }
+        }
+        self.ensure_worker_started();
+        wake_ui(self.wake_hwnd.load(Ordering::Acquire));
+
+        let rt_handle = rt.handle().clone();
+        let shared = Arc::clone(&self.shared);
+        let wake = Arc::clone(&self.wake_hwnd);
+        let bvid = meta.bvid;
+        let cid = meta.cid;
+        let referer = meta.referer;
+
+        abort_inflight_download(&self.inflight_switch);
+        let handle = rt_handle.spawn({
+            let rt_clone = rt_handle.clone();
+            async move {
+                let mut idx = 0usize;
+                while idx < ordered_streams.len() {
+                    if !is_session_active(&shared, active_sess) {
+                        return;
+                    }
+                    let stream = &ordered_streams[idx];
+                    if let Ok(seeded) =
+                        probe_and_seed_video_stream(&referer, stream, active_sess, &shared, &wake)
+                            .await
+                    {
+                        let paused_flag = match shared.0.lock() {
+                            Ok(st) if st.clock.active && st.clock.session_id == active_sess => {
+                                Arc::clone(&st.proxy_paused)
+                            }
+                            _ => return,
+                        };
+                        let cdn_host = seeded
+                            .urls
+                            .get(seeded.active_idx)
+                            .or_else(|| seeded.urls.first())
+                            .map(|u| extract_url_host(u))
+                            .unwrap_or_default();
+                        if let Ok(proxy) = VideoRangeProxy::start(&rt_clone, seeded, paused_flag) {
+                            let local_url = proxy.local_url().to_string();
+                            let mut old_pending: Option<PendingSeamlessSwitch> = None;
+                            if let Ok(mut st) = shared.0.lock() {
+                                if st.clock.active && st.clock.session_id == active_sess {
+                                    old_pending = st.pending_switch.replace(PendingSeamlessSwitch {
+                                        session_id: active_sess,
+                                        switch_id,
+                                        stream_idx: idx,
+                                        ordered_streams: ordered_streams.clone(),
+                                        source: VideoMediaSource::HttpStream(local_url),
+                                        proxy,
+                                        codec: stream.codec,
+                                        codecs: stream.codecs.clone(),
+                                        width: stream.width,
+                                        height: stream.height,
+                                        bandwidth_bps: stream.bandwidth,
+                                        frame_rate: stream.frame_rate.clone(),
+                                        cdn_host,
+                                        requested_codec,
+                                        referer: referer.clone(),
+                                        bvid: bvid.clone(),
+                                        cid,
+                                    });
+                                    shared.1.notify_all();
+                                }
+                            }
+                            drop(old_pending);
+                            wake_ui(wake.load(Ordering::Acquire));
+                            return;
+                        }
+                    }
+                    idx += 1;
+                }
+                if let Ok(mut st) = shared.0.lock() {
+                    if st.clock.active && st.clock.session_id == active_sess {
+                        st.switching_label = None;
+                    }
+                }
+                wake_ui(wake.load(Ordering::Acquire));
+            }
+        });
+        if let Ok(mut slot) = self.inflight_switch.lock() {
+            *slot = Some(handle.abort_handle());
+        }
     }
 
     /// Sets the `Resolving` status while playurl metadata is being fetched asynchronously.
@@ -1219,6 +1489,100 @@ impl BiliVideoEngine {
             .unwrap_or(false)
     }
 
+    /// Returns `true` when at least one decoded video frame is ready to keep displaying.
+    pub fn has_frame(&self) -> bool {
+        self.shared
+            .0
+            .lock()
+            .map(|st| st.latest_frame.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Returns the transient status label while a background resolution/codec switch is preparing.
+    pub fn switching_label(&self) -> Option<String> {
+        self.shared.0.lock().ok()?.switching_label.clone()
+    }
+
+    /// Monotonic sequence incremented each time a seamless stream switch swaps in a new frame.
+    pub fn switch_completed_seq(&self) -> u64 {
+        self.shared
+            .0
+            .lock()
+            .map(|st| st.switch_completed_seq)
+            .unwrap_or(0)
+    }
+
+    /// Snapshot of live video decoding, sync, and streaming telemetry for "视频统计信息".
+    pub fn stats(&self) -> BiliVideoStats {
+        let Ok(st) = self.shared.0.lock() else {
+            return BiliVideoStats::default();
+        };
+        let (bvid, cid) = st
+            .session
+            .as_ref()
+            .map(|s| (s.bvid.clone(), s.cid))
+            .unwrap_or_default();
+        let (width, height, codecs, codec, backend, fallback_note) = match st.status.as_ref() {
+            Some(BiliVideoStatus::Playing {
+                width,
+                height,
+                codecs,
+                codec,
+                backend,
+                fallback_note,
+            }) => (
+                *width,
+                *height,
+                codecs.clone(),
+                *codec,
+                *backend,
+                fallback_note.clone(),
+            ),
+            _ => (
+                st.clock.stream_width,
+                st.clock.stream_height,
+                st.clock.codecs.clone(),
+                st.clock.codec,
+                BiliDecodeBackend::MediaFoundationSoftware,
+                None,
+            ),
+        };
+        let (proxy_blocks_fetched, proxy_mirror_failures, proxy_total_bytes) = st
+            .proxy
+            .as_ref()
+            .map(|p| {
+                let total = p.stats.total_bytes.load(Ordering::Relaxed);
+                (
+                    p.stats.upstream_block_hits.load(Ordering::Relaxed),
+                    p.stats.mirror_failures.load(Ordering::Relaxed),
+                    (total > 0).then_some(total),
+                )
+            })
+            .unwrap_or((0, 0, None));
+        BiliVideoStats {
+            bvid,
+            cid,
+            width,
+            height,
+            target_max_height: st.max_height,
+            codecs,
+            codec,
+            backend,
+            fallback_note,
+            bandwidth_bps: st.bandwidth_bps,
+            stream_fps: st.stream_fps.clone(),
+            decoded_frames: st.decoded_frames,
+            dropped_frames: st.dropped_frames,
+            av_sync_ms: st.av_sync_ms,
+            proxy_blocks_fetched,
+            proxy_mirror_failures,
+            proxy_total_bytes,
+            cdn_host: st.cdn_host.clone(),
+            switching_label: st.switching_label.clone(),
+            switch_completed_seq: st.switch_completed_seq,
+        }
+    }
+
     /// Injects a deterministic synthetic frame (for offline tests & Direct2D visual proofs).
     pub fn inject_synthetic_frame_for_test(&self, frame: DecodedVideoFrame, codecs: &str) {
         let codec = BiliVideoCodec::from_dash(0, codecs);
@@ -1256,6 +1620,7 @@ impl BiliVideoEngine {
 impl Drop for BiliVideoEngine {
     fn drop(&mut self) {
         abort_inflight_download(&self.inflight_download);
+        abort_inflight_download(&self.inflight_switch);
         let (old_frame, old_dxva, old_proxy) = if let Ok(mut st) = self.shared.0.lock() {
             st.clock.active = false;
             st.clock.shutdown = true;
@@ -1315,6 +1680,11 @@ fn publish_frame(
     let dropped = if let Ok(mut st) = shared.0.lock() {
         if st.clock.active && st.clock.session_id == sess_id {
             published = true;
+            st.decoded_frames = st.decoded_frames.saturating_add(1);
+            let sync_ms = ((frame.pts_sec - st.clock.position_sec) * 1000.0).round();
+            if sync_ms.is_finite() {
+                st.av_sync_ms = sync_ms.clamp(-99_999.0, 99_999.0) as i32;
+            }
             st.latest_frame.replace(frame)
         } else {
             Some(frame)
@@ -1387,6 +1757,7 @@ fn prune_temp_video_cache(dir: &Path, keep: &Path) {
 struct VideoProxyStats {
     upstream_block_hits: AtomicUsize,
     mirror_failures: AtomicUsize,
+    total_bytes: AtomicU64,
 }
 
 struct SeededVideoStream {
@@ -1545,6 +1916,9 @@ impl VideoRangeProxy {
         let stop = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(tokio::sync::Notify::new());
         let stats = Arc::new(VideoProxyStats::default());
+        stats
+            .total_bytes
+            .store(seeded.total_len.unwrap_or(0), Ordering::Relaxed);
 
         let stop_accept = Arc::clone(&stop);
         let notify_accept = Arc::clone(&notify);
@@ -5437,6 +5811,7 @@ fn video_decoder_worker_loop(
 
     loop {
         let mut drop_slot_outside_lock = false;
+        let mut pending_switch_opt: Option<PendingSeamlessSwitch> = None;
         let snapshot: Option<(ClockState, Option<DxvaDeviceBundle>, Option<VideoCodecCapabilities>)> = {
             let Ok(mut guard) = shared.0.lock() else {
                 break;
@@ -5444,6 +5819,12 @@ fn video_decoder_worker_loop(
             loop {
                 if guard.clock.shutdown {
                     break None;
+                }
+                if guard.clock.active && guard.pending_switch.is_some() {
+                    pending_switch_opt = guard.pending_switch.take();
+                    let dxva_clone = guard.dxva.clone();
+                    let cached_caps = guard.cached_caps;
+                    break Some((guard.clock.clone(), dxva_clone, cached_caps));
                 }
                 let ready = guard.clock.active && guard.clock.source.is_some();
                 if !ready {
@@ -5493,6 +5874,144 @@ fn video_decoder_worker_loop(
         };
         if drop_slot_outside_lock {
             active_slot = None;
+            continue;
+        }
+        if let Some(sw) = pending_switch_opt {
+            if sw.session_id == clock.session_id && is_session_active(&shared, sw.session_id) {
+                let has_dxgi = dxva_bundle.is_some();
+                let caps = match cached_caps {
+                    Some(c) if c.has_dxgi_manager == has_dxgi => c,
+                    _ => {
+                        let probed = probe_video_codec_capabilities_for_device(
+                            has_dxgi,
+                            dxva_bundle.as_ref().map(|b| &b.d3d_dev),
+                        );
+                        if let Ok(mut st) = shared.0.lock() {
+                            if st.dxva.is_some() == has_dxgi {
+                                st.cached_caps = Some(probed);
+                            }
+                        }
+                        probed
+                    }
+                };
+                let attempt_plan =
+                    build_decode_attempt_plan(sw.codec, caps, clock.hw_accel_enabled);
+                let live_seek = if clock.position_sec.is_finite() {
+                    clock.position_sec.max(0.0)
+                } else {
+                    0.0
+                };
+                let mut sw_errors = Vec::new();
+                // Open the replacement decoder BEFORE dropping `active_slot` or clearing
+                // `latest_frame` so resolution/codec switching never interrupts playback!
+                match open_slot_from_attempt(
+                    mf_opt,
+                    &sw.source,
+                    sw.width,
+                    sw.height,
+                    dxva_bundle.as_ref(),
+                    &attempt_plan,
+                    0,
+                    live_seek,
+                    &frame_seq,
+                    &shared,
+                    sw.session_id,
+                    &mut sw_errors,
+                ) {
+                    Some((attempt_idx, decoder, first_frame)) => {
+                        let (src_w, src_h) = decoder.src_size();
+                        let actual_backend = first_frame.backend;
+                        let mut old_proxy: Option<VideoRangeProxy> = None;
+                        let mut swapped = false;
+                        if let Ok(mut st) = shared.0.lock() {
+                            if st.clock.active && st.clock.session_id == sw.session_id {
+                                st.clock.stream_idx = sw.stream_idx;
+                                st.clock.codec = sw.codec;
+                                st.clock.codecs = sw.codecs.clone();
+                                st.clock.stream_width = src_w;
+                                st.clock.stream_height = src_h;
+                                st.clock.requested_codec = sw.requested_codec;
+                                st.clock.source = Some(sw.source.clone());
+                                st.bandwidth_bps = sw.bandwidth_bps;
+                                st.stream_fps = sw.frame_rate.clone();
+                                st.cdn_host = sw.cdn_host.clone();
+                                st.switching_label = None;
+                                st.switch_completed_seq =
+                                    st.switch_completed_seq.wrapping_add(1);
+                                st.session = Some(StreamSession {
+                                    session_id: sw.session_id,
+                                    bvid: sw.bvid.clone(),
+                                    cid: sw.cid,
+                                    referer: sw.referer.clone(),
+                                    ordered_streams: sw.ordered_streams.clone(),
+                                    current_stream_idx: sw.stream_idx,
+                                    tried_codecs: Vec::new(),
+                                    last_error: None,
+                                    rt_handle: st
+                                        .session
+                                        .as_ref()
+                                        .and_then(|s| s.rt_handle.clone()),
+                                });
+                                old_proxy = st.proxy.replace(sw.proxy);
+                                swapped = true;
+                            }
+                        }
+                        if swapped {
+                            let old_slot = active_slot.replace(ActiveSlot {
+                                session_id: sw.session_id,
+                                stream_idx: sw.stream_idx,
+                                source: sw.source,
+                                codec: sw.codec,
+                                codecs: sw.codecs.clone(),
+                                requested_codec: sw.requested_codec,
+                                attempt_plan,
+                                attempt_idx,
+                                decoder,
+                                reported_backend: actual_backend,
+                                hw_requested: clock.hw_accel_enabled,
+                                dxva_generation: clock.dxva_generation,
+                                ever_decoded: true,
+                                errors: sw_errors,
+                            });
+                            last_clock_pos = live_seek;
+                            last_clock_snapshot_at = Instant::now();
+                            last_seek_epoch = clock.seek_epoch;
+                            update_playing_status(
+                                &shared,
+                                &wake_hwnd,
+                                sw.session_id,
+                                src_w,
+                                src_h,
+                                &sw.codecs,
+                                sw.codec,
+                                sw.requested_codec,
+                                clock.hw_accel_enabled,
+                                actual_backend,
+                            );
+                            publish_frame(&shared, &wake_hwnd, sw.session_id, first_frame);
+                            drop(old_slot);
+                            drop(old_proxy);
+                        } else {
+                            drop(decoder);
+                            drop(first_frame);
+                            drop(old_proxy);
+                        }
+                    }
+                    None => {
+                        let _ = sw.switch_id;
+                        drop(sw.proxy);
+                        if let Ok(mut st) = shared.0.lock() {
+                            if st.clock.active && st.clock.session_id == sw.session_id {
+                                st.switching_label = None;
+                            }
+                        }
+                        wake_ui(wake_hwnd.load(Ordering::Acquire));
+                    }
+                }
+            } else {
+                drop(sw.proxy);
+            }
+            drop(dxva_bundle);
             continue;
         }
         let Some(ref target_source) = clock.source else {
@@ -5674,6 +6193,7 @@ fn video_decoder_worker_loop(
                 }
                 VideoSyncAction::DropBehind => {
                     let mut newest: Option<DecodedVideoFrame> = None;
+                    let mut skipped = 0u64;
                     for step in 0..6 {
                         let seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
                         let want_pixels = step == 5;
@@ -5683,6 +6203,7 @@ fn video_decoder_worker_loop(
                                 break;
                             }
                             Ok(None) => {
+                                skipped += 1;
                                 if slot.decoder.eof() {
                                     break;
                                 }
@@ -5707,6 +6228,11 @@ fn video_decoder_worker_loop(
                         }
                     }
                     frame_to_publish = newest;
+                    if skipped > 0 {
+                        if let Ok(mut st) = shared.0.lock() {
+                            st.dropped_frames = st.dropped_frames.saturating_add(skipped);
+                        }
+                    }
                 }
                 VideoSyncAction::Wait(wait_dur) => {
                     wait_dur_opt = Some(wait_dur);
@@ -5894,6 +6420,17 @@ mod tests {
             evaluate_video_sync_action(Some(10.0), 10.01, false),
             VideoSyncAction::PresentNow
         );
+        assert_eq!(extract_url_host("https://upos-sz-mirrorcos.bilivideo.com:443/a.m4s"), "upos-sz-mirrorcos.bilivideo.com");
+        let eng = BiliVideoEngine::new();
+        eng.inject_synthetic_frame_for_test(
+            DecodedVideoFrame::from_bgra(640, 360, 12.0, 1, Arc::new(vec![0u8; 640 * 360 * 4])),
+            "avc1.640028",
+        );
+        assert!(eng.has_frame());
+        let st = eng.stats();
+        assert_eq!(st.width, 640);
+        assert_eq!(st.height, 360);
+        assert_eq!(st.codec, BiliVideoCodec::Avc);
         assert_eq!(
             evaluate_video_sync_action(Some(10.0), 42.0, false),
             VideoSyncAction::SeekTo(42.0)

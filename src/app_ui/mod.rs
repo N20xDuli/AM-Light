@@ -227,7 +227,9 @@ pub use page_bili_home::{
     BiliHomeUiState, BILI_BLUE, BILI_CHANNELS, BILI_EXCLUDED_LABELS, BILI_PINK,
 };
 pub use page_bili_social::BiliSocialUiState;
-pub use page_bili_video::{eval_bili_video_hud_target, BiliVideoStageState};
+pub use page_bili_video::{
+    eval_bili_video_hud_target, eval_bili_video_player_hud_target, BiliVideoStageState,
+};
 pub use page_detail::{
     draw_detail_loading_dots, eval_detail_loading_dots, eval_detail_track_row_reveal,
     DetailLoadTransition, DETAIL_LOADER_EXIT_DURATION_SEC, DETAIL_TRACKS_REVEAL_DURATION_SEC,

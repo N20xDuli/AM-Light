@@ -2614,6 +2614,12 @@ impl AppUi {
         Theme::is_light().hash(&mut h);
         backend_to_u8(self.settings.playback_backend).hash(&mut h);
         self.settings.bili_ui_mode.hash(&mut h);
+        self.settings.bili_video_aspect_mode.hash(&mut h);
+        self.settings.bili_danmaku_opacity.to_bits().hash(&mut h);
+        self.settings.bili_danmaku_font_scale.to_bits().hash(&mut h);
+        self.settings.bili_danmaku_area.to_bits().hash(&mut h);
+        self.settings.bili_danmaku_speed.to_bits().hash(&mut h);
+        self.settings.bili_danmaku_max_visible.hash(&mut h);
         backend_to_u8(self.effective_playing_backend()).hash(&mut h);
         self.am_auto_add_pending_count.hash(&mut h);
         self.local_am_upload_running.hash(&mut h);

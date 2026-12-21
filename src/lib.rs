@@ -1873,17 +1873,25 @@ mod win_app {
             WM_SETCURSOR => {
                 let hit = (lparam.0 & 0xFFFF) as u32;
                 if hit == HTCLIENT {
+                    let mut hide_cursor = false;
                     let mut over_text = false;
                     let mut over_btn = false;
                     WIN_CTX.with(|cell| {
                         if let Ok(borrow) = cell.try_borrow() {
                             if let Some(ctx) = borrow.as_ref() {
-                                let (lx, ly) = ctx.ui.mouse_pos;
-                                over_text = ctx.ui.is_text_cursor_at(lx, ly);
-                                over_btn = !over_text && ctx.ui.is_interactive_at(lx, ly);
+                                hide_cursor = ctx.ui.should_hide_video_cursor();
+                                if !hide_cursor {
+                                    let (lx, ly) = ctx.ui.mouse_pos;
+                                    over_text = ctx.ui.is_text_cursor_at(lx, ly);
+                                    over_btn = !over_text && ctx.ui.is_interactive_at(lx, ly);
+                                }
                             }
                         }
                     });
+                    if hide_cursor {
+                        let _ = SetCursor(None);
+                        return LRESULT(1);
+                    }
                     let cur_id = if over_text {
                         IDC_IBEAM
                     } else if over_btn {
@@ -3859,6 +3867,11 @@ mod win_app {
                                 watchdog::mark_ui_first_frame_ready();
                                 ctx.dirty = false;
                                 pacing = ctx.ui.effective_frame_pacing();
+                                if ctx.ui.bili_video_stage.open && ctx.ui.is_window_fullscreen {
+                                    if ctx.ui.should_hide_video_cursor() {
+                                        let _ = SetCursor(None);
+                                    }
+                                }
                             }
                         } else {
                             crate::logger::warn("ui", "Skipped re-entrant WIN_CTX borrow in animating render");

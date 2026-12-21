@@ -776,6 +776,7 @@ pub enum AsyncMsg {
     BiliVideoMetaLoaded {
         epoch: u64,
         track_id: String,
+        seamless: bool,
         res: Result<crate::bilibili_api::BiliVideoAndDanmakuMeta, String>,
     },
     BiliDanmakuLoaded {
@@ -894,6 +895,8 @@ pub struct CachedSmtcEnrichment {
 pub enum BiliVideoPopover {
     Quality,
     Codec,
+    DanmakuSettings,
+    PlayerSettings,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -902,6 +905,8 @@ pub enum ActiveDrag {
     LyricsVolume(RectF),
     MiniPlayerSeek(RectF),
     PopoverVolume(RectF),
+    BiliDanmakuOpacity(RectF),
+    BiliDanmakuFontScale(RectF),
     BinauralWidth(RectF),
     BinauralRoom(RectF),
     WindowCornerRadius(RectF),
@@ -1527,6 +1532,18 @@ pub enum UiAction {
     SetBiliVideoMaxHeight(u32),
     ToggleBiliVideoPopover(BiliVideoPopover),
     CloseBiliVideoPopover,
+    ScrubBiliDanmakuOpacity(RectF),
+    ScrubBiliDanmakuFontScale(RectF),
+    SetBiliDanmakuOpacity(f32),
+    SetBiliDanmakuFontScale(f32),
+    SetBiliDanmakuArea(f32),
+    SetBiliDanmakuSpeed(f32),
+    SetBiliDanmakuMaxVisible(usize),
+    ToggleBiliDanmakuFilter(u8),
+    ResetBiliDanmakuSettings,
+    SetBiliVideoAspectMode(BiliVideoAspectMode),
+    ToggleBiliVideoStats,
+    ToggleBiliLoopSingle,
     ToggleBiliMute,
     ToggleBiliVideoFavorite,
     ToggleBiliVideoDesc,
