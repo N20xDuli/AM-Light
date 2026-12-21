@@ -1446,10 +1446,12 @@ impl AppUi {
             .iter()
             .rev()
             .find(|hr| hr.rect.contains(x, y))
-            .map(|hr| hr.action.clone());
+            .map(|hr| (hr.rect, hr.action.clone()));
 
-        if let Some(act) = hit {
+        if let Some((hit_rect, act)) = hit {
+            self.last_clicked_hit_rect = Some(hit_rect);
             self.execute_action(act);
+            self.last_clicked_hit_rect = None;
             return true;
         }
 

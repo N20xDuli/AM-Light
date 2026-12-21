@@ -571,6 +571,7 @@ impl AppUi {
             cover_flow_target: 0,
             cover_launch_anim: None,
             cover_return_anim: None,
+            last_clicked_hit_rect: None,
             win_max_trans: 1.0,
             win_max_going_max: false,
             window_transition: WindowTransitionState::new(),

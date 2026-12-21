@@ -24,6 +24,8 @@ pub struct BiliSocialUiState {
     pub msg_epoch: u64,
     pub dyn_filter: BiliDynamicFilter,
     pub dyn_ups: Vec<BiliDynamicUp>,
+    pub dyn_up_page_offset: usize,
+    pub dyn_up_visible_slots: usize,
     pub dyn_selected_mid: Option<u64>,
     pub dyn_items: Vec<BiliDynamicItem>,
     pub dyn_offset: Option<String>,
@@ -415,6 +417,9 @@ impl AppUi {
         w: f32,
     ) -> f32 {
         let is_light = Theme::is_light();
+        let col_w = w.min(1040.0);
+        let x0 = x0 + ((w - col_w) * 0.5).max(0.0);
+        let w = col_w;
         let unread = self.bili_social.unread;
         let total_unread = unread.total();
 
@@ -567,23 +572,45 @@ impl AppUi {
         ups: &[BiliDynamicUp],
     ) -> f32 {
         let is_light = Theme::is_light();
-        let strip_h = 84.0;
+        let strip_h = 92.0;
         let strip = RectF::new(x0, y, w, strip_h);
         r.fill_rounded_rect(strip, 12.0, bili_surface(is_light));
         r.stroke_rounded_rect(strip, 12.0, bili_border(is_light), 1.0);
 
+        let arrow_sz = 28.0;
+        let arrow_y = strip.y + 34.0 - arrow_sz * 0.5;
+        let prev_r = RectF::new(strip.x + 10.0, arrow_y, arrow_sz, arrow_sz);
+        let next_r = RectF::new(strip.right() - 10.0 - arrow_sz, arrow_y, arrow_sz, arrow_sz);
+        let track_x0 = strip.x + 44.0;
+        let track_w = (strip.w - 88.0).max(64.0);
+
         let slot_w = 64.0;
         let slot_gap = 10.0;
-        let pad_x = 14.0;
-        let max_slots = ((w - pad_x * 2.0 + slot_gap) / (slot_w + slot_gap))
-            .floor()
-            .max(1.0) as usize;
+        let divider_extra = 13.0;
+        let up_area_w = (track_w - slot_w - divider_extra).max(0.0);
+        let up_slots = if up_area_w >= slot_w {
+            ((up_area_w + slot_gap) / (slot_w + slot_gap)).floor() as usize
+        } else {
+            0
+        };
+        let eff_up_slots = up_slots.max(1);
+        self.bili_social.dyn_up_visible_slots = eff_up_slots;
+        let max_offset = ups.len().saturating_sub(up_slots);
+        let offset = self.bili_social.dyn_up_page_offset.min(max_offset);
+        self.bili_social.dyn_up_page_offset = offset;
+        let can_prev = offset > 0 && up_slots > 0;
+        let can_next = up_slots > 0 && offset + up_slots < ups.len();
+
         let selected_mid = self.bili_social.dyn_selected_mid;
 
-        // Slot 0: `全部动态`.
-        let mut sx = strip.x + pad_x;
-        let all_r = RectF::new(sx, strip.y + 8.0, slot_w, 68.0);
+        // Slot 0: pinned `全部动态`.
+        let mut sx = track_x0;
+        let all_r = RectF::new(sx, strip.y + 10.0, slot_w, 72.0);
         let all_sel = selected_mid.is_none();
+        let all_hov = all_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+        if all_hov {
+            r.fill_rounded_rect(all_r, 8.0, bili_pill_bg(is_light));
+        }
         let av_cx = all_r.center_x();
         let av_cy = all_r.y + 24.0;
         r.fill_circle(
@@ -602,7 +629,7 @@ impl AppUi {
         }
         r.draw_text(
             "全部动态",
-            RectF::new(all_r.x, all_r.y + 50.0, all_r.w, 16.0),
+            RectF::new(all_r.x, all_r.y + 52.0, all_r.w, 16.0),
             11.2,
             if all_sel { 600 } else { 400 },
             if all_sel { bili_pink_text(is_light) } else { bili_text_secondary(is_light) },
@@ -614,48 +641,95 @@ impl AppUi {
             rect: all_r,
             action: UiAction::SelectBiliDynamicUp(None),
         });
-        sx += slot_w + slot_gap;
+        sx += slot_w + 6.0;
 
-        for up in ups.iter().take(max_slots.saturating_sub(1).min(12)) {
-            let sr = RectF::new(sx, strip.y + 8.0, slot_w, 68.0);
-            let is_sel = selected_mid == Some(up.mid);
-            let av_r = RectF::new(sr.center_x() - 22.0, sr.y + 2.0, 44.0, 44.0);
-            self.draw_bili_avatar_circle(
-                r,
-                av_r,
-                up.avatar_url.as_deref(),
-                &up.name,
-                Color::rgb(96, 114, 140),
-                128,
-            );
-            if is_sel {
-                r.stroke_circle(av_r.center_x(), av_r.center_y(), 24.0, BILI_PINK, 2.0);
+        if up_slots > 0 {
+            r.draw_line(sx, strip.y + 16.0, sx, strip.bottom() - 16.0, bili_border(is_light), 1.0);
+            sx += 7.0;
+            let track_clip = RectF::new(sx - 2.0, strip.y, (next_r.x - 4.0 - sx).max(0.0), strip.h);
+            r.push_clip(track_clip);
+            for up in ups.iter().skip(offset).take(up_slots) {
+                let sr = RectF::new(sx, strip.y + 10.0, slot_w, 72.0);
+                let is_sel = selected_mid == Some(up.mid);
+                let s_hov = sr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                if s_hov {
+                    r.fill_rounded_rect(sr, 8.0, bili_pill_bg(is_light));
+                }
+                let av_r = RectF::new(sr.center_x() - 22.0, sr.y + 2.0, 44.0, 44.0);
+                self.draw_bili_avatar_circle(
+                    r,
+                    av_r,
+                    up.avatar_url.as_deref(),
+                    &up.name,
+                    Color::rgb(96, 114, 140),
+                    128,
+                );
+                if is_sel {
+                    r.stroke_circle(av_r.center_x(), av_r.center_y(), 24.0, BILI_PINK, 2.0);
+                }
+                if up.has_update {
+                    let dx = av_r.right() - 5.0;
+                    let dy = av_r.y + 5.0;
+                    r.fill_circle(dx, dy, 5.5, bili_surface(is_light));
+                    r.fill_circle(dx, dy, 4.0, BILI_PINK);
+                }
+                let nr = RectF::new(sr.x, sr.y + 52.0, sr.w, 16.0);
+                r.push_clip(nr);
+                r.draw_text(
+                    up.name.trim(),
+                    nr,
+                    11.2,
+                    if is_sel { 600 } else { 400 },
+                    if is_sel { bili_pink_text(is_light) } else { bili_text_secondary(is_light) },
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+                r.pop_clip();
+                if let Some(cr) = intersect_rect(sr, track_clip) {
+                    self.hit_regions.push(HitRegion {
+                        rect: cr,
+                        action: UiAction::SelectBiliDynamicUp(Some(up.mid)),
+                    });
+                }
+                sx += slot_w + slot_gap;
             }
-            if up.has_update {
-                let dx = av_r.right() - 5.0;
-                let dy = av_r.y + 5.0;
-                r.fill_circle(dx, dy, 5.5, bili_surface(is_light));
-                r.fill_circle(dx, dy, 4.0, BILI_PINK);
-            }
-            let nr = RectF::new(sr.x, sr.y + 50.0, sr.w, 16.0);
-            r.push_clip(nr);
-            r.draw_text(
-                up.name.trim(),
-                nr,
-                11.2,
-                if is_sel { 600 } else { 400 },
-                if is_sel { bili_pink_text(is_light) } else { bili_text_secondary(is_light) },
-                TextAlign::Center,
-                true,
-                false,
-            );
             r.pop_clip();
-            self.hit_regions.push(HitRegion {
-                rect: sr,
-                action: UiAction::SelectBiliDynamicUp(Some(up.mid)),
-            });
-            sx += slot_w + slot_gap;
         }
+
+        // Bilibili-web style left/right circular pagination arrows
+        for (br, icon, enabled, dir, key) in [
+            (prev_r, SfIcon::ChevronLeft, can_prev, -1i32, "prev"),
+            (next_r, SfIcon::ChevronRight, can_next, 1i32, "next"),
+        ] {
+            let hov = enabled && br.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov_t = self.eval_hover_alpha(fnv1a_hover_key("bdyn_up_nav", key), hov);
+            let bg = if enabled {
+                bili_pill_bg(is_light).lerp(bili_pill_hover(is_light), hov_t)
+            } else {
+                bili_pill_bg(is_light).with_alpha(0.32)
+            };
+            let bd = if enabled {
+                bili_border(is_light)
+            } else {
+                bili_border(is_light).with_alpha(0.32)
+            };
+            let fg = if enabled {
+                bili_text_primary(is_light).lerp(BILI_PINK, hov_t)
+            } else {
+                bili_text_muted(is_light).with_alpha(0.32)
+            };
+            r.fill_circle(br.center_x(), br.center_y(), arrow_sz * 0.5, bg);
+            r.stroke_circle(br.center_x(), br.center_y(), arrow_sz * 0.5, bd, 0.9);
+            r.draw_icon(icon, br.inset(7.0, 7.0), fg);
+            if enabled {
+                self.hit_regions.push(HitRegion {
+                    rect: br,
+                    action: UiAction::StepBiliDynamicUpStrip(dir),
+                });
+            }
+        }
+
         strip.bottom() + 18.0
     }
 
@@ -689,8 +763,8 @@ impl AppUi {
         }
 
         let win_h = r.logical_height();
-        let feed_w = w.min(860.0);
-        let fx = x0 + (w - feed_w) * 0.5;
+        let feed_w = w;
+        let fx = x0;
         let pad = 16.0;
         let body_indent = 50.0;
         let inner_w = (feed_w - pad * 2.0 - body_indent).max(140.0);
@@ -943,6 +1017,13 @@ impl AppUi {
         w: f32,
     ) -> f32 {
         let is_light = Theme::is_light();
+        let col_w = if self.bili_social.dyn_filter == BiliDynamicFilter::Video {
+            w.min(1380.0)
+        } else {
+            w.min(920.0)
+        };
+        let x0 = x0 + ((w - col_w) * 0.5).max(0.0);
+        let w = col_w;
         r.draw_text(
             "动态",
             RectF::new(x0, y, 88.0, 34.0),

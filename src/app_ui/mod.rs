@@ -228,7 +228,8 @@ pub use page_bili_home::{
 };
 pub use page_bili_social::BiliSocialUiState;
 pub use page_bili_video::{
-    eval_bili_video_hud_target, eval_bili_video_player_hud_target, BiliVideoStageState,
+    compute_bili_video_two_column_layout, eval_bili_video_hud_target,
+    eval_bili_video_player_hud_target, BiliVideoStageState,
 };
 pub use page_detail::{
     draw_detail_loading_dots, eval_detail_loading_dots, eval_detail_track_row_reveal,
@@ -674,6 +675,7 @@ pub struct AppUi {
     pub cover_flow_target: i32,
     pub cover_launch_anim: Option<CoverLaunchAnimState>,
     pub cover_return_anim: Option<CoverReturnAnimState>,
+    pub(in crate::app_ui) last_clicked_hit_rect: Option<RectF>,
     pub win_max_trans: f32,
     pub win_max_going_max: bool,
     pub window_transition: WindowTransitionState,

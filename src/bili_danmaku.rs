@@ -1082,20 +1082,19 @@ impl DanmakuTimelineCache {
         let fixed_dur = (4.2f64 / (speed_scale.sqrt() as f64)).clamp(2.8, 6.0);
         let mut max_dur = scroll_dur.max(fixed_dur);
 
-        let top_pad = 14.0f32;
+        let top_pad = 2.0f32;
         let bottom_hud_reserve = if config.prevent_overlap_hud {
             86.0f32.min(vp_h * 0.28)
         } else {
             18.0
         };
-        let usable_h = (vp_h - top_pad - bottom_hud_reserve).max(40.0);
         let lane_h = (29.0 * font_scale * vp_fs_boost).clamp(22.0, 52.0);
-        let total_scroll_band_lanes = ((usable_h * area_frac) / lane_h).floor().max(1.0) as usize;
+        let usable_h = (vp_h - top_pad - bottom_hud_reserve).max(lane_h);
+        let scroll_band_h = (vp_h * area_frac).min(usable_h).max(lane_h);
+        let scroll_lanes = (scroll_band_h / lane_h).floor().max(1.0) as usize;
         let fixed_lanes = ((usable_h * 0.45) / lane_h).floor().max(1.0) as usize;
         let max_top_cap = if vp_h < 480.0 { 2usize } else { 4usize };
-        let top_max_lanes = fixed_lanes
-            .min(max_top_cap)
-            .min(total_scroll_band_lanes.saturating_sub(1).max(1));
+        let top_max_lanes = scroll_lanes.min(max_top_cap).max(1);
         let bottom_max_lanes = fixed_lanes.min(4);
 
         if self.width_cache_rev != rev
@@ -1116,10 +1115,8 @@ impl DanmakuTimelineCache {
             self.width_cache_boost_q = boost_q;
         }
 
-        // Fixed pass 1: assign stable non-overlapping rows for Top-fixed banners to determine the
-        // constant top band height so scrolling lanes NEVER shift vertically when Top items come/go.
+        // Fixed pass 1: assign stable non-overlapping rows for Top-fixed banners flush to player top.
         let mut top_lane_until: Vec<f64> = vec![f64::NEG_INFINITY; top_max_lanes];
-        let mut max_top_lane_used = 0usize;
         let mut top_assigned: Vec<Option<usize>> = vec![None; items.len()];
         for (idx, item) in items.iter().enumerate() {
             if item.mode == DanmakuMode::Top && danmaku_item_visible(item, config) {
@@ -1127,18 +1124,13 @@ impl DanmakuTimelineCache {
                 {
                     top_lane_until[lane] = item.time_sec + fixed_dur;
                     top_assigned[idx] = Some(lane);
-                    max_top_lane_used = max_top_lane_used.max(lane + 1);
                 }
             }
         }
 
-        let top_rows_reserved = max_top_lane_used.min(top_max_lanes);
-        let scroll_lanes = total_scroll_band_lanes
-            .saturating_sub(top_rows_reserved)
-            .max(1);
-        let max_static_rows = ((usable_h * 0.36) / lane_h)
+        let max_static_rows = (scroll_band_h / lane_h)
             .floor()
-            .max(2.0)
+            .max(1.0)
             .min(scroll_lanes as f32) as usize;
         let horizontal_gap = 28.0f32;
 
@@ -1174,13 +1166,13 @@ impl DanmakuTimelineCache {
                         continue;
                     };
                     static_lane_until[rel_lane] = item.time_sec + fixed_dur;
-                    let lane = top_rows_reserved + rel_lane;
+                    let lane = rel_lane;
                     self.entries.push(CachedDanmakuEntry {
                         time_sec: item.time_sec,
                         end_time: item.time_sec + fixed_dur,
                         mode: item.mode,
                         lane,
-                        y_offset: top_pad + (lane as f32) * lane_h,
+                        y_offset: top_pad + (rel_lane as f32) * lane_h,
                         height: lane_h,
                         font_size,
                         width: text_w,
@@ -1229,14 +1221,14 @@ impl DanmakuTimelineCache {
                         width: text_w,
                         speed,
                     });
-                    let lane = top_rows_reserved + lane_rel;
+                    let lane = lane_rel;
                     let actual_speed = ((viewport.w + text_w) as f64 / scroll_dur) as f32;
                     self.entries.push(CachedDanmakuEntry {
                         time_sec: item.time_sec,
                         end_time: item.time_sec + scroll_dur,
                         mode: DanmakuMode::Scroll,
                         lane,
-                        y_offset: top_pad + (lane as f32) * lane_h,
+                        y_offset: top_pad + (lane_rel as f32) * lane_h,
                         height: lane_h,
                         font_size,
                         width: text_w,
@@ -1285,14 +1277,14 @@ impl DanmakuTimelineCache {
                         width: text_w,
                         speed,
                     });
-                    let lane = top_rows_reserved + lane_rel;
+                    let lane = lane_rel;
                     let actual_speed = ((viewport.w + text_w) as f64 / scroll_dur) as f32;
                     self.entries.push(CachedDanmakuEntry {
                         time_sec: item.time_sec,
                         end_time: item.time_sec + scroll_dur,
                         mode: DanmakuMode::Reverse,
                         lane,
-                        y_offset: top_pad + (lane as f32) * lane_h,
+                        y_offset: top_pad + (lane_rel as f32) * lane_h,
                         height: lane_h,
                         font_size,
                         width: text_w,
@@ -2005,5 +1997,54 @@ mod tests {
         });
         assert_eq!(filtered.len(), 2);
         assert!(filtered.iter().all(|p| p.text == "白滚" || p.text == "顶固"));
+    }
+
+    #[test]
+    fn danmaku_timeline_cache_quarter_screen_aligns_to_player_top() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><i>
+            <d p="1.0,5,25,16766720,1,0,u,1">顶部弹幕</d>
+            <d p="1.1,1,25,16777215,2,0,u,2">滚动一行</d>
+            <d p="1.2,1,25,16777215,3,0,u,3">滚动二行</d>
+            <d p="1.3,6,25,16744576,4,0,u,4">逆向一行</d>
+        </i>"#;
+        let items = parse_danmaku_xml(xml);
+        let mut cache = DanmakuTimelineCache::default();
+        let vp = RectF::new(20.0, 54.0, 1280.0, 720.0);
+        let mut cfg = DanmakuConfig::default();
+        cfg.area_fraction = 0.25;
+
+        let placed = cache.layout_frame_cached(&items, 1, cfg, 2.0, vp, false, |s, fs| {
+            s.chars().count() as f32 * fs * 0.9
+        });
+        assert_eq!(placed.len(), 4);
+        let scroll = placed
+            .iter()
+            .find(|p| p.mode == DanmakuMode::Scroll && p.text == "滚动一行")
+            .unwrap();
+        let reverse = placed.iter().find(|p| p.mode == DanmakuMode::Reverse).unwrap();
+        assert!(
+            scroll.y <= vp.y + 4.0,
+            "topmost scroll danmaku must align flush to player top (got y={}, vp.y={})",
+            scroll.y,
+            vp.y
+        );
+        assert!(
+            reverse.y <= vp.y + 4.0,
+            "topmost reverse danmaku must align flush to player top (got y={}, vp.y={})",
+            reverse.y,
+            vp.y
+        );
+        let band_bottom = vp.y + vp.h * 0.25 + 4.0;
+        for dm in &placed {
+            assert!(
+                dm.y >= vp.y && dm.y + dm.height <= band_bottom,
+                "danmaku '{}' ({}..{}) must stay strictly within top quarter band ({}..{})",
+                dm.text,
+                dm.y,
+                dm.y + dm.height,
+                vp.y,
+                band_bottom
+            );
+        }
     }
 }

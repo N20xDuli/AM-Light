@@ -362,8 +362,9 @@ impl AppUi {
             0.0
         };
         let start_y = MAIN_CONTENT_TOP_Y - self.scroll_y + trans_dy;
-        let inner_w = (area.w - pad_x * 2.0 - extra_right_pad).max(200.0);
-        let x0 = area.x + pad_x;
+        let avail_w = (area.w - pad_x * 2.0 - extra_right_pad).max(200.0);
+        let inner_w = avail_w.min(1440.0);
+        let x0 = area.x + pad_x + ((avail_w - inner_w) * 0.5).max(0.0);
 
         let end_y = match self.route.clone() {
             PageRoute::Home => {

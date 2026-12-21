@@ -4044,7 +4044,9 @@ impl AppUi {
                 self.toggle_bili_video_stage();
             }
             UiAction::OpenBiliVideoStage => {
-                self.open_bili_video_stage();
+                let origin = self.last_clicked_hit_rect;
+                let art = self.smtc.artwork_url.clone();
+                self.open_bili_video_stage_from(origin, art);
             }
             UiAction::CloseBiliVideoStage => {
                 self.close_bili_video_stage_ex(true);
@@ -4379,6 +4381,8 @@ impl AppUi {
                 self.bili_home.carousel_last_advance = Instant::now();
             }
             UiAction::PlayBiliVideo { track, open_stage } => {
+                let origin = self.last_clicked_hit_rect;
+                let art = track.artwork_url.clone();
                 self.smtc.title = track.name.clone();
                 self.smtc.artist = track.artist_name.clone();
                 self.smtc.album = track.album_name.clone();
@@ -4390,11 +4394,13 @@ impl AppUi {
                 self.playing_backend = Some(PlaybackBackend::Bilibili);
                 self.play_tracks_async(vec![track], 0);
                 if open_stage {
-                    self.open_bili_video_stage();
+                    self.open_bili_video_stage_from(origin, art);
                 }
             }
             UiAction::PlayBiliVideoQueue { tracks, index } => {
                 if let Some(track) = tracks.get(index).or_else(|| tracks.first()).cloned() {
+                    let origin = self.last_clicked_hit_rect;
+                    let art = track.artwork_url.clone();
                     let clamped_idx = index.min(tracks.len().saturating_sub(1));
                     self.smtc.title = track.name.clone();
                     self.smtc.artist = track.artist_name.clone();
@@ -4407,7 +4413,7 @@ impl AppUi {
                     self.playing_backend = Some(PlaybackBackend::Bilibili);
                     self.play_tracks_async(tracks, clamped_idx);
                     if self.is_bili_video_mode() {
-                        self.open_bili_video_stage();
+                        self.open_bili_video_stage_from(origin, art);
                     }
                 }
             }
@@ -4711,12 +4717,28 @@ impl AppUi {
                 }
             }
             UiAction::SelectBiliDynamicUp(mid) => {
-                if self.bili_social.dyn_selected_mid != mid {
-                    self.bili_social.dyn_selected_mid = mid;
+                let next_mid = if mid.is_some() && self.bili_social.dyn_selected_mid == mid {
+                    None
+                } else {
+                    mid
+                };
+                if self.bili_social.dyn_selected_mid != next_mid {
+                    self.bili_social.dyn_selected_mid = next_mid;
                     self.bili_social.dyn_items.clear();
                     self.bili_social.dyn_offset = None;
                     self.fetch_bili_dynamic_page(false);
                 }
+            }
+            UiAction::StepBiliDynamicUpStrip(dir) => {
+                let vis = self.bili_social.dyn_up_visible_slots.max(1);
+                let step = vis.saturating_sub(1).max(1);
+                let max_off = self.bili_social.dyn_ups.len().saturating_sub(vis);
+                let next_off = if dir > 0 {
+                    self.bili_social.dyn_up_page_offset.saturating_add(step).min(max_off)
+                } else {
+                    self.bili_social.dyn_up_page_offset.saturating_sub(step)
+                };
+                self.bili_social.dyn_up_page_offset = next_off;
             }
             UiAction::LoadMoreBiliDynamic => {
                 if !self.bili_social.dyn_loading && self.bili_social.dyn_has_more {

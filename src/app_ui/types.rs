@@ -1575,6 +1575,7 @@ pub enum UiAction {
     RefreshBiliMessages,
     SelectBiliDynamicFilter(crate::bilibili_api::BiliDynamicFilter),
     SelectBiliDynamicUp(Option<u64>),
+    StepBiliDynamicUpStrip(i32),
     LoadMoreBiliDynamic,
     RefreshBiliDynamic,
     SelectBiliFavoriteFolder(String),

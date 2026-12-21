@@ -3071,6 +3071,10 @@ impl AppUi {
                                 self.bili_social.dyn_error = None;
                                 if !page.ups.is_empty() {
                                     self.bili_social.dyn_ups = page.ups;
+                                    let vis = self.bili_social.dyn_up_visible_slots.max(1);
+                                    let max_off = self.bili_social.dyn_ups.len().saturating_sub(vis);
+                                    self.bili_social.dyn_up_page_offset =
+                                        self.bili_social.dyn_up_page_offset.min(max_off);
                                 }
                                 self.bili_social.dyn_offset = page.next_offset;
                                 self.bili_social.dyn_has_more = page.has_more;
