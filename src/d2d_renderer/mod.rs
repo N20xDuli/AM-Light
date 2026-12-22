@@ -435,7 +435,9 @@ pub struct D2DRenderer {
     lyrics_ssaa_size: (u32, u32),
     lyrics_ssaa_active: bool,
     lyrics_ssaa_factor: f32,
+    #[cfg(feature = "full-app")]
     platform_icon_kugou_bmp: std::cell::RefCell<Option<ID2D1Bitmap1>>,
+    #[cfg(feature = "full-app")]
     platform_icon_netease_bmp: std::cell::RefCell<Option<ID2D1Bitmap1>>,
     pub wic: IWICImagingFactory,
     pub solid_brush: ID2D1SolidColorBrush,

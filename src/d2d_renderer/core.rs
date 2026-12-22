@@ -1247,7 +1247,9 @@ impl D2DRenderer {
                 lyrics_ssaa_size: (0, 0),
                 lyrics_ssaa_active: false,
                 lyrics_ssaa_factor: 1.0,
+                #[cfg(feature = "full-app")]
                 platform_icon_kugou_bmp: std::cell::RefCell::new(None),
+                #[cfg(feature = "full-app")]
                 platform_icon_netease_bmp: std::cell::RefCell::new(None),
                 wic,
                 solid_brush,

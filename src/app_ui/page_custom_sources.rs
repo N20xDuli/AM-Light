@@ -100,8 +100,28 @@ impl AppUi {
     pub(in crate::app_ui) fn sync_custom_download_tasks(&mut self) -> bool {
         let rev = downloader::download_state_rev();
         if rev != self.custom_source_ui.last_download_rev {
+            let prev = &self.custom_source_ui.download_tasks;
+            let next = downloader::list_download_tasks();
+            let newly_failed = next.iter().rev().find_map(|task| {
+                if let DownloadTaskStatus::Failed { ref error } = task.status {
+                    let was_failed = prev.iter().any(|old| {
+                        old.task_id == task.task_id
+                            && matches!(old.status, DownloadTaskStatus::Failed { .. })
+                    });
+                    if !was_failed && !self.custom_source_ui.download_tasks.is_empty() {
+                        let prev_saw_task = prev.iter().any(|old| old.task_id == task.task_id);
+                        if prev_saw_task {
+                            return Some((task.track.name.clone(), error.clone()));
+                        }
+                    }
+                }
+                None
+            });
             self.custom_source_ui.last_download_rev = rev;
-            self.custom_source_ui.download_tasks = downloader::list_download_tasks();
+            self.custom_source_ui.download_tasks = next;
+            if let Some((name, err)) = newly_failed {
+                self.set_banner(format!("下载「{name}」失败：{err}"), true);
+            }
             return true;
         }
         false
@@ -142,6 +162,27 @@ impl AppUi {
 
     /// Enqueues a background track download for `track` and notifies the UI thread on chunk progress.
     pub(in crate::app_ui) fn enqueue_track_download(&mut self, track: AgentTrackInput) {
+        if (track.id.starts_with("ne:") || track.kind.as_deref() == Some("ne-song"))
+            && self.custom_source_ui.registry.active_source().is_none()
+        {
+            let ne_acc = netease_api::inspect_ne_track_access(&track);
+            if ne_acc.no_copyright && ne_acc.play == netease_api::NePlayAccess::Unavailable {
+                self.set_banner(
+                    format!("「{}」在网易云暂无版权，无法下载", track.name),
+                    true,
+                );
+                return;
+            }
+            if !ne_acc.no_copyright
+                && (ne_acc.is_paid_album
+                    || (ne_acc.requires_vip && !self.netease_account.is_vip))
+            {
+                if let Some(reason) = ne_acc.download_blocked_reason(&track.name) {
+                    self.set_banner(reason, true);
+                    return;
+                }
+            }
+        }
         let target_dir = downloader::resolve_download_dir(&self.settings.download_dir);
         let quality = self.settings.custom_source_quality.api_str().to_string();
         let (ne_ck, ne_q) = runtime_ctx::netease_stream_creds();

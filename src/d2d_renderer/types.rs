@@ -1504,6 +1504,7 @@ pub enum GpuShaderDrawOutcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(feature = "full-app"), allow(dead_code))]
 pub(in crate::d2d_renderer) enum IconGeomKind {
     RadioArcs,
     MicArc,

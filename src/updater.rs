@@ -55,6 +55,27 @@ pub struct PostUpdateSummary {
 // Semver & Version Helpers
 // ============================================================================
 
+pub const BUILD_CHANNEL: &str = env!("AM_LIGHT_BUILD_CHANNEL");
+pub const BUILD_TIME: &str = env!("AM_LIGHT_BUILD_TIME");
+
+pub fn format_display_version(pkg_version: &str, build_channel: &str, build_time: &str) -> String {
+    let ver = normalize_version(pkg_version);
+    if build_channel.trim().eq_ignore_ascii_case("dev") {
+        let ts = build_time.trim();
+        if ts.is_empty() {
+            format!("v{ver}-dev")
+        } else {
+            format!("v{ver}-dev ({ts})")
+        }
+    } else {
+        format!("v{ver}")
+    }
+}
+
+pub fn current_display_version() -> String {
+    format_display_version(env!("CARGO_PKG_VERSION"), BUILD_CHANNEL, BUILD_TIME)
+}
+
 pub fn normalize_version(raw: &str) -> String {
     raw.trim()
         .trim_start_matches('v')
@@ -1522,5 +1543,20 @@ mod tests {
         assert!(s41.contains("独立无边框设置窗口"));
         assert!(s41.contains("翻译浮窗"));
         assert!(s41.contains("默认关闭"));
+    }
+
+    #[test]
+    fn format_display_version_handles_release_and_dev_timestamp() {
+        assert_eq!(format_display_version("0.4.1", "release", ""), "v0.4.1");
+        assert_eq!(format_display_version("v0.4.1", "", "2026-12-22 22:30"), "v0.4.1");
+        assert_eq!(format_display_version("0.4.1", "dev", ""), "v0.4.1-dev");
+        assert_eq!(
+            format_display_version("0.4.1", "dev", "2026-12-22 22:30"),
+            "v0.4.1-dev (2026-12-22 22:30)"
+        );
+        // Pure SemVer parsing still ignores `-dev` suffix
+        assert_eq!(parse_semver("0.4.1-dev"), Some((0, 4, 1)));
+        assert!(is_newer_version("0.4.1", "v0.4.2"));
+        assert!(!is_newer_version("0.4.1", "v0.4.1-dev"));
     }
 }

@@ -49,8 +49,37 @@ jobs:
           workspaces: installer
           key: release-installer-windows
 
+      - name: Prepare build metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $isTag = "${{ github.ref }}".StartsWith("refs/tags/")
+          $cargoToml = Get-Content "Cargo.toml" -Raw
+          $pkgVer = "0.0.0"
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $pkgVer = $Matches[1].Trim()
+          }
+          $cstNow = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8)).ToString("yyyy-MM-dd HH:mm")
+          $utcNow = [DateTimeOffset]::UtcNow.ToString("yyyy-MM-dd HH:mm 'UTC'")
+          if ($isTag) {
+            $buildChannel = "release"
+            $buildTime = ""
+          } else {
+            $buildChannel = "dev"
+            $buildTime = $cstNow
+          }
+          "build_channel=$buildChannel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "build_time=$buildTime" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "pkg_version=$pkgVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "cst_now=$cstNow" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "utc_now=$utcNow" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Build AM-Light (Release)
         shell: pwsh
+        env:
+          AM_LIGHT_BUILD_CHANNEL: ${{ steps.meta.outputs.build_channel }}
+          AM_LIGHT_BUILD_TIME: ${{ steps.meta.outputs.build_time }}
         run: |
           $ErrorActionPreference = 'Stop'
           cargo build --release --bin AM-Light
@@ -60,6 +89,8 @@ jobs:
         shell: pwsh
         env:
           AM_LIGHT_BIN_PATH: ${{ github.workspace }}\target\release\AM-Light.exe
+          AM_LIGHT_BUILD_CHANNEL: ${{ steps.meta.outputs.build_channel }}
+          AM_LIGHT_BUILD_TIME: ${{ steps.meta.outputs.build_time }}
         run: |
           $ErrorActionPreference = 'Stop'
           cargo build --release --manifest-path installer/Cargo.toml
@@ -146,20 +177,24 @@ jobs:
             git push -f origin refs/tags/dev
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            $utcNow = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm 'UTC'")
+            $pkgVer = "${{ steps.meta.outputs.pkg_version }}"
+            $cstNow = "${{ steps.meta.outputs.cst_now }}"
+            $utcNow = "${{ steps.meta.outputs.utc_now }}"
+            $devVerDisplay = "v$pkgVer-dev ($cstNow)"
             $commitMsg = (git log -1 --pretty=%s "${{ github.sha }}")
             $devNotes = @(
               "自动构建的开发测试版（Rolling Pre-release），仅用于抢先体验与问题验证。"
               "稳定版自动更新不会推送此版本，稳定版用户请下载标记为 **Latest** 的正式版。"
               ""
+              "- Version: ``$devVerDisplay``"
               "- Commit: ``$shortSha`` ($commitMsg)"
-              "- Build Time: $utcNow"
+              "- Build Time: $cstNow (UTC+8) / $utcNow"
               ""
               $checksumBlock
             ) -join "`n"
             [System.IO.File]::WriteAllText($notesPath, $devNotes, (New-Object System.Text.UTF8Encoding($false)))
 
-            $title = "AM Light Dev (Rolling)"
+            $title = "AM Light $devVerDisplay"
             $prevEap = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
             gh release view dev 2>$null | Out-Null

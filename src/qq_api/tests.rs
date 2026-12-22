@@ -272,7 +272,7 @@ fn test_vkey_batch_never_mislabels_sparse_midurlinfo_and_handles_hires() {
     assert_eq!(stream.nominal_bitrate_kbps, 320);
     assert_eq!(stream.quality_label, "HQ 320k MP3");
 
-    // Hi-Res AI00 plaintext master selected first when available
+    // Master AI00 plaintext master selected first when available
     let master = json!({
         "req_0": {
             "code": 0,
@@ -285,16 +285,105 @@ fn test_vkey_batch_never_mislabels_sparse_midurlinfo_and_handles_hires() {
             }
         }
     });
-    let hi_stream = parse_qq_vkey_batch_response(
+    let master_stream = parse_qq_vkey_batch_response(
         &master,
-        QQQuality::HiRes.fallback_chain(),
+        QQQuality::Master.fallback_chain(),
         None,
         1_700_000_000,
     )
     .expect("should pick AI00 master");
+    assert_eq!(master_stream.file_ext, "flac");
+    assert_eq!(master_stream.nominal_bitrate_kbps, 2304);
+    assert_eq!(master_stream.quality_label, "臻品母带 FLAC");
+    assert!(!master_stream.is_trial);
+
+    // Hi-Res RS01.flac MUST be recognized as full non-trial Hi-Res FLAC
+    let hires_rs01 = json!({
+        "req_0": {
+            "code": 0,
+            "data": {
+                "sip": ["https://ws.stream.qqmusic.qq.com/"],
+                "midurlinfo": [
+                    {"filename": "RS01002Test.flac", "purl": "RS01002Test.flac?vkey=HIRES", "result": 0}
+                ]
+            }
+        }
+    });
+    let hi_stream = parse_qq_vkey_batch_response(
+        &hires_rs01,
+        QQQuality::HiRes.fallback_chain(),
+        None,
+        1_700_000_000,
+    )
+    .expect("should pick RS01 Hi-Res flac");
     assert_eq!(hi_stream.file_ext, "flac");
-    assert_eq!(hi_stream.nominal_bitrate_kbps, 2304);
-    assert_eq!(hi_stream.quality_label, "臻品母带 FLAC");
+    assert_eq!(hi_stream.nominal_bitrate_kbps, 1920);
+    assert_eq!(hi_stream.quality_label, "Hi-Res FLAC");
+    assert!(!hi_stream.is_trial);
+
+    // Atmos2 (Q000.flac) and Atmos51 (Q001.flac)
+    let atmos2 = json!({
+        "req_0": {
+            "code": 0,
+            "data": {
+                "sip": ["https://ws.stream.qqmusic.qq.com/"],
+                "midurlinfo": [
+                    {"filename": "Q000002Test.flac", "purl": "Q000002Test.flac?vkey=ATMOS2", "result": 0}
+                ]
+            }
+        }
+    });
+    let a2_stream = parse_qq_vkey_batch_response(
+        &atmos2,
+        QQQuality::Atmos2.fallback_chain(),
+        None,
+        1_700_000_000,
+    )
+    .expect("should pick Q000 atmos2");
+    assert_eq!(a2_stream.quality_label, "臻品全景声 FLAC");
+    assert!(!a2_stream.is_trial);
+
+    let atmos51 = json!({
+        "req_0": {
+            "code": 0,
+            "data": {
+                "sip": ["https://ws.stream.qqmusic.qq.com/"],
+                "midurlinfo": [
+                    {"filename": "Q001002Test.flac", "purl": "Q001002Test.flac?vkey=ATMOS51", "result": 0}
+                ]
+            }
+        }
+    });
+    let a51_stream = parse_qq_vkey_batch_response(
+        &atmos51,
+        QQQuality::Atmos51.fallback_chain(),
+        None,
+        1_700_000_000,
+    )
+    .expect("should pick Q001 atmos51");
+    assert_eq!(a51_stream.quality_label, "臻品音质 2.0 FLAC");
+    assert!(!a51_stream.is_trial);
+
+    // RS02.mp3 remains flagged as trial
+    let rs02_trial = json!({
+        "req_0": {
+            "code": 0,
+            "data": {
+                "sip": ["https://ws.stream.qqmusic.qq.com/"],
+                "midurlinfo": [
+                    {"filename": "RS02002Test.mp3", "purl": "RS02002Test.mp3?vkey=TRY", "result": 0}
+                ]
+            }
+        }
+    });
+    let tr_stream = parse_qq_vkey_batch_response(
+        &rs02_trial,
+        QQQuality::HiRes.fallback_chain(),
+        None,
+        1_700_000_000,
+    )
+    .expect("should pick RS02 trial");
+    assert!(tr_stream.is_trial);
 }
 
 #[test]

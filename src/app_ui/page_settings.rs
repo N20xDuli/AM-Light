@@ -589,7 +589,7 @@ impl AppUi {
                     row_x += bw + 8.0;
                 }
                 let extra_action_h = (row_idx as f32) * 36.0;
-                let card_h = (if has_qr { 374.0f32 } else { 206.0f32 }) + extra_action_h;
+                let card_h = (if has_qr { 432.0f32 } else { 264.0f32 }) + extra_action_h;
                 let foot_h = 32.0f32;
                 let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
                 if y + sec_h >= -60.0 && y <= view_h + 60.0 {
@@ -786,7 +786,7 @@ impl AppUi {
                     Self::draw_ipad_divider(r, cx, cw, q_row_y);
                     r.draw_text(
                         "网易云音质",
-                        RectF::new(cx + 18.0, q_row_y, 120.0, 52.0),
+                        RectF::new(cx + 18.0, q_row_y + 10.0, 140.0, 20.0),
                         14.5,
                         400,
                         Theme::text_primary(),
@@ -794,7 +794,17 @@ impl AppUi {
                         true,
                         false,
                     );
-                    let ne_q_items: [(&str, bool, UiAction); 4] = std::array::from_fn(|i| {
+                    r.draw_text(
+                        &format!("{} · 无对应规格时自动降级", self.settings.netease_quality.label()),
+                        RectF::new(cx + 150.0, q_row_y + 10.0, (cw - 168.0).max(80.0), 20.0),
+                        11.4,
+                        400,
+                        muted_50,
+                        TextAlign::Right,
+                        true,
+                        false,
+                    );
+                    let ne_q_row1: [(&str, bool, UiAction); 4] = std::array::from_fn(|i| {
                         let q = NetEaseQuality::ALL[i];
                         (
                             q.label(),
@@ -802,15 +812,30 @@ impl AppUi {
                             UiAction::SetNetEaseQuality(q),
                         )
                     });
-                    let q_seg_w = (cw - 160.0).min(420.0).max(240.0);
+                    let ne_q_row2: [(&str, bool, UiAction); 4] = std::array::from_fn(|i| {
+                        let q = NetEaseQuality::ALL[i + 4];
+                        (
+                            q.label(),
+                            self.settings.netease_quality == q,
+                            UiAction::SetNetEaseQuality(q),
+                        )
+                    });
+                    let seg_w = (cw - 36.0).max(200.0);
                     self.draw_ipad_segmented(
                         r,
-                        RectF::new(cx + cw - 18.0 - q_seg_w, q_row_y + 10.0, q_seg_w, 32.0),
-                        ne_q_items,
-                        11.8,
+                        RectF::new(cx + 18.0, q_row_y + 34.0, seg_w, 32.0),
+                        ne_q_row1,
+                        11.6,
                         false,
                     );
-                    let scrobble_y = q_row_y + 52.0;
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + 18.0, q_row_y + 72.0, seg_w, 32.0),
+                        ne_q_row2,
+                        11.6,
+                        false,
+                    );
+                    let scrobble_y = q_row_y + 110.0;
                     Self::draw_ipad_divider(r, cx, cw, scrobble_y);
                     self.draw_ipad_toggle_row(
                         r,
@@ -835,7 +860,7 @@ impl AppUi {
             }
             PlaybackBackend::QQMusic => {
                 let has_qr = self.qq_qr_session.is_some();
-                let card_h = if has_qr { 326.0f32 } else { 158.0f32 };
+                let card_h = if has_qr { 384.0f32 } else { 216.0f32 };
                 let foot_h = 34.0f32;
                 let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
                 if y + sec_h >= -60.0 && y <= view_h + 60.0 {
@@ -982,7 +1007,7 @@ impl AppUi {
 
                     r.draw_text(
                         "QQ 音乐音质",
-                        RectF::new(cx + 18.0, q_row_y, 120.0, 52.0),
+                        RectF::new(cx + 18.0, q_row_y + 10.0, 140.0, 20.0),
                         14.5,
                         400,
                         Theme::text_primary(),
@@ -990,7 +1015,17 @@ impl AppUi {
                         true,
                         false,
                     );
-                    let qq_q_items: [(&str, bool, UiAction); 5] = std::array::from_fn(|i| {
+                    r.draw_text(
+                        &format!("{} · 无对应规格时自动降级", self.settings.qq_quality.label()),
+                        RectF::new(cx + 150.0, q_row_y + 10.0, (cw - 168.0).max(80.0), 20.0),
+                        11.4,
+                        400,
+                        muted_50,
+                        TextAlign::Right,
+                        true,
+                        false,
+                    );
+                    let qq_q_row1: [(&str, bool, UiAction); 4] = std::array::from_fn(|i| {
                         let q = QQQuality::ALL[i];
                         (
                             q.label(),
@@ -998,12 +1033,27 @@ impl AppUi {
                             UiAction::SetQQQuality(q),
                         )
                     });
-                    let q_seg_w = (cw - 146.0).min(476.0).max(280.0);
+                    let qq_q_row2: [(&str, bool, UiAction); 4] = std::array::from_fn(|i| {
+                        let q = QQQuality::ALL[i + 4];
+                        (
+                            q.label(),
+                            self.settings.qq_quality == q,
+                            UiAction::SetQQQuality(q),
+                        )
+                    });
+                    let seg_w = (cw - 36.0).max(200.0);
                     self.draw_ipad_segmented(
                         r,
-                        RectF::new(cx + cw - 18.0 - q_seg_w, q_row_y + 10.0, q_seg_w, 32.0),
-                        qq_q_items,
-                        11.0,
+                        RectF::new(cx + 18.0, q_row_y + 34.0, seg_w, 32.0),
+                        qq_q_row1,
+                        11.6,
+                        false,
+                    );
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + 18.0, q_row_y + 72.0, seg_w, 32.0),
+                        qq_q_row2,
+                        11.6,
                         false,
                     );
 
@@ -7880,7 +7930,7 @@ impl AppUi {
                     r,
                     RectF::new(cx, ay, cw, 48.0),
                     "AM Light",
-                    &format!("v{APP_VERSION} · MIT License"),
+                    &format!("{} · MIT License", updater::current_display_version()),
                     None,
                     None,
                 );

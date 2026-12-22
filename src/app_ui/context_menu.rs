@@ -1845,7 +1845,9 @@ impl AppUi {
                     }
                 } else {
                     if is_ne_in_am {
-                        let st_col = if ne_acc.play == netease_api::NePlayAccess::Unavailable {
+                        let st_col = if ne_acc.play == netease_api::NePlayAccess::Unavailable
+                            && ne_acc.no_copyright
+                        {
                             Theme::text_muted()
                         } else if ne_acc.requires_vip {
                             if Theme::is_light() {

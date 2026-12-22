@@ -1820,32 +1820,17 @@ async fn resolve_best_netease_full_stream(
     preferred: NetEaseQuality,
     cookie: Option<&str>,
 ) -> Result<ResolvedAudioStream, (AmImportFailureKind, String)> {
-    let order = match preferred {
-        NetEaseQuality::HiRes => [
-            NetEaseQuality::HiRes,
-            NetEaseQuality::Lossless,
-            NetEaseQuality::ExHigh,
-            NetEaseQuality::Standard,
-        ],
-        NetEaseQuality::Lossless => [
-            NetEaseQuality::Lossless,
-            NetEaseQuality::ExHigh,
-            NetEaseQuality::Standard,
-            NetEaseQuality::HiRes,
-        ],
-        NetEaseQuality::ExHigh => [
-            NetEaseQuality::Lossless,
-            NetEaseQuality::ExHigh,
-            NetEaseQuality::Standard,
-            NetEaseQuality::HiRes,
-        ],
-        NetEaseQuality::Standard => [
-            NetEaseQuality::Lossless,
-            NetEaseQuality::ExHigh,
-            NetEaseQuality::Standard,
-            NetEaseQuality::HiRes,
-        ],
-    };
+    let mut order: Vec<NetEaseQuality> = preferred.fallback_chain().to_vec();
+    for q in [
+        NetEaseQuality::Lossless,
+        NetEaseQuality::ExHigh,
+        NetEaseQuality::Standard,
+        NetEaseQuality::HiRes,
+    ] {
+        if !order.contains(&q) {
+            order.push(q);
+        }
+    }
 
     let mut saw_trial = false;
     let mut last_err = String::new();
@@ -1874,6 +1859,11 @@ async fn resolve_best_netease_full_stream(
             "网易云该曲目仅可 VIP 试听片段，无法下载完整音频（请在设置登录黑胶 VIP 账号）"
                 .to_string(),
         ))
+    } else if last_err.contains("会员")
+        || last_err.contains("VIP")
+        || last_err.contains("数字专辑")
+    {
+        Err((AmImportFailureKind::VipTrialOnly, last_err))
     } else {
         Err((
             AmImportFailureKind::NoCopyright,
@@ -1979,7 +1969,9 @@ pub async fn download_convert_and_import_track_to_am_library(
     let try_qq_first = track.id.starts_with("qq:") && cfg.allow_other_streams;
     // Prefer lossless FLAC / Hi-Res -> ALAC when importing (fallback chain degrades smoothly)
     let qq_import_quality = match cfg.qq_quality {
-        QQQuality::HiRes => QQQuality::HiRes,
+        QQQuality::Master | QQQuality::Atmos51 | QQQuality::Atmos2 | QQQuality::HiRes => {
+            cfg.qq_quality
+        }
         QQQuality::M4a | QQQuality::Mp3_128 | QQQuality::Mp3_320 | QQQuality::Flac => {
             QQQuality::Flac
         }

@@ -1,6 +1,8 @@
 use super::*;
 
+#[cfg(feature = "full-app")]
 const KUGOU_LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/kugou_logo.png");
+#[cfg(feature = "full-app")]
 const NETEASE_LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/netease_logo.png");
 
 /// Cache key for the 30 Hz composited (upscaled + dithered) aurora output bitmap.
@@ -3774,6 +3776,7 @@ impl D2DRenderer {
         self.pop_clip();
     }
 
+    #[cfg(feature = "full-app")]
     fn ensure_embedded_platform_icon_bmp(
         &self,
         slot: &std::cell::RefCell<Option<ID2D1Bitmap1>>,
@@ -3818,6 +3821,7 @@ impl D2DRenderer {
         Some(bmp)
     }
 
+    #[cfg(feature = "full-app")]
     fn draw_embedded_platform_icon_badge(
         &self,
         cx: f32,
@@ -3851,7 +3855,7 @@ impl D2DRenderer {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "full-app"))]
     pub fn has_embedded_platform_icon_bmp(
         &self,
         backend: crate::backends::PlaybackBackend,
@@ -3867,8 +3871,9 @@ impl D2DRenderer {
         }
     }
 
-/// Draws a circular brand vector emblem for any `PlaybackBackend` when a user avatar
+    /// Draws a circular brand vector emblem for any `PlaybackBackend` when a user avatar
     /// cannot be fetched (zero single-letter text fallbacks).
+    #[cfg(feature = "full-app")]
     pub fn draw_platform_avatar_icon(
         &self,
         cx: f32,

@@ -30,6 +30,35 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 
 const APP_NAME: &str = "AM Light";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const BUILD_CHANNEL: &str = env!("AM_LIGHT_BUILD_CHANNEL");
+const BUILD_TIME: &str = env!("AM_LIGHT_BUILD_TIME");
+
+fn format_display_version(pkg_version: &str, build_channel: &str, build_time: &str) -> String {
+    let ver = pkg_version
+        .trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V');
+    if build_channel.trim().eq_ignore_ascii_case("dev") {
+        let ts = build_time.trim();
+        if ts.is_empty() {
+            format!("v{ver}-dev")
+        } else {
+            format!("v{ver}-dev ({ts})")
+        }
+    } else {
+        format!("v{ver}")
+    }
+}
+
+fn current_display_version() -> String {
+    format_display_version(APP_VERSION, BUILD_CHANNEL, BUILD_TIME)
+}
+
+fn current_display_version_bare() -> String {
+    current_display_version()
+        .trim_start_matches('v')
+        .to_string()
+}
 const APP_PUBLISHER: &str = "AM Light";
 const UNINSTALL_KEY_SUB: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AMLight";
 const APPLE_MUSIC_MS_STORE_URI: &str = "ms-windows-store://pdp/?ProductId=9PFHDD62MXS1";
@@ -560,7 +589,7 @@ fn write_uninstall_registry(install_dir: &Path, target_exe: &Path, uninstaller_e
         };
 
         set_str("DisplayName", APP_NAME);
-        set_str("DisplayVersion", APP_VERSION);
+        set_str("DisplayVersion", &current_display_version_bare());
         set_str("Publisher", APP_PUBLISHER);
         set_str("DisplayIcon", &target_exe.to_string_lossy());
         set_str("InstallLocation", &install_dir.to_string_lossy());
@@ -1809,7 +1838,11 @@ unsafe extern "system" fn setup_wnd_proc(
             let h_sub = CreateWindowExW(
                 0,
                 cls_static.as_ptr(),
-                to_w(&format!("版本 {} · 原生 Direct2D Apple Music 桌面客户端", APP_VERSION)).as_ptr(),
+                to_w(&format!(
+                    "版本 {} · 原生 Direct2D Apple Music 桌面客户端",
+                    current_display_version()
+                ))
+                .as_ptr(),
                 WS_CHILD | WS_VISIBLE | SS_LEFT,
                 px(24), px(50), px(450), px(20),
                 hwnd, null_mut(), hinst, null_mut(),
@@ -2176,7 +2209,7 @@ fn run_gui_installer() {
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
-            to_w(&format!("AM Light v{} 安装程序", APP_VERSION)).as_ptr(),
+            to_w(&format!("AM Light {} 安装程序", current_display_version())).as_ptr(),
             style,
             pos_x,
             pos_y,

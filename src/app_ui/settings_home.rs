@@ -1189,13 +1189,15 @@ impl AppUi {
             SettingsSectionId::About => {
                 if let Some(ref rel) = self.latest_release_info {
                     format!(
-                        "v{APP_VERSION} · {} {}",
+                        "{} · {} {}",
+                        updater::current_display_version(),
                         i18n::translate_ui_text("发现新版本"),
                         rel.tag
                     )
                 } else {
                     format!(
-                        "AM Light v{APP_VERSION} · {}",
+                        "AM Light {} · {}",
+                        updater::current_display_version(),
                         i18n::translate_ui_text(if self.settings.auto_check_updates {
                             "自动检查更新"
                         } else {

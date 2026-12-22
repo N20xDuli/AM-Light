@@ -1809,10 +1809,16 @@ fn test_phase2_perf_gpu_strip_vram_true_lru_caches_and_lyrics_o1() {
     assert_eq!((tr_w, tr_h), (1280, 720), "lyrics transition blur must run at 0.5x half-resolution");
 
     // P0-8: Wide-window adaptive lyrics blur scale & 30Hz aurora-gated lyrics glass strip reuse
+    r.set_lyrics_antialiasing(true, am_light_lib::d2d_renderer::LyricsAntialiasingMode::Low);
     r.set_lyrics_blur_downsample_explicit(true, true);
     assert!(r.effective_lyrics_blur_scale() < 0.75);
     r.set_lyrics_blur_downsample_explicit(false, true);
     assert!((r.effective_lyrics_blur_scale() - 1.0).abs() < 1e-4);
+    r.set_lyrics_antialiasing(
+        true,
+        am_light_lib::d2d_renderer::LyricsAntialiasingMode::Balanced,
+    );
+    assert!(r.effective_lyrics_blur_scale() >= 1.25);
 
     let mut lv = LyricsViewState::default();
     let win_rect = RectF::new(0.0, 0.0, 2560.0, 1440.0);
@@ -4338,11 +4344,15 @@ fn test_multiplatform_overhaul_routes_history_settings_and_lyrics_hooks() {
     use am_light_lib::spotify_player;
 
     // 1. Backend capabilities & expanded quality/CDN enums
-    assert_eq!(QQQuality::ALL.len(), 5);
+    assert_eq!(QQQuality::ALL.len(), 8);
     assert_eq!(QQQuality::ALL[4], QQQuality::HiRes);
+    assert_eq!(QQQuality::ALL[7], QQQuality::Master);
+    assert_eq!(NetEaseQuality::ALL.len(), 8);
+    assert_eq!(NetEaseQuality::ALL[7], NetEaseQuality::JyMaster);
     assert_eq!(SpotifyQuality::ALL.len(), 2);
     assert_eq!(BilibiliCdnPref::ALL.len(), 5);
     assert_eq!(NetEaseQuality::HiRes.fallback_chain().len(), 4);
+    assert_eq!(NetEaseQuality::JyMaster.fallback_chain().len(), 5);
     assert!(PlaybackBackend::NetEase.capabilities().has_top_rank);
     assert!(PlaybackBackend::NetEase.capabilities().has_scrobble_report);
     assert!(PlaybackBackend::Bilibili.capabilities().has_scrobble_report);

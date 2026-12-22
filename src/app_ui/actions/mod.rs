@@ -405,6 +405,9 @@ impl AppUi {
                 } else {
                     start_index.min(list.len() - 1)
                 };
+                if !self.check_netease_track_play_access(&list[idx]) {
+                    return;
+                }
                 self.play_tracklist_unified(list, idx, Some(det_id));
             }
             UiAction::PlayTrackList { source, index } => {
@@ -420,33 +423,8 @@ impl AppUi {
                 if !list.is_empty() {
                     let idx = index.min(list.len() - 1);
                     let clicked = list[idx].clone();
-                    // Check NetEase availability / VIP trial notice before starting playback
-                    if clicked.id.starts_with("ne:") {
-                        let acc = netease_api::inspect_ne_track_access(&clicked);
-                        match acc.play {
-                            netease_api::NePlayAccess::Unavailable => {
-                                self.set_banner(
-                                    format!("「{}」在网易云暂无版权，无法播放", clicked.name),
-                                    true,
-                                );
-                                return;
-                            }
-                            netease_api::NePlayAccess::TrialOnly => {
-                                let msg = if acc.is_paid_album {
-                                    format!(
-                                        "「{}」为网易云数字专辑，当前仅可试听片段且不可下载完整音频",
-                                        clicked.name
-                                    )
-                                } else {
-                                    format!(
-                                        "「{}」需要网易云黑胶 VIP，当前仅可试听片段且不可下载完整音频（可在设置登录 VIP 账号）",
-                                        clicked.name
-                                    )
-                                };
-                                self.set_banner(msg, false);
-                            }
-                            netease_api::NePlayAccess::Full => {}
-                        }
+                    if !self.check_netease_track_play_access(&clicked) {
+                        return;
                     }
                     if is_local_music_source {
                         self.play_tracks_async_for_backend(
@@ -461,6 +439,9 @@ impl AppUi {
                 }
             }
             UiAction::PlaySingleTrack(tr) => {
+                if !self.check_netease_track_play_access(&tr) {
+                    return;
+                }
                 self.play_tracks_async(vec![tr], 0);
             }
             UiAction::AddContainerToLibrary { kind, id } => {

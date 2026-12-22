@@ -23176,3 +23176,116 @@ fn am_discover_redesign_filters_and_highres_proof() {
     drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn quality_pickers_vip_and_dev_version_proof() {
+    use windows::core::w;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("quality-vip-devver");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+
+    let proof_dir = std::env::var_os("AM_LIGHT_VERIFY_PROOF_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(ref dir) = proof_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightQualityVipProof"));
+    r.resize(1280, 820, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.settings.reduce_motion = true;
+    ui.settings.ui_surface_style = UiSurfaceStyle::Solid;
+    ui.settings.liquid_glass_enabled = false;
+    ui.sidebar_open_spring.snap(1.0);
+    let err_before = r.total_d2d_end_draw_errors();
+
+    // Verify NetEase VIP-blocked playback & download banners say VIP/会员 (NOT 版权)
+    let vip_track = AgentTrackInput {
+        id: "ne:999001".to_string(),
+        kind: Some("ne-song".to_string()),
+        name: "黑胶测试曲".to_string(),
+        artist_name: "测试歌手".to_string(),
+        album_name: "测试专辑".to_string(),
+        duration_sec: 210.0,
+        audio_traits: vec![
+            "vip".to_string(),
+            "ne:play-none".to_string(),
+            "ne:dl-none".to_string(),
+        ],
+        ..Default::default()
+    };
+    ui.netease_account.is_vip = false;
+    ui.custom_source_ui.registry = Default::default();
+    ui.execute_action(UiAction::PlaySingleTrack(vip_track.clone()));
+    let play_banner = ui.banner_text.as_ref().map(|b| b.0.as_str()).unwrap_or("");
+    assert!(
+        play_banner.contains("会员") && play_banner.contains("VIP") && !play_banner.contains("版权"),
+        "expected VIP play banner, got: {play_banner}"
+    );
+    ui.execute_action(UiAction::DownloadTrack(vip_track));
+    let dl_banner = ui.banner_text.as_ref().map(|b| b.0.as_str()).unwrap_or("");
+    assert!(
+        dl_banner.contains("会员") && dl_banner.contains("VIP") && !dl_banner.contains("版权"),
+        "expected VIP download banner, got: {dl_banner}"
+    );
+
+    // Verify selecting new higher quality tiers updates settings cleanly
+    ui.execute_action(UiAction::SetNetEaseQuality(NetEaseQuality::JyMaster));
+    assert_eq!(ui.settings.netease_quality, NetEaseQuality::JyMaster);
+    ui.execute_action(UiAction::SetQQQuality(QQQuality::Master));
+    assert_eq!(ui.settings.qq_quality, QQQuality::Master);
+
+    let cases = [
+        ("netease_quality_dark.png", false, PlaybackBackend::NetEase, settings_nav::SettingsSectionId::Sources),
+        ("netease_quality_light.png", true, PlaybackBackend::NetEase, settings_nav::SettingsSectionId::Sources),
+        ("qq_quality_dark.png", false, PlaybackBackend::QQMusic, settings_nav::SettingsSectionId::Sources),
+        ("qq_quality_light.png", true, PlaybackBackend::QQMusic, settings_nav::SettingsSectionId::Sources),
+        ("about_version_dark.png", false, PlaybackBackend::AppleMusicNative, settings_nav::SettingsSectionId::About),
+    ];
+
+    for (fname, is_light, backend, section) in cases {
+        Theme::set_light_mode(is_light);
+        ui.settings.theme_mode = if is_light {
+            AppThemeMode::Light
+        } else {
+            AppThemeMode::Dark
+        };
+        ui.settings.playback_backend = backend;
+        ui.settings.sync_theme_globals();
+        ui.close_settings_overlay();
+        ui.open_settings_overlay(Some(section));
+        ui.settings_overlay_open_t = 1.0;
+        let mut s = ui.settings_overlay_surface.take().expect("overlay surface");
+        s.draw(&mut ui, &mut r);
+        if section == settings_nav::SettingsSectionId::Sources {
+            if backend == PlaybackBackend::NetEase {
+                assert!(
+                    s.hits
+                        .iter()
+                        .any(|h| matches!(h.action, UiAction::SetNetEaseQuality(NetEaseQuality::JyMaster))),
+                    "{fname}: JyMaster hit region missing"
+                );
+            } else if backend == PlaybackBackend::QQMusic {
+                assert!(
+                    s.hits
+                        .iter()
+                        .any(|h| matches!(h.action, UiAction::SetQQQuality(QQQuality::Master))),
+                    "{fname}: QQ Master hit region missing"
+                );
+            }
+        }
+        if let Some(ref dir) = proof_dir {
+            r.save_backbuffer_to_png(&dir.join(fname))
+                .expect("save quality/about proof PNG");
+        }
+        ui.settings_overlay_surface = Some(s);
+    }
+
+    assert_eq!(r.total_d2d_end_draw_errors(), err_before);
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}

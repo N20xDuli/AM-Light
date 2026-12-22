@@ -2534,7 +2534,9 @@ impl AppUi {
                             Theme::accent().with_alpha(0.18),
                             Theme::accent().lerp(Color::rgb(255, 255, 255), 0.45).with_alpha(0.96),
                         )
-                    } else if ne_acc.play == netease_api::NePlayAccess::Unavailable {
+                    } else if ne_acc.play == netease_api::NePlayAccess::Unavailable
+                        && ne_acc.no_copyright
+                    {
                         (
                             Color::rgba(150, 152, 165, 0.16),
                             Color::rgba(186, 188, 198, 0.85),

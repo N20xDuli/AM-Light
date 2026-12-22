@@ -161,6 +161,12 @@ fn main() {
     println!("cargo:rerun-if-changed=../icons/icon.ico");
     println!("cargo:rerun-if-changed=../c_proxy/amp_proxy.dll");
     println!("cargo:rerun-if-env-changed=AM_LIGHT_BIN_PATH");
+    println!("cargo:rerun-if-env-changed=AM_LIGHT_BUILD_CHANNEL");
+    println!("cargo:rerun-if-env-changed=AM_LIGHT_BUILD_TIME");
+    let build_channel = env::var("AM_LIGHT_BUILD_CHANNEL").unwrap_or_default();
+    let build_time = env::var("AM_LIGHT_BUILD_TIME").unwrap_or_default();
+    println!("cargo:rustc-env=AM_LIGHT_BUILD_CHANNEL={}", build_channel.trim());
+    println!("cargo:rustc-env=AM_LIGHT_BUILD_TIME={}", build_time.trim());
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));

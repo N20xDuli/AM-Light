@@ -621,7 +621,11 @@ impl AppUi {
         );
 
         r.draw_text(
-            &format!("当前版本 v{APP_VERSION} → {}", modal_st.info.tag),
+            &format!(
+                "当前版本 {} → {}",
+                updater::current_display_version(),
+                modal_st.info.tag
+            ),
             RectF::new(px, modal.y + 52.0, pw, 20.0),
             12.8,
             400,

@@ -170,7 +170,13 @@ pub(super) fn infer_qq_stream_format_from_purl(
     if upper.starts_with("AI00") && effective_ext == "flac" {
         return ("flac".to_string(), "臻品母带 FLAC".to_string(), 2304);
     }
+    if upper.starts_with("Q001") && effective_ext == "flac" {
+        return ("flac".to_string(), "臻品音质 2.0 FLAC".to_string(), 1920);
+    }
     if upper.starts_with("Q000") && effective_ext == "flac" {
+        return ("flac".to_string(), "臻品全景声 FLAC".to_string(), 1920);
+    }
+    if upper.starts_with("RS01") && effective_ext == "flac" {
         return ("flac".to_string(), "Hi-Res FLAC".to_string(), 1920);
     }
     if upper.starts_with("F000") && effective_ext == "flac" {
@@ -200,7 +206,10 @@ pub(super) fn infer_qq_stream_format_from_purl(
     let ext_mismatch = purl_ext
         .as_deref()
         .is_some_and(|pe| !pe.eq_ignore_ascii_case(fallback_ext));
-    if upper.starts_with("RS02") || upper.starts_with("RS01") || ext_mismatch {
+    if upper.starts_with("RS02")
+        || (upper.starts_with("RS01") && effective_ext != "flac")
+        || ext_mismatch
+    {
         return match effective_ext.as_str() {
             "flac" => ("flac".to_string(), "SQ 无损 FLAC".to_string(), 960),
             "mp3" => ("mp3".to_string(), "标准 128k MP3".to_string(), 128),
@@ -288,11 +297,12 @@ pub fn parse_qq_vkey_batch_response(
             .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n > 0)))
             .unwrap_or(false);
         // Full tracks can carry chorus/preview metadata (`trybegin`/`tryend > 0`), so only classify
-        // a stream as trial when the actual filename/purl/flag indicates a preview clip (`RS02`/`RS01`/`opi30s`).
+        // a stream as trial when the actual filename/purl/flag indicates a preview clip (`RS02`/`RS01` non-FLAC/`opi30s`).
+        let is_rs01_non_flac =
+            (lower_fname.starts_with("rs01") || purl_base.starts_with("rs01")) && actual_ext != "flac";
         let is_trial = lower_fname.starts_with("rs02")
-            || lower_fname.starts_with("rs01")
             || purl_base.starts_with("rs02")
-            || purl_base.starts_with("rs01")
+            || is_rs01_non_flac
             || lower_purl.contains("opi30s")
             || matches_opi30s
             || explicit_trial_flag;
@@ -366,7 +376,11 @@ pub fn parse_qq_vkey_batch_response(
             .unwrap_or_default();
         let (ext, qlabel, kbps) = if fname.starts_with("AI00") {
             ("flac", "臻品母带 FLAC", 2304)
+        } else if fname.starts_with("Q001") {
+            ("flac", "臻品音质 2.0 FLAC", 1920)
         } else if fname.starts_with("Q000") {
+            ("flac", "臻品全景声 FLAC", 1920)
+        } else if fname.starts_with("RS01") && fname.ends_with(".flac") {
             ("flac", "Hi-Res FLAC", 1920)
         } else if fname.ends_with(".flac") {
             ("flac", "SQ 无损 FLAC", 960)

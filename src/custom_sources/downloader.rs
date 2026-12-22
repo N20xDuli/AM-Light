@@ -371,13 +371,23 @@ async fn resolve_download_stream(
                 .await
                 {
                     Ok(s) if !s.is_trial => return Ok(s),
-                    Ok(trial_stream) => {
+                    Ok(_) => {
                         if let Ok(cs) =
                             super::try_resolve_with_active_custom_source(track, quality).await
                         {
                             return Ok(cs);
                         }
-                        return Ok(trial_stream);
+                        let ne_acc = crate::netease_api::inspect_ne_track_access(track);
+                        if ne_acc.is_paid_album {
+                            return Err(
+                                "该歌曲为网易云付费数字专辑，当前账号未购买，无法下载完整音频"
+                                    .to_string(),
+                            );
+                        }
+                        return Err(
+                            "该歌曲需要网易云黑胶 VIP 会员，当前账号未开通会员，无法下载完整音频（请在设置中登录黑胶 VIP 账号）"
+                                .to_string(),
+                        );
                     }
                     Err(e) => {
                         if let Ok(cs) =
@@ -385,7 +395,14 @@ async fn resolve_download_stream(
                         {
                             return Ok(cs);
                         }
-                        return Err(e);
+                        let dl_err = e.replace("无法播放", "无法下载");
+                        if dl_err.contains("暂无法从网易云获取音频链接") {
+                            let ne_acc = crate::netease_api::inspect_ne_track_access(track);
+                            if let Some(reason) = ne_acc.download_blocked_reason(&track.name) {
+                                return Err(reason);
+                            }
+                        }
+                        return Err(dl_err);
                     }
                 }
             }

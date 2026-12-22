@@ -1456,9 +1456,17 @@ impl AppUi {
                 Ok(info) => {
                     let newer = updater::is_newer_version(APP_VERSION, &info.tag);
                     let msg = if newer {
-                        format!("发现新版本 {}（当前 v{APP_VERSION}）", info.tag)
+                        format!(
+                            "发现新版本 {}（当前 {}）",
+                            info.tag,
+                            updater::current_display_version()
+                        )
                     } else {
-                        format!("已是最新版本（v{APP_VERSION}，远程 {}）", info.tag)
+                        format!(
+                            "已是最新版本（{}，远程 {}）",
+                            updater::current_display_version(),
+                            info.tag
+                        )
                     };
                     let _ = tx.send(AsyncMsg::UpdateCheckResult {
                         latest_tag: Some(info.tag.clone()),

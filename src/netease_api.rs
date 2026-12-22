@@ -477,6 +477,7 @@ pub struct NetEaseTrackAccess {
     pub is_netease: bool,
     pub requires_vip: bool,
     pub is_paid_album: bool,
+    pub no_copyright: bool,
     pub play: NePlayAccess,
     pub download: NeDownloadAccess,
 }
@@ -488,7 +489,10 @@ impl NetEaseTrackAccess {
             return None;
         }
         match (self.play, self.download, self.requires_vip, self.is_paid_album) {
-            (NePlayAccess::Unavailable, _, _, _) => Some("无版权"),
+            (NePlayAccess::Unavailable, _, _, _) if self.no_copyright => Some("无版权"),
+            (NePlayAccess::Unavailable, _, _, true) => Some("需购买"),
+            (NePlayAccess::Unavailable, _, true, false) => Some("需 VIP"),
+            (NePlayAccess::Unavailable, _, false, false) => Some("无版权"),
             (NePlayAccess::TrialOnly, _, _, true) => Some("付费试听"),
             (NePlayAccess::TrialOnly, _, _, false) => Some("VIP 试听"),
             (NePlayAccess::Full, NeDownloadAccess::Restricted, true, true) => Some("付费·不可下"),
@@ -506,7 +510,18 @@ impl NetEaseTrackAccess {
             return "";
         }
         match (self.play, self.download, self.requires_vip, self.is_paid_album) {
-            (NePlayAccess::Unavailable, _, _, _) => "网易云音源 · 暂无版权 / 不可播放 / 不可下载",
+            (NePlayAccess::Unavailable, _, _, _) if self.no_copyright => {
+                "网易云音源 · 暂无版权 / 不可播放 / 不可下载"
+            }
+            (NePlayAccess::Unavailable, _, _, true) => {
+                "网易云数字专辑 · 需购买后播放 / 不可下载"
+            }
+            (NePlayAccess::Unavailable, _, true, false) => {
+                "网易云 VIP 曲目 · 当前账号未开通黑胶 VIP，不可播放与下载"
+            }
+            (NePlayAccess::Unavailable, _, false, false) => {
+                "网易云音源 · 暂无版权 / 不可播放 / 不可下载"
+            }
             (NePlayAccess::TrialOnly, _, _, true) => "网易云数字专辑 · 仅可试听片段 · 不可下载",
             (NePlayAccess::TrialOnly, _, _, false) => "网易云 VIP · 仅可试听片段 · 不可下载",
             (NePlayAccess::Full, NeDownloadAccess::Restricted, true, true) => {
@@ -529,6 +544,77 @@ impl NetEaseTrackAccess {
             }
         }
     }
+
+    /// Returns `(message, is_error)` banner text when playback is blocked or limited to a preview.
+    pub fn play_blocked_banner(self, track_name: &str) -> Option<(String, bool)> {
+        if !self.is_netease {
+            return None;
+        }
+        match self.play {
+            NePlayAccess::Unavailable => {
+                if self.no_copyright {
+                    Some((format!("「{track_name}」在网易云暂无版权，无法播放"), true))
+                } else if self.is_paid_album {
+                    Some((
+                        format!("「{track_name}」为网易云付费数字专辑，当前账号未购买，无法播放"),
+                        true,
+                    ))
+                } else if self.requires_vip {
+                    Some((
+                        format!(
+                            "「{track_name}」需要网易云黑胶 VIP 会员，当前账号未开通会员，无法播放"
+                        ),
+                        true,
+                    ))
+                } else {
+                    Some((format!("「{track_name}」在网易云暂无版权，无法播放"), true))
+                }
+            }
+            NePlayAccess::TrialOnly => {
+                if self.is_paid_album {
+                    Some((
+                        format!("「{track_name}」为网易云数字专辑，当前账号未购买，仅可试听片段"),
+                        false,
+                    ))
+                } else {
+                    Some((
+                        format!(
+                            "「{track_name}」需要网易云黑胶 VIP 会员，当前账号未开通会员，仅可试听片段"
+                        ),
+                        false,
+                    ))
+                }
+            }
+            NePlayAccess::Full => None,
+        }
+    }
+
+    /// Returns an accurate user-facing reason when a NetEase track cannot be downloaded.
+    pub fn download_blocked_reason(self, track_name: &str) -> Option<String> {
+        if !self.is_netease {
+            return None;
+        }
+        if self.play == NePlayAccess::Unavailable && self.no_copyright {
+            return Some(format!("「{track_name}」在网易云暂无版权，无法下载"));
+        }
+        if !self.no_copyright
+            && self.is_paid_album
+            && (self.play != NePlayAccess::Full || self.download == NeDownloadAccess::Restricted)
+        {
+            return Some(format!(
+                "「{track_name}」为网易云付费数字专辑，当前账号未购买，无法下载"
+            ));
+        }
+        if !self.no_copyright
+            && self.requires_vip
+            && (self.play != NePlayAccess::Full || self.download == NeDownloadAccess::Restricted)
+        {
+            return Some(format!(
+                "「{track_name}」需要网易云黑胶 VIP 会员，当前账号未开通会员，无法下载"
+            ));
+        }
+        None
+    }
 }
 
 /// Inspects structured NetEase VIP / playback / download privilege traits embedded on a track.
@@ -539,6 +625,7 @@ pub fn inspect_ne_track_access(tr: &AgentTrackInput) -> NetEaseTrackAccess {
             is_netease: false,
             requires_vip: false,
             is_paid_album: false,
+            no_copyright: false,
             play: NePlayAccess::Full,
             download: NeDownloadAccess::Downloadable,
         };
@@ -553,6 +640,7 @@ pub fn inspect_ne_track_access(tr: &AgentTrackInput) -> NetEaseTrackAccess {
     } else {
         NePlayAccess::Full
     };
+    let no_copyright = has("ne:no-copyright") || (play == NePlayAccess::Unavailable && !requires_vip);
     let download = if has("ne:dl-none") || play != NePlayAccess::Full {
         NeDownloadAccess::Restricted
     } else {
@@ -562,6 +650,7 @@ pub fn inspect_ne_track_access(tr: &AgentTrackInput) -> NetEaseTrackAccess {
         is_netease: true,
         requires_vip,
         is_paid_album,
+        no_copyright,
         play,
         download,
     }
@@ -656,6 +745,7 @@ pub fn parse_ne_song_with_privilege(
         audio_traits.push("ne:paid-album".to_string());
     }
 
+    let mut is_no_copyright = false;
     let (play_tag, dl_tag) = if let Some(p) = priv_v {
         let st = p.get("st").and_then(Value::as_i64).unwrap_or(0);
         let pl = p.get("pl").and_then(Value::as_i64).unwrap_or(-1);
@@ -672,6 +762,7 @@ pub fn parse_ne_song_with_privilege(
         };
 
         if st < 0 || (no_copyright && pl <= 0) {
+            is_no_copyright = true;
             ("ne:play-none", "ne:dl-none")
         } else if pl > 0 {
             let can_dl = if dl > 0 {
@@ -686,6 +777,9 @@ pub fn parse_ne_song_with_privilege(
             if (fee == 1 || fee == 4) && payed == 0 && has_trial_priv {
                 ("ne:play-trial", "ne:dl-none")
             } else {
+                if !(fee == 1 || fee == 4) {
+                    is_no_copyright = true;
+                }
                 ("ne:play-none", "ne:dl-none")
             }
         } else if fee == 1 || fee == 4 {
@@ -694,6 +788,7 @@ pub fn parse_ne_song_with_privilege(
             ("ne:play-full", "ne:dl-ok")
         }
     } else if no_copyright {
+        is_no_copyright = true;
         ("ne:play-none", "ne:dl-none")
     } else if fee == 1 || fee == 4 {
         ("ne:play-trial", "ne:dl-none")
@@ -701,6 +796,9 @@ pub fn parse_ne_song_with_privilege(
         ("ne:play-full", "ne:dl-ok")
     };
 
+    if is_no_copyright {
+        audio_traits.push("ne:no-copyright".to_string());
+    }
     audio_traits.push(play_tag.to_string());
     audio_traits.push(dl_tag.to_string());
 
@@ -6032,6 +6130,63 @@ enum NeStreamDenial {
     StopImmediately,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NeStreamFailureReason {
+    #[default]
+    Unknown,
+    NoCopyright,
+    VipRequired,
+    PaidAlbumRequired,
+}
+
+pub(crate) fn observe_ne_stream_failure_reason(d: &Value, reason: &mut NeStreamFailureReason) {
+    let row_code = d.get("code").and_then(Value::as_i64).unwrap_or(200);
+    if matches!(row_code, -110 | -105 | 404) {
+        *reason = NeStreamFailureReason::NoCopyright;
+        return;
+    }
+    if row_code != 200 {
+        return;
+    }
+    let no_url = d
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty();
+    if !no_url {
+        return;
+    }
+    let fee = d.get("fee").and_then(Value::as_i64).unwrap_or(0);
+    let payed = d.get("payed").and_then(Value::as_i64).unwrap_or(0);
+    if fee == 1 && payed == 0 {
+        *reason = NeStreamFailureReason::VipRequired;
+    } else if fee == 4 && payed == 0 {
+        *reason = NeStreamFailureReason::PaidAlbumRequired;
+    } else if matches!(*reason, NeStreamFailureReason::Unknown) {
+        *reason = NeStreamFailureReason::NoCopyright;
+    }
+}
+
+pub(crate) fn format_ne_stream_failure_message(
+    reason: NeStreamFailureReason,
+    for_download: bool,
+) -> String {
+    let action = if for_download { "下载" } else { "播放" };
+    match reason {
+        NeStreamFailureReason::VipRequired => format!(
+            "该歌曲需要网易云黑胶 VIP 会员，当前账号未开通会员，无法{action}（请在设置中登录黑胶 VIP 账号）"
+        ),
+        NeStreamFailureReason::PaidAlbumRequired => {
+            format!("该歌曲为网易云付费数字专辑，当前账号未购买，无法{action}")
+        }
+        NeStreamFailureReason::NoCopyright => format!("该歌曲在网易云暂无版权，无法{action}"),
+        NeStreamFailureReason::Unknown => {
+            format!("暂无法从网易云获取音频链接，无法{action}（请检查网络或会员/版权状态）")
+        }
+    }
+}
+
 fn classify_ne_stream_denial(
     d: &Value,
     is_authed: bool,
@@ -6310,8 +6465,13 @@ pub fn parse_song_stream_candidate(
 
     let br = d.get("br").and_then(Value::as_u64).unwrap_or(128_000) as u32;
     let default_ext = match requested_quality {
-        NetEaseQuality::Lossless | NetEaseQuality::HiRes => "flac",
-        _ => "mp3",
+        NetEaseQuality::Lossless
+        | NetEaseQuality::HiRes
+        | NetEaseQuality::JyEffect
+        | NetEaseQuality::Sky
+        | NetEaseQuality::Dolby
+        | NetEaseQuality::JyMaster => "flac",
+        NetEaseQuality::ExHigh | NetEaseQuality::Standard => "mp3",
     };
     let ext = d
         .get("type")
@@ -6368,8 +6528,10 @@ pub fn parse_song_stream_candidate(
     } else {
         match level_str.as_str() {
             "jymaster" => "超清母带".to_string(),
+            "dolby" => "杜比全景声".to_string(),
             "sky" => "沉浸环绕声".to_string(),
-            "jyeffect" => "高清环绕声".to_string(),
+            "jyeffect" => "高清臻音".to_string(),
+            "vivid" => "臻品空间音频".to_string(),
             "hires" => "Hi-Res 无损".to_string(),
             "lossless" => "无损 FLAC".to_string(),
             "exhigh" => "极高 320k".to_string(),
@@ -6432,7 +6594,12 @@ pub fn pick_preferred_stream(
 
 pub(crate) fn ne_encode_type_for_quality(quality: NetEaseQuality) -> &'static str {
     match quality {
-        NetEaseQuality::HiRes | NetEaseQuality::Lossless => "flac",
+        NetEaseQuality::JyMaster
+        | NetEaseQuality::Dolby
+        | NetEaseQuality::Sky
+        | NetEaseQuality::JyEffect
+        | NetEaseQuality::HiRes
+        | NetEaseQuality::Lossless => "flac",
         NetEaseQuality::ExHigh | NetEaseQuality::Standard => "mp3",
     }
 }
@@ -6463,10 +6630,11 @@ pub async fn resolve_song_stream(
     let mut budget = NeResolveBudget::new(NE_STREAM_RESOLVE_DEADLINE);
     let mut stop_all = false;
     let mut skip_fallbacks = false;
+    let mut failure_reason = NeStreamFailureReason::Unknown;
 
     // 1. Primary: PC EAPI `/eapi/song/enhance/player/url/v1` walking the full `quality.fallback_chain()`.
     // Stops immediately on the first full (non-trial) stream so Black Vinyl VIP accounts requesting
-    // SVIP-gated `HiRes` gracefully downgrade to full `Lossless` / `ExHigh` instead of dropping to `Standard`.
+    // SVIP-gated `HiRes` / `JyMaster` gracefully downgrade to full `Lossless` / `ExHigh` instead of dropping to `Standard`.
     for (idx, &tier) in chain.iter().enumerate() {
         if budget.aborted_by_timeout || stop_all {
             break;
@@ -6487,6 +6655,7 @@ pub async fn resolve_song_stream(
             let top_code = json.get("code").and_then(Value::as_i64).unwrap_or(200);
             if top_code == 200 {
                 if let Some(d) = json.pointer("/data/0") {
+                    observe_ne_stream_failure_reason(d, &mut failure_reason);
                     let cand = parse_song_stream_candidate(d, tier, None, now_s);
                     let is_lowest = idx + 1 == chain.len() || tier == NetEaseQuality::Standard;
                     let denial = classify_ne_stream_denial(d, is_authed, is_lowest, cand.as_ref());
@@ -6547,6 +6716,7 @@ pub async fn resolve_song_stream(
                     let top_code = json.get("code").and_then(Value::as_i64).unwrap_or(200);
                     if top_code == 200 {
                         if let Some(d) = json.pointer("/data/0") {
+                            observe_ne_stream_failure_reason(d, &mut failure_reason);
                             let cand = parse_song_stream_candidate(d, tier, None, now_s);
                             let denial =
                                 classify_ne_stream_denial(d, is_authed, is_lowest, cand.as_ref());
@@ -6578,6 +6748,7 @@ pub async fn resolve_song_stream(
         );
         if let Some(json) = ne_get_json_budgeted(&legacy_url, eff_cookie, &mut budget).await {
             if let Some(d) = json.pointer("/data/0") {
+                observe_ne_stream_failure_reason(d, &mut failure_reason);
                 if let Some(stream) = parse_song_stream_candidate(d, quality, None, now_s) {
                     if !stream.is_trial {
                         return Ok(stream);
@@ -6596,7 +6767,7 @@ pub async fn resolve_song_stream(
         return Err("解析网易云音源超时，请检查网络连接后重试".to_string());
     }
 
-    Err("该曲目在网易云需要 VIP 或暂无版权音源（可在设置登录黑胶 VIP 账号）".to_string())
+    Err(format_ne_stream_failure_message(failure_reason, false))
 }
 
 /// Extracts NetEase inline JSON credit lines (e.g. `{"t":0,"c":[{"tx":"作词: "},{"tx":"方文山"}]}`)
@@ -7799,5 +7970,149 @@ mod tests {
         assert_eq!(c2[0].artists, "Green Day");
         assert_eq!(c2[0].album, "21st Century Breakdown");
         assert!((c2[0].duration_sec - 321.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn higher_quality_levels_and_vip_vs_copyright_error_messaging() {
+        // Higher quality encode types & labels
+        for q in [
+            NetEaseQuality::JyMaster,
+            NetEaseQuality::Dolby,
+            NetEaseQuality::Sky,
+            NetEaseQuality::JyEffect,
+            NetEaseQuality::HiRes,
+            NetEaseQuality::Lossless,
+        ] {
+            assert_eq!(ne_encode_type_for_quality(q), "flac");
+        }
+        assert_eq!(ne_encode_type_for_quality(NetEaseQuality::ExHigh), "mp3");
+        assert_eq!(ne_encode_type_for_quality(NetEaseQuality::Standard), "mp3");
+
+        for (level, expected_label) in [
+            ("jymaster", "超清母带"),
+            ("dolby", "杜比全景声"),
+            ("sky", "沉浸环绕声"),
+            ("jyeffect", "高清臻音"),
+            ("vivid", "臻品空间音频"),
+        ] {
+            let payload = json!({
+                "id": 186016,
+                "code": 200,
+                "url": "https://m8.music.126.net/test.flac",
+                "br": 1_999_000,
+                "type": "flac",
+                "level": level,
+                "freeTrialInfo": null
+            });
+            let s = parse_song_stream_candidate(&payload, NetEaseQuality::JyMaster, None, 0)
+                .expect("should parse high tier stream");
+            assert_eq!(s.quality_label, expected_label);
+            assert!(!s.is_trial);
+        }
+
+        // True no-copyright (`st < 0`, even with `fee == 1`) -> says 版权
+        let true_nc = parse_ne_song(
+            &json!({
+                "id": 6001,
+                "name": "真无版权",
+                "ar": [{"name": "歌手"}],
+                "al": {"name": "专"},
+                "dt": 200000,
+                "fee": 1,
+                "privilege": { "id": 6001, "st": -200, "pl": 0, "dl": 0, "fee": 1, "payed": 0 }
+            }),
+            None,
+        )
+        .unwrap();
+        let nc_acc = inspect_ne_track_access(&true_nc);
+        assert!(nc_acc.no_copyright);
+        assert_eq!(nc_acc.row_badge_text(), Some("无版权"));
+        let (nc_msg, nc_err) = nc_acc.play_blocked_banner(&true_nc.name).unwrap();
+        assert!(nc_err && nc_msg.contains("版权"));
+        assert!(nc_acc.download_blocked_reason(&true_nc.name).unwrap().contains("版权"));
+
+        // VIP blocked (`st == 0, pl == 0, fee == 1, payed == 0, no trial`) -> MUST say 会员/VIP, NOT 版权
+        let vip_blocked = parse_ne_song(
+            &json!({
+                "id": 6002,
+                "name": "会员专属",
+                "ar": [{"name": "歌手"}],
+                "al": {"name": "专"},
+                "dt": 200000,
+                "fee": 1,
+                "privilege": {
+                    "id": 6002,
+                    "st": 0,
+                    "pl": 0,
+                    "dl": 0,
+                    "fee": 1,
+                    "payed": 0,
+                    "freeTrialPrivilege": { "resConsumable": true, "listenType": null }
+                }
+            }),
+            None,
+        )
+        .unwrap();
+        let vip_acc = inspect_ne_track_access(&vip_blocked);
+        assert!(!vip_acc.no_copyright);
+        assert!(vip_acc.requires_vip);
+        assert_eq!(vip_acc.row_badge_text(), Some("需 VIP"));
+        let (vip_play_msg, vip_play_err) = vip_acc.play_blocked_banner(&vip_blocked.name).unwrap();
+        assert!(vip_play_err);
+        assert!(vip_play_msg.contains("会员") && vip_play_msg.contains("VIP"));
+        assert!(!vip_play_msg.contains("版权"));
+        let vip_dl_msg = vip_acc.download_blocked_reason(&vip_blocked.name).unwrap();
+        assert!(vip_dl_msg.contains("会员") && vip_dl_msg.contains("VIP"));
+        assert!(!vip_dl_msg.contains("版权"));
+
+        // Paid digital album (`fee == 4`) -> says 数字专辑 / 购买, NOT 版权
+        let paid_album = parse_ne_song(
+            &json!({
+                "id": 6003,
+                "name": "数字单曲",
+                "ar": [{"name": "歌手"}],
+                "al": {"name": "专"},
+                "dt": 200000,
+                "fee": 4,
+                "privilege": {
+                    "id": 6003,
+                    "st": 0,
+                    "pl": 0,
+                    "dl": 0,
+                    "fee": 4,
+                    "payed": 0,
+                    "freeTrialPrivilege": { "resConsumable": true, "listenType": null }
+                }
+            }),
+            None,
+        )
+        .unwrap();
+        let paid_acc = inspect_ne_track_access(&paid_album);
+        assert!(!paid_acc.no_copyright);
+        assert!(paid_acc.is_paid_album);
+        assert_eq!(paid_acc.row_badge_text(), Some("需购买"));
+        let (paid_play_msg, _) = paid_acc.play_blocked_banner(&paid_album.name).unwrap();
+        assert!(paid_play_msg.contains("数字专辑") && !paid_play_msg.contains("版权"));
+        let paid_dl_msg = paid_acc.download_blocked_reason(&paid_album.name).unwrap();
+        assert!(paid_dl_msg.contains("数字专辑") && !paid_dl_msg.contains("版权"));
+
+        // Stream failure reason classification
+        let mut r = NeStreamFailureReason::Unknown;
+        observe_ne_stream_failure_reason(&json!({"code": 200, "fee": 1, "payed": 0, "url": null}), &mut r);
+        assert_eq!(r, NeStreamFailureReason::VipRequired);
+        let msg_play = format_ne_stream_failure_message(r, false);
+        let msg_dl = format_ne_stream_failure_message(r, true);
+        assert!(msg_play.contains("会员") && msg_play.contains("播放") && !msg_play.contains("版权"));
+        assert!(msg_dl.contains("会员") && msg_dl.contains("下载") && !msg_dl.contains("版权"));
+
+        let mut r2 = NeStreamFailureReason::Unknown;
+        observe_ne_stream_failure_reason(&json!({"code": 200, "fee": 4, "payed": 0, "url": null}), &mut r2);
+        assert_eq!(r2, NeStreamFailureReason::PaidAlbumRequired);
+        assert!(format_ne_stream_failure_message(r2, true).contains("数字专辑"));
+
+        let mut r3 = NeStreamFailureReason::VipRequired;
+        observe_ne_stream_failure_reason(&json!({"code": -110, "url": null}), &mut r3);
+        assert_eq!(r3, NeStreamFailureReason::NoCopyright);
+        assert!(format_ne_stream_failure_message(r3, false).contains("版权"));
     }
 }

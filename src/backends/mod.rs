@@ -669,14 +669,22 @@ pub enum NetEaseQuality {
     ExHigh,
     Lossless,
     HiRes,
+    JyEffect,
+    Sky,
+    Dolby,
+    JyMaster,
 }
 
 impl NetEaseQuality {
-    pub const ALL: [NetEaseQuality; 4] = [
+    pub const ALL: [NetEaseQuality; 8] = [
         NetEaseQuality::Standard,
         NetEaseQuality::ExHigh,
         NetEaseQuality::Lossless,
         NetEaseQuality::HiRes,
+        NetEaseQuality::JyEffect,
+        NetEaseQuality::Sky,
+        NetEaseQuality::Dolby,
+        NetEaseQuality::JyMaster,
     ];
 
     pub fn api_level(self) -> &'static str {
@@ -685,6 +693,10 @@ impl NetEaseQuality {
             Self::ExHigh => "exhigh",
             Self::Lossless => "lossless",
             Self::HiRes => "hires",
+            Self::JyEffect => "jyeffect",
+            Self::Sky => "sky",
+            Self::Dolby => "dolby",
+            Self::JyMaster => "jymaster",
         }
     }
 
@@ -694,6 +706,10 @@ impl NetEaseQuality {
             Self::ExHigh => 320_000,
             Self::Lossless => 999_000,
             Self::HiRes => 1_999_000,
+            Self::JyEffect => 1_999_000,
+            Self::Sky => 1_999_000,
+            Self::Dolby => 2_400_000,
+            Self::JyMaster => 2_999_000,
         }
     }
 
@@ -703,12 +719,46 @@ impl NetEaseQuality {
             Self::ExHigh => "极高 320k",
             Self::Lossless => "无损 FLAC",
             Self::HiRes => "Hi-Res 无损",
+            Self::JyEffect => "高清臻音",
+            Self::Sky => "沉浸环绕声",
+            Self::Dolby => "杜比全景声",
+            Self::JyMaster => "超清母带",
         }
     }
 
-    /// Ordered downgrade ladder so VIP/Hi-Res tracks degrade gracefully without jumping to 30s trials.
+    /// Ordered downgrade ladder so VIP/Hi-Res/Master tracks degrade gracefully without jumping to 30s trials.
     pub fn fallback_chain(self) -> &'static [NetEaseQuality] {
         match self {
+            Self::JyMaster => &[
+                Self::JyMaster,
+                Self::HiRes,
+                Self::Lossless,
+                Self::ExHigh,
+                Self::Standard,
+            ],
+            Self::Dolby => &[
+                Self::Dolby,
+                Self::JyMaster,
+                Self::HiRes,
+                Self::Lossless,
+                Self::ExHigh,
+                Self::Standard,
+            ],
+            Self::Sky => &[
+                Self::Sky,
+                Self::JyEffect,
+                Self::HiRes,
+                Self::Lossless,
+                Self::ExHigh,
+                Self::Standard,
+            ],
+            Self::JyEffect => &[
+                Self::JyEffect,
+                Self::HiRes,
+                Self::Lossless,
+                Self::ExHigh,
+                Self::Standard,
+            ],
             Self::HiRes => &[Self::HiRes, Self::Lossless, Self::ExHigh, Self::Standard],
             Self::Lossless => &[Self::Lossless, Self::ExHigh, Self::Standard],
             Self::ExHigh => &[Self::ExHigh, Self::Standard],
@@ -725,15 +775,21 @@ pub enum QQQuality {
     Mp3_320,
     Flac,
     HiRes,
+    Atmos2,
+    Atmos51,
+    Master,
 }
 
 impl QQQuality {
-    pub const ALL: [QQQuality; 5] = [
+    pub const ALL: [QQQuality; 8] = [
         QQQuality::M4a,
         QQQuality::Mp3_128,
         QQQuality::Mp3_320,
         QQQuality::Flac,
         QQQuality::HiRes,
+        QQQuality::Atmos2,
+        QQQuality::Atmos51,
+        QQQuality::Master,
     ];
 
     pub fn label(self) -> &'static str {
@@ -743,6 +799,9 @@ impl QQQuality {
             Self::Mp3_320 => "HQ 320k",
             Self::Flac => "SQ 无损 FLAC",
             Self::HiRes => "Hi-Res 无损",
+            Self::Atmos2 => "臻品全景声",
+            Self::Atmos51 => "臻品音质 2.0",
+            Self::Master => "臻品母带",
         }
     }
 
@@ -750,9 +809,47 @@ impl QQQuality {
     /// Strictly plaintext streams only (never encrypted QMC `.mflac`/`.mgg`). Includes `RS02` trial as final fallback.
     pub fn fallback_chain(self) -> &'static [(&'static str, &'static str, &'static str, u32)] {
         match self {
-            Self::HiRes => &[
+            Self::Master => &[
                 ("AI00", "flac", "臻品母带 FLAC", 2304),
-                ("Q000", "flac", "Hi-Res FLAC", 1920),
+                ("Q000", "flac", "臻品全景声 FLAC", 1920),
+                ("Q001", "flac", "臻品音质 2.0 FLAC", 1920),
+                ("RS01", "flac", "Hi-Res FLAC", 1920),
+                ("F000", "flac", "SQ 无损 FLAC", 960),
+                ("M800", "mp3", "HQ 320k MP3", 320),
+                ("O800", "ogg", "HQ 320k OGG", 320),
+                ("C600", "m4a", "M4A 192k", 192),
+                ("O600", "ogg", "标准 192k OGG", 192),
+                ("M500", "mp3", "标准 128k MP3", 128),
+                ("C400", "m4a", "M4A 96k", 96),
+                ("RS02", "mp3", "试听 128k MP3", 128),
+            ],
+            Self::Atmos51 => &[
+                ("Q001", "flac", "臻品音质 2.0 FLAC", 1920),
+                ("Q000", "flac", "臻品全景声 FLAC", 1920),
+                ("RS01", "flac", "Hi-Res FLAC", 1920),
+                ("F000", "flac", "SQ 无损 FLAC", 960),
+                ("M800", "mp3", "HQ 320k MP3", 320),
+                ("O800", "ogg", "HQ 320k OGG", 320),
+                ("C600", "m4a", "M4A 192k", 192),
+                ("O600", "ogg", "标准 192k OGG", 192),
+                ("M500", "mp3", "标准 128k MP3", 128),
+                ("C400", "m4a", "M4A 96k", 96),
+                ("RS02", "mp3", "试听 128k MP3", 128),
+            ],
+            Self::Atmos2 => &[
+                ("Q000", "flac", "臻品全景声 FLAC", 1920),
+                ("RS01", "flac", "Hi-Res FLAC", 1920),
+                ("F000", "flac", "SQ 无损 FLAC", 960),
+                ("M800", "mp3", "HQ 320k MP3", 320),
+                ("O800", "ogg", "HQ 320k OGG", 320),
+                ("C600", "m4a", "M4A 192k", 192),
+                ("O600", "ogg", "标准 192k OGG", 192),
+                ("M500", "mp3", "标准 128k MP3", 128),
+                ("C400", "m4a", "M4A 96k", 96),
+                ("RS02", "mp3", "试听 128k MP3", 128),
+            ],
+            Self::HiRes => &[
+                ("RS01", "flac", "Hi-Res FLAC", 1920),
                 ("F000", "flac", "SQ 无损 FLAC", 960),
                 ("M800", "mp3", "HQ 320k MP3", 320),
                 ("O800", "ogg", "HQ 320k OGG", 320),
@@ -2712,6 +2809,7 @@ mod tests {
 
     #[test]
     fn unified_quality_enums_and_history_dtos_roundtrip() {
+        assert_eq!(NetEaseQuality::ALL.len(), 8);
         assert_eq!(
             NetEaseQuality::HiRes.fallback_chain(),
             &[
@@ -2721,12 +2819,32 @@ mod tests {
                 NetEaseQuality::Standard,
             ]
         );
-        assert_eq!(QQQuality::ALL.len(), 5);
+        assert_eq!(
+            NetEaseQuality::JyMaster.fallback_chain(),
+            &[
+                NetEaseQuality::JyMaster,
+                NetEaseQuality::HiRes,
+                NetEaseQuality::Lossless,
+                NetEaseQuality::ExHigh,
+                NetEaseQuality::Standard,
+            ]
+        );
+        assert_eq!(NetEaseQuality::JyMaster.api_level(), "jymaster");
+        assert_eq!(NetEaseQuality::Dolby.api_level(), "dolby");
+        assert_eq!(NetEaseQuality::Sky.api_level(), "sky");
+        assert_eq!(NetEaseQuality::JyEffect.api_level(), "jyeffect");
+
+        assert_eq!(QQQuality::ALL.len(), 8);
         assert_eq!(QQQuality::HiRes.label(), "Hi-Res 无损");
+        assert_eq!(QQQuality::Atmos2.label(), "臻品全景声");
+        assert_eq!(QQQuality::Atmos51.label(), "臻品音质 2.0");
+        assert_eq!(QQQuality::Master.label(), "臻品母带");
+        assert_eq!(QQQuality::Master.fallback_chain()[0].0, "AI00");
+        assert_eq!(QQQuality::Atmos51.fallback_chain()[0].0, "Q001");
+        assert_eq!(QQQuality::Atmos2.fallback_chain()[0].0, "Q000");
         let hi_chain = QQQuality::HiRes.fallback_chain();
-        assert_eq!(hi_chain[0].0, "AI00");
-        assert_eq!(hi_chain[1].0, "Q000");
-        assert_eq!(hi_chain[2].0, "F000");
+        assert_eq!(hi_chain[0].0, "RS01");
+        assert_eq!(hi_chain[1].0, "F000");
         assert!(hi_chain.iter().any(|t| t.0 == "C600" && t.1 == "m4a"));
         assert!(hi_chain.iter().any(|t| t.0 == "O800" && t.1 == "ogg"));
         assert!(hi_chain.iter().any(|t| t.0 == "O600" && t.1 == "ogg"));

@@ -1,6 +1,37 @@
 use super::*;
 
 impl AppUi {
+    /// Checks NetEase copyright / VIP access before playback. Returns `false` if playback should abort.
+    pub(in crate::app_ui) fn check_netease_track_play_access(
+        &mut self,
+        tr: &AgentTrackInput,
+    ) -> bool {
+        if !(tr.id.starts_with("ne:") || tr.kind.as_deref() == Some("ne-song")) {
+            return true;
+        }
+        let acc = netease_api::inspect_ne_track_access(tr);
+        match acc.play {
+            netease_api::NePlayAccess::Unavailable => {
+                if !acc.no_copyright && acc.requires_vip && self.netease_account.is_vip {
+                    return true;
+                }
+                if let Some((msg, is_err)) = acc.play_blocked_banner(&tr.name) {
+                    self.set_banner(msg, is_err);
+                }
+                false
+            }
+            netease_api::NePlayAccess::TrialOnly => {
+                if !self.netease_account.is_vip || acc.is_paid_album {
+                    if let Some((msg, is_err)) = acc.play_blocked_banner(&tr.name) {
+                        self.set_banner(msg, is_err);
+                    }
+                }
+                true
+            }
+            netease_api::NePlayAccess::Full => true,
+        }
+    }
+
     pub(in crate::app_ui) fn play_tracks_async(&mut self, tracks: Vec<AgentTrackInput>, start_index: usize) {
         self.play_tracks_async_for_backend(tracks, start_index, None, None);
     }
@@ -1173,10 +1204,16 @@ impl AppUi {
     ) {
         let ne_acc = netease_api::inspect_ne_track_access(&track);
         let title_lbl = track.name.clone();
-        let initial_banner = if ne_acc.is_netease && ne_acc.play == netease_api::NePlayAccess::Unavailable {
+        let initial_banner = if ne_acc.is_netease
+            && ne_acc.play == netease_api::NePlayAccess::Unavailable
+            && ne_acc.no_copyright
+        {
             format!("「{title_lbl}」在网易云暂无版权，正在尝试其他音源下载转码并导入 Apple Music 资料库...")
-        } else if ne_acc.is_netease && ne_acc.download == netease_api::NeDownloadAccess::Restricted {
-            format!("「{title_lbl}」受网易云会员/下载限制，正在校验完整流或回退其他音源转码导入...")
+        } else if ne_acc.is_netease
+            && (ne_acc.play == netease_api::NePlayAccess::Unavailable
+                || ne_acc.download == netease_api::NeDownloadAccess::Restricted)
+        {
+            format!("「{title_lbl}」需要网易云会员，正在校验完整流或回退其他音源转码导入...")
         } else if let Some((_, ref pname)) = target_playlist {
             format!("正在下载「{title_lbl}」并转码导入 Apple Music 资料库与歌单「{pname}」...")
         } else {
