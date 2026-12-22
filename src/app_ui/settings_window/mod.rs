@@ -239,8 +239,14 @@ impl AppUi {
         let panel = RectF::new(base_panel.x, base_panel.y + lift_y, base_panel.w, base_panel.h);
         self.settings_overlay_rect = panel;
 
-        // Soft modal scrim
-        r.fill_rect(win_rect, Theme::scrim(0.36 * ease));
+        // Soft modal backdrop blur + scrim
+        if !self.settings.reduce_transparency {
+            let blurred = r.draw_window_backdrop_blur(win_rect, 11.0 * ease, ease);
+            let scrim_a = if blurred { 0.24 } else { 0.36 };
+            r.fill_rect(win_rect, Theme::scrim(scrim_a * ease));
+        } else {
+            r.fill_rect(win_rect, Theme::scrim(0.36 * ease));
+        }
 
         let mut surface = self
             .settings_overlay_surface

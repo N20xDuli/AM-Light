@@ -95,6 +95,11 @@ pub struct BiliVideoStageState {
     pub launch_artwork_url: Option<String>,
     pub launch_started_at: Option<Instant>,
     pub launch_duration_sec: f32,
+    pub seek_pause_resume_playing: bool,
+    pub awaiting_seek_video_ready: bool,
+    pub awaiting_seek_target_sec: f64,
+    pub awaiting_seek_started_at: Option<Instant>,
+    pub internal_seek_pause_guard: bool,
 }
 
 impl Default for BiliVideoStageState {
@@ -172,6 +177,11 @@ impl Default for BiliVideoStageState {
             launch_artwork_url: None,
             launch_started_at: None,
             launch_duration_sec: 0.34,
+            seek_pause_resume_playing: false,
+            awaiting_seek_video_ready: false,
+            awaiting_seek_target_sec: 0.0,
+            awaiting_seek_started_at: None,
+            internal_seek_pause_guard: false,
         }
     }
 }
@@ -218,7 +228,10 @@ impl BiliVideoStageState {
         if video_playing {
             return true;
         }
-        self.danmaku_loading || self.page_info_loading || self.comments_loading
+        self.danmaku_loading
+            || self.page_info_loading
+            || self.comments_loading
+            || self.awaiting_seek_video_ready
     }
 
     pub fn format_danmaku_count(&self) -> String {
@@ -494,6 +507,7 @@ impl AppUi {
         self.bili_video_stage.resolve_epoch = self.bili_video_stage.resolve_epoch.wrapping_add(1);
         self.bili_video_stage.comments_epoch = self.bili_video_stage.comments_epoch.wrapping_add(1);
         self.bili_video_stage.active_track_id.clear();
+        self.clear_bili_video_seek_wait();
         self.bili_video_stage.pending_release_tex = true;
         self.bili_video_engine.stop();
         if should_stop_audio {
@@ -790,6 +804,68 @@ impl AppUi {
         self.dispatch_bili_video_comments(track_id, sort);
     }
 
+    pub(in crate::app_ui) fn clear_bili_video_seek_wait(&mut self) {
+        self.bili_video_stage.seek_pause_resume_playing = false;
+        self.bili_video_stage.awaiting_seek_video_ready = false;
+        self.bili_video_stage.awaiting_seek_target_sec = 0.0;
+        self.bili_video_stage.awaiting_seek_started_at = None;
+    }
+
+    pub(in crate::app_ui) fn on_bili_video_seek_drag_begin(&mut self) {
+        if !self.bili_video_stage.open || !self.is_playing_bilibili_track() {
+            return;
+        }
+        let was_playing = self.smtc.status == "Playing"
+            || self.playback_loading
+            || self.bili_video_stage.seek_pause_resume_playing;
+        self.bili_video_stage.seek_pause_resume_playing = was_playing;
+        if was_playing && self.bili_video_engine.is_loading_or_seeking() {
+            let saved_pos = self.smtc.position_sec.max(0.0);
+            self.bili_video_stage.internal_seek_pause_guard = true;
+            self.control_player("pause", None);
+            self.bili_video_stage.internal_seek_pause_guard = false;
+            self.smtc.position_sec = saved_pos;
+            self.playhead_anchor_sec = saved_pos;
+            self.playhead_anchor_inst = Instant::now();
+        }
+    }
+
+    pub(in crate::app_ui) fn on_bili_video_seek_commit(
+        &mut self,
+        sec: f64,
+        was_playing_override: Option<bool>,
+    ) {
+        if !self.bili_video_stage.open || !self.is_playing_bilibili_track() {
+            self.control_player("seek", Some(sec));
+            return;
+        }
+        let should_resume = was_playing_override.unwrap_or_else(|| {
+            self.bili_video_stage.seek_pause_resume_playing
+                || self.smtc.status == "Playing"
+                || self.playback_loading
+        });
+        let clamped = sec.max(0.0);
+        self.control_player("seek", Some(clamped));
+        self.sync_bili_video_stage_track_and_clock(true);
+        if self.bili_video_engine.is_loading_or_seeking() {
+            self.bili_video_stage.awaiting_seek_video_ready = true;
+            self.bili_video_stage.awaiting_seek_target_sec = clamped;
+            self.bili_video_stage.awaiting_seek_started_at = Some(Instant::now());
+            self.bili_video_stage.seek_pause_resume_playing = should_resume;
+            if self.smtc.status == "Playing" || self.playback_loading {
+                self.bili_video_stage.internal_seek_pause_guard = true;
+                self.control_player("pause", None);
+                self.bili_video_stage.internal_seek_pause_guard = false;
+                self.smtc.position_sec = clamped;
+                self.playhead_anchor_sec = clamped;
+                self.playhead_anchor_inst = Instant::now();
+            }
+            self.sync_bili_video_stage_track_and_clock(false);
+        } else {
+            self.clear_bili_video_seek_wait();
+        }
+    }
+
     /// Keeps the Bilibili video decoder strictly synchronized with the master audio clock and
     /// automatically switches or shuts down when the underlying playing track changes.
     pub(in crate::app_ui) fn sync_bili_video_stage_track_and_clock(&mut self, seeked: bool) {
@@ -802,7 +878,31 @@ impl AppUi {
         }
         let cur_tid = self.smtc.adam_id.clone().unwrap_or_default();
         if !cur_tid.is_empty() && cur_tid != self.bili_video_stage.active_track_id {
+            self.clear_bili_video_seek_wait();
             self.dispatch_bili_video_and_danmaku(cur_tid);
+        }
+        let dragging_seek = matches!(self.active_drag, Some(ActiveDrag::MiniPlayerSeek(_)));
+        if self.bili_video_stage.awaiting_seek_video_ready && !dragging_seek {
+            let timed_out = self
+                .bili_video_stage
+                .awaiting_seek_started_at
+                .is_some_and(|t| t.elapsed().as_secs_f32() >= 12.0);
+            let failed = matches!(self.bili_video_engine.status(), BiliVideoStatus::Unavailable(_));
+            if self.bili_video_engine.is_seek_settled() || failed || timed_out {
+                let resume = std::mem::take(&mut self.bili_video_stage.seek_pause_resume_playing);
+                self.bili_video_stage.awaiting_seek_video_ready = false;
+                self.bili_video_stage.awaiting_seek_started_at = None;
+                if resume {
+                    self.bili_video_stage.internal_seek_pause_guard = true;
+                    self.control_player("play", None);
+                    self.bili_video_stage.internal_seek_pause_guard = false;
+                    if self.wake_hwnd == 0 {
+                        self.smtc.status = "Playing".to_string();
+                        self.playhead_anchor_sec = self.smtc.position_sec.max(0.0);
+                        self.playhead_anchor_inst = Instant::now();
+                    }
+                }
+            }
         }
         let is_playing = self.smtc.status == "Playing" && !self.playback_loading;
         let raw_pos = self.smtc.position_sec.max(0.0);
@@ -988,6 +1088,7 @@ impl AppUi {
         let force_hud = self.mouse_down
             || self.comments_modal.open
             || self.bili_video_stage.active_popover.is_some()
+            || self.bili_video_stage.awaiting_seek_video_ready
             || switching_lbl.is_some()
             || matches!(
                 status,
@@ -1306,6 +1407,28 @@ impl AppUi {
             r.draw_loading_spinner(pr.x + 15.0, pr.center_y(), 6.0, self.spinner_phase, BILI_BLUE);
             r.draw_text(
                 &lbl,
+                RectF::new(pr.x + 28.0, pr.y, pr.w - 36.0, pr.h),
+                11.4,
+                600,
+                Color::rgb(245, 246, 250),
+                TextAlign::Left,
+                true,
+                false,
+            );
+        } else if self.bili_video_stage.awaiting_seek_video_ready && frame_opt.is_some() {
+            let lbl = "正在缓冲画面...";
+            let pw = (r.measure_single_line_text_width(lbl, 11.4, 600) + 42.0).clamp(132.0, 220.0);
+            let pr = RectF::new(
+                fit_rect.x + 14.0,
+                (fit_rect.bottom() - bar_clearance - 28.0).max(fit_rect.y + 12.0),
+                pw,
+                28.0,
+            );
+            r.fill_rounded_rect(pr, 14.0, Color::rgba(14, 16, 22, 0.84));
+            r.stroke_rounded_rect(pr, 14.0, BILI_PINK.with_alpha(0.55), 0.9);
+            r.draw_loading_spinner(pr.x + 15.0, pr.center_y(), 6.0, self.spinner_phase, BILI_PINK);
+            r.draw_text(
+                lbl,
                 RectF::new(pr.x + 28.0, pr.y, pr.w - 36.0, pr.h),
                 11.4,
                 600,

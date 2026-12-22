@@ -79,6 +79,7 @@ impl AppUi {
             logged_in: has_ne_cookie,
             uid: settings.netease_uid,
             nickname: settings.netease_nickname.clone(),
+            avatar_url: settings.netease_avatar_url.clone(),
             vip_type: if settings.netease_is_vip { 11 } else { 0 },
             vip_level: settings.netease_vip_level,
             vip_label: settings.netease_vip_label.clone(),
@@ -104,6 +105,8 @@ impl AppUi {
             logged_in: qq_logged_in,
             uin: settings.qq_uin.clone(),
             nickname: settings.qq_nickname.clone(),
+            avatar_url: (!settings.qq_avatar_url.trim().is_empty())
+                .then(|| settings.qq_avatar_url.clone()),
             message: if qq_logged_in {
                 format!("已保存连接：{} (QQ {})", settings.qq_nickname, settings.qq_uin)
             } else if !settings.qq_cookie.trim().is_empty() && !qq_cookie_diag.has_keyst {
@@ -118,6 +121,7 @@ impl AppUi {
             logged_in: kg_logged_in,
             uid: settings.kugou_uid,
             nickname: settings.kugou_nickname.clone(),
+            avatar_url: settings.kugou_avatar_url.clone(),
             message: if kg_logged_in {
                 format!(
                     "已保存连接：{} (UID {})",
@@ -136,7 +140,8 @@ impl AppUi {
             nickname: settings.bili_nickname.clone(),
             is_vip: false,
             vip_label: String::new(),
-            avatar_url: None,
+            avatar_url: (!settings.bili_avatar_url.trim().is_empty())
+                .then(|| settings.bili_avatar_url.clone()),
             message: if settings.bili_uid > 0 && !settings.bili_cookie.is_empty() {
                 format!("已保存 B 站账号：{} (UID {})", settings.bili_nickname, settings.bili_uid)
             } else {
@@ -149,6 +154,8 @@ impl AppUi {
                     logged_in: !settings.spotify_display_name.trim().is_empty(),
                     user_id: settings.spotify_user_id.clone(),
                     display_name: settings.spotify_display_name.clone(),
+                    avatar_url: (!settings.spotify_avatar_url.trim().is_empty())
+                        .then(|| settings.spotify_avatar_url.clone()),
                     product: if settings.spotify_is_premium {
                         "premium".to_string()
                     } else {

@@ -16991,6 +16991,7 @@ fn issue10_netease_refresh_offscreen_d2d_hit_regions_and_proof_pngs() {
         logged_in: true,
         uid: 1880246,
         nickname: "夜航听歌人".to_string(),
+        avatar_url: String::new(),
         vip_type: 11,
         vip_level: 6,
         vip_label: "黑胶 VIP · Lv.6".to_string(),
@@ -22231,6 +22232,404 @@ fn dispersion_default_zero_migration_and_turkey_storefront_support() {
     );
     ui.execute_action(UiAction::SetStorefront("tr".to_string()));
     assert_eq!(ui.settings.storefront, "tr");
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn sidebar_footer_identity_icons_and_theme_hover_proof() {
+    use windows::core::w;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("sb-footer-identity");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+
+    let proof_dir = std::env::var_os("AM_LIGHT_FOOTER_BLUR_BILI_PROOF")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(ref dir) = proof_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightFooterIdentityProof"));
+    r.resize(1280, 800, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.settings.ui_surface_style = UiSurfaceStyle::LiquidGlass;
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.sidebar_buttons_recessed = false;
+    ui.settings.reduce_motion = true;
+    ui.settings.reduce_transparency = false;
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    ui.settings.sync_theme_globals();
+    ui.route = PageRoute::Home;
+    ui.route_trans = 1.0;
+    ui.sidebar_open_spring.snap(1.0);
+
+    let err_before = r.total_d2d_end_draw_errors();
+
+    // 1. Check platform names have NO "设置"/"偏好设置"/"登录 B 站" suffixes
+    for be in PlaybackBackend::ALL {
+        let name = AppUi::sidebar_footer_platform_name(be);
+        assert!(
+            !name.contains("设置") && !name.contains("登录") && !name.contains("添加") && !name.contains("导入"),
+            "Platform name fallback must be pure platform name: {be:?} => {name}"
+        );
+    }
+
+    // 2. Contact sheet of ALL 10 vector fallback icons (both 56px zoomed & 28px actual preview)
+    r.begin_draw(Color::rgb(24, 26, 32));
+    for (idx, be) in PlaybackBackend::ALL.iter().enumerate() {
+        let col = (idx % 5) as f32;
+        let row = (idx / 5) as f32;
+        let cx = 140.0 + col * 240.0;
+        let cy = 190.0 + row * 340.0;
+        r.fill_rounded_rect(
+            RectF::new(cx - 102.0, cy - 110.0, 204.0, 250.0),
+            16.0,
+            Color::rgb(34, 37, 46),
+        );
+        r.draw_platform_avatar_icon(cx, cy - 28.0, 28.0, *be);
+        r.draw_platform_avatar_icon(cx, cy + 48.0, 14.0, *be);
+        r.draw_text(
+            AppUi::sidebar_footer_platform_name(*be),
+            RectF::new(cx - 96.0, cy + 78.0, 192.0, 32.0),
+            14.0,
+            600,
+            Color::rgb(242, 244, 248),
+            TextAlign::Center,
+            true,
+            false,
+        );
+    }
+    r.end_draw_and_present(false);
+    if let Some(ref dir) = proof_dir {
+        r.save_backbuffer_to_png(&dir.join("footer-no-user-icons.png"))
+            .expect("save footer-no-user-icons");
+    }
+
+    // 3. Verify sidebar_footer_user_identity resolves avatars + names across all 10 backends
+    ui.official_account.display_name = Some("AMTester".to_string());
+    ui.official_account.avatar_url = Some("https://example.invalid/am.png".to_string());
+    ui.settings.netease_nickname = "夜航听歌人".to_string();
+    ui.settings.netease_avatar_url = "https://example.invalid/ne.png".to_string();
+    ui.settings.qq_nickname = "QQ用户".to_string();
+    ui.settings.qq_avatar_url = "https://example.invalid/qq.png".to_string();
+    ui.settings.kugou_nickname = "酷狗用户".to_string();
+    ui.settings.kugou_avatar_url = "https://example.invalid/kg.png".to_string();
+    ui.settings.bili_nickname = "UP主小明".to_string();
+    ui.settings.bili_avatar_url = "https://example.invalid/bili.png".to_string();
+    ui.settings.spotify_display_name = "SpotUser".to_string();
+    ui.settings.spotify_avatar_url = "https://example.invalid/sp.png".to_string();
+    for be in [
+        PlaybackBackend::AppleMusicNative,
+        PlaybackBackend::NetEase,
+        PlaybackBackend::QQMusic,
+        PlaybackBackend::KuGou,
+        PlaybackBackend::Bilibili,
+        PlaybackBackend::Spotify,
+    ] {
+        let (av, nm) = ui.sidebar_footer_user_identity(be);
+        assert!(av.is_some(), "{be:?} must resolve avatar_url");
+        assert!(nm.is_some(), "{be:?} must resolve user_name");
+    }
+    for be in [
+        PlaybackBackend::AppleMusicWeb,
+        PlaybackBackend::Local,
+        PlaybackBackend::CustomSource,
+        PlaybackBackend::ExternalSmtc,
+    ] {
+        let (av, nm) = ui.sidebar_footer_user_identity(be);
+        assert!(av.is_none() && nm.is_none(), "{be:?} must have no user identity");
+    }
+
+    // 4. Logged-in NetEase footer Dark mode + resting transparent right theme button check
+    ui.official_account.display_name = None;
+    ui.official_account.avatar_url = None;
+    ui.settings.netease_avatar_url.clear();
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.on_mouse_move(640.0, 400.0);
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    let theme_btn = ui
+        .hit_regions
+        .iter()
+        .find(|hr| matches!(hr.action, UiAction::SetThemeMode(AppThemeMode::Light)) && hr.rect.y > 700.0)
+        .expect("theme toggle button")
+        .rect;
+    let (bw, bh, rest_bgra) = r.readback_backbuffer_bgra().expect("readback rest");
+    let px = |buf: &[u8], x: f32, y: f32| -> (i32, i32, i32) {
+        let xi = (x.round() as u32).min(bw - 1);
+        let yi = (y.round() as u32).min(bh - 1);
+        let idx = ((yi * bw + xi) * 4) as usize;
+        (buf[idx + 2] as i32, buf[idx + 1] as i32, buf[idx] as i32)
+    };
+    let in_btn = px(&rest_bgra, theme_btn.x + 8.0, theme_btn.center_y());
+    let ref_sb = px(&rest_bgra, theme_btn.x - 4.0, theme_btn.center_y());
+    let rest_diff = (in_btn.0 - ref_sb.0)
+        .abs()
+        .max((in_btn.1 - ref_sb.1).abs())
+        .max((in_btn.2 - ref_sb.2).abs());
+    assert!(
+        rest_diff <= 3,
+        "Right theme button must be transparent at rest: inside={in_btn:?} sidebar={ref_sb:?} diff={rest_diff}"
+    );
+    if let Some(ref dir) = proof_dir {
+        r.save_backbuffer_to_png(&dir.join("footer-with-user-dark.png"))
+            .expect("save footer-with-user-dark");
+    }
+
+    // Hover right theme button -> fill appears
+    ui.on_mouse_move(theme_btn.center_x(), theme_btn.center_y());
+    for _ in 0..8 {
+        ui.step_and_render_ex(&mut r, 0.05, false);
+    }
+    let (_, _, hov_bgra) = r.readback_backbuffer_bgra().expect("readback hover");
+    let hov_in_btn = px(&hov_bgra, theme_btn.x + 8.0, theme_btn.center_y());
+    let hov_ref_sb = px(&hov_bgra, theme_btn.x - 4.0, theme_btn.center_y());
+    let hov_diff = (hov_in_btn.0 - hov_ref_sb.0)
+        .abs()
+        .max((hov_in_btn.1 - hov_ref_sb.1).abs())
+        .max((hov_in_btn.2 - hov_ref_sb.2).abs());
+    assert!(
+        hov_diff >= 6,
+        "Right theme button must show hover fill: inside={hov_in_btn:?} sidebar={hov_ref_sb:?} diff={hov_diff}"
+    );
+    if let Some(ref dir) = proof_dir {
+        r.save_backbuffer_to_png(&dir.join("footer-theme-hover.png"))
+            .expect("save footer-theme-hover");
+    }
+
+    // 5. Logged-in Apple Music Light mode footer proof
+    ui.settings.theme_mode = AppThemeMode::Light;
+    Theme::set_light_mode(true);
+    ui.settings.sync_theme_globals();
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.official_account.display_name = Some("Alex".to_string());
+    ui.on_mouse_move(640.0, 400.0);
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    if let Some(ref dir) = proof_dir {
+        r.save_backbuffer_to_png(&dir.join("footer-with-user-light.png"))
+            .expect("save footer-with-user-light");
+    }
+
+    // 6. Bilibili sidebar footer proof (Line 1: 哔哩哔哩, Line 2: UP主小明)
+    ui.settings.playback_backend = PlaybackBackend::Bilibili;
+    ui.settings.bili_ui_mode = BiliUiMode::Video;
+    ui.settings.bili_avatar_url.clear();
+    ui.bili_account.avatar_url = None;
+    ui.route = PageRoute::Home;
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    if let Some(ref dir) = proof_dir {
+        r.save_backbuffer_to_png(&dir.join("bili-footer-with-user.png"))
+            .expect("save bili-footer-with-user");
+    }
+
+    assert_eq!(r.total_d2d_end_draw_errors(), err_before);
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn settings_overlay_backdrop_blur_proof() {
+    use windows::core::w;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("settings-backdrop-blur");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+
+    let proof_dir = std::env::var_os("AM_LIGHT_FOOTER_BLUR_BILI_PROOF")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(ref dir) = proof_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightSettingsBlurProof"));
+    r.resize(1280, 800, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.settings.ui_surface_style = UiSurfaceStyle::LiquidGlass;
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.reduce_motion = true;
+    ui.route = PageRoute::Home;
+    ui.route_trans = 1.0;
+    ui.sidebar_open_spring.snap(1.0);
+
+    let err_before = r.total_d2d_end_draw_errors();
+    let edge_energy = |bw: u32, bh: u32, buf: &[u8], x0: u32, y0: u32, x1: u32, y1: u32| -> f64 {
+        let mut sum = 0.0f64;
+        let mut cnt = 0.0f64;
+        for y in y0..y1.min(bh - 1) {
+            for x in x0..x1.min(bw - 2) {
+                let i0 = ((y * bw + x) * 4) as usize;
+                let i1 = ((y * bw + x + 1) * 4) as usize;
+                let d = (buf[i0 + 2] as i32 - buf[i1 + 2] as i32).abs()
+                    + (buf[i0 + 1] as i32 - buf[i1 + 1] as i32).abs()
+                    + (buf[i0] as i32 - buf[i1] as i32).abs();
+                sum += d as f64;
+                cnt += 1.0;
+            }
+        }
+        sum / cnt.max(1.0)
+    };
+
+    for (is_light, fname_blur, fname_flat) in [
+        (false, "settings-backdrop-blur-dark.png", "settings-backdrop-flat-dark.png"),
+        (true, "settings-backdrop-blur-light.png", "settings-backdrop-flat-light.png"),
+    ] {
+        Theme::set_light_mode(is_light);
+        ui.settings.theme_mode = if is_light {
+            AppThemeMode::Light
+        } else {
+            AppThemeMode::Dark
+        };
+        ui.settings.sync_theme_globals();
+        ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::Appearance));
+        ui.settings_overlay_open_t = 1.0;
+
+        ui.settings.reduce_transparency = true;
+        for _ in 0..2 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        let (bw, bh, flat_buf) = r.readback_backbuffer_bgra().expect("readback flat");
+        if let Some(ref dir) = proof_dir {
+            r.save_backbuffer_to_png(&dir.join(fname_flat))
+                .expect("save flat");
+        }
+        let panel = ui.settings_overlay_rect;
+        let max_x = (panel.x - 4.0).max(10.0) as u32;
+        let flat_e = edge_energy(bw, bh, &flat_buf, 12, 80, max_x, 560);
+
+        ui.settings.reduce_transparency = false;
+        for _ in 0..2 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        let (_, _, blur_buf) = r.readback_backbuffer_bgra().expect("readback blur");
+        if let Some(ref dir) = proof_dir {
+            r.save_backbuffer_to_png(&dir.join(fname_blur))
+                .expect("save blur");
+        }
+        let blur_e = edge_energy(bw, bh, &blur_buf, 12, 80, max_x, 560);
+        assert!(
+            blur_e < flat_e,
+            "Expected backdrop blur to reduce sharp edge energy (is_light={is_light}): blur={blur_e:.3} vs flat={flat_e:.3}"
+        );
+    }
+
+    assert_eq!(r.total_d2d_end_draw_errors(), err_before);
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn bili_video_seek_drag_pauses_until_loaded_and_respects_user_override() {
+    use windows::core::w;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("bili-seek-pause");
+    let proof_dir = std::env::var_os("AM_LIGHT_FOOTER_BLUR_BILI_PROOF")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(ref dir) = proof_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightBiliSeekPauseProof"));
+    r.resize(1280, 800, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.wake_hwnd = 0; // Keep tests fully isolated from live audio backends
+    ui.settings.playback_backend = PlaybackBackend::Bilibili;
+    ui.settings.reduce_motion = true;
+    ui.smtc.active = true;
+    ui.smtc.adam_id = Some("bili:BV1xx411c7mD:1".to_string());
+    ui.smtc.title = "测试视频".to_string();
+    ui.smtc.duration_sec = 120.0;
+    ui.smtc.position_sec = 10.0;
+    ui.smtc.status = "Playing".to_string();
+    ui.bili_video_stage.open = true;
+    ui.bili_video_stage.active_track_id = "bili:BV1xx411c7mD:1".to_string();
+    let playing_status = crate::bili_video::BiliVideoStatus::Playing {
+        width: 1280,
+        height: 720,
+        codecs: "avc1".to_string(),
+        codec: crate::bilibili_api::BiliVideoCodec::Avc,
+        backend: crate::bili_video::BiliDecodeBackend::MediaFoundationSoftware,
+        fallback_note: None,
+    };
+
+    // Case 1: Playing video, drag starts while buffering -> pauses immediately & keeps proxy unpaused!
+    ui.bili_video_engine.test_configure_seek_state(
+        true,
+        crate::bili_video::BiliVideoStatus::Buffering {
+            progress: Some(0.3),
+            label: "正在缓冲".to_string(),
+        },
+        false,
+        false,
+    );
+    ui.on_bili_video_seek_drag_begin();
+    assert_eq!(ui.smtc.status, "Paused");
+    assert!(ui.bili_video_stage.seek_pause_resume_playing);
+    ui.on_bili_video_seek_commit(45.0, None);
+    assert_eq!(ui.smtc.status, "Paused");
+    assert!(ui.bili_video_stage.awaiting_seek_video_ready);
+    assert!(
+        !ui.bili_video_engine.test_is_proxy_paused(),
+        "Range proxy must keep downloading while audio waits for seek frame"
+    );
+
+    // Visual proof of buffering pill over an existing video frame during seek wait
+    ui.bili_video_engine
+        .test_configure_seek_state(true, playing_status.clone(), true, false);
+    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    if let Some(ref dir) = proof_dir {
+        r.save_backbuffer_to_png(&dir.join("bili-video-seek-buffering.png"))
+            .expect("save bili-video-seek-buffering");
+    }
+    assert_eq!(ui.smtc.status, "Paused", "Must stay paused until seek frame settles");
+
+    // Once seek settles, auto-resumes playback!
+    ui.bili_video_engine
+        .test_configure_seek_state(true, playing_status.clone(), true, true);
+    ui.sync_bili_video_stage_track_and_clock(false);
+    assert!(!ui.bili_video_stage.awaiting_seek_video_ready);
+    assert_eq!(ui.smtc.status, "Playing");
+
+    // Case 2: Paused video -> seek commit while loading -> stays paused after video settles
+    ui.smtc.status = "Paused".to_string();
+    ui.bili_video_engine
+        .test_configure_seek_state(true, playing_status.clone(), true, false);
+    ui.on_bili_video_seek_drag_begin();
+    ui.on_bili_video_seek_commit(60.0, None);
+    assert!(ui.bili_video_stage.awaiting_seek_video_ready);
+    assert!(!ui.bili_video_stage.seek_pause_resume_playing);
+    ui.bili_video_engine
+        .test_configure_seek_state(true, playing_status.clone(), true, true);
+    ui.sync_bili_video_stage_track_and_clock(false);
+    assert_eq!(ui.smtc.status, "Paused");
+
+    // Case 3: Playing video -> waiting for seek -> user manually pauses -> stays paused after settle
+    ui.smtc.status = "Playing".to_string();
+    ui.bili_video_engine
+        .test_configure_seek_state(true, playing_status.clone(), true, false);
+    ui.on_bili_video_seek_commit(80.0, None);
+    assert!(ui.bili_video_stage.awaiting_seek_video_ready);
+    assert!(ui.bili_video_stage.seek_pause_resume_playing);
+    ui.control_player("pause", None);
+    assert!(!ui.bili_video_stage.awaiting_seek_video_ready);
+    assert!(!ui.bili_video_stage.seek_pause_resume_playing);
+    ui.bili_video_engine
+        .test_configure_seek_state(true, playing_status, true, true);
+    ui.sync_bili_video_stage_track_and_clock(false);
+    assert_eq!(ui.smtc.status, "Paused");
+
     drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
 }

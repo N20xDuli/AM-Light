@@ -874,6 +874,7 @@ struct SharedVideoState {
     pending_switch: Option<PendingSeamlessSwitch>,
     switching_label: Option<String>,
     switch_completed_seq: u64,
+    completed_seek_epoch: u64,
     bandwidth_bps: u64,
     stream_fps: String,
     cdn_host: String,
@@ -898,6 +899,7 @@ impl Default for SharedVideoState {
             pending_switch: None,
             switching_label: None,
             switch_completed_seq: 0,
+            completed_seek_epoch: 0,
             bandwidth_bps: 0,
             stream_fps: String::new(),
             cdn_host: String::new(),
@@ -1075,6 +1077,7 @@ impl BiliVideoEngine {
             st.clock.codecs.clear();
             st.session = None;
             st.switching_label = None;
+            st.completed_seek_epoch = 0;
             st.bandwidth_bps = 0;
             st.stream_fps.clear();
             st.cdn_host.clear();
@@ -1197,6 +1200,7 @@ impl BiliVideoEngine {
             st.clock.is_playing = is_playing;
             st.proxy_paused.store(!is_playing, Ordering::Release);
             st.clock.seek_epoch = st.clock.seek_epoch.wrapping_add(1);
+            st.completed_seek_epoch = 0;
             st.clock.source = cached_hit.then(|| VideoMediaSource::LocalFile(cached_first_path.clone()));
             st.clock.stream_idx = 0;
             st.clock.codecs = first.codecs.clone();
@@ -1455,10 +1459,13 @@ impl BiliVideoEngine {
             let state_changed = st.clock.is_playing != is_playing;
             st.clock.position_sec = pos;
             st.clock.is_playing = is_playing;
-            st.proxy_paused.store(!is_playing, Ordering::Release);
             if jumped {
                 st.clock.seek_epoch = st.clock.seek_epoch.wrapping_add(1);
             }
+            let seek_pending =
+                st.clock.seek_epoch != st.completed_seek_epoch || st.latest_frame.is_none();
+            st.proxy_paused
+                .store(!is_playing && !seek_pending, Ordering::Release);
             if jumped || state_changed {
                 self.shared.1.notify_all();
             }
@@ -1496,6 +1503,69 @@ impl BiliVideoEngine {
             .lock()
             .map(|st| st.latest_frame.is_some())
             .unwrap_or(false)
+    }
+
+    /// Returns `true` when a decoded frame for the latest seek epoch is loaded and playing.
+    pub fn is_seek_settled(&self) -> bool {
+        self.shared
+            .0
+            .lock()
+            .map(|st| {
+                st.clock.active
+                    && matches!(st.status, Some(BiliVideoStatus::Playing { .. }))
+                    && st.latest_frame.is_some()
+                    && st.clock.seek_epoch == st.completed_seek_epoch
+            })
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` when video stream is active and still resolving, buffering, or seeking.
+    pub fn is_loading_or_seeking(&self) -> bool {
+        self.shared
+            .0
+            .lock()
+            .map(|st| {
+                let settled = st.clock.active
+                    && matches!(st.status, Some(BiliVideoStatus::Playing { .. }))
+                    && st.latest_frame.is_some()
+                    && st.clock.seek_epoch == st.completed_seek_epoch;
+                st.clock.active
+                    && !settled
+                    && !matches!(st.status, Some(BiliVideoStatus::Unavailable(_)))
+            })
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub fn test_configure_seek_state(
+        &self,
+        active: bool,
+        status: BiliVideoStatus,
+        with_frame: bool,
+        seek_settled: bool,
+    ) {
+        if let Ok(mut st) = self.shared.0.lock() {
+            st.clock.active = active;
+            st.status = Some(status);
+            st.latest_frame =
+                with_frame.then(|| DecodedVideoFrame::from_bgra(2, 2, 0.0, 1, Arc::new(vec![0; 16])));
+            if seek_settled {
+                st.completed_seek_epoch = st.clock.seek_epoch;
+            } else {
+                st.clock.seek_epoch = st.clock.seek_epoch.wrapping_add(1);
+            }
+            st.proxy_paused
+                .store(!st.clock.is_playing && seek_settled && with_frame, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_is_proxy_paused(&self) -> bool {
+        self.shared
+            .0
+            .lock()
+            .map(|st| st.proxy_paused.load(Ordering::Acquire))
+            .unwrap_or(true)
     }
 
     /// Returns the transient status label while a background resolution/codec switch is preparing.
@@ -5989,6 +6059,11 @@ fn video_decoder_worker_loop(
                                 actual_backend,
                             );
                             publish_frame(&shared, &wake_hwnd, sw.session_id, first_frame);
+                            if let Ok(mut st) = shared.0.lock() {
+                                if st.clock.active && st.clock.session_id == sw.session_id {
+                                    st.completed_seek_epoch = st.completed_seek_epoch.max(clock.seek_epoch);
+                                }
+                            }
                             drop(old_slot);
                             drop(old_proxy);
                         } else {
@@ -6094,6 +6169,11 @@ fn video_decoder_worker_loop(
                         actual_backend,
                     );
                     publish_frame(&shared, &wake_hwnd, clock.session_id, first_frame);
+                    if let Ok(mut st) = shared.0.lock() {
+                        if st.clock.active && st.clock.session_id == clock.session_id {
+                            st.completed_seek_epoch = st.completed_seek_epoch.max(clock.seek_epoch);
+                        }
+                    }
                     active_slot = Some(ActiveSlot {
                         session_id: clock.session_id,
                         stream_idx: clock.stream_idx,
@@ -6159,6 +6239,7 @@ fn video_decoder_worker_loop(
         let mut wait_dur_opt: Option<Duration> = None;
         let mut backend_changed_info: Option<(u32, u32, BiliDecodeBackend)> = None;
 
+        let mut seek_completed_epoch_opt: Option<u64> = None;
         if let Some(ref mut slot) = active_slot {
             match evaluate_video_sync_action(slot.decoder.last_pts_sec(), target_pos, seek_req) {
                 VideoSyncAction::SeekTo(pos) => {
@@ -6190,6 +6271,9 @@ fn video_decoder_worker_loop(
                         }
                     }
                     frame_to_publish = landed;
+                    if decode_err.is_none() {
+                        seek_completed_epoch_opt = Some(clock.seek_epoch);
+                    }
                 }
                 VideoSyncAction::DropBehind => {
                     let mut newest: Option<DecodedVideoFrame> = None;
@@ -6286,6 +6370,22 @@ fn video_decoder_worker_loop(
 
         if let Some(frame) = frame_to_publish {
             publish_frame(&shared, &wake_hwnd, clock.session_id, frame);
+        }
+        if let Some(done_epoch) = seek_completed_epoch_opt {
+            let mut should_wake = false;
+            if let Ok(mut st) = shared.0.lock() {
+                if st.clock.active && st.clock.session_id == clock.session_id {
+                    st.completed_seek_epoch = st.completed_seek_epoch.max(done_epoch);
+                    let seek_pending =
+                        st.clock.seek_epoch != st.completed_seek_epoch || st.latest_frame.is_none();
+                    st.proxy_paused
+                        .store(!st.clock.is_playing && !seek_pending, Ordering::Release);
+                    should_wake = true;
+                }
+            }
+            if should_wake {
+                wake_ui(wake_hwnd.load(Ordering::Acquire));
+            }
         }
 
         if let Some(err) = decode_err {

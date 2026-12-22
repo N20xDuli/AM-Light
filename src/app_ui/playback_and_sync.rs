@@ -634,6 +634,16 @@ impl AppUi {
         let is_next = effective_act.eq_ignore_ascii_case("next");
         let is_prev = effective_act.eq_ignore_ascii_case("prev");
 
+        if !self.bili_video_stage.internal_seek_pause_guard
+            && (is_next
+                || is_prev
+                || effective_act.eq_ignore_ascii_case("pause")
+                || effective_act.eq_ignore_ascii_case("play")
+                || effective_act.eq_ignore_ascii_case("stop"))
+        {
+            self.clear_bili_video_seek_wait();
+        }
+
         if is_next {
             if !self.play_next_queue.is_empty() {
                 if let Some(next_tr) = self.play_next_queue.pop_front() {

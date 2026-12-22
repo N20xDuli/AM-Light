@@ -1530,65 +1530,27 @@ impl AppUi {
             r.fill_asymmetric_rounded_rect(foot, foot_radii, rh.with_alpha(rh.a * foot_hov_t));
         }
 
-        let av_r = RectF::new(foot.x + 8.0, foot.center_y() - 14.0, 28.0, 28.0);
-        let avatar_url = self.bili_account.avatar_url.clone();
-        self.draw_bili_avatar_circle(r, av_r, avatar_url.as_deref(), "B", BILI_PINK, 128);
-        if has_playback_err {
-            r.stroke_circle(av_r.center_x(), av_r.center_y(), 14.5, err_red.with_alpha(0.85), 1.25);
-        }
-
-        let acct_label = if self.bili_account.logged_in
-            && !self.bili_account.nickname.trim().is_empty()
-        {
-            self.bili_account.nickname.clone()
-        } else if !self.settings.bili_nickname.trim().is_empty() {
-            self.settings.bili_nickname.clone()
-        } else {
-            "登录 B 站".to_string()
-        };
-        let label_x = foot.x + 44.0;
-        let label_w = (foot.right() - 12.0 - label_x).max(24.0);
-        if has_playback_err {
-            let err_sub = if self.playback_mismatch_unread_count > 1 {
-                format!("错误 ({}) · 查看", self.playback_mismatch_unread_count)
-            } else {
-                "播放错误 · 查看".to_string()
-            };
-            r.draw_text(
-                &acct_label,
-                RectF::new(label_x, foot.y + 4.0, label_w, 19.0),
-                12.8,
-                500,
-                bili_text_primary(is_light),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            r.draw_text(
-                &err_sub,
-                RectF::new(label_x, foot.y + 22.0, label_w, 17.0),
-                11.0,
-                600,
-                err_red,
-                TextAlign::Left,
-                true,
-                false,
-            );
-        } else {
-            let tr = RectF::new(label_x, foot.y, label_w, foot.h);
-            r.push_clip(tr);
-            r.draw_text(
-                &acct_label,
-                tr,
-                13.5,
-                500,
-                bili_text_primary(is_light),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            r.pop_clip();
-        }
+        let av_cx = foot.x + 22.0;
+        let av_cy = foot.center_y();
+        let (avatar_url, user_name) = self.sidebar_footer_user_identity(PlaybackBackend::Bilibili);
+        self.draw_sidebar_footer_avatar(
+            r,
+            av_cx,
+            av_cy,
+            PlaybackBackend::Bilibili,
+            avatar_url.as_deref(),
+            has_playback_err,
+        );
+        self.draw_sidebar_footer_labels(
+            r,
+            foot,
+            PlaybackBackend::Bilibili,
+            user_name.as_deref(),
+            has_playback_err,
+            bili_text_primary(is_light),
+            bili_text_secondary(is_light),
+            err_red,
+        );
         self.hit_regions.push(HitRegion {
             rect: foot,
             action: UiAction::ToggleSidebarFooterPopover,
@@ -1614,13 +1576,9 @@ impl AppUi {
                 !self.glass_off(),
                 self.glass_off(),
             );
-        } else {
-            let bg = if is_light {
-                Color::rgba(15, 23, 42, 0.045 + 0.055 * theme_hov_t)
-            } else {
-                Color::rgba(255, 255, 255, 0.06 + 0.07 * theme_hov_t)
-            };
-            r.fill_rounded_rect(settings_btn, theme_r, bg);
+        } else if theme_hov_t > 0.004 {
+            let rh = Theme::row_hover();
+            r.fill_rounded_rect(settings_btn, theme_r, rh.with_alpha(rh.a * theme_hov_t));
         }
         r.draw_theme_contrast_disc(
             settings_btn.center_x(),

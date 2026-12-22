@@ -490,8 +490,12 @@ impl AppUi {
                     // P2-7: Immediately fold manual wheel scroll offset & release 3.2s scroll lock on progress click seek.
                     self.lyrics_view.release_user_scroll_for_seek();
                     self.lyrics_view.animator.reset_word_clamps();
-                    self.sync_bili_video_stage_track_and_clock(true);
-                    self.control_player("seek", Some(sec));
+                    if self.bili_video_stage.open && self.is_playing_bilibili_track() {
+                        self.on_bili_video_seek_commit(sec, None);
+                    } else {
+                        self.sync_bili_video_stage_track_and_clock(true);
+                        self.control_player("seek", Some(sec));
+                    }
                 }
             }
             UiAction::SetVolumeRatio(vol) => {
@@ -1516,6 +1520,7 @@ impl AppUi {
                 self.settings.spotify_token.clear();
                 self.settings.spotify_user_id.clear();
                 self.settings.spotify_display_name.clear();
+                self.settings.spotify_avatar_url.clear();
                 self.settings.spotify_is_premium = false;
                 self.bump_sidebar_epoch();
                 self.spotify_auth_epoch = self.spotify_auth_epoch.wrapping_add(1);
@@ -1609,6 +1614,7 @@ impl AppUi {
                 self.settings.netease_cookie.clear();
                 self.settings.netease_uid = 0;
                 self.settings.netease_nickname.clear();
+                self.settings.netease_avatar_url.clear();
                 self.settings.netease_vip_label.clear();
                 self.settings.netease_vip_level = 0;
                 self.settings.netease_is_vip = false;
@@ -1701,6 +1707,7 @@ impl AppUi {
                 self.settings.qq_cookie.clear();
                 self.settings.qq_uin.clear();
                 self.settings.qq_nickname.clear();
+                self.settings.qq_avatar_url.clear();
                 self.bump_sidebar_epoch();
                 sync_backend_runtime_globals(&self.settings);
                 self.save_settings();
@@ -2188,6 +2195,7 @@ impl AppUi {
                 self.settings.kugou_cookie.clear();
                 self.settings.kugou_uid = 0;
                 self.settings.kugou_nickname.clear();
+                self.settings.kugou_avatar_url.clear();
                 self.bump_sidebar_epoch();
                 sync_backend_runtime_globals(&self.settings);
                 self.save_settings();
@@ -2283,6 +2291,7 @@ impl AppUi {
             UiAction::ClearBiliAuth => {
                 self.settings.bili_cookie.clear();
                 self.settings.bili_nickname.clear();
+                self.settings.bili_avatar_url.clear();
                 self.settings.bili_uid = 0;
                 self.bump_sidebar_epoch();
                 sync_backend_runtime_globals(&self.settings);

@@ -3967,6 +3967,7 @@ pub struct OfficialClientAccountInfo {
     pub subscription_active: bool,
     pub display_name: Option<String>,
     pub library_name: Option<String>,
+    pub avatar_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -4141,6 +4142,34 @@ pub fn detect_official_am_account() -> OfficialClientAccountInfo {
                                 if !clean.is_empty() {
                                     info.display_name = Some(clean);
                                     info.signed_in = true;
+                                }
+                            }
+                        }
+                        if info.avatar_url.is_none() {
+                            let raw_art = json
+                                .pointer("/resources/personal-social-profiles/me/attributes/artwork/url")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    json.pointer("/resources/social-profiles")
+                                        .and_then(Value::as_object)
+                                        .and_then(|m| {
+                                            m.values().find_map(|v| {
+                                                v.pointer("/attributes/artwork/url")
+                                                    .and_then(Value::as_str)
+                                            })
+                                        })
+                                });
+                            if let Some(u) = raw_art.map(str::trim).filter(|s| !s.is_empty()) {
+                                let resolved = if u.contains("{w}") || u.contains("{h}") {
+                                    u.replace("{w}", "128")
+                                        .replace("{h}", "128")
+                                        .replace("{c}", "bb")
+                                        .replace("{f}", "jpg")
+                                } else {
+                                    upscale_apple_artwork_url_for_lyrics(u, 128)
+                                };
+                                if !resolved.is_empty() {
+                                    info.avatar_url = Some(resolved);
                                 }
                             }
                         }

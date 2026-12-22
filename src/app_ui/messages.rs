@@ -592,10 +592,14 @@ impl AppUi {
                             || self.settings.netease_is_vip != info.is_vip;
                         let settings_changed = identity_changed
                             || self.settings.netease_nickname != info.nickname
+                            || self.settings.netease_avatar_url != info.avatar_url
                             || self.settings.netease_vip_label != info.vip_label
                             || self.settings.netease_vip_level != info.vip_level;
                         self.settings.netease_uid = info.uid;
                         self.settings.netease_nickname = info.nickname.clone();
+                        if !info.avatar_url.trim().is_empty() {
+                            self.settings.netease_avatar_url = info.avatar_url.clone();
+                        }
                         self.settings.netease_vip_label = info.vip_label.clone();
                         self.settings.netease_vip_level = info.vip_level;
                         self.settings.netease_is_vip = info.is_vip;
@@ -679,10 +683,15 @@ impl AppUi {
                     let was_logged_in = self.qq_account.logged_in;
                     let uin_changed = info.logged_in && self.settings.qq_uin != info.uin;
                     if info.logged_in {
-                        let settings_changed =
-                            uin_changed || self.settings.qq_nickname != info.nickname;
+                        let next_av = info.avatar_url.clone().unwrap_or_default();
+                        let settings_changed = uin_changed
+                            || self.settings.qq_nickname != info.nickname
+                            || (!next_av.is_empty() && self.settings.qq_avatar_url != next_av);
                         self.settings.qq_uin = info.uin.clone();
                         self.settings.qq_nickname = info.nickname.clone();
+                        if !next_av.is_empty() {
+                            self.settings.qq_avatar_url = next_av;
+                        }
                         sync_backend_runtime_globals(&self.settings);
                         if settings_changed {
                             self.save_settings();
@@ -1331,10 +1340,15 @@ impl AppUi {
                     }
                     if info.logged_in {
                         let uid_changed = self.settings.bili_uid != info.uid;
-                        let settings_changed =
-                            uid_changed || self.settings.bili_nickname != info.nickname;
+                        let next_av = info.avatar_url.clone().unwrap_or_default();
+                        let settings_changed = uid_changed
+                            || self.settings.bili_nickname != info.nickname
+                            || (!next_av.is_empty() && self.settings.bili_avatar_url != next_av);
                         self.settings.bili_uid = info.uid;
                         self.settings.bili_nickname = info.nickname.clone();
+                        if !next_av.is_empty() {
+                            self.settings.bili_avatar_url = next_av;
+                        }
                         if settings_changed {
                             self.save_settings();
                         }
@@ -1407,9 +1421,14 @@ impl AppUi {
                         let uid_changed = self.settings.kugou_uid != info.uid;
                         let settings_changed = uid_changed
                             || self.settings.kugou_nickname != info.nickname
+                            || (!info.avatar_url.trim().is_empty()
+                                && self.settings.kugou_avatar_url != info.avatar_url)
                             || !info.dfid.is_empty();
                         self.settings.kugou_uid = info.uid;
                         self.settings.kugou_nickname = info.nickname.clone();
+                        if !info.avatar_url.trim().is_empty() {
+                            self.settings.kugou_avatar_url = info.avatar_url.clone();
+                        }
                         sync_backend_runtime_globals(&self.settings);
                         if settings_changed {
                             self.save_settings();
@@ -1586,10 +1605,15 @@ impl AppUi {
                         };
                         let identity_changed = self.settings.spotify_user_id != resolved_uid
                             || self.settings.spotify_is_premium != info.is_premium;
+                        let next_av = info.avatar_url.clone().unwrap_or_default();
                         let mut settings_changed = identity_changed
-                            || self.settings.spotify_display_name != info.display_name;
+                            || self.settings.spotify_display_name != info.display_name
+                            || (!next_av.is_empty() && self.settings.spotify_avatar_url != next_av);
                         self.settings.spotify_user_id = resolved_uid;
                         self.settings.spotify_display_name = info.display_name.clone();
+                        if !next_av.is_empty() {
+                            self.settings.spotify_avatar_url = next_av;
+                        }
                         self.settings.spotify_is_premium = info.is_premium;
                         // Once sealed in Windows DPAPI vault, avoid retaining plaintext `sp_dc` cookies (incl. bare `AQ...`) in settings.json
                         if spotify_api::has_saved_session()

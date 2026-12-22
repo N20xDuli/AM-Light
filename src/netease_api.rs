@@ -43,6 +43,8 @@ pub struct NetEaseAccountInfo {
     pub logged_in: bool,
     pub uid: u64,
     pub nickname: String,
+    #[serde(default)]
+    pub avatar_url: String,
     pub vip_type: i64,
     #[serde(default)]
     pub vip_level: i64,
@@ -1123,6 +1125,18 @@ pub async fn verify_account(cookie: &str) -> Result<NetEaseAccountInfo, String> 
             .or_else(|| account.and_then(|a| a.get("userName").and_then(Value::as_str)))
             .unwrap_or("网易云用户")
             .to_string();
+        let avatar_url = profile
+            .and_then(|p| p.get("avatarUrl").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if let Some(rest) = s.strip_prefix("http://") {
+                    format!("https://{rest}")
+                } else {
+                    s.to_string()
+                }
+            })
+            .unwrap_or_default();
         let vip_type = profile
             .and_then(|p| p.get("vipType").and_then(Value::as_i64))
             .or_else(|| account.and_then(|a| a.get("vipType").and_then(Value::as_i64)))
@@ -1138,6 +1152,7 @@ pub async fn verify_account(cookie: &str) -> Result<NetEaseAccountInfo, String> 
             logged_in: true,
             uid,
             nickname: nickname.clone(),
+            avatar_url,
             vip_type,
             vip_level,
             vip_label: vip_label.clone(),

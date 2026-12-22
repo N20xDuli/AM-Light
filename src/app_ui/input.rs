@@ -1284,6 +1284,7 @@ impl AppUi {
                 UiAction::ScrubMiniPlayerSeek(bar_r) => {
                     self.active_drag = Some(ActiveDrag::MiniPlayerSeek(bar_r));
                     self.last_drag_ipc = Instant::now();
+                    self.on_bili_video_seek_drag_begin();
                     self.apply_drag_at(x, false);
                     return true;
                 }
@@ -1875,7 +1876,23 @@ impl AppUi {
                     // Coalesce scrubber drag: preview only while dragging; dispatch backend seek ONLY on release!
                     if commit {
                         self.last_drag_ipc = Instant::now();
-                        self.control_player("seek", Some(sec));
+                        if self.bili_video_stage.open && self.is_playing_bilibili_track() {
+                            self.on_bili_video_seek_commit(sec, None);
+                        } else {
+                            self.control_player("seek", Some(sec));
+                        }
+                    } else if self.bili_video_stage.open
+                        && self.is_playing_bilibili_track()
+                        && self.bili_video_engine.is_loading_or_seeking()
+                        && self.smtc.status == "Playing"
+                    {
+                        self.bili_video_stage.seek_pause_resume_playing = true;
+                        self.bili_video_stage.internal_seek_pause_guard = true;
+                        self.control_player("pause", None);
+                        self.bili_video_stage.internal_seek_pause_guard = false;
+                        self.smtc.position_sec = sec;
+                        self.playhead_anchor_sec = sec;
+                        self.playhead_anchor_inst = Instant::now();
                     }
                 }
             }

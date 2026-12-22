@@ -1515,6 +1515,10 @@ pub(in crate::d2d_renderer) enum IconGeomKind {
     MoonCrescent,
     SparklesOutlineStar,
     LayersStrokes,
+    SpotifyWaves,
+    QqMusicNote,
+    KuGouEmblem,
+    CodePluginMark,
 }
 
 pub(in crate::d2d_renderer) struct LruNode<K, V> {

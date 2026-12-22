@@ -1445,167 +1445,22 @@ impl AppUi {
         let av_cx = foot.x + 22.0;
         let av_cy = foot.center_y();
         let be = self.settings.playback_backend;
-        let av_bg = match be {
-            PlaybackBackend::AppleMusicNative => Color::rgb(98, 92, 168),
-            PlaybackBackend::AppleMusicWeb => Color::rgb(218, 44, 72),
-            PlaybackBackend::NetEase => Color::rgb(214, 48, 49),
-            PlaybackBackend::QQMusic => Color::rgb(26, 168, 82),
-            PlaybackBackend::KuGou => Color::rgb(12, 143, 255),
-            PlaybackBackend::Local => Color::rgb(20, 184, 166),
-            PlaybackBackend::Bilibili => Color::rgb(251, 114, 153),
-            PlaybackBackend::Spotify => Color::rgb(29, 185, 84),
-            PlaybackBackend::CustomSource => Color::rgb(124, 58, 237),
-            PlaybackBackend::ExternalSmtc => Color::rgb(36, 138, 198),
-        };
-        r.fill_circle(av_cx, av_cy, 14.0, av_bg);
-        if has_playback_err {
-            r.stroke_circle(av_cx, av_cy, 14.5, Theme::accent().with_alpha(0.80), 1.25);
-        }
-        let av_glyph: String = match be {
-            PlaybackBackend::NetEase => "云".to_string(),
-            PlaybackBackend::QQMusic => "Q".to_string(),
-            PlaybackBackend::KuGou => "K".to_string(),
-            PlaybackBackend::Local => "本".to_string(),
-            PlaybackBackend::Bilibili => "B".to_string(),
-            PlaybackBackend::Spotify => "S".to_string(),
-            PlaybackBackend::AppleMusicWeb => "W".to_string(),
-            PlaybackBackend::CustomSource => "源".to_string(),
-            PlaybackBackend::ExternalSmtc => "S".to_string(),
-            PlaybackBackend::AppleMusicNative => {
-                if let Some(ref name) = self.official_account.display_name {
-                    name.chars().next().map(|c| c.to_string()).unwrap_or_else(|| "♫".to_string())
-                } else if self.settings.user_token.is_empty() {
-                    "A".to_string()
-                } else {
-                    "♫".to_string()
-                }
-            }
-        };
-        r.draw_text(
-            &av_glyph,
-            RectF::new(av_cx - 14.0, av_cy - 14.0, 28.0, 28.0),
-            12.5,
-            700,
-            Color::rgb(255, 255, 255),
-            TextAlign::Center,
-            true,
-            false,
-        );
-        if has_playback_err {
-            let badge_cx = av_cx + 10.0;
-            let badge_cy = av_cy - 10.0;
-            r.fill_circle(badge_cx, badge_cy, 6.2, Theme::sidebar_opaque());
-            r.fill_circle(badge_cx, badge_cy, 4.6, Theme::accent());
-        }
-
-        let acct_label = match be {
-            PlaybackBackend::NetEase => {
-                if !self.settings.netease_nickname.is_empty() {
-                    format!("网易云 · {}", self.settings.netease_nickname)
-                } else {
-                    "网易云音乐 · 设置".to_string()
-                }
-            }
-            PlaybackBackend::QQMusic => {
-                if !self.settings.qq_nickname.is_empty() {
-                    format!("QQ 音乐 · {}", self.settings.qq_nickname)
-                } else {
-                    "QQ 音乐 · 设置".to_string()
-                }
-            }
-            PlaybackBackend::KuGou => {
-                if !self.settings.kugou_nickname.is_empty() {
-                    format!("酷狗 · {}", self.settings.kugou_nickname)
-                } else {
-                    "酷狗音乐 · 设置".to_string()
-                }
-            }
-            PlaybackBackend::Local => {
-                if !self.settings.local_sources.is_empty() {
-                    format!("本地/NAS · {} 个源", self.settings.local_sources.len())
-                } else {
-                    "本地与 NAS · 添加目录".to_string()
-                }
-            }
-            PlaybackBackend::Bilibili => {
-                if !self.settings.bili_nickname.is_empty() {
-                    format!("B 站 · {}", self.settings.bili_nickname)
-                } else {
-                    "B 站音频 · 设置".to_string()
-                }
-            }
-            PlaybackBackend::Spotify => {
-                if !self.settings.spotify_display_name.is_empty() {
-                    format!("Spotify · {}", self.settings.spotify_display_name)
-                } else {
-                    "Spotify · 设置".to_string()
-                }
-            }
-            PlaybackBackend::AppleMusicWeb => {
-                format!("AM 网页端 · {}", self.settings.storefront.to_uppercase())
-            }
-            PlaybackBackend::CustomSource => {
-                if let Some(act) = self.custom_source_ui.registry.active_source() {
-                    format!("自定义音源 · {}", act.meta.name)
-                } else {
-                    "自定义音源 · 导入脚本".to_string()
-                }
-            }
-            PlaybackBackend::ExternalSmtc => "外置 SMTC · 设置".to_string(),
-            PlaybackBackend::AppleMusicNative => {
-                if let Some(ref name) = self.official_account.display_name {
-                    name.clone()
-                } else if !self.settings.user_token.is_empty() || self.official_account.signed_in {
-                    "Apple Music".to_string()
-                } else {
-                    format!("偏好设置 ({})", self.settings.storefront.to_uppercase())
-                }
-            }
-        };
-        let label_x = foot.x + 44.0;
-        let label_w = (foot.right() - 12.0 - label_x).max(36.0);
-        if has_playback_err {
-            let err_sub = if self.playback_mismatch_unread_count > 1 {
-                format!("错误 ({}) · 查看", self.playback_mismatch_unread_count)
+        let (avatar_url, user_name) = self.sidebar_footer_user_identity(be);
+        self.draw_sidebar_footer_avatar(r, av_cx, av_cy, be, avatar_url.as_deref(), has_playback_err);
+        self.draw_sidebar_footer_labels(
+            r,
+            foot,
+            be,
+            user_name.as_deref(),
+            has_playback_err,
+            Theme::text_primary(),
+            Theme::text_secondary(),
+            if is_light {
+                Color::rgb(215, 0, 21)
             } else {
-                "播放错误 · 查看".to_string()
-            };
-            r.draw_text(
-                &acct_label,
-                RectF::new(label_x, foot.y + 4.0, label_w, 19.0),
-                12.8,
-                500,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            r.draw_text(
-                &err_sub,
-                RectF::new(label_x, foot.y + 22.0, label_w, 17.0),
-                11.0,
-                600,
-                if is_light {
-                    Color::rgb(215, 0, 21)
-                } else {
-                    Color::rgb(255, 105, 97)
-                },
-                TextAlign::Left,
-                true,
-                false,
-            );
-        } else {
-            r.draw_text(
-                &acct_label,
-                RectF::new(label_x, foot.y, label_w, foot.h),
-                13.5,
-                500,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-        }
+                Color::rgb(255, 105, 97)
+            },
+        );
         self.hit_regions.push(HitRegion {
             rect: foot,
             action: UiAction::ToggleSidebarFooterPopover,
@@ -1632,13 +1487,9 @@ impl AppUi {
                 !self.glass_off(),
                 self.glass_off(),
             );
-        } else {
-            let bg = if is_light {
-                Color::rgba(15, 23, 42, 0.045 + 0.055 * theme_hov_t)
-            } else {
-                Color::rgba(255, 255, 255, 0.06 + 0.07 * theme_hov_t)
-            };
-            r.fill_rounded_rect(settings_btn, theme_r, bg);
+        } else if theme_hov_t > 0.004 {
+            let rh = Theme::row_hover();
+            r.fill_rounded_rect(settings_btn, theme_r, rh.with_alpha(rh.a * theme_hov_t));
         }
         r.draw_theme_contrast_disc(
             settings_btn.center_x(),
@@ -1650,6 +1501,204 @@ impl AppUi {
             rect: settings_btn,
             action: UiAction::SetThemeMode(next_mode),
         });
+    }
+
+    pub(in crate::app_ui) fn sidebar_footer_platform_name(be: PlaybackBackend) -> &'static str {
+        match be {
+            PlaybackBackend::AppleMusicNative => "Apple Music",
+            PlaybackBackend::AppleMusicWeb => "AM 网页",
+            PlaybackBackend::NetEase => "网易云音乐",
+            PlaybackBackend::QQMusic => "QQ 音乐",
+            PlaybackBackend::KuGou => "酷狗音乐",
+            PlaybackBackend::Local => "本地与 NAS",
+            PlaybackBackend::Bilibili => "哔哩哔哩",
+            PlaybackBackend::Spotify => "Spotify",
+            PlaybackBackend::CustomSource => "自定义音源",
+            PlaybackBackend::ExternalSmtc => "外置 SMTC",
+        }
+    }
+
+    pub(in crate::app_ui) fn sidebar_footer_user_identity(
+        &self,
+        be: PlaybackBackend,
+    ) -> (Option<String>, Option<String>) {
+        let clean = |s: &str| -> Option<String> {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
+        match be {
+            PlaybackBackend::AppleMusicNative => (
+                self.official_account.avatar_url.as_deref().and_then(clean),
+                self.official_account.display_name.as_deref().and_then(clean),
+            ),
+            PlaybackBackend::NetEase => (
+                clean(&self.netease_account.avatar_url)
+                    .or_else(|| clean(&self.settings.netease_avatar_url)),
+                clean(&self.netease_account.nickname)
+                    .or_else(|| clean(&self.settings.netease_nickname)),
+            ),
+            PlaybackBackend::QQMusic => (
+                self.qq_account
+                    .avatar_url
+                    .as_deref()
+                    .and_then(clean)
+                    .or_else(|| clean(&self.settings.qq_avatar_url)),
+                clean(&self.qq_account.nickname).or_else(|| clean(&self.settings.qq_nickname)),
+            ),
+            PlaybackBackend::KuGou => (
+                clean(&self.kugou_account.avatar_url)
+                    .or_else(|| clean(&self.settings.kugou_avatar_url)),
+                clean(&self.kugou_account.nickname)
+                    .or_else(|| clean(&self.settings.kugou_nickname)),
+            ),
+            PlaybackBackend::Bilibili => (
+                self.bili_account
+                    .avatar_url
+                    .as_deref()
+                    .and_then(clean)
+                    .or_else(|| clean(&self.settings.bili_avatar_url)),
+                clean(&self.bili_account.nickname).or_else(|| clean(&self.settings.bili_nickname)),
+            ),
+            PlaybackBackend::Spotify => {
+                let extra = spotify_api::cached_account_profile();
+                let av = self
+                    .spotify_account
+                    .as_ref()
+                    .and_then(|a| a.avatar_url.as_deref())
+                    .and_then(clean)
+                    .or_else(|| {
+                        extra
+                            .as_ref()
+                            .and_then(|e| e.avatar_url.as_deref())
+                            .and_then(clean)
+                    })
+                    .or_else(|| clean(&self.settings.spotify_avatar_url));
+                let nm = self
+                    .spotify_account
+                    .as_ref()
+                    .and_then(|a| clean(&a.display_name))
+                    .or_else(|| extra.as_ref().and_then(|e| clean(&e.display_name)))
+                    .or_else(|| clean(&self.settings.spotify_display_name));
+                (av, nm)
+            }
+            PlaybackBackend::AppleMusicWeb
+            | PlaybackBackend::Local
+            | PlaybackBackend::CustomSource
+            | PlaybackBackend::ExternalSmtc => (None, None),
+        }
+    }
+
+    pub(in crate::app_ui) fn draw_sidebar_footer_avatar(
+        &mut self,
+        r: &mut D2DRenderer,
+        av_cx: f32,
+        av_cy: f32,
+        be: PlaybackBackend,
+        avatar_url: Option<&str>,
+        has_playback_err: bool,
+    ) {
+        let av_rect = RectF::new(av_cx - 14.0, av_cy - 14.0, 28.0, 28.0);
+        let mut drew_avatar = false;
+        if let Some(u) = avatar_url.map(str::trim).filter(|s| !s.is_empty()) {
+            self.request_artwork_sized(r, u, false, 128);
+            drew_avatar = r.draw_rounded_artwork(u, false, av_rect, 14.0, 1.0);
+        }
+        if drew_avatar {
+            let rim = if Theme::is_light() {
+                Color::rgba(15, 23, 42, 0.10)
+            } else {
+                Color::rgba(255, 255, 255, 0.18)
+            };
+            r.stroke_circle(av_cx, av_cy, 13.6, rim, 0.75);
+        } else {
+            r.draw_platform_avatar_icon(av_cx, av_cy, 14.0, be);
+        }
+        if has_playback_err {
+            r.stroke_circle(av_cx, av_cy, 14.5, Theme::accent().with_alpha(0.85), 1.25);
+            let badge_cx = av_cx + 10.0;
+            let badge_cy = av_cy - 10.0;
+            r.fill_circle(badge_cx, badge_cy, 6.2, Theme::sidebar_opaque());
+            r.fill_circle(badge_cx, badge_cy, 4.6, Theme::accent());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app_ui) fn draw_sidebar_footer_labels(
+        &self,
+        r: &mut D2DRenderer,
+        foot: RectF,
+        be: PlaybackBackend,
+        user_name: Option<&str>,
+        has_playback_err: bool,
+        primary_col: Color,
+        secondary_col: Color,
+        err_col: Color,
+    ) {
+        let platform_name = Self::sidebar_footer_platform_name(be);
+        let label_x = foot.x + 44.0;
+        let label_w = (foot.right() - 12.0 - label_x).max(24.0);
+        let clip = RectF::new(label_x, foot.y, label_w, foot.h);
+        r.push_clip(clip);
+        if has_playback_err {
+            let err_sub = if self.playback_mismatch_unread_count > 1 {
+                format!("错误 ({}) · 查看", self.playback_mismatch_unread_count)
+            } else {
+                "播放错误 · 查看".to_string()
+            };
+            r.draw_text(
+                platform_name,
+                RectF::new(label_x, foot.y + 4.0, label_w, 19.0),
+                12.8,
+                600,
+                primary_col,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_text(
+                &err_sub,
+                RectF::new(label_x, foot.y + 22.0, label_w, 17.0),
+                11.0,
+                600,
+                err_col,
+                TextAlign::Left,
+                true,
+                false,
+            );
+        } else if let Some(name) = user_name.map(str::trim).filter(|s| !s.is_empty()) {
+            r.draw_text(
+                platform_name,
+                RectF::new(label_x, foot.y + 4.0, label_w, 19.0),
+                12.8,
+                600,
+                primary_col,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_text(
+                name,
+                RectF::new(label_x, foot.y + 22.0, label_w, 17.0),
+                11.0,
+                400,
+                secondary_col,
+                TextAlign::Left,
+                true,
+                false,
+            );
+        } else {
+            r.draw_text(
+                platform_name,
+                RectF::new(label_x, foot.y, label_w, foot.h),
+                13.5,
+                500,
+                primary_col,
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
+        r.pop_clip();
     }
 
     // ========================================================================

@@ -1198,6 +1198,9 @@ impl D2DRenderer {
                 target_bitmap: None,
                 theme_crossfade_bmp: None,
                 has_presented_frame: false,
+                modal_blur_cap_bmp: None,
+                modal_blur_half_bmp: None,
+                modal_blur_cap_size: (0, 0),
                 dwrite,
                 custom_font_collection,
                 system_font_fallback,
@@ -2435,6 +2438,9 @@ impl D2DRenderer {
         self.invalidate_dirty_history_full();
         self.in_lyrics_transition_sheet = false;
         self.theme_crossfade_bmp = None;
+        self.modal_blur_cap_bmp = None;
+        self.modal_blur_half_bmp = None;
+        self.modal_blur_cap_size = (0, 0);
         self.backbuffer_rotated_after_present.set(false);
         unsafe {
             self.dc.SetTarget(None);
@@ -3308,6 +3314,179 @@ impl D2DRenderer {
 
     pub fn clear_theme_crossfade_snapshot(&mut self) {
         self.theme_crossfade_bmp = None;
+    }
+
+    /// Captures the current D2D backbuffer, downscales it 0.5× onto an offscreen target,
+    /// and composites a smooth GPU Gaussian blur across `rect` (used behind the open
+    /// Settings floating overlay).
+    pub fn draw_window_backdrop_blur(&mut self, rect: RectF, sigma_dip: f32, opacity: f32) -> bool {
+        let a = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if !sigma_dip.is_finite()
+            || sigma_dip <= 0.1
+            || a <= 0.005
+            || rect.w <= 1.0
+            || rect.h <= 1.0
+            || self.width_px == 0
+            || self.height_px == 0
+            || self.blur_effect.is_none()
+        {
+            return false;
+        }
+        let Some(active_tgt) = self.target_bitmap.clone() else {
+            return false;
+        };
+        let w = self.width_px;
+        let h = self.height_px;
+        let half_w = (w / 2).max(1);
+        let half_h = (h / 2).max(1);
+        let alpha_mode = if self.premultiplied_swapchain {
+            D2D1_ALPHA_MODE_PREMULTIPLIED
+        } else {
+            D2D1_ALPHA_MODE_IGNORE
+        };
+        unsafe {
+            if self.modal_blur_cap_size != (w, h)
+                || self.modal_blur_cap_bmp.is_none()
+                || self.modal_blur_half_bmp.is_none()
+            {
+                let cap_props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: alpha_mode,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                let half_props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: alpha_mode,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                let Ok(cap_bmp) = self.dc.CreateBitmap(
+                    D2D_SIZE_U { width: w, height: h },
+                    None,
+                    0,
+                    &cap_props,
+                ) else {
+                    return false;
+                };
+                let Ok(half_bmp) = self.dc.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: half_w,
+                        height: half_h,
+                    },
+                    None,
+                    0,
+                    &half_props,
+                ) else {
+                    return false;
+                };
+                self.modal_blur_cap_bmp = Some(cap_bmp);
+                self.modal_blur_half_bmp = Some(half_bmp);
+                self.modal_blur_cap_size = (w, h);
+            }
+            let (Some(cap_bmp), Some(half_bmp), Some(blur)) = (
+                self.modal_blur_cap_bmp.clone(),
+                self.modal_blur_half_bmp.clone(),
+                self.blur_effect.clone(),
+            ) else {
+                return false;
+            };
+
+            self.flush_dc();
+            if cap_bmp.CopyFromBitmap(None, &active_tgt, None).is_err() {
+                return false;
+            }
+
+            let mut saved_xf = Matrix3x2::identity();
+            self.dc.GetTransform(&mut saved_xf);
+            self.suspend_dirty_clip();
+
+            self.dc.SetTarget(&half_bmp);
+            self.dc.SetDpi(96.0, 96.0);
+            self.dc.SetTransform(&Matrix3x2::identity());
+            let half_dst = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: half_w as f32,
+                bottom: half_h as f32,
+            };
+            self.dc.DrawBitmap(
+                &cap_bmp,
+                Some(&half_dst),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+
+            self.dc.SetTarget(&active_tgt);
+            let dpi = 96.0 * self.dpi_scale.max(1.0);
+            self.dc.SetDpi(dpi, dpi);
+            self.dc.SetTransform(&saved_xf);
+            self.resume_dirty_clip();
+
+            let sigma_half = (sigma_dip * self.dpi_scale.max(1.0) * 0.5).clamp(0.5, 24.0);
+            let opt = D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32;
+            let border_mode = D2D1_BORDER_MODE_HARD.0 as u32;
+            blur.SetInput(0, &half_bmp, true);
+            let _ = blur.SetValue(
+                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                D2D1_PROPERTY_TYPE_FLOAT,
+                &sigma_half.to_le_bytes(),
+            );
+            let _ = blur.SetValue(
+                D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
+                D2D1_PROPERTY_TYPE_UINT32,
+                &opt.to_le_bytes(),
+            );
+            let _ = blur.SetValue(
+                D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                D2D1_PROPERTY_TYPE_UINT32,
+                &border_mode.to_le_bytes(),
+            );
+
+            let pushed_fade = a < 0.995 && self.push_opacity_layer(rect, a);
+            self.push_clip(rect);
+            let lw = self.logical_width().max(1.0);
+            let lh = self.logical_height().max(1.0);
+            let scale_xf = Matrix3x2 {
+                M11: lw / (half_w as f32),
+                M12: 0.0,
+                M21: 0.0,
+                M22: lh / (half_h as f32),
+                M31: 0.0,
+                M32: 0.0,
+            };
+            self.dc.SetTransform(&scale_xf);
+            if let Ok(out_img) = blur.GetOutput() {
+                self.dc.DrawImage(
+                    &out_img,
+                    Some(&pt2(0.0, 0.0)),
+                    None,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                );
+            }
+            self.dc.SetTransform(&saved_xf);
+            self.pop_clip();
+            if pushed_fade {
+                self.pop_layer();
+            }
+            blur.SetInput(0, None::<&ID2D1Image>, true);
+            true
+        }
     }
 
     /// Reads back the finished DXGI swapchain backbuffer via a D3D11 staging texture into an

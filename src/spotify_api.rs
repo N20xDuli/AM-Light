@@ -98,6 +98,8 @@ pub struct SpotifyAccountInfo {
     pub logged_in: bool,
     pub user_id: String,
     pub display_name: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
     pub product: String,
     pub is_premium: bool,
     pub country: String,
@@ -1734,7 +1736,7 @@ pub async fn verify_account(cred: &str) -> Result<SpotifyAccountInfo, String> {
         *g = Some(SpotifyProfileExtra {
             user_id: user_id.clone(),
             display_name: display_name.clone(),
-            avatar_url,
+            avatar_url: avatar_url.clone(),
             email,
             is_premium,
             country: country.clone(),
@@ -1752,6 +1754,7 @@ pub async fn verify_account(cred: &str) -> Result<SpotifyAccountInfo, String> {
         logged_in: true,
         user_id,
         display_name,
+        avatar_url,
         product,
         is_premium,
         country,

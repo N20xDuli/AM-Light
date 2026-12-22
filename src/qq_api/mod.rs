@@ -63,6 +63,8 @@ pub struct QQAccountInfo {
     pub logged_in: bool,
     pub uin: String,
     pub nickname: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
     pub message: String,
 }
 
@@ -89,6 +91,7 @@ impl QQAccountProfile {
             logged_in: self.logged_in,
             uin: self.uin,
             nickname: self.nickname,
+            avatar_url: self.avatar_url,
             message: self.message,
         }
     }

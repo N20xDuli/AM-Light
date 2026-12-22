@@ -762,6 +762,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub netease_nickname: String,
     #[serde(default)]
+    pub netease_avatar_url: String,
+    #[serde(default)]
     pub netease_vip_label: String,
     #[serde(default)]
     pub netease_vip_level: i64,
@@ -778,6 +780,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub qq_nickname: String,
     #[serde(default)]
+    pub qq_avatar_url: String,
+    #[serde(default)]
     pub qq_quality: QQQuality,
     #[serde(default)]
     pub kugou_cookie: String,
@@ -785,6 +789,8 @@ pub struct AppSettings {
     pub kugou_uid: u64,
     #[serde(default)]
     pub kugou_nickname: String,
+    #[serde(default)]
+    pub kugou_avatar_url: String,
     #[serde(default)]
     pub kugou_quality: KuGouQuality,
     #[serde(default)]
@@ -799,6 +805,8 @@ pub struct AppSettings {
     pub bili_cookie: String,
     #[serde(default)]
     pub bili_nickname: String,
+    #[serde(default)]
+    pub bili_avatar_url: String,
     #[serde(default)]
     pub bili_uid: u64,
     #[serde(default)]
@@ -847,6 +855,8 @@ pub struct AppSettings {
     pub spotify_user_id: String,
     #[serde(default)]
     pub spotify_display_name: String,
+    #[serde(default)]
+    pub spotify_avatar_url: String,
     #[serde(default)]
     pub spotify_is_premium: bool,
     #[serde(default)]
@@ -1260,6 +1270,7 @@ impl Default for AppSettings {
             netease_cookie: String::new(),
             netease_uid: 0,
             netease_nickname: String::new(),
+            netease_avatar_url: String::new(),
             netease_vip_label: String::new(),
             netease_vip_level: 0,
             netease_is_vip: false,
@@ -1268,10 +1279,12 @@ impl Default for AppSettings {
             qq_cookie: String::new(),
             qq_uin: String::new(),
             qq_nickname: String::new(),
+            qq_avatar_url: String::new(),
             qq_quality: QQQuality::Mp3_320,
             kugou_cookie: String::new(),
             kugou_uid: 0,
             kugou_nickname: String::new(),
+            kugou_avatar_url: String::new(),
             kugou_quality: KuGouQuality::Mp3_320,
             kugou_dfid: String::new(),
             kugou_mid: String::new(),
@@ -1279,6 +1292,7 @@ impl Default for AppSettings {
             lyrics_library_dirs: Vec::new(),
             bili_cookie: String::new(),
             bili_nickname: String::new(),
+            bili_avatar_url: String::new(),
             bili_uid: 0,
             bili_quality: BilibiliQuality::High192k,
             bili_cdn_pref: BilibiliCdnPref::Auto,
@@ -1290,6 +1304,7 @@ impl Default for AppSettings {
             spotify_token: String::new(),
             spotify_user_id: String::new(),
             spotify_display_name: String::new(),
+            spotify_avatar_url: String::new(),
             spotify_is_premium: false,
             spotify_quality: SpotifyQuality::High256,
             viz_fps_cap: FpsCap::VSync,
@@ -1726,6 +1741,9 @@ impl AppSettings {
                 if primary.netease_nickname.is_empty() {
                     primary.netease_nickname = other.netease_nickname;
                 }
+                if primary.netease_avatar_url.is_empty() {
+                    primary.netease_avatar_url = other.netease_avatar_url;
+                }
                 if primary.netease_vip_label.is_empty() {
                     primary.netease_vip_label = other.netease_vip_label;
                     primary.netease_vip_level = other.netease_vip_level;
@@ -1739,6 +1757,9 @@ impl AppSettings {
                 }
                 if primary.qq_nickname.is_empty() {
                     primary.qq_nickname = other.qq_nickname;
+                }
+                if primary.qq_avatar_url.is_empty() {
+                    primary.qq_avatar_url = other.qq_avatar_url;
                 }
             }
         }

@@ -1919,7 +1919,11 @@ impl AppUi {
         } else {
             Theme::bg_primary()
         };
-        let dirty_plan = if was_settled_home_candidate && self.theme_crossfade_t <= 0.004 {
+        let dirty_plan = if was_settled_home_candidate
+            && self.theme_crossfade_t <= 0.004
+            && !self.show_settings_overlay
+            && self.settings_overlay_open_t <= 0.008
+        {
             DirtyFramePlan {
                 dirty_rects_dip: dirty_rects,
                 force_full: false,
