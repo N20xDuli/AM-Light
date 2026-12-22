@@ -20,6 +20,7 @@ pub(in crate::app_ui) enum SettingsToggleId {
     PlaybackProxy = 205,
     AppearanceLiquidGlassShadow = 206,
     AppearanceSidebarButtonsRecessed = 207,
+    AppearanceSidebarFooterShowUserProfile = 211,
     AppearanceSearchBarGlass = 208,
     AppearanceSearchBarRecessed = 209,
     AppearanceLiquidGlassButtonHover = 210,
@@ -61,6 +62,7 @@ pub(in crate::app_ui) enum SettingsToggleId {
     LyricsHiResIconGold = 422,
     LyricsQualityShowIcon = 423,
     LyricsQualityShowBorder = 424,
+    LyricsAntialiasingEnabled = 425,
 
     VisualLiveEqIcon = 501,
     VisualMotionArtwork = 502,

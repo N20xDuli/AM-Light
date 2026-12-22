@@ -262,6 +262,34 @@ impl D2DRenderer {
                         .ok()
                 });
 
+            let lyrics_aliased_text_params: Option<IDWriteRenderingParams> = dwrite
+                .cast::<IDWriteFactory2>()
+                .ok()
+                .and_then(|f2| {
+                    f2.CreateCustomRenderingParams(
+                        1.8,
+                        0.0,
+                        0.0,
+                        0.0,
+                        DWRITE_PIXEL_GEOMETRY_FLAT,
+                        DWRITE_RENDERING_MODE_ALIASED,
+                        DWRITE_GRID_FIT_MODE_ENABLED,
+                    )
+                    .ok()
+                    .and_then(|p2| p2.cast::<IDWriteRenderingParams>().ok())
+                })
+                .or_else(|| {
+                    dwrite
+                        .CreateCustomRenderingParams(
+                            1.8,
+                            0.0,
+                            0.0,
+                            DWRITE_PIXEL_GEOMETRY_FLAT,
+                            DWRITE_RENDERING_MODE_ALIASED,
+                        )
+                        .ok()
+                });
+
             // Load bundled OFL Inter Variable font in-process via DirectWrite IDWriteFactory5
             // and merge it with Windows' SystemFontSet so Inter Latin/numerals + CJK/Emoji
             // fallback work seamlessly with zero temporary disk files!
@@ -1211,7 +1239,16 @@ impl D2DRenderer {
                 bundled_inter_loaded,
                 in_memory_font_loader,
                 lyrics_text_params,
+                lyrics_aliased_text_params,
                 lyrics_subpixel_mode: false,
+                lyrics_aa_enabled: true,
+                lyrics_aa_mode: LyricsAntialiasingMode::Balanced,
+                lyrics_ssaa_bmp: None,
+                lyrics_ssaa_size: (0, 0),
+                lyrics_ssaa_active: false,
+                lyrics_ssaa_factor: 1.0,
+                platform_icon_kugou_bmp: std::cell::RefCell::new(None),
+                platform_icon_netease_bmp: std::cell::RefCell::new(None),
                 wic,
                 solid_brush,
                 round_stroke,
@@ -1534,8 +1571,8 @@ impl D2DRenderer {
 
     pub(in crate::d2d_renderer) fn resume_dirty_clip(&self) {
         // Restore dirty clip ONLY when returning to the main window backbuffer (never onto an
-        // offscreen lyrics transition sheet or when no backbuffer target is bound).
-        if self.in_lyrics_transition_sheet || self.target_bitmap.is_none() {
+        // offscreen lyrics transition/SSAA sheet or when no backbuffer target is bound).
+        if self.in_lyrics_transition_sheet || self.lyrics_ssaa_active || self.target_bitmap.is_none() {
             return;
         }
         let mut ds = self.dirty_state.borrow_mut();
@@ -2520,6 +2557,9 @@ impl D2DRenderer {
                 gpu.release_sidebar_composite_surfaces();
             }
             self.glass_disp_maps.clear();
+            self.lyrics_ssaa_bmp = None;
+            self.lyrics_ssaa_size = (0, 0);
+            self.lyrics_ssaa_active = false;
             self.release_lyrics_transition_surfaces();
             for slot in &mut self.active_glow_slots {
                 slot.bitmap = None;
@@ -4861,7 +4901,18 @@ impl D2DRenderer {
         mouse_pos: (f32, f32),
         allow_scale: bool,
     ) -> (f32, f32, f32, (f32, f32)) {
-        let key = glass_anim_key(rect);
+        self.sample_glass_anim_keyed(glass_anim_key(rect), rect, hovered, pressed, mouse_pos, allow_scale)
+    }
+
+    pub(in crate::d2d_renderer) fn sample_glass_anim_keyed(
+        &self,
+        key: u64,
+        rect: RectF,
+        hovered: bool,
+        pressed: bool,
+        mouse_pos: (f32, f32),
+        allow_scale: bool,
+    ) -> (f32, f32, f32, (f32, f32)) {
         let mut map = self.glass_anim_states.borrow_mut();
         if map.len() > 64 {
             let cur_f = self.frame_counter;

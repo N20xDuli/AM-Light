@@ -349,6 +349,7 @@ pub struct AppUi {
     pub radio_cards: Vec<MediaCardItem>,
     pub home_shelves: Vec<EditorialShelf>,
     pub browse_shelves: Vec<EditorialShelf>,
+    pub browse_category_filter: u8,
     pub radio_shelves: Vec<EditorialShelf>,
     pub home_sections: Vec<HomeSection>,
     pub browse_sections: Vec<HomeSection>,

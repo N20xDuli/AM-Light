@@ -505,8 +505,14 @@ impl D2DRenderer {
             && rect.w > 2.0
             && rect.h > 2.0
         {
-            let (_, hover_t, press_t, caustic_pt) =
-                self.sample_glass_anim(rect, hovered, pressed, mouse_pos);
+            let (_, hover_t, press_t, caustic_pt) = self.sample_glass_anim_keyed(
+                0x4C45_4E53_5441_4231u64,
+                rect,
+                hovered,
+                pressed,
+                mouse_pos,
+                false,
+            );
             let s = self.dpi_scale.max(1.0);
             let tint = if self.light_mode {
                 let base_a = (0.52 + hover_t * 0.10 + press_t * 0.06).min(0.68);
@@ -4637,7 +4643,10 @@ impl D2DRenderer {
             }
         };
 
-        let s = self.dpi_scale.max(1.0);
+        let base_s = self.dpi_scale.max(1.0);
+        let tgt_dpi = self.active_target_dpi();
+        let eff_s = tgt_dpi / 96.0;
+        let scale_ratio = eff_s / base_s;
         unsafe {
             let mut saved_xf = Matrix3x2::identity();
             self.dc.GetTransform(&mut saved_xf);
@@ -4650,20 +4659,20 @@ impl D2DRenderer {
                 M12: saved_xf.M12,
                 M21: saved_xf.M21,
                 M22: saved_xf.M22,
-                M31: saved_xf.M31 * s,
-                M32: saved_xf.M32 * s,
+                M31: saved_xf.M31 * eff_s,
+                M32: saved_xf.M32 * eff_s,
             };
             self.dc.SetDpi(96.0, 96.0);
             self.dc.SetTransform(&xf_px);
-            let dst_x = (dst_rect.x * s).floor();
-            let dst_y = (dst_rect.y * s).floor();
+            let dst_x = (dst_rect.x * eff_s).floor();
+            let dst_y = (dst_rect.y * eff_s).floor();
             let dst_rc = D2D_RECT_F {
                 left: dst_x,
                 top: dst_y,
-                right: dst_x + (params.width_px as f32),
-                bottom: dst_y + (params.height_px as f32),
+                right: dst_x + (params.width_px as f32) * scale_ratio,
+                bottom: dst_y + (params.height_px as f32) * scale_ratio,
             };
-            let interp = if is_axis_unscaled {
+            let interp = if is_axis_unscaled && (scale_ratio - 1.0).abs() < 1e-4 {
                 D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
             } else {
                 D2D1_INTERPOLATION_MODE_LINEAR
@@ -4677,8 +4686,7 @@ impl D2DRenderer {
             };
             self.dc
                 .DrawBitmap(&bmp, Some(&dst_rc), 1.0, interp, Some(&src_rc), None);
-            let main_dpi = 96.0 * s;
-            self.dc.SetDpi(main_dpi, main_dpi);
+            self.dc.SetDpi(tgt_dpi, tgt_dpi);
             self.dc.SetTransform(&saved_xf);
         }
         true

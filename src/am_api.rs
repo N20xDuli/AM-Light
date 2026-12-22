@@ -4697,6 +4697,45 @@ fn extract_web_item_descriptor(item: &Value) -> (String, String, String) {
     (String::new(), String::new(), String::new())
 }
 
+fn extract_web_artwork_crop(item: &Value, is_wide: bool, is_artist: bool) -> &'static str {
+    if is_artist {
+        return "cc";
+    }
+    let crop_style = item
+        .pointer("/artwork/cropStyle")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let src_w = item
+        .pointer("/artwork/dictionary/width")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let src_h = item
+        .pointer("/artwork/dictionary/height")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let is_ultra_wide = src_w > 0 && src_h > 0 && src_w > src_h.saturating_mul(2);
+    match crop_style.as_deref() {
+        Some("sr") => "sr",
+        Some("cc") => "cc",
+        Some("ac") => "ac",
+        Some("bf") => "bf",
+        Some("bb") => {
+            if !is_wide && is_ultra_wide {
+                "sr"
+            } else {
+                "bb"
+            }
+        }
+        _ => {
+            if is_ultra_wide {
+                "sr"
+            } else {
+                "bb"
+            }
+        }
+    }
+}
+
 fn extract_web_artwork_url_for_kind(item: &Value, is_wide: bool, kind: &str) -> String {
     let is_artist = matches!(kind, "artist" | "artists" | "library-artists");
     if is_artist {
@@ -4722,12 +4761,16 @@ fn extract_web_artwork_url_for_kind(item: &Value, is_wide: bool, kind: &str) -> 
         .or_else(|| item.pointer("/attributes/artwork/url"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let crop = extract_web_artwork_crop(item, is_wide, is_artist);
     if is_artist {
         format_artist_artwork_template(raw, 600)
     } else if is_wide {
-        fill_artwork_template(raw, 960, 540)
+        format_artwork_template_with_crop(raw, 1200, 675, crop)
     } else {
-        fill_artwork_template(raw, 600, 600)
+        format_artwork_template_with_crop(raw, 600, 600, crop)
     }
 }
 
@@ -4773,6 +4816,16 @@ pub fn parse_serialized_server_data_shelves(html: &str, storefront: &str) -> Vec
 
         for sec in sections {
             let sec_kind_hint = sec.get("itemKind").and_then(Value::as_str).unwrap_or("");
+            if matches!(
+                sec_kind_hint,
+                "headerComponentModel"
+                    | "paragraphComponentModel"
+                    | "linkComponentModel"
+                    | "groupTextListLockup"
+                    | "curatorDetailHeaderComponentModel"
+            ) {
+                continue;
+            }
             let title = sec
                 .pointer("/header/item/titleLink/title")
                 .or_else(|| sec.pointer("/header/item/title"))
@@ -4799,6 +4852,16 @@ pub fn parse_serialized_server_data_shelves(html: &str, storefront: &str) -> Vec
                 .first()
                 .and_then(|x| x.get("itemKind").and_then(Value::as_str))
                 .unwrap_or(sec_kind_hint);
+            if matches!(
+                first_ik,
+                "headerComponentModel"
+                    | "paragraphComponentModel"
+                    | "linkComponentModel"
+                    | "groupTextListLockup"
+                    | "curatorDetailHeaderComponentModel"
+            ) {
+                continue;
+            }
             let shelf_kind = match first_ik {
                 "flowcaseLockup" | "heroLockup" | "superHeroBanner" => {
                     EditorialShelfKind::NewFeatureHero
@@ -4806,6 +4869,21 @@ pub fn parse_serialized_server_data_shelves(html: &str, storefront: &str) -> Vec
                 "trackLockup" | "songLockup" => EditorialShelfKind::TrackGrid,
                 "stationLockup" | "liveRadioLockup" | "radioStationLockup" => {
                     EditorialShelfKind::RadioStationRow
+                }
+                "horizontalLockup" => {
+                    let first_kind = raw_items
+                        .first()
+                        .map(|x| extract_web_item_descriptor(x).1)
+                        .unwrap_or_default();
+                    if first_kind == "station"
+                        || title.contains("广播")
+                        || title.contains("电台")
+                        || title.contains("Radio")
+                    {
+                        EditorialShelfKind::RadioStationRow
+                    } else {
+                        EditorialShelfKind::SquareShelf
+                    }
                 }
                 _ => {
                     if title.contains("广播") || title.contains("电台") || title.contains("Radio") {
@@ -4824,8 +4902,9 @@ pub fn parse_serialized_server_data_shelves(html: &str, storefront: &str) -> Vec
             for it in raw_items.iter().take(24) {
                 let it_title = it
                     .get("title")
-                    .or_else(|| it.get("heading"))
+                    .or_else(|| it.pointer("/titleLinks/0/title"))
                     .or_else(|| it.pointer("/titleLink/title"))
+                    .or_else(|| it.get("heading"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim()
@@ -4833,6 +4912,7 @@ pub fn parse_serialized_server_data_shelves(html: &str, storefront: &str) -> Vec
                 let mut sub = it
                     .get("subtitle")
                     .or_else(|| it.get("subheading"))
+                    .or_else(|| it.get("headline"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim()
@@ -4939,22 +5019,23 @@ pub fn parse_serialized_server_data_shelves(html: &str, storefront: &str) -> Vec
     shelves
 }
 
-pub async fn fetch_apple_music_web_shelves(
+pub async fn fetch_apple_music_web_path_shelves(
     storefront: &str,
-    page: &str,
+    relative_path: &str,
 ) -> Result<Vec<EditorialShelf>, String> {
     let sf = if storefront.trim().is_empty() {
         "cn"
     } else {
         storefront.trim()
     };
-    let clean_page = match page.trim() {
-        "radio" => "radio",
-        _ => "new",
-    };
-    let url = format!("{WEB_ORIGIN}/{sf}/{clean_page}");
+    let clean = relative_path.trim().trim_start_matches('/');
+    if clean.is_empty() {
+        return Err("Apple Music 网页路径为空".to_string());
+    }
+    let url = format!("{WEB_ORIGIN}/{sf}/{clean}");
     let resp = HTTP_CLIENT
         .get(&url)
+        .timeout(std::time::Duration::from_secs(8))
         .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
         .send()
         .await
@@ -4967,7 +5048,6 @@ pub async fn fetch_apple_music_web_shelves(
         .await
         .map_err(|e| format!("读取官方网页内容失败: {e}"))?;
     let mut shelves = parse_serialized_server_data_shelves(&html, sf);
-    // Official Browse (/new) & Radio (/radio) use crisp static artwork; dynamic covers are Home & Lyrics only
     for sh in &mut shelves {
         for it in &mut sh.items {
             it.motion_video_url = None;
@@ -4978,6 +5058,203 @@ pub async fn fetch_apple_music_web_shelves(
         return Err("未能从官方网页解析出推荐栏目".to_string());
     }
     Ok(shelves)
+}
+
+pub async fn fetch_apple_music_web_shelves(
+    storefront: &str,
+    page: &str,
+) -> Result<Vec<EditorialShelf>, String> {
+    let clean_page = match page.trim() {
+        "radio" => "radio",
+        _ => "new",
+    };
+    fetch_apple_music_web_path_shelves(storefront, clean_page).await
+}
+
+fn extract_replay_year_sort_key(name: &str) -> u32 {
+    let bytes = name.as_bytes();
+    for i in 0..bytes.len().saturating_sub(3) {
+        if bytes[i..i + 4].iter().all(|b| b.is_ascii_digit()) {
+            if let Ok(yr) = std::str::from_utf8(&bytes[i..i + 4])
+                .unwrap_or("0")
+                .parse::<u32>()
+            {
+                if (2015..=2099).contains(&yr) {
+                    return yr;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn is_replay_playlist_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains("replay") || name.contains("回忆") || name.contains("年度音乐")
+}
+
+fn contains_holiday_keyword(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    text.contains("圣诞")
+        || text.contains("节日")
+        || text.contains("新年")
+        || text.contains("冬")
+        || low.contains("christmas")
+        || low.contains("holiday")
+        || low.contains("nye")
+}
+
+pub async fn fetch_apple_music_discover_shelves(
+    storefront: &str,
+    user_token: Option<&str>,
+) -> Result<Vec<EditorialShelf>, String> {
+    let sf = if storefront.trim().is_empty() {
+        "cn"
+    } else {
+        storefront.trim()
+    };
+    let sf_low = sf.to_ascii_lowercase();
+    let tok_owned = user_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let new_fut = fetch_apple_music_web_shelves(sf, "new");
+    let best_2026_fut = fetch_apple_music_web_path_shelves(sf, "multi-room/6820621614");
+    let xmas_fut = async {
+        match fetch_apple_music_web_path_shelves(sf, "curator/apple-music-christmas/1184066945")
+            .await
+        {
+            Ok(v) if !v.is_empty() => Ok(v),
+            _ => {
+                fetch_apple_music_web_path_shelves(
+                    sf,
+                    "curator/%E5%9C%A3%E8%AF%9E%E7%89%B9%E8%BE%91/1184066945",
+                )
+                .await
+            }
+        }
+    };
+    let replay_fut = async {
+        let Some(tok) = tok_owned else {
+            return None;
+        };
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_am_api(
+                "v1/me/library/playlists?limit=100&l=zh-Hans-CN".to_string(),
+                Some(tok),
+                None,
+                Some(sf_low.clone()),
+            ),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let arr = res.get("data").and_then(Value::as_array)?;
+        let mut replay_items: Vec<(u32, EditorialItem)> = Vec::new();
+        for entry in arr {
+            let Some(name) = entry.pointer("/attributes/name").and_then(Value::as_str) else {
+                continue;
+            };
+            if !is_replay_playlist_name(name) {
+                continue;
+            }
+            if let Some(mut it) = parse_amp_resource_to_editorial_item(entry, &sf_low, 600) {
+                it.motion_video_url = None;
+                it.motion_tall_video_url = None;
+                if it.badge.is_empty() {
+                    it.badge = "个人年度回顾".to_string();
+                }
+                if it.subtitle.is_empty() {
+                    it.subtitle = "Apple Music".to_string();
+                }
+                replay_items.push((extract_replay_year_sort_key(name), it));
+            }
+        }
+        if replay_items.is_empty() {
+            return None;
+        }
+        replay_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+        Some(EditorialShelf {
+            title: "年度音乐回忆 · Replay".to_string(),
+            subtitle: "你的年度收听回顾".to_string(),
+            kind: EditorialShelfKind::SquareShelf,
+            items: replay_items.into_iter().map(|(_, it)| it).collect(),
+        })
+    };
+
+    let (new_res, best_res, xmas_res, replay_opt) =
+        tokio::join!(new_fut, best_2026_fut, xmas_fut, replay_fut);
+    let mut base = new_res?;
+    let mut out: Vec<EditorialShelf> = Vec::new();
+    let mut seen_titles = std::collections::HashSet::new();
+
+    // Keep the official hero banner shelf first
+    if let Some(hero_pos) = base
+        .iter()
+        .position(|s| s.kind == EditorialShelfKind::NewFeatureHero)
+    {
+        let hero = base.remove(hero_pos);
+        seen_titles.insert(hero.title.clone());
+        out.push(hero);
+    }
+
+    // Inject personal Replay shelf right under the hero banner when available
+    if let Some(replay_shelf) = replay_opt {
+        seen_titles.insert(replay_shelf.title.clone());
+        out.push(replay_shelf);
+    }
+
+    // Merge official Best of 2026 shelves (deduped)
+    if let Ok(best_shelves) = best_res {
+        for sh in best_shelves
+            .into_iter()
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    EditorialShelfKind::SquareShelf | EditorialShelfKind::TrackGrid
+                ) && s.items.len() >= 3
+            })
+            .take(3)
+        {
+            if seen_titles.insert(sh.title.clone()) {
+                out.push(sh);
+            }
+        }
+    }
+
+    // Merge official Christmas & New Year shelves (deduped & clearly labeled)
+    if let Ok(xmas_shelves) = xmas_res {
+        let mut added = 0usize;
+        for mut sh in xmas_shelves.into_iter().filter(|s| {
+            matches!(
+                s.kind,
+                EditorialShelfKind::SquareShelf
+                    | EditorialShelfKind::TrackGrid
+                    | EditorialShelfKind::RadioStationRow
+            ) && s.items.len() >= 3
+        }) {
+            if added >= 4 {
+                break;
+            }
+            if !contains_holiday_keyword(&sh.title) {
+                sh.title = format!("圣诞特辑 · {}", sh.title);
+            }
+            if seen_titles.insert(sh.title.clone()) {
+                out.push(sh);
+                added += 1;
+            }
+        }
+    }
+
+    // Append remaining /new baseline shelves (Top 100, 2026 热门歌曲, 新歌精选, etc.)
+    for sh in base {
+        if sh.title.is_empty() || seen_titles.insert(sh.title.clone()) {
+            out.push(sh);
+        }
+    }
+    Ok(out)
 }
 
 fn parse_amp_resource_to_editorial_item(v: &Value, sf: &str, artwork_dim: u32) -> Option<EditorialItem> {
@@ -5334,7 +5611,7 @@ fn build_fallback_chart_home_shelves(cj: &Value, sf: &str) -> Vec<EditorialShelf
         let items: Vec<EditorialItem> = song_arr
             .iter()
             .take(12)
-            .filter_map(|v| parse_amp_resource_to_editorial_item(v, sf, 160))
+            .filter_map(|v| parse_amp_resource_to_editorial_item(v, sf, 300))
             .collect();
         if !items.is_empty() {
             chart_shelves.push(EditorialShelf {
@@ -7165,5 +7442,98 @@ mod tests {
         let apple_gen =
             "https://is1-ssl.mzstatic.com/image/thumb/gen/1200x1200AM.PDCXS19.jpg?c1=aaa&t=1";
         assert_eq!(artwork_canonical_stem_ref(apple_gen), apple_gen);
+    }
+
+    #[test]
+    fn parse_serialized_server_data_shelves_preserves_sr_crop_and_title_links() {
+        let html = r#"<!doctype html><html><body><script id="serialized-server-data" type="application/json">
+        {
+          "data": [{
+            "data": {
+              "sections": [
+                {
+                  "itemKind": "headerComponentModel",
+                  "items": [{"title": "Ignored Header"}]
+                },
+                {
+                  "itemKind": "linkComponentModel",
+                  "items": [{"title": "Ignored Link"}]
+                },
+                {
+                  "itemKind": "flowcaseLockup",
+                  "items": [{
+                    "itemKind": "flowcaseLockup",
+                    "heading": "2026 年度最佳",
+                    "title": "A-List 国语流行",
+                    "subtitle": "Apple Music",
+                    "contentDescriptor": {"kind": "playlist", "identifiers": {"storeAdamID": "pl.hero1"}},
+                    "artwork": {
+                      "cropStyle": "sr",
+                      "dictionary": {
+                        "width": 4320,
+                        "height": 1080,
+                        "url": "https://is1-ssl.mzstatic.com/image/thumb/Features/v4/aa/bb/cc/hero.png/{w}x{h}{c}.{f}"
+                      }
+                    }
+                  }]
+                },
+                {
+                  "itemKind": "squareLockup",
+                  "header": {"item": {"titleLink": {"title": "2026 热门歌曲"}}},
+                  "items": [{
+                    "itemKind": "squareLockup",
+                    "titleLinks": [{"title": "2026 年度最热歌曲：全球"}],
+                    "subtitleLinks": [{"title": "Apple Music"}],
+                    "contentDescriptor": {"kind": "playlist", "identifiers": {"storeAdamID": "pl.top2026"}},
+                    "artwork": {
+                      "cropStyle": "sr",
+                      "dictionary": {
+                        "width": 4320,
+                        "height": 1080,
+                        "url": "https://is1-ssl.mzstatic.com/image/thumb/Features/v4/11/22/33/top.png/{w}x{h}{c}.{f}"
+                      }
+                    }
+                  }, {
+                    "itemKind": "squareLockup",
+                    "titleLinks": [{"title": "2026 Top 100：Shazam"}],
+                    "subtitleLinks": [{"title": "Apple Music"}],
+                    "contentDescriptor": {"kind": "playlist", "identifiers": {"storeAdamID": "pl.shazam"}},
+                    "artwork": {
+                      "cropStyle": "bb",
+                      "dictionary": {
+                        "width": 4320,
+                        "height": 1080,
+                        "url": "https://is1-ssl.mzstatic.com/image/thumb/Features/v4/44/55/66/shazam.png/{w}x{h}{c}.{f}"
+                      }
+                    }
+                  }]
+                }
+              ]
+            }
+          }]
+        }
+        </script></body></html>"#;
+
+        let shelves = parse_serialized_server_data_shelves(html, "cn");
+        assert_eq!(shelves.len(), 2, "header/link non-media sections must be skipped");
+        assert_eq!(shelves[0].kind, EditorialShelfKind::NewFeatureHero);
+        assert!(
+            shelves[0].items[0].artwork_url.ends_with("/1200x675sr.jpg"),
+            "hero artwork must resolve to 1200x675sr.jpg, got {}",
+            shelves[0].items[0].artwork_url
+        );
+        assert_eq!(shelves[1].title, "2026 热门歌曲");
+        assert_eq!(shelves[1].items.len(), 2);
+        assert_eq!(shelves[1].items[0].title, "2026 年度最热歌曲：全球");
+        assert!(
+            shelves[1].items[0].artwork_url.ends_with("/600x600sr.jpg"),
+            "square artwork with cropStyle=sr must resolve to 600x600sr.jpg, got {}",
+            shelves[1].items[0].artwork_url
+        );
+        assert!(
+            shelves[1].items[1].artwork_url.ends_with("/600x600sr.jpg"),
+            "ultra-wide 4320x1080 square artwork must upgrade bb->sr, got {}",
+            shelves[1].items[1].artwork_url
+        );
     }
 }

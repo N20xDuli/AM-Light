@@ -2267,11 +2267,14 @@ impl AppUi {
             }
         });
         let sf_browse = sf.clone();
+        let utok_browse = utok.clone();
         let tx_browse = tx.clone();
         let g_browse = InFlightGuard::acquire(&self.browse_in_flight, hwnd);
         self.rt.spawn(async move {
             let _guard = g_browse;
-            if let Ok(bshelves) = am_api::fetch_apple_music_web_shelves(&sf_browse, "new").await {
+            if let Ok(bshelves) =
+                am_api::fetch_apple_music_discover_shelves(&sf_browse, utok_browse.as_deref()).await
+            {
                 let _ = tx_browse.send(AsyncMsg::BrowseShelvesLoaded(bshelves));
                 Self::post_ui_wake(hwnd);
             }

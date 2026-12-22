@@ -278,6 +278,7 @@ impl AppUi {
             radio_cards: Vec::new(),
             home_shelves: Vec::new(),
             browse_shelves: Vec::new(),
+            browse_category_filter: 0,
             radio_shelves: Vec::new(),
             home_sections: Vec::new(),
             browse_sections: Vec::new(),
@@ -3263,6 +3264,7 @@ impl AppUi {
             }
             PageRoute::Browse => {
                 sp_guest_cta.hash(&mut ch);
+                self.browse_category_filter.hash(&mut ch);
                 self.expanded_shelves_rev.hash(&mut ch);
                 if !self.browse_sections.is_empty() {
                     self.browse_shelves_rev.hash(&mut ch);

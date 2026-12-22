@@ -1526,9 +1526,198 @@ impl D2DRenderer {
         }
     }
 
+    pub fn set_lyrics_antialiasing(&mut self, enabled: bool, mode: LyricsAntialiasingMode) {
+        if (self.lyrics_aa_enabled, self.lyrics_aa_mode) == (enabled, mode) {
+            return;
+        }
+        self.lyrics_aa_enabled = enabled;
+        self.lyrics_aa_mode = mode;
+        self.clear_lyrics_line_cache();
+        if !enabled || mode != LyricsAntialiasingMode::High {
+            self.lyrics_ssaa_bmp = None;
+            self.lyrics_ssaa_size = (0, 0);
+            self.lyrics_ssaa_active = false;
+        }
+    }
+
+    #[inline]
+    pub fn lyrics_antialiasing_state(&self) -> (bool, LyricsAntialiasingMode) {
+        (self.lyrics_aa_enabled, self.lyrics_aa_mode)
+    }
+
+    #[inline]
+    pub fn has_lyrics_ssaa_surface(&self) -> bool {
+        self.lyrics_ssaa_bmp.is_some()
+    }
+
+    #[inline]
+    pub fn wants_lyrics_ssaa(&self) -> bool {
+        self.lyrics_aa_enabled
+            && self.lyrics_aa_mode == LyricsAntialiasingMode::High
+            && !self.in_lyrics_transition_sheet
+    }
+
+    #[inline]
+    pub(in crate::d2d_renderer) fn active_target_dpi(&self) -> f32 {
+        let base = 96.0 * self.dpi_scale.max(1.0);
+        if self.lyrics_ssaa_active {
+            base * self.lyrics_ssaa_factor.max(1.0)
+        } else {
+            base
+        }
+    }
+
+    pub fn apply_lyrics_dc_aa_state(&self) {
+        unsafe {
+            if !self.lyrics_aa_enabled {
+                self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                self.dc
+                    .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_ALIASED);
+                self.dc
+                    .SetTextRenderingParams(self.lyrics_aliased_text_params.as_ref());
+            } else if self.lyrics_aa_mode == LyricsAntialiasingMode::Low {
+                self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                self.dc
+                    .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                self.dc
+                    .SetTextRenderingParams(None::<&IDWriteRenderingParams>);
+            } else {
+                self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                self.dc
+                    .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                self.dc
+                    .SetTextRenderingParams(self.lyrics_text_params.as_ref());
+            }
+        }
+    }
+
+    pub fn restore_default_dc_aa_state(&self) {
+        unsafe {
+            self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.dc
+                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            self.dc
+                .SetTextRenderingParams(None::<&IDWriteRenderingParams>);
+        }
+    }
+
+    pub fn begin_lyrics_foreground_ssaa(&mut self) -> bool {
+        if !self.wants_lyrics_ssaa() || self.target_bitmap.is_none() || self.lyrics_ssaa_active {
+            return false;
+        }
+        let max_f = (3840.0 / self.width_px.max(1) as f32)
+            .min(2160.0 / self.height_px.max(1) as f32);
+        let base_f = if self.width_px <= 1920 && self.height_px <= 1080 {
+            2.0f32
+        } else {
+            1.5f32
+        };
+        let eff_factor = base_f.min(max_f).max(1.0);
+        if eff_factor < 1.15 {
+            return false;
+        }
+        let ss_w = ((self.width_px as f32 * eff_factor).ceil() as u32).clamp(64, 3840);
+        let ss_h = ((self.height_px as f32 * eff_factor).ceil() as u32).clamp(64, 2160);
+        if self.lyrics_ssaa_bmp.is_none() || self.lyrics_ssaa_size != (ss_w, ss_h) {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let Ok(bmp) = (unsafe {
+                self.dc.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: ss_w,
+                        height: ss_h,
+                    },
+                    None,
+                    0,
+                    &props,
+                )
+            }) else {
+                return false;
+            };
+            self.lyrics_ssaa_bmp = Some(bmp);
+            self.lyrics_ssaa_size = (ss_w, ss_h);
+            self.gpu_staging_dirty = true;
+        }
+        let Some(ref ssaa_bmp) = self.lyrics_ssaa_bmp else {
+            return false;
+        };
+        self.suspend_dirty_clip();
+        self.lyrics_ssaa_active = true;
+        self.lyrics_ssaa_factor = eff_factor;
+        let ss_dpi = 96.0 * self.dpi_scale.max(1.0) * eff_factor;
+        unsafe {
+            self.dc.SetTarget(ssaa_bmp);
+            self.dc.SetDpi(ss_dpi, ss_dpi);
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+        }
+        self.apply_lyrics_dc_aa_state();
+        true
+    }
+
+    pub fn end_lyrics_foreground_ssaa(&mut self, _win_rect: RectF) {
+        if !self.lyrics_ssaa_active {
+            return;
+        }
+        let eff_factor = self.lyrics_ssaa_factor;
+        self.lyrics_ssaa_active = false;
+        let Some(main_tgt) = self.target_bitmap.clone() else {
+            return;
+        };
+        let main_dpi = 96.0 * self.dpi_scale.max(1.0);
+        unsafe {
+            self.dc.SetTarget(&main_tgt);
+            self.dc.SetDpi(main_dpi, main_dpi);
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.resume_dirty_clip();
+            if let Some(ref ssaa_bmp) = self.lyrics_ssaa_bmp {
+                let s = self.dpi_scale.max(1.0);
+                let src_rc = D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: (self.width_px as f32 * eff_factor).min(self.lyrics_ssaa_size.0 as f32),
+                    bottom: (self.height_px as f32 * eff_factor).min(self.lyrics_ssaa_size.1 as f32),
+                };
+                let dst_rc = D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: self.width_px as f32 / s,
+                    bottom: self.height_px as f32 / s,
+                };
+                self.dc.DrawBitmap(
+                    ssaa_bmp,
+                    Some(&dst_rc),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                    Some(&src_rc),
+                    None,
+                );
+            }
+        }
+        self.apply_lyrics_dc_aa_state();
+    }
+
     pub fn set_lyrics_subpixel_text_mode(&mut self, enabled: bool) {
         self.lyrics_subpixel_mode = enabled;
+        if !self.lyrics_aa_enabled || self.lyrics_aa_mode == LyricsAntialiasingMode::Low {
+            self.apply_lyrics_dc_aa_state();
+            return;
+        }
         unsafe {
+            self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             self.dc
                 .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             if enabled {
@@ -2420,16 +2609,21 @@ impl D2DRenderer {
     /// - Compact windows (`<= 1400 px`) use `0.75x` when power-save downsample is enabled, else `1.0x`.
     #[inline]
     pub fn effective_lyrics_blur_scale(&self) -> f32 {
-        if self.lyrics_blur_downsample {
-            if self.width_px > 1400 {
-                0.67
-            } else {
-                0.75
+        if !self.lyrics_aa_enabled {
+            return 1.0;
+        }
+        match self.lyrics_aa_mode {
+            LyricsAntialiasingMode::Low => {
+                if self.lyrics_blur_downsample {
+                    if self.width_px > 1400 { 0.67 } else { 0.75 }
+                } else if !self.lyrics_blur_downsample_explicit_off && self.width_px > 1400 {
+                    0.67
+                } else {
+                    1.0
+                }
             }
-        } else if !self.lyrics_blur_downsample_explicit_off && self.width_px > 1400 {
-            0.67
-        } else {
-            1.0
+            LyricsAntialiasingMode::Balanced => (self.dpi_scale.max(1.0) * 1.25).clamp(1.25, 2.0),
+            LyricsAntialiasingMode::High => (self.dpi_scale.max(1.0) * 1.75).clamp(1.5, 2.5),
         }
     }
 
@@ -2461,8 +2655,13 @@ impl D2DRenderer {
         let pad_dip = 24.0f32;
         let dip_w = (vocal_max_w + pad_dip * 2.0).clamp(64.0, 2400.0);
         let dip_h = (total_h + pad_dip * 2.0).clamp(32.0, 820.0);
-        let px_w = ((dip_w * scale).ceil() as u32).clamp(32, 2400);
-        let px_h = ((dip_h * scale).ceil() as u32).clamp(24, 880);
+        let max_px_w = if self.lyrics_aa_enabled && self.lyrics_aa_mode == LyricsAntialiasingMode::High {
+            2800
+        } else {
+            2400
+        };
+        let px_w = ((dip_w * scale).ceil() as u32).clamp(32, max_px_w);
+        let px_h = ((dip_h * scale).ceil() as u32).clamp(24, 960);
 
         unsafe {
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -2498,12 +2697,7 @@ impl D2DRenderer {
             self.suspend_dirty_clip();
             self.dc.SetTarget(&bmp);
             self.dc.SetDpi(96.0, 96.0);
-            self.dc
-                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            if self.lyrics_subpixel_mode {
-                self.dc
-                    .SetTextRenderingParams(self.lyrics_text_params.as_ref());
-            }
+            self.apply_lyrics_dc_aa_state();
             self.dc.SetTransform(&scale_xf);
             self.dc.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
@@ -2556,14 +2750,11 @@ impl D2DRenderer {
             }
 
             if let Some(main_tgt) = self.active_draw_target() {
-                let main_dpi = 96.0 * self.dpi_scale;
+                let main_dpi = self.active_target_dpi();
                 self.dc.SetTarget(main_tgt);
                 self.dc.SetDpi(main_dpi, main_dpi);
             }
-            if self.lyrics_subpixel_mode {
-                self.dc
-                    .SetTextRenderingParams(self.lyrics_text_params.as_ref());
-            }
+            self.apply_lyrics_dc_aa_state();
             self.dc.SetTransform(&Matrix3x2::identity());
             self.resume_dirty_clip();
 
@@ -2723,7 +2914,7 @@ impl D2DRenderer {
 
             if let Some(main_tgt) = self.active_draw_target() {
                 self.dc.SetTarget(main_tgt);
-                let dpi = 96.0 * self.dpi_scale;
+                let dpi = self.active_target_dpi();
                 self.dc.SetDpi(dpi, dpi);
             }
             self.dc.SetTransform(&Matrix3x2::identity());
@@ -2766,11 +2957,18 @@ impl D2DRenderer {
             } else {
                 &entry.bitmap
             };
+            let interp = if !self.lyrics_aa_enabled {
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+            } else if self.lyrics_aa_mode == LyricsAntialiasingMode::Low {
+                D2D1_INTERPOLATION_MODE_LINEAR
+            } else {
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+            };
             self.dc.DrawBitmap(
                 bmp_ref,
                 Some(&to_d2d_rect(dst)),
                 a,
-                D2D1_INTERPOLATION_MODE_LINEAR,
+                interp,
                 None,
                 None,
             );
@@ -2864,12 +3062,7 @@ impl D2DRenderer {
             let bmp_ref = self.active_glow_slots[slot].bitmap.as_ref()?;
             self.dc.SetTarget(bmp_ref);
             self.dc.SetDpi(96.0, 96.0);
-            self.dc
-                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            if self.lyrics_subpixel_mode {
-                self.dc
-                    .SetTextRenderingParams(self.lyrics_text_params.as_ref());
-            }
+            self.apply_lyrics_dc_aa_state();
             self.reset_transform();
             self.dc.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
@@ -2892,19 +3085,13 @@ impl D2DRenderer {
         unsafe {
             let restored = if let Some(main_tgt) = self.active_draw_target() {
                 self.dc.SetTarget(main_tgt);
-                let dpi = 96.0 * self.dpi_scale;
+                let dpi = self.active_target_dpi();
                 self.dc.SetDpi(dpi, dpi);
                 true
             } else {
                 false
             };
-            if self.lyrics_subpixel_mode {
-                self.dc
-                    .SetTextRenderingParams(self.lyrics_text_params.as_ref());
-            } else {
-                self.dc
-                    .SetTextRenderingParams(None::<&IDWriteRenderingParams>);
-            }
+            self.apply_lyrics_dc_aa_state();
             self.dc.SetTransform(&Matrix3x2::identity());
             if restored {
                 self.resume_dirty_clip();
@@ -3186,7 +3373,11 @@ impl D2DRenderer {
 
     #[inline]
     pub(in crate::d2d_renderer) fn active_draw_target(&self) -> Option<&ID2D1Bitmap1> {
-        if self.in_lyrics_transition_sheet {
+        if self.lyrics_ssaa_active {
+            self.lyrics_ssaa_bmp
+                .as_ref()
+                .or(self.target_bitmap.as_ref())
+        } else if self.in_lyrics_transition_sheet {
             self.lyrics_trans_fg_bmp
                 .as_ref()
                 .or(self.target_bitmap.as_ref())
@@ -3197,6 +3388,9 @@ impl D2DRenderer {
 
     pub fn release_lyrics_transition_surfaces(&mut self) {
         self.in_lyrics_transition_sheet = false;
+        self.lyrics_ssaa_active = false;
+        self.lyrics_ssaa_bmp = None;
+        self.lyrics_ssaa_size = (0, 0);
         unsafe {
             // CRITICAL: unbind effect graph inputs BEFORE dropping transition bitmaps so D2D COM
             // effects do not permanently pin full-screen VRAM surfaces!

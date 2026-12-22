@@ -1863,6 +1863,10 @@ pub enum UiAction {
     ToggleLiquidGlassButtonHover,
 
     ToggleSidebarButtonsRecessed,
+    ToggleSidebarFooterShowUserProfile,
+    ToggleLyricsAntialiasing,
+    SetLyricsAntialiasingMode(d2d_renderer::LyricsAntialiasingMode),
+    SetBrowseCategoryFilter(u8),
     ToggleSearchBarGlass,
     ToggleSearchBarRecessed,
     RefreshCacheStats,

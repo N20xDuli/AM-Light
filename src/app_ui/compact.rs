@@ -810,10 +810,12 @@ impl AppUi {
         };
         let expand_x = 9.0 * lift;
         let expand_y = 7.0 * lift;
+        let raw_lens_w = (raw_lens.w + expand_x * 2.0).min((win.w - 4.0).max(24.0));
+        let lens_x = (raw_lens.x - expand_x).clamp(2.0, (win.w - 2.0 - raw_lens_w).max(2.0));
         let lens_rect = RectF::new(
-            raw_lens.x - expand_x,
+            lens_x,
             raw_lens.y + lens_dy - expand_y,
-            raw_lens.w + expand_x * 2.0,
+            raw_lens_w,
             raw_lens.h + expand_y * 2.0,
         );
         r.draw_liquid_glass_tab_lens(

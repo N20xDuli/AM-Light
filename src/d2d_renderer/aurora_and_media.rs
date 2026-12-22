@@ -1,5 +1,8 @@
 use super::*;
 
+const KUGOU_LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/kugou_logo.png");
+const NETEASE_LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/netease_logo.png");
+
 /// Cache key for the 30 Hz composited (upscaled + dithered) aurora output bitmap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::d2d_renderer) struct AuroraCacheKey {
@@ -3771,7 +3774,100 @@ impl D2DRenderer {
         self.pop_clip();
     }
 
-    /// Draws a circular brand vector emblem for any `PlaybackBackend` when a user avatar
+    fn ensure_embedded_platform_icon_bmp(
+        &self,
+        slot: &std::cell::RefCell<Option<ID2D1Bitmap1>>,
+        png_bytes: &[u8],
+    ) -> Option<ID2D1Bitmap1> {
+        if let Some(existing) = slot.borrow().as_ref() {
+            return Some(existing.clone());
+        }
+        let mut decoded = Self::decode_artwork_pixels_cpu(png_bytes, 160)?;
+        for px in decoded.pixels.chunks_exact_mut(4) {
+            let a = px[3] as u32;
+            if a < 255 {
+                px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+                px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+                px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+            }
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let bmp = unsafe {
+            self.dc
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: decoded.width,
+                        height: decoded.height,
+                    },
+                    Some(decoded.pixels.as_ptr() as *const c_void),
+                    decoded.width * 4,
+                    &props,
+                )
+                .ok()?
+        };
+        *slot.borrow_mut() = Some(bmp.clone());
+        Some(bmp)
+    }
+
+    fn draw_embedded_platform_icon_badge(
+        &self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        bmp: &ID2D1Bitmap1,
+        inset_frac: f32,
+    ) {
+        self.fill_circle(cx, cy, r, Color::rgb(255, 255, 255));
+        let rim = if self.light_mode {
+            Color::rgba(15, 23, 42, 0.12)
+        } else {
+            Color::rgba(255, 255, 255, 0.22)
+        };
+        self.stroke_circle(cx, cy, r - 0.4, rim, 0.75);
+        let pad = r * inset_frac;
+        let dest = RectF::new(cx - r + pad, cy - r + pad, (r - pad) * 2.0, (r - pad) * 2.0);
+        let clipped = self.push_rounded_clip(RectF::new(cx - r, cy - r, r * 2.0, r * 2.0), r);
+        unsafe {
+            self.dc.DrawBitmap(
+                bmp,
+                Some(&to_d2d_rect(dest)),
+                1.0,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            );
+        }
+        if clipped {
+            self.pop_layer();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn has_embedded_platform_icon_bmp(
+        &self,
+        backend: crate::backends::PlaybackBackend,
+    ) -> bool {
+        match backend {
+            crate::backends::PlaybackBackend::KuGou => {
+                self.platform_icon_kugou_bmp.borrow().is_some()
+            }
+            crate::backends::PlaybackBackend::NetEase => {
+                self.platform_icon_netease_bmp.borrow().is_some()
+            }
+            _ => false,
+        }
+    }
+
+/// Draws a circular brand vector emblem for any `PlaybackBackend` when a user avatar
     /// cannot be fetched (zero single-letter text fallbacks).
     pub fn draw_platform_avatar_icon(
         &self,
@@ -3782,6 +3878,27 @@ impl D2DRenderer {
     ) {
         use crate::backends::PlaybackBackend;
         let r = radius.max(6.0);
+        match backend {
+            PlaybackBackend::KuGou => {
+                if let Some(bmp) = self.ensure_embedded_platform_icon_bmp(
+                    &self.platform_icon_kugou_bmp,
+                    KUGOU_LOGO_PNG,
+                ) {
+                    self.draw_embedded_platform_icon_badge(cx, cy, r, &bmp, 0.08);
+                    return;
+                }
+            }
+            PlaybackBackend::NetEase => {
+                if let Some(bmp) = self.ensure_embedded_platform_icon_bmp(
+                    &self.platform_icon_netease_bmp,
+                    NETEASE_LOGO_PNG,
+                ) {
+                    self.draw_embedded_platform_icon_badge(cx, cy, r, &bmp, 0.12);
+                    return;
+                }
+            }
+            _ => {}
+        }
         let bg = match backend {
             PlaybackBackend::AppleMusicNative => Color::rgb(250, 45, 72),
             PlaybackBackend::AppleMusicWeb => Color::rgb(228, 52, 82),

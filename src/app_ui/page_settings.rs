@@ -3667,7 +3667,7 @@ impl AppUi {
 
         // Card 4C: 侧栏与搜索栏样式
         {
-            let card3_h = 54.0 * 3.0;
+            let card3_h = 54.0 * 4.0;
             let sec3_h = 27.0 + card3_h + 14.0;
             if y + sec3_h >= -60.0 && y <= view_h + 60.0 {
                 let cy = Self::draw_ipad_section_header(r, cx, y, cw, "侧栏与搜索栏样式");
@@ -3707,6 +3707,18 @@ impl AppUi {
                     "开启为凹陷挖空样式，关闭为常规凸起或平面样式",
                     self.settings.search_bar_recessed,
                     UiAction::ToggleSearchBarRecessed,
+                );
+                py += 54.0;
+                Self::draw_ipad_divider(r, cx, cw, py);
+
+                self.draw_ipad_toggle_row(
+                    r,
+                    RectF::new(cx, py, cw, 54.0),
+                    SettingsToggleId::AppearanceSidebarFooterShowUserProfile,
+                    "左下侧栏显示个人头像与信息",
+                    "开启时显示平台名称、用户头像与个人昵称；关闭时仅显示平台 Logo 与平台名称",
+                    self.settings.sidebar_footer_show_user_profile,
+                    UiAction::ToggleSidebarFooterShowUserProfile,
                 );
                 py += 54.0;
                 debug_assert!((py - (cy + card3_h)).abs() < 0.01);
@@ -6595,7 +6607,18 @@ impl AppUi {
 
         // Card 6E: 歌词排版、强调与动效
         {
-            let card5_h = 48.0 * 4.0 + 56.0 + 48.0 * 2.0 + typo_expanded_h + motion_expanded_h;
+            let aa_expanded_h = if self.settings.lyrics_antialiasing_enabled {
+                52.0
+            } else {
+                0.0
+            };
+            let card5_h = 48.0 * 4.0
+                + 56.0
+                + 48.0 * 2.0
+                + 54.0
+                + aa_expanded_h
+                + typo_expanded_h
+                + motion_expanded_h;
             let foot_h = 44.0f32;
             let sec5_h = 27.0 + card5_h + 6.0 + foot_h + 14.0;
             if y + sec5_h >= -60.0 && y <= view_h + 60.0 {
@@ -7329,6 +7352,64 @@ impl AppUi {
                             ),
                         ],
                         11.8,
+                        false,
+                    );
+                    ry += 52.0;
+                }
+                Self::draw_ipad_divider(r, cx, cw, ry);
+                self.draw_ipad_toggle_row(
+                    r,
+                    RectF::new(cx, ry, cw, 54.0),
+                    SettingsToggleId::LyricsAntialiasingEnabled,
+                    "歌词页抗锯齿",
+                    "关闭可完全停用歌词页几何与文本抗锯齿；开启后可按性能档位调节",
+                    self.settings.lyrics_antialiasing_enabled,
+                    UiAction::ToggleLyricsAntialiasing,
+                );
+                ry += 54.0;
+                if self.settings.lyrics_antialiasing_enabled {
+                    Self::draw_ipad_divider(r, cx, cw, ry);
+                    r.draw_text(
+                        "抗锯齿性能档位",
+                        RectF::new(cx + 18.0, ry, 180.0, 52.0),
+                        14.2,
+                        400,
+                        Theme::text_primary(),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let aa_w = (cw - 216.0).min(360.0).max(220.0);
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + cw - 18.0 - aa_w, ry + 10.0, aa_w, 32.0),
+                        [
+                            (
+                                "低性能 (轻量)",
+                                self.settings.lyrics_antialiasing_mode
+                                    == d2d_renderer::LyricsAntialiasingMode::Low,
+                                UiAction::SetLyricsAntialiasingMode(
+                                    d2d_renderer::LyricsAntialiasingMode::Low,
+                                ),
+                            ),
+                            (
+                                "均衡 (TAA)",
+                                self.settings.lyrics_antialiasing_mode
+                                    == d2d_renderer::LyricsAntialiasingMode::Balanced,
+                                UiAction::SetLyricsAntialiasingMode(
+                                    d2d_renderer::LyricsAntialiasingMode::Balanced,
+                                ),
+                            ),
+                            (
+                                "高性能 (MSAA)",
+                                self.settings.lyrics_antialiasing_mode
+                                    == d2d_renderer::LyricsAntialiasingMode::High,
+                                UiAction::SetLyricsAntialiasingMode(
+                                    d2d_renderer::LyricsAntialiasingMode::High,
+                                ),
+                            ),
+                        ],
+                        11.5,
                         false,
                     );
                     ry += 52.0;

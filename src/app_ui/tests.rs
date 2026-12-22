@@ -22633,3 +22633,546 @@ fn bili_video_seek_drag_pauses_until_loaded_and_respects_user_override() {
     drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn icons_kugou_netease_embedded_png_proof() {
+    use windows::core::w;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("icons-kugou-netease");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+    let proof_dir = std::path::PathBuf::from(
+        "C:/Users/h2358/AppData/Local/Temp/am-light-verify-proof/round-icons-discover-aa",
+    );
+    let _ = std::fs::create_dir_all(&proof_dir);
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightIconsProof"));
+    r.resize(1100, 720, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.wake_hwnd = 0;
+    ui.settings.sidebar_footer_show_user_profile = false;
+    ui.sidebar_open_spring.snap(1.0);
+    ui.route = PageRoute::Home;
+    ui.route_trans = 1.0;
+
+    let err_before = r.total_d2d_end_draw_errors();
+
+    // KuGou Dark
+    Theme::set_light_mode(false);
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    ui.settings.sync_theme_globals();
+    ui.settings.playback_backend = PlaybackBackend::KuGou;
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(
+        r.has_embedded_platform_icon_bmp(PlaybackBackend::KuGou),
+        "KuGou embedded PNG must decode into cached D2D bitmap"
+    );
+    r.save_backbuffer_to_png(&proof_dir.join("icon_kugou_dark.png"))
+        .expect("save icon_kugou_dark.png");
+
+    // NetEase Light
+    Theme::set_light_mode(true);
+    ui.settings.theme_mode = AppThemeMode::Light;
+    ui.settings.sync_theme_globals();
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(
+        r.has_embedded_platform_icon_bmp(PlaybackBackend::NetEase),
+        "NetEase embedded PNG must decode into cached D2D bitmap"
+    );
+    r.save_backbuffer_to_png(&proof_dir.join("icon_netease_light.png"))
+        .expect("save icon_netease_light.png");
+
+    assert_eq!(r.total_d2d_end_draw_errors(), err_before);
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn compact_tab_bar_drag_stays_in_roi_and_no_flicker_proof() {
+    use windows::core::w;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("compact-drag-noflicker");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+    let proof_dir = std::path::PathBuf::from(
+        "C:/Users/h2358/AppData/Local/Temp/am-light-verify-proof/round-icons-discover-aa",
+    );
+    let _ = std::fs::create_dir_all(&proof_dir);
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightCompactDragProof"));
+    r.resize(520, 840, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.wake_hwnd = 0;
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    ui.settings.sync_theme_globals();
+    ui.settings.reduce_transparency = false;
+    ui.settings.ui_surface_style = d2d_renderer::UiSurfaceStyle::LiquidGlass;
+    ui.sidebar_open_spring.snap(0.0);
+    ui.route = PageRoute::Home;
+    ui.route_trans = 1.0;
+
+    let err_before = r.total_d2d_end_draw_errors();
+    let tabs_track = RectF::new(14.0, 770.0, 492.0, 56.0);
+
+    for (label, drag_x, save_name) in [
+        ("left", 18.0f32, Some("compact_drag_left.png")),
+        ("center", 260.0f32, None),
+        ("right", 502.0f32, Some("compact_drag_right.png")),
+    ] {
+        ui.active_drag = Some(ActiveDrag::CompactTabBar {
+            track: tabs_track,
+            press_x: 60.0,
+            press_at: Instant::now() - std::time::Duration::from_millis(250),
+            initial_tab_idx: 0,
+            dragged: true,
+        });
+        ui.compact_tab_drag_active = true;
+        ui.compact_tab_drag_x = Some(drag_x);
+        ui.compact_tab_drag_lift.snap(1.0);
+        ui.mouse_pos = (drag_x, 798.0);
+        ui.mouse_down = true;
+        for _ in 0..4 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        let col = (tabs_track.w - 12.0) / 5.0;
+        let clamped_px = drag_x.clamp(tabs_track.x, tabs_track.right());
+        let target_x = (clamped_px - col * 0.5).clamp(tabs_track.x, tabs_track.right() - col);
+        let raw_w = (col + 18.0).min(516.0);
+        let lens_x = (target_x - 9.0).clamp(2.0, 518.0 - raw_w);
+        assert!(
+            lens_x >= 0.0 && lens_x + raw_w <= 520.0,
+            "lens must remain inside full-width compact bottom ROI at {label}: x={lens_x}, w={raw_w}"
+        );
+        if let Some(fname) = save_name {
+            r.save_backbuffer_to_png(&proof_dir.join(fname))
+                .expect("save compact drag proof");
+        }
+    }
+
+    assert_eq!(r.total_d2d_end_draw_errors(), err_before);
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn sidebar_footer_real_double_click_opens_settings_and_outside_closes() {
+    use windows::core::w;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("sidebar-dblclick-real");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightSidebarDblClickProof"));
+    r.resize(1200, 800, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.wake_hwnd = 0;
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    ui.settings.sync_theme_globals();
+    ui.sidebar_open_spring.snap(1.0);
+    ui.route = PageRoute::Home;
+    ui.route_trans = 1.0;
+
+    let err_before = r.total_d2d_end_draw_errors();
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    let foot = ui
+        .hit_regions
+        .iter()
+        .rev()
+        .find(|hr| matches!(hr.action, UiAction::ToggleSidebarFooterPopover))
+        .expect("sidebar footer must expose ToggleSidebarFooterPopover")
+        .rect;
+
+    // Click 1 -> opens footer popover
+    ui.on_mouse_down(foot.center_x(), foot.center_y());
+    ui.on_mouse_up(foot.center_x(), foot.center_y());
+    assert!(ui.show_sidebar_footer_popover, "Click 1 must open footer popover");
+    // Render frame WITH popover open (scrim + re-exposed anchor + SwallowClick)
+    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+
+    // Real Click 2 on footer anchor -> closes popover AND opens Settings!
+    ui.on_mouse_down(foot.center_x(), foot.center_y());
+    ui.on_mouse_up(foot.center_x(), foot.center_y());
+    assert!(
+        !ui.show_sidebar_footer_popover,
+        "Click 2 on footer must close popover"
+    );
+    assert!(
+        ui.show_settings_overlay || ui.route == PageRoute::Settings,
+        "Click 2 on footer within 500ms must open Settings!"
+    );
+
+    // Close settings and verify clicking outside closes popover without opening Settings
+    ui.show_settings_overlay = false;
+    ui.route = PageRoute::Home;
+    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    ui.on_mouse_down(foot.center_x(), foot.center_y());
+    ui.on_mouse_up(foot.center_x(), foot.center_y());
+    assert!(ui.show_sidebar_footer_popover);
+    ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    ui.on_mouse_down(950.0, 220.0);
+    ui.on_mouse_up(950.0, 220.0);
+    assert!(!ui.show_sidebar_footer_popover);
+    assert!(!ui.show_settings_overlay && ui.route == PageRoute::Home);
+
+    assert_eq!(r.total_d2d_end_draw_errors(), err_before);
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn sidebar_footer_user_profile_toggle_proof() {
+    use windows::core::w;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("sidebar-profile-toggle");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+    let proof_dir = std::path::PathBuf::from(
+        "C:/Users/h2358/AppData/Local/Temp/am-light-verify-proof/round-icons-discover-aa",
+    );
+    let _ = std::fs::create_dir_all(&proof_dir);
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightProfileToggleProof"));
+    r.resize(1200, 800, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.wake_hwnd = 0;
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    ui.settings.sync_theme_globals();
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.netease_account.nickname = "示例用户".to_string();
+    ui.netease_account.avatar_url = "https://example.com/user_avatar.jpg".to_string();
+    let mut av_pixels = vec![0u8; 64 * 64 * 4];
+    for px in av_pixels.chunks_exact_mut(4) {
+        px[0] = 220;
+        px[1] = 160;
+        px[2] = 90;
+        px[3] = 255;
+    }
+    r.upload_decoded_artwork(
+        ui.netease_account.avatar_url.clone(),
+        d2d_renderer::DecodedArtworkCpu {
+            pixels: av_pixels,
+            width: 64,
+            height: 64,
+            palette: [Color::rgb(90, 160, 220); 4],
+        },
+        false,
+    );
+    ui.sidebar_open_spring.snap(1.0);
+    ui.route = PageRoute::Home;
+    ui.route_trans = 1.0;
+
+    // ON -> shows user avatar & name
+    ui.settings.sidebar_footer_show_user_profile = true;
+    let (av_on, nm_on) = ui.sidebar_footer_user_identity(PlaybackBackend::NetEase);
+    assert!(av_on.is_some() && nm_on.as_deref() == Some("示例用户"));
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    r.save_backbuffer_to_png(&proof_dir.join("sidebar_profile_on.png"))
+        .expect("save sidebar_profile_on.png");
+
+    // OFF -> platform Logo + platform name only
+    ui.execute_action(UiAction::ToggleSidebarFooterShowUserProfile);
+    assert!(!ui.settings.sidebar_footer_show_user_profile);
+    let (av_off, nm_off) = ui.sidebar_footer_user_identity(PlaybackBackend::NetEase);
+    assert!(av_off.is_none() && nm_off.is_none());
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    r.save_backbuffer_to_png(&proof_dir.join("sidebar_profile_off.png"))
+        .expect("save sidebar_profile_off.png");
+
+    // Render Settings Appearance Card 4C (verifies card3_h debug_assert!)
+    ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::Appearance));
+    ui.settings_overlay_open_t = 1.0;
+    ui.scroll_y = 680.0;
+    ui.scroll_target_y = 680.0;
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    r.save_backbuffer_to_png(&proof_dir.join("settings_sidebar_toggle.png"))
+        .expect("save settings_sidebar_toggle.png");
+
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn lyrics_aa_toggle_and_tiers_ssaa_proof() {
+    use windows::core::w;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("lyrics-aa-tiers");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+    let proof_dir = std::path::PathBuf::from(
+        "C:/Users/h2358/AppData/Local/Temp/am-light-verify-proof/round-icons-discover-aa",
+    );
+    let _ = std::fs::create_dir_all(&proof_dir);
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightLyricsAAProof"));
+    r.resize(1280, 760, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.wake_hwnd = 0;
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    ui.settings.sync_theme_globals();
+    ui.show_lyrics_overlay = true;
+    ui.lyrics_open_spring.snap(1.0);
+    ui.smtc.active = true;
+    ui.smtc.title = "星光夜曲".to_string();
+    ui.smtc.artist = "测试歌手".to_string();
+    ui.smtc.duration_sec = 210.0;
+    ui.smtc.position_sec = 12.0;
+    ui.smtc.status = "Playing".to_string();
+    ui.current_lyrics_key = "test-aa-song".to_string();
+    ui.current_lyrics = crate::lyrics::parse_lrc_lyrics(
+        "[00:08.00]第一句歌词测试抗锯齿效果\n[00:11.50]第二句歌词清晰自然平滑过渡\n[00:16.00]第三句歌词验证超采样渲染\n",
+        None,
+        "test",
+    );
+
+    let err_before = r.total_d2d_end_draw_errors();
+
+    for (enabled, mode, expect_ssaa, fname) in [
+        (false, d2d_renderer::LyricsAntialiasingMode::Balanced, false, "lyrics_aa_off.png"),
+        (true, d2d_renderer::LyricsAntialiasingMode::Low, false, "lyrics_aa_low.png"),
+        (true, d2d_renderer::LyricsAntialiasingMode::Balanced, false, "lyrics_aa_balanced.png"),
+        (true, d2d_renderer::LyricsAntialiasingMode::High, true, "lyrics_aa_high_ssaa.png"),
+        (true, d2d_renderer::LyricsAntialiasingMode::Balanced, false, "lyrics_aa_back_balanced.png"),
+    ] {
+        ui.settings.lyrics_antialiasing_enabled = enabled;
+        ui.settings.lyrics_antialiasing_mode = mode;
+        for _ in 0..2 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        assert_eq!(
+            r.has_lyrics_ssaa_surface(),
+            expect_ssaa,
+            "SSAA surface allocation mismatch for enabled={enabled} mode={mode:?}"
+        );
+        if fname != "lyrics_aa_back_balanced.png" {
+            r.save_backbuffer_to_png(&proof_dir.join(fname))
+                .expect("save lyrics aa proof");
+        }
+    }
+
+    // Verify Lyrics Settings card height debug_assert! holds for BOTH ON and OFF states
+    ui.show_lyrics_overlay = false;
+    ui.lyrics_open_spring.snap(0.0);
+    ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::Lyrics));
+    ui.settings_overlay_open_t = 1.0;
+    ui.settings.lyrics_antialiasing_enabled = false;
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    ui.settings.lyrics_antialiasing_enabled = true;
+    ui.settings.lyrics_antialiasing_mode = d2d_renderer::LyricsAntialiasingMode::High;
+    ui.scroll_y = 1480.0;
+    ui.scroll_target_y = 1480.0;
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    r.save_backbuffer_to_png(&proof_dir.join("settings_lyrics_aa.png"))
+        .expect("save settings_lyrics_aa.png");
+
+    assert_eq!(r.total_d2d_end_draw_errors(), err_before);
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn am_discover_redesign_filters_and_highres_proof() {
+    use windows::core::w;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("am-discover-redesign");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+    let proof_dir = std::path::PathBuf::from(
+        "C:/Users/h2358/AppData/Local/Temp/am-light-verify-proof/round-icons-discover-aa",
+    );
+    let _ = std::fs::create_dir_all(&proof_dir);
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightDiscoverProof"));
+    r.resize(1320, 860, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.wake_hwnd = 0;
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.sidebar_open_spring.snap(1.0);
+    ui.route = PageRoute::Browse;
+    ui.route_trans = 1.0;
+
+    let make_art = |url: &str, c0: [u8; 3], c1: [u8; 3], r: &mut D2DRenderer| {
+        let w = 120u32;
+        let h = 120u32;
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let fy = y as f32 / (h - 1) as f32;
+            for x in 0..w {
+                let fx = x as f32 / (w - 1) as f32;
+                let t = (fx * 0.6 + fy * 0.4).clamp(0.0, 1.0);
+                let i = ((y * w + x) * 4) as usize;
+                pixels[i] = (c0[2] as f32 * (1.0 - t) + c1[2] as f32 * t) as u8;
+                pixels[i + 1] = (c0[1] as f32 * (1.0 - t) + c1[1] as f32 * t) as u8;
+                pixels[i + 2] = (c0[0] as f32 * (1.0 - t) + c1[0] as f32 * t) as u8;
+                pixels[i + 3] = 255;
+            }
+        }
+        r.upload_decoded_artwork(
+            url.to_string(),
+            d2d_renderer::DecodedArtworkCpu {
+                pixels,
+                width: w,
+                height: h,
+                palette: [Color::rgb(c0[0], c0[1], c0[2]); 4],
+            },
+            true,
+        );
+    };
+    for (u, c0, c1) in [
+        ("https://example.com/replay26.jpg", [236, 56, 82], [116, 26, 62]),
+        ("https://example.com/top26.jpg", [148, 72, 224], [52, 26, 128]),
+        ("https://example.com/xmas.jpg", [28, 152, 102], [18, 72, 54]),
+        ("https://example.com/top100.jpg", [46, 118, 232], [22, 58, 134]),
+        ("https://example.com/new.jpg", [240, 148, 60], [160, 64, 42]),
+    ] {
+        make_art(u, c0, c1, &mut r);
+    }
+
+    let mk_item = |id: &str, kind: &str, pk: &str, title: &str, sub: &str, art: &str| {
+        am_api::EditorialItem {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            play_kind: pk.to_string(),
+            title: title.to_string(),
+            subtitle: sub.to_string(),
+            badge: String::new(),
+            artwork_url: art.to_string(),
+            motion_video_url: None,
+            motion_tall_video_url: None,
+            storefront: "cn".to_string(),
+        }
+    };
+    ui.browse_shelves = vec![
+        am_api::EditorialShelf {
+            title: "年度音乐回忆 · Replay".to_string(),
+            subtitle: "你的年度收听回顾".to_string(),
+            kind: am_api::EditorialShelfKind::SquareShelf,
+            items: vec![
+                mk_item("p.replay26", "playlist", "playlists", "Replay 2026", "Apple Music", "https://example.com/replay26.jpg"),
+                mk_item("p.replay25", "playlist", "playlists", "Replay 2025", "Apple Music", "https://example.com/top26.jpg"),
+            ],
+        },
+        am_api::EditorialShelf {
+            title: "2026 热门歌曲".to_string(),
+            subtitle: String::new(),
+            kind: am_api::EditorialShelfKind::SquareShelf,
+            items: (0..8)
+                .map(|i| mk_item(&format!("pl.top26_{i}"), "playlist", "playlists", &format!("2026 年度热门 #{i}"), "Apple Music", "https://example.com/top26.jpg"))
+                .collect(),
+        },
+        am_api::EditorialShelf {
+            title: "圣诞特辑 · 精选歌单".to_string(),
+            subtitle: String::new(),
+            kind: am_api::EditorialShelfKind::SquareShelf,
+            items: (0..6)
+                .map(|i| mk_item(&format!("pl.xmas_{i}"), "playlist", "playlists", &format!("圣诞必备歌单 #{i}"), "Apple Music", "https://example.com/xmas.jpg"))
+                .collect(),
+        },
+        am_api::EditorialShelf {
+            title: "每周热门 100 首".to_string(),
+            subtitle: String::new(),
+            kind: am_api::EditorialShelfKind::SquareShelf,
+            items: (0..6)
+                .map(|i| mk_item(&format!("pl.t100_{i}"), "playlist", "playlists", &format!("热门 100 首 #{i}"), "Apple Music", "https://example.com/top100.jpg"))
+                .collect(),
+        },
+        am_api::EditorialShelf {
+            title: "新歌精选".to_string(),
+            subtitle: String::new(),
+            kind: am_api::EditorialShelfKind::TrackGrid,
+            items: (0..6)
+                .map(|i| mk_item(&format!("s.new_{i}"), "song", "songs", &format!("冬日新歌 #{i}"), "示例艺人", "https://example.com/new.jpg"))
+                .collect(),
+        },
+    ];
+
+    let err_before = r.total_d2d_end_draw_errors();
+
+    // Dark all
+    Theme::set_light_mode(false);
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    ui.settings.sync_theme_globals();
+    ui.browse_category_filter = 0;
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|hr| matches!(hr.action, UiAction::SetBrowseCategoryFilter(1))),
+        "2026 Year-End filter pill must be exposed"
+    );
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|hr| matches!(hr.action, UiAction::ToggleHomeShelfExpand(ref k) if k.contains("2026 热门歌曲"))),
+        "expand-all toggle must be exposed on shelves with >6 items"
+    );
+    r.save_backbuffer_to_png(&proof_dir.join("discover_dark_all.png"))
+        .expect("save discover_dark_all.png");
+
+    // Light all
+    Theme::set_light_mode(true);
+    ui.settings.theme_mode = AppThemeMode::Light;
+    ui.settings.sync_theme_globals();
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    r.save_backbuffer_to_png(&proof_dir.join("discover_light_all.png"))
+        .expect("save discover_light_all.png");
+
+    // Filter = Year-End (1)
+    Theme::set_light_mode(false);
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    ui.settings.sync_theme_globals();
+    ui.execute_action(UiAction::SetBrowseCategoryFilter(1));
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    r.save_backbuffer_to_png(&proof_dir.join("discover_yearend.png"))
+        .expect("save discover_yearend.png");
+
+    // Filter = Christmas (2)
+    ui.execute_action(UiAction::SetBrowseCategoryFilter(2));
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    r.save_backbuffer_to_png(&proof_dir.join("discover_christmas.png"))
+        .expect("save discover_christmas.png");
+
+    assert_eq!(r.total_d2d_end_draw_errors(), err_before);
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}

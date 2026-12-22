@@ -1522,6 +1522,9 @@ impl AppUi {
         &self,
         be: PlaybackBackend,
     ) -> (Option<String>, Option<String>) {
+        if !self.settings.sidebar_footer_show_user_profile {
+            return (None, None);
+        }
         let clean = |s: &str| -> Option<String> {
             let t = s.trim();
             (!t.is_empty()).then(|| t.to_string())

@@ -2427,12 +2427,13 @@ impl AppUi {
                 );
                 {
                     let (top_spans, top_span_count, bottom_roi) = if compact {
-                        let full = (
+                        let full_top = (
                             (content_area.x + 10.0).max(0.0),
                             (content_area.right() - 10.0).max(12.0),
                         );
+                        let full_bot = (0.0, win_w.max(12.0));
                         let top_span = if self.route == PageRoute::Search {
-                            [full, (0.0, 0.0)]
+                            [full_top, (0.0, 0.0)]
                         } else {
                             [
                                 (
@@ -2450,7 +2451,7 @@ impl AppUi {
                         } else {
                             2u8
                         };
-                        (top_span, count, Some(full))
+                        (top_span, count, Some(full_bot))
                     } else {
                         let pill_w =
                             (content_area.w - 48.0).clamp(380.0, Theme::MINI_PLAYER_MAX_WIDTH);
@@ -2477,7 +2478,7 @@ impl AppUi {
                 r.begin_glass_backdrop_snapshot_strips_ex(
                     false,
                     top_strip_dip,
-                    if compact { 154.0 } else { 82.0 },
+                    if compact { 168.0 } else { 82.0 },
                     top_bar_solid_bg,
                     dirty_mask,
                 );
@@ -3347,6 +3348,10 @@ impl AppUi {
             }
         }
 
+        r.set_lyrics_antialiasing(
+            self.settings.lyrics_antialiasing_enabled,
+            self.settings.lyrics_antialiasing_mode,
+        );
         self.lyrics_view.draw(
             r,
             rect,

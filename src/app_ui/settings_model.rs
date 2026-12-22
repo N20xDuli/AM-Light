@@ -956,6 +956,12 @@ pub struct AppSettings {
     pub lyrics_free_blur: bool,
     #[serde(default)]
     pub lyrics_aurora_pipeline: LyricsAuroraPipeline,
+    /// Master switch for antialiasing on the expanded Lyrics page (default `true`).
+    #[serde(default = "default_true")]
+    pub lyrics_antialiasing_enabled: bool,
+    /// Performance tier for Lyrics page antialiasing (`Low` / `Balanced` / `High`).
+    #[serde(default)]
+    pub lyrics_antialiasing_mode: d2d_renderer::LyricsAntialiasingMode,
     /// 3-tier visual rendering optimization profile (`Lossless` / `Balanced` / `Eco`).
     /// Missing in legacy `settings_v2.json` files -> `VisualRenderTier::Eco`.
     #[serde(default)]
@@ -1157,6 +1163,9 @@ pub struct AppSettings {
     /// Render Edit Sidebar & Hide Sidebar buttons as recessed ("凹") wells carved into the elevated sidebar.
     #[serde(default)]
     pub sidebar_buttons_recessed: bool,
+    /// Show user avatar and personal name in the bottom-left sidebar footer (`false` = platform logo + name only).
+    #[serde(default = "default_true")]
+    pub sidebar_footer_show_user_profile: bool,
     /// Independently enable Liquid Glass / Frosted Glass surface on the sidebar/search bar.
     #[serde(default)]
     pub search_bar_glass_enabled: bool,
@@ -1351,6 +1360,8 @@ impl Default for AppSettings {
             reduce_transparency: false,
             lyrics_free_blur: false,
             lyrics_aurora_pipeline: LyricsAuroraPipeline::HighPrecision,
+            lyrics_antialiasing_enabled: true,
+            lyrics_antialiasing_mode: d2d_renderer::LyricsAntialiasingMode::Balanced,
             visual_render_tier: d2d_renderer::VisualRenderTier::Eco,
             lyrics_immersive_mode: false,
             lyrics_audio_quality_badge: d2d_renderer::AudioQualityBadgeConfig::default(),
@@ -1438,6 +1449,7 @@ impl Default for AppSettings {
             liquid_glass_button_hover_enabled: true,
 
             sidebar_buttons_recessed: false,
+            sidebar_footer_show_user_profile: true,
             search_bar_glass_enabled: false,
             search_bar_recessed: false,
             download_dir: String::new(),

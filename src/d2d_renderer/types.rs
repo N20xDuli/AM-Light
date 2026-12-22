@@ -1097,6 +1097,27 @@ pub fn pick_custom_font_file(owner_hwnd: usize) -> Option<PathBuf> {
     }
 }
 
+/// Selectable Lyrics page antialiasing performance tiers.
+/// - `Low`: Lightweight native 1× D2D per-primitive + grayscale AA.
+/// - `Balanced`: Subpixel symmetric AA + 1.25× supersampled inactive-line cache + high-quality cubic resampling.
+/// - `High`: Offscreen supersampled AA (up to 2× SSAA / 4× MSAA-equivalent coverage) for foreground lyrics & cover + high-quality cubic resolve.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+pub enum LyricsAntialiasingMode {
+    Low,
+    #[default]
+    Balanced,
+    High,
+}
+
+impl LyricsAntialiasingMode {
+    #[inline]
+    pub const fn all() -> [Self; 3] {
+        [Self::Low, Self::Balanced, Self::High]
+    }
+}
+
 /// Selectable Lyrics aurora background rendering pipeline.
 /// - `HighPrecision`: Optimized `384x384` FP16 offscreen + `BALANCED` blur + `LINEAR` FP16 upscale + 1:1 TPDF dithering (eliminates dark gradient banding).
 /// - `Legacy`: Low-overhead `320x320` 8-bit BGRA8 + 8BPC `BALANCED` blur + single `DrawBitmap(LINEAR)` (zero per-frame effect chain, recommended for older/integrated GPUs).

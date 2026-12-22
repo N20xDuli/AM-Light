@@ -618,7 +618,7 @@ impl AppUi {
                 let is_dbl_click = self.show_sidebar_footer_popover
                     && self
                         .last_sidebar_footer_click_at
-                        .is_some_and(|t| t.elapsed() <= std::time::Duration::from_millis(380));
+                        .is_some_and(|t| t.elapsed() <= std::time::Duration::from_millis(500));
                 if is_dbl_click {
                     self.last_sidebar_footer_click_at = None;
                     self.show_sidebar_footer_popover = false;
@@ -4350,6 +4350,34 @@ impl AppUi {
                 if self.wake_hwnd != 0 {
                     self.save_settings();
                 }
+            }
+            UiAction::ToggleSidebarFooterShowUserProfile => {
+                self.settings.sidebar_footer_show_user_profile =
+                    !self.settings.sidebar_footer_show_user_profile;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleLyricsAntialiasing => {
+                self.settings.lyrics_antialiasing_enabled =
+                    !self.settings.lyrics_antialiasing_enabled;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetLyricsAntialiasingMode(mode) => {
+                self.settings.lyrics_antialiasing_mode = mode;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetBrowseCategoryFilter(filter) => {
+                self.browse_category_filter = filter.min(4);
+                self.scroll_y = 0.0;
+                self.scroll_target_y = 0.0;
+                self.scroll_vel_y = 0.0;
+                self.backdrop_fp.valid = false;
             }
             UiAction::ToggleSearchBarGlass => {
                 self.settings.search_bar_glass_enabled = !self.settings.search_bar_glass_enabled;

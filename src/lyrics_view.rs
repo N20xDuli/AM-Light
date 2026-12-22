@@ -3076,6 +3076,8 @@ impl LyricsViewState {
         }
         let portrait_raw = self.portrait_mode_spring.value.clamp(0.0, 1.0);
         if portrait_raw >= 0.995 {
+            r.apply_lyrics_dc_aa_state();
+            let ssaa_on = r.begin_lyrics_foreground_ssaa();
             self.draw_portrait_player(
                 r,
                 win_rect,
@@ -3099,9 +3101,15 @@ impl LyricsViewState {
                 end_hold_glow,
                 sa,
             );
+            if ssaa_on {
+                r.end_lyrics_foreground_ssaa(win_rect);
+            }
+            r.restore_default_dc_aa_state();
             return;
         }
         if portrait_raw > 0.005 {
+            r.apply_lyrics_dc_aa_state();
+            let ssaa_on = r.begin_lyrics_foreground_ssaa();
             self.draw_responsive_morph_player(
                 r,
                 win_rect,
@@ -3126,6 +3134,10 @@ impl LyricsViewState {
                 sa,
                 portrait_raw,
             );
+            if ssaa_on {
+                r.end_lyrics_foreground_ssaa(win_rect);
+            }
+            r.restore_default_dc_aa_state();
             return;
         }
         let top_y = win_rect.y + Theme::TOP_BAR_Y;
@@ -3431,6 +3443,11 @@ impl LyricsViewState {
             }
         }
         r.set_glass_shadow_scale(prev_glass_sh_scale);
+
+        // Apply configured Lyrics page antialiasing (and optional High-tier SSAA surface) strictly
+        // around the foreground cover/metadata/lyrics/queue pass so aurora and glass stay crisp!
+        r.apply_lyrics_dc_aa_state();
+        let lyrics_ssaa_on = r.begin_lyrics_foreground_ssaa();
 
         // Responsive stage layout (split view or centered idle/no-lyrics stage)
         let center_t = self.center_layout_spring.value.clamp(0.0, 1.0);
@@ -3927,6 +3944,10 @@ impl LyricsViewState {
         }
         self.was_showing_queue = self.show_queue;
 
+        if lyrics_ssaa_on {
+            r.end_lyrics_foreground_ssaa(win_rect);
+        }
+
         // Bottom-Right Floating Controls Capsule (hidden cleanly in Immersive Mode until mouse nears bottom-right)
         if a_br > 0.02 {
             self.draw_bottom_right_glass_controls(
@@ -3954,6 +3975,7 @@ impl LyricsViewState {
 
         // Push top-bar control hit zones LAST so they ALWAYS beat lyric rows in reverse hit-test order!
         self.hit_zones.extend(top_bar_hit_zones);
+        r.restore_default_dc_aa_state();
     }
 
     /// Resets per-frame hit zones and synchronizes track metadata / calibrated playhead before a

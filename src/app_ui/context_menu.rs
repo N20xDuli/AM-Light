@@ -1395,10 +1395,15 @@ impl AppUi {
 
         let hit_mark = self.hit_regions.len();
         if !is_closing {
-            // Outside-click dismiss scrim (pushed before SwallowClick so reverse hit-test favors popover)
+            // Outside-click dismiss scrim (pushed before anchor & SwallowClick so reverse hit-test
+            // lets Click 2 on the footer anchor reach ToggleSidebarFooterPopover for double-click!)
             self.hit_regions.push(HitRegion {
                 rect: win_rect,
                 action: UiAction::CloseSidebarFooterPopover,
+            });
+            self.hit_regions.push(HitRegion {
+                rect: anchor,
+                action: UiAction::ToggleSidebarFooterPopover,
             });
             self.hit_regions.push(HitRegion {
                 rect: pop,

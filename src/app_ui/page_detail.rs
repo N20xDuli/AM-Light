@@ -513,15 +513,23 @@ impl AppUi {
                         out_y
                     } else if !self.browse_shelves.is_empty() {
                         let shelves = std::mem::take(&mut self.browse_shelves);
-                        let out_y = self.draw_editorial_shelves_page(
-                            r,
-                            x0,
-                            start_y,
-                            inner_w,
-                            heading,
-                            &shelves,
-                            false,
+                        let is_am_discover = matches!(
+                            self.settings.playback_backend,
+                            PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb
                         );
+                        let out_y = if is_am_discover {
+                            self.draw_am_discover_page(r, x0, start_y, inner_w, heading, &shelves)
+                        } else {
+                            self.draw_editorial_shelves_page(
+                                r,
+                                x0,
+                                start_y,
+                                inner_w,
+                                heading,
+                                &shelves,
+                                false,
+                            )
+                        };
                         self.browse_shelves = shelves;
                         out_y
                     } else if !self.home_sections.is_empty() {
