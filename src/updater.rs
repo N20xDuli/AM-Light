@@ -41,7 +41,14 @@ pub struct PendingUpdateManifest {
     pub expected_sha256: Option<String>,
     #[serde(default)]
     pub downloaded_at_unix: u64,
+    /// How often startup has already launched this installer.
+    #[serde(default)]
+    pub startup_attempts: u32,
 }
+
+/// A declined UAC prompt or a broken installer leaves the old version in place. After this many
+/// tries startup opens the app instead; updating from the update window still works.
+const MAX_STARTUP_UPDATE_ATTEMPTS: u32 = 2;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostUpdateSummary {
@@ -772,6 +779,7 @@ pub fn stage_installer_bytes_to_dir(
         installer_name: installer_name.clone(),
         expected_sha256: Some(computed_sha),
         downloaded_at_unix: current_unix_secs(),
+        startup_attempts: 0,
     };
     write_pending_manifest(updates_dir, &manifest)?;
     let _ = cleanup_stale_installers_in_dir(updates_dir, Some(&installer_name));
@@ -816,6 +824,7 @@ where
                 .and_then(normalize_sha256_digest)
                 .or(computed_sha),
             downloaded_at_unix: current_unix_secs(),
+            startup_attempts: 0,
         };
         write_pending_manifest(&dir, &manifest)?;
         let _ = cleanup_stale_installers_in_dir(&dir, Some(&installer_name));
@@ -925,6 +934,7 @@ where
         installer_name: installer_name.clone(),
         expected_sha256: Some(computed_sha),
         downloaded_at_unix: current_unix_secs(),
+        startup_attempts: 0,
     };
     write_pending_manifest(&dir, &manifest)?;
     let _ = cleanup_stale_installers_in_dir(&dir, Some(&installer_name));
@@ -955,25 +965,34 @@ pub fn find_staged_installer_for_version(target_version: &str) -> Option<PathBuf
     find_staged_installer_in_manifest(&manifest_path, target_version)
 }
 
+pub fn is_skipped_version(skipped_version: &str, version: &str) -> bool {
+    !skipped_version.trim().is_empty()
+        && normalize_version(skipped_version) == normalize_version(version)
+}
+
 pub fn should_trigger_pending_update(
     auto_download_silent_install: bool,
+    skipped_version: &str,
     current_version: &str,
     manifest: &PendingUpdateManifest,
 ) -> bool {
-    if !auto_download_silent_install {
+    if !auto_download_silent_install || is_skipped_version(skipped_version, &manifest.version) {
         return false;
     }
-    if !is_newer_version(current_version, &manifest.version) {
+    if !is_newer_version(current_version, &manifest.version)
+        || manifest.startup_attempts >= MAX_STARTUP_UPDATE_ATTEMPTS
+    {
         return false;
     }
     let path = Path::new(&manifest.installer_path);
     verify_staged_installer(path, manifest.expected_sha256.as_deref()).is_ok()
 }
 
-/// Reads `auto_download_silent_install` from the most recently modified valid `settings_v2.json`
-/// in `paths` (matching `AppSettings::load_from_paths_raw` recency precedence).
-pub fn read_auto_download_silent_install_from_paths(paths: &[PathBuf]) -> bool {
-    let mut best: Option<(SystemTime, bool)> = None;
+/// Reads `auto_download_silent_install` and `skipped_update_version` from the most recently
+/// modified valid `settings_v2.json` in `paths` (matching `AppSettings::load_from_paths_raw`
+/// recency precedence).
+pub fn read_update_settings_from_paths(paths: &[PathBuf]) -> (bool, String) {
+    let mut best: Option<(SystemTime, (bool, String))> = None;
     for p in paths {
         let Ok(txt) = fs::read_to_string(p) else {
             continue;
@@ -988,14 +1007,22 @@ pub fn read_auto_download_silent_install_from_paths(paths: &[PathBuf]) -> bool {
             .get("auto_download_silent_install")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let skipped = obj
+            .get("skipped_update_version")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let mtime = fs::metadata(p)
             .and_then(|m| m.modified())
             .unwrap_or(UNIX_EPOCH);
         if best.as_ref().is_none_or(|(bt, _)| mtime >= *bt) {
-            best = Some((mtime, enabled));
+            best = Some((mtime, (enabled, skipped.to_string())));
         }
     }
-    best.map(|(_, b)| b).unwrap_or(false)
+    best.map(|(_, b)| b).unwrap_or_default()
+}
+
+pub fn read_auto_download_silent_install_from_paths(paths: &[PathBuf]) -> bool {
+    read_update_settings_from_paths(paths).0
 }
 
 /// Safely merges `"auto_download_silent_install": <enabled>` into an existing `settings_v2.json`
@@ -1036,7 +1063,8 @@ pub fn build_silent_update_args(
     args
 }
 
-/// Early startup hook called at the very beginning of `main()` before window creation.
+/// Early startup hook called before window creation, once this is known to be the only running
+/// instance: the installer closes a running AM Light.
 /// Returns `true` if a staged newer installer was spawned in silent-update mode (caller should exit immediately).
 pub fn try_launch_pending_silent_update_on_startup(current_version: &str) -> bool {
     if std::env::args().skip(1).any(|a| {
@@ -1045,7 +1073,7 @@ pub fn try_launch_pending_silent_update_on_startup(current_version: &str) -> boo
         return false;
     }
 
-    let enabled = read_auto_download_silent_install_from_paths(&app_settings_paths());
+    let (enabled, skipped) = read_update_settings_from_paths(&app_settings_paths());
     if !enabled {
         return false;
     }
@@ -1056,7 +1084,7 @@ pub fn try_launch_pending_silent_update_on_startup(current_version: &str) -> boo
     let Ok(txt) = fs::read_to_string(&manifest_path) else {
         return false;
     };
-    let Ok(manifest) = serde_json::from_str::<PendingUpdateManifest>(&txt) else {
+    let Ok(mut manifest) = serde_json::from_str::<PendingUpdateManifest>(&txt) else {
         return false;
     };
 
@@ -1069,7 +1097,16 @@ pub fn try_launch_pending_silent_update_on_startup(current_version: &str) -> boo
         return false;
     }
 
-    if !should_trigger_pending_update(enabled, current_version, &manifest) {
+    if !should_trigger_pending_update(enabled, &skipped, current_version, &manifest) {
+        return false;
+    }
+    // Counted before the launch, and no launch without it: otherwise a failing update would
+    // start again on every launch.
+    manifest.startup_attempts += 1;
+    let counted = manifest_path
+        .parent()
+        .is_some_and(|dir| write_pending_manifest(dir, &manifest).is_ok());
+    if !counted {
         return false;
     }
 
@@ -1127,6 +1164,11 @@ pub fn launch_installer_silent_now(
     )?;
 
     if let (Some(rel), Some(dir)) = (info, updates_dir()) {
+        let startup_attempts = fs::read_to_string(dir.join(PENDING_MANIFEST_FILE))
+            .ok()
+            .and_then(|txt| serde_json::from_str::<PendingUpdateManifest>(&txt).ok())
+            .filter(|m| normalize_version(&m.version) == normalize_version(&rel.version))
+            .map_or(0, |m| m.startup_attempts);
         let manifest = PendingUpdateManifest {
             version: normalize_version(&rel.version),
             tag: rel.tag.clone(),
@@ -1135,6 +1177,7 @@ pub fn launch_installer_silent_now(
             installer_name: sanitize_installer_filename(rel),
             expected_sha256: rel.expected_sha256.clone(),
             downloaded_at_unix: current_unix_secs(),
+            startup_attempts,
         };
         let _ = write_pending_manifest(&dir, &manifest);
     }

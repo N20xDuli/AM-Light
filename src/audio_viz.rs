@@ -6782,6 +6782,54 @@ struct SyntheticDspState {
     canonical_scratch: Vec<[f32; 2]>,
     fft_stereo_4096: Vec<[f32; 2]>,
     forensic_mono_buf: Vec<f32>,
+    last_raw_64: [f32; 64],
+    /// Audio received since the last spectrum and since the last quality analysis.
+    since_spectrum_sec: f32,
+    since_forensic_sec: f32,
+    was_full: bool,
+}
+
+/// Analysis stages to run on a batch.
+#[derive(Clone, Copy)]
+struct FeedStages {
+    full: bool,
+    bpm_neural: bool,
+    tempo: bool,
+    chorus_neural: bool,
+    chorus_heuristic: bool,
+    forensic: bool,
+    /// Shortest stretch of audio between two spectra or two quality analyses.
+    min_gap_sec: f32,
+}
+
+impl FeedStages {
+    const ALL: Self = Self {
+        full: true,
+        bpm_neural: true,
+        tempo: true,
+        chorus_neural: true,
+        chorus_heuristic: true,
+        forensic: true,
+        min_gap_sec: 0.0,
+    };
+
+    /// What the page on screen shows, by the same rules as the loopback worker.
+    fn on_screen() -> Self {
+        let full = viz_sub_mode() == VizSubMode::FullVisualizer;
+        let osu = full && OSU_CIRCLE_STYLE_ACTIVE.load(Ordering::Acquire);
+        let bpm = get_bpm_detector_mode();
+        let kiai = get_kiai_detector_mode();
+        let chorus_heuristic = osu && kiai == KiaiDetectorMode::Heuristic;
+        Self {
+            full,
+            bpm_neural: full && bpm == BpmDetectorMode::Neural,
+            tempo: full && (bpm == BpmDetectorMode::Heuristic || chorus_heuristic),
+            chorus_neural: osu && kiai == KiaiDetectorMode::Neural,
+            chorus_heuristic,
+            forensic: full && INSPECTOR_STYLE_ACTIVE.load(Ordering::Acquire),
+            min_gap_sec: if full { 0.016 } else { 0.032 },
+        }
+    }
 }
 
 impl Default for SyntheticDspState {
@@ -6799,6 +6847,10 @@ impl Default for SyntheticDspState {
             canonical_scratch: Vec::with_capacity(2048),
             fft_stereo_4096: vec![[0.0, 0.0]; 4096],
             forensic_mono_buf: vec![0.0; flen],
+            last_raw_64: [0.0; 64],
+            since_spectrum_sec: 0.0,
+            since_forensic_sec: 0.0,
+            was_full: true,
         }
     }
 }
@@ -6815,6 +6867,29 @@ pub fn push_synthetic_audio_batch(
     bit_depth: u16,
     pcm_lr: &[[f32; 2]],
     reset_state: bool,
+) {
+    feed_audio_batch(device_name, sample_rate, bit_depth, pcm_lr, reset_state, FeedStages::ALL);
+}
+
+/// Feeds a batch of what is being played, running only the analysis the page on screen shows.
+pub fn push_playback_audio_batch(
+    device_name: &str,
+    sample_rate: u32,
+    bit_depth: u16,
+    pcm_lr: &[[f32; 2]],
+    reset_state: bool,
+) {
+    let stages = FeedStages::on_screen();
+    feed_audio_batch(device_name, sample_rate, bit_depth, pcm_lr, reset_state, stages);
+}
+
+fn feed_audio_batch(
+    device_name: &str,
+    sample_rate: u32,
+    bit_depth: u16,
+    pcm_lr: &[[f32; 2]],
+    reset_state: bool,
+    stages: FeedStages,
 ) {
     let sr = sample_rate.max(8_000);
     let mut synth = mutex_recover(&SYNTH_DSP, "SYNTH_DSP");
@@ -6853,6 +6928,20 @@ pub fn push_synthetic_audio_batch(
             sm.reset_visuals();
         }
     }
+    if synth.was_full && !stages.full {
+        synth.bpm_neural.reset();
+        synth.tempo.reset();
+        synth.chorus_neural.reset();
+        synth.chorus_heuristic.reset();
+        clear_shared_tempo();
+        clear_shared_chorus();
+    }
+    synth.was_full = stages.full;
+    let batch_sec = (pcm_lr.len() as f32) / (sr as f32);
+    synth.since_spectrum_sec += batch_sec;
+    synth.since_forensic_sec += batch_sec;
+    let spectrum_due = synth.since_spectrum_sec >= stages.min_gap_sec;
+    let forensic_due = stages.forensic && synth.since_forensic_sec >= stages.min_gap_sec;
 
     let mut sum_sq = 0.0f32;
     let mut peak_l = 0.0f32;
@@ -6893,8 +6982,13 @@ pub fn push_synthetic_audio_batch(
             rs.stereo[wp] = lr;
             rs.write_pos = (wp + 1) & RING_MASK;
         }
-        rs.canonical
-            .push_batch(sr, pcm_lr, Some(&mut synth.canonical_scratch));
+        rs.canonical.push_batch_with_mode(
+            sr,
+            pcm_lr,
+            stages.full.then_some(&mut synth.canonical_scratch),
+            None,
+            stages.full,
+        );
 
         let live = rs.canonical.active_signal();
         rs.active_signal = live;
@@ -6928,11 +7022,16 @@ pub fn push_synthetic_audio_batch(
             block_width_pct = width;
             has_block_metrics = true;
 
-            rs.canonical.copy_latest_stereo(&mut synth.fft_stereo_4096);
-            let start = (rs.write_pos + RING_LEN - flen) & RING_MASK;
-            for i in 0..flen {
-                let lr = rs.stereo[(start + i) & RING_MASK];
-                synth.forensic_mono_buf[i] = 0.5 * (lr[0] + lr[1]);
+            if spectrum_due {
+                let n = if stages.full { 4096 } else { 2048 };
+                rs.canonical.copy_latest_stereo(&mut synth.fft_stereo_4096[..n]);
+            }
+            if forensic_due {
+                let start = (rs.write_pos + RING_LEN - flen) & RING_MASK;
+                for i in 0..flen {
+                    let lr = rs.stereo[(start + i) & RING_MASK];
+                    synth.forensic_mono_buf[i] = 0.5 * (lr[0] + lr[1]);
+                }
             }
         } else if !live {
             rs.peak_db_l = -96.0;
@@ -6945,6 +7044,12 @@ pub fn push_synthetic_audio_batch(
 
     if is_live {
         synth.silent_sec = 0.0;
+        if spectrum_due {
+            synth.since_spectrum_sec = 0.0;
+        }
+        if forensic_due {
+            synth.since_forensic_sec = 0.0;
+        }
         let SyntheticDspState {
             ref mut accum,
             ref mut bpm_neural,
@@ -6955,11 +7060,22 @@ pub fn push_synthetic_audio_batch(
             ref canonical_scratch,
             ref fft_stereo_4096,
             ref forensic_mono_buf,
+            ref mut last_raw_64,
             ..
         } = *synth;
 
-        let bands = spec_analyzer.compute_canonical_stereo_4096(fft_stereo_4096);
-        {
+        if !stages.full {
+            if spectrum_due {
+                let r32 = spec_analyzer.compute_canonical_32_fast(&fft_stereo_4096[..2048]);
+                let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
+                sp.seq = sp.seq.wrapping_add(1).max(1);
+                sp.raw_32 = r32;
+            }
+            return;
+        }
+        if spectrum_due {
+            let bands = spec_analyzer.compute_canonical_stereo_4096(fft_stereo_4096);
+            *last_raw_64 = bands.raw_64;
             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
             sp.seq = sp.seq.wrapping_add(1).max(1);
             sp.raw_32 = bands.raw_32;
@@ -6969,12 +7085,12 @@ pub fn push_synthetic_audio_batch(
             sp.raw_120 = bands.raw_120;
         }
 
-        let neural_bpm_snap = if !pcm_lr.is_empty() {
+        let neural_bpm_snap = if stages.bpm_neural && !pcm_lr.is_empty() {
             bpm_neural.push_pcm(pcm_lr, sr)
         } else {
             None
         };
-        let heuristic_updated = !canonical_scratch.is_empty();
+        let heuristic_updated = stages.tempo && !canonical_scratch.is_empty();
         if heuristic_updated {
             tempo.observe_stereo_pcm(canonical_scratch);
         }
@@ -6992,22 +7108,22 @@ pub fn push_synthetic_audio_batch(
             }
         }
 
-        let neural_dual = if !pcm_lr.is_empty() {
+        let neural_dual = if stages.chorus_neural && !pcm_lr.is_empty() {
             chorus_neural.push_pcm_dual(pcm_lr, sr)
         } else {
             None
         };
-        if has_block_metrics {
-            let block_dt = (pcm_lr.len() as f32) / (sr as f32);
+        let chorus_updated = stages.chorus_heuristic && has_block_metrics;
+        if chorus_updated {
             chorus_heuristic.observe(
-                block_dt,
+                batch_sec,
                 block_rms_db,
                 block_width_pct,
-                &bands.raw_64,
+                last_raw_64,
                 tempo.recent_flux(),
             );
         }
-        if neural_dual.is_some() || has_block_metrics {
+        if neural_dual.is_some() || chorus_updated {
             let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
             if let Some(dual) = neural_dual {
                 cs.neural_aggressive_active = dual.aggressive.active;
@@ -7015,13 +7131,18 @@ pub fn push_synthetic_audio_batch(
                 cs.neural_conservative_active = dual.conservative.active;
                 cs.neural_conservative_intensity = dual.conservative.intensity;
             }
-            if has_block_metrics {
+            if chorus_updated {
                 cs.heuristic_active = chorus_heuristic.is_active();
                 cs.heuristic_intensity = chorus_heuristic.intensity();
             }
         }
 
-        accum.observe_pcm_samples(pcm_lr);
+        if stages.forensic {
+            accum.observe_pcm_samples(pcm_lr);
+        }
+        if !forensic_due {
+            return;
+        }
         let (inst_spec, inst_cut) = accum.process_fft_window(forensic_mono_buf);
         let (
             tier_code,
@@ -7572,6 +7693,55 @@ mod tests {
             has_bw,
             "expected brickwall detection on 15 kHz low-volume cutoff (cutoff={cutoff_hz}, drop={drop_db})"
         );
+    }
+
+    #[test]
+    fn playback_feed_runs_only_what_the_page_shows() {
+        let _guard = lock_viz_globals();
+        let _restore = SynthStyleGuard::new();
+        let mode_before = VIZ_SUB_MODE.load(Ordering::Acquire);
+        set_synthetic_mode_active(true);
+        let sr = 96_000u32;
+        let mut phase = 0usize;
+        let mut play = |blocks: usize, reset: bool| {
+            for b in 0..blocks {
+                let batch: Vec<[f32; 2]> = (0..960)
+                    .map(|_| {
+                        phase += 1;
+                        let t = phase as f64 / sr as f64;
+                        let v: f64 = (1..=15)
+                            .map(|k| (std::f64::consts::TAU * 1000.0 * k as f64 * t + k as f64 * 0.4).sin())
+                            .sum();
+                        let v = v as f32 * 0.015;
+                        [v, v]
+                    })
+                    .collect();
+                push_playback_audio_batch("Playback", sr, 24, &batch, reset && b == 0);
+            }
+        };
+        let frames = || rw_read_recover(&FORENSIC_SUMMARY, "FORENSIC_SUMMARY").analyzed_frames;
+        let spectra = || rw_read_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM").seq;
+
+        set_viz_sub_mode(VizSubMode::MiniBars5);
+        set_active_viz_style_inspector(true);
+        play(100, true);
+        let seen = spectra();
+        assert!((20..=32).contains(&seen), "one second gives about 30 spectra, got {seen}");
+        let bars = rw_read_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM").raw_32;
+        assert!(bars.iter().any(|v| *v > 0.05), "the icon has something to show");
+        assert_eq!(frames(), 0, "no quality analysis away from its page");
+
+        set_viz_sub_mode(VizSubMode::FullVisualizer);
+        play(100, false);
+        assert!(frames() >= 4, "the quality page is analysed");
+        let analysed = frames();
+        set_active_viz_style_inspector(false);
+        play(50, false);
+        assert_eq!(frames(), analysed, "other visualizers do without it");
+        assert!(spectra() > seen + 40);
+
+        set_synthetic_mode_active(false);
+        VIZ_SUB_MODE.store(mode_before, Ordering::Release);
     }
 
     #[test]

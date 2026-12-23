@@ -365,6 +365,7 @@ mod squircle;
 mod text_and_lyrics;
 mod types;
 mod language_fonts;
+mod live_parts;
 pub(crate) use language_fonts::LanguageFontSet;
 
 pub use arc_ring::{
@@ -427,6 +428,9 @@ pub struct D2DRenderer {
     bundled_inter_loaded: bool,
     in_memory_font_loader: Option<IDWriteInMemoryFontFileLoader>,
     lyrics_text_params: Option<IDWriteRenderingParams>,
+    /// System text settings. Setting none makes Direct2D ask Windows for them again each time,
+    /// which enumerates the displays.
+    default_text_params: Option<IDWriteRenderingParams>,
     lyrics_aliased_text_params: Option<IDWriteRenderingParams>,
     lyrics_subpixel_mode: bool,
     lyrics_aa_enabled: bool,
@@ -697,6 +701,7 @@ pub struct D2DRenderer {
     pub pending_capture_path: Option<std::path::PathBuf>,
     backbuffer_rotated_after_present: std::cell::Cell<bool>,
     dirty_state: std::cell::RefCell<DirtyPresentationState>,
+    live: live_parts::LiveParts,
 }
 
 #[inline]

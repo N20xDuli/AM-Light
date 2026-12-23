@@ -16,6 +16,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::time::Duration as StdDuration;
 
+use symphonia::core::audio::Channels;
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::common::Tier;
@@ -154,6 +155,24 @@ fn build_ogg_codec_registry() -> CodecRegistry {
     symphonia::default::register_enabled_codecs(&mut codecs);
     codecs.register_audio_decoder_at_tier::<OpusDecoder>(Tier::Fallback);
     codecs
+}
+
+/// Speaker of each decoded channel as a WAVE channel mask bit (Symphonia numbers positions the
+/// same way), in the order the decoder outputs them: ascending bits, except for the Opus decoder,
+/// which keeps the Vorbis order of the file.
+fn channel_positions(channels: Option<&Channels>, is_opus: bool) -> Vec<u32> {
+    const VORBIS_ORDER: [u32; 9] = [0x1, 0x4, 0x2, 0x200, 0x400, 0x10, 0x20, 0x100, 0x8];
+    let Some(Channels::Positioned(pos)) = channels else {
+        return Vec::new();
+    };
+    let Ok(mask) = u32::try_from(pos.bits()) else {
+        return Vec::new();
+    };
+    let mut bits: Vec<u32> = (0..32).map(|b| 1u32 << b).filter(|b| mask & b != 0).collect();
+    if is_opus {
+        bits.sort_by_key(|b| VORBIS_ORDER.iter().position(|v| v == b).unwrap_or(usize::MAX));
+    }
+    bits
 }
 
 pub(crate) fn extract_audio_meta(
@@ -446,6 +465,9 @@ pub struct OggAudioReader {
     start_ts: Timestamp,
     pub src_sr: u32,
     pub src_ch: usize,
+    /// WAVE speaker bit of each interleaved channel, empty when the stream names no positions.
+    pub src_ch_positions: Vec<u32>,
+    is_opus: bool,
     pub native_sr: u32,
     pub native_ch: u16,
     pub native_bps: Option<u16>,
@@ -542,11 +564,11 @@ impl OggAudioReader {
         let (src_sr, src_ch, native_bps, mut file_dur_sec) =
             extract_audio_meta(&track, &audio_params);
 
+        let is_opus =
+            audio_params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
         if file_dur_sec <= 0.1 {
             if let Some(p) = local_path_for_dur {
                 if let Ok(mut f) = File::open(p) {
-                    let is_opus = audio_params.codec
-                        == symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
                     let est = estimate_ogg_duration_from_tail(&mut f, src_sr, is_opus);
                     if est.is_finite() && est > 0.1 {
                         file_dur_sec = est;
@@ -564,6 +586,8 @@ impl OggAudioReader {
             start_ts: track.start_ts,
             src_sr,
             src_ch,
+            src_ch_positions: channel_positions(audio_params.channels.as_ref(), is_opus),
+            is_opus,
             native_sr: src_sr,
             native_ch: src_ch.min(u16::MAX as usize) as u16,
             native_bps,
@@ -647,6 +671,12 @@ impl OggAudioReader {
                             if new_sr != self.src_sr || new_ch != self.src_ch {
                                 self.src_sr = new_sr;
                                 self.src_ch = new_ch;
+                                self.is_opus = audio_params.codec
+                                    == symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
+                                self.src_ch_positions = channel_positions(
+                                    audio_params.channels.as_ref(),
+                                    self.is_opus,
+                                );
                                 return Ok(OggReadChunk::FormatChanged {
                                     src_sr: new_sr,
                                     src_ch: new_ch,
@@ -707,6 +737,7 @@ impl OggAudioReader {
             if buf_sr != self.src_sr || buf_ch != self.src_ch {
                 self.src_sr = buf_sr;
                 self.src_ch = buf_ch;
+                self.src_ch_positions = channel_positions(Some(spec.channels()), self.is_opus);
             }
 
             let total_samples = frames

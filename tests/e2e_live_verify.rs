@@ -1,7 +1,12 @@
 #[cfg(target_os = "windows")]
 #[test]
-#[ignore = "Live AMPLibraryAgent + WASAPI integration test; run with --ignored --nocapture"]
+#[ignore = "Live AMPLibraryAgent + WASAPI integration test; set AM_LIGHT_LIVE_DATA=1 and run with --ignored --nocapture"]
 fn e2e_verify_login_persistence_and_live_playback() {
+    // Not set here: whoever starts the test decides whether it may use the real login.
+    if std::env::var_os("AM_LIGHT_LIVE_DATA").is_none() {
+        eprintln!("skipped: set AM_LIGHT_LIVE_DATA=1 to run this live test");
+        return;
+    }
     use am_light_lib::{am_agent, am_api, app_ui::AppSettings, audio_viz};
     use std::time::Duration;
 

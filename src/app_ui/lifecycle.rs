@@ -591,6 +591,7 @@ impl AppUi {
             last_progress_sec_bucket: -1,
             home_eq_cadence_accum_sec: 0.0,
             last_sidebar_eq_rect: None,
+            live: Default::default(),
             last_visible_playing_row_rect: None,
             last_detail_hero_rect: None,
             last_detail_hero_radius: 14.0,
@@ -1403,8 +1404,12 @@ impl AppUi {
             None
         };
 
+        let is_skipped = !manual
+            && updater::is_skipped_version(&self.settings.skipped_update_version, &info.tag);
+
         // Silent background pre-download for next-launch install when enabled!
         if !manual
+            && !is_skipped
             && self.settings.auto_download_silent_install
             && staged.is_none()
             && self.wake_hwnd != 0
@@ -1413,10 +1418,6 @@ impl AppUi {
             self.start_update_download_async(info.clone(), false);
         }
 
-        let is_skipped = !manual
-            && !self.settings.skipped_update_version.is_empty()
-            && updater::normalize_version(&self.settings.skipped_update_version)
-                == updater::normalize_version(&info.tag);
         if !is_skipped {
             let notes_lines = format_release_notes_preview(&info.notes, 6);
             let status_text = if staged.is_some() {
@@ -5467,6 +5468,13 @@ impl AppUi {
     }
 
     pub fn needs_continuous_animation(&self) -> bool {
+        self.moves_besides_playback()
+            || (!self.is_window_minimized
+                && (self.smtc.status == "Playing" || self.eq_bars_smooth.iter().any(|&v| v > 0.015)))
+    }
+
+    /// Anything that needs further frames, apart from the spectrum icons and playback progress.
+    pub(in crate::app_ui) fn moves_besides_playback(&self) -> bool {
         if self.is_window_minimized {
             return false;
         }
@@ -5618,9 +5626,6 @@ impl AppUi {
                     && (self.local_scanning || self.local_cover_match_running)))
             && !self.settings.reduce_motion
         {
-            return true;
-        }
-        if self.smtc.status == "Playing" || self.eq_bars_smooth.iter().any(|&v| v > 0.015) {
             return true;
         }
         if self.win_max_trans < 0.998

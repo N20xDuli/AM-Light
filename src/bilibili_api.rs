@@ -329,7 +329,37 @@ impl BiliVideoCodecPref {
     }
 }
 
-/// Formats a concise Bilibili quality badge label from `qn` and pixel `height`.
+/// Pixel size that names a video's quality: the shorter side, so a 1080x1920 portrait video is 1080P.
+/// Falls back to the only known side when the other one is missing.
+pub fn video_short_side(width: u32, height: u32) -> u32 {
+    if width == 0 || height == 0 {
+        width.max(height)
+    } else {
+        width.min(height)
+    }
+}
+
+/// Menu label for one quality row. Every distinct size gets a distinct label.
+pub fn bili_height_label(short_side: u32) -> String {
+    match short_side {
+        4320 => "8K 超清".to_string(),
+        2160 => "4K 超清".to_string(),
+        1080 => "1080P 高清".to_string(),
+        h => format!("{h}P"),
+    }
+}
+
+/// Picks the row a saved limit stands for: the largest one within it, else the smallest above.
+pub fn effective_quality_row(available: &[u32], limit: u32) -> Option<u32> {
+    available
+        .iter()
+        .copied()
+        .filter(|&h| h <= limit)
+        .max()
+        .or_else(|| available.iter().copied().min())
+}
+
+/// Formats a concise Bilibili quality badge label from `qn` and short-side pixels.
 pub fn bili_quality_label(qn: u32, height: u32) -> String {
     match qn {
         127 => "8K".to_string(),
@@ -10424,11 +10454,12 @@ pub fn select_best_dash_video<'a>(
         candidates.iter().collect()
     };
 
+    let short = |c: &DashVideoCandidate| video_short_side(c.width, c.height);
     let within_cap = pool
         .iter()
         .copied()
-        .filter(|c| c.height > 0 && c.height <= cap_h)
-        .max_by_key(|c| (c.height, c.id, c.bandwidth));
+        .filter(|c| short(c) > 0 && short(c) <= cap_h)
+        .max_by_key(|c| (short(c), c.id, c.bandwidth));
     if within_cap.is_some() {
         return within_cap;
     }
@@ -10436,8 +10467,8 @@ pub fn select_best_dash_video<'a>(
     let smallest_above = pool
         .iter()
         .copied()
-        .filter(|c| c.height > cap_h)
-        .min_by_key(|c| (c.height, c.bandwidth));
+        .filter(|c| short(c) > cap_h)
+        .min_by_key(|c| (short(c), c.bandwidth));
     if smallest_above.is_some() {
         return smallest_above;
     }
@@ -10458,6 +10489,12 @@ pub struct BiliDashVideoStream {
     pub codec_id: u32,
     pub codecs: String,
     pub urls: Vec<String>,
+}
+
+impl BiliDashVideoStream {
+    pub fn short_side(&self) -> u32 {
+        video_short_side(self.width, self.height)
+    }
 }
 
 /// Deduplicates raw DASH video candidates by `(qn, codec)` (keeping the highest-bandwidth entry
@@ -10486,7 +10523,7 @@ pub fn build_dash_video_streams(
         .into_iter()
         .map(|((qn, codec), (cand, urls))| BiliDashVideoStream {
             qn,
-            quality_label: bili_quality_label(qn, cand.height),
+            quality_label: bili_quality_label(qn, video_short_side(cand.width, cand.height)),
             width: cand.width,
             height: cand.height,
             frame_rate: cand.frame_rate.clone(),
@@ -10508,7 +10545,7 @@ pub fn build_dash_video_streams(
     };
     streams.sort_by(|a, b| {
         b.qn.cmp(&a.qn)
-            .then_with(|| b.height.cmp(&a.height))
+            .then_with(|| b.short_side().cmp(&a.short_side()))
             .then_with(|| codec_rank(b.codec).cmp(&codec_rank(a.codec)))
             .then_with(|| b.bandwidth.cmp(&a.bandwidth))
     });
@@ -10534,13 +10571,13 @@ fn select_initial_dash_stream<'a>(
     let pick_in_pool = |pool: &[&'a BiliDashVideoStream]| -> Option<&'a BiliDashVideoStream> {
         pool.iter()
             .copied()
-            .filter(|s| s.height > 0 && s.height <= cap_h)
-            .max_by_key(|s| (s.height, s.qn, s.bandwidth))
+            .filter(|s| s.short_side() > 0 && s.short_side() <= cap_h)
+            .max_by_key(|s| (s.short_side(), s.qn, s.bandwidth))
             .or_else(|| {
                 pool.iter()
                     .copied()
-                    .filter(|s| s.height > cap_h)
-                    .min_by_key(|s| (s.height, s.bandwidth))
+                    .filter(|s| s.short_side() > cap_h)
+                    .min_by_key(|s| (s.short_side(), s.bandwidth))
             })
             .or_else(|| pool.iter().copied().max_by_key(|s| (s.qn, s.bandwidth)))
     };
@@ -10612,7 +10649,7 @@ pub async fn resolve_video_and_danmaku_meta_with_opts(
 
     let mut available_heights: Vec<u32> = stream_candidates
         .iter()
-        .map(|s| s.height)
+        .map(|s| s.short_side())
         .filter(|&h| h > 0)
         .collect();
     available_heights.sort_unstable_by(|a, b| b.cmp(a));
@@ -13143,5 +13180,40 @@ Set-Cookie: DedeUserID__ckMd5=deadbeef; Path=/";
         })).unwrap();
         assert_eq!(tv.tracks.len(), 1);
         assert_eq!(tv.related_cards.len(), 1);
+    }
+
+    #[test]
+    fn quality_rows_have_distinct_labels_and_one_match() {
+        assert_eq!(video_short_side(1080, 1920), 1080);
+        assert_eq!(video_short_side(1920, 1080), 1080);
+        assert_eq!(video_short_side(0, 720), 720);
+        let rows = [4320, 2160, 1440, 1080, 1074, 720, 480, 360];
+        let labels: HashSet<String> = rows.iter().map(|&h| bili_height_label(h)).collect();
+        assert_eq!(labels.len(), rows.len());
+        assert_eq!(effective_quality_row(&rows, 1080), Some(1080));
+        assert_eq!(effective_quality_row(&[1440, 720], 1080), Some(720));
+        assert_eq!(effective_quality_row(&[2160, 1440], 1080), Some(1440));
+        assert_eq!(effective_quality_row(&[], 1080), None);
+    }
+
+    #[test]
+    fn dash_selection_uses_short_side_for_portrait() {
+        let node = |id: u32, w: u32, h: u32| {
+            json!({
+                "id": id, "baseUrl": format!("https://example.invalid/{id}.m4s"),
+                "bandwidth": 1_000_000, "width": w, "height": h,
+                "codecs": "avc1.640032", "codecid": 7
+            })
+        };
+        let playurl = json!({ "data": { "dash": { "video": [
+            node(80, 1080, 1920), node(64, 720, 1280), node(32, 480, 854)
+        ]}}});
+        let cands = extract_dash_video_candidates(&playurl);
+        let streams = build_dash_video_streams(&cands, BilibiliCdnPref::Auto);
+        for (cap, qn) in [(1080, 80), (720, 64), (480, 32)] {
+            assert_eq!(select_best_dash_video(&cands, cap).unwrap().id, qn, "cap {cap}");
+            let s = select_initial_dash_stream(&streams, cap, BiliVideoCodecPref::Auto).unwrap();
+            assert_eq!(s.qn, qn, "cap {cap}");
+        }
     }
 }

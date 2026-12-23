@@ -73,11 +73,29 @@ impl Drop for ScopedTestDataDir {
 }
 
 #[inline]
-fn active_test_override() -> Option<PathBuf> {
+fn installed_test_override() -> Option<PathBuf> {
     TEST_DATA_ROOT_OVERRIDE
         .read()
         .ok()
         .and_then(|g| g.clone())
+}
+
+/// The installed override, or a folder of this process when a test did not install one: several
+/// tests scan, prune and clear caches, which must never reach the developer's own library.
+/// `AM_LIGHT_LIVE_DATA` opts out for live tests that read the real login.
+fn active_test_override() -> Option<PathBuf> {
+    static PROCESS_ROOT: Lazy<PathBuf> = Lazy::new(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir()
+            .join("AMLight_test_sandbox")
+            .join(format!("data_{}_{nanos}", std::process::id()))
+    });
+    installed_test_override().or_else(|| {
+        (is_test_sandbox() && std::env::var_os("AM_LIGHT_LIVE_DATA").is_none())
+            .then(|| PROCESS_ROOT.clone())
+    })
 }
 
 pub(crate) fn is_cargo_test_exe_path(exe: &std::path::Path) -> bool {
@@ -106,7 +124,7 @@ pub(crate) fn is_cargo_test_exe_path(exe: &std::path::Path) -> bool {
 
 /// Returns `true` when running inside a test harness or sandboxed verification process.
 pub fn is_test_sandbox() -> bool {
-    if cfg!(test) || active_test_override().is_some() {
+    if cfg!(test) || installed_test_override().is_some() {
         return true;
     }
     if std::env::var_os("AM_LIGHT_TEST_SANDBOX").is_some()
@@ -114,12 +132,9 @@ pub fn is_test_sandbox() -> bool {
     {
         return true;
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if is_cargo_test_exe_path(&exe) {
-            return true;
-        }
-    }
-    false
+    static TEST_EXE: Lazy<bool> =
+        Lazy::new(|| std::env::current_exe().is_ok_and(|exe| is_cargo_test_exe_path(&exe)));
+    *TEST_EXE
 }
 
 fn fallback_local_appdata_base() -> Option<PathBuf> {
@@ -232,7 +247,7 @@ pub fn motion_art_cache_dir() -> Option<PathBuf> {
 }
 
 pub fn shader_cache_dir() -> Option<PathBuf> {
-    if let Some(ov) = active_test_override() {
+    if let Some(ov) = installed_test_override() {
         return Some(ov.join("local").join("AM-Light").join("shader_cache"));
     }
     if is_test_sandbox() {
@@ -250,7 +265,7 @@ pub fn dev_token_disk_path() -> Option<PathBuf> {
 }
 
 pub fn am_import_root_dir() -> PathBuf {
-    if let Some(ov) = active_test_override() {
+    if let Some(ov) = installed_test_override() {
         return ov.join("roaming").join("AMLight");
     }
     if is_test_sandbox() {
@@ -379,7 +394,7 @@ pub fn ui_layout_path() -> PathBuf {
 /// Default directory for downloaded tracks (`%USERPROFILE%\Music\AM-Light Downloads`).
 /// Strictly redirects into a temp sandbox when running under `ScopedTestDataDir` or `is_test_sandbox()`.
 pub fn default_track_downloads_dir() -> PathBuf {
-    if let Some(ov) = active_test_override() {
+    if let Some(ov) = installed_test_override() {
         return ov.join("downloads");
     }
     if is_test_sandbox() {
@@ -427,6 +442,21 @@ mod tests {
         assert!(plugin_state_path().starts_with(&root));
         assert!(plugin_secrets_path().starts_with(&root));
         assert!(boot_guard_path().starts_with(&root));
+    }
+
+    #[test]
+    fn tests_without_a_guard_never_see_the_real_data_folders() {
+        for path in [
+            local_root(),
+            roaming_root(),
+            legacy_hyphen_local_root(),
+            legacy_hyphen_roaming_root(),
+            local_library_index_path(),
+            art_cache_dir(),
+            motion_art_cache_dir(),
+        ] {
+            assert!(path.unwrap().starts_with(std::env::temp_dir()));
+        }
     }
 
     #[test]

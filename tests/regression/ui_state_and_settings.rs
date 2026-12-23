@@ -2117,10 +2117,19 @@ fn test_v0213_auto_updater_release_staging_modals_whats_new_and_settings_merge()
         None
     );
 
-    assert!(!should_trigger_pending_update(false, "0.2.12", &manifest));
-    assert!(!should_trigger_pending_update(true, "0.2.13", &manifest));
-    assert!(!should_trigger_pending_update(true, "0.2.14", &manifest));
-    assert!(should_trigger_pending_update(true, "0.2.12", &manifest));
+    assert!(!should_trigger_pending_update(false, "", "0.2.12", &manifest));
+    assert!(!should_trigger_pending_update(true, "", "0.2.13", &manifest));
+    assert!(!should_trigger_pending_update(true, "", "0.2.14", &manifest));
+    assert!(should_trigger_pending_update(true, "", "0.2.12", &manifest));
+    // A skipped version is not installed at startup, a different one still is.
+    assert!(!should_trigger_pending_update(true, "v0.2.13", "0.2.12", &manifest));
+    assert!(should_trigger_pending_update(true, "v0.2.11", "0.2.12", &manifest));
+    // Neither is one whose installer already failed twice at startup.
+    let mut tried = manifest.clone();
+    tried.startup_attempts = 1;
+    assert!(should_trigger_pending_update(true, "", "0.2.12", &tried));
+    tried.startup_attempts = 2;
+    assert!(!should_trigger_pending_update(true, "", "0.2.12", &tried));
 
     let silent_args = build_silent_update_args(4242, std::path::Path::new(r"C:\Apps\AMLight"), true);
     assert_eq!(
@@ -2137,7 +2146,7 @@ fn test_v0213_auto_updater_release_staging_modals_whats_new_and_settings_merge()
 
     // Tampering staged installer fails verification immediately!
     std::fs::write(&manifest.installer_path, &wrong_pe).expect("tamper installer");
-    assert!(!should_trigger_pending_update(true, "0.2.12", &manifest));
+    assert!(!should_trigger_pending_update(true, "", "0.2.12", &manifest));
 
     // 4. Post-update What's New (`just_updated_summary.json`) consume-once semantics
     let summary_path = tmp_root.join("just_updated_summary.json");

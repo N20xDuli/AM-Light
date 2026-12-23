@@ -205,6 +205,8 @@ mod fetch;
 mod helpers;
 mod input;
 mod lifecycle;
+mod live_tick;
+use live_tick::MiniProgress;
 mod messages;
 mod modals;
 mod navigation;
@@ -686,6 +688,7 @@ pub struct AppUi {
     last_progress_sec_bucket: i32,
     home_eq_cadence_accum_sec: f32,
     last_sidebar_eq_rect: Option<RectF>,
+    live: live_tick::LiveTick,
     last_visible_playing_row_rect: Option<RectF>,
     last_detail_hero_rect: Option<RectF>,
     last_detail_hero_radius: f32,

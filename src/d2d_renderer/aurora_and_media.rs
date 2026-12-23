@@ -877,9 +877,17 @@ impl D2DRenderer {
             }
         }
         struct ThreadLocalWic {
-            // Field declaration order guarantees `factory` releases BEFORE `_com_guard` calls `CoUninitialize()`!
-            factory: IWICImagingFactory,
-            _com_guard: WicComGuard,
+            factory: std::mem::ManuallyDrop<IWICImagingFactory>,
+            com_guard: WicComGuard,
+        }
+        impl Drop for ThreadLocalWic {
+            fn drop(&mut self) {
+                // Released before `com_guard` calls `CoUninitialize()`. On a thread whose apartment
+                // belongs to someone else, COM may be gone by now, and releasing would crash.
+                if self.com_guard.should_uninit {
+                    unsafe { std::mem::ManuallyDrop::drop(&mut self.factory) };
+                }
+            }
         }
         thread_local! {
             static WORKER_WIC: std::cell::RefCell<Option<ThreadLocalWic>> =
@@ -888,7 +896,7 @@ impl D2DRenderer {
         unsafe {
             let wic: IWICImagingFactory = WORKER_WIC.with(|cell| {
                 if let Some(ref existing) = *cell.borrow() {
-                    return Some(existing.factory.clone());
+                    return Some(IWICImagingFactory::clone(&existing.factory));
                 }
                 let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let guard = WicComGuard {
@@ -898,8 +906,8 @@ impl D2DRenderer {
                     CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
                 let cloned = created.clone();
                 *cell.borrow_mut() = Some(ThreadLocalWic {
-                    factory: created,
-                    _com_guard: guard,
+                    factory: std::mem::ManuallyDrop::new(created),
+                    com_guard: guard,
                 });
                 Some(cloned)
             })?;
@@ -2316,7 +2324,11 @@ impl D2DRenderer {
         symmetric_waveform: bool,
     ) {
         let n = levels.len();
-        if n == 0 || rect.w <= 2.0 || rect.h <= 2.0 {
+        if n == 0
+            || rect.w <= 2.0
+            || rect.h <= 2.0
+            || self.live.defer_bars(rect, color, symmetric_waveform)
+        {
             return;
         }
         let cx = rect.center_x();

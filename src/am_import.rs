@@ -3496,16 +3496,34 @@ pub fn check_local_am_media_ingested(
     LocalIngestState::Pending
 }
 
+/// Reads a stored list. A damaged file is kept beside the original before it gets replaced.
+fn read_store<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
+    let Ok(raw) = fs::read(path) else {
+        return Vec::new();
+    };
+    serde_json::from_slice(&raw).unwrap_or_else(|e| {
+        crate::logger::warn("AmImport", &format!("{} is unreadable: {e}", path.display()));
+        let _ = fs::write(path.with_extension("json.corrupt"), &raw);
+        Vec::new()
+    })
+}
+
+fn write_store<T: Serialize + ?Sized>(path: &Path, list: &T) {
+    let written = serde_json::to_vec_pretty(list)
+        .map_err(|e| e.to_string())
+        .and_then(|json| crate::plugins::secret_store::atomic_write_bytes(path, &json));
+    if let Err(e) = written {
+        crate::logger::warn("AmImport", &format!("could not save {}: {e}", path.display()));
+    }
+}
+
 pub fn pending_sync_store_path() -> PathBuf {
     app_data_root_dir().join("am_pending_sync.json")
 }
 
 pub fn load_pending_sync_entries() -> Vec<AmPendingSyncEntry> {
     let path = pending_sync_store_path();
-    let Ok(text) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let mut entries: Vec<AmPendingSyncEntry> = serde_json::from_str(&text).unwrap_or_default();
+    let mut entries: Vec<AmPendingSyncEntry> = read_store(&path);
     entries.retain(|e| e.should_retain_in_ledger());
     for e in &mut entries {
         if !e.title.trim().is_empty() {
@@ -3520,21 +3538,11 @@ pub fn load_pending_sync_entries() -> Vec<AmPendingSyncEntry> {
 
 pub fn save_pending_sync_entries(entries: &[AmPendingSyncEntry]) {
     let path = pending_sync_store_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let filtered: Vec<&AmPendingSyncEntry> = entries
         .iter()
         .filter(|e| e.should_retain_in_ledger())
         .collect();
-    if let Ok(json) = serde_json::to_string_pretty(&filtered) {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_file_name(format!("am_pending_sync.{seq}.tmp"));
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::remove_file(&path);
-            let _ = fs::rename(&tmp, &path);
-        }
-    }
+    write_store(&path, &filtered);
 }
 
 /// Builds a hybrid tracklist combining official Apple Music cloud tracks with pending
@@ -3608,27 +3616,14 @@ pub fn virtual_playlists_store_path() -> PathBuf {
 
 pub fn load_virtual_playlists() -> Vec<VirtualPlaylist> {
     let path = virtual_playlists_store_path();
-    let Ok(text) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let mut list: Vec<VirtualPlaylist> = serde_json::from_str(&text).unwrap_or_default();
+    let mut list: Vec<VirtualPlaylist> = read_store(&path);
     list.retain(|p| !p.id.trim().is_empty() && !p.name.trim().is_empty());
     list
 }
 
 pub fn save_virtual_playlists(playlists: &[VirtualPlaylist]) {
     let path = virtual_playlists_store_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(playlists) {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_file_name(format!("am_virtual_playlists.{seq}.tmp"));
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::remove_file(&path);
-            let _ = fs::rename(&tmp, &path);
-        }
-    }
+    write_store(&path, playlists);
 }
 
 pub fn create_virtual_playlist(

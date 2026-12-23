@@ -808,20 +808,6 @@ fn describe_init_error(e: &windows::core::Error) -> BpError {
     }
 }
 
-unsafe fn resolve_device(
-    enumerator: &IMMDeviceEnumerator,
-    preferred_device_id: Option<&str>,
-) -> Result<IMMDevice, String> {
-    if let Some(pid) = preferred_device_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !audio_viz::is_follow_system_default_device_id(s))
-    {
-        if let Ok(d) = enumerator.GetDevice(&HSTRING::from(pid)) {
-            return Ok(d);
-        }
-    }
-    get_default_render_endpoint(enumerator)
-}
 
 enum InitOutcome {
     Ready(IAudioClient),
@@ -910,11 +896,11 @@ const DEVICE_BUSY_RETRY: Duration = Duration::from_millis(2500);
 
 unsafe fn open_exclusive_sink(
     enumerator: &IMMDeviceEnumerator,
-    preferred_device_id: Option<&str>,
+    chosen_device_id: Option<&str>,
     src: &SrcInfo,
     gen: u64,
 ) -> Result<ExclusiveSink, BpError> {
-    let dev = resolve_device(enumerator, preferred_device_id)?;
+    let dev = pick_output_endpoint(enumerator, chosen_device_id)?;
     let device_id = read_immdevice_id(&dev);
     let mut chosen: Option<(IAudioClient, OutFormat)> = None;
     let started = Instant::now();
@@ -1697,7 +1683,7 @@ impl VizFeed {
             .spawn(move || {
                 let mut reset = true;
                 while let Ok(batch) = rx.recv() {
-                    audio_viz::push_synthetic_audio_batch("Bit-perfect", sr, bits, &batch, reset);
+                    audio_viz::push_playback_audio_batch("Bit-perfect", sr, bits, &batch, reset);
                     reset = false;
                 }
             })
@@ -1815,8 +1801,7 @@ unsafe fn reopen_output(
         if is_session_over(stop, gen) {
             break;
         }
-        let preferred = audio_viz::get_preferred_output_device_id();
-        match open_exclusive_sink(enumerator, preferred.as_deref(), info, gen) {
+        match open_exclusive_sink(enumerator, chosen_output_id().as_deref(), info, gen) {
             Ok(sink) => return Ok(sink),
             Err(e) => {
                 crate::logger::warn(
@@ -1964,12 +1949,11 @@ unsafe fn render_bitperfect_inner(
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
     let mut last_dev_epoch = audio_viz::output_device_epoch();
-    let mut sink = open_exclusive_sink(
-        &enumerator,
-        audio_viz::get_preferred_output_device_id().as_deref(),
-        &info,
-        gen,
-    )?;
+    // Unplugged between two songs: this one waits, paused, like one that was already playing.
+    if pause_if_chosen_output_lost(&enumerator, gen, initial_pos) {
+        return Ok(Exit::Paused(initial_pos));
+    }
+    let mut sink = open_exclusive_sink(&enumerator, chosen_output_id().as_deref(), &info, gen)?;
 
     // Decoding runs on its own thread; the render thread only ever takes from its queue.
     let ahead_samples = ((sr_f * QUEUE_AHEAD_SEC) as usize).max(sink.buf_frames as usize * 4) * ch;
@@ -2049,6 +2033,10 @@ unsafe fn render_bitperfect_inner(
             crate::logger::warn("bitperfect", &format!("output device lost: {}", $why));
             if device_failures > MAX_DEVICE_REOPENS {
                 return Err(BpError::DeviceLost(format!("{}", $why)));
+            }
+            if pause_if_chosen_output_lost(&enumerator, gen, last_pos) {
+                pause_out = Some(last_pos);
+                break;
             }
             sink = reopen_output(sink, &enumerator, &info, gen, stop)?;
             seek_base_sec = clamp_to_duration(last_pos, info.dur_sec);
@@ -2138,6 +2126,7 @@ unsafe fn render_bitperfect_inner(
         }
 
         if paused {
+            note_output_playing(None);
             if running {
                 let _ = sink.client.Stop();
                 last_pos = audible(&sink, seek_base_sec, &mut tl);
@@ -2159,25 +2148,15 @@ unsafe fn render_bitperfect_inner(
         }
 
         // 2. Output device switched in the app, or the followed Windows default changed.
-        let preferred = audio_viz::get_preferred_output_device_id();
-        let follows_default = preferred
-            .as_deref()
-            .is_none_or(audio_viz::is_follow_system_default_device_id);
+        //    The same probe notices the chosen device leaving or coming back.
         let epoch_now = audio_viz::output_device_epoch();
-        let mut desired: Option<Option<String>> = None;
-        if epoch_now != last_dev_epoch {
+        let mut desired: Option<String> = None;
+        if epoch_now != last_dev_epoch || last_default_probe.elapsed() >= DEFAULT_DEVICE_PROBE {
             last_dev_epoch = epoch_now;
             last_default_probe = Instant::now();
-            desired = Some(if follows_default {
-                query_default_render_device_id(&enumerator)
-            } else {
-                preferred.clone()
-            });
-        } else if follows_default && last_default_probe.elapsed() >= DEFAULT_DEVICE_PROBE {
-            last_default_probe = Instant::now();
-            desired = Some(query_default_render_device_id(&enumerator));
+            desired = wanted_output_id(&enumerator, chosen_output_id().as_deref());
         }
-        if let Some(Some(want)) = desired {
+        if let Some(want) = desired {
             if want != sink.device_id {
                 if running || tl.written > 0 {
                     last_pos = audible(&sink, seek_base_sec, &mut tl);
@@ -2313,6 +2292,7 @@ unsafe fn render_bitperfect_inner(
                     &mut settle_seq,
                 )
             {
+                note_output_playing(Some(&sink.device_id));
                 awaiting_onset = false;
                 last_sync = Instant::now();
             }
@@ -2327,6 +2307,7 @@ unsafe fn render_bitperfect_inner(
                 &mut settle_seq,
             )
         {
+            note_output_playing(Some(&sink.device_id));
             last_sync = Instant::now();
         }
 

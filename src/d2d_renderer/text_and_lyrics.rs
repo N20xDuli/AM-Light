@@ -1580,7 +1580,7 @@ impl D2DRenderer {
                 self.dc
                     .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.dc
-                    .SetTextRenderingParams(None::<&IDWriteRenderingParams>);
+                    .SetTextRenderingParams(self.default_text_params.as_ref());
             } else {
                 self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 self.dc
@@ -1597,7 +1597,7 @@ impl D2DRenderer {
             self.dc
                 .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             self.dc
-                .SetTextRenderingParams(None::<&IDWriteRenderingParams>);
+                .SetTextRenderingParams(self.default_text_params.as_ref());
         }
     }
 
@@ -1725,7 +1725,7 @@ impl D2DRenderer {
                     .SetTextRenderingParams(self.lyrics_text_params.as_ref());
             } else {
                 self.dc
-                    .SetTextRenderingParams(None::<&IDWriteRenderingParams>);
+                    .SetTextRenderingParams(self.default_text_params.as_ref());
             }
         }
     }

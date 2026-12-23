@@ -32,6 +32,8 @@ pub mod custom_sources;
 #[cfg(feature = "full-app")]
 pub mod downloads;
 #[cfg(feature = "full-app")]
+mod recycle_bin;
+#[cfg(feature = "full-app")]
 pub mod drm_fix;
 #[cfg(feature = "full-app")]
 pub mod http_client;
@@ -3577,6 +3579,9 @@ mod win_app {
             crate::logger::info("boot", "Another AM-Light instance is active; focused existing window");
             return;
         }
+        if crate::updater::try_launch_pending_silent_update_on_startup(env!("CARGO_PKG_VERSION")) {
+            return;
+        }
         if !crate::paths::is_test_sandbox() {
             let cli_safe_mode = crate::plugins::BootCrashGuard::parse_safe_mode_flag(
                 std::env::args().skip(1),
@@ -3937,10 +3942,14 @@ mod win_app {
                                 ctx.ui.is_window_focused = GetForegroundWindow() == hwnd;
                                 {
                                     let _busy = watchdog::begin_ui_busy(UiStage::Drain, 0);
-                                    if ctx.ui.drain_messages(&mut ctx.renderer) { settings::refresh(); }
+                                    if ctx.ui.drain_messages(&mut ctx.renderer) {
+                                        settings::refresh();
+                                        ctx.dirty = true;
+                                    }
                                 }
                                 {
                                     let _busy = watchdog::begin_ui_busy(UiStage::Render, 0);
+                                    ctx.ui.hint_live_tick(!ctx.dirty);
                                     ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, false);
                                 }
                                 watchdog::mark_ui_first_frame_ready();

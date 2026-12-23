@@ -348,7 +348,7 @@ fn mid_frame_3d_and_cover_flow_helpers_preserve_parent_transform() {
         .expect("CreateWindowExW for transform preserve test")
     };
 
-    let renderer = D2DRenderer::new(hwnd, 320, 240, 1.0).expect("D2DRenderer::new");
+    let mut renderer = D2DRenderer::new(hwnd, 320, 240, 1.0).expect("D2DRenderer::new");
     renderer.begin_draw(Color::rgb(14, 14, 18));
     renderer.set_transform(&parent);
 
@@ -2017,7 +2017,7 @@ fn continuous_squircle_lru_cache_reuse_and_non_identity_transform_accuracy() {
         .expect("CreateWindowExW")
     };
 
-    let renderer = D2DRenderer::new(hwnd, 320, 240, 1.0).expect("D2DRenderer::new");
+    let mut renderer = D2DRenderer::new(hwnd, 320, 240, 1.0).expect("D2DRenderer::new");
 
     // 1. Verify LRU cache hit reuse (0 repeat builds across positions, strokes, gradients, clips)
     renderer.reset_squircle_geom_build_count();
