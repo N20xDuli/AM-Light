@@ -16,6 +16,7 @@ impl AppUi {
         live_resize_no_vsync: bool,
     ) {
         let perf_frame_start = Instant::now();
+        let live_hint = self.live.hint.take();
         let frame_is_light = match self.settings.theme_mode {
             AppThemeMode::Dark => false,
             AppThemeMode::Light => true,
@@ -1919,7 +1920,22 @@ impl AppUi {
         } else {
             Theme::bg_primary()
         };
-        let dirty_plan = if was_settled_home_candidate
+        let live_fit = live_hint.is_some()
+            && !compact
+            && lyr_open_t <= 0.004
+            && !has_overlay_popup
+            && !r.has_active_artwork_fade()
+            && self.fits_live_tick();
+        if live_fit && live_hint == Some(true) {
+            let progress = (prog_px_bucket, prog_sec_bucket);
+            if self.try_live_tick(r, progress) {
+                self.last_rendered_motion_seq = cur_global_motion_seq;
+                return;
+            }
+        }
+        let dirty_plan = if live_fit {
+            DirtyFramePlan::full()
+        } else if was_settled_home_candidate
             && self.theme_crossfade_t <= 0.004
             && !self.show_settings_overlay
             && self.settings_overlay_open_t <= 0.008
@@ -1937,6 +1953,20 @@ impl AppUi {
             self.last_rendered_motion_seq = cur_global_motion_seq;
             return;
         }
+        if live_fit {
+            // Above the list there is the top bar, below it the player bar with its blurred edge.
+            let list_bottom = mini_pill.y - 24.0;
+            r.begin_live_collect(vec![
+                RectF::new(0.0, 0.0, sb_layout_w, win_h),
+                RectF::new(
+                    content_area.x,
+                    TOP_BAR_GUARD_H + 8.0,
+                    content_area.w,
+                    (list_bottom - TOP_BAR_GUARD_H - 8.0).max(0.0),
+                ),
+            ]);
+        }
+        self.live.progress = None;
         self.hit_regions.clear();
         self.live_ctx_anchor_this_frame = None;
         self.has_settling_motion_fade = false;
@@ -2731,6 +2761,9 @@ impl AppUi {
         self.maybe_dispatch_hover_detail_prefetch();
         self.maybe_flush_viewport_local_covers();
 
+        if live_fit {
+            self.finish_live_frame(r);
+        }
         if self.theme_crossfade_t > 0.004 {
             let t = self.theme_crossfade_t.clamp(0.0, 1.0);
             let ease = t * t * (3.0 - 2.0 * t);

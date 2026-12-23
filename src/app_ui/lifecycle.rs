@@ -591,6 +591,7 @@ impl AppUi {
             last_progress_sec_bucket: -1,
             home_eq_cadence_accum_sec: 0.0,
             last_sidebar_eq_rect: None,
+            live: Default::default(),
             last_visible_playing_row_rect: None,
             last_detail_hero_rect: None,
             last_detail_hero_radius: 14.0,
@@ -5467,6 +5468,13 @@ impl AppUi {
     }
 
     pub fn needs_continuous_animation(&self) -> bool {
+        self.moves_besides_playback()
+            || (!self.is_window_minimized
+                && (self.smtc.status == "Playing" || self.eq_bars_smooth.iter().any(|&v| v > 0.015)))
+    }
+
+    /// Anything that needs further frames, apart from the spectrum icons and playback progress.
+    pub(in crate::app_ui) fn moves_besides_playback(&self) -> bool {
         if self.is_window_minimized {
             return false;
         }
@@ -5618,9 +5626,6 @@ impl AppUi {
                     && (self.local_scanning || self.local_cover_match_running)))
             && !self.settings.reduce_motion
         {
-            return true;
-        }
-        if self.smtc.status == "Playing" || self.eq_bars_smooth.iter().any(|&v| v > 0.015) {
             return true;
         }
         if self.win_max_trans < 0.998

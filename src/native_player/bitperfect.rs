@@ -1697,7 +1697,7 @@ impl VizFeed {
             .spawn(move || {
                 let mut reset = true;
                 while let Ok(batch) = rx.recv() {
-                    audio_viz::push_synthetic_audio_batch("Bit-perfect", sr, bits, &batch, reset);
+                    audio_viz::push_playback_audio_batch("Bit-perfect", sr, bits, &batch, reset);
                     reset = false;
                 }
             })

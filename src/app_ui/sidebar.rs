@@ -5310,14 +5310,16 @@ impl AppUi {
                 );
                 r.fill_rounded_rect(seg_r, pb.h * 0.5, Theme::ink(seg_a));
             } else if self.smtc.duration_sec > 0.5 {
-                r.fill_rounded_rect(pb, 1.5, pb_track_col);
-                let frac = (self.smtc.position_sec / self.smtc.duration_sec).clamp(0.0, 1.0) as f32;
-                crate::lyrics_view::draw_smooth_progress_fill(
-                    r,
-                    pb,
-                    frac,
-                    pb_fill_col,
-                );
+                let line = MiniProgress {
+                    bar: pb,
+                    track_col: pb_track_col,
+                    fill_col: pb_fill_col,
+                };
+                if r.live_collecting() {
+                    self.live.progress = Some(line);
+                } else {
+                    line.draw(r, self.smtc.position_sec, self.smtc.duration_sec);
+                }
                 let seek_hit = RectF::new(pb.x, pill.bottom() - 13.0, pb.w, 13.0);
                 self.hit_regions.push(HitRegion {
                     rect: seek_hit,
