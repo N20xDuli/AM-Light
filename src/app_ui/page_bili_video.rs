@@ -1058,10 +1058,11 @@ impl AppUi {
             if had_prev {
                 let st = self.bili_video_engine.stats();
                 self.bili_video_stage.switch_transition_t = if reduce_motion { 0.0 } else { 1.0 };
-                let q_lbl = if st.height >= 2160 {
+                let side = bilibili_api::video_short_side(st.width, st.height);
+                let q_lbl = if side == 2160 {
                     "4K".to_string()
-                } else if st.height > 0 {
-                    format!("{}P", st.height)
+                } else if side > 0 {
+                    format!("{side}P")
                 } else {
                     "新画质".to_string()
                 };
@@ -1557,6 +1558,7 @@ impl AppUi {
             .volume
             .unwrap_or(self.settings.playback_volume)
             .clamp(0.0, 1.0);
+        let mut mute_badge = None;
         if cur_vol <= 0.005 {
             let mute_r = RectF::new(player_r.x + 12.0, player_r.bottom() - bar_h - 34.0, 128.0, 26.0);
             let m_hov = mute_r.contains(mx, my);
@@ -1581,10 +1583,7 @@ impl AppUi {
                 true,
                 false,
             );
-            self.hit_regions.push(HitRegion {
-                rect: mute_r,
-                action: UiAction::ToggleBiliMute,
-            });
+            mute_badge = Some(mute_r);
         }
 
         // Embedded player control bar inside bottom edge of player_r (auto-hides cleanly to 0!)
@@ -1600,6 +1599,10 @@ impl AppUi {
             rect: video_click_r,
             action: UiAction::TogglePlayPause,
         });
+        // Above the video, or a click on it would only pause.
+        if let Some(rect) = mute_badge {
+            self.hit_regions.push(HitRegion { rect, action: UiAction::ToggleBiliMute });
+        }
         if player_bar_a > 0.02 {
             let bar_r = RectF::new(player_r.x, player_r.bottom() - bar_h, player_r.w, bar_h);
             let pushed = player_bar_a < 0.995
@@ -1886,6 +1889,7 @@ impl AppUi {
         rx = dm_r.x - 8.0;
 
         if let BiliVideoStatus::Playing {
+            width,
             height,
             codec,
             backend,
@@ -1894,7 +1898,8 @@ impl AppUi {
         } = status
         {
             if *height > 0 && rx > back_r.right() + 220.0 {
-                let q_txt = format!("{height}P · {} · {}", codec.short_label(), backend.badge_label());
+                let side = bilibili_api::video_short_side(*width, *height);
+                let q_txt = format!("{side}P · {} · {}", codec.short_label(), backend.badge_label());
                 let q_w =
                     (r.measure_single_line_text_width(&q_txt, 11.2, 600) + 18.0).clamp(90.0, 200.0);
                 let q_r = RectF::new(rx - q_w, win_rect.y + 9.0, q_w, 26.0);
@@ -2076,12 +2081,8 @@ impl AppUi {
         });
         rx = cfg_r.x - 6.0;
 
-        let cur_h = if self.settings.bili_video_max_height == 0 {
-            1080
-        } else {
-            self.settings.bili_video_max_height
-        };
-        let qual_lbl = if cur_h >= 2160 {
+        let cur_h = self.current_bili_quality_row();
+        let qual_lbl = if cur_h == 2160 {
             "4K ▾".to_string()
         } else {
             format!("{cur_h}P ▾")
@@ -2372,11 +2373,7 @@ impl AppUi {
 
         match pop {
             BiliVideoPopover::Quality => {
-                let cur_h = if self.settings.bili_video_max_height == 0 {
-                    1080
-                } else {
-                    self.settings.bili_video_max_height
-                };
+                let cur_h = self.current_bili_quality_row();
                 for h in self.normalized_bili_heights() {
                     let row_r = RectF::new(pop_r.x + 6.0, iy, pop_r.w - 12.0, 28.0);
                     let active = h == cur_h;
@@ -2386,13 +2383,7 @@ impl AppUi {
                     } else if hov {
                         r.fill_rounded_rect(row_r, 7.0, Color::rgba(255, 255, 255, 0.10));
                     }
-                    let lbl = if h >= 2160 {
-                        "4K 超清".to_string()
-                    } else if h >= 1080 {
-                        "1080P 高清".to_string()
-                    } else {
-                        format!("{h}P")
-                    };
+                    let lbl = bilibili_api::bili_height_label(h);
                     r.draw_text(
                         &lbl,
                         RectF::new(row_r.x + 10.0, row_r.y, row_r.w - 30.0, row_r.h),
@@ -2817,6 +2808,16 @@ impl AppUi {
         if pushed {
             r.pop_layer();
         }
+    }
+
+    /// Row of the quality menu that the saved limit selects for this video.
+    fn current_bili_quality_row(&self) -> u32 {
+        let limit = match self.settings.bili_video_max_height {
+            0 => 1080,
+            h => h,
+        };
+        bilibili_api::effective_quality_row(&self.bili_video_stage.available_heights, limit)
+            .unwrap_or(limit)
     }
 
     fn normalized_bili_heights(&self) -> Vec<u32> {
