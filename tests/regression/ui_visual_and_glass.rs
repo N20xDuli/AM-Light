@@ -2751,7 +2751,8 @@ fn test_liquid_glass_rework_hlsl_optics_settings_and_visual_qa() {
     let loaded = AppSettings::load_from_paths(&[legacy_path]).expect("load legacy");
     assert_eq!(loaded.liquid_glass_style, LiquidGlassStyle::Auto);
     assert!((loaded.liquid_glass_refraction - 1.0).abs() < 1e-4);
-    assert!((loaded.liquid_glass_dispersion - 1.0).abs() < 1e-4);
+    // Settings from before the zero-dispersion default are moved to it once.
+    assert!(loaded.liquid_glass_dispersion.abs() < 1e-4);
 
     let clamp_path = tmp_dir.join("clamp.json");
     std::fs::write(
