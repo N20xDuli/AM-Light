@@ -22,12 +22,13 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::{
     eConsole, eMultimedia, eRender, IAudioClient, IAudioClock, IAudioRenderClient, IMMDevice,
     IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, WAVEFORMATEXTENSIBLE,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFSourceReader, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio,
     MFShutdown, MFStartup, MFAudioFormat_Float, MFSTARTUP_FULL, MF_MT_AUDIO_BITS_PER_SAMPLE,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_MT_AUDIO_CHANNEL_MASK, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
     MF_PD_DURATION, MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
 };
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
@@ -834,6 +835,9 @@ fn append_queue_tracks_locked(g: &mut PlayerShared, new_tracks: Vec<AgentTrackIn
             if !existing.insert(key) {
                 continue;
             }
+        }
+        if !g.original_queue.is_empty() {
+            g.original_queue.push(tr.clone());
         }
         g.queue.push(tr);
         appended += 1;
@@ -1704,6 +1708,7 @@ pub fn find_cached_stream_file(dir: &Path, key: u64) -> Option<PathBuf> {
         let candidate = dir.join(format!("trk_{key:016x}.{ext}"));
         if let Ok(meta) = fs::metadata(&candidate) {
             if meta.is_file() && meta.len() > 8192 {
+                mark_cache_file_used(&candidate);
                 return Some(candidate);
             }
         }
@@ -1711,7 +1716,24 @@ pub fn find_cached_stream_file(dir: &Path, key: u64) -> Option<PathBuf> {
     None
 }
 
-fn prune_stream_cache(dir: &Path) {
+/// Eviction goes by modification time, so a cache hit has to refresh it. Best effort: a file
+/// another component holds without write sharing keeps its old time.
+fn mark_cache_file_used(path: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    if let Ok(f) = fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .open(path)
+    {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
+/// The local file the player is reading, which eviction must leave alone.
+static PLAYING_FILE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// Evicts the least recently used cache files. `just_written` and the file being played stay.
+fn prune_stream_cache(dir: &Path, just_written: &Path) {
     const MAX_STREAM_CACHE_FILES: usize = 14;
     const TARGET_STREAM_CACHE_FILES: usize = 10;
     const MAX_STREAM_CACHE_BYTES: u64 = 256 * 1024 * 1024;
@@ -1744,11 +1766,15 @@ fn prune_stream_cache(dir: &Path) {
         return;
     }
     entries.sort_by_key(|(_, _, t)| *t);
+    let playing = PLAYING_FILE.read().unwrap_or_else(|e| e.into_inner()).clone();
     let mut remaining_files = entries.len();
     for (p, len, _) in entries {
         if remaining_files <= TARGET_STREAM_CACHE_FILES && total_bytes <= TARGET_STREAM_CACHE_BYTES
         {
             break;
+        }
+        if p == just_written || playing.as_deref() == Some(p.as_path()) {
+            continue;
         }
         if fs::remove_file(&p).is_ok() {
             remaining_files = remaining_files.saturating_sub(1);
@@ -1960,7 +1986,7 @@ async fn download_stream_to_cache_with_key_for_gen(
             let _ = fs::remove_file(&commit_dst);
             fs::rename(&commit_tmp, &commit_dst)
                 .map_err(|e| format!("提交音频缓存失败: {e}"))?;
-            prune_stream_cache(&commit_dir);
+            prune_stream_cache(&commit_dir, &commit_dst);
             Ok(commit_dst)
         })
         .await
@@ -2959,7 +2985,7 @@ fn promote_disk_file(
             disk.path = dst.clone();
             disk.keep = true;
             disk.file = File::open(&dst).ok();
-            prune_stream_cache(&wt.dir);
+            prune_stream_cache(&wt.dir, &dst);
             Some(dst)
         }
         Err(_) => {
@@ -4557,6 +4583,8 @@ pub fn start_playback_file_for_gen(
         let st = snapshot_locked(&g);
         let qr = next_queue_rev();
         let qs = snapshot_queue_locked(&g);
+        *PLAYING_FILE.write().unwrap_or_else(|e| e.into_inner()) =
+            Some(PathBuf::from(&source_str));
         (gen, prev_j, prev_p, sr, st, qr, qs)
     };
 
@@ -5388,6 +5416,16 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                     return Ok(SmtcState::default());
                 }
                 let len = g.queue.len();
+                let wraps = get_repeat_mode().is_active();
+                let restarts = g.position_sec > 4.0 && !g.switching_track;
+                let at_end = if act == "next" {
+                    g.queue_index + 1 >= len
+                } else {
+                    g.queue_index == 0 && !restarts
+                };
+                if at_end && !wraps {
+                    return Ok(snapshot_locked(&g));
+                }
                 let next_idx = if act == "next" {
                     (g.queue_index + 1) % len
                 } else if g.position_sec > 4.0 && !g.switching_track {
@@ -5570,6 +5608,316 @@ impl Drop for EventHandleGuard {
     }
 }
 
+/// Folds a multichannel frame into stereo: centre and surrounds at -3 dB on their side, LFE
+/// dropped, everything scaled down so a full-scale frame cannot clip.
+struct StereoDownmix {
+    channels: usize,
+    left: Vec<f32>,
+    right: Vec<f32>,
+}
+
+impl StereoDownmix {
+    /// `positions` holds the WAVE channel mask bit of each channel; anything that does not match
+    /// the channel count is treated as unknown.
+    fn new(channels: usize, positions: &[u32]) -> Self {
+        const FRONT_LEFT: u32 = 0x1;
+        const FRONT_RIGHT: u32 = 0x2;
+        const LFE: u32 = 0x8;
+        const LEFT_SIDE: u32 = 0x10 | 0x40 | 0x200 | 0x1000 | 0x8000;
+        const RIGHT_SIDE: u32 = 0x20 | 0x80 | 0x400 | 0x4000 | 0x2_0000;
+        const MINUS_3_DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        let positions = if positions.len() == channels {
+            positions.to_vec()
+        } else {
+            // Usual WAVE / FLAC layouts by channel count.
+            mask_positions(match channels {
+                3 => 0x7,
+                4 => 0x33,
+                5 => 0x37,
+                6 => 0x3F,
+                7 => 0x70F,
+                8 => 0x63F,
+                _ => 0,
+            })
+        };
+        let (mut left, mut right) = (vec![0.0f32; channels], vec![0.0f32; channels]);
+        if positions.is_empty() {
+            // Unknown layout: the first pair is the front, the rest alternates left and right.
+            for c in 0..channels {
+                let side = if c % 2 == 0 { &mut left } else { &mut right };
+                side[c] = if c < 2 { 1.0 } else { MINUS_3_DB };
+            }
+        } else {
+            for (c, bit) in positions.into_iter().enumerate() {
+                match bit {
+                    FRONT_LEFT => left[c] = 1.0,
+                    FRONT_RIGHT => right[c] = 1.0,
+                    LFE => {}
+                    b if b & LEFT_SIDE != 0 => left[c] = MINUS_3_DB,
+                    b if b & RIGHT_SIDE != 0 => right[c] = MINUS_3_DB,
+                    _ => {
+                        left[c] = MINUS_3_DB;
+                        right[c] = MINUS_3_DB;
+                    }
+                }
+            }
+        }
+        let peak = left.iter().sum::<f32>().max(right.iter().sum::<f32>());
+        if peak > 1.0 {
+            for v in left.iter_mut().chain(right.iter_mut()) {
+                *v /= peak;
+            }
+        }
+        Self {
+            channels,
+            left,
+            right,
+        }
+    }
+
+    fn mix(&self, frame: &[f32]) -> [f32; 2] {
+        let side = |coef: &[f32]| -> f32 {
+            frame
+                .iter()
+                .zip(coef)
+                .map(|(s, k)| if s.is_finite() { s * k } else { 0.0 })
+                .sum()
+        };
+        [side(&self.left), side(&self.right)]
+    }
+}
+
+/// Speakers named by a WAVE channel mask, in channel order.
+fn mask_positions(mask: u32) -> Vec<u32> {
+    (0..32).map(|b| 1u32 << b).filter(|b| mask & b != 0).collect()
+}
+
+/// Stereo pair of the frame starting at `base` in interleaved `pcm`; `None` past the end.
+/// Mono and stereo pass through untouched.
+#[inline]
+fn stereo_frame(pcm: &[f32], base: usize, ch: usize, downmix: &StereoDownmix) -> Option<[f32; 2]> {
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    if ch > 2 {
+        return pcm.get(base..base + ch).map(|frame| downmix.mix(frame));
+    }
+    let l = *pcm.get(base)?;
+    let r = if ch == 2 {
+        pcm.get(base + 1).copied().unwrap_or(l)
+    } else {
+        l
+    };
+    Some([finite(l), finite(r)])
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DrainEnd {
+    /// Everything handed to the device was played, or nothing more can be heard from it.
+    Drained,
+    /// Pause, seek, stop or a newer session asked for attention first.
+    Interrupted,
+}
+
+/// Waits until the device has played what is still in its buffer. `padding` is `None` once the
+/// device is gone; `limit` guards against drivers that never report an empty buffer.
+fn wait_for_device_drain(
+    mut padding: impl FnMut() -> Option<u32>,
+    mut interrupted: impl FnMut() -> bool,
+    limit: Duration,
+) -> DrainEnd {
+    let started = Instant::now();
+    loop {
+        if interrupted() {
+            return DrainEnd::Interrupted;
+        }
+        if padding().is_none_or(|p| p == 0) || started.elapsed() >= limit {
+            return DrainEnd::Drained;
+        }
+        thread::sleep(Duration::from_millis(4));
+    }
+}
+
+/// The output device picked in the app (`None` while following the Windows default).
+fn chosen_output_id() -> Option<String> {
+    audio_viz::get_preferred_output_device_id()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !audio_viz::is_follow_system_default_device_id(s))
+}
+
+/// `GetDevice` also returns endpoints that are unplugged or disabled, which cannot be opened.
+unsafe fn active_endpoint(enumerator: &IMMDeviceEnumerator, id: &str) -> Option<IMMDevice> {
+    let dev = enumerator.GetDevice(&HSTRING::from(id)).ok()?;
+    (dev.GetState().ok()? == DEVICE_STATE_ACTIVE).then_some(dev)
+}
+
+/// The chosen device while it is connected, otherwise the Windows default.
+unsafe fn pick_output_endpoint(
+    enumerator: &IMMDeviceEnumerator,
+    chosen: Option<&str>,
+) -> Result<IMMDevice, String> {
+    if let Some(id) = chosen {
+        if let Some(dev) = active_endpoint(enumerator, id) {
+            CHOSEN_OUTPUT_WATCH
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .connected(id);
+            return Ok(dev);
+        }
+        let first_time = CHOSEN_OUTPUT_WATCH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .report_missing(id);
+        if first_time {
+            post_output_notice("所选输出设备未连接，已改用系统默认设备");
+        }
+    }
+    get_default_render_endpoint(enumerator)
+}
+
+/// Id of the endpoint playback should be on right now.
+unsafe fn wanted_output_id(
+    enumerator: &IMMDeviceEnumerator,
+    chosen: Option<&str>,
+) -> Option<String> {
+    match chosen.and_then(|id| active_endpoint(enumerator, id)) {
+        Some(dev) => Some(read_immdevice_id(&dev)).filter(|id| !id.is_empty()),
+        None => query_default_render_device_id(enumerator),
+    }
+}
+
+/// How long after its last output the chosen device still counts as "being listened to".
+const CHOSEN_OUTPUT_IN_USE: Duration = Duration::from_secs(5);
+
+/// What is known about the device picked in the app, across tracks.
+#[derive(Default)]
+struct ChosenOutputWatch {
+    id: String,
+    last_output: Option<Instant>,
+    /// The user already knows it is missing.
+    reported: bool,
+}
+
+impl ChosenOutputWatch {
+    fn select(&mut self, id: &str) {
+        if self.id != id {
+            *self = Self {
+                id: id.to_string(),
+                ..Self::default()
+            };
+        }
+    }
+
+    fn connected(&mut self, id: &str) {
+        self.select(id);
+        self.reported = false;
+    }
+
+    /// Returns `true` the first time the device is found missing.
+    fn report_missing(&mut self, id: &str) -> bool {
+        self.select(id);
+        !std::mem::replace(&mut self.reported, true)
+    }
+
+    fn playing(&mut self, id: &str) {
+        self.select(id);
+        self.last_output = Some(Instant::now());
+    }
+
+    /// The device went missing: was it being listened to? Answers `true` once per loss.
+    fn take_lost_in_use(&mut self, id: &str) -> bool {
+        self.select(id);
+        self.last_output
+            .take()
+            .is_some_and(|t| t.elapsed() < CHOSEN_OUTPUT_IN_USE)
+    }
+}
+
+static CHOSEN_OUTPUT_WATCH: Lazy<Mutex<ChosenOutputWatch>> =
+    Lazy::new(|| Mutex::new(ChosenOutputWatch::default()));
+
+/// Records that sound is coming out of `active_id` (or, with `None`, that it stopped on purpose).
+fn note_output_playing(active_id: Option<&str>) {
+    let mut watch = CHOSEN_OUTPUT_WATCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match (active_id, chosen_output_id()) {
+        (Some(active), Some(chosen)) if active.eq_ignore_ascii_case(&chosen) => {
+            watch.playing(&chosen)
+        }
+        _ => watch.last_output = None,
+    }
+}
+
+static OUTPUT_NOTICE: Mutex<Option<&'static str>> = Mutex::new(None);
+
+fn post_output_notice(text: &'static str) {
+    *OUTPUT_NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+    wake_ui();
+}
+
+/// Message about the output device for the UI to show once (a key of the translation table).
+pub fn take_output_notice() -> Option<&'static str> {
+    OUTPUT_NOTICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+/// When the chosen device was unplugged while playing, pauses at `pos_sec` instead of carrying
+/// on through another device. Returns whether it did.
+unsafe fn pause_if_chosen_output_lost(
+    enumerator: &IMMDeviceEnumerator,
+    gen: u64,
+    pos_sec: f64,
+) -> bool {
+    let Some(id) = chosen_output_id() else {
+        return false;
+    };
+    if active_endpoint(enumerator, &id).is_some() {
+        return false;
+    }
+    let lost_in_use = CHOSEN_OUTPUT_WATCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_lost_in_use(&id);
+    if !lost_in_use || !pause_at(gen, pos_sec) {
+        return false;
+    }
+    let first_time = CHOSEN_OUTPUT_WATCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .report_missing(&id);
+    if first_time {
+        post_output_notice("输出设备已断开，已暂停播放");
+    }
+    true
+}
+
+/// Pauses session `gen` at `pos_sec`; resuming decodes again from exactly there.
+fn pause_at(gen: u64, pos_sec: f64) -> bool {
+    let (rev, st) = {
+        let Ok(mut g) = PLAYER.lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::pause_at") else {
+            return false;
+        };
+        if PLAY_SESSION_GEN.load(Ordering::Acquire) != gen {
+            return false;
+        }
+        set_paused_locked(&mut g, true);
+        g.awaiting_pause_settle = false;
+        g.position_sec = if g.duration_sec > 0.5 {
+            pos_sec.clamp(0.0, g.duration_sec)
+        } else {
+            pos_sec.max(0.0)
+        };
+        let resume_at = g.position_sec;
+        set_pending_seek_locked(&mut g, Some(resume_at));
+        g.last_updated = Instant::now();
+        (next_snapshot_rev(), snapshot_locked(&g))
+    };
+    publish_ui_snapshot(rev, &st);
+    wake_ui();
+    true
+}
+
 struct WasapiRenderSession {
     active_device_id: String,
     client: IAudioClient,
@@ -5630,21 +5978,10 @@ unsafe fn query_default_render_device_id(enumerator: &IMMDeviceEnumerator) -> Op
 
 unsafe fn open_wasapi_render_session(
     enumerator: &IMMDeviceEnumerator,
-    preferred_device_id: Option<&str>,
+    chosen_device_id: Option<&str>,
     session_gen: u64,
 ) -> Result<WasapiRenderSession, String> {
-    let dev: IMMDevice = if let Some(pid) = preferred_device_id
-        .map(str::trim)
-        .filter(|s| !audio_viz::is_follow_system_default_device_id(s))
-    {
-        let h_id = HSTRING::from(pid);
-        match enumerator.GetDevice(&h_id) {
-            Ok(d) => d,
-            Err(_) => get_default_render_endpoint(enumerator)?,
-        }
-    } else {
-        get_default_render_endpoint(enumerator)?
-    };
+    let dev = pick_output_endpoint(enumerator, chosen_device_id)?;
 
     let active_device_id = read_immdevice_id(&dev);
     let mut client: IAudioClient = dev
@@ -5756,6 +6093,8 @@ struct OpenedMfReader {
     reader: AudioSourceReader,
     src_sr: u32,
     src_ch: usize,
+    /// Speaker of each decoded channel (WAVE channel mask bits), empty when unknown.
+    ch_positions: Vec<u32>,
     native_sr: u32,
     native_ch: u16,
     native_bps: Option<u16>,
@@ -5793,6 +6132,7 @@ fn open_builtin_ogg_reader(
     let ogg = crate::ogg_decoder::OggAudioReader::open(source_url_or_path, &stream.file_ext)?;
     let src_sr = ogg.src_sr;
     let src_ch = ogg.src_ch;
+    let ch_positions = ogg.src_ch_positions.clone();
     let native_sr = ogg.native_sr;
     let native_ch = ogg.native_ch;
     let native_bps = ogg.native_bps;
@@ -5801,6 +6141,7 @@ fn open_builtin_ogg_reader(
         reader: AudioSourceReader::OggBuiltIn(Box::new(ogg)),
         src_sr,
         src_ch,
+        ch_positions,
         native_sr,
         native_ch,
         native_bps,
@@ -5902,6 +6243,9 @@ unsafe fn open_mf_source_reader(
         .unwrap_or(44100)
         .max(8000);
 
+    let ch_positions =
+        mask_positions(out_type.GetUINT32(&MF_MT_AUDIO_CHANNEL_MASK).unwrap_or(0));
+
     let mut file_dur_sec = 0.0f64;
     if let Ok(pv) = reader.GetPresentationAttribute(
         MF_SOURCE_READER_MEDIASOURCE.0 as u32,
@@ -5917,6 +6261,7 @@ unsafe fn open_mf_source_reader(
         reader: AudioSourceReader::MediaFoundation(reader),
         src_sr,
         src_ch,
+        ch_positions,
         native_sr,
         native_ch,
         native_bps,
@@ -6235,6 +6580,7 @@ fn render_audio_source_pass(
         let mut reader = opened.reader;
         let mut src_ch = opened.src_ch;
         let mut src_sr = opened.src_sr;
+        let mut downmix = StereoDownmix::new(src_ch, &opened.ch_positions);
         let native_sr = opened.native_sr;
         let native_ch = opened.native_ch;
         let native_bps = opened.native_bps;
@@ -6291,7 +6637,9 @@ fn render_audio_source_pass(
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
         let mut last_dev_epoch = audio_viz::output_device_epoch();
-        let mut cur_preferred_id = audio_viz::get_preferred_output_device_id();
+        let mut cur_preferred_id = chosen_output_id();
+        // Unplugged between two songs: this one waits, paused, like one that was already playing.
+        let _ = pause_if_chosen_output_lost(&enumerator, gen, seek_base_sec);
         let mut wasapi: Option<WasapiRenderSession> = Some(open_wasapi_render_session(
             &enumerator,
             cur_preferred_id.as_deref(),
@@ -6326,6 +6674,8 @@ fn render_audio_source_pass(
         }
         let mut need_reset_on_resume = false;
         let mut last_default_probe = Instant::now();
+        // Frames still queued on a device that vanished: written, but never heard.
+        let mut unheard_out_frames: u32 = 0;
         let mut consecutive_rebind_errs = 0usize;
         let mut read_error_recoveries = 0usize;
         const MAX_READ_ERROR_RECOVERIES: usize = 1;
@@ -6525,6 +6875,7 @@ fn render_audio_source_pass(
             // Never nest `PLAYER` inside `PLAYER_WAKE`: read wake seq first, check `PLAYER` unlocked from `PLAYER_WAKE`,
             // then wait on `PLAYER_WAKE` only if wake seq did not advance (zero missed wakeups, leaf `PLAYER_WAKE`).
             if paused {
+                note_output_playing(None);
                 if client_running {
                     let mut exact_pause_pos: Option<f64> = None;
                     if let Some(ref s) = wasapi {
@@ -6642,27 +6993,24 @@ fn render_audio_source_pass(
             let epoch_now = audio_viz::output_device_epoch();
             if epoch_now != last_dev_epoch {
                 last_dev_epoch = epoch_now;
-                cur_preferred_id = audio_viz::get_preferred_output_device_id();
+                cur_preferred_id = chosen_output_id();
                 last_default_probe = Instant::now();
                 let active_id = wasapi
                     .as_ref()
                     .map(|s| s.active_device_id.as_str())
                     .unwrap_or("");
-                let desired_id = match cur_preferred_id.as_deref() {
-                    Some(pid) => Some(pid.to_string()),
-                    None => query_default_render_device_id(&enumerator),
-                };
+                let desired_id = wanted_output_id(&enumerator, cur_preferred_id.as_deref());
                 if desired_id.as_deref() != Some(active_id) || active_id.is_empty() {
                     need_rebind = true;
                 }
-            } else if cur_preferred_id.is_none()
-                && last_default_probe.elapsed() >= Duration::from_millis(650)
-            {
+            } else if last_default_probe.elapsed() >= Duration::from_millis(650) {
+                // Also notices the chosen device leaving or coming back.
                 last_default_probe = Instant::now();
-                if let (Some(def_id), Some(ref s)) =
-                    (query_default_render_device_id(&enumerator), &wasapi)
-                {
-                    if def_id != s.active_device_id {
+                if let (Some(want_id), Some(ref s)) = (
+                    wanted_output_id(&enumerator, cur_preferred_id.as_deref()),
+                    &wasapi,
+                ) {
+                    if want_id != s.active_device_id {
                         need_rebind = true;
                     }
                 }
@@ -6677,6 +7025,8 @@ fn render_audio_source_pass(
                             discarded_pad,
                             step_src_per_out,
                         );
+                    } else {
+                        unheard_out_frames = s.buf_frames;
                     }
                 }
                 wasapi = None;
@@ -6685,7 +7035,17 @@ fn render_audio_source_pass(
                 frames_written_since_start = 0;
                 clock_start_ticks = None;
                 need_reset_on_resume = false;
-                cur_preferred_id = audio_viz::get_preferred_output_device_id();
+                cur_preferred_id = chosen_output_id();
+                let heard_until = compute_audible_position_sec(
+                    seek_base_sec,
+                    played_src_frames,
+                    std::mem::take(&mut unheard_out_frames),
+                    step_src_per_out,
+                    src_sr,
+                );
+                if pause_if_chosen_output_lost(&enumerator, gen, heard_until) {
+                    continue;
+                }
                 match open_wasapi_render_session(&enumerator, cur_preferred_id.as_deref(), gen) {
                     Ok(new_s) => {
                         step_src_per_out = (src_sr as f64) / (new_s.out_sr as f64);
@@ -6839,20 +7199,16 @@ fn render_audio_source_pass(
                                 consecutive_stream_ticks = 0;
                                 continue;
                             }
+                            if downmix.channels != src_ch {
+                                downmix = StereoDownmix::new(src_ch, &ogg.src_ch_positions);
+                            }
                             for f in start_frame..frames {
-                                let base = f * src_ch;
-                                let Some(&l) = ogg_pcm_buf.get(base) else {
+                                let Some(lr) =
+                                    stereo_frame(&ogg_pcm_buf, f * src_ch, src_ch, &downmix)
+                                else {
                                     break;
                                 };
-                                let r = if src_ch >= 2 {
-                                    ogg_pcm_buf.get(base + 1).copied().unwrap_or(l)
-                                } else {
-                                    l
-                                };
-                                pcm_stereo.push_back([
-                                    if l.is_finite() { l } else { 0.0 },
-                                    if r.is_finite() { r } else { 0.0 },
-                                ]);
+                                pcm_stereo.push_back(lr);
                             }
                             if pcm_stereo.len() > before_len {
                                 empty_reads = 0;
@@ -7231,14 +7587,15 @@ fn render_audio_source_pass(
                     }
 
                     if !discarded_preroll {
+                        if downmix.channels != src_ch {
+                            downmix = StereoDownmix::new(src_ch, &[]);
+                        }
                         for f in start_frame..frames {
-                            let base = f * src_ch;
-                            let l = floats[base];
-                            let r = if src_ch >= 2 { floats[base + 1] } else { l };
-                            pcm_stereo.push_back([
-                                if l.is_finite() { l } else { 0.0 },
-                                if r.is_finite() { r } else { 0.0 },
-                            ]);
+                            let Some(lr) = stereo_frame(floats, f * src_ch, src_ch, &downmix)
+                            else {
+                                break;
+                            };
+                            pcm_stereo.push_back(lr);
                         }
                     }
                     let _ = buf.Unlock();
@@ -7402,6 +7759,7 @@ fn render_audio_source_pass(
             };
             let Ok(padding) = s.client.GetCurrentPadding() else {
                 let _ = s.client.Stop();
+                unheard_out_frames = s.buf_frames;
                 wasapi = None;
                 client_running = false;
                 started_at = None;
@@ -7444,20 +7802,19 @@ fn render_audio_source_pass(
                                         force_rebind = true;
                                         break;
                                     }
+                                    if downmix.channels != src_ch {
+                                        downmix = StereoDownmix::new(src_ch, &ogg.src_ch_positions);
+                                    }
                                     for f in 0..frames {
-                                        let base = f * src_ch;
-                                        let Some(&l) = ogg_pcm_buf.get(base) else {
+                                        let Some(lr) = stereo_frame(
+                                            &ogg_pcm_buf,
+                                            f * src_ch,
+                                            src_ch,
+                                            &downmix,
+                                        ) else {
                                             break;
                                         };
-                                        let r = if src_ch >= 2 {
-                                            ogg_pcm_buf.get(base + 1).copied().unwrap_or(l)
-                                        } else {
-                                            l
-                                        };
-                                        pcm_stereo.push_back([
-                                            if l.is_finite() { l } else { 0.0 },
-                                            if r.is_finite() { r } else { 0.0 },
-                                        ]);
+                                        pcm_stereo.push_back(lr);
                                     }
                                 }
                                 Ok(crate::ogg_decoder::OggReadChunk::FormatChanged {
@@ -7616,6 +7973,7 @@ fn render_audio_source_pass(
                         &mut pending_seek_settle_seq,
                     );
                     if synced {
+                        note_output_playing(Some(&s.active_device_id));
                         last_state_sync = Instant::now();
                         awaiting_audible_onset = false;
                         need_resume_wake = false;
@@ -7625,7 +7983,21 @@ fn render_audio_source_pass(
 
             // 5. Check clean EOF once ring drained
             if eof && pcm_stereo.is_empty() {
-                thread::sleep(Duration::from_millis(45));
+                let queued_sec = f64::from(s.buf_frames) / f64::from(s.out_sr.max(1));
+                let end = wait_for_device_drain(
+                    || s.client.GetCurrentPadding().ok(),
+                    || {
+                        stop.load(Ordering::Acquire)
+                            || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+                            || NATIVE_PAUSED.load(Ordering::Acquire)
+                            || PENDING_SEEK_ARMED.load(Ordering::Acquire)
+                    },
+                    Duration::from_secs_f64(queued_sec + 0.25),
+                );
+                if end == DrainEnd::Interrupted {
+                    // Stop ends the loop, a pause keeps the rest for later, a seek goes back.
+                    continue;
+                }
                 natural_finished = true;
                 break;
             }
@@ -10314,5 +10686,219 @@ mod tests {
 
         let _ = stop_and_clear_timed(Duration::from_millis(500));
         let _ = std::fs::remove_file(&dummy_path);
+    }
+
+    fn mk_play_test_track(id: &str) -> AgentTrackInput {
+        AgentTrackInput {
+            id: id.to_string(),
+            name: format!("Song {id}"),
+            artist_name: "Artist".to_string(),
+            duration_sec: 200.0,
+            ..Default::default()
+        }
+    }
+
+    struct PlaybackTestGuard;
+    impl Drop for PlaybackTestGuard {
+        fn drop(&mut self) {
+            set_auto_advance_gen_callback(Arc::new(|_, _, _, _| {}));
+            SHUFFLE_ENABLED_ATOMIC.store(false, Ordering::Release);
+            set_repeat_mode(RepeatMode::Off);
+            let _ = stop_and_clear_timed(Duration::from_millis(500));
+        }
+    }
+
+    fn seed_live_queue(ids: &[&str], index: usize) {
+        let mut g = PLAYER
+            .lock_timeout(Duration::from_secs(2), "test::seed_live_queue")
+            .unwrap();
+        let _ = clear_player_fields_locked(&mut g);
+        g.active = true;
+        g.backend_tag = "local".to_string();
+        g.queue = ids.iter().map(|id| mk_play_test_track(id)).collect();
+        g.queue_index = index;
+        g.duration_sec = 200.0;
+        g.shuffle = false;
+        NATIVE_ACTIVE.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn shuffle_off_after_fm_refill_keeps_current_song_and_refilled_tracks() {
+        let _guard = PlaybackTestGuard;
+        SHUFFLE_ENABLED_ATOMIC.store(false, Ordering::Release);
+        seed_live_queue(&["ne:1", "ne:2", "ne:3"], 0);
+        set_shuffle(true);
+        assert_eq!(
+            append_queue_tracks(vec![mk_play_test_track("ne:4"), mk_play_test_track("ne:5")]),
+            2
+        );
+        {
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::fm_play_refilled")
+                .unwrap();
+            g.queue_index = g.queue.iter().position(|t| t.id == "ne:5").unwrap();
+        }
+        set_shuffle(false);
+        let q = get_queue_tracks();
+        let idx = get_queue_index();
+        assert_eq!(q.len(), 5, "refilled songs must survive turning shuffle off");
+        assert_eq!(q[idx].id, "ne:5", "the current song must stay current");
+    }
+
+    #[test]
+    fn next_and_prev_stop_at_queue_ends_when_repeat_is_off() {
+        let _guard = PlaybackTestGuard;
+        let fired = Arc::new(AtomicU64::new(0));
+        let fired_c = Arc::clone(&fired);
+        set_auto_advance_gen_callback(Arc::new(move |_, _, _, _| {
+            fired_c.fetch_add(1, Ordering::AcqRel);
+        }));
+        set_repeat_mode(RepeatMode::Off);
+        seed_live_queue(&["local:1", "local:2"], 1);
+        let gen = current_session_gen();
+        let _ = control("next", None).unwrap();
+        assert_eq!(get_queue_index(), 1);
+        assert_eq!(current_session_gen(), gen, "the current song must keep playing");
+        seed_live_queue(&["local:1", "local:2"], 0);
+        let _ = control("prev", None).unwrap();
+        assert_eq!(get_queue_index(), 0);
+        assert_eq!(fired.load(Ordering::Acquire), 0);
+
+        set_repeat_mode(RepeatMode::All);
+        seed_live_queue(&["local:1", "local:2"], 1);
+        let _ = control("next", None).unwrap();
+        assert_eq!(get_queue_index(), 0, "repeat all still wraps");
+        assert_eq!(fired.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn stream_cache_eviction_is_lru_and_spares_the_file_in_use() {
+        let dir = std::env::temp_dir().join(format!("am_light_lru_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base = std::time::SystemTime::now() - Duration::from_secs(10_000);
+        let path_of = |i: u64| dir.join(format!("trk_{i:016x}.mp3"));
+        for i in 0..15u64 {
+            let p = path_of(i);
+            fs::write(&p, vec![0u8; 9000]).unwrap();
+            let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_modified(base + Duration::from_secs(i)).unwrap();
+        }
+        // Playing an old entry from the cache makes it recently used.
+        assert!(find_cached_stream_file(&dir, 0).is_some());
+        *PLAYING_FILE.write().unwrap() = Some(path_of(2));
+        prune_stream_cache(&dir, &path_of(3));
+        *PLAYING_FILE.write().unwrap() = None;
+        assert!(path_of(0).exists(), "a file that was just played must not be evicted");
+        assert!(!path_of(1).exists(), "the least recently used file goes first");
+        assert!(path_of(2).exists(), "the file being played must not be evicted");
+        assert!(path_of(3).exists(), "the file just written must not be evicted");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multichannel_downmix_keeps_every_channel_but_lfe_and_never_clips() {
+        // 5.1 in WAVE order: L R C LFE BL BR.
+        let d = StereoDownmix::new(6, &[]);
+        let only = |c: usize| {
+            let mut frame = [0.0f32; 6];
+            frame[c] = 1.0;
+            d.mix(&frame)
+        };
+        let k = std::f32::consts::FRAC_1_SQRT_2;
+        let front = only(0)[0];
+        assert_eq!(only(0)[1], 0.0);
+        assert!((only(2)[0] / front - k).abs() < 1e-6 && only(2)[0] == only(2)[1]);
+        assert_eq!(only(3), [0.0, 0.0]);
+        assert!((only(4)[0] / front - k).abs() < 1e-6 && only(4)[1] == 0.0);
+        assert!((only(5)[1] / front - k).abs() < 1e-6 && only(5)[0] == 0.0);
+        for ch in 3..=12usize {
+            let [l, r] = StereoDownmix::new(ch, &[]).mix(&vec![1.0f32; ch]);
+            assert!(l <= 1.0001 && r <= 1.0001, "{ch} channels clip: {l} {r}");
+            assert!(l > 0.99 || r > 0.99, "{ch} channels lose level: {l} {r}");
+        }
+        // 7.1 keeps back and side pairs on their side.
+        let d8 = StereoDownmix::new(8, &[]);
+        let mut frame = [0.0f32; 8];
+        frame[4] = 0.5;
+        frame[6] = 0.5;
+        let [l, r] = d8.mix(&frame);
+        assert!(l > 0.0 && r == 0.0);
+        // A 5.1 Opus file delivers L C R BL BR LFE.
+        let opus = StereoDownmix::new(6, &[0x1, 0x4, 0x2, 0x10, 0x20, 0x8]);
+        assert_eq!(opus.mix(&[0.0, 0.0, 0.0, 0.0, 0.0, 1.0]), [0.0, 0.0]);
+        assert_eq!(opus.mix(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0])[0], 0.0);
+    }
+
+    #[test]
+    fn mono_and_stereo_frames_are_bit_identical() {
+        let none = StereoDownmix::new(2, &[]);
+        let pcm = [0.123_456_79f32, -0.987_654_3, 1.5, f32::NAN];
+        assert_eq!(stereo_frame(&pcm, 0, 2, &none), Some([pcm[0], pcm[1]]));
+        assert_eq!(stereo_frame(&pcm, 2, 2, &none), Some([1.5, 0.0]));
+        assert_eq!(stereo_frame(&pcm, 1, 1, &none), Some([pcm[1], pcm[1]]));
+        assert_eq!(stereo_frame(&pcm, 4, 2, &none), None);
+    }
+
+    #[test]
+    fn end_of_track_waits_for_the_device_buffer_and_gives_way_to_transport() {
+        let mut left = 5u32;
+        let end = wait_for_device_drain(
+            || {
+                left -= 1;
+                Some(left)
+            },
+            || false,
+            Duration::from_secs(5),
+        );
+        assert_eq!((end, left), (DrainEnd::Drained, 0));
+        assert_eq!(
+            wait_for_device_drain(|| Some(100), || true, Duration::from_secs(5)),
+            DrainEnd::Interrupted
+        );
+        let t0 = Instant::now();
+        assert_eq!(
+            wait_for_device_drain(|| Some(100), || false, Duration::from_millis(30)),
+            DrainEnd::Drained
+        );
+        assert_eq!(
+            wait_for_device_drain(|| None, || false, Duration::from_secs(5)),
+            DrainEnd::Drained
+        );
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn losing_the_chosen_device_pauses_once_and_reports_once() {
+        let mut watch = ChosenOutputWatch::default();
+        watch.connected("usb");
+        assert!(!watch.take_lost_in_use("usb"), "nothing was playing");
+        watch.playing("usb");
+        assert!(!watch.take_lost_in_use("other"), "another device was chosen since");
+        watch.playing("usb");
+        assert!(watch.take_lost_in_use("usb"));
+        assert!(!watch.take_lost_in_use("usb"), "resuming must fall back, not pause again");
+        assert!(watch.report_missing("usb"));
+        assert!(!watch.report_missing("usb"));
+        watch.connected("usb");
+        assert!(watch.report_missing("usb"), "a later loss is reported again");
+    }
+
+    #[test]
+    fn pause_for_a_lost_device_keeps_the_exact_position() {
+        let _guard = PlaybackTestGuard;
+        seed_live_queue(&["ne:1", "ne:2"], 0);
+        let gen = current_session_gen();
+        assert!(!pause_at(gen + 1, 10.0));
+        assert!(pause_at(gen, 199.2));
+        let st = get_playback_state();
+        assert_eq!((st.status.as_str(), st.position_sec), ("Paused", 199.2));
+        assert_eq!(
+            PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::pause_at")
+                .unwrap()
+                .pending_seek_sec,
+            Some(199.2)
+        );
     }
 }

@@ -145,6 +145,10 @@ impl AppUi {
                 changed = true;
             }
         }
+        if let Some(notice) = native_player::take_output_notice() {
+            self.set_banner(notice.to_string(), false);
+            changed = true;
+        }
         if let Some(err) = native_player::take_last_error() {
             if playing_be.uses_native_stream_player() && self.playback_loading {
                 self.playback_loading = false;
