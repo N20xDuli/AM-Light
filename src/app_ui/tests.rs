@@ -17693,6 +17693,8 @@ fn playlist_detail_ux_play_centering_refresh_anim_and_more_menu() {
     ui.banner_text = None;
     ui.execute_action(UiAction::RefreshCurrentDetail);
     ui.abort_pending_detail_fetch();
+    // The real request can fail before it is aborted; its answer is out of date from here on.
+    ui.detail_req_seq += 1;
     assert!(ui.banner_text.is_none(), "RefreshCurrentDetail must emit zero banner on click");
     assert_eq!(ui.detail_refresh_anim.phase, RefreshBtnPhase::Spinning);
     assert!(
@@ -17774,6 +17776,7 @@ fn playlist_detail_ux_play_centering_refresh_anim_and_more_menu() {
     // RefreshCurrentView also emits zero banner, and network Err resets spin to Idle with error banner.
     ui.execute_action(UiAction::RefreshCurrentView);
     ui.abort_pending_detail_fetch();
+    ui.detail_req_seq += 1;
     assert!(ui.banner_text.is_none(), "RefreshCurrentView must emit zero banner");
     assert_eq!(ui.detail_refresh_anim.phase, RefreshBtnPhase::Spinning);
     let _ = ui.tx.send(AsyncMsg::ContainerLoaded {
@@ -17797,6 +17800,7 @@ fn playlist_detail_ux_play_centering_refresh_anim_and_more_menu() {
     ui.last_manual_detail_refresh = None;
     ui.execute_action(UiAction::RefreshCurrentDetail);
     ui.abort_pending_detail_fetch();
+    ui.detail_req_seq += 1;
     let _ = ui.tx.send(AsyncMsg::ContainerLoaded {
         seq: ui.detail_req_seq,
         backend: PlaybackBackend::NetEase,
@@ -19532,13 +19536,10 @@ fn detail_sort_and_cascading_floating_submenus_offscreen_proof() {
             descending: false,
         },
     );
-    // Titles are grouped by index letter, with Chinese titles filed under their pinyin initial.
+    // Chinese titles are filed under their pinyin initial: Q, Q, T, T, Y.
     assert_eq!(
-        t_title
-            .iter()
-            .map(|t| alpha_index::alpha_bucket_label(alpha_index::alpha_bucket_for_label(&t.name)))
-            .collect::<Vec<_>>(),
-        vec!["Q", "Q", "T", "T", "Y"]
+        t_title.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        ["千里之外", "晴天", "Track 2", "Track 10", "夜曲"]
     );
 
     let mut t_artist = tracks.clone();
