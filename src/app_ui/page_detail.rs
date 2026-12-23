@@ -355,13 +355,6 @@ impl AppUi {
 
         if self.route == PageRoute::Visualizer {
             let viz_area = RectF::new(area.x, area.y + trans_dy, area.w, area.h);
-            let fps = self.measured_fps;
-            let is_anim = self.needs_continuous_animation();
-            let cap_lbl = self
-                .settings
-                .viz_fps_cap
-                .resolved_label(self.current_monitor_hz, self.settings.viz_custom_fps);
-            let show_sp_pill = self.show_advanced_spatial;
             let mpos = self.mouse_pos;
             let mdown = self.mouse_down;
             let red_tr = self.glass_off();
@@ -370,6 +363,7 @@ impl AppUi {
                 self.viz_state
                     .set_immersive_viewport(win_rect, self.immersive_viz_hud_alpha);
             }
+            self.viz_state.apple_music_source = self.effective_playing_backend().is_apple_music();
             self.viz_state.draw(
                 r,
                 viz_area,
@@ -378,12 +372,9 @@ impl AppUi {
                 self.smtc.stream_specs.as_ref(),
                 self.smtc.audio_quality.as_deref(),
                 &self.audio_prefs,
-                &self.devices,
+                // The player bar has the list of output devices.
+                &[],
                 self.smtc.artwork_url.as_deref(),
-                fps,
-                is_anim,
-                &cap_lbl,
-                show_sp_pill,
                 mpos,
                 mdown,
                 red_tr,
@@ -1482,7 +1473,7 @@ impl AppUi {
             let err_msg = self
                 .detail_error
                 .as_deref()
-                .unwrap_or("未能载入内容，请点击重试或检查网络与登录状态。");
+                .unwrap_or("无法加载内容，请检查网络和登录状态");
             let card = RectF::new(x0, y + 36.0, w.min(540.0), 144.0);
             r.fill_rounded_rect(card, 14.0, Theme::bg_elevated());
             r.stroke_rounded_rect(card, 14.0, Theme::separator(), 1.0);
@@ -2045,9 +2036,9 @@ impl AppUi {
                 );
             }
             let sync_lbl = if self.am_sync_running {
-                "同步验证中...".to_string()
+                "正在同步…".to_string()
             } else {
-                format!("同步歌单 ({pending_pl_cnt})")
+                format!("同步（{pending_pl_cnt}）")
             };
             r.draw_text(
                 &sync_lbl,
@@ -2157,6 +2148,7 @@ impl AppUi {
                 album_fallback_art.as_deref(),
             )
         };
+        out_y = self.draw_bili_fav_detail_more(r, x0, out_y, w, &detail);
 
         if self.detail_load_fx.loader_exit_t < 0.999 && !self.settings.reduce_motion {
             draw_detail_loading_dots(

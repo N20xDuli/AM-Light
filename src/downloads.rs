@@ -468,7 +468,7 @@ fn delete_download_item_with(
         .map_err(|e| format!("目标文件不存在或无法访问: {e}"))?;
 
     if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
-        return Err("安全限制：仅允许删除 Apple Music Media\\Music 目录下的离线音频条目".to_string());
+        return Err("无法删除此文件".to_string());
     }
 
     let ext = canon_target
@@ -479,13 +479,13 @@ fn delete_download_item_with(
 
     if canon_target.is_dir() {
         if ext != "movpkg" {
-            return Err("安全限制：仅允许移除 .movpkg 离线音频包目录".to_string());
+            return Err("无法删除此文件".to_string());
         }
     } else if !matches!(
         ext.as_str(),
         "m4a" | "m4p" | "flac" | "mp3" | "wav" | "alac"
     ) {
-        return Err("安全限制：不支持删除该类型文件".to_string());
+        return Err("无法删除此文件".to_string());
     }
     recycle(&canon_target)?;
 
@@ -514,7 +514,7 @@ fn delete_download_item_with(
 pub fn reveal_in_explorer(target_path: &str) -> Result<(), String> {
     let p = Path::new(target_path);
     if !p.exists() {
-        return Err("该离线文件不存在或已被移除".to_string());
+        return Err("文件不存在".to_string());
     }
     #[cfg(target_os = "windows")]
     {

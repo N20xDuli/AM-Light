@@ -106,7 +106,7 @@ Switch between 9 playback backends in **Settings** under **Sources & Accounts**.
 
 - **Direct2D and DirectComposition UI.** Supports Liquid Glass, Frosted Glass, and Solid styles, Dark, Light, and 4-role custom themes, 0 to 28 px window corner radius, custom image and video backgrounds, and responsive wide and narrow layouts.
 - **Word-synced and desktop lyrics.** Parses TTML, YRC, KRC, and LRC lyrics with per-language custom fonts, subpixel word float, emphasis glow, and draggable click-through desktop lyrics.
-- **WASAPI real-time visualizer.** Includes Audio Inspector (0 to 48 kHz spectrogram waterfall and soundstage), Rhythm Ring, Reactor Core, Retro XP, Aurora Ribbon, and AudioLink modes with per-page FPS limits.
+- **WASAPI real-time visualizer.** Includes Audio Quality (0 to 48 kHz spectrogram waterfall and soundstage), Rhythm Ring, Reactor Core, Retro XP, Aurora Ribbon, and AudioLink modes with per-page FPS limits.
 - **Plugin extensions.** Provides a DPAPI credential vault, Safe Mode, and Plugin Center UI. See the [Standalone HTML plugin guide](docs/plugin-dev-guide/index.html).
 - **Five UI languages.** Includes Simplified Chinese, Traditional Chinese, English, Japanese, and Korean with system-locale detection and live switching without restart.
 

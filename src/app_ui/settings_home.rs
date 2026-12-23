@@ -1,6 +1,6 @@
 use super::settings_nav::{
     BackendFaqItem, BackendOnboardingPlan, BackendOnboardingStep, OnboardingStepStatus,
-    SettingsDisclosureSection, SettingsNavState, SettingsSectionId, SETTINGS_HOME_CARD_RADIUS,
+    SettingsDetailPage, SettingsNavState, SettingsSectionId, SETTINGS_HOME_CARD_RADIUS,
     SETTINGS_SUBPAGE_HEADER_H,
 };
 use super::*;
@@ -26,10 +26,10 @@ impl AppUi {
                     if !self.settings.user_token.trim().is_empty() {
                         parts.push(i18n::translate_ui_text("云端歌单已同步").into_owned());
                     } else if self.official_account.subscription_active {
-                        parts.push(i18n::translate_ui_text("可直接无损播放").into_owned());
+                        parts.push(i18n::translate_ui_text("可播放无损").into_owned());
                     }
                     let detail = if parts.is_empty() {
-                        i18n::translate_ui_text("已连接桌面版 Apple Music 账号").into_owned()
+                        i18n::translate_ui_text("已连接 Apple Music 应用").into_owned()
                     } else {
                         parts.join(" · ")
                     };
@@ -38,13 +38,13 @@ impl AppUi {
                     (
                         true,
                         "已连接",
-                        i18n::translate_ui_text("内置播放服务已连接").into_owned(),
+                        i18n::translate_ui_text("已连接").into_owned(),
                     )
                 } else {
                     (
                         false,
                         "待配置",
-                        i18n::translate_ui_text("请同步桌面版 Apple Music 账号以启用完整播放")
+                        i18n::translate_ui_text("同步 Apple Music 应用账号后可播放完整歌曲")
                             .into_owned(),
                     )
                 }
@@ -60,14 +60,14 @@ impl AppUi {
                     (
                         false,
                         "待登录",
-                        i18n::translate_ui_text("网页播放引擎已启动，等待完成 Apple ID 登录")
+                        i18n::translate_ui_text("等待登录 Apple ID")
                             .into_owned(),
                     )
                 } else {
                     (
                         false,
                         "未登录",
-                        i18n::translate_ui_text("点击右侧启动网页登录或切回原生无损后端")
+                        i18n::translate_ui_text("登录后可播放完整歌曲")
                             .into_owned(),
                     )
                 }
@@ -91,7 +91,7 @@ impl AppUi {
                     (
                         false,
                         "未登录",
-                        i18n::translate_ui_text("支持手机扫码或粘贴 Cookie 同步歌单与 VIP 音质")
+                        i18n::translate_ui_text("登录后可同步歌单")
                             .into_owned(),
                     )
                 }
@@ -108,7 +108,7 @@ impl AppUi {
                     (
                         false,
                         "未登录",
-                        i18n::translate_ui_text("支持 QQ / 微信扫码登录或粘贴完整 Cookie")
+                        i18n::translate_ui_text("登录后可同步歌单")
                             .into_owned(),
                     )
                 }
@@ -134,8 +134,8 @@ impl AppUi {
                 } else {
                     (
                         false,
-                        "游客模式",
-                        i18n::translate_ui_text("支持手机酷狗扫码登录或粘贴 Cookie 同步歌单与 VIP 音质")
+                        "未登录",
+                        i18n::translate_ui_text("登录后可同步歌单")
                             .into_owned(),
                     )
                 }
@@ -155,8 +155,8 @@ impl AppUi {
                 } else {
                     (
                         false,
-                        "游客模式",
-                        i18n::translate_ui_text("当前可游客播放；登录可同步收藏夹与无损音质")
+                        "未登录",
+                        i18n::translate_ui_text("登录后可同步收藏夹")
                             .into_owned(),
                     )
                 }
@@ -178,7 +178,7 @@ impl AppUi {
                     (
                         false,
                         "未登录",
-                        i18n::translate_ui_text("打开内置登录窗口或粘贴 sp_dc 同步个人曲库")
+                        i18n::translate_ui_text("登录后可同步资料库")
                             .into_owned(),
                     )
                 }
@@ -188,20 +188,14 @@ impl AppUi {
                 if cnt > 0 {
                     (
                         true,
-                        "已配置",
-                        format!(
-                            "{} {} · {} {}",
-                            i18n::translate_ui_text("已配置音乐源"),
-                            cnt,
-                            i18n::translate_ui_text("歌词库"),
-                            self.local_lyrics_indexed_count
-                        ),
+                        "已添加",
+                        i18n::translate_ui_text(&format!("{cnt} 个音乐位置")).into_owned(),
                     )
                 } else {
                     (
                         false,
                         "待添加",
-                        i18n::translate_ui_text("添加本地文件夹或 NAS 网络源即可构建曲库")
+                        i18n::translate_ui_text("添加文件夹或 NAS")
                             .into_owned(),
                     )
                 }
@@ -223,14 +217,14 @@ impl AppUi {
                     (
                         false,
                         "未启用",
-                        i18n::translate_ui_text("已导入脚本但当前未启用，请在下方选择默认音源")
+                        i18n::translate_ui_text("已导入，未启用")
                             .into_owned(),
                     )
                 } else {
                     (
                         false,
                         "待导入",
-                        i18n::translate_ui_text("在线导入或本地导入 .js 自定义音源脚本即可播放与下载")
+                        i18n::translate_ui_text("导入 .js 音源后可播放和下载")
                             .into_owned(),
                     )
                 }
@@ -239,14 +233,14 @@ impl AppUi {
                 if self.smtc.active && !self.smtc.title.is_empty() {
                     (
                         true,
-                        "接管中",
+                        "正在使用",
                         format!("{} — {}", self.smtc.title, self.smtc.artist),
                     )
                 } else {
                     (
                         true,
-                        "待机监听",
-                        i18n::translate_ui_text("在任意外部播放器开始播放即可自动接管")
+                        "等待播放",
+                        i18n::translate_ui_text("在其他播放器中开始播放")
                             .into_owned(),
                     )
                 }
@@ -266,13 +260,13 @@ impl AppUi {
                 let s3 = !self.settings.user_token.trim().is_empty();
                 let step1 = BackendOnboardingStep {
                     step_num: 1,
-                    title: "准备与环境",
+                    title: "准备",
                     detail: if s1 {
-                        i18n::translate_ui_text("已检测到 Windows 版 Apple Music 客户端")
+                        i18n::translate_ui_text("已安装 Apple Music")
                             .into_owned()
                     } else {
                         i18n::translate_ui_text(
-                            "从 Microsoft Store 安装 Apple Music 并先任选曲目播放 1 秒以激活本机权限",
+                            "从 Microsoft Store 安装 Apple Music，并播放任意歌曲 1 秒",
                         )
                         .into_owned()
                     },
@@ -286,7 +280,7 @@ impl AppUi {
                 };
                 let step2 = BackendOnboardingStep {
                     step_num: 2,
-                    title: "账号授权登录",
+                    title: "登录",
                     detail: if s2 {
                         let sf = self
                             .official_account
@@ -296,12 +290,12 @@ impl AppUi {
                             .unwrap_or_default();
                         format!(
                             "{}{}",
-                            i18n::translate_ui_text("已同步原装客户端账号与地区"),
+                            i18n::translate_ui_text("已同步账号与地区"),
                             sf
                         )
                     } else {
                         i18n::translate_ui_text(
-                            "在原装 Apple Music 登录已订阅账号后，点击同步读取订阅与地区",
+                            "在 Apple Music 应用中登录订阅账号，然后同步",
                         )
                         .into_owned()
                     },
@@ -312,18 +306,18 @@ impl AppUi {
                     } else {
                         OnboardingStepStatus::Pending
                     },
-                    action_label: (!s2).then_some("同步原装端"),
+                    action_label: (!s2).then_some("同步账号"),
                     action: (!s2).then_some(UiAction::SyncOfficialClientAccount),
                 };
                 let step3 = BackendOnboardingStep {
                     step_num: 3,
-                    title: "曲库同步就绪",
+                    title: "同步",
                     detail: if s3 {
-                        i18n::translate_ui_text("已配置个人资料库令牌，可同步云端歌单与收藏")
+                        i18n::translate_ui_text("可同步播放列表与收藏")
                             .into_owned()
                     } else {
                         i18n::translate_ui_text(
-                            "打开网页端复制授权令牌后点击粘贴保存，即可同步云端歌单与收藏（可选）",
+                            "粘贴网页版的授权令牌，可同步播放列表与收藏（可选）",
                         )
                         .into_owned()
                     },
@@ -334,22 +328,22 @@ impl AppUi {
                     } else {
                         OnboardingStepStatus::Pending
                     },
-                    action_label: (!s3).then_some("粘贴保存"),
+                    action_label: (!s3).then_some("粘贴"),
                     action: (!s3).then_some(UiAction::PasteUserToken),
                 };
                 let completed = usize::from(s1) + usize::from(s2) + usize::from(s3);
                 let (cta_lbl, cta_act) = if !s1 {
                     (Some("打开商店"), Some(UiAction::OpenAppleMusicStore))
                 } else if !s2 {
-                    (Some("同步原装端"), Some(UiAction::SyncOfficialClientAccount))
+                    (Some("同步账号"), Some(UiAction::SyncOfficialClientAccount))
                 } else if !s3 {
-                    (Some("粘贴保存"), Some(UiAction::PasteUserToken))
+                    (Some("粘贴"), Some(UiAction::PasteUserToken))
                 } else {
                     (None, None)
                 };
                 BackendOnboardingPlan {
                     backend: be,
-                    headline: "Apple Music 原生配置引导",
+                    headline: "设置 Apple Music",
                     ready: s1 && s2 && s3,
                     completed_steps: completed,
                     steps: [step1, step2, step3],
@@ -357,16 +351,16 @@ impl AppUi {
                     primary_cta_action: cta_act,
                     faqs: vec![
                         BackendFaqItem {
-                            question: "点歌后秒切或没有声音怎么办？",
-                            answer: "请先在原装 Apple Music 客户端播放 1 秒激活本机权限，或展开下方「诊断与修复」执行一键检测。",
+                            question: "切换歌曲后没有声音？",
+                            answer: "在 Apple Music 应用中播放任意歌曲 1 秒。仍无声音时，使用“诊断与修复”。",
                         },
                         BackendFaqItem {
-                            question: "不粘贴网页令牌也能听歌吗？",
-                            answer: "可以。只要原装客户端已登录订阅即可搜索与无损播放；令牌仅用于同步云端歌单与收藏专辑。",
+                            question: "不粘贴令牌能否播放？",
+                            answer: "可以。令牌仅用于同步播放列表与收藏。",
                         },
                         BackendFaqItem {
-                            question: "内容地区不对或曲库显示空白？",
-                            answer: "点击「同步原装端」自动对齐账号地区，或在下方「内容地区」手动切换到对应区域。",
+                            question: "地区不正确或内容为空？",
+                            answer: "点击“同步账号”，或选择内容地区。",
                         },
                     ],
                 }
@@ -377,11 +371,11 @@ impl AppUi {
                 let s3 = !self.settings.user_token.trim().is_empty();
                 let step1 = BackendOnboardingStep {
                     step_num: 1,
-                    title: "准备与环境",
+                    title: "准备",
                     detail: if s1 {
-                        i18n::translate_ui_text("网页播放引擎已启动").into_owned()
+                        i18n::ui_label("已启动").into_owned()
                     } else {
-                        i18n::translate_ui_text("启动内置 Edge 网页引擎以加载 Apple Music 网页端")
+                        i18n::translate_ui_text("启动 Apple Music 网页版")
                             .into_owned()
                     },
                     status: if s1 {
@@ -389,16 +383,16 @@ impl AppUi {
                     } else {
                         OnboardingStepStatus::Active
                     },
-                    action_label: (!s1).then_some("启动 / 网页登录"),
+                    action_label: (!s1).then_some("登录"),
                     action: (!s1).then_some(UiAction::StartWebAmLogin),
                 };
                 let step2 = BackendOnboardingStep {
                     step_num: 2,
-                    title: "账号授权登录",
+                    title: "登录",
                     detail: if s2 {
-                        i18n::translate_ui_text("已完成 Apple ID 网页登录授权").into_owned()
+                        i18n::translate_ui_text("已登录 Apple ID").into_owned()
                     } else {
-                        i18n::translate_ui_text("在网页窗口登录 Apple ID，完成后自动切回后台运行")
+                        i18n::translate_ui_text("在网页窗口中登录 Apple ID")
                             .into_owned()
                     },
                     status: if s2 {
@@ -408,16 +402,16 @@ impl AppUi {
                     } else {
                         OnboardingStepStatus::Pending
                     },
-                    action_label: (!s2).then_some("启动 / 网页登录"),
+                    action_label: (!s2).then_some("登录"),
                     action: (!s2).then_some(UiAction::StartWebAmLogin),
                 };
                 let step3 = BackendOnboardingStep {
                     step_num: 3,
-                    title: "曲库同步就绪",
+                    title: "同步",
                     detail: if s3 {
-                        i18n::translate_ui_text("已同步网页授权令牌与个人歌单").into_owned()
+                        i18n::translate_ui_text("已同步播放列表").into_owned()
                     } else {
-                        i18n::translate_ui_text("点击同步网页令牌以载入个人歌单与收藏")
+                        i18n::translate_ui_text("同步播放列表与收藏")
                             .into_owned()
                     },
                     status: if s3 {
@@ -427,20 +421,20 @@ impl AppUi {
                     } else {
                         OnboardingStepStatus::Pending
                     },
-                    action_label: (!s3).then_some("同步网页 Token"),
+                    action_label: (!s3).then_some("同步登录状态"),
                     action: (!s3).then_some(UiAction::SyncWebAmToken),
                 };
                 let completed = usize::from(s1) + usize::from(s2) + usize::from(s3);
                 let (cta_lbl, cta_act) = if !s2 {
-                    (Some("启动 / 网页登录"), Some(UiAction::StartWebAmLogin))
+                    (Some("登录"), Some(UiAction::StartWebAmLogin))
                 } else if !s3 {
-                    (Some("同步网页 Token"), Some(UiAction::SyncWebAmToken))
+                    (Some("同步登录状态"), Some(UiAction::SyncWebAmToken))
                 } else {
                     (None, None)
                 };
                 BackendOnboardingPlan {
                     backend: be,
-                    headline: "Apple Music 网页版配置引导",
+                    headline: "设置 Apple Music 网页版",
                     ready: s1 && s2 && s3,
                     completed_steps: completed,
                     steps: [step1, step2, step3],
@@ -448,12 +442,12 @@ impl AppUi {
                     primary_cta_action: cta_act,
                     faqs: vec![
                         BackendFaqItem {
-                            question: "登录窗口找不到或被最小化了？",
-                            answer: "点击下方「显示网页窗口」即可重新呼出登录界面，登录完成后会自动回到后台运行。",
+                            question: "找不到登录窗口？",
+                            answer: "点击“显示网页窗口”。",
                         },
                         BackendFaqItem {
-                            question: "网页版和原生后端有什么区别？",
-                            answer: "网页版音质上限为 AAC 256kbps；如需无损与 Hi-Res 播放，建议在设置首页切换为 Apple Music 原生后端。",
+                            question: "与 Apple Music 原生有何区别？",
+                            answer: "网页版最高为 AAC 256 kbps。需要无损时请使用 Apple Music 原生。",
                         },
                     ],
                 }
@@ -464,8 +458,8 @@ impl AppUi {
                 let s3 = self.netease_account.logged_in;
                 let step1 = BackendOnboardingStep {
                     step_num: 1,
-                    title: "准备与环境",
-                    detail: i18n::translate_ui_text("内置直出播放与逐字歌词引擎已就绪")
+                    title: "准备",
+                    detail: i18n::translate_ui_text("已就绪")
                         .into_owned(),
                     status: OnboardingStepStatus::Completed,
                     action_label: None,
@@ -473,11 +467,11 @@ impl AppUi {
                 };
                 let step2 = BackendOnboardingStep {
                     step_num: 2,
-                    title: "账号授权登录",
+                    title: "登录",
                     detail: if s2 {
                         self.netease_account.message.clone()
                     } else {
-                        i18n::translate_ui_text("推荐使用手机网易云音乐扫码登录，也支持粘贴 Cookie")
+                        i18n::translate_ui_text("使用网易云音乐 App 扫码，或粘贴 Cookie")
                             .into_owned()
                     },
                     status: if s2 {
@@ -490,12 +484,12 @@ impl AppUi {
                 };
                 let step3 = BackendOnboardingStep {
                     step_num: 3,
-                    title: "曲库同步就绪",
+                    title: "同步",
                     detail: if s3 {
-                        i18n::translate_ui_text("已同步自建与收藏歌单、每日推荐与 VIP 音质")
+                        i18n::translate_ui_text("已同步歌单与推荐")
                             .into_owned()
                     } else {
-                        i18n::translate_ui_text("登录完成后自动同步个人歌单、红心歌曲与每日推荐")
+                        i18n::translate_ui_text("登录后自动同步")
                             .into_owned()
                     },
                     status: if s3 {
@@ -508,7 +502,7 @@ impl AppUi {
                 };
                 BackendOnboardingPlan {
                     backend: be,
-                    headline: "网易云音乐登录引导",
+                    headline: "登录网易云音乐",
                     ready: s1 && s2 && s3,
                     completed_steps: usize::from(s1) + usize::from(s2) + usize::from(s3),
                     steps: [step1, step2, step3],
@@ -516,12 +510,12 @@ impl AppUi {
                     primary_cta_action: (!s2).then_some(UiAction::StartNetEaseQrLogin),
                     faqs: vec![
                         BackendFaqItem {
-                            question: "二维码过期或扫码后无反应？",
-                            answer: "点击「刷新二维码」重新获取；若受网络波动影响，可点击「粘贴 Cookie」直接完成登录。",
+                            question: "二维码无效或扫码后无反应？",
+                            answer: "点击“刷新二维码”，或改用“粘贴 Cookie”。",
                         },
                         BackendFaqItem {
-                            question: "如何手动获取 MUSIC_U Cookie？",
-                            answer: "点击「网页端」在浏览器登录网易云，按 F12 打开网络面板复制请求头中的完整 Cookie 后点击「粘贴 Cookie」。",
+                            question: "如何获取 Cookie？",
+                            answer: "在浏览器中登录网易云音乐，按 F12，从网络请求头中复制完整 Cookie。",
                         },
                     ],
                 }
@@ -532,8 +526,8 @@ impl AppUi {
                 let s3 = self.qq_account.logged_in;
                 let step1 = BackendOnboardingStep {
                     step_num: 1,
-                    title: "准备与环境",
-                    detail: i18n::translate_ui_text("内置直出播放与逐字歌词引擎已就绪")
+                    title: "准备",
+                    detail: i18n::translate_ui_text("已就绪")
                         .into_owned(),
                     status: OnboardingStepStatus::Completed,
                     action_label: None,
@@ -541,11 +535,11 @@ impl AppUi {
                 };
                 let step2 = BackendOnboardingStep {
                     step_num: 2,
-                    title: "账号授权登录",
+                    title: "登录",
                     detail: if s2 {
                         self.qq_account.message.clone()
                     } else {
-                        i18n::translate_ui_text("推荐使用手机 QQ 或微信一键扫码，也支持粘贴 Cookie")
+                        i18n::translate_ui_text("使用手机 QQ 或微信扫码，或粘贴 Cookie")
                             .into_owned()
                     },
                     status: if s2 {
@@ -558,12 +552,12 @@ impl AppUi {
                 };
                 let step3 = BackendOnboardingStep {
                     step_num: 3,
-                    title: "曲库同步就绪",
+                    title: "同步",
                     detail: if s3 {
-                        i18n::translate_ui_text("已同步「我喜欢」、个人歌单与高品/无损音质")
+                        i18n::translate_ui_text("已同步歌单")
                             .into_owned()
                     } else {
-                        i18n::translate_ui_text("登录后自动同步个人歌单与无损音质权益")
+                        i18n::translate_ui_text("登录后自动同步")
                             .into_owned()
                     },
                     status: if s3 {
@@ -576,7 +570,7 @@ impl AppUi {
                 };
                 BackendOnboardingPlan {
                     backend: be,
-                    headline: "QQ 音乐登录引导",
+                    headline: "登录 QQ 音乐",
                     ready: s1 && s2 && s3,
                     completed_steps: usize::from(s1) + usize::from(s2) + usize::from(s3),
                     steps: [step1, step2, step3],
@@ -585,12 +579,12 @@ impl AppUi {
                         .then_some(UiAction::StartQQQrLogin(qq_api::QQQrLoginMode::QQ)),
                     faqs: vec![
                         BackendFaqItem {
-                            question: "粘贴 Cookie 提示缺少 qm_keyst 怎么办？",
-                            answer: "控制台 document.cookie 会隐藏敏感字段，建议优先使用「QQ 扫码登录」或「微信扫码登录」，或从 Network 请求头复制完整 Cookie。",
+                            question: "提示缺少 qm_keyst？",
+                            answer: "建议扫码登录，或从浏览器网络请求头中复制完整 Cookie。",
                         },
                         BackendFaqItem {
-                            question: "二维码已失效或扫描超时？",
-                            answer: "点击「刷新二维码」重新生成即可；手机端确认后约 1–2 秒会自动保存登录状态。",
+                            question: "二维码无效？",
+                            answer: "点击“刷新二维码”。",
                         },
                     ],
                 }
@@ -601,8 +595,8 @@ impl AppUi {
                 let s3 = self.kugou_account.logged_in;
                 let step1 = BackendOnboardingStep {
                     step_num: 1,
-                    title: "准备与环境",
-                    detail: i18n::translate_ui_text("内置直出播放与 KRC 逐字歌词引擎已就绪")
+                    title: "准备",
+                    detail: i18n::translate_ui_text("已就绪")
                         .into_owned(),
                     status: OnboardingStepStatus::Completed,
                     action_label: None,
@@ -610,11 +604,11 @@ impl AppUi {
                 };
                 let step2 = BackendOnboardingStep {
                     step_num: 2,
-                    title: "账号授权登录",
+                    title: "登录",
                     detail: if s2 {
                         self.kugou_account.message.clone()
                     } else {
-                        i18n::translate_ui_text("推荐使用手机「酷狗音乐」扫码登录，也支持粘贴 Cookie")
+                        i18n::translate_ui_text("使用酷狗音乐 App 扫码，或粘贴 Cookie")
                             .into_owned()
                     },
                     status: if s2 {
@@ -627,12 +621,12 @@ impl AppUi {
                 };
                 let step3 = BackendOnboardingStep {
                     step_num: 3,
-                    title: "曲库同步就绪",
+                    title: "同步",
                     detail: if s3 {
-                        i18n::translate_ui_text("已同步个人歌单、每日推荐、播放历史与对应音质权益")
+                        i18n::translate_ui_text("已同步歌单与推荐")
                             .into_owned()
                     } else {
-                        i18n::translate_ui_text("当前可游客浏览榜单与免费曲目；登录后同步个人歌单")
+                        i18n::translate_ui_text("未登录时可播放免费歌曲")
                             .into_owned()
                     },
                     status: if s3 {
@@ -645,7 +639,7 @@ impl AppUi {
                 };
                 BackendOnboardingPlan {
                     backend: be,
-                    headline: "酷狗音乐登录引导",
+                    headline: "登录酷狗音乐",
                     ready: s1 && s2 && s3,
                     completed_steps: usize::from(s1) + usize::from(s2) + usize::from(s3),
                     steps: [step1, step2, step3],
@@ -654,11 +648,11 @@ impl AppUi {
                     faqs: vec![
                         BackendFaqItem {
                             question: "支持哪些登录方式？",
-                            answer: "推荐使用「扫码登录」打开手机酷狗音乐扫一扫；也支持粘贴含 userid/token 或网页端 KuGoo 字段的 Cookie。",
+                            answer: "使用酷狗音乐 App 扫码，或粘贴包含 userid 和 token 的 Cookie。",
                         },
                         BackendFaqItem {
                             question: "未登录能否播放？",
-                            answer: "未登录可浏览排行榜、推荐歌单、电台并播放免费曲目；VIP 或付费曲目仅提供官方试听，登录对应权益账号后可播放完整音质。",
+                            answer: "可播放免费歌曲，VIP 和付费歌曲仅可试听。",
                         },
                     ],
                 }
@@ -669,8 +663,8 @@ impl AppUi {
                 let s3 = self.bili_account.logged_in;
                 let step1 = BackendOnboardingStep {
                     step_num: 1,
-                    title: "准备与环境",
-                    detail: i18n::translate_ui_text("无需登录即可搜索与试听 B 站纯音频流")
+                    title: "准备",
+                    detail: i18n::translate_ui_text("无需登录即可播放")
                         .into_owned(),
                     status: OnboardingStepStatus::Completed,
                     action_label: None,
@@ -678,11 +672,11 @@ impl AppUi {
                 };
                 let step2 = BackendOnboardingStep {
                     step_num: 2,
-                    title: "账号授权登录",
+                    title: "登录",
                     detail: if s2 {
                         self.bili_account.message.clone()
                     } else {
-                        i18n::translate_ui_text("可选登录：扫码或粘贴含 SESSDATA 的 Cookie 同步收藏夹")
+                        i18n::translate_ui_text("扫码或粘贴 Cookie，可同步收藏夹（可选）")
                             .into_owned()
                     },
                     status: if s2 {
@@ -695,11 +689,11 @@ impl AppUi {
                 };
                 let step3 = BackendOnboardingStep {
                     step_num: 3,
-                    title: "曲库同步就绪",
+                    title: "同步",
                     detail: if s3 {
-                        i18n::translate_ui_text("已同步个人收藏夹与专属音质档位").into_owned()
+                        i18n::translate_ui_text("已同步收藏夹").into_owned()
                     } else {
-                        i18n::translate_ui_text("登录后可同步个人收藏夹，大会员解锁无损 FLAC 与杜比音轨")
+                        i18n::translate_ui_text("登录后可同步收藏夹，大会员可播放无损和杜比音频")
                             .into_owned()
                     },
                     status: if s3 {
@@ -712,7 +706,7 @@ impl AppUi {
                 };
                 BackendOnboardingPlan {
                     backend: be,
-                    headline: "B 站音频登录引导",
+                    headline: "登录 B 站",
                     ready: s1 && s2 && s3,
                     completed_steps: usize::from(s1) + usize::from(s2) + usize::from(s3),
                     steps: [step1, step2, step3],
@@ -720,12 +714,12 @@ impl AppUi {
                     primary_cta_action: (!s2).then_some(UiAction::StartBiliQrLogin),
                     faqs: vec![
                         BackendFaqItem {
-                            question: "不登录 B 站账号可以听歌吗？",
-                            answer: "可以。游客模式支持全站搜索与常规音质播放；登录账号后可读取收藏夹，大会员可开启无损 FLAC。",
+                            question: "不登录能否播放？",
+                            answer: "可以。登录后可读取收藏夹，大会员可播放无损音频。",
                         },
                         BackendFaqItem {
-                            question: "手动粘贴 Cookie 需要包含什么字段？",
-                            answer: "在浏览器登录 bilibili.com 后按 F12，从网络请求头复制包含 SESSDATA 的完整 Cookie 字符串即可。",
+                            question: "Cookie 需要包含哪些内容？",
+                            answer: "需包含 SESSDATA。在浏览器中登录 B 站，按 F12，从网络请求头中复制完整 Cookie。",
                         },
                     ],
                 }
@@ -741,28 +735,27 @@ impl AppUi {
                 let s3 = logged_in && has_tok;
                 let step1 = BackendOnboardingStep {
                     step_num: 1,
-                    title: "准备与环境",
+                    title: "准备",
                     detail: if s1 {
-                        i18n::translate_ui_text("Spotify 网页音频引擎已就绪").into_owned()
+                        i18n::translate_ui_text("已就绪").into_owned()
                     } else {
-                        i18n::translate_ui_text("点击启动内置登录窗口以初始化 Spotify 音频引擎")
-                            .into_owned()
+                        i18n::ui_label("登录").into_owned()
                     },
                     status: if s1 {
                         OnboardingStepStatus::Completed
                     } else {
                         OnboardingStepStatus::Active
                     },
-                    action_label: (!s1).then_some("打开 Spotify 登录窗口"),
+                    action_label: (!s1).then_some("登录"),
                     action: (!s1).then_some(UiAction::StartSpotifyLogin),
                 };
                 let step2 = BackendOnboardingStep {
                     step_num: 2,
-                    title: "账号授权登录",
+                    title: "登录",
                     detail: if s2 {
                         i18n::translate_ui_text("已连接 Spotify 账号").into_owned()
                     } else {
-                        i18n::translate_ui_text("在登录窗口登录 Spotify，或直接粘贴令牌 / sp_dc")
+                        i18n::translate_ui_text("登录 Spotify，或粘贴 sp_dc")
                             .into_owned()
                     },
                     status: if s2 {
@@ -772,17 +765,17 @@ impl AppUi {
                     } else {
                         OnboardingStepStatus::Pending
                     },
-                    action_label: (!s2).then_some("打开 Spotify 登录窗口"),
+                    action_label: (!s2).then_some("登录"),
                     action: (!s2).then_some(UiAction::StartSpotifyLogin),
                 };
                 let step3 = BackendOnboardingStep {
                     step_num: 3,
-                    title: "曲库同步就绪",
+                    title: "同步",
                     detail: if s3 {
-                        i18n::translate_ui_text("令牌已同步，可加载歌单、收藏歌曲与完整曲库")
+                        i18n::translate_ui_text("已同步歌单与收藏")
                             .into_owned()
                     } else {
-                        i18n::translate_ui_text("登录后点击「同步网页令牌」即可同步个人歌单")
+                        i18n::translate_ui_text("登录后点击“同步登录状态”")
                             .into_owned()
                     },
                     status: if s3 {
@@ -792,23 +785,23 @@ impl AppUi {
                     } else {
                         OnboardingStepStatus::Pending
                     },
-                    action_label: (!s3).then_some("同步网页令牌"),
+                    action_label: (!s3).then_some("同步登录状态"),
                     action: (!s3).then_some(UiAction::SyncSpotifyToken),
                 };
                 let completed = usize::from(s1) + usize::from(s2) + usize::from(s3);
                 let (cta_lbl, cta_act) = if !s2 {
                     (
-                        Some("打开 Spotify 登录窗口"),
+                        Some("登录"),
                         Some(UiAction::StartSpotifyLogin),
                     )
                 } else if !s3 {
-                    (Some("同步网页令牌"), Some(UiAction::SyncSpotifyToken))
+                    (Some("同步登录状态"), Some(UiAction::SyncSpotifyToken))
                 } else {
                     (None, None)
                 };
                 BackendOnboardingPlan {
                     backend: be,
-                    headline: "Spotify 登录引导",
+                    headline: "登录 Spotify",
                     ready: s1 && s2 && s3,
                     completed_steps: completed,
                     steps: [step1, step2, step3],
@@ -816,12 +809,12 @@ impl AppUi {
                     primary_cta_action: cta_act,
                     faqs: vec![
                         BackendFaqItem {
-                            question: "网页打不开或登录一直加载？",
-                            answer: "Spotify 需要可正常访问海外服务的网络环境，请确认系统代理已开启后再点击登录。",
+                            question: "登录页面无法打开？",
+                            answer: "请确认当前网络可以访问 Spotify。",
                         },
                         BackendFaqItem {
-                            question: "Free 与 Premium 账号有什么差异？",
-                            answer: "Premium 账号支持完整曲库任意点播与高音质；Free 账号可浏览并同步歌单，部分点播受官方限制。",
+                            question: "Free 与 Premium 有何区别？",
+                            answer: "Premium 可点播全部歌曲；Free 可浏览和同步歌单，点播受限。",
                         },
                     ],
                 }
@@ -832,9 +825,9 @@ impl AppUi {
                 let s3 = s2 && !self.local_scanning;
                 let step1 = BackendOnboardingStep {
                     step_num: 1,
-                    title: "准备与环境",
+                    title: "准备",
                     detail: i18n::translate_ui_text(
-                        "支持本机文件夹、SMB 共享、WebDAV 与 Subsonic / Navidrome",
+                        "支持本机、SMB、WebDAV 和 Subsonic",
                     )
                     .into_owned(),
                     status: OnboardingStepStatus::Completed,
@@ -843,15 +836,12 @@ impl AppUi {
                 };
                 let step2 = BackendOnboardingStep {
                     step_num: 2,
-                    title: "添加音乐目录",
+                    title: "添加音乐",
                     detail: if s2 {
-                        format!(
-                            "{} {}",
-                            i18n::translate_ui_text("已添加本地或网络音乐源"),
-                            self.settings.local_sources.len()
-                        )
+                        let count = self.settings.local_sources.len();
+                        i18n::translate_ui_text(&format!("{count} 个音乐位置")).into_owned()
                     } else {
-                        i18n::translate_ui_text("选择一个本机音乐文件夹，或添加局域网 NAS 网络源")
+                        i18n::translate_ui_text("选择音乐文件夹或 NAS")
                             .into_owned()
                     },
                     status: if s2 {
@@ -859,20 +849,20 @@ impl AppUi {
                     } else {
                         OnboardingStepStatus::Active
                     },
-                    action_label: (!s2).then_some("添加本地文件夹"),
+                    action_label: (!s2).then_some("添加音乐文件夹"),
                     action: (!s2).then_some(UiAction::PickLocalFolder),
                 };
                 let step3 = BackendOnboardingStep {
                     step_num: 3,
-                    title: "曲库同步就绪",
+                    title: "同步",
                     detail: if s3 {
-                        i18n::translate_ui_text("本地曲库已就绪，支持内嵌与外挂歌词自动匹配")
+                        i18n::translate_ui_text("已就绪")
                             .into_owned()
                     } else if self.local_scanning {
-                        i18n::translate_ui_text("正在扫描音频标签与封面元数据...").into_owned()
+                        i18n::translate_ui_text("正在扫描…").into_owned()
                     } else {
                         i18n::translate_ui_text(
-                            "添加目录后自动索引 FLAC / ALAC / WAV / MP3 等音频文件",
+                            "添加后自动扫描",
                         )
                         .into_owned()
                     },
@@ -888,20 +878,20 @@ impl AppUi {
                 };
                 BackendOnboardingPlan {
                     backend: be,
-                    headline: "本地与 NAS 曲库配置引导",
+                    headline: "设置本地与 NAS",
                     ready: s1 && s2 && s3,
                     completed_steps: usize::from(s1) + usize::from(s2) + usize::from(s3),
                     steps: [step1, step2, step3],
-                    primary_cta_label: (!s2).then_some("添加本地文件夹"),
+                    primary_cta_label: (!s2).then_some("添加音乐文件夹"),
                     primary_cta_action: (!s2).then_some(UiAction::PickLocalFolder),
                     faqs: vec![
                         BackendFaqItem {
-                            question: "外挂歌词放在独立目录怎么关联？",
-                            answer: "在下方点击「添加歌词库目录」，选择存放 .lrc / .ttml 歌词的文件夹即可自动按曲名匹配。",
+                            question: "歌词存放在其他文件夹？",
+                            answer: "在“资料库”中添加歌词文件夹，歌词按歌名匹配。",
                         },
                         BackendFaqItem {
-                            question: "目录新增歌曲后没有出现？",
-                            answer: "点击下方「重新扫描曲库」即可快速刷新增量曲目与专辑封面。",
+                            question: "新增的歌曲未显示？",
+                            answer: "在“资料库”中重新扫描。",
                         },
                     ],
                 }
@@ -918,8 +908,8 @@ impl AppUi {
                 let s3 = active_name.is_some();
                 let step1 = BackendOnboardingStep {
                     step_num: 1,
-                    title: "准备与环境",
-                    detail: i18n::translate_ui_text("QuickJS 隔离沙箱引擎已就绪（兼容 LX / MusicFree）")
+                    title: "准备",
+                    detail: i18n::translate_ui_text("已就绪")
                         .into_owned(),
                     status: OnboardingStepStatus::Completed,
                     action_label: None,
@@ -929,9 +919,9 @@ impl AppUi {
                     step_num: 2,
                     title: "导入 .js 音源",
                     detail: if s2 {
-                        format!("已导入 {} 个自定义音源脚本", self.custom_source_ui.registry.sources.len())
+                        format!("已导入 {} 个音源", self.custom_source_ui.registry.sources.len())
                     } else {
-                        i18n::translate_ui_text("支持粘贴在线 .js 链接或从本地导入音源脚本")
+                        i18n::translate_ui_text("粘贴 .js 链接或导入文件")
                             .into_owned()
                     },
                     status: if s2 {
@@ -939,16 +929,16 @@ impl AppUi {
                     } else {
                         OnboardingStepStatus::Active
                     },
-                    action_label: (!s2).then_some("本地导入 .js"),
+                    action_label: (!s2).then_some("导入文件"),
                     action: (!s2).then_some(UiAction::CustomSourceImportLocalFile),
                 };
                 let step3 = BackendOnboardingStep {
                     step_num: 3,
-                    title: "搜索播放与下载",
+                    title: "使用",
                     detail: if let Some(ref name) = active_name {
-                        format!("当前活跃音源：{name}，支持原生播放与下载")
+                        format!("当前音源：{name}")
                     } else {
-                        i18n::translate_ui_text("启用并设为当前默认音源后即可搜索、直出播放与下载")
+                        i18n::translate_ui_text("启用音源后可搜索、播放和下载")
                             .into_owned()
                     },
                     status: if s3 {
@@ -963,20 +953,20 @@ impl AppUi {
                 };
                 BackendOnboardingPlan {
                     backend: be,
-                    headline: "自定义音源导入引导",
+                    headline: "设置自定义音源",
                     ready: s1 && s2 && s3,
                     completed_steps: usize::from(s1) + usize::from(s2) + usize::from(s3),
                     steps: [step1, step2, step3],
-                    primary_cta_label: (!s2).then_some("本地导入 .js"),
+                    primary_cta_label: (!s2).then_some("导入文件"),
                     primary_cta_action: (!s2).then_some(UiAction::CustomSourceImportLocalFile),
                     faqs: vec![
                         BackendFaqItem {
-                            question: "支持哪些格式的自定义音源脚本？",
-                            answer: "兼容社区洛雪音源 (LX Music globalThis.lx) 与 MusicFree 插件 (module.exports) 的 .js 脚本。",
+                            question: "支持哪些音源？",
+                            answer: "洛雪音源 (LX) 和 MusicFree 的 .js 文件。",
                         },
                         BackendFaqItem {
-                            question: "下载的歌曲保存在哪里？",
-                            answer: "默认保存至系统音乐目录的 AM-Light Downloads，可在下方下载管理卡片随时更改目录或定位文件。",
+                            question: "歌曲下载到哪里？",
+                            answer: "默认为音乐文件夹中的 AM-Light Downloads，可在“资料库”中更改。",
                         },
                     ],
                 }
@@ -987,8 +977,8 @@ impl AppUi {
                 let s3 = s2;
                 let step1 = BackendOnboardingStep {
                     step_num: 1,
-                    title: "准备与环境",
-                    detail: i18n::translate_ui_text("已启用 Windows 系统媒体会话监听 (SMTC)")
+                    title: "准备",
+                    detail: i18n::translate_ui_text("已启用")
                         .into_owned(),
                     status: OnboardingStepStatus::Completed,
                     action_label: None,
@@ -1000,7 +990,7 @@ impl AppUi {
                     detail: if s2 {
                         format!("{} — {}", self.smtc.title, self.smtc.artist)
                     } else {
-                        i18n::translate_ui_text("在任意桌面播放器或浏览器中开始播放音乐")
+                        i18n::translate_ui_text("在其他播放器或浏览器中播放音乐")
                             .into_owned()
                     },
                     status: if s2 {
@@ -1013,12 +1003,12 @@ impl AppUi {
                 };
                 let step3 = BackendOnboardingStep {
                     step_num: 3,
-                    title: "曲库同步就绪",
+                    title: "同步",
                     detail: if s3 {
-                        i18n::translate_ui_text("正在实时同步曲目信息、逐字歌词与音频可视化")
+                        i18n::ui_label("正在同步")
                             .into_owned()
                     } else {
-                        i18n::translate_ui_text("检测到外部播放后自动展示封面、逐字歌词与频谱")
+                        i18n::translate_ui_text("播放后自动显示歌曲信息和歌词")
                             .into_owned()
                     },
                     status: if s3 {
@@ -1031,15 +1021,15 @@ impl AppUi {
                 };
                 BackendOnboardingPlan {
                     backend: be,
-                    headline: "外部播放器接管引导",
+                    headline: "设置外置 SMTC",
                     ready: s1 && s2 && s3,
                     completed_steps: usize::from(s1) + usize::from(s2) + usize::from(s3),
                     steps: [step1, step2, step3],
                     primary_cta_label: None,
                     primary_cta_action: None,
                     faqs: vec![BackendFaqItem {
-                        question: "为什么没有检测到正在播放的软件？",
-                        answer: "请确认外部播放器已开启 Windows 系统媒体控制 (SMTC)，并处于正在播放状态。",
+                        question: "未检测到播放器？",
+                        answer: "请确认播放器正在播放，并已开启系统媒体控制 (SMTC)。",
                     }],
                 }
             }
@@ -1063,7 +1053,7 @@ impl AppUi {
                 format!(
                     "{} · {}",
                     i18n::translate_ui_text(self.settings.playback_backend.short_label()),
-                    i18n::translate_ui_text(status_lbl)
+                    i18n::ui_label(status_lbl)
                 )
             }
             SettingsSectionId::Appearance => {
@@ -1129,62 +1119,31 @@ impl AppUi {
                     "逐字同步"
                 };
                 let dl_zh = if self.settings.desktop_lyrics_enabled {
-                    "桌面歌词已开"
+                    "桌面歌词：开"
                 } else {
-                    "桌面歌词关闭"
+                    "桌面歌词：关"
                 };
                 format!(
                     "{} · {}",
                     i18n::translate_ui_text(mode_zh),
-                    i18n::translate_ui_text(dl_zh)
+                    i18n::ui_label(dl_zh)
                 )
             }
-            SettingsSectionId::Visualizer => {
-                let cov_zh = if self.settings.motion_artwork_enabled {
-                    "动态封面"
+            SettingsSectionId::Library => {
+                let folders = self.settings.local_sources.len();
+                if folders == 0 {
+                    i18n::ui_label("未添加").into_owned()
                 } else {
-                    "静态封面"
-                };
-                format!(
-                    "{} · {}",
-                    i18n::translate_ui_text(cov_zh),
-                    i18n::translate_ui_text(self.settings.viz_fps_cap.label())
-                )
-            }
-            SettingsSectionId::Performance => {
-                let tier_zh = match self.settings.visual_render_tier {
-                    VisualRenderTier::Lossless => "渲染：高",
-                    VisualRenderTier::Balanced => "渲染：中",
-                    VisualRenderTier::Eco => "渲染：低",
-                };
-                let cache_zh = if self.settings.page_cache_enabled {
-                    "缓存已开启"
-                } else {
-                    "缓存已关闭"
-                };
-                format!(
-                    "{} · {}",
-                    i18n::translate_ui_text(tier_zh),
-                    i18n::translate_ui_text(cache_zh)
-                )
-            }
-            SettingsSectionId::Plugins => {
-                if self.plugins_ui.effective_safe_mode().active {
-                    i18n::translate_ui_text("安全模式已旁路").into_owned()
-                } else {
-                    let total = self.plugins_ui.plugins.len();
-                    if total == 0 {
-                        i18n::translate_ui_text("未安装插件").into_owned()
-                    } else {
-                        let enabled = self
-                            .plugins_ui
-                            .plugins
-                            .iter()
-                            .filter(|p| p.enabled)
-                            .count();
-                        format!("{} {enabled} / {total}", i18n::translate_ui_text("已启用"))
-                    }
+                    i18n::translate_ui_text(&format!("{folders} 个音乐位置")).into_owned()
                 }
+            }
+            SettingsSectionId::Advanced => {
+                i18n::translate_ui_text(match self.settings.perf_policy.mode {
+                    PerfPolicyMode::AutoBalanced => "自动均衡",
+                    PerfPolicyMode::MaxVisuals => "极致视觉",
+                    PerfPolicyMode::PowerSaver => "省电轻量",
+                })
+                .into_owned()
             }
             SettingsSectionId::About => {
                 if let Some(ref rel) = self.latest_release_info {
@@ -1238,15 +1197,10 @@ impl AppUi {
         };
         let is_light = Theme::is_light();
         let card_h = 152.0f32 + plugin_row_extra_h;
-        let foot_h =
-            if matches!(active_be, PlaybackBackend::AppleMusicWeb | PlaybackBackend::Spotify) {
-                40.0f32
-            } else {
-                28.0f32
-            };
-        let sec_h = 27.0 + card_h + 6.0 + foot_h + 10.0;
+        let foot_h = Self::settings_footer_height(r, active_be.description(), cw);
+        let sec_h = 27.0 + card_h + 6.0 + foot_h + 18.0;
         if y + sec_h >= -60.0 && y <= view_h + 60.0 {
-            let cy = Self::draw_ipad_section_header(r, cx, y, cw, "播放后端切换");
+            let cy = Self::draw_ipad_section_header(r, cx, y, cw, "音源");
             let card = RectF::new(cx, cy, cw, card_h);
             Self::draw_ipad_card_box(r, card, false);
 
@@ -1329,9 +1283,9 @@ impl AppUi {
             let row_y = cy + 98.0 + plugin_row_extra_h;
             let row_h = 54.0;
 
-            let badge_txt = i18n::translate_ui_text(status_lbl);
+            let badge_txt = i18n::ui_label(status_lbl);
             let badge_text_w = r.measure_single_line_text_width(&badge_txt, 11.2, 600);
-            let badge_w = (badge_text_w + 26.0).clamp(62.0, 124.0);
+            let badge_w = (badge_text_w + 26.0).max(62.0);
             let badge_r = RectF::new(cx + 18.0, row_y + (row_h - 24.0) * 0.5, badge_w, 24.0);
             let (dot_col, pill_bg, pill_border, pill_fg) = if ready {
                 (
@@ -1360,7 +1314,7 @@ impl AppUi {
             r.stroke_rounded_rect(badge_r, 12.0, pill_border, 1.0);
             r.fill_circle(badge_r.x + 11.0, badge_r.center_y(), 3.2, dot_col);
             r.draw_text(
-                status_lbl,
+                &i18n::ui_label(status_lbl),
                 RectF::new(badge_r.x + 18.0, badge_r.y, badge_r.w - 22.0, badge_r.h),
                 11.2,
                 600,
@@ -1375,9 +1329,9 @@ impl AppUi {
                 (cx + cw - detail_x - 18.0).max(80.0)
             } else {
                 let cta_lbl = if ready {
-                    "账号与配置"
+                    "账号"
                 } else {
-                    "去登录 / 配置"
+                    "登录"
                 };
                 let cta_w = if ready { 96.0f32 } else { 112.0f32 };
                 let cta_r = RectF::new(
@@ -1441,7 +1395,7 @@ impl AppUi {
         let allow_shadow = is_light && self.surface_style() != UiSurfaceStyle::FrostedGlass;
         let (backend_ready, _, _) = self.active_backend_connection_status();
 
-        for &sec in &SettingsSectionId::HOME_ORDER {
+        for sec in SettingsSectionId::ALL {
             let card = rects[sec.index()];
             if card.bottom() < -40.0 || card.y > view_h + 40.0 {
                 continue;
@@ -1449,7 +1403,7 @@ impl AppUi {
             let hov =
                 self.mouse_pos.1 >= guard_y && card.contains(self.mouse_pos.0, self.mouse_pos.1);
             let pressed = hov && self.mouse_down;
-            let key = fnv1a_hover_key("settings_cat", sec.short_title());
+            let key = fnv1a_hover_key("settings_cat", sec.full_title());
             let hov_t = self.eval_hover_alpha(key, hov);
 
             if allow_shadow {
@@ -1520,7 +1474,7 @@ impl AppUi {
             let right_reserve = 32.0;
             let tw = (card.right() - right_reserve - tx).max(40.0);
             r.draw_text(
-                sec.full_title(),
+                &sec.title_text(),
                 RectF::new(tx, card.center_y() - 19.0, tw, 20.0),
                 14.5,
                 600,
@@ -1533,10 +1487,6 @@ impl AppUi {
             let sub_col = if sec == SettingsSectionId::About && self.latest_release_info.is_some()
             {
                 Theme::signal_green()
-            } else if sec == SettingsSectionId::Plugins
-                && self.plugins_ui.effective_safe_mode().active
-            {
-                Theme::signal_amber()
             } else if is_light {
                 Theme::text_secondary()
             } else {
@@ -1579,7 +1529,69 @@ impl AppUi {
         cy + grid_h
     }
 
-    /// Level 2 Settings Sub-Page Header: `< 设置` pill back button + category icon & bold title.
+    pub(in crate::app_ui) fn settings_back_pill_width(r: &mut D2DRenderer, back_txt: &str) -> f32 {
+        (r.measure_single_line_text_width(back_txt, 13.2, 600) + 36.0).clamp(74.0, 220.0)
+    }
+
+    /// Back control of a settings page. Returns its right edge.
+    pub(in crate::app_ui) fn draw_settings_back_pill(
+        &mut self,
+        r: &mut D2DRenderer,
+        x: f32,
+        mid_y: f32,
+        back_txt: &str,
+        action: UiAction,
+    ) -> f32 {
+        let is_light = Theme::is_light();
+        let back_w = Self::settings_back_pill_width(r, back_txt);
+        let back_r = RectF::new(x, mid_y - 16.0, back_w, 32.0);
+        let hov = (self.settings_window_view || self.mouse_pos.1 >= self.settings_top_guard_y())
+            && back_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let pressed = hov && self.mouse_down;
+        let hov_t = self.eval_hover_alpha(fnv1a_hover_key("settings_back", "root"), hov);
+        let pill_bg = if is_light {
+            if pressed {
+                Color::rgba(226, 232, 240, 0.96)
+            } else {
+                Color::rgba(238, 242, 247, 0.92).lerp(Color::rgb(255, 255, 255), hov_t)
+            }
+        } else if pressed {
+            Color::rgba(255, 255, 255, 0.16)
+        } else {
+            Color::rgba(255, 255, 255, 0.08 + 0.06 * hov_t)
+        };
+        r.fill_rounded_rect(back_r, 16.0, pill_bg);
+        if !is_light {
+            r.stroke_rounded_rect_inset(
+                back_r,
+                16.0,
+                Color::rgba(255, 255, 255, 0.12 + 0.08 * hov_t),
+                1.0,
+            );
+        }
+        r.draw_icon(
+            SfIcon::ChevronLeft,
+            RectF::new(back_r.x + 10.0, back_r.center_y() - 6.0, 12.0, 12.0),
+            Theme::text_primary(),
+        );
+        r.draw_text_raw(
+            back_txt,
+            RectF::new(back_r.x + 25.0, back_r.y, back_r.w - 31.0, back_r.h),
+            13.2,
+            600,
+            Theme::text_primary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: back_r,
+            action,
+        });
+        back_r.right()
+    }
+
+    /// Header of a page on the Settings route: a pill that goes back one level + category icon & bold title.
     pub(in crate::app_ui) fn draw_settings_subpage_header(
         &mut self,
         r: &mut D2DRenderer,
@@ -1592,62 +1604,23 @@ impl AppUi {
         let sec_h = SETTINGS_SUBPAGE_HEADER_H + 10.0;
         if y + sec_h >= -40.0 && y <= view_h + 40.0 {
             let is_light = Theme::is_light();
-            let guard_y = self.settings_top_guard_y();
 
-            // `< 设置` capsule back button
-            let back_txt = i18n::translate_ui_text("设置");
-            let back_tw = r.measure_single_line_text_width(&back_txt, 13.2, 600);
-            let back_w = (back_tw + 36.0).clamp(74.0, 136.0);
-            let back_r = RectF::new(cx, y + (SETTINGS_SUBPAGE_HEADER_H - 32.0) * 0.5, back_w, 32.0);
-            let hov = self.mouse_pos.1 >= guard_y
-                && back_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let pressed = hov && self.mouse_down;
-            let hov_t = self.eval_hover_alpha(fnv1a_hover_key("settings_back", "root"), hov);
-
-            let pill_bg = if is_light {
-                if pressed {
-                    Color::rgba(226, 232, 240, 0.96)
-                } else {
-                    Color::rgba(238, 242, 247, 0.92).lerp(Color::rgb(255, 255, 255), hov_t)
-                }
-            } else if pressed {
-                Color::rgba(255, 255, 255, 0.16)
+            let detail = self.settings_nav.active_detail;
+            let (back_txt, back_action) = if detail.is_some() {
+                (subpage.title_text(), UiAction::CloseSettingsDetail)
             } else {
-                Color::rgba(255, 255, 255, 0.08 + 0.06 * hov_t)
+                (
+                    i18n::translate_ui_text("设置"),
+                    UiAction::SettingsNavigateRoot,
+                )
             };
-            r.fill_rounded_rect(back_r, 16.0, pill_bg);
-            if !is_light {
-                r.stroke_rounded_rect_inset(
-                    back_r,
-                    16.0,
-                    Color::rgba(255, 255, 255, 0.12 + 0.08 * hov_t),
-                    1.0,
-                );
-            }
-            r.draw_icon(
-                SfIcon::ChevronLeft,
-                RectF::new(back_r.x + 10.0, back_r.center_y() - 6.0, 12.0, 12.0),
-                Theme::text_primary(),
-            );
-            r.draw_text(
-                "设置",
-                RectF::new(back_r.x + 25.0, back_r.y, back_r.w - 31.0, back_r.h),
-                13.2,
-                600,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: back_r,
-                action: UiAction::SettingsNavigateRoot,
-            });
+            let mid_y = y + SETTINGS_SUBPAGE_HEADER_H * 0.5;
+            let back_right = self.draw_settings_back_pill(r, cx, mid_y, &back_txt, back_action);
 
             // Small tinted icon chip + sub-page title
             let chip_sz = 28.0f32;
             let chip = RectF::new(
-                back_r.right() + 14.0,
+                back_right + 14.0,
                 y + (SETTINGS_SUBPAGE_HEADER_H - chip_sz) * 0.5,
                 chip_sz,
                 chip_sz,
@@ -1667,7 +1640,7 @@ impl AppUi {
             let title_x = chip.right() + 10.0;
             let title_w = (cx + cw - title_x).max(80.0);
             r.draw_text(
-                subpage.full_title(),
+                &detail.map_or_else(|| subpage.title_text(), |page| page.title_text()),
                 RectF::new(title_x, y, title_w, SETTINGS_SUBPAGE_HEADER_H),
                 19.5,
                 700,
@@ -1690,22 +1663,13 @@ impl AppUi {
         view_h: f32,
     ) -> f32 {
         let plan = self.build_backend_onboarding_plan();
-        let faq_open = self
-            .settings_nav
-            .is_disclosure_open(SettingsDisclosureSection::OnboardingFaq);
         let is_light = Theme::is_light();
         let accent = plan.backend.accent_color();
 
         let header_h = 44.0f32;
         let stepper_h = 74.0f32;
-        let callout_h = if plan.ready { 46.0f32 } else { 66.0f32 };
-        let faq_hdr_h = if plan.faqs.is_empty() { 0.0f32 } else { 44.0f32 };
-        let faq_body_h = if faq_open && !plan.faqs.is_empty() {
-            (plan.faqs.len() as f32) * 62.0 + 6.0
-        } else {
-            0.0f32
-        };
-        let card_h = header_h + stepper_h + callout_h + faq_hdr_h + faq_body_h;
+        let callout_h = 66.0f32;
+        let card_h = header_h + stepper_h + callout_h;
         let sec_h = card_h + 18.0;
 
         if y + sec_h >= -60.0 && y <= view_h + 60.0 {
@@ -1713,9 +1677,8 @@ impl AppUi {
             Self::draw_ipad_card_box(r, card, false);
             let mut py = y;
 
-            // Header: Headline + live progress pill (`已完成 N/3 步` or `已全部就绪`)
             r.draw_text(
-                plan.headline,
+                &i18n::ui_label(plan.headline),
                 RectF::new(cx + 18.0, py, (cw - 170.0).max(120.0), header_h),
                 14.5,
                 600,
@@ -1724,15 +1687,11 @@ impl AppUi {
                 true,
                 false,
             );
-            let prog_txt = if plan.ready {
-                i18n::translate_ui_text("已全部就绪").into_owned()
-            } else {
-                format!(
-                    "{} {}/3",
-                    i18n::translate_ui_text("配置进度"),
-                    plan.completed_steps
-                )
-            };
+            let prog_txt = format!(
+                "{} {}/3",
+                i18n::ui_label("进度"),
+                plan.completed_steps
+            );
             let prog_tw = r.measure_single_line_text_width(&prog_txt, 11.2, 600);
             let prog_w = (prog_tw + 20.0).clamp(70.0, 148.0);
             let prog_r = RectF::new(
@@ -1741,21 +1700,8 @@ impl AppUi {
                 prog_w,
                 24.0,
             );
-            let (p_bg, p_fg) = if plan.ready {
-                (
-                    Theme::signal_green().with_alpha(if is_light { 0.13 } else { 0.20 }),
-                    if is_light {
-                        Color::rgb(21, 128, 61)
-                    } else {
-                        Color::rgb(134, 239, 172)
-                    },
-                )
-            } else {
-                (
-                    accent.with_alpha(if is_light { 0.12 } else { 0.20 }),
-                    if is_light { accent } else { Theme::text_primary() },
-                )
-            };
+            let p_bg = accent.with_alpha(if is_light { 0.12 } else { 0.20 });
+            let p_fg = if is_light { accent } else { Theme::text_primary() };
             r.fill_rounded_rect(prog_r, 12.0, p_bg);
             r.draw_text(
                 &prog_txt,
@@ -1770,7 +1716,6 @@ impl AppUi {
             py += header_h;
             Self::draw_ipad_divider(r, cx, cw, py);
 
-            // 3-Step Visual Horizontal Stepper (`1. 准备与环境` -> `2. 账号授权登录` -> `3. 曲库同步就绪`)
             let step_cy = py + 24.0;
             let node_r = 12.0f32;
             let col_w = (cw - 36.0) / 3.0;
@@ -1847,7 +1792,7 @@ impl AppUi {
                     OnboardingStepStatus::Pending => Theme::text_muted(),
                 };
                 r.draw_text(
-                    step.title,
+                    &i18n::ui_label(step.title),
                     RectF::new(ncx - col_w * 0.48, step_cy + node_r + 7.0, col_w * 0.96, 18.0),
                     12.0,
                     if step.status == OnboardingStepStatus::Active {
@@ -1863,82 +1808,100 @@ impl AppUi {
             }
             py += stepper_h;
 
-            // Active Step Callout Box (or calm Ready status strip)
-            if plan.ready {
-                let banner = RectF::new(cx + 16.0, py + 2.0, cw - 32.0, 34.0);
-                r.fill_rounded_rect(
-                    banner,
-                    10.0,
-                    Theme::signal_green().with_alpha(if is_light { 0.09 } else { 0.14 }),
-                );
-                r.draw_icon(
-                    SfIcon::Check,
-                    RectF::new(banner.x + 12.0, banner.center_y() - 6.0, 12.0, 12.0),
-                    Theme::signal_green(),
-                );
-                r.draw_text(
-                    "全部配置步骤已完成，可直接浏览曲库与畅听播放。",
-                    RectF::new(banner.x + 30.0, banner.y, banner.w - 40.0, banner.h),
-                    12.2,
-                    500,
-                    if is_light {
-                        Color::rgb(21, 128, 61)
-                    } else {
-                        Color::rgb(134, 239, 172)
-                    },
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-            } else {
-                let active_step = plan
-                    .steps
-                    .iter()
-                    .find(|s| s.status == OnboardingStepStatus::Active)
-                    .unwrap_or(&plan.steps[1]);
-                let box_r = RectF::new(cx + 16.0, py + 2.0, cw - 32.0, 54.0);
-                r.fill_rounded_rect(
-                    box_r,
-                    11.0,
-                    if is_light {
-                        Color::rgba(238, 242, 247, 0.72)
-                    } else {
-                        Color::rgba(255, 255, 255, 0.05)
-                    },
-                );
-                r.stroke_rounded_rect(box_r, 11.0, accent.with_alpha(0.28), 1.0);
+            let active_step = plan
+                .steps
+                .iter()
+                .find(|s| s.status == OnboardingStepStatus::Active)
+                .unwrap_or(&plan.steps[1]);
+            let box_r = RectF::new(cx + 16.0, py + 2.0, cw - 32.0, 54.0);
+            r.fill_rounded_rect(
+                box_r,
+                11.0,
+                if is_light {
+                    Color::rgba(238, 242, 247, 0.72)
+                } else {
+                    Color::rgba(255, 255, 255, 0.05)
+                },
+            );
+            r.stroke_rounded_rect(box_r, 11.0, accent.with_alpha(0.28), 1.0);
 
-                let cta_w = if let Some(lbl) = plan.primary_cta_label {
-                    let tw = r.measure_single_line_text_width(&i18n::translate_ui_text(lbl), 12.0, 600);
-                    (tw + 28.0).clamp(92.0, 168.0)
-                } else {
-                    0.0
-                };
-                if let (Some(lbl), Some(act)) = (plan.primary_cta_label, plan.primary_cta_action.clone()) {
-                    let cta_r = RectF::new(
-                        box_r.right() - 12.0 - cta_w,
-                        box_r.center_y() - 15.0,
-                        cta_w,
-                        30.0,
-                    );
-                    self.draw_ipad_pill_btn(r, cta_r, lbl, Some(accent), false, Some(act));
-                }
-                let text_right = if cta_w > 0.0 {
-                    box_r.right() - 22.0 - cta_w
-                } else {
-                    box_r.right() - 14.0
-                };
-                let tx = box_r.x + 14.0;
-                let tw = (text_right - tx).max(100.0);
-                let step_heading = format!(
-                    "{} {}. {}",
-                    i18n::translate_ui_text("当前步骤"),
-                    active_step.step_num,
-                    i18n::translate_ui_text(active_step.title)
+            let cta_w = if let Some(lbl) = plan.primary_cta_label {
+                let tw = r.measure_single_line_text_width(&i18n::ui_label(lbl), 12.0, 600);
+                (tw + 28.0).clamp(92.0, 168.0)
+            } else {
+                0.0
+            };
+            if let (Some(lbl), Some(act)) = (plan.primary_cta_label, plan.primary_cta_action.clone()) {
+                let cta_r = RectF::new(
+                    box_r.right() - 12.0 - cta_w,
+                    box_r.center_y() - 15.0,
+                    cta_w,
+                    30.0,
                 );
+                self.draw_ipad_pill_btn(r, cta_r, lbl, Some(accent), false, Some(act));
+            }
+            let text_right = if cta_w > 0.0 {
+                box_r.right() - 22.0 - cta_w
+            } else {
+                box_r.right() - 14.0
+            };
+            let tx = box_r.x + 14.0;
+            let tw = (text_right - tx).max(100.0);
+            let step_heading = format!(
+                "{} {}. {}",
+                i18n::translate_ui_text("当前步骤"),
+                active_step.step_num,
+                i18n::ui_label(active_step.title)
+            );
+            r.draw_text(
+                &step_heading,
+                RectF::new(tx, box_r.y + 7.0, tw, 18.0),
+                12.6,
+                600,
+                Theme::text_primary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_text(
+                &active_step.detail,
+                RectF::new(tx, box_r.y + 26.0, tw, 24.0),
+                11.6,
+                400,
+                Theme::text_secondary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
+        y + sec_h
+    }
+
+    /// Answers for a source that is not set up yet.
+    pub(in crate::app_ui) fn draw_backend_faq_card(
+        &mut self,
+        r: &mut D2DRenderer,
+        cx: f32,
+        y: f32,
+        cw: f32,
+        view_h: f32,
+    ) -> f32 {
+        let faqs = self.build_backend_onboarding_plan().faqs;
+        if faqs.is_empty() {
+            return y;
+        }
+        let card_h = faqs.len() as f32 * 62.0;
+        let sec_h = 27.0 + card_h + 22.0;
+        if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+            let mut py = Self::draw_ipad_section_header(r, cx, y, cw, "常见问题");
+            Self::draw_ipad_card_box(r, RectF::new(cx, py, cw, card_h), false);
+            for (i, faq) in faqs.iter().enumerate() {
+                if i > 0 {
+                    Self::draw_ipad_divider(r, cx, cw, py);
+                }
                 r.draw_text(
-                    &step_heading,
-                    RectF::new(tx, box_r.y + 7.0, tw, 18.0),
+                    faq.question,
+                    RectF::new(cx + 18.0, py + 7.0, cw - 36.0, 19.0),
                     12.6,
                     600,
                     Theme::text_primary(),
@@ -1947,118 +1910,126 @@ impl AppUi {
                     false,
                 );
                 r.draw_text(
-                    &active_step.detail,
-                    RectF::new(tx, box_r.y + 26.0, tw, 24.0),
-                    11.6,
+                    faq.answer,
+                    RectF::new(cx + 18.0, py + 27.0, cw - 36.0, 32.0),
+                    11.5,
                     400,
                     Theme::text_secondary(),
                     TextAlign::Left,
-                    true,
                     false,
+                    true,
                 );
-            }
-            py += callout_h;
-
-            // Expandable Troubleshooting FAQ
-            if !plan.faqs.is_empty() {
-                Self::draw_ipad_divider(r, cx, cw, py);
-                self.draw_ipad_value_row(
-                    r,
-                    RectF::new(cx, py, cw, faq_hdr_h),
-                    "常见问题与排查",
-                    if faq_open { "收起" } else { "展开帮助" },
-                    Some(if faq_open {
-                        SfIcon::ChevronDown
-                    } else {
-                        SfIcon::ChevronRight
-                    }),
-                    Some(UiAction::ToggleSettingsDisclosure(
-                        SettingsDisclosureSection::OnboardingFaq,
-                    )),
-                );
-                py += faq_hdr_h;
-
-                if faq_open {
-                    for faq in &plan.faqs {
-                        Self::draw_ipad_divider(r, cx, cw, py);
-                        r.draw_text(
-                            faq.question,
-                            RectF::new(cx + 18.0, py + 7.0, cw - 36.0, 19.0),
-                            12.6,
-                            600,
-                            Theme::text_primary(),
-                            TextAlign::Left,
-                            true,
-                            false,
-                        );
-                        r.draw_text(
-                            faq.answer,
-                            RectF::new(cx + 18.0, py + 27.0, cw - 36.0, 32.0),
-                            11.5,
-                            400,
-                            Theme::text_secondary(),
-                            TextAlign::Left,
-                            false,
-                            true,
-                        );
-                        py += 62.0;
-                    }
-                }
+                py += 62.0;
             }
         }
-
         y + sec_h
     }
+}
 
-    /// Dedicated merge anchor inside `Sources` sub-page for Custom Audio Sources (`custom-source` branch).
-    #[inline]
-    pub(in crate::app_ui) fn draw_settings_custom_sources_hook(
+impl AppUi {
+    /// Loads what a settings page shows, before it is drawn for the first time.
+    pub(in crate::app_ui) fn prepare_settings_page(
         &mut self,
-        r: &mut D2DRenderer,
-        cx: f32,
-        y: f32,
-        cw: f32,
-        view_h: f32,
-    ) -> f32 {
-        if self.settings.playback_backend != PlaybackBackend::CustomSource {
-            self.draw_custom_sources_section(r, cx, y, cw, view_h)
-        } else {
-            y
+        section: SettingsSectionId,
+        detail: Option<SettingsDetailPage>,
+    ) {
+        match (section, detail) {
+            (SettingsSectionId::Appearance | SettingsSectionId::Lyrics, _)
+            | (_, Some(SettingsDetailPage::Plugins)) => self.ensure_plugins_loaded(),
+            (SettingsSectionId::Advanced, _) => {
+                self.ensure_plugins_loaded();
+                self.request_cache_stats_refresh(false);
+            }
+            (SettingsSectionId::About, _) => self.request_supporters_refresh(false),
+            _ => {}
         }
     }
 
-    /// Dedicated merge anchor height inside `Appearance` sub-page for FrostedGlass Opacity & Resolution.
-    #[inline]
-    pub(in crate::app_ui) const fn settings_frosted_opacity_hook_height(
-        surface_style: UiSurfaceStyle,
-    ) -> f32 {
-        if matches!(surface_style, UiSurfaceStyle::FrostedGlass) {
-            Self::FROSTED_GLASS_OPACITY_ROW_H
-                + Self::FROSTED_GLASS_RESOLUTION_ROW_H
-                + Self::FROSTED_GLASS_BORDER_ROW_H * 2.0
-        } else {
-            0.0
+    /// The question to ask before a settings action that removes something, or `None` if there is
+    /// nothing to remove.
+    pub(in crate::app_ui) fn settings_confirm_prompt(
+        &self,
+        action: &UiAction,
+    ) -> Option<ConfirmPrompt> {
+        const SIGN_OUT: &str = "登录信息将从本机删除。";
+        let prompt = |title, subject: String, note, confirm_label| {
+            Some(ConfirmPrompt {
+                title,
+                subject,
+                note,
+                confirm_label,
+                destructive: true,
+                action: ConfirmAction::Run(Box::new(action.clone())),
+            })
+        };
+        let sign_out = |name: &str| prompt("退出登录？", name.to_string(), SIGN_OUT, "退出登录");
+        match action {
+            UiAction::ClearNetEaseAuth => sign_out(&self.netease_account.nickname),
+            UiAction::ClearQQAuth => sign_out(&self.qq_account.nickname),
+            UiAction::ClearKuGouAuth => sign_out(&self.kugou_account.nickname),
+            UiAction::ClearBiliAuth => sign_out(&self.bili_account.nickname),
+            UiAction::LogoutSpotify => sign_out(&self.settings.spotify_display_name),
+            UiAction::ClearUserToken => prompt(
+                "清除个人资料库授权？",
+                String::new(),
+                "播放列表与收藏将停止同步。",
+                "清除",
+            ),
+            UiAction::RemoveLocalSource(id) => {
+                let source = self.settings.local_sources.iter().find(|s| s.id == *id)?;
+                let (title, note) = if source.kind == LocalSourceKind::LocalFolder {
+                    (
+                        "移除此音乐文件夹？",
+                        "仅从资料库中移除，不会删除磁盘上的文件。",
+                    )
+                } else {
+                    (
+                        "移除此网络位置？",
+                        "仅从资料库中移除，不会删除服务器上的文件。",
+                    )
+                };
+                prompt(title, source.name.clone(), note, "移除")
+            }
+            UiAction::RemoveLyricsLibraryDir(dir) => prompt(
+                "移除此歌词文件夹？",
+                dir.clone(),
+                "仅从资料库中移除，不会删除磁盘上的文件。",
+                "移除",
+            ),
+            UiAction::CustomSourceDelete(id) => {
+                let sources = &self.custom_source_ui.registry.sources;
+                let source = sources.iter().find(|s| s.id == *id)?;
+                prompt(
+                    "删除此音源？",
+                    source.meta.name.clone(),
+                    "导入的脚本文件将被删除。",
+                    "删除",
+                )
+            }
+            UiAction::PluginRemove(id) => {
+                let plugin = self.plugins_ui.plugins.iter().find(|p| p.id == *id)?;
+                prompt(
+                    "移除此插件？",
+                    plugin.name.clone(),
+                    "插件文件将从磁盘中删除。",
+                    "移除",
+                )
+            }
+            UiAction::LayoutResetDefault if self.ui_layout.path().is_some_and(|p| p.exists()) => {
+                prompt(
+                    "恢复默认布局？",
+                    String::new(),
+                    "layout.json 将被删除。",
+                    "恢复默认",
+                )
+            }
+            UiAction::ClearPlatformCache("all") => prompt(
+                "清空全部缓存？",
+                String::new(),
+                "不会删除登录信息和已下载的歌曲。",
+                "清空",
+            ),
+            _ => None,
         }
-    }
-
-    /// Dedicated merge anchor inside `Appearance` sub-page right beneath `表面材质` for FrostedGlass Opacity, Resolution & Border Tone.
-    #[inline]
-    pub(in crate::app_ui) fn draw_settings_frosted_opacity_hook(
-        &mut self,
-        r: &mut D2DRenderer,
-        cx: f32,
-        mut py: f32,
-        cw: f32,
-        surface_style: UiSurfaceStyle,
-    ) -> f32 {
-        if matches!(surface_style, UiSurfaceStyle::FrostedGlass) {
-            py = self.draw_frosted_glass_opacity_slider_row(r, cx, py, cw);
-            Self::draw_ipad_divider(r, cx, cw, py);
-            py = self.draw_frosted_glass_resolution_slider_row(r, cx, py, cw);
-            Self::draw_ipad_divider(r, cx, cw, py);
-            py = self.draw_frosted_glass_border_tone_rows(r, cx, py, cw);
-            Self::draw_ipad_divider(r, cx, cw, py);
-        }
-        py
     }
 }

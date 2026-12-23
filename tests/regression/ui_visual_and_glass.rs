@@ -599,7 +599,7 @@ fn test_v0211_ios26_liquid_glass_inter_font_lyrics_ui_and_page_cache() {
     assert!(!ui.settings.page_cache_enabled);
     ui.execute_action(UiAction::TogglePageCache);
     assert!(ui.settings.page_cache_enabled);
-    ui.execute_action(UiAction::ClearPageCache);
+    ui.execute_action(UiAction::ClearPlatformCache("all"));
     assert!(ui.on_key_down(0x74 /* VK_F5 */));
 
     // Settings page now runs live dynamic Liquid Glass (while keeping reduce_transparency / liquid_glass_enabled switches authoritative)
@@ -2751,7 +2751,8 @@ fn test_liquid_glass_rework_hlsl_optics_settings_and_visual_qa() {
     let loaded = AppSettings::load_from_paths(&[legacy_path]).expect("load legacy");
     assert_eq!(loaded.liquid_glass_style, LiquidGlassStyle::Auto);
     assert!((loaded.liquid_glass_refraction - 1.0).abs() < 1e-4);
-    assert!((loaded.liquid_glass_dispersion - 1.0).abs() < 1e-4);
+    // Settings from before the zero-dispersion default are moved to it once.
+    assert!(loaded.liquid_glass_dispersion.abs() < 1e-4);
 
     let clamp_path = tmp_dir.join("clamp.json");
     std::fs::write(
@@ -3285,14 +3286,12 @@ fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
     assert!((clamped.custom_bg_blur - 0.0).abs() < 1e-4);
 
     for key in [
-        "液态玻璃默认开启，在主界面与设置页的侧栏和浮层控件上实时折射背景；支持自定义纯色、图片、矢量 SVG 与动态背景。",
         "应用背景",
         "默认深黑",
         "纯色背景",
         "图片 / 矢量",
-        "预设与自定义颜色",
-        "背景压暗强度",
-        "背景柔和模糊",
+        "背景变暗",
+        "背景模糊",
         "背景文件",
         "选择文件",
         "位图",
@@ -3300,7 +3299,6 @@ fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
         "矢量 SVG",
         "动态 SVG",
         "视频",
-        "支持 PNG / JPG / WebP / GIF / 静态与动态 SVG / MP4",
         "已应用自定义背景文件",
         "已恢复默认背景",
     ] {

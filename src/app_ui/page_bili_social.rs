@@ -38,7 +38,20 @@ pub struct BiliSocialUiState {
     pub fav_tracks: Vec<AgentTrackInput>,
     pub fav_loading: bool,
     pub fav_error: Option<String>,
+    /// Page to continue the selected folder from; `None` once all of it is loaded.
+    pub fav_next_page: Option<u32>,
     pub fav_epoch: u64,
+    pub fav_detail_more: BiliFavDetailMore,
+}
+
+/// Load-more state of a favourites folder open as a detail page. Valid only while that page still
+/// shows `shown` tracks; reopening the page starts again from its first batch.
+#[derive(Clone, Debug, Default)]
+pub struct BiliFavDetailMore {
+    pub folder_id: String,
+    pub shown: usize,
+    pub next_page: Option<u32>,
+    pub loading: bool,
 }
 
 fn unread_for_tab(unread: BiliMessageUnread, tab: BiliMessageTab) -> u32 {
@@ -1108,38 +1121,99 @@ impl AppUi {
             self.bili_social.dyn_items = owned;
 
             if self.bili_social.dyn_has_more || loading {
-                let btn = RectF::new(x0 + (w - 160.0) * 0.5, y + 6.0, 160.0, 36.0);
-                let hov = !loading && btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-                let hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_dyn", "more"), hov);
-                r.fill_rounded_rect(
-                    btn,
-                    18.0,
-                    bili_surface(is_light).lerp(bili_pill_hover(is_light), hov_t),
+                y = self.draw_bili_load_more_button(
+                    r,
+                    x0,
+                    y,
+                    w,
+                    "bili_dyn",
+                    loading,
+                    UiAction::LoadMoreBiliDynamic,
                 );
-                r.stroke_rounded_rect(btn, 18.0, bili_border(is_light), 1.0);
-                if loading {
-                    r.draw_loading_spinner(btn.center_x() - 32.0, btn.center_y(), 7.5, self.spinner_phase, BILI_PINK);
-                    r.draw_text(
-                        "正在加载…",
-                        RectF::new(btn.center_x() - 18.0, btn.y, 88.0, btn.h),
-                        12.8,
-                        500,
-                        bili_text_secondary(is_light),
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                } else {
-                    r.draw_text("加载更多", btn, 13.0, 500, bili_text_primary(is_light), TextAlign::Center, true, false);
-                    self.hit_regions.push(HitRegion {
-                        rect: btn,
-                        action: UiAction::LoadMoreBiliDynamic,
-                    });
-                }
-                y += 54.0;
             }
         }
         y + 110.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bili_load_more_button(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        y: f32,
+        w: f32,
+        key: &str,
+        loading: bool,
+        action: UiAction,
+    ) -> f32 {
+        let is_light = Theme::is_light();
+        let btn = RectF::new(x0 + (w - 160.0) * 0.5, y + 6.0, 160.0, 36.0);
+        let hov = !loading && btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let hov_t = self.eval_hover_alpha(fnv1a_hover_key(key, "more"), hov);
+        r.fill_rounded_rect(
+            btn,
+            18.0,
+            bili_surface(is_light).lerp(bili_pill_hover(is_light), hov_t),
+        );
+        r.stroke_rounded_rect(btn, 18.0, bili_border(is_light), 1.0);
+        if loading {
+            r.draw_loading_spinner(btn.center_x() - 32.0, btn.center_y(), 7.5, self.spinner_phase, BILI_PINK);
+            r.draw_text(
+                "正在加载…",
+                RectF::new(btn.center_x() - 18.0, btn.y, 88.0, btn.h),
+                12.8,
+                500,
+                bili_text_secondary(is_light),
+                TextAlign::Left,
+                true,
+                false,
+            );
+        } else {
+            r.draw_text("加载更多", btn, 13.0, 500, bili_text_primary(is_light), TextAlign::Center, true, false);
+            self.hit_regions.push(HitRegion { rect: btn, action });
+        }
+        y + 54.0
+    }
+
+    /// Page to continue a favourites detail page from, or `None` when all of it is shown.
+    pub(in crate::app_ui) fn bili_fav_detail_next_page(&self, detail: &ContainerDetailData) -> Option<u32> {
+        if detail.kind != "bili-fav" {
+            return None;
+        }
+        let more = &self.bili_social.fav_detail_more;
+        let shown = detail.tracks.len();
+        if more.folder_id == detail.id && more.shown == shown {
+            return more.next_page;
+        }
+        let first_batch = bilibili_api::BILI_FAV_PAGES_PER_BATCH;
+        bilibili_api::fav_detail_next_page(&detail.id).unwrap_or_else(|| {
+            // From the cache: unknown, but a folder this long probably goes on.
+            (shown > (first_batch as usize - 1) * 40).then_some(first_batch + 1)
+        })
+    }
+
+    pub(in crate::app_ui) fn draw_bili_fav_detail_more(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        y: f32,
+        w: f32,
+        detail: &ContainerDetailData,
+    ) -> f32 {
+        if self.bili_fav_detail_next_page(detail).is_none() {
+            return y;
+        }
+        let more = &self.bili_social.fav_detail_more;
+        let loading = more.loading && more.folder_id == detail.id;
+        self.draw_bili_load_more_button(
+            r,
+            x0,
+            y + 6.0,
+            w,
+            "bili_fav_detail",
+            loading,
+            UiAction::LoadMoreBiliFavDetail,
+        )
     }
 
     fn draw_bili_favorite_tracks_grid(
@@ -1288,6 +1362,19 @@ impl AppUi {
             let owned = std::mem::take(&mut self.bili_social.fav_tracks);
             y = self.draw_bili_favorite_tracks_grid(r, x0, y, w, &owned);
             self.bili_social.fav_tracks = owned;
+        }
+        if self.bili_social.fav_next_page.is_some()
+            && (!loading || !self.bili_social.fav_tracks.is_empty())
+        {
+            y = self.draw_bili_load_more_button(
+                r,
+                x0,
+                y,
+                w,
+                "bili_fav",
+                loading,
+                UiAction::LoadMoreBiliFavorites,
+            );
         }
         y + 110.0
     }

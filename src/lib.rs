@@ -34,10 +34,15 @@ pub mod downloads;
 #[cfg(feature = "full-app")]
 mod recycle_bin;
 #[cfg(feature = "full-app")]
+pub mod window_placement;
+#[cfg(feature = "full-app")]
 pub mod drm_fix;
 #[cfg(feature = "full-app")]
 pub mod http_client;
 pub mod i18n;
+mod i18n_extra;
+#[cfg(test)]
+mod i18n_literal_audit;
 #[cfg(feature = "full-app")]
 pub mod kugou_api;
 #[cfg(feature = "full-app")]
@@ -492,6 +497,20 @@ pub fn is_xbutton1_wparam(wparam_val: usize) -> bool {
     ((wparam_val >> 16) & 0xFFFF) as u16 == 1
 }
 
+/// Turns the four modifier keys into `(ctrl, alt)` as shortcuts should see them. Windows reports
+/// AltGr as left Ctrl + right Alt; that pair types a character and is no shortcut modifier.
+#[cfg(feature = "full-app")]
+pub fn shortcut_modifiers(lctrl: bool, rctrl: bool, lalt: bool, ralt: bool) -> (bool, bool) {
+    let alt_gr = lctrl && ralt;
+    (rctrl || (lctrl && !alt_gr), lalt || (ralt && !alt_gr))
+}
+
+/// Whether a `WM_CHAR` unit is text to type rather than the by-product of a Ctrl shortcut.
+#[cfg(feature = "full-app")]
+pub fn is_typed_char(unit: u16, ctrl_down: bool, alt_down: bool) -> bool {
+    !ctrl_down || unit == 13 || (alt_down && unit >= 0x20)
+}
+
 /// Returns `true` for the bare `Alt+Left` back-navigation shortcut (excluding `Ctrl`/`Shift` chords).
 #[cfg(feature = "full-app")]
 #[inline]
@@ -656,7 +675,7 @@ mod win_app {
     use windows::core::{PCWSTR, w};
     use windows::Win32::Foundation::{GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        EnumDisplaySettingsW, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient,
+        EnumDisplaySettingsW, GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow, ScreenToClient,
         ValidateRect, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO, MONITORINFOEXW,
         MONITOR_DEFAULTTONEAREST,
     };
@@ -668,9 +687,11 @@ mod win_app {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
-        HOT_KEY_MODIFIERS, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE,
-        VK_LWIN, VK_MENU, VK_OEM_COMMA, VK_RETURN, VK_RWIN, VK_SHIFT,
+        HOT_KEY_MODIFIERS, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_F5,
+        VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_MENU, VK_OEM_COMMA, VK_RCONTROL,
+        VK_RETURN, VK_RMENU, VK_RWIN, VK_SHIFT,
     };
+    use crate::window_placement::{onto_a_monitor, WindowPlacement};
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
         DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
@@ -688,7 +709,8 @@ mod win_app {
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
         SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT,
-        WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_DESTROY,
+        WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+        WM_DESTROY,
         WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
         WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_IME_STARTCOMPOSITION,
         WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
@@ -770,6 +792,166 @@ mod win_app {
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         wide.push(0);
         wide
+    }
+
+    /// `(ctrl, alt)` for shortcuts, with AltGr left out.
+    unsafe fn pressed_shortcut_modifiers() -> (bool, bool) {
+        let down = |vk: VIRTUAL_KEY| GetKeyState(vk.0 as i32) < 0;
+        crate::shortcut_modifiers(
+            down(VK_LCONTROL),
+            down(VK_RCONTROL),
+            down(VK_LMENU),
+            down(VK_RMENU),
+        )
+    }
+
+    /// Puts the IME composition text at a client position given in pixels.
+    unsafe fn set_ime_position(hwnd: HWND, x: f32, y: f32) {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_invalid() {
+            return;
+        }
+        let cf = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: windows::Win32::Foundation::POINT {
+                x: x as i32,
+                y: y as i32,
+            },
+            rcArea: RECT::default(),
+        };
+        let _ = ImmSetCompositionWindow(himc, &cf);
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+
+    /// Moves the window to `rect`. Crossing to a monitor with another DPI makes `WM_DPICHANGED`
+    /// rescale it, so the size is applied again there.
+    unsafe fn place_window(hwnd: HWND, rect: (i32, i32, i32, i32)) {
+        let (x, y, w, h) = rect;
+        for _ in 0..2 {
+            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_FRAMECHANGED);
+            let mut now = RECT::default();
+            if GetWindowRect(hwnd, &mut now).is_ok()
+                && (now.right - now.left, now.bottom - now.top) == (w, h)
+            {
+                break;
+            }
+        }
+    }
+
+    /// Restores the saved size, position and maximised state before the window is first shown.
+    unsafe fn restore_saved_placement(hwnd: HWND, saved: WindowPlacement) {
+        let (x, y, w, h) = onto_a_monitor((saved.x, saved.y, saved.w, saved.h));
+        place_window(hwnd, (x, y, w, h));
+        let (w, h) = saved.size_at(dpi_scale_for_hwnd(hwnd));
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let (w, h) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let work = mi.rcWork;
+            (w.min(work.right - work.left), h.min(work.bottom - work.top))
+        } else {
+            (w, h)
+        };
+        place_window(hwnd, onto_a_monitor((x, y, w, h)));
+    }
+
+    /// The placement of a maximised window whose normal rectangle was `p`. If it has been moved to
+    /// another monitor since, the rectangle follows it there.
+    unsafe fn maximized_placement(hwnd: HWND, p: WindowPlacement) -> WindowPlacement {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let normal = RECT {
+            left: p.x,
+            top: p.y,
+            right: p.x + p.w,
+            bottom: p.y + p.h,
+        };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if hmon == MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST)
+            || !GetMonitorInfoW(hmon, &mut mi).as_bool()
+        {
+            return WindowPlacement { maximized: true, ..p };
+        }
+        let work = mi.rcWork;
+        p.centred_in(
+            (work.left, work.top, work.right, work.bottom),
+            dpi_scale_for_hwnd(hwnd),
+        )
+    }
+
+    /// Stores the normal desktop placement in settings when it changed. Minimised, hidden,
+    /// fullscreen and mini-mode windows are skipped, since those rectangles are temporary.
+    unsafe fn remember_window_placement(hwnd: HWND, ctx: &mut WindowContext) {
+        if ctx.in_sizemove
+            || ctx.suppress_maximize_transition
+            || ctx.saved_normal_window.is_some()
+            || ctx.saved_fullscreen_window.is_some()
+            || ctx.ui.minimal_mode
+            || ctx.ui.is_window_fullscreen
+            || IsIconic(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+        {
+            return;
+        }
+        let previous = ctx.ui.settings.window_placement;
+        let maximized = IsZoomed(hwnd).as_bool();
+        let next = match previous {
+            Some(p) if maximized => maximized_placement(hwnd, p),
+            _ => {
+                let mut rc = RECT::default();
+                if maximized {
+                    let mut wp = WINDOWPLACEMENT {
+                        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
+                    };
+                    if GetWindowPlacement(hwnd, &mut wp).is_err() {
+                        return;
+                    }
+                    rc = wp.rcNormalPosition;
+                } else if GetWindowRect(hwnd, &mut rc).is_err() {
+                    return;
+                }
+                WindowPlacement {
+                    x: rc.left,
+                    y: rc.top,
+                    w: rc.right - rc.left,
+                    h: rc.bottom - rc.top,
+                    maximized,
+                    scale: dpi_scale_for_hwnd(hwnd),
+                }
+            }
+        };
+        if next.is_sane() && previous != Some(next) {
+            ctx.ui.settings.window_placement = Some(next);
+            ctx.ui.save_settings();
+        }
+    }
+
+    fn set_maximize_transition_suppressed(suppressed: bool) {
+        WIN_CTX.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                if let Some(ctx) = borrow.as_mut() {
+                    ctx.suppress_maximize_transition = suppressed;
+                }
+            }
+        });
+    }
+
+    /// Ends any drag when the mouse capture is taken away before the button is released.
+    fn release_pointer_capture() {
+        WIN_CTX.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                if let Some(ctx) = borrow.as_mut() {
+                    if ctx.ui.cancel_pointer_drag() {
+                        ctx.dirty = true;
+                    }
+                }
+            }
+        });
     }
 
     unsafe fn apply_dwm_window_theme(hwnd: HWND, is_light: bool) {
@@ -1079,9 +1261,9 @@ mod win_app {
     }
 
     unsafe fn show_tray_minimized_balloon(hwnd: HWND, mode: TrayStructMode) -> bool {
-        let title = crate::i18n::translate_ui_text("AM Light 已最小化到系统托盘");
+        let title = crate::i18n::translate_ui_text("AM Light 已最小化到托盘");
         let body = crate::i18n::translate_ui_text(
-            "点击右下角托盘图标（如未直接显示可在 ^ 折叠区查看）可随时恢复主窗口",
+            "点击托盘图标可恢复窗口",
         );
         win_compat::show_tray_balloon_compat(hwnd, TRAY_ICON_UID, &title, &body, mode)
     }
@@ -1416,7 +1598,7 @@ mod win_app {
                     if let Some(ctx) = borrow.as_mut() {
                         ctx.tray_retry.reset();
                         ctx.ui.set_banner(
-                            "系统托盘图标注册失败，已改为最小化到任务栏".to_string(),
+                            "托盘图标不可用，已最小化到任务栏".to_string(),
                             true,
                         );
                         ctx.dirty = true;
@@ -2013,6 +2195,7 @@ mod win_app {
                             ctx.force_mon_refresh = true;
                             refresh_window_monitor_metrics(hwnd, ctx, true);
                             let _ = sync_window_geometry_if_needed(hwnd, ctx, false);
+                            remember_window_placement(hwnd, ctx);
                             ctx.dirty = true;
                         }
                     }
@@ -2031,8 +2214,14 @@ mod win_app {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
+            WM_CAPTURECHANGED => {
+                release_pointer_capture();
+                LRESULT(0)
+            }
+
             WM_CANCELMODE => {
                 watchdog::clear_stuck_modal_flags_on_cancel_mode();
+                release_pointer_capture();
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
@@ -2298,6 +2487,7 @@ mod win_app {
                                 if sync_window_geometry_if_needed(hwnd, ctx, false) {
                                     ctx.dirty = true;
                                 }
+                                remember_window_placement(hwnd, ctx);
                             }
                         }
                     });
@@ -2507,7 +2697,6 @@ mod win_app {
             }
 
             WM_LBUTTONUP => {
-                let _ = ReleaseCapture();
                 let px = (lparam.0 as i16) as f32;
                 let py = ((lparam.0 >> 16) as i16) as f32;
                 let scale = dpi_scale_for_hwnd(hwnd);
@@ -2519,6 +2708,8 @@ mod win_app {
                         }
                     }
                 });
+                // After `on_mouse_up`: releasing sends WM_CAPTURECHANGED, which drops the drag.
+                let _ = ReleaseCapture();
                 LRESULT(0)
             }
 
@@ -2574,30 +2765,15 @@ mod win_app {
                 WIN_CTX.with(|cell| {
                     if let Ok(borrow) = cell.try_borrow() {
                         if let Some(ctx) = borrow.as_ref() {
-                            let sr = ctx.ui.search_box_rect;
-                            let cx = if ctx.ui.search_caret_screen_x > sr.x + 12.0 {
-                                ctx.ui.search_caret_screen_x.min(sr.right() - 12.0)
-                            } else {
-                                sr.x + 36.0
-                            };
-                            ime_pt = Some((cx, sr.bottom() + 2.0));
+                            ime_pt = ctx
+                                .ui
+                                .local_playlist_ime_anchor()
+                                .or_else(|| Some(ctx.ui.ime_caret_point()));
                         }
                     }
                 });
                 if let Some((ix, iy)) = ime_pt {
-                    let himc = ImmGetContext(hwnd);
-                    if !himc.is_invalid() {
-                        let cf = COMPOSITIONFORM {
-                            dwStyle: CFS_POINT,
-                            ptCurrentPos: windows::Win32::Foundation::POINT {
-                                x: (ix * scale) as i32,
-                                y: (iy * scale) as i32,
-                            },
-                            rcArea: RECT::default(),
-                        };
-                        let _ = ImmSetCompositionWindow(himc, &cf);
-                        let _ = ImmReleaseContext(hwnd, himc);
-                    }
+                    set_ime_position(hwnd, ix * scale, iy * scale);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -2686,6 +2862,9 @@ mod win_app {
                     as u16
                     & 0x8000)
                     != 0;
+                // A recorded hotkey keeps the raw state; shortcuts must not react to AltGr.
+                let (raw_ctrl, raw_alt) = (ctrl, alt);
+                let (ctrl, alt) = pressed_shortcut_modifiers();
                 let mut handled = false;
                 let mut suppress_default = false;
                 let mut clip_to_write: Option<String> = None;
@@ -2698,11 +2877,15 @@ mod win_app {
                                 suppress_default = true;
                                 if !is_repeat {
                                     handled = ctx.ui.handle_global_hotkey_record_key(
-                                        vk, ctrl, alt, shift, win_down,
+                                        vk, raw_ctrl, raw_alt, shift, win_down,
                                     );
                                 }
                             } else if vk == VK_ESCAPE.0 {
                                 handled = ctx.ui.handle_escape_key();
+                            } else if ctx.ui.local_playlist_dialog.is_some()
+                                && !(ctrl && vk == b'V' as u16)
+                            {
+                                // Text reaches the dialog through WM_CHAR; shortcuts stay off.
                             } else if crate::is_f11_fullscreen_shortcut(vk, alt, ctrl, shift)
                                 || crate::is_alt_enter_fullscreen_shortcut(vk, alt, ctrl, shift)
                             {
@@ -2718,7 +2901,10 @@ mod win_app {
                             } else if ctrl && vk == b'M' as u16 {
                                 ctx.ui.execute_action(UiAction::ToggleMinimalMode);
                                 handled = true;
+                            } else if ctx.ui.on_playback_shortcut(vk, ctrl, alt, shift, is_repeat) {
+                                handled = true;
                             } else if !ctx.ui.search_focused
+                                && !ctx.ui.show_settings_overlay
                                 && !ctx.ui.show_lyrics_overlay
                                 && ((ctx.ui.route == PageRoute::LibAlbums
                                     && ctx.ui.albums_cover_flow)
@@ -2747,8 +2933,12 @@ mod win_app {
                                         handled = true;
                                     }
                                 }
-                            } else if ctx.ui.search_focused {
-                                let (k_ok, clip_opt) = ctx.ui.on_search_key_down(vk, ctrl, shift);
+                            } else if vk == VK_F5.0 && !ctrl && !alt && !shift {
+                                if !is_repeat {
+                                    handled = ctx.ui.on_key_down(vk);
+                                }
+                            } else {
+                                let (k_ok, clip_opt) = ctx.ui.on_text_key_down(vk, ctrl, shift);
                                 if k_ok {
                                     handled = true;
                                     clip_to_write = clip_opt;
@@ -2775,8 +2965,9 @@ mod win_app {
 
             WM_CHAR => {
                 let cu = wparam.0 as u16;
-                let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                if ctrl && cu != 13 {
+                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                if !crate::is_typed_char(cu, ctrl, alt) {
                     return LRESULT(0);
                 }
                 WIN_CTX.with(|cell| {
@@ -2895,15 +3086,8 @@ mod win_app {
                                 (80, 60, dw, dh, false)
                             }
                         });
-                        let _ = SetWindowPos(
-                            hwnd,
-                            None,
-                            rx,
-                            ry,
-                            rw,
-                            rh,
-                            SWP_NOZORDER | SWP_FRAMECHANGED,
-                        );
+                        // The monitor it was on may have been unplugged in the meantime.
+                        place_window(hwnd, onto_a_monitor((rx, ry, rw, rh)));
                         if was_max {
                             let _ = ShowWindow(hwnd, SW_MAXIMIZE);
                         }
@@ -3686,7 +3870,7 @@ mod win_app {
                 Ok(h) => h,
                 Err(e) => {
                     let _modal = watchdog::enter_modal_pause();
-                    am_agent::show_fatal_error_dialog(&format!("创建窗口失败: {e}"));
+                    am_agent::show_fatal_error_dialog(&crate::i18n::translate_ui_text(&format!("创建窗口失败: {e}")));
                     crate::plugins::mark_clean_shutdown();
                     return;
                 }
@@ -3706,7 +3890,7 @@ mod win_app {
                 Ok(r) => r,
                 Err(e) => {
                     let _modal = watchdog::enter_modal_pause();
-                    am_agent::show_fatal_error_dialog(&format!("初始化 Direct2D 渲染器失败: {e}"));
+                    am_agent::show_fatal_error_dialog(&crate::i18n::translate_ui_text(&format!("初始化 Direct2D 渲染器失败: {e}")));
                     crate::plugins::mark_clean_shutdown();
                     return;
                 }
@@ -3746,6 +3930,7 @@ mod win_app {
             crate::am_exclusive::register_wake_hwnd(hwnd_usize);
             let smtc_ok = crate::smtc::init_publisher(hwnd_usize);
             let mut ui = AppUi::new(hwnd_usize);
+            let saved_placement = ui.settings.window_placement.filter(|p| p.is_sane());
             apply_dwm_window_theme(hwnd, ui.effective_light_theme());
             ui.attach_dxgi_device_manager(
                 renderer.mf_dxgi_device_manager(),
@@ -3843,7 +4028,14 @@ mod win_app {
                 schedule_tray_register_retry(hwnd);
             }
 
-            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            let show_maximized = saved_placement.is_some_and(|p| p.maximized);
+            if let Some(saved) = saved_placement {
+                restore_saved_placement(hwnd, saved);
+            }
+            // Coming back maximised is a restore, not a click on the button: no zoom animation.
+            set_maximize_transition_suppressed(show_maximized);
+            let _ = ShowWindow(hwnd, if show_maximized { SW_MAXIMIZE } else { SW_SHOWNORMAL });
+            set_maximize_transition_suppressed(false);
             let _ = InvalidateRect(Some(hwnd), None, false);
             sync_global_hotkeys_for_hwnd(hwnd);
 
@@ -4228,8 +4420,8 @@ mod tray_tests {
 
     #[test]
     fn tray_balloon_utf16_encoding_and_surrogate_truncation_safety() {
-        let title = "AM Light 已最小化到系统托盘";
-        let body = "点击右下角托盘图标（如未直接显示可在 ^ 折叠区查看）可随时恢复主窗口";
+        let title = "AM Light 已最小化到托盘";
+        let body = "点击托盘图标可恢复窗口";
 
         let enc_title = encode_tray_info_title_utf16(title);
         let title_nul = enc_title

@@ -8,7 +8,7 @@
 //! identifiers (`en::{id}`, `cfg::{id}::{key}`) and never share slots with [`SettingsToggleId`],
 //! eliminating cross-row collision and oscillation by construction.
 
-use super::settings_nav::SettingsSectionId;
+use super::settings_nav::{SettingsDetailPage, SettingsSectionId};
 use super::settings_widgets::SettingsToggleId;
 use super::*;
 use crate::plugins::{
@@ -375,10 +375,7 @@ pub(in crate::app_ui) fn pick_plugin_file_dialog() -> Option<PathBuf> {
         };
 
         let mut file_buf = [0u16; 2048];
-        let filter: Vec<u16> =
-            "插件文件 (*.js;*.json)\0*.js;*.json\0JavaScript 插件 (*.js)\0*.js\0主题与清单 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0"
-                .encode_utf16()
-                .collect();
+        let filter: Vec<u16> = crate::i18n::dialog_text_utf16("插件文件 (*.js;*.json)\0*.js;*.json\0JavaScript 插件 (*.js)\0*.js\0主题与清单 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0");
 
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -536,7 +533,7 @@ pub(in crate::app_ui) fn plugin_jump_target(
     if summary.kind == PluginKind::Theme || has(PluginCapability::Theme) {
         Some((
             "前往外观",
-            UiAction::OpenSettingsSubpage(SettingsSectionId::Appearance),
+            UiAction::OpenSettingsDetail(SettingsDetailPage::CustomColors),
         ))
     } else if matches!(
         summary.kind,
@@ -604,11 +601,11 @@ fn build_plugin_detail_info(summary: &PluginSummary) -> PluginDetailInfo {
         .map(|m| m.allow_hosts.as_slice())
         .unwrap_or(&[]);
     let perm_txt = if hosts.is_empty() {
-        i18n::translate_ui_text("仅离线 · 无外网权限").into_owned()
+        i18n::translate_ui_text("不使用网络").into_owned()
     } else {
         hosts.join(", ")
     };
-    rows.push(("网络权限", perm_txt));
+    rows.push(("使用网络", perm_txt));
 
     if summary.kind == PluginKind::Visualizer {
         if let Some(params) = summary
@@ -631,7 +628,7 @@ fn build_plugin_detail_info(summary: &PluginSummary) -> PluginDetailInfo {
                 if !names.is_empty() {
                     let suffix = if params.len() > 8 { "…" } else { "" };
                     rows.push((
-                        "可调参数",
+                        "选项",
                         format!("({}) {}{suffix}", params.len(), names.join("、")),
                     ));
                 }
@@ -640,16 +637,16 @@ fn build_plugin_detail_info(summary: &PluginSummary) -> PluginDetailInfo {
     }
 
     let hint = match summary.kind {
-        PluginKind::Theme => "此主题包无独立表单，点击「前往外观」即可在主题包列表中点选应用。",
-        PluginKind::LyricsPreset => "此预设无独立表单，点击「前往歌词」即可在歌词预设列表中点选应用。",
+        PluginKind::Theme => "在“外观”中使用此主题包。",
+        PluginKind::LyricsPreset => "在“歌词”中使用此预设。",
         PluginKind::LyricsCanvas | PluginKind::LyricsWebView => {
-            "启用后点击「前往歌词」或在歌词页「•••」菜单的「歌词视图引擎」中切换。"
+            "启用后可在“歌词”中选择。"
         }
         PluginKind::Visualizer => {
-            "点击「打开可视化」并在 AudioLink 模式的「着色器」行点选，参数滑块在右侧抽屉实时调节。"
+            "在可视化的“着色器”中选择。"
         }
-        PluginKind::AudioDsp => "原生 DSP 插件需先信任后才会加载；可点击下方按钮查看目录或配置文件。",
-        _ => "此插件未声明自定义设置项，可直接打开目录或入口文件查看与编辑。",
+        PluginKind::AudioDsp => "信任后才会加载。",
+        _ => "此插件没有设置。",
     };
 
     PluginDetailInfo {
@@ -687,7 +684,7 @@ fn status_pill_style(
         PluginRuntimeStatus::BypassedSafeMode => {
             let dot = Theme::signal_amber();
             (
-                "安全模式旁路",
+                "安全模式下停用",
                 dot,
                 dot.with_alpha(if is_light { 0.13 } else { 0.18 }),
                 if is_light {
@@ -717,7 +714,7 @@ fn status_pill_style(
                 Color::rgb(248, 113, 113)
             };
             (
-                "已熔断",
+                "已停用（多次出错）",
                 dot,
                 dot.with_alpha(if is_light { 0.12 } else { 0.18 }),
                 if is_light {
@@ -734,7 +731,7 @@ fn status_pill_style(
                 Color::rgb(248, 113, 113)
             };
             (
-                "清单无效",
+                "文件无效",
                 dot,
                 dot.with_alpha(if is_light { 0.12 } else { 0.18 }),
                 if is_light {
@@ -798,7 +795,7 @@ fn layout_chips(
     let mut dy = 0.0f32;
     for &cap in caps {
         let lbl = capability_label(cap);
-        let tr = i18n::translate_ui_text(lbl);
+        let tr = i18n::ui_label(lbl);
         let w = (r.measure_single_line_text_width(&tr, 10.8, 500) + 14.0).clamp(36.0, max_w);
         if dx > 0.0 && dx + w > max_w {
             dx = 0.0;
@@ -925,7 +922,7 @@ fn measure_plugin_detail_height(r: &mut D2DRenderer, info: &PluginDetailInfo, cw
 }
 
 fn pill_btn_width(r: &mut D2DRenderer, label: &str, min_w: f32, max_w: f32) -> f32 {
-    let tr = i18n::translate_ui_text(label);
+    let tr = i18n::ui_label(label);
     (r.measure_single_line_text_width(&tr, 12.0, 600) + 22.0).clamp(min_w, max_w)
 }
 
@@ -937,7 +934,7 @@ struct SafeModeBannerText {
 fn build_safe_mode_banner_text(policy: &SafeModePolicy) -> SafeModeBannerText {
     let reason_line = match policy.reason {
         Some(SafeModeReason::CliFlag) => {
-            i18n::translate_ui_text("本次通过 --safe-mode 启动参数进入安全模式").into_owned()
+            i18n::translate_ui_text("已通过启动参数进入安全模式").into_owned()
         }
         Some(SafeModeReason::BootCrashLoop {
             unclean_starts,
@@ -948,10 +945,10 @@ fn build_safe_mode_banner_text(policy: &SafeModePolicy) -> SafeModeBannerText {
                     "Detected {unclean_starts} unclean starts within {window_sec}s; Safe Mode activated automatically"
                 )
             } else {
-                format!("检测到 {window_sec} 秒内连续 {unclean_starts} 次异常启动，已自动进入安全模式")
+                format!("多次启动失败，已进入安全模式")
             }
         }
-        None => i18n::translate_ui_text("安全模式已激活").into_owned(),
+        None => i18n::translate_ui_text("安全模式").into_owned(),
     };
     let mut bypassed: Vec<String> = Vec::new();
     if policy.bypass_third_party_plugins {
@@ -981,7 +978,7 @@ fn build_safe_mode_banner_text(policy: &SafeModePolicy) -> SafeModeBannerText {
             "Bypassed: {layers}. All persisted enable switches were preserved without overwriting."
         )
     } else {
-        format!("已旁路：{layers}。所有已保存的启用开关均已保留，未被修改或覆盖。")
+        format!("{layers}已停用，原设置保留。")
     };
     SafeModeBannerText {
         reason_line,
@@ -1122,7 +1119,7 @@ impl AppUi {
         self.plugins_ui
             .apply_snapshot(plugins, configs, secret_present);
         if announce {
-            let msg = format!("已完成重新扫描，共发现 {count} 个插件");
+            let msg = format!("已找到 {count} 个插件");
             self.plugins_ui.status_msg = Some((msg.clone(), false));
             self.set_banner(msg, false);
         }
@@ -1198,7 +1195,7 @@ impl AppUi {
                 key,
                 serde_json::Value::String(value.clone()),
             ) {
-                self.set_plugin_feedback(format!("保存配置失败：{err}"), true, true);
+                self.set_plugin_feedback(format!("无法保存：{err}"), true, true);
                 return;
             }
         }
@@ -1212,7 +1209,7 @@ impl AppUi {
             .remove(&(plugin_id.to_string(), key.to_string()));
         self.plugins_ui.bump_rev();
         if notify {
-            self.set_plugin_feedback("配置已保存".to_string(), false, false);
+            self.set_plugin_feedback("已保存".to_string(), false, false);
         }
     }
 
@@ -1222,7 +1219,7 @@ impl AppUi {
                 reg.as_ref()
                     .write_config_value(plugin_id, key, serde_json::Value::Bool(value))
             {
-                self.set_plugin_feedback(format!("保存配置失败：{err}"), true, true);
+                self.set_plugin_feedback(format!("无法保存：{err}"), true, true);
                 return;
             }
         }
@@ -1247,7 +1244,7 @@ impl AppUi {
                     key,
                     serde_json::Value::Number(num.clone()),
                 ) {
-                    self.set_plugin_feedback(format!("保存配置失败：{err}"), true, true);
+                    self.set_plugin_feedback(format!("无法保存：{err}"), true, true);
                     return;
                 }
             }
@@ -1271,15 +1268,34 @@ impl AppUi {
         self.set_plugin_config_number(&drag.plugin_id, &drag.key, snapped, commit);
     }
 
+    /// Leaves the focused plugin field and drops what was typed into it.
+    pub(in crate::app_ui) fn cancel_plugin_input(&mut self) -> bool {
+        let Some(target) = self.plugins_ui.focused_input.take() else {
+            return false;
+        };
+        if let PluginFocusedInput::TextField { plugin_id, key }
+        | PluginFocusedInput::SecretField { plugin_id, key } = target
+        {
+            self.plugins_ui.text_drafts.remove(&(plugin_id, key));
+        }
+        self.plugins_ui.bump_rev();
+        true
+    }
+
+    /// Leaves the focused plugin field and keeps what was typed into it.
+    pub(in crate::app_ui) fn commit_plugin_input(&mut self, input: Option<PluginFocusedInput>) {
+        if let Some(PluginFocusedInput::TextField { plugin_id, key }) = input {
+            self.commit_plugin_text_field(&plugin_id, &key, false);
+        }
+    }
+
     /// Handles `WM_CHAR` input when a plugin URL or schema text/secret input is focused.
     pub(in crate::app_ui) fn handle_plugin_char_input(&mut self, ch: char) -> bool {
         let Some(target) = self.plugins_ui.focused_input.clone() else {
             return false;
         };
         if ch == '\u{1b}' {
-            self.plugins_ui.focused_input = None;
-            self.plugins_ui.bump_rev();
-            return true;
+            return self.cancel_plugin_input();
         }
         if ch == '\r' || ch == '\n' {
             match target {
@@ -1397,7 +1413,7 @@ impl AppUi {
     /// Commits any edited `TextField` draft when focus moves away.
     pub(in crate::app_ui) fn update_plugin_focus_on_click(&mut self, x: f32, y: f32) -> bool {
         let on_plugins = self.route == PageRoute::Settings
-            && self.settings_nav.active_subpage() == Some(SettingsSectionId::Plugins);
+            && self.settings_nav.active_detail == Some(SettingsDetailPage::Plugins);
         let prev = self.plugins_ui.focused_input.clone();
         let next = if on_plugins {
             self.plugins_ui.hit_test_input(x, y)
@@ -1451,14 +1467,14 @@ impl AppUi {
             .unwrap_or_else(|| crate::plugins::global_registry().plugins_dir().to_path_buf());
         let summary_opt = self.plugins_ui.plugins.iter().find(|p| p.id == id).cloned();
         let Some(summary) = summary_opt else {
-            self.set_plugin_feedback("未找到对应插件".to_string(), true, false);
+            self.set_plugin_feedback("未找到插件".to_string(), true, false);
             return;
         };
         let target_path = match kind {
             PluginLocalOpenKind::Dir => summary.dir.clone(),
             PluginLocalOpenKind::Config => {
                 if crate::plugins::PluginId::parse(id).is_err() {
-                    self.set_plugin_feedback("插件 ID 无效，无法打开配置".to_string(), true, false);
+                    self.set_plugin_feedback("无法打开设置".to_string(), true, false);
                     return;
                 }
                 let cfg_dir = crate::paths::plugin_configs_dir();
@@ -1498,7 +1514,7 @@ impl AppUi {
                         )
                     })
                 {
-                    self.set_plugin_feedback("插件入口路径不安全，已拒绝打开".to_string(), true, false);
+                    self.set_plugin_feedback("无法打开此文件".to_string(), true, false);
                     return;
                 }
                 let candidate = summary.dir.join(rel_path);
@@ -1512,12 +1528,12 @@ impl AppUi {
         if !matches!(kind, PluginLocalOpenKind::Config) {
             if let Ok(meta) = std::fs::symlink_metadata(&target_path) {
                 if crate::plugins::discovery::is_reparse_point(&meta) {
-                    self.set_plugin_feedback("拒绝打开符号链接或目录联接".to_string(), true, false);
+                    self.set_plugin_feedback("无法打开此文件".to_string(), true, false);
                     return;
                 }
             }
             let Ok(canon_root) = std::fs::canonicalize(&plugins_root) else {
-                self.set_plugin_feedback("插件根目录不可访问".to_string(), true, false);
+                self.set_plugin_feedback("无法打开此文件".to_string(), true, false);
                 return;
             };
             let Ok(canon_target) = std::fs::canonicalize(&target_path) else {
@@ -1525,7 +1541,7 @@ impl AppUi {
                 return;
             };
             if !canon_target.starts_with(&canon_root) {
-                self.set_plugin_feedback("目标路径超出插件目录边界，已拒绝打开".to_string(), true, false);
+                self.set_plugin_feedback("无法打开此文件".to_string(), true, false);
                 return;
             }
         }
@@ -1569,7 +1585,7 @@ impl AppUi {
                 let url = self.plugins_ui.url_input.trim().to_string();
                 if url.is_empty() {
                     self.set_plugin_feedback(
-                        "请先输入插件 .js / .amtheme.json / plugin.json 链接".to_string(),
+                        "请输入插件链接".to_string(),
                         true,
                         false,
                     );
@@ -1597,7 +1613,7 @@ impl AppUi {
                         crate::plugins::global_registry().import_from_url(&url)
                     })
                     .await
-                    .map_err(|e| format!("导入线程失败：{e}"))
+                    .map_err(|e| format!("导入失败：{e}"))
                     .and_then(|r| r);
                     let _ = tx.send(AsyncMsg::PluginImported(res));
                     Self::post_ui_wake(hwnd);
@@ -1636,7 +1652,7 @@ impl AppUi {
                                 crate::plugins::global_registry().import_local_path(&path)
                             })
                             .await
-                            .map_err(|e| format!("导入线程失败：{e}"))
+                            .map_err(|e| format!("导入失败：{e}"))
                             .and_then(|r| r);
                             let _ = tx.send(AsyncMsg::PluginImported(res));
                             Self::post_ui_wake(hwnd);
@@ -1680,7 +1696,7 @@ impl AppUi {
                                 crate::plugins::global_registry().import_local_path(&path)
                             })
                             .await
-                            .map_err(|e| format!("导入线程失败：{e}"))
+                            .map_err(|e| format!("导入失败：{e}"))
                             .and_then(|r| r);
                             let _ = tx.send(AsyncMsg::PluginImported(res));
                             Self::post_ui_wake(hwnd);
@@ -1755,15 +1771,8 @@ impl AppUi {
                 self.plugins_ui
                     .set_toggle_target(&en_key, enabled, self.settings.reduce_motion);
                 self.spawn_plugin_runtime_sync();
-                self.set_plugin_feedback(
-                    if enabled {
-                        "已启用插件".to_string()
-                    } else {
-                        "已停用插件".to_string()
-                    },
-                    false,
-                    false,
-                );
+                self.plugins_ui.status_msg = None;
+                self.plugins_ui.bump_rev();
             }
             UiAction::PluginToggleExpand(id) => {
                 if !self.plugins_ui.expanded_ids.remove(&id) {
@@ -1796,7 +1805,8 @@ impl AppUi {
                     }
                 }
                 self.spawn_plugin_runtime_sync();
-                self.set_plugin_feedback("已信任此插件".to_string(), false, true);
+                self.plugins_ui.status_msg = None;
+                self.plugins_ui.bump_rev();
             }
             UiAction::PluginResetBreaker(id) => {
                 if let Some(reg) = self.active_plugin_registry() {
@@ -1816,7 +1826,7 @@ impl AppUi {
                     }
                 }
                 self.spawn_plugin_runtime_sync();
-                self.set_plugin_feedback("已重置插件熔断状态".to_string(), false, true);
+                self.set_plugin_feedback("已重新启用".to_string(), false, true);
             }
             UiAction::PluginReloadOne(id) => {
                 if let Some(ov) = self.plugins_ui.registry_override.clone() {
@@ -1835,12 +1845,12 @@ impl AppUi {
                     .find(|p| p.id == id)
                     .map(|p| p.name.clone())
                     .unwrap_or(id);
-                self.set_plugin_feedback(format!("已重载插件「{name}」"), false, false);
+                self.set_plugin_feedback(format!("已重新加载“{name}”"), false, false);
             }
             UiAction::PluginRemove(id) => {
                 if let Some(reg) = self.active_plugin_registry() {
                     if let Err(err) = reg.as_ref().remove_plugin(&id) {
-                        self.set_plugin_feedback(format!("移除插件失败：{err}"), true, true);
+                        self.set_plugin_feedback(format!("无法移除：{err}"), true, true);
                         return;
                     }
                 }
@@ -1900,12 +1910,12 @@ impl AppUi {
                     .cloned()
                     .unwrap_or_default();
                 if draft.trim().is_empty() {
-                    self.set_plugin_feedback("请先输入密钥内容".to_string(), true, false);
+                    self.set_plugin_feedback("请输入密钥".to_string(), true, false);
                     return;
                 }
                 if let Some(reg) = self.active_plugin_registry() {
                     if let Err(err) = reg.as_ref().set_secret(&id, &key, draft.trim()) {
-                        self.set_plugin_feedback(format!("保存密钥失败：{err}"), true, true);
+                        self.set_plugin_feedback(format!("无法保存密钥：{err}"), true, true);
                         return;
                     }
                 }
@@ -1924,12 +1934,12 @@ impl AppUi {
                 ) {
                     self.plugins_ui.focused_input = None;
                 }
-                self.set_plugin_feedback("密钥已加密保存".to_string(), false, true);
+                self.set_plugin_feedback("已保存".to_string(), false, true);
             }
             UiAction::PluginDeleteSecret { id, key } => {
                 if let Some(reg) = self.active_plugin_registry() {
                     if let Err(err) = reg.as_ref().delete_secret(&id, &key) {
-                        self.set_plugin_feedback(format!("清除密钥失败：{err}"), true, true);
+                        self.set_plugin_feedback(format!("无法清除密钥：{err}"), true, true);
                         return;
                     }
                 }
@@ -1939,7 +1949,7 @@ impl AppUi {
                 self.plugins_ui
                     .secret_present
                     .insert((id.clone(), key.clone()), false);
-                self.set_plugin_feedback("已清除已保存的密钥".to_string(), false, false);
+                self.set_plugin_feedback("已清除".to_string(), false, false);
             }
             UiAction::PluginPickFolderField { id, key } => {
                 if self.wake_hwnd == 0 || crate::paths::is_test_sandbox() || self.plugins_ui.test_only
@@ -1980,7 +1990,7 @@ impl AppUi {
             }
             UiAction::PluginClearFolderField { id, key } => {
                 self.set_plugin_config_string(&id, &key, String::new(), false);
-                self.set_plugin_feedback("已清除目录路径".to_string(), false, false);
+                self.set_plugin_feedback("已清除".to_string(), false, false);
             }
             UiAction::PluginInvokeSchemaAction { id, key, label } => {
                 self.plugins_ui.next_action_seq = self.plugins_ui.next_action_seq.wrapping_add(1);
@@ -2005,7 +2015,7 @@ impl AppUi {
                         self.wake_hwnd,
                     );
                 }
-                self.set_plugin_feedback(format!("已触发操作「{label}」"), false, false);
+                self.set_plugin_feedback(format!("已执行“{label}”"), false, false);
             }
             UiAction::PluginSchemaAction { plugin_id, key } => {
                 if self.is_plugins_live_io_allowed() && self.plugins_ui.registry_override.is_none()
@@ -2074,7 +2084,8 @@ impl AppUi {
                     })
                     .await;
                 });
-                self.set_plugin_feedback("已打开 layout.json，保存后自动热重载".to_string(), false, false);
+                self.plugins_ui.status_msg = None;
+                self.plugins_ui.bump_rev();
             }
             UiAction::LayoutReload => {
                 let sm = self.plugins_ui.effective_safe_mode().bypass_third_party_plugins;
@@ -2092,18 +2103,18 @@ impl AppUi {
                 self.backdrop_fp.valid = false;
                 let (msg, is_err) = match &self.ui_layout.active(sm).source {
                     crate::plugins::ui_layout::LayoutSource::Default => {
-                        ("当前使用内置默认布局（未找到 layout.json）".to_string(), false)
+                        ("正在使用默认布局".to_string(), false)
                     }
                     crate::plugins::ui_layout::LayoutSource::Custom => {
                         let wc = self.ui_layout.active(sm).warnings.len();
                         if wc > 0 {
-                            (format!("已重载 layout.json（含 {wc} 条警告）"), false)
+                            (format!("已重新加载，{wc} 条警告"), false)
                         } else {
-                            ("已重载 layout.json".to_string(), false)
+                            ("已重新加载".to_string(), false)
                         }
                     }
                     crate::plugins::ui_layout::LayoutSource::SafeModeFallback => {
-                        ("安全模式已激活，已临时回退至默认布局".to_string(), false)
+                        ("安全模式下使用默认布局".to_string(), false)
                     }
                     crate::plugins::ui_layout::LayoutSource::ErrorFallback(err) => {
                         (err.clone(), true)
@@ -2121,7 +2132,7 @@ impl AppUi {
                         if path.exists() {
                             if let Err(err) = std::fs::remove_file(&path) {
                                 self.set_plugin_feedback(
-                                    format!("移除 layout.json 失败: {err}"),
+                                    format!("无法恢复默认布局：{err}"),
                                     true,
                                     true,
                                 );
@@ -2138,7 +2149,7 @@ impl AppUi {
                 }
                 self.plugins_ui.bump_rev();
                 self.backdrop_fp.valid = false;
-                self.set_plugin_feedback("已恢复界面槽位默认布局".to_string(), false, false);
+                self.set_plugin_feedback("已恢复默认布局".to_string(), false, false);
             }
             _ => {}
         }
@@ -2394,7 +2405,7 @@ impl AppUi {
             r.stroke_rounded_rect(rect, 8.5, tint.with_alpha(0.40), 0.9);
         }
         r.draw_text(
-            label,
+            &i18n::ui_label(label),
             rect.inset(4.0, 0.0),
             12.0,
             600,
@@ -2629,7 +2640,7 @@ impl AppUi {
                         false,
                     );
                     r.draw_text(
-                        "无可用选项",
+                        "没有选项",
                         RectF::new(inner_x + inner_w * 0.5, py, inner_w * 0.5, row_h),
                         12.0,
                         400,
@@ -2796,7 +2807,7 @@ impl AppUi {
                     .get(&(plugin_id.to_string(), field.key.clone()))
                     .cloned()
                     .unwrap_or(stored);
-                let ph = placeholder.as_deref().unwrap_or("输入文本，按 Enter 保存…");
+                let ph = placeholder.as_deref().unwrap_or("按 Enter 保存");
                 let (display, fg) = if focused {
                     (format!("{active_val}|"), Theme::text_primary())
                 } else if active_val.is_empty() {
@@ -2837,7 +2848,7 @@ impl AppUi {
                 );
                 if has_secret {
                     let badge_lbl = "已加密保存";
-                    let badge_tr = i18n::translate_ui_text(badge_lbl);
+                    let badge_tr = i18n::ui_label(badge_lbl);
                     let bw = (r.measure_single_line_text_width(&badge_tr, 10.6, 600) + 20.0)
                         .clamp(68.0, 128.0);
                     let br = RectF::new(inner_x + lbl_w + 10.0, py + 6.0, bw, 18.5);
@@ -2845,7 +2856,7 @@ impl AppUi {
                     r.fill_rounded_rect(br, 9.5, g.with_alpha(if is_light { 0.12 } else { 0.18 }));
                     r.fill_circle(br.x + 8.5, br.center_y(), 2.8, g);
                     r.draw_text(
-                        badge_lbl,
+                        &i18n::ui_label(badge_lbl),
                         RectF::new(br.x + 14.0, br.y, br.w - 17.0, br.h),
                         10.6,
                         600,
@@ -2903,7 +2914,7 @@ impl AppUi {
                     .unwrap_or(0);
                 let ph = placeholder
                     .as_deref()
-                    .unwrap_or("输入密钥（Windows DPAPI 加密保存）");
+                    .unwrap_or("密钥（加密保存）");
                 let (display, fg) = if focused {
                     (format!("{}|", "•".repeat(draft_len.min(32))), Theme::text_primary())
                 } else if draft_len > 0 {
@@ -2983,7 +2994,7 @@ impl AppUi {
                     py + 29.0
                 };
                 let clear_w = pill_btn_width(r, "清除", 56.0, 76.0);
-                let pick_w = pill_btn_width(r, "选择目录", 78.0, 118.0);
+                let pick_w = pill_btn_width(r, "选择文件夹", 78.0, 118.0);
                 let gap = 7.0f32;
                 let box_w = (inner_w - clear_w - pick_w - gap * 2.0).max(120.0);
                 let box_r = RectF::new(inner_x, box_y, box_w, 32.0);
@@ -2998,7 +3009,7 @@ impl AppUi {
                 let max_chars = ((box_w - 24.0) / 7.2).floor().clamp(16.0, 72.0) as usize;
                 let (display, fg) = if cur_path.is_empty() {
                     (
-                        placeholder.as_deref().unwrap_or("未选择目录").to_string(),
+                        placeholder.as_deref().unwrap_or("未选择文件夹").to_string(),
                         Theme::text_muted(),
                     )
                 } else {
@@ -3018,7 +3029,7 @@ impl AppUi {
                 self.draw_ipad_pill_btn(
                     r,
                     pick_r,
-                    "选择目录",
+                    "选择文件夹",
                     None,
                     false,
                     Some(UiAction::PluginPickFolderField {
@@ -3202,21 +3213,21 @@ impl AppUi {
             let by = py + (SCHEMA_FOOTER_H - bh) * 0.5;
             let gap = 7.0f32;
             let mut bx = cx + 18.0;
-            let cfg_w = pill_btn_width(r, "打开配置", 72.0, 120.0);
+            let cfg_w = pill_btn_width(r, "打开设置文件", 72.0, 120.0);
             self.draw_ipad_pill_btn(
                 r,
                 RectF::new(bx, by, cfg_w, bh),
-                "打开配置",
+                "打开设置文件",
                 None,
                 false,
                 Some(UiAction::PluginOpenConfigFile(plugin_id.to_string())),
             );
             bx += cfg_w + gap;
-            let dir_w = pill_btn_width(r, "打开目录", 72.0, 120.0);
+            let dir_w = pill_btn_width(r, "打开文件夹", 72.0, 120.0);
             self.draw_ipad_pill_btn(
                 r,
                 RectF::new(bx, by, dir_w, bh),
-                "打开目录",
+                "打开文件夹",
                 None,
                 false,
                 Some(UiAction::PluginOpenItemDir(plugin_id.to_string())),
@@ -3240,12 +3251,14 @@ impl AppUi {
         py += 10.0;
         let inner_x = cx + 18.0;
         let inner_w = (cw - 36.0).max(160.0);
-        let lbl_w = 78.0f32;
+        let lbl_w = info.rows.iter().fold(78.0f32, |w, (lbl, _)| {
+            w.max(r.measure_single_line_text_width(&i18n::ui_label(lbl), 11.8, 500).ceil())
+        });
         let val_w = (inner_w - lbl_w - 8.0).max(80.0);
         for (lbl, val) in &info.rows {
             if py + 24.0 >= -60.0 && py <= view_h + 60.0 {
                 r.draw_text(
-                    lbl,
+                    &i18n::ui_label(lbl),
                     RectF::new(inner_x, py, lbl_w, 22.0),
                     11.8,
                     500,
@@ -3289,20 +3302,20 @@ impl AppUi {
             let bh = 28.0f32;
             let gap = 7.0f32;
             let mut bx = inner_x;
-            let dir_w = pill_btn_width(r, "打开目录", 74.0, 120.0);
+            let dir_w = pill_btn_width(r, "打开文件夹", 74.0, 120.0);
             self.draw_ipad_pill_btn(
                 r,
                 RectF::new(bx, py, dir_w, bh),
-                "打开目录",
+                "打开文件夹",
                 None,
                 false,
                 Some(UiAction::PluginOpenItemDir(summary.id.clone())),
             );
             bx += dir_w + gap;
             let entry_lbl = if info.has_entry {
-                "打开入口文件"
+                "打开主文件"
             } else {
-                "打开清单"
+                "打开 plugin.json"
             };
             let entry_w = pill_btn_width(r, entry_lbl, 76.0, 132.0);
             self.draw_ipad_pill_btn(
@@ -3372,7 +3385,7 @@ impl AppUi {
                 };
                 r.fill_circle(cx + 24.0, y + 22.5, 4.0, amber);
                 r.draw_text(
-                    "安全模式已启用",
+                    "安全模式",
                     RectF::new(cx + 35.0, y + 12.0, inner_w - 18.0, 21.0),
                     13.6,
                     600,
@@ -3418,22 +3431,22 @@ impl AppUi {
                 || self.plugins_ui.scanning
                 || self.plugins_ui.status_msg.is_some();
             let card_h = if has_status { 146.0f32 } else { 110.0f32 };
-            let footer_text = "支持导入 .js 脚本、.amtheme.json 主题与包含 plugin.json 的插件目录。子进程与原生 DSP 插件需手动信任后才会运行。";
+            let footer_text = "支持 .js、.amtheme.json 和包含 plugin.json 的文件夹。子进程和原生 DSP 插件需手动信任后运行。";
             let foot_lines =
                 estimate_wrapped_lines(r, footer_text, 11.8, 400, (cw - 36.0).max(160.0), 3);
             let foot_h = (foot_lines as f32) * 16.5;
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
 
             if y + sec_h >= -60.0 && y <= view_h + 60.0 {
-                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "导入与管理");
+                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "导入");
                 let card = RectF::new(cx, cy, cw, card_h);
                 Self::draw_ipad_card_box(r, card, false);
 
                 // Row 1: Inline URL input + Online Import button
                 let import_lbl = if self.plugins_ui.importing {
-                    "导入中…"
+                    "正在导入…"
                 } else {
-                    "在线导入"
+                    "导入链接"
                 };
                 let online_w = pill_btn_width(r, import_lbl, 86.0, 126.0);
                 let gap = 8.0f32;
@@ -3461,7 +3474,7 @@ impl AppUi {
                         ("|".to_string(), Theme::text_primary())
                     } else {
                         (
-                            "输入插件 .js / .amtheme.json / plugin.json 链接…".to_string(),
+                            "插件链接".to_string(),
                             Theme::text_muted(),
                         )
                     }
@@ -3500,7 +3513,7 @@ impl AppUi {
 
                 // Row 2: Management glass pill buttons
                 let rescan_lbl = if self.plugins_ui.scanning {
-                    "扫描中…"
+                    "正在扫描…"
                 } else {
                     "重新扫描"
                 };
@@ -3515,7 +3528,7 @@ impl AppUi {
                         rescan_lbl,
                         (!self.plugins_ui.scanning).then_some(UiAction::PluginRescan),
                     ),
-                    ("打开目录", Some(UiAction::PluginOpenDir)),
+                    ("打开文件夹", Some(UiAction::PluginOpenDir)),
                 ];
                 let total_btn_w: f32 = buttons
                     .iter()
@@ -3540,12 +3553,13 @@ impl AppUi {
                     let total = self.plugins_ui.plugins.len();
                     let enabled = self.plugins_ui.plugins.iter().filter(|p| p.enabled).count();
                     let summary_txt = if safe_mode.active {
-                        i18n::translate_ui_text("安全模式已旁路").into_owned()
+                        i18n::translate_ui_text("安全模式下停用").into_owned()
                     } else if total == 0 {
-                        i18n::translate_ui_text("未安装插件").into_owned()
+                        i18n::translate_ui_text("没有插件").into_owned()
                     } else {
                         format!("{} {enabled} / {total}", i18n::translate_ui_text("已启用"))
                     };
+                    let wrap = r.measure_single_line_text_width(&summary_txt, 11.6, 500) > count_space;
                     r.draw_text(
                         &summary_txt,
                         RectF::new(bx + 8.0, by, count_space, bh),
@@ -3558,7 +3572,7 @@ impl AppUi {
                         },
                         TextAlign::Right,
                         true,
-                        false,
+                        wrap,
                     );
                 }
 
@@ -3566,9 +3580,9 @@ impl AppUi {
                 if has_status {
                     Self::draw_ipad_divider(r, cx, cw, cy + 110.0);
                     let (msg_text, dot_col, msg_col) = if self.plugins_ui.importing {
-                        ("正在校验并导入插件…", accent, accent)
+                        ("正在导入…", accent, accent)
                     } else if self.plugins_ui.scanning {
-                        ("正在扫描插件目录…", accent, accent)
+                        ("正在扫描…", accent, accent)
                     } else if let Some((ref txt, is_err)) = self.plugins_ui.status_msg {
                         if is_err {
                             let c = if is_light {
@@ -3623,7 +3637,7 @@ impl AppUi {
         }
 
         if plugins.is_empty() {
-            let empty_h = 98.0f32;
+            let empty_h = 84.0f32;
             if y + empty_h >= -60.0 && y <= view_h + 60.0 {
                 let card = RectF::new(cx, y, cw, empty_h);
                 Self::draw_ipad_card_box(r, card, true);
@@ -3633,21 +3647,11 @@ impl AppUi {
                     Theme::ink(0.32),
                 );
                 r.draw_text(
-                    "未安装插件",
+                    "没有插件",
                     RectF::new(cx + 24.0, y + 44.0, cw - 48.0, 20.0),
                     13.8,
                     600,
                     Theme::text_primary(),
-                    TextAlign::Center,
-                    true,
-                    false,
-                );
-                r.draw_text(
-                    "点击上方「导入文件」「导入文件夹」，或粘贴插件链接即可安装。",
-                    RectF::new(cx + 24.0, y + 66.0, cw - 48.0, 18.0),
-                    11.8,
-                    400,
-                    Theme::text_muted(),
                     TextAlign::Center,
                     true,
                     false,
@@ -3688,13 +3692,13 @@ impl AppUi {
 
             let (subtitle_text, subtitle_col) = match &summary.status {
                 PluginRuntimeStatus::InvalidManifest { error } => {
-                    (format!("清单错误：{error}"), err_col)
+                    (format!("plugin.json 无效：{error}"), err_col)
                 }
                 PluginRuntimeStatus::Tripped {
                     consecutive_failures,
                     last_error,
                 } => (
-                    format!("已连续失败 {consecutive_failures} 次：{last_error}"),
+                    format!("已出错 {consecutive_failures} 次：{last_error}"),
                     err_col,
                 ),
                 _ => (summary.description.trim().to_string(), desc_col),
@@ -3748,23 +3752,23 @@ impl AppUi {
             }
             if summary.requires_trust && !summary.trusted && !is_invalid {
                 left_pills.push((
-                    "信任此插件",
-                    pill_btn_width(r, "信任此插件", 86.0, 136.0),
+                    "信任",
+                    pill_btn_width(r, "信任", 86.0, 136.0),
                     PillTint::Warn,
                     UiAction::PluginTrust(summary.id.clone()),
                 ));
             }
             if is_tripped {
                 left_pills.push((
-                    "重置熔断",
-                    pill_btn_width(r, "重置熔断", 78.0, 128.0),
+                    "重新启用",
+                    pill_btn_width(r, "重新启用", 78.0, 128.0),
                     PillTint::Warn,
                     UiAction::PluginResetBreaker(summary.id.clone()),
                 ));
             }
             left_pills.push((
-                "重载",
-                pill_btn_width(r, "重载", 56.0, 88.0),
+                "重新加载",
+                pill_btn_width(r, "重新加载", 56.0, 88.0),
                 PillTint::Neutral,
                 UiAction::PluginReloadOne(summary.id.clone()),
             ));
@@ -3825,9 +3829,9 @@ impl AppUi {
                     TOGGLE_H,
                 );
                 let (st_lbl, st_dot, st_bg, st_fg) = status_pill_style(&summary.status, is_light);
-                let st_tr = i18n::translate_ui_text(st_lbl);
+                let st_tr = i18n::ui_label(st_lbl);
                 let st_w = (r.measure_single_line_text_width(&st_tr, 10.8, 600) + 21.0)
-                    .clamp(54.0, 128.0);
+                    .clamp(54.0, 180.0);
                 let ver_txt = if summary.version.trim().is_empty() {
                     String::new()
                 } else {
@@ -3876,7 +3880,7 @@ impl AppUi {
                 r.stroke_rounded_rect(pill_r, 10.5, st_dot.with_alpha(0.28), 0.8);
                 r.fill_circle(pill_r.x + 8.5, pill_r.center_y(), 2.8, st_dot);
                 r.draw_text(
-                    st_lbl,
+                    &i18n::ui_label(st_lbl),
                     RectF::new(pill_r.x + 14.5, pill_r.y, pill_r.w - 18.0, pill_r.h),
                     10.8,
                     600,
@@ -4014,7 +4018,9 @@ impl AppUi {
                     "移除",
                     None,
                     true,
-                    Some(UiAction::PluginRemove(summary.id.clone())),
+                    Some(UiAction::AskBefore(Box::new(UiAction::PluginRemove(
+                        summary.id.clone(),
+                    )))),
                 );
 
                 if expanded {
@@ -4051,7 +4057,7 @@ impl AppUi {
         self.draw_companion_gateway_card(r, cx, y, cw, view_h)
     }
 
-    /// Renders the compact `"界面槽位布局"` inset-grouped card controlling `layout.json`.
+    /// Renders the compact `"界面布局"` inset-grouped card controlling `layout.json`.
     fn draw_ui_layout_card(
         &mut self,
         r: &mut D2DRenderer,
@@ -4065,19 +4071,19 @@ impl AppUi {
         let safe_mode = self.plugins_ui.effective_safe_mode().bypass_third_party_plugins;
         let snap = Arc::clone(self.ui_layout.active(safe_mode));
         let (dot_col, status_txt, is_err) = match &snap.source {
-            LayoutSource::Default => (Theme::text_muted(), "内置默认布局".to_string(), false),
+            LayoutSource::Default => (Theme::text_muted(), "默认布局".to_string(), false),
             LayoutSource::Custom => {
                 let wc = snap.warnings.len();
                 let s = if wc > 0 {
-                    format!("已加载自定义布局 · {wc} 条警告")
+                    format!("自定义布局 · {wc} 条警告")
                 } else {
-                    "已加载自定义布局 · 热重载已启用".to_string()
+                    "自定义布局".to_string()
                 };
                 (Theme::signal_green(), s, false)
             }
             LayoutSource::SafeModeFallback => (
                 Theme::signal_amber(),
-                "安全模式已旁路（已回退默认布局）".to_string(),
+                "安全模式下使用默认布局".to_string(),
                 false,
             ),
             LayoutSource::ErrorFallback(_) => (
@@ -4086,13 +4092,13 @@ impl AppUi {
                 } else {
                     Color::rgb(248, 113, 113)
                 },
-                "解析失败（已回退默认布局）".to_string(),
+                "布局文件有误，已使用默认布局".to_string(),
                 true,
             ),
         };
         let footer_text = match &snap.source {
             LayoutSource::ErrorFallback(err) => err.clone(),
-            _ => "编辑 layout.json 可重排/隐藏侧栏、顶栏浮动导航、底部播放栏与迷你胶囊，并注入插件按钮；安全模式下自动回退且不改写原文件。".to_string(),
+            _ => "编辑 layout.json 可调整侧栏、顶栏和播放栏，或添加插件按钮。".to_string(),
         };
         let row1_h = 44.0f32;
         let row2_h = 48.0f32;
@@ -4103,7 +4109,7 @@ impl AppUi {
         let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
 
         if y + sec_h >= -60.0 && y <= view_h + 60.0 {
-            let cy = Self::draw_ipad_section_header(r, cx, y, cw, "界面槽位布局");
+            let cy = Self::draw_ipad_section_header(r, cx, y, cw, "界面布局");
             let card = RectF::new(cx, cy, cw, card_h);
             Self::draw_ipad_card_box(r, card, false);
 
@@ -4150,11 +4156,11 @@ impl AppUi {
                 Some(UiAction::LayoutOpenFile),
             );
             bx += open_w + gap;
-            let reload_w = pill_btn_width(r, "重载布局", 72.0, 116.0);
+            let reload_w = pill_btn_width(r, "重新加载", 72.0, 116.0);
             self.draw_ipad_pill_btn(
                 r,
                 RectF::new(bx, by, reload_w, bh),
-                "重载布局",
+                "重新加载",
                 None,
                 false,
                 Some(UiAction::LayoutReload),
@@ -4167,7 +4173,7 @@ impl AppUi {
                 "恢复默认",
                 None,
                 true,
-                Some(UiAction::LayoutResetDefault),
+                Some(UiAction::AskBefore(Box::new(UiAction::LayoutResetDefault))),
             );
 
             Self::draw_ipad_section_footer(r, cx, cy + card_h, cw, &footer_text, foot_h);
@@ -4176,7 +4182,7 @@ impl AppUi {
         y + sec_h
     }
 
-    /// Renders the compact `"外部挂件与直播接口"` inset-grouped card at the bottom of the
+    /// Renders the compact `"直播与桌面挂件"` inset-grouped card at the bottom of the
     /// Settings -> Plugins & Extensions sub-page.
     fn draw_companion_gateway_card(
         &mut self,
@@ -4197,7 +4203,7 @@ impl AppUi {
             .companion_error
             .clone()
             .unwrap_or_else(|| {
-                "默认关闭且零后台开销。令牌使用 Windows DPAPI 加密保存，仅接受本机 Host 与 Origin 请求。"
+                "仅接受本机请求，访问令牌加密保存。"
                     .to_string()
             });
         let foot_lines =
@@ -4206,7 +4212,7 @@ impl AppUi {
         let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
 
         if y + sec_h >= -60.0 && y <= view_h + 60.0 {
-            let cy = Self::draw_ipad_section_header(r, cx, y, cw, "外部挂件与直播接口");
+            let cy = Self::draw_ipad_section_header(r, cx, y, cw, "直播与桌面挂件");
             let card = RectF::new(cx, cy, cw, card_h);
             Self::draw_ipad_card_box(r, card, false);
 
@@ -4215,8 +4221,8 @@ impl AppUi {
                 r,
                 RectF::new(cx, cy, cw, row1_h),
                 SettingsToggleId::CompanionGateway,
-                "启用本地挂件网关",
-                "仅监听 127.0.0.1，用于 OBS 浏览器源与桌面挂件",
+                "本地挂件接口",
+                "用于 OBS 浏览器源和桌面挂件，仅限本机。",
                 self.settings.companion_gateway_enabled,
                 UiAction::ToggleCompanionGateway,
             );
@@ -4245,24 +4251,24 @@ impl AppUi {
             } else if running {
                 (Theme::signal_green(), "运行中")
             } else if self.settings.companion_gateway_enabled {
-                (Theme::signal_amber(), "等待启动")
+                (Theme::signal_amber(), "正在启动…")
             } else {
                 (Theme::text_muted(), "已关闭")
             };
             let clients_txt = if running {
                 if clients > 0 {
-                    format!("WS 连接 {clients} · 60Hz 遥测中")
+                    format!("{clients} 个连接")
                 } else {
-                    "WS 连接 0 · 遥测休眠".to_string()
+                    "无连接".to_string()
                 }
             } else {
-                "WS 连接 0 · 租约 0".to_string()
+                "无连接".to_string()
             };
             let right_w = (r.measure_single_line_text_width(&clients_txt, 11.8, 500) + 6.0)
                 .clamp(90.0, (cw * 0.48).max(90.0));
             let dot_y = r2_y + row2_h * 0.5;
             r.fill_circle(cx + 23.0, dot_y, 3.5, dot_col);
-            let status_line = format!("{addr_str} · {state_lbl}");
+            let status_line = format!("{addr_str} · {}", i18n::ui_label(state_lbl));
             let left_x = cx + 34.0;
             let left_w = (cw - 52.0 - right_w - 8.0).max(80.0);
             r.draw_mono_text(
@@ -4317,10 +4323,10 @@ impl AppUi {
             );
 
             let lbl_text = "访问令牌";
-            let lbl_tr = i18n::translate_ui_text(lbl_text);
+            let lbl_tr = i18n::ui_label(lbl_text);
             let lbl_w = (r.measure_single_line_text_width(&lbl_tr, 13.0, 500) + 8.0).clamp(54.0, 110.0);
             r.draw_text(
-                lbl_text,
+                &i18n::ui_label(lbl_text),
                 RectF::new(cx + 18.0, r3_y, lbl_w, row3_h),
                 13.0,
                 500,
@@ -4339,9 +4345,10 @@ impl AppUi {
                 } else {
                     "未生成"
                 });
+            let masked_display = &i18n::ui_label(masked_display);
             let pill_x = cx + 18.0 + lbl_w + 6.0;
             let pill_max_w = (copy_x - 10.0 - pill_x).max(60.0);
-            let pill_w = (r.measure_single_line_text_width(masked_display, 11.8, 500) + 18.0)
+            let pill_w = (r.measure_single_line_text_width(masked_display, 11.8, 500) + 24.0)
                 .clamp(60.0, pill_max_w);
             let pill_r = RectF::new(pill_x, by, pill_w, bh);
             r.fill_rounded_rect(
@@ -4372,11 +4379,11 @@ impl AppUi {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::app_ui) mod tests {
     use super::*;
     use crate::plugins::{PluginManifest, SettingsGroup};
 
-    fn demo_plugins_fixture() -> Vec<PluginSummary> {
+    pub(in crate::app_ui) fn demo_plugins_fixture() -> Vec<PluginSummary> {
         let schema = SettingsSchema {
             title: Some("扩展偏好设置".to_string()),
             fields: vec![
@@ -4578,16 +4585,14 @@ mod tests {
     }
 
     #[test]
-    fn settings_sections_include_general_and_plugins_once() {
-        assert_eq!(SettingsSectionId::COUNT, 9);
-        let order = SettingsSectionId::HOME_ORDER;
-        assert_eq!(order[0], SettingsSectionId::General);
-        assert_eq!(order[6], SettingsSectionId::Performance);
-        assert_eq!(order[7], SettingsSectionId::Plugins);
-        assert_eq!(order[8], SettingsSectionId::About);
+    fn plugins_page_is_under_advanced_and_listed_once() {
+        let pages = SettingsDetailPage::ALL;
+        assert_eq!(pages.iter().filter(|p| **p == SettingsDetailPage::Plugins).count(), 1);
+        assert_eq!(SettingsDetailPage::Plugins.parent(), SettingsSectionId::Advanced);
+        assert_eq!(SettingsSectionId::ALL.len(), SettingsSectionId::COUNT);
+        assert_eq!(SettingsSectionId::ALL[0], SettingsSectionId::General);
         for (idx, section) in SettingsSectionId::ALL.into_iter().enumerate() {
             assert_eq!(section.index(), idx);
-            assert_eq!(order.iter().filter(|&&s| s == section).count(), 1);
         }
     }
 
@@ -4757,9 +4762,9 @@ mod tests {
             .insert("com.example.demo".to_string());
         ui.plugins_ui.status_msg = Some(("已同步 3 个已安装插件 · 配置已就绪".to_string(), false));
 
-        // Verify Settings Home summary string
+        // State shown on the entry row
         assert_eq!(
-            ui.settings_section_summary(SettingsSectionId::Plugins),
+            ui.settings_plugins_state(),
             "已启用 3 / 3"
         );
 
@@ -4807,7 +4812,7 @@ mod tests {
         assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
         assert!(ui.hit_regions.iter().any(|h| matches!(
             h.action,
-            UiAction::SettingsJumpSection(SettingsSectionId::Plugins)
+            UiAction::SettingsJumpSection(SettingsSectionId::Advanced)
         )));
         if let Some(ref dir) = proof_dir {
             renderer
@@ -4816,8 +4821,7 @@ mod tests {
         }
 
         // 2. Plugins Sub-page (Dark LiquidGlass, expanded 7-control schema framed cleanly)
-        ui.settings_nav
-            .open_subpage_instant(SettingsSectionId::Plugins);
+        ui.settings_nav.open_detail(SettingsDetailPage::Plugins, 0.0);
         ui.scroll_y = 0.0;
         ui.scroll_target_y = 0.0;
         ui.step_and_render_ex(&mut renderer, 0.016, false);
@@ -4879,8 +4883,8 @@ mod tests {
             },
         ));
         assert_eq!(
-            ui.settings_section_summary(SettingsSectionId::Plugins),
-            "安全模式已旁路"
+            ui.settings_plugins_state(),
+            "安全模式下停用"
         );
         if let Some(first) = ui.plugins_ui.plugins.first_mut() {
             first.status = PluginRuntimeStatus::BypassedSafeMode;
@@ -4945,7 +4949,7 @@ mod tests {
             plugin_jump_target(&mk(PluginKind::Theme, vec![])),
             Some((
                 "前往外观",
-                UiAction::OpenSettingsSubpage(SettingsSectionId::Appearance)
+                UiAction::OpenSettingsDetail(SettingsDetailPage::CustomColors)
             ))
         ));
         for k in [
@@ -5004,8 +5008,7 @@ mod tests {
         ui.sidebar_open_spring.snap(1.0);
         ui.route = PageRoute::Settings;
         ui.route_trans = 1.0;
-        ui.settings_nav
-            .open_subpage_instant(SettingsSectionId::Plugins);
+        ui.settings_nav.open_detail(SettingsDetailPage::Plugins, 0.0);
         ui.plugins_ui.test_only = true;
 
         let viz_manifest: PluginManifest = serde_json::from_value(serde_json::json!({
@@ -5150,7 +5153,7 @@ mod tests {
                 .expect("save plugins_center_detail_dark_1280x820.png");
         }
 
-        // Frame 2 (Light): scroll down to show schema footer ("打开配置" / "打开目录") + UI layout card
+        // Frame 2 (Light): scroll down to show schema footer ("打开设置文件" / "打开文件夹") + UI layout card
         ui.settings.theme_mode = AppThemeMode::Light;
         Theme::set_light_mode(true);
         renderer.set_light_mode(true);
@@ -5174,7 +5177,7 @@ mod tests {
         assert!(ui
             .hit_regions
             .iter()
-            .any(|h| matches!(h.action, UiAction::LayoutResetDefault)));
+            .any(|h| matches!(&h.action, UiAction::AskBefore(a) if matches!(**a, UiAction::LayoutResetDefault))));
         if let Some(ref dir) = proof_dir {
             renderer
                 .save_backbuffer_to_png(&dir.join("plugins_center_layout_card_light_1280x820.png"))

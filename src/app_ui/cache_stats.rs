@@ -12,6 +12,7 @@ pub struct PlatformCacheEntry {
     pub id: &'static str,
     pub label: &'static str,
     pub status_detail: String,
+    /// What clearing this entry frees. Data that is kept is only named in `status_detail`.
     pub bytes: u64,
     pub file_count: usize,
     pub clearable: bool,
@@ -136,15 +137,15 @@ pub fn scan_all_platform_caches_blocking(mem: CacheMemCounts) -> CacheOverviewSn
     let am_files = am_motion_f.saturating_add(am_web_f);
     let am_detail = if am_motion_b > 0 || am_web_b > 0 {
         format!(
-            "动态封面 {} · 网页缓存 {} · 歌单 {} 项",
+            "动态封面 {} · 网页 {} · 歌单 {} 项",
             format_cache_bytes(am_motion_b),
             format_cache_bytes(am_web_b),
             mem.am_playlists
         )
     } else if mem.am_playlists > 0 {
-        format!("歌单缓存 {} 项 · 暂无媒体文件", mem.am_playlists)
+        format!("歌单 {} 项", mem.am_playlists)
     } else {
-        "空闲 · 暂无磁盘缓存".to_string()
+        "无缓存".to_string()
     };
 
     // 2. Spotify (Encrypted segment LRU cache + Edge HTTP cache)
@@ -154,21 +155,21 @@ pub fn scan_all_platform_caches_blocking(mem: CacheMemCounts) -> CacheOverviewSn
     let sp_files = sp_seg_f.saturating_add(sp_edge_f);
     let sp_detail = if sp_seg_b > 0 || sp_edge_b > 0 {
         format!(
-            "音频分段 {} ({} 文件) · 网页 {}",
+            "音频 {}（{} 个文件）· 网页 {}",
             format_cache_bytes(sp_seg_b),
             sp_seg_f,
             format_cache_bytes(sp_edge_b)
         )
     } else if mem.spotify_playlists > 0 {
-        format!("歌单缓存 {} 项 · 暂无音频分段", mem.spotify_playlists)
+        format!("歌单 {} 项", mem.spotify_playlists)
     } else {
-        "空闲 · 暂无磁盘缓存".to_string()
+        "无缓存".to_string()
     };
 
     // 3. Shared native streaming audio cache (NetEase / QQ / KuGou / Bilibili Audio / CustomSource)
     let (stream_b, stream_f) = scan_path_bytes_and_files(&crate::paths::stream_cache_dir());
     let stream_detail = format!(
-        "{} 个音频缓存 · 歌单: 网易云 {} / QQ {} / 酷狗 {} / B站 {}",
+        "音频 {} 个 · 歌单：网易云 {}、QQ {}、酷狗 {}、B 站 {}",
         stream_f,
         mem.netease_playlists,
         mem.qq_playlists,
@@ -179,18 +180,16 @@ pub fn scan_all_platform_caches_blocking(mem: CacheMemCounts) -> CacheOverviewSn
     // 4. Bilibili DASH Video temp cache
     let (bili_b, bili_f) = scan_opt_path(bili_video_cache_dir());
     let bili_detail = if bili_f > 0 {
-        format!("DASH 视频缓存 {} 个文件 (上限 2 文件)", bili_f)
+        format!("{} 个视频文件", bili_f)
     } else {
-        "空闲 · 暂无视频临时缓存".to_string()
+        "无缓存".to_string()
     };
 
     // 5. Artwork disk cache (All platforms HTTP + Local embedded covers)
     let (http_art_b, http_art_f) = scan_opt_path(crate::paths::art_cache_dir());
     let (loc_art_b, loc_art_f) = scan_opt_path(local_art_cache_dir());
-    let art_bytes = http_art_b.saturating_add(loc_art_b);
-    let art_files = http_art_f.saturating_add(loc_art_f);
     let art_detail = format!(
-        "在线封面 {} ({} 张) · 本地封面 {} ({} 张)",
+        "在线封面 {} ({} 张) · 本地封面 {} ({} 张，保留)",
         format_cache_bytes(http_art_b),
         http_art_f,
         format_cache_bytes(loc_art_b),
@@ -199,16 +198,11 @@ pub fn scan_all_platform_caches_blocking(mem: CacheMemCounts) -> CacheOverviewSn
 
     // 6. Local music & lyrics cache
     let (lyr_b, lyr_f) = scan_opt_path(crate::paths::lyrics_online_cache_dir());
-    let (lcov_b, lcov_f) = scan_opt_path(crate::paths::local_cover_cache_path());
-    let (lidx_b, lidx_f) = scan_opt_path(crate::paths::local_library_index_path());
-    let (pld_b, pld_f) = scan_opt_path(playlists_disk_cache_path());
-    let local_bytes = lyr_b
-        .saturating_add(lcov_b)
-        .saturating_add(lidx_b)
-        .saturating_add(pld_b);
-    let local_files = lyr_f + lcov_f + lidx_f + pld_f;
+    let (lcov_b, _) = scan_opt_path(crate::paths::local_cover_cache_path());
+    let (lidx_b, _) = scan_opt_path(crate::paths::local_library_index_path());
+    let (pld_b, _) = scan_opt_path(playlists_disk_cache_path());
     let local_detail = format!(
-        "歌词 {} ({} 首) · 索引/歌单 {} · 本地 {} 曲",
+        "歌词 {} ({} 首) · 索引/歌单 {} (保留) · 本地 {} 曲",
         format_cache_bytes(lyr_b),
         lyr_f,
         format_cache_bytes(lcov_b + lidx_b + pld_b),
@@ -218,7 +212,7 @@ pub fn scan_all_platform_caches_blocking(mem: CacheMemCounts) -> CacheOverviewSn
     // 7. GPU shader cache & in-memory page cache
     let (sh_b, sh_f) = scan_opt_path(crate::paths::shader_cache_dir());
     let sh_detail = format!(
-        "DXBC 着色器 {} 个 · 页面内存缓存 {} 项",
+        "着色器 {} 个 · 页面 {} 项",
         sh_f, mem.detail_mem_items
     );
 
@@ -229,7 +223,7 @@ pub fn scan_all_platform_caches_blocking(mem: CacheMemCounts) -> CacheOverviewSn
             status_detail: am_detail,
             bytes: am_bytes,
             file_count: am_files,
-            clearable: am_motion_f > 0,
+            clearable: am_files > 0,
         },
         PlatformCacheEntry {
             id: "spotify",
@@ -237,11 +231,11 @@ pub fn scan_all_platform_caches_blocking(mem: CacheMemCounts) -> CacheOverviewSn
             status_detail: sp_detail,
             bytes: sp_bytes,
             file_count: sp_files,
-            clearable: sp_seg_f > 0,
+            clearable: sp_files > 0,
         },
         PlatformCacheEntry {
             id: "stream_platforms",
-            label: "网易云 / QQ / 酷狗 / 流媒体",
+            label: "网易云、QQ、酷狗等",
             status_detail: stream_detail,
             bytes: stream_b,
             file_count: stream_f,
@@ -249,7 +243,7 @@ pub fn scan_all_platform_caches_blocking(mem: CacheMemCounts) -> CacheOverviewSn
         },
         PlatformCacheEntry {
             id: "bilibili",
-            label: "哔哩哔哩视频",
+            label: "B 站视频",
             status_detail: bili_detail,
             bytes: bili_b,
             file_count: bili_f,
@@ -257,23 +251,23 @@ pub fn scan_all_platform_caches_blocking(mem: CacheMemCounts) -> CacheOverviewSn
         },
         PlatformCacheEntry {
             id: "artwork",
-            label: "封面图片（全平台）",
+            label: "封面",
             status_detail: art_detail,
-            bytes: art_bytes,
-            file_count: art_files,
+            bytes: http_art_b,
+            file_count: http_art_f,
             clearable: http_art_f > 0,
         },
         PlatformCacheEntry {
             id: "local_lyrics",
             label: "本地音乐与歌词",
             status_detail: local_detail,
-            bytes: local_bytes,
-            file_count: local_files,
+            bytes: lyr_b,
+            file_count: lyr_f,
             clearable: lyr_f > 0,
         },
         PlatformCacheEntry {
             id: "shaders_mem",
-            label: "着色器与页面缓存",
+            label: "着色器与页面",
             status_detail: sh_detail,
             bytes: sh_b,
             file_count: sh_f,
@@ -294,18 +288,30 @@ pub fn scan_all_platform_caches_blocking(mem: CacheMemCounts) -> CacheOverviewSn
     }
 }
 
+/// Deletes the files [`scan_path_bytes_and_files`] counts under `dir`. Links are not followed.
 fn remove_files_in_dir(dir: &Path) -> u64 {
-    let mut freed = 0u64;
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if let Ok(meta) = std::fs::symlink_metadata(&p) {
-            if meta.is_file() && std::fs::remove_file(&p).is_ok() {
-                freed = freed.saturating_add(meta.len());
+    fn walk(dir: &Path, depth: u8, freed: &mut u64) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_file() {
+                if std::fs::remove_file(&p).is_ok() {
+                    *freed = freed.saturating_add(meta.len());
+                }
+            } else if meta.is_dir() && !meta.file_type().is_symlink() && depth < 8 {
+                walk(&p, depth + 1, freed);
+                let _ = std::fs::remove_dir(&p);
             }
         }
+    }
+    let mut freed = 0u64;
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        walk(dir, 1, &mut freed);
     }
     freed
 }
@@ -319,10 +325,13 @@ pub fn clear_platform_cache_blocking(category_id: &str) -> u64 {
         if let Some(dir) = crate::paths::motion_art_cache_dir() {
             freed = freed.saturating_add(remove_files_in_dir(&dir));
         }
+        // Only the HTTP cache folder: cookies and logins live elsewhere in the profile.
+        freed = freed.saturating_add(remove_files_in_dir(&web_am_edge_cache_dir()));
     }
     if all || category_id == "spotify" {
         let dir = spotify_media_cache_dir();
         freed = freed.saturating_add(remove_files_in_dir(&dir));
+        freed = freed.saturating_add(remove_files_in_dir(&spotify_edge_profile_cache_dir()));
         #[cfg(target_os = "windows")]
         let _ = crate::spotify_player::clear_media_cache();
     }
@@ -422,9 +431,30 @@ mod tests {
             2048
         );
 
-        let _ = clear_platform_cache_blocking("all");
+        // Everything the total counts goes away; logins and library data stay.
+        let mut kept = Vec::new();
+        let mut put = |path: PathBuf, keep: bool| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![1u8; 100]).unwrap();
+            if keep {
+                kept.push(path);
+            }
+        };
+        put(web_am_edge_cache_dir().join("Cache_Data").join("f_000001"), false);
+        put(spotify_edge_profile_cache_dir().join("Cache_Data").join("data_0"), false);
+        put(crate::paths::motion_art_cache_dir().unwrap().join("sub").join("a.mp4"), false);
+        let profile = crate::paths::web_am_profile_dir().join("Default");
+        put(profile.join("Network").join("Cookies"), true);
+        put(local_art_cache_dir().unwrap().join("dir-1.img"), true);
+        put(crate::paths::local_library_index_path().unwrap(), true);
+        put(playlists_disk_cache_path().unwrap(), true);
+        let before = scan_all_platform_caches_blocking(CacheMemCounts::default());
+        assert_eq!(before.total_bytes, 300 + 2048 + 1024);
+        assert_eq!(clear_platform_cache_blocking("all"), before.total_bytes);
         let snap3 = scan_all_platform_caches_blocking(CacheMemCounts::default());
         assert_eq!(snap3.total_bytes, 0);
+        assert_eq!(snap3.total_files, 0);
+        assert!(kept.iter().all(|p| p.is_file()));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

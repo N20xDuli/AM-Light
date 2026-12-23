@@ -32,8 +32,7 @@ fn mismatch_toast_triggers_strictly_first_three_times_per_session() {
     assert_eq!(ui.recent_playback_mismatches.len(), 1);
     assert_eq!(ui.banner_duration_ms, BANNER_MISMATCH_DURATION_MS);
     let first_msg = ui.banner_text.as_ref().expect("1st toast").0.clone();
-    assert!(first_msg.contains("点击左下角头像查看详情"));
-    assert!(!first_msg.contains("后续仅记录日志"));
+    assert_eq!(first_msg, "播放的歌曲与所选不一致");
 
     // 2nd mismatch -> pops toast
     ui.banner_text = None;
@@ -42,14 +41,13 @@ fn mismatch_toast_triggers_strictly_first_three_times_per_session() {
     assert_eq!(ui.playback_mismatch_unread_count, 2);
     assert!(ui.banner_text.is_some());
 
-    // 3rd mismatch -> pops final toast noting subsequent ones are log-only
+    // 3rd mismatch -> pops the last toast; later ones are only logged
     ui.banner_text = None;
     assert!(ui.ingest_playback_mismatches(vec![sample_mismatch(3, "command_error", -50, false)]));
     assert_eq!(ui.playback_mismatch_toast_count, 3);
     assert_eq!(ui.playback_mismatch_unread_count, 3);
     let third_msg = ui.banner_text.as_ref().expect("3rd toast").0.clone();
     assert!(third_msg.contains("-50"));
-    assert!(third_msg.contains("后续仅记录日志"));
 
     // 4th & 5th mismatches -> MUST NOT pop top toast, but unread badge & details still update!
     ui.banner_text = None;
@@ -80,19 +78,31 @@ fn mismatch_toast_triggers_strictly_first_three_times_per_session() {
 }
 
 #[test]
-fn open_settings_to_diagnostics_navigates_and_arms_scroll_flag() {
+fn open_settings_to_diagnostics_opens_its_page() {
+    use settings_nav::{SettingsDetailPage, SettingsSectionId};
     let mut ui = AppUi::new(0);
     assert_ne!(ui.route, PageRoute::Settings);
-    assert!(!ui.settings_scroll_to_compat_diag);
 
     ui.execute_action(UiAction::OpenSettingsToDiagnostics);
     assert_eq!(ui.route, PageRoute::Settings);
-    assert!(ui.settings_scroll_to_compat_diag);
+    assert_eq!(
+        ui.settings_nav.active_subpage(),
+        Some(SettingsSectionId::Sources)
+    );
+    assert_eq!(
+        ui.settings_nav.active_detail,
+        Some(SettingsDetailPage::Diagnostics)
+    );
 
-    // Leaving Settings cancels pending scroll
+    // Back goes to the page above it, then to the overview.
+    assert!(ui.trigger_back_navigation());
+    assert_eq!(ui.settings_nav.active_detail, None);
+    assert_eq!(
+        ui.settings_nav.active_subpage(),
+        Some(SettingsSectionId::Sources)
+    );
     ui.navigate_to(PageRoute::Home);
     assert_eq!(ui.route, PageRoute::Home);
-    assert!(!ui.settings_scroll_to_compat_diag);
 }
 
 #[test]
@@ -380,28 +390,42 @@ fn local_nas_bilibili_settings_and_sleep_timer_integration() {
     assert!(
         ui.banner_text
             .as_ref()
-            .is_some_and(|(m, _, _)| m == "定时关闭已触发，已暂停播放")
+            .is_some_and(|(m, _, _)| m == "定时关闭：已暂停播放")
     );
 
     ui.smtc.adam_id = Some("bili:BV1xx:100".to_string());
     ui.smtc.title = "Rain ASMR".to_string();
     ui.smtc.status = "Playing".to_string();
     ui.execute_action(UiAction::SetSleepTimer(999));
-    assert_eq!(ui.sleep_timer.short_badge().as_deref(), Some("⏱ 播完停"));
-    ui.on_playback_state_changed(SmtcState {
+    assert_eq!(ui.sleep_timer.short_badge().as_deref(), Some("播完后"));
+    // A change in the middle of the song is the user's: the timer moves on to the new song
+    let playing = |title: &str, id: &str| SmtcState {
         active: true,
         status: "Playing".to_string(),
-        title: "Next ASMR".to_string(),
+        title: title.to_string(),
         artist: "Creator".to_string(),
-        adam_id: Some("bili:BV1yy:200".to_string()),
+        adam_id: Some(id.to_string()),
         backend_mode: "bilibili".to_string(),
+        duration_sec: 600.0,
         ..Default::default()
-    });
+    };
+    ui.banner_text = None;
+    ui.on_playback_state_changed(playing("Next ASMR", "bili:BV1yy:200"));
+    assert_eq!(
+        ui.sleep_timer,
+        SleepTimerMode::EndOfTrack {
+            armed_track_key: "bili:BV1yy:200".to_string()
+        }
+    );
+    assert!(ui.banner_text.is_none());
+    // The song after its end is not
+    ui.smtc.position_sec = 599.0;
+    ui.on_playback_state_changed(playing("Third ASMR", "bili:BV1zz:300"));
     assert_eq!(ui.sleep_timer, SleepTimerMode::Off);
     assert!(
         ui.banner_text
             .as_ref()
-            .is_some_and(|(m, _, _)| m == "定时关闭已触发，已暂停播放")
+            .is_some_and(|(m, _, _)| m == "定时关闭：已暂停播放")
     );
 
     // Short track (<= 5s) natural EOF also fires EndOfTrack cleanly
@@ -585,7 +609,7 @@ fn close_window_action_modal_click_guard_and_settings_persistence_roundtrip() {
     assert_eq!(ui.smtc.status, "Playing");
 
     // 4. Banner toast width never panics in Minimal Mode (264 DIP) or ultra-narrow layouts
-    let tray_err = "系统托盘图标注册失败，已改为最小化到任务栏";
+    let tray_err = "托盘图标不可用，已最小化到任务栏";
     let min_bw = banner_toast_width_for_area(Theme::MINIMAL_MODE_SIZE, tray_err);
     assert!(
         (220.0..=240.0).contains(&min_bw),
@@ -659,32 +683,32 @@ fn read_app_ui_prod_sources_concat() -> String {
 }
 
 #[test]
-fn dolby_atmos_setting_has_shelved_subtitle_inside_spatial_disclosure() {
-    let src = read_app_ui_prod_sources_concat();
-    let settings_pos = src
-        .find("fn draw_settings_page")
-        .expect("draw_settings_page");
-    let spatial_pos = src[settings_pos..]
-        .find("if self.show_advanced_spatial")
-        .expect("show_advanced_spatial gate")
-        + settings_pos;
-    let atmos_pos = src[spatial_pos..]
-        .find("\"杜比全景声\"")
-        .expect("Dolby Atmos title")
-        + spatial_pos;
-    let note_pos = src[atmos_pos..]
-        .find("\"(搁置功能 大概率不能用)\"")
-        .expect("Dolby Atmos shelved subtitle")
-        + atmos_pos;
-    assert!(
-        note_pos > atmos_pos && note_pos - atmos_pos < 600,
-        "Atmos shelved subtitle must appear immediately after Dolby Atmos title"
-    );
-    let section_slice = &src[spatial_pos.saturating_sub(600)..note_pos + 600];
-    assert!(
-        section_slice.contains("56.0 + 54.0 + 52.0 + 72.0"),
-        "Section 8 expanded_h must account for 56px Row A height"
-    );
+fn dolby_atmos_setting_shows_only_while_a_value_other_than_auto_is_stored() {
+    use settings_nav::SettingsSectionId;
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(windows::core::w!("AtmosRow"));
+    r.resize(980, 720, 1.0);
+    let mut ui = AppUi::new(0);
+    let mut surface = SettingsSurface::detached();
+    for (backend, stored, shown) in [
+        (PlaybackBackend::AppleMusicNative, 10, false),
+        (PlaybackBackend::AppleMusicNative, 20, true),
+        (PlaybackBackend::AppleMusicNative, 30, true),
+        (PlaybackBackend::Local, 20, false),
+    ] {
+        ui.settings.playback_backend = backend;
+        ui.audio_prefs.dolby_atmos_setting = stored;
+        surface.select_section_for_test(&mut ui, SettingsSectionId::Audio);
+        surface.draw(&mut ui, &mut r);
+        let back_to_auto = surface
+            .hits
+            .iter()
+            .any(|h| matches!(h.action, UiAction::SetAtmosMode(10)));
+        assert_eq!(back_to_auto, shown, "{backend:?} with {stored}");
+        assert_eq!(ui.audio_prefs.dolby_atmos_setting, stored);
+    }
+    drop(ui);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com);
 }
 
 #[test]
@@ -857,7 +881,7 @@ fn netease_personal_fm_refill_threshold_dedup_and_heartbeat_clear() {
         playlist_id: None,
     });
     assert!(ui.banner_text.as_ref().is_some_and(|(m, is_err, _)| {
-        *is_err && m.contains("登录账号后再开启心动模式")
+        *is_err && m == "请先登录网易云音乐"
     }));
 
     // Heartbeat Mode with valid MUSIC_U cookie clears Personal FM state immediately
@@ -1391,7 +1415,7 @@ fn lyrics_bottom_pill_mouse_wake_and_animation_hooks_work_without_immersive_mode
     assert!(ui.needs_continuous_animation());
 }
 
-fn test_track(id: &str, name: &str, artist: &str) -> AgentTrackInput {
+pub(in crate::app_ui) fn test_track(id: &str, name: &str, artist: &str) -> AgentTrackInput {
     AgentTrackInput {
         id: id.to_string(),
         catalog_id: Some(id.to_string()),
@@ -1498,15 +1522,20 @@ fn jump_queue_index_respects_insert_offset_for_play_next_and_base_regions() {
     let active_ids: Vec<&str> = active.iter().map(|t| t.id.as_str()).collect();
     assert_eq!(active_ids, vec!["h0", "h1", "pn0", "pn1", "h2", "h3"]);
 
-    // Clicking idx=2 pops pn0 from play_next_queue while keeping hybrid_queue_index at 1
+    // Clicking idx=2 plays pn0 from its place behind h1, so it is the current row and pn1 follows
     ui.execute_action(UiAction::JumpQueueIndex(2));
     assert_eq!(ui.play_next_queue.len(), 1);
     assert_eq!(ui.play_next_queue[0].id, "pn1");
-    assert_eq!(ui.hybrid_queue_index, 1);
-
-    // Queue is now [h0, h1, pn1, h2, h3]; clicking idx=3 jumps to hybrid base index 2 (h2)
-    ui.execute_action(UiAction::JumpQueueIndex(3));
     assert_eq!(ui.hybrid_queue_index, 2);
+    let active = ui.active_queue_tracks();
+    let active_ids: Vec<&str> = active.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(active_ids, vec!["h0", "h1", "pn0", "pn1", "h2", "h3"]);
+
+    // Clicking idx=4 (h2) jumps to hybrid base index 3 and leaves pn1 waiting
+    ui.execute_action(UiAction::JumpQueueIndex(4));
+    assert_eq!(ui.hybrid_queue_index, 3);
+    assert_eq!(ui.hybrid_queue[3].id, "h2");
+    assert_eq!(ui.play_next_queue.len(), 1);
 
     // Clicking idx=0 (< insert_at) jumps directly to hybrid base index 0 (h0)
     ui.smtc.adam_id = Some("h2".to_string());
@@ -1554,12 +1583,8 @@ fn multi_artist_navigation_opens_picker_and_single_artist_navigates_directly() {
     ui.banner_text = None;
     ui.execute_action(UiAction::GoToArtistByName("Tyler, The Creator".to_string()));
     assert!(ui.artist_picker_modal.is_none());
-    let banner = ui
-        .banner_text
-        .as_ref()
-        .map(|(m, _, _)| m.as_str())
-        .unwrap_or("");
-    assert_eq!(banner, "正在打开艺人页：Tyler, The Creator...");
+    assert_eq!(ui.test_artist_lookup.take().as_deref(), Some("Tyler, The Creator"));
+    assert!(ui.banner_text.is_none());
 
     // GoToArtistExact closes picker/menu/popover and navigates verbatim without re-splitting
     ui.artist_picker_modal = Some(ArtistPickerModal {
@@ -1572,12 +1597,7 @@ fn multi_artist_navigation_opens_picker_and_single_artist_navigates_directly() {
     ui.execute_action(UiAction::GoToArtistExact("Simon & Garfunkel".to_string()));
     assert!(ui.artist_picker_modal.is_none());
     assert!(!ui.show_more_popover);
-    let exact_banner = ui
-        .banner_text
-        .as_ref()
-        .map(|(m, _, _)| m.as_str())
-        .unwrap_or("");
-    assert_eq!(exact_banner, "正在打开艺人页：Simon & Garfunkel...");
+    assert_eq!(ui.test_artist_lookup.take().as_deref(), Some("Simon & Garfunkel"));
 
     // OpenArtistPicker with 2+ artists opens modal with source_title; with 1 navigates directly
     ui.execute_action(UiAction::OpenArtistPicker {
@@ -1593,10 +1613,7 @@ fn multi_artist_navigation_opens_picker_and_single_artist_navigates_directly() {
         source_title: "Solo Track".to_string(),
     });
     assert!(ui.artist_picker_modal.is_none());
-    assert_eq!(
-        ui.banner_text.as_ref().map(|(m, _, _)| m.as_str()),
-        Some("正在打开艺人页：Solo Artist...")
-    );
+    assert_eq!(ui.test_artist_lookup.take().as_deref(), Some("Solo Artist"));
 }
 
 #[test]
@@ -1692,10 +1709,7 @@ fn artist_picker_modal_guards_clicks_wheel_and_back_navigation() {
     });
     assert!(ui.on_mouse_up(350.0, 320.0));
     assert!(ui.artist_picker_modal.is_none());
-    assert_eq!(
-        ui.banner_text.as_ref().map(|(m, _, _)| m.as_str()),
-        Some("正在打开艺人页：SZA...")
-    );
+    assert_eq!(ui.test_artist_lookup.take().as_deref(), Some("SZA"));
 
     // Whitelisted CloseArtistPicker dismisses modal cleanly
     ui.artist_picker_modal = Some(ArtistPickerModal {
@@ -2180,7 +2194,7 @@ fn idle_next_prev_toggle_never_stick_playback_loading_and_show_idle_notice() {
         );
         assert_eq!(crate::watchdog::last_ui_action(), "NextTrack");
         let (msg, is_err, _) = ui.banner_text.as_ref().expect("idle Next banner");
-        assert_eq!(msg, "当前没有正在播放的歌曲");
+        assert_eq!(msg, "未在播放");
         assert!(!is_err);
 
         ui.banner_text = None;
@@ -2191,7 +2205,7 @@ fn idle_next_prev_toggle_never_stick_playback_loading_and_show_idle_notice() {
         );
         assert_eq!(crate::watchdog::last_ui_action(), "PrevTrack");
         let (msg, is_err, _) = ui.banner_text.as_ref().expect("idle Prev banner");
-        assert_eq!(msg, "当前没有正在播放的歌曲");
+        assert_eq!(msg, "未在播放");
         assert!(!is_err);
 
         ui.banner_text = None;
@@ -2202,7 +2216,7 @@ fn idle_next_prev_toggle_never_stick_playback_loading_and_show_idle_notice() {
         );
         assert_eq!(crate::watchdog::last_ui_action(), "TogglePlayPause");
         let (msg, is_err, _) = ui.banner_text.as_ref().expect("idle Play banner");
-        assert_eq!(msg, "请先选择一首歌曲开始播放");
+        assert_eq!(msg, "请先选择歌曲");
         assert!(!is_err);
     }
 
@@ -2239,7 +2253,7 @@ fn idle_next_prev_toggle_never_stick_playback_loading_and_show_idle_notice() {
     assert!(!ui.playback_loading);
     assert_eq!(
         ui.banner_text.as_ref().map(|(m, e, _)| (m.as_str(), *e)),
-        Some(("已到达播放队列末尾", false))
+        Some(("已是最后一首", false))
     );
 
     ui.hybrid_queue_index = 0;
@@ -2251,7 +2265,7 @@ fn idle_next_prev_toggle_never_stick_playback_loading_and_show_idle_notice() {
     assert!(!ui.playback_loading);
     assert_eq!(
         ui.banner_text.as_ref().map(|(m, e, _)| (m.as_str(), *e)),
-        Some(("已在队列第一首", false))
+        Some(("已是第一首", false))
     );
 }
 
@@ -2321,7 +2335,7 @@ fn drain_messages_surfaces_lock_fault_banner_and_unseen_diag_log() {
             .expect("unseen hang log banner must be populated");
         assert_eq!(
             diag_msg,
-            "检测到上次运行出现异常卡死，已生成诊断日志，可在「设置 → 运行与崩溃日志」查看"
+            "上次运行时异常退出，可在设置中查看日志"
         );
         assert!(*diag_err);
 
@@ -4457,103 +4471,74 @@ fn settings_plan_e_real_d2d_overview_midflight_docked_zero_errors() {
 }
 
 #[test]
-fn settings_disclosures_real_d2d_collapsed_and_expanded_zero_errors() {
-    use settings_nav::{SettingsDisclosureSection, SettingsSectionId};
-    use windows::Win32::System::Com::{
-        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
-    };
-
-    let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            windows::core::w!("STATIC"),
-            windows::core::w!("AMLightSettingsFoldTest"),
-            WS_POPUP,
-            0,
-            0,
-            1280,
-            820,
-            None,
-            None,
-            None,
-            None,
-        )
-        .expect("create offscreen test hwnd")
-    };
-    let mut renderer = D2DRenderer::new(hwnd, 1280, 820, 1.0).expect("D2DRenderer::new");
-    let dump_dir = std::env::var_os("AM_LIGHT_TEST_SETTINGS_FOLD_DIR").map(PathBuf::from);
-    if let Some(ref dir) = dump_dir {
-        let _ = std::fs::create_dir_all(dir);
-    }
-
+fn settings_second_level_pages_real_d2d_zero_errors() {
+    use settings_nav::{SettingsDetailPage, SettingsSectionId};
+    let (hwnd, com, mut renderer) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightSettingsPagesTest"));
+    renderer.resize(1280, 820, 1.0);
     let mut ui = AppUi::new(0);
-    for sec in SettingsDisclosureSection::ALL {
-        assert!(
-            !ui.settings_nav.is_disclosure_open(sec),
-            "{sec:?} must default collapsed"
-        );
-    }
+    assert_eq!(ui.settings_nav.active_detail, None);
     ui.settings.language = AppLanguage::ZhCn;
     i18n::set_active_language(AppLanguage::ZhCn);
     ui.settings.reduce_motion = true;
     ui.settings.liquid_glass_enabled = true;
     ui.settings.reduce_transparency = false;
-    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
     ui.settings.visual_render_tier = VisualRenderTier::Eco;
     ui.route = PageRoute::Settings;
     ui.route_trans = 1.0;
-
-    // 1. Settings Home with all disclosures collapsed
     for _ in 0..3 {
         ui.step_and_render_ex(&mut renderer, 0.016, false);
     }
     assert!(ui.settings_nav.is_on_home());
-    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
-    if let Some(ref dir) = dump_dir {
-        renderer
-            .save_backbuffer_to_png(&dir.join("01_overview_folded_1280x820.png"))
-            .expect("save 01_overview_folded_1280x820.png");
-    }
 
-    // Verify toggling each disclosure inside its own sub-page increases max_scroll_y cleanly
-    for (subpage, sec, min_delta) in [
-        (SettingsSectionId::Sources, SettingsDisclosureSection::Diagnostics, 150.0f32),
-        (SettingsSectionId::Sources, SettingsDisclosureSection::OnboardingFaq, 120.0f32),
-        (SettingsSectionId::Appearance, SettingsDisclosureSection::AppearanceAdvanced, 200.0f32),
-        (SettingsSectionId::Lyrics, SettingsDisclosureSection::LyricsTypography, 200.0f32),
-        (SettingsSectionId::Lyrics, SettingsDisclosureSection::LyricsMotion, 500.0f32),
-    ] {
-        ui.execute_action(UiAction::SettingsJumpSection(subpage));
+    for page in SettingsDetailPage::ALL {
+        ui.settings.playback_backend = if page == SettingsDetailPage::BiliPlayback {
+            PlaybackBackend::Bilibili
+        } else {
+            PlaybackBackend::AppleMusicNative
+        };
+        ui.execute_action(UiAction::SettingsJumpSection(page.parent()));
         ui.step_and_render_ex(&mut renderer, 0.016, false);
-        let base_scroll = ui.max_scroll_y;
+        ui.scroll_y = ui.max_scroll_y;
+        ui.scroll_target_y = ui.scroll_y;
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+        let parent_scroll = ui.scroll_y;
+        let entry = |ui: &AppUi| {
+            ui.hit_regions
+                .iter()
+                .any(|h| matches!(h.action, UiAction::OpenSettingsDetail(p) if p == page))
+        };
+        if parent_scroll < 1.0 {
+            assert!(entry(&ui), "{page:?} needs an entry row on its parent page");
+        }
 
-        ui.execute_action(UiAction::ToggleSettingsDisclosure(sec));
-        assert!(ui.settings_nav.is_disclosure_open(sec));
+        ui.execute_action(UiAction::OpenSettingsDetail(page));
         ui.step_and_render_ex(&mut renderer, 0.016, false);
-        let delta = ui.max_scroll_y - base_scroll;
+        assert_eq!(ui.settings_nav.active_detail, Some(page));
+        assert_eq!(ui.settings_nav.active_subpage(), Some(page.parent()));
+        assert_eq!(ui.scroll_y, 0.0, "{page:?} starts at its top");
+        assert!(!entry(&ui), "{page:?} replaces its parent page");
+        let back = ui
+            .hit_regions
+            .iter()
+            .find(|h| matches!(h.action, UiAction::CloseSettingsDetail))
+            .unwrap_or_else(|| panic!("{page:?} needs a back control"))
+            .rect;
+        ui.on_mouse_down(back.center_x(), back.center_y());
+        ui.on_mouse_up(back.center_x(), back.center_y());
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+        assert_eq!(ui.settings_nav.active_detail, None);
+        assert_eq!(ui.settings_nav.active_subpage(), Some(page.parent()));
         assert!(
-            delta > min_delta,
-            "{sec:?} expand delta {delta:.1}px must exceed {min_delta:.1}px"
+            (ui.scroll_y - parent_scroll).abs() < 0.1,
+            "{page:?} must return to the scroll position of its parent"
         );
         assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
-
-        ui.execute_action(UiAction::ToggleSettingsDisclosure(sec));
-        assert!(!ui.settings_nav.is_disclosure_open(sec));
-        ui.step_and_render_ex(&mut renderer, 0.016, false);
-        assert!(
-            (ui.max_scroll_y - base_scroll).abs() < 0.1,
-            "{sec:?} collapse must restore baseline max_scroll_y"
-        );
     }
 
-    // Exercise edge-case layout combinations so height assertions cover every branch
-    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Appearance));
-    ui.execute_action(UiAction::ToggleSettingsDisclosure(
-        SettingsDisclosureSection::AppearanceAdvanced,
+    // Layouts that depend on a stored value
+    ui.execute_action(UiAction::OpenSettingsDetail(
+        SettingsDetailPage::AppBackground,
     ));
     for mode in [
         CustomBgMode::SolidColor,
@@ -4564,105 +4549,47 @@ fn settings_disclosures_real_d2d_collapsed_and_expanded_zero_errors() {
         ui.step_and_render_ex(&mut renderer, 0.016, false);
         assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
     }
-    ui.settings.reduce_transparency = true;
-    ui.step_and_render_ex(&mut renderer, 0.016, false);
-    ui.settings.reduce_transparency = false;
-    ui.execute_action(UiAction::ToggleSettingsDisclosure(
-        SettingsDisclosureSection::AppearanceAdvanced,
-    ));
-
-    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Lyrics));
-    ui.execute_action(UiAction::ToggleSettingsDisclosure(
-        SettingsDisclosureSection::LyricsMotion,
+    ui.execute_action(UiAction::OpenSettingsDetail(SettingsDetailPage::Material));
+    for style in [
+        UiSurfaceStyle::LiquidGlass,
+        UiSurfaceStyle::FrostedGlass,
+        UiSurfaceStyle::Solid,
+    ] {
+        ui.settings.set_surface_style(style);
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+        assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+        let glass_rows = ui
+            .hit_regions
+            .iter()
+            .any(|h| matches!(h.action, UiAction::ScrubLiquidGlassRefraction(_)));
+        assert_eq!(glass_rows, style == UiSurfaceStyle::LiquidGlass);
+    }
+    ui.execute_action(UiAction::OpenSettingsDetail(
+        SettingsDetailPage::RefreshRates,
     ));
     ui.settings.lyrics_fps_cap = FpsCap::Custom;
     ui.step_and_render_ex(&mut renderer, 0.016, false);
     assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
-    ui.settings.lyrics_fps_cap = FpsCap::VSync;
-    ui.execute_action(UiAction::ToggleSettingsDisclosure(
-        SettingsDisclosureSection::LyricsMotion,
-    ));
 
-    // 2. Appearance sub-page with 高级显示与动效 folded
-    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Appearance));
-    for _ in 0..3 {
-        ui.step_and_render_ex(&mut renderer, 0.016, false);
-    }
-    assert_eq!(
-        ui.settings_nav.active_subpage(),
-        Some(SettingsSectionId::Appearance)
-    );
-    assert!(!ui.settings_nav.is_disclosure_open(SettingsDisclosureSection::AppearanceAdvanced));
-    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
-    if let Some(ref dir) = dump_dir {
-        renderer
-            .save_backbuffer_to_png(&dir.join("02_appearance_folded_1280x820.png"))
-            .expect("save 02_appearance_folded_1280x820.png");
-    }
-
-    // 3. Lyrics sub-page with both 排版与字体 & 动效与刷新率 folded
-    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Lyrics));
-    for _ in 0..3 {
-        ui.step_and_render_ex(&mut renderer, 0.016, false);
-    }
-    assert_eq!(
-        ui.settings_nav.active_subpage(),
-        Some(SettingsSectionId::Lyrics)
-    );
-    assert!(!ui.settings_nav.is_disclosure_open(SettingsDisclosureSection::LyricsTypography));
-    assert!(!ui.settings_nav.is_disclosure_open(SettingsDisclosureSection::LyricsMotion));
-    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
-    if let Some(ref dir) = dump_dir {
-        renderer
-            .save_backbuffer_to_png(&dir.join("03_lyrics_folded_1280x820.png"))
-            .expect("save 03_lyrics_folded_1280x820.png");
-    }
-
-    // 4. Lyrics sub-page with 排版与字体 expanded
-    ui.execute_action(UiAction::ToggleSettingsDisclosure(
-        SettingsDisclosureSection::LyricsTypography,
-    ));
-    for _ in 0..3 {
-        ui.step_and_render_ex(&mut renderer, 0.016, false);
-    }
-    assert!(ui.settings_nav.is_disclosure_open(SettingsDisclosureSection::LyricsTypography));
-    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
-    if let Some(ref dir) = dump_dir {
-        renderer
-            .save_backbuffer_to_png(&dir.join("04_lyrics_typography_expanded_1280x820.png"))
-            .expect("save 04_lyrics_typography_expanded_1280x820.png");
-    }
-
-    // 5. OpenSettingsToDiagnostics auto-opens Sources sub-page & expands Diagnostics cleanly
-    ui.execute_action(UiAction::ToggleSettingsDisclosure(
-        SettingsDisclosureSection::LyricsTypography,
-    ));
+    // The diagnostics shortcut opens its page from anywhere.
     ui.execute_action(UiAction::SettingsNavigateRoot);
     ui.step_and_render_ex(&mut renderer, 0.016, false);
     assert!(ui.settings_nav.is_on_home());
-    assert!(!ui.settings_nav.is_disclosure_open(SettingsDisclosureSection::Diagnostics));
-
     ui.execute_action(UiAction::OpenSettingsToDiagnostics);
-    assert!(ui.settings_scroll_to_compat_diag);
-    for _ in 0..3 {
-        ui.step_and_render_ex(&mut renderer, 0.016, false);
-    }
-    assert!(!ui.settings_scroll_to_compat_diag);
-    assert!(ui.settings_nav.is_disclosure_open(SettingsDisclosureSection::Diagnostics));
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
     assert_eq!(
         ui.settings_nav.active_subpage(),
         Some(SettingsSectionId::Sources)
+    );
+    assert_eq!(
+        ui.settings_nav.active_detail,
+        Some(SettingsDetailPage::Diagnostics)
     );
     assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
 
     drop(ui);
     drop(renderer);
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-        if com_init {
-            CoUninitialize();
-        }
-    }
+    destroy_offscreen_test_window(hwnd, com);
 }
 
 fn make_sidebar_test_card(id: &str, kind: &str, title: &str) -> MediaCardItem {
@@ -4718,7 +4645,8 @@ fn compact_player_routes_controls_restore_and_mixed_lyrics_d2d() {
         assert_eq!(
             ui.hit_regions
                 .iter()
-                .any(|hit| hit.rect.y > 510.0 && matches!(hit.action, UiAction::FocusSearch)),
+                .any(|hit| hit.rect.y > 510.0
+                    && matches!(hit.action, UiAction::CompactTabPress { tab_idx: 4, .. })),
             width < 620
         );
     }
@@ -4729,7 +4657,7 @@ fn compact_player_routes_controls_restore_and_mixed_lyrics_d2d() {
     let search = ui
         .hit_regions
         .iter()
-        .find(|h| matches!(h.action, UiAction::FocusSearch))
+        .find(|h| matches!(h.action, UiAction::CompactTabPress { tab_idx: 4, .. }))
         .unwrap()
         .rect;
     ui.on_mouse_down(search.center_x(), search.center_y());
@@ -4833,14 +4761,13 @@ fn compact_player_routes_controls_restore_and_mixed_lyrics_d2d() {
 
 #[test]
 fn lyrics_language_picker_search_preview_and_independent_reset() {
-    use settings_nav::{SettingsDisclosureSection, SettingsSectionId};
+    use settings_nav::SettingsDetailPage;
     let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("language_picker");
     let (hwnd, com, mut renderer) = create_offscreen_test_renderer(windows::core::w!("FontPicker"));
     renderer.resize(700, 560, 1.0);
     let mut ui = AppUi::new(0);
     ui.route = PageRoute::Settings;
-    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Lyrics));
-    ui.execute_action(UiAction::ToggleSettingsDisclosure(SettingsDisclosureSection::LyricsTypography));
+    ui.execute_action(UiAction::OpenSettingsDetail(SettingsDetailPage::Typography));
     ui.execute_action(UiAction::ToggleLyricsLanguageFontPicker);
     assert!(ui.language_picker_focused());
     let opened_height = ui.language_font_height(650.0);
@@ -7077,61 +7004,61 @@ fn play_container_preserves_shuffle_on_and_jump_queue_index_preserves_original_q
 }
 
 #[test]
-fn settings_slider_row_layouts_align_flush_with_18dip_card_right_margin() {
+fn settings_slider_rows_align_flush_with_18dip_card_right_margin() {
+    use settings_widgets::{RowKind, SETTINGS_ROW_H};
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(windows::core::w!("SliderRows"));
+    let mut ui = AppUi::new(0);
     let cx = 240.0f32;
     let py = 300.0f32;
     for cw in [760.0f32, 680.0, 520.0, 420.0, 340.0] {
-        let card_right = cx + cw;
-        let expected_right = card_right - 18.0;
-
-        let perf = page_settings::compute_perf_threshold_slider_row_layout(cx, py, cw);
-        assert!(
-            (perf.val_r.right() - expected_right).abs() < 0.01,
-            "perf val_r.right()={} must align with card_right-18={} for cw={cw}",
-            perf.val_r.right(),
-            expected_right
-        );
-        assert!(perf.val_r.right() <= card_right - 18.0 + 0.01);
-        assert!(perf.label_r.x >= cx + 18.0);
-        assert!(
-            perf.label_r.right() <= perf.dec_r.x - 8.0 + 0.01,
-            "perf label overlaps dec button for cw={cw}"
-        );
-        assert!(
-            perf.dec_r.right() + 8.0 <= perf.bar_r.x + 0.01,
-            "perf dec button overlaps track for cw={cw}"
-        );
-        assert!(
-            perf.bar_r.w >= 60.0 - 0.01,
-            "perf track width {} too narrow for cw={cw}",
-            perf.bar_r.w
-        );
-        assert!(
-            perf.bar_r.right() + 8.0 <= perf.inc_r.x + 0.01,
-            "perf track overlaps inc button for cw={cw}"
-        );
-        assert!(
-            perf.inc_r.right() + 6.0 <= perf.val_r.x + 0.01,
-            "perf inc button overlaps percentage text for cw={cw}"
-        );
-
-        let fps = page_settings::compute_custom_fps_slider_row_layout(cx, py, cw);
-        assert!(
-            (fps.val_r.right() - expected_right).abs() < 0.01,
-            "fps val_r.right()={} must align with card_right-18={} for cw={cw}",
-            fps.val_r.right(),
-            expected_right
-        );
-        assert!(fps.dec_r.x >= cx + 18.0 - 0.01);
-        assert!(fps.dec_r.right() + 8.0 <= fps.bar_r.x + 0.01);
-        assert!(fps.bar_r.w >= 60.0 - 0.01);
-        assert!(fps.bar_r.right() + 8.0 <= fps.inc_r.x + 0.01);
-        assert!(fps.inc_r.right() + 6.0 <= fps.val_r.x + 0.01);
+        let expected_right = cx + cw - 18.0;
+        for kind in [RowKind::Next, RowKind::Dependent] {
+            r.begin_draw(Theme::settings_canvas_bg());
+            ui.hit_regions.clear();
+            ui.draw_settings_slider_row(
+                &mut r,
+                RectF::new(cx, py, cw, SETTINGS_ROW_H),
+                kind,
+                "字号",
+                "144 FPS",
+                0.5,
+                false,
+                Some((UiAction::SetLyricsCustomFps(59), UiAction::SetLyricsCustomFps(61))),
+                UiAction::ScrubLyricsCustomFps,
+            );
+            r.end_draw_and_present(false);
+            let button = |fps| {
+                ui.hit_regions
+                    .iter()
+                    .find(|h| matches!(h.action, UiAction::SetLyricsCustomFps(v) if v == fps))
+                    .unwrap()
+                    .rect
+            };
+            let (dec, inc) = (button(59), button(61));
+            let bar = ui
+                .hit_regions
+                .iter()
+                .find_map(|h| match h.action {
+                    UiAction::ScrubLyricsCustomFps(bar) => Some(bar),
+                    _ => None,
+                })
+                .unwrap();
+            assert!((inc.right() - expected_right).abs() < 0.01, "cw={cw}");
+            assert!(bar.x >= cx + 18.0, "cw={cw}");
+            assert!(bar.w >= 80.0 - 0.01, "track {} too narrow for cw={cw}", bar.w);
+            assert!(bar.right() + 8.0 <= dec.x + 0.01, "cw={cw}");
+            // The value stands between the two buttons.
+            assert!(inc.x - dec.right() >= 50.0, "cw={cw}");
+        }
     }
+    assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    drop(ui);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com);
 }
 
 #[test]
-fn settings_perf_sliders_and_close_window_tray_real_d2d_zero_errors() {
+fn settings_perf_policy_reset_and_close_window_tray_real_d2d_zero_errors() {
     use settings_nav::SettingsSectionId;
     use windows::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
@@ -7173,104 +7100,50 @@ fn settings_perf_sliders_and_close_window_tray_real_d2d_zero_errors() {
     ui.settings.reduce_transparency = false;
     ui.settings.visual_render_tier = VisualRenderTier::Eco;
     ui.settings.close_window_action = CloseWindowAction::Exit;
-    ui.settings.perf_policy.mem_pressure_guard_enabled = true;
-    ui.settings.perf_policy.mem_pressure_threshold_pct = 80;
-    ui.settings.perf_policy.cpu_ample_ceiling_pct = 60;
-    ui.perf_policy_expanded = true;
+    ui.settings.perf_policy.mode = PerfPolicyMode::AutoBalanced;
     ui.route = PageRoute::Settings;
     ui.route_trans = 1.0;
 
-    // 1. Render Settings -> Performance with policy expanded, then scroll so threshold sliders sit mid-screen
+    // 1. The policy parameters have no rows. Custom ones can be reset while they have an effect.
+    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Advanced));
+    let has_reset = |ui: &AppUi| {
+        ui.hit_regions
+            .iter()
+            .any(|h| matches!(h.action, UiAction::ResetPerfPolicyParams))
+    };
     ui.step_and_render_ex(&mut renderer, 0.016, false);
-    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Performance));
-    for _ in 0..3 {
-        ui.step_and_render_ex(&mut renderer, 0.016, false);
-    }
-    let mem_bar_initial = ui
-        .hit_regions
-        .iter()
-        .find_map(|hr| match hr.action {
-            UiAction::ScrubPerfMemPressureThreshold(bar) => Some(bar),
-            _ => None,
-        })
-        .expect("ScrubPerfMemPressureThreshold hit region must exist when perf policy expanded");
-    if mem_bar_initial.y > 540.0 || mem_bar_initial.y < 180.0 {
-        let delta = mem_bar_initial.y - 420.0;
-        ui.scroll_target_y = (ui.scroll_y + delta).clamp(0.0, ui.max_scroll_y);
-        ui.scroll_y = ui.scroll_target_y;
-        ui.step_and_render_ex(&mut renderer, 0.016, false);
-    }
-    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    assert!(!has_reset(&ui), "default parameters need no reset");
+    ui.settings.perf_policy.mem_pressure_threshold_pct = 75;
+    ui.settings.perf_policy.cpu_ample_ceiling_pct = 50;
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert!(has_reset(&ui), "custom parameters must be resettable");
+    ui.settings.perf_policy.mode = PerfPolicyMode::PowerSaver;
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert!(!has_reset(&ui), "only 自动均衡 reads the parameters");
+    assert_eq!(ui.settings.perf_policy.mem_pressure_threshold_pct, 75);
+    ui.settings.perf_policy.mode = PerfPolicyMode::AutoBalanced;
 
-    // Verify rendered performance slider controls remain strictly within the card content column
-    let content_x = Theme::SIDEBAR_WIDTH;
-    let content_w = 1280.0 - content_x;
-    let cw = (content_w - 64.0).min(780.0).max(460.0);
-    let cx = content_x + ((content_w - cw) * 0.5).max(20.0);
-    let card_right = cx + cw;
-
-    let mem_bar = ui
-        .hit_regions
-        .iter()
-        .find_map(|hr| match hr.action {
-            UiAction::ScrubPerfMemPressureThreshold(bar) => Some(bar),
-            _ => None,
-        })
-        .expect("ScrubPerfMemPressureThreshold hit region");
-    let cpu_bar = ui
-        .hit_regions
-        .iter()
-        .find_map(|hr| match hr.action {
-            UiAction::ScrubPerfCpuAmpleCeiling(bar) => Some(bar),
-            _ => None,
-        })
-        .expect("ScrubPerfCpuAmpleCeiling hit region");
-    let mem_inc = ui
-        .hit_regions
-        .iter()
-        .find(|hr| matches!(hr.action, UiAction::SetPerfMemPressureThresholdPct(81)))
-        .expect("mem + button hit region")
-        .rect;
-    let cpu_inc = ui
-        .hit_regions
-        .iter()
-        .find(|hr| matches!(hr.action, UiAction::SetPerfCpuAmpleCeilingPct(61)))
-        .expect("cpu + button hit region")
-        .rect;
-    assert!(
-        mem_bar.right() < mem_inc.x && mem_inc.right() + 8.0 + 38.0 <= card_right - 18.0 + 0.5,
-        "mem slider + percentage must stay inside card right margin (mem_inc.right={}, card_right={card_right})",
-        mem_inc.right()
-    );
-    assert!(
-        cpu_bar.right() < cpu_inc.x && cpu_inc.right() + 8.0 + 38.0 <= card_right - 18.0 + 0.5,
-        "cpu slider + percentage must stay inside card right margin (cpu_inc.right={}, card_right={card_right})",
-        cpu_inc.right()
-    );
-
-    if let Some(ref dir) = dump_dir {
-        renderer
-            .save_backbuffer_to_png(&dir.join("settings_perf_sliders_fixed_1280x820.png"))
-            .expect("save settings_perf_sliders_fixed_1280x820.png");
-    }
-
-    // 2. Narrow viewport check (960x760) to verify responsive width with zero overflow or D2D errors
+    // 2. The row fits a narrow window too, and the button keeps the mode.
     renderer.resize(960, 760, 1.0);
     ui.step_and_render_ex(&mut renderer, 0.016, false);
+    let reset = ui
+        .hit_regions
+        .iter()
+        .find(|h| matches!(h.action, UiAction::ResetPerfPolicyParams))
+        .expect("reset button")
+        .rect;
+    assert!(reset.right() < 960.0 - 18.0);
+    ui.on_mouse_down(reset.center_x(), reset.center_y());
+    ui.on_mouse_up(reset.center_x(), reset.center_y());
+    assert_eq!(ui.settings.perf_policy, PerfPolicyConfig::default());
     assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
-    if let Some(ref dir) = dump_dir {
-        renderer
-            .save_backbuffer_to_png(&dir.join("settings_perf_sliders_fixed_960x760.png"))
-            .expect("save settings_perf_sliders_fixed_960x760.png");
-    }
     renderer.resize(1280, 820, 1.0);
 
-    // 3. Click real rendered "最小化到托盘" segment in Settings -> Appearance and verify close routing
-    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Appearance));
+    // 3. Click real rendered "最小化到托盘" segment in Settings -> General and verify close routing
+    ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::General));
     for _ in 0..3 {
         ui.step_and_render_ex(&mut renderer, 0.016, false);
     }
-    // Appearance is subdivided into 4 cards; scroll down to bring the "背景与窗口行为" card into view.
     let mut tray_seg_opt = None;
     for scroll_step in 0..=8 {
         let sy = (scroll_step as f32) * 160.0;
@@ -7288,7 +7161,7 @@ fn settings_perf_sliders_and_close_window_tray_real_d2d_zero_errors() {
         }
     }
     let tray_seg = tray_seg_opt
-        .expect("MinimizeToTray segmented button must be rendered in Appearance section");
+        .expect("MinimizeToTray segmented button must be rendered on the General page");
     ui.on_mouse_down(tray_seg.center_x(), tray_seg.center_y());
     ui.on_mouse_up(tray_seg.center_x(), tray_seg.center_y());
     assert_eq!(
@@ -8973,6 +8846,279 @@ fn local_music_redesign_tabs_and_folder_modal_real_d2d_zero_errors() {
 }
 
 #[test]
+fn settings_card_dividers_stop_at_the_edge_and_separate_proxy_from_update_rows() {
+    use settings_nav::{SettingsDetailPage, SettingsSectionId};
+
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("settings_dividers");
+    let prev_light = Theme::is_light();
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightSettingsDividers"));
+    renderer.resize(1280, 820, 1.0);
+    let mut ui = AppUi::new(0);
+    ui.settings.reduce_motion = true;
+    ui.settings.theme_mode = AppThemeMode::Light;
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    Theme::set_light_mode(true);
+    renderer.set_light_mode(true);
+    ui.sidebar_open_spring.snap(1.0);
+    ui.route = PageRoute::Settings;
+    ui.route_trans = 1.0;
+    ui.mouse_pos = (-9999.0, -9999.0);
+
+    let mut shot = |page: UiAction, ui: &mut AppUi| {
+        ui.execute_action(page);
+        ui.banner_text = None;
+        ui.banner_toast_spring.snap(0.0);
+        for _ in 0..4 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        renderer.readback_backbuffer_bgra().expect("readback settings page")
+    };
+    let row = |ui: &AppUi, pred: fn(&UiAction) -> bool| {
+        ui.hit_regions.iter().find(|h| pred(&h.action)).expect("settings row").rect
+    };
+    let green = |px: &[u8], w: u32, x: f32, y: f32| {
+        px[((y as u32 * w + x as u32) * 4 + 1) as usize] as i32
+    };
+
+    // Just outside the card only the soft shadow may show, never the end of a divider.
+    let (w, _, px) = shot(UiAction::SettingsJumpSection(SettingsSectionId::Audio), &mut ui);
+    let exclusive = row(&ui, |a| matches!(a, UiAction::ToggleAmExclusiveMode));
+    let column: Vec<i32> = (0..60)
+        .map(|dy| green(&px, w, exclusive.right() + 1.0, exclusive.y - 20.0 + dy as f32))
+        .collect();
+    assert!(
+        column.windows(2).all(|p| (p[0] - p[1]).abs() <= 1),
+        "a divider pokes out of the settings card: {column:?}"
+    );
+
+    let (w, _, px) = shot(UiAction::OpenSettingsDetail(SettingsDetailPage::Proxy), &mut ui);
+    let proxy = row(&ui, |a| {
+        matches!(a, UiAction::FocusNetworkProxyUrl(NetworkProxyTarget::Playback))
+    });
+    let x = proxy.x + proxy.w * 0.4;
+    let line = (-1..=1).map(|d| green(&px, w, x, proxy.bottom() + d as f32)).min().unwrap();
+    let card = green(&px, w, x, proxy.bottom() + 6.0);
+    assert!(line < card - 4, "no divider between playback and update proxy: line={line}, card={card}");
+
+    Theme::set_light_mode(prev_light);
+    drop(ui);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn status_and_setting_descriptions_fit_their_rows_in_every_language() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("full_status_text");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightFullStatusText"));
+    let proof = std::env::var_os("AMLIGHT_STATUS_TEXT_PROOF_DIR").map(PathBuf::from);
+    let mut ui = AppUi::new(0);
+    ui.settings.reduce_motion = true;
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.settings.am_exclusive_enabled = true;
+    ui.settings.desktop_lyrics_enabled = true;
+    ui.settings.desktop_lyrics_locked = true;
+    ui.route_trans = 1.0;
+    ui.show_more_popover = true;
+    ui.more_popover_open_spring.snap(1.0);
+    renderer.resize(1280, 820, 1.0);
+    for (lang, name) in [
+        (AppLanguage::ZhCn, "zh-cn"),
+        (AppLanguage::ZhTw, "zh-tw"),
+        (AppLanguage::En, "en"),
+        (AppLanguage::Ja, "ja"),
+        (AppLanguage::Ko, "ko"),
+    ] {
+        ui.settings.language = lang;
+        i18n::set_active_language(lang);
+        for phase in [
+            crate::am_exclusive::ExclusiveRuntimePhase::Active,
+            crate::am_exclusive::ExclusiveRuntimePhase::WaitingForStream,
+            crate::am_exclusive::ExclusiveRuntimePhase::FailedOff,
+        ] {
+            ui.am_exclusive_status.phase = phase;
+            ui.am_exclusive_status.format_text = "24-bit / 192 kHz".to_string();
+            ui.step_and_render_ex(&mut renderer, 0.016, true);
+            let row = |ui: &AppUi, pred: fn(&UiAction) -> bool| {
+                let pop = ui.more_popover_rect;
+                ui.hit_regions
+                    .iter()
+                    .find(|h| pred(&h.action) && pop.contains(h.rect.center_x(), h.rect.center_y()))
+                    .expect("popover row")
+                    .rect
+            };
+            // Texts start 23 below the row top and keep the switch / unlock pill clear.
+            let (status, _) = ui.am_exclusive_status_summary();
+            let ex = row(&ui, |a| matches!(a, UiAction::ToggleAmExclusiveMode));
+            let need = renderer.measure_wrapped_text_height(&status, ex.w - 84.0, 10.8, 500);
+            assert!(ex.h - 27.0 >= need, "{name} {status}: needs {need}, row {ex:?}");
+            let dl = row(&ui, |a| matches!(a, UiAction::ToggleDesktopLyrics));
+            let need =
+                renderer.measure_wrapped_text_height("已锁定（鼠标穿透）", dl.w - 132.0, 10.8, 500);
+            assert!(dl.h - 27.0 >= need, "{name} locked hint: needs {need}, row {dl:?}");
+            let pop = ui.more_popover_rect;
+            assert!(pop.y >= 0.0 && dl.bottom() <= pop.bottom() && ex.bottom() <= dl.y);
+        }
+        if let Some(dir) = proof.as_ref() {
+            std::fs::create_dir_all(dir).unwrap();
+            renderer.save_backbuffer_to_png(&dir.join(format!("popover_{name}.png"))).unwrap();
+        }
+        // Narrowest settings card is the 980 px settings window; its toggle rows hold two lines.
+        let subtitle_h = renderer.measure_wrapped_text_height(
+            "独立于 Windows 媒体键，后台或托盘时直接控制播放",
+            580.0 - 92.0,
+            11.6,
+            400,
+        );
+        assert!(subtitle_h <= 31.0, "{name}: hotkey description needs {subtitle_h}");
+    }
+    i18n::set_active_language(prev_lang);
+    Theme::set_light_mode(prev_light);
+    drop(ui);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn player_bar_volume_and_times_give_way_to_the_title_in_order() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("player_bar_volume");
+    let prev_light = Theme::is_light();
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightPlayerBarVolume"));
+    let proof = std::env::var_os("AMLIGHT_PLAYER_BAR_PROOF_DIR").map(PathBuf::from);
+    let mut ui = AppUi::new(0);
+    ui.settings.reduce_motion = true;
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    ui.route = PageRoute::LibPlaylists;
+    ui.route_trans = 1.0;
+    ui.smtc = SmtcState {
+        title: "风の手紙 • Letters on the Wind".to_string(),
+        artist: "青い空".to_string(),
+        status: "Playing".to_string(),
+        position_sec: 42.0,
+        duration_sec: 234.0,
+        volume: Some(0.6),
+        ..Default::default()
+    };
+
+    // (volume slider, times shown, title column width) as drawn, after checking the button row.
+    let mut frame = |ui: &mut AppUi, width: u32, name: &str| {
+        renderer.resize(width, 700, 1.0);
+        for _ in 0..3 {
+            ui.step_and_render_ex(&mut renderer, 0.016, true);
+        }
+        if let Some(dir) = proof.as_ref() {
+            std::fs::create_dir_all(dir).unwrap();
+            renderer.save_backbuffer_to_png(&dir.join(format!("{name}.png"))).unwrap();
+        }
+        assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+        let popover = ui.more_popover_rect;
+        let in_bar = |h: &&HitRegion| {
+            h.rect.y > 600.0
+                && !(ui.show_more_popover
+                    && popover.contains(h.rect.center_x(), h.rect.center_y()))
+        };
+        let find = |pred: fn(&UiAction) -> bool| {
+            ui.hit_regions.iter().filter(in_bar).find(|h| pred(&h.action)).map(|h| h.rect)
+        };
+        let volume = ui.hit_regions.iter().filter(in_bar).find_map(|h| match h.action {
+            UiAction::ScrubPopoverVolume(bar) => Some(bar),
+            _ => None,
+        });
+        let progress = ui
+            .hit_regions
+            .iter()
+            .find_map(|h| match h.action {
+                UiAction::ScrubMiniPlayerSeek(bar) => Some(bar),
+                _ => None,
+            })
+            .expect("progress bar");
+        let title = ui
+            .hit_regions
+            .iter()
+            .filter(in_bar)
+            .find(|h| matches!(h.action, UiAction::ToggleLyricsOverlay) && h.rect.w > 60.0)
+            .expect("title zone")
+            .rect;
+        let more = find(|a| matches!(a, UiAction::ToggleMorePopover)).expect("more");
+        let lyrics = find(|a| matches!(a, UiAction::ToggleDesktopLyrics)).expect("desktop lyrics");
+        let queue = find(|a| matches!(a, UiAction::ToggleQueuePopover)).expect("queue");
+        assert!(more.x < lyrics.x && lyrics.x < queue.x && queue.x - more.x == 108.0);
+        assert!(title.right() <= more.x && progress.right() <= more.x);
+        if let Some(bar) = volume {
+            assert!(bar.x > queue.right() && bar.right() < width as f32 - 24.0);
+        }
+        (volume.is_some(), progress.x > title.x + 5.0, title.w - 54.0)
+    };
+
+    let (volume, times, title_w) = frame(&mut ui, 1280, "bar_1280");
+    assert!(volume && times && title_w >= 150.0, "{volume} {times} {title_w}");
+    let (volume, times, title_w) = frame(&mut ui, 620, "bar_620");
+    assert!(!volume && times && title_w >= 150.0, "{volume} {times} {title_w}");
+    let mut dropped_volume = false;
+    for width in (620..=1280).rev().step_by(20) {
+        let (volume, times, title_w) = frame(&mut ui, width, "bar_sweep");
+        dropped_volume |= !volume;
+        assert!(!volume || title_w >= 149.0, "{width}: slider squeezes the title to {title_w}");
+        assert!(times || !volume, "{width}: times must outlast the slider");
+    }
+    assert!(dropped_volume);
+
+    // The slider is a real one: dragging changes the volume, the speaker mutes and restores.
+    frame(&mut ui, 1280, "bar_1280");
+    let bar = ui
+        .hit_regions
+        .iter()
+        .find_map(|h| match h.action {
+            UiAction::ScrubPopoverVolume(bar) => Some(bar),
+            _ => None,
+        })
+        .unwrap();
+    ui.on_mouse_down(bar.x + bar.w * 0.25, bar.center_y());
+    ui.on_mouse_up(bar.x + bar.w * 0.25, bar.center_y());
+    assert!((ui.settings.playback_volume - 0.25).abs() < 0.02);
+    ui.execute_action(UiAction::ToggleBiliMute);
+    assert_eq!(ui.settings.playback_volume, 0.0);
+    frame(&mut ui, 1280, "bar_1280_muted");
+    ui.execute_action(UiAction::ToggleBiliMute);
+    assert!((ui.settings.playback_volume - 0.25).abs() < 0.02);
+
+    // The more popover keeps its volume row only while the bar has no slider.
+    let popover_volume = |ui: &AppUi| {
+        let pop = ui.more_popover_rect;
+        ui.hit_regions.iter().any(|h| {
+            matches!(h.action, UiAction::ScrubPopoverVolume(_))
+                && pop.contains(h.rect.center_x(), h.rect.center_y())
+        })
+    };
+    ui.show_more_popover = true;
+    ui.more_popover_open_spring.snap(1.0);
+    frame(&mut ui, 1280, "popover_1280");
+    assert!(!popover_volume(&ui));
+    frame(&mut ui, 620, "popover_620");
+    assert!(popover_volume(&ui));
+
+    // Layout slots: the slider can be hidden, and then the popover offers it again.
+    ui.ui_layout
+        .apply_json_str(r#"{"schema_version":1,"player_bar":{"hidden":["volume"]}}"#)
+        .expect("layout without volume");
+    assert!(!frame(&mut ui, 1280, "bar_1280_hidden_slot").0);
+    assert!(popover_volume(&ui));
+
+    Theme::set_light_mode(prev_light);
+    drop(ui);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
 fn am_exclusive_ui_controls_about_credits_and_real_d2d_proof() {
     use settings_nav::SettingsSectionId;
     use windows::Win32::System::Com::{
@@ -9157,6 +9303,10 @@ fn am_exclusive_ui_controls_about_credits_and_real_d2d_proof() {
         )),
         "Settings About must render clickable AMExclusive open-source credit row"
     );
+    ui.execute_action(UiAction::OpenSettingsDetail(settings_nav::SettingsDetailPage::Proxy));
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
     assert!(ui.hit_regions.iter().any(|hr| matches!(
         hr.action,
         UiAction::TogglePlaybackProxy
@@ -9765,7 +9915,7 @@ fn unit2_transitions_light_glass_idle_note_and_local_copy_proof() {
 
     // 6. Item 6: Local Music UI & 5-locale i18n must contain ZERO "实时监听"/"实时同步"/"Live Watch" copy
     for src in [
-        "将自动扫描您勾选的目录。",
+        "将扫描所选文件夹。",
         "支持本机硬盘、SMB/UNC、WebDAV、Subsonic 与独立歌词库目录，自动读取内嵌/GBK/TTML 歌词。",
         "128 首歌曲 · 14 张专辑 · 歌词库 42 份",
     ] {
@@ -9883,16 +10033,17 @@ fn unit3_global_media_hotkeys_defaults_recording_and_settings_ui_proof() {
     renderer.set_light_mode(false);
     ui.route = PageRoute::Settings;
     ui.settings_nav
-        .open_subpage_instant(settings_nav::SettingsSectionId::Audio);
+        .open_subpage_instant(settings_nav::SettingsSectionId::General);
+    ui.settings_nav.open_detail(settings_nav::SettingsDetailPage::Hotkeys, 0.0);
     ui.global_hotkey_conflicts = [false, true, false];
-    ui.scroll_y = 120.0;
-    ui.scroll_target_y = 120.0;
+    ui.scroll_y = 0.0;
+    ui.scroll_target_y = 0.0;
     ui.step_and_render_ex(&mut renderer, 0.016, false);
     assert!(
         ui.hit_regions
             .iter()
             .any(|hr| matches!(hr.action, UiAction::ToggleGlobalHotkeys)),
-        "Settings Audio section must render ToggleGlobalHotkeys hit region"
+        "The hotkeys page must render ToggleGlobalHotkeys hit region"
     );
     assert!(
         ui.hit_regions
@@ -10184,10 +10335,6 @@ fn settings_toggle_ids_unique_and_settle_to_zero_cpu_across_all_backends() {
     ui.settings.reduce_motion = false;
     ui.route = PageRoute::Settings;
     ui.route_trans = 1.0;
-    ui.perf_policy_expanded = true;
-    ui.settings_nav.disclosures = [true; super::settings_nav::SettingsDisclosureSection::COUNT];
-    ui.settings.perf_policy.high_load_guard_enabled = true;
-    ui.settings.perf_policy.mem_pressure_guard_enabled = true;
     ui.settings.auto_check_updates = true;
 
     // Set every previously-colliding toggle pair to OPPOSITE states:
@@ -10214,8 +10361,15 @@ fn settings_toggle_ids_unique_and_settle_to_zero_cpu_across_all_backends() {
         ui.settings.playback_backend = backend;
 
         // Sweep every settings sub-page so EVERY toggle row is rendered and verified unique + settled
-        for sec in settings_nav::SettingsSectionId::ALL {
+        let pages = settings_nav::SettingsSectionId::ALL
+            .map(|sec| (sec, None))
+            .into_iter()
+            .chain(settings_nav::SettingsDetailPage::ALL.map(|page| (page.parent(), Some(page))));
+        for (sec, detail) in pages {
             ui.settings_nav.open_subpage_instant(sec);
+            if let Some(page) = detail {
+                ui.settings_nav.open_detail(page, 0.0);
+            }
             ui.scroll_y = 0.0;
             ui.scroll_target_y = 0.0;
             ui.step_and_render_ex(&mut renderer, 0.016, false);
@@ -10229,56 +10383,38 @@ fn settings_toggle_ids_unique_and_settle_to_zero_cpu_across_all_backends() {
             }
             assert!(
                 !ui.has_settling_toggle,
-                "Settings toggles must settle completely with 0 idle redraws for backend {backend:?} section {sec:?}"
+                "Settings toggles must settle completely with 0 idle redraws for backend {backend:?} page {sec:?} {detail:?}"
             );
         }
     }
 
-    // Explicitly exercise Audio SRC bypass & Global Media Hotkeys in both opposite polarities
-    // while both rows are simultaneously visible on screen under AppleMusicNative.
+    // WASAPI 独占输出 and 全局媒体快捷键 once shared a key; they must keep their own positions.
     ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
-    ui.settings_nav
-        .open_subpage_instant(settings_nav::SettingsSectionId::Audio);
-    ui.scroll_y = 120.0;
-    ui.scroll_target_y = 120.0;
-
-    ui.settings.am_exclusive_enabled = false;
-    ui.settings.global_hotkeys_enabled = true;
-    for _ in 0..30 {
-        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    for exclusive in [false, true] {
+        ui.settings.am_exclusive_enabled = exclusive;
+        ui.settings.global_hotkeys_enabled = !exclusive;
+        ui.settings_nav
+            .open_subpage_instant(settings_nav::SettingsSectionId::Audio);
+        for _ in 0..30 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        assert!(!ui.has_settling_toggle);
+        ui.settings_nav
+            .open_detail(settings_nav::SettingsDetailPage::Hotkeys, 0.0);
+        for _ in 0..30 {
+            ui.step_and_render_ex(&mut renderer, 0.016, false);
+        }
+        assert!(!ui.has_settling_toggle);
+        let position = |id: SettingsToggleId| ui.toggle_slide_anims.get(&(id as u64)).copied();
+        assert_eq!(
+            position(SettingsToggleId::AudioAmExclusive),
+            Some(if exclusive { 1.0 } else { 0.0 })
+        );
+        assert_eq!(
+            position(SettingsToggleId::AudioGlobalHotkeys),
+            Some(if exclusive { 0.0 } else { 1.0 })
+        );
     }
-    assert!(!ui.has_settling_toggle);
-    assert_eq!(
-        ui.toggle_slide_anims
-            .get(&(SettingsToggleId::AudioAmExclusive as u64))
-            .copied(),
-        Some(0.0)
-    );
-    assert_eq!(
-        ui.toggle_slide_anims
-            .get(&(SettingsToggleId::AudioGlobalHotkeys as u64))
-            .copied(),
-        Some(1.0)
-    );
-
-    ui.settings.am_exclusive_enabled = true;
-    ui.settings.global_hotkeys_enabled = false;
-    for _ in 0..30 {
-        ui.step_and_render_ex(&mut renderer, 0.016, false);
-    }
-    assert!(!ui.has_settling_toggle);
-    assert_eq!(
-        ui.toggle_slide_anims
-            .get(&(SettingsToggleId::AudioAmExclusive as u64))
-            .copied(),
-        Some(1.0)
-    );
-    assert_eq!(
-        ui.toggle_slide_anims
-            .get(&(SettingsToggleId::AudioGlobalHotkeys as u64))
-            .copied(),
-        Some(0.0)
-    );
     assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
 
     drop(renderer);
@@ -10522,6 +10658,10 @@ fn theme_glass_porcelain_custom_tint_and_hires_badges_real_d2d_proof() {
             .any(|hr| matches!(hr.action, UiAction::SetThemeColor(ThemeColorTarget::Accent, None))),
         "Reset button for 全局主题色 must be rendered"
     );
+    ui.execute_action(UiAction::OpenSettingsDetail(settings_nav::SettingsDetailPage::Material));
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
     assert!(
         ui.hit_regions
             .iter()
@@ -10769,9 +10909,9 @@ fn local_music_all_11_sort_modes_natural_collation_split_views_and_cache() {
     assert_eq!(natural_cmp_ci("5:20AM", "12:00AM"), Ordering::Less);
     assert_eq!(natural_cmp_ci("alpha", "Beta"), Ordering::Less);
     assert_eq!(natural_cmp_ci("SONG 01", "song 2"), Ordering::Less);
-    assert_eq!(page_local::alpha_natural_cmp("安静", "稻香"), Ordering::Less);
-    assert_eq!(page_local::alpha_natural_cmp("稻香", "晴天"), Ordering::Less);
-    assert_eq!(page_local::alpha_natural_cmp("晴天", "100天"), Ordering::Less);
+    assert_eq!(page_local::alpha_sort_key("安静").cmp(&page_local::alpha_sort_key("稻香")), Ordering::Less);
+    assert_eq!(page_local::alpha_sort_key("稻香").cmp(&page_local::alpha_sort_key("晴天")), Ordering::Less);
+    assert_eq!(page_local::alpha_sort_key("晴天").cmp(&page_local::alpha_sort_key("100天")), Ordering::Less);
     assert_eq!(
         AppSettings::default().local_music_sort_mode,
         LocalMusicSortMode::TitleAsc
@@ -12035,6 +12175,7 @@ fn desktop_lyrics_settings_toggles_unique_and_entry_points_real_d2d_proof() {
     ui.route = PageRoute::Settings;
     ui.settings_nav
         .open_subpage_instant(settings_nav::SettingsSectionId::Lyrics);
+    ui.settings_nav.open_detail(settings_nav::SettingsDetailPage::DesktopLyrics, 0.0);
     ui.scroll_y = 0.0;
     ui.scroll_target_y = 0.0;
 
@@ -12560,7 +12701,7 @@ fn custom_theme_four_slot_presets_contrast_guard_and_scoped_dark_isolation() {
     assert_eq!(legacy_accent.custom_theme_dark.accent_rgb, Some([48, 209, 88]));
     assert_eq!(legacy_accent.custom_theme_light.accent_rgb, Some([48, 209, 88]));
 
-    ui.execute_action(UiAction::ResetCustomTheme);
+    ui.execute_action(UiAction::ApplyDefaultThemePack);
     assert_eq!(ui.settings.custom_theme_dark, CustomThemePalette::default());
     Theme::reset_custom_palettes();
     Theme::set_light_mode(prev_light);
@@ -13036,7 +13177,7 @@ fn round2_surface_style_theme_gradient_and_hires_visual_proofs() {
     }
 
     // Shot 6a: Settings -> Appearance scrolled to Custom Solid/Gradient Background controls
-    ui.execute_action(UiAction::ResetCustomTheme);
+    ui.execute_action(UiAction::ApplyDefaultThemePack);
     ui.settings.set_surface_style(UiSurfaceStyle::LiquidGlass);
     ui.settings.custom_bg_mode = CustomBgMode::SolidColor;
     ui.settings.custom_bg_color = [18, 28, 72];
@@ -13547,6 +13688,12 @@ fn layout_bg_hover_real_d2d_1280x820_proof() {
             assert!((((1280.0 - cls_r.center_x()) - 28.0).abs()) < 1e-3);
         }
 
+        // The footer pill is only filled while hovered, so hover it before sampling its corner.
+        ui.mouse_pos = (100.0, 790.0);
+        for _ in 0..40 {
+            ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+        }
+        ui.mouse_pos = (-9999.0, -9999.0);
         let (wf, hf, pxf) = renderer.readback_backbuffer_bgra().expect("readback footer corner");
         let corner_sample = patch_avg_rgb(&pxf, wf, hf, 10, 808, 13, 811);
         let pill_interior = patch_avg_rgb(&pxf, wf, hf, 160, 786, 176, 796);
@@ -13904,13 +14051,8 @@ fn desktop_lyrics_v2_settings_panel_real_d2d_proof() {
     ui.route = PageRoute::Settings;
     ui.route_trans = 1.0;
     ui.settings_nav
-        .open_subpage_instant(settings_nav::SettingsSectionId::Lyrics);
-    ui.settings_nav.set_disclosure_open(
-        settings_nav::SettingsDisclosureSection::DesktopLyricsStyle,
-        true,
-    );
+        .open_detail(settings_nav::SettingsDetailPage::DesktopLyrics, 0.0);
 
-    // Lyrics sub-page starts cleanly at scroll 0.0 with Desktop Lyrics panel at top.
     ui.scroll_y = 0.0;
     ui.scroll_target_y = 0.0;
     for _ in 0..30 {
@@ -14841,7 +14983,7 @@ fn minimal_pill_active_synced_lyric_lookup_and_fallbacks() {
     // 9. Idle (empty title & artist) -> placeholder even if stale lyrics remain attached
     assert_eq!(
         sidebar::resolve_minimal_pill_subtitle(Some(&synced), 12.4, 0.0, "", ""),
-        ("选择任意歌曲即可开始播放".to_string(), false)
+        ("未在播放".to_string(), false)
     );
 }
 
@@ -15248,9 +15390,9 @@ fn frosted_glass_opacity_serde_clamp_actions_and_slider_hit_region() {
     ui.settings_nav
         .open_subpage_instant(settings_nav::SettingsSectionId::Appearance);
     ui.settings.set_surface_style(UiSurfaceStyle::FrostedGlass);
-    // Scroll inside Appearance sub-page so Surface Style + FrostedGlass opacity slider are in viewport
-    ui.scroll_y = 220.0;
-    ui.scroll_target_y = 220.0;
+    ui.settings_nav.open_detail(settings_nav::SettingsDetailPage::Material, 0.0);
+    ui.scroll_y = 0.0;
+    ui.scroll_target_y = 0.0;
     ui.step_and_render_ex(&mut renderer, 0.016, false);
     assert!(
         ui.hit_regions
@@ -16199,9 +16341,10 @@ fn settings_two_level_home_and_subpages_real_d2d_zero_errors() {
             "Settings Home must expose category card for {sec:?}"
         );
     }
-    // Verify ZERO sub-page settings leak onto Settings Home!
+    // Verify ZERO sub-page settings leak onto Settings Home! The sidebar owns its own theme
+    // button next to the footer, so only the content area is checked.
     assert!(
-        !ui.hit_regions.iter().any(|hr| matches!(
+        !ui.hit_regions.iter().filter(|hr| hr.rect.x >= Theme::SIDEBAR_WIDTH).any(|hr| matches!(
             hr.action,
             UiAction::ToggleSoundCheck
                 | UiAction::ToggleReduceMotion
@@ -16242,7 +16385,7 @@ fn settings_two_level_home_and_subpages_real_d2d_zero_errors() {
     }
 
     // 3. Click every single category card -> verify sub-page opens, has `< 设置`, and Esc/Back returns to Home
-    for sec in SettingsSectionId::HOME_ORDER {
+    for sec in SettingsSectionId::ALL {
         let card_rect = ui
             .hit_regions
             .iter()
@@ -16319,8 +16462,8 @@ fn settings_two_level_home_and_subpages_real_d2d_zero_errors() {
     assert!(
         ui.hit_regions
             .iter()
-            .any(|hr| matches!(hr.action, UiAction::SetAppLanguage(_))),
-        "Appearance sub-page must keep Interface Language reachable"
+            .any(|hr| matches!(hr.action, UiAction::SetUiSurfaceStyle(_))),
+        "Appearance sub-page must keep the surface style reachable"
     );
     assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
     if let Some(ref dir) = proof_dir {
@@ -16344,14 +16487,10 @@ fn settings_two_level_home_and_subpages_real_d2d_zero_errors() {
             .expect("save 04_settings_appearance_subpage_dark_1280x820.png");
     }
 
-    // 6. Sources Sub-Page (Dark Mode) with upgraded 3-step login guidance + FAQ expanded
+    // 6. Sources Sub-Page (Dark Mode) with upgraded 3-step login guidance and its answers
     ui.settings.playback_backend = PlaybackBackend::NetEase;
     ui.netease_account.logged_in = false;
     ui.execute_action(UiAction::SettingsJumpSection(SettingsSectionId::Sources));
-    ui.settings_nav.set_disclosure_open(
-        settings_nav::SettingsDisclosureSection::OnboardingFaq,
-        true,
-    );
     for _ in 0..45 {
         ui.step_and_render_ex(&mut renderer, 0.016, false);
     }
@@ -16639,7 +16778,7 @@ fn manual_playlist_refresh_deduplicates_enforces_cooldown_and_clears_deleted_pla
     assert!(!ui.sidebar_playlists_refreshing);
     assert_eq!(
         ui.banner_text.as_ref().map(|(s, is_err, _)| (s.as_str(), *is_err)),
-        Some(("请先登录当前音乐源账号后再刷新歌单", true))
+        Some(("请先登录当前音源", true))
     );
 
     // 2. Seed logged-in NetEase credentials + 2 cached playlists (also open one as ContainerDetail).
@@ -16713,7 +16852,7 @@ fn manual_playlist_refresh_deduplicates_enforces_cooldown_and_clears_deleted_pla
     assert_eq!(ui.sidebar_refresh_anim.phase, RefreshBtnPhase::Idle);
     assert_eq!(
         ui.banner_text.as_ref().map(|(s, is_err, _)| (s.as_str(), *is_err)),
-        Some(("刷新歌单失败：HTTP 460 Cheating", true))
+        Some(("无法刷新歌单：HTTP 460 Cheating", true))
     );
 
     // 8. When open on a NetEase playlist detail, manual playlist refresh also invalidates & refetches it.
@@ -16857,7 +16996,7 @@ fn clear_source_playlist_cache_and_refresh_wipes_mem_and_disk_for_active_backend
     assert!(ui.sidebar_playlists_refreshing);
     assert_eq!(
         ui.banner_text.as_ref().map(|(s, is_err, _)| (s.as_str(), *is_err)),
-        Some(("已清除歌单缓存，正在重新拉取…", false))
+        Some(("正在刷新歌单…", false))
     );
 
     // Apple Music memory & disk caches remain 100% intact.
@@ -16996,7 +17135,7 @@ fn issue10_netease_refresh_offscreen_d2d_hit_regions_and_proof_pngs() {
         vip_level: 6,
         vip_label: "黑胶 VIP · Lv.6".to_string(),
         is_vip: true,
-        message: "已保存登录：夜航听歌人 · 黑胶 VIP · Lv.6 (UID 1880246)".to_string(),
+        message: "夜航听歌人 · 黑胶 VIP · Lv.6".to_string(),
     };
     ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
 
@@ -17120,6 +17259,7 @@ fn issue10_netease_refresh_offscreen_d2d_hit_regions_and_proof_pngs() {
     // Proof 2: Settings -> Sources -> NetEase Account Card (`刷新歌单` + `清除歌单缓存`) in Dark Mode
     ui.settings.theme_mode = AppThemeMode::Dark;
     Theme::set_light_mode(false);
+    ui.settings.netease_cookie = "MUSIC_U=demo".into();
     ui.execute_action(UiAction::OpenSettingsSubpage(SettingsSectionId::Sources));
     ui.route_trans = 1.0;
     for _ in 0..3 {
@@ -17145,7 +17285,9 @@ fn issue10_netease_refresh_offscreen_d2d_hit_regions_and_proof_pngs() {
     let settings_logout_rect = ui
         .hit_regions
         .iter()
-        .find(|hr| matches!(hr.action, UiAction::ClearNetEaseAuth))
+        .find(|hr| {
+            matches!(&hr.action, UiAction::AskBefore(a) if matches!(**a, UiAction::ClearNetEaseAuth))
+        })
         .expect("Settings NetEase card ClearNetEaseAuth button must exist")
         .rect;
     assert!(
@@ -17763,11 +17905,12 @@ fn frosted_glass_resolution_serde_clamp_actions_and_settings_ui() {
     ui.settings.theme_mode = AppThemeMode::Dark;
     ui.settings_nav
         .open_subpage_instant(settings_nav::SettingsSectionId::Appearance);
+    ui.settings_nav.open_detail(settings_nav::SettingsDetailPage::Material, 0.0);
     ui.settings.set_surface_style(UiSurfaceStyle::FrostedGlass);
     ui.settings.frosted_glass_opacity = 0.62;
     ui.settings.frosted_glass_resolution = 0.75;
-    ui.scroll_y = 220.0;
-    ui.scroll_target_y = 220.0;
+    ui.scroll_y = 0.0;
+    ui.scroll_target_y = 0.0;
     for _ in 0..4 {
         ui.step_and_render_ex(&mut renderer, 0.016, false);
     }
@@ -18965,12 +19108,13 @@ fn round6_frosted_4way_border_switch_and_bili_sidebar_overhaul() {
     assert!(rt.frosted_glass_border_light_in_dark);
     assert!(rt.frosted_glass_border_light_in_light);
 
-    // 2. Settings -> Appearance subpage exposes all 4 border tone segmented hit regions
+    // 2. The material page exposes all 4 border tone segmented hit regions
     ui.route = PageRoute::Settings;
     ui.settings_nav.active_subpage = Some(settings_nav::SettingsSectionId::Appearance);
+    ui.settings_nav.open_detail(settings_nav::SettingsDetailPage::Material, 0.0);
     ui.settings_nav.subpage_trans_spring.snap(1.0);
-    ui.scroll_y = 220.0;
-    ui.scroll_target_y = 220.0;
+    ui.scroll_y = 0.0;
+    ui.scroll_target_y = 0.0;
     ui.step_and_render_ex(&mut renderer, 0.016, false);
     assert!(ui
         .hit_regions
@@ -19388,8 +19532,14 @@ fn detail_sort_and_cascading_floating_submenus_offscreen_proof() {
             descending: false,
         },
     );
-    assert_eq!(t_title[0].name, "Track 2");
-    assert_eq!(t_title[1].name, "Track 10");
+    // Titles are grouped by index letter, with Chinese titles filed under their pinyin initial.
+    assert_eq!(
+        t_title
+            .iter()
+            .map(|t| alpha_index::alpha_bucket_label(alpha_index::alpha_bucket_for_label(&t.name)))
+            .collect::<Vec<_>>(),
+        vec!["Q", "Q", "T", "T", "Y"]
+    );
 
     let mut t_artist = tracks.clone();
     sort_detail_tracks_in_place(
@@ -20395,7 +20545,7 @@ fn dec18_polish_settings_quality_compact_and_liquid_glass_more_proofs() {
         np_menu_w >= 220.0 && np_menu_w <= 256.0,
         "NowPlaying popover width should follow demo compact bounds (got {np_menu_w})"
     );
-    // Open floating cascading "显示与外观选项" submenu matching Artist submenu style
+    // Open floating cascading "显示" submenu matching Artist submenu style
     ui.execute_action(UiAction::ToggleContextDisplaySubmenu);
     for _ in 0..25 {
         ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
@@ -20579,14 +20729,17 @@ fn dec19_settings_overlay_vs_lyrics_detached_and_popover_order_and_d2d_proofs() 
     ui.wake_hwnd = hwnd.0 as usize;
     ui.show_lyrics_overlay = false;
     ui.lyrics_open_spring.snap(0.0);
-    assert!(ui.request_settings_window(Some(settings_nav::SettingsSectionId::Performance)));
+    assert!(ui.request_settings_window(Some(settings_nav::SettingsSectionId::Advanced)));
+    ui.execute_action(UiAction::OpenSettingsDetail(
+        settings_nav::SettingsDetailPage::Cache,
+    ));
     assert!(
         ui.show_settings_overlay,
         "Opening Settings from regular views must open the in-window floating overlay"
     );
     ui.settings_overlay_open_t = 1.0;
 
-    // Populate deterministic per-platform cache snapshot and render Settings Overlay -> Performance
+    // Populate deterministic per-platform cache snapshot and render Settings Overlay -> Cache
     ui.cache_overview = CacheOverviewSnapshot {
         entries: vec![
             PlatformCacheEntry {
@@ -20678,6 +20831,10 @@ fn dec19_settings_overlay_vs_lyrics_detached_and_popover_order_and_d2d_proofs() 
 
     // 2. Playback controls `•••` popover bottom-to-top ordering proof:
     //    Bottom -> Top: Volume -> Desktop Lyrics -> (Exclusive) -> Artist/Album/Library -> Sleep Timer -> Settings
+    //    The volume row only appears while the player bar has no slider of its own.
+    ui.ui_layout
+        .apply_json_str(r#"{"schema_version":1,"player_bar":{"hidden":["volume"]}}"#)
+        .expect("layout without the bar slider");
     Theme::set_light_mode(false);
     ui.settings.theme_mode = AppThemeMode::Dark;
     ui.show_more_popover = true;
@@ -20703,7 +20860,7 @@ fn dec19_settings_overlay_vs_lyrics_detached_and_popover_order_and_d2d_proofs() 
         )
     });
     let y_sleep = find_y(|a| matches!(a, UiAction::SetSleepTimer(15)));
-    let y_settings = find_y(|a| matches!(a, UiAction::Navigate(PageRoute::Settings)));
+    let y_settings = find_y(|a| matches!(a, UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Audio)));
     assert!(
         y_vol > y_dl && y_dl > y_artist && y_artist > y_sleep && y_sleep > y_settings,
         "More popover must order bottom-to-top: Volume({y_vol}) > Lyrics({y_dl}) > Artist({y_artist}) > Sleep({y_sleep}) > Settings({y_settings})"
@@ -21495,22 +21652,24 @@ fn four_items_d2d_visual_proof() {
         }
     }
 
-    // 2. Default Theme Pack chip visible and active inside Appearance settings
+    // 2. A changed theme can be set back on the custom colours page
     Theme::set_light_mode(true);
     ui.settings.theme_mode = AppThemeMode::Light;
     ui.settings.custom_bg_mode = CustomBgMode::Default;
     ui.settings.sync_theme_globals();
+    ui.execute_action(UiAction::ApplyThemePreset(1));
     ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::Appearance));
     ui.settings_overlay_open_t = 1.0;
     ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
     {
         let mut s = ui.settings_overlay_surface.take().unwrap();
+        s.select_detail_for_test(&mut ui, settings_nav::SettingsDetailPage::CustomColors);
         s.draw(&mut ui, &mut r);
         assert!(
             s.hits
                 .iter()
                 .any(|hr| matches!(hr.action, UiAction::ApplyDefaultThemePack)),
-            "Appearance page must expose ApplyDefaultThemePack chip"
+            "custom colours page must expose the way back to the default theme"
         );
         ui.settings_overlay_surface = Some(s);
     }
@@ -21615,8 +21774,8 @@ fn four_items_d2d_visual_proof() {
         let entry_rect = s
             .hits
             .iter()
-            .find(|hr| matches!(hr.action, UiAction::OpenAboutSupportersPage))
-            .expect("About page must expose OpenAboutSupportersPage row")
+            .find(|hr| matches!(hr.action, UiAction::OpenSettingsDetail(settings_nav::SettingsDetailPage::Supporters)))
+            .expect("About page must expose the supporters row")
             .rect;
         if is_light {
             save(&r, "about-main-entry-light.png");
@@ -21625,15 +21784,15 @@ fn four_items_d2d_visual_proof() {
         s.down(&mut ui, entry_rect.center_x(), entry_rect.center_y());
         s.up(&mut ui, entry_rect.center_x(), entry_rect.center_y());
         assert!(
-            ui.settings_nav.about_supporters_open,
+            ui.settings_nav.active_detail == Some(settings_nav::SettingsDetailPage::Supporters),
             "{fname}: clicking row must open Level-2 Supporters subpage"
         );
         s.draw(&mut ui, &mut r);
         assert!(
             s.hits
                 .iter()
-                .any(|hr| matches!(hr.action, UiAction::CloseAboutSupportersPage)),
-            "{fname}: Supporters subpage must expose CloseAboutSupportersPage back button"
+                .any(|hr| matches!(hr.action, UiAction::CloseSettingsDetail)),
+            "{fname}: Supporters subpage must expose the back control"
         );
         assert!(
             s.hits
@@ -21659,7 +21818,7 @@ fn four_items_d2d_visual_proof() {
         // Verify Escape returns cleanly to About root
         assert!(s.escape(&mut ui));
         assert!(
-            !ui.settings_nav.about_supporters_open,
+            ui.settings_nav.active_detail.is_none(),
             "{fname}: Escape must close Level-2 Supporters subpage"
         );
         ui.settings_overlay_surface = Some(s);
@@ -21677,7 +21836,7 @@ fn four_items_d2d_visual_proof() {
     ui.step_and_render_ex(&mut r, 0.25, false);
     save(&r, "hover-borders-solid-dark.png");
 
-    ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::About));
+    ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::General));
     ui.settings_overlay_open_t = 1.0;
     {
         let mut s = ui.settings_overlay_surface.take().unwrap();
@@ -22232,6 +22391,37 @@ fn dispersion_default_zero_migration_and_turkey_storefront_support() {
     );
     ui.execute_action(UiAction::SetStorefront("tr".to_string()));
     assert_eq!(ui.settings.storefront, "tr");
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+mod local_library;
+mod perf_pages;
+
+#[test]
+fn cached_default_text_settings_draw_the_same_text_as_none() {
+    use windows::Win32::Graphics::DirectWrite::IDWriteRenderingParams;
+    let (hwnd, com_init, mut r) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightTextSettings"));
+    let shot = |r: &mut D2DRenderer, cached: bool| {
+        r.begin_draw(Color::rgb(250, 250, 250));
+        if cached {
+            r.set_lyrics_subpixel_text_mode(false);
+        } else {
+            unsafe { r.dc.SetTextRenderingParams(None::<&IDWriteRenderingParams>) };
+        }
+        for (i, size) in [11.0, 13.0, 17.0, 28.0].into_iter().enumerate() {
+            let rect = RectF::new(8.3, 4.0 + i as f32 * 36.0, 220.0, 36.0);
+            let weight = 400 + i as u16 * 100;
+            r.draw_text("Ag 音乐播放 0123", rect, size, weight, Color::rgb(20, 20, 20), TextAlign::Left, true, false);
+        }
+        r.end_window_draw_and_present(12.0, false, 0);
+        r.readback_backbuffer_bgra().expect("readback").2
+    };
+    let none = shot(&mut r, false);
+    let cached = shot(&mut r, true);
+    assert!(none.iter().any(|b| *b < 60), "no text was drawn");
+    assert!(none == cached, "text looks different");
     drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
 }

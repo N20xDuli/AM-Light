@@ -3,7 +3,7 @@ use crate::app_ui::{
     settings_nav::*, SettingsSurface, SettingsWindowCmd, SETTINGS_TITLEBAR_H,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    WM_CAPTURECHANGED, WM_KILLFOCUS,
+    WM_CAPTURECHANGED, WM_KILLFOCUS, WM_XBUTTONUP,
 };
 
 struct Preferences {
@@ -158,7 +158,7 @@ unsafe fn create(main: HWND) -> Result<Preferences, String> {
     Ok(Preferences {
         hwnd,
         renderer,
-        surface: SettingsSurface::default(),
+        surface: SettingsSurface::detached(),
         language: crate::i18n::active_language(),
         light: Theme::is_light(),
     })
@@ -170,6 +170,7 @@ unsafe fn hide(hwnd: HWND) {
     let _ = ShowWindow(hwnd, SW_HIDE);
     access(|win, ui| {
         win.surface.cancel_drag(ui);
+        win.surface.dismiss_prompt();
         SettingsSurface::reset_focus(ui);
         ui.settings_hwnd = 0;
     });
@@ -221,7 +222,7 @@ pub(super) unsafe fn open(main: HWND) {
                 crate::logger::warn("settings", &e);
                 WIN_CTX.with(|cell| {
                     if let Some(ctx) = cell.borrow_mut().as_mut() {
-                        ctx.ui.set_banner(format!("无法打开设置窗口 · {e}"), true);
+                        ctx.ui.set_banner(format!("无法打开设置 · {e}"), true);
                         ctx.dirty = true;
                     }
                 });
@@ -435,10 +436,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     Some(16)
                 } else if ui.banner_text.as_ref().is_some_and(|(_, _, time)| {
                     time.elapsed().as_millis() < ui.banner_duration_ms as u128
-                }) || ui.settings_nav.active_subpage
-                    == Some(SettingsSectionId::Performance)
-                    && ui.perf_policy_expanded
-                {
+                }) {
                     Some(750)
                 } else {
                     None
@@ -479,7 +477,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let was_int = win.surface.last_hover_interactive;
                 let was_link = win.surface.last_hover_link_idx;
                 let was_hit = win.surface.last_hover_hit_idx;
-                let dragging = win.surface.animating;
+                let dragging = win.surface.animating || win.surface.is_dragging();
                 win.surface.motion(ui, x, y);
                 let (now_int, now_link, now_hit) = win.surface.hover_probe(x, y);
                 win.surface.last_hover_interactive = now_int;
@@ -533,6 +531,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 return LRESULT(0);
             }
         }
+        WM_XBUTTONUP if crate::is_xbutton1_wparam(wp.0) => {
+            if access(|win, ui| win.surface.escape(ui)) == Some(false) {
+                hide(hwnd);
+            }
+        }
         WM_MOUSEWHEEL => {
             access(|win, ui| win.surface.wheel(ui, (wp.0 >> 16) as i16 as f32 / 120.));
         }
@@ -548,8 +551,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let pressed = |key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| {
                 GetKeyState(key.0 as i32) < 0
             };
-            let ctrl = pressed(VK_CONTROL);
+            let raw_ctrl = pressed(VK_CONTROL);
+            let (ctrl, _) = pressed_shortcut_modifiers();
             let vk = wp.0 as u16;
+            let mut copied = None;
             let paste = if ctrl && vk == 86 {
                 read_clip_quick()
             } else {
@@ -559,23 +564,35 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 if ui.recording_global_hotkey.is_some() {
                     ui.handle_global_hotkey_record_key(
                         vk,
-                        ctrl,
+                        raw_ctrl,
                         pressed(VK_MENU),
                         pressed(VK_SHIFT),
                         pressed(VK_LWIN) || pressed(VK_RWIN),
                     );
-                } else if vk == VK_ESCAPE.0 {
+                } else if vk == VK_ESCAPE.0
+                    || crate::is_alt_left_back_shortcut(
+                        vk,
+                        pressed(VK_MENU),
+                        raw_ctrl,
+                        pressed(VK_SHIFT),
+                    )
+                {
                     return Some(win.surface.escape(ui));
                 } else if ctrl && vk == 70 {
                     win.surface.focus_search(ui);
                 } else if let Some(txt) = paste {
                     win.surface.paste(ui, &txt);
                 } else {
-                    return None;
+                    let (used, text) = win.surface.key_down(ui, vk, ctrl, pressed(VK_SHIFT));
+                    copied = text;
+                    return used.then_some(true);
                 }
                 Some(true)
             })
             .flatten();
+            if let Some(text) = copied {
+                write_clip_quick(&text);
+            }
             match handled {
                 Some(false) => {
                     hide(hwnd);
@@ -584,6 +601,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 None => return DefWindowProcW(hwnd, msg, wp, lp),
                 _ => {}
             }
+        }
+        WM_IME_STARTCOMPOSITION => {
+            if let Some((cx, cy)) = access(|win, _| win.surface.ime_caret_point()).flatten() {
+                set_ime_position(hwnd, cx * scale, cy * scale);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_CHAR => {
             access(|win, ui| {

@@ -17,20 +17,43 @@ pub(in crate::app_ui) struct LiveTick {
     drawn_progress: (i32, i32),
 }
 
-/// Progress line of the player bar.
+/// Progress line of the player bar with the times on both ends.
 #[derive(Clone, Copy)]
 pub(in crate::app_ui) struct MiniProgress {
     pub bar: RectF,
+    pub labels: Option<(RectF, RectF)>,
     pub track_col: Color,
     pub fill_col: Color,
 }
 
 impl MiniProgress {
     fn area(&self) -> RectF {
-        self.bar.inset(-2.0, -2.0)
+        let mut a = self.bar;
+        if let Some((l, t)) = self.labels {
+            a = RectF::new(l.x, l.y, t.right() - l.x, l.h);
+        }
+        a.inset(-2.0, -2.0)
     }
 
     pub fn draw(&self, r: &mut D2DRenderer, position_sec: f64, duration_sec: f64) {
+        if let Some((left, right)) = self.labels {
+            let elapsed = position_sec.clamp(0.0, duration_sec).floor();
+            let remaining = format!("-{}", format_dur(duration_sec.floor() - elapsed));
+            for (label, rect, align) in [
+                (format_dur(elapsed), left, TextAlign::Left),
+                (remaining, right, TextAlign::Right),
+            ] {
+                r.draw_mono_text_volatile(
+                    &label,
+                    rect,
+                    9.5,
+                    500,
+                    Theme::text_secondary(),
+                    align,
+                    true,
+                );
+            }
+        }
         r.fill_rounded_rect(self.bar, 1.5, self.track_col);
         let frac = (position_sec / duration_sec).clamp(0.0, 1.0) as f32;
         crate::lyrics_view::draw_smooth_progress_fill(r, self.bar, frac, self.fill_col);

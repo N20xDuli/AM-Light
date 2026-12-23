@@ -416,21 +416,19 @@ pub fn alpha_bucket_for_label(raw: &str) -> usize {
     26
 }
 
-/// Groups item indices `0..len` into the 27 canonical A–Z `#` buckets, sorting each bucket
-/// naturally and case-insensitively by label.
+/// Groups item indices `0..len` into the 27 canonical A–Z `#` buckets, each in pinyin-aware,
+/// natural and case-insensitive order.
 pub fn group_indices_by_alpha<'a, F>(len: usize, label_at: F) -> AlphaGroupedIndices
 where
     F: Fn(usize) -> &'a str,
 {
     let mut grouped = AlphaGroupedIndices::default();
-    for i in 0..len {
-        let b = alpha_bucket_for_label(label_at(i)).min(ALPHA_BUCKET_COUNT - 1);
-        grouped.buckets[b].push(i);
-    }
-    for bucket in &mut grouped.buckets {
-        if bucket.len() > 1 {
-            bucket.sort_by(|&a, &b| natural_cmp_ci(label_at(a), label_at(b)).then_with(|| a.cmp(&b)));
-        }
+    let keys: Vec<page_local::AlphaSortKey> =
+        (0..len).map(|i| page_local::alpha_sort_key(label_at(i))).collect();
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+    for i in order {
+        grouped.buckets[keys[i].bucket.min(ALPHA_BUCKET_COUNT - 1)].push(i);
     }
     grouped
 }

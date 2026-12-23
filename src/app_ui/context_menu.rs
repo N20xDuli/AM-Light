@@ -1,5 +1,7 @@
 use super::*;
 
+const DL_LOCKED_HINT: &str = "已锁定（鼠标穿透）";
+
 /// Computes the screen-clamped rectangle and horizontal opening side (`true` = right of parent)
 /// for a cascading floating submenu anchored to `anchor_row` inside `parent_rect`.
 pub fn compute_cascading_submenu_rect(
@@ -163,17 +165,12 @@ impl AppUi {
             return;
         }
         let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
-        let playing_be = self.effective_playing_backend();
-        let queue_hdr = if self.hybrid_queue_active {
-            format!("待播清单（混合队列 · {}）", q.len())
-        } else if playing_be != self.settings.playback_backend {
-            format!("待播清单 ({}) · {}", q.len(), playing_be.short_label())
-        } else {
-            format!("待播清单 ({})", q.len())
-        };
+        let upcoming_at = self.cached_queue_upcoming_at;
+        let can_clear = self.base_queue_editable() && q.len() > upcoming_at;
+        let clear_w = if can_clear { 56.0 } else { 0.0 };
         r.draw_text(
-            &queue_hdr,
-            RectF::new(pop.x + 16.0, pop.y + 12.0, pop.w - 32.0, 22.0),
+            "待播清单",
+            RectF::new(pop.x + 16.0, pop.y + 12.0, pop.w - 32.0 - clear_w, 22.0),
             14.0,
             700,
             Theme::text_primary(),
@@ -181,6 +178,24 @@ impl AppUi {
             true,
             false,
         );
+        if can_clear {
+            let btn = RectF::new(pop.right() - 12.0 - clear_w, pop.y + 9.0, clear_w, 28.0);
+            let hov = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            r.draw_text(
+                "清除",
+                RectF::new(btn.x, btn.y + 5.0, btn.w - 4.0, 18.0),
+                12.6,
+                500,
+                Theme::accent().with_alpha(if hov { 0.72 } else { 1.0 }),
+                TextAlign::Right,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: btn,
+                action: UiAction::ClearUpcomingQueue,
+            });
+        }
 
         if q.is_empty() {
             self.queue_max_scroll_y = 0.0;
@@ -188,7 +203,7 @@ impl AppUi {
             self.queue_scroll_target_y = 0.0;
             self.queue_scroll_vel_y = 0.0;
             r.draw_text(
-                "当前待播列表为空",
+                "待播清单为空",
                 RectF::new(pop.x + 16.0, pop.center_y() - 14.0, pop.w - 32.0, 28.0),
                 13.0,
                 400,
@@ -211,15 +226,50 @@ impl AppUi {
         self.queue_scroll_target_y = self.queue_scroll_target_y.clamp(0.0, self.queue_max_scroll_y);
         self.queue_scroll_y = self.queue_scroll_y.clamp(0.0, self.queue_max_scroll_y);
 
+        // Row being dragged and the row it would drop on; the rows in between make room.
+        let drag = match self.active_drag {
+            Some(ActiveDrag::QueueRow(d)) if d.moved && d.from < q.len() => {
+                let my = self.mouse_pos.1;
+                let step = if my < list_rect.y + 20.0 {
+                    -5.0
+                } else if my > list_rect.bottom() - 20.0 {
+                    5.0
+                } else {
+                    0.0
+                };
+                self.queue_scroll_y =
+                    (self.queue_scroll_y + step).clamp(0.0, self.queue_max_scroll_y);
+                self.queue_scroll_target_y = self.queue_scroll_y;
+                Some((d.from, self.queue_drop_row(my)))
+            }
+            _ => None,
+        };
+
         let right_pad = if self.queue_max_scroll_y > 1.0 { 16.0 } else { 10.0 };
         r.push_clip(list_rect);
-        let q_start = ((self.queue_scroll_y / row_stride).floor() as isize)
+        let q_start = (((self.queue_scroll_y / row_stride).floor() as isize) - 1)
             .clamp(0, q.len() as isize) as usize;
         let q_end = ((((self.queue_scroll_y + list_rect.h) / row_stride).ceil() as isize) + 1)
             .clamp(q_start as isize, q.len() as isize) as usize;
-        for idx in q_start..q_end {
+        // The dragged row comes last, on top of the others.
+        let rows = (q_start..q_end)
+            .filter(|i| drag.is_none_or(|(from, _)| *i != from))
+            .chain(drag.map(|(from, _)| from));
+        for idx in rows {
             let tr = &q[idx];
-            let y = list_rect.y + (idx as f32) * row_stride - self.queue_scroll_y;
+            let lifted = drag.is_some_and(|(from, _)| from == idx);
+            let slot = match drag {
+                Some((from, to)) if from == idx => to,
+                Some((from, to)) if from < idx && idx <= to => idx - 1,
+                Some((from, to)) if to <= idx && idx < from => idx + 1,
+                _ => idx,
+            };
+            let y = if lifted {
+                (self.mouse_pos.1 - 19.0)
+                    .clamp(list_rect.y, (list_rect.bottom() - 38.0).max(list_rect.y))
+            } else {
+                list_rect.y + (slot as f32) * row_stride - self.queue_scroll_y
+            };
             if y + 38.0 < list_rect.y || y > list_rect.bottom() {
                 continue;
             }
@@ -227,18 +277,31 @@ impl AppUi {
             let clip_y0 = row.y.max(list_rect.y);
             let clip_y1 = row.bottom().min(list_rect.bottom());
             let hit_r = RectF::new(row.x, clip_y0, row.w, (clip_y1 - clip_y0).max(0.0));
-            let is_cur = self
-                .smtc
-                .adam_id
-                .as_deref()
-                .is_some_and(|a| a == tr.effective_adam_id_str());
-            if is_cur {
+            // By position: the same song may be in the list more than once.
+            let is_cur = match upcoming_at.checked_sub(1) {
+                Some(cur) => idx == cur,
+                None => self
+                    .smtc
+                    .adam_id
+                    .as_deref()
+                    .is_some_and(|a| a == tr.effective_adam_id_str()),
+            };
+            let hovered = drag.is_none()
+                && hit_r.h > 1.0
+                && hit_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            if lifted {
+                // Opaque: it covers the rows it passes over.
+                let base = Theme::bg_tertiary().with_alpha(1.0);
+                r.fill_rounded_rect(row, 8.0, base.lerp(Theme::text_primary(), 0.14));
+            } else if is_cur {
                 r.fill_rounded_rect(row, 8.0, Theme::row_active());
-            } else if hit_r.h > 1.0 && hit_r.contains(self.mouse_pos.0, self.mouse_pos.1) {
+            } else if hovered {
                 r.fill_rounded_rect(row, 8.0, Theme::row_hover());
             }
+            let removable = hovered && self.queue_row_editable(idx, upcoming_at);
+            let text_w = row.w - 46.0 - if removable { 26.0 } else { 0.0 };
             r.draw_text(
-                &format!("{}.", idx + 1),
+                &format!("{}.", slot + 1),
                 RectF::new(row.x + 6.0, row.y + 3.0, 26.0, 18.0),
                 11.4,
                 if is_cur { 600 } else { 400 },
@@ -253,7 +316,7 @@ impl AppUi {
             );
             r.draw_text(
                 &tr.name,
-                RectF::new(row.x + 38.0, row.y + 3.0, row.w - 46.0, 18.0),
+                RectF::new(row.x + 38.0, row.y + 3.0, text_w, 18.0),
                 13.0,
                 if is_cur { 600 } else { 400 },
                 if is_cur {
@@ -267,7 +330,7 @@ impl AppUi {
             );
             r.draw_text(
                 &tr.artist_name,
-                RectF::new(row.x + 38.0, row.y + 19.0, row.w - 46.0, 15.0),
+                RectF::new(row.x + 38.0, row.y + 19.0, text_w, 15.0),
                 11.2,
                 400,
                 Theme::text_secondary(),
@@ -280,6 +343,27 @@ impl AppUi {
                     rect: hit_r,
                     action: UiAction::JumpQueueIndex(idx),
                 });
+            }
+            if removable {
+                let btn = RectF::new(row.right() - 30.0, row.y + 5.0, 28.0, 28.0);
+                let over = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+                r.draw_icon(
+                    SfIcon::WinClose,
+                    btn.inset(8.5, 8.5),
+                    if over {
+                        Theme::text_primary()
+                    } else {
+                        Theme::text_secondary()
+                    },
+                );
+                let y0 = btn.y.max(list_rect.y);
+                let y1 = btn.bottom().min(list_rect.bottom());
+                if y1 - y0 > 2.0 {
+                    self.hit_regions.push(HitRegion {
+                        rect: RectF::new(btn.x, y0, btn.w, y1 - y0),
+                        action: UiAction::RemoveQueueIndex(idx),
+                    });
+                }
             }
         }
         r.pop_clip();
@@ -351,20 +435,61 @@ impl AppUi {
         }
         let show_am_exclusive = self.is_am_exclusive_ui_eligible();
         let show_local_bitperfect = !show_am_exclusive && self.is_local_bitperfect_ui_eligible();
-        if show_am_exclusive || show_local_bitperfect {
+        // Only titles may widen the popover past its compact 256; longer status text wraps.
+        let text_w = |r: &mut D2DRenderer, zh: &str, size: f32, weight: u16| {
+            r.measure_single_line_text_width(&i18n::translate_ui_text(zh), size, weight).ceil() + 1.0
+        };
+        let exclusive_row = if show_am_exclusive {
+            let (s, c) = self.am_exclusive_status_summary();
+            Some((
+                "WASAPI 独占输出",
+                s,
+                c,
+                self.settings.am_exclusive_enabled,
+                UiAction::ToggleAmExclusiveMode,
+            ))
+        } else if show_local_bitperfect {
+            let (s, c) = self.local_bitperfect_status_summary();
+            Some((
+                "无损直通",
+                s,
+                c,
+                self.settings.local_bitperfect_enabled,
+                UiAction::ToggleLocalBitPerfect,
+            ))
+        } else {
+            None
+        };
+        let mut status_w = 0.0f32;
+        if let Some((title, ..)) = exclusive_row.as_ref() {
             content_w = content_w.max(236.0);
+            status_w = status_w.max(text_w(r, title, 12.8, 600) + 108.0);
         }
-        let exclusive_sec_h = if show_am_exclusive || show_local_bitperfect {
-            52.0
+        let dl_show_unlock =
+            self.settings.desktop_lyrics_enabled && self.settings.desktop_lyrics_locked;
+        let dl_right_reserve = if dl_show_unlock { 132.0 } else { 84.0 };
+        status_w = status_w.max(text_w(r, "桌面悬浮歌词", 12.8, 600) + 24.0 + dl_right_reserve);
+        if dl_show_unlock {
+            let hint_w = text_w(r, DL_LOCKED_HINT, 10.8, 500) + 24.0 + dl_right_reserve;
+            status_w = status_w.max(hint_w.min(256.0));
+        }
+        let pop_w = content_w
+            .clamp(224.0, 254.0)
+            .max(status_w.min(312.0))
+            .min((area.w - 28.0).max(200.0));
+        let exclusive_sub_h = exclusive_row.as_ref().map_or(0.0, |(_, sub, ..)| {
+            r.measure_wrapped_text_height(sub, pop_w - 108.0, 10.8, 500).ceil().max(16.0)
+        });
+        let exclusive_sec_h = if exclusive_row.is_some() {
+            36.0 + exclusive_sub_h
         } else {
             0.0
         };
-        let dl_show_unlock =
-            self.settings.desktop_lyrics_enabled && self.settings.desktop_lyrics_locked;
-        let desktop_lyrics_sec_h = if dl_show_unlock { 52.0 } else { 44.0 };
-        let pop_w = content_w
-            .clamp(224.0, 254.0)
-            .min((area.w - 28.0).max(200.0));
+        let dl_sub_h = r
+            .measure_wrapped_text_height(DL_LOCKED_HINT, pop_w - 24.0 - dl_right_reserve, 10.8, 500)
+            .ceil()
+            .max(16.0);
+        let desktop_lyrics_sec_h = if dl_show_unlock { 36.0 + dl_sub_h } else { 44.0 };
         let sleep_sec_h = 102.0;
         let extra_row_h = 38.0;
         let extra_sec_h = if extra_rows > 0 {
@@ -372,7 +497,9 @@ impl AppUi {
         } else {
             0.0
         };
-        let pop_h = 128.0
+        // The volume row stays here only while the player bar has no room for its own slider.
+        let show_volume_row = !self.bar_volume_visible;
+        let pop_h = if show_volume_row { 128.0 } else { 62.0 }
             + sleep_sec_h
             + extra_sec_h
             + exclusive_sec_h
@@ -448,7 +575,7 @@ impl AppUi {
             Theme::text_primary().with_alpha(0.88),
         );
         r.draw_text(
-            "音频与可视化设置...",
+            "音频设置…",
             RectF::new(set_btn.x + 38.0, set_btn.y, set_btn.w - 50.0, set_btn.h),
             13.2,
             600,
@@ -459,7 +586,7 @@ impl AppUi {
         );
         self.hit_regions.push(HitRegion {
             rect: set_btn,
-            action: UiAction::Navigate(PageRoute::Settings),
+            action: UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Audio),
         });
         iy += 48.0;
 
@@ -504,27 +631,27 @@ impl AppUi {
         let pill_specs: [(&str, u32, bool); 6] = [
             ("关闭", 0, matches!(self.sleep_timer, SleepTimerMode::Off)),
             (
-                "15分",
+                "15 分钟",
                 15,
                 matches!(self.sleep_timer, SleepTimerMode::Minutes { total_minutes: 15, .. }),
             ),
             (
-                "30分",
+                "30 分钟",
                 30,
                 matches!(self.sleep_timer, SleepTimerMode::Minutes { total_minutes: 30, .. }),
             ),
             (
-                "45分",
+                "45 分钟",
                 45,
                 matches!(self.sleep_timer, SleepTimerMode::Minutes { total_minutes: 45, .. }),
             ),
             (
-                "60分",
+                "60 分钟",
                 60,
                 matches!(self.sleep_timer, SleepTimerMode::Minutes { total_minutes: 60, .. }),
             ),
             (
-                "播完停",
+                "播完后",
                 999,
                 matches!(self.sleep_timer, SleepTimerMode::EndOfTrack { .. }),
             ),
@@ -671,33 +798,14 @@ impl AppUi {
         }
 
         // 3: Optional WASAPI Exclusive (AM Native) or Lossless Bit-Perfect Pass-Through (other platforms)
-        if show_am_exclusive || show_local_bitperfect {
+        if let Some((title, ex_sub, ex_sub_col, ex_on, action)) = exclusive_row {
             r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
-            let ex_row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, 44.0);
+            let ex_row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, exclusive_sec_h - 8.0);
             let ex_hov = ex_row.contains(self.mouse_pos.0, self.mouse_pos.1);
             let ex_hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "exclusive"), ex_hov);
             if ex_hov_t > 0.005 {
-                r.fill_rounded_rect(ex_row, ex_row.h * 0.5, lgd_hover_pill(ex_hov_t));
+                r.fill_rounded_rect(ex_row, 22.0, lgd_hover_pill(ex_hov_t));
             }
-            let (title, ex_sub, ex_sub_col, ex_on, action) = if show_am_exclusive {
-                let (s, c) = self.am_exclusive_status_summary();
-                (
-                    "WASAPI 独占输出",
-                    s,
-                    c,
-                    self.settings.am_exclusive_enabled,
-                    UiAction::ToggleAmExclusiveMode,
-                )
-            } else {
-                let (s, c) = self.local_bitperfect_status_summary();
-                (
-                    "无损直通",
-                    s,
-                    c,
-                    self.settings.local_bitperfect_enabled,
-                    UiAction::ToggleLocalBitPerfect,
-                )
-            };
             r.draw_icon(
                 SfIcon::Speaker,
                 RectF::new(ex_row.x + 12.0, ex_row.center_y() - 8.0, 16.0, 16.0),
@@ -715,13 +823,13 @@ impl AppUi {
             );
             r.draw_text(
                 &ex_sub,
-                RectF::new(ex_row.x + 36.0, ex_row.y + 23.0, ex_row.w - 84.0, 16.0),
+                RectF::new(ex_row.x + 36.0, ex_row.y + 23.0, ex_row.w - 84.0, exclusive_sub_h),
                 10.8,
                 if ex_on { 500 } else { 400 },
                 ex_sub_col,
                 TextAlign::Left,
                 true,
-                false,
+                exclusive_sub_h > 16.5,
             );
             let sw = RectF::new(ex_row.right() - 44.0, ex_row.center_y() - 9.5, 34.0, 19.0);
             r.fill_rounded_rect(
@@ -747,7 +855,7 @@ impl AppUi {
             r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
             let dl_on = self.settings.desktop_lyrics_enabled;
             let show_unlock = dl_show_unlock;
-            let dl_row_h = if show_unlock { 44.0 } else { 36.0 };
+            let dl_row_h = desktop_lyrics_sec_h - 8.0;
             let dl_row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, dl_row_h);
             let sw = RectF::new(dl_row.right() - 44.0, dl_row.center_y() - 9.5, 34.0, 19.0);
             let unlock_r = RectF::new(sw.x - 50.0, dl_row.center_y() - 11.0, 44.0, 22.0);
@@ -755,14 +863,14 @@ impl AppUi {
             let dl_hov = dl_row.contains(self.mouse_pos.0, self.mouse_pos.1) && !unlock_hov;
             let dl_hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "desktop_lyrics"), dl_hov);
             if dl_hov_t > 0.005 {
-                r.fill_rounded_rect(dl_row, dl_row.h * 0.5, lgd_hover_pill(dl_hov_t));
+                r.fill_rounded_rect(dl_row, (dl_row.h * 0.5).min(22.0), lgd_hover_pill(dl_hov_t));
             }
             r.draw_icon(
                 SfIcon::LyricsBubble,
                 RectF::new(dl_row.x + 12.0, dl_row.center_y() - 8.0, 16.0, 16.0),
                 Theme::text_secondary(),
             );
-            let right_reserve = if show_unlock { 132.0 } else { 84.0 };
+            let right_reserve = dl_right_reserve;
             if show_unlock {
                 r.draw_text(
                     "桌面悬浮歌词",
@@ -775,14 +883,14 @@ impl AppUi {
                     false,
                 );
                 r.draw_text(
-                    "已锁定（鼠标穿透）",
-                    RectF::new(dl_row.x + 36.0, dl_row.y + 23.0, dl_row.w - right_reserve, 16.0),
+                    DL_LOCKED_HINT,
+                    RectF::new(dl_row.x + 36.0, dl_row.y + 23.0, dl_row.w - right_reserve, dl_sub_h),
                     10.8,
                     500,
                     Color::rgb(255, 159, 10),
                     TextAlign::Left,
                     true,
-                    false,
+                    dl_sub_h > 16.5,
                 );
             } else {
                 r.draw_text(
@@ -836,38 +944,40 @@ impl AppUi {
         }
 
         // 1 (bottom-most): Volume Header & Slider
-        r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
-        let vol = self
-            .smtc
-            .volume
-            .unwrap_or(self.settings.playback_volume)
-            .clamp(0.0, 1.0) as f32;
-        r.draw_icon(
-            SfIcon::Speaker,
-            RectF::new(pop.x + 18.0, iy + 8.0, 15.0, 15.0),
-            Theme::text_secondary(),
-        );
-        r.draw_text(
-            &format!("播放音量  {:.0}%", vol * 100.0),
-            RectF::new(pop.x + 40.0, iy + 5.0, pop.w - 58.0, 20.0),
-            13.2,
-            600,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        let vbar = RectF::new(pop.x + 18.0, iy + 36.0, pop.w - 36.0, 6.0);
-        r.fill_rounded_rect(vbar, 3.0, Theme::ink(0.16));
-        r.fill_rounded_rect(
-            RectF::new(vbar.x, vbar.y, (vbar.w * vol).max(6.0), vbar.h),
-            3.0,
-            Theme::text_primary(),
-        );
-        self.hit_regions.push(HitRegion {
-            rect: RectF::new(vbar.x, iy + 26.0, vbar.w, 26.0),
-            action: UiAction::ScrubPopoverVolume(vbar),
-        });
+        if show_volume_row {
+            r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
+            let vol = self
+                .smtc
+                .volume
+                .unwrap_or(self.settings.playback_volume)
+                .clamp(0.0, 1.0) as f32;
+            r.draw_icon(
+                SfIcon::Speaker,
+                RectF::new(pop.x + 18.0, iy + 8.0, 15.0, 15.0),
+                Theme::text_secondary(),
+            );
+            r.draw_text(
+                &format!("播放音量  {:.0}%", vol * 100.0),
+                RectF::new(pop.x + 40.0, iy + 5.0, pop.w - 58.0, 20.0),
+                13.2,
+                600,
+                Theme::text_primary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            let vbar = RectF::new(pop.x + 18.0, iy + 36.0, pop.w - 36.0, 6.0);
+            r.fill_rounded_rect(vbar, 3.0, Theme::ink(0.16));
+            r.fill_rounded_rect(
+                RectF::new(vbar.x, vbar.y, (vbar.w * vol).max(6.0), vbar.h),
+                3.0,
+                Theme::text_primary(),
+            );
+            self.hit_regions.push(HitRegion {
+                rect: RectF::new(vbar.x, iy + 26.0, vbar.w, 26.0),
+                action: UiAction::ScrubPopoverVolume(vbar),
+            });
+        }
         Self::end_popover_morph_content(r, morph_guard);
         let sub_want = !is_closing
             && self.more_popover_artist_submenu_open
@@ -940,7 +1050,9 @@ impl AppUi {
         let dev_count = self.devices.len();
         let total_list_h = follow_h + div_h + (dev_count.max(1) as f32) * dev_stride;
         let max_pop_h = (win_rect.h - 110.0).clamp(184.0, 420.0);
-        let pop_h = (38.0 + total_list_h + 10.0).clamp(164.0, max_pop_h);
+        // Line under the title that says what a choice here affects.
+        let note_h = 18.0f32;
+        let pop_h = (38.0 + note_h + total_list_h + 10.0).clamp(164.0, max_pop_h);
 
         let anchor = self.output_device_popover_anchor;
         let min_x = win_rect.x + 16.0;
@@ -1022,7 +1134,7 @@ impl AppUi {
         let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
 
         r.draw_text(
-            "选择音频输出设备",
+            "输出设备",
             RectF::new(pop.x + 16.0, pop.y + 11.0, pop.w - 32.0, 20.0),
             13.2,
             700,
@@ -1032,7 +1144,28 @@ impl AppUi {
             false,
         );
 
-        let list_rect = RectF::new(pop.x + 6.0, pop.y + 36.0, pop.w - 12.0, (pop.h - 44.0).max(60.0));
+        let note = if self.effective_playing_backend().uses_native_stream_player() {
+            "仅更改本应用的输出设备"
+        } else {
+            "当前由其他程序播放，更改将应用于整个系统"
+        };
+        r.draw_text(
+            note,
+            RectF::new(pop.x + 16.0, pop.y + 32.0, pop.w - 32.0, 16.0),
+            11.4,
+            400,
+            Theme::text_secondary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+
+        let list_rect = RectF::new(
+            pop.x + 6.0,
+            pop.y + 36.0 + note_h,
+            pop.w - 12.0,
+            (pop.h - 44.0 - note_h).max(60.0),
+        );
         self.output_device_max_scroll_y = (total_list_h - list_rect.h).max(0.0);
         self.output_device_scroll_target_y = self
             .output_device_scroll_target_y
@@ -1095,7 +1228,7 @@ impl AppUi {
             );
             let sub_txt = sys_default_name
                 .as_deref()
-                .unwrap_or("自动跟随 Windows 默认输出");
+                .unwrap_or("使用 Windows 默认设备");
             r.draw_text(
                 sub_txt,
                 RectF::new(follow_row.x + 12.0, follow_row.y + 25.0, follow_row.w - 42.0, 16.0),
@@ -1140,7 +1273,7 @@ impl AppUi {
             let empty_r = RectF::new(pop.x + 16.0, devs_y0 + 10.0, pop.w - 32.0, 28.0);
             if empty_r.bottom() >= list_rect.y && empty_r.y <= list_rect.bottom() {
                 r.draw_text(
-                    "未检测到可用输出设备",
+                    "未检测到输出设备",
                     empty_r,
                     12.6,
                     400,
@@ -1695,6 +1828,22 @@ impl AppUi {
             Divider,
             LyricsOffsetStepper,
         }
+        fn local_playlist_menu_items(id: &str) -> [CtxMenuItem; 2] {
+            [
+                CtxMenuItem::Action {
+                    label: "重命名播放列表…".to_string(),
+                    action: UiAction::LocalPlaylist(LocalPlaylistAction::Rename(id.to_string())),
+                    accent: false,
+                    toggle_state: None,
+                },
+                CtxMenuItem::Action {
+                    label: "删除播放列表…".to_string(),
+                    action: UiAction::LocalPlaylist(LocalPlaylistAction::Delete(id.to_string())),
+                    accent: true,
+                    toggle_state: None,
+                },
+            ]
+        }
 
         let is_non_am_track_id = |id: &str| {
             id.starts_with("ne:")
@@ -1758,11 +1907,11 @@ impl AppUi {
                                     )
                                 }
                                 am_import::AmSyncVerifyStatus::Syncing => (
-                                    "同步验证中...".to_string(),
+                                    "正在同步…".to_string(),
                                     Theme::signal_amber(),
                                 ),
                                 am_import::AmSyncVerifyStatus::LocalIngestedAwaitingCloud => (
-                                    "本地已入库 · 等待 iCloud 云端出现".to_string(),
+                                    "等待上传到 iCloud".to_string(),
                                     if Theme::is_light() {
                                         Color::rgb(0, 113, 164)
                                     } else {
@@ -1770,7 +1919,7 @@ impl AppUi {
                                     },
                                 ),
                                 _ => (
-                                    "待同步 · 混合歌单曲目".to_string(),
+                                    "待同步".to_string(),
                                     if Theme::is_light() {
                                         Color::rgb(199, 24, 52)
                                     } else {
@@ -1793,7 +1942,7 @@ impl AppUi {
                     });
                     if let Some(ref pkey) = pending_key {
                         items.push(CtxMenuItem::Action {
-                            label: "重试同步此曲".to_string(),
+                            label: "重新同步".to_string(),
                             action: UiAction::RetrySyncSinglePendingTrack(pkey.clone()),
                             accent: true,
                             toggle_state: None,
@@ -1801,9 +1950,9 @@ impl AppUi {
                     }
                     items.push(CtxMenuItem::Action {
                         label: if cm.show_playlist_submenu {
-                            "添加到其他歌单 ▾".to_string()
+                            "添加到播放列表 ▾".to_string()
                         } else {
-                            "添加到其他歌单 ›".to_string()
+                            "添加到播放列表 ›".to_string()
                         },
                         action: UiAction::ToggleContextPlaylistSubmenu,
                         accent: false,
@@ -1827,7 +1976,7 @@ impl AppUi {
                         };
                         if let Some(pid) = current_pl_id {
                             items.push(CtxMenuItem::Action {
-                                label: "移出虚拟歌单".to_string(),
+                                label: "从播放列表中移除".to_string(),
                                 action: UiAction::RemovePendingTrackFromPlaylist {
                                     entry_id: pkey.clone(),
                                     playlist_id: pid,
@@ -1837,7 +1986,7 @@ impl AppUi {
                             });
                         }
                         items.push(CtxMenuItem::Action {
-                            label: "移除待上传".to_string(),
+                            label: "移除".to_string(),
                             action: UiAction::DeletePendingSyncEntry(pkey.clone()),
                             accent: true,
                             toggle_state: None,
@@ -1907,7 +2056,7 @@ impl AppUi {
                     }
                     if is_ne_in_am {
                         items.push(CtxMenuItem::Action {
-                            label: "转码并上传至 Apple Music 资料库".to_string(),
+                            label: "上传到 Apple Music".to_string(),
                             action: UiAction::ImportTrackToAmLibrary {
                                 track: tr.clone(),
                                 target_playlist: None,
@@ -1916,24 +2065,37 @@ impl AppUi {
                             toggle_state: None,
                         });
                     }
-                    if !is_local_track {
-                        items.push(CtxMenuItem::Action {
-                            label: if is_ne_in_am {
-                                if cm.show_playlist_submenu {
-                                    "添加到 Apple Music 歌单 ▾".to_string()
-                                } else {
-                                    "添加到 Apple Music 歌单 ›".to_string()
-                                }
-                            } else if cm.show_playlist_submenu {
-                                "添加到歌单 ▾".to_string()
-                            } else {
-                                "添加到歌单 ›".to_string()
-                            },
-                            action: UiAction::ToggleContextPlaylistSubmenu,
-                            accent: false,
-                            toggle_state: None,
-                        });
+                    if let PageRoute::ContainerDetail { ref id, .. } = self.route {
+                        if local_media::is_user_playlist_id(id)
+                            && self.detail_tracks_contain(&tr.id)
+                        {
+                            items.push(CtxMenuItem::Action {
+                                label: "从播放列表中移除".to_string(),
+                                action: UiAction::LocalPlaylist(LocalPlaylistAction::RemoveTrack {
+                                    playlist_id: id.clone(),
+                                    track_id: tr.id.clone(),
+                                }),
+                                accent: true,
+                                toggle_state: None,
+                            });
+                        }
                     }
+                    items.push(CtxMenuItem::Action {
+                        label: if is_ne_in_am {
+                            if cm.show_playlist_submenu {
+                                "添加到播放列表 ▾".to_string()
+                            } else {
+                                "添加到播放列表 ›".to_string()
+                            }
+                        } else if cm.show_playlist_submenu {
+                            "添加到播放列表 ▾".to_string()
+                        } else {
+                            "添加到播放列表 ›".to_string()
+                        },
+                        action: UiAction::ToggleContextPlaylistSubmenu,
+                        accent: false,
+                        toggle_state: None,
+                    });
                     let eff_id = tr.effective_adam_id();
                     if !is_ne_in_am
                         && !eff_id.is_empty()
@@ -1958,7 +2120,7 @@ impl AppUi {
                                 })
                             {
                                 items.push(CtxMenuItem::Action {
-                                    label: "移出虚拟歌单".to_string(),
+                                    label: "从播放列表中移除".to_string(),
                                     action: UiAction::RemovePendingTrackFromPlaylist {
                                         entry_id: pkey.clone(),
                                         playlist_id: id.clone(),
@@ -2076,7 +2238,7 @@ impl AppUi {
                 }
                 if !tracks.is_empty() {
                     items.push(CtxMenuItem::Action {
-                        label: "立即播放全部".to_string(),
+                        label: "播放".to_string(),
                         action: UiAction::PlayDetailTracks {
                             start_index: 0,
                             shuffle: false,
@@ -2108,13 +2270,13 @@ impl AppUi {
                 if !tracks.is_empty() && !is_artist {
                     items.push(CtxMenuItem::Divider);
                     items.push(CtxMenuItem::Action {
-                        label: "跨平台复制歌单...".to_string(),
+                        label: "复制到其他平台…".to_string(),
                         action: UiAction::OpenPlaylistTransferModal,
                         accent: true,
                         toggle_state: None,
                     });
                     items.push(CtxMenuItem::Action {
-                        label: "导出歌单为 JSON".to_string(),
+                        label: "导出播放列表…".to_string(),
                         action: UiAction::ExportCurrentDetailJson,
                         accent: false,
                         toggle_state: None,
@@ -2122,11 +2284,13 @@ impl AppUi {
                 }
                 if is_virtual_pl {
                     items.push(CtxMenuItem::Action {
-                        label: "删除虚拟歌单".to_string(),
+                        label: "删除播放列表".to_string(),
                         action: UiAction::DeleteVirtualPlaylist(id.clone()),
                         accent: true,
                         toggle_state: None,
                     });
+                } else if local_media::is_user_playlist_id(id) {
+                    items.extend(local_playlist_menu_items(id));
                 } else if !kind.starts_with("library-")
                     && !kind.starts_with("local-")
                     && !kind.starts_with("webdav-")
@@ -2174,53 +2338,87 @@ impl AppUi {
             ContextMenuTarget::PlaylistCard { backend, card } => {
                 let is_virtual_pl = card.kind == "am-virtual-playlist"
                     || am_import::is_virtual_playlist_id(&card.id);
+                let is_artist = is_artist_media_kind(&card.kind);
+                let is_playlist = is_exportable_playlist_kind(&card.kind) || is_virtual_pl;
+                let open_label = if is_artist {
+                    "打开艺人"
+                } else if is_playlist {
+                    "打开播放列表"
+                } else if card.kind.contains("album") {
+                    "打开专辑"
+                } else {
+                    "打开"
+                };
+                let route = PageRoute::ContainerDetail {
+                    kind: card.kind.clone(),
+                    id: card.id.clone(),
+                    title_hint: card.title.clone(),
+                };
                 items.push(CtxMenuItem::Action {
-                    label: "打开歌单".to_string(),
-                    action: UiAction::Navigate(PageRoute::ContainerDetail {
-                        kind: card.kind.clone(),
-                        id: card.id.clone(),
-                        title_hint: card.title.clone(),
-                    }),
-                    accent: false,
-                    toggle_state: None,
-                });
-                items.push(CtxMenuItem::Action {
-                    label: "立即播放全部".to_string(),
-                    action: UiAction::PlayContainer {
-                        kind: card.kind.clone(),
-                        id: card.id.clone(),
-                        shuffle: false,
+                    label: open_label.to_string(),
+                    action: if self.minimal_mode {
+                        UiAction::MinimalOpenRoute(route)
+                    } else {
+                        UiAction::Navigate(route)
                     },
                     accent: false,
                     toggle_state: None,
                 });
-                items.push(CtxMenuItem::Action {
-                    label: "随机播放".to_string(),
-                    action: UiAction::PlayContainer {
-                        kind: card.kind.clone(),
-                        id: card.id.clone(),
-                        shuffle: true,
-                    },
-                    accent: false,
-                    toggle_state: None,
-                });
-                items.push(CtxMenuItem::Divider);
-                items.push(CtxMenuItem::Action {
-                    label: "导出歌单为 JSON".to_string(),
-                    action: UiAction::ExportPlaylistCardJson {
-                        backend: *backend,
-                        card: card.clone(),
-                    },
-                    accent: true,
-                    toggle_state: None,
-                });
+                if !is_artist {
+                    items.push(CtxMenuItem::Action {
+                        label: "播放".to_string(),
+                        action: UiAction::PlayContainer {
+                            kind: card.kind.clone(),
+                            id: card.id.clone(),
+                            shuffle: false,
+                        },
+                        accent: false,
+                        toggle_state: None,
+                    });
+                    items.push(CtxMenuItem::Action {
+                        label: "随机播放".to_string(),
+                        action: UiAction::PlayContainer {
+                            kind: card.kind.clone(),
+                            id: card.id.clone(),
+                            shuffle: true,
+                        },
+                        accent: false,
+                        toggle_state: None,
+                    });
+                }
+                if matches!(card.kind.as_str(), "albums" | "playlists") {
+                    items.push(CtxMenuItem::Action {
+                        label: "添加到资料库".to_string(),
+                        action: UiAction::AddContainerToLibrary {
+                            kind: card.kind.clone(),
+                            id: card.id.clone(),
+                        },
+                        accent: false,
+                        toggle_state: None,
+                    });
+                }
+                if is_playlist {
+                    items.push(CtxMenuItem::Divider);
+                    items.push(CtxMenuItem::Action {
+                        label: "导出播放列表…".to_string(),
+                        action: UiAction::ExportPlaylistCardJson {
+                            backend: *backend,
+                            card: card.clone(),
+                        },
+                        accent: true,
+                        toggle_state: None,
+                    });
+                }
                 if is_virtual_pl {
                     items.push(CtxMenuItem::Action {
-                        label: "删除虚拟歌单".to_string(),
+                        label: "删除播放列表".to_string(),
                         action: UiAction::DeleteVirtualPlaylist(card.id.clone()),
                         accent: true,
                         toggle_state: None,
                     });
+                }
+                if local_media::is_user_playlist_id(&card.id) {
+                    items.extend(local_playlist_menu_items(&card.id));
                 }
             }
             ContextMenuTarget::NowPlaying => {
@@ -2323,13 +2521,13 @@ impl AppUi {
                         had_track_rows = true;
                     }
                 }
-                if playlist_track_opt.is_some() && !np_is_local {
+                if playlist_track_opt.is_some() {
                     items.push(CtxMenuItem::IconAction {
                         icon: SfIcon::PlaylistGrid,
                         label: if cm.show_playlist_submenu {
-                            "添加到歌单 ▾".to_string()
+                            "添加到播放列表 ▾".to_string()
                         } else {
-                            "添加到歌单 ›".to_string()
+                            "添加到播放列表 ›".to_string()
                         },
                         action: Some(UiAction::ToggleContextPlaylistSubmenu),
                         accent: false,
@@ -2375,7 +2573,7 @@ impl AppUi {
                 });
                 items.push(CtxMenuItem::IconAction {
                     icon: SfIcon::Folder,
-                    label: "导入本地歌词 (.lrc / .ttml)...".to_string(),
+                    label: "导入歌词…".to_string(),
                     action: Some(UiAction::ImportLocalLyricsFromMenu),
                     accent: false,
                     toggle_state: None,
@@ -2447,7 +2645,7 @@ impl AppUi {
                 }
                 items.push(CtxMenuItem::IconAction {
                     icon: SfIcon::SparklesOutline,
-                    label: "显示与外观选项".to_string(),
+                    label: crate::i18n::ui_label("显示").into_owned(),
                     action: Some(UiAction::ToggleContextDisplaySubmenu),
                     accent: false,
                     toggle_state: None,
@@ -2456,9 +2654,9 @@ impl AppUi {
                 display_submenu_items.push(CascadingSubmenuItem::IconOption {
                     icon: SfIcon::SparklesOutline,
                     label: if self.settings.lyrics_free_blur {
-                        "背景风格：流光".to_string()
+                        "背景：流光".to_string()
                     } else {
-                        "背景风格：柔焦".to_string()
+                        "背景：柔焦".to_string()
                     },
                     action: UiAction::ToggleLyricsBlurMode,
                     selected: false,
@@ -2467,8 +2665,8 @@ impl AppUi {
                 display_submenu_items.push(CascadingSubmenuItem::IconOption {
                     icon: SfIcon::Layers,
                     label: match self.settings.lyrics_aurora_pipeline {
-                        LyricsAuroraPipeline::HighPrecision => "背景管线：新版高精度".to_string(),
-                        LyricsAuroraPipeline::Legacy => "背景管线：经典轻量".to_string(),
+                        LyricsAuroraPipeline::HighPrecision => "背景渲染：标准".to_string(),
+                        LyricsAuroraPipeline::Legacy => "背景渲染：轻量".to_string(),
                     },
                     action: UiAction::ToggleLyricsAuroraPipeline,
                     selected: false,
@@ -2477,21 +2675,21 @@ impl AppUi {
                 display_submenu_items.push(CascadingSubmenuItem::Divider);
                 display_submenu_items.push(CascadingSubmenuItem::IconOption {
                     icon: SfIcon::AlignCenter,
-                    label: "歌词中轴居中".to_string(),
+                    label: "歌词居中".to_string(),
                     action: UiAction::ToggleLyricsCenterAxis,
                     selected: self.settings.lyrics_center_axis,
                     toggle_state: Some(self.settings.lyrics_center_axis),
                 });
                 display_submenu_items.push(CascadingSubmenuItem::IconOption {
                     icon: SfIcon::Translate,
-                    label: "繁体自动隐藏翻译".to_string(),
+                    label: "繁体歌词隐藏翻译".to_string(),
                     action: UiAction::ToggleLyricsAutoHideTradZhTranslation,
                     selected: self.settings.lyrics_auto_hide_trad_zh_translation,
                     toggle_state: Some(self.settings.lyrics_auto_hide_trad_zh_translation),
                 });
                 display_submenu_items.push(CascadingSubmenuItem::IconOption {
                     icon: SfIcon::Monitor,
-                    label: "歌词沉浸模式".to_string(),
+                    label: "沉浸模式".to_string(),
                     action: UiAction::ToggleLyricsImmersiveMode,
                     selected: self.settings.lyrics_immersive_mode,
                     toggle_state: Some(self.settings.lyrics_immersive_mode),
@@ -2548,7 +2746,7 @@ impl AppUi {
             ContextMenuTarget::LyricsTranslate => {
                 items.push(CtxMenuItem::IconAction {
                     icon: SfIcon::Translate,
-                    label: "显示歌词翻译".to_string(),
+                    label: "显示翻译".to_string(),
                     action: Some(UiAction::ToggleLyricsShowTranslation),
                     accent: false,
                     toggle_state: Some(self.lyrics_view.effective_show_translation()),
@@ -2556,7 +2754,7 @@ impl AppUi {
                 });
                 items.push(CtxMenuItem::IconAction {
                     icon: SfIcon::Mic,
-                    label: "显示歌词发音".to_string(),
+                    label: "显示发音".to_string(),
                     action: Some(UiAction::ToggleLyricsShowRomaji),
                     accent: false,
                     toggle_state: Some(self.settings.lyrics_show_romaji),
@@ -2675,7 +2873,26 @@ impl AppUi {
         }
 
         let pls_shown: Vec<MediaCardItem> =
-            if cm.show_playlist_submenu && playlist_track_opt.is_some() {
+            if cm.show_playlist_submenu
+                && playlist_track_opt.as_ref().is_some_and(|t| {
+                    ["local:", "webdav:", "subsonic:"].iter().any(|p| t.id.starts_with(p))
+                })
+            {
+                Self::local_playlist_names()
+                    .into_iter()
+                    .chain([(NEW_LOCAL_PLAYLIST_ID.to_string(), "新建播放列表…".to_string())])
+                    .map(|(id, title)| MediaCardItem {
+                        id,
+                        kind: "local-playlist".to_string(),
+                        title,
+                        subtitle: String::new(),
+                        description: String::new(),
+                        artwork_url: None,
+                        badge: None,
+                        track_input: None,
+                    })
+                    .collect()
+            } else if cm.show_playlist_submenu && playlist_track_opt.is_some() {
                 Self::filter_writable_context_playlists(
                     self.settings.playback_backend,
                     self.sidebar_playlists_with_virtual(),
@@ -2710,7 +2927,11 @@ impl AppUi {
             cm.last_floating_submenu = 3;
         }
 
-        let bottom_sheet = win_rect.w < Theme::COMPACT_WIDTH && !self.minimal_mode && !is_now_playing;
+        let at_pointer = cm.is_at_pointer();
+        let bottom_sheet = win_rect.w < Theme::COMPACT_WIDTH
+            && !self.minimal_mode
+            && !is_now_playing
+            && !at_pointer;
         let base_menu_w = if bottom_sheet {
             win_rect.w - 24.0
         } else if matches!(cm.target, ContextMenuTarget::MinimalNowPlaying) {
@@ -2788,17 +3009,22 @@ impl AppUi {
         cm.max_scroll_y = (raw_menu_h - menu_h).max(0.0);
         cm.scroll_y = cm.scroll_y.clamp(0.0, cm.max_scroll_y);
 
-        let mut mx = cm.anchor.right() - menu_w;
-        if mx < win_rect.x + 12.0 {
-            mx = cm.anchor.x;
+        let (mut mx, other_x) = if at_pointer {
+            (cm.anchor.x, cm.anchor.x - menu_w)
+        } else {
+            (cm.anchor.right() - menu_w, cm.anchor.x)
+        };
+        if mx < win_rect.x + 12.0 || (at_pointer && mx + menu_w > win_rect.right() - 12.0) {
+            mx = other_x;
         }
         mx = mx.clamp(
             win_rect.x + 12.0,
             (win_rect.right() - menu_w - 12.0).max(win_rect.x + 12.0),
         );
-        let mut my = cm.anchor.bottom() + 6.0;
+        let gap_y = if at_pointer { 0.0 } else { 6.0 };
+        let mut my = cm.anchor.bottom() + gap_y;
         if my + menu_h > win_rect.bottom() - 12.0 {
-            let above = cm.anchor.y - menu_h - 6.0;
+            let above = cm.anchor.y - menu_h - gap_y;
             if above >= win_rect.y + 12.0 {
                 my = above;
             } else {
@@ -3195,7 +3421,7 @@ impl AppUi {
                         if let Some(tr) = &playlist_track_opt {
                             if pls_shown.is_empty() {
                                 r.draw_text(
-                                    "暂无可写入歌单（请先登录）",
+                                    "没有可添加的歌单，请先登录",
                                     RectF::new(
                                         menu_r.x + 24.0,
                                         cy,
@@ -3376,7 +3602,7 @@ impl AppUi {
                         if let Some(tr) = &playlist_track_opt {
                             if pls_shown.is_empty() {
                                 r.draw_text(
-                                    "暂无可写入歌单（请先登录）",
+                                    "没有可添加的歌单，请先登录",
                                     RectF::new(
                                         menu_r.x + 20.0,
                                         cy,

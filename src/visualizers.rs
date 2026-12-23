@@ -1,7 +1,7 @@
 #![cfg(target_os = "windows")]
 
 use crate::audio_viz::{AudioOutputDevice, LiveVisualizerSnapshot, StreamAudioSpecs};
-use crate::d2d_renderer::{D2DRenderer, GlassBtnVariant, GpuShaderDrawOutcome, TextAlign};
+use crate::d2d_renderer::{D2DRenderer, GlassBtnVariant, GpuShaderDrawOutcome, SfIcon, TextAlign};
 use crate::plugins::viz_plugin::{
     discover_viz_plugins, VizHotReloadWatcher, VizPluginDescriptor, MAX_VIZ_USER_PARAMS,
 };
@@ -94,8 +94,8 @@ impl VizStyle {
 
     pub fn label(self) -> &'static str {
         match self {
-            VizStyle::AudioInspector => "音质鉴真",
-            VizStyle::SoundfieldLab => "全景声场",
+            VizStyle::AudioInspector => "音质分析",
+            VizStyle::SoundfieldLab => "声场",
             VizStyle::OsuCircle => "律动圆环",
             VizStyle::AudioLink => "AudioLink",
         }
@@ -144,7 +144,53 @@ pub enum VizHitAction {
     ToggleKiaiDetectorMode,
     ToggleKiaiSensitivity,
     ToggleOsuTriAudioLink,
+    ToggleMenu,
+    KeepMenu,
+    CloseMenu,
 }
+
+/// One row of the pop-up menu for scenes and options.
+struct VizMenuRow {
+    label: String,
+    value: Option<&'static str>,
+    checked: bool,
+    starts_group: bool,
+    action: VizHitAction,
+    plugin: Option<String>,
+}
+
+/// Card of an instrument: one raised surface with its title, without an outline.
+fn draw_viz_card(r: &mut D2DRenderer, panel: RectF, title: &str, title_w: f32) {
+    r.fill_rounded_rect(panel, VIZ_CARD_RADIUS, Theme::BG_ELEVATED);
+    r.draw_text(
+        title,
+        RectF::new(panel.x + 14.0, panel.y + 7.0, title_w, 20.0),
+        13.0,
+        600,
+        Theme::TEXT_PRIMARY,
+        TextAlign::Left,
+        true,
+        false,
+    );
+}
+
+impl VizMenuRow {
+    fn new(label: &str, action: VizHitAction) -> Self {
+        Self {
+            label: label.to_string(),
+            value: None,
+            checked: false,
+            starts_group: false,
+            action,
+            plugin: None,
+        }
+    }
+}
+
+/// Side margin of the visualizer page, the same as on the other pages.
+const VIZ_PAGE_PAD: f32 = 32.0;
+const VIZ_BAR_H: f32 = 36.0;
+const VIZ_CARD_RADIUS: f32 = 14.0;
 
 #[derive(Clone, Debug)]
 pub struct VizHitZone {
@@ -1135,7 +1181,7 @@ impl PanWaterfallSurface {
     }
 }
 
-/// Dedicated state for `VizStyle::SoundfieldLab` (`全景声场`) multi-instrument studio.
+/// Dedicated state for `VizStyle::SoundfieldLab` (`声场`) multi-instrument studio.
 struct SoundfieldLabState {
     lissajous: LissajousPhosphorSurface,
     pan_wf: PanWaterfallSurface,
@@ -1437,6 +1483,11 @@ pub struct VisualizerState {
     osu_bpm_beat_pulse: f32,
     /// Toggle AudioLink derivative reactivity on OsuCircle full-stage rising hollow triangles.
     pub osu_tri_audiolink: bool,
+    menu_open: bool,
+    /// Position of the selected segment, `None` until the first frame.
+    switcher_pos: Option<f32>,
+    /// The tier buttons change the Apple Music stream, so other sources do not show them.
+    pub apple_music_source: bool,
     osu_last_accent: Color,
     osu_stage_bursts: Vec<OsuStageBurstParticle>,
     osu_stage_burst_cursor: usize,
@@ -1744,6 +1795,9 @@ impl Default for VisualizerState {
             osu_kiai_blend: 0.0,
             osu_bpm_beat_pulse: 0.0,
             osu_tri_audiolink: true,
+            menu_open: false,
+            switcher_pos: None,
+            apple_music_source: true,
             osu_last_accent: Color::rgb(255, 102, 171),
             osu_stage_bursts: vec![OsuStageBurstParticle::INACTIVE; OSU_STAGE_BURST_POOL],
             osu_stage_burst_cursor: 0,
@@ -1839,7 +1893,7 @@ impl Default for VisualizerState {
 pub const INSPECTOR_HEADER_FONT_SIZE: f32 = 11.0;
 
 pub fn inspector_detected_header_avail_w(det_card_w: f32) -> f32 {
-    (det_card_w - 146.0 - 14.0 - 6.0).max(56.0)
+    (det_card_w - 154.0 - 14.0 - 6.0).max(56.0)
 }
 
 pub fn format_inspector_detected_header(
@@ -1848,7 +1902,7 @@ pub fn format_inspector_detected_header(
     avail_width_dip: f32,
 ) -> String {
     if !active_signal {
-        return "静音待命".to_string();
+        return "未在播放".to_string();
     }
     if avail_width_dip >= 120.0 {
         format!("实测 · 置信度 {confidence_pct}%")
@@ -1858,9 +1912,9 @@ pub fn format_inspector_detected_header(
 }
 
 /// Formats the restrained 3-line Apple-style copy for the "应有音质" card:
-/// Line 1: `Playing` / `Paused` / `Idle`
+/// Line 1: `正在播放` / `已暂停` / `未在播放`
 /// Line 2: `高解析度无损` / `无损` / `杜比全景声` / `高质量 AAC`
-/// Line 3: `24-bit / 192 kHz · ALAC  @5440 kbps`
+/// Line 3: `24-bit / 192 kHz · ALAC · 5440 kbps`
 pub fn format_expected_quality_lines(
     playback_status: &str,
     expected_specs: Option<&StreamAudioSpecs>,
@@ -1869,51 +1923,66 @@ pub fn format_expected_quality_lines(
     snap: &LiveVisualizerSnapshot,
 ) -> (String, String, String) {
     let status_line = match playback_status {
-        "Playing" => "Playing",
-        "Paused" => "Paused",
-        _ => {
-            if snap.active_signal {
-                "Playing"
-            } else {
-                "Idle"
-            }
-        }
+        "Playing" => "正在播放",
+        "Paused" => "已暂停",
+        _ if snap.active_signal => "正在播放",
+        _ => "未在播放"
     }
     .to_string();
 
     if let Some(sp) = expected_specs {
-        let is_alac = sp.codec.eq_ignore_ascii_case("ALAC");
-        let is_atmos = sp.codec.contains("EC-3")
-            || sp.codec.contains("AC-4")
-            || sp.tier_label.contains("全景声");
-        let is_hires_eff = is_alac
+        let codec = sp.codec.to_ascii_uppercase();
+        // Only the Apple Music catalogue announces a higher rate than the one that plays.
+        let is_alac = codec == "ALAC" && sp.codec_label.contains("Apple");
+        let lossless_name = match codec.as_str() {
+            "ALAC" => Some("ALAC"),
+            "FLAC" => Some("FLAC"),
+            "PCM" => Some("PCM"),
+            _ => None,
+        };
+        let is_dolby_audio = sp.codec_label.contains("杜比音频");
+        let is_atmos = !is_dolby_audio
+            && (codec.contains("EC-3")
+                || codec.contains("AC-4")
+                || sp.tier_label.contains("全景声"));
+        let is_hires_eff = lossless_name.is_some()
             && (sp.sample_rate_hz > 48_000
-                || (sp.hires_catalog_trait
+                || (is_alac
+                    && sp.hires_catalog_trait
                     && prefs.lossless_enabled
                     && prefs.streaming_audio_quality >= 20));
 
-        let tier_line = if is_atmos {
+        let codec_short = if is_atmos {
+            "Atmos"
+        } else if is_dolby_audio {
+            "Dolby Digital Plus"
+        } else if let Some(name) = lossless_name {
+            name
+        } else if codec.contains("40.5") {
+            "HE-AAC"
+        } else if codec == "AAC" || codec.starts_with("MP4A") {
+            "AAC"
+        } else {
+            sp.codec_label.as_str()
+        };
+        let tier_line = if sp.tier_label.starts_with("试听片段") {
+            "试听片段"
+        } else if is_atmos {
             "杜比全景声"
+        } else if is_dolby_audio {
+            "杜比音频"
         } else if is_hires_eff {
             "高解析度无损"
-        } else if is_alac {
+        } else if lossless_name.is_some() {
             "无损"
-        } else if sp.codec.contains("40.5") {
+        } else if codec.contains("40.5") {
             "高效 AAC"
-        } else {
+        } else if codec.starts_with("MP4A") {
             "高质量 AAC"
+        } else {
+            codec_short
         }
         .to_string();
-
-        let codec_short = if is_alac {
-            "ALAC"
-        } else if is_atmos {
-            "Atmos"
-        } else if sp.codec.contains("40.5") {
-            "HE-AAC"
-        } else {
-            "AAC"
-        };
 
         let eff_sr_hz = if sp.hires_catalog_trait
             && sp.sample_rate_hz <= 48_000
@@ -1955,7 +2024,7 @@ pub fn format_expected_quality_lines(
         };
 
         let spec_line = if eff_kbps > 0 {
-            format!("{bd_prefix}{sr_str} · {codec_short}  @{eff_kbps} kbps")
+            format!("{bd_prefix}{sr_str} · {codec_short} · {eff_kbps} kbps")
         } else {
             format!("{bd_prefix}{sr_str} · {codec_short}")
         };
@@ -1965,7 +2034,7 @@ pub fn format_expected_quality_lines(
         let (tier_line, fallback_spec) = if prefs.dolby_atmos_setting == 20 {
             ("杜比全景声", "48 kHz · Atmos")
         } else if !prefs.lossless_enabled {
-            ("高质量 AAC", "44.1 kHz · AAC  @256 kbps")
+            ("高质量 AAC", "44.1 kHz · AAC · 256 kbps")
         } else if prefs.streaming_audio_quality >= 20 {
             ("高解析度无损", "24-bit / 192 kHz · ALAC")
         } else {
@@ -1973,7 +2042,13 @@ pub fn format_expected_quality_lines(
         };
         let spec_line = expected_badge
             .filter(|b| !b.trim().is_empty())
-            .map(|b| format!("{b} · {fallback_spec}"))
+            .map(|b| {
+                if b.contains("kHz") {
+                    b.to_string()
+                } else {
+                    format!("{b} · {fallback_spec}")
+                }
+            })
             .unwrap_or_else(|| fallback_spec.to_string());
         (status_line, tier_line.to_string(), spec_line)
     }
@@ -1984,7 +2059,14 @@ impl VisualizerState {
     /// standalone `AM-Light-Viz` so preset cycling and reset clearing stay 100% consistent.
     pub fn apply_local_action(&mut self, action: &VizHitAction) -> bool {
         match *action {
+            VizHitAction::ToggleMenu => {
+                self.menu_open = !self.menu_open;
+                true
+            }
+            VizHitAction::KeepMenu => true,
+            VizHitAction::CloseMenu => self.close_menu(),
             VizHitAction::SelectStyle(st) => {
+                self.menu_open = false;
                 if self.style != st {
                     self.style = st;
                     self.shader_loading_key = None;
@@ -2008,6 +2090,7 @@ impl VisualizerState {
                 true
             }
             VizHitAction::CycleAudioLinkDemo => {
+                self.menu_open = false;
                 if self.try_handle_custom_viz_action_click() {
                     return true;
                 }
@@ -2017,6 +2100,7 @@ impl VisualizerState {
                 true
             }
             VizHitAction::SelectAudioLinkDemo(demo) => {
+                self.menu_open = false;
                 if self.try_handle_custom_viz_action_click() {
                     return true;
                 }
@@ -2067,6 +2151,25 @@ impl VisualizerState {
             }
             _ => false,
         }
+    }
+
+    pub fn is_menu_open(&self) -> bool {
+        self.menu_open
+    }
+
+    /// Closes the pop-up menu and tells whether it was open.
+    pub fn close_menu(&mut self) -> bool {
+        std::mem::take(&mut self.menu_open)
+    }
+
+    /// The selected segment is still sliding to its place.
+    pub fn has_switcher_motion(&self) -> bool {
+        self.switcher_pos
+            .is_some_and(|p| (p - self.style_index()).abs() > 0.002)
+    }
+
+    fn style_index(&self) -> f32 {
+        VizStyle::ALL.iter().position(|s| *s == self.style).unwrap_or(0) as f32
     }
 
     pub fn wmp_alchemy_preset(&self) -> WmpAlchemyPreset {
@@ -4092,10 +4195,6 @@ impl VisualizerState {
         prefs: &AudioPrefs,
         devices: &[AudioOutputDevice],
         artwork_key: Option<&str>,
-        measured_fps: f32,
-        is_animating: bool,
-        fps_cap_label: &str,
-        show_spatial_pill: bool,
         hovered_pt: (f32, f32),
         mouse_down: bool,
         reduce_transparency: bool,
@@ -4106,7 +4205,7 @@ impl VisualizerState {
         crate::audio_viz::set_active_viz_style_soundfield(self.style == VizStyle::SoundfieldLab);
         crate::audio_viz::set_active_viz_style_osu_circle(self.style == VizStyle::OsuCircle);
 
-        let pad = 22.0;
+        let pad = VIZ_PAGE_PAD;
         let immersive = !self.style.is_instrument();
 
         if immersive {
@@ -4140,19 +4239,14 @@ impl VisualizerState {
                 } else {
                     false
                 };
-                let top_y = area.y + 52.0;
-                let extra_shift = self.draw_style_switcher_bar(
+                let bar = self.draw_style_switcher_bar(
                     r,
                     area,
-                    top_y,
-                    pad,
-                    0.0,
                     0.0,
                     hovered_pt,
                     mouse_down,
                     reduce_transparency,
                 );
-                let hud_sub_y = top_y + 42.0 + extra_shift;
                 let bottom_safe_y = area.bottom() - 96.0;
 
                 match self.style {
@@ -4161,7 +4255,7 @@ impl VisualizerState {
                             r,
                             area,
                             snap,
-                            hud_sub_y,
+                            bar,
                             bottom_safe_y,
                             hovered_pt,
                             mouse_down,
@@ -4174,7 +4268,7 @@ impl VisualizerState {
                             area,
                             snap,
                             track,
-                            hud_sub_y,
+                            bar,
                             bottom_safe_y,
                             hovered_pt,
                             mouse_down,
@@ -4186,6 +4280,7 @@ impl VisualizerState {
 
                 // Gate HUD hit regions when faded out / nearly invisible so hidden pills cannot be clicked.
                 if hud_alpha <= 0.20 {
+                    self.menu_open = false;
                     self.hit_zones.truncate(hud_hit_start);
                     self.custom_viz_controls.clear();
                 }
@@ -4213,52 +4308,31 @@ impl VisualizerState {
         }
 
         // Instrument dashboard layout (AudioInspector, SoundfieldLab)
-        let top_y = area.y + 56.0;
-
-        // Left title "可视化"
-        r.draw_text(
-            "可视化",
-            RectF::new(area.x + pad, top_y, 92.0, 34.0),
-            24.0,
-            700,
-            Theme::TEXT_PRIMARY,
-            TextAlign::Left,
-            true,
-            false,
-        );
-
-        // Right FPS telemetry badge
-        let fps_txt = if !is_animating {
-            format!("静默待机 · {}", fps_cap_label)
-        } else if measured_fps > 1.0 {
-            format!("{:.0} Hz · {}", measured_fps, fps_cap_label)
-        } else {
-            format!("60+ Hz · {}", fps_cap_label)
-        };
-        let fps_w = if area.w >= 1200.0 { 154.0 } else { 118.0 };
-        r.draw_mono_text(
-            &fps_txt,
-            RectF::new(area.right() - pad - fps_w, top_y, fps_w, 34.0),
-            11.2,
-            500,
-            Theme::TEXT_MUTED,
-            TextAlign::Right,
-            true,
-        );
-
-        let extra_body_shift = self.draw_style_switcher_bar(
+        let mut title_w = 0.0;
+        if area.w >= Theme::COMPACT_WIDTH {
+            let title = crate::i18n::translate_ui_text("可视化");
+            title_w = r.measure_single_line_text_width(title.as_ref(), 24.0, 700).ceil() + 20.0;
+            r.draw_text(
+                "可视化",
+                RectF::new(area.x + pad, area.y + 57.0, title_w, 34.0),
+                24.0,
+                700,
+                Theme::TEXT_PRIMARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
+        let bar = self.draw_style_switcher_bar(
             r,
             area,
-            top_y,
-            pad,
-            96.0,
-            fps_w,
+            title_w,
             hovered_pt,
             mouse_down,
             reduce_transparency,
         );
 
-        let body_y = top_y + 44.0 + extra_body_shift;
+        let body_y = bar.bottom() + 14.0;
         let body = RectF::new(
             area.x + pad,
             body_y,
@@ -4277,7 +4351,6 @@ impl VisualizerState {
                     expected_badge,
                     prefs,
                     devices,
-                    show_spatial_pill,
                     hovered_pt,
                     mouse_down,
                     reduce_transparency,
@@ -4297,101 +4370,233 @@ impl VisualizerState {
         }
     }
 
-    /// Clean single-row 4-style Liquid Glass Switcher Bar (zero clipping across desktop & narrow viewports).
-    #[allow(clippy::too_many_arguments)]
+    /// Segmented control for the four styles. The selected segment is neutral and slides.
     fn draw_style_switcher_bar(
         &mut self,
         r: &mut D2DRenderer,
         area: RectF,
-        top_y: f32,
-        pad: f32,
         left_reserve: f32,
-        right_reserve: f32,
         hovered_pt: (f32, f32),
         mouse_down: bool,
         reduce_transparency: bool,
-    ) -> f32 {
-        let max_avail =
-            (area.w - pad * 2.0 - left_reserve - right_reserve - 16.0).max(260.0);
-        let seg_w = (area.w - 180.0).clamp(320.0, 440.0).min(max_avail);
+    ) -> RectF {
+        let pad = VIZ_PAGE_PAD;
+        let max_avail = (area.w - pad * 2.0 - left_reserve).max(260.0);
+        let seg_w = (area.w - 220.0).clamp(320.0, 460.0).min(max_avail);
         let min_x = area.x + pad + left_reserve;
-        let max_x = (area.right() - pad - right_reserve - 8.0 - seg_w).max(min_x);
+        let max_x = (area.right() - pad - seg_w).max(min_x);
         let seg_x = (area.center_x() - seg_w * 0.5).clamp(min_x, max_x);
-        let seg_rect = RectF::new(seg_x, top_y, seg_w, 34.0);
+        let bar = RectF::new(seg_x, area.y + 56.0, seg_w, VIZ_BAR_H);
         r.draw_liquid_glass_button(
-            seg_rect,
-            17.0,
+            bar,
+            bar.h * 0.5,
             GlassBtnVariant::Subtle,
             false,
             false,
             hovered_pt,
             reduce_transparency,
         );
-        let pill_w = (seg_w - 8.0) / (VizStyle::ALL.len() as f32);
-        let font_sz = if pill_w < 78.0 { 10.6 } else { 11.4 };
+
+        let target = self.style_index();
+        let prev = self.switcher_pos.unwrap_or(target);
+        let next = prev + (target - prev) * (1.0 - (-self.last_dt_sec * 18.0).exp());
+        let pos = if self.last_reduce_motion || (target - next).abs() <= 0.002 {
+            target
+        } else {
+            next
+        };
+        self.switcher_pos = Some(pos);
+
+        let cell_w = (bar.w - 6.0) / (VizStyle::ALL.len() as f32);
+        let cell = |i: f32| RectF::new(bar.x + 3.0 + i * cell_w, bar.y + 3.0, cell_w, bar.h - 6.0);
+        let thumb = cell(pos);
+        r.fill_rounded_rect(thumb, thumb.h * 0.5, Color::rgba(255, 255, 255, 0.20));
+
+        let widest = VizStyle::ALL.iter().fold(0.0f32, |w, st| {
+            let text = crate::i18n::translate_ui_text(st.label());
+            w.max(r.measure_single_line_text_width(text.as_ref(), 13.0, 600))
+        });
+        let font_size = if widest + 12.0 <= cell_w { 13.0 } else { 11.0 };
         for (idx, &st) in VizStyle::ALL.iter().enumerate() {
-            let ir = RectF::new(
-                seg_rect.x + 4.0 + (idx as f32) * pill_w,
-                seg_rect.y + 3.0,
-                pill_w,
-                28.0,
+            let ir = cell(idx as f32);
+            let selected = self.style == st;
+            let hovered = ir.contains(hovered_pt.0, hovered_pt.1);
+            if hovered && !selected {
+                let alpha = if mouse_down { 0.12 } else { 0.07 };
+                r.fill_rounded_rect(ir, ir.h * 0.5, Color::rgba(255, 255, 255, alpha));
+            }
+            r.draw_text(
+                st.label(),
+                ir,
+                font_size,
+                if selected { 600 } else { 500 },
+                if selected || hovered { Theme::TEXT_PRIMARY } else { Color::rgba(235, 235, 245, 0.68) },
+                TextAlign::Center,
+                true,
+                false,
             );
-            self.draw_style_pill(r, ir, st, font_sz, hovered_pt, mouse_down, reduce_transparency);
+            self.hit_zones
+                .push(VizHitZone::control(ir, VizHitAction::SelectStyle(st)));
         }
-        0.0
+        bar
     }
 
+    /// Button that opens the pop-up menu: next to the segmented control, or below it when narrow.
     #[allow(clippy::too_many_arguments)]
-    fn draw_style_pill(
+    fn draw_viz_menu_button(
         &mut self,
         r: &mut D2DRenderer,
-        ir: RectF,
-        st: VizStyle,
-        font_size: f32,
+        area: RectF,
+        bar: RectF,
+        label: &str,
         hovered_pt: (f32, f32),
         mouse_down: bool,
         reduce_transparency: bool,
-    ) {
-        let is_sel = self.style == st;
-        let is_hov = ir.contains(hovered_pt.0, hovered_pt.1);
-        let rad = ir.h * 0.5;
-        if is_sel {
-            r.draw_liquid_glass_button(
-                ir,
-                rad,
-                GlassBtnVariant::Tinted(Theme::accent()),
-                is_hov,
-                mouse_down,
-                hovered_pt,
-                reduce_transparency,
-            );
-        } else if is_hov {
-            r.draw_liquid_glass_button(
-                ir,
-                rad,
-                GlassBtnVariant::Regular,
-                true,
-                mouse_down,
-                hovered_pt,
-                reduce_transparency,
-            );
-        }
+    ) -> RectF {
+        let text = crate::i18n::translate_ui_text(label);
+        let text_w = r.measure_single_line_text_width(text.as_ref(), 13.0, 500).ceil() + 2.0;
+        let w = (text_w + 48.0).clamp(84.0, 220.0);
+        let x = area.right() - VIZ_PAGE_PAD - w;
+        let y = if x >= bar.right() + 12.0 { bar.y } else { bar.bottom() + 8.0 };
+        let btn = RectF::new(x, y, w, VIZ_BAR_H);
+        let hovered = btn.contains(hovered_pt.0, hovered_pt.1);
+        r.draw_liquid_glass_button(
+            btn,
+            btn.h * 0.5,
+            GlassBtnVariant::Regular,
+            hovered || self.menu_open,
+            mouse_down,
+            hovered_pt,
+            reduce_transparency,
+        );
         r.draw_text(
-            st.label(),
-            ir,
-            font_size,
-            if is_sel { 600 } else { 400 },
-            if is_sel || is_hov {
-                Theme::TEXT_PRIMARY
-            } else {
-                Theme::TEXT_SECONDARY
-            },
-            TextAlign::Center,
+            label,
+            RectF::new(btn.x + 16.0, btn.y, btn.w - 48.0, btn.h),
+            13.0,
+            500,
+            Theme::TEXT_PRIMARY,
+            TextAlign::Left,
             true,
             false,
         );
+        r.draw_icon(
+            SfIcon::ChevronDown,
+            RectF::new(btn.right() - 26.0, btn.center_y() - 5.0, 10.0, 10.0),
+            Color::rgba(235, 235, 245, 0.68),
+        );
         self.hit_zones
-            .push(VizHitZone::control(ir, VizHitAction::SelectStyle(st)));
+            .push(VizHitZone::control(btn, VizHitAction::ToggleMenu));
+        btn
+    }
+
+    /// Pop-up menu below `anchor`. A click outside of it closes it.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_viz_menu(
+        &mut self,
+        r: &mut D2DRenderer,
+        area: RectF,
+        anchor: RectF,
+        rows: Vec<VizMenuRow>,
+        bottom_safe_y: f32,
+        hovered_pt: (f32, f32),
+        reduce_transparency: bool,
+    ) {
+        const ROW_H: f32 = 30.0;
+        const PAD: f32 = 6.0;
+        const GROUP_GAP: f32 = 9.0;
+        if rows.is_empty() {
+            return;
+        }
+        let canvas = self.immersive_full_rect.unwrap_or(area);
+        self.hit_zones
+            .push(VizHitZone::stage_backdrop(canvas, VizHitAction::CloseMenu));
+        self.custom_viz_controls.clear();
+
+        let mut text_w = 0.0f32;
+        for row in &rows {
+            let label = crate::i18n::translate_ui_text(&row.label);
+            let mut w = r.measure_single_line_text_width(label.as_ref(), 13.0, 500).ceil();
+            if let Some(value) = row.value {
+                let value = crate::i18n::translate_ui_text(value);
+                w += 20.0 + r.measure_single_line_text_width(value.as_ref(), 13.0, 400).ceil();
+            }
+            text_w = text_w.max(w);
+        }
+        let top = anchor.bottom() + 6.0;
+        let avail_h = (bottom_safe_y - top - PAD * 2.0).max(ROW_H * 4.0);
+        let gaps = rows.iter().skip(1).filter(|row| row.starts_group).count() as f32;
+        let one_column = rows.len() as f32 * ROW_H + gaps * GROUP_GAP <= avail_h;
+        let fits = if one_column { rows.len() } else { (avail_h / ROW_H).floor() as usize };
+        let columns = rows.len().div_ceil(fits.max(1));
+        let per_col = rows.len().div_ceil(columns);
+        let cols = columns as f32;
+        let max_col_w = (area.w - 16.0 - PAD * 2.0) / cols;
+        let col_w = (text_w + 46.0).clamp(168.0, 300.0).min(max_col_w);
+        let body_h = if one_column {
+            rows.len() as f32 * ROW_H + gaps * GROUP_GAP
+        } else {
+            per_col as f32 * ROW_H
+        };
+        let menu_w = col_w * cols + PAD * 2.0;
+        let menu_x = (anchor.right() - menu_w).max(area.x + 8.0);
+        let menu = RectF::new(menu_x, top, menu_w, body_h + PAD * 2.0);
+        r.draw_liquid_glass_more_popover(menu, 16.0, 1.0, 1.0, 1.0, reduce_transparency);
+        // Keeps clicks between the rows from closing the menu.
+        self.hit_zones
+            .push(VizHitZone::control(menu, VizHitAction::KeepMenu));
+
+        let mut y = menu.y + PAD;
+        for (idx, row) in rows.into_iter().enumerate() {
+            let col = (idx / per_col) as f32;
+            if !one_column {
+                y = menu.y + PAD + (idx % per_col) as f32 * ROW_H;
+            } else if row.starts_group && idx > 0 {
+                let ly = y + GROUP_GAP * 0.5;
+                let line = Color::rgba(255, 255, 255, 0.12);
+                r.draw_line(menu.x + 14.0, ly, menu.right() - 14.0, ly, line, 1.0);
+                y += GROUP_GAP;
+            }
+            let ir = RectF::new(menu.x + PAD + col * col_w, y, col_w, ROW_H);
+            y += ROW_H;
+            if ir.contains(hovered_pt.0, hovered_pt.1) {
+                r.fill_rounded_rect(ir, 10.0, Color::rgba(255, 255, 255, 0.14));
+            }
+            if row.checked {
+                r.draw_icon(
+                    SfIcon::Check,
+                    RectF::new(ir.x + 10.0, ir.center_y() - 6.0, 12.0, 12.0),
+                    Theme::TEXT_PRIMARY,
+                );
+            }
+            let text_r = RectF::new(ir.x + 30.0, ir.y, ir.w - 42.0, ir.h);
+            r.draw_text(
+                &row.label,
+                text_r,
+                13.0,
+                500,
+                Theme::TEXT_PRIMARY,
+                TextAlign::Left,
+                true,
+                false,
+            );
+            if let Some(value) = row.value {
+                r.draw_text(
+                    value,
+                    text_r,
+                    13.0,
+                    400,
+                    Color::rgba(235, 235, 245, 0.62),
+                    TextAlign::Right,
+                    true,
+                    false,
+                );
+            }
+            if let Some(id) = row.plugin {
+                self.custom_viz_controls
+                    .push((ir, CustomVizControl::SelectPlugin(id)));
+            }
+            self.hit_zones.push(VizHitZone::control(ir, row.action));
+        }
     }
 
     // ========================================================================
@@ -4408,7 +4613,6 @@ impl VisualizerState {
         expected_badge: Option<&str>,
         prefs: &AudioPrefs,
         devices: &[AudioOutputDevice],
-        show_spatial_pill: bool,
         hovered_pt: (f32, f32),
         mouse_down: bool,
         reduce_transparency: bool,
@@ -4419,15 +4623,14 @@ impl VisualizerState {
 
         // --- Card A: Expected Stream Audio Quality (restrained 3-line hierarchy) ---
         let exp_card = RectF::new(body.x, body.y, half_w, top_cards_h);
-        r.fill_rounded_rect(exp_card, 12.0, Theme::BG_ELEVATED);
-        r.stroke_rounded_rect(exp_card, 12.0, Theme::SEPARATOR, 1.0);
+        r.fill_rounded_rect(exp_card, VIZ_CARD_RADIUS, Theme::BG_ELEVATED);
 
         let pb_status = if track.active {
             track.status.as_str()
         } else {
             ""
         };
-        let (exp_status, exp_tier, exp_spec) = format_expected_quality_lines(
+        let (exp_status, mut exp_tier, mut exp_spec) = format_expected_quality_lines(
             pb_status,
             expected_specs,
             expected_badge,
@@ -4435,17 +4638,17 @@ impl VisualizerState {
             snap,
         );
 
-        let status_col = if exp_status == "Playing" {
-            Theme::SIGNAL_GREEN
-        } else {
-            Theme::TEXT_MUTED
-        };
+        if expected_specs.is_none() && !self.apple_music_source {
+            exp_tier = "--".to_string();
+            exp_spec = String::new();
+        }
+
         r.draw_text(
             &exp_status,
             RectF::new(exp_card.x + 14.0, exp_card.y + 10.0, exp_card.w - 28.0, 16.0),
-            11.5,
-            600,
-            status_col,
+            INSPECTOR_HEADER_FONT_SIZE,
+            500,
+            Theme::TEXT_MUTED,
             TextAlign::Left,
             true,
             false,
@@ -4476,15 +4679,18 @@ impl VisualizerState {
         r.draw_mono_text(
             &exp_spec,
             RectF::new(exp_card.x + 14.0, exp_card.y + 59.0, exp_card.w - 28.0, 18.0),
-            12.2,
+            12.0,
             500,
-            Theme::SIGNAL_CYAN,
+            Theme::TEXT_SECONDARY,
             TextAlign::Left,
             true,
         );
 
-        // Quick Tier Pills at bottom of Expected Card (spatial/Atmos hidden by default unless enabled)
-        let tiers: &[(&str, i64, bool, i64)] = if show_spatial_pill || prefs.dolby_atmos_setting == 20 {
+        // Quick Tier Pills at bottom of Expected Card (Atmos only while it is stored, so it can be left).
+        // They change the Apple Music stream, so other sources show the output device instead.
+        let tiers: &[(&str, i64, bool, i64)] = if !self.apple_music_source {
+            &[]
+        } else if prefs.dolby_atmos_setting == 20 {
             &[
                 ("Hi-Res", 20i64, true, 30i64),
                 ("无损", 15, true, 30),
@@ -4499,7 +4705,19 @@ impl VisualizerState {
             ]
         };
         let mut pill_x = exp_card.x + 14.0;
-        let pill_y = exp_card.bottom() - 28.0;
+        let pill_y = exp_card.bottom() - 32.0;
+        if tiers.is_empty() {
+            r.draw_text(
+                &snap.device_name,
+                RectF::new(pill_x, exp_card.bottom() - 26.0, exp_card.w - 28.0, 16.0),
+                11.0,
+                400,
+                Theme::TEXT_MUTED,
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
         for &(lbl, q, loss, atm) in tiers {
             let active = if atm == 20 {
                 prefs.dolby_atmos_setting == 20
@@ -4510,25 +4728,24 @@ impl VisualizerState {
                     && prefs.dolby_atmos_setting != 20
                     && prefs.streaming_audio_quality == q
             };
-            let pr = RectF::new(pill_x, pill_y, 52.0, 21.0);
+            let pr = RectF::new(pill_x, pill_y, 54.0, 24.0);
             let is_hov = pr.contains(hovered_pt.0, hovered_pt.1);
             r.draw_liquid_glass_button(
                 pr,
-                10.5,
-                if active {
-                    GlassBtnVariant::Tinted(Theme::accent())
-                } else {
-                    GlassBtnVariant::Subtle
-                },
+                12.0,
+                GlassBtnVariant::Subtle,
                 is_hov,
                 mouse_down,
                 hovered_pt,
                 reduce_transparency,
             );
+            if active {
+                r.fill_rounded_rect(pr, 12.0, Color::rgba(255, 255, 255, 0.20));
+            }
             r.draw_text(
                 lbl,
                 pr,
-                11.0,
+                11.5,
                 if active { 600 } else { 400 },
                 if active || is_hov {
                     Theme::TEXT_PRIMARY
@@ -4543,16 +4760,16 @@ impl VisualizerState {
                 pr,
                 VizHitAction::SwitchQualityTier(q, loss, atm),
             ));
-            pill_x += 57.0;
+            pill_x += 60.0;
         }
 
         if devices.len() > 1 {
-            let dev_btn = RectF::new(exp_card.right() - 80.0, pill_y, 66.0, 21.0);
+            let dev_btn = RectF::new(exp_card.right() - 82.0, pill_y, 68.0, 24.0);
             if dev_btn.x > pill_x + 4.0 {
                 let dev_hov = dev_btn.contains(hovered_pt.0, hovered_pt.1);
                 r.draw_liquid_glass_button(
                     dev_btn,
-                    10.5,
+                    12.0,
                     GlassBtnVariant::Subtle,
                     dev_hov,
                     mouse_down,
@@ -4562,7 +4779,7 @@ impl VisualizerState {
                 r.draw_text(
                     "切换设备",
                     dev_btn,
-                    10.8,
+                    11.5,
                     500,
                     if dev_hov {
                         Theme::TEXT_PRIMARY
@@ -4582,12 +4799,11 @@ impl VisualizerState {
 
         // --- Card B: Actual Detected System Audio Quality (Maximally Restrained, ZERO Color Transitions) ---
         let det_card = RectF::new(exp_card.right() + gap, body.y, half_w, top_cards_h);
-        r.fill_rounded_rect(det_card, 12.0, Theme::BG_ELEVATED);
-        r.stroke_rounded_rect(det_card, 12.0, Theme::SEPARATOR, 1.0);
+        r.fill_rounded_rect(det_card, VIZ_CARD_RADIUS, Theme::BG_ELEVATED);
 
-        let rst_btn = RectF::new(det_card.right() - 48.0, det_card.y + 8.0, 36.0, 21.0);
-        let frz_btn = RectF::new(rst_btn.x - 42.0, det_card.y + 8.0, 38.0, 21.0);
-        let auto_btn = RectF::new(frz_btn.x - 56.0, det_card.y + 8.0, 52.0, 21.0);
+        let rst_btn = RectF::new(det_card.right() - 52.0, det_card.y + 7.0, 40.0, 24.0);
+        let frz_btn = RectF::new(rst_btn.x - 43.0, det_card.y + 7.0, 40.0, 24.0);
+        let auto_btn = RectF::new(frz_btn.x - 59.0, det_card.y + 7.0, 56.0, 24.0);
 
         let hdr_avail_w = inspector_detected_header_avail_w(det_card.w);
         let status_hdr =
@@ -4624,7 +4840,7 @@ impl VisualizerState {
             let bhov = br.contains(hovered_pt.0, hovered_pt.1);
             r.draw_liquid_glass_button(
                 br,
-                10.5,
+                12.0,
                 GlassBtnVariant::Subtle,
                 bhov,
                 mouse_down,
@@ -4632,12 +4848,12 @@ impl VisualizerState {
                 reduce_transparency,
             );
             if is_active_toggle {
-                r.stroke_rounded_rect(br, 10.5, Color::rgba(255, 255, 255, 0.22), 1.0);
+                r.fill_rounded_rect(br, 12.0, Color::rgba(255, 255, 255, 0.20));
             }
             r.draw_text(
                 lbl,
                 br,
-                10.6,
+                11.0,
                 500,
                 if is_active_toggle || bhov {
                     Theme::TEXT_PRIMARY
@@ -4663,8 +4879,8 @@ impl VisualizerState {
         r.draw_text(
             &snap.verdict_title,
             RectF::new(det_card.x + 14.0, det_card.y + 30.0, det_title_w, 26.0),
-            16.5,
-            600,
+            17.5,
+            700,
             Theme::TEXT_PRIMARY,
             TextAlign::Left,
             true,
@@ -4698,7 +4914,7 @@ impl VisualizerState {
         r.draw_mono_text(
             &det_spec,
             RectF::new(det_card.x + 14.0, det_card.y + 59.0, det_card.w - 28.0, 18.0),
-            11.8,
+            12.0,
             500,
             Theme::TEXT_SECONDARY,
             TextAlign::Left,
@@ -4721,7 +4937,7 @@ impl VisualizerState {
                 det_card.w - 28.0,
                 16.0,
             ),
-            10.8,
+            11.0,
             400,
             Theme::TEXT_MUTED,
             TextAlign::Left,
@@ -4750,28 +4966,16 @@ impl VisualizerState {
         panel: RectF,
         snap: &LiveVisualizerSnapshot,
     ) {
-        r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
-        r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
-
         let nyq_hz = snap.nyquist_hz.max(8_000.0);
         let disp_max_hz = self.adaptive_max_hz.clamp(8_000.0, nyq_hz);
         let disp_khz = disp_max_hz / 1000.0;
-        r.draw_text(
-            &format!("声谱瀑布 · 0–{disp_khz:.0} kHz"),
-            RectF::new(panel.x + 12.0, panel.y + 6.0, panel.w - 24.0, 18.0),
-            11.5,
-            600,
-            Theme::TEXT_SECONDARY,
-            TextAlign::Left,
-            true,
-            false,
-        );
+        draw_viz_card(r, panel, &format!("声谱瀑布 · 0–{disp_khz:.0} kHz"), panel.w - 24.0);
 
         let plot = RectF::new(
             panel.x + 40.0,
-            panel.y + 30.0,
+            panel.y + 38.0,
             (panel.w - 50.0).max(40.0),
-            (panel.h - 38.0).max(40.0),
+            (panel.h - 50.0).max(40.0),
         );
         r.update_and_draw_waterfall(
             plot,
@@ -4844,28 +5048,16 @@ impl VisualizerState {
         panel: RectF,
         snap: &LiveVisualizerSnapshot,
     ) {
-        r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
-        r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
-
         let nyq = snap.nyquist_hz.max(8_000.0);
         let disp_max = self.adaptive_max_hz.clamp(8_000.0, nyq);
         let disp_khz = disp_max / 1000.0;
-        r.draw_text(
-            &format!("FFT 频谱 · 0–{disp_khz:.0} kHz"),
-            RectF::new(panel.x + 12.0, panel.y + 6.0, panel.w - 24.0, 18.0),
-            11.5,
-            600,
-            Theme::TEXT_SECONDARY,
-            TextAlign::Left,
-            true,
-            false,
-        );
+        draw_viz_card(r, panel, &format!("FFT 频谱 · 0–{disp_khz:.0} kHz"), panel.w - 24.0);
 
         let plot = RectF::new(
             panel.x + 38.0,
-            panel.y + 30.0,
+            panel.y + 38.0,
             (panel.w - 48.0).max(40.0),
-            (panel.h - 46.0).max(40.0),
+            (panel.h - 58.0).max(40.0),
         );
         let min_db = -108.0f32;
         let max_db = 0.0f32;
@@ -4883,7 +5075,7 @@ impl VisualizerState {
             r.draw_mono_text(
                 &format!("{db:.0}"),
                 RectF::new(panel.x + 2.0, y - 7.0, 32.0, 14.0),
-                9.8,
+                10.0,
                 400,
                 Theme::TEXT_MUTED,
                 TextAlign::Right,
@@ -4917,7 +5109,7 @@ impl VisualizerState {
             r.draw_mono_text(
                 &format!("{k:.0}k"),
                 RectF::new(x - 16.0, plot.bottom() + 2.0, 32.0, 14.0),
-                9.8,
+                10.0,
                 400,
                 Theme::TEXT_MUTED,
                 TextAlign::Center,
@@ -4996,19 +5188,7 @@ impl VisualizerState {
             VizHitAction::ToggleSoundstageColorMode,
         ));
 
-        r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
-        r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
-
-        r.draw_text(
-            "声场图",
-            RectF::new(panel.x + 12.0, panel.y + 6.0, 64.0, 18.0),
-            11.5,
-            600,
-            Theme::TEXT_SECONDARY,
-            TextAlign::Left,
-            true,
-            false,
-        );
+        draw_viz_card(r, panel, "声场图", 64.0);
         let stage_hdr_metrics = if snap.active_signal || snap.paused {
             format!(
                 "{:.0}% · {:+.2}",
@@ -5019,11 +5199,11 @@ impl VisualizerState {
         };
         r.draw_mono_text(
             &stage_hdr_metrics,
-            RectF::new(panel.right() - 120.0, panel.y + 6.0, 108.0, 18.0),
+            RectF::new(panel.right() - 122.0, panel.y + 7.0, 108.0, 20.0),
             10.5,
             500,
             if snap.active_signal {
-                Theme::SIGNAL_CYAN
+                Theme::TEXT_SECONDARY
             } else {
                 Theme::TEXT_MUTED
             },
@@ -5033,9 +5213,9 @@ impl VisualizerState {
 
         let stage_rect = RectF::new(
             panel.x + 12.0,
-            panel.y + 26.0,
+            panel.y + 30.0,
             panel.w - 24.0,
-            (panel.h - 46.0).max(40.0),
+            (panel.h - 50.0).max(40.0),
         );
         let cx = stage_rect.center_x();
         let rad = (stage_rect.w * 0.44).min(stage_rect.h - 22.0).max(28.0);
@@ -5080,7 +5260,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "M",
             RectF::new(cx - 10.0, cy - rad - 13.0, 20.0, 12.0),
-            9.5,
+            10.0,
             600,
             Theme::TEXT_MUTED,
             TextAlign::Center,
@@ -5089,7 +5269,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "L",
             RectF::new(cx - diag - 15.0, cy - diag - 11.0, 15.0, 12.0),
-            9.5,
+            10.0,
             600,
             Theme::SIGNAL_CYAN,
             TextAlign::Center,
@@ -5098,7 +5278,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "R",
             RectF::new(cx + diag + 1.0, cy - diag - 11.0, 15.0, 12.0),
-            9.5,
+            10.0,
             600,
             Theme::accent(),
             TextAlign::Center,
@@ -5107,7 +5287,7 @@ impl VisualizerState {
 
         // Compact color mode indicator in top-left of Soundstage panel
         let mut lx = panel.x + 12.0;
-        let ly = panel.y + 26.0;
+        let ly = panel.y + 29.0;
         if self.soundstage_multicolor {
             let lang = crate::i18n::active_resolved_language();
             for b in 0..5 {
@@ -5118,7 +5298,7 @@ impl VisualizerState {
                 r.draw_text(
                     lbl,
                     RectF::new(lx + 9.0, ly, lw, 12.0),
-                    9.2,
+                    10.0,
                     500,
                     Theme::TEXT_MUTED,
                     TextAlign::Left,
@@ -5132,7 +5312,7 @@ impl VisualizerState {
             r.draw_text(
                 "单色",
                 RectF::new(lx + 10.0, ly, 34.0, 12.0),
-                9.2,
+                10.0,
                 500,
                 Theme::TEXT_MUTED,
                 TextAlign::Left,
@@ -5235,7 +5415,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "L",
             RectF::new(panel.x + 6.0, bar_y - 4.0, 18.0, 14.0),
-            9.5,
+            10.0,
             600,
             Theme::SIGNAL_CYAN,
             TextAlign::Left,
@@ -5244,7 +5424,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "R",
             RectF::new(panel.right() - 24.0, bar_y - 4.0, 18.0, 14.0),
-            9.5,
+            10.0,
             600,
             Theme::accent(),
             TextAlign::Right,
@@ -5259,26 +5439,14 @@ impl VisualizerState {
         panel: RectF,
         snap: &LiveVisualizerSnapshot,
     ) {
-        r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
-        r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
-
-        r.draw_text(
-            "频谱与示波",
-            RectF::new(panel.x + 12.0, panel.y + 6.0, panel.w - 150.0, 18.0),
-            11.5,
-            600,
-            Theme::TEXT_SECONDARY,
-            TextAlign::Left,
-            true,
-            false,
-        );
+        draw_viz_card(r, panel, "频谱与示波", panel.w - 150.0);
         r.draw_mono_text(
             &format!(
-                "Peak {:.1} · DR {:.1} dB",
+                "峰值 {:.1} · 动态范围 {:.1} dB",
                 snap.peak_db_l.max(snap.peak_db_r),
                 snap.dynamic_range_db
             ),
-            RectF::new(panel.right() - 148.0, panel.y + 6.0, 136.0, 18.0),
+            RectF::new(panel.right() - 150.0, panel.y + 7.0, 136.0, 20.0),
             10.5,
             500,
             Theme::TEXT_MUTED,
@@ -5288,9 +5456,9 @@ impl VisualizerState {
 
         let inner = RectF::new(
             panel.x + 12.0,
-            panel.y + 26.0,
+            panel.y + 32.0,
             (panel.w - 24.0).max(40.0),
-            (panel.h - 36.0).max(40.0),
+            (panel.h - 42.0).max(40.0),
         );
         let wave_h = inner.h * 0.40;
         let spec_y = inner.y + wave_h + 6.0;
@@ -5768,174 +5936,21 @@ impl VisualizerState {
         r: &mut D2DRenderer,
         area: RectF,
         snap: &LiveVisualizerSnapshot,
-        hud_sub_y: f32,
+        bar: RectF,
         bottom_safe_y: f32,
         hovered_pt: (f32, f32),
         mouse_down: bool,
         reduce_transparency: bool,
     ) {
-        let pad = 22.0;
-        let mode = crate::audio_viz::get_kiai_detector_mode();
-        let mode_pill_w = 136.0;
-        let mode_pill = RectF::new(area.right() - pad - mode_pill_w, hud_sub_y, mode_pill_w, 26.0);
-        let hov = mode_pill.contains(hovered_pt.0, hovered_pt.1);
-        r.draw_liquid_glass_button(
-            mode_pill,
-            13.0,
-            GlassBtnVariant::Subtle,
-            hov,
-            mouse_down,
+        let anchor = self.draw_viz_menu_button(
+            r,
+            area,
+            bar,
+            "选项",
             hovered_pt,
+            mouse_down,
             reduce_transparency,
         );
-        let dot_col = match mode {
-            crate::audio_viz::KiaiDetectorMode::Neural => Color::rgb(255, 102, 171),
-            crate::audio_viz::KiaiDetectorMode::Heuristic => Theme::SIGNAL_CYAN,
-        };
-        r.fill_circle(mode_pill.x + 14.0, mode_pill.center_y(), 3.0, dot_col);
-        let label_rect = RectF::new(
-            mode_pill.x + 22.0,
-            mode_pill.y,
-            mode_pill.w - 28.0,
-            mode_pill.h,
-        );
-        r.draw_text(
-            mode.badge_label(),
-            label_rect,
-            11.2,
-            500,
-            if hov {
-                Theme::TEXT_PRIMARY
-            } else {
-                Theme::TEXT_SECONDARY
-            },
-            TextAlign::Center,
-            true,
-            false,
-        );
-        self.hit_zones.push(VizHitZone::control(
-            mode_pill,
-            VizHitAction::ToggleKiaiDetectorMode,
-        ));
-
-        let left_anchor = if mode == crate::audio_viz::KiaiDetectorMode::Neural {
-            let sens = crate::audio_viz::get_kiai_sensitivity();
-            let sens_pill_w = 104.0;
-            let sens_pill = RectF::new(
-                mode_pill.x - 8.0 - sens_pill_w,
-                hud_sub_y,
-                sens_pill_w,
-                26.0,
-            );
-            let sens_hov = sens_pill.contains(hovered_pt.0, hovered_pt.1);
-            r.draw_liquid_glass_button(
-                sens_pill,
-                13.0,
-                GlassBtnVariant::Subtle,
-                sens_hov,
-                mouse_down,
-                hovered_pt,
-                reduce_transparency,
-            );
-            let sens_dot_col = match sens {
-                crate::audio_viz::ChorusSensitivity::Aggressive => Color::rgb(255, 148, 77),
-                crate::audio_viz::ChorusSensitivity::Conservative => Color::rgb(112, 198, 255),
-            };
-            r.fill_circle(sens_pill.x + 14.0, sens_pill.center_y(), 3.0, sens_dot_col);
-            let sens_label_rect = RectF::new(
-                sens_pill.x + 22.0,
-                sens_pill.y,
-                sens_pill.w - 28.0,
-                sens_pill.h,
-            );
-            r.draw_text(
-                sens.badge_label(),
-                sens_label_rect,
-                11.2,
-                500,
-                if sens_hov {
-                    Theme::TEXT_PRIMARY
-                } else {
-                    Theme::TEXT_SECONDARY
-                },
-                TextAlign::Center,
-                true,
-                false,
-            );
-            self.hit_zones.push(VizHitZone::control(
-                sens_pill,
-                VizHitAction::ToggleKiaiSensitivity,
-            ));
-            sens_pill.x
-        } else {
-            mode_pill.x
-        };
-
-        // Liquid Glass toggle pill for OsuCircle background triangle AudioLink reactivity.
-        // On narrow viewports with all 3 Neural pills visible, stack cleanly right-aligned on row 2
-        // so the top-right cluster never overlaps the upper rim of the centered OsuCircle disc.
-        let tri_pill_w = 126.0;
-        let stack_tri_second_row =
-            mode == crate::audio_viz::KiaiDetectorMode::Neural && area.w < 1040.0;
-        let tri_pill = if stack_tri_second_row {
-            RectF::new(
-                area.right() - pad - tri_pill_w,
-                hud_sub_y + 32.0,
-                tri_pill_w,
-                26.0,
-            )
-        } else {
-            RectF::new(left_anchor - 8.0 - tri_pill_w, hud_sub_y, tri_pill_w, 26.0)
-        };
-        let tri_hov = tri_pill.contains(hovered_pt.0, hovered_pt.1);
-        let tri_variant = if self.osu_tri_audiolink {
-            GlassBtnVariant::Tinted(self.osu_last_accent)
-        } else {
-            GlassBtnVariant::Regular
-        };
-        r.draw_liquid_glass_button(
-            tri_pill,
-            13.0,
-            tri_variant,
-            tri_hov,
-            mouse_down,
-            hovered_pt,
-            reduce_transparency,
-        );
-        let tri_dot_col = if self.osu_tri_audiolink {
-            Color::rgb(255, 255, 255)
-        } else {
-            Theme::TEXT_MUTED
-        };
-        r.fill_circle(tri_pill.x + 14.0, tri_pill.center_y(), 3.0, tri_dot_col);
-        let tri_label_rect = RectF::new(
-            tri_pill.x + 22.0,
-            tri_pill.y,
-            tri_pill.w - 28.0,
-            tri_pill.h,
-        );
-        r.draw_text(
-            if self.osu_tri_audiolink {
-                "三角 · 声链开"
-            } else {
-                "三角 · 声链关"
-            },
-            tri_label_rect,
-            11.0,
-            if self.osu_tri_audiolink { 600 } else { 500 },
-            if self.osu_tri_audiolink || tri_hov {
-                Theme::TEXT_PRIMARY
-            } else {
-                Theme::TEXT_SECONDARY
-            },
-            TextAlign::Center,
-            true,
-            false,
-        );
-        self.hit_zones.push(VizHitZone::control(
-            tri_pill,
-            VizHitAction::ToggleOsuTriAudioLink,
-        ));
 
         let show_kiai = snap.chorus_active || self.osu_kiai_blend > 0.45;
         let pill_w = if show_kiai { 128.0 } else { 92.0 };
@@ -5949,12 +5964,12 @@ impl VisualizerState {
             0.0
         };
         let pill_bg = if show_kiai {
-            Color::rgba(36, 12, 26, 0.80)
+            Color::rgba(28, 28, 32, 0.80)
         } else {
             Color::rgba(14, 15, 24, 0.74)
         };
         let border_col = if show_kiai {
-            Color::rgba(255, 118, 178, 0.34 + 0.42 * beat_flash)
+            Color::rgba(255, 255, 255, 0.24 + 0.42 * beat_flash)
         } else {
             Color::rgba(255, 255, 255, 0.14 + 0.36 * beat_flash)
         };
@@ -5973,14 +5988,13 @@ impl VisualizerState {
                 true,
             );
             let kiai_badge = RectF::new(bpm_pill.x + 79.0, bpm_pill.y + 3.0, 46.0, 18.0);
-            r.fill_rounded_rect(kiai_badge, 9.0, Color::rgba(255, 92, 162, 0.26));
-            r.stroke_rounded_rect(kiai_badge, 9.0, Color::rgba(255, 140, 194, 0.46), 0.9);
+            r.fill_rounded_rect(kiai_badge, 9.0, Color::rgba(255, 255, 255, 0.18));
             r.draw_text(
-                "KIAI",
+                "副歌",
                 kiai_badge,
-                10.0,
-                700,
-                Color::rgb(255, 198, 224),
+                10.5,
+                600,
+                Theme::TEXT_PRIMARY,
                 TextAlign::Center,
                 true,
                 false,
@@ -5996,10 +6010,40 @@ impl VisualizerState {
                 true,
             );
         }
+
+        if self.menu_open {
+            let mode = crate::audio_viz::get_kiai_detector_mode();
+            let mut rows = vec![
+                VizMenuRow {
+                    checked: self.osu_tri_audiolink,
+                    ..VizMenuRow::new("背景随音乐律动", VizHitAction::ToggleOsuTriAudioLink)
+                },
+                VizMenuRow {
+                    value: Some(mode.label()),
+                    starts_group: true,
+                    ..VizMenuRow::new("副歌检测", VizHitAction::ToggleKiaiDetectorMode)
+                },
+            ];
+            if mode == crate::audio_viz::KiaiDetectorMode::Neural {
+                rows.push(VizMenuRow {
+                    value: Some(crate::audio_viz::get_kiai_sensitivity().label()),
+                    ..VizMenuRow::new("副歌响应", VizHitAction::ToggleKiaiSensitivity)
+                });
+            }
+            self.draw_viz_menu(
+                r,
+                area,
+                anchor,
+                rows,
+                bottom_safe_y,
+                hovered_pt,
+                reduce_transparency,
+            );
+        }
     }
 
     // ========================================================================
-    // Style 1: Dedicated Soundfield Studio (全景声场 — 5 Soundfield-Only Instruments)
+    // Style 1: Dedicated Soundfield Studio (声场 — 5 Soundfield-Only Instruments)
     // ========================================================================
     #[allow(clippy::too_many_arguments)]
     fn draw_soundfield_lab_style(
@@ -6033,9 +6077,9 @@ impl VisualizerState {
             mouse_down,
             reduce_transparency,
         );
-        self.draw_sf_lissajous_360(r, r_tl, snap);
+        self.draw_sf_lissajous_360(r, r_tl);
         self.draw_sf_frequency_rose(r, r_tr, snap);
-        self.draw_sf_pan_waterfall(r, r_bl, snap);
+        self.draw_sf_pan_waterfall(r, r_bl);
         self.draw_sf_band_matrix(r, r_br, snap);
     }
 
@@ -6055,19 +6099,7 @@ impl VisualizerState {
             VizHitAction::ToggleSoundstageColorMode,
         ));
 
-        r.fill_rounded_rect(panel, 14.0, Color::rgb(8, 9, 14));
-        r.stroke_rounded_rect(panel, 14.0, Theme::SEPARATOR, 1.0);
-
-        r.draw_text(
-            "主半圆声场",
-            RectF::new(panel.x + 14.0, panel.y + 10.0, 120.0, 20.0),
-            12.8,
-            600,
-            Theme::TEXT_PRIMARY,
-            TextAlign::Left,
-            true,
-            false,
-        );
+        draw_viz_card(r, panel, "主半圆声场", 120.0);
 
         let readout = if snap.active_signal || snap.paused {
             format!(
@@ -6079,11 +6111,11 @@ impl VisualizerState {
         };
         r.draw_mono_text(
             &readout,
-            RectF::new(panel.right() - 184.0, panel.y + 10.0, 170.0, 20.0),
+            RectF::new(panel.right() - 184.0, panel.y + 7.0, 170.0, 20.0),
             11.0,
             500,
             if snap.active_signal {
-                Theme::SIGNAL_CYAN
+                Theme::TEXT_SECONDARY
             } else {
                 Theme::TEXT_MUTED
             },
@@ -6092,13 +6124,13 @@ impl VisualizerState {
         );
 
         // Top-left clickable monochrome / 5-band color toggle pill
-        let toggle_pill = RectF::new(panel.x + 14.0, panel.y + 34.0, 74.0, 22.0);
+        let toggle_pill = RectF::new(panel.x + 14.0, panel.y + 32.0, 74.0, 26.0);
         let thov = toggle_pill.contains(hovered_pt.0, hovered_pt.1);
         r.draw_liquid_glass_button(
             toggle_pill,
-            11.0,
+            13.0,
             if self.soundstage_multicolor {
-                GlassBtnVariant::Tinted(Theme::SIGNAL_CYAN)
+                GlassBtnVariant::Regular
             } else {
                 GlassBtnVariant::Subtle
             },
@@ -6114,7 +6146,7 @@ impl VisualizerState {
                 "单色"
             },
             toggle_pill,
-            10.6,
+            12.0,
             500,
             if self.soundstage_multicolor || thov {
                 Theme::TEXT_PRIMARY
@@ -6134,7 +6166,7 @@ impl VisualizerState {
         if self.soundstage_multicolor {
             let lang = crate::i18n::active_resolved_language();
             let mut lx = toggle_pill.right() + 10.0;
-            let ly = toggle_pill.y + 5.0;
+            let ly = toggle_pill.y + 7.0;
             for b in 0..5 {
                 let lbl = soundstage_band_label_localized(b, lang);
                 let lw = if lbl.chars().count() > 1 { 24.0 } else { 15.0 };
@@ -6145,7 +6177,7 @@ impl VisualizerState {
                 r.draw_text(
                     lbl,
                     RectF::new(lx + 9.0, ly, lw, 12.0),
-                    9.4,
+                    10.0,
                     500,
                     Theme::TEXT_MUTED,
                     TextAlign::Left,
@@ -6204,7 +6236,7 @@ impl VisualizerState {
             r.draw_mono_text(
                 db_lbl,
                 RectF::new(cx + 4.0, cy - rr + 2.0, 42.0, 12.0),
-                8.8,
+                10.0,
                 500,
                 Color::rgba(255, 255, 255, 0.30),
                 TextAlign::Left,
@@ -6337,7 +6369,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "L",
             RectF::new(panel.x + 8.0, bar_y - 4.0, 18.0, 14.0),
-            9.6,
+            10.0,
             600,
             Theme::SIGNAL_CYAN,
             TextAlign::Left,
@@ -6346,7 +6378,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "R",
             RectF::new(panel.right() - 26.0, bar_y - 4.0, 18.0, 14.0),
-            9.6,
+            10.0,
             600,
             Theme::accent(),
             TextAlign::Right,
@@ -6359,25 +6391,12 @@ impl VisualizerState {
         &mut self,
         r: &mut D2DRenderer,
         panel: RectF,
-        snap: &LiveVisualizerSnapshot,
     ) {
-        r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
-        r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
-
-        r.draw_text(
-            "360° 李萨如",
-            RectF::new(panel.x + 12.0, panel.y + 7.0, panel.w - 72.0, 18.0),
-            11.4,
-            600,
-            Theme::TEXT_SECONDARY,
-            TextAlign::Left,
-            true,
-            false,
-        );
+        draw_viz_card(r, panel, "360° 李萨如", panel.w - 72.0);
         r.draw_mono_text(
-            if snap.active_signal { "M / S" } else { "IDLE" },
-            RectF::new(panel.right() - 56.0, panel.y + 7.0, 44.0, 18.0),
-            9.6,
+            "M / S",
+            RectF::new(panel.right() - 58.0, panel.y + 7.0, 44.0, 20.0),
+            10.0,
             500,
             Theme::TEXT_MUTED,
             TextAlign::Right,
@@ -6422,7 +6441,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "+M",
             RectF::new(cx - 12.0, cy - rad - 12.0, 24.0, 11.0),
-            8.8,
+            10.0,
             600,
             Theme::TEXT_MUTED,
             TextAlign::Center,
@@ -6431,7 +6450,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "-M",
             RectF::new(cx - 12.0, cy + rad + 1.0, 24.0, 11.0),
-            8.8,
+            10.0,
             600,
             Color::rgba(240, 96, 108, 0.65),
             TextAlign::Center,
@@ -6440,7 +6459,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "-S",
             RectF::new(cx - rad - 18.0, cy - 5.5, 16.0, 11.0),
-            8.6,
+            10.0,
             500,
             Theme::TEXT_MUTED,
             TextAlign::Right,
@@ -6449,7 +6468,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "+S",
             RectF::new(cx + rad + 2.0, cy - 5.5, 16.0, 11.0),
-            8.6,
+            10.0,
             500,
             Theme::TEXT_MUTED,
             TextAlign::Left,
@@ -6458,7 +6477,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "L",
             RectF::new(cx - diag - 13.0, cy - diag - 10.0, 12.0, 11.0),
-            8.8,
+            10.0,
             600,
             Theme::SIGNAL_CYAN,
             TextAlign::Center,
@@ -6467,7 +6486,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "R",
             RectF::new(cx + diag + 1.0, cy - diag - 10.0, 12.0, 11.0),
-            8.8,
+            10.0,
             600,
             Theme::accent(),
             TextAlign::Center,
@@ -6508,19 +6527,7 @@ impl VisualizerState {
         panel: RectF,
         snap: &LiveVisualizerSnapshot,
     ) {
-        r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
-        r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
-
-        r.draw_text(
-            "频段玫瑰图",
-            RectF::new(panel.x + 12.0, panel.y + 7.0, panel.w - 80.0, 18.0),
-            11.4,
-            600,
-            Theme::TEXT_SECONDARY,
-            TextAlign::Left,
-            true,
-            false,
-        );
+        draw_viz_card(r, panel, "频段玫瑰图", panel.w - 80.0);
         let cent_str = if snap.active_signal {
             let p = self.soundfield_lab.rose_centroid_pan;
             if p.abs() < 0.04 {
@@ -6535,11 +6542,11 @@ impl VisualizerState {
         };
         r.draw_mono_text(
             &cent_str,
-            RectF::new(panel.right() - 56.0, panel.y + 7.0, 44.0, 18.0),
-            9.8,
+            RectF::new(panel.right() - 58.0, panel.y + 7.0, 44.0, 20.0),
+            10.0,
             600,
             if snap.active_signal {
-                Theme::SIGNAL_CYAN
+                Theme::TEXT_SECONDARY
             } else {
                 Theme::TEXT_MUTED
             },
@@ -6586,7 +6593,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "M",
             RectF::new(cx - 10.0, cy - rad - 13.0, 20.0, 11.0),
-            9.0,
+            10.0,
             600,
             Theme::TEXT_MUTED,
             TextAlign::Center,
@@ -6597,7 +6604,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "L",
             RectF::new(cx + (rad + 8.0) * l_ang.cos() - 7.0, cy + (rad + 8.0) * l_ang.sin() - 6.0, 14.0, 11.0),
-            9.0,
+            10.0,
             600,
             Theme::SIGNAL_CYAN,
             TextAlign::Center,
@@ -6606,7 +6613,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "R",
             RectF::new(cx + (rad + 8.0) * r_ang.cos() - 7.0, cy + (rad + 8.0) * r_ang.sin() - 6.0, 14.0, 11.0),
-            9.0,
+            10.0,
             600,
             Theme::accent(),
             TextAlign::Center,
@@ -6686,25 +6693,12 @@ impl VisualizerState {
         &mut self,
         r: &mut D2DRenderer,
         panel: RectF,
-        snap: &LiveVisualizerSnapshot,
     ) {
-        r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
-        r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
-
-        r.draw_text(
-            "声像瀑布",
-            RectF::new(panel.x + 12.0, panel.y + 7.0, panel.w - 86.0, 18.0),
-            11.4,
-            600,
-            Theme::TEXT_SECONDARY,
-            TextAlign::Left,
-            true,
-            false,
-        );
+        draw_viz_card(r, panel, "声像瀑布", panel.w - 86.0);
         r.draw_mono_text(
-            if snap.active_signal { "LIVE ▼" } else { "L · C · R" },
-            RectF::new(panel.right() - 68.0, panel.y + 7.0, 56.0, 18.0),
-            9.4,
+            "L · C · R",
+            RectF::new(panel.right() - 70.0, panel.y + 7.0, 56.0, 20.0),
+            10.0,
             500,
             Theme::TEXT_MUTED,
             TextAlign::Right,
@@ -6749,7 +6743,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "L",
             RectF::new(lx - 10.0, lbl_y, 20.0, 12.0),
-            9.2,
+            10.0,
             600,
             Theme::SIGNAL_CYAN,
             TextAlign::Center,
@@ -6758,7 +6752,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "C",
             RectF::new(cx - 10.0, lbl_y, 20.0, 12.0),
-            9.2,
+            10.0,
             600,
             Theme::TEXT_SECONDARY,
             TextAlign::Center,
@@ -6767,7 +6761,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "R",
             RectF::new(rx - 10.0, lbl_y, 20.0, 12.0),
-            9.2,
+            10.0,
             600,
             Theme::accent(),
             TextAlign::Center,
@@ -6784,19 +6778,7 @@ impl VisualizerState {
     ) {
         const BAND_NAMES: [&str; 5] = ["低频", "中低", "中频", "中高", "高频"];
 
-        r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
-        r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
-
-        r.draw_text(
-            "分频相位与声宽",
-            RectF::new(panel.x + 12.0, panel.y + 7.0, panel.w - 24.0, 18.0),
-            11.4,
-            600,
-            Theme::TEXT_SECONDARY,
-            TextAlign::Left,
-            true,
-            false,
-        );
+        draw_viz_card(r, panel, "分频相位与声宽", panel.w - 24.0);
 
         let inner = RectF::new(
             panel.x + 12.0,
@@ -6827,7 +6809,7 @@ impl VisualizerState {
         r.draw_mono_text(
             corr_hdr,
             RectF::new(corr_x - 8.0, inner.y, corr_bar_w + 16.0, 12.0),
-            8.4,
+            10.0,
             500,
             Theme::TEXT_MUTED,
             TextAlign::Center,
@@ -6836,7 +6818,7 @@ impl VisualizerState {
         r.draw_mono_text(
             "声宽",
             RectF::new(wid_x, inner.y, wid_bar_w + num_wid_w, 12.0),
-            8.4,
+            10.0,
             500,
             Theme::TEXT_MUTED,
             TextAlign::Left,
@@ -6901,7 +6883,7 @@ impl VisualizerState {
             r.draw_mono_text(
                 &corr_txt,
                 RectF::new(corr_num_x, mid_y - 6.5, num_corr_w, 13.0),
-                9.2,
+                10.0,
                 500,
                 if active_band && corr < -0.05 {
                     Color::rgb(244, 108, 118)
@@ -6933,7 +6915,7 @@ impl VisualizerState {
             r.draw_mono_text(
                 &wid_txt,
                 RectF::new(wid_num_x, mid_y - 6.5, num_wid_w, 13.0),
-                9.2,
+                10.0,
                 500,
                 if active_band {
                     Theme::TEXT_SECONDARY
@@ -7432,6 +7414,58 @@ impl VisualizerState {
         self.curved_stage_3d_unavailable
     }
 
+    /// Scenes, shader plugins and the look of the current scene.
+    fn audiolink_menu_rows(&self, r: &D2DRenderer) -> Vec<VizMenuRow> {
+        let plugin_active = self.active_custom_viz_id.is_some() && !is_custom_viz_safe_mode_bypassed();
+        let mut rows: Vec<VizMenuRow> = AudioLinkDemo::ALL
+            .iter()
+            .map(|&demo| VizMenuRow {
+                checked: !plugin_active && self.audiolink_demo == demo,
+                ..VizMenuRow::new(demo.label(), VizHitAction::SelectAudioLinkDemo(demo))
+            })
+            .collect();
+        if !is_custom_viz_safe_mode_bypassed() {
+            for (idx, plugin) in self.custom_viz_plugins.iter().enumerate() {
+                rows.push(VizMenuRow {
+                    checked: self.active_custom_viz_id.as_deref() == Some(plugin.id.as_str()),
+                    starts_group: idx == 0,
+                    plugin: Some(plugin.id.clone()),
+                    ..VizMenuRow::new(&plugin.name, VizHitAction::CycleAudioLinkDemo)
+                });
+            }
+        }
+        if plugin_active {
+            return rows;
+        }
+        let look = match self.audiolink_demo {
+            AudioLinkDemo::CurvedStage
+                if !self.curved_stage_3d_unavailable
+                    && !r.is_audiolink_curved_stage_unavailable() =>
+            {
+                Some((self.curved_stage_bg.label(), VizHitAction::CycleCurvedStageBg))
+            }
+            AudioLinkDemo::ReactorCore => Some((
+                if self.reactor_sub_style == 0 { "堆芯" } else { "控制棒阵" },
+                VizHitAction::ToggleReactorSubStyle,
+            )),
+            AudioLinkDemo::SilkBackdrop => {
+                Some((self.cloudy_preset.label(), VizHitAction::CycleCloudyBackdropPreset))
+            }
+            AudioLinkDemo::WmpAlchemy => {
+                Some((self.wmp_alchemy_preset.label(), VizHitAction::CycleWmpAlchemyPreset))
+            }
+            _ => None,
+        };
+        if let Some((value, action)) = look {
+            rows.push(VizMenuRow {
+                value: Some(value),
+                starts_group: true,
+                ..VizMenuRow::new("画面样式", action)
+            });
+        }
+        rows
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_audiolink_hud(
         &mut self,
@@ -7439,156 +7473,52 @@ impl VisualizerState {
         area: RectF,
         snap: &LiveVisualizerSnapshot,
         track: &VizTrackMeta,
-        hud_sub_y: f32,
+        bar: RectF,
         bottom_safe_y: f32,
         hovered_pt: (f32, f32),
         mouse_down: bool,
         reduce_transparency: bool,
     ) {
         let accent = self.audiolink_last_accent;
-        let pad = 22.0;
-
-        // Floating 13-mode AudioLink Liquid Glass selector strip (1 row >= 1120px, balanced 7+6 below 1120px)
-        let draw_demo_pill = |this: &mut Self,
-                              r: &mut D2DRenderer,
-                              ir: RectF,
-                              demo: AudioLinkDemo,
-                              fs: f32| {
-            let is_sel = this.active_custom_viz_id.is_none() && this.audiolink_demo == demo;
-            let is_hov = ir.contains(hovered_pt.0, hovered_pt.1);
-            let rad = ir.h * 0.5;
-            if is_sel {
-                r.draw_liquid_glass_button(
-                    ir,
-                    rad,
-                    GlassBtnVariant::Tinted(accent),
-                    is_hov,
-                    mouse_down,
-                    hovered_pt,
-                    reduce_transparency,
-                );
-            } else if is_hov {
-                r.draw_liquid_glass_button(
-                    ir,
-                    rad,
-                    GlassBtnVariant::Regular,
-                    true,
-                    mouse_down,
-                    hovered_pt,
-                    reduce_transparency,
-                );
-            }
-            r.draw_text(
-                demo.label(),
-                ir,
-                fs,
-                if is_sel { 600 } else { 400 },
-                if is_sel || is_hov {
-                    Theme::TEXT_PRIMARY
-                } else {
-                    Theme::TEXT_SECONDARY
-                },
-                TextAlign::Center,
-                true,
-                false,
-            );
-            this.hit_zones.push(VizHitZone::control(
-                ir,
-                VizHitAction::SelectAudioLinkDemo(demo),
-            ));
-        };
-
-        let mode_bar_bottom = if area.w >= 1120.0 {
-            let seg_w = (area.w - 44.0).clamp(1040.0, 1180.0).min(area.w - 28.0);
-            let bar_x = area.center_x() - seg_w * 0.5;
-            let bar_rect = RectF::new(bar_x, hud_sub_y, seg_w, 28.0);
-            r.draw_liquid_glass_button(
-                bar_rect,
-                14.0,
-                GlassBtnVariant::Regular,
-                false,
-                false,
-                hovered_pt,
-                reduce_transparency,
-            );
-            let pill_w = (seg_w - 8.0) / (AudioLinkDemo::ALL.len() as f32);
-            let font_sz = if pill_w < 84.0 { 10.0 } else { 10.8 };
-            for (idx, &demo) in AudioLinkDemo::ALL.iter().enumerate() {
-                let ir = RectF::new(
-                    bar_rect.x + 4.0 + (idx as f32) * pill_w,
-                    bar_rect.y + 2.5,
-                    pill_w,
-                    23.0,
-                );
-                draw_demo_pill(self, r, ir, demo, font_sz);
-            }
-            bar_rect.bottom()
-        } else {
-            let row_h = 26.0;
-            let row_gap = 4.0;
-            let row1_w = (area.w - pad * 2.0).clamp(440.0, 668.0).min(area.w - 24.0);
-            let row1 = RectF::new(area.center_x() - row1_w * 0.5, hud_sub_y, row1_w, row_h);
-            r.draw_liquid_glass_button(
-                row1,
-                13.0,
-                GlassBtnVariant::Regular,
-                false,
-                false,
-                hovered_pt,
-                reduce_transparency,
-            );
-            let pw1 = (row1_w - 8.0) / 7.0;
-            let fs1 = if pw1 < 80.0 { 10.0 } else { 10.6 };
-            for idx in 0..7 {
-                let ir =
-                    RectF::new(row1.x + 4.0 + (idx as f32) * pw1, row1.y + 2.5, pw1, row_h - 5.0);
-                draw_demo_pill(self, r, ir, AudioLinkDemo::ALL[idx], fs1);
-            }
-
-            let row2_w = (row1_w * (6.0 / 7.0)).clamp(380.0, row1_w);
-            let row2 = RectF::new(
-                area.center_x() - row2_w * 0.5,
-                hud_sub_y + row_h + row_gap,
-                row2_w,
-                row_h,
-            );
-            r.draw_liquid_glass_button(
-                row2,
-                13.0,
-                GlassBtnVariant::Regular,
-                false,
-                false,
-                hovered_pt,
-                reduce_transparency,
-            );
-            let pw2 = (row2_w - 8.0) / 6.0;
-            let fs2 = if pw2 < 80.0 { 10.0 } else { 10.6 };
-            for idx in 0..6 {
-                let ir =
-                    RectF::new(row2.x + 4.0 + (idx as f32) * pw2, row2.y + 2.5, pw2, row_h - 5.0);
-                draw_demo_pill(self, r, ir, AudioLinkDemo::ALL[7 + idx], fs2);
-            }
-            row2.bottom()
-        };
-
-        self.custom_viz_controls.clear();
-        let mode_bar_bottom = self.draw_custom_viz_selector_row(
+        let pad = VIZ_PAGE_PAD;
+        let plugins_shown = !is_custom_viz_safe_mode_bypassed();
+        let scene = self
+            .active_custom_viz_id
+            .as_deref()
+            .filter(|_| plugins_shown)
+            .and_then(|id| self.custom_viz_plugins.iter().find(|p| p.id == id))
+            .map_or_else(|| self.audiolink_demo.label().to_string(), |p| p.name.clone());
+        let anchor = self.draw_viz_menu_button(
             r,
             area,
-            pad,
-            mode_bar_bottom,
-            accent,
+            bar,
+            &scene,
             hovered_pt,
             mouse_down,
             reduce_transparency,
         );
+
+        self.custom_viz_controls.clear();
+        if self.menu_open {
+            let rows = self.audiolink_menu_rows(r);
+            self.draw_viz_menu(
+                r,
+                area,
+                anchor,
+                rows,
+                bottom_safe_y,
+                hovered_pt,
+                reduce_transparency,
+            );
+            return;
+        }
 
         if self.active_custom_viz_id.is_some() && !is_custom_viz_safe_mode_bypassed() {
             self.draw_custom_viz_params_drawer(
                 r,
                 area,
                 pad,
-                mode_bar_bottom,
+                anchor.bottom(),
                 bottom_safe_y,
                 accent,
                 hovered_pt,
@@ -7598,79 +7528,15 @@ impl VisualizerState {
             return;
         }
 
-        // Clickable top-right sub-mode pill below the AudioLink bar for CurvedStage / ReactorCore / SilkBackdrop / WmpAlchemy
-        let sub_preset_pill: Option<(&'static str, VizHitAction, f32)> = match self.audiolink_demo {
-            AudioLinkDemo::CurvedStage
-                if !self.curved_stage_3d_unavailable
-                    && !r.is_audiolink_curved_stage_unavailable() =>
-            {
-                Some((
-                    self.curved_stage_bg.label(),
-                    VizHitAction::CycleCurvedStageBg,
-                    148.0,
-                ))
-            }
-            AudioLinkDemo::ReactorCore => Some((
-                if self.reactor_sub_style == 0 {
-                    "矩阵堆芯"
-                } else {
-                    "控制棒阵"
-                },
-                VizHitAction::ToggleReactorSubStyle,
-                112.0,
-            )),
-            AudioLinkDemo::SilkBackdrop => Some((
-                self.cloudy_preset.label(),
-                VizHitAction::CycleCloudyBackdropPreset,
-                112.0,
-            )),
-            AudioLinkDemo::WmpAlchemy => Some((
-                self.wmp_alchemy_preset.label(),
-                VizHitAction::CycleWmpAlchemyPreset,
-                112.0,
-            )),
-            _ => None,
-        };
-        if let Some((preset_label, action, pill_w)) = sub_preset_pill {
-            let pill_h = 26.0;
-            let pill = RectF::new(
-                area.right() - pad - pill_w,
-                mode_bar_bottom + 8.0,
-                pill_w,
-                pill_h,
-            );
-            let hov = pill.contains(hovered_pt.0, hovered_pt.1);
-            r.draw_liquid_glass_button(
-                pill,
-                pill_h * 0.5,
-                GlassBtnVariant::Regular,
-                hov,
-                mouse_down,
-                hovered_pt,
-                reduce_transparency,
-            );
-            r.draw_text(
-                preset_label,
-                pill,
-                11.2,
-                500,
-                Theme::TEXT_PRIMARY,
-                TextAlign::Center,
-                true,
-                false,
-            );
-            self.hit_zones.push(VizHitZone::control(pill, action));
-        }
-
         if self.active_custom_viz_id.is_none() && self.audiolink_demo == AudioLinkDemo::ReactorCore {
             let (caption, cap_col) = if self.reactor_sub_style == 0 {
                 (
-                    "立体发光堆芯 · 点击画面切换控制棒视图",
+                    "点击画面切换视图",
                     Color::rgba(210, 198, 240, 0.52),
                 )
             } else {
                 (
-                    "控制棒视图 · 点击画面切换立体发光堆芯",
+                    "点击画面切换视图",
                     Color::rgba(120, 210, 255, 0.52),
                 )
             };
@@ -7688,11 +7554,6 @@ impl VisualizerState {
 
         if self.active_custom_viz_id.is_none() && self.audiolink_demo == AudioLinkDemo::ClockworkOrbit {
             let silver = Color::rgb(206, 222, 244);
-            let title_str = if track.title.is_empty() {
-                "CLOCKWORK ORBIT · AUDIOLINK"
-            } else {
-                &track.title
-            };
             r.draw_mono_text(
                 &format!("{:.0} BPM", snap.estimated_bpm.round()),
                 RectF::new(area.right() - 122.0, bottom_safe_y - 38.0, 100.0, 16.0),
@@ -7703,7 +7564,7 @@ impl VisualizerState {
                 true,
             );
             r.draw_text(
-                title_str,
+                &track.title,
                 RectF::new(area.right() - 262.0, bottom_safe_y - 20.0, 240.0, 16.0),
                 10.8,
                 400,
@@ -8305,112 +8166,6 @@ impl VisualizerState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_custom_viz_selector_row(
-        &mut self,
-        r: &mut D2DRenderer,
-        area: RectF,
-        pad: f32,
-        mode_bar_bottom: f32,
-        accent: Color,
-        hovered_pt: (f32, f32),
-        mouse_down: bool,
-        reduce_transparency: bool,
-    ) -> f32 {
-        if is_custom_viz_safe_mode_bypassed() || self.custom_viz_plugins.is_empty() {
-            return mode_bar_bottom;
-        }
-        let max_row_w = (area.w - pad * 2.0).max(160.0);
-        let plugins: Vec<(String, String)> = self
-            .custom_viz_plugins
-            .iter()
-            .take(8)
-            .map(|p| (p.id.clone(), p.name.clone()))
-            .collect();
-        let count = plugins.len().max(1);
-        let badge_w = 54.0;
-        let ideal_pill_w = 128.0;
-        let row_w = (badge_w + (count as f32) * ideal_pill_w + 10.0).min(max_row_w);
-        let row_h = 26.0;
-        let row = RectF::new(
-            area.center_x() - row_w * 0.5,
-            mode_bar_bottom + 6.0,
-            row_w,
-            row_h,
-        );
-        r.draw_liquid_glass_button(
-            row,
-            row_h * 0.5,
-            GlassBtnVariant::Subtle,
-            false,
-            false,
-            hovered_pt,
-            reduce_transparency,
-        );
-        r.draw_text(
-            "着色器",
-            RectF::new(row.x + 8.0, row.y, badge_w - 8.0, row_h),
-            10.2,
-            600,
-            Color::rgba(220, 226, 238, 0.68),
-            TextAlign::Center,
-            true,
-            false,
-        );
-        let pill_w = ((row_w - badge_w - 8.0) / (count as f32)).max(64.0);
-        let fs = if pill_w < 86.0 { 10.0 } else { 10.8 };
-        for (idx, (pid, pname)) in plugins.into_iter().enumerate() {
-            let ir = RectF::new(
-                row.x + badge_w + 2.0 + (idx as f32) * pill_w,
-                row.y + 2.5,
-                pill_w,
-                row_h - 5.0,
-            );
-            let is_sel = self.active_custom_viz_id.as_deref() == Some(pid.as_str());
-            let is_hov = ir.contains(hovered_pt.0, hovered_pt.1);
-            if is_sel {
-                r.draw_liquid_glass_button(
-                    ir,
-                    ir.h * 0.5,
-                    GlassBtnVariant::Tinted(accent),
-                    is_hov,
-                    mouse_down,
-                    hovered_pt,
-                    reduce_transparency,
-                );
-            } else if is_hov {
-                r.draw_liquid_glass_button(
-                    ir,
-                    ir.h * 0.5,
-                    GlassBtnVariant::Regular,
-                    true,
-                    mouse_down,
-                    hovered_pt,
-                    reduce_transparency,
-                );
-            }
-            r.draw_text(
-                &pname,
-                ir,
-                fs,
-                if is_sel { 600 } else { 400 },
-                if is_sel || is_hov {
-                    Color::rgba(248, 250, 255, 0.96)
-                } else {
-                    Color::rgba(226, 232, 244, 0.78)
-                },
-                TextAlign::Center,
-                true,
-                false,
-            );
-            self.custom_viz_controls
-                .push((ir, CustomVizControl::SelectPlugin(pid)));
-            self.hit_zones
-                .push(VizHitZone::control(ir, VizHitAction::CycleAudioLinkDemo));
-        }
-        row.bottom()
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn draw_custom_viz_params_drawer(
         &mut self,
         r: &mut D2DRenderer,
@@ -8659,14 +8414,14 @@ impl VisualizerState {
         };
         let (title, msg, dot_col, border_col, is_quarantine) = match banner {
             CustomVizBanner::Error(m) => (
-                "着色器编译错误",
+                "着色器无法编译",
                 m,
                 Color::rgb(255, 96, 96),
                 Color::rgba(255, 108, 108, 0.58),
                 false,
             ),
             CustomVizBanner::Quarantined(m) => (
-                "已触发 GPU 熔断隔离",
+                "着色器已停用",
                 m,
                 Color::rgb(255, 184, 76),
                 Color::rgba(255, 184, 76, 0.62),
@@ -8702,7 +8457,7 @@ impl VisualizerState {
                     Color::rgba(255, 184, 76, if hov { 0.34 } else { 0.22 }),
                 );
                 r.draw_text(
-                    "重置隔离",
+                    "重新启用",
                     btn,
                     10.0,
                     600,
@@ -11004,6 +10759,14 @@ mod tests {
             .map(|i| [snap.wave_l[i], snap.wave_r[i], (i % 5) as f32])
             .collect();
 
+        let dump_dir = std::env::var_os("AM_LIGHT_TEST_VIZ_MERGE_PROOF_DIR").map(PathBuf::from);
+        let dump = |renderer: &D2DRenderer, name: &str| {
+            if let Some(dir) = &dump_dir {
+                let _ = std::fs::create_dir_all(dir);
+                renderer.save_backbuffer_to_png(&dir.join(name)).expect("save visualizer shot");
+            }
+        };
+
         // Render all 4 styles with single-row switcher & immersive full-window mode (HUD visible)
         viz.set_immersive_viewport(area, 1.0);
         for &st in &VizStyle::ALL {
@@ -11023,10 +10786,6 @@ mod tests {
                 &prefs,
                 &devices,
                 None,
-                60.0,
-                true,
-                "VSync",
-                false,
                 (640.0, 360.0),
                 false,
                 false,
@@ -11037,128 +10796,62 @@ mod tests {
                 .iter()
                 .filter(|hz| matches!(hz.action, VizHitAction::SelectStyle(_)))
                 .count();
+            dump(&renderer, &format!("style_{st:?}.png"));
             assert_eq!(style_pills, 4, "wide switcher must expose all 4 style pills for {st:?}");
             if st == VizStyle::OsuCircle {
-                let mode_pill_rect = viz
-                    .hit_zones
-                    .iter()
-                    .find(|hz| matches!(hz.action, VizHitAction::ToggleKiaiDetectorMode))
-                    .expect("OsuCircle HUD must expose ToggleKiaiDetectorMode hit zone")
-                    .rect;
-                let sens_pill_rect = viz
-                    .hit_zones
-                    .iter()
-                    .find(|hz| matches!(hz.action, VizHitAction::ToggleKiaiSensitivity))
-                    .expect("OsuCircle HUD must expose ToggleKiaiSensitivity hit zone in Neural mode")
-                    .rect;
-                let tri_pill_rect = viz
-                    .hit_zones
-                    .iter()
-                    .find(|hz| matches!(hz.action, VizHitAction::ToggleOsuTriAudioLink))
-                    .expect("OsuCircle HUD must expose ToggleOsuTriAudioLink hit zone")
-                    .rect;
-                assert!(mode_pill_rect.w >= 130.0 && mode_pill_rect.h >= 24.0);
-                assert!(sens_pill_rect.w >= 100.0 && sens_pill_rect.h >= 24.0);
-                assert!(tri_pill_rect.w >= 120.0 && tri_pill_rect.h >= 24.0);
-                assert!(
-                    (mode_pill_rect.x - sens_pill_rect.right() - 8.0).abs() < 1e-3,
-                    "sensitivity pill must sit 8 DIP left of mode pill: sens={sens_pill_rect:?}, mode={mode_pill_rect:?}"
-                );
-                assert!(
-                    (sens_pill_rect.x - tri_pill_rect.right() - 8.0).abs() < 1e-3,
-                    "triangle AudioLink pill must sit 8 DIP left of sensitivity pill: tri={tri_pill_rect:?}, sens={sens_pill_rect:?}"
-                );
-                assert_eq!(
-                    crate::audio_viz::get_kiai_detector_mode(),
-                    crate::audio_viz::KiaiDetectorMode::Neural
-                );
-                assert_eq!(
-                    crate::audio_viz::get_kiai_sensitivity(),
-                    crate::audio_viz::ChorusSensitivity::Aggressive
-                );
+                use crate::audio_viz::{get_kiai_detector_mode, get_kiai_sensitivity, ChorusSensitivity, KiaiDetectorMode};
+                let has = |viz: &VisualizerState, action: VizHitAction| {
+                    let name = format!("{action:?}");
+                    viz.hit_zones.iter().any(|hz| format!("{:?}", hz.action) == name)
+                };
+                assert!(!has(&viz, VizHitAction::ToggleKiaiDetectorMode), "options stay in the closed menu");
+                assert!(viz.apply_local_action(&VizHitAction::ToggleMenu));
+                let redraw = |viz: &mut VisualizerState, renderer: &mut D2DRenderer| {
+                    renderer.begin_draw(Color::rgb(12, 12, 16));
+                    viz.draw(renderer, area, &snap, &track, None, None, &prefs, &devices, None, (640.0, 360.0), false, false);
+                    renderer.end_draw_and_present(false);
+                };
+                redraw(&mut viz, &mut renderer);
+                for action in [
+                    VizHitAction::ToggleKiaiDetectorMode,
+                    VizHitAction::ToggleKiaiSensitivity,
+                    VizHitAction::ToggleOsuTriAudioLink,
+                ] {
+                    assert!(has(&viz, action), "the open menu must list every option");
+                }
+                dump(&renderer, "menu_ring.png");
+                assert_eq!(get_kiai_detector_mode(), KiaiDetectorMode::Neural);
+                assert_eq!(get_kiai_sensitivity(), ChorusSensitivity::Aggressive);
                 assert!(viz.apply_local_action(&VizHitAction::ToggleOsuTriAudioLink));
                 assert!(!viz.osu_tri_audiolink());
                 assert!(viz.apply_local_action(&VizHitAction::ToggleKiaiSensitivity));
-                assert_eq!(
-                    crate::audio_viz::get_kiai_sensitivity(),
-                    crate::audio_viz::ChorusSensitivity::Conservative
-                );
-                // Re-render in Conservative sensitivity + AudioLink triangles OFF to verify hover & labels
-                renderer.begin_draw(Color::rgb(12, 12, 16));
-                viz.draw(
-                    &mut renderer,
-                    area,
-                    &snap,
-                    &track,
-                    None,
-                    None,
-                    &prefs,
-                    &devices,
-                    None,
-                    60.0,
-                    true,
-                    "VSync",
-                    false,
-                    (tri_pill_rect.center_x(), tri_pill_rect.center_y()),
-                    false,
-                    false,
-                );
-                renderer.end_draw_and_present(false);
+                assert_eq!(get_kiai_sensitivity(), ChorusSensitivity::Conservative);
+                redraw(&mut viz, &mut renderer);
                 assert!(viz.apply_local_action(&VizHitAction::ToggleOsuTriAudioLink));
                 assert!(viz.osu_tri_audiolink());
                 assert!(viz.apply_local_action(&VizHitAction::ToggleKiaiSensitivity));
-                assert_eq!(
-                    crate::audio_viz::get_kiai_sensitivity(),
-                    crate::audio_viz::ChorusSensitivity::Aggressive
-                );
+                assert_eq!(get_kiai_sensitivity(), ChorusSensitivity::Aggressive);
 
                 assert!(viz.apply_local_action(&VizHitAction::ToggleKiaiDetectorMode));
-                assert_eq!(
-                    crate::audio_viz::get_kiai_detector_mode(),
-                    crate::audio_viz::KiaiDetectorMode::Heuristic
-                );
-                // Re-render in Heuristic mode: sensitivity pill vanishes, tri pill aligns 8 DIP left of mode pill
-                renderer.begin_draw(Color::rgb(12, 12, 16));
-                viz.draw(
-                    &mut renderer,
-                    area,
-                    &snap,
-                    &track,
-                    None,
-                    None,
-                    &prefs,
-                    &devices,
-                    None,
-                    60.0,
-                    true,
-                    "VSync",
-                    false,
-                    (mode_pill_rect.center_x(), mode_pill_rect.center_y()),
-                    false,
-                    false,
-                );
-                renderer.end_draw_and_present(false);
+                assert_eq!(get_kiai_detector_mode(), KiaiDetectorMode::Heuristic);
+                assert!(viz.is_menu_open(), "changing an option keeps the menu open");
+                redraw(&mut viz, &mut renderer);
                 assert!(
-                    !viz.hit_zones
-                        .iter()
-                        .any(|hz| matches!(hz.action, VizHitAction::ToggleKiaiSensitivity)),
-                    "ToggleKiaiSensitivity hit zone must not exist in Heuristic mode"
-                );
-                let tri_heur = viz
-                    .hit_zones
-                    .iter()
-                    .find(|hz| matches!(hz.action, VizHitAction::ToggleOsuTriAudioLink))
-                    .expect("ToggleOsuTriAudioLink hit zone must exist in Heuristic mode")
-                    .rect;
-                assert!(
-                    (mode_pill_rect.x - tri_heur.right() - 8.0).abs() < 1e-3,
-                    "tri pill must sit 8 DIP left of mode pill in Heuristic mode"
+                    !has(&viz, VizHitAction::ToggleKiaiSensitivity),
+                    "the response option belongs to the neural model only"
                 );
                 assert!(viz.apply_local_action(&VizHitAction::ToggleKiaiDetectorMode));
-                assert_eq!(
-                    crate::audio_viz::get_kiai_detector_mode(),
-                    crate::audio_viz::KiaiDetectorMode::Neural
-                );
+                assert_eq!(get_kiai_detector_mode(), KiaiDetectorMode::Neural);
+
+                // A click beside the menu closes it and does nothing else.
+                redraw(&mut viz, &mut renderer);
+                let hit = |viz: &VisualizerState, x: f32, y: f32| {
+                    viz.hit_zones.iter().rev().find(|hz| hz.rect.contains(x, y)).map(|hz| hz.action.clone())
+                };
+                let outside = hit(&viz, 40.0, area.bottom() - 120.0).expect("zone beside the menu");
+                assert!(matches!(outside, VizHitAction::CloseMenu));
+                assert!(viz.apply_local_action(&outside));
+                assert!(!viz.is_menu_open());
             }
             assert_eq!(
                 renderer.total_d2d_end_draw_errors(),
@@ -11185,10 +10878,6 @@ mod tests {
                 &prefs,
                 &devices,
                 None,
-                60.0,
-                true,
-                "VSync",
-                false,
                 (640.0, 360.0),
                 false,
                 false,
@@ -11210,6 +10899,7 @@ mod tests {
         viz.style = VizStyle::AudioLink;
         for &demo in &AudioLinkDemo::ALL {
             viz.set_audiolink_demo(demo);
+            viz.menu_open = true;
             viz.step_active(&snap, 1.0 / 60.0, false);
             renderer.begin_draw(Color::rgb(12, 12, 16));
             viz.draw(
@@ -11222,10 +10912,6 @@ mod tests {
                 &prefs,
                 &devices,
                 None,
-                60.0,
-                true,
-                "VSync",
-                false,
                 (640.0, 360.0),
                 false,
                 false,
@@ -11236,6 +10922,7 @@ mod tests {
                 .iter()
                 .filter(|hz| matches!(hz.action, VizHitAction::SelectAudioLinkDemo(_)))
                 .count();
+            dump(&renderer, &format!("scene_{demo:?}.png"));
             assert_eq!(
                 demo_pills, 13,
                 "AudioLink demo {demo:?} must expose all 13 demo selector pills"
@@ -11248,7 +10935,7 @@ mod tests {
                     .count();
                 assert_eq!(
                     bg_zones, 2,
-                    "CurvedStage must expose CycleCurvedStageBg on both stage click and top-right HUD pill"
+                    "CurvedStage must expose CycleCurvedStageBg on both stage click and the menu"
                 );
             } else if demo == AudioLinkDemo::ReactorCore {
                 let reactor_zones = viz
@@ -11258,7 +10945,7 @@ mod tests {
                     .count();
                 assert_eq!(
                     reactor_zones, 2,
-                    "ReactorCore must expose ToggleReactorSubStyle on both stage click and top-right HUD pill"
+                    "ReactorCore must expose ToggleReactorSubStyle on both stage click and the menu"
                 );
             } else if demo == AudioLinkDemo::SilkBackdrop {
                 assert!(
@@ -11283,7 +10970,7 @@ mod tests {
         snap.audio_seq += 1;
         viz.step_active(&snap, 1.0 / 60.0, false);
         renderer.begin_draw(Color::rgb(12, 12, 16));
-        viz.draw(&mut renderer, area, &snap, &track, None, None, &prefs, &devices, None, 60.0, true, "VSync", false, (0.0, 0.0), false, false);
+        viz.draw(&mut renderer, area, &snap, &track, None, None, &prefs, &devices, None, (0.0, 0.0), false, false);
         renderer.end_draw_and_present(false);
 
         viz.style = VizStyle::AudioLink;
@@ -11292,15 +10979,16 @@ mod tests {
             viz.apply_local_action(&VizHitAction::CycleCurvedStageBg);
             viz.step_active(&snap, 1.0 / 60.0, false);
             renderer.begin_draw(Color::rgb(12, 12, 16));
-            viz.draw(&mut renderer, area, &snap, &track, None, None, &prefs, &devices, None, 60.0, true, "VSync", false, (0.0, 0.0), false, false);
+            viz.draw(&mut renderer, area, &snap, &track, None, None, &prefs, &devices, None, (0.0, 0.0), false, false);
             renderer.end_draw_and_present(false);
         }
 
+        viz.menu_open = false;
         viz.set_audiolink_demo(AudioLinkDemo::ReactorCore);
         viz.apply_local_action(&VizHitAction::ToggleReactorSubStyle);
         viz.step_active(&snap, 1.0 / 60.0, false);
         renderer.begin_draw(Color::rgb(12, 12, 16));
-        viz.draw(&mut renderer, area, &snap, &track, None, None, &prefs, &devices, None, 60.0, true, "VSync", false, (0.0, 0.0), false, false);
+        viz.draw(&mut renderer, area, &snap, &track, None, None, &prefs, &devices, None, (0.0, 0.0), false, false);
         renderer.end_draw_and_present(false);
 
         viz.set_audiolink_demo(AudioLinkDemo::WmpAlchemy);
@@ -11308,7 +10996,7 @@ mod tests {
             viz.apply_local_action(&VizHitAction::CycleWmpAlchemyPreset);
             viz.step_active(&snap, 1.0 / 30.0, false);
             renderer.begin_draw(Color::rgb(12, 12, 16));
-            viz.draw(&mut renderer, area, &snap, &track, None, None, &prefs, &devices, None, 60.0, true, "VSync", false, (0.0, 0.0), false, false);
+            viz.draw(&mut renderer, area, &snap, &track, None, None, &prefs, &devices, None, (0.0, 0.0), false, false);
             renderer.end_draw_and_present(false);
         }
 
@@ -11317,7 +11005,7 @@ mod tests {
             viz.apply_local_action(&VizHitAction::CycleCloudyBackdropPreset);
             viz.step_active(&snap, 1.0 / 60.0, false);
             renderer.begin_draw(Color::rgb(12, 12, 16));
-            viz.draw(&mut renderer, area, &snap, &track, None, None, &prefs, &devices, None, 60.0, true, "VSync", false, (512.0, 320.0), false, false);
+            viz.draw(&mut renderer, area, &snap, &track, None, None, &prefs, &devices, None, (512.0, 320.0), false, false);
             renderer.end_draw_and_present(false);
         }
 
@@ -11327,26 +11015,34 @@ mod tests {
             let narrow_area = RectF::new(0.0, 0.0, narrow_w, 640.0);
             viz.set_immersive_viewport(narrow_area, 0.65);
             viz.style = VizStyle::AudioLink;
+            viz.menu_open = true;
             viz.set_audiolink_demo(AudioLinkDemo::CurvedStage);
             renderer.begin_draw(Color::rgb(12, 12, 16));
-            viz.draw(&mut renderer, narrow_area, &snap, &track, None, None, &prefs, &devices, None, 60.0, true, "VSync", false, (0.0, 0.0), false, false);
+            viz.draw(&mut renderer, narrow_area, &snap, &track, None, None, &prefs, &devices, None, (0.0, 0.0), false, false);
             renderer.end_draw_and_present(false);
             let style_pills = viz
                 .hit_zones
                 .iter()
                 .filter(|hz| matches!(hz.action, VizHitAction::SelectStyle(_)))
                 .count();
-            let demo_pills = viz
+            let demo_rects: Vec<RectF> = viz
                 .hit_zones
                 .iter()
                 .filter(|hz| matches!(hz.action, VizHitAction::SelectAudioLinkDemo(_)))
-                .count();
+                .map(|hz| hz.rect)
+                .collect();
+            dump(&renderer, &format!("menu_narrow_{narrow_w}.png"));
+            let demo_pills = demo_rects.len();
+            assert!(
+                demo_rects.iter().all(|z| z.x >= 0.0 && z.right() <= narrow_w && z.bottom() <= 640.0 - 96.0),
+                "narrow ({narrow_w}px) menu must stay above the player bar: {demo_rects:?}"
+            );
             assert_eq!(style_pills, 4, "narrow ({narrow_w}px) switcher must expose all 4 style pills");
             assert_eq!(demo_pills, 13, "narrow ({narrow_w}px) AudioLink strip must expose all 13 demo pills");
 
             viz.style = VizStyle::OsuCircle;
             renderer.begin_draw(Color::rgb(12, 12, 16));
-            viz.draw(&mut renderer, narrow_area, &snap, &track, None, None, &prefs, &devices, None, 60.0, true, "VSync", false, (0.0, 0.0), false, false);
+            viz.draw(&mut renderer, narrow_area, &snap, &track, None, None, &prefs, &devices, None, (0.0, 0.0), false, false);
             renderer.end_draw_and_present(false);
             let tri_r = viz
                 .hit_zones
@@ -11785,10 +11481,6 @@ mod tests {
                 &prefs,
                 &devices,
                 None,
-                60.0,
-                true,
-                "VSync",
-                false,
                 (640.0, 410.0),
                 false,
                 false,

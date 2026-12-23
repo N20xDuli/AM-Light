@@ -535,8 +535,8 @@ fn test_i18n_languages_autonyms_templates_and_metadata_safety() {
     assert_eq!(translate_ui_text_for("设置", ResolvedLang::Ja), "設定");
     assert_eq!(translate_ui_text_for("设置", ResolvedLang::Ko), "설정");
     assert_eq!(
-        translate_ui_text_for("待播清单 (12)", ResolvedLang::En),
-        "Up Next (12)"
+        translate_ui_text_for("同步资料库（12）", ResolvedLang::En),
+        "Sync Library (12)"
     );
     assert_eq!(
         translate_ui_text_for("前往艺人 · 周杰伦", ResolvedLang::En),
@@ -555,8 +555,8 @@ fn test_i18n_languages_autonyms_templates_and_metadata_safety() {
         "Source: \"深夜电台\" · 25 tracks"
     );
     assert_eq!(
-        translate_ui_text_for("界面语言已切换为：English", ResolvedLang::En),
-        "Language switched to: English"
+        translate_ui_text_for("已将 3 首歌曲添加到“跑步”", ResolvedLang::En),
+        "Added 3 song(s) to “跑步”"
     );
 
     // 4. User media metadata safety: Chinese song titles, artist names, album titles stay untouched!

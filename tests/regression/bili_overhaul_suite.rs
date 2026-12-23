@@ -673,8 +673,9 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
             share: 890,
             reply: 418,
             is_liked: false,
-            is_coined: false,
+            is_coined: Some(false),
             is_favored: true,
+            parts: Vec::new(),
             collection_title: Some("编解码与渲染".to_string()),
             collection_episodes: vec![
                 BiliVideoEpisode {
@@ -880,8 +881,11 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
         // Verify two-column interaction controls, danmaku submit, codec switch, and close
         ui.execute_action(UiAction::ToggleBiliVideoLike);
         assert!(ui.bili_video_stage.liked);
+        ui.bili_video_stage.coined = Some(false);
         ui.execute_action(UiAction::CoinBiliVideo);
-        assert!(ui.bili_video_stage.coined);
+        assert_eq!(ui.bili_video_stage.coined, Some(false));
+        ui.execute_action(UiAction::AcceptBiliVideoConfirm);
+        assert_eq!(ui.bili_video_stage.coined, Some(true));
         ui.execute_action(UiAction::ToggleBiliFollowUp);
         assert!(ui.bili_video_stage.followed_up);
         ui.execute_action(UiAction::ToggleBiliVideoDesc);

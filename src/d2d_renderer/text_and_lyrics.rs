@@ -552,6 +552,30 @@ impl D2DRenderer {
         self.draw_text_ex(text, rect, size, weight, color, align, vcenter, false, true);
     }
 
+    /// Left-aligned monospace text shown exactly as typed (never translated).
+    pub fn draw_mono_text_raw(
+        &mut self,
+        text: &str,
+        rect: RectF,
+        size: f32,
+        weight: u16,
+        color: Color,
+    ) {
+        self.draw_text_ex_inner(
+            text,
+            rect,
+            size,
+            weight,
+            color,
+            TextAlign::Left,
+            true,
+            false,
+            true,
+            false,
+            false,
+        );
+    }
+
     /// Explicit cache-bypassing monospace draw for ticking playback timers (`01:23`, `-03:45`) and
     /// live numeric meters so they never allocate or evict entries in `text_layout_cache`.
     #[allow(clippy::too_many_arguments)]
@@ -737,10 +761,20 @@ impl D2DRenderer {
         size: f32,
         weight: u16,
     ) -> Vec<(usize, f32)> {
+        self.compute_single_line_char_xs_ex(text, size, weight, false)
+    }
+
+    pub fn compute_single_line_char_xs_ex(
+        &mut self,
+        text: &str,
+        size: f32,
+        weight: u16,
+        mono: bool,
+    ) -> Vec<(usize, f32)> {
         if text.is_empty() {
             return vec![(0, 0.0)];
         }
-        let Some((fmt, _)) = self.get_or_create_format(size, weight, TextAlign::Left, true, false, false)
+        let Some((fmt, _)) = self.get_or_create_format(size, weight, TextAlign::Left, true, false, mono)
         else {
             let mut out = Vec::new();
             let mut x = 0.0f32;

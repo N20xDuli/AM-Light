@@ -29,14 +29,6 @@ pub(in crate::app_ui) enum SettingsToggleId {
     PerfPageCache = 301,
     UpdateProxy = 703,
     PerfAggressiveMemTrim = 302,
-    PerfDropGuard = 320,
-    PerfDegradeGlass = 321,
-    PerfDegradeLyricsBlur = 322,
-    PerfDegradeHomeMotion = 323,
-    PerfMemGuard = 330,
-    PerfMemAggressiveTrim = 331,
-    PerfMemDisableHomeMotion = 332,
-    PerfMemDisableLyricsMotion = 333,
 
     LyricsLimitUnfocusedFps = 401,
     LyricsImmersive = 402,
@@ -80,7 +72,279 @@ pub(in crate::app_ui) enum SettingsToggleId {
     CompanionGateway = 901,
 }
 
+/// Where a row stands in its card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app_ui) enum RowKind {
+    First,
+    Next,
+    /// Only applies through the row above it: one step in, smaller, in the secondary colour.
+    Dependent,
+}
+
+pub(in crate::app_ui) const SETTINGS_ROW_H: f32 = 50.0;
+/// Row with a line of explanation under its label.
+pub(in crate::app_ui) const SETTINGS_NOTE_ROW_H: f32 = 58.0;
+pub(in crate::app_ui) const SETTINGS_DEPENDENT_ROW_H: f32 = 44.0;
+const DEPENDENT_INDENT: f32 = 24.0;
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::app_ui) static DRAWN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl AppUi {
+    /// Header (if any) and background of a settings card. Returns the top of its first row.
+    pub(in crate::app_ui) fn draw_settings_card(
+        r: &mut D2DRenderer,
+        cx: f32,
+        y: f32,
+        cw: f32,
+        header: &str,
+        h: f32,
+    ) -> f32 {
+        let top = if header.is_empty() {
+            y
+        } else {
+            Self::draw_ipad_section_header(r, cx, y, cw, header)
+        };
+        Self::draw_ipad_card_box(r, RectF::new(cx, top, cw, h), h <= SETTINGS_ROW_H);
+        top
+    }
+
+    /// Divider and label shared by every settings row. Returns the left edge of the label.
+    pub(in crate::app_ui) fn draw_settings_row(
+        r: &mut D2DRenderer,
+        row: RectF,
+        kind: RowKind,
+        title: &str,
+    ) -> f32 {
+        Self::draw_settings_row_text(r, row, kind, title, "", row.right() - 18.0)
+    }
+
+    /// As `draw_settings_row`, with a line of explanation and the right edge of both texts.
+    pub(in crate::app_ui) fn draw_settings_row_text(
+        r: &mut D2DRenderer,
+        row: RectF,
+        kind: RowKind,
+        title: &str,
+        note: &str,
+        right: f32,
+    ) -> f32 {
+        #[cfg(test)]
+        DRAWN_ROWS.with(|n| n.set(n.get() + 1));
+        let dependent = kind == RowKind::Dependent;
+        let indent = if dependent { DEPENDENT_INDENT } else { 0.0 };
+        if kind != RowKind::First {
+            Self::draw_ipad_divider(r, row.x + indent, row.w - indent, row.y);
+        }
+        let x = row.x + 18.0 + indent;
+        let w = (right - x).max(60.0);
+        let (title_r, note_r) = if note.is_empty() {
+            (RectF::new(x, row.y, w, row.h), RectF::default())
+        } else {
+            let top = row.center_y() - 20.0;
+            (RectF::new(x, top, w, 20.0), RectF::new(x, top + 21.0, w, 18.0))
+        };
+        let (title, note) = (i18n::ui_label(title), i18n::ui_label(note));
+        let size = if dependent { 13.0 } else { 14.5 };
+        let title_size = Self::fitting_size(r, &title, size, 400, w, 11.5);
+        let note_size = Self::fitting_size(r, &note, 11.6, 400, w, 10.0);
+        r.draw_text(
+            &title,
+            title_r,
+            title_size,
+            400,
+            if dependent {
+                Theme::text_secondary()
+            } else {
+                Theme::text_primary()
+            },
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.draw_text(
+            &note,
+            note_r,
+            note_size,
+            400,
+            Self::settings_note_color(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        x
+    }
+
+    /// The font size at which `text` fits into `max_w`, not below `min`.
+    pub(in crate::app_ui) fn fitting_size(
+        r: &mut D2DRenderer,
+        text: &str,
+        size: f32,
+        weight: u16,
+        max_w: f32,
+        min: f32,
+    ) -> f32 {
+        let w = r.measure_single_line_text_width(text, size, weight);
+        if w <= max_w {
+            size
+        } else {
+            (size * max_w / w * 10.0).floor().max(min * 10.0) / 10.0
+        }
+    }
+
+    /// Explanations and states inside the cards.
+    pub(in crate::app_ui) fn settings_note_color() -> Color {
+        if Theme::is_light() {
+            Theme::text_secondary()
+        } else {
+            Color::rgba(255, 255, 255, 0.50)
+        }
+    }
+
+    pub(in crate::app_ui) fn settings_row_label_right(r: &mut D2DRenderer, x: f32, kind: RowKind, title: &str) -> f32 {
+        let size = if kind == RowKind::Dependent { 13.0 } else { 14.5 };
+        x + r.measure_single_line_text_width(&i18n::ui_label(title), size, 400)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app_ui) fn draw_settings_toggle_row(
+        &mut self,
+        r: &mut D2DRenderer,
+        row: RectF,
+        kind: RowKind,
+        toggle_id: SettingsToggleId,
+        title: &str,
+        note: &str,
+        is_on: bool,
+        action: UiAction,
+    ) {
+        if kind != RowKind::Dependent {
+            Self::draw_settings_row(r, row, kind, "");
+            self.draw_ipad_toggle_row(r, row, toggle_id, title, note, is_on, action);
+            return;
+        }
+        let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
+            && row.contains(self.mouse_pos.0, self.mouse_pos.1);
+        if hov {
+            r.fill_rounded_rect(row.inset(4.0, 4.0), 12.0, Theme::row_hover());
+        }
+        Self::draw_settings_row_text(r, row, kind, title, note, row.right() - 74.0);
+        self.draw_ipad_switch(r, row, toggle_id, is_on, hov);
+        self.hit_regions.push(HitRegion { rect: row, action });
+    }
+
+    /// Row that opens a second-level page, with its current state in grey.
+    pub(in crate::app_ui) fn draw_settings_entry_row(
+        &mut self,
+        r: &mut D2DRenderer,
+        row: RectF,
+        kind: RowKind,
+        page: settings_nav::SettingsDetailPage,
+        state: &str,
+    ) {
+        Self::draw_settings_row(r, row, kind, "");
+        self.draw_ipad_value_row(
+            r,
+            row,
+            &page.title_text(),
+            &i18n::ui_label(state),
+            Some(SfIcon::ChevronRight),
+            Some(UiAction::OpenSettingsDetail(page)),
+        );
+    }
+
+    /// Label with a right-aligned segmented control of at most `want_w`.
+    pub(in crate::app_ui) fn draw_settings_segmented_row<const N: usize>(
+        &mut self,
+        r: &mut D2DRenderer,
+        row: RectF,
+        kind: RowKind,
+        title: &str,
+        want_w: f32,
+        items: [(&str, bool, UiAction); N],
+    ) {
+        let x = Self::draw_settings_row(r, row, kind, title);
+        let left = Self::settings_row_label_right(r, x, kind, title) + 16.0;
+        let right = row.right() - 18.0;
+        let w = want_w.min(right - left).max(N as f32 * 34.0);
+        let widest = items
+            .iter()
+            .map(|(label, ..)| r.measure_single_line_text_width(&i18n::ui_label(label), 12.0, 600))
+            .fold(1.0f32, f32::max);
+        let room = (w - 6.0) / N as f32 - 10.0;
+        let size = (12.0 * room / widest).clamp(9.5, 12.0);
+        self.draw_ipad_segmented(
+            r,
+            RectF::new(right - w, row.center_y() - 16.0, w, 32.0),
+            items,
+            size,
+            false,
+        );
+    }
+
+    /// Label, slider and value on one line, the value between step buttons if there are any.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app_ui) fn draw_settings_slider_row(
+        &mut self,
+        r: &mut D2DRenderer,
+        row: RectF,
+        kind: RowKind,
+        title: &str,
+        value: &str,
+        norm: f32,
+        dragging: bool,
+        steps: Option<(UiAction, UiAction)>,
+        action: fn(RectF) -> UiAction,
+    ) {
+        Self::draw_settings_row(r, row, kind, title);
+        let mut right = row.right() - 18.0;
+        if let Some((down, up)) = steps {
+            let mid = row.center_y();
+            let inc = RectF::new(right - 26.0, mid - 12.0, 26.0, 24.0);
+            let val = RectF::new(inc.x - 52.0, row.y, 50.0, row.h);
+            let dec = RectF::new(val.x - 28.0, mid - 12.0, 26.0, 24.0);
+            self.draw_ipad_pill_btn(r, dec, "-", None, false, Some(down));
+            self.draw_ipad_pill_btn(r, inc, "+", None, false, Some(up));
+            r.draw_mono_text(value, val, 12.6, 500, Theme::text_secondary(), TextAlign::Center, true);
+            right = dec.x;
+        } else {
+            let val = RectF::new(right - 54.0, row.y, 54.0, row.h);
+            r.draw_mono_text(value, val, 12.6, 500, Theme::text_secondary(), TextAlign::Right, true);
+            right = val.x;
+        }
+        let left = (row.x + row.w * 0.42).min(right - 94.0);
+        let bar = RectF::new(left, row.center_y() - 2.0, right - 14.0 - left, 4.0);
+        let hit = RectF::new(bar.x - 8.0, row.y + 6.0, bar.w + 16.0, row.h - 12.0);
+        self.draw_ipad_slider(r, bar, hit, norm, dragging, action(bar));
+    }
+
+    /// Row whose controls are text buttons at its right end, given in reading order.
+    pub(in crate::app_ui) fn draw_settings_button_row<const N: usize>(
+        &mut self,
+        r: &mut D2DRenderer,
+        row: RectF,
+        kind: RowKind,
+        title: &str,
+        note: &str,
+        buttons: [(&str, Option<UiAction>); N],
+    ) {
+        let mut right = row.right() - 18.0;
+        for (label, action) in buttons.into_iter().rev() {
+            let w = Self::settings_button_width(r, label);
+            let rect = RectF::new(right - w, row.center_y() - 14.0, w, 28.0);
+            let destructive = matches!(action, Some(UiAction::AskBefore(_)));
+            self.draw_ipad_pill_btn(r, rect, label, None, destructive, action);
+            right = rect.x - 8.0;
+        }
+        Self::draw_settings_row_text(r, row, kind, title, note, right - 6.0);
+    }
+
+    pub(in crate::app_ui) fn settings_button_width(r: &mut D2DRenderer, label: &str) -> f32 {
+        (r.measure_single_line_text_width(&i18n::ui_label(label), 12.0, 600).ceil() + 26.0)
+            .max(54.0)
+    }
+
     // ========================================================================
     // Settings Page (Authentic Dark iPadOS 26 Inset-Grouped UI + Live Liquid Glass Chrome)
     // ========================================================================
@@ -95,7 +359,7 @@ impl AppUi {
         let is_light = Theme::is_light();
         if !is_light {
             r.draw_text(
-                title,
+                &i18n::ui_label(title),
                 RectF::new(tr.x, tr.y + 1.0, tr.w, tr.h),
                 12.5,
                 600,
@@ -106,7 +370,7 @@ impl AppUi {
             );
         }
         r.draw_text(
-            title,
+            &i18n::ui_label(title),
             tr,
             12.5,
             600,
@@ -122,6 +386,17 @@ impl AppUi {
         y + 27.0
     }
 
+    /// Height for `draw_ipad_section_footer` that holds the whole text.
+    pub(in crate::app_ui) fn settings_footer_height(r: &mut D2DRenderer, text: &str, cw: f32) -> f32 {
+        let w = r.measure_single_line_text_width(&i18n::ui_label(text), 11.8, 400);
+        // Lines break at words, so they do not fill the width.
+        if w <= cw - 36.0 {
+            20.0
+        } else {
+            4.0 + 16.0 * (w * 1.08 / (cw - 36.0)).ceil()
+        }
+    }
+
     pub(in crate::app_ui) fn draw_ipad_section_footer(
         r: &mut D2DRenderer,
         cx: f32,
@@ -134,7 +409,7 @@ impl AppUi {
         let is_light = Theme::is_light();
         if !is_light {
             r.draw_text(
-                text,
+                &i18n::ui_label(text),
                 RectF::new(tr.x, tr.y + 1.0, tr.w, tr.h),
                 11.8,
                 400,
@@ -145,7 +420,7 @@ impl AppUi {
             );
         }
         r.draw_text(
-            text,
+            &i18n::ui_label(text),
             tr,
             11.8,
             400,
@@ -174,7 +449,8 @@ impl AppUi {
         r.draw_line(
             cx + 18.0,
             div_y,
-            cx + cw,
+            // The stroke has a round cap: stop before the 1 px card border so it does not poke out.
+            cx + cw - 1.5,
             div_y,
             Theme::ink(0.085),
             1.0,
@@ -264,10 +540,12 @@ impl AppUi {
             8.5
         };
         r.fill_rounded_rect(rect, pill_r, bg);
+        let label = i18n::ui_label(label);
+        let size = Self::fitting_size(r, &label, 12.0, 600, rect.w - 10.0, 9.5);
         r.draw_text(
-            label,
+            &label,
             rect.inset(4.0, 0.0),
-            12.0,
+            size,
             weight,
             fg,
             TextAlign::Center,
@@ -326,6 +604,9 @@ impl AppUi {
         let pad = 3.0f32;
         let seg_w = ((rect.w - pad * 2.0) / (N as f32)).max(12.0);
         let seg_h = (rect.h - pad * 2.0).max(16.0);
+        let font_size = items.iter().fold(font_size, |size, (_, lbl, ..)| {
+            Self::fitting_size(r, &i18n::ui_label(lbl), size, 600, seg_w - 6.0, 8.8)
+        });
         let pill_rad = seg_h * 0.5;
 
         let mut sel_idx: Option<usize> = None;
@@ -429,6 +710,8 @@ impl AppUi {
         };
 
         for (i, (icon_opt, lbl, sel, act)) in items.into_iter().enumerate() {
+            let lbl_tr = i18n::ui_label(lbl);
+            let lbl: &str = &lbl_tr;
             let sr = RectF::new(
                 rect.x + pad + (i as f32) * seg_w,
                 rect.y + pad,
@@ -444,8 +727,7 @@ impl AppUi {
             let weight = if sel { 600 } else { 500 };
 
             if let Some(icon) = icon_opt {
-                let translated = i18n::translate_ui_text(lbl);
-                let text_w = r.measure_single_line_text_width(&translated, font_size, weight);
+                let text_w = r.measure_single_line_text_width(lbl, font_size, weight);
                 let icon_sz = (font_size + 1.8).clamp(12.5, 15.0);
                 let gap = 5.5f32;
                 let cluster_w = icon_sz + gap + text_w;
@@ -470,7 +752,7 @@ impl AppUi {
                         );
                     } else {
                         r.draw_text(
-                            lbl,
+                            &i18n::ui_label(lbl),
                             RectF::new(tx, sr.y, tw, sr.h),
                             font_size,
                             weight,
@@ -492,8 +774,8 @@ impl AppUi {
                     );
                 } else {
                     r.draw_text(
-                        lbl,
-                        sr.inset(4.0, 0.0),
+                        &i18n::ui_label(lbl),
+                        sr.inset(2.0, 0.0),
                         font_size,
                         weight,
                         fg,
@@ -514,8 +796,8 @@ impl AppUi {
                 );
             } else {
                 r.draw_text(
-                    lbl,
-                    sr.inset(4.0, 0.0),
+                    &i18n::ui_label(lbl),
+                    sr.inset(2.0, 0.0),
                     font_size,
                     weight,
                     fg,
@@ -602,212 +884,6 @@ impl AppUi {
         self.hit_regions.push(HitRegion { rect: hit, action });
     }
 
-    pub(in crate::app_ui) const FROSTED_GLASS_OPACITY_ROW_H: f32 = 62.0;
-
-    /// Standalone Appearance slider row for user-adjustable FrostedGlass opacity (`15%..=95%`),
-    /// composable into both the Appearance card and secondary Appearance sub-pages.
-    pub(in crate::app_ui) fn draw_frosted_glass_opacity_slider_row(
-        &mut self,
-        r: &mut D2DRenderer,
-        cx: f32,
-        py: f32,
-        cw: f32,
-    ) -> f32 {
-        let cur_op = clamp_frosted_glass_opacity(self.settings.frosted_glass_opacity);
-        let muted_56 = if Theme::is_light() {
-            Theme::text_secondary()
-        } else {
-            Color::rgba(255, 255, 255, 0.56)
-        };
-        r.draw_text(
-            "毛玻璃不透明度",
-            RectF::new(cx + 18.0, py + 9.0, 220.0, 22.0),
-            14.0,
-            400,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        r.draw_mono_text(
-            &format!("{:.0}%", cur_op * 100.0),
-            RectF::new(cx + cw - 92.0, py + 9.0, 74.0, 22.0),
-            12.8,
-            500,
-            muted_56,
-            TextAlign::Right,
-            true,
-        );
-        let span = (d2d_renderer::MAX_FROSTED_GLASS_OPACITY
-            - d2d_renderer::MIN_FROSTED_GLASS_OPACITY)
-            .max(0.01);
-        let norm = ((cur_op - d2d_renderer::MIN_FROSTED_GLASS_OPACITY) / span).clamp(0.0, 1.0);
-        let op_bar = RectF::new(cx + 22.0, py + 41.0, (cw - 44.0).max(120.0), 4.0);
-        let op_hit = RectF::new(op_bar.x - 6.0, py + 28.0, op_bar.w + 12.0, 30.0);
-        self.draw_ipad_slider(
-            r,
-            op_bar,
-            op_hit,
-            norm,
-            matches!(self.active_drag, Some(ActiveDrag::FrostedGlassOpacity(_))),
-            UiAction::ScrubFrostedGlassOpacity(op_bar),
-        );
-        py + Self::FROSTED_GLASS_OPACITY_ROW_H
-    }
-
-    pub(in crate::app_ui) const FROSTED_GLASS_RESOLUTION_ROW_H: f32 = 62.0;
-
-    /// Standalone Appearance slider row for user-adjustable FrostedGlass backdrop resolution
-    /// (`25%..=100%`, 5% step, default `50%`), aligned with [`Self::draw_frosted_glass_opacity_slider_row`].
-    pub(in crate::app_ui) fn draw_frosted_glass_resolution_slider_row(
-        &mut self,
-        r: &mut D2DRenderer,
-        cx: f32,
-        py: f32,
-        cw: f32,
-    ) -> f32 {
-        let cur_res = clamp_frosted_glass_resolution(self.settings.frosted_glass_resolution);
-        let muted_56 = if Theme::is_light() {
-            Theme::text_secondary()
-        } else {
-            Color::rgba(255, 255, 255, 0.56)
-        };
-        r.draw_text(
-            "毛玻璃分辨率",
-            RectF::new(cx + 18.0, py + 9.0, 220.0, 22.0),
-            14.0,
-            400,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        let inc_r = RectF::new(cx + cw - 18.0 - 26.0, py + 7.0, 26.0, 22.0);
-        let val_r = RectF::new(inc_r.x - 48.0, py + 7.0, 44.0, 22.0);
-        let dec_r = RectF::new(val_r.x - 30.0, py + 7.0, 26.0, 22.0);
-        let step_down = clamp_frosted_glass_resolution(((cur_res * 20.0).round() - 1.0) / 20.0);
-        let step_up = clamp_frosted_glass_resolution(((cur_res * 20.0).round() + 1.0) / 20.0);
-        self.draw_ipad_pill_btn(
-            r,
-            dec_r,
-            "-",
-            None,
-            false,
-            Some(UiAction::SetFrostedGlassResolution(step_down)),
-        );
-        r.draw_mono_text(
-            &format!("{:.0}%", cur_res * 100.0),
-            val_r,
-            12.6,
-            500,
-            muted_56,
-            TextAlign::Center,
-            true,
-        );
-        self.draw_ipad_pill_btn(
-            r,
-            inc_r,
-            "+",
-            None,
-            false,
-            Some(UiAction::SetFrostedGlassResolution(step_up)),
-        );
-        let span = (d2d_renderer::MAX_FROSTED_GLASS_RESOLUTION
-            - d2d_renderer::MIN_FROSTED_GLASS_RESOLUTION)
-            .max(0.01);
-        let norm = ((cur_res - d2d_renderer::MIN_FROSTED_GLASS_RESOLUTION) / span).clamp(0.0, 1.0);
-        let res_bar = RectF::new(cx + 22.0, py + 41.0, (cw - 44.0).max(120.0), 4.0);
-        let res_hit = RectF::new(res_bar.x - 6.0, py + 30.0, res_bar.w + 12.0, 28.0);
-        self.draw_ipad_slider(
-            r,
-            res_bar,
-            res_hit,
-            norm,
-            matches!(
-                self.active_drag,
-                Some(ActiveDrag::FrostedGlassResolution(_))
-            ),
-            UiAction::ScrubFrostedGlassResolution(res_bar),
-        );
-        py + Self::FROSTED_GLASS_RESOLUTION_ROW_H
-    }
-
-    pub(in crate::app_ui) const FROSTED_GLASS_BORDER_ROW_H: f32 = 52.0;
-
-    /// Draws the 2×2 single-layer `FrostedGlass` perimeter border tone switches inside `外观 -> 表面材质`:
-    /// - `深色模式描边`: `黑色` / `浅色`
-    /// - `浅色模式描边`: `深色` / `浅色`
-    pub(in crate::app_ui) fn draw_frosted_glass_border_tone_rows(
-        &mut self,
-        r: &mut D2DRenderer,
-        cx: f32,
-        mut py: f32,
-        cw: f32,
-    ) -> f32 {
-        let seg_w = 156.0f32.min((cw - 196.0).max(116.0));
-        let seg_x = cx + cw - 18.0 - seg_w;
-
-        r.draw_text(
-            "深色模式描边",
-            RectF::new(cx + 18.0, py, (seg_x - cx - 28.0).max(80.0), Self::FROSTED_GLASS_BORDER_ROW_H),
-            14.2,
-            400,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        self.draw_ipad_segmented(
-            r,
-            RectF::new(seg_x, py + 10.0, seg_w, 32.0),
-            [
-                (
-                    "黑色",
-                    !self.settings.frosted_glass_border_light_in_dark,
-                    UiAction::SetFrostedGlassBorderLightInDark(false),
-                ),
-                (
-                    "浅色",
-                    self.settings.frosted_glass_border_light_in_dark,
-                    UiAction::SetFrostedGlassBorderLightInDark(true),
-                ),
-            ],
-            12.8,
-            false,
-        );
-        py += Self::FROSTED_GLASS_BORDER_ROW_H;
-        Self::draw_ipad_divider(r, cx, cw, py);
-
-        r.draw_text(
-            "浅色模式描边",
-            RectF::new(cx + 18.0, py, (seg_x - cx - 28.0).max(80.0), Self::FROSTED_GLASS_BORDER_ROW_H),
-            14.2,
-            400,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        self.draw_ipad_segmented(
-            r,
-            RectF::new(seg_x, py + 10.0, seg_w, 32.0),
-            [
-                (
-                    "深色",
-                    !self.settings.frosted_glass_border_light_in_light,
-                    UiAction::SetFrostedGlassBorderLightInLight(false),
-                ),
-                (
-                    "浅色",
-                    self.settings.frosted_glass_border_light_in_light,
-                    UiAction::SetFrostedGlassBorderLightInLight(true),
-                ),
-            ],
-            12.8,
-            false,
-        );
-        py + Self::FROSTED_GLASS_BORDER_ROW_H
-    }
 
     pub(in crate::app_ui) fn draw_ipad_toggle_row(
         &mut self,
@@ -819,13 +895,6 @@ impl AppUi {
         is_on: bool,
         action: UiAction,
     ) {
-        let anim_key = toggle_id as u64;
-        #[cfg(test)]
-        assert!(
-            self.seen_toggle_ids_this_frame.insert(anim_key),
-            "Duplicate SettingsToggleId::{toggle_id:?} (key={anim_key}) drawn twice in one frame! \
-             Sharing a toggle anim key causes switches to fight/oscillate and burn CPU."
-        );
         let is_light = Theme::is_light();
         let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
             && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
@@ -841,7 +910,7 @@ impl AppUi {
         let text_w = (rect.w - 92.0).max(80.0);
         if subtitle.is_empty() {
             r.draw_text(
-                title,
+                &i18n::ui_label(title),
                 RectF::new(text_x, rect.y, text_w, rect.h),
                 14.5,
                 400,
@@ -851,9 +920,17 @@ impl AppUi {
                 false,
             );
         } else {
+            // A 54 DIP row still holds two subtitle lines once title and subtitle move closer.
+            let wrap = rect.h >= 54.0
+                && r.measure_single_line_text_width(
+                    &i18n::ui_label(subtitle),
+                    11.6,
+                    400,
+                ) > text_w;
+            let (title_y, sub_y, sub_h) = if wrap { (2.0, 21.0, 31.0) } else { (7.0, 27.0, 18.0) };
             r.draw_text(
-                title,
-                RectF::new(text_x, rect.y + 7.0, text_w, 20.0),
+                &i18n::ui_label(title),
+                RectF::new(text_x, rect.y + title_y, text_w, 20.0),
                 14.2,
                 500,
                 Theme::text_primary(),
@@ -862,8 +939,8 @@ impl AppUi {
                 false,
             );
             r.draw_text(
-                subtitle,
-                RectF::new(text_x, rect.y + 27.0, text_w, 18.0),
+                &i18n::ui_label(subtitle),
+                RectF::new(text_x, rect.y + sub_y, text_w, sub_h),
                 11.6,
                 400,
                 if is_light {
@@ -873,10 +950,31 @@ impl AppUi {
                 },
                 TextAlign::Left,
                 true,
-                false,
+                wrap,
             );
         }
 
+        self.draw_ipad_switch(r, rect, toggle_id, is_on, hov);
+
+        self.hit_regions.push(HitRegion { rect, action });
+    }
+
+    fn draw_ipad_switch(
+        &mut self,
+        r: &mut D2DRenderer,
+        rect: RectF,
+        toggle_id: SettingsToggleId,
+        is_on: bool,
+        hov: bool,
+    ) {
+        let anim_key = toggle_id as u64;
+        #[cfg(test)]
+        assert!(
+            self.seen_toggle_ids_this_frame.insert(anim_key),
+            "Duplicate SettingsToggleId::{toggle_id:?} (key={anim_key}) drawn twice in one frame! \
+             Sharing a toggle anim key causes switches to fight/oscillate and burn CPU."
+        );
+        let is_light = Theme::is_light();
         // Smooth animated iOS 48x28 green pill switch (`#34C759`), 0 idle CPU once settled!
         let tgt = if is_on { 1.0f32 } else { 0.0f32 };
         let entry = self.toggle_slide_anims.entry(anim_key).or_insert(tgt);
@@ -925,7 +1023,6 @@ impl AppUi {
         }
         r.fill_circle(knob_x, knob_y, 11.5, Color::rgb(255, 255, 255));
 
-        self.hit_regions.push(HitRegion { rect, action });
     }
 
     pub(in crate::app_ui) fn draw_ipad_action_link_row(
@@ -950,13 +1047,17 @@ impl AppUi {
             );
         }
         let right_pad = if show_chevron { 38.0 } else { 18.0 };
+        let title = i18n::ui_label(title);
         let detail_w = if right_detail.is_empty() {
             0.0
         } else {
-            (rect.w * 0.48).min(300.0)
+            let title_w = r.measure_single_line_text_width(&title, 14.5, 400).ceil();
+            (rect.w - 36.0 - right_pad - title_w).clamp(80.0, 300.0)
         };
+        let detail = i18n::ui_label(right_detail);
+        let detail_size = Self::fitting_size(r, &detail, 13.0, 400, detail_w, 11.0);
         r.draw_text(
-            title,
+            &title,
             RectF::new(
                 rect.x + 18.0,
                 rect.y,
@@ -976,14 +1077,14 @@ impl AppUi {
         );
         if !right_detail.is_empty() {
             r.draw_text(
-                right_detail,
+                &detail,
                 RectF::new(
                     rect.right() - right_pad - detail_w,
                     rect.y,
                     detail_w,
                     rect.h,
                 ),
-                13.0,
+                detail_size,
                 400,
                 if is_light {
                     Theme::text_secondary()
@@ -1029,11 +1130,18 @@ impl AppUi {
         }
         let has_chev = chevron.is_some();
         let right_edge = rect.right() - if has_chev { 36.0 } else { 18.0 };
-        let title_w = 188.0f32.min(rect.w * 0.44);
+        let title = i18n::ui_label(title);
+        let room = right_edge - rect.x - 18.0;
+        let title_w = if value.is_empty() {
+            room
+        } else {
+            (r.measure_single_line_text_width(&title, 14.5, 400).ceil() + 2.0).min(room * 0.72)
+        };
+        let title_size = Self::fitting_size(r, &title, 14.5, 400, title_w, 11.5);
         r.draw_text(
-            title,
+            &title,
             RectF::new(rect.x + 18.0, rect.y, title_w, rect.h),
-            14.5,
+            title_size,
             400,
             Theme::text_primary(),
             TextAlign::Left,
@@ -1044,7 +1152,7 @@ impl AppUi {
             let val_x = rect.x + 18.0 + title_w + 8.0;
             let val_w = (right_edge - val_x).max(60.0);
             r.draw_text(
-                value,
+                &i18n::ui_label(value),
                 RectF::new(val_x, rect.y, val_w, rect.h),
                 13.2,
                 400,
@@ -1102,447 +1210,5 @@ impl AppUi {
                 "系统默认输出设备".to_string()
             }
         }
-    }
-
-    pub(in crate::app_ui) fn draw_local_nas_and_lyrics_settings_section(
-        &mut self,
-        r: &mut D2DRenderer,
-        cx: f32,
-        y: f32,
-        start_y: f32,
-        cw: f32,
-        view_h: f32,
-    ) -> f32 {
-        if self.settings_scroll_to_local_nas {
-            self.settings_scroll_to_local_nas = false;
-            self.settings_nav
-                .open_subpage_instant(settings_nav::SettingsSectionId::Sources);
-            self.scroll_target_y = (y - start_y - 10.0).max(0.0);
-        }
-        let be_accent = PlaybackBackend::Local.accent_color();
-        let editor_open = self.nas_editor.open;
-        let has_test_msg = editor_open && self.nas_editor.test_result.is_some();
-        let editor_h = if editor_open {
-            if has_test_msg { 258.0f32 } else { 236.0f32 }
-        } else {
-            0.0f32
-        };
-        let src_count = self.settings.local_sources.len();
-        let lyr_count = self.settings.lyrics_library_dirs.len();
-        let sources_h = if src_count > 0 {
-            (src_count as f32) * 50.0 + 4.0
-        } else {
-            0.0f32
-        };
-        let lyrics_dirs_h = if lyr_count > 0 {
-            (lyr_count as f32) * 50.0 + 4.0
-        } else {
-            0.0f32
-        };
-        let card_h = 104.0 + editor_h + sources_h + lyrics_dirs_h;
-        let foot_h = 34.0f32;
-        let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
-        if y + sec_h >= -60.0 && y <= view_h + 60.0 {
-            let cy = Self::draw_ipad_section_header(r, cx, y, cw, "本地音乐、NAS 与歌词库");
-            let card = RectF::new(cx, cy, cw, card_h);
-            Self::draw_ipad_card_box(r, card, false);
-
-            // Row 1: Library scan + watcher + lyrics library summary
-            let is_light = Theme::is_light();
-            r.draw_text(
-                "本地曲库与歌词目录",
-                RectF::new(cx + 18.0, cy + 8.0, 180.0, 22.0),
-                14.5,
-                500,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            let summary_txt: String = if self.local_scanning {
-                "正在扫描本地与 NAS 音乐库...".to_string()
-            } else if !self.local_home_summary.is_empty() {
-                format!(
-                    "{} · 歌词库 {} 份",
-                    self.local_home_summary, self.local_lyrics_indexed_count
-                )
-            } else if src_count == 0 && lyr_count == 0 {
-                format!(
-                    "尚未添加音乐源（歌词库已索引 {} 份）",
-                    self.local_lyrics_indexed_count
-                )
-            } else {
-                format!(
-                    "已配置 {} 个音乐源 · {} 个歌词库目录（{} 份歌词）",
-                    src_count, lyr_count, self.local_lyrics_indexed_count
-                )
-            };
-            r.draw_text(
-                &summary_txt,
-                RectF::new(cx + 18.0, cy + 31.0, cw - 36.0, 20.0),
-                12.2,
-                400,
-                if self.local_scanning {
-                    Theme::signal_amber()
-                } else if src_count > 0 || self.local_lyrics_indexed_count > 0 {
-                    Theme::signal_green()
-                } else if is_light {
-                    Theme::text_secondary()
-                } else {
-                    Color::rgba(255, 255, 255, 0.52)
-                },
-                TextAlign::Left,
-                true,
-                false,
-            );
-            Self::draw_ipad_divider(r, cx, cw, cy + 56.0);
-
-            // Row 2: Action pills
-            let mut lx = cx + 18.0;
-            for (lbl, bw, acc, act) in [
-                ("添加本地文件夹", 112.0f32, Some(be_accent), UiAction::PickLocalFolder),
-                ("添加歌词库目录", 112.0, None, UiAction::PickLyricsLibraryDir),
-                ("打开音频文件", 100.0, None, UiAction::PickLocalAudioFiles),
-                (
-                    "添加网络源",
-                    92.0,
-                    if editor_open { Some(be_accent) } else { None },
-                    UiAction::ToggleNasEditor,
-                ),
-                ("重新扫描曲库", 100.0, None, UiAction::RescanLocalLibrary),
-            ] {
-                let br = RectF::new(lx, cy + 67.0, bw, 28.0);
-                self.draw_ipad_pill_btn(r, br, lbl, acc, false, Some(act));
-                lx += bw + 8.0;
-            }
-
-            let mut cur_y = cy + 104.0;
-
-            // Optional Inline NAS Source Editor
-            if editor_open {
-                Self::draw_ipad_divider(r, cx, cw, cur_y);
-                cur_y += 10.0;
-                let nas_kinds: [(&str, bool, UiAction); 3] = [
-                    (
-                        "SMB / 共享",
-                        self.nas_editor.kind == LocalSourceKind::SmbShare,
-                        UiAction::SetNasEditorKind(LocalSourceKind::SmbShare),
-                    ),
-                    (
-                        "WebDAV",
-                        self.nas_editor.kind == LocalSourceKind::WebDav,
-                        UiAction::SetNasEditorKind(LocalSourceKind::WebDav),
-                    ),
-                    (
-                        "Subsonic / Navidrome",
-                        self.nas_editor.kind == LocalSourceKind::Subsonic,
-                        UiAction::SetNasEditorKind(LocalSourceKind::Subsonic),
-                    ),
-                ];
-                self.draw_ipad_segmented(
-                    r,
-                    RectF::new(cx + 18.0, cur_y, cw - 36.0, 32.0),
-                    nas_kinds,
-                    12.0,
-                    false,
-                );
-                cur_y += 42.0;
-
-                let path_ph = match self.nas_editor.kind {
-                    LocalSourceKind::SmbShare | LocalSourceKind::LocalFolder => {
-                        "路径或共享地址，例如 \\\\192.168.1.10\\music 或 Z:\\Music"
-                    }
-                    LocalSourceKind::WebDav => {
-                        "WebDAV 服务器地址，例如 https://nas.local:5006/music"
-                    }
-                    LocalSourceKind::Subsonic => {
-                        "Subsonic / Navidrome 地址，例如 http://192.168.1.10:4533"
-                    }
-                };
-                let fields_spec: [(u8, &str, String, bool); 3] = [
-                    (0, path_ph, self.nas_editor.path_or_url.clone(), false),
-                    (
-                        1,
-                        "用户名（可选，点击输入或按 Ctrl+V 粘贴）",
-                        self.nas_editor.username.clone(),
-                        false,
-                    ),
-                    (
-                        2,
-                        "密码（可选，点击输入或按 Ctrl+V 粘贴）",
-                        self.nas_editor.password.clone(),
-                        true,
-                    ),
-                ];
-                for (f_idx, placeholder, val, is_secret) in fields_spec {
-                    let fr = RectF::new(cx + 18.0, cur_y, cw - 36.0, 34.0);
-                    self.nas_editor.field_rects[f_idx as usize] = fr;
-                    let focused = self.nas_editor.focused_field == Some(f_idx);
-                    let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
-                        && fr.contains(self.mouse_pos.0, self.mouse_pos.1);
-                    r.fill_rounded_rect(
-                        fr,
-                        9.0,
-                        if is_light {
-                            if hov || focused {
-                                Color::rgb(255, 255, 255)
-                            } else {
-                                Color::rgb(245, 245, 247)
-                            }
-                        } else if hov || focused {
-                            Color::rgb(22, 22, 26)
-                        } else {
-                            Color::rgb(16, 16, 18)
-                        },
-                    );
-                    r.stroke_rounded_rect_inset(
-                        fr,
-                        9.0,
-                        if focused {
-                            be_accent
-                        } else if hov {
-                            Theme::ink(0.24)
-                        } else {
-                            Theme::ink(0.11)
-                        },
-                        if focused || hov { 1.3 } else { 1.0 },
-                    );
-                    let shown = if val.is_empty() {
-                        placeholder.to_string()
-                    } else if is_secret {
-                        let dots: String = "•".repeat(val.chars().count().min(32));
-                        if focused {
-                            format!("{dots}|")
-                        } else {
-                            dots
-                        }
-                    } else if focused {
-                        format!("{val}|")
-                    } else {
-                        val.clone()
-                    };
-                    r.draw_mono_text(
-                        &shown,
-                        fr.inset(12.0, 0.0),
-                        12.0,
-                        if val.is_empty() { 400 } else { 500 },
-                        if !val.is_empty() {
-                            Theme::text_primary()
-                        } else if focused || hov {
-                            Theme::text_secondary()
-                        } else if is_light {
-                            Theme::text_muted()
-                        } else {
-                            Color::rgba(255, 255, 255, 0.44)
-                        },
-                        TextAlign::Left,
-                        true,
-                    );
-                    self.hit_regions.push(HitRegion {
-                        rect: fr,
-                        action: UiAction::FocusNasField(f_idx),
-                    });
-                    cur_y += 42.0;
-                }
-
-                // Action buttons for inline NAS form
-                let test_lbl = if self.nas_editor.testing {
-                    "测试中..."
-                } else {
-                    "测试连接"
-                };
-                let mut fx = cx + 18.0;
-                for (lbl, bw, acc, act) in [
-                    (test_lbl, 86.0f32, None, UiAction::TestNasConnection),
-                    ("保存并扫描", 98.0, Some(be_accent), UiAction::SaveNasSource),
-                    ("取消", 62.0, None, UiAction::ToggleNasEditor),
-                ] {
-                    let br = RectF::new(fx, cur_y + 2.0, bw, 28.0);
-                    self.draw_ipad_pill_btn(r, br, lbl, acc, false, Some(act));
-                    fx += bw + 8.0;
-                }
-                cur_y += 38.0;
-                if let Some((ok, ref msg)) = self.nas_editor.test_result {
-                    r.draw_text(
-                        msg,
-                        RectF::new(cx + 18.0, cur_y, cw - 36.0, 18.0),
-                        11.8,
-                        500,
-                        if ok {
-                            Theme::signal_green()
-                        } else {
-                            Theme::accent()
-                        },
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    cur_y += 22.0;
-                }
-                cur_y += 20.0;
-            }
-
-            // Configured Local / NAS sources list
-            if src_count > 0 {
-                let sources_snap = self.settings.local_sources.clone();
-                let badge_fg = if is_light {
-                    Color::rgb(13, 122, 111)
-                } else {
-                    be_accent
-                };
-                for src in sources_snap {
-                    Self::draw_ipad_divider(r, cx, cw, cur_y);
-                    let badge = src.kind.label();
-                    let badge_w = (badge.chars().count() as f32 * 9.5 + 18.0).clamp(56.0, 112.0);
-                    let badge_r = RectF::new(cx + 18.0, cur_y + 15.0, badge_w, 20.0);
-                    r.fill_rounded_rect(
-                        badge_r,
-                        6.0,
-                        be_accent.with_alpha(if is_light { 0.14 } else { 0.20 }),
-                    );
-                    r.stroke_rounded_rect(
-                        badge_r,
-                        6.0,
-                        be_accent.with_alpha(if is_light { 0.36 } else { 0.45 }),
-                        1.0,
-                    );
-                    r.draw_text(
-                        badge,
-                        badge_r,
-                        10.6,
-                        600,
-                        badge_fg,
-                        TextAlign::Center,
-                        true,
-                        false,
-                    );
-
-                    let text_x = badge_r.right() + 10.0;
-                    let del_w = 56.0f32;
-                    let text_w = (cx + cw - 18.0 - del_w - 10.0 - text_x).max(100.0);
-                    r.draw_text(
-                        &src.name,
-                        RectF::new(text_x, cur_y + 6.0, text_w, 20.0),
-                        13.5,
-                        500,
-                        Theme::text_primary(),
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    r.draw_text(
-                        &src.path_or_url,
-                        RectF::new(text_x, cur_y + 26.0, text_w, 18.0),
-                        11.4,
-                        400,
-                        if is_light {
-                            Theme::text_secondary()
-                        } else {
-                            Color::rgba(255, 255, 255, 0.48)
-                        },
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    let del_r = RectF::new(cx + cw - 18.0 - del_w, cur_y + 11.0, del_w, 28.0);
-                    self.draw_ipad_pill_btn(
-                        r,
-                        del_r,
-                        "删除",
-                        None,
-                        true,
-                        Some(UiAction::RemoveLocalSource(src.id)),
-                    );
-                    cur_y += 50.0;
-                }
-            }
-
-            // Configured Lyrics Library Directories list
-            if lyr_count > 0 {
-                let lyr_snap = self.settings.lyrics_library_dirs.clone();
-                for dir in lyr_snap {
-                    Self::draw_ipad_divider(r, cx, cw, cur_y);
-                    let badge_r = RectF::new(cx + 18.0, cur_y + 15.0, 62.0, 20.0);
-                    r.fill_rounded_rect(
-                        badge_r,
-                        6.0,
-                        Color::rgba(10, 132, 255, if is_light { 0.12 } else { 0.20 }),
-                    );
-                    r.stroke_rounded_rect(
-                        badge_r,
-                        6.0,
-                        Color::rgba(10, 132, 255, if is_light { 0.34 } else { 0.45 }),
-                        1.0,
-                    );
-                    r.draw_text(
-                        "歌词库",
-                        badge_r,
-                        10.6,
-                        600,
-                        if is_light {
-                            Color::rgb(0, 113, 227)
-                        } else {
-                            Color::rgb(64, 156, 255)
-                        },
-                        TextAlign::Center,
-                        true,
-                        false,
-                    );
-                    let leaf = std::path::Path::new(&dir)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(&dir)
-                        .to_string();
-                    let text_x = badge_r.right() + 10.0;
-                    let del_w = 56.0f32;
-                    let text_w = (cx + cw - 18.0 - del_w - 10.0 - text_x).max(100.0);
-                    r.draw_text(
-                        &leaf,
-                        RectF::new(text_x, cur_y + 6.0, text_w, 20.0),
-                        13.5,
-                        500,
-                        Theme::text_primary(),
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    r.draw_text(
-                        &dir,
-                        RectF::new(text_x, cur_y + 26.0, text_w, 18.0),
-                        11.4,
-                        400,
-                        if is_light {
-                            Theme::text_secondary()
-                        } else {
-                            Color::rgba(255, 255, 255, 0.48)
-                        },
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    let del_r = RectF::new(cx + cw - 18.0 - del_w, cur_y + 11.0, del_w, 28.0);
-                    self.draw_ipad_pill_btn(
-                        r,
-                        del_r,
-                        "删除",
-                        None,
-                        true,
-                        Some(UiAction::RemoveLyricsLibraryDir(dir)),
-                    );
-                    cur_y += 50.0;
-                }
-            }
-
-            Self::draw_ipad_section_footer(
-                r,
-                cx,
-                cy + card_h,
-                cw,
-                "支持本机硬盘、SMB/UNC、WebDAV、Subsonic 与独立歌词库目录，自动读取内嵌/GBK/TTML 歌词。",
-                foot_h,
-            );
-        }
-        y + sec_h
     }
 }

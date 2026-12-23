@@ -165,6 +165,8 @@ struct TrackRecord {
     album_from_tag: bool,
     local_path: Option<PathBuf>,
     webdav_url: Option<String>,
+    /// Set for songs that are one part of `local_path` (cue sheets).
+    clip: Option<crate::backends::AudioClip>,
 }
 
 #[derive(Clone, Debug)]
@@ -212,11 +214,21 @@ struct DiskIndexEntry {
     codec: String,
     audio_traits: Vec<String>,
     artwork_url: Option<String>,
+    /// Names, sizes and write times of the image files `artwork_url` was chosen from.
+    #[serde(default)]
+    sidecar_images: Option<String>,
     #[serde(default)]
     album_from_tag: bool,
+    /// See `cue::can_play_in_parts`; `None` until a cue sheet asks.
+    #[serde(default)]
+    plays_in_parts: Option<bool>,
 }
 
 static LOCAL_TRACK_PATHS: Lazy<RwLock<HashMap<String, PathBuf>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
+/// Songs the user opened or put into a playlist from outside the scanned folders. No scan finds
+/// them, so their paths outlive one.
+static KEPT_LOCAL_PATHS: Lazy<RwLock<HashMap<String, PathBuf>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 static TRACK_RECORDS_BY_ID: Lazy<RwLock<HashMap<String, TrackRecord>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
@@ -524,6 +536,36 @@ fn register_local_path_and_lyrics(track_id: &str, path: &Path) {
     register_local_track_path(track_id, path.to_path_buf());
 }
 
+/// Makes a song playable that no scan has found, also after the next scan.
+pub fn keep_local_path(track_id: &str, path: &Path) {
+    if let Ok(mut guard) = KEPT_LOCAL_PATHS.write() {
+        guard.insert(track_id.to_string(), path.to_path_buf());
+    }
+    if find_local_track_path(track_id).is_none() {
+        register_local_path_and_lyrics(track_id, path);
+    }
+}
+
+/// What a restart forgets about a song.
+#[cfg(test)]
+pub(crate) fn forget_song_for_test(track_id: &str) {
+    for map in [&KEPT_LOCAL_PATHS, &LOCAL_TRACK_PATHS] {
+        map.write().unwrap().remove(track_id);
+    }
+    TRACK_RECORDS_BY_ID.write().unwrap().remove(track_id);
+}
+
+/// The path of a song that a scan would not find again.
+pub fn unscanned_local_path(track_id: &str) -> Option<PathBuf> {
+    let kept = KEPT_LOCAL_PATHS.read().ok().and_then(|g| g.get(track_id).cloned());
+    kept.or_else(|| {
+        let records = TRACK_RECORDS_BY_ID.read().ok()?;
+        let rec = records.get(track_id).filter(|r| r.source_id == "direct-files")?;
+        rec.local_path.clone()
+    })
+    .filter(|p| p.to_str().is_some())
+}
+
 fn store_track_record(rec: &TrackRecord) {
     if let Ok(mut guard) = TRACK_RECORDS_BY_ID.write() {
         guard.insert(rec.track.id.clone(), rec.clone());
@@ -718,13 +760,23 @@ fn find_embedded_image_start(bytes: &[u8], max_scan: usize) -> Option<usize> {
 mod api_and_watcher;
 mod audio_tags;
 mod cover_matching;
+mod cue;
 mod embedded_lyrics;
 mod remote_sources;
+mod user_library;
 #[cfg(test)]
 mod tests;
 
 pub use api_and_watcher::*;
 pub use audio_tags::*;
 pub use cover_matching::*;
+pub use cue::is_cue_track_id;
+use cue::split_records_by_cue_sheets;
+#[cfg(test)]
+pub(crate) fn numbered_test_wav() -> Vec<u8> {
+    cue::tests::numbered_wav()
+}
 pub use embedded_lyrics::*;
 use remote_sources::*;
+pub use user_library::*;
+pub use crate::playlist_export::{is_account_cover, without_account_cover};

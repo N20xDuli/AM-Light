@@ -1,7 +1,7 @@
 mod index;
 use super::*;
 use index::Setting;
-use settings_nav::SettingsSectionId as Section;
+use settings_nav::{SettingsDetailPage as Detail, SettingsSectionId as Section};
 
 impl AppUi {
     #[inline]
@@ -177,7 +177,7 @@ impl AppUi {
         SettingsSurface::reset_focus(self);
         if let Some(mut s) = self.settings_overlay_surface.take() {
             s.cancel_drag(self);
-            s.clear_editor();
+            s.clear_editor(self);
             s.focused = false;
             self.settings_overlay_surface = Some(s);
         }
@@ -292,6 +292,7 @@ impl AppUi {
             || self.local_folder_modal.is_some()
             || self.listen_together.modal_open
             || self.update_modal.is_some()
+            || self.close_prompt_open
     }
 
     pub(crate) fn settings_overlay_mouse_move(&mut self, x: f32, y: f32) -> bool {
@@ -413,6 +414,26 @@ impl AppUi {
         true
     }
 
+    pub(crate) fn settings_overlay_key_down(
+        &mut self,
+        vk: u16,
+        ctrl: bool,
+        shift: bool,
+    ) -> (bool, Option<String>) {
+        let Some(mut surface) = self.settings_overlay_surface.take() else {
+            return (false, None);
+        };
+        let out = surface.key_down(self, vk, ctrl, shift);
+        self.settings_overlay_surface = Some(surface);
+        out
+    }
+
+    pub(crate) fn settings_overlay_text_field_focused(&self) -> bool {
+        self.settings_overlay_surface
+            .as_ref()
+            .is_some_and(|s| s.text_field_focused())
+    }
+
     pub(crate) fn settings_overlay_paste(&mut self, txt: &str) -> bool {
         let mut surface = self
             .settings_overlay_surface
@@ -477,6 +498,8 @@ enum Link {
 #[derive(Default)]
 pub(crate) struct SettingsSurface {
     query: String,
+    query_edit: text_edit::FieldEdit,
+    field_edit: text_edit::FieldEdit,
     proxy_editor: Option<(NetworkProxyTarget, String)>,
     plugin_focus: Option<PluginFocusedInput>,
     source_focus: bool,
@@ -504,9 +527,20 @@ pub(crate) struct SettingsSurface {
     pub(crate) last_hover_hit_idx: Option<usize>,
     pub(crate) surrogate: Option<u16>,
     pub(crate) animating: bool,
+    /// Shown in a window of its own, which therefore asks its own questions.
+    detached: bool,
+    prompt: Option<ConfirmPrompt>,
+    prompt_open: bool,
 }
 
 impl SettingsSurface {
+    pub(crate) fn detached() -> Self {
+        Self {
+            detached: true,
+            ..Self::default()
+        }
+    }
+
     // Borrow the player's live model on the UI thread. Route, input and scroll belong
     // to this HWND only. The same typed actions still have a single settings writer.
     fn scoped<T>(&mut self, ui: &mut AppUi, run: impl FnOnce(&mut Self, &mut AppUi) -> T) -> T {
@@ -536,15 +570,24 @@ impl SettingsSurface {
         swap(&mut self.source_focus, &mut ui.custom_source_ui.url_focused);
         swap(&mut self.nas_focus, &mut ui.nas_editor.focused_field);
         swap(&mut self.token_focus, &mut ui.token_box_focused);
+        swap(&mut self.field_edit, &mut ui.field_edit);
         swap(&mut self.hits, &mut ui.hit_regions);
         swap(&mut self.pointer, &mut ui.mouse_pos);
         swap(&mut self.pressed, &mut ui.mouse_down);
         swap(&mut self.drag, &mut ui.active_drag);
         swap(&mut self.scroll, &mut ui.scroll_y);
         swap(&mut self.max_scroll, &mut ui.max_scroll_y);
+        if self.detached {
+            swap(&mut self.prompt, &mut ui.confirm_prompt);
+            swap(&mut self.prompt_open, &mut ui.close_prompt_open);
+        }
         ui.scroll_target_y = ui.scroll_y;
         ui.scroll_vel_y = 0.;
         let result = run(self, ui);
+        if self.detached {
+            swap(&mut self.prompt, &mut ui.confirm_prompt);
+            swap(&mut self.prompt_open, &mut ui.close_prompt_open);
+        }
         swap(&mut self.max_scroll, &mut ui.max_scroll_y);
         swap(&mut self.scroll, &mut ui.scroll_y);
         swap(&mut self.drag, &mut ui.active_drag);
@@ -555,6 +598,7 @@ impl SettingsSurface {
         swap(&mut self.source_focus, &mut ui.custom_source_ui.url_focused);
         swap(&mut self.nas_focus, &mut ui.nas_editor.focused_field);
         swap(&mut self.token_focus, &mut ui.token_box_focused);
+        swap(&mut self.field_edit, &mut ui.field_edit);
         swap(&mut self.hits, &mut ui.hit_regions);
         ui.settings_window_view = false;
         ui.search_box_rect = main_search;
@@ -578,26 +622,17 @@ impl SettingsSurface {
     }
 
     pub(crate) fn open(&mut self, ui: &mut AppUi) {
+        let detail = ui.pending_settings_detail.take();
         if let Some(section) = ui.pending_settings_section.take() {
-            let label = if std::mem::take(&mut ui.settings_scroll_to_compat_diag) {
-                ui.settings_nav.set_disclosure_open(
-                    settings_nav::SettingsDisclosureSection::Diagnostics,
-                    true,
-                );
-                "诊断与修复"
-            } else if ui.settings_scroll_to_local_nas {
-                "添加网络源"
-            } else {
-                ""
-            };
-            self.select(
-                ui,
-                section,
-                index::SETTINGS.iter().find(|s| s.label == label),
-            );
-            ui.settings_scroll_to_local_nas = false;
+            let target = std::mem::take(&mut ui.settings_scroll_to_local_nas)
+                .then(|| index::SETTINGS.iter().find(|s| s.label == "网络位置"))
+                .flatten();
+            self.select(ui, section, detail, target);
+            if target.is_some() {
+                self.nas_focus = Some(0);
+            }
         } else if ui.settings_nav.active_subpage.is_none() {
-            self.select(ui, Section::General, None);
+            self.select(ui, Section::General, None, None);
         }
         if ui.wake_hwnd != 0 {
             ui.refresh_devices_and_prefs(false);
@@ -607,20 +642,18 @@ impl SettingsSurface {
                 ui.recent_playback_mismatches = am_agent::recent_playback_mismatches();
             }
             ui.request_cache_stats_refresh(false);
-            if ui.settings_nav.active_subpage == Some(Section::About) {
-                ui.request_supporters_refresh(false);
-            }
         }
     }
-    fn clear_editor(&mut self) {
+    fn clear_editor(&mut self, ui: &mut AppUi) {
         self.proxy_editor = None;
-        self.plugin_focus = None;
+        ui.commit_plugin_input(self.plugin_focus.take());
         self.source_focus = false;
         self.nas_focus = None;
         self.token_focus = false;
     }
     pub(crate) fn reset_focus(ui: &mut AppUi) {
-        ui.plugins_ui.focused_input = None;
+        let plugin_input = ui.plugins_ui.focused_input.take();
+        ui.commit_plugin_input(plugin_input);
         ui.plugins_ui.active_slider_drag = None;
         ui.settings_nav.lyrics_font_language_search_focused = false;
         ui.network_proxy_editor = None;
@@ -634,37 +667,33 @@ impl SettingsSurface {
     }
     #[cfg(test)]
     pub(in crate::app_ui) fn select_section_for_test(&mut self, ui: &mut AppUi, section: Section) {
-        self.select(ui, section, None);
+        self.select(ui, section, None, None);
     }
-    fn select(&mut self, ui: &mut AppUi, section: Section, target: Option<&'static Setting>) {
-        let prev_section = ui.settings_nav.active_subpage;
-        let nas = ui.settings_scroll_to_local_nas;
+    #[cfg(test)]
+    pub(in crate::app_ui) fn select_detail_for_test(&mut self, ui: &mut AppUi, page: Detail) {
+        self.select(ui, page.parent(), Some(page), None);
+    }
+    fn select(
+        &mut self,
+        ui: &mut AppUi,
+        section: Section,
+        detail: Option<Detail>,
+        target: Option<&'static Setting>,
+    ) {
+        let previous = (
+            ui.settings_nav.active_subpage,
+            ui.settings_nav.active_detail,
+        );
         Self::reset_focus(ui);
-        self.clear_editor();
-        if nas {
-            self.nas_focus = Some(0);
-        }
-        if matches!(
-            section,
-            Section::Plugins | Section::Appearance | Section::Lyrics
-        ) {
-            ui.ensure_plugins_loaded();
-        }
-        if section == Section::Performance {
-            ui.request_cache_stats_refresh(false);
-        }
-        if section == Section::About {
-            ui.request_supporters_refresh(false);
-        }
+        self.clear_editor(ui);
+        ui.prepare_settings_page(section, detail);
         ui.settings_nav.open_subpage_instant(section);
-        self.target = target;
-        if let Some(item) = target {
-            item.reveal(ui);
+        if let Some(page) = detail {
+            ui.settings_nav.open_detail(page, 0.);
         }
-        if prev_section.is_some() && prev_section != Some(section) && !ui.settings.reduce_motion {
-            self.section_fade_since = Some(Instant::now());
-        } else if ui.settings.reduce_motion {
-            self.section_fade_since = None;
+        self.target = target;
+        if previous.0.is_some() && previous != (Some(section), detail) {
+            self.fade_page(ui);
         }
         self.query.clear();
         self.focused = false;
@@ -672,6 +701,9 @@ impl SettingsSurface {
         self.highlight = None;
         self.links.clear();
         self.hits.clear();
+    }
+    fn fade_page(&mut self, ui: &AppUi) {
+        self.section_fade_since = (!ui.settings.reduce_motion).then(Instant::now);
     }
     fn reset_scroll(&mut self) {
         self.scroll = 0.;
@@ -685,51 +717,122 @@ impl SettingsSurface {
         match link {
             Link::Search | Link::Clear => {
                 Self::reset_focus(ui);
-                self.clear_editor();
+                self.clear_editor(ui);
                 self.focused = true;
+                self.query_edit.note_click(self.pointer.0, self.pointer.1);
                 if matches!(link, Link::Clear) {
                     self.query.clear();
                     self.reset_scroll();
                 }
             }
-            Link::Category(section) => self.select(ui, section, None),
-            Link::Target(item) => self.select(ui, item.section, Some(item)),
+            Link::Category(section) => self.select(ui, section, None, None),
+            Link::Target(item) => self.select(ui, item.section, item.page, Some(item)),
             Link::WindowControl(cmd) => self.pending_window_cmd = Some(cmd),
         }
     }
     pub(crate) fn focus_search(&mut self, ui: &mut AppUi) {
         self.activate(ui, Link::Search);
+        self.query_edit
+            .select_all(TextFieldId::SettingsSearch, &self.query);
+    }
+    fn text_field_focused(&self) -> bool {
+        self.focused
+            || self.proxy_editor.is_some()
+            || self.plugin_focus.is_some()
+            || self.source_focus
+            || self.nas_focus.is_some()
+            || self.token_focus
+    }
+    /// Editing keys for the focused field. Returns `(handled, text to copy)`.
+    pub(crate) fn key_down(
+        &mut self,
+        ui: &mut AppUi,
+        vk: u16,
+        ctrl: bool,
+        shift: bool,
+    ) -> (bool, Option<String>) {
+        if !self.focused {
+            return self.scoped(ui, |_, ui| {
+                if ui.focused_text_field().is_some() {
+                    ui.on_text_key_down(vk, ctrl, shift)
+                } else {
+                    (false, None)
+                }
+            });
+        }
+        let (out, edited) = self.query_edit.key_down(
+            TextFieldId::SettingsSearch,
+            &mut self.query,
+            vk,
+            ctrl,
+            shift,
+        );
+        if edited {
+            self.reset_scroll();
+        }
+        (out.handled, out.copied)
+    }
+    /// Bottom of the focused field's caret, in this surface's own coordinates.
+    pub(crate) fn ime_caret_point(&self) -> Option<(f32, f32)> {
+        if self.focused {
+            return self.query_edit.caret_pos(TextFieldId::SettingsSearch);
+        }
+        let id = if let Some((target, _)) = self.proxy_editor.as_ref() {
+            TextFieldId::Proxy(*target)
+        } else if self.source_focus {
+            TextFieldId::CustomSourceUrl
+        } else {
+            TextFieldId::Nas(self.nas_focus?)
+        };
+        self.field_edit.caret_pos(id)
     }
     pub(crate) fn text(&mut self, ui: &mut AppUi, ch: char) {
-        if !self.focused {
+        if !self.focused || self.prompt_open {
             self.scoped(ui, |_, ui| ui.on_char_input(ch));
             return;
         }
         match ch {
-            '\u{8}' => {
-                self.query.pop();
-            }
             '\r' => {
                 if !self.query.trim().is_empty() {
-                    if let Some(item) = index::results(&self.query).first() {
+                    let first = index::results(&self.query)
+                        .into_iter()
+                        .find(|item| item.unavailable(ui).is_none());
+                    if let Some(item) = first {
                         self.activate(ui, Link::Target(item));
                     }
                 }
             }
-            c if !c.is_control() && self.query.len() < 256 => self.query.push(c),
-            _ => return,
+            c => {
+                let id = TextFieldId::SettingsSearch;
+                if self.query_edit.type_char(id, &mut self.query, c).is_none() {
+                    return;
+                }
+            }
         }
         self.reset_scroll();
     }
     pub(crate) fn paste(&mut self, ui: &mut AppUi, text: &str) {
         if self.focused {
-            self.query = text.trim().chars().take(128).collect();
+            self.query_edit
+                .paste(TextFieldId::SettingsSearch, &mut self.query, text);
             self.reset_scroll();
         } else {
             self.scoped(ui, |_, ui| ui.on_paste_text(text));
         }
     }
     pub(crate) fn escape(&mut self, ui: &mut AppUi) -> bool {
+        if std::mem::take(&mut self.prompt_open) {
+            return true;
+        }
+        if self.plugin_focus.is_some() {
+            return self.scoped(ui, |_, ui| ui.cancel_plugin_input());
+        }
+        if std::mem::take(&mut self.source_focus)
+            | std::mem::take(&mut self.token_focus)
+            | self.nas_focus.take().is_some()
+        {
+            return true;
+        }
         if self.focused || !self.query.is_empty() {
             self.query.clear();
             self.focused = false;
@@ -743,11 +846,6 @@ impl SettingsSurface {
             ui.settings_nav.close_language_picker();
             return true;
         }
-        if ui.settings_nav.about_supporters_open {
-            ui.settings_nav.close_about_supporters();
-            self.reset_scroll();
-            return true;
-        }
         if ui.show_output_device_popover
             || ui.recording_global_hotkey.is_some()
             || ui.local_folder_modal.is_some()
@@ -756,9 +854,25 @@ impl SettingsSurface {
         {
             return self.scoped(ui, |_, ui| ui.handle_escape_key());
         }
+        if ui.settings_nav.active_detail.is_some() {
+            self.navigate(ui, UiAction::CloseSettingsDetail);
+            return true;
+        }
         false
     }
+    /// Opens or leaves a second-level page. The scroll position comes with the action.
+    fn navigate(&mut self, ui: &mut AppUi, action: UiAction) {
+        self.scoped(ui, |_, ui| ui.execute_action(action));
+        self.clear_editor(ui);
+        self.scroll_target = self.scroll;
+        self.scroll_vel = 0.;
+        self.highlight = None;
+        self.fade_page(ui);
+    }
     pub(crate) fn wheel(&mut self, ui: &mut AppUi, delta: f32) {
+        if self.prompt_open {
+            return;
+        }
         if ui.show_output_device_popover
             || ui.local_folder_modal.is_some()
             || ui.listen_together.modal_open
@@ -777,6 +891,13 @@ impl SettingsSurface {
                 self.last_frame_at = Some(Instant::now());
             }
         }
+    }
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+    pub(crate) fn dismiss_prompt(&mut self) {
+        self.prompt_open = false;
+        self.prompt = None;
     }
     pub(crate) fn cancel_drag(&mut self, ui: &mut AppUi) {
         self.pressed = false;
@@ -866,21 +987,26 @@ impl SettingsSurface {
         match act {
             Some(
                 UiAction::SettingsJumpSection(section) | UiAction::OpenSettingsSubpage(section),
-            ) => self.select(ui, section, None),
-            Some(
-                action @ (UiAction::OpenAboutSupportersPage | UiAction::CloseAboutSupportersPage),
-            ) => {
-                self.scoped(ui, |_, ui| ui.execute_action(action));
-                self.reset_scroll();
-                if !ui.settings.reduce_motion {
-                    self.section_fade_since = Some(Instant::now());
-                }
+            ) => self.select(ui, section, None, None),
+            Some(action @ (UiAction::OpenSettingsDetail(_) | UiAction::CloseSettingsDetail)) => {
+                self.navigate(ui, action)
             }
             Some(
                 action @ (UiAction::SetPlaybackBackend(_)
                 | UiAction::SelectPluginBackend(_)
                 | UiAction::RefreshCurrentView),
             ) => ui.execute_action(action),
+            // Pages open in the main window, so the settings make room for it.
+            Some(action @ UiAction::Navigate(_)) => {
+                Self::reset_focus(ui);
+                self.clear_editor(ui);
+                ui.show_lyrics_overlay = false;
+                ui.close_settings_overlay();
+                ui.execute_action(action);
+                if self.detached {
+                    AppUi::post_win_msg(ui.wake_hwnd, WM_APP_TRAY_RESTORE_WINDOW);
+                }
+            }
             Some(action) => self.scoped(ui, |_, ui| ui.execute_action(action)),
             None => ui.show_output_device_popover = false,
         }
@@ -1004,7 +1130,8 @@ impl SettingsSurface {
         }
         let section = ui.settings_nav.active_subpage.unwrap_or(Section::General);
         let searching = !self.query.trim().is_empty();
-        let top = if section == Section::Plugins && !searching {
+        let detail = ui.settings_nav.active_detail.filter(|_| !searching);
+        let top = if detail == Some(Detail::Plugins) {
             94.
         } else {
             64.
@@ -1025,36 +1152,43 @@ impl SettingsSurface {
         if embedded_overlay {
             r.fill_rect(frame, bg);
         }
-        let in_supporters_subpage =
-            !searching && section == Section::About && ui.settings_nav.about_supporters_open;
-        let title = if searching {
-            "搜索结果"
-        } else if in_supporters_subpage {
-            "支持者与贡献者"
-        } else {
-            section.full_title()
+        let title = match detail {
+            _ if searching => i18n::translate_ui_text("搜索结果"),
+            Some(page) => page.title_text(),
+            None => section.title_text(),
         };
         let title_right_limit = (w - 134.).max(x + 120.);
-        let title_w = (title_right_limit - (x + 4.)).min(width - 8.).max(80.);
-        r.draw_text(
-            title,
-            RectF::new(x + 4., 8., title_w, 48.),
-            23.,
+        // With a back control in front of it, a long title gets smaller before it is cut.
+        let back = detail.map(|page| page.parent().title_text());
+        let title_x = match &back {
+            Some(back) => x + AppUi::settings_back_pill_width(r, back) + 14.,
+            None => x + 4.,
+        };
+        let title_w = (title_right_limit - title_x).min(x + width - 4. - title_x).max(80.);
+        let title_size = if back.is_some() {
+            AppUi::fitting_size(r, &title, 23., 700, title_w - 4., 16.)
+        } else {
+            23.
+        };
+        r.draw_text_raw(
+            &title,
+            RectF::new(title_x, 8., title_w, 48.),
+            title_size,
             700,
             ink,
             TextAlign::Left,
             true,
             false,
         );
-        if !searching && section == Section::Plugins {
+        if detail == Some(Detail::Plugins) {
             let red = if light {
                 Color::rgb(180, 22, 40)
             } else {
                 Color::rgb(255, 119, 126)
             };
             r.draw_text(
-                "实验性功能，不保证在后续版本中继续可用",
-                RectF::new(x + 4., 50., width - 8., 40.),
+                "实验性功能，后续版本可能移除。",
+                RectF::new(x + 4., 54., width - 8., 34.),
                 13.5,
                 600,
                 red,
@@ -1100,7 +1234,7 @@ impl SettingsSurface {
             }
             for setting in matches {
                 if y + 60. > top && y < h {
-                    self.link_row(ui, r, RectF::new(x, y, width, 56.), setting, true);
+                    self.link_row(ui, r, RectF::new(x, y, width, 56.), setting);
                 }
                 y += 62.;
             }
@@ -1108,50 +1242,12 @@ impl SettingsSurface {
             ui.settings_locating = self.target.is_some();
             y = ui.draw_settings_page(r, x, y, width) + 6.;
             ui.settings_locating = false;
-            if !in_supporters_subpage {
-                r.draw_text(
-                    "您可能在找",
-                    RectF::new(x + 12., y, width - 24., 32.),
-                    14.,
-                    600,
-                    muted,
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                y += 34.;
-                AppUi::draw_ipad_card_box(r, RectF::new(x, y, width, 3. * 44.), false);
-                for (i, setting) in index::related(section).into_iter().enumerate() {
-                    if i > 0 {
-                        AppUi::draw_ipad_divider(r, x, width, y);
-                    }
-                    self.link_row(ui, r, RectF::new(x, y, width, 44.), setting, false);
-                    y += 44.;
-                }
-            }
         }
         ui.max_scroll_y = (y - section_dy - open_dy + 32. + ui.scroll_y - h).max(0.);
         let mut jumped = false;
         let mut desired = self.scroll_target;
         if let Some(setting) = self.target.take() {
-            let mut anchor = setting.anchor(&ui.hit_regions);
-            if anchor.is_none() {
-                let parent = match section {
-                    Section::Appearance
-                        if setting.label.starts_with("背景") || setting.label.contains("渐变") =>
-                    {
-                        "应用背景"
-                    }
-                    Section::Appearance => "表面材质",
-                    Section::Audio => "WASAPI 独占输出 (绕过 SRC)",
-                    _ => "播放后端切换",
-                };
-                anchor = index::SETTINGS
-                    .iter()
-                    .find(|item| item.label == parent)
-                    .and_then(|i| i.anchor(&ui.hit_regions));
-                ui.set_banner("请先选择对应的音源或启用相关选项".to_string(), false);
-            }
+            let anchor = setting.anchor(&ui.hit_regions);
             if let Some(rect) = anchor {
                 desired = ui.scroll_y + rect.center_y() - body.y - body.h * 0.4;
                 self.highlight = Some((setting, Instant::now()));
@@ -1180,6 +1276,9 @@ impl SettingsSurface {
             rect.h > 0.
         });
         clip_hit_regions_below_topbar(&mut ui.hit_regions, top);
+        if let Some(back) = &back {
+            ui.draw_settings_back_pill(r, x, 32., back, UiAction::CloseSettingsDetail);
+        }
         let clamped_target = desired.clamp(0., ui.max_scroll_y);
         self.scroll_target = clamped_target;
         if ui.settings.reduce_motion {
@@ -1242,31 +1341,46 @@ impl SettingsSurface {
             r.stroke_rounded_rect_inset(search, 13., Theme::accent(), 1.5);
         }
         r.draw_icon(SfIcon::Search, RectF::new(23., 71., 15., 15.), muted);
-        let label = if self.focused {
-            format!("{}▏", self.query)
-        } else if self.query.is_empty() {
-            i18n::translate_ui_text("搜索设置").into_owned()
+        let text_r = RectF::new(45., 61., sidebar - 85., 35.);
+        if self.focused {
+            self.query_edit.draw(
+                r,
+                TextFieldId::SettingsSearch,
+                &self.query,
+                text_r,
+                FieldTextStyle {
+                    size: 13.,
+                    weight: 400,
+                    color: ink,
+                    accent: Theme::accent(),
+                    mono: false,
+                },
+            );
         } else {
-            self.query.clone()
-        };
-        r.draw_text_raw(
-            &label,
-            RectF::new(45., 61., sidebar - 85., 35.),
-            13.,
-            400,
-            if self.query.is_empty() { muted } else { ink },
-            TextAlign::Left,
-            true,
-            false,
-        );
+            let label = if self.query.is_empty() {
+                i18n::translate_ui_text("搜索设置").into_owned()
+            } else {
+                self.query.clone()
+            };
+            r.draw_text_raw(
+                &label,
+                text_r,
+                13.,
+                400,
+                if self.query.is_empty() { muted } else { ink },
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
         self.links.push((search, Link::Search));
         if !self.query.is_empty() {
             let clear = RectF::new(search.right() - 29., 64., 28., 28.);
             r.draw_icon(SfIcon::WinClose, clear.inset(8., 8.), muted);
             self.links.push((clear, Link::Clear));
         }
-        let pitch = ((h - 127.) / 9.).clamp(32., 46.);
-        for (i, category) in Section::HOME_ORDER.into_iter().enumerate() {
+        let pitch = ((h - 127.) / Section::COUNT as f32).clamp(32., 46.);
+        for (i, category) in Section::ALL.into_iter().enumerate() {
             let rect = RectF::new(10., 114. + i as f32 * pitch, sidebar - 20., pitch - 4.);
             let selected = category == section && !searching;
             if selected || rect.contains(mx, my) {
@@ -1286,19 +1400,12 @@ impl SettingsSurface {
                 icon,
                 if selected { Theme::accent() } else { muted },
             );
-            let name = category.full_title();
-            let name =
-                if r.measure_single_line_text_width(&i18n::translate_ui_text(name), 13.5, 500)
-                    > sidebar - 64.
-                {
-                    category.short_title()
-                } else {
-                    name
-                };
-            r.draw_text(
-                name,
+            let title = category.title_text();
+            let size = AppUi::fitting_size(r, &title, 13.5, 600, sidebar - 63., 11.);
+            r.draw_text_raw(
+                &title,
                 RectF::new(49., rect.y, sidebar - 63., rect.h),
-                13.5,
+                size,
                 if selected { 600 } else { 400 },
                 ink,
                 TextAlign::Left,
@@ -1311,7 +1418,8 @@ impl SettingsSurface {
             && (ui.show_output_device_popover
                 || ui.local_folder_modal.is_some()
                 || ui.listen_together.modal_open
-                || ui.update_modal.is_some())
+                || ui.update_modal.is_some()
+                || ui.close_prompt_open)
         {
             self.links.clear();
             ui.hit_regions.clear();
@@ -1329,6 +1437,13 @@ impl SettingsSurface {
             if ui.update_modal.is_some() {
                 ui.update_modal_open_spring.snap(1.);
                 ui.draw_update_available_modal(r, frame);
+            }
+            if ui.close_prompt_open {
+                // The spring belongs to the main window, which may show a question of its own.
+                let main = ui.close_prompt_open_spring.clone();
+                ui.close_prompt_open_spring.snap(1.);
+                ui.draw_close_prompt_modal(r, frame);
+                ui.close_prompt_open_spring = main;
             }
         }
         if let Some((msg, err, time)) = &ui.banner_text {
@@ -1393,7 +1508,7 @@ impl SettingsSurface {
         self.animating |= ui.has_settling_toggle
             || ui.has_settling_hover
             || (!embedded_overlay && r.has_active_glass_motion())
-            || (section == Section::Plugins && !searching && ui.plugins_ui.has_settling_anims());
+            || (detail == Some(Detail::Plugins) && ui.plugins_ui.has_settling_anims());
         ui.has_settling_toggle = old_settling;
         ui.frame_dt = saved_frame_dt;
     }
@@ -1403,52 +1518,55 @@ impl SettingsSurface {
         r: &mut D2DRenderer,
         rect: RectF,
         setting: &'static Setting,
-        result: bool,
     ) {
-        let hovered = rect.contains(ui.mouse_pos.0, ui.mouse_pos.1);
-        if hovered || result {
-            let (fill_r, fill_rad) = if result {
-                (rect, 12.)
+        let unavailable = setting.unavailable(ui);
+        let hovered =
+            unavailable.is_none() && rect.contains(ui.mouse_pos.0, ui.mouse_pos.1);
+        r.fill_rounded_rect(
+            rect,
+            12.,
+            if hovered {
+                Theme::row_hover()
             } else {
-                (rect.inset(4., 4.), 12.)
-            };
-            r.fill_rounded_rect(
-                fill_r,
-                fill_rad,
-                if hovered {
-                    Theme::row_hover()
-                } else {
-                    Theme::card_surface()
-                },
-            );
-        }
+                Theme::card_surface()
+            },
+        );
         let label = RectF::new(
             rect.x + 17.,
             rect.y,
             rect.w - 55.,
-            if result { 33. } else { rect.h },
+            33.,
         );
-        r.draw_text(
-            setting.label,
+        r.draw_text_raw(
+            &setting.label_text(),
             label,
             14.,
             500,
-            Theme::text_primary(),
+            if unavailable.is_some() {
+                Theme::text_secondary()
+            } else {
+                Theme::text_primary()
+            },
             TextAlign::Left,
             true,
             false,
         );
-        if result {
-            r.draw_text(
-                setting.section.full_title(),
-                RectF::new(label.x, rect.y + 29., label.w, 20.),
-                12.,
-                400,
-                Theme::text_secondary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
+        let place = setting.place();
+        r.draw_text_raw(
+            &match &unavailable {
+                Some(reason) => format!("{place} · {reason}"),
+                None => place,
+            },
+            RectF::new(label.x, rect.y + 29., label.w, 20.),
+            12.,
+            400,
+            Theme::text_secondary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        if unavailable.is_some() {
+            return;
         }
         r.draw_icon(
             SfIcon::ChevronRight,
@@ -1458,6 +1576,9 @@ impl SettingsSurface {
         self.links.push((rect, Link::Target(setting)));
     }
 }
+
+#[cfg(test)]
+mod structure_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1498,7 +1619,7 @@ mod tests {
         ui.scroll_y = 230.;
         ui.show_lyrics_overlay = true;
         ui.search_query = "my song".into();
-        let mut s = SettingsSurface::default();
+        let mut s = SettingsSurface::detached();
         s.open(&mut ui);
         let save = |r: &D2DRenderer, name: &str| {
             if let Some(dir) = std::env::var_os("AM_SETTINGS_PROOF") {
@@ -1510,6 +1631,8 @@ mod tests {
         assert_eq!(ui.settings_nav.active_subpage, Some(Section::General));
         s.draw(&mut ui, &mut r);
         save(&r, "general");
+        s.select_detail_for_test(&mut ui, Detail::Proxy);
+        s.draw(&mut ui, &mut r);
         let proxy = s
             .hits
             .iter()
@@ -1528,6 +1651,8 @@ mod tests {
         s.text(&mut ui, '\r');
         assert_eq!(ui.settings.playback_proxy_url, "https://127.0.0.1:7890");
         ui.banner_text = None;
+        s.select_detail_for_test(&mut ui, Detail::Hotkeys);
+        s.draw(&mut ui, &mut r);
         let row = s
             .hits
             .iter()
@@ -1538,7 +1663,7 @@ mod tests {
         s.down(&mut ui, row.center_x(), row.center_y());
         s.up(&mut ui, row.center_x(), row.center_y());
         assert_ne!(ui.settings.global_hotkeys_enabled, previous);
-        for section in Section::HOME_ORDER {
+        for section in Section::ALL {
             let rect = s
                 .links
                 .iter()
@@ -1549,36 +1674,27 @@ mod tests {
             s.up(&mut ui, rect.center_x(), rect.center_y());
             s.draw(&mut ui, &mut r);
             assert_eq!(ui.settings_nav.active_subpage, Some(section));
-            assert_eq!(
-                s.links
-                    .iter()
-                    .filter(|(_, link)| matches!(link, Link::Target(_)))
-                    .count(),
-                3
-            );
+            assert!(!s.links.iter().any(|(_, link)| matches!(link, Link::Target(_))));
             assert_eq!(ui.route, PageRoute::LibSongs);
             assert_eq!(ui.scroll_y, 230.);
             assert!(ui.show_lyrics_overlay);
             if section == Section::Appearance {
-                s.wheel(&mut ui, -100.);
+                s.focus_search(&mut ui);
+                s.paste(&mut ui, "性能策略");
                 s.draw(&mut ui, &mut r);
-                save(&r, "related");
-                let row=s.links.iter().find(|(_,link)|matches!(link,Link::Target(item) if item.label=="自动关闭液态玻璃实时折射")).unwrap().0;
+                let row=s.links.iter().find(|(_,link)|matches!(link,Link::Target(item) if item.label=="性能策略")).unwrap().0;
                 assert!(row.bottom() <= 720.);
                 s.down(&mut ui, row.center_x(), row.center_y());
                 s.up(&mut ui, row.center_x(), row.center_y());
                 s.draw(&mut ui, &mut r);
                 s.draw(&mut ui, &mut r);
-                assert!(ui.perf_policy_expanded);
+                assert_eq!(ui.settings_nav.active_subpage, Some(Section::Advanced));
                 assert!(s.hits.iter().any(|h| matches!(
                     h.action,
-                    UiAction::TogglePerfDegradeDisableGlass
+                    UiAction::SetPerfPolicyMode(_)
                 ) && h.rect.y > 65.
                     && h.rect.bottom() < 720.));
                 save(&r, "highlight");
-            }
-            if section == Section::Plugins {
-                save(&r, "plugins");
             }
         }
         s.focus_search(&mut ui);
@@ -1586,6 +1702,8 @@ mod tests {
         s.draw(&mut ui, &mut r);
         save(&r, "search");
         assert_eq!(ui.search_query, "my song");
+        // Focusing again selects the old query, so the paste replaces it.
+        s.focus_search(&mut ui);
         s.paste(&mut ui, "按语种设置字体");
         s.text(&mut ui, '\r');
         s.draw(&mut ui, &mut r);
@@ -1599,9 +1717,9 @@ mod tests {
         save(&r, "lyrics");
         // Smooth inertial scroll & custom frameless window controls verification
         ui.settings.reduce_motion = false;
-        s.select(&mut ui, Section::Lyrics, None);
+        s.select_detail_for_test(&mut ui, Detail::DesktopLyrics);
         s.draw_ex(&mut ui, &mut r, false);
-        assert!(s.max_scroll > 50., "Lyrics settings should be scrollable");
+        assert!(s.max_scroll > 50., "desktop lyrics settings should be scrollable");
         s.wheel(&mut ui, -2.0);
         assert!(s.scroll_target > 100., "wheel must advance smooth scroll target");
         assert_eq!(s.scroll, 0., "smooth scroll must not teleport immediately on wheel");
@@ -1631,10 +1749,10 @@ mod tests {
         r.resize(1302, 903, 1.75);
         Theme::set_light_mode(false);
         i18n::set_active_language(AppLanguage::En);
-        reopened.select(&mut ui, Section::Plugins, None);
+        reopened.select_detail_for_test(&mut ui, Detail::Plugins);
         reopened.draw(&mut ui, &mut r);
         save(&r, "plugins-en");
-        reopened.select(&mut ui, Section::General, None);
+        reopened.select_section_for_test(&mut ui, Section::General);
         reopened.draw(&mut ui, &mut r);
         save(&r, "general-en");
         assert_eq!(r.total_d2d_end_draw_errors(), 0);

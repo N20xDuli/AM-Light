@@ -192,8 +192,8 @@ impl LyricsEngineOption {
     pub fn menu_label(&self) -> String {
         if self.is_showcase {
             match &self.engine {
-                LyricsViewEngine::Canvas { .. } => "黑胶动态舞台 · 画布示例".to_string(),
-                LyricsViewEngine::WebView { .. } => "极光网页舞台 · 网页示例".to_string(),
+                LyricsViewEngine::Canvas { .. } => "黑胶动态舞台（示例）".to_string(),
+                LyricsViewEngine::WebView { .. } => "极光网页舞台（示例）".to_string(),
                 LyricsViewEngine::Builtin => self.label.clone(),
             }
         } else if self.engine.is_builtin() {
@@ -225,7 +225,7 @@ pub fn list_available_engines_from_snapshot(
     out.push(LyricsEngineOption {
         engine: LyricsViewEngine::Builtin,
         label: "内置原生".to_string(),
-        subtitle: "AM-Light 原生逐字歌词".to_string(),
+        subtitle: "默认".to_string(),
         is_showcase: false,
         enabled: true,
     });
@@ -238,7 +238,7 @@ pub fn list_available_engines_from_snapshot(
             plugin_id: SHOWCASE_CANVAS_PLUGIN_ID.to_string(),
         },
         label: "黑胶动态舞台 (原生画布)".to_string(),
-        subtitle: "示例 · Direct2D 2D 画布".to_string(),
+        subtitle: "示例，使用 Direct2D".to_string(),
         is_showcase: true,
         enabled: true,
     });
@@ -247,7 +247,7 @@ pub fn list_available_engines_from_snapshot(
             plugin_id: SHOWCASE_WEBVIEW_PLUGIN_ID.to_string(),
         },
         label: "极光网页舞台 (WebView2)".to_string(),
-        subtitle: "示例 · 按需系统 WebView2".to_string(),
+        subtitle: "示例，需要 WebView2".to_string(),
         is_showcase: true,
         enabled: true,
     });
@@ -473,7 +473,7 @@ pub fn on_render_webview_stage(
     );
     r.fill_rounded_rect(card, 18.0, Color::rgba(22, 26, 36, 0.72));
     r.stroke_rounded_rect(card, 18.0, Color::rgba(255, 255, 255, 0.14), 1.0);
-    let heading = ctx.status_message.unwrap_or("正在启动 WebView2 歌词舞台…");
+    let heading = ctx.status_message.unwrap_or("正在加载歌词…");
     r.draw_text(
         heading,
         RectF::new(card.x + 20.0, card.y + 24.0, card.w - 40.0, 26.0),
@@ -496,7 +496,7 @@ pub fn on_render_webview_stage(
         false,
     );
     r.draw_text(
-        "可在底部「•••」菜单或「设置 → 歌词」切换回内置原生歌词页",
+        "可在“•••”菜单中切换歌词视图",
         RectF::new(card.x + 20.0, card.y + 84.0, card.w - 40.0, 20.0),
         11.8,
         400,
@@ -3751,7 +3751,7 @@ mod tests {
             ui.step_and_render_ex(&mut r, 0.016, false);
         }
         assert_eq!(r.total_d2d_end_draw_errors(), 0);
-        // Hover the cascading "显示与外观选项" row to open its floating appearance submenu.
+        // Hover the cascading "显示" row to open its floating appearance submenu.
         let display_row = ui
             .context_menu
             .as_ref()
@@ -3862,7 +3862,7 @@ mod tests {
             duration_sec: 180.0,
             glass_off: false,
             is_mounted: false,
-            status_message: Some("正在启动 WebView2 歌词舞台…"),
+            status_message: Some("正在加载歌词…"),
         };
         let mounted = WebViewStageRenderContext {
             is_mounted: true,

@@ -1,0 +1,522 @@
+//! Queue order, failed songs, queue editing and the queue saved between runs. Songs are local ids
+//! that do not exist, so nothing here reaches the network or an audio device.
+use super::queue_session::SavedQueue;
+use super::tests::{create_offscreen_test_renderer, destroy_offscreen_test_window};
+use super::*;
+
+fn song(id: &str) -> AgentTrackInput {
+    AgentTrackInput {
+        id: id.to_string(),
+        name: format!("Song {id}"),
+        artist_name: "Artist".to_string(),
+        duration_sec: 200.0,
+        ..Default::default()
+    }
+}
+
+fn songs(ids: &[&str]) -> Vec<AgentTrackInput> {
+    ids.iter().map(|id| song(id)).collect()
+}
+
+fn ids(list: &[AgentTrackInput]) -> Vec<&str> {
+    list.iter().map(|t| t.id.as_str()).collect()
+}
+
+fn state(id: &str, be: PlaybackBackend, status: &str, pos: f64, dur: f64) -> SmtcState {
+    let tr = song(id);
+    SmtcState {
+        active: true,
+        status: status.to_string(),
+        title: tr.name,
+        artist: tr.artist_name,
+        adam_id: Some(tr.id),
+        position_sec: pos,
+        duration_sec: dur,
+        position_is_calibrated: true,
+        backend_mode: be.mode_tag().to_string(),
+        ..Default::default()
+    }
+}
+
+/// UI playing `current` of `base` on `be`.
+fn ui_playing(be: PlaybackBackend, base: &[&str], current: &str) -> AppUi {
+    let _ = native_player::stop_and_clear_timed(std::time::Duration::from_millis(400));
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = be;
+    ui.playing_backend = Some(be);
+    ui.test_base_queue = Some(songs(base));
+    ui.on_playback_state_changed(state(current, be, "Playing", 60.0, 200.0));
+    ui
+}
+
+fn banner(ui: &AppUi) -> &str {
+    ui.banner_text.as_ref().map_or("", |(m, _, _)| m.as_str())
+}
+
+#[test]
+fn queued_songs_of_other_sources_play_in_order_and_the_list_goes_on() {
+    let mut ui = ui_playing(
+        PlaybackBackend::Local,
+        &["local:b0", "local:b1", "local:b2"],
+        "local:b0",
+    );
+    ui.play_next_queue = songs(&["cs:q1", "local:q2"]).into();
+
+    ui.execute_action(UiAction::NextTrack);
+    assert_eq!(
+        ids(&ui.hybrid_queue),
+        ["local:b0", "cs:q1", "local:b1", "local:b2"]
+    );
+    assert_eq!(ui.hybrid_queue_index, 1);
+    assert_eq!(ui.effective_playing_backend(), PlaybackBackend::CustomSource);
+    assert_eq!(ui.play_next_queue.len(), 1, "the other queued song must survive the change of source");
+
+    ui.execute_action(UiAction::NextTrack);
+    assert_eq!(ui.hybrid_queue[ui.hybrid_queue_index].id, "local:q2");
+    ui.execute_action(UiAction::NextTrack);
+    assert_eq!(ui.hybrid_queue[ui.hybrid_queue_index].id, "local:b1");
+    ui.execute_action(UiAction::NextTrack);
+    ui.execute_action(UiAction::NextTrack);
+    assert_eq!(ui.hybrid_queue[ui.hybrid_queue_index].id, "local:b2");
+    assert_eq!(banner(&ui), "已是最后一首");
+}
+
+#[test]
+fn queued_song_starts_when_an_engine_moves_on_by_itself() {
+    let be = PlaybackBackend::Spotify;
+    let mut ui = ui_playing(be, &["sp:0", "sp:1", "sp:2"], "sp:0");
+    ui.play_next_queue = songs(&["local:q"]).into();
+
+    // A change in the middle of the song was made in the player: nothing to take over.
+    ui.on_playback_state_changed(state("sp:1", be, "Playing", 0.5, 30.0));
+    assert_eq!(ui.play_next_queue.len(), 1);
+
+    // The song ended (its own 200 s, not the next one's 30 s) and the engine went on.
+    ui.on_playback_state_changed(state("sp:0", be, "Playing", 199.0, 200.0));
+    ui.on_playback_state_changed(state("sp:1", be, "Playing", 0.5, 30.0));
+    assert!(ui.play_next_queue.is_empty());
+    assert_eq!(ids(&ui.hybrid_queue), ["sp:0", "local:q", "sp:1", "sp:2"]);
+    assert_eq!(ui.hybrid_queue_index, 1);
+    assert_eq!(ui.smtc.title, "Song local:q");
+}
+
+#[test]
+fn apple_music_songs_keep_their_engine_in_a_mixed_list() {
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    let be = |ui: &AppUi, id: &str, fallback| ui.queued_track_backend(&song(id), fallback);
+    assert_eq!(
+        be(&ui, "1440857781", PlaybackBackend::NetEase),
+        PlaybackBackend::AppleMusicNative
+    );
+    assert_eq!(
+        be(&ui, "1440857781", PlaybackBackend::AppleMusicWeb),
+        PlaybackBackend::AppleMusicWeb
+    );
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicWeb;
+    assert_eq!(
+        be(&ui, "i.abc", PlaybackBackend::Local),
+        PlaybackBackend::AppleMusicWeb
+    );
+    assert_eq!(be(&ui, "ne:1", PlaybackBackend::Local), PlaybackBackend::NetEase);
+}
+
+#[test]
+fn failed_songs_are_skipped_only_on_auto_advance_and_only_so_many_times() {
+    let list: Vec<String> = (0..12).map(|i| format!("local:f{i}")).collect();
+    let list: Vec<&str> = list.iter().map(String::as_str).collect();
+    let mut ui = ui_playing(PlaybackBackend::Local, &list, "local:f0");
+    ui.hybrid_queue = songs(&list);
+    ui.play_single_hybrid_track_at(0, None);
+    let fail = |ui: &mut AppUi, auto: bool| {
+        let request = StartRequest::Ui(ui.play_start_seq);
+        ui.on_track_start_failed(request, "无法播放".to_string(), auto);
+    };
+
+    // The user picked it: say so and stay.
+    fail(&mut ui, false);
+    assert_eq!(ui.hybrid_queue_index, 0);
+    assert_eq!(banner(&ui), "无法播放");
+    assert!(!ui.playback_loading);
+
+    // A late answer for a song that is no longer wanted changes nothing.
+    ui.banner_text = None;
+    ui.on_track_start_failed(StartRequest::Ui(ui.play_start_seq - 1), "旧".to_string(), true);
+    assert!(ui.banner_text.is_none());
+    assert_eq!(ui.hybrid_queue_index, 0);
+
+    ui.auto_start(|ui| ui.advance_hybrid_queue(1));
+    for _ in 0..MAX_CONSECUTIVE_PLAY_FAILURES - 1 {
+        fail(&mut ui, true);
+    }
+    let reached = 1 + MAX_CONSECUTIVE_PLAY_FAILURES as usize - 1;
+    assert_eq!(ui.hybrid_queue_index, reached);
+    fail(&mut ui, true);
+    assert_eq!(ui.hybrid_queue_index, reached, "must stop, not run through the list");
+    assert_eq!(banner(&ui), "连续多首歌曲无法播放，已停止");
+}
+
+#[test]
+fn unsupported_bitperfect_format_goes_on_to_the_next_song() {
+    use native_player::{PlaybackFault, PlaybackFaultKind};
+    let mut ui = ui_playing(PlaybackBackend::Local, &[], "local:a");
+    ui.hybrid_queue = songs(&["local:a", "local:b", "local:c"]);
+    ui.play_single_hybrid_track_at(0, None);
+    let fault = |kind| PlaybackFault {
+        text: "设备不支持该格式".to_string(),
+        kind,
+        gen: native_player::current_session_gen(),
+        was_heard: false,
+    };
+    ui.on_native_playback_fault(fault(PlaybackFaultKind::FormatUnsupported));
+    assert_eq!(ui.hybrid_queue_index, 1);
+    assert_eq!(banner(&ui), "设备不支持该格式");
+    // No song would play on a device that is gone.
+    ui.on_native_playback_fault(fault(PlaybackFaultKind::Device));
+    assert_eq!(ui.hybrid_queue_index, 1);
+}
+
+#[test]
+fn queue_rows_can_be_removed_moved_and_cleared() {
+    let mut ui = ui_playing(PlaybackBackend::Local, &[], "local:a");
+    ui.hybrid_queue = songs(&["local:a", "local:b", "local:c", "local:d"]);
+    ui.play_single_hybrid_track_at(1, None);
+    ui.play_next_queue = songs(&["local:p", "local:q"]).into();
+    let seq = ui.play_start_seq;
+    let all = |ui: &AppUi| {
+        ui.active_queue_tracks()
+            .iter()
+            .map(|t| t.id.trim_start_matches("local:").to_string())
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    assert_eq!(all(&ui), "abpqcd");
+
+    ui.move_queue_row(4, 5); // within the list
+    assert_eq!(all(&ui), "abpqdc");
+    ui.move_queue_row(3, 2); // within the queued songs
+    assert_eq!(all(&ui), "abqpdc");
+    ui.move_queue_row(2, 4); // a queued song behind one of the list
+    assert_eq!(all(&ui), "abpdqc");
+    ui.move_queue_row(5, 2); // a song of the list before the queued ones
+    assert_eq!(all(&ui), "abcpdq");
+    ui.move_queue_row(5, 0); // never in front of the current song
+    assert_eq!(all(&ui), "abqcpd");
+    ui.remove_queue_row(1);
+    ui.remove_queue_row(0);
+    assert_eq!(all(&ui), "abqcpd", "past and current songs stay");
+    ui.remove_queue_row(3);
+    assert_eq!(all(&ui), "abqpd");
+    ui.execute_action(UiAction::ClearUpcomingQueue);
+    assert_eq!(all(&ui), "ab");
+    assert_eq!(ui.hybrid_queue_index, 1);
+    assert_eq!(ui.play_start_seq, seq, "the current song must not be restarted");
+}
+
+#[test]
+fn a_song_queued_later_joins_the_ones_already_waiting() {
+    let mut ui = ui_playing(PlaybackBackend::Local, &["local:a", "local:b"], "local:a");
+    ui.play_next_queue = songs(&["cs:q"]).into();
+    ui.execute_action(UiAction::PlayNextTrack(song("local:x")));
+    let waiting: Vec<_> = ui.play_next_queue.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(waiting, ["local:x", "cs:q"]);
+}
+
+#[test]
+fn saved_queue_survives_a_restart_paused_and_without_credentials() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("saved_queue");
+    let path = crate::paths::playback_queue_path();
+    let be = PlaybackBackend::Local;
+    let mut ui = ui_playing(be, &[], "local:b");
+    ui.hybrid_queue = songs(&["local:a", "local:b", "subsonic:s:c"]);
+    ui.hybrid_queue[2].artwork_url =
+        Some("https://nas.example/rest/getCoverArt.view?u=me&t=SECRET&s=salt".to_string());
+    ui.hybrid_original_queue = songs(&["subsonic:s:c", "local:b", "local:a"]);
+    ui.play_single_hybrid_track_at(1, None);
+    ui.clear_playback_loading();
+    ui.shuffle_on = true;
+    ui.repeat_mode = RepeatMode::All;
+    ui.play_next_queue = songs(&["cs:q"]).into();
+    ui.on_playback_state_changed(state("local:b", be, "Paused", 83.0, 200.0));
+    ui.save_queue_on_exit();
+
+    let text = std::fs::read_to_string(&path).expect("queue file");
+    assert!(!text.contains("SECRET") && !text.contains("getCoverArt"), "{text}");
+
+    let _ = native_player::stop_and_clear_timed(std::time::Duration::from_millis(400));
+    let mut next = AppUi::new(0);
+    next.restore_saved_queue(SavedQueue::read(&path).expect("readable queue file"));
+    assert_eq!(ids(&next.hybrid_queue), ["local:a", "local:b", "subsonic:s:c"]);
+    assert_eq!(
+        ids(&next.hybrid_original_queue),
+        ["subsonic:s:c", "local:b", "local:a"]
+    );
+    assert_eq!(next.hybrid_queue_index, 1);
+    assert_eq!(next.play_next_queue.len(), 1);
+    assert!(next.shuffle_on);
+    assert_eq!(next.repeat_mode, RepeatMode::All);
+    assert_eq!(next.smtc.title, "Song local:b");
+    assert_eq!(next.smtc.status, "Paused");
+    assert!((next.smtc.position_sec - 83.0).abs() < 0.01);
+    assert!(!next.playback_loading);
+    assert_eq!(next.effective_playing_backend(), be);
+    let engine = native_player::get_playback_state();
+    assert_eq!(engine.status, "Paused");
+    assert!((engine.position_sec - 83.0).abs() < 0.01);
+
+    // Something is loaded already: a late answer from the disk must not replace it.
+    let mut other = SavedQueue::read(&path).expect("readable queue file");
+    std::mem::swap(&mut other, &mut SavedQueue::default());
+    next.restore_saved_queue(other);
+    assert_eq!(next.hybrid_queue.len(), 3);
+
+    for damaged in ["", "{\"version\":1,\"tracks\":[", "[]", "{\"version\":99}"] {
+        std::fs::write(&path, damaged).unwrap();
+        assert!(SavedQueue::read(&path).is_none(), "{damaged:?} must be ignored");
+    }
+    next.apply_shuffle_mode(false);
+    next.apply_repeat_mode(RepeatMode::Off);
+    let _ = native_player::stop_and_clear_timed(std::time::Duration::from_millis(400));
+}
+
+#[test]
+fn restored_list_of_another_player_waits_for_play() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("saved_queue_sp");
+    let be = PlaybackBackend::Spotify;
+    let mut ui = ui_playing(be, &[], "sp:1");
+    ui.hybrid_queue = songs(&["sp:0", "sp:1"]);
+    ui.hybrid_queue_index = 1;
+    ui.hybrid_queue_active = true;
+    ui.save_queue_on_exit();
+
+    let mut next = AppUi::new(0);
+    next.restore_saved_queue(
+        SavedQueue::read(&crate::paths::playback_queue_path()).expect("queue file"),
+    );
+    assert_eq!(next.pending_hybrid_start.map(f64::round), Some(60.0));
+    // What the idle engine reports does not wipe the restored song.
+    next.on_playback_state_changed(SmtcState {
+        backend_mode: be.mode_tag().to_string(),
+        ..Default::default()
+    });
+    assert_eq!(next.smtc.title, "Song sp:1");
+    next.control_player("seek", Some(90.0));
+    assert_eq!(next.pending_hybrid_start, Some(90.0));
+    assert_eq!(next.smtc.position_sec, 90.0);
+    assert_eq!(next.play_start_seq, 0, "nothing may start before Play");
+}
+
+#[test]
+fn queue_popover_offers_editing_only_where_the_list_is_ours() {
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightQueueEdit"));
+    renderer.resize(1280, 820, 1.0);
+    let mut hits = |ui: &mut AppUi| {
+        ui.settings.reduce_motion = true;
+        ui.show_queue_popover = true;
+        ui.step_and_render_ex(&mut renderer, 0.016, true);
+        // Hover the third row.
+        let pop = ui.queue_popover_rect;
+        ui.on_mouse_move(pop.x + 60.0, pop.y + 40.0 + 2.0 * 40.0 + 19.0);
+        ui.step_and_render_ex(&mut renderer, 0.016, true);
+        let has = |f: fn(&UiAction) -> bool| ui.hit_regions.iter().any(|h| f(&h.action));
+        (
+            has(|a| matches!(a, UiAction::JumpQueueIndex(2))),
+            has(|a| matches!(a, UiAction::RemoveQueueIndex(2))),
+            has(|a| matches!(a, UiAction::ClearUpcomingQueue)),
+        )
+    };
+    let list = ["local:a", "local:b", "local:c", "local:d"];
+    let mut ui = ui_playing(PlaybackBackend::Local, &list, "local:b");
+    assert_eq!(hits(&mut ui), (true, true, true));
+
+    let mut apple = ui_playing(PlaybackBackend::AppleMusicNative, &["1", "2", "3", "4"], "2");
+    assert_eq!(hits(&mut apple), (true, false, false));
+
+    // Drag the third row below the last one.
+    let mut ui = ui_playing(PlaybackBackend::Local, &[], "local:b");
+    ui.hybrid_queue = songs(&list);
+    ui.hybrid_queue_index = 1;
+    ui.hybrid_queue_active = true;
+    hits(&mut ui);
+    let pop = ui.queue_popover_rect;
+    let row_y = |i: f32| pop.y + 40.0 + i * 40.0 + 19.0;
+    ui.on_mouse_down(pop.x + 60.0, row_y(2.0));
+    ui.on_mouse_move(pop.x + 60.0, row_y(3.0));
+    hits_nothing_started(&ui);
+    ui.on_mouse_up(pop.x + 60.0, row_y(3.0));
+    assert_eq!(
+        ids(&ui.hybrid_queue),
+        ["local:a", "local:b", "local:d", "local:c"]
+    );
+    assert_eq!(ui.hybrid_queue_index, 1);
+    assert!(ui.show_queue_popover);
+    // A press without movement still plays the row.
+    ui.step_and_render_ex(&mut renderer, 0.016, true);
+    ui.on_mouse_move(pop.x + 60.0, row_y(2.0));
+    ui.on_mouse_down(pop.x + 60.0, row_y(2.0));
+    ui.on_mouse_up(pop.x + 60.0, row_y(2.0));
+    assert_eq!(ui.hybrid_queue_index, 2);
+
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+fn hits_nothing_started(ui: &AppUi) {
+    assert_eq!(ui.play_start_seq, 0);
+}
+
+#[test]
+fn apple_music_client_switches_show_only_for_that_client() {
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightAudioRows"));
+    renderer.resize(1280, 2400, 1.0);
+    for (be, want) in [
+        (PlaybackBackend::AppleMusicNative, true),
+        (PlaybackBackend::NetEase, false),
+    ] {
+        let mut ui = AppUi::new(0);
+        ui.settings.reduce_motion = true;
+        ui.settings.playback_backend = be;
+        ui.navigate_to(PageRoute::Settings);
+        ui.route_trans = 1.0;
+        ui.execute_action(UiAction::SettingsJumpSection(
+            settings_nav::SettingsSectionId::Audio,
+        ));
+        for _ in 0..40 {
+            ui.step_and_render_ex(&mut renderer, 0.016, true);
+        }
+        let shown = |f: fn(&UiAction) -> bool| ui.hit_regions.iter().any(|h| f(&h.action));
+        assert!(shown(|a| matches!(a, UiAction::ToggleSmtcPublish)));
+        assert_eq!(shown(|a| matches!(a, UiAction::ToggleSoundCheck)), want);
+        assert_eq!(shown(|a| matches!(a, UiAction::ToggleCrossfade)), want);
+    }
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn opened_file_outside_the_library_can_be_resumed_after_a_restart_and_a_scan() {
+    let sandbox = crate::paths::ScopedTestDataDir::temp_unique("saved_queue_file");
+    let file = sandbox.root().join("Artist - Opened.wav");
+    std::fs::write(&file, local_media::numbered_test_wav()).unwrap();
+    let opened = local_media::tracks_from_local_file_paths(std::slice::from_ref(&file));
+    let id = opened[0].id.clone();
+    let mut ui = ui_playing(PlaybackBackend::Local, &[], "local:x");
+    ui.hybrid_queue = opened;
+    ui.hybrid_queue_index = 0;
+    ui.hybrid_queue_active = true;
+    ui.save_queue_on_exit();
+
+    local_media::forget_song_for_test(&id);
+    assert!(local_media::find_local_track_path(&id).is_none());
+    let mut next = AppUi::new(0);
+    next.restore_saved_queue(
+        SavedQueue::read(&crate::paths::playback_queue_path()).expect("queue file"),
+    );
+    let stream = |ui: &AppUi| ui.rt.block_on(local_media::resolve_track_stream(&[], &id));
+    assert!(stream(&next).is_ok());
+    // Saving again before the song was played must not lose the file either.
+    next.save_queue_on_exit();
+    assert!(std::fs::read_to_string(crate::paths::playback_queue_path())
+        .unwrap()
+        .contains("Opened.wav"));
+
+    let music = sandbox.root().join("music");
+    std::fs::create_dir_all(&music).unwrap();
+    let sources = [LocalNasSource {
+        id: "saved-queue-scan".to_string(),
+        path_or_url: music.to_string_lossy().into_owned(),
+        enabled: true,
+        ..Default::default()
+    }];
+    next.rt.block_on(local_media::scan_and_fetch_home(&sources, true)).unwrap();
+    assert!(stream(&next).is_ok(), "a scan must not forget the file");
+    local_media::forget_song_for_test(&id);
+    let _ = native_player::stop_and_clear_timed(std::time::Duration::from_millis(400));
+}
+
+#[test]
+fn resume_position_belongs_to_the_restored_song_only() {
+    let be = PlaybackBackend::Spotify;
+    let mut ui = ui_playing(be, &[], "sp:1");
+    ui.hybrid_queue = songs(&["sp:1"]);
+    ui.hybrid_queue_index = 0;
+    ui.hybrid_queue_active = true;
+
+    // The start fails: Play tries the same song again, from the same place.
+    ui.resume_seek_sec = Some(120.0);
+    let failed = StartRequest::Ui(ui.play_start_seq);
+    ui.on_track_start_failed(failed, "offline".to_string(), false);
+    assert_eq!(ui.resume_seek_sec, None);
+    assert_eq!(ui.pending_hybrid_start, Some(120.0));
+
+    // An album is played instead: nothing of the old start may reach it.
+    ui.resume_seek_sec = Some(120.0);
+    let old = StartRequest::Ui(ui.play_start_seq);
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.settings.local_sources.clear();
+    ui.execute_action(UiAction::PlayContainer {
+        kind: "local-album".to_string(),
+        id: "local:nonexistent-test-album".to_string(),
+        shuffle: false,
+    });
+    assert_eq!(ui.resume_seek_sec, None);
+    assert_eq!(ui.pending_hybrid_start, None);
+    ui.banner_text = None;
+    ui.on_track_start_failed(old, "late".to_string(), false);
+    assert_eq!(banner(&ui), "");
+}
+
+#[test]
+fn a_list_cleared_by_a_source_switch_does_not_return_when_its_start_fails() {
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::Spotify;
+    ui.playing_backend = Some(PlaybackBackend::Spotify);
+    ui.play_start_seq = 7;
+    ui.restored_list_start = Some((7, songs(&["sp:0", "sp:1"]), 1));
+    ui.playback_loading = true;
+    ui.switch_playback_backend(PlaybackBackend::ExternalSmtc);
+    ui.banner_text = None;
+    ui.on_track_start_failed(StartRequest::Ui(7), "late".to_string(), false);
+    assert!(!ui.hybrid_queue_active && ui.hybrid_queue.is_empty());
+    assert_eq!(ui.pending_hybrid_start, None);
+    assert_eq!(banner(&ui), "");
+}
+
+#[test]
+fn playing_again_outside_the_app_ends_the_pause() {
+    let be = PlaybackBackend::AppleMusicNative;
+    let mut ui = ui_playing(be, &["1", "2"], "1");
+    ui.paused_by_user = true;
+    ui.optimistic_pause_until = Some(Instant::now() + std::time::Duration::from_secs(5));
+    ui.on_playback_state_changed(state("1", be, "Playing", 60.0, 200.0));
+    assert!(ui.paused_by_user, "a late answer from before the pause does not count");
+    ui.on_playback_state_changed(state("1", be, "Paused", 60.0, 200.0));
+    assert!(ui.paused_by_user);
+    ui.optimistic_pause_until = None;
+    ui.on_playback_state_changed(state("1", be, "Playing", 61.0, 200.0));
+    assert!(!ui.paused_by_user);
+}
+
+#[test]
+fn a_hidden_visualizer_control_asks_for_no_frames() {
+    use crate::visualizers::VizStyle;
+    let mut ui = AppUi::new(0);
+    ui.route = PageRoute::Visualizer;
+    ui.viz_state.style = VizStyle::AudioInspector;
+    assert!(ui.viz_switcher_in_view());
+    ui.show_lyrics_overlay = true;
+    assert!(!ui.viz_switcher_in_view());
+    ui.show_lyrics_overlay = false;
+    ui.minimal_mode = true;
+    assert!(!ui.viz_switcher_in_view());
+    ui.minimal_mode = false;
+    ui.viz_state.style = VizStyle::AudioLink;
+    ui.immersive_viz_hud_alpha = 0.0;
+    assert!(!ui.viz_switcher_in_view());
+    ui.immersive_viz_hud_alpha = 1.0;
+    assert!(ui.viz_switcher_in_view());
+}

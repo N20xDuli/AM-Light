@@ -133,15 +133,15 @@ fn test_edge_cases_empty_inputs_silence_fps_caps_and_hidden_spatial() {
     }
     assert_eq!(FpsCap::VSync.target_interval_ns(), None);
     assert_eq!(VizStyle::ALL.len(), 4);
-    assert_eq!(VizStyle::AudioInspector.label(), "音质鉴真");
+    assert_eq!(VizStyle::AudioInspector.label(), "音质分析");
 
-    // 5. Verify spatial audio flavors are hidden by default (`show_advanced_spatial == false`)
+    // 5. Settings start on the first level, so the spatial audio options are one step away
     let default_settings = AppSettings::default();
     assert_eq!(default_settings.viz_fps_cap, FpsCap::VSync);
     let ui = AppUi::new(0);
     assert!(
-        !ui.show_advanced_spatial,
-        "spatial audio flavor switches must be hidden/collapsed by default"
+        ui.settings_nav.active_detail.is_none(),
+        "spatial audio options must not be on screen by default"
     );
 
     // 6. Verify audio quality detailed cards (`应有音质` / `实测音质`) exist ONLY inside `draw_audio_inspector`
@@ -1077,8 +1077,8 @@ fn test_performance_investigation_optimizations() {
     let media_title = translate_ui_text_for("青花瓷", ResolvedLang::En);
     assert!(matches!(media_title, Cow::Borrowed("青花瓷")));
     assert_eq!(
-        translate_ui_text_for("待播清单 (12)", ResolvedLang::En).as_ref(),
-        "Up Next (12)"
+        translate_ui_text_for("同步资料库（12）", ResolvedLang::En).as_ref(),
+        "Sync Library (12)"
     );
     assert_eq!(
         translate_ui_text_for("Hi-Res 无损 · 杜比全景声", ResolvedLang::En).as_ref(),
@@ -3754,8 +3754,7 @@ fn test_hard_gate_4_zero_disk_pollution_and_visual_png_export() {
     }
 
     // ---- Visual PNG #2: hardgate_settings_perf_policy_expanded.png (1280 x 980) ----
-    // Renders Settings -> 性能与缓存 with 「性能策略」 expanded showing top modes,
-    // Rule A (GPU/CPU/VRAM checked, RAM unchecked by default), Rule B, and live metrics!
+    // Renders Settings -> 高级 with the modes of 「性能策略」 and the row that resets custom parameters.
     let hwnd_set = make_hwnd(w!("AMLightHG4Settings"), w!("AM Light HG4 Settings"), 1280, 980);
     {
         let mut renderer = D2DRenderer::new(hwnd_set, 1280, 980, 1.0).expect("D2DRenderer::new");
@@ -3767,7 +3766,7 @@ fn test_hard_gate_4_zero_disk_pollution_and_visual_png_export() {
         ui.route = PageRoute::Settings;
         ui.show_lyrics_overlay = false;
         ui.route_trans = 1.0;
-        ui.perf_policy_expanded = true;
+        ui.settings.perf_policy.hw_load_threshold_pct = 70;
         ui.is_window_minimized = false;
         ui.is_window_focused = true;
         ui.banner_text = None;
@@ -3783,13 +3782,13 @@ fn test_hard_gate_4_zero_disk_pollution_and_visual_png_export() {
 
         renderer.reset_frame_stats();
         ui.execute_action(UiAction::SettingsJumpSection(
-            am_light_lib::app_ui::settings_nav::SettingsSectionId::Performance,
+            am_light_lib::app_ui::settings_nav::SettingsSectionId::Advanced,
         ));
         ui.scroll_y = 0.0;
         ui.scroll_target_y = 0.0;
         ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
 
-        // Locate the exact y of `TogglePerfPolicyExpanded` so the full expanded 「性能策略」 block is framed cleanly!
+        // Locate the reset row so that the 「性能策略」 rows are framed cleanly.
         let mut target_scroll: Option<f32> = None;
         let max_s = ui.max_scroll_y.max(2400.0);
         let mut probe = 0.0f32;
@@ -3800,15 +3799,15 @@ fn test_hard_gate_4_zero_disk_pollution_and_visual_png_export() {
             if let Some(hit) = ui
                 .hit_regions
                 .iter()
-                .find(|h| matches!(h.action, UiAction::TogglePerfPolicyExpanded))
+                .find(|h| matches!(h.action, UiAction::ResetPerfPolicyParams))
             {
-                // Place the 「性能策略」 row near y = 132 DIP (keeping section header + 708 DIP body inside 980px viewport)
+                // Place the 「性能策略」 row near y = 132 DIP inside the 980px viewport
                 target_scroll = Some((probe + hit.rect.y - 132.0).clamp(0.0, ui.max_scroll_y));
                 break;
             }
             probe += 320.0;
         }
-        let final_scroll = target_scroll.expect("TogglePerfPolicyExpanded hit region must be present in Settings");
+        let final_scroll = target_scroll.expect("ResetPerfPolicyParams hit region must be present in Settings");
         ui.scroll_y = final_scroll;
         ui.scroll_target_y = final_scroll;
         for _ in 0..6 {
@@ -4463,7 +4462,7 @@ fn test_multiplatform_overhaul_routes_history_settings_and_lyrics_hooks() {
 
     // 5. Phase 2C 5-locale i18n checks
     for key in [
-        "Spotify 游客浏览模式 · 登录以同步个人歌单、每日推荐与完整曲库播放",
+        "登录后可同步歌单和推荐，并播放完整歌曲",
         "网易云 · 我喜欢的音乐",
         "QQ 音乐 · 我喜欢的音乐",
         "稍后再看",

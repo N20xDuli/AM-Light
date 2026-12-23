@@ -173,37 +173,30 @@ fn recursive_d2d_renderer_typography_and_dirty_clip_gates() {
 }
 
 #[test]
-fn recursive_app_ui_settings_spatial_disclosure_gate() {
+fn recursive_app_ui_settings_spatial_page_and_atmos_gate() {
     let sources = collect_module_prod_sources("app_ui");
     let settings_file = sources
         .iter()
         .find(|(_, prod)| prod.contains("fn draw_settings_page"))
         .expect("fn draw_settings_page must exist in app_ui module");
     let src = &settings_file.1;
-    let settings_pos = src
-        .find("fn draw_settings_page")
-        .expect("draw_settings_page");
-    let spatial_pos = src[settings_pos..]
-        .find("if self.show_advanced_spatial")
-        .expect("show_advanced_spatial gate")
-        + settings_pos;
-    let atmos_pos = src[spatial_pos..]
-        .find("\"杜比全景声\"")
-        .expect("Dolby Atmos title inside spatial disclosure")
-        + spatial_pos;
-    let note_pos = src[atmos_pos..]
-        .find("\"(搁置功能 大概率不能用)\"")
-        .expect("Dolby Atmos shelved subtitle")
-        + atmos_pos;
-    assert!(
-        note_pos > atmos_pos && note_pos - atmos_pos < 600,
-        "Atmos shelved subtitle must appear immediately after Dolby Atmos title"
-    );
-    let section_slice = &src[spatial_pos.saturating_sub(600)..(note_pos + 600).min(src.len())];
-    assert!(
-        section_slice.contains("56.0 + 54.0 + 52.0 + 72.0"),
-        "Section 8 expanded_h must account for 56px Row A height"
-    );
+    // Spatial audio has a page of its own, and its options need the switch above them.
+    let spatial = src
+        .find("fn draw_settings_spatial_audio")
+        .expect("spatial audio page");
+    let switch = src[spatial..]
+        .find("UiAction::ToggleBinauralEnabled")
+        .expect("spatial switch");
+    let gate = src[spatial..].find("\n        if on {").expect("gate of the options");
+    let presets = src[spatial..]
+        .find("UiAction::SetBinauralPreset")
+        .expect("presets");
+    assert!(switch < gate && gate < presets);
+    // Dolby Atmos is not on that page. It is drawn once, only while it can be set back.
+    assert_eq!(src.matches("\"杜比全景声\"").count(), 1);
+    let gate = src.find("\n        if show_atmos {").expect("Dolby Atmos gate");
+    let title = src.find("\"杜比全景声\"").expect("Dolby Atmos title");
+    assert!(gate < title && title - gate < 600);
 }
 
 #[test]

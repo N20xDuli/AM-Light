@@ -19,6 +19,7 @@
 //! take the source format in exclusive mode, playback stops with an error instead of converting.
 
 use super::*;
+use crate::backends::AudioClip;
 use std::collections::VecDeque;
 use symphonia::core::codecs::audio::well_known::*;
 use symphonia::core::codecs::audio::{AudioCodecId, AudioDecoder, AudioDecoderOptions};
@@ -89,12 +90,12 @@ impl Status {
             Status::Unreadable(e) => format!(
                 "{}{e}",
                 l10n(
-                    "无法读取此曲目，改用常规输出：",
+                    "无法读取此歌曲，已使用常规输出：",
                     [
-                        "無法讀取此曲目，改用一般輸出：",
-                        "Unable to read this track; using regular output: ",
+                        "無法讀取此歌曲，已使用一般輸出：",
+                        "Couldn't read this song; using regular output: ",
                         "この曲を読み込めません。通常出力を使用：",
-                        "이 트랙을 읽을 수 없어 일반 출력을 사용합니다: ",
+                        "이 노래를 읽을 수 없어 일반 출력을 사용합니다: ",
                     ],
                 )
             ),
@@ -485,6 +486,8 @@ pub(super) struct LosslessSource {
     skip_to_ts: Option<i64>,
     /// Packets the decoder could not decode and skipped (their audio is missing).
     skipped_packets: u64,
+    /// Only this part of the file is played; positions count from its start.
+    clip: Option<AudioClip>,
 }
 
 impl LosslessSource {
@@ -561,7 +564,16 @@ impl LosslessSource {
             checksum_eligible: true,
             skip_to_ts: None,
             skipped_packets: 0,
+            clip: None,
         }))
+    }
+
+    fn with_clip(mut self, clip: AudioClip) -> Result<Self, String> {
+        let file_dur_sec = if self.dur_sec > 0.1 { self.dur_sec } else { clip.file_dur_sec };
+        self.dur_sec = AudioClip { file_dur_sec, ..clip }.duration_sec();
+        self.clip = Some(clip);
+        self.seek_to(0.0)?;
+        Ok(self)
     }
 
     /// Number of frames covered by `ts_delta` time-base units.
@@ -595,6 +607,8 @@ impl LosslessSource {
         } else {
             0.0
         };
+        let clip_start = self.clip.map_or(0.0, |c| c.start_sec);
+        let clamped = clamped + clip_start;
         let time = Time::try_from_secs_f64(clamped).unwrap_or(Time::ZERO);
         let seeked = self
             .format
@@ -619,7 +633,7 @@ impl LosslessSource {
         self.checksum_eligible = false;
         let required = seeked.required_ts.get();
         self.skip_to_ts = Some(required);
-        Ok(self.ts_to_sec(required))
+        Ok((self.ts_to_sec(required) - clip_start).max(0.0))
     }
 
     /// Decodes the next packet into `out` (interleaved, left-justified `i32`).
@@ -683,6 +697,26 @@ impl LosslessSource {
                 out.drain(..skip * self.ch);
                 self.skip_to_ts = None;
             }
+            if let Some(clip) = self.clip {
+                let packet_frame = self.ts_to_frames(pts - self.start_ts);
+                let first_frame = packet_frame + (frames - out.len() / self.ch) as i64;
+                let left = out.len() / self.ch;
+                // Neighbouring clips round the same boundary the same way.
+                let frame_at = |sec: f64| {
+                    ((sec * self.sr as f64).round() as i64 - first_frame).clamp(0, left as i64)
+                        as usize
+                };
+                let end = clip.end_sec.map_or(left, frame_at);
+                if end == 0 {
+                    return Ok(DecodedChunk::EndOfStream);
+                }
+                let first = frame_at(clip.start_sec);
+                if first >= end {
+                    continue;
+                }
+                out.truncate(end * self.ch);
+                out.drain(..first * self.ch);
+            }
             return Ok(DecodedChunk::Data);
         }
     }
@@ -702,7 +736,13 @@ pub(super) fn open_lossless_source(
     source_url_or_path: &str,
     stream: &ResolvedAudioStream,
 ) -> Probe {
-    match try_open_lossless_source(source_url_or_path, stream) {
+    let opened = try_open_lossless_source(source_url_or_path, stream).and_then(|src| {
+        match (src, stream.clip) {
+            (Some(src), Some(clip)) => src.with_clip(clip).map(Some),
+            (src, _) => Ok(src),
+        }
+    });
+    match opened {
         Ok(Some(src)) => Probe::Lossless(Box::new(src)),
         Ok(None) => Probe::NotLossless,
         Err(e) => {
@@ -1491,12 +1531,12 @@ fn out_desc(fmt: OutFormat) -> String {
 /// Shown only while the app volume keeps the output from being the original data.
 fn volume_notice() -> String {
     l10n(
-        "软件音量低于 100%，未原样输出；调到 100% 即可",
+        "音量低于 100%，输出已被调整。调到 100% 可原样输出",
         [
-            "軟體音量低於 100%，未原樣輸出；調到 100% 即可",
-            "App volume is below 100%, so the output is not bit-perfect; set it to 100%",
-            "アプリの音量が 100% 未満のため無変更出力ではありません。100% にしてください",
-            "앱 볼륨이 100% 미만이라 원본 그대로 출력되지 않습니다. 100%로 설정하세요",
+            "音量低於 100%，輸出已被調整。調到 100% 可原樣輸出",
+            "Volume is below 100%, so the output is altered. Set it to 100% for bit-perfect output",
+            "音量が 100% 未満のため出力が変更されています。100% にするとそのまま出力します",
+            "볼륨이 100% 미만이라 출력이 변경됩니다. 100%로 설정하면 원본 그대로 출력됩니다",
         ],
     )
 }
@@ -1745,7 +1785,7 @@ pub(super) fn render_bitperfect_loop(
     initial_seek_sec: f64,
     gen: u64,
     stop: &AtomicBool,
-) -> Result<BpEnd, String> {
+) -> Result<BpEnd, WorkerError> {
     let dur_sec = src.dur_sec;
     let res = unsafe {
         render_bitperfect_inner(
@@ -1777,9 +1817,18 @@ pub(super) fn render_bitperfect_loop(
             })
         }
         Err(e) => {
-            let text = e.text();
+            let err = WorkerError {
+                kind: match e {
+                    BpError::FormatUnsupported { .. } => PlaybackFaultKind::FormatUnsupported,
+                    BpError::Other(_) => PlaybackFaultKind::Track,
+                    BpError::DeviceBusy | BpError::ExclusiveNotAllowed | BpError::DeviceLost(_) => {
+                        PlaybackFaultKind::Device
+                    }
+                },
+                text: e.text(),
+            };
             set_status(gen, Status::Failed(e));
-            Err(text)
+            Err(err)
         }
     }
 }
@@ -2947,5 +2996,41 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn neighbouring_clips_join_bit_perfectly() {
+        let path = std::env::temp_dir().join(format!("amlight_bp_clip_{}.wav", std::process::id()));
+        std::fs::write(&path, crate::local_media::numbered_test_wav()).unwrap();
+        let read = |clip: Option<AudioClip>, from: f64| {
+            let stream = ResolvedAudioStream { clip, ..Default::default() };
+            let mut src = open_src(path.to_str().unwrap(), &stream).expect("lossless source");
+            if let Some(clip) = clip {
+                assert!((src.dur_sec - clip.duration_sec()).abs() < 1e-6);
+            }
+            if from > 0.0 {
+                assert!((src.seek_to(from).unwrap() - from).abs() < 1e-4);
+            }
+            let (mut all, mut buf) = (Vec::new(), Vec::new());
+            while let DecodedChunk::Data = src.next_chunk(&mut buf).unwrap() {
+                all.extend_from_slice(&buf);
+            }
+            all
+        };
+        let cuts = [0.0f64, 1.0 + 1.0 / 75.0, 2.0 + 74.0 / 75.0];
+        let clip = |i: usize| AudioClip {
+            start_sec: cuts[i],
+            end_sec: cuts.get(i + 1).copied(),
+            file_dur_sec: 3.0,
+        };
+        let whole = read(None, 0.0);
+        let joined: Vec<i32> = (0..cuts.len()).flat_map(|i| read(Some(clip(i)), 0.0)).collect();
+        assert_eq!(joined.len(), whole.len());
+        assert!(joined == whole);
+
+        let end = (cuts[2] * 44_100.0).round() as usize * 2;
+        let tail = read(Some(clip(1)), 1.0);
+        assert!(!tail.is_empty() && whole[..end].ends_with(&tail));
+        let _ = std::fs::remove_file(&path);
     }
 }

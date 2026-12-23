@@ -70,7 +70,8 @@ pub const TOP_NAV_RIGHT_DEFAULTS: [&str; 5] = [
 pub const TOP_NAV_WINDOW_DEFAULTS: [&str; 3] = ["minimize", "maximize", "close"];
 pub const PLAYER_BAR_LEFT_DEFAULTS: [&str; 5] =
     ["shuffle", "prev", "play_pause", "next", "repeat"];
-pub const PLAYER_BAR_RIGHT_DEFAULTS: [&str; 4] = ["more", "desktop_lyrics", "lyrics", "queue"];
+pub const PLAYER_BAR_RIGHT_DEFAULTS: [&str; 5] =
+    ["more", "desktop_lyrics", "lyrics", "queue", "volume"];
 pub const MINI_CAPSULE_DEFAULTS: [&str; 3] = ["cover", "meta", "play_pause"];
 
 static NEXT_LAYOUT_REV: AtomicU64 = AtomicU64::new(1);

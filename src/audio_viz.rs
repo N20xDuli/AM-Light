@@ -224,10 +224,10 @@ impl Default for LiveVisualizerSnapshot {
             inst_spectrum_low24_db: vec![-110.0; 256],
             peak_envelope_low24_db: vec![-110.0; 256],
             tier_code: "waiting".to_string(),
-            verdict_title: "等待音频".to_string(),
+            verdict_title: "等待播放".to_string(),
             estimated_bitrate: "-".to_string(),
             confidence_pct: 0,
-            forensic_notes: "开始播放后将实时采样输出信号，分析有效频谱上限、MDCT 子带连续度与量化位深特征。".to_string(),
+            forensic_notes: "播放后开始分析。".to_string(),
             cutoff_hz: 0.0,
             inst_cutoff_hz: 0.0,
             brickwall_drop_db: 0.0,
@@ -725,7 +725,7 @@ impl ForensicAccumulator {
                 "分析中...".to_string(),
                 "--".to_string(),
                 ((self.analyzed_frames * 15) as u8).min(45),
-                "等待音频瞬态包络".to_string(),
+                "正在分析…".to_string(),
                 0.0,
                 0.0,
                 false,
@@ -1252,7 +1252,7 @@ pub fn parse_enhanced_hls_variants_with_endpoint(
     let wants_atmos = atmos_setting == 20;
     let atmos_fallback_reason = if wants_atmos && has_atmos_variant && !endpoint_spatial_ready {
         Some(
-            "当前输出设备未开启系统「空间音效」，播放服务已自动回退至立体声无损/母带解码。"
+            "当前输出设备未开启空间音效，已使用立体声播放。"
                 .to_string(),
         )
     } else {

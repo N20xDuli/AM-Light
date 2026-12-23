@@ -4,6 +4,10 @@ use super::*;
 const MINIMAL_ROW_H: f32 = 38.0;
 /// Minimal Mode media row vertical stride (row height + 2 DIP gap).
 const MINIMAL_ROW_STRIDE: f32 = MINIMAL_ROW_H + 2.0;
+/// Speaker button plus slider in the player bar (`volume` slot).
+const MINI_VOLUME_SLOT_W: f32 = 116.0;
+/// Narrowest title/artist column (and progress line) before the player bar drops extras.
+const MINI_META_MIN_W: f32 = 150.0;
 /// Minimal Mode floating Now Playing glass capsule metrics (concentric with 40 DIP cover & ring).
 pub(crate) const MINIMAL_PILL_HEIGHT: f32 = 54.0;
 pub(crate) const MINIMAL_PILL_MARGIN_X: f32 = 8.0;
@@ -25,7 +29,7 @@ pub(crate) fn minimal_now_playing_pill_rect(win: RectF) -> RectF {
 /// Resolves the secondary line inside the Minimal Mode floating glass pill.
 ///
 /// Returns `(subtitle_text, is_live_lyric)`:
-/// - Idle (`title.trim().is_empty()`): artist if present, else `"选择任意歌曲即可开始播放"`.
+/// - Idle (`title.trim().is_empty()`): artist if present, else `"未在播放"`.
 /// - Active synced non-instrumental lyrics at `position_sec + sync_offset_sec`: the current
 ///   single-line lyric (`is_live_lyric = true`), falling back to `artist` before the first line
 ///   or on explicit empty interlude markers.
@@ -37,7 +41,7 @@ pub(crate) fn resolve_minimal_pill_subtitle(
     title: &str,
     artist: &str,
 ) -> (String, bool) {
-    const IDLE_PLACEHOLDER: &str = "选择任意歌曲即可开始播放";
+    const IDLE_PLACEHOLDER: &str = "未在播放";
     let artist_clean = artist.trim();
     if title.trim().is_empty() {
         if !artist_clean.is_empty() {
@@ -330,6 +334,9 @@ impl AppUi {
     /// Lyrics view auto-expands from centered layout to split layout, scrolling a track/playlist
     /// list, or resizing the window).
     pub(crate) fn resolve_live_context_menu_anchor(&self, cm: &ContextMenuState) -> RectF {
+        if cm.is_at_pointer() {
+            return cm.anchor;
+        }
         match &cm.target {
             ContextMenuTarget::NowPlaying => {
                 if cm.from_lyrics
@@ -404,9 +411,9 @@ impl AppUi {
                 kind: "am-virtual-playlist".to_string(),
                 title: vp.name.clone(),
                 subtitle: if cnt > 0 {
-                    format!("虚拟歌单 · {cnt} 首")
+                    format!("本地播放列表 · {cnt} 首")
                 } else {
-                    "本地虚拟歌单".to_string()
+                    "本地播放列表".to_string()
                 },
                 description: String::new(),
                 artwork_url: None,
@@ -526,7 +533,7 @@ impl AppUi {
             }
             PageRoute::Settings => {
                 self.settings_nav.active_subpage.hash(&mut h);
-                self.settings_nav.disclosures.hash(&mut h);
+                self.settings_nav.active_detail.hash(&mut h);
                 ((self.settings_nav.subpage_trans_spring.value * 64.0).round() as i32).hash(&mut h);
                 self.settings.liquid_glass_enabled.hash(&mut h);
                 self.surface_style().as_u8().hash(&mut h);
@@ -3257,6 +3264,7 @@ impl AppUi {
                     );
                     return 64.0;
                 };
+                let tracks = self.detail_tracks_sorted_arc_for(&detail);
                 // Compact Play-All / Shuffle strip
                 let bar = RectF::new(10.0, y, clip.w - 20.0, 28.0);
                 if bar.bottom() >= clip.y && bar.y <= clip.bottom() {
@@ -3321,7 +3329,7 @@ impl AppUi {
                     }
 
                     r.draw_text(
-                        &format!("{} 首", detail.tracks.len()),
+                        &format!("{} 首", tracks.len()),
                         RectF::new(shuf_r.right() + 6.0, bar.y, bar.right() - shuf_r.right() - 8.0, 28.0),
                         11.2,
                         500,
@@ -3335,14 +3343,14 @@ impl AppUi {
 
                 // O(visible) virtualized vertical list of playlist/album tracks
                 let row_stride = 40.0f32;
-                let total = detail.tracks.len();
+                let total = tracks.len();
                 let first_vis = (((clip.y - y) / row_stride).floor().max(0.0) as usize).min(total);
                 let last_vis =
                     ((((clip.bottom() - y) / row_stride).ceil().max(0.0) as usize) + 1).min(total);
                 let cur_title = self.smtc.title.clone();
                 let cur_aid = self.smtc.adam_id.clone();
                 for idx in first_vis..last_vis {
-                    let tr = &detail.tracks[idx];
+                    let tr = &tracks[idx];
                     let ry = y + (idx as f32) * row_stride;
                     let is_act = (!cur_title.is_empty() && tr.name == cur_title)
                         || cur_aid
@@ -3366,6 +3374,7 @@ impl AppUi {
                     );
                 }
                 y += (total as f32) * row_stride;
+                y = self.draw_bili_fav_detail_more(r, clip.x + 14.0, y, clip.w - 28.0, &detail);
                 self.detail_data = Some(detail);
                 (y + self.minimal_scroll_y) - origin_y + 12.0
             }
@@ -3373,7 +3382,8 @@ impl AppUi {
                 let origin_y = clip.y + 6.0;
                 let y0 = origin_y - self.minimal_scroll_y;
                 let row_stride = 40.0f32;
-                let total = self.lib_songs.len();
+                let songs = self.lib_songs_with_hybrid_arc();
+                let total = songs.len();
                 if total == 0 {
                     let loading = self
                         .lib_in_flight
@@ -3395,7 +3405,6 @@ impl AppUi {
                 let last_vis =
                     ((((clip.bottom() - y0) / row_stride).ceil().max(0.0) as usize) + 1).min(total);
                 let cur_title = self.smtc.title.clone();
-                let songs = std::mem::take(&mut self.lib_songs);
                 for idx in first_vis..last_vis {
                     let tr = &songs[idx];
                     let ry = y0 + (idx as f32) * row_stride;
@@ -3417,7 +3426,6 @@ impl AppUi {
                         },
                     );
                 }
-                self.lib_songs = songs;
                 (total as f32) * row_stride + 12.0
             }
             PageRoute::LibDownloads => {
@@ -4804,6 +4812,62 @@ impl AppUi {
         }
     }
 
+    fn draw_mini_player_volume(&mut self, r: &mut D2DRenderer, slot: RectF) {
+        let vol = self
+            .smtc
+            .volume
+            .unwrap_or(self.settings.playback_volume)
+            .clamp(0.0, 1.0) as f32;
+        let btn = RectF::new(slot.x, slot.y, 32.0, 32.0);
+        let hov = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let hov_t = self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "volume"), hov);
+        if hov_t > 0.005 {
+            r.draw_liquid_glass_button_alpha(
+                btn,
+                16.0,
+                GlassBtnVariant::Regular,
+                hov,
+                self.mouse_down && hov,
+                self.mouse_pos,
+                self.glass_off(),
+                hov_t,
+            );
+        }
+        r.draw_icon(SfIcon::Speaker, btn.inset(7.0, 7.0), Theme::text_primary());
+        if vol <= 0.005 {
+            r.draw_line(
+                btn.x + 8.0,
+                btn.y + 8.0,
+                btn.right() - 8.0,
+                btn.bottom() - 8.0,
+                Theme::text_primary(),
+                1.6,
+            );
+        }
+        self.hit_regions.push(HitRegion {
+            rect: btn,
+            action: UiAction::ToggleBiliMute,
+        });
+        let bar = RectF::new(
+            btn.right() + 2.0,
+            slot.center_y() - 2.0,
+            slot.right() - btn.right() - 6.0,
+            4.0,
+        );
+        r.fill_rounded_rect(bar, 2.0, Theme::ink(0.16));
+        if vol > 0.005 {
+            r.fill_rounded_rect(
+                RectF::new(bar.x, bar.y, (bar.w * vol).max(4.0), bar.h),
+                2.0,
+                Theme::text_primary(),
+            );
+        }
+        self.hit_regions.push(HitRegion {
+            rect: RectF::new(bar.x - 2.0, slot.y, bar.w + 8.0, slot.h),
+            action: UiAction::ScrubPopoverVolume(bar),
+        });
+    }
+
     // ========================================================================
     // Bottom Center Floating Liquid Glass MiniPlayer Capsule (1:1 with Screenshot!)
     // ========================================================================
@@ -5079,12 +5143,68 @@ impl AppUi {
             art_rect.right() + 12.0
         };
 
+        let show_bili_video_pill = self.is_playing_bilibili_track();
+        let bili_video_pill_w = if show_bili_video_pill { 58.0 } else { 0.0 };
+        let sleep_badge_opt = self.sleep_timer.short_badge();
+        let sleep_badge_w = if let Some(ref b) = sleep_badge_opt {
+            (b.chars().count() as f32 * 8.2 + 16.0).clamp(64.0, 96.0)
+        } else {
+            0.0
+        };
+        let extra_pills_w = (if sleep_badge_w > 0.0 {
+            sleep_badge_w + 10.0
+        } else {
+            0.0
+        }) + (if bili_video_pill_w > 0.0 {
+            bili_video_pill_w + 8.0
+        } else {
+            0.0
+        });
+
+        // The volume slot is the first to go when title and artist would get too narrow.
+        let volume_slot_fits = {
+            let slots_w: f32 = layout
+                .player_bar
+                .right
+                .iter()
+                .map(|slot| match slot {
+                    crate::plugins::ui_layout::ResolvedSlot::Builtin("volume") => {
+                        MINI_VOLUME_SLOT_W
+                    }
+                    crate::plugins::ui_layout::ResolvedSlot::Builtin(_) => 36.0,
+                    crate::plugins::ui_layout::ResolvedSlot::Plugin(btn)
+                        if self.is_layout_plugin_button_active(&btn.plugin_id) =>
+                    {
+                        Self::measure_slot_plugin_btn_w(r, btn, 32.0, 124.0) + 4.0
+                    }
+                    crate::plugins::ui_layout::ResolvedSlot::Plugin(_) => 0.0,
+                })
+                .sum();
+            pill.right() - 18.0 - slots_w - extra_pills_w - meta_x >= MINI_META_MIN_W
+        };
         // Right Cluster (slot-ordered, right-aligned so `meta_rect` & progress bar flex cleanly)
         let mut r_cursor = pill.right() - 18.0;
         let mut right_count = 0usize;
         let min_meta_right = meta_x + 76.0;
         for slot in layout.player_bar.right.iter().rev() {
             match slot {
+                crate::plugins::ui_layout::ResolvedSlot::Builtin("volume") => {
+                    // An external player keeps its own volume, so a slider here would do nothing.
+                    if volume_slot_fits
+                        && self.effective_playing_backend() != PlaybackBackend::ExternalSmtc
+                    {
+                        let vr = RectF::new(
+                            r_cursor - MINI_VOLUME_SLOT_W,
+                            cy - 16.0,
+                            MINI_VOLUME_SLOT_W,
+                            32.0,
+                        );
+                        self.draw_mini_player_volume(r, vr);
+                        self.bar_volume_visible = true;
+                        r_cursor = vr.x;
+                        right_count += 1;
+                    }
+                }
                 crate::plugins::ui_layout::ResolvedSlot::Builtin(id) => {
                     let (btn_key, ic_opt, active, act) = match *id {
                         "more" => (
@@ -5179,28 +5299,11 @@ impl AppUi {
             }
         }
 
-        let show_bili_video_pill = self.is_playing_bilibili_track();
-        let bili_video_pill_w = if show_bili_video_pill { 58.0 } else { 0.0 };
-        let sleep_badge_opt = self.sleep_timer.short_badge();
-        let sleep_badge_w = if let Some(ref b) = sleep_badge_opt {
-            (b.chars().count() as f32 * 8.2 + 16.0).clamp(64.0, 96.0)
-        } else {
-            0.0
-        };
         let right_cluster_start = if right_count > 0 {
             r_cursor + 4.0
         } else {
             pill.right() - 16.0
         };
-        let extra_pills_w = (if sleep_badge_w > 0.0 {
-            sleep_badge_w + 10.0
-        } else {
-            0.0
-        }) + (if bili_video_pill_w > 0.0 {
-            bili_video_pill_w + 8.0
-        } else {
-            0.0
-        });
         let meta_right_limit = right_cluster_start - extra_pills_w;
         let meta_rect = RectF::new(
             meta_x,
@@ -5220,9 +5323,9 @@ impl AppUi {
             !self.smtc.title.is_empty() && playing_be != self.settings.playback_backend;
         let sub_str: &str = if self.playback_loading {
             if self.smtc.artist.is_empty() {
-                "正在缓冲音频流…"
+                "正在加载…"
             } else {
-                sub_owned = format!("正在准备播放… · {}", self.smtc.artist);
+                sub_owned = format!("{} · 正在加载…", self.smtc.artist);
                 &sub_owned
             }
         } else if self.smtc.artist.is_empty() {
@@ -5230,7 +5333,7 @@ impl AppUi {
                 sub_owned = playing_be.short_label().to_string();
                 &sub_owned
             } else {
-                "选择任意歌曲即可开始播放"
+                "未在播放"
             }
         } else if show_cross_source_tag {
             sub_owned = format!("{} · {}", self.smtc.artist, playing_be.short_label());
@@ -5284,7 +5387,7 @@ impl AppUi {
         });
 
         // Progress bar hairline along bottom of track info (indeterminate shimmer while buffering!)
-        let pb = RectF::new(
+        let mut pb = RectF::new(
             art_x,
             pill.bottom() - 6.0,
             right_cluster_start - art_x - 8.0,
@@ -5310,8 +5413,22 @@ impl AppUi {
                 );
                 r.fill_rounded_rect(seg_r, pb.h * 0.5, Theme::ink(seg_a));
             } else if self.smtc.duration_sec > 0.5 {
+                // Elapsed / remaining time on both ends, dropped after the volume slot.
+                // Sized for the longest value so the line keeps its ends while time ticks.
+                let left_w = format_dur(self.smtc.duration_sec).len() as f32 * 5.8 + 4.0;
+                let right_w = left_w + 5.0;
+                let mut labels = None;
+                if meta_rect.w >= MINI_META_MIN_W && pb.w - left_w - right_w >= MINI_META_MIN_W {
+                    let time_y = pb.center_y() - 7.5;
+                    labels = Some((
+                        RectF::new(pb.x, time_y, left_w, 14.0),
+                        RectF::new(pb.right() - right_w, time_y, right_w, 14.0),
+                    ));
+                    pb = RectF::new(pb.x + left_w, pb.y, pb.w - left_w - right_w, pb.h);
+                }
                 let line = MiniProgress {
                     bar: pb,
+                    labels,
                     track_col: pb_track_col,
                     fill_col: pb_fill_col,
                 };

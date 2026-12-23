@@ -3665,6 +3665,7 @@ pub fn parse_stream_url_response(
         expires_at_unix: Some(now_unix_sec().saturating_add(1800)),
         trial_start_ms: if is_trial { ho_start } else { None },
         trial_end_ms: if is_trial { ho_end } else { None },
+        clip: None,
     })
 }
 

@@ -1949,7 +1949,7 @@ mod win_dialogs {
             let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
             let _com = ComGuard(hr.is_ok());
             let mut buf = [0u16; 4096];
-            let filter: Vec<u16> = filter_str.encode_utf16().collect();
+            let filter: Vec<u16> = crate::i18n::dialog_text_utf16(filter_str);
             let hwnd = if owner_hwnd != 0 {
                 HWND(owner_hwnd as *mut std::ffi::c_void)
             } else {
@@ -1983,7 +1983,7 @@ mod win_dialogs {
             for (i, u) in default_name.encode_utf16().take(buf.len() - 1).enumerate() {
                 buf[i] = u;
             }
-            let filter: Vec<u16> = filter_str.encode_utf16().collect();
+            let filter: Vec<u16> = crate::i18n::dialog_text_utf16(filter_str);
             let def_ext: Vec<u16> = "json\0".encode_utf16().collect();
             let hwnd = if owner_hwnd != 0 {
                 HWND(owner_hwnd as *mut std::ffi::c_void)
@@ -2811,6 +2811,9 @@ mod tests {
         ui.settings.custom_bg_dim = 0.0;
         Theme::set_light_mode(true);
         renderer.set_light_mode(true);
+        ui.execute_action(crate::app_ui::UiAction::OpenSettingsDetail(
+            crate::app_ui::settings_nav::SettingsDetailPage::CustomColors,
+        ));
         ui.scroll_y = 0.0;
         ui.scroll_target_y = 0.0;
         for _ in 0..2 {

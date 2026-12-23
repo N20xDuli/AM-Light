@@ -400,6 +400,7 @@ pub(crate) enum QueueJumpTarget {
     Base(usize),
 }
 
+#[cfg(test)]
 pub(crate) fn combine_queue_with_play_next(
     base: Vec<AgentTrackInput>,
     play_next: &std::collections::VecDeque<AgentTrackInput>,
@@ -410,13 +411,21 @@ pub(crate) fn combine_queue_with_play_next(
     if play_next.is_empty() {
         return (base, 0);
     }
-    if base.is_empty() {
-        return (play_next.iter().cloned().collect(), 0);
-    }
+    let current = queue_position(&base, cur_adam_id, cur_title, cur_artist);
+    merge_play_next(base, play_next, current)
+}
+
+/// Index of the song with this id, or else this title and artist.
+pub(crate) fn queue_position(
+    base: &[AgentTrackInput],
+    cur_adam_id: Option<&str>,
+    cur_title: &str,
+    cur_artist: &str,
+) -> Option<usize> {
     let clean_aid = cur_adam_id.map(str::trim).filter(|s| !s.is_empty());
     let clean_title = cur_title.trim();
     let clean_artist = cur_artist.trim();
-    let cur_idx = clean_aid
+    clean_aid
         .and_then(|aid| {
             base.iter().position(|t| {
                 t.effective_adam_id_str() == aid
@@ -443,7 +452,15 @@ pub(crate) fn combine_queue_with_play_next(
                         }
                     })
             }
-        });
+        })
+}
+
+/// The list as shown: `play_next` goes behind the current song. Also returns where it starts.
+pub(crate) fn merge_play_next(
+    base: Vec<AgentTrackInput>,
+    play_next: &std::collections::VecDeque<AgentTrackInput>,
+    cur_idx: Option<usize>,
+) -> (Vec<AgentTrackInput>, usize) {
     let insert_at = cur_idx.map(|i| (i + 1).min(base.len())).unwrap_or(0);
     let mut combined = Vec::with_capacity(base.len() + play_next.len());
     let mut base_iter = base.into_iter();
@@ -732,6 +749,28 @@ pub(in crate::app_ui) fn unified_playback_snapshot() -> SmtcState {
     backends::backend_for(get_active_playing_backend()).playback_snapshot()
 }
 
+/// Starts a list that was fetched for transition `gen`. The list becomes the live queue before its
+/// first song is resolved, so Play and Next act on it even when that song cannot be played.
+pub(in crate::app_ui) async fn start_fetched_list(
+    backend_tag: &'static str,
+    tracks: Vec<AgentTrackInput>,
+    index: usize,
+    gen: u64,
+) -> Result<Result<SmtcState, String>, tokio::time::error::Elapsed> {
+    let first = tracks[index].clone();
+    let live_index = native_player::install_transition_queue(gen, backend_tag, &tracks, index);
+    let queue_replace = live_index.is_none().then_some((tracks, index));
+    let started = tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        resolve_and_start_native_track(backend_tag, queue_replace, live_index, &first, Some(gen)),
+    )
+    .await;
+    if !matches!(&started, Ok(Ok(_))) {
+        fail_native_start(gen).await;
+    }
+    started
+}
+
 pub(in crate::app_ui) async fn resolve_and_start_native_track(
     backend_tag: &str,
     queue_replace: Option<(Vec<AgentTrackInput>, usize)>,
@@ -830,7 +869,7 @@ pub(in crate::app_ui) async fn resolve_and_start_native_track(
                 .await;
             }
         }
-        return Err("本地待同步音频文件已移入 Apple Music，请点击同步刷新".to_string());
+        return Err("文件已移入 Apple Music，请同步后重试".to_string());
     }
 
     if backend_tag == "local"
@@ -1770,6 +1809,8 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::ToggleQueuePopover => "ToggleQueuePopover",
         UiAction::ToggleMorePopover => "ToggleMorePopover",
         UiAction::JumpQueueIndex(_) => "JumpQueueIndex",
+        UiAction::RemoveQueueIndex(_) => "RemoveQueueIndex",
+        UiAction::ClearUpcomingQueue => "ClearUpcomingQueue",
         UiAction::RefreshCurrentView => "RefreshCurrentView",
         UiAction::RefreshPlaylistsManual => "RefreshPlaylistsManual",
         UiAction::ClearSourcePlaylistCacheAndRefresh => "ClearSourcePlaylistCacheAndRefresh",
@@ -1778,12 +1819,12 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::OpenLogsFolder => "OpenLogsFolder",
         UiAction::RevealDownload(_) => "RevealDownload",
         UiAction::DeleteDownload(_) => "DeleteDownload",
+        UiAction::ConfirmPromptAccept => "ConfirmPromptAccept",
         UiAction::SetAppLanguage(_) => "SetAppLanguage",
         UiAction::SetThemeMode(_) => "SetThemeMode",
         UiAction::SettingsJumpSection(_) => "SettingsJumpSection",
         UiAction::SettingsNavigateRoot => "SettingsNavigateRoot",
         UiAction::OpenSettingsSubpage(_) => "OpenSettingsSubpage",
-        UiAction::ToggleSettingsDisclosure(_) => "ToggleSettingsDisclosure",
         UiAction::SetPlaybackBackend(_) => "SetPlaybackBackend",
         UiAction::SelectPluginBackend(_) => "SelectPluginBackend",
         UiAction::PluginInvokeMenuAction { .. } => "PluginInvokeMenuAction",
@@ -1817,6 +1858,7 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         | UiAction::LocalBatchClosePlaylistMenu
         | UiAction::LocalBatchAddToPlaylist { .. }
         | UiAction::LocalBatchRemoveSelected => "LocalBatchAction",
+        UiAction::LocalPlaylist(_) => "LocalPlaylist",
         UiAction::PlayLocalMusicShuffled => "PlayLocalMusicShuffled",
         UiAction::FocusLocalFilter | UiAction::ClearLocalFilter => "LocalFilter",
         UiAction::ToggleLocalSourcesChips => "ToggleLocalSourcesChips",
@@ -1903,13 +1945,13 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::ApplyDefaultThemePack
         | UiAction::ApplyThemePreset(_)
         | UiAction::SetActiveThemeRole(_)
-        | UiAction::ResetCustomTheme
         | UiAction::SetThemeColor(..)
         | UiAction::ToggleThemeColorRgb(_)
         | UiAction::ScrubThemeColorChannel(..)
         | UiAction::ScrubLiquidGlassTintAlpha(_) => "ThemeColors",
-        UiAction::OpenAboutSupportersPage => "OpenAboutSupportersPage",
-        UiAction::CloseAboutSupportersPage => "CloseAboutSupportersPage",
+        UiAction::OpenSettingsDetail(_) => "OpenSettingsDetail",
+        UiAction::CloseSettingsDetail => "CloseSettingsDetail",
+        UiAction::AskBefore(_) => "AskBefore",
         UiAction::RefreshSupporters => "RefreshSupporters",
         UiAction::DismissBanner => "DismissBanner",
         _ => "UiAction",
@@ -1925,9 +1967,7 @@ pub(in crate::app_ui) fn pick_local_lyrics_file_dialog() -> Option<PathBuf> {
         };
 
         let mut file_buf = [0u16; 520];
-        let filter: Vec<u16> = "歌词文件 (*.ttml;*.lrc;*.yrc)\0*.ttml;*.lrc;*.yrc\0所有文件 (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect();
+        let filter: Vec<u16> = crate::i18n::dialog_text_utf16("歌词文件 (*.ttml;*.lrc;*.yrc)\0*.ttml;*.lrc;*.yrc\0所有文件 (*.*)\0*.*\0\0");
 
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -1958,9 +1998,7 @@ pub(in crate::app_ui) fn pick_custom_bg_file_dialog() -> Option<PathBuf> {
         };
 
         let mut file_buf = [0u16; 1024];
-        let filter: Vec<u16> = "背景图片、矢量与动态文件 (*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.svg;*.mp4;*.webm;*.mov;*.m4v;*.mkv;*.avi)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.svg;*.mp4;*.webm;*.mov;*.m4v;*.mkv;*.avi\0图片与动图 (*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif\0矢量 SVG (*.svg)\0*.svg\0视频 (*.mp4;*.webm;*.mov;*.m4v;*.mkv;*.avi)\0*.mp4;*.webm;*.mov;*.m4v;*.mkv;*.avi\0所有文件 (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect();
+        let filter: Vec<u16> = crate::i18n::dialog_text_utf16("背景图片、矢量与动态文件 (*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.svg;*.mp4;*.webm;*.mov;*.m4v;*.mkv;*.avi)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.svg;*.mp4;*.webm;*.mov;*.m4v;*.mkv;*.avi\0图片与动图 (*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif\0矢量 SVG (*.svg)\0*.svg\0视频 (*.mp4;*.webm;*.mov;*.m4v;*.mkv;*.avi)\0*.mp4;*.webm;*.mov;*.m4v;*.mkv;*.avi\0所有文件 (*.*)\0*.*\0\0");
 
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -2016,10 +2054,7 @@ pub(in crate::app_ui) fn pick_local_audio_files_dialog() -> Vec<PathBuf> {
         };
 
         let mut file_buf = vec![0u16; 32_768];
-        let filter: Vec<u16> =
-            "音频文件 (*.flac;*.mp3;*.wav;*.m4a;*.aac;*.alac;*.mp4;*.ogg;*.opus;*.wma;*.m4b)\0*.flac;*.mp3;*.wav;*.m4a;*.aac;*.alac;*.mp4;*.ogg;*.opus;*.wma;*.m4b\0所有文件 (*.*)\0*.*\0\0"
-                .encode_utf16()
-                .collect();
+        let filter: Vec<u16> = crate::i18n::dialog_text_utf16("音频文件 (*.flac;*.mp3;*.wav;*.m4a;*.aac;*.alac;*.mp4;*.ogg;*.opus;*.wma;*.m4b)\0*.flac;*.mp3;*.wav;*.m4a;*.aac;*.alac;*.mp4;*.ogg;*.opus;*.wma;*.m4b\0所有文件 (*.*)\0*.*\0\0");
 
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -2073,10 +2108,7 @@ pub(in crate::app_ui) fn pick_am_upload_audio_files_dialog() -> Vec<PathBuf> {
         };
 
         let mut file_buf = vec![0u16; 32_768];
-        let filter: Vec<u16> =
-            "音频文件 (*.flac;*.ncm;*.mp3;*.m4a;*.wav;*.aiff;*.alac)\0*.flac;*.ncm;*.mp3;*.m4a;*.wav;*.aif;*.aiff;*.alac\0所有文件 (*.*)\0*.*\0\0"
-                .encode_utf16()
-                .collect();
+        let filter: Vec<u16> = crate::i18n::dialog_text_utf16("音频文件 (*.flac;*.ncm;*.mp3;*.m4a;*.wav;*.aiff;*.alac)\0*.flac;*.ncm;*.mp3;*.m4a;*.wav;*.aif;*.aiff;*.alac\0所有文件 (*.*)\0*.*\0\0");
 
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -2449,8 +2481,8 @@ pub(in crate::app_ui) fn build_bili_radio_payload_with_covers(
         })
         .collect();
     let mut shelves = vec![EditorialShelf {
-        title: "百万录音棚与场景声音电台".to_string(),
-        subtitle: "JLRS-jayfm 百万录音棚 · 助眠 ASMR · 白噪音 · 深夜电台".to_string(),
+        title: "睡眠与白噪音".to_string(),
+        subtitle: "ASMR、白噪音与深夜电台".to_string(),
         kind: EditorialShelfKind::RadioStationRow,
         items: channel_items,
     }];

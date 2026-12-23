@@ -361,39 +361,39 @@ pub fn localize_error_category(err: u16, hr: i32) -> String {
     let base = match err {
         WIRE_ERR_NONE => {
             if hr < 0 {
-                "独占输出初始化异常"
+                "独占输出失败"
             } else {
                 return String::new();
             }
         }
-        WIRE_ERR_PROTOCOL_VERSION_MISMATCH => "独占引擎协议版本不匹配",
-        WIRE_ERR_MALFORMED_MESSAGE => "独占引擎通信消息格式无效",
-        WIRE_ERR_ACCESS_DENIED => "访问权限不足，无法连接独占输出通道",
-        WIRE_ERR_PIPE_UNAVAILABLE => "独占输出通信管道不可用",
-        WIRE_ERR_BROKER_UNAVAILABLE => "独占输出服务不可用",
-        WIRE_ERR_UI_VERSION_UNSUPPORTED => "当前 Apple Music 组件版本不受支持",
-        WIRE_ERR_HOOK_LOAD_FAILED => "独占模块加载失败，请检查文件权限或安全软件",
-        WIRE_ERR_AGENT_NOT_FOUND => "未检测到 Apple Music 播放服务运行",
-        WIRE_ERR_AGENT_EXITED => "Apple Music 播放服务已退出，等待重连",
-        WIRE_ERR_AGENT_NOT_OWNER => "当前音频会话未由 Apple Music 播放服务接管",
+        WIRE_ERR_PROTOCOL_VERSION_MISMATCH => "独占输出失败",
+        WIRE_ERR_MALFORMED_MESSAGE => "独占输出失败",
+        WIRE_ERR_ACCESS_DENIED => "没有权限使用独占输出",
+        WIRE_ERR_PIPE_UNAVAILABLE => "独占输出失败",
+        WIRE_ERR_BROKER_UNAVAILABLE => "独占输出失败",
+        WIRE_ERR_UI_VERSION_UNSUPPORTED => "当前 Apple Music 版本不支持独占输出",
+        WIRE_ERR_HOOK_LOAD_FAILED => "独占输出组件无法加载，可能被安全软件阻止",
+        WIRE_ERR_AGENT_NOT_FOUND => "等待 Apple Music 启动",
+        WIRE_ERR_AGENT_EXITED => "等待 Apple Music 启动",
+        WIRE_ERR_AGENT_NOT_OWNER => "等待 Apple Music 开始播放",
         WIRE_ERR_ENDPOINT_UNAVAILABLE => "音频输出设备不可用",
-        WIRE_ERR_DEVICE_CHANGED => "默认音频输出设备已切换",
-        WIRE_ERR_DEVICE_INVALIDATED => "音频输出设备已断开或失效",
-        WIRE_ERR_FORMAT_UNSUPPORTED => "当前音频设备不支持该独占格式",
-        WIRE_ERR_EXCLUSIVE_NOT_ALLOWED => "系统声音设置禁止应用程序独占控制该设备",
-        WIRE_ERR_DEVICE_IN_USE => "音频设备正被其他应用程序独占占用",
+        WIRE_ERR_DEVICE_CHANGED => "默认输出设备已更改",
+        WIRE_ERR_DEVICE_INVALIDATED => "输出设备已断开",
+        WIRE_ERR_FORMAT_UNSUPPORTED => "输出设备不支持独占输出",
+        WIRE_ERR_EXCLUSIVE_NOT_ALLOWED => "系统未允许独占此设备，请在声音设置中启用",
+        WIRE_ERR_DEVICE_IN_USE => "输出设备已被其他程序独占",
         WIRE_ERR_AUDIO_SERVICE_UNAVAILABLE => "Windows 音频服务未运行",
-        WIRE_ERR_BUFFER_SIZE_NOT_ALIGNED => "硬件缓冲区大小未与设备周期对齐",
-        WIRE_ERR_INITIALIZE_FAILED => "WASAPI 独占模式初始化失败",
-        WIRE_ERR_TIMEOUT => "独占输出握手或初始化超时",
-        WIRE_ERR_INTERNAL => "独占引擎内部异常",
-        WIRE_ERR_UNSUPPORTED_LOCAL_INT32 => "当前本地音频为不支持的 32-bit 整型流",
+        WIRE_ERR_BUFFER_SIZE_NOT_ALIGNED => "缓冲区时长不受支持",
+        WIRE_ERR_INITIALIZE_FAILED => "独占输出失败",
+        WIRE_ERR_TIMEOUT => "独占输出失败",
+        WIRE_ERR_INTERNAL => "独占输出失败",
+        WIRE_ERR_UNSUPPORTED_LOCAL_INT32 => "不支持此音频格式",
         WIRE_ERR_BIT_PERFECT_FORMAT_UNAVAILABLE => {
-            "设备不支持原生采样率或位深（可开启重采样兼容）"
+            "设备不支持此采样率或位深，可开启“允许兼容转换”"
         }
-        WIRE_ERR_EXCLUSIVE_FORMAT_UNAVAILABLE => "设备无可用的 WASAPI 独占格式",
-        WIRE_ERR_ENDPOINT_DRAIN_TIMEOUT => "切歌排空音频缓冲超时，已等待重试",
-        _ => "独占输出发生未知错误",
+        WIRE_ERR_EXCLUSIVE_FORMAT_UNAVAILABLE => "输出设备不支持独占输出",
+        WIRE_ERR_ENDPOINT_DRAIN_TIMEOUT => "正在重试…",
+        _ => "独占输出失败",
     };
 
     if hr < 0 {
@@ -401,6 +401,19 @@ pub fn localize_error_category(err: u16, hr: i32) -> String {
     } else {
         base.to_string()
     }
+}
+
+/// Same text for a status update; the codes behind it go to the log when they change.
+fn logged_error_text(err: u16, hr: i32) -> String {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let key = (u64::from(err) << 32) | u64::from(hr as u32);
+    if LAST.swap(key, Ordering::Relaxed) != key && key != 0 {
+        crate::logger::warn(
+            "am_exclusive",
+            &format!("exclusive output status: error category {err}, HRESULT 0x{:08X}", hr as u32),
+        );
+    }
+    localize_error_category(err, hr)
 }
 
 #[inline]
@@ -623,7 +636,7 @@ impl ExclusiveStateMachine {
                 self.snapshot.last_error_code = WIRE_ERR_AGENT_EXITED;
                 self.snapshot.last_hresult = 0;
                 self.snapshot.last_error_text =
-                    localize_error_category(WIRE_ERR_AGENT_EXITED, 0);
+                    logged_error_text(WIRE_ERR_AGENT_EXITED, 0);
             }
         } else {
             self.snapshot.phase = ExclusiveRuntimePhase::Off;
@@ -708,7 +721,7 @@ impl ExclusiveStateMachine {
                             self.snapshot.last_error_code = wire_err;
                             self.snapshot.last_hresult = wire_hr;
                             self.snapshot.last_error_text =
-                                localize_error_category(wire_err, wire_hr);
+                                logged_error_text(wire_err, wire_hr);
                         }
                     }
                     _ => {
@@ -718,7 +731,7 @@ impl ExclusiveStateMachine {
                             self.snapshot.last_error_code = wire_err;
                             self.snapshot.last_hresult = wire_hr;
                             self.snapshot.last_error_text =
-                                localize_error_category(wire_err, wire_hr);
+                                logged_error_text(wire_err, wire_hr);
                         }
                     }
                 }
@@ -736,7 +749,7 @@ impl ExclusiveStateMachine {
                 self.snapshot.mode_detail.clear();
                 self.snapshot.last_error_code = wire_err;
                 self.snapshot.last_hresult = wire_hr;
-                self.snapshot.last_error_text = localize_error_category(wire_err, wire_hr);
+                self.snapshot.last_error_text = logged_error_text(wire_err, wire_hr);
             }
             _ => {}
         }
@@ -821,7 +834,7 @@ impl ExclusiveStateMachine {
                 self.snapshot.mode_detail.clear();
                 self.snapshot.last_error_code = wire_err;
                 self.snapshot.last_hresult = wire_hr;
-                self.snapshot.last_error_text = localize_error_category(wire_err, wire_hr);
+                self.snapshot.last_error_text = logged_error_text(wire_err, wire_hr);
             }
         } else {
             let next_phase = map_wire_runtime_state(wire_state, self.snapshot.desired_enabled);
@@ -844,7 +857,7 @@ impl ExclusiveStateMachine {
                 } else {
                     self.snapshot.last_error_code = wire_err;
                     self.snapshot.last_hresult = wire_hr;
-                    self.snapshot.last_error_text = localize_error_category(wire_err, wire_hr);
+                    self.snapshot.last_error_text = logged_error_text(wire_err, wire_hr);
                 }
             } else {
                 self.snapshot.format_text = fmt_text;
@@ -852,7 +865,7 @@ impl ExclusiveStateMachine {
                 if wire_err != WIRE_ERR_NONE || wire_hr < 0 {
                     self.snapshot.last_error_code = wire_err;
                     self.snapshot.last_hresult = wire_hr;
-                    self.snapshot.last_error_text = localize_error_category(wire_err, wire_hr);
+                    self.snapshot.last_error_text = logged_error_text(wire_err, wire_hr);
                 }
             }
         }
@@ -865,7 +878,7 @@ impl ExclusiveStateMachine {
         self.snapshot.phase = phase;
         self.snapshot.last_error_code = err_code;
         self.snapshot.last_hresult = hr;
-        self.snapshot.last_error_text = localize_error_category(err_code, hr);
+        self.snapshot.last_error_text = logged_error_text(err_code, hr);
         if phase != ExclusiveRuntimePhase::Active {
             self.snapshot.format_text.clear();
             self.snapshot.mode_detail.clear();
@@ -3287,16 +3300,16 @@ mod tests {
         assert_eq!(localize_error_category(WIRE_ERR_NONE, 0), "");
 
         let in_use = localize_error_category(WIRE_ERR_DEVICE_IN_USE, 0x8889_000Au32 as i32);
-        assert!(in_use.contains("独占占用"));
+        assert!(in_use.contains("已被其他程序独占"));
         assert!(in_use.contains("(0x8889000A)"));
 
         let not_allowed =
             localize_error_category(WIRE_ERR_EXCLUSIVE_NOT_ALLOWED, 0x8889_000Eu32 as i32);
-        assert!(not_allowed.contains("禁止"));
+        assert!(not_allowed.contains("声音设置"));
         assert!(not_allowed.contains("(0x8889000E)"));
 
         let bp = localize_error_category(WIRE_ERR_BIT_PERFECT_FORMAT_UNAVAILABLE, 0);
-        assert!(bp.contains("重采样"));
+        assert!(bp.contains("允许兼容转换"));
         assert!(!bp.contains("0x"));
 
         for code in 1..=WIRE_ERR_ENDPOINT_DRAIN_TIMEOUT {

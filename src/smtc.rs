@@ -2249,10 +2249,10 @@ mod win {
         }
         let session = find_smtc_session(filter).ok_or_else(|| match filter {
             SmtcSessionFilter::AppleMusicOnly => {
-                "当前没有运行中的官方 Apple Music 媒体会话".to_string()
+                "未检测到正在播放的应用".to_string()
             }
             SmtcSessionFilter::AnyExternal => {
-                "当前没有运行中的外部媒体播放会话".to_string()
+                "未检测到正在播放的应用".to_string()
             }
         })?;
 
@@ -2311,7 +2311,7 @@ mod win {
                 if let Some(err) = last_err {
                     return Err(err);
                 }
-                Err("外部播放器未响应当前播放控制指令（请在外部播放器设置中开启系统媒体控制/全局快捷键）".to_string())
+                Err("播放器未响应，请确认其已开启系统媒体控制".to_string())
             }
             "seek" => {
                 let secs = seek_sec.unwrap_or(0.0).max(0.0);
@@ -2319,7 +2319,7 @@ mod win {
                 if filter == SmtcSessionFilter::AnyExternal
                     && controls.is_some_and(|c| !c.is_position_enabled)
                 {
-                    return Err("当前外部播放器不支持通过 SMTC 跳转进度".to_string());
+                    return Err("此播放器不支持调整进度".to_string());
                 }
                 {
                     let mut tr = lock_tracker("control_playback::seek");
@@ -2341,7 +2341,7 @@ mod win {
                 )
                 .map_err(|e| format!("跳转进度失败: {e}"))?;
                 if !ok && filter == SmtcSessionFilter::AnyExternal {
-                    return Err("当前外部播放器不支持通过 SMTC 跳转进度".to_string());
+                    return Err("此播放器不支持调整进度".to_string());
                 }
                 Ok(())
             }

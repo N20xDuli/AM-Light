@@ -463,9 +463,9 @@ impl LyricsViewState {
             &smtc.title
         };
         let artist = if connecting {
-            "正在连接音源准备播放…"
+            "正在加载…"
         } else if smtc.artist.is_empty() {
-            "选择曲目开始聆听"
+            "未在播放"
         } else {
             &smtc.artist
         };
@@ -805,9 +805,9 @@ impl LyricsViewState {
             &smtc.title
         };
         let artist = if connecting {
-            "正在连接音源准备播放…"
+            "正在加载…"
         } else if smtc.artist.is_empty() {
-            "选择曲目开始聆听"
+            "未在播放"
         } else {
             &smtc.artist
         };

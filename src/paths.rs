@@ -310,6 +310,26 @@ pub fn lyrics_online_cache_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+/// Playlists made from local songs and the songs removed from the local list. User data.
+pub fn local_user_library_path() -> Option<PathBuf> {
+    if installed_test_override().is_none() && is_test_sandbox() {
+        return None;
+    }
+    let dir = roaming_root()?;
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir.join("local_user_library.json"))
+}
+
+/// Lyrics the user imported by hand, one file per track. User data, not a cache.
+pub fn manual_lyrics_dir() -> Option<PathBuf> {
+    if installed_test_override().is_none() && is_test_sandbox() {
+        return None;
+    }
+    let dir = local_root()?.join("lyrics_manual");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
+}
+
 pub fn stream_cache_dir() -> PathBuf {
     let dir = local_root()
         .unwrap_or_else(|| std::env::temp_dir().join("AMLight"))
@@ -383,6 +403,12 @@ pub fn plugin_secrets_path() -> PathBuf {
 /// Strictly honors `ScopedTestDataDir` and `is_test_sandbox()`.
 pub fn boot_guard_path() -> PathBuf {
     am_import_root_dir().join("boot_guard.json")
+}
+
+/// Queue and position of the last run (`%APPDATA%\AMLight\playback_queue.json`).
+/// Strictly honors `ScopedTestDataDir` and `is_test_sandbox()`.
+pub fn playback_queue_path() -> PathBuf {
+    am_import_root_dir().join("playback_queue.json")
 }
 
 /// Declarative JSON UI slot layout file (`%APPDATA%\AMLight\layout.json`).

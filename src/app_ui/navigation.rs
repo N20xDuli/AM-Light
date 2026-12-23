@@ -153,7 +153,7 @@ impl AppUi {
                                     .ok()
                                     .and_then(|v| v.first())
                                     .and_then(|s| s.reason.clone())
-                                    .unwrap_or_else(|| "根据你的音乐口味每日更新".to_string());
+                                    .unwrap_or_else(|| "每日更新".to_string());
                                 cards.push(MediaCardItem {
                                     id: "daily".to_string(),
                                     kind: "ne-daily".to_string(),
@@ -168,7 +168,7 @@ impl AppUi {
                                     id: "latest".to_string(),
                                     kind: "ne-daily-history".to_string(),
                                     title: "历史日推".to_string(),
-                                    subtitle: "回顾往期每日推荐歌单".to_string(),
+                                    subtitle: "往期每日推荐".to_string(),
                                     description: String::new(),
                                     artwork_url: None,
                                     badge: Some("历史日推".to_string()),
@@ -178,7 +178,7 @@ impl AppUi {
                                     id: "week".to_string(),
                                     kind: "ne-ranking-week".to_string(),
                                     title: "听歌排行 · 周榜".to_string(),
-                                    subtitle: "近 7 天最常播放曲目".to_string(),
+                                    subtitle: "近 7 天播放最多的歌曲".to_string(),
                                     description: String::new(),
                                     artwork_url: None,
                                     badge: Some("周榜".to_string()),
@@ -354,7 +354,7 @@ impl AppUi {
                                     id: "daily".to_string(),
                                     kind: "qq-daily".to_string(),
                                     title: "每日 30 首".to_string(),
-                                    subtitle: "QQ 音乐每日个性推荐".to_string(),
+                                    subtitle: "每日更新".to_string(),
                                     description: String::new(),
                                     artwork_url: None,
                                     badge: Some("每日推荐".to_string()),
@@ -363,8 +363,8 @@ impl AppUi {
                                 MediaCardItem {
                                     id: "radar".to_string(),
                                     kind: "qq-radar".to_string(),
-                                    title: "猜你喜欢雷达".to_string(),
-                                    subtitle: "个性算法随心听".to_string(),
+                                    title: "猜你喜欢".to_string(),
+                                    subtitle: "个性化推荐".to_string(),
                                     description: String::new(),
                                     artwork_url: None,
                                     badge: Some("雷达".to_string()),
@@ -502,7 +502,7 @@ impl AppUi {
                                 id: "daily".to_string(),
                                 kind: "kg-daily".to_string(),
                                 title: "每日推荐".to_string(),
-                                subtitle: "酷狗音乐每日个性推荐".to_string(),
+                                subtitle: "每日更新".to_string(),
                                 description: String::new(),
                                 artwork_url: None,
                                 badge: Some("每日推荐".to_string()),
@@ -1240,9 +1240,9 @@ impl AppUi {
                         kind: "am-virtual-playlist".to_string(),
                         title: vp.name.clone(),
                         subtitle: if cnt > 0 {
-                            format!("虚拟歌单 · {cnt} 首")
+                            format!("本地播放列表 · {cnt} 首")
                         } else {
-                            "本地虚拟歌单".to_string()
+                            "本地播放列表".to_string()
                         },
                         description: String::new(),
                         artwork_url: None,
@@ -1659,7 +1659,7 @@ impl AppUi {
                     if !title_hint.is_empty() {
                         title_hint.clone()
                     } else {
-                        "本地虚拟歌单".to_string()
+                        "本地播放列表".to_string()
                     }
                 });
             let first_art = self
@@ -1672,8 +1672,8 @@ impl AppUi {
                 kind: "am-virtual-playlist".to_string(),
                 id,
                 title: vp_name,
-                subtitle: "本地虚拟歌单 (实验性) · 未登录云端".to_string(),
-                description: "实验性功能：该歌单由跨平台补录保存在本地虚拟歌单账本中，绑定 Apple Music Media-User-Token 后可随时同步至云端资料库。".to_string(),
+                subtitle: "本地播放列表 · 未同步".to_string(),
+                description: "保存在本机。配置个人资料库授权后可同步到 Apple Music。".to_string(),
                 artwork_url: first_art,
                 motion_video_url: None,
                 tracks: Vec::new(),
@@ -1681,6 +1681,13 @@ impl AppUi {
                 release_sections: Vec::new(),
             });
             self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+            self.cache_current_detail_for_history();
+            return;
+        }
+
+        // Playlists made from local songs are already in memory.
+        if let Some(detail) = local_media::user_playlist_detail(&id) {
+            self.show_user_playlist(detail);
             self.cache_current_detail_for_history();
             return;
         }
@@ -1794,7 +1801,7 @@ impl AppUi {
         let json = am_api::fetch_am_api(path, utok.clone(), None, Some(sf.to_string())).await?;
         let root = json
             .pointer("/data/0")
-            .ok_or_else(|| "未找到该艺人".to_string())?;
+            .ok_or_else(|| "未找到艺人".to_string())?;
         let title = root
             .pointer("/attributes/name")
             .and_then(Value::as_str)
@@ -2117,7 +2124,7 @@ impl AppUi {
                         id,
                         kind,
                         title: resolved_name,
-                        subtitle: "资料库艺人 · 热门曲目与专辑".to_string(),
+                        subtitle: "热门歌曲与专辑".to_string(),
                         description: String::new(),
                         artwork_url,
                         motion_video_url: None,
@@ -2330,7 +2337,7 @@ impl AppUi {
                     let json = am_api::fetch_am_api(path, utok.clone(), None, Some(sf.clone())).await?;
                     let root = json
                         .pointer("/data/0")
-                        .ok_or_else(|| "未找到该专辑或播放列表".to_string())?;
+                        .ok_or_else(|| "未找到专辑或播放列表".to_string())?;
                     let title = root
                         .pointer("/attributes/name")
                         .and_then(Value::as_str)
@@ -2630,7 +2637,6 @@ impl AppUi {
             self.playlists_cover_flow = false;
         }
         if next != PageRoute::Settings && self.settings_hwnd == 0 {
-            self.settings_scroll_to_compat_diag = false;
             self.settings_scroll_to_local_nas = false;
             if self.recording_global_hotkey.take().is_some() && self.wake_hwnd != 0 {
                 Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_GLOBAL_HOTKEYS);
@@ -2914,7 +2920,7 @@ impl AppUi {
     /// 3. Minimal Mode active -> execute `MinimalNavigateBack` if `minimal_nav_stack.len() > 1`, else `false`
     /// 4. Main window -> execute `UiAction::NavigateBack` if `!nav_history.is_empty()`, else `false`
     pub fn trigger_back_navigation(&mut self) -> bool {
-        if self.close_prompt_open
+        if self.center_prompt_open()
             || self.artist_picker_modal.is_some()
             || self.update_modal.is_some()
             || self.whats_new_modal.is_some()
@@ -2922,6 +2928,22 @@ impl AppUi {
             || self.listen_together.modal_open
         {
             return false;
+        }
+        // Whatever covers the page closes first, just as it does for Esc.
+        if self.local_folder_modal.is_some()
+            || self.comments_modal.open
+            || (self.show_settings_overlay && !self.settings_window_view)
+            || self.bili_video_stage.open
+            || (!self.show_lyrics_overlay
+                && (self.context_menu.is_some()
+                    || self.local_more_menu_open
+                    || self.local_batch.playlist_menu_open
+                    || self.show_sidebar_footer_popover
+                    || self.show_output_device_popover
+                    || self.show_queue_popover
+                    || self.show_more_popover))
+        {
+            return self.handle_escape_key();
         }
         if self.show_lyrics_overlay {
             self.show_lyrics_overlay = false;
@@ -2939,6 +2961,10 @@ impl AppUi {
                 return true;
             }
             return false;
+        }
+        if self.route == PageRoute::Settings && self.settings_nav.active_detail.is_some() {
+            self.execute_action(UiAction::CloseSettingsDetail);
+            return true;
         }
         if self.route == PageRoute::Settings && self.settings_nav.active_subpage.is_some() {
             self.execute_action(UiAction::SettingsNavigateRoot);

@@ -619,6 +619,20 @@ pub fn list_active_plugin_backends() -> Vec<(BackendId, String, String, Color)> 
         .unwrap_or_default()
 }
 
+/// Puts one made-up source into the list, or empties it.
+#[cfg(test)]
+pub(crate) fn set_active_backends_for_test(on: bool) {
+    if let Ok(mut g) = GLOBAL_BRIDGE.write() {
+        g.active_backends = if on {
+            let id = BackendId(900);
+            vec![(id, "demo.source".into(), "Demo".into(), Color::rgb(90, 90, 200))]
+        } else {
+            Vec::new()
+        };
+    }
+    HAS_MUSIC_BACKENDS.store(on, Ordering::Release);
+}
+
 /// Returns enabled `CommentSource` plugins as `(plugin_id, short_label)` pairs.
 pub fn comment_sources_snapshot() -> Vec<(String, String)> {
     if !has_comment_sources() || is_global_safe_mode() {

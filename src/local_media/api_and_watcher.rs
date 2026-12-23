@@ -128,7 +128,9 @@ pub async fn scan_and_fetch_home(
     force_rescan: bool,
 ) -> Result<LocalHomeBundle, String> {
     let snap = ensure_snapshot(sources, force_rescan).await?;
-    Ok(snap.bundle.clone())
+    let mut bundle = snap.bundle.clone();
+    bundle.playlists.splice(0..0, user_playlist_cards());
+    Ok(bundle)
 }
 
 pub(super) fn shuffle_tracks_in_place(tracks: &mut [AgentTrackInput]) {
@@ -188,7 +190,7 @@ pub async fn fetch_radio_tracks(
     }
 
     if tracks.is_empty() {
-        return Err("本地与 NAS 曲库暂无可播放曲目，请先在设置添加本地文件夹或 NAS 源".to_string());
+        return Err("没有歌曲，请先在设置中添加音乐文件夹".to_string());
     }
 
     shuffle_tracks_in_place(&mut tracks);
@@ -242,10 +244,9 @@ pub async fn search_library(
         }
     }
 
-    for card in snap
-        .bundle
-        .playlists
+    for card in user_playlist_cards()
         .iter()
+        .chain(snap.bundle.playlists.iter())
         .chain(snap.bundle.folders.iter())
     {
         if card.title.to_lowercase().contains(&ql) || card.description.to_lowercase().contains(&ql) {
@@ -311,6 +312,8 @@ pub async fn search_library(
         }
     }
 
+    let user_library = user_library();
+    out.songs.retain(|t| !user_library.excluded.contains(&t.id));
     out.songs.truncate(120);
     out.albums.truncate(40);
     out.artists.truncate(30);
@@ -442,13 +445,16 @@ pub async fn fetch_detail(
                 related_albums: related,
             })
         }
+        "local-playlist" if is_user_playlist_id(id) => {
+            user_playlist_detail(id).ok_or_else(|| "未找到播放列表".to_string())
+        }
         "local-playlist" => {
             let snap = ensure_snapshot(sources, false).await?;
             let pl = snap
                 .local_playlists
                 .get(id)
                 .cloned()
-                .ok_or_else(|| "未找到该本地歌单".to_string())?;
+                .ok_or_else(|| "未找到播放列表".to_string())?;
             Ok(LocalDetail {
                 id: pl.card.id,
                 kind: pl.card.kind,
@@ -576,7 +582,7 @@ pub async fn fetch_detail(
                 .pointer("/subsonic-response/playlist")
                 .ok_or_else(|| "Subsonic 歌单响应为空".to_string())?;
             let title =
-                json_str_or_num(pl, "name").unwrap_or_else(|| "Subsonic 歌单".to_string());
+                json_str_or_num(pl, "name").unwrap_or_else(|| "Subsonic 播放列表".to_string());
             let comment = json_str_or_num(pl, "comment").unwrap_or_default();
             let cover = json_str_or_num(pl, "coverArt")
                 .and_then(|cid| build_subsonic_cover_url(src, &cid));
@@ -626,7 +632,7 @@ pub async fn fetch_detail(
 }
 
 pub(super) const LOCAL_PATH_EXISTS_TIMEOUT: Duration = Duration::from_secs(4);
-pub(super) const LOCAL_PATH_EXISTS_TIMEOUT_ERR: &str = "访问本地/NAS 音频文件超时（请检查网络共享连接）";
+pub(super) const LOCAL_PATH_EXISTS_TIMEOUT_ERR: &str = "无法访问文件，请检查网络连接";
 
 pub(super) async fn check_path_exists_with_timeout(path: PathBuf, timeout: Duration) -> Result<bool, String> {
     let handle = tokio::task::spawn_blocking(move || path.exists());
@@ -647,9 +653,9 @@ pub async fn resolve_track_stream(
             let _ = ensure_snapshot(sources, false).await;
             path_opt = find_local_track_path(track_id);
         }
-        let path = path_opt.ok_or_else(|| "找不到该本地音频文件路径，请尝试重新扫描曲库".to_string())?;
+        let path = path_opt.ok_or_else(|| "找不到此文件，请重新扫描".to_string())?;
         if !check_path_exists_with_timeout(path.clone(), LOCAL_PATH_EXISTS_TIMEOUT).await? {
-            return Err(format!("音频文件不存在或共享已断开: {}", path.display()));
+            return Err(format!("文件不存在或网络已断开：{}", path.display()));
         }
 
         let cached_rec = TRACK_RECORDS_BY_ID
@@ -678,8 +684,13 @@ pub async fn resolve_track_stream(
             "本地"
         };
         let quality_label = format_quality_label(prefix, &codec, sr, bd, br);
+        let clip = cached_rec.as_ref().and_then(|r| r.clip);
+        if clip.is_none() && is_cue_track_id(track_id) {
+            return Err("找不到此文件，请重新扫描".to_string());
+        }
 
         return Ok(ResolvedAudioStream {
+            clip,
             url: String::new(),
             referer: String::new(),
             cookie: None,
@@ -811,7 +822,7 @@ pub async fn resolve_track_stream(
 pub async fn test_source_connection(source: &LocalNasSource) -> Result<String, String> {
     let raw = source.path_or_url.trim();
     if raw.is_empty() {
-        return Err("路径或服务器地址不能为空".to_string());
+        return Err("请输入路径或地址".to_string());
     }
 
     match source.kind {
@@ -822,14 +833,14 @@ pub async fn test_source_connection(source: &LocalNasSource) -> Result<String, S
                 if !path.exists() {
                     if is_smb {
                         return Err(format!(
-                            "无法访问 SMB 共享路径：{}（请确认局域网连通且已在 Windows 资源管理器保存访问凭据）",
+                            "无法访问 {}。请检查网络，并在文件资源管理器中保存登录凭据",
                             path.display()
                         ));
                     }
-                    return Err(format!("本地路径不存在：{}", path.display()));
+                    return Err(format!("文件夹不存在：{}", path.display()));
                 }
                 if !path.is_dir() {
-                    return Err(format!("目标路径不是文件夹：{}", path.display()));
+                    return Err(format!("不是文件夹：{}", path.display()));
                 }
                 let rd = fs::read_dir(&path)
                     .map_err(|e| format!("无法读取目录 {}: {e}", path.display()))?;
@@ -845,15 +856,10 @@ pub async fn test_source_connection(source: &LocalNasSource) -> Result<String, S
                         audio += 1;
                     }
                 }
-                let kind_label = if is_smb { "SMB 共享" } else { "本地文件夹" };
                 if audio > 0 {
-                    Ok(format!(
-                        "{kind_label}连接成功，顶层发现 {audio} 个音频文件、{dirs} 个子目录"
-                    ))
+                    Ok(format!("已连接，{audio} 个音频文件，{dirs} 个文件夹"))
                 } else {
-                    Ok(format!(
-                        "{kind_label}连接成功，顶层发现 {total} 项（{dirs} 个子目录）"
-                    ))
+                    Ok(format!("已连接，{total} 项，其中 {dirs} 个文件夹"))
                 }
             })
             .await
@@ -883,7 +889,7 @@ pub async fn test_source_connection(source: &LocalNasSource) -> Result<String, S
                         .unwrap_or(true)
                 })
                 .count();
-            Ok(format!("WebDAV 连接成功，发现 {count} 项"))
+            Ok(format!("已连接，{count} 项"))
         }
         LocalSourceKind::Subsonic => {
             let val = subsonic_get_json(source, "ping.view", &[]).await?;
@@ -898,7 +904,7 @@ pub async fn test_source_connection(source: &LocalNasSource) -> Result<String, S
                 .or_else(|| inner.get("version"))
                 .and_then(Value::as_str)
                 .unwrap_or(SUBSONIC_API_VERSION);
-            Ok(format!("{srv_type} 连接成功 (v{srv_ver})"))
+            Ok(format!("已连接到 {srv_type}（{srv_ver}）"))
         }
     }
 }
@@ -1010,7 +1016,13 @@ pub(super) fn classify_watch_relative_path(
     }
     let rel_path = Path::new(clean);
     let ext = path_ext_lower(rel_path);
-    if is_audio_extension(&ext) || ext == "m3u" || ext == "m3u8" {
+    let full_path = spec.path.join(rel_path);
+    if is_audio_extension(&ext)
+        || ext == "m3u"
+        || ext == "m3u8"
+        || ext == "cue"
+        || (SIDECAR_ARTWORK_EXTS.contains(&ext.as_str()) && !full_path.is_dir())
+    {
         if spec.watch_audio {
             *audio_hit = true;
         }
@@ -1018,10 +1030,13 @@ pub(super) fn classify_watch_relative_path(
         if spec.watch_lyrics {
             *lyrics_hit = true;
         }
-    } else if ext.is_empty()
-        && (is_dir_remove_or_rename_action || spec.path.join(rel_path).is_dir())
+    } else if full_path.is_dir()
+        || (is_dir_remove_or_rename_action
+            && !is_common_file_extension(&ext)
+            && (ext.is_empty() || !full_path.exists()))
     {
-        // Directory deleted / renamed (may contain audio or lyric files)
+        // Directory deleted / renamed (may contain audio or lyric files). Once it is gone only its
+        // name is left, and names such as `Vol. 1` look like they have an extension.
         if spec.watch_audio {
             *audio_hit = true;
         }
@@ -1029,6 +1044,16 @@ pub(super) fn classify_watch_relative_path(
             *lyrics_hit = true;
         }
     }
+}
+
+/// Extensions of files that come and go in music folders without affecting the library.
+fn is_common_file_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "tmp" | "temp" | "part" | "partial" | "crdownload" | "download" | "bak" | "ini" | "db"
+            | "log" | "txt" | "nfo" | "json" | "xml" | "pdf" | "gif" | "bmp" | "zip" | "rar" | "7z"
+            | "url" | "lnk" | "sfv" | "md5" | "accurip" | "mp4" | "mkv"
+    )
 }
 
 pub(super) const WATCH_DEBOUNCE_WINDOW: Duration = Duration::from_millis(400);

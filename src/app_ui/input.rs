@@ -22,7 +22,7 @@ impl AppUi {
         }
         let px = delta_notches * 84.0 * self.wheel_streak;
 
-        if self.close_prompt_open {
+        if self.center_prompt_open() {
             return;
         }
         if let Some(ref mut fm) = self.local_folder_modal {
@@ -93,6 +93,9 @@ impl AppUi {
             return;
         }
         if self.bili_video_stage.open {
+            if self.bili_video_stage.confirm.is_some() {
+                return;
+            }
             let (mx, my) = self.mouse_pos;
             if self.bili_video_stage.active_popover.is_some() {
                 if self.bili_video_stage.popover_rect.w > 0.0
@@ -317,89 +320,11 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn clamp_search_byte_idx(&self, raw: usize) -> usize {
-        let len = self.search_query.len();
-        let mut idx = raw.min(len);
-        while idx > 0 && !self.search_query.is_char_boundary(idx) {
-            idx -= 1;
-        }
-        idx
-    }
-
-    pub(in crate::app_ui) fn prev_search_char_boundary(&self, cur: usize) -> usize {
-        let c = self.clamp_search_byte_idx(cur);
-        if c == 0 {
-            return 0;
-        }
-        self.search_query[..c]
-            .char_indices()
-            .next_back()
-            .map(|(i, _)| i)
-            .unwrap_or(0)
-    }
-
-    pub(in crate::app_ui) fn next_search_char_boundary(&self, cur: usize) -> usize {
-        let c = self.clamp_search_byte_idx(cur);
-        if c >= self.search_query.len() {
-            return self.search_query.len();
-        }
-        self.search_query[c..]
-            .chars()
-            .next()
-            .map(|ch| c + ch.len_utf8())
-            .unwrap_or(self.search_query.len())
-    }
-
-    pub(in crate::app_ui) fn prev_search_word_boundary(&self, cur: usize) -> usize {
-        let mut idx = self.clamp_search_byte_idx(cur);
-        while idx > 0 {
-            let prev = self.prev_search_char_boundary(idx);
-            let ch = self.search_query[prev..idx].chars().next().unwrap_or(' ');
-            idx = prev;
-            if !ch.is_whitespace() {
-                break;
-            }
-        }
-        while idx > 0 {
-            let prev = self.prev_search_char_boundary(idx);
-            let ch = self.search_query[prev..idx].chars().next().unwrap_or(' ');
-            if ch.is_whitespace() {
-                break;
-            }
-            idx = prev;
-        }
-        idx
-    }
-
-    pub(in crate::app_ui) fn next_search_word_boundary(&self, cur: usize) -> usize {
-        let len = self.search_query.len();
-        let mut idx = self.clamp_search_byte_idx(cur);
-        while idx < len {
-            let next = self.next_search_char_boundary(idx);
-            let ch = self.search_query[idx..next].chars().next().unwrap_or(' ');
-            if ch.is_whitespace() {
-                break;
-            }
-            idx = next;
-        }
-        while idx < len {
-            let next = self.next_search_char_boundary(idx);
-            let ch = self.search_query[idx..next].chars().next().unwrap_or(' ');
-            if !ch.is_whitespace() {
-                break;
-            }
-            idx = next;
-        }
-        idx
+        text_edit::clamp_idx(&self.search_query, raw)
     }
 
     pub fn search_selection_range(&self) -> Option<(usize, usize)> {
-        let anchor = self.clamp_search_byte_idx(self.search_sel_anchor?);
-        let cursor = self.clamp_search_byte_idx(self.search_cursor);
-        if anchor == cursor {
-            None
-        } else {
-            Some((anchor.min(cursor), anchor.max(cursor)))
-        }
+        text_edit::selection(&self.search_query, self.search_cursor, self.search_sel_anchor)
     }
 
     pub fn search_selected_text(&self) -> Option<String> {
@@ -407,33 +332,26 @@ impl AppUi {
         Some(self.search_query[a..b].to_string())
     }
 
+    fn edit_search<T>(&mut self, run: impl FnOnce(&mut text_edit::TextEdit) -> T) -> T {
+        let mut edit = text_edit::TextEdit::new(
+            &mut self.search_query,
+            &mut self.search_cursor,
+            &mut self.search_sel_anchor,
+        );
+        let out = run(&mut edit);
+        if edit.edited {
+            self.mark_search_query_edited();
+        }
+        out
+    }
+
     pub fn search_select_all(&mut self) {
         self.search_sel_anchor = Some(0);
         self.search_cursor = self.search_query.len();
     }
 
-    pub(in crate::app_ui) fn search_delete_selection(&mut self) -> bool {
-        let Some((a, b)) = self.search_selection_range() else {
-            self.search_sel_anchor = None;
-            return false;
-        };
-        self.search_query.replace_range(a..b, "");
-        self.search_cursor = a;
-        self.search_sel_anchor = None;
-        self.mark_search_query_edited();
-        true
-    }
-
     pub(in crate::app_ui) fn search_insert_str(&mut self, s: &str) {
-        if s.is_empty() {
-            return;
-        }
-        let _ = self.search_delete_selection();
-        let pos = self.clamp_search_byte_idx(self.search_cursor);
-        self.search_query.insert_str(pos, s);
-        self.search_cursor = pos + s.len();
-        self.search_sel_anchor = None;
-        self.mark_search_query_edited();
+        self.edit_search(|e| e.insert(s));
     }
 
     pub(in crate::app_ui) fn search_hit_test_x(&self, mouse_x: f32) -> usize {
@@ -485,127 +403,28 @@ impl AppUi {
         if !self.search_focused {
             return (false, None);
         }
-        self.search_cursor = self.clamp_search_byte_idx(self.search_cursor);
-        if let Some(a) = self.search_sel_anchor {
-            self.search_sel_anchor = Some(self.clamp_search_byte_idx(a));
-        }
-
-        // Ctrl+A: Select All
-        if ctrl && (vk == b'A' as u16) {
-            self.search_select_all();
-            return (true, None);
-        }
-        // Ctrl+C: Copy selection
-        if ctrl && (vk == b'C' as u16) {
-            let copied = self.search_selected_text();
-            return (true, copied);
-        }
-        // Ctrl+X: Cut selection
-        if ctrl && (vk == b'X' as u16) {
-            let cut = self.search_selected_text();
-            if cut.is_some() {
-                self.search_delete_selection();
-            }
-            return (true, cut);
-        }
-        // Ctrl+Backspace: Delete previous word (or active selection)
-        if ctrl && vk == 0x08 {
-            if !self.search_delete_selection() && self.search_cursor > 0 {
-                let prev = self.prev_search_word_boundary(self.search_cursor);
-                self.search_query.replace_range(prev..self.search_cursor, "");
-                self.search_cursor = prev;
-                self.mark_search_query_edited();
-            }
-            return (true, None);
-        }
-
-        match vk {
-            0x25 /* VK_LEFT */ => {
-                if shift {
-                    if self.search_sel_anchor.is_none() {
-                        self.search_sel_anchor = Some(self.search_cursor);
-                    }
-                    self.search_cursor = if ctrl {
-                        self.prev_search_word_boundary(self.search_cursor)
-                    } else {
-                        self.prev_search_char_boundary(self.search_cursor)
-                    };
-                } else if let Some((a, _)) = self.search_selection_range() {
-                    self.search_cursor = a;
-                    self.search_sel_anchor = None;
-                } else {
-                    self.search_cursor = if ctrl {
-                        self.prev_search_word_boundary(self.search_cursor)
-                    } else {
-                        self.prev_search_char_boundary(self.search_cursor)
-                    };
-                    self.search_sel_anchor = None;
-                }
-                (true, None)
-            }
-            0x27 /* VK_RIGHT */ => {
-                if shift {
-                    if self.search_sel_anchor.is_none() {
-                        self.search_sel_anchor = Some(self.search_cursor);
-                    }
-                    self.search_cursor = if ctrl {
-                        self.next_search_word_boundary(self.search_cursor)
-                    } else {
-                        self.next_search_char_boundary(self.search_cursor)
-                    };
-                } else if let Some((_, b)) = self.search_selection_range() {
-                    self.search_cursor = b;
-                    self.search_sel_anchor = None;
-                } else {
-                    self.search_cursor = if ctrl {
-                        self.next_search_word_boundary(self.search_cursor)
-                    } else {
-                        self.next_search_char_boundary(self.search_cursor)
-                    };
-                    self.search_sel_anchor = None;
-                }
-                (true, None)
-            }
-            0x24 /* VK_HOME */ => {
-                if shift {
-                    if self.search_sel_anchor.is_none() {
-                        self.search_sel_anchor = Some(self.search_cursor);
-                    }
-                } else {
-                    self.search_sel_anchor = None;
-                }
-                self.search_cursor = 0;
-                (true, None)
-            }
-            0x23 /* VK_END */ => {
-                if shift {
-                    if self.search_sel_anchor.is_none() {
-                        self.search_sel_anchor = Some(self.search_cursor);
-                    }
-                } else {
-                    self.search_sel_anchor = None;
-                }
-                self.search_cursor = self.search_query.len();
-                (true, None)
-            }
-            0x2E /* VK_DELETE */ => {
-                if !self.search_delete_selection() && self.search_cursor < self.search_query.len() {
-                    let next = if ctrl {
-                        self.next_search_word_boundary(self.search_cursor)
-                    } else {
-                        self.next_search_char_boundary(self.search_cursor)
-                    };
-                    self.search_query.replace_range(self.search_cursor..next, "");
-                    self.mark_search_query_edited();
-                }
-                (true, None)
-            }
-            _ => (false, None),
-        }
+        let out = self.edit_search(|e| e.key_down(vk, ctrl, shift, false));
+        (out.handled, out.copied)
     }
 
     pub fn on_char_input(&mut self, ch: char) -> bool {
         self.note_user_interaction();
+        if self.close_prompt_open {
+            if let Some(prompt) = self.confirm_prompt.as_ref() {
+                if ch == '\r' {
+                    let accept = !prompt.destructive;
+                    self.execute_action(if accept {
+                        UiAction::ConfirmPromptAccept
+                    } else {
+                        UiAction::ClosePromptCancel
+                    });
+                }
+                return true;
+            }
+        }
+        if self.local_playlist_dialog_input(ch) {
+            return true;
+        }
         if self.show_settings_overlay && !self.settings_window_view {
             return self.settings_overlay_text(ch);
         }
@@ -627,16 +446,8 @@ impl AppUi {
                 return true;
             }
         }
-        if let Some((_, url)) = self.network_proxy_editor.as_mut() {
-            if ch == '\u{08}' {
-                url.pop();
-                return true;
-            }
-            if !ch.is_control() && url.len() < 512 {
-                url.push(ch);
-                return true;
-            }
-            return false;
+        if let Some((target, _)) = self.network_proxy_editor.as_ref() {
+            return self.text_field_char(TextFieldId::Proxy(*target), ch);
         }
         if self.custom_source_ui.url_focused {
             if ch == '\u{1b}' {
@@ -647,15 +458,7 @@ impl AppUi {
                 self.execute_action(UiAction::CustomSourceImportUrl);
                 return true;
             }
-            if ch == '\u{08}' {
-                self.custom_source_ui.url_input.pop();
-                return true;
-            }
-            if !ch.is_control() && self.custom_source_ui.url_input.len() < 1024 {
-                self.custom_source_ui.url_input.push(ch);
-                return true;
-            }
-            return false;
+            return self.text_field_char(TextFieldId::CustomSourceUrl, ch);
         }
         if self.has_nas_editor_focus() {
             if ch == '\u{1b}' {
@@ -671,38 +474,18 @@ impl AppUi {
                 self.execute_action(UiAction::SaveNasSource);
                 return true;
             }
-            let target = match self.nas_editor.focused_field {
-                Some(0) => &mut self.nas_editor.path_or_url,
-                Some(1) => &mut self.nas_editor.username,
-                Some(2) => &mut self.nas_editor.password,
-                _ => return false,
-            };
-            if ch == '\u{08}' {
-                target.pop();
-                return true;
-            }
-            if !ch.is_control() && target.len() < 1024 {
-                target.push(ch);
-                return true;
-            }
-            return false;
+            let field = self.nas_editor.focused_field.unwrap_or(0);
+            return self.text_field_char(TextFieldId::Nas(field), ch);
         }
         if self.route == PageRoute::LocalMusic && self.local_filter_focused {
             if ch == '\u{1b}' || ch == '\r' || ch == '\n' {
                 self.local_filter_focused = false;
                 return true;
             }
-            if ch == '\u{08}' {
-                self.local_filter_query.pop();
-                self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
-                return true;
-            }
-            if !ch.is_control() && self.local_filter_query.len() < 256 {
-                self.local_filter_query.push(ch);
-                self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
-                return true;
-            }
-            return false;
+            return self.text_field_char(TextFieldId::LocalFilter, ch);
+        }
+        if self.bili_video_stage.open && self.bili_video_stage.confirm.is_some() {
+            return true;
         }
         if self.bili_video_stage.open && self.bili_video_stage.active_popover.is_some() {
             self.bili_video_stage.active_popover = None;
@@ -717,15 +500,7 @@ impl AppUi {
                 self.execute_action(UiAction::SubmitBiliDanmaku);
                 return true;
             }
-            if ch == '\u{08}' {
-                self.bili_video_stage.danmaku_input.pop();
-                return true;
-            }
-            if !ch.is_control() && self.bili_video_stage.danmaku_input.len() < 120 {
-                self.bili_video_stage.danmaku_input.push(ch);
-                return true;
-            }
-            return false;
+            return self.text_field_char(TextFieldId::Danmaku, ch);
         }
         if !self.search_focused {
             // Global shortcuts when not typing in search box
@@ -742,16 +517,7 @@ impl AppUi {
             }
         }
         if ch == '\u{08}' {
-            // Backspace
-            if !self.search_delete_selection() {
-                let cur = self.clamp_search_byte_idx(self.search_cursor);
-                if cur > 0 {
-                    let prev = self.prev_search_char_boundary(cur);
-                    self.search_query.replace_range(prev..cur, "");
-                    self.search_cursor = prev;
-                    self.mark_search_query_edited();
-                }
-            }
+            self.edit_search(|e| e.backspace());
             return true;
         }
         if ch == '\r' || ch == '\n' {
@@ -818,10 +584,7 @@ impl AppUi {
         });
 
         self.set_banner(
-            format!(
-                "已保存 Media-User-Token（{} 字符，重启后自动保留）",
-                norm.len()
-            ),
+            "已保存授权".to_string(),
             false,
         );
         true
@@ -829,6 +592,15 @@ impl AppUi {
 
     pub fn on_paste_text(&mut self, pasted: &str) -> bool {
         self.note_user_interaction();
+        if self.local_playlist_dialog.is_some() {
+            for ch in pasted.trim().chars().filter(|c| !c.is_control()) {
+                self.local_playlist_dialog_input(ch);
+            }
+            return true;
+        }
+        if self.close_prompt_open {
+            return false;
+        }
         if self.show_settings_overlay && !self.settings_window_view {
             return self.settings_overlay_paste(pasted);
         }
@@ -858,20 +630,9 @@ impl AppUi {
                 return self.import_lyrics_from_path(std::path::Path::new(trimmed));
             }
             if let Some(parsed) = lyrics::parse_any_lyrics_file(pasted) {
-                let key = if self.current_lyrics_key.is_empty() {
-                    "manual:imported".to_string()
-                } else {
-                    self.current_lyrics_key.clone()
-                };
-                self.current_lyrics_key = key.clone();
-                self.lyrics_manual_override_key = key.clone();
-                self.lyrics_fetched_with_dur = self.smtc.duration_sec.max(2.0);
-                self.lyrics_req_seq = self.lyrics_req_seq.wrapping_add(1);
-                lyrics::put_custom_lyrics_in_cache(&key, parsed.clone());
-                self.attach_current_lyrics(Some(parsed));
-                self.lyrics_view.invalidate_layout_cache();
-                self.lyrics_loading = false;
-                self.set_banner("已从剪贴板载入同步歌词".to_string(), false);
+                let key = self.attach_manual_lyrics(parsed.clone());
+                self.rt.spawn_blocking(move || lyrics::save_manual_lyrics(&key, &parsed, None));
+                self.set_banner("已载入歌词".to_string(), false);
                 return true;
             }
         }
@@ -884,47 +645,24 @@ impl AppUi {
             return true;
         }
         if self.bili_video_stage.open && self.bili_video_stage.danmaku_focused {
-            let trimmed = clean.trim();
-            if !trimmed.is_empty() && self.bili_video_stage.danmaku_input.len() + trimmed.len() <= 120
+            let used = self.bili_video_stage.danmaku_input.chars().count();
+            self.text_field_paste(TextFieldId::Danmaku, &clean);
+            if self.bili_video_stage.danmaku_input.chars().count() == bilibili_api::BILI_DANMAKU_MAX_CHARS
+                && used + clean.trim().chars().count() > bilibili_api::BILI_DANMAKU_MAX_CHARS
             {
-                self.bili_video_stage.danmaku_input.push_str(trimmed);
+                self.set_banner("弹幕最多 100 字，超出部分已截去".to_string(), true);
             }
             return true;
         }
         if self.route == PageRoute::LocalMusic && self.local_filter_focused {
-            let trimmed = clean.trim();
-            if !trimmed.is_empty() && self.local_filter_query.len() + trimmed.len() <= 256 {
-                self.local_filter_query.push_str(trimmed);
-                self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
-            }
+            self.text_field_paste(TextFieldId::LocalFilter, &clean);
             return true;
         }
         if self.handle_plugin_paste_text(&clean) {
             return true;
         }
-        if let Some((_, url)) = self.network_proxy_editor.as_mut() {
-            let trimmed = clean.trim();
-            if !trimmed.is_empty() && trimmed.len() <= 512 {
-                url.clear();
-                url.push_str(trimmed);
-            }
-            return true;
-        }
-        if self.custom_source_ui.url_focused {
-            let trimmed = clean.trim();
-            if !trimmed.is_empty() && self.custom_source_ui.url_input.len() + trimmed.len() <= 1024 {
-                self.custom_source_ui.url_input.push_str(trimmed);
-            }
-            return true;
-        }
-        if self.has_nas_editor_focus() {
-            let trimmed = clean.trim();
-            match self.nas_editor.focused_field {
-                Some(0) => self.nas_editor.path_or_url.push_str(trimmed),
-                Some(1) => self.nas_editor.username.push_str(trimmed),
-                Some(2) => self.nas_editor.password.push_str(trimmed),
-                _ => {}
-            }
+        if let Some(id) = self.focused_text_field() {
+            self.text_field_paste(id, &clean);
             return true;
         }
         // Smart token/cookie paste: detect NetEase MUSIC_U, QQ Music uin/qm_keyst, Bilibili SESSDATA, or Apple Media-User-Token!
@@ -934,7 +672,9 @@ impl AppUi {
                     return true;
                 }
             }
-            if self.settings.playback_backend == PlaybackBackend::QQMusic
+            // `uin=` without a key is a truncated QQ cookie; the helper explains what is missing.
+            if (self.settings.playback_backend == PlaybackBackend::QQMusic
+                && pasted.contains("uin="))
                 || pasted.contains("qm_keyst=")
                 || pasted.contains("qqmusic_key=")
             {
@@ -956,7 +696,8 @@ impl AppUi {
                     return true;
                 }
             }
-            if self.settings.playback_backend == PlaybackBackend::Spotify
+            if (self.settings.playback_backend == PlaybackBackend::Spotify
+                && Self::looks_like_spotify_credential(pasted))
                 || self.spotify_token_box_focused
             {
                 if self.apply_pasted_spotify_token(pasted) {
@@ -965,25 +706,19 @@ impl AppUi {
             }
         }
         if self.token_box_focused || am_api::looks_like_media_user_token(pasted) {
+            if !am_api::could_be_media_user_token(pasted) {
+                self.set_banner(
+                    "粘贴的内容不是有效的 Media-User-Token，未保存".to_string(),
+                    true,
+                );
+                return true;
+            }
             self.search_focused = false;
             return self.apply_pasted_user_token(pasted);
         }
         if self.search_focused {
             self.search_insert_str(&clean);
             return true;
-        }
-        if self.route == PageRoute::Settings
-            || matches!(
-                self.route,
-                PageRoute::LibRecent
-                    | PageRoute::LibArtists
-                    | PageRoute::LibAlbums
-                    | PageRoute::LibSongs
-                    | PageRoute::LibForYou
-                    | PageRoute::LibPlaylists
-            )
-        {
-            return self.apply_pasted_user_token(pasted);
         }
         false
     }
@@ -1007,7 +742,7 @@ impl AppUi {
         if moved
             && !self.mouse_down
             && !self.show_settings_overlay
-            && !self.close_prompt_open
+            && !self.center_prompt_open()
             && self.transfer_modal.is_none()
             && self.local_folder_modal.is_none()
             && !self.listen_together.modal_open
@@ -1148,7 +883,7 @@ impl AppUi {
             || self.show_more_popover
             || self.show_output_device_popover
             || self.show_sidebar_footer_popover
-            || self.close_prompt_open
+            || self.center_prompt_open()
             || self.artist_picker_modal.is_some()
             || self.transfer_modal.is_some()
             || self.update_modal.is_some()
@@ -1220,8 +955,9 @@ impl AppUi {
         self.mouse_down = true;
         self.active_drag = None;
         self.plugins_ui.active_slider_drag = None;
+        self.field_edit.note_click(x, y);
 
-        if self.close_prompt_open
+        if self.center_prompt_open()
             || self.artist_picker_modal.is_some()
             || self.comments_modal.open
         {
@@ -1330,6 +1066,9 @@ impl AppUi {
                     self.compact_tab_drag_active = false;
                     return true;
                 }
+                UiAction::JumpQueueIndex(idx) if self.begin_queue_row_drag(idx, y) => {
+                    return true;
+                }
                 UiAction::ScrubBinauralWidth(bar_r) => {
                     self.active_drag = Some(ActiveDrag::BinauralWidth(bar_r));
                     self.apply_drag_at(x, false);
@@ -1430,16 +1169,6 @@ impl AppUi {
                     self.apply_drag_at(x, false);
                     return true;
                 }
-                UiAction::ScrubPerfMemPressureThreshold(bar_r) => {
-                    self.active_drag = Some(ActiveDrag::PerfMemPressureThreshold(bar_r));
-                    self.apply_drag_at(x, false);
-                    return true;
-                }
-                UiAction::ScrubPerfCpuAmpleCeiling(bar_r) => {
-                    self.active_drag = Some(ActiveDrag::PerfCpuAmpleCeiling(bar_r));
-                    self.apply_drag_at(x, false);
-                    return true;
-                }
                 UiAction::PluginScrubSlider {
                     id,
                     key,
@@ -1464,7 +1193,7 @@ impl AppUi {
             }
         }
 
-        if self.close_prompt_open
+        if self.center_prompt_open()
             || self.show_output_device_popover
             || self.show_sidebar_footer_popover
             || self.local_folder_modal.is_some()
@@ -1478,7 +1207,7 @@ impl AppUi {
         let was_local_filter = self.local_filter_focused;
         let was_cs_url = self.custom_source_ui.url_focused;
         let was_dm = self.bili_video_stage.danmaku_focused;
-        let in_search = self.search_box_rect.contains(x, y);
+        let in_search = !self.bili_video_stage.open && self.search_box_rect.contains(x, y);
         let in_search_clear = in_search
             && !self.search_query.is_empty()
             && x >= self.search_box_rect.right() - 28.0;
@@ -1487,7 +1216,8 @@ impl AppUi {
             self.route == PageRoute::Settings && self.token_box_rect.contains(x, y);
         self.local_filter_focused =
             self.route == PageRoute::LocalMusic && self.local_filter_rect.contains(x, y);
-        self.custom_source_ui.url_focused = self.custom_source_ui.url_box_rect.w > 10.0
+        self.custom_source_ui.url_focused = self.custom_source_url_box_shown()
+            && self.custom_source_ui.url_box_rect.w > 10.0
             && self.custom_source_ui.url_box_rect.contains(x, y);
         let plugin_focus_changed = self.update_plugin_focus_on_click(x, y);
         self.bili_video_stage.danmaku_focused = self.bili_video_stage.open
@@ -1524,6 +1254,12 @@ impl AppUi {
         } else if !in_search {
             self.search_sel_anchor = None;
         }
+        if let Some(id) = self.focused_text_field() {
+            if self.field_edit.begin_select(id, x, y) {
+                self.active_drag = Some(ActiveDrag::FieldTextSelect);
+                return true;
+            }
+        }
         was_search != self.search_focused
             || was_tok != self.token_box_focused
             || was_nas != self.nas_editor.focused_field
@@ -1545,7 +1281,7 @@ impl AppUi {
             return true;
         }
 
-        if self.close_prompt_open {
+        if self.center_prompt_open() {
             let hit = self
                 .hit_regions
                 .iter()
@@ -1556,8 +1292,10 @@ impl AppUi {
                 if matches!(
                     act,
                     UiAction::ClosePromptCancel
+                        | UiAction::ConfirmPromptAccept
                         | UiAction::ClosePromptToggleRemember
                         | UiAction::ClosePromptChoose(_)
+                        | UiAction::LocalPlaylist(_)
                         | UiAction::SwallowClick
                 ) {
                     self.execute_action(act);
@@ -1766,7 +1504,7 @@ impl AppUi {
             && !self.show_more_popover
             && !self.show_output_device_popover
             && !self.show_sidebar_footer_popover
-            && !self.close_prompt_open
+            && !self.center_prompt_open()
             && self.artist_picker_modal.is_none()
             && self.context_menu.is_none()
             && self.transfer_modal.is_none()
@@ -1809,16 +1547,118 @@ impl AppUi {
         false
     }
 
-    pub fn on_right_click(&mut self, x: f32, y: f32) -> bool {
-        self.mouse_pos = (x, y);
-        self.note_user_interaction();
-        if self.close_prompt_open
+    /// Forgets a press or drag whose button-up will never arrive. Returns whether one was active.
+    pub fn cancel_pointer_drag(&mut self) -> bool {
+        let was_active = self.mouse_down || self.active_drag.is_some();
+        // Keep what a slider had already changed, as the release would have done.
+        if self.active_drag.is_some() && self.wake_hwnd != 0 {
+            self.save_settings();
+        }
+        self.mouse_down = false;
+        self.active_drag = None;
+        self.plugins_ui.active_slider_drag = None;
+        self.compact_tab_drag_x = None;
+        self.compact_tab_drag_active = false;
+        self.lyrics_view.animator.set_pressed_line(None);
+        if let Some(mut surface) = self.settings_overlay_surface.take() {
+            surface.cancel_drag(self);
+            self.settings_overlay_surface = Some(surface);
+        }
+        was_active
+    }
+
+    fn current_playhead_sec(&self) -> f64 {
+        if self.smtc.status == "Playing" {
+            self.playhead_anchor_sec + self.playhead_anchor_inst.elapsed().as_secs_f64()
+        } else {
+            self.playhead_anchor_sec
+        }
+    }
+
+    /// Playback shortcuts of Apple Music for Windows. Returns whether the key was used.
+    pub fn on_playback_shortcut(
+        &mut self,
+        vk: u16,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        is_repeat: bool,
+    ) -> bool {
+        const LEFT: u16 = 0x25;
+        const UP: u16 = 0x26;
+        const RIGHT: u16 = 0x27;
+        const DOWN: u16 = 0x28;
+        const L: u16 = b'L' as u16;
+        if !ctrl
+            || shift
+            || !matches!((vk, alt), (LEFT | RIGHT, _) | (UP | DOWN | L, false))
+            || self.text_input_active()
+            || self.recording_global_hotkey.is_some()
+            || self.has_blocking_modal()
+        {
+            return false;
+        }
+        let mods = HOTKEY_MOD_CONTROL | if alt { HOTKEY_MOD_ALT } else { 0 };
+        let binding = GlobalHotkeyBinding::new(mods, vk);
+        if self.settings.global_hotkeys_enabled
+            && GlobalHotkeySlot::ALL
+                .iter()
+                .any(|&slot| self.settings.global_hotkey_for(slot) == binding)
+        {
+            return false;
+        }
+        match vk {
+            LEFT | RIGHT if alt => {
+                let duration = self.smtc.duration_sec;
+                if duration > 0.5 {
+                    let step = if vk == RIGHT { 10.0 } else { -10.0 };
+                    let target = (self.current_playhead_sec() + step).clamp(0.0, duration - 0.05);
+                    self.execute_action(UiAction::SeekRatio(target / duration));
+                }
+            }
+            LEFT | RIGHT if is_repeat => {}
+            RIGHT => self.execute_action(UiAction::NextTrack),
+            LEFT => self.execute_action(UiAction::PrevTrack),
+            UP | DOWN => {
+                let step = if vk == UP { 0.05 } else { -0.05 };
+                let volume = self.settings.playback_volume + step;
+                self.execute_action(UiAction::SetVolumeRatio(volume));
+            }
+            _ => {
+                if self.minimal_mode || self.smtc.title.trim().is_empty() {
+                    return false;
+                }
+                if !is_repeat {
+                    self.close_settings_overlay();
+                    if self.show_lyrics_overlay {
+                        self.execute_action(UiAction::ToggleLyricsOverlay);
+                    }
+                    self.execute_action(UiAction::GoToAlbumByName {
+                        album_name: self.smtc.album.clone(),
+                        artist_name: self.smtc.artist.clone(),
+                    });
+                }
+            }
+        }
+        true
+    }
+
+    /// A dialog that must be answered before anything behind it reacts.
+    pub(in crate::app_ui) fn has_blocking_modal(&self) -> bool {
+        self.center_prompt_open()
             || self.artist_picker_modal.is_some()
             || self.local_folder_modal.is_some()
             || self.comments_modal.open
             || self.update_modal.is_some()
             || self.whats_new_modal.is_some()
-        {
+            || self.transfer_modal.is_some()
+            || self.listen_together.modal_open
+    }
+
+    pub fn on_right_click(&mut self, x: f32, y: f32) -> bool {
+        self.mouse_pos = (x, y);
+        self.note_user_interaction();
+        if self.has_blocking_modal() {
             return false;
         }
         if self.minimal_mode
@@ -1848,7 +1688,132 @@ impl AppUi {
             self.context_menu = None;
             return true;
         }
-        false
+        if self.show_lyrics_overlay
+            || self.show_settings_overlay
+            || self.bili_video_stage.open
+            || self.show_queue_popover
+            || self.show_more_popover
+            || self.show_output_device_popover
+            || self.show_sidebar_footer_popover
+            || self.local_more_menu_open
+            || self.local_batch.playlist_menu_open
+            || (self.route == PageRoute::LocalMusic && self.local_batch.active)
+        {
+            return false;
+        }
+        match self.context_menu_action_at(x, y) {
+            Some(act) => {
+                self.execute_action(act);
+                self.context_menu.is_some()
+            }
+            None => false,
+        }
+    }
+
+    /// The "•••" menu of whatever song or container lies under the pointer, opened at the pointer.
+    fn context_menu_action_at(&self, x: f32, y: f32) -> Option<UiAction> {
+        let anchor = RectF::new(x, y, 1.0, 1.0);
+        let track_menu = |track: AgentTrackInput| UiAction::OpenTrackContextMenu { track, anchor };
+        let card_menu = |kind: &str, id: &str, title: &str, artwork_url: Option<String>| {
+            UiAction::OpenPlaylistCardContextMenu {
+                card: MediaCardItem {
+                    id: id.to_string(),
+                    kind: kind.to_string(),
+                    title: title.to_string(),
+                    artwork_url,
+                    ..Default::default()
+                },
+                anchor,
+            }
+        };
+        for hr in self.hit_regions.iter().rev().filter(|hr| hr.rect.contains(x, y)) {
+            return match &hr.action {
+                // Buttons that sit on a row or card: use the item beneath them.
+                UiAction::PlayContainer { .. }
+                | UiAction::GoToArtistByName(_)
+                | UiAction::GoToArtistExact(_)
+                | UiAction::GoToAlbumByName { .. }
+                | UiAction::OpenArtistPicker { .. } => continue,
+                UiAction::OpenTrackContextMenu { track, .. }
+                | UiAction::ImportTrackToAmLibrary { track, .. }
+                | UiAction::DownloadTrack(track)
+                | UiAction::PlaySingleTrack(track) => Some(track_menu(track.clone())),
+                UiAction::PlayTrackList { source, index } => self
+                    .tracks_for_list_source(*source)
+                    .get(*index)
+                    .cloned()
+                    .map(track_menu),
+                UiAction::PlayShelfTrack {
+                    from_browse,
+                    section_index,
+                    track_index,
+                } => {
+                    let sections = if *from_browse {
+                        &self.browse_sections
+                    } else {
+                        &self.home_sections
+                    };
+                    resolve_section_tracks(sections.get(*section_index)?)
+                        .get(*track_index)
+                        .cloned()
+                        .map(track_menu)
+                }
+                UiAction::PlayHistoryTrackList { tab, index } => {
+                    self.history_tab_tracks(*tab).get(*index).cloned().map(track_menu)
+                }
+                UiAction::OpenLocalVisibleTrackContextMenu { index, .. } => {
+                    self.local_visible_track_at(*index).map(track_menu)
+                }
+                // The page's Play button uses this action too; only rows have a menu of their own.
+                UiAction::PlayLocalVisibleTracks { index } => self
+                    .hit_regions
+                    .iter()
+                    .any(|other| {
+                        matches!(
+                            other.action,
+                            UiAction::OpenLocalVisibleTrackContextMenu { index: i, .. } if i == *index
+                        ) && other.rect.y < hr.rect.bottom()
+                            && hr.rect.y < other.rect.bottom()
+                    })
+                    .then(|| self.local_visible_track_at(*index))
+                    .flatten()
+                    .map(track_menu),
+                UiAction::OpenDetailContextMenu { .. } => {
+                    Some(UiAction::OpenDetailContextMenu { anchor })
+                }
+                UiAction::OpenPlaylistCardContextMenu { card, .. } => {
+                    Some(UiAction::OpenPlaylistCardContextMenu {
+                        card: card.clone(),
+                        anchor,
+                    })
+                }
+                UiAction::Navigate(PageRoute::ContainerDetail {
+                    kind,
+                    id,
+                    title_hint,
+                })
+                | UiAction::MinimalOpenRoute(PageRoute::ContainerDetail {
+                    kind,
+                    id,
+                    title_hint,
+                }) => Some(card_menu(kind, id, title_hint, None)),
+                UiAction::OpenContainerFromCard {
+                    kind,
+                    id,
+                    title_hint,
+                    artwork_url,
+                    ..
+                } if !matches!(
+                    kind.as_str(),
+                    "station" | "stations" | "songs" | "ne-station" | "kg-fm"
+                ) =>
+                {
+                    Some(card_menu(kind, id, title_hint, artwork_url.clone()))
+                }
+                _ => None,
+            };
+        }
+        None
     }
 
     pub(in crate::app_ui) fn apply_drag_at(&mut self, x: f32, commit: bool) {
@@ -2129,31 +2094,10 @@ impl AppUi {
                     self.save_settings();
                 }
             }
-            ActiveDrag::PerfMemPressureThreshold(bar) => {
-                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
-                let lo = MEM_PRESSURE_THRESHOLD_MIN_PCT as f32;
-                let hi = MEM_PRESSURE_THRESHOLD_MAX_PCT as f32;
-                let pct = (lo + t * (hi - lo)).round() as u8;
-                self.settings.perf_policy.mem_pressure_threshold_pct =
-                    pct.clamp(MEM_PRESSURE_THRESHOLD_MIN_PCT, MEM_PRESSURE_THRESHOLD_MAX_PCT);
-                if commit && self.wake_hwnd != 0 {
-                    self.save_settings();
-                }
-            }
-            ActiveDrag::PerfCpuAmpleCeiling(bar) => {
-                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
-                let lo = CPU_AMPLE_CEILING_MIN_PCT as f32;
-                let hi = CPU_AMPLE_CEILING_MAX_PCT as f32;
-                let pct = (lo + t * (hi - lo)).round() as u8;
-                self.settings.perf_policy.cpu_ample_ceiling_pct =
-                    pct.clamp(CPU_AMPLE_CEILING_MIN_PCT, CPU_AMPLE_CEILING_MAX_PCT);
-                if commit && self.wake_hwnd != 0 {
-                    self.save_settings();
-                }
-            }
             ActiveDrag::PluginSlider => {
                 self.apply_plugin_slider_drag(x, commit);
             }
+            ActiveDrag::QueueRow(drag) => self.apply_queue_row_drag(drag, x, y, commit),
             ActiveDrag::PageScrollbar {
                 track,
                 thumb_h,
@@ -2175,6 +2119,7 @@ impl AppUi {
             ActiveDrag::AlphaIndexScrub(strip_rect) => {
                 self.apply_alpha_index_scrub(strip_rect, y);
             }
+            ActiveDrag::FieldTextSelect => self.field_edit.drag_to(x),
             ActiveDrag::SearchTextSelect => {
                 let idx = self.search_hit_test_x(x);
                 self.search_cursor = idx;
@@ -2193,7 +2138,7 @@ impl AppUi {
         if self.is_window_fullscreen {
             return self.set_fullscreen_mode(false);
         }
-        if self.close_prompt_open
+        if self.center_prompt_open()
             || self.artist_picker_modal.is_some()
             || self.update_modal.is_some()
             || self.whats_new_modal.is_some()
@@ -2261,7 +2206,7 @@ impl AppUi {
         }
         let Some(binding) = GlobalHotkeyBinding::from_capture(vk, ctrl, alt, shift, win) else {
             self.set_banner(
-                "请搭配 Ctrl / Alt / Shift 等修饰键，或使用 F1-F12 / 媒体键".to_string(),
+                "请与 Ctrl、Alt 或 Shift 组合使用".to_string(),
                 true,
             );
             return true;
@@ -2289,10 +2234,6 @@ impl AppUi {
             self.execute_action(UiAction::ToggleLyricsLanguageFontPicker);
             return true;
         }
-        if self.route == PageRoute::Settings && self.settings_nav.about_supporters_open {
-            self.execute_action(UiAction::CloseAboutSupportersPage);
-            return true;
-        }
         if self.recording_global_hotkey.is_some() {
             self.recording_global_hotkey = None;
             if self.wake_hwnd != 0 {
@@ -2302,6 +2243,16 @@ impl AppUi {
         }
         if self.close_prompt_open {
             self.execute_action(UiAction::ClosePromptCancel);
+            return true;
+        }
+        if self.route == PageRoute::Visualizer
+            && !self.show_lyrics_overlay
+            && !self.show_settings_overlay
+            && self.viz_state.close_menu()
+        {
+            return true;
+        }
+        if self.local_playlist_dialog_input('\u{1b}') {
             return true;
         }
         if self.local_folder_modal.is_some() {
@@ -2392,13 +2343,15 @@ impl AppUi {
             self.local_filter_focused = false;
             return true;
         }
-        if self.plugins_ui.focused_input.is_some() {
-            self.plugins_ui.focused_input = None;
-            self.plugins_ui.bump_rev();
+        if self.cancel_plugin_input() {
             return true;
         }
         if self.has_nas_editor_focus() {
             self.blur_nas_editor();
+            return true;
+        }
+        if self.bili_video_stage.open && self.bili_video_stage.confirm.is_some() {
+            self.bili_video_stage.confirm = None;
             return true;
         }
         if self.bili_video_stage.open && self.bili_video_stage.active_popover.is_some() {
@@ -2433,6 +2386,10 @@ impl AppUi {
         }
         if self.route == PageRoute::LibPlaylists && self.playlists_cover_flow {
             self.playlists_cover_flow = false;
+            return true;
+        }
+        if self.route == PageRoute::Settings && self.settings_nav.active_detail.is_some() {
+            self.execute_action(UiAction::CloseSettingsDetail);
             return true;
         }
         if self.route == PageRoute::Settings && self.settings_nav.active_subpage.is_some() {
@@ -2501,7 +2458,7 @@ impl AppUi {
             }
             LyricsHitAction::CycleLyricsSource => {
                 self.lyrics_view.source_pref = self.lyrics_view.source_pref.next();
-                self.lyrics_view.sync_offset_sec = 0.0;
+                self.set_lyrics_offset(0.0);
                 self.attach_current_lyrics(None);
                 self.lyrics_view.invalidate_layout_cache();
                 let lbl = self.lyrics_view.source_pref.label();
@@ -2522,17 +2479,17 @@ impl AppUi {
                         true,
                     );
                 }
-                self.set_banner(format!("歌词来源已切换为：{lbl}"), false);
+                self.set_banner(format!("歌词来源：{lbl}"), false);
             }
             LyricsHitAction::NudgeLyricsOffset(delta) => {
                 let next = ((self.lyrics_view.sync_offset_sec + delta) * 10.0)
                     .round()
                     .clamp(-50.0, 50.0)
                     / 10.0;
-                self.lyrics_view.sync_offset_sec = next;
+                self.set_lyrics_offset(next);
             }
             LyricsHitAction::ResetLyricsOffset => {
-                self.lyrics_view.sync_offset_sec = 0.0;
+                self.set_lyrics_offset(0.0);
             }
             LyricsHitAction::ToggleTranslation => {
                 if self.lyrics_view.toggle_translation_from_button() {
@@ -2691,10 +2648,24 @@ impl AppUi {
         }
     }
 
+    fn lyrics_import_song(&self) -> LyricsImportSong {
+        LyricsImportSong {
+            title: self.smtc.title.clone(),
+            artist: self.smtc.artist.clone(),
+            key: self.current_lyrics_key.clone(),
+        }
+    }
+
+    pub(in crate::app_ui) fn is_lyrics_song_current(&self, song: &LyricsImportSong) -> bool {
+        song.title.is_empty()
+            || (song.title == self.smtc.title && song.artist == self.smtc.artist)
+    }
+
     pub(in crate::app_ui) fn spawn_pick_local_lyrics_dialog(&self) {
-        self.spawn_sta_file_dialog(|tx, _hwnd| {
+        let song = self.lyrics_import_song();
+        self.spawn_sta_file_dialog(move |tx, _hwnd| {
             if let Some(path) = pick_local_lyrics_file_dialog() {
-                let _ = tx.send(AsyncMsg::LocalLyricsFilePicked(path));
+                let _ = tx.send(AsyncMsg::LocalLyricsFilePicked { path, song });
             }
         });
     }
@@ -2708,12 +2679,21 @@ impl AppUi {
     }
 
     pub fn import_lyrics_from_path(&mut self, path: &std::path::Path) -> bool {
+        let song = self.lyrics_import_song();
+        self.import_lyrics_for_song(path, song)
+    }
+
+    /// The song may have changed since the file dialog was opened.
+    pub(in crate::app_ui) fn import_lyrics_for_song(
+        &mut self,
+        path: &std::path::Path,
+        song: LyricsImportSong,
+    ) -> bool {
         if path.as_os_str().is_empty() {
             return false;
         }
         let path_owned = path.to_path_buf();
-        let title = self.smtc.title.clone();
-        let artist = self.smtc.artist.clone();
+        let LyricsImportSong { title, artist, key } = song.clone();
         let sources = self.settings.local_sources.clone();
         let lyrics_dirs = self.settings.lyrics_library_dirs.clone();
         let tx = self.tx.clone();
@@ -2722,25 +2702,27 @@ impl AppUi {
             let (res, indexed_opt) = tokio::task::spawn_blocking(move || {
                 let bytes = match fs::read(&path_owned) {
                     Ok(b) => b,
-                    Err(_) => return (Err("读取本地歌词文件失败".to_string()), None),
+                    Err(_) => return (Err("无法读取歌词文件".to_string()), None),
                 };
                 let txt = lyrics::decode_sidecar_lyrics_bytes(&bytes);
                 let parsed = match lyrics::parse_any_lyrics_file(&txt) {
                     Some(p) => p,
-                    None => return (Err("无法解析该歌词文件格式".to_string()), None),
+                    None => return (Err("不支持的歌词格式".to_string()), None),
                 };
-                let mut idx_cnt = None;
-                if !title.trim().is_empty()
-                    && lyrics::persist_imported_lyrics_to_library(&title, &artist, &path_owned)
-                        .is_some()
-                {
-                    idx_cnt = Some(lyrics::refresh_lyrics_library_index(&sources, &lyrics_dirs));
-                }
+                let library_copy = (!title.trim().is_empty())
+                    .then(|| {
+                        lyrics::persist_imported_lyrics_to_library(&title, &artist, &path_owned)
+                    })
+                    .flatten();
+                let copied = library_copy.is_some();
+                lyrics::save_manual_lyrics(&key, &parsed, library_copy);
+                let idx_cnt =
+                    copied.then(|| lyrics::refresh_lyrics_library_index(&sources, &lyrics_dirs));
                 (Ok(parsed), idx_cnt)
             })
             .await
-            .unwrap_or_else(|_| (Err("读取本地歌词文件失败".to_string()), None));
-            let _ = tx.send(AsyncMsg::LocalLyricsFileParsed(res));
+            .unwrap_or_else(|_| (Err("无法读取歌词文件".to_string()), None));
+            let _ = tx.send(AsyncMsg::LocalLyricsFileParsed { song, res });
             if let Some(cnt) = indexed_opt {
                 let _ = tx.send(AsyncMsg::LyricsLibraryIndexed {
                     count: cnt,
@@ -2803,13 +2785,17 @@ impl AppUi {
                     let cur_idx = self
                         .devices
                         .iter()
-                        .position(|d| d.is_default)
+                        .position(|d| d.id == self.settings.preferred_output_device_id)
+                        .or_else(|| self.devices.iter().position(|d| d.is_default))
                         .unwrap_or(0);
                     let next_id = self.devices[(cur_idx + 1) % self.devices.len()].id.clone();
                     self.execute_action(UiAction::SelectOutputDevice(next_id));
                 }
             }
-            VizHitAction::CycleCurvedStageBg
+            VizHitAction::ToggleMenu
+            | VizHitAction::KeepMenu
+            | VizHitAction::CloseMenu
+            | VizHitAction::CycleCurvedStageBg
             | VizHitAction::CycleWmpAlchemyPreset
             | VizHitAction::CycleCloudyBackdropPreset
             | VizHitAction::CycleAudioLinkDemo
