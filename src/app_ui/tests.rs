@@ -4718,7 +4718,8 @@ fn compact_player_routes_controls_restore_and_mixed_lyrics_d2d() {
         assert_eq!(
             ui.hit_regions
                 .iter()
-                .any(|hit| hit.rect.y > 510.0 && matches!(hit.action, UiAction::FocusSearch)),
+                .any(|hit| hit.rect.y > 510.0
+                    && matches!(hit.action, UiAction::CompactTabPress { tab_idx: 4, .. })),
             width < 620
         );
     }
@@ -4729,7 +4730,7 @@ fn compact_player_routes_controls_restore_and_mixed_lyrics_d2d() {
     let search = ui
         .hit_regions
         .iter()
-        .find(|h| matches!(h.action, UiAction::FocusSearch))
+        .find(|h| matches!(h.action, UiAction::CompactTabPress { tab_idx: 4, .. }))
         .unwrap()
         .rect;
     ui.on_mouse_down(search.center_x(), search.center_y());
@@ -13547,6 +13548,12 @@ fn layout_bg_hover_real_d2d_1280x820_proof() {
             assert!((((1280.0 - cls_r.center_x()) - 28.0).abs()) < 1e-3);
         }
 
+        // The footer pill is only filled while hovered, so hover it before sampling its corner.
+        ui.mouse_pos = (100.0, 790.0);
+        for _ in 0..40 {
+            ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+        }
+        ui.mouse_pos = (-9999.0, -9999.0);
         let (wf, hf, pxf) = renderer.readback_backbuffer_bgra().expect("readback footer corner");
         let corner_sample = patch_avg_rgb(&pxf, wf, hf, 10, 808, 13, 811);
         let pill_interior = patch_avg_rgb(&pxf, wf, hf, 160, 786, 176, 796);
@@ -16199,9 +16206,10 @@ fn settings_two_level_home_and_subpages_real_d2d_zero_errors() {
             "Settings Home must expose category card for {sec:?}"
         );
     }
-    // Verify ZERO sub-page settings leak onto Settings Home!
+    // Verify ZERO sub-page settings leak onto Settings Home! The sidebar owns its own theme
+    // button next to the footer, so only the content area is checked.
     assert!(
-        !ui.hit_regions.iter().any(|hr| matches!(
+        !ui.hit_regions.iter().filter(|hr| hr.rect.x >= Theme::SIDEBAR_WIDTH).any(|hr| matches!(
             hr.action,
             UiAction::ToggleSoundCheck
                 | UiAction::ToggleReduceMotion
@@ -17551,6 +17559,8 @@ fn playlist_detail_ux_play_centering_refresh_anim_and_more_menu() {
     ui.banner_text = None;
     ui.execute_action(UiAction::RefreshCurrentDetail);
     ui.abort_pending_detail_fetch();
+    // The real request can fail before it is aborted; its answer is out of date from here on.
+    ui.detail_req_seq += 1;
     assert!(ui.banner_text.is_none(), "RefreshCurrentDetail must emit zero banner on click");
     assert_eq!(ui.detail_refresh_anim.phase, RefreshBtnPhase::Spinning);
     assert!(
@@ -17632,6 +17642,7 @@ fn playlist_detail_ux_play_centering_refresh_anim_and_more_menu() {
     // RefreshCurrentView also emits zero banner, and network Err resets spin to Idle with error banner.
     ui.execute_action(UiAction::RefreshCurrentView);
     ui.abort_pending_detail_fetch();
+    ui.detail_req_seq += 1;
     assert!(ui.banner_text.is_none(), "RefreshCurrentView must emit zero banner");
     assert_eq!(ui.detail_refresh_anim.phase, RefreshBtnPhase::Spinning);
     let _ = ui.tx.send(AsyncMsg::ContainerLoaded {
@@ -17655,6 +17666,7 @@ fn playlist_detail_ux_play_centering_refresh_anim_and_more_menu() {
     ui.last_manual_detail_refresh = None;
     ui.execute_action(UiAction::RefreshCurrentDetail);
     ui.abort_pending_detail_fetch();
+    ui.detail_req_seq += 1;
     let _ = ui.tx.send(AsyncMsg::ContainerLoaded {
         seq: ui.detail_req_seq,
         backend: PlaybackBackend::NetEase,
@@ -19388,8 +19400,11 @@ fn detail_sort_and_cascading_floating_submenus_offscreen_proof() {
             descending: false,
         },
     );
-    assert_eq!(t_title[0].name, "Track 2");
-    assert_eq!(t_title[1].name, "Track 10");
+    // Chinese titles are filed under their pinyin initial: Q, Q, T, T, Y.
+    assert_eq!(
+        t_title.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        ["千里之外", "晴天", "Track 2", "Track 10", "夜曲"]
+    );
 
     let mut t_artist = tracks.clone();
     sort_detail_tracks_in_place(

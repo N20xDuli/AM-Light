@@ -5110,6 +5110,9 @@ mod aurora_opt_tests {
             let seq_before_switch = renderer.lyrics_aurora_bake_seq();
             let blits_before = renderer.aurora_opt.stat_cache_blits;
             let renders_before = renderer.aurora_opt.stat_cache_renders_d2d;
+            // Ahead of now, so a slow computer does not reach the next bake in between.
+            renderer.mesh_last_bake_at =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
             renderer.set_visual_render_tier(next_tier);
             assert!(!renderer.will_lyrics_aurora_rebake(Some(ART_URL), true));
             let cached_mean = draw_art_frame(&mut renderer, 0.8);
@@ -5124,6 +5127,7 @@ mod aurora_opt_tests {
             renderer.set_visual_render_tier(tier);
 
             // After >= 33 ms elapses, aurora always rebakes smoothly (no pause freeze).
+            renderer.mesh_last_bake_at = Some(std::time::Instant::now());
             std::thread::sleep(std::time::Duration::from_millis(40));
             assert!(renderer.will_lyrics_aurora_rebake(Some(ART_URL), true));
             let _ = draw_art_frame(&mut renderer, 1.6);
