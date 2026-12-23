@@ -2371,12 +2371,7 @@ fn test_r1_home_motion_expanded_slots_prefetch_warm_lru_crossfade_and_sizing() {
     let uncached_url = format!("https://example.invalid/r1_uncached_fast_{}.m3u8", std::process::id());
     let slot_k = MotionArtManager::slot_key_for_url(&cached_url);
     let hash_hex = slot_k.strip_prefix("u_").expect("u_ prefix");
-    let cache_dir = std::path::PathBuf::from(
-        std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"),
-    )
-    .join("AM-Light")
-    .join("cache")
-    .join("motion_art");
+    let cache_dir = am_light_lib::paths::motion_art_cache_dir().expect("motion art cache");
     let _ = std::fs::create_dir_all(&cache_dir);
     let fake_mp4 = cache_dir.join(format!("{hash_hex}.mp4"));
     std::fs::write(&fake_mp4, vec![0xAAu8; 16_384]).expect("write temp cached mp4");

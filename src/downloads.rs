@@ -448,7 +448,16 @@ pub fn list_downloads(library_hint: Option<&str>) -> Result<DownloadsOverview, S
     })
 }
 
+/// Moves a downloaded item to the Recycle Bin. Nothing is ever deleted for good.
 pub fn delete_download_item(target_path: &str, library_hint: Option<&str>) -> Result<(), String> {
+    delete_download_item_with(target_path, library_hint, crate::recycle_bin::recycle)
+}
+
+fn delete_download_item_with(
+    target_path: &str,
+    library_hint: Option<&str>,
+    recycle: impl Fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     let media_dir = resolve_media_music_dir(library_hint);
     if !media_dir.exists() {
         return Err("离线媒体目录不存在".to_string());
@@ -472,16 +481,13 @@ pub fn delete_download_item(target_path: &str, library_hint: Option<&str>) -> Re
         if ext != "movpkg" {
             return Err("安全限制：仅允许移除 .movpkg 离线音频包目录".to_string());
         }
-        fs::remove_dir_all(&canon_target)
-            .map_err(|e| format!("删除离线包失败（可能正在被播放占用）: {e}"))?;
-    } else if matches!(
+    } else if !matches!(
         ext.as_str(),
         "m4a" | "m4p" | "flac" | "mp3" | "wav" | "alac"
     ) {
-        fs::remove_file(&canon_target).map_err(|e| format!("删除音频文件失败: {e}"))?;
-    } else {
         return Err("安全限制：不支持删除该类型文件".to_string());
     }
+    recycle(&canon_target)?;
 
     // Clean up empty Album / Artist parent folders if left empty
     let mut parent_opt = canon_target.parent().map(Path::to_path_buf);
@@ -552,6 +558,33 @@ pub fn open_media_folder(library_hint: Option<&str>) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_download_item_recycles_and_keeps_the_item_when_that_fails() {
+        let root = std::env::temp_dir().join(format!("am-light-del-{}", std::process::id()));
+        let music = root.join("Media").join("Music");
+        let album = music.join("Artist").join("Album");
+        fs::create_dir_all(&album).unwrap();
+        let song = album.join("song.m4p");
+        fs::write(&song, b"x").unwrap();
+        let outside = root.join("outside.m4p");
+        fs::write(&outside, b"x").unwrap();
+        let hint = root.join("Media").to_string_lossy().to_string();
+        let del = |p: &Path, recycle: &dyn Fn(&Path) -> Result<(), String>| {
+            delete_download_item_with(&p.to_string_lossy(), Some(&hint), recycle)
+        };
+
+        let refuse = |_: &Path| Err("no bin".to_string());
+        assert_eq!(del(&song, &refuse), Err("no bin".to_string()));
+        assert!(song.exists(), "a failed recycle must leave the file alone");
+        let never = |_: &Path| -> Result<(), String> { panic!("outside the media folder") };
+        assert!(del(&outside, &never).is_err());
+
+        let bin = |p: &Path| fs::rename(p, root.join("binned")).map_err(|e| e.to_string());
+        assert_eq!(del(&song, &bin), Ok(()));
+        assert!(!song.exists() && !album.exists() && music.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn resolve_media_music_dir_never_double_appends_media() {

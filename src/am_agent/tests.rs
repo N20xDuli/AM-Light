@@ -851,10 +851,24 @@ fn should_alias_cached_track_meta_enforces_edition_parity_and_numeric_strictness
     ));
 }
 
+/// Live tests use the real login and library. Only the person who starts them can allow that: a
+/// variable set here would take the sandbox away from every test running at the same time.
+#[cfg(target_os = "windows")]
+fn live_data_allowed() -> bool {
+    let allowed = std::env::var_os("AM_LIGHT_LIVE_DATA").is_some();
+    if !allowed {
+        eprintln!("skipped: set AM_LIGHT_LIVE_DATA=1 to run this live test");
+    }
+    allowed
+}
+
 #[cfg(target_os = "windows")]
 #[test]
-#[ignore = "Live AMPLibraryAgent IPC verification; run with --ignored --nocapture"]
+#[ignore = "Live AMPLibraryAgent IPC verification; set AM_LIGHT_LIVE_DATA=1 and run this test alone with --ignored --nocapture"]
 fn live_amp_library_agent_compat_ipc_verification() {
+    if !live_data_allowed() {
+        return;
+    }
     let _ = init_process_com_security();
     let report = inspect_and_log_command_table(true)
         .expect("inspect_and_log_command_table(true) should connect and probe live agent");
@@ -1339,8 +1353,11 @@ fn descriptor_identity_and_localized_cloud_title_no_false_mismatch() {
 
 #[cfg(target_os = "windows")]
 #[test]
-#[ignore = "Live read-only AMPLibraryAgent eFindLibraryItems IPC verification; run with --ignored --nocapture"]
+#[ignore = "Live read-only AMPLibraryAgent eFindLibraryItems IPC verification; set AM_LIGHT_LIVE_DATA=1 and run this test alone with --ignored --nocapture"]
 fn live_resolve_uploaded_cloud_library_item_id() {
+    if !live_data_allowed() {
+        return;
+    }
     let _ = init_process_com_security();
     let targets: [(&str, Option<&str>); 3] = [
         ("i.JL1aExKS86bMzEe", Some("song")),
@@ -1827,8 +1844,11 @@ fn deferred_pending_queue_later_waits_for_settled_primary_and_cancels_stale_epoc
 
 #[cfg(target_os = "windows")]
 #[test]
-#[ignore = "Live SILENT AMPLibraryAgent libraryParams playback verification; run with --ignored --nocapture"]
+#[ignore = "Live SILENT AMPLibraryAgent libraryParams playback verification; set AM_LIGHT_LIVE_DATA=1 and run this test alone with --ignored --nocapture"]
 fn live_play_uploaded_cloud_library_track_verify() {
+    if !live_data_allowed() {
+        return;
+    }
     let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ = init_process_com_security();
 
@@ -1946,8 +1966,11 @@ fn live_play_uploaded_cloud_library_track_verify() {
 
 #[cfg(target_os = "windows")]
 #[test]
-#[ignore = "Live SILENT bidirectional mixed-playlist switching E2E verification; run with --ignored --nocapture"]
+#[ignore = "Live SILENT bidirectional mixed-playlist switching E2E verification; set AM_LIGHT_LIVE_DATA=1 and run this test alone with --ignored --nocapture"]
 fn live_mixed_playlist_bidirectional_switch_verify() {
+    if !live_data_allowed() {
+        return;
+    }
     let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ = init_process_com_security();
     clear_playback_mismatches();

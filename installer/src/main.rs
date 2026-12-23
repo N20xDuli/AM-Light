@@ -106,6 +106,7 @@ const MB_ICONINFORMATION: u32 = 0x0000_0040;
 const MB_ICONERROR: u32 = 0x0000_0010;
 const MB_YESNO: u32 = 0x0000_0004;
 const MB_ICONQUESTION: u32 = 0x0000_0020;
+const MB_DEFBUTTON2: u32 = 0x0000_0100;
 const IDYES: i32 = 6;
 
 const IDC_DIR_EDIT: usize = 1001;
@@ -1751,25 +1752,89 @@ fn perform_uninstall(dir: &Path, clean_shortcuts: bool) -> Result<(), String> {
         }
     }
 
-    let uninst = dir.join("Uninstall-AM-Light.exe");
-    let self_exe = std::env::current_exe().ok();
-    if uninst.exists() && self_exe.as_ref().is_none_or(|s| s == &uninst) {
-        let cmd = format!(
-            "ping 127.0.0.1 -n 2 >nul & del /f /q \"{}\" & rmdir \"{}\" >nul 2>nul",
-            uninst.display(),
-            dir.display()
-        );
-        let _ = std::process::Command::new("cmd.exe")
-            .args(["/c", &cmd])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    } else if uninst.exists() {
-        let _ = fs::remove_file(&uninst);
-        let _ = fs::remove_dir(dir);
+    Ok(())
+}
+
+/// The command that removes the uninstaller once its process has ended: `del` fails while the
+/// file is running, so it is tried once a second. The paths travel in environment variables, so
+/// no character in them can change the command, and `rmdir` only removes an empty folder.
+fn self_removal_command(uninstaller: &Path, dir: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("cmd.exe");
+    cmd.env("AMLIGHT_UNINSTALLER", uninstaller)
+        .env("AMLIGHT_INSTALL_DIR", dir)
+        .current_dir(std::env::temp_dir())
+        .raw_arg(
+            "/d /v:off /c (for /l %i in (1,1,60) do @if exist \"%AMLIGHT_UNINSTALLER%\" \
+             (del /f /q \"%AMLIGHT_UNINSTALLER%\" & ping 127.0.0.1 -n 2 >nul)) \
+             & rmdir \"%AMLIGHT_INSTALL_DIR%\"",
+        )
+        .creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+/// Must be the last step before this process exits, after every dialog has been closed.
+fn remove_uninstaller_and_empty_dir(dir: &Path) {
+    let uninstaller = dir.join("Uninstall-AM-Light.exe");
+    if uninstaller.is_file() && fs::remove_file(&uninstaller).is_err() {
+        let _ = self_removal_command(&uninstaller, dir).spawn();
     } else {
         let _ = fs::remove_dir(dir);
     }
-    Ok(())
+}
+
+/// Folders with settings, logins, library data and caches. Downloaded songs live elsewhere.
+fn user_data_dirs() -> Vec<PathBuf> {
+    [appdata_amlight_dir(), local_appdata_amlight_dir()]
+        .into_iter()
+        .flatten()
+        .flat_map(|d| [d.with_file_name("AM-Light"), d])
+        .collect()
+}
+
+/// Songs added to Apple Music wait here until they are in the library.
+fn has_songs_waiting_to_sync() -> bool {
+    fn holds_file(dir: &Path) -> bool {
+        fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|e| match e.file_type() {
+                Ok(t) if t.is_dir() => holds_file(&e.path()),
+                Ok(t) => t.is_file(),
+                Err(_) => false,
+            })
+        })
+    }
+    appdata_amlight_dir().is_some_and(|d| holds_file(&d.join("am_staging")))
+}
+
+fn delete_data_question(songs_waiting: bool) -> String {
+    let songs = if songs_waiting { "、等待同步到 Apple Music 的歌曲" } else { "" };
+    format!(
+        "是否同时删除设置、登录信息、本地歌单、导入的歌词{songs}与缓存？\n\n\
+         删除后无法恢复。选择「否」将保留这些数据，已下载的歌曲不受影响。"
+    )
+}
+
+/// Deletes the data folders. A folder that holds the user's own download folder is kept.
+/// Returns whether everything is gone.
+fn remove_user_data(dirs: &[PathBuf], download_dirs: &[PathBuf]) -> bool {
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let mut all_gone = true;
+    for dir in dirs.iter().filter(|d| d.is_dir()) {
+        let holds_downloads = download_dirs.iter().any(|d| lower(d).starts_with(lower(dir)));
+        if holds_downloads || fs::remove_dir_all(dir).is_err() {
+            all_gone = false;
+        }
+    }
+    all_gone
+}
+
+fn configured_download_dirs() -> Vec<PathBuf> {
+    settings_json_paths()
+        .iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .filter_map(|txt| json_read_top_level_string(&txt, "download_dir"))
+        .filter(|d| !d.trim().is_empty())
+        .map(|d| PathBuf::from(d.trim()))
+        .collect()
 }
 
 fn read_control_text(hwnd: *mut c_void) -> String {
@@ -2303,6 +2368,14 @@ fn main() {
             .or(dir_override)
             .unwrap_or_else(default_install_dir);
         if perform_silent_update(&target_dir, parent_pid, launch_after_flag, elevated).is_err() {
+            // For example a declined UAC prompt: open the version that is still installed.
+            // An elevated process must not, since the app would inherit administrator rights.
+            if launch_after_flag && !elevated {
+                let _ = std::process::Command::new(target_dir.join("AM-Light.exe"))
+                    .arg("--no-auto-update")
+                    .current_dir(&target_dir)
+                    .spawn();
+            }
             std::process::exit(1);
         }
         return;
@@ -2329,11 +2402,29 @@ fn main() {
                 return;
             }
         }
-        match perform_uninstall(&target_dir, !no_shortcuts) {
+        let delete_data = !silent
+            && user_data_dirs().iter().any(|d| d.is_dir())
+            && unsafe {
+                MessageBoxW(
+                    null_mut(),
+                    to_w(&delete_data_question(has_songs_waiting_to_sync())).as_ptr(),
+                    to_w("卸载 AM Light").as_ptr(),
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                )
+            } == IDYES;
+        let result = perform_uninstall(&target_dir, !no_shortcuts);
+        let data_left =
+            delete_data && !remove_user_data(&user_data_dirs(), &configured_download_dirs());
+        match result {
             Ok(()) if !silent => unsafe {
                 MessageBoxW(
                     null_mut(),
-                    to_w("AM Light 已卸载完成。").as_ptr(),
+                    to_w(if data_left {
+                        "AM Light 已卸载完成，部分数据未能删除。"
+                    } else {
+                        "AM Light 已卸载完成。"
+                    })
+                    .as_ptr(),
                     to_w("卸载完成").as_ptr(),
                     MB_OK | MB_ICONINFORMATION,
                 );
@@ -2348,6 +2439,7 @@ fn main() {
             },
             _ => {}
         }
+        remove_uninstaller_and_empty_dir(&target_dir);
         return;
     }
 
@@ -2380,6 +2472,12 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uninstall_question_names_waiting_songs_only_when_there_are_some() {
+        assert!(!delete_data_question(false).contains("Apple Music"));
+        assert!(delete_data_question(true).contains("等待同步到 Apple Music 的歌曲"));
+    }
 
     #[test]
     fn elevated_silent_update_args_preserve_flags_and_quote_program_files() {
@@ -2785,5 +2883,62 @@ mod tests {
             Err("spawn failed".to_string())
         });
         assert_eq!(res_fail, Err("spawn failed".to_string()));
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("amlight_{tag}_{}_{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn self_removal_waits_for_a_running_uninstaller_and_keeps_other_files() {
+        let root = scratch_dir("uninstall");
+        // A stand-in that keeps its own file locked for a few seconds, like an open dialog.
+        let ping = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32\\ping.exe");
+        let start = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            let exe = dir.join("Uninstall-AM-Light.exe");
+            fs::copy(&ping, &exe).unwrap();
+            let child = std::process::Command::new(&exe)
+                .args(["127.0.0.1", "-n", "4"])
+                .stdout(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap();
+            (exe, child)
+        };
+        let empty = root.join("AM Light & %TEMP% (1)");
+        let shared = root.join("shared ^ folder");
+        let (empty_exe, mut a) = start(&empty);
+        let (shared_exe, mut b) = start(&shared);
+        fs::write(shared.join("mine.txt"), b"keep").unwrap();
+        assert!(fs::remove_file(&empty_exe).is_err(), "the running file must be locked");
+
+        let mut first = self_removal_command(&empty_exe, &empty).spawn().unwrap();
+        let mut second = self_removal_command(&shared_exe, &shared).spawn().unwrap();
+        let _ = (a.wait(), b.wait(), first.wait(), second.wait());
+        assert!(!empty.exists());
+        assert!(!shared_exe.exists());
+        assert!(shared.join("mine.txt").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn user_data_removal_spares_the_download_folder() {
+        let root = scratch_dir("userdata");
+        let (data, with_songs) = (root.join("AMLight"), root.join("AM-Light"));
+        fs::create_dir_all(data.join("web_am_profile")).unwrap();
+        fs::write(data.join("settings_v2.json"), b"{}").unwrap();
+        let songs = with_songs.join("My Songs");
+        fs::create_dir_all(&songs).unwrap();
+        let dirs = [data.clone(), with_songs.clone(), root.join("missing")];
+        let download = PathBuf::from(songs.to_string_lossy().to_uppercase());
+        assert!(!remove_user_data(&dirs, &[download]));
+        assert!(!data.exists() && songs.is_dir());
+        assert!(remove_user_data(&dirs, &[]));
+        assert!(!with_songs.exists() && root.is_dir());
+        let _ = fs::remove_dir_all(&root);
     }
 }

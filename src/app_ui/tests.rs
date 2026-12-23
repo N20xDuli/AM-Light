@@ -22641,9 +22641,7 @@ fn icons_kugou_netease_embedded_png_proof() {
     let prev_light = Theme::is_light();
     let prev_lang = i18n::active_language();
     i18n::set_active_language(AppLanguage::ZhCn);
-    let proof_dir = std::path::PathBuf::from(
-        "C:/Users/h2358/AppData/Local/Temp/am-light-verify-proof/round-icons-discover-aa",
-    );
+    let proof_dir = std::env::temp_dir().join("am-light-verify-proof/round-icons-discover-aa");
     let _ = std::fs::create_dir_all(&proof_dir);
 
     let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightIconsProof"));
@@ -22701,9 +22699,7 @@ fn compact_tab_bar_drag_stays_in_roi_and_no_flicker_proof() {
     let prev_light = Theme::is_light();
     let prev_lang = i18n::active_language();
     i18n::set_active_language(AppLanguage::ZhCn);
-    let proof_dir = std::path::PathBuf::from(
-        "C:/Users/h2358/AppData/Local/Temp/am-light-verify-proof/round-icons-discover-aa",
-    );
+    let proof_dir = std::env::temp_dir().join("am-light-verify-proof/round-icons-discover-aa");
     let _ = std::fs::create_dir_all(&proof_dir);
 
     let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightCompactDragProof"));
@@ -22841,9 +22837,7 @@ fn sidebar_footer_user_profile_toggle_proof() {
     let prev_light = Theme::is_light();
     let prev_lang = i18n::active_language();
     i18n::set_active_language(AppLanguage::ZhCn);
-    let proof_dir = std::path::PathBuf::from(
-        "C:/Users/h2358/AppData/Local/Temp/am-light-verify-proof/round-icons-discover-aa",
-    );
+    let proof_dir = std::env::temp_dir().join("am-light-verify-proof/round-icons-discover-aa");
     let _ = std::fs::create_dir_all(&proof_dir);
 
     let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightProfileToggleProof"));
@@ -22922,9 +22916,7 @@ fn lyrics_aa_toggle_and_tiers_ssaa_proof() {
     let prev_light = Theme::is_light();
     let prev_lang = i18n::active_language();
     i18n::set_active_language(AppLanguage::ZhCn);
-    let proof_dir = std::path::PathBuf::from(
-        "C:/Users/h2358/AppData/Local/Temp/am-light-verify-proof/round-icons-discover-aa",
-    );
+    let proof_dir = std::env::temp_dir().join("am-light-verify-proof/round-icons-discover-aa");
     let _ = std::fs::create_dir_all(&proof_dir);
 
     let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightLyricsAAProof"));
@@ -23007,9 +22999,7 @@ fn am_discover_redesign_filters_and_highres_proof() {
     let prev_light = Theme::is_light();
     let prev_lang = i18n::active_language();
     i18n::set_active_language(AppLanguage::ZhCn);
-    let proof_dir = std::path::PathBuf::from(
-        "C:/Users/h2358/AppData/Local/Temp/am-light-verify-proof/round-icons-discover-aa",
-    );
+    let proof_dir = std::env::temp_dir().join("am-light-verify-proof/round-icons-discover-aa");
     let _ = std::fs::create_dir_all(&proof_dir);
 
     let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightDiscoverProof"));

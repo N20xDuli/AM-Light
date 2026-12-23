@@ -69,6 +69,25 @@ pub struct PlaylistExportMetadata {
     pub track_count: usize,
 }
 
+/// Whether the address of a cover holds the login of a server.
+pub fn is_account_cover(url: &str) -> bool {
+    url.contains("/rest/getCoverArt")
+        || url
+            .split_once("://")
+            .is_some_and(|(_, rest)| rest.split(['/', '?']).next().unwrap_or("").contains('@'))
+}
+
+/// A copy that may be written to disk: covers of network libraries are fetched with the account's
+/// token in the address.
+pub fn without_account_cover(tr: &AgentTrackInput) -> AgentTrackInput {
+    let mut out = tr.clone();
+    let from_nas = tr.id.starts_with("subsonic:") || tr.id.starts_with("webdav:");
+    if from_nas || tr.artwork_url.as_deref().is_some_and(is_account_cover) {
+        out.artwork_url = None;
+    }
+    out
+}
+
 /// Individual track record inside [`PlaylistExportDocument::tracks`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlaylistExportTrack {
@@ -94,7 +113,7 @@ pub struct PlaylistExportTrack {
 }
 
 /// Borrowed input descriptor for constructing a [`PlaylistExportDocument`] cleanly from UI state.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct PlaylistExportInput<'a> {
     pub source_backend: &'a str,
     pub id: &'a str,
@@ -178,6 +197,8 @@ pub fn format_unix_secs_iso8601_utc(unix_secs: u64) -> String {
 impl PlaylistExportTrack {
     /// Converts an [`AgentTrackInput`] into a [`PlaylistExportTrack`] at 1-based position `index`.
     pub fn from_agent_track(index: usize, track: &AgentTrackInput) -> Self {
+        // The file is meant to be passed on, so it must not hold the login of a server.
+        let track = &without_account_cover(track);
         Self {
             index,
             id: track.id.clone(),
@@ -237,7 +258,9 @@ impl PlaylistExportDocument {
                 subtitle: input.subtitle.trim().to_string(),
                 description: input.description.trim().to_string(),
                 creator_name: normalize_optional_field(input.creator_name),
-                artwork_url: normalize_optional_field(input.artwork_url),
+                artwork_url: normalize_optional_field(
+                    input.artwork_url.filter(|u| !is_account_cover(u)),
+                ),
                 track_count,
             },
             tracks,
@@ -608,6 +631,28 @@ pub mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp test dir");
         dir
+    }
+
+    #[test]
+    fn exported_covers_hold_no_server_login() {
+        let with_cover = |url: &str| AgentTrackInput {
+            id: "1".to_string(),
+            artwork_url: Some(url.to_string()),
+            ..Default::default()
+        };
+        let secret = "https://nas.example/rest/getCoverArt.view?u=me&t=SECRET";
+        assert_eq!(PlaylistExportTrack::from_agent_track(1, &with_cover(secret)).artwork_url, None);
+        let public = "https://example.com/a.jpg";
+        let kept = PlaylistExportTrack::from_agent_track(1, &with_cover(public)).artwork_url;
+        assert_eq!(kept.as_deref(), Some(public));
+        let doc = PlaylistExportDocument::from_input_at(
+            PlaylistExportInput {
+                artwork_url: Some(secret),
+                ..PlaylistExportInput::default()
+            },
+            0,
+        );
+        assert_eq!(doc.playlist.artwork_url, None);
     }
 
     #[test]

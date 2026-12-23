@@ -32,6 +32,8 @@ pub mod custom_sources;
 #[cfg(feature = "full-app")]
 pub mod downloads;
 #[cfg(feature = "full-app")]
+mod recycle_bin;
+#[cfg(feature = "full-app")]
 pub mod drm_fix;
 #[cfg(feature = "full-app")]
 pub mod http_client;
@@ -3575,6 +3577,9 @@ mod win_app {
         crate::logger::init();
         if !am_agent::ensure_single_ui_instance_or_focus() {
             crate::logger::info("boot", "Another AM-Light instance is active; focused existing window");
+            return;
+        }
+        if crate::updater::try_launch_pending_silent_update_on_startup(env!("CARGO_PKG_VERSION")) {
             return;
         }
         if !crate::paths::is_test_sandbox() {
