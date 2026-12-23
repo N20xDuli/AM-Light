@@ -162,6 +162,8 @@ mod tests {
         ui.settings.ui_surface_style = style;
         // The live spectrum would follow whatever this computer is playing.
         ui.settings.live_eq_icon_spectrum = false;
+        // Otherwise the glass fades out while the computer is busy.
+        ui.settings.perf_policy.mode = crate::perf_policy::PerfPolicyMode::MaxVisuals;
         ui.is_window_focused = true;
         let songs: Vec<AgentTrackInput> = (0..60)
             .map(|i| AgentTrackInput {
@@ -190,10 +192,11 @@ mod tests {
         ui
     }
 
-    /// One frame at 1:00.5, so the bars come to rest and frames can be compared.
+    /// One frame at exactly 1:00.5, so the bars come to rest and frames can be compared.
     fn frame(ui: &mut AppUi, r: &mut D2DRenderer, hint: Option<bool>) {
         ui.playhead_anchor_sec = 60.5;
-        ui.playhead_anchor_inst = Instant::now();
+        // Ahead of now, so the position does not depend on how long the frame takes.
+        ui.playhead_anchor_inst = Instant::now() + std::time::Duration::from_secs(600);
         ui.live.hint = hint;
         ui.step_and_render_ex(r, 0.05, true);
     }
@@ -237,7 +240,7 @@ mod tests {
                 assert!(r.live_ready(), "{what}: parts were not collected");
                 let kept = pixels(&r);
                 let d = largest_difference(&plain, &kept);
-                assert!(d <= 6, "{what}: parts drawn last look different ({d})");
+                assert!(d <= 1, "{what}: parts drawn last look different ({d})");
 
                 // Every buffer of the chain gets other bars, then the first ones again.
                 let (levels, at) = (ui.eq_bars_smooth, ui.smtc.position_sec);
