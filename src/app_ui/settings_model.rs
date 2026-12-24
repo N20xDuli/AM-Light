@@ -1023,6 +1023,9 @@ pub struct AppSettings {
     #[serde(default = "default_local_music_sort_mode")]
     pub local_music_sort_mode: LocalMusicSortMode,
     pub hidden_sidebar_keys: Vec<String>,
+    /// Sidebar sections the user has folded.
+    #[serde(default)]
+    pub sidebar_closed_sections: Vec<String>,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default)]
@@ -1424,6 +1427,7 @@ impl Default for AppSettings {
             bili_video_aspect_mode: BiliVideoAspectMode::Default,
             bili_portrait_scroll_volume: false,
             hidden_sidebar_keys: Vec::new(),
+            sidebar_closed_sections: Vec::new(),
             auto_check_updates: true,
             playback_proxy_enabled: false,
             playback_proxy_url: String::new(),

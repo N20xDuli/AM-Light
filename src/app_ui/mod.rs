@@ -246,6 +246,7 @@ mod settings_widgets;
 mod settings_window;
 pub(crate) use settings_window::{SettingsSurface, SettingsWindowCmd, SETTINGS_TITLEBAR_H};
 mod sidebar;
+mod sidebar_nav;
 mod text_edit;
 use text_edit::{FieldTextStyle, TextFieldId};
 mod types;
@@ -303,6 +304,7 @@ pub struct AppUi {
     pub sidebar_scroll_target_y: f32,
     pub sidebar_scroll_vel_y: f32,
     pub sidebar_max_scroll_y: f32,
+    sidebar_scrollbar: PageScrollbarState,
     last_wheel_inst: Option<Instant>,
     wheel_streak: f32,
     pub sidebar_nav_rect: RectF,
@@ -318,12 +320,16 @@ pub struct AppUi {
     pub sidebar_sel_y_spring: lyrics::Spring1D,
     pub sidebar_sel_alpha_spring: lyrics::Spring1D,
     sidebar_sel_initialized: bool,
+    /// Hash of the row the selection pill rests on or travels to.
+    sidebar_sel_key: u64,
     last_hovered_interactive: bool,
     last_comments_hover_hit: Option<usize>,
 
     // Minimal Mode (compact sidebar-width square window: sidebar + drill-down list + bottom Now Playing bar)
     pub minimal_mode: bool,
     pub minimal_nav_stack: Vec<MinimalNavPage>,
+    /// Scroll offset each page below the top of `minimal_nav_stack` was left at.
+    minimal_scroll_stack: Vec<f32>,
     pub minimal_sec_discover_open: bool,
     pub minimal_sec_library_open: bool,
     pub minimal_sec_playlists_open: bool,
@@ -697,6 +703,8 @@ pub struct AppUi {
     has_settling_hover: bool,
     drawing_sidebar: bool,
     pub narrow_sidebar_overlay_open: bool,
+    /// The overlay sidebar was opened by the user, not left over from narrowing the window.
+    sidebar_drawer_used: bool,
     pub compact_tab_x: crate::popover_morph::LrAnimated,
     pub compact_tab_w: crate::popover_morph::LrAnimated,
     pub compact_tab_init: bool,

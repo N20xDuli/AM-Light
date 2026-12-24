@@ -295,6 +295,9 @@ impl AppUi {
             }
             return;
         }
+        if self.narrow_sidebar_overlay_open {
+            return;
+        }
         if self.route == PageRoute::LocalMusic
             && self.local_master_rect.w > 0.0
             && self
@@ -1323,7 +1326,7 @@ impl AppUi {
         let in_search = !self.bili_video_stage.open && self.search_box_rect.contains(x, y);
         let in_search_clear = in_search
             && !self.search_query.is_empty()
-            && x >= self.search_box_rect.right() - 28.0;
+            && x >= self.search_box_rect.right() - sidebar::SEARCH_CLEAR_W;
         self.search_focused = in_search;
         self.token_box_focused =
             self.route == PageRoute::Settings && self.token_box_rect.contains(x, y);
@@ -2685,6 +2688,14 @@ impl AppUi {
         }
         if self.network_proxy_editor.is_some() {
             self.network_proxy_editor = None;
+            return true;
+        }
+        if self.narrow_sidebar_overlay_open && !self.show_lyrics_overlay {
+            self.execute_action(UiAction::CloseNarrowSidebarOverlay);
+            return true;
+        }
+        if self.sidebar_edit_mode && !self.show_lyrics_overlay && !self.minimal_mode {
+            self.execute_action(UiAction::ToggleSidebarEdit);
             return true;
         }
         if self.search_focused {

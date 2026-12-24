@@ -102,6 +102,11 @@ pub(crate) fn resolve_minimal_pill_subtitle(
 pub(in crate::app_ui) const SIDEBAR_FOOTER_MARGIN: f32 = 8.0;
 /// Height of the sidebar bottom-left account/settings button.
 pub(in crate::app_ui) const SIDEBAR_FOOTER_H: f32 = 44.0;
+/// Gap between the window edge and the overlay sidebar of narrow windows.
+const SIDEBAR_DRAWER_INSET: f32 = 8.0;
+const SIDEBAR_DRAWER_RADIUS: f32 = 16.0;
+/// Width of the button that empties the search box, at its right end.
+pub(in crate::app_ui) const SEARCH_CLEAR_W: f32 = 34.0;
 
 /// Controls how [`AppUi::draw_ipad_sidebar`] paints its background surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,11 +203,39 @@ impl AppUi {
         concentric_top_bar_metrics(self.effective_window_corner_radius(), Theme::TOP_BAR_H)
     }
 
+    /// Header metrics of the sidebar: level with the top bar when docked, measured from the
+    /// panel's own corner when it floats.
+    #[inline]
+    pub(in crate::app_ui) fn sidebar_header_metrics(
+        &self,
+        sb: RectF,
+        is_floating: bool,
+    ) -> (f32, f32, f32) {
+        if is_floating {
+            let (inset, top, h) =
+                concentric_top_bar_metrics(SIDEBAR_DRAWER_RADIUS, Theme::TOP_BAR_H);
+            (inset, sb.y + top, h)
+        } else {
+            self.concentric_top_bar_metrics()
+        }
+    }
+
+    /// The overlay sidebar of narrow windows: a floating panel inset from the window edges.
+    pub(in crate::app_ui) fn sidebar_drawer_rect(win: RectF, open_t: f32) -> RectF {
+        let gone = Theme::SIDEBAR_WIDTH + SIDEBAR_DRAWER_INSET * 2.0;
+        RectF::new(
+            win.x + SIDEBAR_DRAWER_INSET - (1.0 - open_t) * gone,
+            win.y + SIDEBAR_DRAWER_INSET,
+            Theme::SIDEBAR_WIDTH,
+            win.h - SIDEBAR_DRAWER_INSET * 2.0,
+        )
+    }
+
     /// Asymmetric corner radii `[tl, tr, br, bl]` for the sidebar bottom-left button.
     #[inline]
     pub fn sidebar_footer_corner_radii(&self, is_floating_drawer: bool) -> [f32; 4] {
         let outer_r = if is_floating_drawer {
-            16.0
+            SIDEBAR_DRAWER_RADIUS
         } else {
             self.effective_window_corner_radius()
         };
@@ -567,16 +600,17 @@ impl AppUi {
         let is_light = Theme::is_light();
         let live_backdrop = self.surface_style().uses_live_backdrop();
         let skip_backdrop = matches!(backdrop_mode, SidebarBackdropMode::SkipBackdrop);
-        if live_backdrop && allow_live_glass && is_floating {
-            // Narrow-window floating sidebar drawer uses LiquidGlass or rebuilt FrostedGlass!
+        if is_floating {
+            // Narrow-window floating sidebar drawer: one panel in whichever surface style is set.
             let sb_t = self.sidebar_open_spring.value.clamp(0.0, 1.0);
             let sb_alpha = smoothstep(0.0, 0.25, sb_t);
             let sb_blur_boost = (1.0 - sb_t).powf(1.5) * 6.0;
             r.draw_liquid_glass_ex(
                 sb,
-                16.0,
+                SIDEBAR_DRAWER_RADIUS,
                 24.0,
-                Theme::glass_regular_fill(),
+                // Rows of text lie on it, so it lets less of the page through than a button does.
+                self.sidebar_frosted_base_tint().with_alpha(0.80),
                 Theme::glass_rim_light(),
                 sb_alpha,
                 sb_alpha,
@@ -685,7 +719,7 @@ impl AppUi {
             return;
         }
         let x0 = sb.x;
-        let (tb_inset, top_y, btn_h) = self.concentric_top_bar_metrics();
+        let (tb_inset, top_y, btn_h) = self.sidebar_header_metrics(sb, is_floating);
         let pad_x = tb_inset;
         let btn_r = btn_h * 0.5;
         let edit_t = self.sidebar_edit_spring.value.clamp(0.0, 1.0);
@@ -847,29 +881,46 @@ impl AppUi {
 
         // Scrollable Sidebar Navigation Items (reserve 58px at bottom for user/settings bar)
         let footer_reserve = if layout.sidebar.hide_footer { 12.0 } else { 58.0 };
-        let nav_clip = RectF::new(x0, y, sb.w - 1.0, (sb.h - y - footer_reserve).max(80.0));
+        let nav_clip = RectF::new(x0, y, sb.w - 1.0, (sb.bottom() - y - footer_reserve).max(80.0));
         self.sidebar_nav_rect = nav_clip;
+        let sel_row = self.sidebar_selected_row(&layout, edit_t);
+        self.track_sidebar_selection(sel_row, nav_clip.h);
         r.push_clip(nav_clip);
+        let pushed_fade = self.push_sidebar_edge_fade(r, nav_clip);
 
         let nav_origin_y = y;
         y -= self.sidebar_scroll_y;
 
         // Smoothly gliding active-route selection pill (drawn behind sidebar rows!)
-        let sel_pill_alpha = self.sidebar_sel_alpha_spring.value.clamp(0.0, 1.0) * (1.0 - edit_t);
+        let sel_pill_alpha = self.sidebar_sel_alpha_spring.value.clamp(0.0, 1.0)
+            * (1.0 - edit_t)
+            * sel_row.map_or(1.0, |row| row.alpha);
         if self.sidebar_sel_initialized && sel_pill_alpha > 0.008 {
             let sel_y = nav_origin_y + self.sidebar_sel_y_spring.value - self.sidebar_scroll_y;
             let sel_pill = RectF::new(x0 + 10.0, sel_y, sb.w - 20.0, 36.0);
+            // At rest it is cut together with its row by the section that opens or closes.
+            let sel_clip = sel_row
+                .and_then(|row| row.section)
+                .filter(|_| self.sidebar_sel_y_spring.is_settled())
+                .map(|(top, bottom)| {
+                    RectF::new(x0, y + top, sb.w - 1.0, (bottom - top).max(0.0))
+                });
             if sel_pill.bottom() >= nav_clip.y && sel_pill.y <= nav_clip.bottom() {
                 let sb_sel = Theme::sidebar_selected();
+                if let Some(clip) = sel_clip {
+                    r.push_clip(clip);
+                }
                 r.fill_rounded_rect(
                     sel_pill,
                     9.0,
                     sb_sel.with_alpha(sb_sel.a * sel_pill_alpha),
                 );
+                if sel_clip.is_some() {
+                    r.pop_clip();
+                }
             }
         }
 
-        let mut found_sel_rel_y: Option<f32> = None;
         let is_bili = self.settings.playback_backend == PlaybackBackend::Bilibili;
         let mut drew_any_section = false;
 
@@ -900,12 +951,6 @@ impl AppUi {
                                     self.settings.hidden_sidebar_keys.iter().any(|k| k == key);
                                 if hidden && edit_t <= 0.005 {
                                     continue;
-                                }
-                                if !hidden
-                                    && !self.sidebar_edit_mode
-                                    && self.route == *target_route
-                                {
-                                    found_sel_rel_y = Some(y - nav_origin_y + self.sidebar_scroll_y);
                                 }
                                 y = self.draw_sidebar_row(
                                     r,
@@ -980,11 +1025,7 @@ impl AppUi {
 
         if lib_t > 0.004 {
             let lib_items = self.sidebar_library_items_for();
-            let lib_slots = if is_bili {
-                &layout.sidebar.library_bilibili
-            } else {
-                &layout.sidebar.library_standard
-            };
+            let lib_slots = self.sidebar_library_slots(&layout);
             let mut full_lib_h = 0.0f32;
             for slot in lib_slots {
                 match slot {
@@ -1030,14 +1071,6 @@ impl AppUi {
                                 self.settings.hidden_sidebar_keys.iter().any(|k| k == key);
                             if hidden && edit_t <= 0.005 {
                                 continue;
-                            }
-                            if !hidden
-                                && !self.sidebar_edit_mode
-                                && lib_t > 0.45
-                                && self.route == *target_route
-                            {
-                                found_sel_rel_y =
-                                    Some(inner_y - nav_origin_y + self.sidebar_scroll_y);
                             }
                             inner_y = self.draw_sidebar_row(
                                 r,
@@ -1085,7 +1118,8 @@ impl AppUi {
             let ref_btn = RectF::new(pl_hdr.right() - 44.0, pl_hdr.y + 3.0, 22.0, 22.0);
             let ref_hov = show_pl_refresh
                 && nav_clip.contains(self.mouse_pos.0, self.mouse_pos.1)
-                && ref_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+                && RectF::new(ref_btn.x - 3.0, pl_hdr.y, 28.0, pl_hdr.h)
+                    .contains(self.mouse_pos.0, self.mouse_pos.1);
             let ph_hov = nav_clip.contains(self.mouse_pos.0, self.mouse_pos.1)
                 && pl_hdr.contains(self.mouse_pos.0, self.mouse_pos.1)
                 && !ref_hov;
@@ -1142,7 +1176,8 @@ impl AppUi {
                 });
             }
             if show_pl_refresh {
-                if let Some(clipped_ref) = intersect_rect(ref_btn, nav_clip) {
+                let ref_hit = RectF::new(ref_btn.x - 3.0, pl_hdr.y, 28.0, pl_hdr.h);
+                if let Some(clipped_ref) = intersect_rect(ref_hit, nav_clip) {
                     self.hit_regions.push(HitRegion {
                         rect: clipped_ref,
                         action: UiAction::RefreshPlaylistsManual,
@@ -1188,13 +1223,6 @@ impl AppUi {
 
             if !pushed_sec || sec_clip.h > 0.5 {
                 if !hidden_all || edit_t > 0.005 {
-                    if !hidden_all
-                        && !self.sidebar_edit_mode
-                        && pl_t > 0.45
-                        && self.route == PageRoute::LibPlaylists
-                    {
-                        found_sel_rel_y = Some(inner_y - nav_origin_y + self.sidebar_scroll_y);
-                    }
                     inner_y = self.draw_sidebar_row(
                         r,
                         x0,
@@ -1216,19 +1244,16 @@ impl AppUi {
                     .filter(|pl| !is_bili || Self::is_bili_sidebar_favorite_card(pl))
                     .chain(pls_extra.iter())
                 {
-                    if let Some(sel_y) = self.draw_sidebar_playlist_entry_row(
+                    self.draw_sidebar_playlist_entry_row(
                         r,
                         x0,
                         sb.w,
                         inner_y,
-                        nav_origin_y,
                         active_clip,
                         pl,
                         pl_t,
                         row_alpha,
-                    ) {
-                        found_sel_rel_y = Some(sel_y);
-                    }
+                    );
                     inner_y += 37.0;
                 }
             }
@@ -1326,19 +1351,16 @@ impl AppUi {
                             .iter()
                             .filter(|pl| Self::is_valid_bili_sidebar_season_card(pl))
                         {
-                            if let Some(sel_y) = self.draw_sidebar_playlist_entry_row(
+                            self.draw_sidebar_playlist_entry_row(
                                 r,
                                 x0,
                                 sb.w,
                                 inner_y,
-                                nav_origin_y,
                                 active_clip,
                                 pl,
                                 bs_t,
                                 row_alpha,
-                            ) {
-                                found_sel_rel_y = Some(sel_y);
-                            }
+                            );
                             inner_y += 37.0;
                         }
                     }
@@ -1355,28 +1377,6 @@ impl AppUi {
             }
         }
 
-        // Update sliding selection pill spring target!
-        if let Some(rel_y) = found_sel_rel_y {
-            if !self.sidebar_sel_initialized
-                || self.sidebar_sel_alpha_spring.value < 0.08
-                || self.settings.reduce_motion
-            {
-                self.sidebar_sel_y_spring.snap(rel_y);
-                self.sidebar_sel_initialized = true;
-            } else {
-                self.sidebar_sel_y_spring.target = rel_y;
-            }
-            self.sidebar_sel_alpha_spring.target = 1.0;
-            if self.settings.reduce_motion {
-                self.sidebar_sel_alpha_spring.snap(1.0);
-            }
-        } else {
-            self.sidebar_sel_alpha_spring.target = 0.0;
-            if self.settings.reduce_motion {
-                self.sidebar_sel_alpha_spring.snap(0.0);
-            }
-        }
-
         let nav_total_h = (y + self.sidebar_scroll_y) - nav_origin_y + 8.0;
         self.sidebar_max_scroll_y = (nav_total_h - nav_clip.h).max(0.0);
         if self.sidebar_scroll_target_y > self.sidebar_max_scroll_y {
@@ -1386,6 +1386,10 @@ impl AppUi {
             self.sidebar_scroll_y = self.sidebar_max_scroll_y;
         }
 
+        if pushed_fade {
+            r.pop_layer();
+        }
+        self.draw_sidebar_scroll_indicator(r, nav_clip);
         r.pop_clip();
 
         // Bottom Account / Settings Footer (`sb.x`-relative) with concentric bottom-left corner radius
@@ -1928,6 +1932,7 @@ impl AppUi {
             self.narrow_sidebar_overlay_open = false;
             self.search_focused = false;
             self.minimal_nav_stack = vec![MinimalNavPage::Root];
+            self.minimal_scroll_stack.clear();
             // Default Minimal Mode sections: Discover collapsed, Library collapsed, Playlists expanded!
             self.minimal_sec_discover_open = false;
             self.minimal_sec_library_open = false;
@@ -2029,22 +2034,34 @@ impl AppUi {
         let next_page = MinimalNavPage::List(target_route);
         if self.minimal_nav_stack.last() != Some(&next_page) {
             self.minimal_nav_stack.push(next_page);
+            self.minimal_scroll_stack.push(self.minimal_scroll_target_y);
             if self.minimal_nav_stack.len() > 16 {
                 self.minimal_nav_stack.remove(1);
+                self.minimal_scroll_stack.remove(1);
             }
+            self.begin_minimal_page_slide(1.0);
         }
         self.minimal_scroll_y = 0.0;
         self.minimal_scroll_target_y = 0.0;
         self.minimal_scroll_vel_y = 0.0;
     }
 
+    /// Lets the next page slide in, from the right (`1.0`) or back from the left (`-1.0`).
+    fn begin_minimal_page_slide(&mut self, dir: f32) {
+        self.route_trans = if self.settings.reduce_motion { 1.0 } else { 0.0 };
+        self.route_trans_dir = dir;
+    }
+
     pub fn minimal_navigate_back(&mut self) {
         self.cache_current_detail_for_history();
+        let mut scroll = 0.0;
         if self.minimal_nav_stack.len() > 1 {
             self.minimal_nav_stack.pop();
+            scroll = self.minimal_scroll_stack.pop().unwrap_or(0.0);
+            self.begin_minimal_page_slide(-1.0);
         }
-        self.minimal_scroll_y = 0.0;
-        self.minimal_scroll_target_y = 0.0;
+        self.minimal_scroll_y = scroll;
+        self.minimal_scroll_target_y = scroll;
         self.minimal_scroll_vel_y = 0.0;
         if let MinimalNavPage::List(route) = self.minimal_current_page() {
             if let PageRoute::ContainerDetail {
@@ -2166,7 +2183,12 @@ impl AppUi {
             Theme::accent(),
         );
 
-        let text_vp = RectF::new(sbox.x + 36.0, sbox.y, (sbox.w - 64.0).max(24.0), sbox.h);
+        let text_vp = RectF::new(
+            sbox.x + 36.0,
+            sbox.y,
+            (sbox.w - 36.0 - SEARCH_CLEAR_W).max(24.0),
+            sbox.h,
+        );
         self.search_cursor = self.clamp_search_byte_idx(self.search_cursor);
         if self.search_char_xs_query != self.search_query {
             self.search_char_xs = r.compute_single_line_char_xs(&self.search_query, 14.0, 400);
@@ -2251,16 +2273,19 @@ impl AppUi {
             action: UiAction::FocusSearch,
         });
         if !self.search_query.is_empty() {
-            let clr = RectF::new(sbox.right() - 28.0, sbox.y + 6.0, 22.0, 24.0);
-            r.draw_text(
-                "×",
-                clr,
-                15.0,
-                600,
-                Theme::text_secondary(),
-                TextAlign::Center,
-                true,
-                false,
+            let clr = RectF::new(sbox.right() - SEARCH_CLEAR_W, sbox.y, SEARCH_CLEAR_W, sbox.h);
+            let clr_hov = clr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let clr_t = self.eval_hover_alpha(fnv1a_hover_key("search", "clear"), clr_hov);
+            let (cx, cy) = (clr.x + 15.0, clr.center_y());
+            r.fill_circle(cx, cy, 8.0, Theme::ink(0.36 + 0.24 * clr_t));
+            r.draw_icon(
+                SfIcon::WinClose,
+                RectF::new(cx - 6.0, cy - 6.0, 12.0, 12.0),
+                if Theme::is_light() {
+                    Color::rgb(255, 255, 255)
+                } else {
+                    Color::rgb(24, 24, 28)
+                },
             );
             self.hit_regions.push(HitRegion {
                 rect: clr,
@@ -2313,13 +2338,15 @@ impl AppUi {
             (min_r, SfIcon::WinMinimize, false, UiAction::WindowMinimize),
             (cls_r, SfIcon::WinClose, true, UiAction::WindowClose),
         ] {
-            let raw_hov = br.contains(self.mouse_pos.0, self.mouse_pos.1);
+            // The buttons are small; the space between them and the bar's height count as well.
+            let hit = RectF::new(br.x - 2.5, 2.0, br.w + 5.0, top_h - 4.0);
+            let raw_hov = hit.contains(self.mouse_pos.0, self.mouse_pos.1);
             let hov = raw_hov && btn_hover_fx;
             r.draw_liquid_glass_button(
                 br,
                 btn_sz * 0.5,
                 if is_close && hov {
-                    GlassBtnVariant::Tinted(Theme::accent())
+                    GlassBtnVariant::Tinted(Theme::ACCENT_RED)
                 } else {
                     GlassBtnVariant::Regular
                 },
@@ -2333,14 +2360,12 @@ impl AppUi {
                 br.inset(6.5, 6.5),
                 if is_close && hov {
                     Color::rgb(255, 255, 255)
-                } else if hov {
-                    Theme::text_primary()
                 } else {
-                    Theme::text_secondary()
+                    self.chrome_icon_color(if hov { 1.0 } else { 0.0 })
                 },
             );
             self.hit_regions.push(HitRegion {
-                rect: br,
+                rect: hit,
                 action: act,
             });
         }
@@ -2351,20 +2376,28 @@ impl AppUi {
             r.fill_circle(dot_cx, dot_cy, 3.4, Theme::accent());
         }
 
+        // Pages push in from the right and return from the left, title and list together.
+        let slide = if self.settings.reduce_motion {
+            1.0
+        } else {
+            1.0 - (1.0 - self.route_trans.clamp(0.0, 1.0)).powi(4)
+        };
+        let slide_dx = (1.0 - slide) * 40.0 * self.route_trans_dir;
+
         let cur_page = self.minimal_current_page();
         match &cur_page {
             MinimalNavPage::Root => {
                 r.draw_icon(
                     SfIcon::MusicNote,
                     RectF::new(11.0, 14.0, 14.0, 14.0),
-                    Theme::accent(),
+                    Theme::accent().with_alpha(slide),
                 );
                 r.draw_text(
                     "AM Light",
                     RectF::new(30.0, 8.0, (exp_r.x - 36.0).max(60.0), 26.0),
                     13.0,
                     600,
-                    Theme::text_primary(),
+                    Theme::text_primary().with_alpha(slide),
                     TextAlign::Left,
                     true,
                     false,
@@ -2372,7 +2405,8 @@ impl AppUi {
             }
             MinimalNavPage::List(route) => {
                 let back_r = RectF::new(10.0, btn_y, btn_sz, btn_sz);
-                let back_hov = back_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let back_hit = RectF::new(2.0, 2.0, back_r.right(), top_h - 4.0);
+                let back_hov = back_hit.contains(self.mouse_pos.0, self.mouse_pos.1);
                 r.draw_liquid_glass_button(
                     back_r,
                     btn_sz * 0.5,
@@ -2384,16 +2418,21 @@ impl AppUi {
                 );
                 r.draw_icon(SfIcon::ChevronLeft, back_r.inset(6.5, 6.5), Theme::text_primary());
                 self.hit_regions.push(HitRegion {
-                    rect: back_r,
+                    rect: back_hit,
                     action: UiAction::MinimalNavigateBack,
                 });
                 let title = self.minimal_route_title(route);
                 r.draw_text(
                     &title,
-                    RectF::new(back_r.right() + 6.0, 8.0, (exp_r.x - back_r.right() - 12.0).max(40.0), 26.0),
+                    RectF::new(
+                        back_r.right() + 8.0 + slide_dx.max(0.0) * 0.5,
+                        8.0,
+                        (exp_r.x - back_r.right() - 14.0).max(40.0),
+                        26.0,
+                    ),
                     12.8,
                     600,
-                    Theme::text_primary(),
+                    Theme::text_primary().with_alpha(slide),
                     TextAlign::Left,
                     true,
                     false,
@@ -2410,10 +2449,21 @@ impl AppUi {
         let list_clip = RectF::new(0.0, top_h, win.w, (win.h - top_h).max(48.0));
         self.minimal_list_rect = list_clip;
         r.push_clip(list_clip);
+        let sliding = slide < 0.999;
+        let pushed_slide = sliding && r.push_opacity_layer(list_clip, slide);
+        if sliding {
+            r.set_transform(&windows_numerics::Matrix3x2::translation(slide_dx, 0.0));
+        }
         let content_h = match cur_page {
             MinimalNavPage::Root => self.draw_minimal_root_sidebar(r, list_clip),
             MinimalNavPage::List(route) => self.draw_minimal_list_view(r, list_clip, &route),
         };
+        if sliding {
+            r.reset_transform();
+        }
+        if pushed_slide {
+            r.pop_layer();
+        }
         r.pop_clip();
 
         let scroll_bottom_pad = MINIMAL_PILL_HEIGHT + MINIMAL_PILL_MARGIN_BOTTOM + 10.0;
@@ -2852,8 +2902,37 @@ impl AppUi {
             "am-virtual-playlist" => SfIcon::UploadCloud,
             "bili-toview" => SfIcon::Clock,
             "bili-season" | "bili-series" => SfIcon::Albums,
-            _ => SfIcon::Star,
+            _ => SfIcon::MusicNote,
         }
+    }
+
+    /// Stands in for a playlist's missing artwork. The favourites list keeps its bright tile with
+    /// the star; every other list gets a quiet one.
+    fn draw_sidebar_playlist_placeholder(
+        r: &mut D2DRenderer,
+        thumb: RectF,
+        pl: &MediaCardItem,
+        alpha: f32,
+    ) {
+        let favourites = netease_api::is_liked_music_playlist(&pl.title, None)
+            || matches!(
+                pl.title.trim(),
+                "喜爱的歌曲" | "喜愛的歌曲" | "Favourite Songs" | "お気に入りの曲" | "좋아하는 노래"
+            );
+        let (tile, icon, ink) = if favourites {
+            let tile = if Theme::is_light() {
+                Color::rgb(232, 232, 238)
+            } else {
+                Color::rgb(245, 245, 247)
+            };
+            (tile, SfIcon::Star, Theme::accent())
+        } else {
+            let icon = Self::sidebar_playlist_placeholder_icon(&pl.kind);
+            let ink = if icon == SfIcon::MusicNote { Theme::text_muted() } else { Theme::accent() };
+            (Theme::ink(0.10), icon, ink)
+        };
+        r.fill_rounded_rect(thumb, 5.0, tile.with_alpha(tile.a * alpha));
+        r.draw_icon(icon, thumb.inset(thumb.w * 0.19, thumb.h * 0.19), ink.with_alpha(alpha));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2863,23 +2942,17 @@ impl AppUi {
         x0: f32,
         sb_w: f32,
         inner_y: f32,
-        nav_origin_y: f32,
         active_clip: RectF,
         pl: &MediaCardItem,
         sec_t: f32,
         row_alpha: f32,
-    ) -> Option<f32> {
+    ) {
         let row = RectF::new(x0 + 10.0, inner_y, sb_w - 20.0, 36.0);
         let is_sel = !self.sidebar_edit_mode
             && matches!(
                 &self.route,
                 PageRoute::ContainerDetail { id, .. } if id == &pl.id
             );
-        let sel_rel_y = if is_sel && sec_t > 0.45 {
-            Some(inner_y - nav_origin_y + self.sidebar_scroll_y)
-        } else {
-            None
-        };
         if row.bottom() >= active_clip.y && row.y <= active_clip.bottom() {
             let is_hov = active_clip.h > 1.0
                 && active_clip.contains(self.mouse_pos.0, self.mouse_pos.1)
@@ -2897,17 +2970,7 @@ impl AppUi {
                 drew_t = r.draw_rounded_artwork(u, false, thumb, 5.0, row_alpha);
             }
             if !drew_t {
-                let ph_bg = if Theme::is_light() {
-                    Color::rgb(232, 232, 238)
-                } else {
-                    Color::rgb(245, 245, 247)
-                };
-                r.fill_rounded_rect(thumb, 5.0, ph_bg.with_alpha(row_alpha));
-                r.draw_icon(
-                    Self::sidebar_playlist_placeholder_icon(&pl.kind),
-                    thumb.inset(4.5, 4.5),
-                    Theme::accent().with_alpha(row_alpha),
-                );
+                Self::draw_sidebar_playlist_placeholder(r, thumb, pl, row_alpha);
             }
 
             let pl_pending = self.settings.playback_backend.is_apple_music()
@@ -2986,7 +3049,6 @@ impl AppUi {
                 }
             }
         }
-        sel_rel_y
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3023,17 +3085,7 @@ impl AppUi {
             drew = r.draw_rounded_artwork(u, false, thumb, 5.0, a);
         }
         if !drew {
-            let ph_bg = if Theme::is_light() {
-                Color::rgb(232, 232, 238)
-            } else {
-                Color::rgb(245, 245, 247)
-            };
-            r.fill_rounded_rect(thumb, 5.0, ph_bg.with_alpha(a));
-            r.draw_icon(
-                Self::sidebar_playlist_placeholder_icon(&pl.kind),
-                thumb.inset(4.0, 4.0),
-                Theme::accent().with_alpha(a),
-            );
+            Self::draw_sidebar_playlist_placeholder(r, thumb, pl, a);
         }
         let pl_pending = self.settings.playback_backend.is_apple_music()
             && self.pending_sync_count_for_playlist(&pl.id) > 0;
@@ -4077,7 +4129,7 @@ impl AppUi {
     }
 
     #[inline]
-    fn is_layout_plugin_button_active(&self, plugin_id: &str) -> bool {
+    pub(in crate::app_ui) fn is_layout_plugin_button_active(&self, plugin_id: &str) -> bool {
         if self
             .plugins_ui
             .effective_safe_mode()
@@ -4423,6 +4475,70 @@ impl AppUi {
         y + step_h
     }
 
+    /// Icon colour of the window chrome: it steps back while another window is in front.
+    fn chrome_icon_color(&self, hover_t: f32) -> Color {
+        let rest = if self.is_window_focused {
+            Theme::text_secondary()
+        } else {
+            Theme::text_muted().with_alpha(0.62)
+        };
+        rest.lerp(Theme::text_primary(), hover_t)
+    }
+
+    /// One minimize / maximize / close button in the top right corner of `area`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_caption_button(
+        &mut self,
+        r: &mut D2DRenderer,
+        area: RectF,
+        rect: RectF,
+        key: &str,
+        icon: SfIcon,
+        is_close: bool,
+        action: UiAction,
+    ) {
+        // With the window filling the screen, the buttons can be hit at the very edge, and the
+        // close button in the corner.
+        let hit = if self.is_window_maximized || self.is_window_fullscreen {
+            let right = if is_close { area.right() } else { rect.right() + 4.0 };
+            RectF::new(rect.x - 4.0, area.y, right - rect.x + 4.0, rect.bottom() + 4.0 - area.y)
+        } else {
+            rect
+        };
+        let raw_hov = hit.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let hov = raw_hov && self.liquid_glass_button_hover_allowed();
+        let hov_t = self.eval_hover_alpha(fnv1a_hover_key("tb_win", key), hov);
+        let radius = rect.h * 0.5;
+        r.draw_liquid_glass_floating_button(
+            rect,
+            radius,
+            GlassBtnVariant::Regular,
+            raw_hov,
+            self.mouse_down,
+            self.mouse_pos,
+            self.glass_off(),
+        );
+        if is_close && hov_t > 0.005 {
+            r.draw_liquid_glass_button_alpha(
+                rect,
+                radius,
+                GlassBtnVariant::Tinted(Theme::ACCENT_RED),
+                raw_hov,
+                self.mouse_down,
+                self.mouse_pos,
+                self.glass_off(),
+                hov_t,
+            );
+        }
+        let color = if is_close {
+            self.chrome_icon_color(0.0).lerp(Color::rgb(255, 255, 255), hov_t)
+        } else {
+            self.chrome_icon_color(hov_t)
+        };
+        r.draw_icon(icon, rect.inset(9.5, 9.5), color);
+        self.hit_regions.push(HitRegion { rect: hit, action });
+    }
+
     // ========================================================================
     // Floating Top Immersive Bar (`<` Back + Reopen Sidebar + Functional + Window Controls)
     // Shared concentric corner geometry (`concentric_top_bar_metrics`), 100% level with Sidebar!
@@ -4552,40 +4668,7 @@ impl AppUi {
                 ("fs_min", min_r, SfIcon::WinMinimize, false, UiAction::WindowMinimize),
                 ("fs_cls", cls_r, SfIcon::WinClose, true, UiAction::WindowClose),
             ] {
-                let raw_hov = wr.contains(self.mouse_pos.0, self.mouse_pos.1);
-                let hov = raw_hov && btn_hover_fx;
-                let hov_t = self.eval_hover_alpha(fnv1a_hover_key("tb_win", btn_key), hov);
-                r.draw_liquid_glass_floating_button(
-                    wr,
-                    br,
-                    GlassBtnVariant::Regular,
-                    raw_hov,
-                    self.mouse_down,
-                    self.mouse_pos,
-                    self.glass_off(),
-                );
-                if is_close && hov_t > 0.005 {
-                    r.draw_liquid_glass_button_alpha(
-                        wr,
-                        br,
-                        GlassBtnVariant::Tinted(Theme::accent()),
-                        raw_hov,
-                        self.mouse_down,
-                        self.mouse_pos,
-                        self.glass_off(),
-                        hov_t,
-                    );
-                }
-                let ic_col = if is_close {
-                    Theme::text_secondary().lerp(Color::rgb(255, 255, 255), hov_t)
-                } else {
-                    Theme::text_secondary().lerp(Theme::text_primary(), hov_t)
-                };
-                r.draw_icon(ic, wr.inset(9.5, 9.5), ic_col);
-                self.hit_regions.push(HitRegion {
-                    rect: wr,
-                    action: act,
-                });
+                self.draw_caption_button(r, area, wr, btn_key, ic, is_close, act);
             }
 
             // One-click Exit Full Screen Liquid Glass pill (`[FullscreenExit] 退出全屏`)
@@ -4653,41 +4736,7 @@ impl AppUi {
             let wr = RectF::new(win_cursor_r - bh, ty, bh, bh);
             win_cursor_r = wr.x - 8.0;
             win_count += 1;
-            let raw_hov = wr.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let hov = raw_hov && btn_hover_fx;
-            let hov_t = self.eval_hover_alpha(fnv1a_hover_key("tb_win", btn_key), hov);
-            r.draw_liquid_glass_floating_button(
-                wr,
-                br,
-                GlassBtnVariant::Regular,
-                raw_hov,
-                self.mouse_down,
-                self.mouse_pos,
-                self.glass_off(),
-            );
-            if is_close && hov_t > 0.005 {
-                r.draw_liquid_glass_button_alpha(
-                    wr,
-                    br,
-                    GlassBtnVariant::Tinted(Theme::accent()),
-                    raw_hov,
-                    self.mouse_down,
-                    self.mouse_pos,
-                    self.glass_off(),
-                    hov_t,
-                );
-            }
-
-            let ic_col = if is_close {
-                Theme::text_secondary().lerp(Color::rgb(255, 255, 255), hov_t)
-            } else {
-                Theme::text_secondary().lerp(Theme::text_primary(), hov_t)
-            };
-            r.draw_icon(ic, wr.inset(9.5, 9.5), ic_col);
-            self.hit_regions.push(HitRegion {
-                rect: wr,
-                action: act,
-            });
+            self.draw_caption_button(r, area, wr, btn_key, ic, is_close, act);
         }
 
         // Top-right Unified Liquid Glass Functional Buttons (slot-ordered, right-aligned before window controls)
@@ -4710,6 +4759,7 @@ impl AppUi {
                     let is_active = self.route == PageRoute::Settings;
                     let has_err_badge = self.playback_mismatch_unread_count > 0;
                     let hov = hr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                    let hov_t = self.eval_hover_alpha(fnv1a_hover_key("tb_fn", "settings"), hov);
                     r.draw_liquid_glass_floating_button(
                         hr,
                         br,
@@ -4729,7 +4779,7 @@ impl AppUi {
                         if is_active {
                             Theme::on_accent(Theme::accent())
                         } else {
-                            Theme::text_primary()
+                            self.chrome_icon_color(hov_t)
                         },
                     );
                     if has_err_badge {
@@ -4767,7 +4817,7 @@ impl AppUi {
                     r.draw_icon(
                         SfIcon::MinimalMode,
                         min_mode_r.inset(8.5, 8.5),
-                        Theme::text_secondary().lerp(Theme::text_primary(), hov_t),
+                        self.chrome_icon_color(hov_t),
                     );
                     self.hit_regions.push(HitRegion {
                         rect: min_mode_r,
@@ -4797,7 +4847,7 @@ impl AppUi {
                     r.draw_icon(
                         SfIcon::FullscreenEnter,
                         fs_r.inset(9.5, 9.5),
-                        Theme::text_secondary().lerp(Theme::text_primary(), hov_t),
+                        self.chrome_icon_color(hov_t),
                     );
                     self.hit_regions.push(HitRegion {
                         rect: fs_r,
@@ -4836,7 +4886,7 @@ impl AppUi {
                         if lt_tinted {
                             Color::rgb(255, 255, 255)
                         } else {
-                            Theme::text_secondary().lerp(Theme::text_primary(), lt_hov_t)
+                            self.chrome_icon_color(lt_hov_t)
                         },
                     );
                     if lt_active {
@@ -4873,7 +4923,7 @@ impl AppUi {
                     r.draw_icon(
                         SfIcon::Heartbeat,
                         hb_r.inset(8.5, 8.5),
-                        Theme::text_secondary().lerp(Theme::text_primary(), hb_hov_t),
+                        self.chrome_icon_color(hb_hov_t),
                     );
                     let (seed_song, seed_playlist) =
                         if matches!(self.route, PageRoute::ContainerDetail { .. }) {

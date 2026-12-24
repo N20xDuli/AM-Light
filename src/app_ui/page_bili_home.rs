@@ -856,7 +856,7 @@ impl AppUi {
     ) {
         let is_light = Theme::is_light();
         let x0 = sb.x;
-        let (tb_inset, top_y, btn_h) = self.concentric_top_bar_metrics();
+        let (tb_inset, top_y, btn_h) = self.sidebar_header_metrics(sb, is_floating);
         let pad_x = tb_inset;
         let btn_r = btn_h * 0.5;
         let edit_t = self.sidebar_edit_spring.value.clamp(0.0, 1.0);
@@ -1066,7 +1066,7 @@ impl AppUi {
         y += 46.0;
 
         // Scrollable navigation list (reserve 58px for bottom account/settings footer).
-        let nav_clip = RectF::new(x0, y, sb.w - 1.0, (sb.h - y - 58.0).max(80.0));
+        let nav_clip = RectF::new(x0, y, sb.w - 1.0, (sb.bottom() - y - 58.0).max(80.0));
         self.sidebar_nav_rect = nav_clip;
         r.push_clip(nav_clip);
 

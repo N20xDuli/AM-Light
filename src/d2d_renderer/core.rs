@@ -1435,6 +1435,7 @@ impl D2DRenderer {
                 mesh_aurora_bake_seq: 0,
                 fade_mask_key: None,
                 fade_mask_brush: None,
+                scroll_box_masks: Vec::new(),
                 marquee_mask_key: None,
                 marquee_mask_brush: None,
                 marquee_shadow_brush: None,
@@ -2553,6 +2554,7 @@ impl D2DRenderer {
             self.corner_cutout_geom = None;
             self.fade_mask_key = None;
             self.fade_mask_brush = None;
+            self.scroll_box_masks.clear();
             self.marquee_mask_key = None;
             self.marquee_mask_brush = None;
             self.marquee_shadow_brush = None;

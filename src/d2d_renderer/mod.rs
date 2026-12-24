@@ -628,6 +628,8 @@ pub struct D2DRenderer {
     mesh_aurora_bake_seq: u64,
     fade_mask_key: Option<(i32, i32, i32, i32, i32, i32)>,
     fade_mask_brush: Option<ID2D1LinearGradientBrush>,
+    /// Masks of the scroll boxes on screen, newest last.
+    scroll_box_masks: Vec<((i32, i32, i32, i32, i32, i32), ID2D1LinearGradientBrush)>,
     marquee_mask_key: Option<(i32, i32, i32, i32, i32, u32, bool)>,
     marquee_mask_brush: Option<ID2D1LinearGradientBrush>,
     marquee_shadow_brush: Option<ID2D1LinearGradientBrush>,

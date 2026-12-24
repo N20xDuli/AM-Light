@@ -2,11 +2,27 @@ use super::*;
 
 const ROW: f32 = 58.0;
 const DOCK_HEIGHT: f32 = 136.0;
+const LIBRARY_ROW: f32 = 44.0;
+/// Position of 资料库 in the bottom bar.
+const LIBRARY_TAB: usize = 3;
 
 fn visible_rows(y: f32, count: usize, clip: RectF) -> std::ops::Range<usize> {
     let first = ((clip.y - y) / ROW).floor().max(0.0) as usize;
     let end = ((clip.bottom() - y) / ROW).ceil().max(0.0) as usize;
     first.min(count)..end.min(count)
+}
+
+/// Bottom-bar tab a page belongs to. `None` for pages that stay under the tab they were opened
+/// from, such as an album.
+fn tab_of(route: &PageRoute) -> Option<usize> {
+    match route {
+        PageRoute::Home => Some(0),
+        PageRoute::Browse => Some(1),
+        PageRoute::Radio => Some(2),
+        PageRoute::Search => Some(4),
+        PageRoute::ContainerDetail { .. } | PageRoute::Settings | PageRoute::Visualizer => None,
+        _ => Some(LIBRARY_TAB),
+    }
 }
 
 impl AppUi {
@@ -25,7 +41,21 @@ impl AppUi {
         // floating controls (and compact Search bar) and the bottom dock. Hit testing stays
         // restricted to `safe_band`.
         r.push_clip(win);
-        let origin = top - self.scroll_y;
+        // Rows below the dock and the top controls must not light up under the pointer.
+        let real_mouse = self.mouse_pos;
+        if !safe_band.contains(real_mouse.0, real_mouse.1) {
+            self.mouse_pos = (-9999.0, -9999.0);
+        }
+        // Same page transition as the wide layout.
+        let ease = if self.settings.reduce_motion {
+            1.0
+        } else {
+            1.0 - (1.0 - self.route_trans.clamp(0.0, 1.0)).powi(4)
+        };
+        let pushed_trans = ease < 0.996 && r.push_opacity_layer(win, 0.20 + 0.80 * ease);
+        // Scrolled content dissolves on its way below the top controls instead of colliding with them.
+        let pushed_edge = r.push_scroll_box_fade_layer(win, self.scroll_y.clamp(0.0, top).round(), 0.0);
+        let origin = top - self.scroll_y + (1.0 - ease) * 18.0 * self.route_trans_dir;
         let mut y = origin;
         let custom = matches!(route, PageRoute::Home | PageRoute::Browse)
             && self.settings.playback_backend == PlaybackBackend::CustomSource;
@@ -58,19 +88,17 @@ impl AppUi {
             }
             PageRoute::Search => y = self.compact_search(r, win, safe_band, y),
             PageRoute::LibPlaylists => {
-                for (_, label, icon, dest) in self.sidebar_library_items_for() {
-                    let row = RectF::new(14.0, y, win.w - 28.0, 42.0);
-                    if row.contains(self.mouse_pos.0, self.mouse_pos.1) {
-                        r.fill_rounded_rect(row, 10.0, Theme::row_hover());
-                    }
+                for (key, label, icon, dest) in self.sidebar_library_items_for() {
+                    let row = RectF::new(14.0, y, win.w - 28.0, LIBRARY_ROW);
+                    self.compact_hover(r, row, fnv1a_hover_key("compact_lib", key));
                     r.draw_icon(
                         icon,
-                        RectF::new(22.0, y + 11.0, 20.0, 20.0),
+                        RectF::new(22.0, y + 12.0, 20.0, 20.0),
                         Theme::accent(),
                     );
                     r.draw_text(
                         label,
-                        RectF::new(56.0, y, win.w - 100.0, 42.0),
+                        RectF::new(56.0, y, win.w - 100.0, LIBRARY_ROW),
                         15.0,
                         500,
                         Theme::text_primary(),
@@ -80,14 +108,22 @@ impl AppUi {
                     );
                     r.draw_icon(
                         SfIcon::ChevronRight,
-                        RectF::new(win.w - 36.0, y + 14.0, 14.0, 14.0),
+                        RectF::new(win.w - 41.0, y + 15.0, 14.0, 14.0),
                         Theme::text_muted(),
+                    );
+                    r.draw_line(
+                        56.0,
+                        y + LIBRARY_ROW - 0.5,
+                        win.w - 20.0,
+                        y + LIBRARY_ROW - 0.5,
+                        Theme::separator(),
+                        0.75,
                     );
                     self.hit_regions.push(HitRegion {
                         rect: row,
                         action: UiAction::Navigate(dest),
                     });
-                    y += 42.0;
+                    y += LIBRARY_ROW;
                 }
                 let title = self.minimal_route_title(&route);
                 r.draw_text(
@@ -225,6 +261,13 @@ impl AppUi {
                 false,
             );
         }
+        if pushed_edge {
+            r.pop_layer();
+        }
+        if pushed_trans {
+            r.pop_layer();
+        }
+        self.mouse_pos = real_mouse;
         r.pop_clip();
         let mut next = begin;
         for i in begin..self.hit_regions.len() {
@@ -255,20 +298,29 @@ impl AppUi {
         );
     }
 
+    /// Hover highlight of a full-width row.
+    fn compact_hover(&mut self, r: &mut D2DRenderer, row: RectF, key: u64) {
+        let t = self.eval_hover_alpha(key, row.contains(self.mouse_pos.0, self.mouse_pos.1));
+        if t > 0.005 {
+            let fill = Theme::row_hover();
+            r.fill_rounded_rect(row, 10.0, fill.with_alpha(fill.a * t));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn compact_row(
         &mut self,
         r: &mut D2DRenderer,
         clip: RectF,
         y: f32,
+        hover_key: u64,
         title: &str,
         subtitle: &str,
         art: Option<&str>,
         action: UiAction,
     ) {
         let rect = RectF::new(10.0, y, clip.w - 20.0, ROW);
-        if rect.contains(self.mouse_pos.0, self.mouse_pos.1) {
-            r.fill_rounded_rect(rect, 10.0, Theme::row_hover());
-        }
+        self.compact_hover(r, rect, hover_key);
         self.compact_art(r, art, RectF::new(20.0, y + 7.0, 44.0, 44.0));
         let text_w = clip.w - 136.0;
         let primary = if !self.smtc.title.is_empty()
@@ -349,6 +401,7 @@ impl AppUi {
             r,
             clip,
             y,
+            fnv1a_hover_key("compact_card", &card.id),
             &card.title,
             &card.subtitle,
             card.artwork_url.as_deref(),
@@ -395,6 +448,7 @@ impl AppUi {
             r,
             clip,
             y,
+            fnv1a_hover_key("compact_song", &song.id) ^ (index as u64).rotate_left(40),
             &song.name,
             &song.artist_name,
             song.artwork_url.as_deref(),
@@ -555,25 +609,7 @@ impl AppUi {
         mut y: f32,
     ) -> f32 {
         if self.search_query.trim().is_empty() {
-            for query in &self.search_recent_queries {
-                let row = RectF::new(20.0, y, clip.w - 40.0, 40.0);
-                r.draw_text(
-                    query,
-                    row,
-                    15.0,
-                    500,
-                    Theme::text_primary(),
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                self.hit_regions.push(HitRegion {
-                    rect: row,
-                    action: UiAction::RunSearchQuery(query.clone()),
-                });
-                y += 40.0;
-            }
-            return y;
+            return self.compact_recent_searches(r, clip, safe_band, y);
         }
         let col = (clip.w - 28.0) / 5.0;
         for (i, label) in ["全部", "歌曲", "艺人", "专辑", "播放列表"]
@@ -655,6 +691,106 @@ impl AppUi {
             y = self.draw_bili_search_pagination_bar(r, 16.0, y + 8.0, clip.w - 32.0);
         }
         y
+    }
+
+    /// Search page before anything is typed: what was searched for lately, or a hint.
+    fn compact_recent_searches(
+        &mut self,
+        r: &mut D2DRenderer,
+        clip: RectF,
+        safe_band: RectF,
+        mut y: f32,
+    ) -> f32 {
+        if self.search_recent_queries.is_empty() {
+            let cy = safe_band.center_y();
+            r.draw_icon(
+                SfIcon::Search,
+                RectF::new(safe_band.center_x() - 16.0, cy - 40.0, 32.0, 32.0),
+                Theme::text_muted().with_alpha(0.55),
+            );
+            r.draw_text(
+                "搜索歌曲、专辑或艺人",
+                RectF::new(24.0, cy + 6.0, clip.w - 48.0, 24.0),
+                15.0,
+                500,
+                Theme::text_secondary(),
+                TextAlign::Center,
+                true,
+                false,
+            );
+            return y;
+        }
+        y += 6.0;
+        r.draw_text(
+            "最近搜索",
+            RectF::new(22.0, y, clip.w - 130.0, 32.0),
+            17.0,
+            650,
+            Theme::text_primary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        let clear = RectF::new(clip.w - 100.0, y, 84.0, 32.0);
+        let clear_hov = clear.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let clear_t = self.eval_hover_alpha(fnv1a_hover_key("compact_recent", "\0clear"), clear_hov);
+        r.draw_text(
+            "清除",
+            RectF::new(clear.x, clear.y, clear.w - 6.0, clear.h),
+            14.0,
+            500,
+            Theme::accent().lerp(Theme::text_primary(), clear_t),
+            TextAlign::Right,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: clear,
+            action: UiAction::ClearRecentSearches,
+        });
+        y += 36.0;
+        let recent = std::mem::take(&mut self.search_recent_queries);
+        for query in &recent {
+            let row = RectF::new(14.0, y, clip.w - 28.0, LIBRARY_ROW);
+            self.compact_hover(r, row, fnv1a_hover_key("compact_recent", query));
+            r.draw_icon(
+                SfIcon::Clock,
+                RectF::new(23.0, y + 13.0, 18.0, 18.0),
+                Theme::text_muted(),
+            );
+            r.draw_text_raw(
+                query,
+                RectF::new(54.0, y, clip.w - 78.0, LIBRARY_ROW),
+                15.0,
+                500,
+                Theme::text_primary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_line(
+                54.0,
+                y + LIBRARY_ROW - 0.5,
+                clip.w - 20.0,
+                y + LIBRARY_ROW - 0.5,
+                Theme::separator(),
+                0.75,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: row,
+                action: UiAction::RunSearchQuery(query.clone()),
+            });
+            y += LIBRARY_ROW;
+        }
+        self.search_recent_queries = recent;
+        y
+    }
+
+    /// Tab that is lit: an album opened on 主页 keeps 主页 lit.
+    fn compact_active_tab(&self) -> usize {
+        tab_of(&self.route)
+            .or_else(|| self.nav_history.iter().rev().find_map(|e| tab_of(&e.route)))
+            .unwrap_or(LIBRARY_TAB)
     }
 
     pub(super) fn draw_compact_dock(&mut self, r: &mut D2DRenderer, win: RectF) {
@@ -747,20 +883,7 @@ impl AppUi {
             ("资料库", SfIcon::MusicNote, PageRoute::LibPlaylists),
             ("搜索", SfIcon::Search, PageRoute::Search),
         ];
-        let active_idx = tab_items
-            .iter()
-            .position(|(_, _, route)| {
-                self.route == *route
-                    || (*route == PageRoute::LibPlaylists
-                        && !matches!(
-                            self.route,
-                            PageRoute::Home
-                                | PageRoute::Browse
-                                | PageRoute::Radio
-                                | PageRoute::Search
-                        ))
-            })
-            .unwrap_or(0);
+        let active_idx = self.compact_active_tab();
         let drag_active = self.compact_tab_drag_active;
         let drag_px = self.compact_tab_drag_x.unwrap_or(self.mouse_pos.0);
         let min_cx = tabs.x + 6.0 - 6.0;
@@ -848,10 +971,11 @@ impl AppUi {
                 RectF::new(rect.center_x() - 10.0, rect.y + 5.0 + dy, 20.0, 20.0),
                 color,
             );
+            let label_size = fit_text_size(r, label, 600, 11.5, 9.5, col - 8.0);
             r.draw_text(
                 label,
                 RectF::new(rect.x, rect.y + 26.0 + dy, col, 18.0),
-                11.5,
+                label_size,
                 600,
                 color,
                 TextAlign::Center,
@@ -868,4 +992,69 @@ impl AppUi {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn albums_keep_the_tab_they_were_opened_from() {
+        let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("compact-tab");
+        let mut ui = AppUi::new(0);
+        ui.route = PageRoute::Home;
+        ui.nav_history.clear();
+        let album = |id: &str| PageRoute::ContainerDetail {
+            kind: "albums".into(),
+            id: id.into(),
+            title_hint: String::new(),
+        };
+        for (page, tab) in [
+            (PageRoute::Home, 0),
+            (PageRoute::Browse, 1),
+            (PageRoute::Search, 4),
+            (PageRoute::LibAlbums, LIBRARY_TAB),
+        ] {
+            ui.navigate_to(page);
+            assert_eq!(ui.compact_active_tab(), tab);
+            ui.navigate_to(album("a"));
+            ui.navigate_to(album("b"));
+            assert_eq!(ui.compact_active_tab(), tab);
+        }
+        ui.nav_history.clear();
+        assert_eq!(ui.compact_active_tab(), LIBRARY_TAB);
+    }
+
+    #[test]
+    fn minimal_back_returns_to_the_place_the_page_was_left_at() {
+        let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("minimal-scroll");
+        let mut ui = AppUi::new(0);
+        ui.settings.reduce_motion = false;
+        ui.set_minimal_mode(true);
+        ui.minimal_scroll_target_y = 320.0;
+        ui.minimal_open_route(PageRoute::LibAlbums);
+        assert_eq!(ui.minimal_scroll_target_y, 0.0);
+        ui.minimal_scroll_target_y = 90.0;
+        ui.minimal_open_route(PageRoute::LibSongs);
+        // Opening the page already shown adds nothing to go back to.
+        ui.minimal_open_route(PageRoute::LibSongs);
+        ui.minimal_navigate_back();
+        assert_eq!((ui.minimal_scroll_y, ui.minimal_scroll_target_y), (90.0, 90.0));
+        assert!(ui.route_trans < 0.1 && ui.route_trans_dir < 0.0);
+        ui.minimal_navigate_back();
+        assert_eq!(ui.minimal_scroll_y, 320.0);
+        // At the root there is nothing left to restore.
+        ui.minimal_navigate_back();
+        assert_eq!(ui.minimal_scroll_y, 0.0);
+        // The stack drops its oldest pages together with their offsets.
+        for i in 0..40 {
+            let id = i.to_string();
+            ui.minimal_open_route(PageRoute::ContainerDetail {
+                kind: "albums".into(),
+                id,
+                title_hint: String::new(),
+            });
+        }
+        assert_eq!(ui.minimal_scroll_stack.len() + 1, ui.minimal_nav_stack.len());
+    }
 }
