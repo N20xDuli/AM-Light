@@ -1,6 +1,6 @@
 use crate::am_agent::AgentTrackInput;
+use crate::http_client::ProxyAwareClient;
 use crate::netease_api;
-use once_cell::sync::Lazy;
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,11 +11,8 @@ const EAPI_SEP: &str = "-36cd479b6b5-";
 const EAPI_PRIMARY_DOMAIN: &str = "https://interfacepc.music.163.com";
 const EAPI_FALLBACK_DOMAIN: &str = "https://interface.music.163.com";
 
-static LT_HTTP: Lazy<reqwest::Client> =
-    Lazy::new(|| crate::http_client::listen_together_api().clone());
-
-static LT_REDIRECT_HTTP: Lazy<reqwest::Client> =
-    Lazy::new(|| crate::http_client::listen_together_no_redirect().clone());
+static LT_HTTP: ProxyAwareClient = ProxyAwareClient::listen_together_api();
+static LT_REDIRECT_HTTP: ProxyAwareClient = ProxyAwareClient::listen_together_no_redirect();
 
 // ============================================================================
 // Pure Rust RFC 1321 MD5 + FIPS 197 AES-128-ECB (Zero External Dependencies)

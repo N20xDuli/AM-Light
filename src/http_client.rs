@@ -7,74 +7,129 @@
 //!   CDN transfers and is never shared with authenticated API pools.
 //! - **Localhost CDP isolation**: [`local_cdp`] explicitly sets `.no_proxy()` so system proxies never
 //!   intercept `127.0.0.1` Edge/Chrome DevTools RPC calls.
-//! - **Manual redirect pools**: [`browser_no_redirect`] and [`listen_together_no_redirect`] disable
+//! - **Manual redirect pools**: [`browser_no_redirect`] and [`ProxyAwareClient::listen_together_no_redirect`] disable
 //!   automatic redirects for QR-login cookie capture and short-link resolution.
 
 use once_cell::sync::Lazy;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 pub const CHROME_DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 pub const SPOTIFY_EDGE_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 Edg/141.0.0.0";
 const LISTEN_TOGETHER_DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 NeteaseMusicDesktop/3.0.18.203152";
 const LISTEN_TOGETHER_IOS_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
 
-static BROWSER_API_POOL: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(15))
-        .pool_max_idle_per_host(24)
-        .tcp_nodelay(true)
-        .user_agent(CHROME_DESKTOP_UA)
-        .build()
-        .expect("browser api http client")
-});
+/// A dead HTTP/2 connection (sleep/resume, Wi-Fi or VPN switch) otherwise keeps absorbing every
+/// request to its host until the request timeouts expire: hyper only drops it once a ping fails.
+const H2_PING_INTERVAL: Duration = Duration::from_secs(6);
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(5);
 
-static BROWSER_NO_REDIRECT_POOL: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(12))
-        .tcp_nodelay(true)
-        .user_agent(CHROME_DESKTOP_UA)
-        .build()
-        .expect("browser no-redirect http client")
-});
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pool {
+    BrowserApi,
+    BrowserNoRedirect,
+    SpotifyApi,
+    /// Strictly isolated zero-cookie CDN pool for audio streams, motion artwork HLS/MP4, and media downloads.
+    CdnMedia,
+    /// Strictly isolated zero-cookie Spotify CDN media pool (Edge UA, no session cookies).
+    SpotifyCdnMedia,
+    LongTransfer,
+    LocalNas,
+    ListenTogether,
+    ListenTogetherNoRedirect,
+    Updater,
+}
 
-static SPOTIFY_API_POOL: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(18))
-        .pool_max_idle_per_host(16)
-        .tcp_nodelay(true)
-        .user_agent(SPOTIFY_EDGE_UA)
-        .build()
-        .expect("spotify api http client")
-});
+const POOL_COUNT: usize = Pool::Updater as usize + 1;
 
-/// Strictly isolated zero-cookie CDN pool for audio streams, motion artwork HLS/MP4, and media downloads.
-static CDN_MEDIA_POOL: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(20))
-        .pool_max_idle_per_host(12)
-        .tcp_nodelay(true)
-        .user_agent(CHROME_DESKTOP_UA)
-        .build()
-        .expect("cdn media http client")
-});
+impl Pool {
+    fn builder(self) -> reqwest::ClientBuilder {
+        let b = reqwest::Client::builder()
+            .http2_keep_alive_interval(H2_PING_INTERVAL)
+            .http2_keep_alive_timeout(H2_PING_TIMEOUT);
+        match self {
+            Self::BrowserApi => b
+                .connect_timeout(Duration::from_secs(6))
+                .timeout(Duration::from_secs(15))
+                .pool_max_idle_per_host(24)
+                .tcp_nodelay(true)
+                .user_agent(CHROME_DESKTOP_UA),
+            Self::BrowserNoRedirect => b
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(12))
+                .tcp_nodelay(true)
+                .user_agent(CHROME_DESKTOP_UA),
+            Self::SpotifyApi => b
+                .connect_timeout(Duration::from_secs(6))
+                .timeout(Duration::from_secs(18))
+                .pool_max_idle_per_host(16)
+                .tcp_nodelay(true)
+                .user_agent(SPOTIFY_EDGE_UA),
+            Self::CdnMedia => b
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(20))
+                .pool_max_idle_per_host(12)
+                .tcp_nodelay(true)
+                .user_agent(CHROME_DESKTOP_UA),
+            Self::SpotifyCdnMedia => b
+                .connect_timeout(Duration::from_secs(6))
+                .timeout(Duration::from_secs(20))
+                .pool_max_idle_per_host(8)
+                .tcp_nodelay(true)
+                .user_agent(SPOTIFY_EDGE_UA),
+            Self::LongTransfer => b
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(90))
+                .pool_max_idle_per_host(6)
+                .tcp_nodelay(true)
+                .user_agent(CHROME_DESKTOP_UA),
+            Self::LocalNas => b
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(20))
+                .pool_max_idle_per_host(12)
+                .tcp_nodelay(true)
+                .user_agent(format!(
+                    "AM-Light/{} (Local-NAS-Client)",
+                    env!("CARGO_PKG_VERSION")
+                )),
+            Self::ListenTogether => b
+                .timeout(Duration::from_secs(7))
+                .pool_max_idle_per_host(12)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .tcp_nodelay(true)
+                .user_agent(LISTEN_TOGETHER_DESKTOP_UA),
+            Self::ListenTogetherNoRedirect => b
+                .timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
+                .tcp_nodelay(true)
+                .user_agent(LISTEN_TOGETHER_IOS_UA),
+            Self::Updater => b
+                .connect_timeout(Duration::from_secs(10))
+                .pool_max_idle_per_host(4)
+                .user_agent(format!("AM-Light/{}", env!("CARGO_PKG_VERSION"))),
+        }
+    }
 
-/// Strictly isolated zero-cookie Spotify CDN media pool (Edge UA, no session cookies).
-static SPOTIFY_CDN_MEDIA_POOL: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(20))
-        .pool_max_idle_per_host(8)
-        .tcp_nodelay(true)
-        .user_agent(SPOTIFY_EDGE_UA)
-        .build()
-        .expect("spotify cdn http client")
-});
+    /// The proxy address configured in Settings for this pool, if that switch is on.
+    fn configured_proxy(self) -> Option<String> {
+        let settings = NETWORK_PROXY_SETTINGS.read().ok()?;
+        match self {
+            Self::BrowserApi
+            | Self::BrowserNoRedirect
+            | Self::SpotifyApi
+            | Self::CdnMedia
+            | Self::SpotifyCdnMedia => settings
+                .playback_enabled
+                .then(|| settings.playback_url.clone()),
+            Self::Updater => settings.update_enabled.then(|| settings.update_url.clone()),
+            Self::LongTransfer
+            | Self::LocalNas
+            | Self::ListenTogether
+            | Self::ListenTogetherNoRedirect => None,
+        }
+    }
+}
 
 static LOCAL_CDP_POOL: Lazy<Arc<reqwest::Client>> = Lazy::new(|| {
     reqwest::Client::builder()
@@ -85,52 +140,6 @@ static LOCAL_CDP_POOL: Lazy<Arc<reqwest::Client>> = Lazy::new(|| {
         .into()
 });
 
-static LONG_TRANSFER_POOL: Lazy<Arc<reqwest::Client>> = Lazy::new(|| {
-    Arc::new(reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(6)
-        .tcp_nodelay(true)
-        .user_agent(CHROME_DESKTOP_UA)
-        .build()
-        .expect("long transfer http client"))
-});
-
-static LOCAL_NAS_POOL: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(20))
-        .pool_max_idle_per_host(12)
-        .tcp_nodelay(true)
-        .user_agent(format!(
-            "AM-Light/{} (Local-NAS-Client)",
-            env!("CARGO_PKG_VERSION")
-        ))
-        .build()
-        .expect("local nas http client")
-});
-
-static LISTEN_TOGETHER_POOL: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(7))
-        .pool_max_idle_per_host(12)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .tcp_nodelay(true)
-        .user_agent(LISTEN_TOGETHER_DESKTOP_UA)
-        .build()
-        .expect("listen together http client")
-});
-
-static LISTEN_TOGETHER_NO_REDIRECT_POOL: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .tcp_nodelay(true)
-        .user_agent(LISTEN_TOGETHER_IOS_UA)
-        .build()
-        .expect("listen together redirect client")
-});
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetworkProxySettings {
     pub playback_enabled: bool,
@@ -139,53 +148,59 @@ pub struct NetworkProxySettings {
     pub update_url: String,
 }
 
+/// How a pooled client reaches the network. A client is rebuilt when its route changes, because
+/// `reqwest` reads the Windows proxy settings only once, while building.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ProxyRoute {
+enum Route {
+    Configured(String),
+    System(Arc<SystemProxy>),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SystemProxy {
     enabled: bool,
-    url: String,
+    server: String,
+    bypass: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ProxyPoolKey {
-    playback: ProxyRoute,
+struct PooledClient {
+    route: Route,
+    client: Arc<reqwest::Client>,
 }
 
-struct PlaybackProxyPools {
-    browser_api: Arc<reqwest::Client>,
-    browser_no_redirect: Arc<reqwest::Client>,
-    spotify_api: Arc<reqwest::Client>,
-    cdn_media: Arc<reqwest::Client>,
-    spotify_cdn_media: Arc<reqwest::Client>,
-}
-
-#[derive(Clone, Copy)]
-pub enum PlaybackHttpPool {
-    BrowserApi,
-    BrowserNoRedirect,
-    SpotifyApi,
-}
-
-pub struct ProxyAwareClient(PlaybackHttpPool);
+pub struct ProxyAwareClient(Pool);
 
 impl ProxyAwareClient {
     pub const fn browser_api() -> Self {
-        Self(PlaybackHttpPool::BrowserApi)
+        Self(Pool::BrowserApi)
     }
 
     pub const fn browser_no_redirect() -> Self {
-        Self(PlaybackHttpPool::BrowserNoRedirect)
+        Self(Pool::BrowserNoRedirect)
     }
 
     pub const fn spotify_api() -> Self {
-        Self(PlaybackHttpPool::SpotifyApi)
+        Self(Pool::SpotifyApi)
+    }
+
+    pub const fn long_transfer() -> Self {
+        Self(Pool::LongTransfer)
+    }
+
+    pub const fn local_nas() -> Self {
+        Self(Pool::LocalNas)
+    }
+
+    pub const fn listen_together_api() -> Self {
+        Self(Pool::ListenTogether)
+    }
+
+    pub const fn listen_together_no_redirect() -> Self {
+        Self(Pool::ListenTogetherNoRedirect)
     }
 
     fn client(&self) -> Arc<reqwest::Client> {
-        match self.0 {
-            PlaybackHttpPool::BrowserApi => browser_api(),
-            PlaybackHttpPool::BrowserNoRedirect => browser_no_redirect(),
-            PlaybackHttpPool::SpotifyApi => spotify_api(),
-        }
+        client_or_system_route(self.0)
     }
 
     pub fn get<U: reqwest::IntoUrl>(&self, url: U) -> reqwest::RequestBuilder {
@@ -207,10 +222,8 @@ impl ProxyAwareClient {
 
 static NETWORK_PROXY_SETTINGS: Lazy<RwLock<NetworkProxySettings>> =
     Lazy::new(|| RwLock::new(NetworkProxySettings::default()));
-static PLAYBACK_PROXY_POOLS: Lazy<RwLock<Option<(ProxyPoolKey, PlaybackProxyPools)>>> =
-    Lazy::new(|| RwLock::new(None));
-static UPDATER_POOL: Lazy<RwLock<Option<(ProxyRoute, Arc<reqwest::Client>)>>> =
-    Lazy::new(|| RwLock::new(None));
+static POOLS: [RwLock<Option<PooledClient>>; POOL_COUNT] =
+    [const { RwLock::new(None) }; POOL_COUNT];
 
 /// Replaces both independently configured routes after validating any enabled proxy address.
 pub fn configure_network_proxies(settings: NetworkProxySettings) -> Result<(), String> {
@@ -219,25 +232,7 @@ pub fn configure_network_proxies(settings: NetworkProxySettings) -> Result<(), S
     let mut current = NETWORK_PROXY_SETTINGS
         .write()
         .map_err(|_| "网络代理设置锁已损坏".to_string())?;
-    let playback_changed = current.playback_enabled != settings.playback_enabled
-        || current.playback_url != settings.playback_url;
-    let update_changed = current.update_enabled != settings.update_enabled
-        || current.update_url != settings.update_url;
-    if !playback_changed && !update_changed {
-        return Ok(());
-    }
     *current = settings;
-    drop(current);
-    if playback_changed {
-        *PLAYBACK_PROXY_POOLS
-            .write()
-            .map_err(|_| "播放网络连接池锁已损坏".to_string())? = None;
-    }
-    if update_changed {
-        *UPDATER_POOL
-            .write()
-            .map_err(|_| "更新网络连接池锁已损坏".to_string())? = None;
-    }
     Ok(())
 }
 
@@ -269,167 +264,173 @@ fn proxy_for(enabled: bool, url: &str) -> Result<Option<reqwest::Proxy>, String>
         .map_err(|e| format!("代理服务器地址无效: {e}"))
 }
 
-fn builder_with_proxy(
-    builder: reqwest::ClientBuilder,
-    route: &ProxyRoute,
-) -> Result<reqwest::ClientBuilder, String> {
-    match proxy_for(route.enabled, &route.url)? {
-        Some(proxy) => Ok(builder.proxy(proxy)),
-        None => Ok(builder),
+/// Longest time a proxy switched on or off in Windows (or by a proxy app) goes unnoticed.
+const SYSTEM_PROXY_TTL: Duration = Duration::from_secs(2);
+
+static SYSTEM_PROXY: Mutex<Option<(Instant, Arc<SystemProxy>)>> = Mutex::new(None);
+
+fn current_system_proxy() -> Arc<SystemProxy> {
+    let mut cached = SYSTEM_PROXY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((read_at, proxy)) = cached.as_ref() {
+        if read_at.elapsed() < SYSTEM_PROXY_TTL {
+            return Arc::clone(proxy);
+        }
+    }
+    let read = read_system_proxy();
+    let proxy = match cached.take() {
+        Some((_, old)) if *old == read => old,
+        _ => Arc::new(read),
+    };
+    *cached = Some((Instant::now(), Arc::clone(&proxy)));
+    proxy
+}
+
+/// Reads the values `reqwest` looks at when it resolves the system proxy.
+#[cfg(target_os = "windows")]
+fn read_system_proxy() -> SystemProxy {
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            val_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
+    }
+
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    let read_string = |name: &str| -> String {
+        let name = wide(name);
+        let mut buf = vec![0u16; 1024];
+        for _ in 0..2 {
+            let mut len = (buf.len() * 2) as u32;
+            let rc = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    subkey.as_ptr(),
+                    name.as_ptr(),
+                    RRF_RT_REG_SZ,
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                )
+            };
+            match rc {
+                0 => {
+                    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    return String::from_utf16_lossy(&buf[..end]);
+                }
+                // ERROR_MORE_DATA
+                234 => buf.resize(len as usize / 2 + 1, 0),
+                _ => break,
+            }
+        }
+        String::new()
+    };
+
+    let mut enabled = 0u32;
+    let mut len = 4u32;
+    let name = wide("ProxyEnable");
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut enabled as *mut u32).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || enabled == 0 {
+        // The address stays behind when the switch is off; it only matters while it is on.
+        return SystemProxy::default();
+    }
+    SystemProxy {
+        enabled: true,
+        server: read_string("ProxyServer"),
+        bypass: read_string("ProxyOverride"),
     }
 }
 
-fn playback_proxy_pools() -> Result<Option<PlaybackProxyPools>, String> {
-    let settings = NETWORK_PROXY_SETTINGS
-        .read()
-        .map_err(|_| "网络代理设置锁已损坏".to_string())?
-        .clone();
-    if !settings.playback_enabled {
-        return Ok(None);
-    }
-    let key = ProxyPoolKey {
-        playback: ProxyRoute {
-            enabled: settings.playback_enabled,
-            url: settings.playback_url,
-        },
-    };
-    if let Some((cached_key, pools)) = PLAYBACK_PROXY_POOLS
-        .read()
-        .map_err(|_| "播放网络连接池锁已损坏".to_string())?
-        .as_ref()
-    {
-        if cached_key == &key {
-            return Ok(Some(PlaybackProxyPools {
-                browser_api: Arc::clone(&pools.browser_api),
-                browser_no_redirect: Arc::clone(&pools.browser_no_redirect),
-                spotify_api: Arc::clone(&pools.spotify_api),
-                cdn_media: Arc::clone(&pools.cdn_media),
-                spotify_cdn_media: Arc::clone(&pools.spotify_cdn_media),
-            }));
+#[cfg(not(target_os = "windows"))]
+fn read_system_proxy() -> SystemProxy {
+    SystemProxy::default()
+}
+
+fn client_on_route(pool: Pool, route: Route) -> Result<Arc<reqwest::Client>, String> {
+    let slot = &POOLS[pool as usize];
+    if let Some(cached) = slot.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if cached.route == route {
+            return Ok(Arc::clone(&cached.client));
         }
     }
+    let mut slot = slot.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = slot.as_ref() {
+        if cached.route == route {
+            return Ok(Arc::clone(&cached.client));
+        }
+    }
+    let mut builder = pool.builder();
+    if let Route::Configured(url) = &route {
+        if let Some(proxy) = proxy_for(true, url)? {
+            builder = builder.proxy(proxy);
+        }
+    }
+    let client = Arc::new(
+        builder
+            .build()
+            .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?,
+    );
+    *slot = Some(PooledClient {
+        route,
+        client: Arc::clone(&client),
+    });
+    Ok(client)
+}
 
-    let route = &key.playback;
-    let browser_api = builder_with_proxy(
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(6))
-            .timeout(Duration::from_secs(15))
-            .pool_max_idle_per_host(24)
-            .tcp_nodelay(true)
-            .user_agent(CHROME_DESKTOP_UA),
-        route,
-    )?
-    .build()
-    .map_err(|e| format!("创建播放 API HTTP 客户端失败: {e}"))?;
-    let browser_no_redirect = builder_with_proxy(
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(12))
-            .tcp_nodelay(true)
-            .user_agent(CHROME_DESKTOP_UA),
-        route,
-    )?
-    .build()
-    .map_err(|e| format!("创建播放登录 HTTP 客户端失败: {e}"))?;
-    let spotify_api = builder_with_proxy(
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(6))
-            .timeout(Duration::from_secs(18))
-            .pool_max_idle_per_host(16)
-            .tcp_nodelay(true)
-            .user_agent(SPOTIFY_EDGE_UA),
-        route,
-    )?
-    .build()
-    .map_err(|e| format!("创建 Spotify API HTTP 客户端失败: {e}"))?;
-    let cdn_media = builder_with_proxy(
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(20))
-            .pool_max_idle_per_host(12)
-            .tcp_nodelay(true)
-            .user_agent(CHROME_DESKTOP_UA),
-        route,
-    )?
-    .build()
-    .map_err(|e| format!("创建播放 CDN HTTP 客户端失败: {e}"))?;
-    let spotify_cdn_media = builder_with_proxy(
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(6))
-            .timeout(Duration::from_secs(20))
-            .pool_max_idle_per_host(8)
-            .tcp_nodelay(true)
-            .user_agent(SPOTIFY_EDGE_UA),
-        route,
-    )?
-    .build()
-    .map_err(|e| format!("创建 Spotify CDN HTTP 客户端失败: {e}"))?;
-
-    let pools = PlaybackProxyPools {
-        browser_api: Arc::new(browser_api),
-        browser_no_redirect: Arc::new(browser_no_redirect),
-        spotify_api: Arc::new(spotify_api),
-        cdn_media: Arc::new(cdn_media),
-        spotify_cdn_media: Arc::new(spotify_cdn_media),
+fn client(pool: Pool) -> Result<Arc<reqwest::Client>, String> {
+    let route = match pool.configured_proxy() {
+        Some(url) => Route::Configured(url),
+        None => Route::System(current_system_proxy()),
     };
-    *PLAYBACK_PROXY_POOLS
-        .write()
-        .map_err(|_| "播放网络连接池锁已损坏".to_string())? = Some((key, PlaybackProxyPools {
-        browser_api: Arc::clone(&pools.browser_api),
-        browser_no_redirect: Arc::clone(&pools.browser_no_redirect),
-        spotify_api: Arc::clone(&pools.spotify_api),
-        cdn_media: Arc::clone(&pools.cdn_media),
-        spotify_cdn_media: Arc::clone(&pools.spotify_cdn_media),
-    }));
-    Ok(Some(pools))
+    client_on_route(pool, route)
+}
+
+fn client_or_system_route(pool: Pool) -> Arc<reqwest::Client> {
+    client(pool)
+        .or_else(|_| client_on_route(pool, Route::System(current_system_proxy())))
+        .expect("http client")
 }
 
 #[inline]
 pub fn browser_api() -> Arc<reqwest::Client> {
-    playback_proxy_pools()
-        .ok()
-        .flatten()
-        .map(|pools| pools.browser_api)
-        .unwrap_or_else(|| Arc::new(BROWSER_API_POOL.clone()))
+    client_or_system_route(Pool::BrowserApi)
 }
 
 #[inline]
 pub fn browser_no_redirect() -> Arc<reqwest::Client> {
-    playback_proxy_pools()
-        .ok()
-        .flatten()
-        .map(|pools| pools.browser_no_redirect)
-        .unwrap_or_else(|| Arc::new(BROWSER_NO_REDIRECT_POOL.clone()))
-}
-
-#[inline]
-pub fn spotify_api() -> Arc<reqwest::Client> {
-    playback_proxy_pools()
-        .ok()
-        .flatten()
-        .map(|pools| pools.spotify_api)
-        .unwrap_or_else(|| Arc::new(SPOTIFY_API_POOL.clone()))
+    client_or_system_route(Pool::BrowserNoRedirect)
 }
 
 /// Zero-cookie isolated CDN client for streaming media & motion artwork downloads.
 #[inline]
 pub fn cdn_media() -> Arc<reqwest::Client> {
-    playback_proxy_pools()
-        .ok()
-        .flatten()
-        .map(|pools| pools.cdn_media)
-        .unwrap_or_else(|| Arc::new(CDN_MEDIA_POOL.clone()))
+    client_or_system_route(Pool::CdnMedia)
 }
 
 /// Zero-cookie isolated Spotify CDN client for encrypted audio segment downloads.
 #[inline]
 pub fn spotify_cdn_media() -> Arc<reqwest::Client> {
-    playback_proxy_pools()
-        .ok()
-        .flatten()
-        .map(|pools| pools.spotify_cdn_media)
-        .unwrap_or_else(|| Arc::new(SPOTIFY_CDN_MEDIA_POOL.clone()))
+    client_or_system_route(Pool::SpotifyCdnMedia)
 }
 
 /// Localhost-only (`.no_proxy()`) client for Edge/Chrome DevTools Protocol RPC.
@@ -440,53 +441,11 @@ pub fn local_cdp() -> Arc<reqwest::Client> {
 
 #[inline]
 pub fn long_transfer() -> Arc<reqwest::Client> {
-    Arc::clone(&LONG_TRANSFER_POOL)
-}
-
-#[inline]
-pub fn local_nas() -> reqwest::Client {
-    LOCAL_NAS_POOL.clone()
-}
-
-#[inline]
-pub fn listen_together_api() -> reqwest::Client {
-    LISTEN_TOGETHER_POOL.clone()
-}
-
-#[inline]
-pub fn listen_together_no_redirect() -> reqwest::Client {
-    LISTEN_TOGETHER_NO_REDIRECT_POOL.clone()
+    client_or_system_route(Pool::LongTransfer)
 }
 
 pub fn updater_client() -> Result<Arc<reqwest::Client>, String> {
-    let settings = NETWORK_PROXY_SETTINGS
-        .read()
-        .map_err(|_| "网络代理设置锁已损坏".to_string())?
-        .clone();
-    let route = ProxyRoute {
-        enabled: settings.update_enabled,
-        url: settings.update_url,
-    };
-    if let Some((cached_route, client)) = UPDATER_POOL
-        .read()
-        .map_err(|_| "更新网络连接池锁已损坏".to_string())?
-        .as_ref()
-    {
-        if cached_route == &route {
-            return Ok(Arc::clone(client));
-        }
-    }
-    let built = builder_with_proxy(reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .pool_max_idle_per_host(4)
-        .user_agent(format!("AM-Light/{}", env!("CARGO_PKG_VERSION"))), &route)?
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
-    let built = Arc::new(built);
-    *UPDATER_POOL
-        .write()
-        .map_err(|_| "更新网络连接池锁已损坏".to_string())? = Some((route, Arc::clone(&built)));
-    Ok(built)
+    client(Pool::Updater)
 }
 
 #[cfg(test)]
@@ -587,5 +546,29 @@ mod tests {
             update_url: String::new(),
         };
         assert!(validate_network_proxies(&invalid).is_err());
+    }
+
+    #[test]
+    fn switching_the_windows_proxy_rebuilds_only_clients_that_use_it() {
+        let off = Route::System(Arc::new(SystemProxy::default()));
+        let on = Route::System(Arc::new(SystemProxy {
+            enabled: true,
+            server: "127.0.0.1:7890".to_string(),
+            bypass: "localhost;<local>".to_string(),
+        }));
+        let same_as_off = Route::System(Arc::new(SystemProxy::default()));
+
+        let first = client_on_route(Pool::LongTransfer, off).expect("direct client");
+        let reused = client_on_route(Pool::LongTransfer, same_as_off.clone()).expect("reused");
+        assert!(Arc::ptr_eq(&first, &reused));
+        let switched = client_on_route(Pool::LongTransfer, on).expect("proxied client");
+        assert!(!Arc::ptr_eq(&first, &switched));
+        let back = client_on_route(Pool::LongTransfer, same_as_off).expect("direct again");
+        assert!(!Arc::ptr_eq(&switched, &back));
+
+        let configured = Route::Configured("http://127.0.0.1:9".to_string());
+        let fixed = client_on_route(Pool::SpotifyCdnMedia, configured.clone()).expect("fixed");
+        let fixed_again = client_on_route(Pool::SpotifyCdnMedia, configured).expect("fixed");
+        assert!(Arc::ptr_eq(&fixed, &fixed_again));
     }
 }

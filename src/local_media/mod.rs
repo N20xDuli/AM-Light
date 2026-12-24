@@ -76,8 +76,8 @@ const MAX_TAG_READ_BYTES: usize = 16 * 1024 * 1024;
 const SUBSONIC_API_VERSION: &str = "1.16.1";
 const SUBSONIC_CLIENT_NAME: &str = "AM-Light";
 
-static LOCAL_HTTP: Lazy<reqwest::Client> =
-    Lazy::new(|| crate::http_client::local_nas().clone());
+static LOCAL_HTTP: crate::http_client::ProxyAwareClient =
+    crate::http_client::ProxyAwareClient::local_nas();
 
 static SALT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
