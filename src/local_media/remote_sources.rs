@@ -295,13 +295,11 @@ pub(super) async fn webdav_propfind(
         .map_err(|e| format!("WebDAV 请求失败: {e}"))?;
     let status = resp.status();
     if status.as_u16() == 401 || status.as_u16() == 403 {
-        return Err(format!(
-            "WebDAV 认证失败 (HTTP {})，请检查用户名与密码",
-            status.as_u16()
-        ));
+        crate::logger::warn("webdav", &format!("sign-in refused: HTTP {}", status.as_u16()));
+        return Err("用户名或密码错误".to_string());
     }
     if !(status.is_success() || status.as_u16() == 207) {
-        return Err(format!("WebDAV 返回异常状态 HTTP {}", status.as_u16()));
+        return Err(format!("服务器返回错误（{}）", status.as_u16()));
     }
     let text = resp
         .text()
@@ -496,6 +494,7 @@ pub(super) async fn scan_webdav_source(source: &LocalNasSource) -> Result<Vec<Tr
                 album_from_tag: false,
                 local_path: None,
                 webdav_url: Some(item_url.to_string()),
+                clip: None,
             };
             store_track_record(&rec);
             all_records.push(rec);
@@ -737,6 +736,7 @@ pub(super) fn parse_subsonic_song(source: &LocalNasSource, v: &Value) -> Option<
         album_from_tag: true,
         local_path: None,
         webdav_url: None,
+        clip: None,
     };
     store_track_record(&rec);
     Some(track)
@@ -798,7 +798,7 @@ pub(super) fn parse_subsonic_artist_card(source: &LocalNasSource, v: &Value) -> 
 
 pub(super) fn parse_subsonic_playlist_card(source: &LocalNasSource, v: &Value) -> Option<LocalCard> {
     let pl_id = json_str_or_num(v, "id")?;
-    let name = json_str_or_num(v, "name").unwrap_or_else(|| "Subsonic 歌单".to_string());
+    let name = json_str_or_num(v, "name").unwrap_or_else(|| "Subsonic 播放列表".to_string());
     let song_count = json_u32(v, "songCount");
     let comment = json_str_or_num(v, "comment").unwrap_or_default();
     let cover = json_str_or_num(v, "coverArt")
@@ -815,7 +815,7 @@ pub(super) fn parse_subsonic_playlist_card(source: &LocalNasSource, v: &Value) -
         subtitle,
         description: comment,
         artwork_url: cover,
-        badge: Some("歌单".to_string()),
+        badge: Some("播放列表".to_string()),
         track_input: None,
     })
 }
@@ -997,6 +997,10 @@ pub(super) fn build_snapshot(
     warnings: Vec<String>,
 ) -> CachedSnapshot {
     let enabled_sources: Vec<&LocalNasSource> = sources.iter().filter(|s| s.enabled).collect();
+    let user_library = user_library();
+    if !user_library.excluded.is_empty() {
+        records.retain(|r| !user_library.excluded.contains(&r.track.id));
+    }
 
     // Propagate covers to coverless album siblings before building albums/artists/folders/songs
     inherit_album_sibling_artwork(&mut records);
@@ -1118,7 +1122,7 @@ pub(super) fn build_snapshot(
             kind: "local-album".to_string(),
             title: album_title,
             subtitle: format!("{display_artist} · {} 首", grp.len()),
-            description: format!("{display_artist} 的本地专辑，共 {} 首曲目", grp.len()),
+            description: format!("{} 首歌曲", grp.len()),
             artwork_url: art,
             badge,
             track_input: first_rec.map(|r| r.track.clone()),
@@ -1180,8 +1184,8 @@ pub(super) fn build_snapshot(
             id: art_id,
             kind: "local-artist".to_string(),
             title: artist_name,
-            subtitle: format!("{} 首曲目 · {} 张专辑", grp.len(), rel_albums.len()),
-            description: format!("{} 首本地与 NAS 曲目", grp.len()),
+            subtitle: format!("{} 首歌曲 · {} 张专辑", grp.len(), rel_albums.len()),
+            description: format!("{} 首歌曲", grp.len()),
             artwork_url: art,
             badge: Some("艺人".to_string()),
             track_input: first_rec.map(|r| r.track.clone()),
@@ -1234,7 +1238,7 @@ pub(super) fn build_snapshot(
             id: fid,
             kind: folder_kind,
             title: folder_name,
-            subtitle: format!("{} 首曲目", grp.len()),
+            subtitle: format!("{} 首歌曲", grp.len()),
             description: desc,
             artwork_url: art,
             badge,
@@ -1292,7 +1296,9 @@ pub(super) fn build_snapshot(
                 .push(c.clone());
             playlists.push(c);
         }
-        subsonic_songs.extend(sdata.songs);
+        subsonic_songs.extend(
+            sdata.songs.into_iter().filter(|t| !user_library.excluded.contains(&t.id)),
+        );
     }
 
     // Combine songs (local/SMB/WebDAV + Subsonic sample) & per-track size / folder lookup tables
@@ -1334,8 +1340,8 @@ pub(super) fn build_snapshot(
     let mut shelves: Vec<EditorialShelf> = Vec::new();
     if !albums.is_empty() {
         shelves.push(EditorialShelf {
-            title: "最近添加 / 专辑".to_string(),
-            subtitle: format!("共 {} 张本地与 NAS 专辑", albums.len()),
+            title: "最近添加".to_string(),
+            subtitle: format!("{} 张专辑", albums.len()),
             kind: EditorialShelfKind::SquareShelf,
             items: albums.iter().take(24).map(card_to_editorial_item).collect(),
         });
@@ -1349,8 +1355,8 @@ pub(super) fn build_snapshot(
     dir_and_pl.extend(folders.iter().take(18).map(card_to_editorial_item));
     if !dir_and_pl.is_empty() {
         shelves.push(EditorialShelf {
-            title: "网络与本地目录 / 歌单".to_string(),
-            subtitle: format!("{} 个歌单 · {} 个音乐目录", playlists.len(), folders.len()),
+            title: "播放列表与文件夹".to_string(),
+            subtitle: format!("{} 个播放列表 · {} 个文件夹", playlists.len(), folders.len()),
             kind: EditorialShelfKind::SquareShelf,
             items: dir_and_pl,
         });
@@ -1358,8 +1364,8 @@ pub(super) fn build_snapshot(
 
     if !songs.is_empty() {
         shelves.push(EditorialShelf {
-            title: "快速开听".to_string(),
-            subtitle: "点击立即通过原生音频引擎直出播放".to_string(),
+            title: "歌曲".to_string(),
+            subtitle: String::new(),
             kind: EditorialShelfKind::TrackGrid,
             items: songs.iter().take(24).map(track_to_editorial_item).collect(),
         });
@@ -1401,19 +1407,18 @@ pub(super) fn build_snapshot(
     }
 
     let summary_note = if enabled_sources.is_empty() {
-        "尚未配置本地文件夹或 NAS 音乐源。请在设置中点击「添加本地文件夹」「打开音频文件」或配置 SMB / WebDAV / Subsonic 音乐库。".to_string()
+        "未添加音乐文件夹，请在设置中添加。".to_string()
     } else {
         let base_note = format!(
-            "已连接 {} 个源 · {} 首曲目 · {} 张专辑 · {} 个目录",
+            "{} 个文件夹 · {} 首歌曲 · {} 张专辑",
             enabled_sources.len(),
             songs.len(),
-            albums.len(),
-            folders.len()
+            albums.len()
         );
         if warnings.is_empty() {
             base_note
         } else {
-            format!("{base_note}（部分源提示：{}）", warnings.join("；"))
+            format!("{base_note}（部分无法访问：{}）", warnings.join("；"))
         }
     };
 

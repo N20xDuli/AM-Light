@@ -6,6 +6,7 @@
 use super::sidebar::{SIDEBAR_FOOTER_H, SIDEBAR_FOOTER_MARGIN};
 use super::*;
 use crate::bilibili_api::BiliFeedVideoItem;
+use crate::i18n::ui_label;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Bilibili signature sakura pink (`#FB7299`).
@@ -570,7 +571,7 @@ impl AppUi {
         r.stroke_rounded_rect(rect, radius, border, 1.0);
         if let Some(ic) = icon {
             let ic_sz = 13.0;
-            let tw = r.measure_single_line_text_width(label, 12.2, if active { 600 } else { 500 });
+            let tw = r.measure_single_line_text_width(&ui_label(label), 12.2, if active { 600 } else { 500 });
             let total = ic_sz + 5.0 + tw;
             let sx = (rect.center_x() - total * 0.5).max(rect.x + 8.0);
             r.draw_icon(
@@ -580,12 +581,12 @@ impl AppUi {
             );
             let tr = RectF::new(sx + ic_sz + 5.0, rect.y, (rect.right() - sx - ic_sz - 11.0).max(8.0), rect.h);
             r.push_clip(tr);
-            r.draw_text(label, tr, 12.2, if active { 600 } else { 500 }, fg, TextAlign::Left, true, false);
+            r.draw_text(&ui_label(label), tr, 12.2, if active { 600 } else { 500 }, fg, TextAlign::Left, true, false);
             r.pop_clip();
         } else {
             let tr = rect.inset(8.0, 0.0);
             r.push_clip(tr);
-            r.draw_text(label, tr, 12.2, if active { 600 } else { 500 }, fg, TextAlign::Center, true, false);
+            r.draw_text(&ui_label(label), tr, 12.2, if active { 600 } else { 500 }, fg, TextAlign::Center, true, false);
             r.pop_clip();
         }
         self.hit_regions.push(HitRegion { rect, action });
@@ -786,7 +787,7 @@ impl AppUi {
         let text_r = RectF::new(row.x + 38.0, row.y, (row.w - 38.0 - right_pad).max(32.0), row.h);
         r.push_clip(text_r);
         r.draw_text(
-            label,
+            &ui_label(label),
             text_r,
             14.0,
             if active { 600 } else { 400 },
@@ -1157,7 +1158,7 @@ impl AppUi {
         let mine_hdr = RectF::new(x0 + pad_x + 4.0, y, sb.w - pad_x * 2.0 - 8.0, 24.0);
         if mine_hdr.bottom() >= nav_clip.y && mine_hdr.y <= nav_clip.bottom() {
             r.draw_text(
-                "我的",
+                &ui_label("我的"),
                 mine_hdr,
                 12.0,
                 600,
@@ -1614,7 +1615,7 @@ impl AppUi {
         let nav_gap = 4.0;
         let mut nav_widths = [0.0f32; BILI_HEADER_NAV.len()];
         for (i, &(label, _)) in BILI_HEADER_NAV.iter().enumerate() {
-            nav_widths[i] = r.measure_single_line_text_width(label, 13.5, 600) + 14.0;
+            nav_widths[i] = r.measure_single_line_text_width(&ui_label(label), 13.5, 600) + 14.0;
         }
         let min_search_w = if w >= 720.0 { 180.0 } else { 120.0 };
         let max_left_w = (right_x - inner_l - min_search_w - 28.0).max(52.0);
@@ -1646,7 +1647,7 @@ impl AppUi {
                 bili_text_primary(is_light).lerp(bili_pink_text(is_light), hov_t)
             };
             r.draw_text(
-                label,
+                &ui_label(label),
                 nr,
                 13.5,
                 if is_act { 600 } else { 500 },
@@ -1741,7 +1742,7 @@ impl AppUi {
             } else {
                 r.draw_icon(icon, RectF::new(qr.center_x() - 7.5, qr.y + 4.0, 15.0, 15.0), fg);
                 r.draw_text(
-                    label,
+                    &ui_label(label),
                     RectF::new(qr.x, qr.y + 21.0, qr.w, 14.0),
                     10.5,
                     500,
@@ -1793,7 +1794,7 @@ impl AppUi {
             );
             r.stroke_circle(av_r.center_x(), av_r.center_y(), av_sz * 0.5, BILI_PINK.with_alpha(0.55), 1.0);
             r.draw_text(
-                "登录",
+                &ui_label("登录"),
                 av_r,
                 9.5,
                 700,
@@ -1852,7 +1853,7 @@ impl AppUi {
             );
             r.draw_icon(icon, cr.inset(10.0, 10.0), Color::rgb(255, 255, 255));
             r.draw_text(
-                label,
+                &ui_label(label),
                 RectF::new(er.x, cr.bottom() + 4.0, er.w, 16.0),
                 12.0,
                 500,
@@ -1989,7 +1990,7 @@ impl AppUi {
                 let tr = pr.inset(3.0, 0.0);
                 r.push_clip(tr);
                 r.draw_text(
-                    ch.label,
+                    &ui_label(ch.label),
                     tr,
                     12.5,
                     if is_act { 600 } else { 400 },
@@ -2024,7 +2025,7 @@ impl AppUi {
         let is_light = Theme::is_light();
         let heading = active_tab.heading();
         r.draw_text(
-            &heading,
+            &ui_label(&heading),
             RectF::new(x0, y, (w - 190.0).max(120.0), 30.0),
             19.0,
             700,
@@ -2062,7 +2063,7 @@ impl AppUi {
             let row_h = 26.0;
             let gap = 8.0;
             for &(label, rid) in BILI_RANKING_TABS {
-                let pw = (r.measure_single_line_text_width(label, 12.2, 600) + 22.0).max(52.0);
+                let pw = (r.measure_single_line_text_width(&ui_label(label), 12.2, 600) + 22.0).max(52.0);
                 if px > x0 && px + pw > x0 + w {
                     px = x0;
                     y += row_h + 6.0;
@@ -2738,6 +2739,7 @@ impl AppUi {
         let win_h = r.logical_height();
         let cur_aid = self.smtc.adam_id.clone().unwrap_or_default();
 
+        let queue = std::sync::Arc::new(tracks.to_vec());
         for (i, track) in tracks.iter().enumerate() {
             let row = i / cols;
             let col = i % cols;
@@ -2749,7 +2751,7 @@ impl AppUi {
             let item = bili_item_from_track(track);
             let card_r = RectF::new(cx, cy, col_w, card_h);
             let act = UiAction::PlayBiliVideoQueue {
-                tracks: tracks.to_vec(),
+                tracks: std::sync::Arc::clone(&queue),
                 index: i,
             };
             self.draw_bili_video_card_with_action(r, card_r, &item, None, key_prefix, Some(act));
@@ -2855,12 +2857,12 @@ impl AppUi {
             } else {
                 None
             };
-            if let Some(btxt) = badge_txt {
-                let bw = (r.measure_single_line_text_width(btxt, 10.0, 600) + 12.0).clamp(36.0, 74.0);
+            if let Some(btxt) = badge_txt.map(ui_label) {
+                let bw = (r.measure_single_line_text_width(&btxt, 10.0, 600) + 12.0).clamp(36.0, 74.0);
                 let br = RectF::new(art_r.x + 6.0, art_r.y + 6.0, bw, 18.0);
                 r.fill_rounded_rect(br, 4.0, Color::rgba(14, 16, 22, 0.72));
                 r.draw_text(
-                    btxt,
+                    &btxt,
                     br,
                     10.0,
                     600,

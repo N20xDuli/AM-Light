@@ -1,5 +1,14 @@
 use super::*;
 
+/// Name of a saved account, or its ID while the name is unknown.
+fn saved_account_name(name: &str, id_kind: &str, id: impl std::fmt::Display) -> String {
+    if name.trim().is_empty() {
+        format!("{id_kind} {id}")
+    } else {
+        name.to_string()
+    }
+}
+
 impl AppUi {
     pub fn new(wake_hwnd: usize) -> Self {
         let (settings, official_account) = if wake_hwnd == 0 {
@@ -52,6 +61,7 @@ impl AppUi {
         lyrics_view.cjk_wave_shear = settings.lyrics_cjk_wave_shear;
         lyrics_view.latin_long_word_float = settings.lyrics_latin_long_word_float;
         lyrics_view.latin_letter_spacing = settings.lyrics_latin_letter_spacing;
+        lyrics_view.remembered_offsets = settings.lyrics_offsets.clone();
         lyrics_view.lift_distance = settings.lyrics_lift_distance;
         lyrics_view.tagged_emphasis_fx = settings.lyrics_tagged_emphasis_fx;
         lyrics_view.audio_quality_badge_cfg = settings.lyrics_audio_quality_badge;
@@ -85,18 +95,16 @@ impl AppUi {
             vip_label: settings.netease_vip_label.clone(),
             is_vip: settings.netease_is_vip,
             message: if has_ne_cookie && settings.netease_uid > 0 {
+                let name = saved_account_name(&settings.netease_nickname, "UID", settings.netease_uid);
                 if !settings.netease_vip_label.is_empty() {
-                    format!(
-                        "已保存登录：{} · {} (UID {})",
-                        settings.netease_nickname, settings.netease_vip_label, settings.netease_uid
-                    )
+                    format!("{name} · {}", settings.netease_vip_label)
                 } else {
-                    format!("已保存登录：{} (UID {})", settings.netease_nickname, settings.netease_uid)
+                    name
                 }
             } else if has_ne_cookie {
-                "已保存网易云 Cookie，正在同步账号信息...".to_string()
+                "正在同步账号…".to_string()
             } else {
-                "未登录网易云账号（游客模式可浏览榜单并播放免费音源）".to_string()
+                "未登录时可播放免费歌曲".to_string()
             },
         };
         let qq_cookie_diag = qq_api::inspect_qq_cookie(&settings.qq_cookie);
@@ -108,11 +116,11 @@ impl AppUi {
             avatar_url: (!settings.qq_avatar_url.trim().is_empty())
                 .then(|| settings.qq_avatar_url.clone()),
             message: if qq_logged_in {
-                format!("已保存连接：{} (QQ {})", settings.qq_nickname, settings.qq_uin)
+                saved_account_name(&settings.qq_nickname, "QQ", &settings.qq_uin)
             } else if !settings.qq_cookie.trim().is_empty() && !qq_cookie_diag.has_keyst {
-                "已保存的 QQ 音乐 Cookie 缺少 qm_keyst，请扫码登录或重新粘贴完整请求头 Cookie".to_string()
+                "Cookie 缺少 qm_keyst，请重新登录".to_string()
             } else {
-                "未配置 QQ 音乐账号（游客模式可浏览全站并播放免费曲目）".to_string()
+                "未登录时可播放免费歌曲".to_string()
             },
         };
         let init_kg_auth = kugou_api::parse_kugou_cookie(&settings.kugou_cookie);
@@ -123,12 +131,9 @@ impl AppUi {
             nickname: settings.kugou_nickname.clone(),
             avatar_url: settings.kugou_avatar_url.clone(),
             message: if kg_logged_in {
-                format!(
-                    "已保存连接：{} (UID {})",
-                    settings.kugou_nickname, settings.kugou_uid
-                )
+                saved_account_name(&settings.kugou_nickname, "UID", settings.kugou_uid)
             } else {
-                "未登录酷狗账号（游客模式可浏览榜单并播放免费曲目）".to_string()
+                "未登录时可播放免费歌曲".to_string()
             },
             dfid: settings.kugou_dfid.clone(),
             mid: settings.kugou_mid.clone(),
@@ -143,9 +148,9 @@ impl AppUi {
             avatar_url: (!settings.bili_avatar_url.trim().is_empty())
                 .then(|| settings.bili_avatar_url.clone()),
             message: if settings.bili_uid > 0 && !settings.bili_cookie.is_empty() {
-                format!("已保存 B 站账号：{} (UID {})", settings.bili_nickname, settings.bili_uid)
+                saved_account_name(&settings.bili_nickname, "UID", settings.bili_uid)
             } else {
-                "未登录 B 站账号（游客模式可畅听 192k 音频；登录大会员可解锁无损 FLAC）".to_string()
+                "未登录时可播放 192 kbps 音频，大会员可播放无损".to_string()
             },
         };
         let init_spotify_account =
@@ -164,9 +169,9 @@ impl AppUi {
                     is_premium: settings.spotify_is_premium,
                     country: String::new(),
                     message: if !settings.spotify_display_name.trim().is_empty() {
-                        format!("已保存登录：{}", settings.spotify_display_name)
+                        settings.spotify_display_name.clone()
                     } else {
-                        "已保存 Spotify 令牌，点击「验证账号」同步状态".to_string()
+                        "已保存登录信息，尚未验证".to_string()
                     },
                 })
             } else {
@@ -260,6 +265,7 @@ impl AppUi {
             search_char_xs_query: String::new(),
             search_caret_screen_x: 0.0,
             search_last_click_at: None,
+            field_edit: Default::default(),
             search_filter: 0,
             last_search_typed: None,
             last_dispatched_query: String::new(),
@@ -381,7 +387,6 @@ impl AppUi {
             binaural: BinauralStatus::default(),
             am_exclusive_status: crate::am_exclusive::status_snapshot(),
             last_am_exclusive_rev: crate::am_exclusive::state_rev(),
-            show_advanced_spatial: false, // Strictly hidden by default!
             shuffle_on: false,
             repeat_on: false,
             repeat_mode: RepeatMode::Off,
@@ -428,6 +433,7 @@ impl AppUi {
             kugou_qr: None,
             local_home_summary: String::new(),
             local_scanning: false,
+            local_rescan_queued: false,
             local_songs: Vec::new(),
             local_track_file_sizes: HashMap::new(),
             local_track_folder_paths: HashMap::new(),
@@ -448,6 +454,7 @@ impl AppUi {
             local_master_max_scroll_y: 0.0,
             local_master_rect: RectF::default(),
             local_more_menu_open: false,
+            local_more_menu_first: 0,
             local_more_btn_rect: RectF::default(),
             local_more_menu_rect: RectF::default(),
             local_sort_mode: init_local_sort_mode,
@@ -458,6 +465,7 @@ impl AppUi {
             comments_modal: CommentsModalState::default(),
             bili_home: page_bili_home::BiliHomeUiState::default(),
             bili_social: page_bili_social::BiliSocialUiState::default(),
+            bili_pending_parts: None,
             bili_video_stage: BiliVideoStageState::default(),
             bili_video_engine: crate::bili_video::BiliVideoEngine::new(),
             local_lyrics_indexed_count: 0,
@@ -494,6 +502,17 @@ impl AppUi {
             playlist_cache_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_playlist_cache_disk: std::sync::Arc::new(std::sync::Mutex::new(None)),
             play_next_queue_ver: 0,
+            play_start_seq: 0,
+            auto_starting: false,
+            consecutive_play_failures: 0,
+            last_user_nav: None,
+            pending_hybrid_start: None,
+            resume_seek_sec: None,
+            restored_list_start: None,
+            paused_by_user: false,
+            queue_drag_track: None,
+            queue_saver: queue_session::QueueSaver::default(),
+            cached_queue_upcoming_at: 0,
             cached_queue_sig: (u8::MAX, 0, 0, 0, 0, false, 0, 0),
             cached_queue_tracks: std::sync::Arc::from(Vec::<AgentTrackInput>::new()),
             cached_lib_songs_hybrid: std::cell::RefCell::new(CachedLibSongsHybrid::default()),
@@ -632,14 +651,13 @@ impl AppUi {
             playback_mismatch_toast_count: 0,
             playback_mismatch_unread_count: 0,
             recent_playback_mismatches: Vec::new(),
-            settings_scroll_to_compat_diag: false,
             settings_scroll_to_local_nas: false,
-            settings_scroll_to_desktop_lyrics: false,
             settings_nav: settings_nav::SettingsNavState::new(),
             settings_window_view: false,
             settings_locating: false,
             settings_hwnd: 0,
             pending_settings_section: None,
+            pending_settings_detail: None,
             detail_req_seq: 0,
             detail_desc_scroll_y: 0.0,
             detail_desc_scroll_target_y: 0.0,
@@ -699,6 +717,8 @@ impl AppUi {
             play_next_queue: std::collections::VecDeque::new(),
             #[cfg(test)]
             test_base_queue: None,
+            #[cfg(test)]
+            test_artist_lookup: None,
             last_mouse_move_at: now,
             last_user_interaction_at: now,
             has_active_glass_motion: false,
@@ -712,6 +732,7 @@ impl AppUi {
             seen_toggle_ids_this_frame: std::collections::HashSet::new(),
             queue_popover_anchor: RectF::default(),
             more_popover_anchor: RectF::default(),
+            bar_volume_visible: false,
             more_popover_rect: RectF::default(),
             sidebar_footer_popover_anchor: RectF::default(),
             sidebar_footer_popover_anchor_radius: 10.0,
@@ -766,7 +787,6 @@ impl AppUi {
             album_bg_expand_spring: lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0),
             backdrop_fp: BackdropFingerprint::default(),
             am_native_guide_expanded: false,
-            perf_policy_expanded: false,
             perf_policy_engine: PerfPolicyEngine::new(),
             perf_directives: EffectivePerfDirectives::default(),
             perf_telemetry_monitor: None,
@@ -779,6 +799,10 @@ impl AppUi {
             last_perf_sync_interval: 0,
             perf_high_hz_streak: 0,
             close_prompt_open: false,
+            local_playlist_dialog: None,
+            closing_local_playlist_dialog: None,
+            local_playlist_dialog_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
+            confirm_prompt: None,
             close_prompt_remember: true,
             last_tray_tooltip_title: String::new(),
             show_output_device_popover: false,
@@ -822,6 +846,9 @@ impl AppUi {
         };
 
         if wake_hwnd != 0 {
+            ui.rt.spawn_blocking(|| {
+                local_media::user_library();
+            });
             if !crate::paths::is_test_sandbox() {
                 ui.ensure_plugins_loaded();
                 let safe_mode = crate::plugins::safe_mode_policy().bypass_third_party_plugins;
@@ -881,7 +908,12 @@ impl AppUi {
                             }
                             Ok(Err(e)) => {
                                 if !native_player::is_download_cancelled_err(&e) {
-                                    let _ = tx_i.send(AsyncMsg::BannerError(e));
+                                    fail_native_start(expected_gen).await;
+                                    let _ = tx_i.send(AsyncMsg::TrackStartFailed {
+                                        request: StartRequest::Native(expected_gen),
+                                        error: e,
+                                        auto: native_player::is_auto_start(expected_gen),
+                                    });
                                 }
                             }
                             Err(_) => {
@@ -889,9 +921,13 @@ impl AppUi {
                                     "playback",
                                     "auto_advance_gen_cb timed out after 25s",
                                 );
-                                let _ = tx_i.send(AsyncMsg::BannerError(
-                                    "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
-                                ));
+                                fail_native_start(expected_gen).await;
+                                let _ = tx_i.send(AsyncMsg::TrackStartFailed {
+                                    request: StartRequest::Native(expected_gen),
+                                    error: "播放超时，请重试"
+                                        .to_string(),
+                                    auto: native_player::is_auto_start(expected_gen),
+                                });
                             }
                         }
                         Self::post_ui_wake(hwnd_i);
@@ -972,6 +1008,7 @@ impl AppUi {
         // and real-time directory watcher regardless of active streaming playback backend!
         sync_backend_runtime_globals(&self.settings);
         self.sync_am_exclusive_config();
+        self.load_saved_queue_async();
         self.sync_local_library_watcher_and_lyrics_index();
         if !self.settings.local_sources.is_empty() {
             self.scan_local_library(false);
@@ -1137,14 +1174,14 @@ impl AppUi {
                 let fmt = st.format_text.trim();
                 let txt = if fmt.is_empty() {
                     if st.external_broker {
-                        "独占生效（外部 AMExclusive）".to_string()
+                        "独占输出中（AMExclusive）".to_string()
                     } else {
-                        "独占生效".to_string()
+                        "独占输出中".to_string()
                     }
                 } else if st.mode_detail.eq_ignore_ascii_case("compatible") {
-                    format!("独占生效（兼容转换）· {fmt}")
+                    format!("独占输出中 · {fmt}（已转换）")
                 } else {
-                    format!("独占生效 · {fmt}")
+                    format!("独占输出中 · {fmt}")
                 };
                 (txt, Theme::signal_green())
             }
@@ -1152,19 +1189,19 @@ impl AppUi {
                 let msg = if !st.last_error_text.trim().is_empty() {
                     st.last_error_text.clone()
                 } else {
-                    "独占初始化失败，已回退共享模式".to_string()
+                    "独占输出失败，已使用共享模式".to_string()
                 };
                 (msg, Theme::accent())
             }
             ExclusiveRuntimePhase::DisablePending => {
-                ("正在释放独占音频设备...".to_string(), Theme::text_muted())
+                ("正在释放设备…".to_string(), Theme::text_muted())
             }
             ExclusiveRuntimePhase::WaitingForAgent => {
                 if !st.last_error_text.trim().is_empty() {
                     (st.last_error_text.clone(), Theme::signal_amber())
                 } else {
                     (
-                        "已开启 · 等待 Apple Music 播放服务连接".to_string(),
+                        "等待连接 Apple Music".to_string(),
                         Theme::signal_amber(),
                     )
                 }
@@ -1175,7 +1212,7 @@ impl AppUi {
                     (st.last_error_text.clone(), Theme::signal_amber())
                 } else {
                     (
-                        "已就绪 · 播放音频时自动接管独占输出".to_string(),
+                        "等待播放".to_string(),
                         Theme::signal_amber(),
                     )
                 }
@@ -1183,11 +1220,11 @@ impl AppUi {
             ExclusiveRuntimePhase::Probing
             | ExclusiveRuntimePhase::Initializing
             | ExclusiveRuntimePhase::AlignRetry => (
-                "正在初始化 WASAPI 独占音频流...".to_string(),
+                "正在启动独占输出…".to_string(),
                 Theme::signal_amber(),
             ),
             ExclusiveRuntimePhase::Off => (
-                "已开启 · 将在原生 Apple Music 播放时生效".to_string(),
+                "仅用于 Apple Music 原生".to_string(),
                 Theme::text_muted(),
             ),
         }
@@ -1209,12 +1246,6 @@ impl AppUi {
             self.save_settings();
             Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_WINDOW_THEME);
         }
-        let msg = match mode {
-            AppThemeMode::Dark => "外观已切换为深色模式",
-            AppThemeMode::Light => "外观已切换为浅色模式",
-            AppThemeMode::System => "外观已切换为跟随系统",
-        };
-        self.set_banner(msg.to_string(), false);
     }
 
     /// Re-evaluates Windows `AppsUseLightTheme` when `theme_mode == AppThemeMode::System`.
@@ -1279,6 +1310,9 @@ impl AppUi {
 
     /// Cancels all active background playlist transfer & update download tasks on window exit.
     pub fn abort_background_tasks_on_exit(&mut self) {
+        if self.wake_hwnd != 0 {
+            self.save_queue_on_exit();
+        }
         self.cancel_playlist_transfer();
         self.cancel_update_download();
         self.cancel_am_library_sync(false);
@@ -1317,8 +1351,8 @@ impl AppUi {
             self.downloads_rev = self.downloads_rev.wrapping_add(1);
             if show_banner {
                 self.am_sync_last_report =
-                    Some(("已取消 Apple Music 资料库同步".to_string(), false));
-                self.set_banner("已取消 Apple Music 资料库同步".to_string(), false);
+                    Some(("已取消同步".to_string(), false));
+                self.set_banner("已取消同步".to_string(), false);
             }
         }
     }
@@ -2163,6 +2197,7 @@ impl AppUi {
             let _guard = runtime_ctx::lock_virtual_pl_disk("app_ui::flush_virtual_playlists");
             am_import::save_virtual_playlists(&self.am_virtual_playlists);
         }
+        local_media::save_user_library_blocking();
         if self
             .play_history_dirty
             .swap(false, std::sync::atomic::Ordering::AcqRel)
@@ -3035,6 +3070,8 @@ impl AppUi {
         self.smtc.artwork_url.hash(&mut h);
         self.smtc.adam_id.hash(&mut h);
         self.smtc.duration_sec.to_bits().hash(&mut h);
+        self.smtc.volume.map(f64::to_bits).hash(&mut h);
+        self.settings.playback_volume.to_bits().hash(&mut h);
         self.shuffle_on.hash(&mut h);
         self.repeat_on.hash(&mut h);
         self.repeat_mode.to_u8().hash(&mut h);
@@ -3176,12 +3213,14 @@ impl AppUi {
                 self.local_music_subtab.hash(&mut rh);
                 self.local_filter_query.hash(&mut rh);
                 self.local_filter_focused.hash(&mut rh);
+                self.field_edit.hash_view(&mut rh);
                 self.local_sources_panel_open.hash(&mut rh);
                 self.local_selected_artist_key.hash(&mut rh);
                 self.local_selected_album_key.hash(&mut rh);
                 self.local_selected_folder_key.hash(&mut rh);
                 self.local_master_scroll_y.to_bits().hash(&mut rh);
                 self.local_more_menu_open.hash(&mut rh);
+                self.local_more_menu_first.hash(&mut rh);
                 self.local_sort_mode.hash(&mut rh);
                 self.local_batch.active.hash(&mut rh);
                 self.local_batch.selected_ids.len().hash(&mut rh);
@@ -3219,6 +3258,7 @@ impl AppUi {
                 self.bili_social.fav_folders.len().hash(&mut rh);
                 self.bili_social.fav_tracks.len().hash(&mut rh);
                 self.bili_social.fav_loading.hash(&mut rh);
+                self.bili_social.fav_next_page.hash(&mut rh);
             }
             PageRoute::LibAlbums => {
                 self.albums_cover_flow.hash(&mut rh);
@@ -3366,6 +3406,7 @@ impl AppUi {
                 self.local_music_subtab.hash(&mut ch);
                 self.local_filter_query.hash(&mut ch);
                 self.local_filter_focused.hash(&mut ch);
+                self.field_edit.hash_view(&mut ch);
                 self.local_lyrics_indexed_count.hash(&mut ch);
                 self.local_sources_panel_open.hash(&mut ch);
                 self.local_selected_artist_key.hash(&mut ch);
@@ -3373,6 +3414,7 @@ impl AppUi {
                 self.local_selected_folder_key.hash(&mut ch);
                 self.local_master_scroll_y.to_bits().hash(&mut ch);
                 self.local_more_menu_open.hash(&mut ch);
+                self.local_more_menu_first.hash(&mut ch);
                 self.local_sort_mode.hash(&mut ch);
                 self.local_batch.active.hash(&mut ch);
                 self.local_batch.selected_ids.len().hash(&mut ch);
@@ -3581,8 +3623,7 @@ impl AppUi {
                 self.am_exclusive_status.last_error_code.hash(&mut ch);
                 std::mem::discriminant(&self.settings.close_window_action).hash(&mut ch);
                 self.am_native_guide_expanded.hash(&mut ch);
-                self.perf_policy_expanded.hash(&mut ch);
-                self.settings_nav.disclosures.hash(&mut ch);
+                self.settings_nav.active_detail.hash(&mut ch);
                 self.settings_nav.active_subpage.hash(&mut ch);
                 (self.settings_nav.subpage_trans_spring.value.clamp(0.0, 1.0) * 255.0)
                     .round()
@@ -3609,7 +3650,6 @@ impl AppUi {
                 self.settings.desktop_lyrics_opacity.to_bits().hash(&mut ch);
                 self.settings.desktop_lyrics_show_translation.hash(&mut ch);
                 self.settings.desktop_lyrics_pos.hash(&mut ch);
-                self.show_advanced_spatial.hash(&mut ch);
                 self.nas_editor.open.hash(&mut ch);
                 self.token_box_focused.hash(&mut ch);
                 self.has_settling_toggle.hash(&mut ch);
@@ -3651,6 +3691,7 @@ impl AppUi {
                 self.bili_social.fav_folders.len().hash(&mut ch);
                 self.bili_social.fav_tracks.len().hash(&mut ch);
                 self.bili_social.fav_loading.hash(&mut ch);
+                self.bili_social.fav_next_page.hash(&mut ch);
                 self.bili_social.fav_error.hash(&mut ch);
             }
             PageRoute::Visualizer => {}
@@ -4106,6 +4147,11 @@ impl AppUi {
             self.closing_artist_picker_modal.is_some(),
             rm,
         ) || Self::overlay_spring_is_animating(
+            &self.local_playlist_dialog_spring,
+            self.local_playlist_dialog.is_some(),
+            self.closing_local_playlist_dialog.is_some(),
+            rm,
+        ) || Self::overlay_spring_is_animating(
             &self.close_prompt_open_spring,
             self.close_prompt_open,
             true,
@@ -4156,7 +4202,7 @@ impl AppUi {
             || self.settings_overlay_open_t > 0.008
             || self.transfer_modal.is_some()
             || self.closing_transfer_modal.is_some()
-            || self.close_prompt_open
+            || self.center_prompt_open()
             || self.artist_picker_modal.is_some()
             || self.local_folder_modal.is_some()
             || self.comments_modal.open
@@ -4182,7 +4228,7 @@ impl AppUi {
             || self.update_modal.is_some()
             || self.whats_new_modal.is_some()
             || self.artist_picker_modal.is_some()
-            || self.close_prompt_open
+            || self.center_prompt_open()
             || self.transfer_modal.is_some()
     }
 
@@ -4197,8 +4243,9 @@ impl AppUi {
             || self.output_device_popover_open_spring.value > 0.012
             || self.show_sidebar_footer_popover
             || self.sidebar_footer_popover_morph.is_visible()
-            || self.close_prompt_open
+            || self.center_prompt_open()
             || self.close_prompt_open_spring.value > 0.012
+            || self.closing_local_playlist_dialog.is_some()
             || self.artist_picker_modal.is_some()
             || self.closing_artist_picker_modal.is_some()
             || self.context_menu.is_some()
@@ -5205,8 +5252,7 @@ impl AppUi {
         }
         if self.route == PageRoute::Settings
             && (self.settings_nav.is_animating()
-                || (self.settings_nav.active_subpage()
-                    == Some(settings_nav::SettingsSectionId::Plugins)
+                || (self.settings_nav.active_detail == Some(settings_nav::SettingsDetailPage::Plugins)
                     && self.plugins_ui.has_settling_anims()))
         {
             return true;
@@ -5467,6 +5513,15 @@ impl AppUi {
         self.update_viz_subscription();
     }
 
+    /// Whether the visualizer page draws its segmented control at the moment.
+    pub(in crate::app_ui) fn viz_switcher_in_view(&self) -> bool {
+        self.route == PageRoute::Visualizer
+            && !self.show_lyrics_overlay
+            && !self.minimal_mode
+            && ((self.viz_state.style.is_instrument() && !self.is_window_fullscreen)
+                || self.immersive_viz_hud_alpha > 0.02)
+    }
+
     pub fn needs_continuous_animation(&self) -> bool {
         self.moves_besides_playback()
             || (!self.is_window_minimized
@@ -5504,8 +5559,7 @@ impl AppUi {
         }
         if self.route == PageRoute::Settings
             && (self.settings_nav.is_animating()
-                || (self.settings_nav.active_subpage()
-                    == Some(settings_nav::SettingsSectionId::Plugins)
+                || (self.settings_nav.active_detail == Some(settings_nav::SettingsDetailPage::Plugins)
                     && self.plugins_ui.has_settling_anims()))
         {
             return true;
@@ -5713,6 +5767,10 @@ impl AppUi {
                 return true;
             }
         }
+        // The segment only slides while it is drawn.
+        if self.viz_switcher_in_view() && self.viz_state.has_switcher_motion() {
+            return true;
+        }
         if self.route == PageRoute::Visualizer
             && !self.show_lyrics_overlay
             && !audio_viz::is_inspector_paused()
@@ -5735,7 +5793,7 @@ impl AppUi {
     /// Used by `WM_NCHITTEST` (so empty immersive top-bar drags window while buttons remain clickable)
     /// and `WM_SETCURSOR` (for crisp pointer cursor feedback).
     pub fn is_interactive_at(&self, lx: f32, ly: f32) -> bool {
-        if self.close_prompt_open || self.artist_picker_modal.is_some() {
+        if self.center_prompt_open() || self.artist_picker_modal.is_some() {
             return true;
         }
         if self.comments_modal.open {
@@ -5762,7 +5820,7 @@ impl AppUi {
                 .is_some_and(|hr| !matches!(hr.action, UiAction::SwallowClick));
         }
         if self.show_lyrics_overlay {
-            if self.close_prompt_open
+            if self.center_prompt_open()
                 || self.artist_picker_modal.is_some()
                 || self.context_menu.is_some()
                 || self.listen_together.modal_open
@@ -5832,7 +5890,7 @@ impl AppUi {
             return true;
         }
         if self.show_lyrics_overlay
-            || self.close_prompt_open
+            || self.center_prompt_open()
             || self.artist_picker_modal.is_some()
             || self.show_output_device_popover
         {

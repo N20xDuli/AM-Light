@@ -10,6 +10,7 @@
 //! `native_player`'s WASAPI, resampling, SoundCheck, binaural DSP, seek alignment, and visualizer
 //! pipeline.
 
+use crate::backends::AudioClip;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::net::TcpStream;
@@ -475,6 +476,8 @@ pub struct OggAudioReader {
     /// Running frame counter fallback when packets omit timestamps.
     decoded_frames_since_seek: u64,
     last_seek_sec: f64,
+    /// Positions given to and returned by this reader count from the clip's start.
+    clip: Option<AudioClip>,
 }
 
 impl OggAudioReader {
@@ -594,7 +597,20 @@ impl OggAudioReader {
             file_dur_sec,
             decoded_frames_since_seek: 0,
             last_seek_sec: 0.0,
+            clip: None,
         })
+    }
+
+    /// Limits the reader to one part of the file.
+    pub fn with_clip(mut self, clip: AudioClip) -> Result<Self, String> {
+        self.file_dur_sec = AudioClip {
+            file_dur_sec: if self.file_dur_sec > 0.1 { self.file_dur_sec } else { clip.file_dur_sec },
+            ..clip
+        }
+        .duration_sec();
+        self.clip = Some(clip);
+        self.seek_to(0.0)?;
+        Ok(self)
     }
 
     /// Seeks cleanly to `target_sec` and resets decoder state.
@@ -603,7 +619,7 @@ impl OggAudioReader {
             target_sec.max(0.0)
         } else {
             0.0
-        };
+        } + self.clip.map_or(0.0, |c| c.start_sec);
         let time = Time::try_from_secs_f64(clamped).unwrap_or(Time::ZERO);
         let seek_res = self
             .format
@@ -764,11 +780,35 @@ impl OggAudioReader {
                 .decoded_frames_since_seek
                 .saturating_add(frames as u64);
 
+            let Some(clip) = self.clip else {
+                return Ok(OggReadChunk::Data {
+                    frames,
+                    src_sr: buf_sr,
+                    src_ch: buf_ch,
+                    sample_start_sec,
+                });
+            };
+            // Neighbouring clips round the same boundary the same way: no sample is lost or doubled.
+            let frame_at = |sec: f64| {
+                ((sec - sample_start_sec) * buf_sr as f64).round().clamp(0.0, frames as f64) as usize
+            };
+            let first = frame_at(clip.start_sec);
+            let end = clip.end_sec.map_or(frames, frame_at);
+            if end == 0 {
+                return Ok(OggReadChunk::EndOfStream);
+            }
+            if first >= end {
+                continue;
+            }
+            out.truncate(end * buf_ch);
+            out.drain(..first * buf_ch);
             return Ok(OggReadChunk::Data {
-                frames,
+                frames: end - first,
                 src_sr: buf_sr,
                 src_ch: buf_ch,
-                sample_start_sec,
+                sample_start_sec: (sample_start_sec + first as f64 / buf_sr as f64
+                    - clip.start_sec)
+                    .max(0.0),
             });
         }
     }
@@ -1277,5 +1317,52 @@ mod tests {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_dir(&dir);
         }
+    }
+
+    #[test]
+    fn neighbouring_clips_join_without_losing_or_repeating_a_sample() {
+        let path = std::env::temp_dir().join(format!("amlight_clip_{}.wav", std::process::id()));
+        std::fs::write(&path, crate::local_media::numbered_test_wav()).unwrap();
+        let read = |clip: Option<AudioClip>, from: f64| {
+            let mut reader = OggAudioReader::open(path.to_str().unwrap(), "").unwrap();
+            if let Some(clip) = clip {
+                reader = reader.with_clip(clip).unwrap();
+                assert!((reader.file_dur_sec - clip.duration_sec()).abs() < 1e-6);
+            }
+            if from > 0.0 {
+                reader.seek_to(from).unwrap();
+            }
+            let (mut all, mut buf, mut first_sec) = (Vec::new(), Vec::new(), None);
+            while let OggReadChunk::Data { frames, src_ch, sample_start_sec, .. } =
+                reader.read_interleaved_f32(&mut buf).unwrap()
+            {
+                assert_eq!(buf.len(), frames * src_ch);
+                first_sec.get_or_insert(sample_start_sec);
+                all.extend_from_slice(&buf);
+            }
+            (all, first_sec.unwrap_or(-1.0))
+        };
+        let cuts = [0.0f64, 1.0 + 1.0 / 75.0, 2.0 + 74.0 / 75.0];
+        let clip = |i: usize| AudioClip {
+            start_sec: cuts[i],
+            end_sec: cuts.get(i + 1).copied(),
+            file_dur_sec: 3.0,
+        };
+        let whole = read(None, 0.0).0;
+        let mut joined = Vec::new();
+        for i in 0..cuts.len() {
+            let (part, first_sec) = read(Some(clip(i)), 0.0);
+            assert!(first_sec.abs() < 1e-6, "a clip starts at 0, not {first_sec}");
+            joined.extend(part);
+        }
+        assert_eq!(joined.len(), whole.len());
+        assert!(joined == whole);
+
+        // Seeking inside a clip stays inside it.
+        let (tail, at) = read(Some(clip(1)), 1.0);
+        assert!((0.0..=1.0).contains(&at));
+        let end = (cuts[2] * 44_100.0).round() as usize * 2;
+        assert!(whole[..end].ends_with(&tail));
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -446,7 +446,7 @@ fn test_forensic_acoustic_piano_intro_no_false_lossy_and_header_fit() {
             DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("DWriteCreateFactory");
 
         let avail_1185 = {
-            let body_w = (1185.0f32 - Theme::SIDEBAR_WIDTH) - 44.0;
+            let body_w = (1185.0f32 - Theme::SIDEBAR_WIDTH) - 64.0;
             let det_card_w = (body_w - 12.0) * 0.5;
             inspector_detected_header_avail_w(det_card_w)
         };
@@ -477,7 +477,7 @@ fn test_forensic_acoustic_piano_intro_no_false_lossy_and_header_fit() {
                 } else {
                     0.0
                 };
-                let body_w = (win_w - sb_w).max(200.0) - 44.0;
+                let body_w = (win_w - sb_w).max(200.0) - 64.0;
                 let det_card_w = (body_w - 12.0) * 0.5;
                 let hdr_avail_w = inspector_detected_header_avail_w(det_card_w);
                 let hdr_text = format_inspector_detected_header(true, 100, hdr_avail_w);
@@ -1639,7 +1639,7 @@ fn test_v026_radio_limit_inspector_copy_soundstage_bpm_and_search_editing() {
     assert_eq!(clamp_station_next_tracks_limit(10), 10);
     assert_eq!(clamp_station_next_tracks_limit(0), 1);
 
-    // 2. Restrained 3-line Audio Inspector copy (`Playing \n 高解析度无损 \n 24-bit / 192 kHz · ALAC  @5440 kbps`)
+    // 2. Restrained 3-line Audio Inspector copy (`正在播放 \n 高解析度无损 \n 24-bit / 192 kHz · ALAC · 5440 kbps`)
     let hires_spec = StreamAudioSpecs {
         codec: "ALAC".to_string(),
         codec_label: "ALAC (Apple Lossless)".to_string(),
@@ -1664,9 +1664,46 @@ fn test_v026_radio_limit_inspector_copy_soundstage_bpm_and_search_editing() {
         &prefs,
         &snap,
     );
-    assert_eq!(l1, "Playing");
+    assert_eq!(l1, "正在播放");
     assert_eq!(l2, "高解析度无损");
-    assert_eq!(l3, "24-bit / 192 kHz · ALAC  @5440 kbps");
+    assert_eq!(l3, "24-bit / 192 kHz · ALAC · 5440 kbps");
+
+    // Files of other sources keep the name of their own format.
+    let local = |codec: &str, label: &str, tier: &str, sr: u32, bits: Option<u16>, kbps: u32| {
+        let spec = StreamAudioSpecs {
+            codec: codec.to_string(),
+            codec_label: label.to_string(),
+            tier_label: tier.to_string(),
+            sample_rate_hz: sr,
+            bit_depth: bits,
+            bitrate_kbps: kbps,
+            hires_catalog_trait: bits == Some(24),
+            ..hires_spec.clone()
+        };
+        let (_, tier, line) = format_expected_quality_lines("Paused", Some(&spec), None, &prefs, &snap);
+        (tier, line)
+    };
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    assert_eq!(
+        local("FLAC", "FLAC 无损", "高解析度无损", 192_000, Some(24), 5658),
+        pair("高解析度无损", "24-bit / 192 kHz · FLAC · 5658 kbps")
+    );
+    assert_eq!(
+        local("ALAC", "ALAC 无损", "高解析度无损", 48_000, Some(24), 1600),
+        pair("无损", "24-bit / 48 kHz · ALAC · 1600 kbps")
+    );
+    assert_eq!(
+        local("PCM", "WAV 无损", "无损", 44_100, Some(16), 1411),
+        pair("无损", "16-bit / 44.1 kHz · PCM · 1411 kbps")
+    );
+    assert_eq!(
+        local("MP3", "MP3", "极高音质", 44_100, None, 320),
+        pair("MP3", "44.1 kHz · MP3 · 320 kbps")
+    );
+    assert_eq!(
+        local("EC-3", "杜比音频", "杜比音效", 48_000, None, 640),
+        pair("杜比音频", "48 kHz · Dolby Digital Plus · 640 kbps")
+    );
 
     // 3. Soundstage defaults to blue monochrome (`soundstage_multicolor == false`) & toggles via click
     let viz_def = VisualizerState::default();

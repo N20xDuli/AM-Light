@@ -921,6 +921,13 @@ pub(super) struct DirImageCandidate {
     pub(super) file_name: String,
     pub(super) path: PathBuf,
     pub(super) file_size: u64,
+    pub(super) mtime_secs: u64,
+}
+
+impl DirImageCandidate {
+    fn signature(&self) -> String {
+        format!("{}|{}|{}", self.file_name, self.file_size, self.mtime_secs)
+    }
 }
 
 /// Per-directory image inventory built ONCE per directory from a single `read_dir` pass
@@ -957,7 +964,9 @@ impl DirImageInventory {
             .position(|&name| name == file_name_lower)
     }
 
-    pub(super) fn ingest_file(&mut self, path: &Path, file_size: u64) {
+    pub(super) fn ingest_file(&mut self, path: &Path, meta: &fs::Metadata) {
+        let file_size = meta.len();
+        let mtime_secs = mtime_secs_from_meta(meta);
         let ext_lower = path_ext_lower(path);
         if is_audio_extension(&ext_lower) {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -984,6 +993,7 @@ impl DirImageInventory {
                 file_name: file_name_lower.clone(),
                 path: path.to_path_buf(),
                 file_size,
+                mtime_secs,
             });
         }
         if self.all_images.len() < 4 {
@@ -992,6 +1002,7 @@ impl DirImageInventory {
                 file_name: file_name_lower.clone(),
                 path: path.to_path_buf(),
                 file_size,
+                mtime_secs,
             });
         }
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -1005,6 +1016,7 @@ impl DirImageInventory {
                         file_name: file_name_lower,
                         path: path.to_path_buf(),
                         file_size,
+                        mtime_secs,
                     });
             }
         }
@@ -1023,7 +1035,7 @@ impl DirImageInventory {
         let mut inv = Self::default();
         for (path, meta) in entries {
             if meta.is_file() {
-                inv.ingest_file(path, meta.len());
+                inv.ingest_file(path, meta);
             }
         }
         inv.finalize();
@@ -1055,7 +1067,7 @@ impl DirImageInventory {
                 continue;
             };
             if meta.is_file() {
-                inv.ingest_file(&path, meta.len());
+                inv.ingest_file(&path, &meta);
             }
         }
         inv.finalize();
@@ -1077,8 +1089,7 @@ impl DirImageInventory {
                         let art_key = format!(
                             "stem-{}",
                             &md5_hex(
-                                format!("{parent_key}|{}|{}", cand.file_name, cand.file_size)
-                                    .as_bytes()
+                                format!("{parent_key}|{}", cand.signature()).as_bytes()
                             )[..20]
                         );
                         if let Some(url) = cache_local_artwork_bytes(&art_key, &bytes) {
@@ -1105,8 +1116,7 @@ impl DirImageInventory {
                     let art_key = format!(
                         "dir-{}",
                         &md5_hex(
-                            format!("{parent_key}|{}|{}", cand.file_name, cand.file_size)
-                                .as_bytes()
+                            format!("{parent_key}|{}", cand.signature()).as_bytes()
                         )[..20]
                     );
                     if let Some(url) = cache_local_artwork_bytes(&art_key, &bytes) {
@@ -1145,8 +1155,7 @@ impl DirImageInventory {
                     let art_key = format!(
                         "dir-{}",
                         &md5_hex(
-                            format!("{parent_key}|{}|{}", cand.file_name, cand.file_size)
-                                .as_bytes()
+                            format!("{parent_key}|{}", cand.signature()).as_bytes()
                         )[..20]
                     );
                     if let Some(url) = cache_local_artwork_bytes(&art_key, &bytes) {
@@ -1252,6 +1261,39 @@ pub(super) fn find_local_artwork_for_path(
     None
 }
 
+/// Describes every image file [`find_local_artwork_for_path`] would consider for the track, so a
+/// replaced, added or deleted cover is noticed without reading the images.
+fn sidecar_images_signature(
+    audio_path: &Path,
+    dir_cache: &mut HashMap<String, DirImageInventory>,
+) -> Option<String> {
+    fn collect(inv: &DirImageInventory, stem: Option<&str>, out: &mut Vec<String>) {
+        let by_stem = stem.and_then(|s| inv.by_stem.get(s)).into_iter().flatten();
+        let single = (inv.all_images.len() == 1).then(|| &inv.all_images[0]);
+        out.extend(
+            by_stem
+                .chain(&inv.folder_covers)
+                .chain(single)
+                .map(DirImageCandidate::signature),
+        );
+    }
+    let parent_dir = audio_path.parent()?;
+    let stem = audio_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let mut found = Vec::new();
+    collect(get_or_load_dir_inventory(parent_dir, dir_cache).1, stem.as_deref(), &mut found);
+    let in_disc_folder = parent_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(is_disc_subfolder_name);
+    if let Some(grand_parent) = parent_dir.parent().filter(|_| in_disc_folder) {
+        collect(get_or_load_dir_inventory(grand_parent, dir_cache).1, None, &mut found);
+    }
+    Some(found.join("\n"))
+}
+
 pub(super) fn build_local_track_record(
     path: &Path,
     prefetched_meta: Option<&fs::Metadata>,
@@ -1308,8 +1350,20 @@ pub(super) fn build_local_track_record(
         .cloned();
 
     let entry = if let Some(mut hit) = cached_hit {
-        if hit.artwork_url.is_none() {
-            hit.artwork_url = find_local_artwork_for_path(path, None, dir_cache);
+        let is_embedded = hit
+            .artwork_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("local-art://emb-"));
+        if !is_embedded {
+            let images = sidecar_images_signature(path, dir_cache);
+            if hit.sidecar_images != images {
+                hit.artwork_url = find_local_artwork_for_path(path, None, dir_cache);
+                hit.sidecar_images = images;
+                if let Some(idx) = disk_index {
+                    idx.entries.insert(canon_key, hit.clone());
+                    *index_dirty = true;
+                }
+            }
         }
         hit
     } else {
@@ -1345,6 +1399,7 @@ pub(super) fn build_local_track_record(
             parsed.embedded_artwork.as_deref(),
             dir_cache,
         );
+        let sidecar_images = sidecar_images_signature(path, dir_cache);
 
         let new_entry = DiskIndexEntry {
             file_size,
@@ -1361,7 +1416,9 @@ pub(super) fn build_local_track_record(
             codec,
             audio_traits: parsed.audio_traits,
             artwork_url,
+            sidecar_images,
             album_from_tag,
+            plays_in_parts: None,
         };
         if let Some(idx) = disk_index {
             idx.entries.insert(canon_key, new_entry.clone());
@@ -1431,6 +1488,7 @@ pub(super) fn build_local_track_record(
         album_from_tag: entry.album_from_tag,
         local_path: Some(path.to_path_buf()),
         webdav_url: None,
+        clip: None,
     };
     store_track_record(&rec);
     Some(rec)
@@ -1476,7 +1534,7 @@ pub(super) fn parse_m3u_playlist(
     track_lookup: &HashMap<String, AgentTrackInput>,
     extra_records: &mut Vec<TrackRecord>,
 ) -> Option<PlaylistRecord> {
-    let text = fs::read_to_string(m3u_path).ok()?;
+    let text = crate::lyrics::decode_sidecar_lyrics_bytes(&fs::read(m3u_path).ok()?);
     let base_dir = m3u_path.parent().unwrap_or_else(|| Path::new(""));
     let mut tracks = Vec::new();
     let mut dir_cache: HashMap<String, DirImageInventory> = HashMap::new();
@@ -1525,7 +1583,7 @@ pub(super) fn parse_m3u_playlist(
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("本地歌单")
+        .unwrap_or("本地播放列表")
         .to_string();
     let id = format!("pl-{}", &md5_hex(canonical_path_key(m3u_path).as_bytes())[..16]);
     let artwork_url = tracks.iter().find_map(|t| t.artwork_url.clone());
@@ -1533,10 +1591,10 @@ pub(super) fn parse_m3u_playlist(
         id,
         kind: "local-playlist".to_string(),
         title,
-        subtitle: format!("{} 首曲目 · M3U 歌单", tracks.len()),
+        subtitle: format!("{} 首歌曲 · M3U 播放列表", tracks.len()),
         description: m3u_path.to_string_lossy().to_string(),
         artwork_url,
-        badge: Some("歌单".to_string()),
+        badge: Some("播放列表".to_string()),
         track_input: tracks.first().cloned(),
     };
     Some(PlaylistRecord {
@@ -1574,6 +1632,7 @@ pub(super) fn scan_local_and_smb_sources_with_index(
     let mut dir_cache: HashMap<String, DirImageInventory> = HashMap::new();
     let mut records: Vec<TrackRecord> = Vec::new();
     let mut m3u_files: Vec<(PathBuf, String, LocalSourceKind)> = Vec::new();
+    let mut cue_files: Vec<PathBuf> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut seen_files: HashSet<String> = HashSet::new();
     let mut unreachable_root_keys: Vec<String> = Vec::new();
@@ -1593,7 +1652,7 @@ pub(super) fn scan_local_and_smb_sources_with_index(
     for src in sources {
         let root = normalize_local_or_smb_path(&src.path_or_url);
         let Ok(root_meta) = fs::metadata(&root) else {
-            warnings.push(format!("{} 无法访问", source_display_name(&src)));
+            warnings.push(format!("无法访问 {}", source_display_name(&src)));
             unreachable_root_keys.push(canonical_path_key(&root));
             continue;
         };
@@ -1671,6 +1730,10 @@ pub(super) fn scan_local_and_smb_sources_with_index(
                     m3u_files.push((entry_path, src.id.clone(), src.kind));
                     continue;
                 }
+                if ext == "cue" {
+                    cue_files.push(entry_path);
+                    continue;
+                }
                 if !is_audio_extension(&ext) {
                     continue;
                 }
@@ -1695,8 +1758,10 @@ pub(super) fn scan_local_and_smb_sources_with_index(
         }
     }
 
+    split_records_by_cue_sheets(&mut records, &cue_files, &mut disk_index, &mut index_dirty);
+
     let mut path_to_track: HashMap<String, AgentTrackInput> = HashMap::with_capacity(records.len());
-    for rec in &records {
+    for rec in records.iter().filter(|r| r.clip.is_none()) {
         if let Some(ref p) = rec.local_path {
             path_to_track.insert(canonical_path_key(p), rec.track.clone());
         }
@@ -1843,6 +1908,11 @@ pub(super) fn prune_stale_runtime_caches(
         });
     }
 
+    if let Ok(kept) = KEPT_LOCAL_PATHS.read() {
+        for (id, path) in kept.iter() {
+            valid_local_paths.entry(id.clone()).or_insert_with(|| path.clone());
+        }
+    }
     if let Ok(mut guard) = LOCAL_TRACK_PATHS.write() {
         *guard = valid_local_paths.clone();
     }
@@ -1853,6 +1923,28 @@ pub(super) fn prune_stale_runtime_caches(
 #[cfg(test)]
 mod local_art_scan_tests {
     use super::*;
+
+    #[test]
+    fn gbk_encoded_m3u_playlist_is_loaded() {
+        let dir = std::env::temp_dir().join(format!("amlight_gbk_m3u_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("晴天.wav"), tiny_wav()).unwrap();
+        // "晴天.wav" in GBK.
+        let m3u = dir.join("list.m3u");
+        fs::write(&m3u, b"#EXTM3U\r\n\xC7\xE7\xCC\xEC.wav\r\n").unwrap();
+        let mut extra = Vec::new();
+        let playlist = parse_m3u_playlist(
+            &m3u,
+            "test",
+            LocalSourceKind::LocalFolder,
+            &HashMap::new(),
+            &mut extra,
+        )
+        .expect("GBK playlist must load");
+        assert_eq!(playlist.tracks.len(), 1);
+        assert_eq!(playlist.tracks[0].name, "晴天");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn tiny_wav() -> Vec<u8> {
         let data = vec![0u8; 1764];
@@ -1947,6 +2039,28 @@ mod local_art_scan_tests {
             scan_local_and_smb_sources_with_index(vec![src.clone()], Some(idx_path.clone()));
         assert_eq!(art_of(&recs2, &t2).as_deref(), Some(url.as_str()));
         assert!(art_file.is_file(), "pruned local art must be re-extracted");
+
+        // A replaced folder image gets a new key on the next scan although no audio file changed.
+        let mut png2 = png.clone();
+        png2.extend_from_slice(b"_REPLACED");
+        fs::write(album_dir.join("cover.png"), &png2).expect("replace cover.png");
+        let (recs, _, _, _) =
+            scan_local_and_smb_sources_with_index(vec![src.clone()], Some(idx_path.clone()));
+        let new_url = art_of(&recs, &t1).expect("replaced art");
+        assert_ne!(new_url, url);
+        assert!(crate::am_api::local_artwork_cache_exists(&new_url));
+        assert!(!art_file.exists(), "the replaced cover must be pruned");
+        fs::remove_file(album_dir.join("cover.png")).expect("rm cover.png");
+        let (recs, _, _, _) =
+            scan_local_and_smb_sources_with_index(vec![src.clone()], Some(idx_path.clone()));
+        assert_eq!(art_of(&recs, &t1), None);
+        fs::write(album_dir.join("cover.png"), &png).expect("restore cover.png");
+        let (recs, _, _, _) =
+            scan_local_and_smb_sources_with_index(vec![src.clone()], Some(idx_path.clone()));
+        let url = art_of(&recs, &t1).expect("restored art");
+        let key = crate::am_api::local_artwork_url_cache_key(&url).expect("key");
+        let art_file = art_dir.join(format!("{key}.img"));
+        assert!(art_file.is_file());
 
         // 3. Removing every track that referenced the cover retires (prunes) its cache file,
         //    while covers produced outside scans are never touched

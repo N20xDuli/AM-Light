@@ -963,7 +963,7 @@ impl AppUi {
                 let sub_txt = if it.ip_location.is_empty() {
                     it.time_text.clone()
                 } else {
-                    format!("{}  {}", it.time_text, it.ip_location)
+                    format!("{}  {}", it.time_text, crate::i18n::ui_label(&it.ip_location))
                 };
                 cards.push(CachedCommentCard {
                     y_offset: y_off,

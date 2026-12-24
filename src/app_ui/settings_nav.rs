@@ -19,40 +19,25 @@ pub enum SettingsSectionId {
     General = 0,
     Sources = 1,
     Audio = 2,
-    Appearance = 3,
-    Performance = 4,
+    Library = 3,
+    Appearance = 4,
     Lyrics = 5,
-    Visualizer = 6,
-    Plugins = 7,
-    About = 8,
+    Advanced = 6,
+    About = 7,
 }
 
 impl SettingsSectionId {
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 8;
 
-    /// Discriminant-ordered array (indexed by `SettingsSectionId::index()`).
+    /// Order of the pages in the sidebar, which is also the order of the discriminants.
     pub const ALL: [SettingsSectionId; Self::COUNT] = [
         SettingsSectionId::General,
         SettingsSectionId::Sources,
         SettingsSectionId::Audio,
-        SettingsSectionId::Appearance,
-        SettingsSectionId::Performance,
-        SettingsSectionId::Lyrics,
-        SettingsSectionId::Visualizer,
-        SettingsSectionId::Plugins,
-        SettingsSectionId::About,
-    ];
-
-    /// Visual display order for the Settings Home 2-column category card grid.
-    pub const HOME_ORDER: [SettingsSectionId; Self::COUNT] = [
-        SettingsSectionId::General,
-        SettingsSectionId::Sources,
-        SettingsSectionId::Audio,
+        SettingsSectionId::Library,
         SettingsSectionId::Appearance,
         SettingsSectionId::Lyrics,
-        SettingsSectionId::Visualizer,
-        SettingsSectionId::Performance,
-        SettingsSectionId::Plugins,
+        SettingsSectionId::Advanced,
         SettingsSectionId::About,
     ];
 
@@ -64,30 +49,25 @@ impl SettingsSectionId {
     #[inline]
     pub const fn full_title(self) -> &'static str {
         match self {
-            Self::General => "常规设置",
+            Self::General => "常规",
             Self::Sources => "音源与账号",
-            Self::Appearance => "外观与主题",
-            Self::Audio => "播放与音频",
-            Self::Lyrics => "歌词与桌面歌词",
-            Self::Visualizer => "可视化与动态封面",
-            Self::Performance => "性能与缓存",
-            Self::Plugins => "插件",
-            Self::About => "关于与更新",
+            Self::Audio => "播放",
+            Self::Library => "资料库",
+            Self::Appearance => "外观",
+            Self::Lyrics => "歌词",
+            Self::Advanced => "高级",
+            Self::About => "关于",
         }
     }
 
-    #[inline]
-    pub const fn short_title(self) -> &'static str {
+    /// The title in the active language. As labels "常规" is a font weight and "播放" the play button.
+    pub fn title_text(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::General => "常规设置",
-            Self::Sources => "音乐源",
-            Self::Audio => "音频",
-            Self::Appearance => "外观",
-            Self::Performance => "性能",
-            Self::Lyrics => "歌词",
-            Self::Visualizer => "可视化",
-            Self::Plugins => "插件",
-            Self::About => "关于",
+            Self::General => crate::i18n::translate_ui_text(self.full_title()),
+            Self::Audio if crate::i18n::active_resolved_language() != crate::i18n::ResolvedLang::ZhCn => {
+                crate::i18n::translate_ui_text("播放（设置页）")
+            }
+            _ => crate::i18n::ui_label(self.full_title()),
         }
     }
 
@@ -97,11 +77,10 @@ impl SettingsSectionId {
             Self::General => SfIcon::Gear,
             Self::Sources => SfIcon::MusicNote,
             Self::Audio => SfIcon::Speaker,
+            Self::Library => SfIcon::Folder,
             Self::Appearance => SfIcon::SparklesOutline,
-            Self::Performance => SfIcon::Heartbeat,
             Self::Lyrics => SfIcon::LyricsBubble,
-            Self::Visualizer => SfIcon::Visualizer,
-            Self::Plugins => SfIcon::Layers,
+            Self::Advanced => SfIcon::Layers,
             Self::About => SfIcon::Gear,
         }
     }
@@ -144,25 +123,18 @@ impl SettingsSectionId {
                     Color::rgb(251, 176, 59)
                 }
             }
-            Self::Visualizer => {
+            Self::Library => {
                 if is_light {
                     Color::rgb(13, 148, 136)
                 } else {
                     Color::rgb(45, 212, 191)
                 }
             }
-            Self::Performance => {
+            Self::Advanced => {
                 if is_light {
                     Color::rgb(22, 163, 74)
                 } else {
                     Color::rgb(52, 211, 153)
-                }
-            }
-            Self::Plugins => {
-                if is_light {
-                    Color::rgb(147, 51, 234)
-                } else {
-                    Color::rgb(192, 132, 252)
                 }
             }
             Self::About => {
@@ -176,32 +148,91 @@ impl SettingsSectionId {
     }
 }
 
+/// Second-level pages, opened from an entry row on their parent page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(usize)]
-pub enum SettingsDisclosureSection {
-    Diagnostics = 0,
-    AppearanceAdvanced = 1,
-    LyricsTypography = 2,
-    LyricsMotion = 3,
-    DesktopLyricsStyle = 4,
-    OnboardingFaq = 5,
+pub enum SettingsDetailPage {
+    Hotkeys,
+    Proxy,
+    BiliPlayback,
+    Diagnostics,
+    CustomSources,
+    SpatialAudio,
+    CustomColors,
+    AppBackground,
+    Material,
+    Typography,
+    Motion,
+    QualityBadge,
+    DesktopLyrics,
+    Cache,
+    RefreshRates,
+    Plugins,
+    Supporters,
 }
 
-impl SettingsDisclosureSection {
-    pub const COUNT: usize = 6;
-
-    pub const ALL: [SettingsDisclosureSection; Self::COUNT] = [
-        SettingsDisclosureSection::Diagnostics,
-        SettingsDisclosureSection::AppearanceAdvanced,
-        SettingsDisclosureSection::LyricsTypography,
-        SettingsDisclosureSection::LyricsMotion,
-        SettingsDisclosureSection::DesktopLyricsStyle,
-        SettingsDisclosureSection::OnboardingFaq,
+impl SettingsDetailPage {
+    pub const ALL: [SettingsDetailPage; 17] = [
+        SettingsDetailPage::Hotkeys,
+        SettingsDetailPage::Proxy,
+        SettingsDetailPage::BiliPlayback,
+        SettingsDetailPage::Diagnostics,
+        SettingsDetailPage::CustomSources,
+        SettingsDetailPage::SpatialAudio,
+        SettingsDetailPage::CustomColors,
+        SettingsDetailPage::AppBackground,
+        SettingsDetailPage::Material,
+        SettingsDetailPage::Typography,
+        SettingsDetailPage::Motion,
+        SettingsDetailPage::QualityBadge,
+        SettingsDetailPage::DesktopLyrics,
+        SettingsDetailPage::Cache,
+        SettingsDetailPage::RefreshRates,
+        SettingsDetailPage::Plugins,
+        SettingsDetailPage::Supporters,
     ];
 
-    #[inline]
-    pub const fn index(self) -> usize {
-        self as usize
+    pub const fn parent(self) -> SettingsSectionId {
+        match self {
+            Self::Hotkeys | Self::Proxy => SettingsSectionId::General,
+            Self::BiliPlayback | Self::Diagnostics | Self::CustomSources => {
+                SettingsSectionId::Sources
+            }
+            Self::SpatialAudio => SettingsSectionId::Audio,
+            Self::CustomColors | Self::AppBackground | Self::Material => {
+                SettingsSectionId::Appearance
+            }
+            Self::Typography | Self::Motion | Self::QualityBadge | Self::DesktopLyrics => {
+                SettingsSectionId::Lyrics
+            }
+            Self::Cache | Self::RefreshRates | Self::Plugins => SettingsSectionId::Advanced,
+            Self::Supporters => SettingsSectionId::About,
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Hotkeys => "全局媒体快捷键",
+            Self::Proxy => "网络代理",
+            Self::BiliPlayback => "B 站播放选项",
+            Self::Diagnostics => "诊断与修复",
+            Self::CustomSources => "自定义音源",
+            Self::SpatialAudio => "空间音频",
+            Self::CustomColors => "自定义配色",
+            Self::AppBackground => "应用背景",
+            Self::Material => "材质与窗口",
+            Self::Typography => "字体与排版",
+            Self::Motion => "动效",
+            Self::QualityBadge => "音质标识",
+            Self::DesktopLyrics => "桌面歌词",
+            Self::Cache => "缓存",
+            Self::RefreshRates => "刷新率与动态封面",
+            Self::Plugins => "插件",
+            Self::Supporters => "支持者与贡献者",
+        }
+    }
+
+    pub fn title_text(self) -> std::borrow::Cow<'static, str> {
+        crate::i18n::ui_label(self.title())
     }
 }
 
@@ -240,24 +271,24 @@ pub struct BackendOnboardingPlan {
     pub faqs: Vec<BackendFaqItem>,
 }
 
-/// Two-level Settings navigation state:
-/// - `active_subpage == None` => Level 1 (`SettingsHome`: Playback Backend Switcher + Category Cards ONLY)
-/// - `active_subpage == Some(section)` => Level 2 (`SettingsSubPage`: `< 设置` back header + dedicated sub-page)
+/// Settings navigation state: a page from the sidebar and, above it, at most one second-level page.
+/// `active_subpage == None` is the overview, which only the Settings route shows.
 #[derive(Clone, Debug)]
 pub struct SettingsNavState {
     pub active_subpage: Option<SettingsSectionId>,
+    pub active_detail: Option<SettingsDetailPage>,
+    /// Scroll position of the first-level page while a second-level page covers it.
+    parent_scroll_y: f32,
     pub home_scroll_y: f32,
     pub subpage_trans_spring: lyrics::Spring1D,
     pub subpage_trans_dir: f32,
     pub category_card_rects: [RectF; SettingsSectionId::COUNT],
     pub category_grid_height: f32,
-    pub disclosures: [bool; SettingsDisclosureSection::COUNT],
     pub lyrics_font_language_tag: String,
     pub lyrics_font_language_picker_open: bool,
     pub lyrics_font_show_all: bool,
     pub lyrics_font_language_query: String,
     pub lyrics_font_language_search_focused: bool,
-    pub about_supporters_open: bool,
 }
 
 impl Default for SettingsNavState {
@@ -272,18 +303,18 @@ impl SettingsNavState {
         spring.snap(1.0);
         Self {
             active_subpage: None,
+            active_detail: None,
+            parent_scroll_y: 0.0,
             home_scroll_y: 0.0,
             subpage_trans_spring: spring,
             subpage_trans_dir: 1.0,
             category_card_rects: [RectF::default(); SettingsSectionId::COUNT],
             category_grid_height: 310.0,
-            disclosures: [false; SettingsDisclosureSection::COUNT],
             lyrics_font_language_tag: "ja".to_string(),
             lyrics_font_language_picker_open: false,
             lyrics_font_show_all: false,
             lyrics_font_language_query: String::new(),
             lyrics_font_language_search_focused: false,
-            about_supporters_open: false,
         }
     }
 
@@ -297,25 +328,6 @@ impl SettingsNavState {
         self.active_subpage
     }
 
-    #[inline]
-    pub fn is_disclosure_open(&self, sec: SettingsDisclosureSection) -> bool {
-        self.disclosures[sec.index()]
-    }
-
-    #[inline]
-    pub fn toggle_disclosure(&mut self, sec: SettingsDisclosureSection) {
-        let idx = sec.index();
-        self.set_disclosure_open(sec, !self.disclosures[idx]);
-    }
-
-    #[inline]
-    pub fn set_disclosure_open(&mut self, sec: SettingsDisclosureSection, open: bool) {
-        self.disclosures[sec.index()] = open;
-        if sec == SettingsDisclosureSection::LyricsTypography && !open {
-            self.close_language_picker();
-        }
-    }
-
     pub(super) fn close_language_picker(&mut self) {
         self.lyrics_font_language_picker_open = false;
         self.lyrics_font_show_all = false;
@@ -323,16 +335,27 @@ impl SettingsNavState {
         self.lyrics_font_language_query.clear();
     }
 
-    pub fn open_about_supporters(&mut self) {
-        self.about_supporters_open = true;
+    /// Covers the first-level page with one of its second-level pages.
+    pub fn open_detail(&mut self, page: SettingsDetailPage, scroll_y: f32) {
+        if self.active_detail.is_none() && self.active_subpage == Some(page.parent()) {
+            self.parent_scroll_y = scroll_y.max(0.0);
+        } else {
+            self.parent_scroll_y = 0.0;
+        }
+        self.close_language_picker();
+        self.active_subpage = Some(page.parent());
+        self.active_detail = Some(page);
     }
 
-    pub fn close_about_supporters(&mut self) {
-        self.about_supporters_open = false;
+    /// Returns to the first-level page and gives back the scroll position it had.
+    pub fn close_detail(&mut self) -> Option<f32> {
+        self.active_detail.take()?;
+        self.close_language_picker();
+        Some(std::mem::take(&mut self.parent_scroll_y))
     }
 
     /// Computes the Settings Home category grid layout, indexed by `SettingsSectionId::index()`
-    /// and arranged visually in `SettingsSectionId::HOME_ORDER`.
+    /// and arranged visually in `SettingsSectionId::ALL`.
     pub fn compute_category_grid_layout(
         cx: f32,
         top_y: f32,
@@ -354,7 +377,7 @@ impl SettingsNavState {
                 SettingsSectionId::COUNT
             };
             let paired_rows = paired_count / 2;
-            for (vis_idx, &sec) in SettingsSectionId::HOME_ORDER.iter().enumerate() {
+            for (vis_idx, &sec) in SettingsSectionId::ALL.iter().enumerate() {
                 if vis_idx < paired_count {
                     let row = vis_idx / 2;
                     let col = vis_idx % 2;
@@ -378,7 +401,7 @@ impl SettingsNavState {
         } else {
             let gap = 10.0f32;
             let card_h = 66.0f32;
-            for (vis_idx, &sec) in SettingsSectionId::HOME_ORDER.iter().enumerate() {
+            for (vis_idx, &sec) in SettingsSectionId::ALL.iter().enumerate() {
                 let y = top_y + (vis_idx as f32) * (card_h + gap);
                 rects[sec.index()] = RectF::new(cx, y, width, card_h);
             }
@@ -410,7 +433,7 @@ impl SettingsNavState {
         }
         let changed = self.active_subpage != Some(section);
         self.close_language_picker();
-        self.about_supporters_open = false;
+        self.active_detail = None;
         self.active_subpage = Some(section);
         *scroll_y = 0.0;
         *scroll_target_y = 0.0;
@@ -426,7 +449,7 @@ impl SettingsNavState {
 
     pub fn open_subpage_instant(&mut self, section: SettingsSectionId) {
         self.close_language_picker();
-        self.about_supporters_open = false;
+        self.active_detail = None;
         self.active_subpage = Some(section);
         self.subpage_trans_dir = 1.0;
         self.subpage_trans_spring.snap(1.0);
@@ -445,7 +468,7 @@ impl SettingsNavState {
         self.active_subpage = None;
         let restored = self.home_scroll_y.max(0.0);
         self.close_language_picker();
-        self.about_supporters_open = false;
+        self.active_detail = None;
         *scroll_y = restored;
         *scroll_target_y = restored;
         *scroll_vel_y = 0.0;
@@ -461,6 +484,7 @@ impl SettingsNavState {
 
     pub fn reset_to_root_instant(&mut self) {
         self.active_subpage = None;
+        self.active_detail = None;
         self.home_scroll_y = 0.0;
         self.subpage_trans_dir = 1.0;
         self.subpage_trans_spring.snap(1.0);
@@ -611,23 +635,23 @@ mod tests {
     }
 
     #[test]
-    fn disclosures_default_collapsed_and_toggle_independently() {
+    fn detail_page_returns_to_the_scroll_position_of_its_parent() {
         let mut nav = SettingsNavState::new();
-        for sec in SettingsDisclosureSection::ALL {
-            assert!(!nav.is_disclosure_open(sec), "{sec:?} must default collapsed");
-        }
-        assert_eq!(nav.disclosures, [false; SettingsDisclosureSection::COUNT]);
+        nav.open_subpage_instant(SettingsSectionId::Lyrics);
+        nav.open_detail(SettingsDetailPage::DesktopLyrics, 212.0);
+        assert_eq!(nav.active_detail, Some(SettingsDetailPage::DesktopLyrics));
+        assert_eq!(nav.close_detail(), Some(212.0));
+        assert_eq!(nav.active_subpage(), Some(SettingsSectionId::Lyrics));
+        assert_eq!(nav.close_detail(), None);
 
-        nav.toggle_disclosure(SettingsDisclosureSection::AppearanceAdvanced);
-        nav.toggle_disclosure(SettingsDisclosureSection::OnboardingFaq);
-        assert!(nav.is_disclosure_open(SettingsDisclosureSection::AppearanceAdvanced));
-        assert!(nav.is_disclosure_open(SettingsDisclosureSection::OnboardingFaq));
-        assert!(!nav.is_disclosure_open(SettingsDisclosureSection::Diagnostics));
-        assert!(!nav.is_disclosure_open(SettingsDisclosureSection::LyricsTypography));
+        // Opened from another page: the parent was not on screen, so it starts at its top.
+        nav.open_detail(SettingsDetailPage::Diagnostics, 212.0);
+        assert_eq!(nav.active_subpage(), Some(SettingsSectionId::Sources));
+        assert_eq!(nav.close_detail(), Some(0.0));
 
-        nav.set_disclosure_open(SettingsDisclosureSection::Diagnostics, true);
-        assert!(nav.is_disclosure_open(SettingsDisclosureSection::Diagnostics));
-        nav.toggle_disclosure(SettingsDisclosureSection::OnboardingFaq);
-        assert!(!nav.is_disclosure_open(SettingsDisclosureSection::OnboardingFaq));
+        // The sidebar always shows the first level.
+        nav.open_detail(SettingsDetailPage::Plugins, 0.0);
+        nav.open_subpage_instant(SettingsSectionId::Advanced);
+        assert_eq!(nav.active_detail, None);
     }
 }

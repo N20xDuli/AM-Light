@@ -231,10 +231,7 @@ impl AppUi {
 
     pub(super) fn language_picker_focused(&self) -> bool {
         self.route == PageRoute::Settings
-            && self.settings_nav.active_subpage == Some(settings_nav::SettingsSectionId::Lyrics)
-            && self
-                .settings_nav
-                .is_disclosure_open(settings_nav::SettingsDisclosureSection::LyricsTypography)
+            && self.settings_nav.active_detail == Some(settings_nav::SettingsDetailPage::Typography)
             && self.settings_nav.lyrics_font_language_picker_open
             && self.settings_nav.lyrics_font_language_search_focused
     }
@@ -408,10 +405,12 @@ impl AppUi {
             y += 38.0 * results.len().max(1).div_ceil(cols) as f32;
         }
         let profile = self.settings.lyrics_font_style.language_font(language.tag);
+        let reset_w = Self::settings_button_width(r, "恢复默认");
+        let import_w = Self::settings_button_width(r, "导入字体...");
         let import_x = if profile.is_some() {
-            right - 186.0
+            right - reset_w - 8.0 - import_w
         } else {
-            right - 96.0
+            right - import_w
         };
         let text_width = import_x - left - 10.0;
         let family = profile
@@ -464,7 +463,7 @@ impl AppUi {
         let has_font = profile.is_some();
         self.draw_ipad_pill_btn(
             r,
-            RectF::new(import_x, y + 10.0, 96.0, 30.0),
+            RectF::new(import_x, y + 10.0, import_w, 28.0),
             "导入字体...",
             None,
             false,
@@ -475,7 +474,7 @@ impl AppUi {
         if has_font {
             self.draw_ipad_pill_btn(
                 r,
-                RectF::new(right - 82.0, y + 10.0, 82.0, 30.0),
+                RectF::new(right - reset_w, y + 10.0, reset_w, 28.0),
                 "恢复默认",
                 None,
                 false,

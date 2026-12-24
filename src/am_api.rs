@@ -4345,15 +4345,29 @@ pub fn looks_like_media_user_token(raw: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.to_ascii_lowercase().contains("media-user-token") {
-        return !normalize_user_token(trimmed).is_empty();
-    }
     let norm = normalize_user_token(trimmed);
-    if norm.len() < 56 || norm.chars().any(|c| c.is_whitespace()) {
+    if !has_only_token_chars(&norm) {
         return false;
     }
-    norm.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '.' | '-' | '_' | ':'))
+    if trimmed.to_ascii_lowercase().contains("media-user-token") {
+        return !norm.to_ascii_lowercase().contains("media-user-token");
+    }
+    norm.len() >= 56
+}
+
+/// Looser check for text the user put in the token box on purpose: only rejects what plainly
+/// is not a token, such as a sentence, a link or a short word.
+pub fn could_be_media_user_token(raw: &str) -> bool {
+    let norm = normalize_user_token(raw);
+    looks_like_media_user_token(raw) || (norm.len() >= 32 && has_only_token_chars(&norm))
+}
+
+fn has_only_token_chars(token: &str) -> bool {
+    !token.is_empty()
+        && !token.contains("://")
+        && token.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '.' | '-' | '_' | ':')
+        })
 }
 
 pub fn mask_user_token_preview(token: &str) -> String {

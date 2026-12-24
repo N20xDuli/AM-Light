@@ -138,22 +138,22 @@ fn test_regressions_presets_specs_blur_aurora_sliders_and_restraint() {
         );
     }
 
-    // 2. Regression: Dolby Atmos & Spatial settings in Settings page must be inside `if self.show_advanced_spatial`
+    // 2. Regression: the Dolby Atmos row is only offered while a value other than 自动 is stored
     let app_ui_src = read_module_sources_concat("app_ui");
-    let settings_pos = app_ui_src
-        .find("fn draw_settings_page")
-        .expect("draw_settings_page");
-    let spatial_gate_pos = app_ui_src[settings_pos..]
-        .find("if self.show_advanced_spatial")
-        .expect("show_advanced_spatial gate")
-        + settings_pos;
-    let atmos_pos = app_ui_src[settings_pos..]
-        .find("杜比全景声")
+    let row_pos = app_ui_src
+        .find("fn draw_apple_music_playback")
+        .expect("Apple Music playback card");
+    let gate_pos = app_ui_src[row_pos..]
+        .find("let show_atmos = atmos != 10;")
+        .expect("Dolby Atmos gate")
+        + row_pos;
+    let atmos_pos = app_ui_src[row_pos..]
+        .find("\"杜比全景声\"")
         .expect("Dolby Atmos label")
-        + settings_pos;
+        + row_pos;
     assert!(
-        atmos_pos > spatial_gate_pos,
-        "Dolby Atmos settings must be hidden inside the collapsed spatial disclosure by default"
+        atmos_pos > gate_pos && app_ui_src[gate_pos..atmos_pos].contains("if show_atmos {"),
+        "Dolby Atmos must stay hidden while its stored value is the default"
     );
 
     // 3. Regression: Zero boastful "无头" / "Headless" / "原装无损引擎直出" across ALL production src/**/*.rs code
@@ -2745,11 +2745,8 @@ fn test_lyrics_lift_distance_3_tiers_and_minimal_mode_visual_png() {
         assert_eq!(ui.settings.lyrics_lift_distance, LyricsLiftDistance::Medium);
         assert_eq!(ui.lyrics_view.lift_distance, LyricsLiftDistance::Medium);
         assert!((ui.lyrics_view.animator.lift_distance_scale - 0.70).abs() < 1e-6);
-        ui.execute_action(UiAction::SettingsJumpSection(
-            am_light_lib::app_ui::settings_nav::SettingsSectionId::Lyrics,
-        ));
-        ui.execute_action(UiAction::ToggleSettingsDisclosure(
-            am_light_lib::app_ui::settings_nav::SettingsDisclosureSection::LyricsMotion,
+        ui.execute_action(UiAction::OpenSettingsDetail(
+            am_light_lib::app_ui::settings_nav::SettingsDetailPage::Motion,
         ));
 
         renderer.reset_frame_stats();

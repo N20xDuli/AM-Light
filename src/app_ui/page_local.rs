@@ -71,18 +71,65 @@ pub fn natural_cmp_ci(a: &str, b: &str) -> std::cmp::Ordering {
         .then_with(|| a.cmp(b))
 }
 
-/// Alphabetical natural case-insensitive collation with Chinese Pinyin, Kana, Hangul, and
-/// accented-Latin bucket ordering (`A..=Z`, digits/symbols `#` last), breaking ties within
-/// each bucket via [`natural_cmp_ci`].
-pub fn alpha_natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let ba = alpha_index::alpha_bucket_for_label(a);
-    let bb = alpha_index::alpha_bucket_for_label(b);
-    ba.cmp(&bb).then_with(|| natural_cmp_ci(a, b))
+/// Sort key of a title, artist or album name: `A..=Z` groups first, digits and symbols last, and
+/// inside a group the Windows zh-CN order (pinyin, natural numbers, case-insensitive).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AlphaSortKey {
+    pub bucket: usize,
+    collation: Vec<u8>,
+}
+
+pub fn alpha_sort_key(label: &str) -> AlphaSortKey {
+    let label = label.trim();
+    AlphaSortKey {
+        bucket: alpha_index::alpha_bucket_for_label(label),
+        collation: zh_collation_key(label).unwrap_or_else(|| label.to_lowercase().into_bytes()),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn zh_collation_key(label: &str) -> Option<Vec<u8>> {
+    use windows::Win32::Globalization::{
+        LCMapStringEx, LCMAP_SORTKEY, NORM_IGNORECASE, NORM_IGNOREWIDTH, SORT_DIGITSASNUMBERS,
+    };
+    let wide: Vec<u16> = label.encode_utf16().take(1024).collect();
+    if wide.is_empty() {
+        return Some(Vec::new());
+    }
+    let flags =
+        LCMAP_SORTKEY | NORM_IGNORECASE.0 | NORM_IGNOREWIDTH.0 | SORT_DIGITSASNUMBERS.0;
+    let map = |dest: Option<&mut [u16]>| unsafe {
+        LCMapStringEx(
+            windows::core::w!("zh-CN"),
+            flags,
+            &wide,
+            dest,
+            None,
+            None,
+            windows::Win32::Foundation::LPARAM(0),
+        )
+    };
+    // For sort keys the destination length counts bytes, so half of this buffer stays unused.
+    let mut buf = vec![0u16; wide.len() * 10 + 64];
+    let mut written = map(Some(&mut buf));
+    if written <= 0 {
+        buf.resize(usize::try_from(map(None)).ok()?, 0);
+        written = map(Some(&mut buf));
+    }
+    let len = usize::try_from(written).ok().filter(|n| *n > 0)?;
+    let mut key: Vec<u8> = buf.iter().flat_map(|u| u.to_le_bytes()).take(len).collect();
+    key.shrink_to_fit();
+    Some(key)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn zh_collation_key(_label: &str) -> Option<Vec<u8>> {
+    None
 }
 
 /// Sorts a slice of local tracks stably according to `mode` using alphabetical (Pinyin + natural
 /// case-insensitive) collation for text fields, finite duration comparison, and O(N) pre-fetched
-/// file size keys.
+/// sort and file size keys.
 pub fn sort_local_tracks_in_place<F>(
     tracks: &mut [AgentTrackInput],
     mode: LocalMusicSortMode,
@@ -91,107 +138,84 @@ pub fn sort_local_tracks_in_place<F>(
     F: Fn(&str) -> u64,
 {
     use std::cmp::Ordering;
+    use std::rc::Rc;
 
     if mode == LocalMusicSortMode::Default || tracks.len() <= 1 {
         return;
     }
 
-    let cmp_name = |a: &AgentTrackInput, b: &AgentTrackInput| -> Ordering {
-        alpha_natural_cmp(a.name.trim(), b.name.trim())
-            .then_with(|| alpha_natural_cmp(a.artist_name.trim(), b.artist_name.trim()))
-            .then_with(|| alpha_natural_cmp(a.album_name.trim(), b.album_name.trim()))
-    };
+    struct Keys {
+        name: Rc<AlphaSortKey>,
+        artist: Rc<AlphaSortKey>,
+        album: Rc<AlphaSortKey>,
+        duration: f64,
+        size: u64,
+    }
+    let needs_size = matches!(mode, LocalMusicSortMode::SizeAsc | LocalMusicSortMode::SizeDesc);
+    // Artists and albums repeat across a library, so equal texts share one key.
+    let mut seen: HashMap<&str, Rc<AlphaSortKey>> = HashMap::new();
+    let mut keys: Vec<Keys> = Vec::with_capacity(tracks.len());
+    for tr in tracks.iter() {
+        let mut key_of = |text| {
+            let text = str::trim(text);
+            Rc::clone(seen.entry(text).or_insert_with(|| Rc::new(alpha_sort_key(text))))
+        };
+        keys.push(Keys {
+            name: key_of(&tr.name),
+            artist: key_of(&tr.artist_name),
+            album: key_of(&tr.album_name),
+            duration: if tr.duration_sec.is_finite() { tr.duration_sec.max(0.0) } else { 0.0 },
+            size: if needs_size { size_lookup(&tr.id) } else { 0 },
+        });
+    }
+    drop(seen);
 
-    match mode {
-        LocalMusicSortMode::Default => {}
-        LocalMusicSortMode::TitleAsc => {
-            tracks.sort_by(|a, b| cmp_name(a, b));
-        }
-        LocalMusicSortMode::TitleDesc => {
-            tracks.sort_by(|a, b| {
-                alpha_natural_cmp(b.name.trim(), a.name.trim())
-                    .then_with(|| alpha_natural_cmp(a.artist_name.trim(), b.artist_name.trim()))
-                    .then_with(|| alpha_natural_cmp(a.album_name.trim(), b.album_name.trim()))
-            });
-        }
-        LocalMusicSortMode::ArtistAsc => {
-            tracks.sort_by(|a, b| {
-                let ta = a.artist_name.trim();
-                let tb = b.artist_name.trim();
-                ta.is_empty()
-                    .cmp(&tb.is_empty())
-                    .then_with(|| alpha_natural_cmp(ta, tb))
+    let cmp_name = |a: &Keys, b: &Keys| -> Ordering {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.artist.cmp(&b.artist))
+            .then_with(|| a.album.cmp(&b.album))
+    };
+    // Empty names stay last in both directions.
+    let is_empty = |k: &AlphaSortKey| k.collation.is_empty();
+    let cmp_field = |a: &AlphaSortKey, b: &AlphaSortKey, desc: bool| -> Ordering {
+        is_empty(a)
+            .cmp(&is_empty(b))
+            .then_with(|| if desc { b.cmp(a) } else { a.cmp(b) })
+    };
+    let compare = |a: &Keys, b: &Keys| -> Ordering {
+        match mode {
+            LocalMusicSortMode::Default => Ordering::Equal,
+            LocalMusicSortMode::TitleAsc => cmp_name(a, b),
+            LocalMusicSortMode::TitleDesc => b
+                .name
+                .cmp(&a.name)
+                .then_with(|| a.artist.cmp(&b.artist))
+                .then_with(|| a.album.cmp(&b.album)),
+            LocalMusicSortMode::ArtistAsc | LocalMusicSortMode::ArtistDesc => {
+                cmp_field(&a.artist, &b.artist, mode == LocalMusicSortMode::ArtistDesc)
                     .then_with(|| cmp_name(a, b))
-            });
-        }
-        LocalMusicSortMode::ArtistDesc => {
-            tracks.sort_by(|a, b| {
-                let ta = a.artist_name.trim();
-                let tb = b.artist_name.trim();
-                ta.is_empty()
-                    .cmp(&tb.is_empty())
-                    .then_with(|| alpha_natural_cmp(tb, ta))
-                    .then_with(|| cmp_name(a, b))
-            });
-        }
-        LocalMusicSortMode::AlbumAsc => {
-            tracks.sort_by(|a, b| {
-                let ta = a.album_name.trim();
-                let tb = b.album_name.trim();
-                ta.is_empty()
-                    .cmp(&tb.is_empty())
-                    .then_with(|| alpha_natural_cmp(ta, tb))
-                    .then_with(|| cmp_name(a, b))
-            });
-        }
-        LocalMusicSortMode::AlbumDesc => {
-            tracks.sort_by(|a, b| {
-                let ta = a.album_name.trim();
-                let tb = b.album_name.trim();
-                ta.is_empty()
-                    .cmp(&tb.is_empty())
-                    .then_with(|| alpha_natural_cmp(tb, ta))
-                    .then_with(|| cmp_name(a, b))
-            });
-        }
-        LocalMusicSortMode::DurationAsc | LocalMusicSortMode::DurationDesc => {
-            let desc = mode == LocalMusicSortMode::DurationDesc;
-            tracks.sort_by(|a, b| {
-                let da = if a.duration_sec.is_finite() && a.duration_sec >= 0.0 {
-                    a.duration_sec
-                } else {
-                    0.0
-                };
-                let db = if b.duration_sec.is_finite() && b.duration_sec >= 0.0 {
-                    b.duration_sec
-                } else {
-                    0.0
-                };
-                let primary = if desc {
-                    db.total_cmp(&da)
-                } else {
-                    da.total_cmp(&db)
-                };
-                primary.then_with(|| cmp_name(a, b))
-            });
-        }
-        LocalMusicSortMode::SizeAsc | LocalMusicSortMode::SizeDesc => {
-            let desc = mode == LocalMusicSortMode::SizeDesc;
-            let mut keyed: Vec<(u64, usize, AgentTrackInput)> = tracks
-                .iter()
-                .enumerate()
-                .map(|(idx, tr)| (size_lookup(&tr.id), idx, tr.clone()))
-                .collect();
-            keyed.sort_by(|a, b| {
-                let primary = if desc { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) };
-                primary
-                    .then_with(|| cmp_name(&a.2, &b.2))
-                    .then_with(|| a.1.cmp(&b.1))
-            });
-            for (dst, (_, _, tr)) in tracks.iter_mut().zip(keyed.into_iter()) {
-                *dst = tr;
             }
+            LocalMusicSortMode::AlbumAsc | LocalMusicSortMode::AlbumDesc => {
+                cmp_field(&a.album, &b.album, mode == LocalMusicSortMode::AlbumDesc)
+                    .then_with(|| cmp_name(a, b))
+            }
+            LocalMusicSortMode::DurationAsc => {
+                a.duration.total_cmp(&b.duration).then_with(|| cmp_name(a, b))
+            }
+            LocalMusicSortMode::DurationDesc => {
+                b.duration.total_cmp(&a.duration).then_with(|| cmp_name(a, b))
+            }
+            LocalMusicSortMode::SizeAsc => a.size.cmp(&b.size).then_with(|| cmp_name(a, b)),
+            LocalMusicSortMode::SizeDesc => b.size.cmp(&a.size).then_with(|| cmp_name(a, b)),
         }
+    };
+    let mut order: Vec<usize> = (0..tracks.len()).collect();
+    order.sort_by(|&a, &b| compare(&keys[a], &keys[b]));
+    let sorted: Vec<AgentTrackInput> =
+        order.iter().map(|&i| std::mem::take(&mut tracks[i])).collect();
+    for (dst, tr) in tracks.iter_mut().zip(sorted) {
+        *dst = tr;
     }
 }
 
@@ -469,13 +493,8 @@ pub fn group_local_tracks_by_artist(
         });
     }
 
-    groups.sort_by(|a, b| {
-        let a_unk = a.label == "未知艺人";
-        let b_unk = b.label == "未知艺人";
-        a_unk
-            .cmp(&b_unk)
-            .then_with(|| alpha_natural_cmp(&a.label, &b.label))
-            .then_with(|| a.key.cmp(&b.key))
+    groups.sort_by_cached_key(|g| {
+        (g.label == "未知艺人", alpha_sort_key(&g.label), g.key.clone())
     });
     groups
 }
@@ -526,13 +545,8 @@ pub fn group_local_tracks_by_album(
         });
     }
 
-    groups.sort_by(|a, b| {
-        let a_unk = a.label == "未知专辑";
-        let b_unk = b.label == "未知专辑";
-        a_unk
-            .cmp(&b_unk)
-            .then_with(|| alpha_natural_cmp(&a.label, &b.label))
-            .then_with(|| a.key.cmp(&b.key))
+    groups.sort_by_cached_key(|g| {
+        (g.label == "未知专辑", alpha_sort_key(&g.label), g.key.clone())
     });
     groups
 }
@@ -555,12 +569,12 @@ pub fn group_local_tracks_by_folder(
                 if tr.id.starts_with("subsonic:") || tr.id.starts_with("webdav:") {
                     "NAS / 远程曲库".to_string()
                 } else {
-                    "未知目录".to_string()
+                    "未知文件夹".to_string()
                 }
             });
         let display = normalize_folder_display_path(&raw_dir);
         let display = if display.is_empty() {
-            "未知目录".to_string()
+            "未知文件夹".to_string()
         } else {
             display
         };
@@ -600,8 +614,8 @@ pub fn group_local_tracks_by_folder(
     }
 
     groups.sort_by(|a, b| {
-        let a_unk = a.label == "未知目录";
-        let b_unk = b.label == "未知目录";
+        let a_unk = a.label == "未知文件夹";
+        let b_unk = b.label == "未知文件夹";
         a_unk
             .cmp(&b_unk)
             .then_with(|| a.key.cmp(&b.key))
@@ -881,15 +895,10 @@ impl AppUi {
 
         let built: std::sync::Arc<[AgentTrackInput]> = match tab {
             LocalMusicTab::Default => {
-                let base = self.filtered_local_songs_arc();
-                if sort_mode == LocalMusicSortMode::Default || base.len() <= 1 {
-                    base
+                if sort_mode == LocalMusicSortMode::Default || self.local_songs.len() <= 1 {
+                    self.filtered_local_songs_arc()
                 } else {
-                    let mut v = base.to_vec();
-                    sort_local_tracks_in_place(&mut v, sort_mode, |id| {
-                        self.local_track_file_size_bytes(id)
-                    });
-                    std::sync::Arc::from(v)
+                    self.sorted_local_songs_arc(sig, sort_mode, &key.4)
                 }
             }
             LocalMusicTab::Artists | LocalMusicTab::Albums | LocalMusicTab::Folders => {
@@ -913,6 +922,44 @@ impl AppUi {
         cache.sorted_visible_key = Some(key);
         cache.sorted_visible_arc = std::sync::Arc::clone(&built);
         built
+    }
+
+    /// The library sorted by `mode` and narrowed to `query` (lowercase). The order is worked out
+    /// once per library and mode, and filtering keeps it.
+    fn sorted_local_songs_arc(
+        &self,
+        sig: TrackSliceO1Sig,
+        mode: LocalMusicSortMode,
+        query: &str,
+    ) -> std::sync::Arc<[AgentTrackInput]> {
+        let key: LocalSortedKey = (
+            self.local_lib_rev,
+            sig,
+            self.local_track_file_sizes.len(),
+            mode,
+        );
+        let mut cache = self.cached_local_search.borrow_mut();
+        if cache.sorted_key != Some(key) {
+            let mut all = self.local_songs.clone();
+            sort_local_tracks_in_place(&mut all, mode, |id| self.local_track_file_size_bytes(id));
+            cache.sorted_arc = std::sync::Arc::from(all);
+            cache.sorted_haystack.clear();
+            cache.sorted_key = Some(key);
+        }
+        if query.is_empty() {
+            return std::sync::Arc::clone(&cache.sorted_arc);
+        }
+        if cache.sorted_haystack.is_empty() {
+            cache.sorted_haystack = cache.sorted_arc.iter().map(local_search_text).collect();
+        }
+        cache
+            .sorted_arc
+            .iter()
+            .zip(&cache.sorted_haystack)
+            .filter(|(_, hay)| hay.contains(query))
+            .map(|(t, _)| t.clone())
+            .collect::<Vec<_>>()
+            .into()
     }
 
     /// Returns the exact list of currently visible tracks in the active Local Music tab
@@ -1118,19 +1165,17 @@ impl AppUi {
     pub(in crate::app_ui) fn handle_local_batch_play_selected(&mut self) {
         let selected = self.local_batch_selected_tracks();
         if selected.is_empty() {
-            self.set_banner("请先选择要播放的本地歌曲".to_string(), false);
+            self.set_banner("请先选择歌曲".to_string(), false);
             return;
         }
-        let count = selected.len();
         self.handle_local_exit_batch_mode();
         self.play_tracks_async_for_backend(selected, 0, None, Some(PlaybackBackend::Local));
-        self.set_banner(format!("开始播放已选的 {count} 首本地歌曲"), false);
     }
 
     pub(in crate::app_ui) fn handle_local_batch_queue_next_selected(&mut self) {
         let selected = self.local_batch_selected_tracks();
         if selected.is_empty() {
-            self.set_banner("请先选择要加入下一首播放的歌曲".to_string(), false);
+            self.set_banner("请先选择歌曲".to_string(), false);
             return;
         }
         let count = selected.len();
@@ -1139,10 +1184,12 @@ impl AppUi {
         if self.smtc.title.is_empty() {
             self.handle_local_exit_batch_mode();
             self.play_tracks_async_for_backend(selected, 0, None, Some(PlaybackBackend::Local));
-            self.set_banner(format!("已开始播放 {count} 首歌曲"), false);
             return;
         }
-        if !self.hybrid_queue_active && playing_be == PlaybackBackend::Local {
+        if !self.hybrid_queue_active
+            && self.play_next_queue.is_empty()
+            && playing_be == PlaybackBackend::Local
+        {
             let mut inserted_any = false;
             for tr in selected.iter().rev() {
                 if native_player::insert_next_in_queue(tr.clone()) {
@@ -1153,30 +1200,23 @@ impl AppUi {
                 for tr in selected.into_iter().rev() {
                     self.play_next_queue.push_front(tr);
                 }
-                self.play_next_queue_ver = self.play_next_queue_ver.wrapping_add(1);
+                self.play_next_changed();
             }
         } else {
             for tr in selected.into_iter().rev() {
                 self.play_next_queue.push_front(tr);
             }
-            self.play_next_queue_ver = self.play_next_queue_ver.wrapping_add(1);
+            self.play_next_changed();
         }
         self.handle_local_exit_batch_mode();
-        self.set_banner(format!("已将 {count} 首歌曲加入下一首播放"), false);
+        self.set_banner(format!("将在下一首播放 {count} 首歌曲"), false);
     }
 
     pub(in crate::app_ui) fn local_batch_available_playlists(&self) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        for pl in &self.sidebar_playlists {
-            if !pl.id.is_empty() && seen.insert(pl.id.clone()) {
-                out.push((pl.id.clone(), pl.title.clone()));
-            }
-        }
-        for pl in &self.local_playlists {
-            if !pl.id.is_empty() && seen.insert(pl.id.clone()) {
-                out.push((pl.id.clone(), pl.title.clone()));
-            }
+        let mut out = Self::local_playlist_names();
+        if self.settings.playback_backend != PlaybackBackend::Local {
+            let online = self.sidebar_playlists.iter().filter(|pl| !pl.id.is_empty());
+            out.extend(online.map(|pl| (pl.id.clone(), pl.title.clone())));
         }
         out
     }
@@ -1188,16 +1228,11 @@ impl AppUi {
         let selected = self.local_batch_selected_tracks();
         if selected.is_empty() {
             self.local_batch.playlist_menu_open = false;
-            self.set_banner("请先选择要加入歌单的歌曲".to_string(), false);
+            self.set_banner("请先选择歌曲".to_string(), false);
             return;
         }
-        let playlists = self.local_batch_available_playlists();
-        if playlists.is_empty() {
-            // No playlists available yet: cleanly enqueue to local playback queue
-            self.handle_local_batch_add_to_playlist(None, "播放队列".to_string());
-        } else {
-            self.local_batch.playlist_menu_open = !self.local_batch.playlist_menu_open;
-        }
+        self.local_batch.playlist_menu_open = !self.local_batch.playlist_menu_open;
+        self.local_batch.playlist_menu_first = 0;
     }
 
     pub(in crate::app_ui) fn handle_local_batch_add_to_playlist(
@@ -1213,27 +1248,27 @@ impl AppUi {
         }
         let count = selected.len();
         if let Some(pid) = playlist_id.filter(|id| !id.trim().is_empty()) {
-            let can_write_remote = !pid.starts_with("local:")
-                && self.settings.playback_backend != PlaybackBackend::Local;
-            if can_write_remote {
-                for tr in selected {
-                    self.handle_action_add_track_to_playlist(pid.clone(), playlist_name.clone(), tr);
-                }
-                self.handle_local_exit_batch_mode();
-                self.set_banner(
-                    format!("已将 {count} 首歌曲加入歌单「{playlist_name}」"),
-                    false,
-                );
+            self.handle_local_exit_batch_mode();
+            if pid == NEW_LOCAL_PLAYLIST_ID || local_media::is_user_playlist_id(&pid) {
+                self.add_tracks_to_local_playlist(&pid, &playlist_name, selected);
                 return;
             }
+            for tr in selected {
+                self.handle_action_add_track_to_playlist(pid.clone(), playlist_name.clone(), tr);
+            }
+            self.set_banner(
+                format!("已将 {count} 首歌曲添加到“{playlist_name}”"),
+                false,
+            );
+            return;
         }
         for tr in selected {
             self.play_next_queue.push_back(tr);
         }
-        self.play_next_queue_ver = self.play_next_queue_ver.wrapping_add(1);
+        self.play_next_changed();
         self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
         self.handle_local_exit_batch_mode();
-        self.set_banner(format!("已将 {count} 首歌曲加入播放队列"), false);
+        self.set_banner(format!("已添加 {count} 首歌曲到待播清单"), false);
     }
 
     pub(in crate::app_ui) fn handle_local_batch_remove_selected(&mut self) {
@@ -1242,7 +1277,7 @@ impl AppUi {
         }
         self.local_batch.playlist_menu_open = false;
         if self.local_batch.selected_ids.is_empty() {
-            self.set_banner("请先选择要从列表中移除的歌曲".to_string(), false);
+            self.set_banner("请先选择歌曲".to_string(), false);
             return;
         }
         let remove_ids = std::mem::take(&mut self.local_batch.selected_ids);
@@ -1260,7 +1295,11 @@ impl AppUi {
         if self.local_songs.is_empty() {
             self.handle_local_exit_batch_mode();
         }
-        self.set_banner(format!("已从列表中移除 {removed} 首歌曲"), false);
+        self.exclude_local_songs(remove_ids);
+        self.set_banner(
+            format!("已移除 {removed} 首歌曲，可在“更多”菜单中恢复"),
+            false,
+        );
     }
 
     pub(in crate::app_ui) fn build_local_folder_picker_modal_state(
@@ -1323,38 +1362,45 @@ impl AppUi {
                 if self.netease_account.logged_in {
                     "网易云 · 我喜欢的音乐"
                 } else {
-                    "网易云 · 热门单曲"
+                    "网易云音乐 · 热门"
                 }
             }
             PlaybackBackend::QQMusic => {
                 if self.qq_account.logged_in {
                     "QQ 音乐 · 我喜欢的音乐"
                 } else {
-                    "QQ 音乐 · 巅峰热歌"
+                    "QQ 音乐 · 热门"
                 }
             }
             PlaybackBackend::KuGou => {
                 if self.kugou_account.logged_in {
                     "酷狗 · 我喜欢的音乐"
                 } else {
-                    "酷狗 · TOP500 热歌"
+                    "酷狗音乐 · 热门"
                 }
             }
             PlaybackBackend::Local => "本地与 NAS 歌曲",
             PlaybackBackend::Bilibili => "B 站音频列表",
-            PlaybackBackend::Spotify => "Spotify · 已点赞的歌曲",
+            PlaybackBackend::Spotify => "Spotify · 喜欢的歌曲",
             _ => "资料库歌曲",
         };
         let is_am_browse = self.settings.playback_backend.is_apple_music();
         let pending_sync_cnt = self.pending_am_sync_count();
+        let up_lbl = if self.local_am_upload_running {
+            "正在上传…"
+        } else {
+            "上传歌曲（实验性）"
+        };
+        let up_w = Self::fitted_w(r, up_lbl, 12.0, 500, 44.0, 160.0);
         let reserved_right = if is_am_browse {
-            if self.am_sync_running {
-                412.0
+            let beside_upload = if self.am_sync_running {
+                252.0
             } else if pending_sync_cnt > 0 {
-                328.0
+                168.0
             } else {
-                172.0
-            }
+                12.0
+            };
+            up_w + beside_upload
         } else {
             0.0
         };
@@ -1370,7 +1416,7 @@ impl AppUi {
             false,
         );
         if is_am_browse {
-            let up_btn = RectF::new(x0 + w - 160.0, y + 4.0, 160.0, 30.0);
+            let up_btn = RectF::new(x0 + w - up_w, y + 4.0, up_w, 30.0);
             let up_hov = up_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
             r.draw_liquid_glass_button(
                 up_btn,
@@ -1396,11 +1442,7 @@ impl AppUi {
                 up_fg,
             );
             r.draw_text(
-                if self.local_am_upload_running {
-                    "上传转码中..."
-                } else {
-                    "上传本地音频 (实验性)"
-                },
+                up_lbl,
                 RectF::new(up_btn.x + 28.0, up_btn.y, up_btn.w - 34.0, up_btn.h),
                 12.0,
                 500,
@@ -1416,7 +1458,7 @@ impl AppUi {
 
             let mut left_x = up_btn.x;
             if self.am_sync_running && w >= 480.0 {
-                let cancel_w = 84.0;
+                let cancel_w = Self::fitted_w(r, "取消同步", 12.1, 600, 28.0, 84.0);
                 let cancel_btn = RectF::new(left_x - cancel_w - 8.0, y + 4.0, cancel_w, 30.0);
                 let cancel_hov = cancel_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
                 r.draw_liquid_glass_button(
@@ -1446,7 +1488,12 @@ impl AppUi {
             }
 
             if (pending_sync_cnt > 0 || self.am_sync_running) && left_x - x0 >= 280.0 {
-                let sync_w = if self.am_sync_running { 132.0 } else { 148.0 };
+                let (sync_lbl, min_w) = if self.am_sync_running {
+                    ("正在同步…".to_string(), 132.0)
+                } else {
+                    (format!("同步资料库（{pending_sync_cnt}）"), 148.0)
+                };
+                let sync_w = Self::fitted_w(r, &sync_lbl, 12.2, 600, 28.0, min_w);
                 let sync_btn = RectF::new(left_x - sync_w - 8.0, y + 4.0, sync_w, 30.0);
                 let sync_hov = sync_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
                 r.draw_liquid_glass_button(
@@ -1462,11 +1509,6 @@ impl AppUi {
                     self.mouse_pos,
                     self.glass_off(),
                 );
-                let sync_lbl = if self.am_sync_running {
-                    "同步验证中...".to_string()
-                } else {
-                    format!("同步资料库 ({pending_sync_cnt})")
-                };
                 r.draw_text(
                     &sync_lbl,
                     sync_btn,
@@ -1559,13 +1601,13 @@ impl AppUi {
         let glass_off = self.glass_off();
 
         // ====================================================================
-        // 1. Header Row: Bold "本地音乐" + "共 N 首" (+ scan/match status) | Liquid Glass "选择目录 ›"
+        // 1. Header Row: Bold "本地音乐" + "共 N 首" (+ scan/match status) | Liquid Glass "选择文件夹 ›"
         // ====================================================================
         let header_y = top_y;
         let header_h = 34.0f32;
 
         // Right Liquid Glass pill: `选择目录 ›`
-        let pick_dir_lbl = "选择目录 ›";
+        let pick_dir_lbl = "选择文件夹 ›";
         let pick_dir_tr = i18n::translate_ui_text(pick_dir_lbl);
         let pick_dir_w = (r
             .measure_single_line_text_width(pick_dir_tr.as_ref(), 12.6, 500)
@@ -1641,7 +1683,7 @@ impl AppUi {
             let matching_active = self.local_scanning
                 || self.local_cover_match_running
                 || self.local_viewport_cover_inflight;
-            let count_txt = format!("共 {total_songs} 首");
+            let count_txt = format!("{total_songs} 首歌曲");
             let mut cursor_x = meta_x;
             let count_tr = i18n::translate_ui_text(&count_txt);
             let count_w = (r
@@ -1752,7 +1794,7 @@ impl AppUi {
                 ),
                 (
                     SfIcon::PlaylistGrid,
-                    "加入歌单",
+                    "添加到歌单",
                     UiAction::LocalBatchTogglePlaylistMenu,
                     false,
                     false,
@@ -2085,7 +2127,7 @@ impl AppUi {
             // Measure 4-Tab Switcher (`默认` | `歌手` | `专辑` | `文件夹`)
             let tab_specs: [(&str, LocalMusicTab); 4] = [
                 ("默认", LocalMusicTab::Default),
-                ("歌手", LocalMusicTab::Artists),
+                ("艺人", LocalMusicTab::Artists),
                 ("专辑", LocalMusicTab::Albums),
                 ("文件夹", LocalMusicTab::Folders),
             ];
@@ -2207,50 +2249,7 @@ impl AppUi {
                         false,
                     );
                 }
-                if focus_t > 0.02 {
-                    let fg = Theme::text_primary();
-                    r.draw_text_raw(
-                        "|",
-                        inner_r,
-                        12.4,
-                        400,
-                        fg.with_alpha(fg.a * focus_t),
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                }
-            } else if self.local_filter_focused {
-                let filter_txt = format!("{}|", self.local_filter_query);
-                let full_w = r.measure_single_line_text_width(&filter_txt, 12.4, 500);
-                if full_w > inner_r.w - 1.0 {
-                    // Clip leading overflow inside inner_r so DirectWrite keeps the typed tail and caret visible.
-                    let overflow = (full_w - (inner_r.w - 2.0)).max(0.0);
-                    r.push_clip(inner_r);
-                    r.draw_text_raw(
-                        &filter_txt,
-                        RectF::new(inner_r.x - overflow, inner_r.y, full_w + 10.0, inner_r.h),
-                        12.4,
-                        500,
-                        Theme::text_primary(),
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                    r.pop_clip();
-                } else {
-                    r.draw_text_raw(
-                        &filter_txt,
-                        inner_r,
-                        12.4,
-                        500,
-                        Theme::text_primary(),
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
-                }
-            } else {
+            } else if !self.local_filter_focused {
                 r.draw_text_raw(
                     &self.local_filter_query,
                     inner_r,
@@ -2260,6 +2259,20 @@ impl AppUi {
                     TextAlign::Left,
                     true,
                     false,
+                );
+            }
+            if self.local_filter_focused {
+                self.draw_focused_text_field(
+                    r,
+                    TextFieldId::LocalFilter,
+                    inner_r,
+                    FieldTextStyle {
+                        size: 12.4,
+                        weight: 500,
+                        color: Theme::text_primary(),
+                        accent: Theme::accent(),
+                        mono: false,
+                    },
                 );
             }
             self.hit_regions.push(HitRegion {
@@ -2409,7 +2422,7 @@ impl AppUi {
                         x0,
                         body_top,
                         w,
-                        "未找到匹配的本地歌曲",
+                        "没有匹配的歌曲",
                     );
                 }
                 self.draw_local_track_table(r, x0, body_top, w, view_bottom, &songs, allow_hov)
@@ -2418,10 +2431,10 @@ impl AppUi {
                 let groups = self.local_groups_for_tab_arc(active_tab);
                 if groups.is_empty() {
                     let msg = match active_tab {
-                        LocalMusicTab::Artists => "未找到匹配的本地歌手",
-                        LocalMusicTab::Albums => "未找到匹配的本地专辑",
-                        LocalMusicTab::Folders => "未找到匹配的本地文件夹",
-                        LocalMusicTab::Default => "未找到匹配的本地歌曲",
+                        LocalMusicTab::Artists => "没有匹配的艺人",
+                        LocalMusicTab::Albums => "没有匹配的专辑",
+                        LocalMusicTab::Folders => "没有匹配的文件夹",
+                        LocalMusicTab::Default => "没有匹配的歌曲",
                     };
                     return self.draw_local_filtered_empty(r, x0, body_top, w, msg);
                 }
@@ -3331,19 +3344,59 @@ impl AppUi {
         let primary_items: [(SfIcon, &str, UiAction); 2] = [
             (
                 SfIcon::Folder,
-                "选择本地音乐目录",
+                "选择文件夹",
                 UiAction::OpenLocalFolderPickerModal,
             ),
-            (SfIcon::Check, "批量操作", UiAction::EnterLocalBatchMode),
+            (SfIcon::Check, "选择歌曲", UiAction::EnterLocalBatchMode),
         ];
-        let secondary_items: [(SfIcon, &str, UiAction); 2] = [
+        let mut secondary_items: Vec<(SfIcon, &str, UiAction)> = vec![
             (SfIcon::Plus, "添加音频文件", UiAction::PickLocalAudioFiles),
             (
                 SfIcon::Sparkles,
-                "批量匹配封面与歌词",
+                "匹配封面与歌词",
                 UiAction::BatchMatchLocalMetadata,
             ),
         ];
+        let user_library = local_media::user_library();
+        if !user_library.excluded.is_empty() {
+            secondary_items.push((
+                SfIcon::Refresh,
+                "恢复已移除的歌曲",
+                UiAction::LocalPlaylist(LocalPlaylistAction::RestoreRemovedSongs),
+            ));
+        }
+        // With another music source active this is the only place that lists local playlists.
+        let (item_h, pad, sep_h) = (36.0f32, 6.0f32, 9.0f32);
+        let playlists = &user_library.playlists;
+        let room = (((win_rect.h - 24.0 - pad * 2.0 - sep_h) / item_h) as usize)
+            .saturating_sub(primary_items.len() + secondary_items.len());
+        let (first, count) = if playlists.len() <= room {
+            (0, playlists.len())
+        } else {
+            let first = self.local_more_menu_first;
+            (if first < playlists.len() { first } else { 0 }, room.saturating_sub(1).max(1))
+        };
+        for pl in playlists.iter().skip(first).take(count) {
+            secondary_items.push((
+                SfIcon::PlaylistGrid,
+                &pl.name,
+                UiAction::Navigate(PageRoute::ContainerDetail {
+                    kind: "local-playlist".to_string(),
+                    id: pl.id.clone(),
+                    title_hint: pl.name.clone(),
+                }),
+            ));
+        }
+        if count < playlists.len() {
+            let next = first + count;
+            secondary_items.push((
+                SfIcon::MoreDots,
+                "更多播放列表",
+                UiAction::LocalPlaylist(LocalPlaylistAction::MenuFrom(
+                    if next < playlists.len() { next } else { 0 },
+                )),
+            ));
+        }
 
         let mut max_lbl_w = 148.0f32;
         for (_, lbl, _) in primary_items.iter().chain(secondary_items.iter()) {
@@ -3356,10 +3409,8 @@ impl AppUi {
             }
         }
         let menu_w = (max_lbl_w + 54.0).clamp(208.0, 300.0);
-        let item_h = 36.0f32;
-        let pad = 6.0f32;
-        let sep_h = 9.0f32;
-        let menu_h = pad * 2.0 + 4.0 * item_h + sep_h;
+        let rows = primary_items.len() + secondary_items.len();
+        let menu_h = pad * 2.0 + rows as f32 * item_h + sep_h;
 
         let anchor = if self.local_more_btn_rect.w > 0.0 {
             self.local_more_btn_rect
@@ -3501,14 +3552,40 @@ impl AppUi {
             action: UiAction::LocalBatchClosePlaylistMenu,
         });
 
-        let mut rows: Vec<(Option<String>, String)> =
-            vec![(None, "加入播放队列".to_string())];
-        for (pid, name) in self.local_batch_available_playlists().into_iter().take(8) {
-            rows.push((Some(pid), name));
-        }
-
         let item_h = 34.0f32;
         let pad = 6.0f32;
+        let add_to = |playlist_id: Option<String>, playlist_name: String| {
+            UiAction::LocalBatchAddToPlaylist { playlist_id, playlist_name }
+        };
+        let queue = "添加到待播清单".to_string();
+        let new = "新建播放列表…".to_string();
+        let mut rows = vec![
+            (SfIcon::QueueList, queue.clone(), add_to(None, queue)),
+            (SfIcon::Plus, new.clone(), add_to(Some(NEW_LOCAL_PLAYLIST_ID.to_string()), new)),
+        ];
+        let room = (((win_rect.h - 24.0 - pad * 2.0) / item_h) as usize).saturating_sub(rows.len());
+        let playlists = self.local_batch_available_playlists();
+        let total = playlists.len();
+        let (first, count) = if total <= room {
+            (0, total)
+        } else {
+            let first = self.local_batch.playlist_menu_first;
+            (if first < total { first } else { 0 }, room.saturating_sub(1).max(1))
+        };
+        for (pid, name) in playlists.into_iter().skip(first).take(count) {
+            rows.push((SfIcon::PlaylistGrid, name.clone(), add_to(Some(pid), name)));
+        }
+        if count < total {
+            let next = first + count;
+            rows.push((
+                SfIcon::MoreDots,
+                "更多播放列表".to_string(),
+                UiAction::LocalPlaylist(LocalPlaylistAction::BatchMenuFrom(
+                    if next < total { next } else { 0 },
+                )),
+            ));
+        }
+
         let menu_w = 236.0f32;
         let menu_h = pad * 2.0 + (rows.len() as f32) * item_h;
         let anchor = if self.local_batch.playlist_btn_rect.w > 0.0 {
@@ -3539,7 +3616,7 @@ impl AppUi {
             self.glass_off(),
         );
 
-        for (i, (pid, label)) in rows.into_iter().enumerate() {
+        for (i, (icon, label, action)) in rows.into_iter().enumerate() {
             let ir = RectF::new(
                 menu_r.x + pad,
                 menu_r.y + pad + (i as f32) * item_h,
@@ -3555,11 +3632,6 @@ impl AppUi {
                 };
                 r.fill_rounded_rect(ir, ir.h * 0.5, pill_col);
             }
-            let icon = if pid.is_none() {
-                SfIcon::QueueList
-            } else {
-                SfIcon::PlaylistGrid
-            };
             r.draw_icon(
                 icon,
                 RectF::new(ir.x + 10.0, ir.center_y() - 7.0, 14.0, 14.0),
@@ -3579,13 +3651,7 @@ impl AppUi {
                 true,
                 false,
             );
-            self.hit_regions.push(HitRegion {
-                rect: ir,
-                action: UiAction::LocalBatchAddToPlaylist {
-                    playlist_id: pid,
-                    playlist_name: label,
-                },
-            });
+            self.hit_regions.push(HitRegion { rect: ir, action });
         }
     }
 
@@ -3602,16 +3668,17 @@ impl AppUi {
         let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
 
         let actions: [(&str, f32, bool, UiAction); 4] = [
-            ("添加本地文件夹", 132.0, true, UiAction::PickLocalFolder),
-            ("添加歌词库目录", 126.0, false, UiAction::PickLyricsLibraryDir),
+            ("添加音乐文件夹", 132.0, true, UiAction::PickLocalFolder),
+            ("添加歌词文件夹", 126.0, false, UiAction::PickLyricsLibraryDir),
             ("打开音频文件", 110.0, false, UiAction::PickLocalAudioFiles),
-            ("配置 NAS 源", 104.0, false, UiAction::OpenSettingsForLocalNas),
+            ("添加网络位置", 104.0, false, UiAction::OpenSettingsForLocalNas),
         ];
         let mut bx = x0 + pad;
         let mut by = y + 12.0 + pad + 82.0;
         let max_bx = x0 + card_w - pad;
         let mut placed: Vec<(RectF, &str, bool, UiAction)> = Vec::with_capacity(4);
         for (lbl, bw, primary, act) in actions {
+            let bw = Self::fitted_w(r, lbl, 13.0, 600, 28.0, bw);
             if bx > x0 + pad && bx + bw > max_bx {
                 bx = x0 + pad;
                 by += 42.0;
@@ -3633,7 +3700,7 @@ impl AppUi {
         let text_x = badge.right() + 18.0;
         let text_w = (card.right() - pad - text_x).max(140.0);
         r.draw_text(
-            "构建你的本地与 NAS 音乐库",
+            "添加音乐",
             RectF::new(text_x, card.y + pad, text_w, 26.0),
             18.0,
             700,
@@ -3643,7 +3710,7 @@ impl AppUi {
             false,
         );
         r.draw_text(
-            "FLAC / ALAC / WAV / MP3 / AAC / OPUS · 支持 SMB / WebDAV / Subsonic 与拖放导入",
+            "支持 FLAC、ALAC、WAV、MP3、AAC 和 Opus，也可将文件拖到此处",
             RectF::new(text_x, card.y + pad + 30.0, text_w, 40.0),
             13.2,
             400,
@@ -3698,12 +3765,12 @@ impl AppUi {
         y: f32,
         w: f32,
     ) -> f32 {
-        let card = RectF::new(x0, y + 12.0, w.min(640.0), 150.0);
+        let card = RectF::new(x0, y + 12.0, w.min(640.0), 132.0);
         let acc = PlaybackBackend::Spotify.accent_color();
         r.fill_rounded_rect(card, 16.0, Theme::bg_elevated());
         r.stroke_rounded_rect(card, 16.0, acc.with_alpha(0.35), 1.0);
         r.draw_text(
-            "连接 Spotify 账号",
+            "登录 Spotify",
             RectF::new(card.x + 22.0, card.y + 18.0, card.w - 44.0, 26.0),
             17.5,
             700,
@@ -3713,7 +3780,7 @@ impl AppUi {
             false,
         );
         r.draw_text(
-            "点击下方按钮打开内置 Edge Spotify 网页窗口并登录，或粘贴授权令牌 / sp_dc Cookie，即可同步你的歌单、收藏歌曲、听歌记录与完整曲库播放。",
+            "登录后可同步歌单和收藏，并播放完整歌曲。",
             RectF::new(card.x + 22.0, card.y + 50.0, card.w - 44.0, 40.0),
             12.8,
             400,
@@ -3725,10 +3792,10 @@ impl AppUi {
         let mut bx = card.x + 22.0;
         let by = card.bottom() - 46.0;
         for (lbl, bw, tint, act) in [
-            ("打开 Spotify 登录窗口", 162.0f32, Some(acc), UiAction::StartSpotifyLogin),
-            ("粘贴令牌 / sp_dc", 122.0, None, UiAction::PasteSpotifyToken),
+            ("登录", 162.0f32, Some(acc), UiAction::StartSpotifyLogin),
+            ("粘贴 sp_dc 或令牌", 122.0, None, UiAction::PasteSpotifyToken),
             (
-                "查看登录引导",
+                "查看帮助",
                 104.0,
                 None,
                 UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Sources),
@@ -3748,12 +3815,12 @@ impl AppUi {
         y: f32,
         w: f32,
     ) -> f32 {
-        let card = RectF::new(x0, y + 12.0, w.min(600.0), 162.0);
+        let card = RectF::new(x0, y + 12.0, w.min(600.0), 128.0);
         let acc = self.settings.playback_backend.accent_color();
         r.fill_rounded_rect(card, 16.0, Theme::bg_elevated());
         r.stroke_rounded_rect(card, 16.0, Theme::separator(), 1.0);
         r.draw_text(
-            "连接个人资料库",
+            "同步资料库",
             RectF::new(card.x + 22.0, card.y + 18.0, card.w - 44.0, 24.0),
             16.5,
             700,
@@ -3764,9 +3831,9 @@ impl AppUi {
         );
         let step1_ok = self.official_account.signed_in || self.agent_status.connected;
         let step_line = if step1_ok {
-            "步骤 1 已就绪（原装客户端已连接） · 步骤 2：点击下方粘贴授权令牌以同步云端歌单与收藏"
+            "已连接 Apple Music 应用。粘贴授权令牌后可同步播放列表和收藏。"
         } else {
-            "步骤 1：先在原装客户端登录并播放 1 秒 · 步骤 2：粘贴授权令牌以同步云端歌单与收藏"
+            "请先在 Apple Music 应用中登录并播放任意歌曲 1 秒，再粘贴授权令牌。"
         };
         r.draw_text(
             step_line,
@@ -3782,16 +3849,6 @@ impl AppUi {
             true,
             false,
         );
-        r.draw_text(
-            "如需查看完整三步配置引导或故障排查，可点击右侧按钮直接进入「音源与账号登录」。",
-            RectF::new(card.x + 22.0, card.y + 72.0, card.w - 44.0, 34.0),
-            12.2,
-            400,
-            Theme::text_secondary(),
-            TextAlign::Left,
-            false,
-            true,
-        );
         let paste_btn = RectF::new(card.x + 22.0, card.bottom() - 44.0, 146.0, 32.0);
         let phov = paste_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
         r.draw_liquid_glass_button(
@@ -3804,7 +3861,7 @@ impl AppUi {
             self.glass_off(),
         );
         r.draw_text(
-            "直接粘贴 Token",
+            "粘贴令牌",
             paste_btn,
             13.0,
             600,
@@ -3830,7 +3887,7 @@ impl AppUi {
             self.glass_off(),
         );
         r.draw_text(
-            "查看配置引导",
+            "查看帮助",
             btn,
             13.0,
             500,
@@ -3857,32 +3914,32 @@ impl AppUi {
         let acc = be.accent_color();
         let (title, body, primary_lbl, primary_act) = match be {
             PlaybackBackend::NetEase => (
-                "登录网易云音乐账号",
-                "支持手机扫码或粘贴 Cookie，登录后自动同步自建与收藏歌单、红心歌曲与每日推荐。",
+                "登录网易云音乐",
+                "登录后可同步歌单和推荐。",
                 "扫码登录",
                 UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Sources),
             ),
             PlaybackBackend::QQMusic => (
-                "登录 QQ 音乐账号",
-                "支持 QQ / 微信扫码登录或粘贴完整 Cookie，登录后自动同步「我喜欢」与个人歌单。",
-                "前往扫码登录",
+                "登录 QQ 音乐",
+                "登录后可同步歌单和推荐。",
+                "扫码登录",
                 UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Sources),
             ),
             PlaybackBackend::KuGou => (
-                "登录酷狗音乐账号",
-                "支持手机酷狗扫码登录或粘贴 Cookie，登录后自动同步个人歌单、关注歌手与每日推荐。",
-                "前往扫码登录",
+                "登录酷狗音乐",
+                "登录后可同步歌单和推荐。",
+                "扫码登录",
                 UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Sources),
             ),
             PlaybackBackend::Bilibili => (
-                "登录 B 站账号以同步收藏夹",
-                "游客模式可继续浏览与搜索；登录 B 站账号后可同步个人收藏夹并解锁更高音质。",
-                "前往扫码登录",
+                "登录 B 站",
+                "登录后可同步收藏夹并使用更高音质。",
+                "扫码登录",
                 UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Sources),
             ),
             _ => return y + 24.0,
         };
-        let card = RectF::new(x0, y + 12.0, w.min(600.0), 148.0);
+        let card = RectF::new(x0, y + 12.0, w.min(600.0), 130.0);
         r.fill_rounded_rect(card, 16.0, Theme::bg_elevated());
         r.stroke_rounded_rect(card, 16.0, acc.with_alpha(0.32), 1.0);
         r.draw_text(
@@ -3912,7 +3969,7 @@ impl AppUi {
         self.draw_ipad_pill_btn(
             r,
             g_r,
-            "查看登录引导",
+            "查看帮助",
             None,
             false,
             Some(UiAction::OpenSettingsSubpage(
@@ -4024,16 +4081,16 @@ impl AppUi {
         if trimmed.is_empty() {
             let empty_hint = match self.settings.playback_backend {
                 PlaybackBackend::Bilibili => {
-                    "输入关键词搜索 B 站音频，或直接粘贴 BV 号 / b23.tv / 收藏夹 / UP 主链接（Ctrl+F 聚焦，回车自动打开分 P 列表）。"
+                    "也可粘贴 BV 号或 B 站链接"
                 }
                 PlaybackBackend::Local => {
-                    "在左侧搜索栏输入本地与 NAS 曲库中的歌曲、专辑、艺人或目录名称（Ctrl+F 快捷聚焦）。"
+                    "搜索歌曲、专辑或艺人"
                 }
                 PlaybackBackend::Spotify => {
-                    "输入关键词搜索 Spotify 歌曲、专辑、艺人，或直接粘贴 open.spotify.com / spotify: 链接（回车直达详情页）。"
+                    "也可粘贴 Spotify 链接"
                 }
                 _ => {
-                    "在左侧搜索栏输入歌曲、艺人、专辑或歌单名称（Ctrl+F 快捷聚焦，支持中文输入法与 Ctrl+V 粘贴）。"
+                    "搜索歌曲、专辑或艺人"
                 }
             };
             r.draw_text(
@@ -4167,7 +4224,7 @@ impl AppUi {
                 r.fill_rounded_rect(card, 12.0, Theme::ink(0.05));
                 r.stroke_rounded_rect(card, 12.0, Theme::ink(0.09), 1.0);
                 r.draw_text(
-                    &format!("搜索请求失败：{err}"),
+                    &format!("搜索失败：{err}"),
                     RectF::new(card.x + 16.0, card.y + 14.0, card.w - 32.0, 22.0),
                     13.5,
                     500,
@@ -4203,7 +4260,7 @@ impl AppUi {
             && self.last_search_typed.is_none()
         {
             r.draw_text(
-                &format!("未找到与 “{trimmed}” 相关的结果，请尝试更换关键词。"),
+                &format!("没有“{trimmed}”的搜索结果"),
                 RectF::new(x0, y + 14.0, w, 28.0),
                 14.2,
                 400,
@@ -4379,7 +4436,7 @@ impl AppUi {
         let center_x = bar.center_x();
         let pill_h = 34.0f32;
         let pill_y = y + (bar_h - pill_h) * 0.5;
-        let info_txt = format!("第 {cur_page} / {num_pages} 页 (共 {total_res} 条)");
+        let info_txt = format!("第 {cur_page} / {num_pages} 页，共 {total_res} 条");
         let info_w = (r.measure_single_line_text_width(&info_txt, 13.0, 600) + 34.0).clamp(150.0, 260.0);
         let btn_w = 88.0f32;
         let gap = 12.0f32;
@@ -4445,11 +4502,18 @@ impl AppUi {
         y + bar_h + 18.0
     }
 
+    /// Width of a button: its translated label plus `pad`, never below `min`.
+    fn fitted_w(r: &mut D2DRenderer, label: &str, size: f32, weight: u16, pad: f32, min: f32) -> f32 {
+        let text = i18n::translate_ui_text(label);
+        (r.measure_single_line_text_width(&text, size, weight).ceil() + pad).max(min)
+    }
+
     pub(in crate::app_ui) fn draw_downloads_page(&mut self, r: &mut D2DRenderer, x0: f32, mut y: f32, w: f32) -> f32 {
         let pending_cnt = self.pending_am_sync_count();
+        let title_w = Self::fitted_w(r, "已下载", 28.0, 700, 4.0, 160.0);
         r.draw_text(
             "已下载",
-            RectF::new(x0, y, 160.0, 38.0),
+            RectF::new(x0, y, title_w, 38.0),
             28.0,
             700,
             Theme::text_primary(),
@@ -4458,7 +4522,8 @@ impl AppUi {
             false,
         );
 
-        let open_btn = RectF::new(x0 + w - 114.0, y + 4.0, 114.0, 30.0);
+        let open_w = Self::fitted_w(r, "打开文件夹", 12.4, 500, 28.0, 114.0);
+        let open_btn = RectF::new(x0 + w - open_w, y + 4.0, open_w, 30.0);
         let open_hov = open_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
         r.draw_liquid_glass_button(
             open_btn,
@@ -4470,7 +4535,7 @@ impl AppUi {
             self.glass_off(),
         );
         r.draw_text(
-            "打开本地目录",
+            "打开文件夹",
             open_btn,
             12.4,
             500,
@@ -4487,7 +4552,7 @@ impl AppUi {
         let mut left_cursor = open_btn.x;
 
         if self.am_sync_running {
-            let cancel_w = 84.0;
+            let cancel_w = Self::fitted_w(r, "取消同步", 12.1, 600, 28.0, 84.0);
             let cancel_btn = RectF::new(left_cursor - cancel_w - 8.0, y + 4.0, cancel_w, 30.0);
             let cancel_hov = cancel_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
             r.draw_liquid_glass_button(
@@ -4517,13 +4582,14 @@ impl AppUi {
         }
 
         // Dedicated 「同步资料库」 button on the Downloads page (wakes Apple Music, auto-syncs & verifies!)
-        let sync_w = if self.am_sync_running {
-            132.0
+        let (sync_lbl, min_w) = if self.am_sync_running {
+            ("正在同步…".to_string(), 132.0)
         } else if pending_cnt > 0 {
-            138.0
+            (format!("同步资料库（{pending_cnt}）"), 138.0)
         } else {
-            116.0
+            ("同步资料库".to_string(), 116.0)
         };
+        let sync_w = Self::fitted_w(r, &sync_lbl, 12.3, 600, 42.0, min_w);
         let sync_btn = RectF::new(left_cursor - sync_w - 8.0, y + 4.0, sync_w, 30.0);
         let sync_hov = sync_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
         r.draw_liquid_glass_button(
@@ -4561,13 +4627,6 @@ impl AppUi {
                 sync_fg,
             );
         }
-        let sync_lbl = if self.am_sync_running {
-            "同步验证中...".to_string()
-        } else if pending_cnt > 0 {
-            format!("同步资料库 ({pending_cnt})")
-        } else {
-            "同步资料库".to_string()
-        };
         r.draw_text(
             &sync_lbl,
             RectF::new(sync_btn.x + 26.0, sync_btn.y, sync_btn.w - 32.0, sync_btn.h),
@@ -4584,8 +4643,10 @@ impl AppUi {
         });
 
         left_cursor = sync_btn.x;
-        if left_cursor - x0 >= 220.0 {
-            let pause_btn = RectF::new(left_cursor - 108.0, y + 4.0, 100.0, 30.0);
+        let pause_lbl = if self.downloads_paused { "继续下载" } else { "暂停下载" };
+        let pause_w = Self::fitted_w(r, pause_lbl, 12.2, 500, 28.0, 100.0);
+        if left_cursor - x0 >= title_w + pause_w {
+            let pause_btn = RectF::new(left_cursor - pause_w - 8.0, y + 4.0, pause_w, 30.0);
             let pause_hov = pause_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
             r.draw_liquid_glass_button(
                 pause_btn,
@@ -4601,11 +4662,7 @@ impl AppUi {
                 self.glass_off(),
             );
             r.draw_text(
-                if self.downloads_paused {
-                    "恢复下载队列"
-                } else {
-                    "暂停下载队列"
-                },
+                pause_lbl,
                 pause_btn,
                 12.2,
                 500,
@@ -4625,8 +4682,14 @@ impl AppUi {
             left_cursor = pause_btn.x;
         }
 
-        if left_cursor - x0 >= 282.0 {
-            let up_btn = RectF::new(left_cursor - 160.0, y + 4.0, 152.0, 30.0);
+        let up_lbl = if self.local_am_upload_running {
+            "正在上传…"
+        } else {
+            "上传歌曲（实验性）"
+        };
+        let up_w = Self::fitted_w(r, up_lbl, 11.8, 500, 42.0, 152.0);
+        if left_cursor - x0 >= title_w + up_w + 16.0 {
+            let up_btn = RectF::new(left_cursor - up_w - 8.0, y + 4.0, up_w, 30.0);
             let up_hov = up_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
             r.draw_liquid_glass_button(
                 up_btn,
@@ -4652,11 +4715,7 @@ impl AppUi {
                 dl_up_fg,
             );
             r.draw_text(
-                if self.local_am_upload_running {
-                    "上传转码中..."
-                } else {
-                    "上传本地音频 (实验性)"
-                },
+                up_lbl,
                 RectF::new(up_btn.x + 26.0, up_btn.y, up_btn.w - 32.0, up_btn.h),
                 11.8,
                 500,
@@ -4674,15 +4733,10 @@ impl AppUi {
         y += 46.0;
         let mb = (self.downloads_info.total_bytes as f64) / (1024.0 * 1024.0);
         let summary = format!(
-            "共 {} 项离线音频缓存 · 占用 {:.1} MB · 待同步 Apple Music：{} 首 · 路径：{}",
+            "{} 个文件 · {:.1} MB · {} 首待同步",
             self.downloads_info.items.len(),
             mb,
-            pending_cnt,
-            if self.downloads_info.media_folder.is_empty() {
-                "默认媒体目录"
-            } else {
-                &self.downloads_info.media_folder
-            }
+            pending_cnt
         );
         r.draw_text(
             &summary,
@@ -4733,9 +4787,9 @@ impl AppUi {
                 r.fill_circle(card.x + 20.0, cy + 12.0, 4.0, Theme::accent());
             }
             let sec_title = if pending_cnt > 0 {
-                format!("多源上传资料库 (实验性) · 待同步 {pending_cnt} 首")
+                format!("待同步 {pending_cnt} 首（实验性）")
             } else {
-                "Apple Music 资料库同步状态 (实验性)".to_string()
+                "同步到 Apple Music（实验性）".to_string()
             };
             r.draw_text(
                 &sec_title,
@@ -4764,7 +4818,7 @@ impl AppUi {
                 self.glass_off(),
             );
             r.draw_text(
-                "打开导入目录",
+                "打开导入文件夹",
                 dir_btn,
                 11.4,
                 500,
@@ -4807,7 +4861,7 @@ impl AppUi {
 
             if pending_entries.is_empty() && pending_cnt > 0 {
                 r.draw_text(
-                    "检测到 Apple Music 自动导入目录中有待导入的音频文件，点击右上角「同步资料库」即可唤起 Apple Music 导入并验证。",
+                    "有待导入的文件，点击右上角“同步资料库”导入。",
                     RectF::new(card.x + 16.0, cy + 4.0, card.w - 32.0, 24.0),
                     12.3,
                     400,
@@ -4839,7 +4893,7 @@ impl AppUi {
                             .map(|(_, n)| n.as_str())
                             .take(2)
                             .collect();
-                        format!(" · 歌单「{}」", names.join(" / "))
+                        format!(" · 播放列表“{}”", names.join(" / "))
                     } else {
                         String::new()
                     };
@@ -5004,7 +5058,7 @@ impl AppUi {
         let items = std::mem::take(&mut self.downloads_info.items);
         if items.is_empty() {
             r.draw_text(
-                "本地目录暂无已缓存的离线音频文件。",
+                "暂无下载",
                 RectF::new(x0, y + 20.0, w, 26.0),
                 14.0,
                 400,

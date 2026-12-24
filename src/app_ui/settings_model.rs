@@ -118,17 +118,6 @@ impl FpsCap {
         }
     }
 
-    pub fn resolved_label(self, monitor_hz: u32, custom_fps: u32) -> String {
-        let mon = monitor_hz.clamp(30, 500);
-        match self {
-            FpsCap::Hz60 => "60 Hz".to_string(),
-            FpsCap::Hz72 => "72 Hz".to_string(),
-            FpsCap::Adaptive60_72 => format!("自适应 {}Hz", resolve_adaptive_60_72_hz(mon)),
-            FpsCap::VSync => format!("垂直同步 {}Hz", mon),
-            FpsCap::Custom => format!("自定义 {}Hz", custom_fps.clamp(30, 360)),
-        }
-    }
-
     pub fn target_interval_ns(self) -> Option<u64> {
         match self {
             FpsCap::Hz60 => Some(16_400_000), // slightly under 16.66ms to guarantee >=60Hz!
@@ -931,6 +920,9 @@ pub struct AppSettings {
     pub lyrics_latin_long_word_float: bool,
     #[serde(default)]
     pub lyrics_latin_letter_spacing: LyricsLatinLetterSpacing,
+    /// Lyrics time offsets the user set, by track key.
+    #[serde(default)]
+    pub lyrics_offsets: Vec<(String, f64)>,
     #[serde(default)]
     pub lyrics_lift_distance: LyricsLiftDistance,
     #[serde(default = "default_true")]
@@ -1109,6 +1101,9 @@ pub struct AppSettings {
     /// Last persisted screen position `[x, y]` of the desktop lyrics overlay (`None` = default bottom-center).
     #[serde(default)]
     pub desktop_lyrics_pos: Option<[i32; 2]>,
+    /// Where the main window was last left on the desktop (`None` = centre it).
+    #[serde(default)]
+    pub window_placement: Option<crate::window_placement::WindowPlacement>,
     /// Desktop lyrics primary font size in DIPs (`18.0..=48.0`, default `28.0`).
     #[serde(default = "default_desktop_lyrics_font_size")]
     pub desktop_lyrics_font_size: f32,
@@ -1346,6 +1341,7 @@ impl Default for AppSettings {
             lyrics_auto_emphasis_fx: default_auto_emphasis_fx(),
             lyrics_latin_long_word_float: true,
             lyrics_latin_letter_spacing: LyricsLatinLetterSpacing::Compact,
+            lyrics_offsets: Vec::new(),
             lyrics_lift_distance: LyricsLiftDistance::Large,
             lyrics_frontier_wave: true,
             lyrics_cjk_wave_shear: true,
@@ -1429,6 +1425,7 @@ impl Default for AppSettings {
             desktop_lyrics_enabled: false,
             desktop_lyrics_locked: false,
             desktop_lyrics_pos: None,
+            window_placement: None,
             desktop_lyrics_font_size: default_desktop_lyrics_font_size(),
             desktop_lyrics_opacity: default_desktop_lyrics_opacity(),
             desktop_lyrics_show_translation: true,
@@ -2285,10 +2282,10 @@ mod lenient_settings_load_tests {
         let mut s = AppSettings::default();
         s.storefront = "jp".into();
         s.skipped_update_version = "v9.9.9".into();
-        s.lyrics_library_dirs = vec!["a".into(), "b".into()];
+        s.lyrics_offsets = vec![("a".into(), 0.5), ("b".into(), -1.0)];
         let mut json = serde_json::to_value(&s).unwrap();
         json["visual_render_tier"] = serde_json::json!("from_a_newer_version");
-        json["lyrics_library_dirs"][0] = serde_json::json!(5);
+        json["lyrics_offsets"][0] = serde_json::json!("broken");
         json["lyrics_tagged_emphasis_fx"]["glow"] = serde_json::json!("maybe");
         std::fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
 
@@ -2296,7 +2293,7 @@ mod lenient_settings_load_tests {
         assert_eq!(loaded.storefront, "jp");
         assert_eq!(loaded.skipped_update_version, "v9.9.9");
         assert_eq!(loaded.visual_render_tier, AppSettings::default().visual_render_tier);
-        assert_eq!(loaded.lyrics_library_dirs, vec!["b".to_string()]);
+        assert_eq!(loaded.lyrics_offsets, vec![("b".to_string(), -1.0)]);
         assert_eq!(corrupt_copies(&file), 0);
     }
 

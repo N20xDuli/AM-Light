@@ -73,8 +73,8 @@ const COMMAND_QUEUE_CAPACITY: usize = 128;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const BROWSER_EXIT_WAIT_MS: u32 = 500;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const LOADER_MISSING_MSG: &str = "未检测到 WebView2Loader.dll，请安装 Microsoft Edge WebView2 运行时或将组件置于程序目录，已自动回退至内置原生歌词页";
-const RUNTIME_MISSING_MSG: &str = "未检测到系统 Microsoft Edge WebView2 运行时，已自动回退至内置原生歌词页";
+const LOADER_MISSING_MSG: &str = "未安装 Microsoft Edge WebView2，已使用内置歌词";
+const RUNTIME_MISSING_MSG: &str = "未安装 Microsoft Edge WebView2，已使用内置歌词";
 
 /// Active live WebView2 stage instances (strictly `0` while idle).
 pub static ACTIVE_WEBVIEW_INSTANCES: AtomicUsize = AtomicUsize::new(0);
@@ -3822,7 +3822,7 @@ impl LyricsWebViewHost {
 
         if parent_hwnd == 0 {
             self.last_state = WebViewMountState::FallbackNative {
-                reason: "宿主窗口句柄为空，已自动回退至内置原生歌词页".to_string(),
+                reason: "无法加载网页歌词，已使用内置歌词".to_string(),
             };
             return self.last_state.clone();
         }
@@ -3999,11 +3999,11 @@ impl LyricsWebViewHost {
                     elapsed,
                 )) => {
                     if elapsed >= WEBVIEW_MOUNT_TIMEOUT {
-                        let reason = format!(
-                            "WebView2 歌词舞台启动超时（阶段：{phase:?}，已等待 {} 秒），已回退至内置原生歌词页",
-                            elapsed.as_secs()
-                        );
-                        crate::logger::warn("webview", &reason);
+                        crate::logger::warn(
+                        "webview",
+                        &format!("mount timed out in {phase:?} after {} s", elapsed.as_secs()),
+                    );
+                    let reason = "网页歌词加载超时，已使用内置歌词".to_string();
                         self.unmount();
                         self.last_state = WebViewMountState::FallbackNative { reason };
                         return self.last_state.clone();

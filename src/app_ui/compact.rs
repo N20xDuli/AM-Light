@@ -160,9 +160,8 @@ impl AppUi {
                 self.home_songs = songs;
             }
             PageRoute::LibSongs => {
-                let songs = std::mem::take(&mut self.lib_songs);
+                let songs = self.lib_songs_with_hybrid_arc();
                 y = self.compact_tracks(r, win, y, &songs, Some(TrackListSource::LibrarySongs));
-                self.lib_songs = songs;
             }
             PageRoute::LocalMusic => {
                 let tracks = self.current_local_visible_tracks_arc();
@@ -473,7 +472,8 @@ impl AppUi {
             false,
         );
         y += 32.0;
-        if !detail.tracks.is_empty() {
+        let tracks = self.detail_tracks_sorted_arc_for(detail);
+        if !tracks.is_empty() {
             let play = RectF::new(clip.center_x() - 83.0, y, 166.0, 40.0);
             let color = Theme::text_primary();
             r.fill_rounded_rect(play, 20.0, color);
@@ -525,10 +525,11 @@ impl AppUi {
                 r,
                 clip,
                 y,
-                &detail.tracks,
+                &tracks,
                 Some(TrackListSource::DetailTracks),
             );
         }
+        y = self.draw_bili_fav_detail_more(r, 20.0, y, clip.w - 40.0, detail);
         y = self.compact_cards(r, clip, y, &detail.related_albums);
         for section in &detail.release_sections {
             r.draw_text(

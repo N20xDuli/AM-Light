@@ -6,7 +6,7 @@ use crate::am_agent::{
 };
 use crate::am_api::{self, AuthVerifyResult, EditorialShelf, EditorialShelfKind};
 use crate::am_import;
-use crate::amp_compat::{self, AmpCompatReport, AmpProfileId, CommandResolutionSource};
+use crate::amp_compat::{self, AmpCompatReport};
 use crate::audio_viz::{self, AudioOutputDevice, LiveVisualizerSnapshot};
 use crate::backends::{
     self, hot_disable_shuffle, hot_enable_shuffle, merge_play_history_entries, BilibiliCdnPref,
@@ -42,9 +42,7 @@ use crate::native_player;
 use crate::netease_api;
 use crate::perf_policy::{
     self, EffectivePerfDirectives, PerfPolicyConfig, PerfPolicyEngine, PerfPolicyMode,
-    PerfTelemetryMonitor, PerfTelemetrySnapshot, CPU_AMPLE_CEILING_MAX_PCT,
-    CPU_AMPLE_CEILING_MIN_PCT, DROP_WINDOW_MAX_SEC, DROP_WINDOW_MIN_SEC,
-    HW_LOAD_THRESHOLD_PRESETS, MEM_PRESSURE_THRESHOLD_MAX_PCT, MEM_PRESSURE_THRESHOLD_MIN_PCT,
+    PerfTelemetryMonitor, PerfTelemetrySnapshot,
 };
 use crate::playlist_export;
 use crate::qq_api;
@@ -192,7 +190,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
@@ -207,6 +205,7 @@ mod input;
 mod lifecycle;
 mod live_tick;
 use live_tick::MiniProgress;
+mod local_playlists;
 mod messages;
 mod modals;
 mod navigation;
@@ -223,6 +222,8 @@ mod page_plugins;
 mod page_settings;
 mod language_fonts;
 mod playback_and_sync;
+mod queue_control;
+mod queue_session;
 mod render_loop;
 mod runtime_ctx;
 mod scrollbar;
@@ -233,17 +234,21 @@ mod settings_widgets;
 mod settings_window;
 pub(crate) use settings_window::{SettingsSurface, SettingsWindowCmd, SETTINGS_TITLEBAR_H};
 mod sidebar;
+mod text_edit;
+use text_edit::{FieldTextStyle, TextFieldId};
 mod types;
 
 pub use alpha_index::*;
 pub use comments_modal::{CommentsModalAction, CommentsModalState};
+pub use local_playlists::{LocalPlaylistAction, LocalPlaylistDialog};
+use local_playlists::NEW_LOCAL_PLAYLIST_ID;
 pub use helpers::*;
 pub use page_bili_home::{
     bili_grid_columns, bili_header_visible_labels, bili_home_channel_labels,
     bili_sidebar_visible_labels, format_bili_count, format_bili_duration, BiliHomeTab,
     BiliHomeUiState, BILI_BLUE, BILI_CHANNELS, BILI_EXCLUDED_LABELS, BILI_PINK,
 };
-pub use page_bili_social::BiliSocialUiState;
+pub use page_bili_social::{BiliFavDetailMore, BiliSocialUiState};
 pub use page_bili_video::{
     compute_bili_video_two_column_layout, eval_bili_video_hud_target,
     eval_bili_video_player_hud_target, BiliVideoStageState,
@@ -256,6 +261,7 @@ pub use page_detail::{
 pub use page_plugins::{
     PluginFocusedInput, PluginPendingAction, PluginSliderDrag, PluginsUiState,
 };
+pub use queue_control::*;
 pub use scrollbar::*;
 pub use settings_model::*;
 pub use types::*;
@@ -331,6 +337,7 @@ pub struct AppUi {
     pub search_char_xs_query: String,
     pub search_caret_screen_x: f32,
     pub search_last_click_at: Option<Instant>,
+    pub(in crate::app_ui) field_edit: text_edit::FieldEdit,
     pub search_filter: u8, // 0=All, 1=Songs, 2=Artists, 3=Albums, 4=Playlists
     pub last_search_typed: Option<Instant>,
     pub last_dispatched_query: String,
@@ -450,7 +457,6 @@ pub struct AppUi {
     pub am_exclusive_status: crate::am_exclusive::ExclusiveStatusSnapshot,
     last_am_exclusive_rev: u64,
     /// Must stay `false` by default per requirement: "空间音频风味等的开关和设置默认隐藏"
-    pub show_advanced_spatial: bool,
     pub shuffle_on: bool,
     pub repeat_on: bool,
     pub repeat_mode: RepeatMode,
@@ -498,6 +504,7 @@ pub struct AppUi {
     pub kugou_qr: Option<NetEaseQrState>,
     pub local_home_summary: String,
     pub local_scanning: bool,
+    pub(in crate::app_ui) local_rescan_queued: bool,
     pub local_songs: Vec<AgentTrackInput>,
     pub local_track_file_sizes: HashMap<String, u64>,
     pub local_track_folder_paths: HashMap<String, String>,
@@ -518,6 +525,8 @@ pub struct AppUi {
     pub local_master_max_scroll_y: f32,
     pub local_master_rect: RectF,
     pub local_more_menu_open: bool,
+    /// First playlist listed in that menu, when they do not all fit.
+    pub local_more_menu_first: usize,
     pub local_more_btn_rect: RectF,
     pub local_more_menu_rect: RectF,
     pub local_sort_mode: LocalMusicSortMode,
@@ -528,6 +537,8 @@ pub struct AppUi {
     pub comments_modal: CommentsModalState,
     pub bili_home: page_bili_home::BiliHomeUiState,
     pub bili_social: page_bili_social::BiliSocialUiState,
+    /// Track started from a feed card and the parts of its video that should follow it.
+    pub bili_pending_parts: Option<(String, Vec<AgentTrackInput>)>,
     pub bili_video_stage: BiliVideoStageState,
     pub bili_video_engine: crate::bili_video::BiliVideoEngine,
     pub local_lyrics_indexed_count: usize,
@@ -576,6 +587,25 @@ pub struct AppUi {
 
     // Cached active queue slice (O(1) Arc clone instead of per-frame Vec<AgentTrackInput> deep clone!)
     play_next_queue_ver: u64,
+    /// Bumped for every start requested from the UI; see `StartRequest`.
+    play_start_seq: u64,
+    /// Playback is being started by the app itself (next song, skipped song), not by the user.
+    auto_starting: bool,
+    consecutive_play_failures: u32,
+    last_user_nav: Option<Instant>,
+    /// The mixed queue's current song has not been handed to its engine yet; Play starts it here.
+    pending_hybrid_start: Option<f64>,
+    /// Position to seek to once the song being started plays.
+    resume_seek_sec: Option<f64>,
+    /// A restored list handed back to its own player, with the request that started it.
+    restored_list_start: Option<(u64, Vec<AgentTrackInput>, usize)>,
+    /// The last transport command was Pause, so a failed song must not start the next one.
+    paused_by_user: bool,
+    /// Queue row picked up in the queue popover.
+    queue_drag_track: Option<AgentTrackInput>,
+    queue_saver: queue_session::QueueSaver,
+    /// First upcoming row of `cached_queue_tracks`.
+    cached_queue_upcoming_at: usize,
     cached_queue_sig: (u8, u64, u64, usize, u64, bool, u64, usize),
     cached_queue_tracks: std::sync::Arc<[AgentTrackInput]>,
     // Zero-clone tracklist & precomputed lowercase local-search caches (O(1) Arc clone per frame!)
@@ -727,15 +757,14 @@ pub struct AppUi {
     pub playback_mismatch_toast_count: u32,
     pub playback_mismatch_unread_count: u32,
     pub recent_playback_mismatches: Vec<PlaybackMismatchEvent>,
-    pub settings_scroll_to_compat_diag: bool,
     pub settings_scroll_to_local_nas: bool,
-    pub settings_scroll_to_desktop_lyrics: bool,
     pub settings_nav: settings_nav::SettingsNavState,
     /// True while the detached Settings window is using the shared settings renderer.
     pub(crate) settings_window_view: bool,
     settings_locating: bool,
     pub(crate) settings_hwnd: usize,
     pub(crate) pending_settings_section: Option<settings_nav::SettingsSectionId>,
+    pub(crate) pending_settings_detail: Option<settings_nav::SettingsDetailPage>,
     pub detail_req_seq: u64,
     pub detail_desc_scroll_y: f32,
     pub detail_desc_scroll_target_y: f32,
@@ -795,6 +824,8 @@ pub struct AppUi {
     pub play_next_queue: std::collections::VecDeque<AgentTrackInput>,
     #[cfg(test)]
     test_base_queue: Option<Vec<AgentTrackInput>>,
+    #[cfg(test)]
+    test_artist_lookup: Option<String>,
     pub last_mouse_move_at: Instant,
     pub last_user_interaction_at: Instant,
     has_active_glass_motion: bool,
@@ -808,6 +839,8 @@ pub struct AppUi {
     seen_toggle_ids_this_frame: std::collections::HashSet<u64>,
     pub queue_popover_anchor: RectF,
     pub more_popover_anchor: RectF,
+    /// The player bar drew its own volume slider, so the more popover leaves its row out.
+    pub bar_volume_visible: bool,
     pub more_popover_rect: RectF,
     pub sidebar_footer_popover_anchor: RectF,
     pub sidebar_footer_popover_anchor_radius: f32,
@@ -848,7 +881,6 @@ pub struct AppUi {
     // Collapsible Apple Music Native Backend Setup Guide state
     pub am_native_guide_expanded: bool,
     // Collapsible Adaptive Performance Policy UI & Runtime State
-    pub perf_policy_expanded: bool,
     perf_policy_engine: PerfPolicyEngine,
     perf_directives: EffectivePerfDirectives,
     perf_telemetry_monitor: Option<PerfTelemetryMonitor>,
@@ -862,6 +894,11 @@ pub struct AppUi {
     perf_high_hz_streak: u32,
     // System Tray Close Prompt Modal (`关闭 AM Light`)
     pub close_prompt_open: bool,
+    pub local_playlist_dialog: Option<LocalPlaylistDialog>,
+    closing_local_playlist_dialog: Option<LocalPlaylistDialog>,
+    local_playlist_dialog_spring: lyrics::Spring1D,
+    /// When set, the open prompt asks this question instead of how to close the window.
+    pub confirm_prompt: Option<ConfirmPrompt>,
     pub close_prompt_remember: bool,
     last_tray_tooltip_title: String,
     // Floating Audio Output Device Popover (`跟随系统默认` + WASAPI render endpoints)
@@ -909,4 +946,10 @@ impl AppUi {
 }
 
 #[cfg(test)]
+mod input_tests;
+#[cfg(test)]
+mod queue_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod page_bili_tests;

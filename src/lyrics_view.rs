@@ -1545,6 +1545,8 @@ pub struct LyricsViewState {
     pub audio_quality_badge_cfg: crate::d2d_renderer::AudioQualityBadgeConfig,
     pub source_pref: LyricsSourcePref,
     pub sync_offset_sec: f64,
+    /// Non-zero offsets the user set, by track key, oldest first.
+    pub remembered_offsets: Vec<(String, f64)>,
     pub synced_playhead_sec: f64,
     pub end_latched_playhead: Option<f64>,
     last_track_key: String,
@@ -1674,6 +1676,7 @@ impl Default for LyricsViewState {
             audio_quality_badge_cfg: crate::d2d_renderer::AudioQualityBadgeConfig::default(),
             source_pref: LyricsSourcePref::Auto,
             sync_offset_sec: 0.0,
+            remembered_offsets: Vec::new(),
             synced_playhead_sec: 0.0,
             end_latched_playhead: None,
             last_track_key: String::new(),
@@ -1831,6 +1834,29 @@ fn is_in_place_track_key_upgrade(
 
 impl LyricsViewState {
     const QUEUE_ROW_STRIDE: f32 = 60.0;
+    const MAX_REMEMBERED_OFFSETS: usize = 200;
+
+    pub fn remembered_offset(&self, track_key: &str) -> Option<f64> {
+        self.remembered_offsets
+            .iter()
+            .find(|(k, _)| k == track_key)
+            .map(|(_, sec)| sec.clamp(-5.0, 5.0))
+    }
+
+    /// Sets the lyrics offset and keeps it for the next time `track_key` plays.
+    pub fn set_offset_for_track(&mut self, track_key: &str, sec: f64) {
+        self.sync_offset_sec = sec;
+        if track_key.is_empty() {
+            return;
+        }
+        self.remembered_offsets.retain(|(k, _)| k != track_key);
+        if sec.abs() > 0.04 {
+            self.remembered_offsets.push((track_key.to_string(), sec));
+            if self.remembered_offsets.len() > Self::MAX_REMEMBERED_OFFSETS {
+                self.remembered_offsets.remove(0);
+            }
+        }
+    }
 
     /// Synchronizes the active track's normalized `(title, artist)` metadata prior to `step(...)`
     /// so in-place key upgrades (`meta:* -> id:*` or `id:i.* -> id:*`) only suppress per-track
@@ -2660,6 +2686,9 @@ impl LyricsViewState {
                     self.sync_offset_sec = 0.0;
                 }
             }
+            if let Some(sec) = self.remembered_offset(track_key) {
+                self.sync_offset_sec = sec;
+            }
             self.last_offset_track_key = track_key.to_string();
             self.last_offset_track_meta = self.current_track_meta.clone();
         } else if !track_key.is_empty()
@@ -2983,7 +3012,7 @@ impl LyricsViewState {
                 && (!self.last_offset_title.eq_ignore_ascii_case(title_trim)
                     || !self.last_offset_artist.eq_ignore_ascii_case(artist_trim));
             if meta_changed {
-                self.sync_offset_sec = 0.0;
+                self.sync_offset_sec = self.remembered_offset(lyrics_key).unwrap_or(0.0);
                 self.end_latched_playhead = None;
                 self.last_nonzero_playhead_sec = 0.0;
                 self.was_playing = false;
@@ -3529,9 +3558,9 @@ impl LyricsViewState {
             &smtc.title
         };
         let artist = if playback_loading {
-            "正在连接音源准备播放…"
+            "正在加载…"
         } else if smtc.artist.is_empty() {
-            "选择曲目开始聆听"
+            "未在播放"
         } else {
             &smtc.artist
         };
@@ -4366,7 +4395,7 @@ impl LyricsViewState {
             smtc.title.as_str()
         };
         let artist_str = if smtc.artist.trim().is_empty() {
-            "选择曲目开始聆听"
+            "未在播放"
         } else {
             smtc.artist.as_str()
         };
@@ -6976,7 +7005,7 @@ impl LyricsViewState {
             true,
             false,
         );
-        let count_lbl = format!("{} 首曲目", self.queue_tracks.len());
+        let count_lbl = format!("{} 首歌曲", self.queue_tracks.len());
         r.draw_text(
             &count_lbl,
             RectF::new(col_x + col_w - 112.0, right_col.y + 8.0, 108.0, 26.0),
@@ -7016,7 +7045,7 @@ impl LyricsViewState {
                 Color::rgba(255, 255, 255, 0.30 * col_alpha),
             );
             r.draw_text(
-                "当前待播清单为空",
+                "待播清单为空",
                 RectF::new(list_rect.x, list_rect.center_y() + 2.0, list_rect.w, 26.0),
                 15.0,
                 600,

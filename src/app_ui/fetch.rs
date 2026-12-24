@@ -21,9 +21,10 @@ impl AppUi {
     pub fn request_close_window_from_wm_close(&mut self) -> CloseWindowAction {
         match self.settings.close_window_action {
             CloseWindowAction::Ask => {
-                if !self.close_prompt_open {
+                if !self.close_prompt_open || self.confirm_prompt.is_some() {
                     self.close_prompt_remember = true;
                 }
+                self.confirm_prompt = None;
                 self.close_prompt_open = true;
                 self.close_settings_overlay();
                 self.show_queue_popover = false;
@@ -104,7 +105,7 @@ impl AppUi {
                     let cnt = fresh.len();
                     self.record_personal_fm_seen_tracks(&fresh);
                     if cnt > 0 {
-                        self.set_banner(format!("已开启网易云私人 FM ({cnt} 首)"), false);
+                        self.set_banner("已开启私人 FM".to_string(), false);
                     }
                 } else if !fresh.is_empty() {
                     self.record_personal_fm_seen_tracks(&fresh);
@@ -299,6 +300,38 @@ impl AppUi {
             .is_some_and(lyrics::has_redundant_trad_zh_translation);
         self.current_lyrics = lyrics_opt;
         self.current_lyrics_rev = self.current_lyrics_rev.wrapping_add(1);
+    }
+
+    /// Sets the lyrics time offset of the current track and remembers it for that track.
+    pub(in crate::app_ui) fn set_lyrics_offset(&mut self, sec: f64) {
+        self.lyrics_view.set_offset_for_track(&self.current_lyrics_key, sec);
+        if self.settings.lyrics_offsets != self.lyrics_view.remembered_offsets {
+            self.settings.lyrics_offsets = self.lyrics_view.remembered_offsets.clone();
+            self.save_settings();
+        }
+    }
+
+    /// Shows lyrics the user imported for the current track. Returns the key they belong to.
+    /// Local covers can be written again by a scan, so a failed load does not count any more.
+    pub(in crate::app_ui) fn retry_failed_local_covers(&mut self) {
+        self.failed_art.retain(|key| !key.contains("local-art://"));
+    }
+
+    pub(in crate::app_ui) fn attach_manual_lyrics(&mut self, parsed: ParsedLyrics) -> String {
+        let key = if self.current_lyrics_key.is_empty() {
+            "manual:imported".to_string()
+        } else {
+            self.current_lyrics_key.clone()
+        };
+        self.current_lyrics_key = key.clone();
+        self.lyrics_manual_override_key = key.clone();
+        self.lyrics_fetched_with_dur = self.smtc.duration_sec.max(2.0);
+        self.lyrics_req_seq = self.lyrics_req_seq.wrapping_add(1);
+        lyrics::cache_manual_lyrics(&key, parsed.clone());
+        self.attach_current_lyrics(Some(parsed));
+        self.lyrics_view.invalidate_layout_cache();
+        self.lyrics_loading = false;
+        key
     }
 
     pub(in crate::app_ui) fn dispatch_lyrics_fetch(
@@ -733,10 +766,7 @@ impl AppUi {
         } else {
             mode
         };
-        native_player::set_repeat_mode(engine_mode);
-        spotify_player::set_repeat_mode(engine_mode);
-        am_agent::set_desired_repeat_mode(engine_mode);
-        web_am_player::set_desired_repeat_mode(engine_mode);
+        self.set_all_engines_repeat(engine_mode);
 
         if self.wake_hwnd != 0 {
             let playing_be = self.effective_playing_backend();
@@ -784,15 +814,12 @@ impl AppUi {
             self.hybrid_original_queue.clear();
             self.hybrid_queue_index = 0;
             self.hybrid_queue_ver = self.hybrid_queue_ver.wrapping_add(1);
-            native_player::set_repeat_mode(self.repeat_mode);
-            spotify_player::set_repeat_mode(self.repeat_mode);
-            am_agent::set_desired_repeat_mode(self.repeat_mode);
-            web_am_player::set_desired_repeat_mode(self.repeat_mode);
+            self.set_all_engines_repeat(self.repeat_mode);
         }
         if prev != target {
             if !preserve_hybrid_queue {
                 self.play_next_queue.clear();
-                self.play_next_queue_ver = self.play_next_queue_ver.wrapping_add(1);
+                self.play_next_changed();
             }
             self.smtc_optimistic_seek = None;
             self.seek_antibounce_lock = None;
@@ -857,13 +884,8 @@ impl AppUi {
 
     pub(in crate::app_ui) fn active_queue_tracks_with_offset(&self) -> (Vec<AgentTrackInput>, usize, Vec<AgentTrackInput>) {
         let base = self.base_queue_tracks();
-        let (combined, insert_at) = combine_queue_with_play_next(
-            base.clone(),
-            &self.play_next_queue,
-            self.smtc.adam_id.as_deref(),
-            &self.smtc.title,
-            &self.smtc.artist,
-        );
+        let current = self.current_base_index(&base);
+        let (combined, insert_at) = merge_play_next(base.clone(), &self.play_next_queue, current);
         (combined, insert_at, base)
     }
 
@@ -875,36 +897,36 @@ impl AppUi {
         if self.cached_queue_sig == sig {
             return std::sync::Arc::clone(&self.cached_queue_tracks);
         }
-        let fresh: std::sync::Arc<[AgentTrackInput]> = std::sync::Arc::from(self.active_queue_tracks());
+        let (tracks, insert_at) = self.active_queue_tracks_and_start();
+        let fresh: std::sync::Arc<[AgentTrackInput]> = std::sync::Arc::from(tracks);
+        self.cached_queue_upcoming_at = insert_at;
         self.cached_queue_sig = sig;
         self.cached_queue_tracks = std::sync::Arc::clone(&fresh);
         fresh
     }
 
     pub fn active_queue_tracks(&self) -> Vec<AgentTrackInput> {
+        self.active_queue_tracks_and_start().0
+    }
+
+    /// The combined list and where the upcoming songs start (right behind the current one).
+    fn active_queue_tracks_and_start(&self) -> (Vec<AgentTrackInput>, usize) {
         let base = self.base_queue_tracks();
-        combine_queue_with_play_next(
-            base,
-            &self.play_next_queue,
-            self.smtc.adam_id.as_deref(),
-            &self.smtc.title,
-            &self.smtc.artist,
-        )
-        .0
+        let current = self.current_base_index(&base);
+        merge_play_next(base, &self.play_next_queue, current)
     }
 
     /// Switches the active browse (and idle playing) backend to a dynamically registered
     /// third-party `MusicSource` plugin [`backends::BackendId`].
     pub fn switch_plugin_backend(&mut self, id: backends::BackendId) {
         self.show_sidebar_footer_popover = false;
-        let Some(handle) = backends::backend_by_id(id) else {
-            self.set_banner("该插件音源当前未启用或已卸载".to_string(), true);
+        if backends::backend_by_id(id).is_none() {
+            self.set_banner("此音源未启用或已移除".to_string(), true);
             return;
-        };
+        }
         if get_active_playback_backend_id() == id {
             return;
         }
-        let display_name = handle.display_name().to_string();
         if self.settings.playback_backend != PlaybackBackend::CustomSource {
             self.switch_playback_backend(PlaybackBackend::CustomSource);
         } else {
@@ -928,7 +950,6 @@ impl AppUi {
         if self.wake_hwnd != 0 {
             self.fetch_home_charts();
         }
-        self.set_banner(format!("已切换播放后端：{display_name}"), false);
     }
 
     pub fn switch_playback_backend(&mut self, next: PlaybackBackend) {
@@ -1076,7 +1097,12 @@ impl AppUi {
             self.last_agent_seq = am_agent::state_seq();
             self.last_native_seq = native_player::state_seq();
             self.play_next_queue.clear();
-            self.play_next_queue_ver = self.play_next_queue_ver.wrapping_add(1);
+            self.play_next_changed();
+            self.pending_hybrid_start = None;
+            self.resume_seek_sec = None;
+            // A start still under way belongs to the cleared list: its failure must not bring it back.
+            self.restored_list_start = None;
+            self.play_start_seq = self.play_start_seq.wrapping_add(1);
             self.hybrid_queue_active = false;
             self.hybrid_queue.clear();
             self.hybrid_original_queue.clear();
@@ -1234,11 +1260,6 @@ impl AppUi {
             }
             _ => {}
         }
-
-        self.set_banner(
-            format!("已切换播放后端：{}", next.display_name()),
-            false,
-        );
     }
 
     pub fn verify_netease_account_async(&self, cookie: String) {
@@ -1271,7 +1292,7 @@ impl AppUi {
                         },
                     });
                     if show_error_banner {
-                        let _ = tx.send(AsyncMsg::BannerError(format!("验证 QQ 音乐账号失败: {e}")));
+                        let _ = tx.send(AsyncMsg::BannerError(format!("无法验证账号：{e}")));
                     }
                     Self::post_ui_wake(hwnd);
                 }
@@ -1287,11 +1308,11 @@ impl AppUi {
         self.settings.netease_cookie = norm.clone();
         self.bump_sidebar_epoch();
         self.netease_account.logged_in = true;
-        self.netease_account.message = "已保存网易云 Cookie，正在验证账号并同步歌单...".to_string();
+        self.netease_account.message = "正在验证账号…".to_string();
         self.save_settings();
         self.netease_qr = None;
         self.verify_netease_account_async(norm);
-        self.set_banner("已保存网易云 Cookie，正在验证账号并同步歌单...".to_string(), false);
+        self.set_banner("正在验证账号…".to_string(), false);
         true
     }
 
@@ -1303,7 +1324,7 @@ impl AppUi {
         let diag = qq_api::inspect_qq_cookie(trimmed);
         if !diag.has_keyst {
             self.set_banner(
-                "Cookie 缺少 HttpOnly 的 qm_keyst / qqmusic_key（document.cookie 会省略该字段），请改用「QQ/微信扫码登录」或从 DevTools Network 复制完整 Cookie 请求头".to_string(),
+                "Cookie 缺少 qm_keyst，请改用扫码登录".to_string(),
                 true,
             );
             return false;
@@ -1320,10 +1341,10 @@ impl AppUi {
         self.qq_qr_art_key = None;
         self.qq_qr_poll_in_flight = false;
         self.qq_account.logged_in = false;
-        self.qq_account.message = "已保存 QQ 音乐 Cookie，正在验证账号并同步歌单...".to_string();
+        self.qq_account.message = "正在验证账号…".to_string();
         self.save_settings();
         self.verify_qq_account_async(trimmed.to_string(), true);
-        self.set_banner("已保存 QQ 音乐 Cookie，正在同步个人歌单...".to_string(), false);
+        self.set_banner("正在同步歌单…".to_string(), false);
         true
     }
 
@@ -1353,7 +1374,7 @@ impl AppUi {
                         },
                     });
                     if show_error_banner {
-                        let _ = tx.send(AsyncMsg::BannerError(format!("验证酷狗账号失败: {e}")));
+                        let _ = tx.send(AsyncMsg::BannerError(format!("无法验证账号：{e}")));
                     }
                     Self::post_ui_wake(hwnd);
                 }
@@ -1380,10 +1401,10 @@ impl AppUi {
         self.bump_sidebar_epoch();
         sync_backend_runtime_globals(&self.settings);
         self.kugou_qr = None;
-        self.kugou_account.message = "已保存酷狗 Cookie，正在验证账号并同步歌单...".to_string();
+        self.kugou_account.message = "正在验证账号…".to_string();
         self.save_settings();
         self.verify_kugou_account_async(norm, true);
-        self.set_banner("已保存酷狗 Cookie，正在验证账号并同步歌单...".to_string(), false);
+        self.set_banner("正在验证账号…".to_string(), false);
         true
     }
 
@@ -1406,7 +1427,7 @@ impl AppUi {
                         },
                     });
                     if show_error_banner {
-                        let _ = tx.send(AsyncMsg::BannerError(format!("验证 B 站账号失败: {e}")));
+                        let _ = tx.send(AsyncMsg::BannerError(format!("无法验证账号：{e}")));
                     }
                     Self::post_ui_wake(hwnd);
                 }
@@ -1426,10 +1447,10 @@ impl AppUi {
         sync_backend_runtime_globals(&self.settings);
         self.bili_qr = None;
         self.kugou_qr = None;
-        self.bili_account.message = "已保存 B 站 Cookie，正在验证账号并同步收藏夹...".to_string();
+        self.bili_account.message = "正在验证账号…".to_string();
         self.save_settings();
         self.verify_bili_account_async(trimmed.to_string(), true);
-        self.set_banner("已保存 B 站 Cookie，正在验证账号并同步收藏夹...".to_string(), false);
+        self.set_banner("正在验证账号…".to_string(), false);
         true
     }
 
@@ -1526,7 +1547,22 @@ impl AppUi {
             )
     }
 
+    /// Whether text pasted with no field focused is clearly a Spotify credential.
+    pub(in crate::app_ui) fn looks_like_spotify_credential(raw: &str) -> bool {
+        let t = raw.trim();
+        let lower = t.to_ascii_lowercase();
+        Self::extract_spotify_sp_dc(t).is_some()
+            || lower.starts_with("bearer ")
+            || lower.starts_with("authorization:")
+            || (t.len() >= 80
+                && (t.starts_with("AQ") || t.starts_with("BQ"))
+                && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+    }
+
     pub fn apply_pasted_spotify_token(&mut self, raw: &str) -> bool {
+        if raw.contains("://") && Self::extract_spotify_sp_dc(raw).is_none() {
+            return false;
+        }
         let (clean, is_sp_dc) = if let Some(sp_dc) = Self::extract_spotify_sp_dc(raw) {
             (sp_dc, true)
         } else {
@@ -1553,9 +1589,9 @@ impl AppUi {
         self.spotify_auth_epoch = self.spotify_auth_epoch.wrapping_add(1);
         self.spotify_token_box_focused = false;
         let msg = if is_sp_dc {
-            "已保存 Spotify sp_dc 凭据，正在验证账号并同步曲库..."
+            "正在验证账号…"
         } else {
-            "已保存 Spotify 令牌，正在验证账号并同步曲库..."
+            "正在验证账号…"
         };
         self.spotify_account = Some(spotify_api::SpotifyAccountInfo {
             logged_in: false,
@@ -1641,11 +1677,19 @@ impl AppUi {
                     let _ = tx.send(AsyncMsg::LocalHomeLoaded(bundle));
                 }
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::BannerError(format!("扫描本地/NAS 音乐库失败: {e}")));
+                    let _ = tx.send(AsyncMsg::LocalScanFailed(e));
                 }
             }
             Self::post_ui_wake(hwnd);
         });
+    }
+
+    /// Runs the scan asked for by file changes that arrived while another scan was running.
+    pub(in crate::app_ui) fn run_queued_local_rescan(&mut self) {
+        if std::mem::take(&mut self.local_rescan_queued) && !self.settings.local_sources.is_empty()
+        {
+            self.scan_local_library(true);
+        }
     }
 
     /// Patches local library tracks, cards, and active detail/now-playing views using online
@@ -1937,19 +1981,7 @@ impl AppUi {
             std::sync::Arc::from(self.local_songs.as_slice())
         } else {
             if cache.index_sig != Some(sig) {
-                cache.haystack.clear();
-                cache.haystack.reserve(self.local_songs.len());
-                for t in &self.local_songs {
-                    let mut hay = String::with_capacity(
-                        t.name.len() + t.artist_name.len() + t.album_name.len() + 2,
-                    );
-                    hay.push_str(&t.name.to_lowercase());
-                    hay.push('\0');
-                    hay.push_str(&t.artist_name.to_lowercase());
-                    hay.push('\0');
-                    hay.push_str(&t.album_name.to_lowercase());
-                    cache.haystack.push(hay);
-                }
+                cache.haystack = self.local_songs.iter().map(local_search_text).collect();
                 cache.index_sig = Some(sig);
             }
             let out: Vec<AgentTrackInput> = self
@@ -2033,14 +2065,14 @@ impl AppUi {
         match minutes_code {
             0 => {
                 self.sleep_timer = SleepTimerMode::Off;
-                self.set_banner("已关闭定时关闭".to_string(), false);
+                self.set_banner("已取消定时关闭".to_string(), false);
             }
             999 => {
                 let armed_key = self.current_sleep_track_key();
                 self.sleep_timer = SleepTimerMode::EndOfTrack {
                     armed_track_key: armed_key,
                 };
-                self.set_banner("定时关闭已设为：播完当前曲目后暂停".to_string(), false);
+                self.set_banner("播完当前歌曲后暂停".to_string(), false);
             }
             mins => {
                 let clamped = mins.clamp(1, 720);
@@ -2059,7 +2091,7 @@ impl AppUi {
                     });
                     self.sleep_timer_abort = Some(handle.abort_handle());
                 }
-                self.set_banner(format!("定时关闭已开启：{clamped} 分钟后暂停播放"), false);
+                self.set_banner(format!("{clamped} 分钟后暂停播放"), false);
             }
         }
         native_player::set_stop_after_current(matches!(
@@ -2080,7 +2112,7 @@ impl AppUi {
                 h.abort();
             }
             self.control_player("pause", None);
-            self.set_banner("定时关闭已触发，已暂停播放".to_string(), false);
+            self.set_banner("定时关闭：已暂停播放".to_string(), false);
         }
     }
 
@@ -2135,7 +2167,7 @@ impl AppUi {
                             Self::post_ui_wake(hwnd);
                         }
                         Err(e) => {
-                            let _ = tx.send(AsyncMsg::BannerError(format!("扫描本地/NAS 音乐库失败: {e}")));
+                            let _ = tx.send(AsyncMsg::BannerError(format!("无法扫描资料库：{e}")));
                             Self::post_ui_wake(hwnd);
                         }
                     }
@@ -2176,7 +2208,7 @@ impl AppUi {
                             Self::post_ui_wake(hwnd);
                         }
                         Err(e) => {
-                            let _ = tx.send(AsyncMsg::BannerError(format!("获取 B 站音频主页失败: {e}")));
+                            let _ = tx.send(AsyncMsg::BannerError(format!("无法加载内容：{e}")));
                             Self::post_ui_wake(hwnd);
                         }
                     }
@@ -2215,7 +2247,7 @@ impl AppUi {
                             Self::post_ui_wake(hwnd);
                         }
                         Err(e) => {
-                            let _ = tx.send(AsyncMsg::BannerError(format!("获取 Spotify 主页失败: {e}")));
+                            let _ = tx.send(AsyncMsg::BannerError(format!("无法加载内容：{e}")));
                             Self::post_ui_wake(hwnd);
                         }
                     }
@@ -2238,7 +2270,7 @@ impl AppUi {
                                 }
                                 Err(e) => {
                                     let _ = tx.send(AsyncMsg::BannerError(format!(
-                                        "获取插件主页失败: {e}"
+                                        "无法加载内容：{e}"
                                     )));
                                     Self::post_ui_wake(hwnd);
                                 }
@@ -2316,7 +2348,7 @@ impl AppUi {
                         if attempt == 0 {
                             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                         } else {
-                            let _ = tx.send(AsyncMsg::BannerError(format!("获取精选内容失败: {e}")));
+                            let _ = tx.send(AsyncMsg::BannerError(format!("无法加载内容：{e}")));
                             Self::post_ui_wake(hwnd);
                         }
                     }
@@ -2441,7 +2473,7 @@ impl AppUi {
                             Self::post_ui_wake(hwnd);
                         }
                         Err(e) => {
-                            let _ = tx.send(AsyncMsg::BannerError(format!("获取本地随机漫游失败: {e}")));
+                            let _ = tx.send(AsyncMsg::BannerError(format!("无法加载内容：{e}")));
                             Self::post_ui_wake(hwnd);
                         }
                     }
@@ -2465,7 +2497,7 @@ impl AppUi {
                             Self::post_ui_wake(hwnd);
                         }
                         Err(e) => {
-                            let _ = tx.send(AsyncMsg::BannerError(format!("获取 B 站声音电台失败: {e}")));
+                            let _ = tx.send(AsyncMsg::BannerError(format!("无法加载内容：{e}")));
                             Self::post_ui_wake(hwnd);
                         }
                     }
@@ -2492,7 +2524,7 @@ impl AppUi {
                             Self::post_ui_wake(hwnd);
                         }
                         Err(e) => {
-                            let _ = tx.send(AsyncMsg::BannerError(format!("获取 Spotify 随心听失败: {e}")));
+                            let _ = tx.send(AsyncMsg::BannerError(format!("无法加载内容：{e}")));
                             Self::post_ui_wake(hwnd);
                         }
                     }
@@ -3343,15 +3375,10 @@ impl AppUi {
             } else {
                 self.bili_home.fresh_idx.saturating_add(1).max(1)
             };
-        } else if matches!(tab, BiliHomeTab::Popular) {
-            self.bili_home.popular_page = if append {
-                self.bili_home.popular_page.saturating_add(1).max(1)
-            } else {
-                1
-            };
         }
         let fresh_idx = self.bili_home.fresh_idx.max(1);
-        let pop_pn = self.bili_home.popular_page.max(1);
+        // The page counts only once it has arrived, so a failed one is asked for again.
+        let pop_pn = if append { self.bili_home.popular_page + 1 } else { 1 };
         let ck = non_empty_opt(&self.settings.bili_cookie);
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
@@ -3479,6 +3506,11 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn fetch_bili_favorite_tracks(&mut self, folder_id: String) {
+        self.bili_social.fav_next_page = None;
+        self.fetch_bili_favorite_tracks_from(folder_id, 1);
+    }
+
+    pub(in crate::app_ui) fn fetch_bili_favorite_tracks_from(&mut self, folder_id: String, page: u32) {
         self.bili_social.fav_epoch = self.bili_social.fav_epoch.wrapping_add(1);
         let epoch = self.bili_social.fav_epoch;
         self.bili_social.fav_selected_id = folder_id.clone();
@@ -3495,15 +3527,99 @@ impl AppUi {
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
-            let res = bilibili_api::fetch_detail("bili-fav", &folder_id, Some(&ck))
-                .await
-                .map(|d| d.tracks);
+            let res = bilibili_api::fetch_fav_tracks_from(&folder_id, page, Some(&ck)).await;
             let _ = tx.send(AsyncMsg::BiliFavoriteTracksLoaded {
                 epoch,
                 folder_id,
+                append: page > 1,
                 res,
             });
             Self::post_ui_wake(hwnd);
         });
     }
+
+    pub(in crate::app_ui) fn fetch_bili_fav_detail_more(&mut self, folder_id: String, shown: usize, page: u32) {
+        let more = &self.bili_social.fav_detail_more;
+        if more.loading && more.folder_id == folder_id {
+            return;
+        }
+        self.bili_social.fav_detail_more = BiliFavDetailMore {
+            folder_id: folder_id.clone(),
+            shown,
+            next_page: Some(page),
+            loading: true,
+        };
+        self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+        if self.wake_hwnd == 0 {
+            return;
+        }
+        let ck = non_empty_opt(&self.settings.bili_cookie);
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let res = bilibili_api::fetch_fav_tracks_from(&folder_id, page, ck.as_deref()).await;
+            let _ = tx.send(AsyncMsg::BiliFavDetailMoreLoaded { folder_id, shown, res });
+            Self::post_ui_wake(hwnd);
+        });
+    }
+
+    /// Looks up the parts of the video behind `track`, so playback can go on after a feed card,
+    /// which only names the first one.
+    pub(in crate::app_ui) fn fetch_bili_following_parts(&mut self, track: AgentTrackInput) {
+        self.bili_pending_parts = None;
+        if self.wake_hwnd == 0 {
+            return;
+        }
+        let ck = non_empty_opt(&self.settings.bili_cookie);
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let Ok(pages) = bilibili_api::fetch_video_pages(&track.id, ck.as_deref()).await else {
+                return;
+            };
+            let parts = bilibili_api::following_part_tracks(&track, &pages);
+            if !parts.is_empty() {
+                let _ = tx.send(AsyncMsg::BiliFollowingPartsLoaded { track_id: track.id, parts });
+                Self::post_ui_wake(hwnd);
+            }
+        });
+    }
+
+    /// Appends the waiting parts once their track plays alone in the native queue. Drops them when
+    /// something else plays by then.
+    pub(in crate::app_ui) fn append_bili_following_parts(&mut self) {
+        let Some((track_id, _)) = self.bili_pending_parts.as_ref() else {
+            return;
+        };
+        if self.smtc.adam_id.as_deref().is_some_and(|id| !same_bili_video(id, track_id))
+            || self.hybrid_queue_active
+        {
+            self.bili_pending_parts = None;
+            return;
+        }
+        if self.playback_loading {
+            return;
+        }
+        let (_, len, ids) = native_player::get_queue_progress();
+        if len == 0 {
+            return;
+        }
+        let Some((track_id, parts)) = self.bili_pending_parts.take() else {
+            return;
+        };
+        if len != 1 || !same_bili_video(&ids[0], &track_id) {
+            return;
+        }
+        self.rt.spawn_blocking(move || {
+            let (_, len, ids) = native_player::get_queue_progress();
+            if len == 1 && same_bili_video(&ids[0], &track_id) {
+                native_player::append_queue_tracks(parts);
+            }
+        });
+    }
+}
+
+pub(in crate::app_ui) fn same_bili_video(a: &str, b: &str) -> bool {
+    let bvid = |id: &str| bilibili_api::parse_bili_track_id_bvid_cid(id).ok().map(|(bv, _)| bv);
+    bvid(a).is_some_and(|x| bvid(b) == Some(x))
 }

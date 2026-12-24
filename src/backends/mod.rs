@@ -185,6 +185,11 @@ pub fn hot_disable_shuffle<T: Clone, F: Fn(&T, &T) -> bool>(
         if let Some(pos) = queue.iter().position(|item| is_same(item, &cur)) {
             return pos;
         }
+        // The current item was added while shuffled and never reached `original_queue`: keep it
+        // in the list, otherwise the index would point at a song that is not playing.
+        let pos = cur_idx.min(queue.len());
+        queue.insert(pos, cur);
+        return pos;
     }
     cur_idx.min(queue.len().saturating_sub(1))
 }
@@ -231,7 +236,7 @@ impl PlaybackBackend {
     pub fn short_label(self) -> &'static str {
         match self {
             Self::AppleMusicNative => "Apple Music 原生",
-            Self::AppleMusicWeb => "AM 网页 (不推荐)",
+            Self::AppleMusicWeb => "Apple Music 网页版",
             Self::NetEase => "网易云音乐",
             Self::QQMusic => "QQ 音乐",
             Self::KuGou => "酷狗音乐",
@@ -246,7 +251,7 @@ impl PlaybackBackend {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::AppleMusicNative => "Apple Music",
-            Self::AppleMusicWeb => "Apple Music 网页版 (不推荐)",
+            Self::AppleMusicWeb => "Apple Music 网页版",
             Self::NetEase => "网易云音乐",
             Self::QQMusic => "QQ 音乐",
             Self::KuGou => "酷狗音乐",
@@ -254,7 +259,7 @@ impl PlaybackBackend {
             Self::Bilibili => "B 站音频",
             Self::Spotify => "Spotify",
             Self::CustomSource => "自定义音源",
-            Self::ExternalSmtc => "外置媒体接管",
+            Self::ExternalSmtc => "外置 SMTC",
         }
     }
 
@@ -275,16 +280,16 @@ impl PlaybackBackend {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::AppleMusicNative => "通过本机 Apple Music 后台服务播放 Hi-Res / 无损 ALAC，主页与资料库同步官方目录",
-            Self::AppleMusicWeb => "不推荐：通过内置 Edge 后台零渲染引擎（MusicKit JS / Widevine）播放，音质上限为 AAC 256kbps 且依赖浏览器进程；建议优先使用 Apple Music 原生无损后端",
-            Self::NetEase => "原生流媒体解码直出，主页/发现/电台/搜索全面切换为网易云曲库，支持内置扫码登录与 YRC 逐字歌词",
-            Self::QQMusic => "原生流媒体解码直出，主页/发现/电台/搜索全面切换为 QQ 音乐巅峰榜与歌单，支持扫码登录与 Cookie 解锁高音质",
-            Self::KuGou => "原生流媒体解码直出，主页/发现/电台/搜索切换为酷狗音乐榜单与歌单，支持内置扫码登录、Cookie 凭证与 KRC 逐字歌词",
-            Self::Local => "播放本机硬盘、SMB 共享 (\\\\nas\\share)、WebDAV 与 Subsonic/Navidrome 曲库，原生 MediaFoundation + WASAPI 直出",
-            Self::Bilibili => "仅提取纯音频流播放（不下载视频画面），支持音乐区推荐、ASMR/播客、观看历史同步、多 P 合集与无损 FLAC",
-            Self::Spotify => "纯 Rust Pathfinder/spclient 曲库与轻量 Widevine 音频引擎，支持主页推荐、最近播放、歌词同步与完整播放控制",
-            Self::CustomSource => "在沙箱 QuickJS 引擎中运行在线或本地 .js 音源（兼容洛雪 LX / MusicFree），原生 WASAPI 播放并支持歌曲下载",
-            Self::ExternalSmtc => "只读/控制当前系统正在播放的任意音乐软件（Spotify / 客户端 / 浏览器），专注歌词与音频可视化",
+            Self::AppleMusicNative => "通过本机 Apple Music 播放，支持高解析度无损。",
+            Self::AppleMusicWeb => "不推荐。音质最高为 AAC 256 kbps，需要 Microsoft Edge 或 Chrome。",
+            Self::NetEase => "播放网易云音乐，支持逐字歌词。",
+            Self::QQMusic => "播放 QQ 音乐，登录后可用更高音质。",
+            Self::KuGou => "播放酷狗音乐，支持逐字歌词。",
+            Self::Local => "播放本机、SMB、WebDAV 和 Subsonic 中的音乐。",
+            Self::Bilibili => "播放 B 站的音频和视频。",
+            Self::Spotify => "播放 Spotify，需要 Microsoft Edge 或 Chrome。",
+            Self::CustomSource => "使用导入的 .js 音源播放和下载。",
+            Self::ExternalSmtc => "显示并控制其他播放器正在播放的内容。",
         }
     }
 
@@ -424,7 +429,7 @@ impl PlaybackBackend {
     }
 
     pub const fn capabilities(self) -> &'static BackendCapabilities {
-        const CAPS_APPLE_MUSIC_NATIVE: BackendCapabilities = BackendCapabilities {
+        static CAPS_APPLE_MUSIC_NATIVE: BackendCapabilities = BackendCapabilities {
             has_cloud_history: false,
             has_top_rank: false,
             has_scrobble_report: false,
@@ -438,8 +443,8 @@ impl PlaybackBackend {
             supports_user_artists: true,
             supports_quality_select: false,
         };
-        const CAPS_APPLE_MUSIC_WEB: BackendCapabilities = CAPS_APPLE_MUSIC_NATIVE;
-        const CAPS_NETEASE: BackendCapabilities = BackendCapabilities {
+        static CAPS_APPLE_MUSIC_WEB: BackendCapabilities = CAPS_APPLE_MUSIC_NATIVE;
+        static CAPS_NETEASE: BackendCapabilities = BackendCapabilities {
             has_cloud_history: true,
             has_top_rank: true,
             has_scrobble_report: true,
@@ -453,7 +458,7 @@ impl PlaybackBackend {
             supports_user_artists: true,
             supports_quality_select: true,
         };
-        const CAPS_QQ_MUSIC: BackendCapabilities = BackendCapabilities {
+        static CAPS_QQ_MUSIC: BackendCapabilities = BackendCapabilities {
             has_cloud_history: true,
             has_top_rank: false,
             has_scrobble_report: false,
@@ -467,7 +472,7 @@ impl PlaybackBackend {
             supports_user_artists: true,
             supports_quality_select: true,
         };
-        const CAPS_KUGOU: BackendCapabilities = BackendCapabilities {
+        static CAPS_KUGOU: BackendCapabilities = BackendCapabilities {
             has_cloud_history: true,
             has_top_rank: false,
             has_scrobble_report: false,
@@ -481,7 +486,7 @@ impl PlaybackBackend {
             supports_user_artists: true,
             supports_quality_select: true,
         };
-        const CAPS_LOCAL: BackendCapabilities = BackendCapabilities {
+        static CAPS_LOCAL: BackendCapabilities = BackendCapabilities {
             has_cloud_history: false,
             has_top_rank: false,
             has_scrobble_report: false,
@@ -495,7 +500,7 @@ impl PlaybackBackend {
             supports_user_artists: true,
             supports_quality_select: false,
         };
-        const CAPS_BILIBILI: BackendCapabilities = BackendCapabilities {
+        static CAPS_BILIBILI: BackendCapabilities = BackendCapabilities {
             has_cloud_history: true,
             has_top_rank: false,
             has_scrobble_report: true,
@@ -509,7 +514,7 @@ impl PlaybackBackend {
             supports_user_artists: true,
             supports_quality_select: true,
         };
-        const CAPS_SPOTIFY: BackendCapabilities = BackendCapabilities {
+        static CAPS_SPOTIFY: BackendCapabilities = BackendCapabilities {
             has_cloud_history: true,
             has_top_rank: true,
             has_scrobble_report: false,
@@ -523,7 +528,7 @@ impl PlaybackBackend {
             supports_user_artists: true,
             supports_quality_select: true,
         };
-        const CAPS_CUSTOM_SOURCE: BackendCapabilities = BackendCapabilities {
+        static CAPS_CUSTOM_SOURCE: BackendCapabilities = BackendCapabilities {
             has_cloud_history: false,
             has_top_rank: false,
             has_scrobble_report: false,
@@ -537,7 +542,7 @@ impl PlaybackBackend {
             supports_user_artists: false,
             supports_quality_select: true,
         };
-        const CAPS_EXTERNAL_SMTC: BackendCapabilities = BackendCapabilities {
+        static CAPS_EXTERNAL_SMTC: BackendCapabilities = BackendCapabilities {
             has_cloud_history: false,
             has_top_rank: false,
             has_scrobble_report: false,
@@ -1134,6 +1139,32 @@ pub struct ResolvedAudioStream {
     pub trial_start_ms: Option<u64>,
     #[serde(default)]
     pub trial_end_ms: Option<u64>,
+    /// Play only this part of the file (cue sheet tracks).
+    #[serde(default)]
+    pub clip: Option<AudioClip>,
+}
+
+/// One part of an audio file, played as if it were a file of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioClip {
+    pub start_sec: f64,
+    /// `None`: up to the end of the file.
+    pub end_sec: Option<f64>,
+    pub file_dur_sec: f64,
+}
+
+impl AudioClip {
+    pub fn duration_sec(&self) -> f64 {
+        (self.end_sec.unwrap_or(self.file_dur_sec) - self.start_sec).max(0.0)
+    }
+
+    /// The part of the file's size that belongs to the clip.
+    pub fn share_of(&self, file_len: u64) -> u64 {
+        if self.file_dur_sec <= 0.0 {
+            return file_len;
+        }
+        (file_len as f64 * (self.duration_sec() / self.file_dur_sec).min(1.0)) as u64
+    }
 }
 
 // ============================================================================
@@ -2775,13 +2806,13 @@ mod tests {
         assert_eq!(PlaybackBackend::Spotify.mode_tag(), "spotify");
         assert_eq!(PlaybackBackend::Spotify.short_label(), "Spotify");
         assert_eq!(PlaybackBackend::Spotify.display_name(), "Spotify");
-        assert_eq!(PlaybackBackend::AppleMusicWeb.short_label(), "AM 网页 (不推荐)");
+        assert_eq!(PlaybackBackend::AppleMusicWeb.short_label(), "Apple Music 网页版");
         assert_eq!(
             PlaybackBackend::AppleMusicWeb.display_name(),
-            "Apple Music 网页版 (不推荐)"
+            "Apple Music 网页版"
         );
         assert!(PlaybackBackend::AppleMusicWeb.description().contains("不推荐"));
-        assert!(PlaybackBackend::AppleMusicWeb.description().contains("AAC 256kbps"));
+        assert!(PlaybackBackend::AppleMusicWeb.description().contains("AAC 256 kbps"));
         assert_eq!(
             PlaybackBackend::Spotify.home_heading(),
             "Spotify · 主页"

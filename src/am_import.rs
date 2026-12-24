@@ -1856,7 +1856,7 @@ async fn resolve_best_netease_full_stream(
     if saw_trial {
         Err((
             AmImportFailureKind::VipTrialOnly,
-            "网易云该曲目仅可 VIP 试听片段，无法下载完整音频（请在设置登录黑胶 VIP 账号）"
+            "需要网易云音乐黑胶 VIP 账号"
                 .to_string(),
         ))
     } else if last_err.contains("会员")
@@ -1992,7 +1992,7 @@ pub async fn download_convert_and_import_track_to_am_library(
             Ok(_) => {
                 primary_fail = Some((
                     AmImportFailureKind::VipTrialOnly,
-                    "QQ 音乐该曲目仅可 VIP 试听片段，无法下载完整音频（请在设置登录绿钻 VIP 账号）"
+                    "需要 QQ 音乐绿钻 VIP 账号"
                         .to_string(),
                 ));
             }
@@ -2080,7 +2080,7 @@ pub async fn download_convert_and_import_track_to_am_library(
                     if primary_fail.is_none() {
                         primary_fail = Some((
                             AmImportFailureKind::VipTrialOnly,
-                            "QQ 音乐该曲目仅可 VIP 试听片段，无法下载完整音频（请在设置登录绿钻 VIP 账号）"
+                            "需要 QQ 音乐绿钻 VIP 账号"
                                 .to_string(),
                         ));
                     }

@@ -574,7 +574,7 @@ async fn test_local_folder_scan_search_detail_radio_and_stream() {
     };
 
     let conn_msg = test_source_connection(&src).await.expect("test conn");
-    assert!(conn_msg.contains("连接成功"));
+    assert!(conn_msg.starts_with("已连接，"));
 
     let bundle = scan_and_fetch_home(&[src.clone()], true)
         .await
@@ -707,7 +707,7 @@ async fn test_check_path_exists_with_timeout_offloads_off_async_worker() {
     assert_eq!(LOCAL_PATH_EXISTS_TIMEOUT, Duration::from_secs(4));
     assert_eq!(
         LOCAL_PATH_EXISTS_TIMEOUT_ERR,
-        "访问本地/NAS 音频文件超时（请检查网络共享连接）"
+        "无法访问文件，请检查网络连接"
     );
 }
 
@@ -2074,4 +2074,29 @@ fn local_media_file_size_formatting_and_bundle_metadata_exposure() {
     assert_eq!(find_local_track_folder_path(tid).as_deref(), Some(folder.as_str()));
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn watch_events_cover_dotted_folders_and_cover_images() {
+    let dir = std::env::temp_dir().join(format!("amlight_watch_classify_{}", std::process::id()));
+    fs::create_dir_all(dir.join("Live. 2")).unwrap();
+    let spec = WatchSpec {
+        canonical_key: canonical_path_key(&dir),
+        path: dir.clone(),
+        recursive: true,
+        watch_audio: true,
+        watch_lyrics: true,
+    };
+    let hits = |removed: bool, name: &str| {
+        let (mut audio, mut lyrics) = (false, false);
+        classify_watch_relative_path(&spec, removed, name, &mut audio, &mut lyrics);
+        (audio, lyrics)
+    };
+    assert_eq!(hits(true, "Vol. 1"), (true, true));
+    assert_eq!(hits(true, "Best Of [2020.05]"), (true, true));
+    assert_eq!(hits(false, "Live. 2"), (true, true));
+    assert_eq!(hits(false, "Vol. 1"), (false, false));
+    assert_eq!(hits(true, "song.flac.tmp"), (false, false));
+    assert_eq!(hits(false, r"Album\cover.jpg"), (true, false));
+    let _ = fs::remove_dir_all(&dir);
 }

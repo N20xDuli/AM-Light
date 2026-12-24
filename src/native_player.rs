@@ -155,6 +155,7 @@ fn build_auto_advance_dispatch_locked(
     next_gen: u64,
 ) -> Option<AutoAdvanceDispatch> {
     g.in_flight_jump = Some((next_gen, g.queue_order_rev, tr.clone()));
+    g.resume_at_sec = None;
     if let Some(cb) = g.auto_advance_gen_cb.clone() {
         Some(AutoAdvanceDispatch::WithGen(cb, tag, idx, tr, next_gen))
     } else {
@@ -211,6 +212,8 @@ struct PlayerShared {
     queue_index: usize,
     queue_order_rev: u64,
     in_flight_jump: Option<(u64, u64, AgentTrackInput)>,
+    /// Where the track being resolved starts (a restored or failed song resumed by Play).
+    resume_at_sec: Option<(u64, f64)>,
     volume: f64,
     position_sec: f64,
     duration_sec: f64,
@@ -247,6 +250,7 @@ impl Default for PlayerShared {
             queue_index: 0,
             queue_order_rev: 0,
             in_flight_jump: None,
+            resume_at_sec: None,
             volume: 0.85,
             position_sec: 0.0,
             duration_sec: 0.0,
@@ -317,7 +321,7 @@ static PLAYER_WAKE_POISON_LOGGED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_DOWNLOAD_ABORT: Lazy<Mutex<Option<(u64, u64, tokio::task::AbortHandle)>>> =
     Lazy::new(|| Mutex::new(None));
 static ACTIVE_DOWNLOAD_GEN: AtomicU64 = AtomicU64::new(0);
-static LAST_ERROR: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
+static LAST_ERROR: Lazy<RwLock<Option<PlaybackFault>>> = Lazy::new(|| RwLock::new(None));
 static SAVED_VOLUME_BITS: AtomicU64 = AtomicU64::new(0.85_f64.to_bits());
 static SNAPSHOT_REV: AtomicU64 = AtomicU64::new(0);
 static QUEUE_REV: AtomicU64 = AtomicU64::new(0);
@@ -359,7 +363,7 @@ fn snapshot_locked(g: &PlayerShared) -> SmtcState {
     };
     let snap_now = Instant::now();
     let live_pos = if g.switching_track {
-        0.0
+        g.resume_at_sec.map_or(0.0, |(_, at)| at)
     } else if !g.paused && !g.resuming_audio_clock {
         let extra = g
             .anchor_instant
@@ -800,6 +804,23 @@ pub fn get_queue_tracks() -> Vec<AgentTrackInput> {
         .clone()
 }
 
+/// Changes whenever the native queue or its current index is published.
+pub fn queue_rev() -> u64 {
+    QUEUE_REV.load(Ordering::Acquire)
+}
+
+/// Number of tracks in the native queue, without cloning it.
+pub fn queue_len() -> usize {
+    if let Ok(Some(g)) = PLAYER.try_lock_tracked("native_player::queue_len") {
+        return g.queue.len();
+    }
+    LAST_UI_QUEUE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .queue
+        .len()
+}
+
 fn queue_track_dedup_key(tr: &AgentTrackInput) -> Option<String> {
     let raw = tr.id.trim();
     if raw.is_empty() {
@@ -947,6 +968,379 @@ pub fn insert_next_in_queue(track: AgentTrackInput) -> bool {
     inserted
 }
 
+/// Makes `q` the live queue starting at `idx`, shuffled around that track when shuffle is on.
+fn install_queue_locked(g: &mut PlayerShared, q: Vec<AgentTrackInput>, idx: usize, gen: u64) {
+    if q.is_empty() {
+        return;
+    }
+    g.original_queue.clear();
+    g.queue_index = idx.min(q.len() - 1);
+    g.queue = q;
+    g.shuffle = SHUFFLE_ENABLED_ATOMIC.load(Ordering::Acquire);
+    if g.shuffle && g.queue.len() > 1 {
+        let seed = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64)
+            ^ gen.wrapping_mul(0x9e37_79b9);
+        let qi = g.queue_index;
+        g.queue_index = hot_enable_shuffle(&mut g.queue, &mut g.original_queue, qi, seed);
+    }
+    g.queue_order_rev = g.queue_order_rev.wrapping_add(1);
+    g.in_flight_jump = None;
+}
+
+/// [`begin_track_transition_gen`] that also makes `tracks` the live queue right away, so Next and
+/// Play act on the list just chosen even when its first song cannot be resolved. Returns the live
+/// index of the song, or `None` when the player was busy and the list still has to be passed to
+/// `start_playback_*`.
+pub fn begin_track_transition_with_queue(
+    backend_tag: &str,
+    tracks: &[AgentTrackInput],
+    index: usize,
+) -> (u64, Option<usize>) {
+    let gen = begin_track_transition_gen();
+    (gen, install_transition_queue(gen, backend_tag, tracks, index))
+}
+
+/// Makes `tracks` the live queue of transition `gen`, which is still resolving its song. Returns
+/// the live index of the song, or `None` when the player was busy or has moved on.
+pub fn install_transition_queue(
+    gen: u64,
+    backend_tag: &str,
+    tracks: &[AgentTrackInput],
+    index: usize,
+) -> Option<usize> {
+    if tracks.is_empty() {
+        return None;
+    }
+    let update = match PLAYER.try_lock_tracked("native_player::install_transition_queue") {
+        Ok(Some(mut g)) if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen => {
+            let g = &mut *g;
+            install_queue_locked(g, tracks.to_vec(), index, gen);
+            g.backend_tag = backend_tag.to_string();
+            g.active = true;
+            g.switching_track = true;
+            g.active_source = None;
+            let tr = g.queue[g.queue_index].clone();
+            g.duration_sec = tr.duration_sec;
+            g.audio_quality = None;
+            g.stream_specs = None;
+            g.in_flight_jump = Some((gen, g.queue_order_rev, tr));
+            NATIVE_ACTIVE.store(true, Ordering::Release);
+            Some((
+                next_snapshot_rev(),
+                snapshot_locked(g),
+                next_queue_rev(),
+                snapshot_queue_locked(g),
+            ))
+        }
+        _ => None,
+    };
+    let (sr, st, qr, qs) = update?;
+    let live_index = qs.2;
+    publish_ui_snapshot(sr, &st);
+    publish_ui_queue(qr, qs.0, qs.1, qs.2);
+    wake_ui();
+    Some(live_index)
+}
+
+/// Where the song of session `gen` should begin; a position meant for another session is dropped.
+fn take_resume_at_locked(g: &mut PlayerShared, gen: u64) -> f64 {
+    match g.resume_at_sec.take() {
+        Some((for_gen, at)) if for_gen == gen => at,
+        _ => 0.0,
+    }
+}
+
+/// The song of transition `gen` could not be started: leaves the player paused on it, so Play
+/// tries it again and Next moves on.
+pub fn mark_transition_failed(gen: u64) {
+    let update = match PLAYER.lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::transition_failed")
+    {
+        Ok(mut g)
+            if g.active && g.switching_track && PLAY_SESSION_GEN.load(Ordering::Acquire) == gen =>
+        {
+            g.switching_track = false;
+            g.worker_alive = false;
+            g.active_source = None;
+            g.awaiting_pause_settle = false;
+            set_paused_locked(&mut g, true);
+            g.position_sec = take_resume_at_locked(&mut g, gen);
+            g.last_updated = Instant::now();
+            Some((next_snapshot_rev(), snapshot_locked(&g)))
+        }
+        _ => None,
+    };
+    if let Some((rev, st)) = update {
+        publish_ui_snapshot(rev, &st);
+        wake_ui();
+    }
+}
+
+/// A queue is loaded but nothing is open or being opened: the last song failed to start, or the
+/// queue was restored from the previous run.
+fn is_waiting_to_start_locked(g: &PlayerShared) -> bool {
+    g.active
+        && !g.switching_track
+        && !g.worker_alive
+        && g.active_source.is_none()
+        && !g.queue.is_empty()
+}
+
+/// Generation started by the player or the UI on its own (end of a song, skipping a failed one)
+/// rather than by the user.
+static AUTO_START_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub fn mark_auto_start(gen: u64) {
+    AUTO_START_GEN.store(gen, Ordering::Release);
+}
+
+pub fn is_auto_start(gen: u64) -> bool {
+    gen != 0 && AUTO_START_GEN.load(Ordering::Acquire) == gen
+}
+
+/// Set while the UI holds "play next" songs, which come before the rest of the native queue.
+static EXTERNAL_NEXT_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Tells the player that the UI will choose the next song, so the end of a track must not start
+/// the native queue's next one.
+pub fn set_external_next_pending(pending: bool) {
+    EXTERNAL_NEXT_PENDING.store(pending, Ordering::Release);
+}
+
+/// Session whose track played to its end with nothing started after it.
+static ENDED_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// True while playback rests at the natural end of a song (not after a pause near the end).
+pub fn ended_naturally() -> bool {
+    let gen = ENDED_GEN.load(Ordering::Acquire);
+    gen != 0 && gen == PLAY_SESSION_GEN.load(Ordering::Acquire)
+}
+
+/// Moves on after the song of session `gen` failed. Returns `false` when there is no next song to
+/// try (end of the queue, repeat one) or the session is over.
+pub fn skip_failed_track(gen: u64) -> Result<bool, String> {
+    let next = {
+        let g = PLAYER
+            .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::skip_failed_track")
+            .map_err(|e| e.to_string())?;
+        if !g.active || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen {
+            return Ok(false);
+        }
+        match get_repeat_mode() {
+            RepeatMode::One => None,
+            _ if g.queue_index + 1 < g.queue.len() => Some(g.queue_index + 1),
+            RepeatMode::All if g.queue.len() > 1 => Some(0),
+            _ => None,
+        }
+    };
+    match next {
+        Some(idx) => start_queue_index(idx, 0.0, true).map(|_| true),
+        None => Ok(false),
+    }
+}
+
+/// A change the user makes to the list of upcoming songs. Indices are queue indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueEdit {
+    Remove(usize),
+    /// Takes the song at `from` out and puts it back at `to` (its index afterwards).
+    Move { from: usize, to: usize },
+    ClearUpcoming,
+}
+
+/// Applies `edit` around the current song `*current`, which is never removed or moved; songs can
+/// only be moved behind it. `original` is the unshuffled order (empty while shuffle is off).
+pub fn apply_queue_edit(
+    queue: &mut Vec<AgentTrackInput>,
+    original: &mut Vec<AgentTrackInput>,
+    current: &mut usize,
+    edit: QueueEdit,
+) -> bool {
+    fn forget(original: &mut Vec<AgentTrackInput>, tr: &AgentTrackInput) {
+        if let Some(pos) = original.iter().position(|t| track_matches_same(t, tr)) {
+            original.remove(pos);
+        }
+    }
+    if *current >= queue.len() {
+        return false;
+    }
+    match edit {
+        QueueEdit::Remove(idx) => {
+            if idx >= queue.len() || idx == *current {
+                return false;
+            }
+            let tr = queue.remove(idx);
+            forget(original, &tr);
+            if idx < *current {
+                *current -= 1;
+            }
+            true
+        }
+        QueueEdit::Move { from, to } => {
+            if from >= queue.len() || from == *current {
+                return false;
+            }
+            let current_after = if from < *current { *current - 1 } else { *current };
+            let to = to.clamp(current_after + 1, queue.len() - 1);
+            if to == from {
+                return false;
+            }
+            let tr = queue.remove(from);
+            queue.insert(to, tr);
+            *current = current_after;
+            true
+        }
+        QueueEdit::ClearUpcoming => {
+            let removed = queue.split_off(*current + 1);
+            for tr in &removed {
+                forget(original, tr);
+            }
+            !removed.is_empty()
+        }
+    }
+}
+
+/// Edits the live queue without touching the song that is playing. `expected` is the song the
+/// user acted on: when the queue changed underneath, nothing happens.
+pub fn edit_queue(edit: QueueEdit, expected: Option<&AgentTrackInput>) -> bool {
+    let update = {
+        let Ok(mut g) =
+            PLAYER.lock_timeout(PLAYER_QUICK_LOCK_TIMEOUT, "native_player::edit_queue")
+        else {
+            return false;
+        };
+        let g = &mut *g;
+        let target = match edit {
+            QueueEdit::Remove(idx) | QueueEdit::Move { from: idx, .. } => g.queue.get(idx),
+            QueueEdit::ClearUpcoming => None,
+        };
+        if let Some(want) = expected {
+            if !target.is_some_and(|t| track_matches_same(t, want)) {
+                return false;
+            }
+        }
+        if !g.active
+            || !apply_queue_edit(&mut g.queue, &mut g.original_queue, &mut g.queue_index, edit)
+        {
+            return false;
+        }
+        g.queue_order_rev = g.queue_order_rev.wrapping_add(1);
+        (next_queue_rev(), snapshot_queue_locked(g))
+    };
+    let (rev, (active, tracks, idx)) = update;
+    publish_ui_queue(rev, active, tracks, idx);
+    wake_ui();
+    true
+}
+
+/// The native queue as it is saved between runs.
+#[derive(Clone, Debug, Default)]
+pub struct QueueState {
+    pub backend_tag: String,
+    pub queue: Vec<AgentTrackInput>,
+    pub original_queue: Vec<AgentTrackInput>,
+    pub index: usize,
+    pub position_sec: f64,
+}
+
+/// Copy of the live queue, or `None` while nothing is loaded or the player is busy.
+pub fn queue_state() -> Option<QueueState> {
+    let g = PLAYER.try_lock_tracked("native_player::queue_state").ok()??;
+    queue_state_locked(&g)
+}
+
+/// As `queue_state`, but waits for a busy player. `Err` if it stays busy, which says nothing about
+/// the queue. The caller tries again, so unlike `lock_timeout` this shows the user no error.
+pub fn queue_state_within(wait: Duration) -> Result<Option<QueueState>, ()> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match PLAYER.try_lock_tracked("native_player::queue_state_within") {
+            Ok(Some(g)) => return Ok(queue_state_locked(&g)),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => return Err(()),
+        }
+    }
+}
+
+fn queue_state_locked(g: &PlayerShared) -> Option<QueueState> {
+    if !g.active || g.queue.is_empty() {
+        return None;
+    }
+    Some(QueueState {
+        backend_tag: g.backend_tag.clone(),
+        queue: g.queue.clone(),
+        original_queue: g.original_queue.clone(),
+        index: g.queue_index.min(g.queue.len() - 1),
+        position_sec: snapshot_locked(g).position_sec,
+    })
+}
+
+/// Keeps the player busy, as opening a song or a device does, until the sender is dropped.
+#[cfg(test)]
+pub(crate) fn hold_busy_for_test() -> std::sync::mpsc::Sender<()> {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (locked_tx, locked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _g = PLAYER
+            .lock_timeout(Duration::from_secs(5), "test::hold_busy")
+            .expect("free player");
+        let _ = locked_tx.send(());
+        let _ = released.recv();
+    });
+    locked.recv().expect("player is held");
+    release
+}
+
+/// Loads a saved queue, paused at the saved position. Opens neither the song nor the audio
+/// device; Play does. Leaves a queue that is already in use alone.
+pub fn restore_queue(state: QueueState) -> bool {
+    let (sr, st, qr, qs) = {
+        let Ok(mut g) = PLAYER.lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::restore_queue")
+        else {
+            return false;
+        };
+        if g.active || state.queue.is_empty() {
+            return false;
+        }
+        g.queue_index = state.index.min(state.queue.len() - 1);
+        g.queue = state.queue;
+        g.shuffle = SHUFFLE_ENABLED_ATOMIC.load(Ordering::Acquire);
+        g.original_queue = if g.shuffle {
+            state.original_queue
+        } else {
+            Vec::new()
+        };
+        g.queue_order_rev = g.queue_order_rev.wrapping_add(1);
+        g.backend_tag = state.backend_tag;
+        g.active = true;
+        g.switching_track = false;
+        g.worker_alive = false;
+        g.active_source = None;
+        set_paused_locked(&mut g, true);
+        g.duration_sec = g.queue[g.queue_index].duration_sec;
+        g.position_sec = if state.position_sec.is_finite() {
+            state.position_sec.max(0.0)
+        } else {
+            0.0
+        };
+        g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
+        g.last_updated = Instant::now();
+        NATIVE_ACTIVE.store(true, Ordering::Release);
+        (
+            next_snapshot_rev(),
+            snapshot_locked(&g),
+            next_queue_rev(),
+            snapshot_queue_locked(&g),
+        )
+    };
+    publish_ui_snapshot(sr, &st);
+    publish_ui_queue(qr, qs.0, qs.1, qs.2);
+    wake_ui();
+    true
+}
+
 /// Immediately silences any outgoing track, bumps `PLAY_SESSION_GEN`, and freezes playhead at `0.0s`
 /// while the incoming NetEase / QQ / Local / Bilibili track resolves & downloads, returning the new
 /// transition generation token for `start_playback_*_for_gen(..., Some(gen))`.
@@ -968,6 +1362,7 @@ pub fn begin_track_transition_gen() -> u64 {
             g.worker_alive = false;
             g.active_source = None;
             g.awaiting_pause_settle = false;
+            g.resume_at_sec = None;
             set_paused_locked(&mut g, true);
             g.position_sec = 0.0;
             set_pending_seek_locked(&mut g, None);
@@ -1018,14 +1413,67 @@ pub fn get_queue_index() -> usize {
 }
 
 pub fn last_error() -> Option<String> {
-    LAST_ERROR.read().unwrap_or_else(|e| e.into_inner()).clone()
+    LAST_ERROR
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|f| f.text.clone())
 }
 
 pub fn take_last_error() -> Option<String> {
+    take_last_fault().map(|f| f.text)
+}
+
+pub fn take_last_fault() -> Option<PlaybackFault> {
     LAST_ERROR.write().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-fn record_playback_worker_error(gen: u64, err: String) {
+/// What stopped playback, which decides whether trying the next song makes sense.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaybackFaultKind {
+    /// This song cannot be opened or decoded; another one may play.
+    Track,
+    /// The output device cannot be used; no song would play.
+    Device,
+    /// Bit-perfect output: the device refuses this song's format.
+    FormatUnsupported,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaybackFault {
+    pub text: String,
+    pub kind: PlaybackFaultKind,
+    /// Session the error belongs to.
+    pub gen: u64,
+    /// The song had been audible before it failed.
+    pub was_heard: bool,
+}
+
+struct WorkerError {
+    kind: PlaybackFaultKind,
+    text: String,
+}
+
+impl From<String> for WorkerError {
+    fn from(text: String) -> Self {
+        Self {
+            kind: PlaybackFaultKind::Track,
+            text,
+        }
+    }
+}
+
+impl WorkerError {
+    fn device(text: String) -> Self {
+        Self {
+            kind: PlaybackFaultKind::Device,
+            text,
+        }
+    }
+}
+
+fn record_playback_worker_error(gen: u64, err: impl Into<WorkerError>) {
+    let err = err.into();
     let snap_update = if let Ok(mut g) = PLAYER.recover_poisoned_timeout(
         PLAYER_LOCK_TIMEOUT,
         "native_player::record_playback_worker_error",
@@ -1037,7 +1485,12 @@ fn record_playback_worker_error(gen: u64, err: String) {
             g.switching_track = false;
             set_pending_seek_locked(&mut g, None);
             g.last_updated = Instant::now();
-            *LAST_ERROR.write().unwrap_or_else(|e| e.into_inner()) = Some(err);
+            *LAST_ERROR.write().unwrap_or_else(|e| e.into_inner()) = Some(PlaybackFault {
+                text: err.text,
+                kind: err.kind,
+                gen,
+                was_heard: g.position_sec > 1.0,
+            });
             Some((next_snapshot_rev(), snapshot_locked(&g)))
         } else {
             None
@@ -4386,6 +4839,7 @@ fn clear_player_fields_locked(
     g.worker_alive = false;
     g.active_source = None;
     g.stop_after_current = false;
+    g.resume_at_sec = None;
     g.queue.clear();
     g.original_queue.clear();
     g.queue_index = 0;
@@ -4483,6 +4937,7 @@ pub fn start_playback_file_for_gen(
         0.0
     };
     let (file_len, head_buf, head_len) = read_audio_file_header(&local_file_path);
+    let file_len = stream.clip.map_or(file_len, |c| c.share_of(file_len));
     let initial_specs = inspect_audio_file_specs_from_header(
         file_len,
         &head_buf[..head_len],
@@ -4504,7 +4959,7 @@ pub fn start_playback_file_for_gen(
     };
     let tag_owned = backend_tag.to_string();
 
-    let (gen, prev_join, prev_proxy, snap_rev, snap, q_rev, q_snap) = {
+    let (gen, prev_join, prev_proxy, snap_rev, snap, q_rev, q_snap, start_at) = {
         let mut g = PLAYER
             .lock_timeout(
                 PLAYER_LOCK_TIMEOUT,
@@ -4527,30 +4982,11 @@ pub fn start_playback_file_for_gen(
         let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         cancel_downloads_older_than_inner(gen);
 
+        if expected_gen.is_some_and(is_auto_start) {
+            mark_auto_start(gen);
+        }
         if let Some((q, idx)) = tracks {
-            if !q.is_empty() {
-                let g_ref = &mut *g;
-                g_ref.original_queue.clear();
-                g_ref.queue_index = idx.min(q.len() - 1);
-                g_ref.queue = q;
-                g_ref.shuffle = SHUFFLE_ENABLED_ATOMIC.load(Ordering::Acquire);
-                if g_ref.shuffle && g_ref.queue.len() > 1 {
-                    let seed = (std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos() as u64)
-                        ^ gen.wrapping_mul(0x9e37_79b9);
-                    let qi = g_ref.queue_index;
-                    g_ref.queue_index = hot_enable_shuffle(
-                        &mut g_ref.queue,
-                        &mut g_ref.original_queue,
-                        qi,
-                        seed,
-                    );
-                }
-                g_ref.queue_order_rev = g_ref.queue_order_rev.wrapping_add(1);
-                g_ref.in_flight_jump = None;
-            }
+            install_queue_locked(&mut g, q, idx, gen);
         } else if let Some(idx) = jump_index {
             if !g.queue.is_empty() {
                 g.queue_index = resolve_live_jump_index_locked(&g, idx, expected_gen);
@@ -4566,12 +5002,13 @@ pub fn start_playback_file_for_gen(
         g.anchor_instant = None;
         g.worker_alive = true;
         g.active_source = Some(active_source_spec);
-        g.position_sec = 0.0;
         g.duration_sec = g
             .queue
             .get(g.queue_index)
             .map(|t| t.duration_sec)
             .unwrap_or(0.0);
+        let start_at = take_resume_at_locked(&mut g, expected_gen.unwrap_or(0));
+        g.position_sec = start_at;
         set_pending_seek_locked(&mut g, None);
         g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
         g.audio_quality = Some(stream.quality_label.clone());
@@ -4586,7 +5023,7 @@ pub fn start_playback_file_for_gen(
         let qs = snapshot_queue_locked(&g);
         *PLAYING_FILE.write().unwrap_or_else(|e| e.into_inner()) =
             Some(PathBuf::from(&source_str));
-        (gen, prev_j, prev_p, sr, st, qr, qs)
+        (gen, prev_j, prev_p, sr, st, qr, qs, start_at)
     };
 
     publish_ui_snapshot(snap_rev, &snap);
@@ -4605,7 +5042,7 @@ pub fn start_playback_file_for_gen(
                 (file_len, head_buf, head_len),
                 None,
                 None,
-                0.0,
+                start_at,
                 gen,
                 &stop_clone,
             ) {
@@ -4751,7 +5188,19 @@ fn start_playback_range_stream_inner(
     };
     let tag_owned = backend_tag.to_string();
 
-    let (gen, prev_join, prev_proxy, local_url, observed, proxy_exit_guard, snap_rev, snap, q_rev, q_snap) = {
+    let (
+        gen,
+        prev_join,
+        prev_proxy,
+        local_url,
+        observed,
+        proxy_exit_guard,
+        snap_rev,
+        snap,
+        q_rev,
+        q_snap,
+        start_at,
+    ) = {
         let mut g = PLAYER
             .lock_timeout(
                 PLAYER_LOCK_TIMEOUT,
@@ -4779,30 +5228,11 @@ fn start_playback_range_stream_inner(
         let proxy_stop_pair = (Arc::clone(&proxy_stop_flag), proxy_shutdown_tx.clone());
         let proxy_exit_guard = ProxyExitGuard(Some((proxy_stop_flag, proxy_shutdown_tx)));
 
+        if expected_gen.is_some_and(is_auto_start) {
+            mark_auto_start(gen);
+        }
         if let Some((q, idx)) = tracks {
-            if !q.is_empty() {
-                let g_ref = &mut *g;
-                g_ref.original_queue.clear();
-                g_ref.queue_index = idx.min(q.len() - 1);
-                g_ref.queue = q;
-                g_ref.shuffle = SHUFFLE_ENABLED_ATOMIC.load(Ordering::Acquire);
-                if g_ref.shuffle && g_ref.queue.len() > 1 {
-                    let seed = (std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos() as u64)
-                        ^ gen.wrapping_mul(0x9e37_79b9);
-                    let qi = g_ref.queue_index;
-                    g_ref.queue_index = hot_enable_shuffle(
-                        &mut g_ref.queue,
-                        &mut g_ref.original_queue,
-                        qi,
-                        seed,
-                    );
-                }
-                g_ref.queue_order_rev = g_ref.queue_order_rev.wrapping_add(1);
-                g_ref.in_flight_jump = None;
-            }
+            install_queue_locked(&mut g, q, idx, gen);
         } else if let Some(idx) = jump_index {
             if !g.queue.is_empty() {
                 g.queue_index = resolve_live_jump_index_locked(&g, idx, expected_gen);
@@ -4818,12 +5248,13 @@ fn start_playback_range_stream_inner(
         g.anchor_instant = None;
         g.worker_alive = true;
         g.active_source = Some(active_source_spec);
-        g.position_sec = 0.0;
         g.duration_sec = g
             .queue
             .get(g.queue_index)
             .map(|t| t.duration_sec)
             .unwrap_or(0.0);
+        let start_at = take_resume_at_locked(&mut g, expected_gen.unwrap_or(0));
+        g.position_sec = start_at;
         set_pending_seek_locked(&mut g, None);
         g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
         g.audio_quality = Some(stream.quality_label.clone());
@@ -4838,7 +5269,7 @@ fn start_playback_range_stream_inner(
         let st = snapshot_locked(&g);
         let qr = next_queue_rev();
         let qs = snapshot_queue_locked(&g);
-        (gen, prev_j, prev_p, local_url, observed, proxy_exit_guard, sr, st, qr, qs)
+        (gen, prev_j, prev_p, local_url, observed, proxy_exit_guard, sr, st, qr, qs, start_at)
     };
 
     publish_ui_snapshot(snap_rev, &snap);
@@ -4857,7 +5288,7 @@ fn start_playback_range_stream_inner(
                 (0, Vec::new(), 0),
                 Some(observed),
                 Some(proxy_exit_guard),
-                0.0,
+                start_at,
                 gen,
                 &stop_clone,
             ) {
@@ -5130,6 +5561,12 @@ fn respawn_worker_from_spec(
 /// Jumps directly to `index` inside the live native playback queue WITHOUT overwriting
 /// `original_queue` or double-shuffling when Shuffle is active.
 pub fn jump_to_queue_index(index: usize) -> Result<SmtcState, String> {
+    start_queue_index(index, 0.0, false)
+}
+
+/// Resolves and starts the queue's track `index` from `start_at_sec`. `auto` marks a start the
+/// user did not ask for (skipping a failed song).
+fn start_queue_index(index: usize, start_at_sec: f64, auto: bool) -> Result<SmtcState, String> {
     let (next_req, prev_join, prev_proxy, snap_rev, snap, q_rev, q_snap): (
         Option<AutoAdvanceDispatch>,
         Option<JoinHandle<()>>,
@@ -5168,6 +5605,12 @@ pub fn jump_to_queue_index(index: usize) -> Result<SmtcState, String> {
         NATIVE_ACTIVE.store(true, Ordering::Release);
         let tag = g.backend_tag.clone();
         let req = build_auto_advance_dispatch_locked(&mut g, tag, next_idx, tr, next_gen);
+        let resumable = start_at_sec > 0.05
+            && !(g.duration_sec > 0.5 && start_at_sec >= g.duration_sec - 0.5);
+        g.resume_at_sec = resumable.then_some((next_gen, start_at_sec));
+        if auto {
+            mark_auto_start(next_gen);
+        }
         let sr = next_snapshot_rev();
         let st = snapshot_locked(&g);
         let qr = next_queue_rev();
@@ -5213,6 +5656,11 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 let expected_gen = PLAY_SESSION_GEN.load(Ordering::Acquire);
                 drop(g);
                 return respawn_worker_from_spec(spec, target_pos, false, expected_gen);
+            }
+            if is_waiting_to_start_locked(&g) {
+                let (idx, at) = (g.queue_index, g.position_sec);
+                drop(g);
+                return start_queue_index(idx, at, false);
             }
             if g.paused {
                 set_paused_locked(&mut g, false);
@@ -5280,6 +5728,11 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                     drop(g);
                     return respawn_worker_from_spec(spec, target_pos, false, expected_gen);
                 }
+                if is_waiting_to_start_locked(&g) {
+                    let (idx, at) = (g.queue_index, g.position_sec);
+                    drop(g);
+                    return start_queue_index(idx, at, false);
+                }
                 set_paused_locked(&mut g, false);
                 g.resuming_audio_clock = true;
                 g.anchor_instant = None;
@@ -5328,6 +5781,22 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                     let expected_gen = PLAY_SESSION_GEN.load(Ordering::Acquire);
                     drop(g);
                     return respawn_worker_from_spec(spec, clamped, keep_paused, expected_gen);
+                }
+                if is_waiting_to_start_locked(&g) {
+                    // No worker to carry the seek out: Play starts from here.
+                    g.position_sec = clamped;
+                    g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
+                    g.last_updated = Instant::now();
+                    mark_seek_settled_with_epoch(
+                        SEEK_DISPATCH_SEQ.load(Ordering::Acquire),
+                        g.timeline_epoch,
+                    );
+                    let rev = next_snapshot_rev();
+                    let snap = snapshot_locked(&g);
+                    drop(g);
+                    publish_ui_snapshot(rev, &snap);
+                    wake_ui();
+                    return Ok(snap);
                 }
                 g.position_sec = clamped;
                 set_pending_seek_locked(&mut g, Some(clamped));
@@ -5528,6 +5997,15 @@ fn make_i64_propvariant(val: i64) -> PROPVARIANT {
 fn resolve_natural_eof_locked(g: &mut PlayerShared) -> Option<AutoAdvanceDispatch> {
     if g.stop_after_current {
         g.stop_after_current = false;
+        set_paused_locked(g, true);
+        g.switching_track = false;
+        g.worker_alive = false;
+        g.position_sec = g.duration_sec;
+        g.last_updated = Instant::now();
+        return None;
+    }
+    if EXTERNAL_NEXT_PENDING.load(Ordering::Acquire) {
+        // The UI starts the queued song; this queue stays where it is.
         set_paused_locked(g, true);
         g.switching_track = false;
         g.worker_alive = false;
@@ -6130,7 +6608,10 @@ fn open_builtin_ogg_reader(
     source_url_or_path: &str,
     stream: &ResolvedAudioStream,
 ) -> Result<OpenedMfReader, String> {
-    let ogg = crate::ogg_decoder::OggAudioReader::open(source_url_or_path, &stream.file_ext)?;
+    let mut ogg = crate::ogg_decoder::OggAudioReader::open(source_url_or_path, &stream.file_ext)?;
+    if let Some(clip) = stream.clip {
+        ogg = ogg.with_clip(clip)?;
+    }
     let src_sr = ogg.src_sr;
     let src_ch = ogg.src_ch;
     let ch_positions = ogg.src_ch_positions.clone();
@@ -6163,7 +6644,8 @@ unsafe fn open_mf_source_reader(
     // Route both OGG/Opus and FLAC (including seektable-less and ID3v2-prefixed FLAC files)
     // through pure-Rust Symphonia so FLAC never suffers Windows Media Foundation seek resets
     // to 0:00 or synchronous COM/MFT decoding stutters.
-    let prefer_builtin = is_ogg_source(source_url_or_path, stream)
+    let prefer_builtin = stream.clip.is_some()
+        || is_ogg_source(source_url_or_path, stream)
         || (!is_direct_https && is_flac_source(source_url_or_path, stream))
         || (is_local
             && (crate::ogg_decoder::is_ogg_magic_file(Path::new(source_url_or_path))
@@ -6477,7 +6959,7 @@ fn render_audio_source_loop(
     initial_seek_sec: f64,
     gen: u64,
     stop: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<(), WorkerError> {
     // Kept alive across passes: the Range proxy must outlive every pass over this track.
     let _proxy_guard = proxy_exit_guard;
     let mut seek_sec = initial_seek_sec;
@@ -6515,7 +6997,7 @@ fn render_audio_source_pass(
     preopened_lossless: Option<Box<bitperfect::LosslessSource>>,
     gen: u64,
     stop: &AtomicBool,
-) -> Result<PassEnd, String> {
+) -> Result<PassEnd, WorkerError> {
     if stop.load(Ordering::Acquire) || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen {
         return Ok(PassEnd::Done);
     }
@@ -6641,11 +7123,10 @@ fn render_audio_source_pass(
         let mut cur_preferred_id = chosen_output_id();
         // Unplugged between two songs: this one waits, paused, like one that was already playing.
         let _ = pause_if_chosen_output_lost(&enumerator, gen, seek_base_sec);
-        let mut wasapi: Option<WasapiRenderSession> = Some(open_wasapi_render_session(
-            &enumerator,
-            cur_preferred_id.as_deref(),
-            gen,
-        )?);
+        let mut wasapi: Option<WasapiRenderSession> = Some(
+            open_wasapi_render_session(&enumerator, cur_preferred_id.as_deref(), gen)
+                .map_err(WorkerError::device)?,
+        );
         let init_out_sr = wasapi.as_ref().unwrap().out_sr;
         let mut step_src_per_out = (src_sr as f64) / (init_out_sr as f64);
         let mut resampler = PolyphaseSincResampler::new(src_sr, init_out_sr);
@@ -6867,7 +7348,7 @@ fn render_audio_source_pass(
                         &mut pending_seek_settle_seq,
                     );
                     if eof {
-                        return Err("跳转音频进度失败，请重新播放该曲目".to_string());
+                        return Err("跳转音频进度失败，请重新播放该曲目".to_string().into());
                     }
                 }
             }
@@ -7058,7 +7539,9 @@ fn render_audio_source_pass(
                     Err(_) => {
                         consecutive_rebind_errs += 1;
                         if consecutive_rebind_errs >= 3 {
-                            return Err("音频输出设备切换失败，请检查输出设备设置".to_string());
+                            return Err(WorkerError::device(
+                                "音频输出设备切换失败，请检查输出设备设置".to_string(),
+                            ));
                         }
                         thread::sleep(Duration::from_millis(60));
                         continue;
@@ -7267,7 +7750,7 @@ fn render_audio_source_pass(
                                 empty_reads = 0;
                                 continue;
                             }
-                            return Err(err_str);
+                            return Err(err_str.into());
                         }
                     }
                 }
@@ -7376,7 +7859,9 @@ fn render_audio_source_pass(
                                 consecutive_stream_ticks += 1;
                                 if consecutive_stream_ticks >= MAX_CONSECUTIVE_STREAM_TICKS {
                                     return Err(
-                                        "音频流持续空帧（STREAMTICK），已中止当前解码".to_string()
+                                        "音频流持续空帧（STREAMTICK），已中止当前解码"
+                                            .to_string()
+                                            .into(),
                                     );
                                 }
                                 continue;
@@ -7475,21 +7960,22 @@ fn render_audio_source_pass(
                         hr_u32,
                         "音频流读取中断",
                         &err_str,
-                    ));
+                    )
+                    .into());
                 }
 
                 let before_len = pcm_stereo.len();
                 let Some(sample) = sample_opt else {
                     empty_reads += 1;
                     if empty_reads >= MAX_CONSECUTIVE_EMPTY_READS {
-                        return Err("音频流解码无进展，已中止当前解码以避免卡死".to_string());
+                        return Err("音频流解码无进展，已中止当前解码以避免卡死".to_string().into());
                     }
                     continue;
                 };
                 let Ok(buf) = sample.ConvertToContiguousBuffer() else {
                     empty_reads += 1;
                     if empty_reads >= MAX_CONSECUTIVE_EMPTY_READS {
-                        return Err("音频流解码无进展，已中止当前解码以避免卡死".to_string());
+                        return Err("音频流解码无进展，已中止当前解码以避免卡死".to_string().into());
                     }
                     continue;
                 };
@@ -7615,7 +8101,7 @@ fn render_audio_source_pass(
                 } else {
                     empty_reads += 1;
                     if empty_reads >= MAX_CONSECUTIVE_EMPTY_READS {
-                        return Err("音频流解码无进展，已中止当前解码以避免卡死".to_string());
+                        return Err("音频流解码无进展，已中止当前解码以避免卡死".to_string().into());
                     }
                 }
             }
@@ -8041,6 +8527,11 @@ fn dispatch_natural_eof(gen: u64, stop: &AtomicBool) {
                 let pj = stop_range_proxy_locked(&mut g);
                 g.repeat_mode = RepeatMode::from_u8(REPEAT_MODE_ATOMIC.load(Ordering::Acquire));
                 let req = resolve_natural_eof_locked(&mut g);
+                if g.switching_track {
+                    mark_auto_start(PLAY_SESSION_GEN.load(Ordering::Acquire));
+                } else {
+                    ENDED_GEN.store(gen, Ordering::Release);
+                }
                 let sr = next_snapshot_rev();
                 let st = snapshot_locked(&g);
                 let qr = next_queue_rev();
@@ -10797,6 +11288,82 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn record_dispatches() -> Arc<Mutex<Vec<(usize, String, u64)>>> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen);
+        set_auto_advance_gen_callback(Arc::new(move |_, idx, tr, gen| {
+            seen_c.lock().unwrap().push((idx, tr.id, gen));
+        }));
+        seen
+    }
+
+    #[test]
+    fn failed_start_can_be_retried_and_next_uses_the_new_list() {
+        let _guard = PlaybackTestGuard;
+        let seen = record_dispatches();
+        seed_live_queue(&["ne:old1", "ne:old2"], 0);
+        let list = [mk_play_test_track("ne:a"), mk_play_test_track("ne:b")];
+        let (gen, live) = begin_track_transition_with_queue("netease", &list, 0);
+        assert_eq!(live, Some(0));
+        assert_eq!(get_playback_state().title, "Song ne:a");
+        mark_transition_failed(gen);
+        let st = get_playback_state();
+        assert_eq!(st.status, "Paused");
+        assert!(st.position_is_calibrated, "the UI must stop showing a spinner");
+
+        // Play tries the failed song again, Next goes on in the list just chosen.
+        let _ = control("play", None).unwrap();
+        assert_eq!(seen.lock().unwrap().last().unwrap().1, "ne:a");
+        let gen = current_session_gen();
+        assert!(!is_auto_start(gen));
+        mark_transition_failed(gen);
+        let _ = control("next", None).unwrap();
+        assert_eq!(seen.lock().unwrap().last().unwrap().1, "ne:b");
+    }
+
+    #[test]
+    fn skipping_failed_songs_stops_at_the_end_and_on_repeat_one() {
+        let _guard = PlaybackTestGuard;
+        let seen = record_dispatches();
+        seed_live_queue(&["ne:1", "ne:2"], 0);
+        set_repeat_mode(RepeatMode::Off);
+        let gen = current_session_gen();
+        assert!(!skip_failed_track(gen + 1).unwrap(), "another session took over");
+        assert!(skip_failed_track(gen).unwrap());
+        assert_eq!(seen.lock().unwrap().last().unwrap().1, "ne:2");
+        let gen = current_session_gen();
+        assert!(is_auto_start(gen));
+        mark_transition_failed(gen);
+        assert!(!skip_failed_track(gen).unwrap(), "end of the list");
+        set_repeat_mode(RepeatMode::One);
+        seed_live_queue(&["ne:1", "ne:2"], 0);
+        assert!(!skip_failed_track(current_session_gen()).unwrap());
+    }
+
+    #[test]
+    fn end_of_track_leaves_the_next_song_to_the_ui_while_songs_are_queued_there() {
+        let _guard = PlaybackTestGuard;
+        // Session 0 means nothing has been played yet.
+        PLAY_SESSION_GEN.fetch_max(1, Ordering::AcqRel);
+        let seen = record_dispatches();
+        seed_live_queue(&["ne:1", "ne:2"], 0);
+        set_external_next_pending(true);
+        let gen = current_session_gen();
+        dispatch_natural_eof(gen, &AtomicBool::new(false));
+        set_external_next_pending(false);
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(ended_naturally());
+        assert_eq!(get_queue_index(), 0);
+        let st = get_playback_state();
+        assert_eq!((st.status.as_str(), st.position_sec), ("Paused", 200.0));
+
+        seed_live_queue(&["ne:1", "ne:2"], 0);
+        dispatch_natural_eof(current_session_gen(), &AtomicBool::new(false));
+        assert_eq!(seen.lock().unwrap().last().unwrap().1, "ne:2");
+        assert!(!ended_naturally());
+        assert!(is_auto_start(current_session_gen()));
+    }
+
     #[test]
     fn multichannel_downmix_keeps_every_channel_but_lfe_and_never_clips() {
         // 5.1 in WAVE order: L R C LFE BL BR.
@@ -10886,7 +11453,7 @@ mod tests {
     }
 
     #[test]
-    fn pause_for_a_lost_device_keeps_the_exact_position() {
+    fn pause_for_a_lost_device_keeps_the_exact_position_and_is_not_an_end() {
         let _guard = PlaybackTestGuard;
         seed_live_queue(&["ne:1", "ne:2"], 0);
         let gen = current_session_gen();
@@ -10894,12 +11461,76 @@ mod tests {
         assert!(pause_at(gen, 199.2));
         let st = get_playback_state();
         assert_eq!((st.status.as_str(), st.position_sec), ("Paused", 199.2));
+        assert!(!ended_naturally());
         assert_eq!(
             PLAYER
                 .lock_timeout(Duration::from_secs(2), "test::pause_at")
                 .unwrap()
                 .pending_seek_sec,
             Some(199.2)
+        );
+    }
+
+    #[test]
+    fn queue_edits_never_touch_the_current_song() {
+        let _guard = PlaybackTestGuard;
+        seed_live_queue(&["a", "b", "c", "d", "e"], 1);
+        let ids = || -> Vec<String> { get_queue_tracks().into_iter().map(|t| t.id).collect() };
+        assert!(!edit_queue(QueueEdit::Remove(1), None), "current song");
+        assert!(
+            !edit_queue(QueueEdit::Remove(3), Some(&mk_play_test_track("c"))),
+            "the queue changed underneath"
+        );
+        assert!(edit_queue(QueueEdit::Move { from: 4, to: 2 }, Some(&mk_play_test_track("e"))));
+        assert_eq!(ids(), ["a", "b", "e", "c", "d"]);
+        assert!(edit_queue(QueueEdit::Move { from: 4, to: 0 }, None));
+        assert_eq!(ids(), ["a", "b", "d", "e", "c"], "never ahead of the current song");
+        assert!(edit_queue(QueueEdit::Remove(0), None));
+        assert_eq!((ids(), get_queue_index()), (vec!["b".into(), "d".into(), "e".into(), "c".into()], 0));
+        set_shuffle(true);
+        let second = get_queue_tracks()[1].clone();
+        assert!(edit_queue(QueueEdit::Remove(1), Some(&second)));
+        set_shuffle(false);
+        assert_eq!(get_queue_tracks().len(), 3);
+        assert!(!ids().contains(&second.id), "a removed song must not come back");
+        let current = get_queue_tracks()[get_queue_index()].id.clone();
+        assert_eq!(current, "b");
+        assert!(edit_queue(QueueEdit::ClearUpcoming, None));
+        assert_eq!(ids(), ["b"]);
+    }
+
+    #[test]
+    fn restored_queue_is_paused_and_play_starts_at_the_saved_position() {
+        let _guard = PlaybackTestGuard;
+        let _ = stop_and_clear_timed(Duration::from_millis(500));
+        let seen = record_dispatches();
+        let state = QueueState {
+            backend_tag: "netease".to_string(),
+            queue: vec![mk_play_test_track("ne:1"), mk_play_test_track("ne:2")],
+            original_queue: Vec::new(),
+            index: 1,
+            position_sec: 61.5,
+        };
+        assert!(restore_queue(state.clone()));
+        assert!(!restore_queue(state), "a queue in use must not be replaced");
+        let st = get_playback_state();
+        assert_eq!((st.status.as_str(), st.position_sec), ("Paused", 61.5));
+        assert!(seen.lock().unwrap().is_empty(), "restoring must not open anything");
+
+        let seek_seq = notify_seek_dispatched();
+        let _ = control("seek", Some(90.0)).unwrap();
+        assert!(settled_seek_epoch_for(seek_seq).is_some());
+        assert_eq!(get_playback_state().status, "Paused");
+        assert_eq!(queue_state().unwrap().position_sec, 90.0);
+        let _ = control("play", None).unwrap();
+        assert_eq!(seen.lock().unwrap().last().unwrap().1, "ne:2");
+        assert_eq!(
+            PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::restored_start")
+                .unwrap()
+                .resume_at_sec
+                .map(|(_, at)| at),
+            Some(90.0)
         );
     }
 }

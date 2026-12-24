@@ -744,7 +744,7 @@ impl AppUi {
             self.glass_off(),
         );
         r.draw_text(
-            "不再提示",
+            "关闭自动检查",
             remind_btn,
             12.8,
             500,
@@ -1286,6 +1286,88 @@ impl AppUi {
         }
     }
 
+    fn draw_confirm_prompt_content(
+        &mut self,
+        r: &mut D2DRenderer,
+        modal: RectF,
+        px: f32,
+        pw: f32,
+        prompt: &ConfirmPrompt,
+    ) {
+        r.draw_text(
+            prompt.title,
+            RectF::new(px, modal.y + 20.0, pw, 28.0),
+            19.5,
+            700,
+            Theme::text_primary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.draw_text_raw(
+            &prompt.subject,
+            RectF::new(px, modal.y + 58.0, pw, 42.0),
+            14.0,
+            600,
+            Theme::text_primary(),
+            TextAlign::Left,
+            false,
+            true,
+        );
+        r.draw_text(
+            prompt.note,
+            RectF::new(px, modal.y + 106.0, pw, 40.0),
+            13.4,
+            400,
+            Theme::text_secondary(),
+            TextAlign::Left,
+            false,
+            true,
+        );
+
+        let blue = if Theme::is_light() {
+            Color::rgb(0, 113, 227)
+        } else {
+            Color::rgb(10, 132, 255)
+        };
+        let white = Color::rgb(255, 255, 255);
+        let red = Color::rgb(255, 69, 58);
+        let (cancel_look, confirm_look) = if prompt.destructive {
+            ((GlassBtnVariant::Tinted(blue), white), (GlassBtnVariant::Regular, red))
+        } else {
+            (
+                (GlassBtnVariant::Regular, Theme::text_secondary()),
+                (GlassBtnVariant::Tinted(blue), white),
+            )
+        };
+        let confirm_w = (r.measure_single_line_text_width(
+            &i18n::translate_ui_text(prompt.confirm_label),
+            13.0,
+            600,
+        ) + 36.0)
+            .clamp(80.0, (pw * 0.6).max(80.0));
+        let cancel_w = 80.0f32.min(pw - confirm_w - 10.0).max(40.0);
+        let btn_y = modal.bottom() - 52.0;
+        let confirm_r = RectF::new(px + pw - confirm_w, btn_y, confirm_w, 34.0);
+        let cancel_r = RectF::new(confirm_r.x - 10.0 - cancel_w, btn_y, cancel_w, 34.0);
+        for (rect, label, (variant, color), action) in [
+            (cancel_r, "取消", cancel_look, UiAction::ClosePromptCancel),
+            (confirm_r, prompt.confirm_label, confirm_look, UiAction::ConfirmPromptAccept),
+        ] {
+            r.draw_liquid_glass_button(
+                rect,
+                10.0,
+                variant,
+                rect.contains(self.mouse_pos.0, self.mouse_pos.1),
+                self.mouse_down,
+                self.mouse_pos,
+                self.glass_off(),
+            );
+            r.draw_text(label, rect, 13.0, 600, color, TextAlign::Center, true, false);
+            self.hit_regions.push(HitRegion { rect, action });
+        }
+    }
+
     pub(in crate::app_ui) fn draw_close_prompt_modal(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
         let is_closing = !self.close_prompt_open;
         let open_t = if self.settings.reduce_motion {
@@ -1320,7 +1402,7 @@ impl AppUi {
             (win_rect.w - 12.0).max(200.0)
         };
         let mh = if win_rect.h >= 244.0 {
-            232.0f32.min(win_rect.h - 40.0)
+            206.0f32.min(win_rect.h - 40.0)
         } else {
             (win_rect.h - 16.0).max(196.0)
         };
@@ -1365,6 +1447,15 @@ impl AppUi {
         let px = modal.x + pad_x;
         let pw = modal.w - pad_x * 2.0;
 
+        if let Some(prompt) = self.confirm_prompt.clone() {
+            self.draw_confirm_prompt_content(r, modal, px, pw, &prompt);
+            Self::end_popover_morph_content(r, morph_guard);
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+            }
+            return;
+        }
+
         r.draw_text(
             "关闭 AM Light",
             RectF::new(px, modal.y + 20.0, pw, 28.0),
@@ -1376,7 +1467,7 @@ impl AppUi {
             false,
         );
         r.draw_text(
-            "您希望最小化到系统托盘继续在后台运行，还是直接退出程序？",
+            "要最小化到托盘还是退出？",
             RectF::new(px, modal.y + 56.0, pw, 52.0),
             13.4,
             400,
@@ -2020,6 +2111,7 @@ impl AppUi {
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
 
+        self.note_container_start();
         self.activate_playing_backend(PlaybackBackend::NetEase);
         let transition_gen = native_player::begin_track_transition_gen();
         if let Some(idx) = existing_idx {
@@ -2041,24 +2133,14 @@ impl AppUi {
                 None
             };
             let Some((q, idx)) = resolved_queue else {
+                fail_native_start(transition_gen).await;
                 let _ = tx.send(AsyncMsg::BannerError(
                     "无法解析一起听房间曲目信息，请稍后重试".to_string(),
                 ));
                 Self::post_ui_wake(hwnd);
                 return;
             };
-            let target = q[idx].clone();
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(25),
-                resolve_and_start_native_track(
-                    "netease",
-                    Some((q, idx)),
-                    None,
-                    &target,
-                    Some(transition_gen),
-                ),
-            )
-            .await
+            match start_fetched_list("netease", q, idx, transition_gen).await
             {
                 Ok(Ok(mut st)) => {
                     if progress_ms > 800 {
@@ -3300,7 +3382,7 @@ impl AppUi {
         });
 
         r.draw_text(
-            "选择本地文件夹",
+            "选择文件夹",
             RectF::new(modal.x + 48.0, modal.y + 16.0, modal.w - 96.0, 26.0),
             17.5,
             700,
@@ -3312,7 +3394,7 @@ impl AppUi {
 
         // Subtitle
         r.draw_text(
-            "将自动扫描您勾选的目录。",
+            "将扫描所选文件夹。",
             RectF::new(modal.x + 24.0, modal.y + 52.0, modal.w - 48.0, 22.0),
             12.6,
             400,
@@ -3338,7 +3420,7 @@ impl AppUi {
         r.push_clip(list_rect);
         if modal_state.entries.is_empty() {
             r.draw_text(
-                "暂无可选目录，点击下方「添加文件夹」添加本地音乐目录。",
+                "没有文件夹，请先添加。",
                 RectF::new(list_rect.x + 8.0, list_rect.y + 16.0, list_rect.w - 16.0, 40.0),
                 12.8,
                 400,
@@ -3490,7 +3572,7 @@ impl AppUi {
             },
         );
         r.draw_text(
-            "确认",
+            &crate::i18n::ui_label("好"),
             ok_btn,
             13.2,
             600,

@@ -118,6 +118,11 @@ pub struct ContextMenuState {
 }
 
 impl ContextMenuState {
+    /// Opened by a right-click, so it belongs at the pointer rather than under a button.
+    pub fn is_at_pointer(&self) -> bool {
+        self.anchor.w <= 1.0 && self.anchor.h <= 1.0
+    }
+
     pub fn new(anchor: RectF, target: ContextMenuTarget, from_lyrics: bool) -> Self {
         Self {
             anchor,
@@ -770,6 +775,14 @@ pub enum AsyncMsg {
     },
     BannerNotice(String),
     BannerError(String),
+    /// A song could not be started. `auto`: it was not the user who asked for it.
+    TrackStartFailed {
+        request: StartRequest,
+        error: String,
+        auto: bool,
+    },
+    /// Queue saved by the previous run.
+    SavedQueueLoaded(Box<queue_session::SavedQueue>),
     DrmDiagUpdated {
         report: DrmDiagReport,
         banner: Option<(String, bool)>,
@@ -835,6 +848,7 @@ pub enum AsyncMsg {
     QQQrSessionCreated(u64, Result<qq_api::QQQrSession, String>),
     QQQrPolled(String, Result<qq_api::QQQrPollResult, String>),
     LocalHomeLoaded(local_media::LocalHomeBundle),
+    LocalScanFailed(String),
     LocalCoversMatched(HashMap<String, String>),
     LocalViewportCoversFinished,
     LocalTrackCoverRematched {
@@ -869,8 +883,14 @@ pub enum AsyncMsg {
         tracks: Vec<AgentTrackInput>,
         from_drop: bool,
     },
-    LocalLyricsFilePicked(PathBuf),
-    LocalLyricsFileParsed(Result<ParsedLyrics, String>),
+    LocalLyricsFilePicked {
+        path: PathBuf,
+        song: LyricsImportSong,
+    },
+    LocalLyricsFileParsed {
+        song: LyricsImportSong,
+        res: Result<ParsedLyrics, String>,
+    },
     LyricsCustomFontImported(Result<(PathBuf, String), String>),
     LyricsLatinCustomFontImported(Result<(PathBuf, String), String>),
     LyricsLanguageCustomFontImported {
@@ -1004,7 +1024,6 @@ pub enum AsyncMsg {
     LocalAmUploadDone {
         ok_count: usize,
         fail_count: usize,
-        alac_count: usize,
         skipped_existing_count: usize,
         first_title: String,
         err_summary: Option<String>,
@@ -1080,11 +1099,27 @@ pub enum AsyncMsg {
     BiliFavoriteTracksLoaded {
         epoch: u64,
         folder_id: String,
-        res: Result<Vec<AgentTrackInput>, String>,
+        append: bool,
+        /// Tracks of this batch and the page to continue from.
+        res: Result<(Vec<AgentTrackInput>, Option<u32>), String>,
+    },
+    BiliFavDetailMoreLoaded {
+        folder_id: String,
+        /// Tracks shown when the batch was requested.
+        shown: usize,
+        res: Result<(Vec<AgentTrackInput>, Option<u32>), String>,
+    },
+    BiliFollowingPartsLoaded {
+        track_id: String,
+        parts: Vec<AgentTrackInput>,
     },
     BiliVideoFavStatusLoaded {
         bvid: String,
         favored: bool,
+    },
+    BiliVideoFavRemoveAsk {
+        bvid: String,
+        folders: Vec<(String, String)>,
     },
     BiliVideoPageInfoLoaded {
         epoch: u64,
@@ -1100,6 +1135,10 @@ pub enum AsyncMsg {
         bvid: String,
         liked: bool,
         err: Option<String>,
+    },
+    BiliVideoCoinStateLoaded {
+        bvid: String,
+        res: Result<bool, String>,
     },
     BiliVideoCoinResult {
         bvid: String,
@@ -1178,8 +1217,17 @@ pub enum BiliVideoPopover {
     PlayerSettings,
 }
 
+/// Question the video page asks before an action that cannot simply be clicked away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BiliVideoConfirm {
+    Coin,
+    /// Folders `(id, title)` the video would be removed from.
+    RemoveFavorites(Vec<(String, String)>),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum ActiveDrag {
+    FieldTextSelect,
     LyricsSeek(RectF),
     LyricsVolume(RectF),
     MiniPlayerSeek(RectF),
@@ -1202,8 +1250,6 @@ pub enum ActiveDrag {
     VizCustomFps(RectF),
     LyricsCustomFps(RectF),
     LyricsFontScale(RectF),
-    PerfMemPressureThreshold(RectF),
-    PerfCpuAmpleCeiling(RectF),
     PluginSlider,
     ThemeColorChannel(ThemeColorTarget, RgbChannel, RectF),
     LiquidGlassTintAlpha(RectF),
@@ -1222,6 +1268,7 @@ pub enum ActiveDrag {
         initial_tab_idx: usize,
         dragged: bool,
     },
+    QueueRow(QueueRowDrag),
     SearchTextSelect,
 }
 
@@ -1344,7 +1391,7 @@ impl SleepTimerMode {
                 let s = rem % 60;
                 Some(format!("⏱ {:02}:{:02}", m, s))
             }
-            Self::EndOfTrack { .. } => Some("⏱ 播完停".to_string()),
+            Self::EndOfTrack { .. } => Some("播完后".to_string()),
         }
     }
 }
@@ -1440,6 +1487,8 @@ pub enum UiAction {
     ToggleQueuePopover,
     ToggleMorePopover,
     JumpQueueIndex(usize),
+    RemoveQueueIndex(usize),
+    ClearUpcomingQueue,
     RefreshCurrentView,
     RefreshPlaylistsManual,
     ClearSourcePlaylistCacheAndRefresh,
@@ -1553,6 +1602,10 @@ pub enum UiAction {
     SettingsJumpSection(settings_nav::SettingsSectionId),
     SettingsNavigateRoot,
     OpenSettingsSubpage(settings_nav::SettingsSectionId),
+    OpenSettingsDetail(settings_nav::SettingsDetailPage),
+    CloseSettingsDetail,
+    /// Shows the confirmation for a destructive action and runs it once it is accepted.
+    AskBefore(Box<UiAction>),
     // --- Phase 3 Theme & Lyrics Presets ---
     ApplyDefaultThemePack,
     ImportThemePackFile,
@@ -1561,12 +1614,9 @@ pub enum UiAction {
     ImportLyricsPresetFile,
     ExportLyricsPresetFile,
     ApplyDiscoveredLyricsPlugin(String),
-    OpenAboutSupportersPage,
-    CloseAboutSupportersPage,
     RefreshSupporters,
     // --- Phase 4 Lyrics View Engine ---
     SetLyricsViewEngine(crate::plugins::lyrics_canvas::LyricsViewEngine),
-    ToggleSettingsDisclosure(settings_nav::SettingsDisclosureSection),
     SetAppLanguage(AppLanguage),
     SetThemeMode(AppThemeMode),
     SetPlaybackBackend(PlaybackBackend),
@@ -1628,6 +1678,7 @@ pub enum UiAction {
         playlist_name: String,
     },
     LocalBatchRemoveSelected,
+    LocalPlaylist(LocalPlaylistAction),
     PlayLocalMusicShuffled,
     FocusLocalFilter,
     ClearLocalFilter,
@@ -1725,6 +1776,7 @@ pub enum UiAction {
     ClosePromptToggleRemember,
     ClosePromptChoose(CloseWindowAction),
     ClosePromptCancel,
+    ConfirmPromptAccept,
     StartNetEaseHeartbeatMode {
         song_id: Option<String>,
         playlist_id: Option<String>,
@@ -1766,7 +1818,6 @@ pub enum UiAction {
     /// Switches the active 4-slot theme color editor tab (`强调色 | 背景 | 表面 | 文字`).
     SetActiveThemeRole(ThemeColorRole),
     /// Resets all 4 custom theme slots for the active appearance back to built-in defaults.
-    ResetCustomTheme,
     /// Sets (`Some`) or resets to default (`None`) the accent, palette slot, or Liquid Glass tint color.
     SetThemeColor(ThemeColorTarget, Option<[u8; 3]>),
     ToggleThemeColorRgb(ThemeColorTarget),
@@ -1775,7 +1826,6 @@ pub enum UiAction {
     PickCustomBgFile,
     ClearCustomBgFile,
     TogglePageCache,
-    ClearPageCache,
     NudgeLyricsOffset(f64),
     ResetLyricsOffset,
     ToggleLyricsLeftEnlarged,
@@ -1808,27 +1858,10 @@ pub enum UiAction {
     ToggleLyricsEndHoldGlow,
     ToggleLyricsBlurDownsample,
     SetLyricsCoverClarity(LyricsCoverClarityMode),
-    // Collapsible Adaptive Performance Policy actions
-    TogglePerfPolicyExpanded,
+    // Adaptive performance policy
     SetPerfPolicyMode(PerfPolicyMode),
-    TogglePerfHighLoadGuard,
-    SetPerfDropWindowSec(f32),
-    SetPerfHwLoadThresholdPct(u8),
-    TogglePerfWatchGpu,
-    TogglePerfWatchCpu,
-    TogglePerfWatchVram,
-    TogglePerfWatchRam,
-    TogglePerfDegradeDisableGlass,
-    TogglePerfDegradeLyricsBlurDownsample,
-    TogglePerfDegradeLimitHomeMotionSlots,
-    TogglePerfMemPressureGuard,
-    SetPerfMemPressureThresholdPct(u8),
-    ScrubPerfMemPressureThreshold(RectF),
-    SetPerfCpuAmpleCeilingPct(u8),
-    ScrubPerfCpuAmpleCeiling(RectF),
-    TogglePerfMemEnableAggressiveTrim,
-    TogglePerfMemDisableHomeMotion,
-    TogglePerfMemDisableLyricsMotion,
+    /// Puts every policy parameter except the mode back to its default.
+    ResetPerfPolicyParams,
     ToggleMotionArtwork,
     ToggleLiveEqIconSpectrum,
     ToggleAggressiveMemoryRelease,
@@ -1995,9 +2028,12 @@ pub enum UiAction {
     ToggleBiliVideoFavorite,
     ToggleBiliVideoDesc,
     ToggleBiliVideoCollectionExpand,
+    ToggleBiliVideoPartsExpand,
     ToggleBiliVideoLike,
     ToggleBiliVideoDislike,
     CoinBiliVideo,
+    AcceptBiliVideoConfirm,
+    CancelBiliVideoConfirm,
     ShareBiliVideo,
     ToggleBiliFollowUp,
     ToggleBiliVideoCommentSort,
@@ -2013,7 +2049,12 @@ pub enum UiAction {
         open_stage: bool,
     },
     PlayBiliVideoQueue {
-        tracks: Vec<AgentTrackInput>,
+        tracks: std::sync::Arc<Vec<AgentTrackInput>>,
+        index: usize,
+    },
+    /// Row of the open video page's part list (`parts`) or collection list.
+    PlayBiliVideoEpisode {
+        parts: bool,
         index: usize,
     },
     ToggleBiliUiMode,
@@ -2026,6 +2067,8 @@ pub enum UiAction {
     LoadMoreBiliDynamic,
     RefreshBiliDynamic,
     SelectBiliFavoriteFolder(String),
+    LoadMoreBiliFavorites,
+    LoadMoreBiliFavDetail,
     RefreshBiliFavorites,
     LtCreateRoom,
     LtJoinFromClipboard,
@@ -2066,7 +2109,6 @@ pub enum UiAction {
     DismissWhatsNewModal,
     OpenUrl(String),
     // Hidden-by-default spatial audio flavor disclosure
-    ToggleAdvancedSpatialDisclosure,
     ToggleBinauralEnabled,
     ToggleBinauralBypass,
     SetBinauralPreset(String),
@@ -2075,6 +2117,27 @@ pub enum UiAction {
     ScrubBinauralWidth(RectF),
     ScrubBinauralRoom(RectF),
     DismissBanner,
+}
+
+/// What a confirmed `ConfirmPrompt` goes on to do.
+#[derive(Clone, Debug)]
+pub enum ConfirmAction {
+    RecycleDownload(String),
+    AddLocalFolders(Vec<PathBuf>),
+    Run(Box<UiAction>),
+}
+
+/// A yes/no question shown in place of the close-window prompt, sharing its modal behaviour.
+#[derive(Clone, Debug)]
+pub struct ConfirmPrompt {
+    pub title: &'static str,
+    /// File or folder names, shown as they are and never translated.
+    pub subject: String,
+    pub note: &'static str,
+    pub confirm_label: &'static str,
+    /// Destructive questions highlight Cancel, which is then what Enter does.
+    pub destructive: bool,
+    pub action: ConfirmAction,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2263,11 +2326,21 @@ impl LocalMusicSortMode {
     }
 }
 
+/// The song that was playing when the user chose to import lyrics.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LyricsImportSong {
+    pub title: String,
+    pub artist: String,
+    pub key: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LocalBatchState {
     pub active: bool,
     pub selected_ids: HashSet<String>,
     pub playlist_menu_open: bool,
+    /// First playlist shown in the menu.
+    pub playlist_menu_first: usize,
     pub playlist_btn_rect: RectF,
     pub playlist_menu_rect: RectF,
 }
@@ -2388,7 +2461,7 @@ pub struct CadenceStats {
     pub home_dirty_rect_frames: u64,
 }
 
-type TrackSliceO1Sig = (u64, usize, usize, u64, u64);
+pub(in crate::app_ui) type TrackSliceO1Sig = (u64, usize, usize, u64, u64);
 type PendingSyncO1Sig = (usize, usize, u64);
 
 #[inline]
@@ -2469,6 +2542,21 @@ pub(in crate::app_ui) type LocalSortedVisibleKey = (
     Option<String>,
 );
 
+/// Library revision, contents, known file sizes and sort mode.
+pub(in crate::app_ui) type LocalSortedKey = (u64, TrackSliceO1Sig, usize, LocalMusicSortMode);
+
+/// Lowercase text the local search box looks in.
+pub(in crate::app_ui) fn local_search_text(t: &AgentTrackInput) -> String {
+    let mut hay =
+        String::with_capacity(t.name.len() + t.artist_name.len() + t.album_name.len() + 2);
+    hay.push_str(&t.name.to_lowercase());
+    hay.push('\0');
+    hay.push_str(&t.artist_name.to_lowercase());
+    hay.push('\0');
+    hay.push_str(&t.album_name.to_lowercase());
+    hay
+}
+
 pub(in crate::app_ui) struct LocalSearchCache {
     pub(in crate::app_ui) index_sig: Option<TrackSliceO1Sig>,
     pub(in crate::app_ui) haystack: Vec<String>,
@@ -2478,6 +2566,10 @@ pub(in crate::app_ui) struct LocalSearchCache {
     pub(in crate::app_ui) cards_arc: std::sync::Arc<[MediaCardItem]>,
     pub(in crate::app_ui) groups_key: Option<(LocalMusicTab, TrackSliceO1Sig, usize, String)>,
     pub(in crate::app_ui) groups_arc: std::sync::Arc<[LocalMusicGroup]>,
+    /// Whole library in the current order, so typing in the search box only filters.
+    pub(in crate::app_ui) sorted_key: Option<LocalSortedKey>,
+    pub(in crate::app_ui) sorted_arc: std::sync::Arc<[AgentTrackInput]>,
+    pub(in crate::app_ui) sorted_haystack: Vec<String>,
     pub(in crate::app_ui) sorted_visible_key: Option<LocalSortedVisibleKey>,
     pub(in crate::app_ui) sorted_visible_arc: std::sync::Arc<[AgentTrackInput]>,
 }
@@ -2493,6 +2585,9 @@ impl Default for LocalSearchCache {
             cards_arc: std::sync::Arc::from(Vec::<MediaCardItem>::new()),
             groups_key: None,
             groups_arc: std::sync::Arc::from(Vec::<LocalMusicGroup>::new()),
+            sorted_key: None,
+            sorted_arc: std::sync::Arc::from(Vec::<AgentTrackInput>::new()),
+            sorted_haystack: Vec::new(),
             sorted_visible_key: None,
             sorted_visible_arc: std::sync::Arc::from(Vec::<AgentTrackInput>::new()),
         }

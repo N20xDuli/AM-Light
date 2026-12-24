@@ -110,7 +110,7 @@ impl AppUi {
                 let btns_total = btn1_w + btn2_w + 26.0;
                 let txt_w = (w - btns_total - 20.0).max(120.0);
                 r.draw_text(
-                    "Spotify 游客浏览模式 · 登录以同步个人歌单、每日推荐与完整曲库播放",
+                    "登录后可同步歌单和推荐，并播放完整歌曲",
                     RectF::new(cta_r.x + 16.0, cta_r.y, txt_w, cta_h),
                     12.6,
                     500,
@@ -125,7 +125,7 @@ impl AppUi {
                     self.draw_ipad_pill_btn(
                         r,
                         b1_r,
-                        "打开 Spotify 登录窗口",
+                        "登录 Spotify",
                         Some(sp_acc),
                         false,
                         Some(UiAction::StartSpotifyLogin),
@@ -133,7 +133,7 @@ impl AppUi {
                     self.draw_ipad_pill_btn(
                         r,
                         b2_r,
-                        "粘贴令牌 / sp_dc",
+                        "粘贴 sp_dc 或令牌",
                         None,
                         false,
                         Some(UiAction::PasteSpotifyToken),
@@ -427,7 +427,7 @@ impl AppUi {
                         if let Some(ref badge) = it.badge {
                             if !badge.is_empty() {
                                 r.draw_text(
-                                    badge,
+                                    &crate::i18n::ui_label(badge),
                                     RectF::new(cx + 16.0, ty - 18.0, text_w, 16.0),
                                     11.0,
                                     600,
@@ -577,7 +577,7 @@ impl AppUi {
                                 "新发行"
                             });
                         r.draw_text(
-                            eyebrow,
+                            &crate::i18n::ui_label(eyebrow),
                             RectF::new(cx, cy, card_w, 15.0),
                             10.8,
                             700,
@@ -794,7 +794,7 @@ impl AppUi {
                         if let Some(ref badge) = it.badge {
                             if !badge.is_empty() {
                                 r.draw_text(
-                                    badge,
+                                    &crate::i18n::ui_label(badge),
                                     RectF::new(cx + 16.0, cy + card_h - 68.0, card_w - 32.0, 16.0),
                                     10.8,
                                     700,
@@ -1210,7 +1210,7 @@ impl AppUi {
                         );
                         if !badge_txt.is_empty() {
                             r.draw_text(
-                                badge_txt,
+                                &crate::i18n::ui_label(badge_txt),
                                 RectF::new(x0 + w - right_w, ry, right_w - 10.0, row_h),
                                 12.0,
                                 500,
@@ -1783,7 +1783,7 @@ impl AppUi {
         let caps = be.capabilities();
         let accent = be.accent_color();
         let heading = if be.is_apple_music() {
-            "最近添加与听歌记录"
+            "最近添加与播放"
         } else if be == PlaybackBackend::Bilibili {
             "历史记录"
         } else {
@@ -1810,7 +1810,7 @@ impl AppUi {
             self.draw_ipad_pill_btn(
                 r,
                 clr_r,
-                "清空本地记录",
+                "清空记录",
                 None,
                 true,
                 Some(UiAction::ClearLocalPlayHistory),
@@ -1956,7 +1956,7 @@ impl AppUi {
                 return self.draw_skeleton_card_grid(r, x0, y, w, 2);
             }
             r.draw_text(
-                "暂无最近收听的歌单或专辑",
+                "暂无记录",
                 RectF::new(x0, y + 16.0, w, 26.0),
                 14.2,
                 400,
@@ -1988,9 +1988,9 @@ impl AppUi {
             }
             let empty_msg = match active_tab {
                 PlayHistoryTab::TopWeek | PlayHistoryTab::TopAllTime => {
-                    "暂无听歌排行数据（登录后自动同步，或开始播放歌曲累计记录）"
+                    "暂无听歌排行"
                 }
-                _ => "暂无听歌记录，开始播放任意曲目后将自动记录在此",
+                _ => "暂无听歌记录",
             };
             r.draw_text(
                 empty_msg,
@@ -2183,7 +2183,7 @@ impl AppUi {
 
             if !badge_s.is_empty() {
                 r.draw_text(
-                    &badge_s,
+                    &crate::i18n::ui_label(&badge_s),
                     RectF::new(x0 + w - right_w, ry, right_w - 10.0, row_h),
                     12.0,
                     500,
@@ -2291,7 +2291,7 @@ impl AppUi {
                 let btns_total = btn1_w + btn2_w + 26.0;
                 let txt_w = (w - btns_total - 20.0).max(120.0);
                 r.draw_text(
-                    "Spotify 游客浏览模式 · 登录以同步个人歌单、每日推荐与完整曲库播放",
+                    "登录后可同步歌单和推荐，并播放完整歌曲",
                     RectF::new(cta_r.x + 16.0, cta_r.y, txt_w, cta_h),
                     12.6,
                     500,
@@ -2306,7 +2306,7 @@ impl AppUi {
                     self.draw_ipad_pill_btn(
                         r,
                         b1_r,
-                        "打开 Spotify 登录窗口",
+                        "登录 Spotify",
                         Some(sp_acc),
                         false,
                         Some(UiAction::StartSpotifyLogin),
@@ -2314,7 +2314,7 @@ impl AppUi {
                     self.draw_ipad_pill_btn(
                         r,
                         b2_r,
-                        "粘贴令牌 / sp_dc",
+                        "粘贴 sp_dc 或令牌",
                         None,
                         false,
                         Some(UiAction::PasteSpotifyToken),
@@ -2497,7 +2497,7 @@ impl AppUi {
                         );
                         if !it.badge.is_empty() {
                             r.draw_text(
-                                &it.badge,
+                                &crate::i18n::ui_label(&it.badge),
                                 RectF::new(cx + 16.0, ty - 18.0, text_w, 16.0),
                                 11.0,
                                 600,
@@ -2634,7 +2634,7 @@ impl AppUi {
                             "新发行"
                         };
                         r.draw_text(
-                            eyebrow,
+                            &crate::i18n::ui_label(eyebrow),
                             RectF::new(cx, cy, card_w, 15.0),
                             10.8,
                             700,
@@ -2836,7 +2836,7 @@ impl AppUi {
                         );
                         if !it.badge.is_empty() {
                             r.draw_text(
-                                &it.badge,
+                                &crate::i18n::ui_label(&it.badge),
                                 RectF::new(cx + 16.0, cy + card_h - 68.0, card_w - 32.0, 16.0),
                                 10.8,
                                 700,

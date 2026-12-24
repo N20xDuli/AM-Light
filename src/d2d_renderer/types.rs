@@ -504,7 +504,7 @@ pub(in crate::d2d_renderer) fn validate_custom_font_extension(path: &Path) -> Re
         .unwrap_or_default();
     match ext.as_str() {
         "ttf" | "otf" | "ttc" => Ok(ext),
-        _ => Err("仅支持导入 .ttf、.otf 或 .ttc 字体文件".to_string()),
+        _ => Err("仅支持 .ttf、.otf 和 .ttc 字体".to_string()),
     }
 }
 
@@ -512,11 +512,11 @@ pub(in crate::d2d_renderer) fn validate_custom_font_file_basics(path: &Path) -> 
     let ext = validate_custom_font_extension(path)?;
     let meta = std::fs::metadata(path).map_err(|e| format!("无法读取字体文件: {e}"))?;
     if !meta.is_file() {
-        return Err("所选路径不是有效的字体文件".to_string());
+        return Err("不是有效的字体文件".to_string());
     }
     let size = meta.len();
     if size < 16 {
-        return Err("字体文件为空或内容不完整".to_string());
+        return Err("字体文件已损坏".to_string());
     }
     if size > MAX_CUSTOM_FONT_BYTES {
         return Err(format!(
@@ -532,7 +532,7 @@ pub(in crate::d2d_renderer) fn validate_custom_font_file_basics(path: &Path) -> 
             .map_err(|e| format!("读取字体文件头失败: {e}"))?;
     }
     if !validate_custom_font_magic(&header) {
-        return Err("文件头校验失败，不是有效的 TTF/OTF/TTC 字体".to_string());
+        return Err("不是有效的字体文件".to_string());
     }
     Ok((ext, size))
 }
@@ -734,12 +734,15 @@ pub(crate) fn probe_custom_font_file(
                 .map_err(|e| format!("创建字体集构建器失败: {e}"))?;
             probe_builder
                 .AddFontFile(&font_file)
-                .map_err(|e| format!("字体文件格式无效或已损坏: {e}"))?;
+                .map_err(|e| {
+                    crate::logger::warn("font", &format!("AddFontFile failed: {e}"));
+                    "字体文件已损坏".to_string()
+                })?;
             let probe_set = probe_builder
                 .CreateFontSet()
                 .map_err(|e| format!("解析字体集失败: {e}"))?;
             if probe_set.GetFontCount() == 0 {
-                return Err("字体文件中未检测到可用的字形面".to_string());
+                return Err("字体文件中没有可用的字体".to_string());
             }
             let probe_col1 = factory3
                 .CreateFontCollectionFromFontSet(&probe_set)
@@ -748,12 +751,12 @@ pub(crate) fn probe_custom_font_file(
                 .cast()
                 .map_err(|e| format!("转换字体集合接口失败: {e}"))?;
             let (family, has_cjk) = extract_dwrite_family_and_cjk(&probe_col)
-                .ok_or_else(|| "无法从字体文件中解析字体家族名称".to_string())?;
+                .ok_or_else(|| "无法识别字体名称".to_string())?;
             return Ok(CustomFontProbe { family, has_cjk });
         }
         let bytes = std::fs::read(path).map_err(|e| format!("读取字体文件失败: {e}"))?;
         let family = parse_opentype_family_name(&bytes)
-            .ok_or_else(|| "无法解析字体家族名称（文件可能损坏）".to_string())?;
+            .ok_or_else(|| "无法识别字体名称".to_string())?;
         Ok(CustomFontProbe {
             family,
             has_cjk: false,
@@ -821,7 +824,7 @@ pub(crate) fn register_gdi_private_font(path: &Path) -> Result<HSTRING, String> 
     let path_h = HSTRING::from(path.as_os_str());
     let added = unsafe { AddFontResourceExW(&path_h, FR_PRIVATE, None) };
     if added == 0 {
-        return Err("系统无法私密加载该字体文件".to_string());
+        return Err("无法加载字体".to_string());
     }
     Ok(path_h)
 }
@@ -855,12 +858,15 @@ pub(in crate::d2d_renderer) fn load_custom_font_into_dwrite(
                 .map_err(|e| format!("创建字体集构建器失败: {e}"))?;
             probe_builder
                 .AddFontFile(&font_file)
-                .map_err(|e| format!("字体文件格式无效或已损坏: {e}"))?;
+                .map_err(|e| {
+                    crate::logger::warn("font", &format!("AddFontFile failed: {e}"));
+                    "字体文件已损坏".to_string()
+                })?;
             let probe_set = probe_builder
                 .CreateFontSet()
                 .map_err(|e| format!("解析字体集失败: {e}"))?;
             if probe_set.GetFontCount() == 0 {
-                return Err("字体文件中未检测到可用的字形面".to_string());
+                return Err("字体文件中没有可用的字体".to_string());
             }
             let probe_col1 = factory3
                 .CreateFontCollectionFromFontSet(&probe_set)
@@ -869,7 +875,7 @@ pub(in crate::d2d_renderer) fn load_custom_font_into_dwrite(
                 .cast()
                 .map_err(|e| format!("转换字体集合接口失败: {e}"))?;
             let (family_name, has_cjk) = extract_dwrite_family_and_cjk(&probe_col)
-                .ok_or_else(|| "无法从字体文件中解析字体家族名称".to_string())?;
+                .ok_or_else(|| "无法识别字体名称".to_string())?;
 
             // 2. Merge custom font + Windows System Font Set so CJK/Latin/Emoji fallback stay intact!
             let merged_builder = factory5
@@ -909,11 +915,11 @@ pub(in crate::d2d_renderer) fn load_custom_font_into_dwrite(
         // extract family name from OpenType `name` table and register process-private via GDI.
         let bytes = std::fs::read(path).map_err(|e| format!("读取字体文件失败: {e}"))?;
         let family_name = parse_opentype_family_name(&bytes)
-            .ok_or_else(|| "无法解析字体家族名称（文件可能损坏）".to_string())?;
+            .ok_or_else(|| "无法识别字体名称".to_string())?;
         if allow_gdi_fallback_register {
             let added = AddFontResourceExW(&path_h, FR_PRIVATE, None);
             if added == 0 {
-                return Err("系统无法私密加载该字体文件".to_string());
+                return Err("无法加载字体".to_string());
             }
             return Ok((None, family_name, false, true));
         }
@@ -1060,11 +1066,8 @@ pub fn pick_custom_font_file(owner_hwnd: usize) -> Option<PathBuf> {
             let _com_guard = ComInitGuard(com_hr.is_ok());
 
             let mut file_buf = [0u16; 1024];
-            let filter: Vec<u16> =
-                "字体文件 (*.ttf;*.otf;*.ttc)\0*.ttf;*.otf;*.ttc\0所有文件 (*.*)\0*.*\0\0"
-                    .encode_utf16()
-                    .collect();
-            let title: Vec<u16> = "导入歌词自定义字体\0".encode_utf16().collect();
+            let filter: Vec<u16> = crate::i18n::dialog_text_utf16("字体文件 (*.ttf;*.otf;*.ttc)\0*.ttf;*.otf;*.ttc\0所有文件 (*.*)\0*.*\0\0");
+            let title: Vec<u16> = crate::i18n::dialog_text_utf16("导入歌词自定义字体\0");
 
             let mut ofn = OPENFILENAMEW {
                 lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,

@@ -736,6 +736,21 @@ impl AppUi {
         ) {
             self.closing_artist_picker_modal = None;
         }
+        if self.local_playlist_dialog.is_some() {
+            self.closing_local_playlist_dialog = None;
+        }
+        if !Self::step_overlay_spring(
+            &mut self.local_playlist_dialog_spring,
+            self.local_playlist_dialog.is_some(),
+            300.0,
+            26.0,
+            380.0,
+            39.0,
+            dt,
+            rm,
+        ) {
+            self.closing_local_playlist_dialog = None;
+        }
         let _ = Self::step_overlay_spring(
             &mut self.close_prompt_open_spring,
             self.close_prompt_open,
@@ -1052,6 +1067,7 @@ impl AppUi {
             let sb_drag = matches!(self.active_drag, Some(ActiveDrag::PageScrollbar { .. }));
             let sb_hov = !self.show_lyrics_overlay
                 && !self.minimal_mode
+                && !self.has_blocking_secondary_overlay()
                 && self.page_scrollbar.last_hit_rect.w > 0.0
                 && self
                     .page_scrollbar
@@ -1660,6 +1676,7 @@ impl AppUi {
             {
                 self.draw_artist_picker_modal(r, win_rect);
             }
+            self.draw_local_playlist_dialog(r, win_rect);
             if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
@@ -1754,6 +1771,7 @@ impl AppUi {
             {
                 self.draw_banner_toast(r, win_rect, &msg, is_err);
             }
+            self.draw_local_playlist_dialog(r, win_rect);
             if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
@@ -1865,6 +1883,7 @@ impl AppUi {
             {
                 self.draw_artist_picker_modal(r, win_rect);
             }
+            self.draw_local_playlist_dialog(r, win_rect);
             if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
@@ -1968,6 +1987,7 @@ impl AppUi {
         }
         self.live.progress = None;
         self.hit_regions.clear();
+        self.bar_volume_visible = false;
         self.live_ctx_anchor_this_frame = None;
         self.has_settling_motion_fade = false;
         let bg_real_mouse = (self.mouse_pos, self.mouse_down);
@@ -2080,6 +2100,9 @@ impl AppUi {
         // Resolve album backdrop palette early so full-window backdrop spans `0..win_w` seamlessly!
         self.update_album_bg_expand_palette(r);
 
+        if !on_visualizer_page || self.show_lyrics_overlay {
+            self.viz_state.close_menu();
+        }
         let immersive_viz_active = on_visualizer_page
             && !self.show_lyrics_overlay
             && (!self.viz_state.style.is_instrument() || viz_fullscreen);
@@ -2090,6 +2113,7 @@ impl AppUi {
                 .as_secs_f32()
                 .min(self.last_user_interaction_at.elapsed().as_secs_f32());
             let force_hud = self.mouse_down
+                || self.viz_state.is_menu_open()
                 || self.context_menu.is_some()
                 || self.show_queue_popover
                 || self.show_more_popover
@@ -2584,7 +2608,7 @@ impl AppUi {
         if self.show_settings_overlay || self.settings_overlay_open_t > 0.008 {
             let settings_blocked = self.settings_overlay_has_child_modal()
                 || self.transfer_modal.is_some()
-                || self.close_prompt_open
+                || self.center_prompt_open()
                 || self.comments_modal.open
                 || self.artist_picker_modal.is_some()
                 || self.whats_new_modal.is_some();
@@ -2744,6 +2768,7 @@ impl AppUi {
         if self.comments_modal.open {
             self.draw_comments_modal(r, win_rect);
         }
+        self.draw_local_playlist_dialog(r, win_rect);
         if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
             self.draw_close_prompt_modal(r, win_rect);
         }
@@ -3335,7 +3360,7 @@ impl AppUi {
                                     status_message: if is_mounted {
                                         None
                                     } else {
-                                        Some("正在启动 WebView2 歌词舞台…")
+                                        Some("正在加载歌词…")
                                     },
                                 };
                                 let _ = on_render_webview_stage(r, &ctx);

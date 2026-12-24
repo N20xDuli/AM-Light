@@ -172,7 +172,7 @@ fn reset_license_cooldown() {
 }
 
 fn format_license_rate_limit_error(wait_secs: u64) -> String {
-    format!("Spotify 播放授权请求过于频繁 (429)，请等待 {wait_secs} 秒后重试")
+    format!("请求过于频繁，请在 {wait_secs} 秒后重试")
 }
 
 const RUNTIME_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -690,9 +690,10 @@ async fn resolve_track_media(
     let (status, bytes, retry_after) =
         spotify_api::spclient_get_raw(&media_path, "application/json", true, explicit_cred).await?;
     if status == 429 {
+        crate::logger::warn("spotify", &format!("Media lookup rate limited: status=429 retry_after={retry_after:?}"));
         return Err(match retry_after {
-            Some(ra) => format!("Spotify 媒体接口限流 (429)，请等待 {ra} 秒后重试"),
-            None => "Spotify 媒体接口限流 (429)，请稍后重试".to_string(),
+            Some(ra) => format!("请求过于频繁，请在 {ra} 秒后重试"),
+            None => "请求过于频繁，请稍后重试".to_string(),
         });
     }
     if status != 200 {
@@ -2283,7 +2284,6 @@ struct MicroHostState {
     child: Mutex<Option<Child>>,
     child_pid: Option<u32>,
     job: Mutex<Option<MicroHostJob>>,
-    launch_mode: SpotifyLaunchMode,
     server_stop: Option<watch::Sender<bool>>,
     cmd_queue: Mutex<VecDeque<Value>>,
     cmd_notify: Arc<Notify>,
@@ -2778,33 +2778,22 @@ fn build_status_from_runtime(g: &SpotifyRuntime) -> SpotifyWebStatus {
     let token_captured = logged_in || g.captured_bearer_token.is_some();
     let window_visible = g.login_win.as_ref().is_some_and(|w| w.window_visible);
 
-    let device_name = g.micro_host.as_ref().map(|host| {
-        let kbps = if g.active_bitrate_kbps > 0 {
+    let device_name = g.micro_host.as_ref().map(|_| {
+        if g.active_bitrate_kbps > 0 {
             format!("{}k AAC", g.active_bitrate_kbps)
         } else {
             get_quality().short_label().to_string()
-        };
-        let mode_tag = match host.launch_mode {
-            SpotifyLaunchMode::ZeroRenderMicroAudio => "零渲染",
-            SpotifyLaunchMode::FallbackHiddenWindow => "后台窗口",
-            SpotifyLaunchMode::InteractiveLogin => "交互窗口",
-        };
-        format!("Widevine 本地音频引擎 ({mode_tag}) · {kbps}")
+        }
     });
 
     let status_text = if let Some(ref e) = g.last_error {
         format!("播放异常：{e}")
     } else if login_open {
-        "请在弹出的登录窗口中完成 Spotify 登录（完成后将自动安全保存并关闭窗口）".to_string()
-    } else if micro_running && logged_in {
-        format!(
-            "Spotify 本地音频引擎运行中 · {}",
-            device_name.as_deref().unwrap_or("Widevine AAC")
-        )
+        "请在打开的窗口中登录 Spotify".to_string()
     } else if logged_in {
-        "已登录 Spotify（自动静默续签，播放时按需启动轻量音频引擎）".to_string()
+        "已登录 Spotify".to_string()
     } else {
-        "游客浏览模式已就绪（点击「登录 Spotify」或粘贴 sp_dc Cookie 解锁完整播放与资料库）"
+        "未登录，可浏览但不能完整播放"
             .to_string()
     };
 
@@ -3766,11 +3755,11 @@ fn handle_license_rejection(gmedia: &Arc<ActiveGenMedia>, status: u16, retry_aft
         ),
     );
     let err_msg = match status {
-        401 => "Spotify Widevine 授权认证失败 (401)，请重新登录".to_string(),
-        403 => "当前 Spotify 账号或地区无权播放此曲目 (403)".to_string(),
+        401 => "登录已过期，请重新登录 Spotify".to_string(),
+        403 => "当前账号或地区无法播放此歌曲".to_string(),
         429 => match retry_after {
-            Some(ra) => format!("Spotify 播放授权请求过于频繁 (429)，请等待 {ra} 秒后重试"),
-            None => "Spotify 播放授权请求过于频繁 (429)，请稍后再试".to_string(),
+            Some(ra) => format!("请求过于频繁，请在 {ra} 秒后重试"),
+            None => "请求过于频繁，请稍后重试".to_string(),
         },
         _ => format!("Spotify Widevine 授权失败 (HTTP {status})"),
     };
@@ -4164,7 +4153,7 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
 
     let browser = find_chromium_browser().ok_or_else(|| {
         crate::logger::error("spotify", "No Chromium/Edge executable found on system");
-        "未在本机找到 Microsoft Edge 或 Chrome，无法启动 Spotify Widevine 音频引擎".to_string()
+        "需要 Microsoft Edge 或 Chrome".to_string()
     })?;
     let profile = spotify_audio_profile_dir();
 
@@ -4239,7 +4228,6 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
             child: Mutex::new(Some(child)),
             child_pid: Some(pid),
             job: Mutex::new(if job_assigned { job } else { None }),
-            launch_mode: attempt_mode,
             server_stop: Some(stop_tx),
             cmd_queue: Mutex::new(VecDeque::new()),
             cmd_notify: Arc::new(Notify::new()),
@@ -4413,12 +4401,13 @@ async fn ensure_micro_host_started() -> Result<Arc<MicroHostState>, String> {
 
         if ready && eme == 2 {
             let detail = last_eme_err.as_deref().unwrap_or("Widevine EME unavailable");
-            return Err(format!("浏览器不支持 Widevine DRM 或组件未就绪 ({detail})"));
+            crate::logger::warn("spotify", &format!("Widevine unavailable: {detail}"));
+            return Err("浏览器不支持受保护内容，无法播放 Spotify".to_string());
         }
         if profile_in_use {
             return Err("Spotify 音频引擎配置目录被占用，请稍后重试".to_string());
         }
-        return Err("Spotify Widevine 音频引擎启动超时或浏览器不支持 Widevine DRM".to_string());
+        return Err("播放超时，请重试".to_string());
     }
 
     Err("无法启动 Spotify Widevine 音频引擎".to_string())
@@ -4676,7 +4665,7 @@ async fn load_and_play_single_track(
             .as_ref()
             .is_some_and(|cur| Arc::ptr_eq(cur, &host))
         {
-            CommitDecision::Cancelled("Spotify 音频引擎已重置，请重试")
+            CommitDecision::Cancelled("Spotify 已重启，请重试")
         } else {
             g.active_gen = g.active_gen.wrapping_add(1).max(1);
             let next_gen = g.active_gen;
@@ -5104,7 +5093,7 @@ pub async fn control(
                         .await;
                 }
                 if host_was_dead {
-                    Err("Spotify 音频引擎已停止且无可恢复曲目，请重新选择曲目播放".to_string())
+                    Err("Spotify 已停止，请重新选择歌曲".to_string())
                 } else {
                     Err("Spotify 尚未加载曲目".to_string())
                 }
@@ -5178,7 +5167,7 @@ pub async fn control(
             } else if let Some(tr) = resume_track {
                 load_and_play_single_track(tr, target_sec, was_playing, cred_opt.as_deref()).await
             } else if host_was_dead {
-                Err("Spotify 音频引擎已停止，请重新选择曲目播放".to_string())
+                Err("Spotify 已停止，请重新选择歌曲".to_string())
             } else {
                 Ok(get_playback_state())
             }
@@ -5338,7 +5327,7 @@ pub async fn ensure_started(visible: bool) -> Result<SpotifyWebStatus, String> {
     }
 
     let browser = find_chromium_browser()
-        .ok_or_else(|| "未在本机找到 Microsoft Edge 或 Chrome，无法打开 Spotify 登录窗口".to_string())?;
+        .ok_or_else(|| "需要 Microsoft Edge 或 Chrome".to_string())?;
     let port = allocate_local_port()?;
     let profile = spotify_login_profile_dir();
     let epoch = auth::current_cookie_epoch();
@@ -6775,7 +6764,6 @@ https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1
                 child: Mutex::new(None),
                 child_pid: None,
                 job: Mutex::new(None),
-                launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
                 server_stop: Some(stop_tx.clone()),
                 cmd_queue: Mutex::new(VecDeque::new()),
                 cmd_notify: Arc::new(Notify::new()),
@@ -6982,7 +6970,6 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
                 child: Mutex::new(None),
                 child_pid: None,
                 job: Mutex::new(None),
-                launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
                 server_stop: Some(stop_tx.clone()),
                 cmd_queue: Mutex::new(VecDeque::new()),
                 cmd_notify: Arc::new(Notify::new()),
@@ -7279,7 +7266,6 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
                 child: Mutex::new(None),
                 child_pid: None,
                 job: Mutex::new(None),
-                launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
                 server_stop: Some(stop_tx),
                 cmd_queue: Mutex::new(VecDeque::new()),
                 cmd_notify: Arc::new(Notify::new()),
@@ -7327,7 +7313,6 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
                 child: Mutex::new(None),
                 child_pid: None,
                 job: Mutex::new(None),
-                launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
                 server_stop: Some(stop_tx),
                 cmd_queue: Mutex::new(VecDeque::new()),
                 cmd_notify: Arc::new(Notify::new()),
@@ -7358,7 +7343,6 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
                 child: Mutex::new(None),
                 child_pid: None,
                 job: Mutex::new(None),
-                launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
                 server_stop: Some(stop_tx2),
                 cmd_queue: Mutex::new(VecDeque::new()),
                 cmd_notify: Arc::new(Notify::new()),
@@ -7461,7 +7445,6 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
                 child: Mutex::new(None),
                 child_pid: None,
                 job: Mutex::new(None),
-                launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
                 server_stop: Some(stop_tx),
                 cmd_queue: Mutex::new(VecDeque::new()),
                 cmd_notify: Arc::new(Notify::new()),
@@ -7545,7 +7528,6 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
                 child: Mutex::new(None),
                 child_pid: None,
                 job: Mutex::new(None),
-                launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
                 server_stop: Some(stop_tx),
                 cmd_queue: Mutex::new(VecDeque::new()),
                 cmd_notify: Arc::new(Notify::new()),
@@ -7733,7 +7715,6 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
             child: Mutex::new(None),
             child_pid: None,
             job: Mutex::new(None),
-            launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
             server_stop: Some(stop_tx),
             cmd_queue: Mutex::new(VecDeque::new()),
             cmd_notify: Arc::new(Notify::new()),
@@ -7806,7 +7787,6 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
             child: Mutex::new(None),
             child_pid: None,
             job: Mutex::new(None),
-            launch_mode: SpotifyLaunchMode::ZeroRenderMicroAudio,
             server_stop: Some(stop_tx),
             cmd_queue: Mutex::new(VecDeque::new()),
             cmd_notify: Arc::new(Notify::new()),
@@ -8084,8 +8064,8 @@ mod license_cooldown_tests {
             .block_on(load_and_play_single_track(track, 0.0, true, None))
             .expect_err("load_and_play_single_track must fail fast during active cooldown");
         assert!(
-            err.contains("429"),
-            "expected 429 cooldown message, got: {err}"
+            err.contains("请求过于频繁") && err.contains("秒后重试"),
+            "expected the cooldown message, got: {err}"
         );
 
         reset_license_cooldown();

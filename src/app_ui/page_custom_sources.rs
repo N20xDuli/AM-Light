@@ -4,6 +4,7 @@
 //! and the Settings -> Sources sub-page can mount the exact same Apple-HIG inset-grouped management UI
 //! with minimal edits to shared files.
 
+use super::settings_widgets::{RowKind, SETTINGS_NOTE_ROW_H};
 use super::*;
 use crate::custom_sources::downloader::{self, DownloadTaskSnapshot, DownloadTaskStatus};
 use crate::custom_sources::{CustomSourceFormat, CustomSourceQuality, CustomSourceRegistry};
@@ -32,9 +33,7 @@ pub(in crate::app_ui) fn pick_custom_source_js_file_dialog() -> Option<PathBuf> 
         };
 
         let mut file_buf = [0u16; 1024];
-        let filter: Vec<u16> = "JavaScript 音源 (*.js)\0*.js\0All Files (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect();
+        let filter: Vec<u16> = crate::i18n::dialog_text_utf16("JavaScript 音源 (*.js)\0*.js\0All Files (*.*)\0*.*\0\0");
 
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -233,7 +232,7 @@ impl AppUi {
 
         // Page Header
         r.draw_text(
-            "自定义音源与下载",
+            "自定义音源",
             RectF::new(cx, y, (cw - 190.0).max(160.0), 38.0),
             28.0,
             700,
@@ -281,23 +280,26 @@ impl AppUi {
         );
 
         y += 38.0;
-        r.draw_text(
-            "兼容社区洛雪音源 (LX) 与 MusicFree 插件 · 隔离 QuickJS 沙箱运行 · 原生 WASAPI 播放与本地高速下载",
-            RectF::new(cx, y, cw, 20.0),
-            12.4,
-            400,
-            Theme::text_secondary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        y += 24.0;
+        y += 12.0;
 
-        self.draw_custom_sources_section(r, cx, y, cw, view_h)
+        y = self.draw_custom_sources_section(r, cx, y, cw, view_h);
+        self.draw_downloads_section(r, cx, y, cw, view_h)
     }
 
-    /// Reusable Apple-HIG inset-grouped Custom Audio Sources & Downloads section.
-    /// Mounted both on `PlaybackBackend::CustomSource` Home AND inside Settings -> Sources!
+    /// The link field keeps its place after its page is left, so ask before using that place.
+    pub(in crate::app_ui) fn custom_source_url_box_shown(&self) -> bool {
+        match self.route {
+            PageRoute::Settings => {
+                self.settings_nav.active_detail == Some(settings_nav::SettingsDetailPage::CustomSources)
+            }
+            PageRoute::Home | PageRoute::Browse => {
+                self.settings.playback_backend == PlaybackBackend::CustomSource
+            }
+            _ => false,
+        }
+    }
+
+    /// Import and list of custom sources, on their home page and in the settings.
     pub(in crate::app_ui) fn draw_custom_sources_section(
         &mut self,
         r: &mut D2DRenderer,
@@ -309,7 +311,6 @@ impl AppUi {
         let is_light = Theme::is_light();
         let accent = PlaybackBackend::CustomSource.accent_color();
         self.custom_source_ui.url_box_rect = RectF::default();
-        self.sync_custom_download_tasks();
 
         // --------------------------------------------------------------------
         // 1. Import Card: Online URL + Local .js Picker + Quality Selector
@@ -318,16 +319,17 @@ impl AppUi {
             let has_status = self.custom_source_ui.importing
                 || self.custom_source_ui.status_msg.is_some();
             let card_h = if has_status { 134.0f32 } else { 108.0f32 };
-            let foot_h = 24.0f32;
+            let footer = "支持洛雪音源 (LX) 和 MusicFree。脚本无法访问本地文件和系统命令。";
+            let foot_h = Self::settings_footer_height(r, footer, cw);
             let sec_h = 25.0 + card_h + 6.0 + foot_h + 10.0;
             if y + sec_h >= -80.0 && y <= view_h + 80.0 {
-                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "导入自定义音源 (.js)");
+                let cy = Self::draw_ipad_section_header(r, cx, y, cw, "导入音源");
                 let card = RectF::new(cx, cy, cw, card_h);
                 Self::draw_ipad_card_box(r, card, false);
 
                 // Row 1: URL input box + Online Import + Local Import .js
-                let local_btn_w = 104.0f32;
-                let online_btn_w = 84.0f32;
+                let local_btn_w = Self::settings_button_width(r, "导入文件");
+                let online_btn_w = Self::settings_button_width(r, "导入链接");
                 let gap = 8.0f32;
                 let input_w = (cw - 36.0 - local_btn_w - online_btn_w - gap * 2.0).max(150.0);
                 let input_r = RectF::new(cx + 18.0, cy + 12.0, input_w, 34.0);
@@ -351,34 +353,36 @@ impl AppUi {
                     if self.custom_source_ui.url_focused { 1.4 } else { 1.0 },
                 );
 
-                let display_url = if self.custom_source_ui.url_input.is_empty() {
-                    if self.custom_source_ui.url_focused {
-                        "|".to_string()
-                    } else {
-                        "粘贴在线 .js 音源链接 (https://...)，回车或点击在线导入".to_string()
-                    }
-                } else if self.custom_source_ui.url_focused {
-                    format!("{}|", self.custom_source_ui.url_input)
+                if self.custom_source_ui.url_focused {
+                    self.draw_focused_text_field(
+                        r,
+                        TextFieldId::CustomSourceUrl,
+                        input_r.inset(11.0, 0.0),
+                        FieldTextStyle {
+                            size: 12.4,
+                            weight: 400,
+                            color: Theme::text_primary(),
+                            accent,
+                            mono: false,
+                        },
+                    );
                 } else {
-                    self.custom_source_ui.url_input.clone()
-                };
-                let url_col = if self.custom_source_ui.url_input.is_empty()
-                    && !self.custom_source_ui.url_focused
-                {
-                    Theme::text_muted()
-                } else {
-                    Theme::text_primary()
-                };
-                r.draw_text(
-                    &display_url,
-                    input_r.inset(11.0, 0.0),
-                    12.4,
-                    400,
-                    url_col,
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
+                    let empty = self.custom_source_ui.url_input.is_empty();
+                    r.draw_text(
+                        if empty {
+                            "粘贴 .js 链接"
+                        } else {
+                            &self.custom_source_ui.url_input
+                        },
+                        input_r.inset(11.0, 0.0),
+                        12.4,
+                        400,
+                        if empty { Theme::text_muted() } else { Theme::text_primary() },
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                }
                 self.hit_regions.push(HitRegion {
                     rect: input_r,
                     action: UiAction::FocusCustomSourceUrlInput,
@@ -386,9 +390,9 @@ impl AppUi {
 
                 let online_r = RectF::new(input_r.right() + gap, cy + 13.0, online_btn_w, 32.0);
                 let import_lbl = if self.custom_source_ui.importing {
-                    "导入中..."
+                    "正在导入…"
                 } else {
-                    "在线导入"
+                    "导入链接"
                 };
                 let can_online = !self.custom_source_ui.importing;
                 self.draw_ipad_pill_btn(
@@ -404,7 +408,7 @@ impl AppUi {
                 self.draw_ipad_pill_btn(
                     r,
                     local_r,
-                    "本地导入 .js",
+                    "导入文件",
                     None,
                     false,
                     can_online.then_some(UiAction::CustomSourceImportLocalFile),
@@ -414,7 +418,7 @@ impl AppUi {
 
                 // Row 2: Preferred Quality selector
                 r.draw_text(
-                    "偏好音质",
+                    &i18n::ui_label("音质"),
                     RectF::new(cx + 18.0, cy + 62.0, 96.0, 44.0),
                     13.8,
                     500,
@@ -439,7 +443,7 @@ impl AppUi {
                 if has_status {
                     Self::draw_ipad_divider(r, cx, cw, cy + 106.0);
                     let (msg_text, msg_col) = if self.custom_source_ui.importing {
-                        ("正在安全沙箱中校验音源脚本...", accent)
+                        ("正在导入…", accent)
                     } else if let Some((ref txt, is_err)) = self.custom_source_ui.status_msg {
                         (
                             txt.as_str(),
@@ -473,7 +477,7 @@ impl AppUi {
                     cx,
                     cy + card_h,
                     cw,
-                    "支持洛雪音源 (LX) 与 MusicFree 插件格式。脚本运行在 32 MiB 内存 / 12 秒超时隔离沙箱中，禁用本地文件与系统命令访问。",
+                    footer,
                     foot_h,
                 );
             }
@@ -496,7 +500,7 @@ impl AppUi {
             } else {
                 (sources.len() as f32) * row_h
             };
-            let hdr_title = format!("已导入音源 ({})", sources.len());
+            let hdr_title = format!("音源（{}）", sources.len());
             let sec_h = 25.0 + card_h + 12.0;
             if y + sec_h >= -80.0 && y <= view_h + 80.0 {
                 let cy = Self::draw_ipad_section_header(r, cx, y, cw, &hdr_title);
@@ -505,7 +509,7 @@ impl AppUi {
 
                 if sources.is_empty() {
                     r.draw_text(
-                        "尚未导入自定义音源 · 粘贴在线 .js 链接或点击上方「本地导入 .js」即可开始",
+                        "暂无音源",
                         RectF::new(cx + 20.0, cy, cw - 40.0, card_h),
                         13.0,
                         400,
@@ -543,7 +547,7 @@ impl AppUi {
                         r.fill_rounded_rect(badge_r, 6.0, b_bg);
                         r.stroke_rounded_rect(badge_r, 6.0, b_fg.with_alpha(0.32), 0.75);
                         r.draw_text(
-                            badge_lbl,
+                            &i18n::ui_label(badge_lbl),
                             badge_r,
                             10.4,
                             700,
@@ -555,10 +559,20 @@ impl AppUi {
 
                         // Right action buttons
                         let has_url = src.source_url.is_some();
-                        let del_w = 50.0f32;
-                        let upd_w = if has_url { 52.0f32 } else { 0.0f32 };
-                        let en_w = 52.0f32;
-                        let act_w = 66.0f32;
+                        let del_w = Self::settings_button_width(r, "删除");
+                        let upd_w = if has_url {
+                            Self::settings_button_width(r, "更新")
+                        } else {
+                            0.0
+                        };
+                        let en_w = Self::settings_button_width(
+                            r,
+                            if src.enabled { "已启用" } else { "已停用" },
+                        );
+                        let act_w = Self::settings_button_width(
+                            r,
+                            if is_active { "使用中" } else { "使用" },
+                        );
                         let btn_gap = 6.0f32;
                         let mut rx = cx + cw - 16.0 - del_w;
                         let btn_y = ry + (row_h - 28.0) * 0.5;
@@ -569,7 +583,9 @@ impl AppUi {
                             "删除",
                             None,
                             true,
-                            Some(UiAction::CustomSourceDelete(src.id.clone())),
+                            Some(UiAction::AskBefore(Box::new(
+                                UiAction::CustomSourceDelete(src.id.clone()),
+                            ))),
                         );
 
                         if has_url {
@@ -594,7 +610,7 @@ impl AppUi {
                         self.draw_ipad_pill_btn(
                             r,
                             RectF::new(rx, btn_y, en_w, 28.0),
-                            if src.enabled { "已启" } else { "已停" },
+                            if src.enabled { "已启用" } else { "已停用" },
                             if src.enabled {
                                 Some(Theme::signal_green())
                             } else {
@@ -611,7 +627,7 @@ impl AppUi {
                         self.draw_ipad_pill_btn(
                             r,
                             RectF::new(rx, btn_y, act_w, 28.0),
-                            if is_active { "当前" } else { "设为当前" },
+                            if is_active { "使用中" } else { "使用" },
                             if is_active { Some(accent) } else { None },
                             false,
                             (!is_active)
@@ -646,21 +662,21 @@ impl AppUi {
 
                         // Line 2: Origin + platforms + supported qualities
                         let origin = if src.source_url.is_some() {
-                            "在线导入"
+                            "链接"
                         } else {
-                            "本地脚本"
+                            "文件"
                         };
                         let plats = if src.meta.supported_platforms.is_empty() {
                             String::new()
                         } else {
-                            format!(" · 平台: {}", src.meta.supported_platforms.join("/"))
+                            format!(" · 平台：{}", src.meta.supported_platforms.join("/"))
                         };
                         let quals = if src.meta.supported_qualities.is_empty() {
                             String::new()
                         } else {
-                            format!(" · 音质: {}", src.meta.supported_qualities.join(" / "))
+                            format!(" · 音质：{}", src.meta.supported_qualities.join(" / "))
                         };
-                        let sub_line = format!("{origin}{plats}{quals}");
+                        let sub_line = format!("{}{plats}{quals}", i18n::ui_label(origin));
                         r.draw_text(
                             &sub_line,
                             RectF::new(cx + 38.0, ry + 36.0, (rx - 12.0 - (cx + 38.0)).max(120.0), 20.0),
@@ -677,25 +693,33 @@ impl AppUi {
             y += sec_h;
         }
 
-        // --------------------------------------------------------------------
-        // 3. Track Download Directory & Live Download Queue Card
-        // --------------------------------------------------------------------
+        y
+    }
+
+    /// Download folder and running downloads, on the custom source home page and in the settings.
+    pub(in crate::app_ui) fn draw_downloads_section(
+        &mut self,
+        r: &mut D2DRenderer,
+        cx: f32,
+        mut y: f32,
+        cw: f32,
+        view_h: f32,
+    ) -> f32 {
+        let is_light = Theme::is_light();
+        let accent = PlaybackBackend::CustomSource.accent_color();
+        self.sync_custom_download_tasks();
         {
             let tasks = self.custom_source_ui.download_tasks.clone();
             let active_cnt = tasks.iter().filter(|t| t.status.is_active()).count();
             let done_cnt = tasks.len().saturating_sub(active_cnt);
-            let dir_row_h = 50.0f32;
+            let dir_row_h = SETTINGS_NOTE_ROW_H;
             let task_row_h = 60.0f32;
-            let body_h = if tasks.is_empty() {
-                60.0f32
-            } else {
-                (tasks.len() as f32) * task_row_h
-            };
+            let body_h = (tasks.len() as f32) * task_row_h;
             let card_h = dir_row_h + body_h;
             let hdr_title = if active_cnt > 0 {
-                format!("歌曲下载管理 · 正在下载 {active_cnt} 首")
+                format!("下载 · {active_cnt}")
             } else {
-                format!("歌曲下载管理 ({})", tasks.len())
+                "下载".to_string()
             };
             let sec_h = 27.0 + card_h + 24.0;
 
@@ -707,209 +731,169 @@ impl AppUi {
                 // Directory header row
                 let dir_path = downloader::resolve_download_dir(&self.settings.download_dir);
                 let dir_str = dir_path.to_string_lossy().to_string();
-                let open_w = 78.0f32;
-                let pick_w = 78.0f32;
-                let clr_w = if done_cnt > 0 { 82.0f32 } else { 0.0f32 };
-                let mut rx = cx + cw - 16.0 - open_w;
-                self.draw_ipad_pill_btn(
-                    r,
-                    RectF::new(rx, cy + 11.0, open_w, 28.0),
-                    "打开目录",
-                    None,
-                    false,
-                    Some(UiAction::OpenTrackDownloadDir),
-                );
-                rx -= 6.0 + pick_w;
-                self.draw_ipad_pill_btn(
-                    r,
-                    RectF::new(rx, cy + 11.0, pick_w, 28.0),
-                    "更改目录",
-                    None,
-                    false,
-                    Some(UiAction::PickDownloadDir),
-                );
+                let row = RectF::new(cx, cy, cw, dir_row_h);
+                let pick = ("更改位置", Some(UiAction::PickDownloadDir));
+                let open = ("打开文件夹", Some(UiAction::OpenTrackDownloadDir));
                 if done_cnt > 0 {
-                    rx -= 6.0 + clr_w;
-                    self.draw_ipad_pill_btn(
+                    let clear = ("清空已完成", Some(UiAction::ClearFinishedDownloads));
+                    self.draw_settings_button_row(
                         r,
-                        RectF::new(rx, cy + 11.0, clr_w, 28.0),
-                        "清空已完成",
-                        None,
-                        false,
-                        Some(UiAction::ClearFinishedDownloads),
+                        row,
+                        RowKind::First,
+                        "下载目录",
+                        &dir_str,
+                        [clear, pick, open],
+                    );
+                } else {
+                    self.draw_settings_button_row(
+                        r,
+                        row,
+                        RowKind::First,
+                        "下载目录",
+                        &dir_str,
+                        [pick, open],
                     );
                 }
 
-                let dir_lbl_w = (rx - 14.0 - (cx + 18.0)).max(120.0);
-                r.draw_text(
-                    "下载目录",
-                    RectF::new(cx + 18.0, cy + 6.0, dir_lbl_w, 18.0),
-                    12.6,
-                    600,
-                    Theme::text_primary(),
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                r.draw_text(
-                    &dir_str,
-                    RectF::new(cx + 18.0, cy + 25.0, dir_lbl_w, 18.0),
-                    11.2,
-                    400,
-                    Theme::text_secondary(),
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
+                for (idx, task) in tasks.iter().enumerate() {
+                    let ty = cy + dir_row_h + (idx as f32) * task_row_h;
+                    Self::draw_ipad_divider(r, cx, cw, ty);
+                    if ty + task_row_h < -40.0 || ty > view_h + 40.0 {
+                        continue;
+                    }
 
-                Self::draw_ipad_divider(r, cx, cw, cy + dir_row_h);
+                    // Action pill on right
+                    let act_w = Self::settings_button_width(
+                        r,
+                        match &task.status {
+                            DownloadTaskStatus::Queued
+                            | DownloadTaskStatus::Downloading { .. } => "取消",
+                            DownloadTaskStatus::Completed { .. } => "在文件资源管理器中显示",
+                            _ => "重试",
+                        },
+                    );
+                    let act_r = RectF::new(cx + cw - 16.0 - act_w, ty + 16.0, act_w, 28.0);
+                    match &task.status {
+                        DownloadTaskStatus::Queued | DownloadTaskStatus::Downloading { .. } => {
+                            self.draw_ipad_pill_btn(
+                                r,
+                                act_r,
+                                "取消",
+                                None,
+                                true,
+                                Some(UiAction::CancelDownloadTask(task.task_id)),
+                            );
+                        }
+                        DownloadTaskStatus::Completed { path } => {
+                            self.draw_ipad_pill_btn(
+                                r,
+                                act_r,
+                                "在文件资源管理器中显示",
+                                Some(Theme::signal_green()),
+                                false,
+                                Some(UiAction::RevealDownloadedFile(path.clone())),
+                            );
+                        }
+                        DownloadTaskStatus::Failed { .. } | DownloadTaskStatus::Cancelled => {
+                            self.draw_ipad_pill_btn(
+                                r,
+                                act_r,
+                                "重试",
+                                Some(accent),
+                                false,
+                                Some(UiAction::RetryDownloadTask(task.task_id)),
+                            );
+                        }
+                    }
 
-                if tasks.is_empty() {
+                    let info_w = (act_r.x - 14.0 - (cx + 18.0)).max(140.0);
+                    let title_str = if task.track.artist_name.trim().is_empty() {
+                        task.track.name.clone()
+                    } else {
+                        format!("{} — {}", task.track.name, task.track.artist_name)
+                    };
                     r.draw_text(
-                        "暂无下载任务 · 在歌曲行或右键菜单点击「下载歌曲」即可保存到本地（最多 2 首并发）",
-                        RectF::new(cx + 20.0, cy + dir_row_h, cw - 40.0, body_h),
-                        12.6,
-                        400,
-                        Theme::text_secondary(),
-                        TextAlign::Center,
+                        &title_str,
+                        RectF::new(cx + 18.0, ty + 8.0, info_w, 20.0),
+                        13.2,
+                        600,
+                        Theme::text_primary(),
+                        TextAlign::Left,
                         true,
                         false,
                     );
-                } else {
-                    for (idx, task) in tasks.iter().enumerate() {
-                        let ty = cy + dir_row_h + (idx as f32) * task_row_h;
-                        if idx > 0 {
-                            Self::draw_ipad_divider(r, cx, cw, ty);
-                        }
-                        if ty + task_row_h < -40.0 || ty > view_h + 40.0 {
-                            continue;
-                        }
 
-                        // Action pill on right
-                        let act_w = 72.0f32;
-                        let act_r = RectF::new(cx + cw - 16.0 - act_w, ty + 16.0, act_w, 28.0);
-                        match &task.status {
-                            DownloadTaskStatus::Queued | DownloadTaskStatus::Downloading { .. } => {
-                                self.draw_ipad_pill_btn(
-                                    r,
-                                    act_r,
-                                    "取消",
-                                    None,
-                                    true,
-                                    Some(UiAction::CancelDownloadTask(task.task_id)),
-                                );
-                            }
-                            DownloadTaskStatus::Completed { path } => {
-                                self.draw_ipad_pill_btn(
-                                    r,
-                                    act_r,
-                                    "定位文件",
-                                    Some(Theme::signal_green()),
-                                    false,
-                                    Some(UiAction::RevealDownloadedFile(path.clone())),
-                                );
-                            }
-                            DownloadTaskStatus::Failed { .. } | DownloadTaskStatus::Cancelled => {
-                                self.draw_ipad_pill_btn(
-                                    r,
-                                    act_r,
-                                    "重试",
-                                    Some(accent),
-                                    false,
-                                    Some(UiAction::RetryDownloadTask(task.task_id)),
-                                );
-                            }
+                    let (status_lbl, status_col) = match &task.status {
+                        DownloadTaskStatus::Queued => {
+                            ("等待下载".to_string(), Theme::text_secondary())
                         }
-
-                        let info_w = (act_r.x - 14.0 - (cx + 18.0)).max(140.0);
-                        let title_str = if task.track.artist_name.trim().is_empty() {
-                            task.track.name.clone()
-                        } else {
-                            format!("{} — {}", task.track.name, task.track.artist_name)
-                        };
-                        r.draw_text(
-                            &title_str,
-                            RectF::new(cx + 18.0, ty + 8.0, info_w, 20.0),
-                            13.2,
-                            600,
-                            Theme::text_primary(),
-                            TextAlign::Left,
-                            true,
-                            false,
-                        );
-
-                        let (status_lbl, status_col) = match &task.status {
-                            DownloadTaskStatus::Queued => {
-                                ("排队等待下载...".to_string(), Theme::text_secondary())
-                            }
-                            DownloadTaskStatus::Downloading {
-                                received_bytes,
-                                total_bytes: Some(total),
-                            } if *total > 0 => {
-                                let pct = ((*received_bytes as f64 / *total as f64) * 100.0)
-                                    .clamp(0.0, 100.0);
-                                (
-                                    format!(
-                                        "下载中 · {} / {} ({:.0}%) · {}",
-                                        format_bytes_human(*received_bytes),
-                                        format_bytes_human(*total),
-                                        pct,
-                                        task.quality
-                                    ),
-                                    accent,
-                                )
-                            }
-                            DownloadTaskStatus::Downloading { received_bytes, .. } => (
+                        DownloadTaskStatus::Downloading {
+                            received_bytes,
+                            total_bytes: Some(total),
+                        } if *total > 0 => {
+                            let pct = ((*received_bytes as f64 / *total as f64) * 100.0)
+                                .clamp(0.0, 100.0);
+                            (
                                 format!(
-                                    "下载中 · 已接收 {} · {}",
+                                    "{} / {}（{:.0}%）· {}",
                                     format_bytes_human(*received_bytes),
+                                    format_bytes_human(*total),
+                                    pct,
                                     task.quality
                                 ),
                                 accent,
-                            ),
-                            DownloadTaskStatus::Completed { .. } => (
-                                format!("已完成 · {}", task.file_name),
-                                Theme::signal_green(),
-                            ),
-                            DownloadTaskStatus::Failed { error } => (
-                                format!("失败 · {error}"),
-                                if is_light {
-                                    Color::rgb(205, 32, 44)
-                                } else {
-                                    Color::rgb(255, 105, 97)
-                                },
-                            ),
-                            DownloadTaskStatus::Cancelled => {
-                                ("已取消下载".to_string(), Theme::text_muted())
-                            }
-                        };
-
-                        r.draw_text(
-                            &status_lbl,
-                            RectF::new(cx + 18.0, ty + 29.0, info_w, 17.0),
-                            11.3,
-                            500,
-                            status_col,
-                            TextAlign::Left,
-                            true,
-                            false,
-                        );
-
-                        // Crisp linear progress bar for active & completed tasks
-                        let bar_r = RectF::new(cx + 18.0, ty + 47.0, info_w, 5.0);
-                        let frac = task.status.progress_fraction();
-                        r.fill_rounded_rect(bar_r, 2.5, Theme::ink(0.10));
-                        if frac > 0.005 {
-                            let fill_col = match &task.status {
-                                DownloadTaskStatus::Completed { .. } => Theme::signal_green(),
-                                _ => accent,
-                            };
-                            r.fill_rounded_rect(
-                                RectF::new(bar_r.x, bar_r.y, (bar_r.w * frac).max(6.0), bar_r.h),
-                                2.5,
-                                fill_col,
-                            );
+                            )
                         }
+                        DownloadTaskStatus::Downloading { received_bytes, .. } => (
+                            format!(
+                                "已下载 {} · {}",
+                                format_bytes_human(*received_bytes),
+                                task.quality
+                            ),
+                            accent,
+                        ),
+                        DownloadTaskStatus::Completed { .. } => (
+                            format!("已完成 · {}", task.file_name),
+                            Theme::signal_green(),
+                        ),
+                        DownloadTaskStatus::Failed { error } => (
+                            format!("失败 · {error}"),
+                            if is_light {
+                                Color::rgb(205, 32, 44)
+                            } else {
+                                Color::rgb(255, 105, 97)
+                            },
+                        ),
+                        DownloadTaskStatus::Cancelled => {
+                            ("已取消".to_string(), Theme::text_muted())
+                        }
+                    };
+
+                    r.draw_text(
+                        &status_lbl,
+                        RectF::new(cx + 18.0, ty + 29.0, info_w, 17.0),
+                        11.3,
+                        500,
+                        status_col,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+
+                    // Crisp linear progress bar for active & completed tasks
+                    let bar_r = RectF::new(cx + 18.0, ty + 47.0, info_w, 5.0);
+                    let frac = task.status.progress_fraction();
+                    r.fill_rounded_rect(bar_r, 2.5, Theme::ink(0.10));
+                    if frac > 0.005 {
+                        let fill_col = match &task.status {
+                            DownloadTaskStatus::Completed { .. } => Theme::signal_green(),
+                            _ => accent,
+                        };
+                        r.fill_rounded_rect(
+                            RectF::new(bar_r.x, bar_r.y, (bar_r.w * frac).max(6.0), bar_r.h),
+                            2.5,
+                            fill_col,
+                        );
                     }
                 }
             }
@@ -921,9 +905,116 @@ impl AppUi {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::app_ui) mod tests {
     use super::*;
     use crate::custom_sources::{CustomSourceMeta, CustomSourceRecord};
+
+    pub(in crate::app_ui) fn demo_registry() -> CustomSourceRegistry {
+        CustomSourceRegistry {
+        active_source_id: Some("src_lx_demo".to_string()),
+        sources: vec![
+            CustomSourceRecord {
+                id: "src_lx_demo".to_string(),
+                meta: CustomSourceMeta {
+                    name: "洛雪无损聚合源".to_string(),
+                    description: "多平台无损解析".to_string(),
+                    version: "2.4.1".to_string(),
+                    author: "CommunityLX".to_string(),
+                    homepage: "https://example.com/lx".to_string(),
+                    format: CustomSourceFormat::LxMusic,
+                    supported_platforms: vec![
+                        "wy".to_string(),
+                        "tx".to_string(),
+                        "kw".to_string(),
+                    ],
+                    supported_qualities: vec![
+                        "128k".to_string(),
+                        "320k".to_string(),
+                        "flac".to_string(),
+                        "flac24bit".to_string(),
+                    ],
+                    has_search: false,
+                    has_media_source: true,
+                    has_lyric: false,
+                },
+                enabled: true,
+                source_url: Some("https://cdn.example.com/lx-hi-res-source-v2.js".to_string()),
+                local_origin_name: None,
+                script_file: "src_lx_demo.js".to_string(),
+                imported_at_unix: 1_700_000_000,
+                updated_at_unix: 1_700_000_100,
+            },
+            CustomSourceRecord {
+                id: "src_mf_demo".to_string(),
+                meta: CustomSourceMeta {
+                    name: "MusicFree 全网搜索插件".to_string(),
+                    description: "支持搜索、播放与歌词".to_string(),
+                    version: "1.8.0".to_string(),
+                    author: "MFAuthor".to_string(),
+                    homepage: String::new(),
+                    format: CustomSourceFormat::MusicFree,
+                    supported_platforms: vec!["musicfree".to_string()],
+                    supported_qualities: vec![
+                        "128k".to_string(),
+                        "320k".to_string(),
+                        "flac".to_string(),
+                    ],
+                    has_search: true,
+                    has_media_source: true,
+                    has_lyric: true,
+                },
+                enabled: true,
+                source_url: None,
+                local_origin_name: Some("musicfree_plugin.js".to_string()),
+                script_file: "src_mf_demo.js".to_string(),
+                imported_at_unix: 1_700_000_200,
+                updated_at_unix: 1_700_000_200,
+            },
+        ],
+    }
+    }
+
+    pub(in crate::app_ui) fn demo_tasks() -> Vec<DownloadTaskSnapshot> {
+        vec![
+        DownloadTaskSnapshot {
+            task_id: 101,
+            track: AgentTrackInput {
+                id: "cs:src_lx_demo:wy:186016".to_string(),
+                name: "晴天".to_string(),
+                artist_name: "周杰伦".to_string(),
+                album_name: "叶惠美".to_string(),
+                duration_sec: 269.0,
+                ..Default::default()
+            },
+            quality: "flac".to_string(),
+            target_dir: r"C:\Users\Demo\Music\AM-Light Downloads".to_string(),
+            file_name: "周杰伦 - 晴天.flac".to_string(),
+            status: DownloadTaskStatus::Completed {
+                path: r"C:\Users\Demo\Music\AM-Light Downloads\周杰伦 - 晴天.flac".to_string(),
+            },
+            created_at_unix: 1_700_000_300,
+        },
+        DownloadTaskSnapshot {
+            task_id: 102,
+            track: AgentTrackInput {
+                id: "cs:src_mf_demo:musicfree:mf_202".to_string(),
+                name: "夜曲 (Hi-Res Master)".to_string(),
+                artist_name: "周杰伦".to_string(),
+                album_name: "十一月的萧邦".to_string(),
+                duration_sec: 226.0,
+                ..Default::default()
+            },
+            quality: "flac24bit".to_string(),
+            target_dir: r"C:\Users\Demo\Music\AM-Light Downloads".to_string(),
+            file_name: "周杰伦 - 夜曲 (Hi-Res Master).flac".to_string(),
+            status: DownloadTaskStatus::Downloading {
+                received_bytes: 28_400_000,
+                total_bytes: Some(42_600_000),
+            },
+            created_at_unix: 1_700_000_310,
+        },
+    ]
+    }
 
     #[test]
     fn custom_sources_panel_renders_dark_and_light_offscreen_d2d_proofs_with_zero_errors() {
@@ -939,108 +1030,8 @@ mod tests {
             "已导入 2 个音源，当前活跃：洛雪无损聚合源 (LX)".to_string(),
             false,
         ));
-        ui.custom_source_ui.registry = CustomSourceRegistry {
-            active_source_id: Some("src_lx_demo".to_string()),
-            sources: vec![
-                CustomSourceRecord {
-                    id: "src_lx_demo".to_string(),
-                    meta: CustomSourceMeta {
-                        name: "洛雪无损聚合源".to_string(),
-                        description: "多平台无损解析".to_string(),
-                        version: "2.4.1".to_string(),
-                        author: "CommunityLX".to_string(),
-                        homepage: "https://example.com/lx".to_string(),
-                        format: CustomSourceFormat::LxMusic,
-                        supported_platforms: vec![
-                            "wy".to_string(),
-                            "tx".to_string(),
-                            "kw".to_string(),
-                        ],
-                        supported_qualities: vec![
-                            "128k".to_string(),
-                            "320k".to_string(),
-                            "flac".to_string(),
-                            "flac24bit".to_string(),
-                        ],
-                        has_search: false,
-                        has_media_source: true,
-                        has_lyric: false,
-                    },
-                    enabled: true,
-                    source_url: Some("https://cdn.example.com/lx-hi-res-source-v2.js".to_string()),
-                    local_origin_name: None,
-                    script_file: "src_lx_demo.js".to_string(),
-                    imported_at_unix: 1_700_000_000,
-                    updated_at_unix: 1_700_000_100,
-                },
-                CustomSourceRecord {
-                    id: "src_mf_demo".to_string(),
-                    meta: CustomSourceMeta {
-                        name: "MusicFree 全网搜索插件".to_string(),
-                        description: "支持搜索、播放与歌词".to_string(),
-                        version: "1.8.0".to_string(),
-                        author: "MFAuthor".to_string(),
-                        homepage: String::new(),
-                        format: CustomSourceFormat::MusicFree,
-                        supported_platforms: vec!["musicfree".to_string()],
-                        supported_qualities: vec![
-                            "128k".to_string(),
-                            "320k".to_string(),
-                            "flac".to_string(),
-                        ],
-                        has_search: true,
-                        has_media_source: true,
-                        has_lyric: true,
-                    },
-                    enabled: true,
-                    source_url: None,
-                    local_origin_name: Some("musicfree_plugin.js".to_string()),
-                    script_file: "src_mf_demo.js".to_string(),
-                    imported_at_unix: 1_700_000_200,
-                    updated_at_unix: 1_700_000_200,
-                },
-            ],
-        };
-
-        downloader::set_tasks_for_preview(vec![
-            DownloadTaskSnapshot {
-                task_id: 101,
-                track: AgentTrackInput {
-                    id: "cs:src_lx_demo:wy:186016".to_string(),
-                    name: "晴天".to_string(),
-                    artist_name: "周杰伦".to_string(),
-                    album_name: "叶惠美".to_string(),
-                    duration_sec: 269.0,
-                    ..Default::default()
-                },
-                quality: "flac".to_string(),
-                target_dir: r"C:\Users\Demo\Music\AM-Light Downloads".to_string(),
-                file_name: "周杰伦 - 晴天.flac".to_string(),
-                status: DownloadTaskStatus::Completed {
-                    path: r"C:\Users\Demo\Music\AM-Light Downloads\周杰伦 - 晴天.flac".to_string(),
-                },
-                created_at_unix: 1_700_000_300,
-            },
-            DownloadTaskSnapshot {
-                task_id: 102,
-                track: AgentTrackInput {
-                    id: "cs:src_mf_demo:musicfree:mf_202".to_string(),
-                    name: "夜曲 (Hi-Res Master)".to_string(),
-                    artist_name: "周杰伦".to_string(),
-                    album_name: "十一月的萧邦".to_string(),
-                    duration_sec: 226.0,
-                    ..Default::default()
-                },
-                quality: "flac24bit".to_string(),
-                target_dir: r"C:\Users\Demo\Music\AM-Light Downloads".to_string(),
-                file_name: "周杰伦 - 夜曲 (Hi-Res Master).flac".to_string(),
-                status: DownloadTaskStatus::Downloading {
-                    received_bytes: 28_400_000,
-                    total_bytes: Some(42_600_000),
-                },
-                created_at_unix: 1_700_000_310,
-            },
-        ]);
+        ui.custom_source_ui.registry = demo_registry();
+        downloader::set_tasks_for_preview(demo_tasks());
         ui.sync_custom_download_tasks();
 
         let (hwnd, com_init) = unsafe {

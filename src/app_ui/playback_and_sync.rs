@@ -74,10 +74,7 @@ impl AppUi {
             }
             self.hybrid_queue_active = true;
             self.hybrid_queue_ver = self.hybrid_queue_ver.wrapping_add(1);
-            native_player::set_repeat_mode(RepeatMode::Off);
-            spotify_player::set_repeat_mode(RepeatMode::Off);
-            am_agent::set_desired_repeat_mode(RepeatMode::Off);
-            web_am_player::set_desired_repeat_mode(RepeatMode::Off);
+            self.set_all_engines_repeat(RepeatMode::Off);
             let play_idx = self.hybrid_queue_index;
             self.play_single_hybrid_track_at(play_idx, container_id);
         } else {
@@ -133,6 +130,10 @@ impl AppUi {
         if clean.is_empty() {
             return;
         }
+        #[cfg(test)]
+        {
+            self.test_artist_lookup = Some(clean.clone());
+        }
         let backend = if is_local_ctx {
             PlaybackBackend::Local
         } else {
@@ -148,7 +149,6 @@ impl AppUi {
         let sp_tok = self.settings.spotify_token.trim().to_string();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
-        self.set_banner(format!("正在打开艺人页：{clean}..."), false);
         self.rt.spawn(async move {
             let found: Option<(String, String, String)> = match backend {
                 PlaybackBackend::NetEase => {
@@ -194,7 +194,7 @@ impl AppUi {
                 });
             } else if get_active_playback_backend() == backend {
                 let _ = tx.send(AsyncMsg::BannerError(format!(
-                    "未在当前平台找到艺人「{clean}」"
+                    "未找到艺人“{clean}”"
                 )));
             }
             Self::post_ui_wake(hwnd);
@@ -209,7 +209,7 @@ impl AppUi {
         self.hybrid_queue_active = true;
         self.hybrid_queue_ver = self.hybrid_queue_ver.wrapping_add(1);
         let tr = self.hybrid_queue[idx].clone();
-        let target_be = track_playback_backend(&tr, self.settings.playback_backend);
+        let target_be = self.queued_track_backend(&tr, self.settings.playback_backend);
         self.play_tracks_async_for_backend_ex(vec![tr], 0, container_id, Some(target_be), true);
     }
 
@@ -256,6 +256,13 @@ impl AppUi {
         self.optimistic_pause_until = None;
         self.clear_netease_personal_fm();
         self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
+        let auto = self.auto_starting;
+        if !auto {
+            self.note_user_navigation();
+        }
+        self.pending_hybrid_start = None;
+        self.play_start_seq = self.play_start_seq.wrapping_add(1);
+        let request = StartRequest::Ui(self.play_start_seq);
         let clamped_idx = start_index.min(tracks.len() - 1);
         let first_id = tracks[clamped_idx].id.clone();
         let fallback_be = backend_override.unwrap_or(self.settings.playback_backend);
@@ -272,6 +279,7 @@ impl AppUi {
                     PlaybackBackend::Bilibili => "bilibili",
                     PlaybackBackend::QQMusic => "qqmusic",
                     PlaybackBackend::KuGou => "kugou",
+                    PlaybackBackend::CustomSource => "custom-source",
                     _ => "netease",
                 }
             }
@@ -283,7 +291,22 @@ impl AppUi {
                 self.report_listen_together_local_play(&tracks, clamped_idx);
             }
             // Immediately stop outgoing WASAPI audio & lock playhead at 0:00 while resolving the new track!
-            let transition_gen = native_player::begin_track_transition_gen();
+            // The new list becomes the live queue at once: should its first song fail, Play and
+            // Next still act on what the user chose. (A UI without a window must not mark the
+            // shared player active.)
+            let (transition_gen, live_index) = if self.wake_hwnd != 0 || native_player::is_active()
+            {
+                native_player::begin_track_transition_with_queue(&tag, &tracks, clamped_idx)
+            } else {
+                (native_player::begin_track_transition_gen(), None)
+            };
+            if auto {
+                native_player::mark_auto_start(transition_gen);
+            }
+            let queue_replace = match live_index {
+                Some(_) => None,
+                None => Some((tracks, clamped_idx)),
+            };
             self.begin_optimistic_playback_loading(Some(&target_track), container_id);
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
@@ -293,8 +316,8 @@ impl AppUi {
                     std::time::Duration::from_secs(25),
                     resolve_and_start_native_track(
                         &tag,
-                        Some((tracks, clamped_idx)),
-                        None,
+                        queue_replace,
+                        live_index,
                         &target_track,
                         Some(transition_gen),
                     ),
@@ -318,14 +341,15 @@ impl AppUi {
                                 .is_some_and(|q| q.contains("试听"))
                         {
                             let _ = tx.send(AsyncMsg::BannerNotice(format!(
-                                "「{track_title_notice}」为网易云 VIP 试听片段（登录后可完整播放与下载）"
+                                "《{track_title_notice}》为试听片段，登录黑胶 VIP 账号后可完整播放"
                             )));
                         }
                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                     }
                     Ok(Err(e)) => {
                         if !native_player::is_download_cancelled_err(&e) {
-                            let _ = tx.send(AsyncMsg::BannerError(e));
+                            fail_native_start(transition_gen).await;
+                            let _ = tx.send(AsyncMsg::TrackStartFailed { request, error: e, auto });
                         }
                     }
                     Err(_) => {
@@ -333,9 +357,12 @@ impl AppUi {
                             "playback",
                             &format!("Native track start timed out after 25s (backend={:?})", target_be),
                         );
-                        let _ = tx.send(AsyncMsg::BannerError(
-                            "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
-                        ));
+                        fail_native_start(transition_gen).await;
+                        let _ = tx.send(AsyncMsg::TrackStartFailed {
+                            request,
+                            error: "播放超时，请重试".to_string(),
+                            auto,
+                        });
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -367,14 +394,16 @@ impl AppUi {
                     }
                     Ok(Err(e)) => {
                         let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
-                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        let _ = tx.send(AsyncMsg::TrackStartFailed { request, error: e, auto });
                     }
                     Err(_) => {
                         crate::logger::error("playback", "Web AM track start timed out after 25s");
                         let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
-                        let _ = tx.send(AsyncMsg::BannerError(
-                            "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
-                        ));
+                        let _ = tx.send(AsyncMsg::TrackStartFailed {
+                            request,
+                            error: "播放超时，请重试".to_string(),
+                            auto,
+                        });
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -409,16 +438,18 @@ impl AppUi {
                         let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                             spotify_player::get_status(),
                         ));
-                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        let _ = tx.send(AsyncMsg::TrackStartFailed { request, error: e, auto });
                     }
                     Err(_) => {
                         crate::logger::error("playback", "Spotify track start timed out after 25s");
                         let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                             spotify_player::get_status(),
                         ));
-                        let _ = tx.send(AsyncMsg::BannerError(
-                            "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
-                        ));
+                        let _ = tx.send(AsyncMsg::TrackStartFailed {
+                            request,
+                            error: "播放超时，请重试".to_string(),
+                            auto,
+                        });
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -431,7 +462,7 @@ impl AppUi {
             if self.test_base_queue.is_some() {
                 self.test_base_queue = Some(tracks);
             }
-            self.set_banner("当前为「外置 SMTC 接管」模式，请切换播放后端或在外部播放器中选曲".to_string(), false);
+            self.set_banner("外置 SMTC 模式下请在原播放器中选择歌曲".to_string(), false);
             return;
         }
 
@@ -476,16 +507,18 @@ impl AppUi {
                     let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                 }
                 Ok(Ok(Err(e))) => {
-                    let _ = tx.send(AsyncMsg::BannerError(e));
+                    let _ = tx.send(AsyncMsg::TrackStartFailed { request, error: e, auto });
                 }
                 Ok(Err(e)) => {
                     let _ = tx.send(AsyncMsg::BannerError(e.to_string()));
                 }
                 Err(_) => {
                     crate::logger::error("playback", "AM Native track start timed out after 25s");
-                    let _ = tx.send(AsyncMsg::BannerError(
-                        "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
-                    ));
+                    let _ = tx.send(AsyncMsg::TrackStartFailed {
+                        request,
+                        error: "播放超时，请重试".to_string(),
+                        auto,
+                    });
                 }
             }
             Self::post_ui_wake(hwnd);
@@ -504,6 +537,8 @@ impl AppUi {
             return;
         }
         let clamped = base_idx.min(base.len() - 1);
+        self.note_user_navigation();
+        self.play_start_seq = self.play_start_seq.wrapping_add(1);
         self.optimistic_pause_until = None;
         self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
 
@@ -560,7 +595,7 @@ impl AppUi {
                     }
                     Err(_) => {
                         let _ = tx.send(AsyncMsg::BannerError(
-                            "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                            "播放超时，请重试".to_string(),
                         ));
                     }
                 }
@@ -591,7 +626,7 @@ impl AppUi {
                     }
                     Err(_) => {
                         let _ = tx.send(AsyncMsg::BannerError(
-                            "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                            "播放超时，请重试".to_string(),
                         ));
                     }
                 }
@@ -630,7 +665,7 @@ impl AppUi {
                     }
                     Err(_) => {
                         let _ = tx.send(AsyncMsg::BannerError(
-                            "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                            "播放超时，请重试".to_string(),
                         ));
                     }
                 }
@@ -662,6 +697,11 @@ impl AppUi {
             }
         }
 
+        match effective_act.to_ascii_lowercase().as_str() {
+            "pause" | "stop" => self.paused_by_user = true,
+            "play" => self.paused_by_user = false,
+            _ => {}
+        }
         let is_next = effective_act.eq_ignore_ascii_case("next");
         let is_prev = effective_act.eq_ignore_ascii_case("prev");
 
@@ -675,22 +715,14 @@ impl AppUi {
             self.clear_bili_video_seek_wait();
         }
 
-        if is_next {
-            if !self.play_next_queue.is_empty() {
-                if let Some(next_tr) = self.play_next_queue.pop_front() {
-                    self.play_next_queue_ver = self.play_next_queue_ver.wrapping_add(1);
-                    let keep_hybrid = self.hybrid_queue_active;
-                    let forced = track_playback_backend(&next_tr, backend);
-                    self.play_tracks_async_for_backend_ex(
-                        vec![next_tr],
-                        0,
-                        None,
-                        Some(forced),
-                        keep_hybrid,
-                    );
-                    return;
-                }
-            }
+        if is_next || is_prev {
+            self.note_user_navigation();
+        }
+        if is_next && self.play_queued_next() {
+            return;
+        }
+        if self.control_pending_hybrid_song(effective_act, seek_sec) {
+            return;
         }
 
         if is_next || is_prev {
@@ -698,7 +730,7 @@ impl AppUi {
                 && !self.has_active_playback()
                 && !self.hybrid_queue_active
             {
-                self.set_banner("当前没有正在播放的歌曲".to_string(), false);
+                self.set_banner("未在播放".to_string(), false);
                 return;
             }
             if self.hybrid_queue_active {
@@ -706,7 +738,7 @@ impl AppUi {
                     if self.advance_hybrid_queue(1) {
                         return;
                     }
-                    self.set_banner("已到达播放队列末尾".to_string(), false);
+                    self.set_banner("已是最后一首".to_string(), false);
                     return;
                 } else {
                     let should_restart_only =
@@ -715,7 +747,7 @@ impl AppUi {
                         if self.advance_hybrid_queue(-1) {
                             return;
                         }
-                        self.set_banner("已在队列第一首".to_string(), false);
+                        self.set_banner("已是第一首".to_string(), false);
                         return;
                     }
                 }
@@ -728,7 +760,7 @@ impl AppUi {
             && !self.has_active_playback()
         {
             if effective_act.eq_ignore_ascii_case("play") {
-                self.set_banner("请先选择一首歌曲开始播放".to_string(), false);
+                self.set_banner("请先选择歌曲".to_string(), false);
             }
             return;
         }
@@ -777,24 +809,27 @@ impl AppUi {
                     || (native_player::is_active()
                         && !self.smtc.title.is_empty()
                         && native_player::get_playback_state().title == self.smtc.title);
-                let q_len = native_player::get_queue_tracks().len();
+                let q_len = native_player::queue_len();
+                let q_idx = native_player::get_queue_index();
+                let at_edge = if is_next { q_idx + 1 >= q_len } else { q_idx == 0 };
+                let wraps = self.repeat_on || self.repeat_mode.is_active();
                 if enforce_native_queue && q_len == 0 {
                     self.playback_loading = false;
                     self.playback_loading_started = None;
                     self.playback_loading_track_id = None;
                     self.playback_loading_container_id = None;
-                    self.set_banner("当前没有正在播放的歌曲".to_string(), false);
+                    self.set_banner("未在播放".to_string(), false);
                     return;
                 }
-                if enforce_native_queue && !should_restart_only && q_len == 1 && !self.repeat_on {
+                if enforce_native_queue && !should_restart_only && at_edge && !wraps {
                     self.playback_loading = false;
                     self.playback_loading_started = None;
                     self.playback_loading_track_id = None;
                     self.playback_loading_container_id = None;
                     let msg = if is_next {
-                        "已到达播放队列末尾"
+                        "已是最后一首"
                     } else {
-                        "已在队列第一首"
+                        "已是第一首"
                     };
                     self.set_banner(msg.to_string(), false);
                     return;
@@ -805,9 +840,8 @@ impl AppUi {
                 self.smtc_anchor_calibrated = false;
                 self.last_smtc_timeline_univ = 0;
                 self.lyrics_view.animator.reset_word_clamps();
-                let will_switch_track =
-                    !should_restart_only && (!enforce_native_queue || q_len > 1 || self.repeat_on);
-                if will_switch_track {
+                if !should_restart_only {
+                    self.play_start_seq = self.play_start_seq.wrapping_add(1);
                     self.playback_loading = true;
                     self.playback_loading_started = Some(Instant::now());
                     self.playback_loading_track_id = None;
@@ -971,7 +1005,7 @@ impl AppUi {
                         ),
                     );
                     let _ = tx.send(AsyncMsg::BannerError(
-                        "播放控制超时，已自动恢复界面，请在设置查看日志".to_string(),
+                        "操作超时，请重试".to_string(),
                     ));
                 }
                 Ok(Ok(st)) if suppress_native_nav_snapshot => {
@@ -1056,7 +1090,7 @@ impl AppUi {
         let Some(utok) = non_empty_opt(&self.settings.user_token) else {
             let _ = self
                 .tx
-                .send(AsyncMsg::BannerError("请先在「设置」中配置 Media-User-Token".to_string()));
+                .send(AsyncMsg::BannerError("请先在设置中配置个人资料库授权".to_string()));
             Self::post_ui_wake(self.wake_hwnd);
             return;
         };
@@ -1076,6 +1110,74 @@ impl AppUi {
         });
     }
 
+    pub(in crate::app_ui) fn open_confirm_prompt(&mut self, prompt: ConfirmPrompt) {
+        self.confirm_prompt = Some(prompt);
+        self.close_prompt_open = true;
+        self.context_menu = None;
+    }
+
+    pub(in crate::app_ui) fn recycle_download_async(&self, path: String) {
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let hint = am_agent::get_cached_library_url();
+                downloads::delete_download_item(&path, hint.as_deref())?;
+                downloads::list_downloads(hint.as_deref())
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            let _ = tx.send(AsyncMsg::DownloadsLoaded(res));
+            Self::post_ui_wake(hwnd);
+        });
+    }
+
+    fn local_folder_name(dir: &Path) -> String {
+        dir.file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .map_or_else(|| dir.to_string_lossy().trim().to_string(), str::to_string)
+    }
+
+    pub(in crate::app_ui) fn add_local_folder_sources(&mut self, dirs: Vec<PathBuf>) {
+        let mut added_dirs = 0usize;
+        for dir in dirs {
+            let path_str = dir.to_string_lossy().trim().to_string();
+            if path_str.is_empty() {
+                continue;
+            }
+            let id = local_media::make_source_id(LocalSourceKind::LocalFolder, &path_str);
+            if self.settings.local_sources.iter().any(|s| s.id == id) {
+                continue;
+            }
+            self.settings.local_sources.push(LocalNasSource {
+                id,
+                name: Self::local_folder_name(&dir),
+                kind: LocalSourceKind::LocalFolder,
+                path_or_url: path_str,
+                username: String::new(),
+                password: String::new(),
+                enabled: true,
+                recursive: true,
+            });
+            added_dirs += 1;
+        }
+        if added_dirs == 0 {
+            self.set_banner("此文件夹已添加".to_string(), false);
+            return;
+        }
+        sync_backend_runtime_globals(&self.settings);
+        self.save_settings();
+        self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+        self.sync_local_library_watcher_and_lyrics_index();
+        self.scan_local_library(true);
+        self.set_banner(
+            "正在扫描…".to_string(),
+            false,
+        );
+    }
+
     /// Scoped drag-drop audio handler (`WM_DROPFILES`):
     /// - In `PlaybackBackend::AppleMusicNative` / `AppleMusicWeb`: stages local audio files for
     ///   AM Library upload (`am_staging` + pending sync ledger).
@@ -1089,44 +1191,8 @@ impl AppUi {
             paths.into_iter().partition(|p| p.is_dir());
 
         if self.route == PageRoute::LocalMusic {
-            let mut added_dirs = 0usize;
-            for dir in dirs {
-                let path_str = dir.to_string_lossy().trim().to_string();
-                if path_str.is_empty() {
-                    continue;
-                }
-                let id = local_media::make_source_id(LocalSourceKind::LocalFolder, &path_str);
-                if self.settings.local_sources.iter().any(|s| s.id == id) {
-                    continue;
-                }
-                let name = dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| path_str.clone());
-                self.settings.local_sources.push(LocalNasSource {
-                    id,
-                    name,
-                    kind: LocalSourceKind::LocalFolder,
-                    path_or_url: path_str,
-                    username: String::new(),
-                    password: String::new(),
-                    enabled: true,
-                    recursive: true,
-                });
-                added_dirs += 1;
-            }
-            if added_dirs > 0 {
-                sync_backend_runtime_globals(&self.settings);
-                self.save_settings();
-                self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
-                self.sync_local_library_watcher_and_lyrics_index();
-                self.scan_local_library(true);
-                self.set_banner(
-                    format!("已添加 {added_dirs} 个本地音乐文件夹，正在扫描曲库..."),
-                    false,
-                );
+            if !dirs.is_empty() {
+                self.add_local_folder_sources(dirs);
             }
             if !files.is_empty() {
                 let tx = self.tx.clone();
@@ -1147,7 +1213,18 @@ impl AppUi {
             return;
         }
 
-        // Non-LocalMusic routes: ignore directories safely and preserve existing audio-file drop behavior.
+        // Elsewhere a folder drop is less obviously meant for the local library, so ask first.
+        if !dirs.is_empty() {
+            let names: Vec<String> = dirs.iter().map(|d| Self::local_folder_name(d)).collect();
+            self.open_confirm_prompt(ConfirmPrompt {
+                title: "添加到本地音乐？",
+                subject: names.join("、"),
+                note: "添加后将扫描文件夹中的歌曲。",
+                confirm_label: "添加",
+                destructive: false,
+                action: ConfirmAction::AddLocalFolders(dirs),
+            });
+        }
         if files.is_empty() {
             return;
         }
@@ -1205,19 +1282,12 @@ impl AppUi {
         let ne_acc = netease_api::inspect_ne_track_access(&track);
         let title_lbl = track.name.clone();
         let initial_banner = if ne_acc.is_netease
-            && ne_acc.play == netease_api::NePlayAccess::Unavailable
-            && ne_acc.no_copyright
-        {
-            format!("「{title_lbl}」在网易云暂无版权，正在尝试其他音源下载转码并导入 Apple Music 资料库...")
-        } else if ne_acc.is_netease
             && (ne_acc.play == netease_api::NePlayAccess::Unavailable
                 || ne_acc.download == netease_api::NeDownloadAccess::Restricted)
         {
-            format!("「{title_lbl}」需要网易云会员，正在校验完整流或回退其他音源转码导入...")
-        } else if let Some((_, ref pname)) = target_playlist {
-            format!("正在下载「{title_lbl}」并转码导入 Apple Music 资料库与歌单「{pname}」...")
+            format!("无法从网易云音乐下载《{title_lbl}》，正在尝试其他音源…")
         } else {
-            format!("正在下载「{title_lbl}」并转码（FLAC→ALAC）导入 Apple Music 资料库...")
+            format!("正在下载《{title_lbl}》…")
         };
         self.set_banner(initial_banner, false);
 
@@ -1259,7 +1329,7 @@ impl AppUi {
                                 let _ = tx.send(AsyncMsg::AmPlaylistTracksMutated {
                                     playlist_id: pid.clone(),
                                     notice: format!(
-                                        "「{}」已在 Apple Music 歌单「{pname}」中",
+                                        "《{}》已在“{pname}”中",
                                         track.name
                                     ),
                                 });
@@ -1277,17 +1347,14 @@ impl AppUi {
                                 Ok(()) => {
                                     let _ = tx.send(AsyncMsg::AmPlaylistTracksMutated {
                                         playlist_id: pid.clone(),
-                                        notice: format!(
-                                            "「{}」已在 Apple Music 资料库中，已直接添加到歌单「{pname}」",
-                                            track.name
-                                        ),
+                                        notice: format!("已添加到“{pname}”"),
                                     });
                                     Self::post_ui_wake(hwnd);
                                     return;
                                 }
                                 Err(e) => {
                                     let _ = tx.send(AsyncMsg::BannerError(format!(
-                                        "添加到 Apple Music 歌单「{pname}」失败：{e}"
+                                        "无法添加到“{pname}”：{e}"
                                     )));
                                     Self::post_ui_wake(hwnd);
                                     return;
@@ -1296,7 +1363,7 @@ impl AppUi {
                         }
                     } else {
                         let _ = tx.send(AsyncMsg::BannerNotice(format!(
-                            "「{}」已在 Apple Music 云端资料库中，无需重复上传",
+                            "《{}》已在资料库中",
                             track.name
                         )));
                         Self::post_ui_wake(hwnd);
@@ -1310,13 +1377,6 @@ impl AppUi {
                 .await
             {
                 Ok(res) => {
-                    let fmt_note = if res.converted_ncm && res.converted_alac {
-                        "NCM解密→FLAC→ALAC (.m4a)".to_string()
-                    } else if res.converted_alac {
-                        "FLAC→ALAC (.m4a)".to_string()
-                    } else {
-                        res.output_format.clone()
-                    };
                     let mut target_pls = Vec::new();
                     if let Some((ref pid, ref pname)) = target_playlist {
                         target_pls.push((pid.clone(), pname.clone()));
@@ -1363,13 +1423,13 @@ impl AppUi {
 
                     if let Some((_, pname)) = target_playlist {
                         let _ = tx.send(AsyncMsg::BannerNotice(format!(
-                            "已从{}下载「{}」并转为 {} 加入混合歌单「{pname}」（点击歌单或「已下载」的同步按钮即可同步至 Apple Music）",
-                            res.source_platform, track.name, fmt_note
+                            "已下载《{}》并添加到“{pname}”，同步后可在 Apple Music 中播放",
+                            track.name
                         )));
                     } else {
                         let _ = tx.send(AsyncMsg::BannerNotice(format!(
-                            "已从{}下载「{}」并转为 {} 加入待同步资料库（前往「已下载」点击「同步资料库」即可同步至 Apple Music）",
-                            res.source_platform, track.name, fmt_note
+                            "已下载《{}》，同步后可在 Apple Music 中播放",
+                            track.name
                         )));
                     }
                     Self::post_ui_wake(hwnd);
@@ -1377,12 +1437,9 @@ impl AppUi {
                 Err(err) => {
                     let prefix = match err.kind {
                         am_import::AmImportFailureKind::VipTrialOnly => {
-                            format!("无法下载「{}」：{}（无法上传试听片段）", track.name, err.message)
+                            format!("《{}》仅可试听，无法下载：{}", track.name, err.message)
                         }
-                        am_import::AmImportFailureKind::NoCopyright => {
-                            format!("无法导入「{}」：{}", track.name, err.message)
-                        }
-                        _ => format!("转码/导入「{}」失败：{}", track.name, err.message),
+                        _ => format!("无法导入《{}》：{}", track.name, err.message),
                     };
                     let _ = tx.send(AsyncMsg::BannerError(prefix));
                     Self::post_ui_wake(hwnd);
@@ -1574,7 +1631,7 @@ impl AppUi {
                 playlist_export::write_playlist_json_atomic(&write_path, &doc)
             })
             .await
-            .map_err(|e| format!("导出任务异常: {e}"))
+            .map_err(|e| format!("导出失败：{e}"))
             .and_then(|r| r);
             match write_res {
                 Ok(()) => {
@@ -1583,11 +1640,11 @@ impl AppUi {
                         .and_then(|n| n.to_str())
                         .unwrap_or("playlist.json");
                     let _ = tx.send(AsyncMsg::BannerNotice(format!(
-                        "已导出歌单 JSON（{track_count} 首）：{fname}"
+                        "已导出 {track_count} 首歌曲：{fname}"
                     )));
                 }
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::BannerError(format!("导出歌单 JSON 失败: {e}")));
+                    let _ = tx.send(AsyncMsg::BannerError(format!("导出失败：{e}")));
                 }
             }
             Self::post_ui_wake(hwnd);
@@ -1597,11 +1654,11 @@ impl AppUi {
     pub(in crate::app_ui) fn export_current_detail_json_async(&mut self) {
         let tracks = self.detail_tracks_with_hybrid();
         let Some(ref det) = self.detail_data else {
-            self.set_banner("当前没有可导出的歌单内容".to_string(), false);
+            self.set_banner("没有可导出的歌曲".to_string(), false);
             return;
         };
         if tracks.is_empty() {
-            self.set_banner("该歌单暂无可导出的曲目".to_string(), false);
+            self.set_banner("没有可导出的歌曲".to_string(), false);
             return;
         }
         let creator = self.detail_creator.as_ref().map(|(name, _, _)| name.as_str());
@@ -1623,7 +1680,7 @@ impl AppUi {
         if is_virtual_pl {
             let tracks = am_import::merge_hybrid_tracks(&[], &self.am_pending_sync, Some(&card.id));
             if tracks.is_empty() {
-                self.set_banner("该虚拟歌单暂无可导出的曲目".to_string(), false);
+                self.set_banner("没有可导出的歌曲".to_string(), false);
                 return;
             }
             let det = ContainerDetailData {
@@ -1722,7 +1779,7 @@ impl AppUi {
         {
             return;
         }
-        self.set_banner("正在获取歌单曲目以导出 JSON...".to_string(), false);
+        self.set_banner("正在导出…".to_string(), false);
         let sf = self.settings.storefront.clone();
         let utok = non_empty_opt(&self.settings.user_token);
         let pending_snap = if effective_be.is_apple_music() {
@@ -1745,7 +1802,7 @@ impl AppUi {
                 Ok(pair) => pair,
                 Err(e) => {
                     FILE_DIALOG_OPEN.store(false, std::sync::atomic::Ordering::Release);
-                    let _ = tx.send(AsyncMsg::BannerError(format!("获取歌单曲目失败: {e}")));
+                    let _ = tx.send(AsyncMsg::BannerError(format!("导出失败：{e}")));
                     Self::post_ui_wake(hwnd);
                     return;
                 }
@@ -1757,7 +1814,7 @@ impl AppUi {
             };
             if tracks.is_empty() {
                 FILE_DIALOG_OPEN.store(false, std::sync::atomic::Ordering::Release);
-                let _ = tx.send(AsyncMsg::BannerError("该歌单暂无可导出的曲目".to_string()));
+                let _ = tx.send(AsyncMsg::BannerError("没有可导出的歌曲".to_string()));
                 Self::post_ui_wake(hwnd);
                 return;
             }
@@ -1784,7 +1841,7 @@ impl AppUi {
                 playlist_export::write_playlist_json_atomic(&write_path, &doc)
             })
             .await
-            .map_err(|e| format!("导出任务异常: {e}"))
+            .map_err(|e| format!("导出失败：{e}"))
             .and_then(|r| r);
             match write_res {
                 Ok(()) => {
@@ -1793,11 +1850,11 @@ impl AppUi {
                         .and_then(|n| n.to_str())
                         .unwrap_or("playlist.json");
                     let _ = tx.send(AsyncMsg::BannerNotice(format!(
-                        "已导出歌单 JSON（{track_count} 首）：{fname}"
+                        "已导出 {track_count} 首歌曲：{fname}"
                     )));
                 }
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::BannerError(format!("导出歌单 JSON 失败: {e}")));
+                    let _ = tx.send(AsyncMsg::BannerError(format!("导出失败：{e}")));
                 }
             }
             Self::post_ui_wake(hwnd);
@@ -1956,6 +2013,31 @@ impl AppUi {
         self.detail_tracks_sorted_arc_for(det).to_vec()
     }
 
+    /// The rows a `TrackListSource` index refers to. Must stay the exact list the page draws.
+    pub(in crate::app_ui) fn tracks_for_list_source(
+        &self,
+        source: TrackListSource,
+    ) -> Vec<AgentTrackInput> {
+        match source {
+            TrackListSource::HomeSongs => self.home_songs.clone(),
+            TrackListSource::SearchSongs => self.search_songs.clone(),
+            TrackListSource::SearchLocalSongs => self.search_local_songs.clone(),
+            TrackListSource::LibrarySongs => self.lib_songs_with_hybrid(),
+            TrackListSource::LocalMusicSongs => self.current_local_visible_tracks(),
+            TrackListSource::DetailTracks => self.detail_tracks_sorted(),
+        }
+    }
+
+    pub(in crate::app_ui) fn history_tab_tracks(&self, tab: PlayHistoryTab) -> Vec<AgentTrackInput> {
+        let entries = match tab {
+            PlayHistoryTab::RecentTracks => self.merged_recent_history_tracks(),
+            PlayHistoryTab::TopWeek => self.recent_history_bundle.top_week.clone(),
+            PlayHistoryTab::TopAllTime => self.recent_history_bundle.top_all_time.clone(),
+            PlayHistoryTab::RecentContainers => Vec::new(),
+        };
+        entries.into_iter().map(|e| e.track).collect()
+    }
+
     pub(in crate::app_ui) fn sync_detail_sort_for_container(&mut self, kind: &str, id: &str) {
         let key = format!("{kind}:{id}");
         self.detail_sort_mode = self
@@ -2047,14 +2129,14 @@ impl AppUi {
             .collect();
         if supported.is_empty() {
             self.set_banner(
-                "未检测到受支持的本地音频文件（支持 FLAC / NCM / MP3 / M4A / WAV / AIFF）"
+                "不支持的文件格式。支持 FLAC、NCM、MP3、M4A、WAV 和 AIFF"
                     .to_string(),
                 true,
             );
             return;
         }
         if self.local_am_upload_running {
-            self.set_banner("已有本地音频上传任务正在进行，请稍候...".to_string(), false);
+            self.set_banner("正在上传，请等待完成".to_string(), false);
             return;
         }
         self.local_am_upload_running = true;
@@ -2065,9 +2147,9 @@ impl AppUi {
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("本地音频");
-                format!("正在转换并加入待同步资料库：「{name}」（FLAC 自动无损转 ALAC）...")
+                format!("正在处理《{name}》…")
             } else {
-                format!("正在转换并加入待同步资料库：{total} 首本地音频（FLAC 自动无损转 ALAC）...")
+                format!("正在处理 {total} 首歌曲…")
             },
             false,
         );
@@ -2093,7 +2175,6 @@ impl AppUi {
             let batch_res = tokio::task::spawn_blocking(move || {
                 let mut ok_count = 0usize;
                 let mut fail_count = 0usize;
-                let mut alac_count = 0usize;
                 let mut skipped_existing_count = 0usize;
                 let mut first_title = String::new();
                 let mut first_err: Option<String> = None;
@@ -2122,9 +2203,6 @@ impl AppUi {
                     {
                         Ok(res) => {
                             ok_count += 1;
-                            if res.converted_alac {
-                                alac_count += 1;
-                            }
                             if first_title.is_empty() {
                                 first_title = res.title.clone();
                             }
@@ -2163,7 +2241,6 @@ impl AppUi {
                 (
                     ok_count,
                     fail_count,
-                    alac_count,
                     skipped_existing_count,
                     first_title,
                     first_err,
@@ -2174,7 +2251,6 @@ impl AppUi {
             let Ok((
                 ok_count,
                 fail_count,
-                alac_count,
                 skipped_existing_count,
                 first_title,
                 first_err,
@@ -2183,10 +2259,9 @@ impl AppUi {
                 let _ = tx.send(AsyncMsg::LocalAmUploadDone {
                     ok_count: 0,
                     fail_count: total,
-                    alac_count: 0,
                     skipped_existing_count: 0,
                     first_title: String::new(),
-                    err_summary: Some("本地音频转码任务异常中止".to_string()),
+                    err_summary: Some("上传失败，请重试".to_string()),
                 });
                 Self::post_ui_wake(hwnd);
                 return;
@@ -2195,7 +2270,6 @@ impl AppUi {
             let _ = tx.send(AsyncMsg::LocalAmUploadDone {
                 ok_count,
                 fail_count,
-                alac_count,
                 skipped_existing_count,
                 first_title,
                 err_summary: first_err,
@@ -2222,7 +2296,7 @@ impl AppUi {
         single_entry_id: Option<String>,
     ) {
         if self.am_sync_running {
-            self.set_banner("正在同步并验证 Apple Music 资料库，可点击「取消同步」中止".to_string(), false);
+            self.set_banner("正在同步…".to_string(), false);
             return;
         }
         // Strict single-song mutual exclusion before waking Apple Music!
@@ -2254,9 +2328,9 @@ impl AppUi {
             }
         }
         self.am_sync_running = true;
-        self.am_sync_status_text = Some("正在准备同步 Apple Music 资料库...".to_string());
+        self.am_sync_status_text = Some("正在同步…".to_string());
         self.am_sync_last_report = None;
-        self.set_banner("正在准备同步并验证 Apple Music 资料库...".to_string(), false);
+        self.set_banner("正在同步…".to_string(), false);
 
         if self.wake_hwnd == 0 {
             return;
@@ -2351,7 +2425,7 @@ impl AppUi {
             let mut pre_existing_matches: HashMap<String, String> = HashMap::new();
             if let Some(ref tok) = utok {
                 let _ = tx.send(AsyncMsg::AmSyncVerifyProgress {
-                    status_text: "正在拉取云端资料库基线快照（1/3）...".to_string(),
+                    status_text: "正在同步…".to_string(),
                 });
                 Self::post_ui_wake(hwnd);
                 match am_api::fetch_library_songs_snapshot(tok, &sf).await {
@@ -2373,7 +2447,7 @@ impl AppUi {
                         }
                     }
                     Err(am_api::LibraryCheckError::AuthExpired) => {
-                        let err_msg = "云端验证失败：Media-User-Token 已过期，请前往设置重新绑定".to_string();
+                        let err_msg = "授权已过期，请在设置中重新配置个人资料库授权".to_string();
                         for ent in &targets {
                             let _ = tx.send(AsyncMsg::AmSyncEntryStatusUpdated {
                                 entry_id: ent.id.clone(),
@@ -2391,7 +2465,7 @@ impl AppUi {
                             playlist_linked_count: 0,
                             playlist_id,
                             affected_playlist_ids: Vec::new(),
-                            summary: format!("✗ {err_msg}"),
+                            summary: err_msg,
                             is_err: true,
                         });
                         Self::post_ui_wake(hwnd);
@@ -2411,14 +2485,14 @@ impl AppUi {
             if targets.is_empty() {
                 let wake_res = tokio::task::spawn_blocking(am_import::launch_apple_music_app_for_sync)
                     .await
-                    .map_err(|e| format!("唤起 Apple Music 任务异常: {e}"))
+                    .map_err(|e| e.to_string())
                     .and_then(|r| r);
                 let (summary, is_err) = match wake_res {
                     Ok(()) => (
-                        "已唤起 Apple Music 客户端（当前没有待同步的本地/外源曲目）".to_string(),
+                        "没有待同步的歌曲".to_string(),
                         false,
                     ),
-                    Err(e) => (format!("✗ 无法唤起 Apple Music：{e}"), true),
+                    Err(e) => (format!("无法打开 Apple Music：{e}"), true),
                 };
                 let _ = tx.send(AsyncMsg::AmSyncVerifyFinished {
                     verified_count: 0,
@@ -2450,7 +2524,7 @@ impl AppUi {
                     Ok::<_, String>((need_copy_targets, outcomes))
                 })
                 .await
-                .map_err(|e| format!("投递自动导入目录任务异常: {e}"))
+                .map_err(|e| e.to_string())
                 .and_then(|r| r);
 
                 match copy_res {
@@ -2472,9 +2546,7 @@ impl AppUi {
                         }
                     }
                     Err(e) => {
-                        let _ = tx.send(AsyncMsg::AmSyncVerifyProgress {
-                            status_text: format!("写入自动导入目录遇到提示：{e}，继续验证已入库状态..."),
-                        });
+                        crate::logger::warn("am_sync", &format!("copy to the auto-add folder failed: {e}"));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -2486,9 +2558,10 @@ impl AppUi {
 
             let wake_res = tokio::task::spawn_blocking(am_import::launch_apple_music_app_for_sync)
                 .await
-                .map_err(|e| format!("唤起 Apple Music 任务异常: {e}"))
+                .map_err(|e| e.to_string())
                 .and_then(|r| r);
             if let Err(e) = wake_res {
+                let e = format!("无法打开 Apple Music：{e}");
                 for ent in &targets {
                     let _ = tx.send(AsyncMsg::AmSyncEntryStatusUpdated {
                         entry_id: ent.id.clone(),
@@ -2506,7 +2579,7 @@ impl AppUi {
                     playlist_linked_count: 0,
                     playlist_id,
                     affected_playlist_ids: Vec::new(),
-                    summary: format!("✗ 无法唤起 Apple Music：{e}"),
+                    summary: e,
                     is_err: true,
                 });
                 Self::post_ui_wake(hwnd);
@@ -2515,7 +2588,7 @@ impl AppUi {
 
             let total_n = targets.len();
             let _ = tx.send(AsyncMsg::AmSyncVerifyProgress {
-                status_text: format!("Apple Music 自动导入已触发，正在验证 {total_n} 首曲目入库与云端同步（2/3）..."),
+                status_text: "正在同步…".to_string(),
             });
             Self::post_ui_wake(hwnd);
 
@@ -2535,7 +2608,7 @@ impl AppUi {
                 &[3, 4, 5]
             };
 
-            for (round_idx, &wait_sec) in intervals.iter().enumerate() {
+            for &wait_sec in intervals {
                 if is_cancelled() {
                     return;
                 }
@@ -2577,7 +2650,7 @@ impl AppUi {
                             rate_limit_backoff_sec = 4;
                         }
                         Err(am_api::LibraryCheckError::AuthExpired) => {
-                            let err_msg = "云端验证失败：Media-User-Token 已过期，请前往设置重新绑定".to_string();
+                            let err_msg = "授权已过期，请在设置中重新配置个人资料库授权".to_string();
                             for ent in &targets {
                                 if !verified_ids.contains(&ent.id) {
                                     let _ = tx.send(AsyncMsg::AmSyncEntryStatusUpdated {
@@ -2597,7 +2670,7 @@ impl AppUi {
                                 playlist_linked_count,
                                 playlist_id,
                                 affected_playlist_ids,
-                                summary: format!("✗ {err_msg}"),
+                                summary: err_msg,
                                 is_err: true,
                             });
                             Self::post_ui_wake(hwnd);
@@ -2606,7 +2679,7 @@ impl AppUi {
                         Err(am_api::LibraryCheckError::RateLimited) => {
                             let _ = tx.send(AsyncMsg::AmSyncVerifyProgress {
                                 status_text: format!(
-                                    "Apple Music 接口触发频率限制 (429)，将在 {rate_limit_backoff_sec}s 后退避重试..."
+                                    "请求过于频繁，{rate_limit_backoff_sec} 秒后重试"
                                 ),
                             });
                             Self::post_ui_wake(hwnd);
@@ -2643,15 +2716,15 @@ impl AppUi {
                             let full_reason = if let Some(rest) =
                                 reason.strip_prefix("被 Apple Music 拒收 (Not Added): ")
                             {
-                                format!("被 Apple Music 拒收：{rest}")
+                                format!("Apple Music 不支持此文件：{rest}")
                             } else if let Some(rest) =
                                 reason.strip_prefix("被 Apple Music 拒收 (Not Added)：")
                             {
-                                format!("被 Apple Music 拒收：{rest}")
-                            } else if reason.starts_with("被 Apple Music 拒收：") {
+                                format!("Apple Music 不支持此文件：{rest}")
+                            } else if reason.starts_with("Apple Music 不支持此文件：") {
                                 reason
                             } else {
-                                format!("被 Apple Music 拒收：{reason}")
+                                format!("Apple Music 不支持此文件：{reason}")
                             };
                             rejected_reasons.insert(ent.id.clone(), full_reason.clone());
                             ent.status = am_import::AmSyncVerifyStatus::VerifyFailed(full_reason.clone());
@@ -2722,7 +2795,7 @@ impl AppUi {
                                     Ok(None) => {}
                                     Err(am_api::LibraryCheckError::AuthExpired) => {
                                         auth_expired_abort_msg = Some(
-                                            "云端验证失败：Media-User-Token 已过期，请前往设置重新绑定"
+                                            "授权已过期，请在设置中重新配置个人资料库授权"
                                                 .to_string(),
                                         );
                                         break;
@@ -2782,7 +2855,7 @@ impl AppUi {
                                         }
                                     }
                                     Err(e) => {
-                                        failed_pl_err = Some(format!("关联歌单「{pname}」失败：{e}"));
+                                        failed_pl_err = Some(format!("无法添加到“{pname}”：{e}"));
                                     }
                                 }
                             }
@@ -2803,7 +2876,7 @@ impl AppUi {
                             } else {
                                 // NEVER mark `VerifiedSynced` or delete staged file if any cloud playlist link failed!
                                 let err_str = failed_pl_err
-                                    .unwrap_or_else(|| "部分歌单关联未完成，请重试".to_string());
+                                    .unwrap_or_else(|| "部分歌曲未能添加到播放列表，请重试".to_string());
                                 link_errors.insert(ent.id.clone(), err_str.clone());
                                 ent.last_error = err_str.clone();
                                 let _ = tx.send(AsyncMsg::AmSyncEntryStatusUpdated {
@@ -2857,7 +2930,7 @@ impl AppUi {
                         playlist_linked_count,
                         playlist_id,
                         affected_playlist_ids,
-                        summary: format!("✗ {err_msg}"),
+                        summary: err_msg,
                         is_err: true,
                     });
                     Self::post_ui_wake(hwnd);
@@ -2866,24 +2939,13 @@ impl AppUi {
 
                 if verified_ids.len() + rejected_reasons.len() < targets.len() {
                     let done_n = verified_ids.len();
-                    let loc_n = local_ingested_ids.len();
                     let rej_n = rejected_reasons.len();
-                    let round_no = round_idx + 1;
-                    let total_rounds = intervals.len();
                     let rej_note = if rej_n > 0 {
-                        format!("，拒收 {rej_n}")
+                        format!("，{rej_n} 首不受支持")
                     } else {
                         String::new()
                     };
-                    let prog_msg = if utok.is_some() {
-                        format!(
-                            "正在验证 Apple Music 云端同步（第 {round_no}/{total_rounds} 轮：云端已确认 {done_n}/{total_n}，本地已入库 {loc_n}/{total_n}{rej_note}）..."
-                        )
-                    } else {
-                        format!(
-                            "正在验证 Apple Music 本地入库（第 {round_no}/{total_rounds} 轮：已确认 {done_n}/{total_n}{rej_note}）..."
-                        )
-                    };
+                    let prog_msg = format!("正在同步 {done_n}/{total_n}{rej_note}");
                     let _ = tx.send(AsyncMsg::AmSyncVerifyProgress {
                         status_text: prog_msg,
                     });
@@ -2934,7 +2996,7 @@ impl AppUi {
                     });
                 } else {
                     failed_count += 1;
-                    let reason = "未检测到入库完成".to_string();
+                    let reason = "未完成".to_string();
                     let _ = tx.send(AsyncMsg::AmSyncEntryStatusUpdated {
                         entry_id: ent.id.clone(),
                         status: am_import::AmSyncVerifyStatus::VerifyFailed(reason.clone()),
@@ -2950,25 +3012,11 @@ impl AppUi {
             let rejected_count = rejected_reasons.len();
             let (summary, is_err) = if verified_count == targets.len() {
                 if utok.is_some() {
-                    if playlist_linked_count > 0 {
-                        (
-                            format!(
-                                "✓ 同步验证成功：{verified_count}/{total_n} 首已同步至 Apple Music 云端资料库并自动关联 {playlist_linked_count} 个歌单项"
-                            ),
-                            false,
-                        )
+                        (format!("已同步 {verified_count}/{total_n} 首"), false)
                     } else {
-                        (
-                            format!(
-                                "✓ 同步验证成功：{verified_count}/{total_n} 首已确认同步至 Apple Music 云端资料库！"
-                            ),
-                            false,
-                        )
-                    }
-                } else {
                     (
                         format!(
-                            "✓ 本地入库验证成功：{verified_count}/{total_n} 首已被 Apple Music 收录（配置 Media-User-Token 可进一步验证云端同步）"
+                            "已添加 {verified_count}/{total_n} 首。配置个人资料库授权后可确认是否已同步到 iCloud"
                         ),
                         false,
                     )
@@ -2976,25 +3024,25 @@ impl AppUi {
             } else if rejected_count > 0 && verified_count == 0 && local_only_count == 0 {
                 (
                     format!(
-                        "✗ 同步失败：{rejected_count} 首音频被 Apple Music 拒收 (Not Added)，请检查音频格式或在列表中查看详情"
+                        "同步失败：{rejected_count} 首歌曲的格式不受支持"
                     ),
                     true,
                 )
             } else if verified_count > 0 || local_only_count > 0 {
                 let rej_note = if rejected_count > 0 {
-                    format!("，被拒收 {rejected_count} 首")
+                    format!("，其中 {rejected_count} 首不受支持")
                 } else {
                     String::new()
                 };
                 (
                     format!(
-                        "同步部分完成：云端已验证 {verified_count} 首，本地已入库待云端确认 {local_only_count} 首，未确认 {failed_count} 首{rej_note}（稍后可再次点击同步按钮复验）"
+                        "已同步 {verified_count} 首，{local_only_count} 首等待上传，{failed_count} 首失败{rej_note}"
                     ),
                     failed_count > 0,
                 )
             } else {
                 (
-                    "✗ 同步验证未通过：未检测到 Apple Music 完成入库，请确认官方客户端已登录并开启「同步资料库」后重试"
+                    "同步失败。请确认 Apple Music 已登录，并已开启“同步资料库”"
                         .to_string(),
                     true,
                 )

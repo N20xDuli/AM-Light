@@ -3768,6 +3768,42 @@ pub fn parse_krc_lyrics(krc: &str) -> Option<ParsedLyrics> {
     })
 }
 
+static INLINE_LRC_TAG_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"<(\d{1,4}:\d{1,2}(?:[\.:]\d{1,3})?)>").expect("inline word lrc tag re")
+});
+
+fn strip_inline_lrc_tags(text: &str) -> String {
+    INLINE_LRC_TAG_RE.replace_all(text, "").trim().to_string()
+}
+
+/// Splits the lines that share a timestamp with `primary` into `(translation, romaji)`.
+fn split_secondary_lrc_lines(
+    primary: &str,
+    secondary: &[(f64, String)],
+) -> (Option<String>, Option<String>) {
+    let is_latin = |s: &str| {
+        let mut letters = s.chars().filter(|c| c.is_alphabetic()).peekable();
+        letters.peek().is_some()
+            && letters.all(|c| c < '\u{250}' || ('\u{1E00}'..'\u{1F00}').contains(&c))
+    };
+    let texts: Vec<String> = secondary.iter().map(|(_, s)| strip_inline_lrc_tags(s)).collect();
+    let romaji_idx = if texts.len() > 1 && !is_latin(&strip_inline_lrc_tags(primary)) {
+        texts.iter().position(|s| is_latin(s))
+    } else {
+        None
+    };
+    let rest: Vec<&str> = texts
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| Some(*i) != romaji_idx && !s.is_empty())
+        .map(|(_, s)| s.as_str())
+        .collect();
+    (
+        (!rest.is_empty()).then(|| rest.join(" / ")),
+        romaji_idx.map(|i| texts[i].clone()),
+    )
+}
+
 fn parse_lrc_timestamp_map_with_clears_and_offset(
     lrc: &str,
     default_offset_sec: f64,
@@ -3779,11 +3815,17 @@ fn parse_lrc_timestamp_map_with_clears_and_offset(
     let offset_sec = parse_lrc_offset_sec_opt(lrc).unwrap_or(default_offset_sec);
     let mut out = Vec::new();
     let mut clears = Vec::new();
+    // Lines with text between their tags: `[t1]AA[t2]BB[t3]` (words) or `[t1]text[t2]` (end time).
+    let mut inline_tagged: Vec<(f64, String, f64)> = Vec::new();
+    let mut has_bracket_words = false;
     for raw in lrc.lines() {
         let mut times = Vec::new();
         let mut last_end = 0usize;
+        let mut text_runs = 0usize;
+        let mut inline_body = String::new();
         for cap in TAG_RE.captures_iter(raw) {
             let m = cap.get(0).unwrap();
+            let between = &raw[last_end..m.start()];
             last_end = m.end();
             let fixed = if cap[1].matches(':').count() == 2 {
                 let p: Vec<&str> = cap[1].split(':').collect();
@@ -3792,10 +3834,27 @@ fn parse_lrc_timestamp_map_with_clears_and_offset(
                 cap[1].to_string()
             };
             if let Some(t) = parse_timestamp_str(&fixed) {
+                if !times.is_empty() {
+                    if !between.trim().is_empty() {
+                        text_runs += 1;
+                    }
+                    inline_body.push_str(between);
+                    inline_body.push_str(&format!("<{}>", &cap[1]));
+                }
                 times.push((t - offset_sec).max(0.0));
             }
         }
         if times.is_empty() {
+            continue;
+        }
+        if text_runs > 0 && times.windows(2).all(|w| w[0] <= w[1]) {
+            let tail = &raw[last_end..];
+            if !tail.trim().is_empty() {
+                text_runs += 1;
+            }
+            has_bracket_words |= text_runs > 1;
+            inline_body.push_str(tail);
+            inline_tagged.push((times[0], inline_body.trim().to_string(), times[times.len() - 1]));
             continue;
         }
         let body = raw[last_end..].trim();
@@ -3808,6 +3867,15 @@ fn parse_lrc_timestamp_map_with_clears_and_offset(
         }
         for t in times {
             out.push((t, body.to_string()));
+        }
+    }
+    for (t, body, end) in inline_tagged {
+        if has_bracket_words {
+            out.push((t, body));
+        } else {
+            // A whole line followed by its end time is line-synced, not one long word.
+            out.push((t, strip_inline_lrc_tags(&body)));
+            clears.push(end);
         }
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -3906,14 +3974,22 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
     let mut ext_used = vec![false; ext_trans.len()];
     let mut ext_align = MonotonicTransCursor::default();
 
-    // Merge consecutive lines with identical timestamps as `(primary, translation)`
-    let mut merged: Vec<(f64, String, Option<String>)> = Vec::with_capacity(raw_pairs.len());
-    for (t, txt) in raw_pairs {
-        if let Some(last) = merged.last_mut() {
-            if (last.0 - t).abs() < 0.02 && last.2.is_none() {
-                last.2 = Some(txt);
-                continue;
-            }
+    // Lines with identical timestamps become one line: `(primary, translation, romaji)`.
+    // Larger groups are not translations but untimed text stamped `[00:00.00]`, so they stay pairs.
+    const MAX_GROUP: usize = 4;
+    let mut merged: Vec<(f64, String, Option<String>, Option<String>)> =
+        Vec::with_capacity(raw_pairs.len());
+    let mut group_left = 0usize;
+    let mut group_max_take = 0usize;
+    let mut next = 0usize;
+    while next < raw_pairs.len() {
+        let (t, ref txt) = raw_pairs[next];
+        if group_left == 0 {
+            group_left = raw_pairs[next..]
+                .iter()
+                .take_while(|(o, _)| (o - t).abs() < 0.02)
+                .count();
+            group_max_take = if group_left <= MAX_GROUP { group_left } else { 2 };
         }
         let tr = find_closest_translation_monotonic_with_cursor(
             &ext_trans,
@@ -3922,17 +3998,17 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
             t,
             1.35,
         );
-        merged.push((t, txt, tr));
+        let take = if tr.is_some() { 1 } else { group_left.min(group_max_take) };
+        let (own_tr, romaji) = split_secondary_lrc_lines(txt, &raw_pairs[next + 1..next + take]);
+        merged.push((t, txt.clone(), tr.or(own_tr), romaji));
+        next += take;
+        group_left -= take;
     }
-
-    static INLINE_TAG_RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"<(\d{1,4}:\d{1,2}(?:[\.:]\d{1,3})?)>").expect("inline word lrc tag re")
-    });
 
     let mut any_word = false;
     let mut lines = Vec::with_capacity(merged.len());
     for i in 0..merged.len() {
-        let (start_sec, ref raw_txt, ref tr) = merged[i];
+        let (start_sec, ref raw_txt, ref tr, ref romaji) = merged[i];
         let next_line_start = if i + 1 < merged.len() {
             merged[i + 1].0
         } else {
@@ -3951,7 +4027,7 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
         let mut main_text = String::new();
         let mut has_word = false;
 
-        let tag_caps: Vec<_> = INLINE_TAG_RE.captures_iter(raw_txt).collect();
+        let tag_caps: Vec<_> = INLINE_LRC_TAG_RE.captures_iter(raw_txt).collect();
         if !tag_caps.is_empty() {
             let parse_inline_t = |raw_tag: &str| -> Option<f64> {
                 let fixed = if raw_tag.matches(':').count() == 2 {
@@ -4032,7 +4108,7 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
             main_text = if tag_caps.is_empty() {
                 raw_txt.trim().to_string()
             } else {
-                INLINE_TAG_RE.replace_all(raw_txt, "").trim().to_string()
+                strip_inline_lrc_tags(raw_txt)
             };
         }
 
@@ -4064,7 +4140,7 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
             bg_char_units: Vec::new(),
             translation: tr.clone(),
             translation_language: None,
-            romaji: None,
+            romaji: romaji.clone(),
             is_duet_secondary: false,
             is_rtl,
         });
@@ -4179,7 +4255,7 @@ pub fn sync_local_track_paths(valid_paths: &HashMap<String, std::path::PathBuf>)
 
 fn lookup_local_track_path(track_id: &str) -> Option<std::path::PathBuf> {
     let id = track_id.trim();
-    if id.is_empty() {
+    if id.is_empty() || crate::local_media::is_cue_track_id(id) {
         return None;
     }
     if let Ok(cache) = LOCAL_TRACK_PATHS.read() {
@@ -4594,6 +4670,19 @@ impl LyricsLibraryIndex {
         true
     }
 
+    fn remove_file(&mut self, path: &std::path::Path) {
+        for map in [
+            &mut self.by_stem,
+            &mut self.by_artist_title,
+            &mut self.by_title_artist,
+            &mut self.by_bare_title,
+            &mut self.by_title_any,
+        ] {
+            map.retain(|_, e| e.path != path);
+        }
+        self.total_files = self.total_files.saturating_sub(1);
+    }
+
     fn lookup_best_path(
         &self,
         audio_path: Option<&std::path::Path>,
@@ -4866,7 +4955,7 @@ fn persist_imported_lyrics_to_dir(
     title: &str,
     artist: &str,
     src_path: &std::path::Path,
-) -> Option<std::path::PathBuf> {
+) -> Option<(std::path::PathBuf, bool)> {
     if !src_path.is_file() {
         return None;
     }
@@ -4897,6 +4986,7 @@ fn persist_imported_lyrics_to_dir(
 
     let dest_path = dest_dir.join(file_name);
     let same_file = normalize_lyrics_dir_key(src_path) == normalize_lyrics_dir_key(&dest_path);
+    let created = !dest_path.exists();
     if !same_file {
         std::fs::copy(src_path, &dest_path).ok()?;
     }
@@ -4904,18 +4994,129 @@ fn persist_imported_lyrics_to_dir(
     if let Ok(mut guard) = LYRICS_LIBRARY_INDEX.write() {
         guard.insert_file(dest_path.clone());
     }
-    Some(dest_path)
+    Some((dest_path, created))
 }
 
 /// Copies a manually imported lyric file into `%LOCALAPPDATA%\AMLight\lyrics` and indexes it
-/// immediately so manual imports survive app restarts cleanly.
+/// immediately so manual imports survive app restarts cleanly. The flag tells whether the copy is
+/// new rather than an overwritten file.
 pub fn persist_imported_lyrics_to_library(
     title: &str,
     artist: &str,
     src_path: &std::path::Path,
-) -> Option<std::path::PathBuf> {
+) -> Option<(std::path::PathBuf, bool)> {
     let dest_dir = crate::local_media::default_lyrics_library_dir()?;
     persist_imported_lyrics_to_dir(&dest_dir, title, artist, src_path)
+}
+
+/// Lyrics the user imported for one track. They outrank every other source until the user asks for
+/// a rematch or another source.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ManualLyricsEntry {
+    key: String,
+    /// The lyrics library copy this import created, removed together with the entry.
+    #[serde(default)]
+    library_copy: Option<std::path::PathBuf>,
+    lyrics: ParsedLyrics,
+}
+
+/// Keys whose manual lyrics were given up. The set answers lookups before the file is deleted, and
+/// its lock orders deletions against later imports.
+static FORGOTTEN_MANUAL_LYRICS: Lazy<Mutex<std::collections::HashSet<String>>> =
+    Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
+
+fn read_manual_lyrics_entry(dir: &std::path::Path, key: &str) -> Option<ManualLyricsEntry> {
+    let raw = std::fs::read(online_lyrics_cache_file_path(dir, key)).ok()?;
+    let entry: ManualLyricsEntry = serde_json::from_slice(&raw).ok()?;
+    (entry.key == key && !entry.lyrics.lines.is_empty()).then_some(entry)
+}
+
+/// Stores imported lyrics for `key`. Blocking file access: call it off the UI thread.
+pub fn save_manual_lyrics(
+    key: &str,
+    parsed: &ParsedLyrics,
+    library_copy: Option<(std::path::PathBuf, bool)>,
+) {
+    if key.is_empty() || key.starts_with("manual:") {
+        return;
+    }
+    let Some(dir) = crate::paths::manual_lyrics_dir() else {
+        return;
+    };
+    let Ok(mut forgotten) = FORGOTTEN_MANUAL_LYRICS.lock() else {
+        return;
+    };
+    let previous_copy = read_manual_lyrics_entry(&dir, key).and_then(|e| e.library_copy);
+    let library_copy = match library_copy {
+        Some((path, true)) => Some(path),
+        Some((path, false)) => previous_copy.filter(|p| *p == path),
+        None => previous_copy,
+    };
+    let entry = ManualLyricsEntry {
+        key: key.to_string(),
+        library_copy,
+        lyrics: parsed.clone(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&entry) else {
+        return;
+    };
+    let target = online_lyrics_cache_file_path(&dir, key);
+    match crate::plugins::secret_store::atomic_write_bytes(&target, &bytes) {
+        Ok(()) => {
+            forgotten.remove(key);
+        }
+        Err(e) => {
+            crate::logger::warn("Lyrics", &format!("could not store the imported lyrics: {e}"));
+        }
+    }
+}
+
+/// Imported lyrics for the track, looked up by ID and then by title and artist because an import
+/// can happen before the track ID is known. Blocking file access: call it off the UI thread.
+fn load_manual_lyrics(adam_id: Option<&str>, title: &str, artist: &str) -> Option<ParsedLyrics> {
+    let dir = crate::paths::manual_lyrics_dir()?;
+    let forgotten = FORGOTTEN_MANUAL_LYRICS.lock().ok()?;
+    [
+        make_lyrics_cache_key(adam_id, title, artist),
+        make_lyrics_cache_key(None, title, artist),
+    ]
+    .iter()
+    .filter(|k| !forgotten.contains(*k))
+    .find_map(|k| read_manual_lyrics_entry(&dir, k))
+    .map(|e| e.lyrics)
+}
+
+/// Gives up the imported lyrics of a track so the automatic sources apply again.
+pub fn forget_manual_lyrics(adam_id: Option<&str>, title: &str, artist: &str) {
+    let Some(dir) = crate::paths::manual_lyrics_dir() else {
+        return;
+    };
+    let keys = [
+        make_lyrics_cache_key(adam_id, title, artist),
+        make_lyrics_cache_key(None, title, artist),
+    ];
+    if let Ok(mut forgotten) = FORGOTTEN_MANUAL_LYRICS.lock() {
+        forgotten.extend(keys.iter().cloned());
+    }
+    let _ = std::thread::Builder::new()
+        .name("forget-manual-lyrics".to_string())
+        .spawn(move || {
+            let Ok(forgotten) = FORGOTTEN_MANUAL_LYRICS.lock() else {
+                return;
+            };
+            for key in keys.iter().filter(|k| forgotten.contains(*k)) {
+                let Some(entry) = read_manual_lyrics_entry(&dir, key) else {
+                    continue;
+                };
+                if let Some(copy) = entry.library_copy {
+                    let _ = std::fs::remove_file(&copy);
+                    if let Ok(mut index) = LYRICS_LIBRARY_INDEX.write() {
+                        index.remove_file(&copy);
+                    }
+                }
+                let _ = std::fs::remove_file(online_lyrics_cache_file_path(&dir, key));
+            }
+        });
 }
 
 /// Returns `true` when a Bilibili audio track title/album clearly denotes ASMR, white noise,
@@ -5027,6 +5228,15 @@ pub fn make_lyrics_cache_key(adam_id: Option<&str>, title: &str, artist: &str) -
 
 pub fn put_custom_lyrics_in_cache(key: &str, parsed: ParsedLyrics) {
     if let Ok(mut g) = LYRICS_CACHE.lock() {
+        g.insert(key.to_string(), Some(parsed));
+    }
+}
+
+/// Caches imported lyrics for `key` and drops what other source choices cached for the same track.
+pub fn cache_manual_lyrics(key: &str, parsed: ParsedLyrics) {
+    if let Ok(mut g) = LYRICS_CACHE.lock() {
+        let scoped = format!("{key}#src:");
+        g.entries.retain(|k, _| !k.starts_with(&scoped));
         g.insert(key.to_string(), Some(parsed));
     }
 }
@@ -5302,6 +5512,7 @@ fn remove_local_online_lyrics_disk_cache_key(key: &str) {
 /// Evicts both in-memory `LYRICS_CACHE` and on-disk `lyrics_online_cache` entries for a track
 /// across `Auto` and every explicit `LyricsSourcePref` override (used by manual "重新匹配歌词").
 pub fn invalidate_lyrics_cache_for_track(adam_id: Option<&str>, title: &str, artist: &str) {
+    forget_manual_lyrics(adam_id, title, artist);
     let base_key = make_lyrics_cache_key(adam_id, title, artist);
     let mut keys = Vec::with_capacity(LyricsSourcePref::ALL.len());
     keys.push(base_key.clone());
@@ -5412,12 +5623,12 @@ impl LyricsSourcePref {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "自动词源",
+            Self::Auto => "自动",
             Self::AppleMusic => "Apple Music",
             Self::AmllDb => "AMLL 词库",
-            Self::NetEase => "网易云逐字",
+            Self::NetEase => "网易云音乐",
             Self::QQMusic => "QQ 音乐",
-            Self::Kugou => "酷狗逐字",
+            Self::Kugou => "酷狗音乐",
             Self::Lrclib => "LRCLIB",
         }
     }
@@ -5809,6 +6020,22 @@ pub async fn fetch_lyrics_with_pref_ex(
     bypass_cache: bool,
     connect_agent_if_needed: bool,
 ) -> Option<ParsedLyrics> {
+    let (aid_bg, title_bg, artist_bg) = (adam_id.clone(), title.clone(), artist.clone());
+    // A source chosen by the user shows that source; imported lyrics come back with "Auto".
+    let manual = tokio::task::spawn_blocking(move || {
+        (pref == LyricsSourcePref::Auto)
+            .then(|| load_manual_lyrics(aid_bg.as_deref(), &title_bg, &artist_bg))
+            .flatten()
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(parsed) = manual {
+        let base_key = make_lyrics_cache_key(adam_id.as_deref(), &title, &artist);
+        cache_manual_lyrics(&base_key, parsed.clone());
+        return Some(parsed);
+    }
+
     let want_plugin_src =
         pref == LyricsSourcePref::Auto && crate::plugins::bridge::has_lyrics_sources();
     let plugin_meta = want_plugin_src.then(|| {
@@ -9183,6 +9410,85 @@ mod tests {
     }
 
     #[test]
+    fn bracket_word_tags_become_syllables_and_repeated_timestamps_still_repeat() {
+        let parsed = parse_lrc_lyrics(
+            "[00:12.00]AA[00:12.50]BB[00:13.00]CC\n\
+             [00:15.00]Oh [00:15.50]yeah[00:16.25]\n\
+             [00:18.00]Solo[00:19.00]\n\
+             [00:20.00][00:30.00]again",
+            None,
+            "test",
+        )
+        .expect("parse bracket word lrc");
+        let texts: Vec<&str> = parsed.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["AABBCC", "Oh yeah", "Solo", "again", "again"]);
+        assert!(parsed.is_syllable_synced);
+
+        let first = &parsed.lines[0];
+        assert_eq!(first.start_sec, 12.0);
+        let syl: Vec<(&str, f64)> =
+            first.syllables.iter().map(|s| (s.text.as_str(), s.start_sec)).collect();
+        assert_eq!(syl, [("AA", 12.0), ("BB", 12.5), ("CC", 13.0)]);
+
+        assert_eq!(parsed.lines[1].syllables.len(), 2);
+        assert!((parsed.lines[1].end_sec - 16.25).abs() < 1e-6);
+        assert!(parsed.lines[2].has_word_sync);
+        assert!((parsed.lines[2].end_sec - 19.0).abs() < 1e-6);
+        assert!(!parsed.lines[3].has_word_sync);
+        assert_eq!((parsed.lines[3].start_sec, parsed.lines[4].start_sec), (20.0, 30.0));
+    }
+
+    #[test]
+    fn line_end_time_tag_keeps_lrc_line_synced() {
+        let parsed = parse_lrc_lyrics(
+            "[00:10.00]A whole sentence[00:12.00]\n[00:20.00]Another one[00:22.50]",
+            None,
+            "test",
+        )
+        .expect("parse lrc with end times");
+        assert!(!parsed.is_syllable_synced);
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].text, "A whole sentence");
+        assert!((parsed.lines[0].end_sec - 12.0).abs() < 1e-6);
+        assert!((parsed.lines[1].end_sec - 22.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lines_sharing_a_timestamp_become_one_line_with_romaji_and_translation() {
+        let parsed = parse_lrc_lyrics(
+            "[00:01.00]君が好き\n[00:01.00]kimi ga suki\n[00:01.00]喜欢你\n\
+             [00:05.00]夜空\n[00:05.00]夜晚的天空\n[00:05.00]yozora\n\
+             [00:09.00]星\n[00:09.00]星星\n\
+             [00:12.00]作词:A\n[00:12.00]作曲:B\n[00:12.00]编曲:C",
+            None,
+            "test",
+        )
+        .expect("parse grouped lrc");
+        let got: Vec<(&str, Option<&str>, Option<&str>)> = parsed
+            .lines
+            .iter()
+            .map(|l| (l.text.as_str(), l.translation.as_deref(), l.romaji.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("君が好き", Some("喜欢你"), Some("kimi ga suki")),
+                ("夜空", Some("夜晚的天空"), Some("yozora")),
+                ("星", Some("星星"), None),
+                ("作词:A", Some("作曲:B / 编曲:C"), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn untimed_lrc_stamped_all_zero_keeps_every_line() {
+        let lrc: String = (0..6).map(|i| format!("[00:00.00]line {i}\n")).collect();
+        let parsed = parse_lrc_lyrics(&lrc, None, "test").expect("parse");
+        assert_eq!(parsed.lines.len(), 3);
+        assert_eq!(parsed.lines[2].translation.as_deref(), Some("line 5"));
+    }
+
+    #[test]
     fn ttml_pretty_printed_indentation_collapses_to_single_space() {
         assert_eq!(normalize_inter_span_xml_text("\n                "), " ");
         assert_eq!(normalize_inter_span_xml_text("   \r\n\t   "), " ");
@@ -9397,7 +9703,8 @@ mod tests {
         std::fs::write(&src_import, "[00:01.00]还记得你说家是唯一的城堡\n")
             .expect("write import lrc");
         let persisted = persist_imported_lyrics_to_library("稻香", "周杰伦", &src_import)
-            .expect("persist imported lyrics");
+            .expect("persist imported lyrics")
+            .0;
         assert!(persisted.starts_with(&default_dir));
         assert!(persisted.is_file());
         let p_dx = lookup_lyrics_in_library(None, "稻香", "周杰伦")
@@ -10931,6 +11238,67 @@ mod tests {
         remove_local_track_path(&tid_sc);
         set_test_online_lyrics_cache_dir_override(None);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
+
+#[cfg(test)]
+mod manual_lyrics_tests {
+    use super::*;
+
+    async fn fetch(pref: LyricsSourcePref, id: &str) -> Option<ParsedLyrics> {
+        fetch_lyrics_with_pref_ex(
+            pref,
+            Some(id.to_string()),
+            "手动导入测试".to_string(),
+            "测试".to_string(),
+            String::new(),
+            0.0,
+            "cn".to_string(),
+            None,
+            true,
+            false,
+        )
+        .await
+    }
+
+    #[test]
+    fn imported_lyrics_win_until_they_are_given_up() {
+        let _guard = crate::paths::ScopedTestDataDir::temp_unique("manual_lyrics");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let id = "local:manual-lyrics-test";
+        let key = make_lyrics_cache_key(Some(id), "手动导入测试", "测试");
+        let copy = _guard.root().join("测试 - 手动导入测试.lrc");
+        std::fs::write(&copy, "[00:01.00]mine").unwrap();
+        let mine = parse_any_lyrics_file("[00:01.00]mine").unwrap();
+
+        save_manual_lyrics(&key, &mine, Some((copy.clone(), true)));
+        // An existing copy that is written again still belongs to the import.
+        save_manual_lyrics(&key, &mine, Some((copy.clone(), false)));
+        invalidate_local_lyrics_cache();
+        let got = rt.block_on(fetch(LyricsSourcePref::Auto, id)).expect("manual lyrics must win");
+        assert_eq!(got.lines[0].text, "mine");
+
+        forget_manual_lyrics(Some(id), "手动导入测试", "测试");
+        assert!(load_manual_lyrics(Some(id), "手动导入测试", "测试").is_none());
+        for _ in 0..100 {
+            if !copy.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!copy.exists());
+
+        save_manual_lyrics(&key, &mine, None);
+        assert!(load_manual_lyrics(Some(id), "手动导入测试", "测试").is_some());
+    }
+
+    #[test]
+    fn import_made_before_the_track_id_is_known_still_applies() {
+        let _guard = crate::paths::ScopedTestDataDir::temp_unique("manual_lyrics_meta");
+        let mine = parse_any_lyrics_file("[00:01.00]mine").unwrap();
+        save_manual_lyrics(&make_lyrics_cache_key(None, "Song", "Artist"), &mine, None);
+        assert!(load_manual_lyrics(Some("1440818842"), "Song", "Artist").is_some());
+        assert!(load_manual_lyrics(Some("1440818842"), "Song", "Other").is_none());
     }
 }
 

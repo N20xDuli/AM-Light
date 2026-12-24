@@ -1220,37 +1220,37 @@ fn build_status_from_runtime(g: &WebAmRuntime) -> WebAmStatus {
     let zero_render_background =
         running && g.launch_mode == WebAmLaunchMode::BackgroundZeroRender;
     let status_text = if !running {
-        "未启动（点击「启动 / 网页登录」或在曲库点击播放自动拉起后台零渲染引擎）".to_string()
+        "未启动".to_string()
     } else if let Some(ref e) = g.last_error {
-        format!("连接异常：{e}")
+        format!("连接失败：{e}")
     } else if !g.ready {
         if zero_render_background {
-            "正在启动后台无窗零渲染音频引擎...".to_string()
+            "正在启动…".to_string()
         } else {
-            "正在加载 music.apple.com MusicKit JS 引擎...".to_string()
+            "正在启动…".to_string()
         }
     } else if g.authorized {
         if zero_render_background {
             format!(
-                "后台无窗零渲染引擎已就绪 · 已登录 Apple ID ({} 区 · 完整曲库)",
+                "已登录 Apple ID（{} 区）",
                 g.storefront.to_uppercase()
             )
         } else if g.launch_mode == WebAmLaunchMode::FallbackHiddenWindow && !g.window_visible {
             format!(
-                "后台隐藏窗口引擎已就绪 · 已登录 Apple ID ({} 区 · 完整曲库)",
+                "已登录 Apple ID（{} 区）",
                 g.storefront.to_uppercase()
             )
         } else {
             format!(
-                "网页窗口已就绪 · 已登录 Apple ID ({} 区 · 完整曲库)",
+                "已登录 Apple ID（{} 区）",
                 g.storefront.to_uppercase()
             )
         }
     } else if zero_render_background {
-        "后台无窗零渲染引擎已就绪（未登录 Apple ID：可播官方试听，点击「启动 / 网页登录」解锁完整版）"
+        "未登录，仅可试听"
             .to_string()
     } else {
-        "引擎已就绪（未登录 Apple ID：可播放官方试听，点击「启动 / 网页登录」解锁完整版）"
+        "未登录，仅可试听"
             .to_string()
     };
     WebAmStatus {
@@ -1652,7 +1652,7 @@ async fn start_mode_locked(
         return Err(ENGINE_SHUTDOWN_ERR.to_string());
     }
     let browser = find_chromium_browser().ok_or_else(|| {
-        "未在本机找到 Microsoft Edge 或 Chrome，无法启动网页 Apple Music 引擎".to_string()
+        "需要 Microsoft Edge 或 Chrome".to_string()
     })?;
     let profile = web_profile_dir();
     let interactive_url = format!("https://music.apple.com/{sf}/home");
@@ -2276,7 +2276,7 @@ async fn switch_to_background_zero_render_after_login_locked(my_gen: u64) {
             "web_am_player::switch_to_background_zero_render_after_login_locked.notice",
         ) {
             g.auto_hidden_notice = Some(
-                "已检测到 Apple ID 登录成功，已自动切换至后台无窗零渲染音频引擎".to_string(),
+                "已登录 Apple ID".to_string(),
             );
         }
         wake_ui();
@@ -2614,7 +2614,7 @@ pub async fn play_tracks(
     );
     let res = cdp_eval_on_port(port, &js, true).await?;
     if res.as_str() == Some("NO_MK") {
-        return Err("网页版 MusicKit 仍在加载中，请稍候 2 秒重试".to_string());
+        return Err("正在加载，请稍后重试".to_string());
     }
 
     update_cached_queue(&tracks);
@@ -2687,7 +2687,7 @@ pub async fn play_container(
     };
     let res = cdp_eval_on_port(port, &js, true).await?;
     if res.as_str() == Some("NO_MK") {
-        return Err("网页版 MusicKit 仍在加载中，请稍候重试".to_string());
+        return Err("正在加载，请稍后重试".to_string());
     }
     update_cached_queue(&[]);
     if let Ok(mut g) = RUNTIME.lock_timeout(RUNTIME_LOCK_TIMEOUT, "web_am_player::play_container") {
@@ -2847,7 +2847,7 @@ pub async fn jump_to_queue_index(index: usize) -> Result<SmtcState, String> {
         g.cdp_port
     };
     if port == 0 {
-        return Err("网页 Apple Music 引擎尚未启动".to_string());
+        return Err("Apple Music 网页版未启动".to_string());
     }
     let js = format!(
         r#"(async () => {{
@@ -2866,7 +2866,7 @@ pub async fn jump_to_queue_index(index: usize) -> Result<SmtcState, String> {
     );
     let res = cdp_eval_on_port(port, &js, true).await?;
     match res.as_str() {
-        Some("NO_MK") => return Err("网页版 MusicKit 仍在加载中，请稍候重试".to_string()),
+        Some("NO_MK") => return Err("正在加载，请稍后重试".to_string()),
         Some("UNSUPPORTED") => return Err("UNSUPPORTED".to_string()),
         Some("EMPTY") => return Err("网页播放队列为空".to_string()),
         _ => {}
@@ -2924,7 +2924,7 @@ pub async fn control(action: &str, value: Option<f64>) -> Result<SmtcState, Stri
         g.cdp_port
     };
     if port == 0 {
-        return Err("网页 Apple Music 引擎尚未启动".to_string());
+        return Err("Apple Music 网页版未启动".to_string());
     }
     if act == "volume" {
         let v = value.unwrap_or_else(get_saved_volume).clamp(0.0, 1.0);
@@ -2933,7 +2933,7 @@ pub async fn control(action: &str, value: Option<f64>) -> Result<SmtcState, Stri
     let js = build_control_js(&act, value)?;
     let res = cdp_eval_on_port(port, &js, !matches!(act.as_str(), "volume" | "shuffle" | "repeat")).await?;
     if res.as_str() == Some("NO_MK") {
-        return Err("网页版 MusicKit 仍在加载中，请稍候重试".to_string());
+        return Err("正在加载，请稍后重试".to_string());
     }
     if act == "shuffle" {
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -3084,9 +3084,9 @@ fn parse_web_am_poll_snapshot(parsed: &Value, sampled_at: Instant) -> Option<Web
         artwork_url,
         backend_mode: "web-am".to_string(),
         audio_quality: Some(if authorized {
-            "AAC 256kbps (网页 MusicKit)".to_string()
+            "AAC 256 kbps".to_string()
         } else {
-            "网页试听 (未登录)".to_string()
+            "试听".to_string()
         }),
         volume: Some(vol),
         agent_pid: None,

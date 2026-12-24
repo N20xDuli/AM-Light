@@ -940,7 +940,6 @@ mod studio {
 
             // 2. Main Visualizer Stage
             let track = self.build_track_meta();
-            let fps_cap_label = if sync_interval > 0 { "VSync" } else { "Studio" };
             let exp_specs = self.custom_expected_specs.as_ref();
             self.viz.draw(
                 r,
@@ -952,10 +951,6 @@ mod studio {
                 &self.audio_prefs,
                 &self.devices,
                 None,
-                self.fps_ema,
-                true,
-                fps_cap_label,
-                false,
                 self.mouse_pos,
                 self.mouse_down,
                 false,
@@ -2653,6 +2648,7 @@ mod studio {
         app.viz.style = VizStyle::AudioLink;
         app.viz.set_audiolink_demo(AudioLinkDemo::CurvedStage);
         app.viz.set_curved_stage_bg(CurvedStageBg::ColorChordWave);
+        app.viz.apply_local_action(&VizHitAction::ToggleMenu);
         app.source = AudioSourceMode::SynthMusic;
         app.sim_sr = SimSampleRate::Hz48000;
         app.sim_volume = SimVolume::Pct100;

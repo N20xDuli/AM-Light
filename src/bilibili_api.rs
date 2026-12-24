@@ -553,8 +553,11 @@ pub struct BiliVideoPageInfo {
     pub share: u64,
     pub reply: u64,
     pub is_liked: bool,
-    pub is_coined: bool,
+    /// `None` until the account's own coins on this video are known.
+    pub is_coined: Option<bool>,
     pub is_favored: bool,
+    /// Parts (P1, P2, ...) of this video; empty when it has only one.
+    pub parts: Vec<BiliVideoEpisode>,
     pub collection_title: Option<String>,
     pub collection_episodes: Vec<BiliVideoEpisode>,
     pub related_videos: Vec<BiliFeedVideoItem>,
@@ -5436,51 +5439,48 @@ pub fn parse_video_page_info_from_detail(
         }
     }
 
-    if collection_episodes.is_empty() {
-        if let Some(pages) = view.get("pages").and_then(Value::as_array) {
-            if pages.len() > 1 {
-                collection_title = Some("分P列表".to_string());
-                for (idx, p) in pages.iter().enumerate() {
-                    let p_cid = p.get("cid").and_then(Value::as_u64).unwrap_or(0);
-                    if p_cid == 0 {
-                        continue;
-                    }
-                    let page_num = p
-                        .get("page")
-                        .and_then(Value::as_u64)
-                        .unwrap_or((idx + 1) as u64) as u32;
-                    let part = strip_html_and_unescape(
-                        p.get("part").and_then(Value::as_str).unwrap_or_default(),
-                    );
-                    let p_title = if part.is_empty() {
-                        format!("P{page_num} {title}")
-                    } else {
-                        format!("P{page_num} {part}")
-                    };
-                    let p_dur = parse_duration_value(p.get("duration"));
-                    let p_cover =
-                        normalize_bili_cover_url(p.get("first_frame").and_then(Value::as_str))
-                            .or_else(|| pic.clone());
-                    let tr = AgentTrackInput {
-                        id: format!("bili:{bvid}:{p_cid}"),
-                        catalog_id: Some(bvid.clone()),
-                        kind: Some("bili-video".to_string()),
-                        name: p_title.clone(),
-                        artist_name: owner_name.clone(),
-                        album_name: title.clone(),
-                        duration_sec: p_dur,
-                        artwork_url: p_cover.clone(),
-                        audio_traits: Vec::new(),
-                    };
-                    collection_episodes.push(BiliVideoEpisode {
-                        bvid: bvid.clone(),
-                        cid: p_cid,
-                        title: p_title,
-                        duration_sec: p_dur,
-                        cover_url: p_cover,
-                        track_input: tr,
-                    });
+    let mut parts: Vec<BiliVideoEpisode> = Vec::new();
+    if let Some(pages) = view.get("pages").and_then(Value::as_array) {
+        if pages.len() > 1 {
+            for (idx, p) in pages.iter().enumerate() {
+                let p_cid = p.get("cid").and_then(Value::as_u64).unwrap_or(0);
+                if p_cid == 0 {
+                    continue;
                 }
+                let page_num = p
+                    .get("page")
+                    .and_then(Value::as_u64)
+                    .unwrap_or((idx + 1) as u64) as u32;
+                let part = strip_html_and_unescape(
+                    p.get("part").and_then(Value::as_str).unwrap_or_default(),
+                );
+                let p_title = if part.is_empty() {
+                    format!("P{page_num} {title}")
+                } else {
+                    format!("P{page_num} {part}")
+                };
+                let p_dur = parse_duration_value(p.get("duration"));
+                let p_cover = normalize_bili_cover_url(p.get("first_frame").and_then(Value::as_str))
+                    .or_else(|| pic.clone());
+                let tr = AgentTrackInput {
+                    id: format!("bili:{bvid}:{p_cid}"),
+                    catalog_id: Some(bvid.clone()),
+                    kind: Some("bili-video".to_string()),
+                    name: p_title.clone(),
+                    artist_name: owner_name.clone(),
+                    album_name: title.clone(),
+                    duration_sec: p_dur,
+                    artwork_url: p_cover.clone(),
+                    audio_traits: Vec::new(),
+                };
+                parts.push(BiliVideoEpisode {
+                    bvid: bvid.clone(),
+                    cid: p_cid,
+                    title: p_title,
+                    duration_sec: p_dur,
+                    cover_url: p_cover,
+                    track_input: tr,
+                });
             }
         }
     }
@@ -5515,8 +5515,9 @@ pub fn parse_video_page_info_from_detail(
         share: stat_num("share"),
         reply: stat_num("reply"),
         is_liked: false,
-        is_coined: false,
+        is_coined: None,
         is_favored: false,
+        parts,
         collection_title,
         collection_episodes,
         related_videos,
@@ -5604,13 +5605,48 @@ pub async fn fetch_video_page_info(
             .unwrap_or(false)
     };
 
-    let (info_res, is_liked, is_favored) = tokio::join!(detail_fut, like_fut, fav_fut);
+    let coin_fut = async {
+        if !authed {
+            return None;
+        }
+        fetch_video_coined(&bvid, &norm_cookie).await.ok()
+    };
+
+    let (info_res, is_liked, is_favored, is_coined) =
+        tokio::join!(detail_fut, like_fut, fav_fut, coin_fut);
     let mut info = info_res?;
     if authed {
         info.is_liked = is_liked;
         info.is_favored = is_favored;
+        info.is_coined = is_coined;
     }
     Ok(info)
+}
+
+/// Reads `/x/web-interface/archive/coins`: `data.multiply` is how many coins the account gave.
+fn parse_video_coined(json: &Value) -> Result<bool, String> {
+    let code = json.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if code != 0 {
+        let msg = json
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("未知错误");
+        return Err(format_bili_api_error("获取 B 站投币状态", code, msg));
+    }
+    json.pointer("/data/multiply")
+        .and_then(Value::as_u64)
+        .map(|n| n > 0)
+        .ok_or_else(|| "B 站投币状态为空".to_string())
+}
+
+/// Whether the signed-in account has already given this video a coin.
+pub async fn fetch_video_coined(bvid_or_track_id: &str, cookie: &str) -> Result<bool, String> {
+    let bvid = normalize_to_canonical_bvid(bvid_or_track_id)?;
+    let url = format!(
+        "https://api.bilibili.com/x/web-interface/archive/coins?bvid={}",
+        utf8_percent_encode(&bvid, RFC3986_ENCODE_SET)
+    );
+    parse_video_coined(&bili_get_json(&url, Some(cookie)).await?)
 }
 
 /// Likes or unlikes a Bilibili video (`/x/web-interface/archive/like`).
@@ -5708,7 +5744,7 @@ pub async fn post_bili_danmaku(
     if cid == 0 {
         return Err("缺少分 P cid，无法发送弹幕".to_string());
     }
-    let clipped: String = clean.chars().take(100).collect();
+    let clipped: String = clean.chars().take(BILI_DANMAKU_MAX_CHARS).collect();
     let rnd = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros())
@@ -7895,6 +7931,37 @@ fn extract_video_lookup_query(raw_id: &str) -> Result<(String, String), String> 
     Err(format!("无效的 B 站视频 ID: {raw_id}"))
 }
 
+/// Queue entries for the parts that follow `track` in its own video. Empty when `track` is the
+/// last part, the only one, or not in `pages`.
+pub fn following_part_tracks(track: &AgentTrackInput, pages: &[BiliVideoPage]) -> Vec<AgentTrackInput> {
+    let Ok((bvid, cid)) = parse_track_id_bvid_cid(&track.id) else {
+        return Vec::new();
+    };
+    // A feed card may carry no cid; Bilibili then plays the first part.
+    let current = match cid.filter(|&c| c > 0) {
+        Some(cid) => pages.iter().position(|p| p.cid == cid),
+        None => (!pages.is_empty()).then_some(0),
+    };
+    let Some(current) = current else {
+        return Vec::new();
+    };
+    pages[current + 1..]
+        .iter()
+        .map(|p| AgentTrackInput {
+            id: format!("bili:{bvid}:{}", p.cid),
+            name: if p.part.is_empty() {
+                format!("P{} {}", p.page, track.name)
+            } else {
+                format!("P{} {}", p.page, p.part)
+            },
+            album_name: track.name.clone(),
+            duration_sec: p.duration_sec,
+            artwork_url: track.artwork_url.clone().or_else(|| p.first_frame.clone()),
+            ..track.clone()
+        })
+        .collect()
+}
+
 /// Fetches the multi-P (`pages`) list for a Bilibili video via lightweight `/x/player/pagelist`.
 pub async fn fetch_video_pages(
     bvid_or_track_id: &str,
@@ -8288,7 +8355,47 @@ async fn fetch_video_detail_with_page(
     })
 }
 
+/// Longest danmaku Bilibili accepts, in characters.
+pub const BILI_DANMAKU_MAX_CHARS: usize = 100;
+
+/// Pages of 40 that one favourites request batch reads.
+pub const BILI_FAV_PAGES_PER_BATCH: u32 = 5;
+
+/// Page after the first batch of each folder opened as a detail page; `None` when that was all.
+static FAV_DETAIL_NEXT_PAGE: Lazy<std::sync::Mutex<HashMap<String, Option<u32>>>> =
+    Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// `None` when the folder was not fetched in this session (its detail page came from the cache).
+pub fn fav_detail_next_page(folder_id: &str) -> Option<Option<u32>> {
+    FAV_DETAIL_NEXT_PAGE.lock().ok()?.get(folder_id).copied()
+}
+
 async fn fetch_fav_detail(media_id: &str, cookie: Option<&str>) -> Result<BiliDetail, String> {
+    let (detail, next) = fetch_fav_detail_from(media_id, 1, cookie).await?;
+    if let Ok(mut map) = FAV_DETAIL_NEXT_PAGE.lock() {
+        map.insert(detail.id.clone(), next);
+    }
+    Ok(detail)
+}
+
+/// Reads one batch of a favourites folder from `first_page` on. Also returns the page to continue
+/// from, or `None` at the end of the folder.
+pub async fn fetch_fav_tracks_from(
+    media_id: &str,
+    first_page: u32,
+    cookie: Option<&str>,
+) -> Result<(Vec<AgentTrackInput>, Option<u32>), String> {
+    fetch_fav_detail_from(media_id, first_page, cookie)
+        .await
+        .map(|(detail, next)| (detail.tracks, next))
+}
+
+async fn fetch_fav_detail_from(
+    media_id: &str,
+    first_page: u32,
+    cookie: Option<&str>,
+) -> Result<(BiliDetail, Option<u32>), String> {
+    let first_page = first_page.max(1);
     let clean_id = media_id
         .trim()
         .strip_prefix("ml")
@@ -8308,24 +8415,27 @@ async fn fetch_fav_detail(media_id: &str, cookie: Option<&str>) -> Result<BiliDe
     let mut related_cards = Vec::new();
     let mut seen_bv = HashSet::new();
 
-    for pn in 1..=5u32 {
+    let mut next_page = None;
+
+    for pn in first_page..first_page + BILI_FAV_PAGES_PER_BATCH {
         let url = format!(
             "https://api.bilibili.com/x/v3/fav/resource/list?media_id={clean_id}&pn={pn}&ps=40&platform=web"
         );
         let json = bili_get_json(&url, cookie).await?;
         let code = json.get("code").and_then(Value::as_i64).unwrap_or(-1);
         if code != 0 {
-            if pn == 1 {
+            if pn == first_page {
                 let msg = json
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("收藏夹不可访问");
                 return Err(format_bili_api_error("获取 B 站收藏夹", code, msg));
             }
+            next_page = Some(pn);
             break;
         }
 
-        if pn == 1 {
+        if pn == first_page {
             if let Some(info) = json.pointer("/data/info").filter(|v| v.is_object()) {
                 if let Some(t) = info.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     title = strip_html_and_unescape(t);
@@ -8421,6 +8531,7 @@ async fn fetch_fav_detail(media_id: &str, cookie: Option<&str>) -> Result<BiliDe
             .pointer("/data/has_more")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        next_page = has_more.then_some(pn + 1);
         if !has_more {
             break;
         }
@@ -8449,7 +8560,7 @@ async fn fetch_fav_detail(media_id: &str, cookie: Option<&str>) -> Result<BiliDe
     };
     let total_track_count = Some((total_count as usize).max(tracks.len()));
 
-    Ok(BiliDetail {
+    let detail = BiliDetail {
         id: clean_id.to_string(),
         kind: "bili-fav".to_string(),
         title,
@@ -8465,7 +8576,8 @@ async fn fetch_fav_detail(media_id: &str, cookie: Option<&str>) -> Result<BiliDe
         extra_tags: Vec::new(),
         initial_track_index: None,
         total_track_count,
-    })
+    };
+    Ok((detail, next_page))
 }
 
 async fn fetch_up_detail(mid: &str, cookie: Option<&str>) -> Result<BiliDetail, String> {
@@ -12619,6 +12731,83 @@ Set-Cookie: DedeUserID__ckMd5=deadbeef; Path=/";
     }
 
     #[test]
+    fn quality_rows_have_distinct_labels_and_one_match() {
+        assert_eq!(video_short_side(1080, 1920), 1080);
+        assert_eq!(video_short_side(1920, 1080), 1080);
+        assert_eq!(video_short_side(0, 720), 720);
+        let rows = [4320, 2160, 1440, 1080, 1074, 720, 480, 360];
+        let labels: HashSet<String> = rows.iter().map(|&h| bili_height_label(h)).collect();
+        assert_eq!(labels.len(), rows.len());
+        assert_eq!(effective_quality_row(&rows, 1080), Some(1080));
+        assert_eq!(effective_quality_row(&[1440, 720], 1080), Some(720));
+        assert_eq!(effective_quality_row(&[2160, 1440], 1080), Some(1440));
+        assert_eq!(effective_quality_row(&[], 1080), None);
+    }
+
+    #[test]
+    fn coin_state_parser_never_guesses() {
+        let ok = |n: u32| json!({"code": 0, "message": "0", "ttl": 1, "data": {"multiply": n}});
+        assert_eq!(parse_video_coined(&ok(0)), Ok(false));
+        assert_eq!(parse_video_coined(&ok(1)), Ok(true));
+        assert_eq!(parse_video_coined(&ok(2)), Ok(true));
+        assert!(parse_video_coined(&json!({"code": -101, "message": "账号未登录"})).is_err());
+        assert!(parse_video_coined(&json!({"code": 0, "data": {}})).is_err());
+        assert!(parse_video_coined(&json!({})).is_err());
+    }
+
+    #[test]
+    fn following_parts_continue_after_the_current_one() {
+        let page = |cid: u64, page: u32, part: &str| BiliVideoPage {
+            cid,
+            page,
+            part: part.to_string(),
+            duration_sec: 30.0,
+            first_frame: None,
+        };
+        let pages = [page(5001, 1, "一"), page(5002, 2, "二"), page(5003, 3, "")];
+        let mut card = AgentTrackInput {
+            id: "bili:BV1xx411c7mD".to_string(),
+            name: "标题".to_string(),
+            ..Default::default()
+        };
+        let ids = |t: &AgentTrackInput| -> Vec<String> {
+            following_part_tracks(t, &pages).into_iter().map(|t| t.id).collect()
+        };
+        assert_eq!(ids(&card), ["bili:BV1xx411c7mD:5002", "bili:BV1xx411c7mD:5003"]);
+        let names: Vec<String> =
+            following_part_tracks(&card, &pages).into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["P2 二", "P3 标题"]);
+        card.id = "bili:BV1xx411c7mD:5002".to_string();
+        assert_eq!(ids(&card), ["bili:BV1xx411c7mD:5003"]);
+        card.id = "bili:BV1xx411c7mD:5003".to_string();
+        assert!(ids(&card).is_empty());
+        card.id = "bili:BV1xx411c7mD:9999".to_string();
+        assert!(ids(&card).is_empty());
+        assert!(following_part_tracks(&card, &[]).is_empty());
+    }
+
+    #[test]
+    fn dash_selection_uses_short_side_for_portrait() {
+        let node = |id: u32, w: u32, h: u32| {
+            json!({
+                "id": id, "baseUrl": format!("https://example.invalid/{id}.m4s"),
+                "bandwidth": 1_000_000, "width": w, "height": h,
+                "codecs": "avc1.640032", "codecid": 7
+            })
+        };
+        let playurl = json!({ "data": { "dash": { "video": [
+            node(80, 1080, 1920), node(64, 720, 1280), node(32, 480, 854)
+        ]}}});
+        let cands = extract_dash_video_candidates(&playurl);
+        let streams = build_dash_video_streams(&cands, BilibiliCdnPref::Auto);
+        for (cap, qn) in [(1080, 80), (720, 64), (480, 32)] {
+            assert_eq!(select_best_dash_video(&cands, cap).unwrap().id, qn, "cap {cap}");
+            let s = select_initial_dash_stream(&streams, cap, BiliVideoCodecPref::Auto).unwrap();
+            assert_eq!(s.qn, qn, "cap {cap}");
+        }
+    }
+
+    #[test]
     fn bili_overhaul_home_discover_and_min_two_episode_collections() {
         assert!(!is_valid_bili_collection_count(0));
         assert!(!is_valid_bili_collection_count(1));
@@ -13157,10 +13346,26 @@ Set-Cookie: DedeUserID__ckMd5=deadbeef; Path=/";
             }
         });
         let mp = parse_video_page_info_from_detail(&multip_json, 0).unwrap();
-        assert_eq!(mp.collection_title.as_deref(), Some("分P列表"));
-        assert_eq!(mp.collection_episodes.len(), 2);
-        assert_eq!(mp.collection_episodes[1].cid, 5002);
-        assert_eq!(mp.collection_episodes[1].title, "P2 Track 2");
+        assert_eq!(mp.collection_title, None);
+        assert!(mp.collection_episodes.is_empty());
+        assert_eq!(mp.parts.len(), 2);
+        assert_eq!(mp.parts[1].cid, 5002);
+        assert_eq!(mp.parts[1].title, "P2 Track 2");
+        assert_eq!(mp.is_coined, None);
+
+        // The same video inside a collection keeps its parts next to the collection.
+        let mut in_season = multip_json.clone();
+        in_season["data"]["View"]["ugc_season"] = json!({
+            "title": "合集",
+            "sections": [{ "episodes": [
+                { "bvid": "BV1xx411c7mD", "cid": 5001, "title": "A" },
+                { "bvid": "BV1Q541167Qg", "cid": 7001, "title": "B" }
+            ]}]
+        });
+        let both = parse_video_page_info_from_detail(&in_season, 0).unwrap();
+        assert_eq!(both.collection_title.as_deref(), Some("合集"));
+        assert_eq!(both.collection_episodes.len(), 2);
+        assert_eq!(both.parts.len(), 2);
 
         // Toview response parsing
         let tv = parse_toview_response(&json!({
@@ -13180,40 +13385,5 @@ Set-Cookie: DedeUserID__ckMd5=deadbeef; Path=/";
         })).unwrap();
         assert_eq!(tv.tracks.len(), 1);
         assert_eq!(tv.related_cards.len(), 1);
-    }
-
-    #[test]
-    fn quality_rows_have_distinct_labels_and_one_match() {
-        assert_eq!(video_short_side(1080, 1920), 1080);
-        assert_eq!(video_short_side(1920, 1080), 1080);
-        assert_eq!(video_short_side(0, 720), 720);
-        let rows = [4320, 2160, 1440, 1080, 1074, 720, 480, 360];
-        let labels: HashSet<String> = rows.iter().map(|&h| bili_height_label(h)).collect();
-        assert_eq!(labels.len(), rows.len());
-        assert_eq!(effective_quality_row(&rows, 1080), Some(1080));
-        assert_eq!(effective_quality_row(&[1440, 720], 1080), Some(720));
-        assert_eq!(effective_quality_row(&[2160, 1440], 1080), Some(1440));
-        assert_eq!(effective_quality_row(&[], 1080), None);
-    }
-
-    #[test]
-    fn dash_selection_uses_short_side_for_portrait() {
-        let node = |id: u32, w: u32, h: u32| {
-            json!({
-                "id": id, "baseUrl": format!("https://example.invalid/{id}.m4s"),
-                "bandwidth": 1_000_000, "width": w, "height": h,
-                "codecs": "avc1.640032", "codecid": 7
-            })
-        };
-        let playurl = json!({ "data": { "dash": { "video": [
-            node(80, 1080, 1920), node(64, 720, 1280), node(32, 480, 854)
-        ]}}});
-        let cands = extract_dash_video_candidates(&playurl);
-        let streams = build_dash_video_streams(&cands, BilibiliCdnPref::Auto);
-        for (cap, qn) in [(1080, 80), (720, 64), (480, 32)] {
-            assert_eq!(select_best_dash_video(&cands, cap).unwrap().id, qn, "cap {cap}");
-            let s = select_initial_dash_stream(&streams, cap, BiliVideoCodecPref::Auto).unwrap();
-            assert_eq!(s.qn, qn, "cap {cap}");
-        }
     }
 }

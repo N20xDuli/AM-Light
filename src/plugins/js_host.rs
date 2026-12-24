@@ -1070,6 +1070,7 @@ fn parse_resolved_audio_stream(
         expires_at_unix: obj.get("expires_at_unix").and_then(JsonValue::as_u64),
         trial_start_ms: obj.get("trial_start_ms").and_then(JsonValue::as_u64),
         trial_end_ms: obj.get("trial_end_ms").and_then(JsonValue::as_u64),
+        clip: None,
     })
 }
 
