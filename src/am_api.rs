@@ -1315,13 +1315,37 @@ fn is_retryable_amp_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
 }
 
+/// Most call sites spell out Simplified Chinese; what is shown has to follow the UI language, as
+/// album and artist pages would otherwise name the same things differently.
+fn localize_amp_url(url: String, locale: &str) -> String {
+    const WRITTEN: &str = "l=zh-Hans-CN";
+    let Some(at) = url.find("?l=zh-Hans-CN").or_else(|| url.find("&l=zh-Hans-CN")) else {
+        return url;
+    };
+    let (head, tail) = (&url[..at + 1], &url[at + 1 + WRITTEN.len()..]);
+    if tail.is_empty() || tail.starts_with('&') {
+        format!("{head}l={locale}{tail}")
+    } else {
+        url
+    }
+}
+
 pub async fn fetch_am_api(
     path: String,
     user_token: Option<String>,
     dev_token: Option<String>,
     storefront_hint: Option<String>,
 ) -> Result<Value, String> {
-    let url = build_amp_url(&path)?;
+    let url = localize_amp_url(build_amp_url(&path)?, crate::i18n::am_api_locale());
+    fetch_amp_url(url, user_token, dev_token, storefront_hint).await
+}
+
+async fn fetch_amp_url(
+    url: String,
+    user_token: Option<String>,
+    dev_token: Option<String>,
+    storefront_hint: Option<String>,
+) -> Result<Value, String> {
     let normalized_user = user_token
         .as_deref()
         .map(normalize_user_token)
@@ -2896,8 +2920,11 @@ pub async fn search_best_song_match(
         format!("{clean_t} {primary_artist}")
     };
     let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
-    let path = format!("v1/catalog/{sf}/search?term={enc}&types=songs&limit=8&l=zh-Hans-CN");
-    let json = fetch_am_api(path, user_token, None, Some(sf.to_string())).await.ok()?;
+    // The titles to match come from the Chinese services, so keep the catalog's Chinese names.
+    let url = format!(
+        "{AMP_API_BASE}v1/catalog/{sf}/search?term={enc}&types=songs&limit=8&l=zh-Hans-CN"
+    );
+    let json = fetch_amp_url(url, user_token, None, Some(sf.to_string())).await.ok()?;
     let arr = json.pointer("/results/songs/data").and_then(Value::as_array)?;
     let mut best: Option<(f32, crate::am_agent::AgentTrackInput)> = None;
     for node in arr {
@@ -6548,6 +6575,20 @@ mod tests {
         assert_eq!(retry(403, true), AppendRetry::Never);
         assert!(amp_page_has_items(&serde_json::json!({"data": [{"id": "i.1"}]})));
         assert!(!amp_page_has_items(&serde_json::json!({"data": []})));
+    }
+
+    #[test]
+    fn catalog_requests_follow_the_ui_language() {
+        let loc = |u: &str| localize_amp_url(u.to_string(), "en-US");
+        assert_eq!(loc("https://a/v1/x?limit=5&l=zh-Hans-CN"), "https://a/v1/x?limit=5&l=en-US");
+        assert_eq!(loc("https://a/v1/x?l=zh-Hans-CN&limit=5"), "https://a/v1/x?l=en-US&limit=5");
+        for untouched in [
+            "https://a/v1/x?limit=5",
+            "https://a/v1/x?l=ja-JP",
+            "https://a/v1/x?l%5Blyrics%5D=zh-Hans-CN",
+        ] {
+            assert_eq!(loc(untouched), untouched);
+        }
     }
 
     #[test]
