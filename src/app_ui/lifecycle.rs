@@ -959,12 +959,16 @@ impl AppUi {
     }
 
     pub(crate) fn post_ui_wake(hwnd_val: usize) {
+        Self::post_wake_message(hwnd_val, 0);
+    }
+
+    fn post_wake_message(hwnd_val: usize, kind: usize) {
         if hwnd_val != 0 {
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                     Some(windows::Win32::Foundation::HWND(hwnd_val as *mut std::ffi::c_void)),
                     audio_viz::WM_APP_AUDIO_WAKE,
-                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::WPARAM(kind),
                     windows::Win32::Foundation::LPARAM(0),
                 );
             }
@@ -1934,6 +1938,20 @@ impl AppUi {
         .1
     }
 
+    /// Milliseconds until something is due although nothing moves and no message is expected:
+    /// the next marquee round, or a banner whose time is up.
+    pub fn idle_next_wake_ms(&self) -> Option<u32> {
+        let banner = self
+            .banner_text
+            .as_ref()
+            .filter(|_| !self.banner_hovered && !self.is_window_minimized)
+            .map(|(_, _, at)| {
+                let shown = std::time::Duration::from_millis(self.banner_duration_ms.max(1500));
+                (shown.saturating_sub(at.elapsed()).as_millis() as u32).saturating_add(16)
+            });
+        [self.marquee_next_wake_ms(), banner].into_iter().flatten().min()
+    }
+
     /// Returns milliseconds until the next marquee cycle starts after a 3-second pause (when idle),
     /// so `lib.rs` can sleep at 0% CPU in `GetMessageW` and wake cleanly via a one-shot Win32 timer.
     pub fn marquee_next_wake_ms(&self) -> Option<u32> {
@@ -2411,9 +2429,11 @@ impl AppUi {
                 if prev.as_ref() != Some(&state) {
                     let _ = tx.send(AsyncMsg::PlaybackUpdated(state.clone()));
                     prev = Some(state);
-                    Self::post_ui_wake(hwnd);
-                } else if status_pushed {
-                    Self::post_ui_wake(hwnd);
+                    status_pushed = true;
+                }
+                if status_pushed {
+                    // While playing this comes with every position report.
+                    Self::post_wake_message(hwnd, audio_viz::WAKE_DRAIN_ONLY);
                 }
                 // Sleep deeply (1.4s) when idle/silent so CPU is ~0.00%, 360ms when actively playing!
                 let sleep_ms = if is_playing { 360 } else { 1400 };
@@ -6050,5 +6070,17 @@ mod prewarm_dedup_tests {
         assert!(!should_prewarm_am_playlists(false, true));
         assert!(!should_prewarm_am_playlists(true, true));
         assert!(should_prewarm_am_playlists(false, false));
+    }
+
+    #[test]
+    fn a_banner_wakes_the_idle_window_when_its_time_is_up() {
+        let mut ui = AppUi::new(0);
+        assert_eq!(ui.idle_next_wake_ms(), None);
+        ui.set_banner_with_duration("done".to_string(), false, 3000);
+        let ms = ui.idle_next_wake_ms().expect("banner needs a wake-up");
+        assert!((2000..=3016).contains(&ms), "{ms}");
+        // The countdown stands still under the pointer.
+        ui.banner_hovered = true;
+        assert_eq!(ui.idle_next_wake_ms(), None);
     }
 }

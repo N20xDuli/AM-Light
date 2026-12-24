@@ -818,7 +818,7 @@ mod win_app {
     const IDM_TRAY_DESKTOP_LYRICS_ABOVE_TASKBAR: usize = 40008;
 
     const SIZEMOVE_TIMER_ID: usize = 0xA117;
-    const MARQUEE_WAKE_TIMER_ID: usize = 0xA118;
+    const IDLE_WAKE_TIMER_ID: usize = 0xA118;
     const TRAY_TOOLTIP_FLUSH_TIMER_ID: usize = 0xA119;
     const TRAY_REGISTER_RETRY_TIMER_ID: usize = 0xA11A;
     const CLOAK_POLL_TIMER_ID: usize = 0xA11B;
@@ -2346,8 +2346,8 @@ mod win_app {
             }
 
             WM_TIMER => {
-                if wparam.0 == MARQUEE_WAKE_TIMER_ID {
-                    let _ = KillTimer(Some(hwnd), MARQUEE_WAKE_TIMER_ID);
+                if wparam.0 == IDLE_WAKE_TIMER_ID {
+                    let _ = KillTimer(Some(hwnd), IDLE_WAKE_TIMER_ID);
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
@@ -3159,6 +3159,9 @@ mod win_app {
                 });
                 LRESULT(0)
             }
+
+            // The main loop drains the queue after any message and redraws if that changed something.
+            WM_APP_AUDIO_WAKE if wparam.0 == audio_viz::WAKE_DRAIN_ONLY => LRESULT(0),
 
             WM_APP_AUDIO_WAKE => {
                 WIN_CTX.with(|cell| {
@@ -4506,7 +4509,7 @@ mod win_app {
                         }
                     }
 
-                    let mut marquee_wake_ms: Option<u32> = None;
+                    let mut idle_wake_ms: Option<u32> = None;
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
@@ -4518,15 +4521,15 @@ mod win_app {
                                     ctx.renderer.release_row_fx_surfaces();
                                     ctx.renderer.trim_gpu_staging_if_dirty();
                                 } else {
-                                    marquee_wake_ms = ctx.ui.marquee_next_wake_ms();
+                                    idle_wake_ms = ctx.ui.idle_next_wake_ms();
                                 }
                             }
                         }
                     });
-                    if let Some(ms) = marquee_wake_ms {
-                        let _ = SetTimer(Some(hwnd), MARQUEE_WAKE_TIMER_ID, ms, None);
+                    if let Some(ms) = idle_wake_ms {
+                        let _ = SetTimer(Some(hwnd), IDLE_WAKE_TIMER_ID, ms, None);
                     } else {
-                        let _ = KillTimer(Some(hwnd), MARQUEE_WAKE_TIMER_ID);
+                        let _ = KillTimer(Some(hwnd), IDLE_WAKE_TIMER_ID);
                     }
                     if cloaked {
                         let _ = SetTimer(Some(hwnd), CLOAK_POLL_TIMER_ID, 100, None);
