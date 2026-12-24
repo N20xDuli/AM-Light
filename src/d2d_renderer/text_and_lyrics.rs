@@ -2137,11 +2137,11 @@ impl D2DRenderer {
             (rect.y * 2.0).round() as i32,
             (rect.w * 2.0).round() as i32,
             (rect.h * 2.0).round() as i32,
-            ((top_fade_dip * 2.0).round() as i32) | 0x4000_0000,
+            (top_fade_dip * 2.0).round() as i32,
             (bot_fade_dip * 2.0).round() as i32,
         );
         unsafe {
-            if self.fade_mask_key != Some(key) || self.fade_mask_brush.is_none() {
+            if !self.scroll_box_masks.iter().any(|(k, _)| *k == key) {
                 let stop = |pos: f32, a: f32| D2D1_GRADIENT_STOP {
                     position: pos.clamp(0.0, 1.0),
                     color: D2D1_COLOR_F {
@@ -2152,12 +2152,12 @@ impl D2DRenderer {
                     },
                 };
                 let t_end = if top_fade_dip > 0.1 {
-                    (top_fade_dip / rect.h).clamp(0.04, 0.36)
+                    (top_fade_dip / rect.h).clamp(0.001, 0.36)
                 } else {
                     0.0
                 };
                 let b_start = if bot_fade_dip > 0.1 {
-                    (1.0 - (bot_fade_dip / rect.h)).clamp((t_end + 0.08).min(0.92), 0.96)
+                    (1.0 - (bot_fade_dip / rect.h)).clamp((t_end + 0.08).min(0.92), 0.999)
                 } else {
                     1.0
                 };
@@ -2196,10 +2196,14 @@ impl D2DRenderer {
                 let Ok(mask_brush) = self.dc.CreateLinearGradientBrush(&props, None, &coll) else {
                     return false;
                 };
-                self.fade_mask_brush = Some(mask_brush);
-                self.fade_mask_key = Some(key);
+                // The sidebar and a description next to it each keep theirs.
+                if self.scroll_box_masks.len() >= 4 {
+                    self.scroll_box_masks.remove(0);
+                }
+                self.scroll_box_masks.push((key, mask_brush));
             }
-            let Some(ref mask_brush) = self.fade_mask_brush else {
+            let Some((_, mask_brush)) = self.scroll_box_masks.iter().find(|(k, _)| *k == key)
+            else {
                 return false;
             };
             let layer_params = D2D1_LAYER_PARAMETERS1 {
