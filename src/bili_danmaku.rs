@@ -980,9 +980,6 @@ impl DanmakuTimelineCache {
             if e.time_sec > position_sec {
                 break;
             }
-            if out.len() >= self.max_visible {
-                break;
-            }
             if position_sec > e.end_time {
                 continue;
             }
@@ -1115,19 +1112,6 @@ impl DanmakuTimelineCache {
             self.width_cache_boost_q = boost_q;
         }
 
-        // Fixed pass 1: assign stable non-overlapping rows for Top-fixed banners flush to player top.
-        let mut top_lane_until: Vec<f64> = vec![f64::NEG_INFINITY; top_max_lanes];
-        let mut top_assigned: Vec<Option<usize>> = vec![None; items.len()];
-        for (idx, item) in items.iter().enumerate() {
-            if item.mode == DanmakuMode::Top && danmaku_item_visible(item, config) {
-                if let Some(lane) = top_lane_until.iter().position(|&until| item.time_sec >= until)
-                {
-                    top_lane_until[lane] = item.time_sec + fixed_dur;
-                    top_assigned[idx] = Some(lane);
-                }
-            }
-        }
-
         let max_static_rows = (scroll_band_h / lane_h)
             .floor()
             .max(1.0)
@@ -1144,16 +1128,25 @@ impl DanmakuTimelineCache {
         let mut scroll_lane_state: Vec<Option<ScrollLaneOccupant>> = vec![None; scroll_lanes];
         let mut reverse_lane_state: Vec<Option<ScrollLaneOccupant>> = vec![None; scroll_lanes];
         let mut static_lane_until: Vec<f64> = vec![f64::NEG_INFINITY; max_static_rows];
+        let mut top_lane_until: Vec<f64> = vec![f64::NEG_INFINITY; top_max_lanes];
         let mut bottom_lane_until: Vec<f64> = vec![f64::NEG_INFINITY; bottom_max_lanes];
 
         self.entries.clear();
         self.entries.reserve(items.len());
+        // The density cap decides here, once per item, so nothing appears halfway across the screen
+        // when an older item leaves.
+        let mut on_screen_until: Vec<f64> = Vec::with_capacity(max_visible);
 
         for (idx, item) in items.iter().enumerate() {
             if !item.time_sec.is_finite() || item.time_sec < 0.0 || !danmaku_item_visible(item, config)
             {
                 continue;
             }
+            on_screen_until.retain(|&end| end >= item.time_sec);
+            if on_screen_until.len() >= max_visible {
+                continue;
+            }
+            let entries_before = self.entries.len();
             let font_size = (item.font_size * 0.84 * font_scale * vp_fs_boost).clamp(14.0, 38.0);
             let text_w = self.width_cache.get(idx).copied().unwrap_or(24.0);
 
@@ -1296,9 +1289,13 @@ impl DanmakuTimelineCache {
                     });
                 }
                 DanmakuMode::Top => {
-                    let Some(lane) = top_assigned[idx] else {
+                    let Some(lane) = top_lane_until
+                        .iter()
+                        .position(|&until| item.time_sec >= until)
+                    else {
                         continue;
                     };
+                    top_lane_until[lane] = item.time_sec + fixed_dur;
                     self.entries.push(CachedDanmakuEntry {
                         time_sec: item.time_sec,
                         end_time: item.time_sec + fixed_dur,
@@ -1362,6 +1359,9 @@ impl DanmakuTimelineCache {
                         advanced: Some(spec),
                     });
                 }
+            }
+            if self.entries.len() > entries_before {
+                on_screen_until.extend(self.entries.last().map(|e| e.end_time));
             }
         }
 
@@ -1934,6 +1934,48 @@ mod tests {
         });
         let placed = sched.layout_frame(&items, 7.0, RectF::new(0.0, 0.0, 1280.0, 720.0), false, |_, _| 80.0);
         assert!(placed.len() <= 5, "density cap must hold (got {})", placed.len());
+    }
+
+    #[test]
+    fn density_cap_never_reveals_an_item_mid_screen() {
+        let items: Vec<DanmakuItem> = (0..60)
+            .map(|i| DanmakuItem {
+                time_sec: 1.0 + (i as f64) * 0.3,
+                mode: match i % 5 {
+                    0 => DanmakuMode::Top,
+                    1 => DanmakuMode::Bottom,
+                    _ => DanmakuMode::Scroll,
+                },
+                font_size: 25.0,
+                color_rgb: 0xFFFFFF,
+                timestamp: i as u64,
+                text: format!("#{i}"),
+                advanced: None,
+            })
+            .collect();
+        let cfg = DanmakuConfig { max_visible: 8, ..DanmakuConfig::default() };
+        let mut cache = DanmakuTimelineCache::default();
+        let vp = RectF::new(0.0, 0.0, 1280.0, 720.0);
+        let mut seen: std::collections::HashMap<String, (f64, f64, usize)> = Default::default();
+        let step = 0.05;
+        for f in 0..800 {
+            let t = f as f64 * step;
+            let placed = cache.layout_frame_cached(&items, 1, cfg, t, vp, false, |_, _| 80.0);
+            assert!(placed.len() <= 8, "cap exceeded at {t}: {}", placed.len());
+            for p in placed {
+                let e = seen.entry(p.text).or_insert((t, t, 0));
+                e.1 = t;
+                e.2 += 1;
+            }
+        }
+        assert!(seen.len() >= 8 && seen.len() < items.len());
+        for (text, (first, last, frames)) in &seen {
+            let idx: usize = text[1..].parse().unwrap();
+            let start = items[idx].time_sec;
+            assert!(*first - start <= step + 1e-6, "{text} starts at {start} but shows at {first}");
+            assert_eq!(*frames, ((last - first) / step).round() as usize + 1, "{text} flickers");
+            assert!(last - first > 3.0, "{text} was cut short: {first}..{last}");
+        }
     }
 
     #[test]

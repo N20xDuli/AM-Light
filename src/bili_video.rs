@@ -68,7 +68,8 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::bilibili_api::{
-    BiliDashVideoStream, BiliVideoAndDanmakuMeta, BiliVideoCodec, BiliVideoCodecPref,
+    video_short_side, BiliDashVideoStream, BiliVideoAndDanmakuMeta, BiliVideoCodec,
+    BiliVideoCodecPref,
 };
 
 /// Maximum decoded output width on zero-copy hardware DXVA (`3840` = 4K).
@@ -103,6 +104,10 @@ const VIDEO_PROXY_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(60);
 const SEEK_RESYNC_THRESHOLD_SEC: f64 = 1.45;
 /// Catch-up skip threshold (seconds): drops stale decoded frames when behind audio clock.
 const CATCHUP_DROP_THRESHOLD_SEC: f64 = 0.085;
+/// While decoding towards a seek target, seek again only once the clock has moved this far (seconds).
+const CATCHUP_RESEEK_AFTER_SEC: f64 = 12.0;
+/// How often a decoder slower than real time shows progress while catching up.
+const CATCHUP_PROGRESS_INTERVAL: Duration = Duration::from_millis(600);
 /// Maximum cached `ID3D11VideoProcessorInputView` entries per DXVA pipeline.
 const MAX_CACHED_VPIVS: usize = 32;
 /// Win32 process creation flag hiding console windows when spawning optional `ffmpeg.exe`.
@@ -629,7 +634,7 @@ pub fn plan_stream_order(
         let c = caps.for_codec(s.codec);
         let has_hw = allow_hw && caps.has_dxgi_manager && c.mf_hardware;
         let has_any_sw = c.mf_software || c.ffmpeg_software;
-        let (over_cap, height_dist) = effective_height_key(s.height, max_height);
+        let (over_cap, height_dist) = effective_height_key(s.short_side(), max_height);
         let sw_tier = match s.codec {
             BiliVideoCodec::Avc => 0u8,
             BiliVideoCodec::Hevc => 1u8,
@@ -1116,7 +1121,7 @@ impl BiliVideoEngine {
             .collect();
         if candidates.is_empty() && !meta.video_urls.is_empty() {
             let quality_label = if meta.height > 0 {
-                format!("{}P", meta.height)
+                format!("{}P", video_short_side(meta.width, meta.height))
             } else {
                 format!("{}", meta.qn)
             };
@@ -1294,7 +1299,7 @@ impl BiliVideoEngine {
             .collect();
         if candidates.is_empty() && !meta.video_urls.is_empty() {
             let quality_label = if meta.height > 0 {
-                format!("{}P", meta.height)
+                format!("{}P", video_short_side(meta.width, meta.height))
             } else {
                 format!("{}", meta.qn)
             };
@@ -1738,6 +1743,23 @@ fn is_session_active(shared: &Arc<(Mutex<SharedVideoState>, Condvar)>, sess_id: 
         .lock()
         .map(|st| st.clock.active && st.clock.session_id == sess_id)
         .unwrap_or(false)
+}
+
+fn has_latest_frame(shared: &Arc<(Mutex<SharedVideoState>, Condvar)>) -> bool {
+    shared.0.lock().is_ok_and(|st| st.latest_frame.is_some())
+}
+
+/// The picture has reached the position of this seek, so the sound may go on.
+fn mark_seek_completed(
+    shared: &Arc<(Mutex<SharedVideoState>, Condvar)>,
+    sess_id: u64,
+    seek_epoch: u64,
+) {
+    if let Ok(mut st) = shared.0.lock() {
+        if st.clock.active && st.clock.session_id == sess_id {
+            st.completed_seek_epoch = st.completed_seek_epoch.max(seek_epoch);
+        }
+    }
 }
 
 fn publish_frame(
@@ -5537,6 +5559,148 @@ impl ActiveDecoder {
     }
 }
 
+/// What the catch-up after a seek needs from a decoder.
+trait FrameSource {
+    fn last_pts_sec(&self) -> Option<f64>;
+    fn eof(&self) -> bool;
+    fn seek_to(&mut self, pos_sec: f64);
+    fn read_frame(
+        &mut self,
+        decode_pixels: bool,
+        seq: u64,
+    ) -> Result<Option<DecodedVideoFrame>, String>;
+}
+
+impl FrameSource for ActiveDecoder {
+    fn last_pts_sec(&self) -> Option<f64> {
+        ActiveDecoder::last_pts_sec(self)
+    }
+
+    fn eof(&self) -> bool {
+        ActiveDecoder::eof(self)
+    }
+
+    fn seek_to(&mut self, pos_sec: f64) {
+        ActiveDecoder::seek_to(self, pos_sec)
+    }
+
+    fn read_frame(
+        &mut self,
+        decode_pixels: bool,
+        seq: u64,
+    ) -> Result<Option<DecodedVideoFrame>, String> {
+        ActiveDecoder::read_frame(self, decode_pixels, seq)
+    }
+}
+
+enum CatchUpStep {
+    /// Not there yet. A slow decoder may hand over a frame to show progress.
+    Pending(Option<DecodedVideoFrame>),
+    Done(Option<DecodedVideoFrame>),
+}
+
+/// Decodes from the keyframe a seek landed on to the wanted position, in short batches so the
+/// worker can react to a new seek or a stop in between.
+struct SeekCatchUp {
+    seek_target: f64,
+    /// The position lies past the end: show the last frame, which is at this time.
+    tail: Option<f64>,
+    last_read_pts: Option<f64>,
+    frame_gap: f64,
+    /// Newest frame not past the position. At most one more frame is converted after it, so the
+    /// two-texture GPU ring cannot overwrite it before it is shown.
+    landed: Option<DecodedVideoFrame>,
+    last_shown_at: Instant,
+}
+
+impl SeekCatchUp {
+    fn new(seek_target: f64) -> Self {
+        Self {
+            seek_target,
+            tail: None,
+            last_read_pts: None,
+            frame_gap: 0.0,
+            landed: None,
+            last_shown_at: Instant::now(),
+        }
+    }
+
+    /// Catch-up for a freshly opened decoder whose first frame is at `first_pts`.
+    fn after_open(source: &mut impl FrameSource, first_pts: f64, pos: f64) -> Option<Self> {
+        let gap = pos - first_pts;
+        if gap <= CATCHUP_DROP_THRESHOLD_SEC {
+            return None;
+        }
+        if gap > CATCHUP_RESEEK_AFTER_SEC {
+            source.seek_to(pos);
+        }
+        Some(Self::new(pos))
+    }
+
+    /// Seeking again only helps when the clock went back, or so far ahead that a later keyframe
+    /// is likely; otherwise it would land on the same keyframe.
+    fn needs_new_seek(&self, target: f64) -> bool {
+        let behind = self.last_read_pts.map_or(0.0, |p| target - p);
+        target < self.seek_target - SEEK_RESYNC_THRESHOLD_SEC
+            || (target > self.seek_target + CATCHUP_RESEEK_AFTER_SEC
+                && behind > SEEK_RESYNC_THRESHOLD_SEC)
+    }
+
+    fn step(
+        &mut self,
+        source: &mut impl FrameSource,
+        target: f64,
+        playing: bool,
+        budget: Duration,
+        frame_seq: &AtomicU64,
+    ) -> Result<CatchUpStep, String> {
+        let started = Instant::now();
+        loop {
+            let goal = self.tail.unwrap_or(target);
+            let near = self
+                .last_read_pts
+                .is_some_and(|p| p >= goal - (self.frame_gap * 2.0).max(0.12));
+            let progress_due =
+                playing && !near && self.last_shown_at.elapsed() >= CATCHUP_PROGRESS_INTERVAL;
+            let seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let frame = source.read_frame(near || progress_due, seq)?;
+            if source.eof() {
+                if self.landed.is_none() && self.tail.is_none() {
+                    if let Some(last) = self.last_read_pts.take() {
+                        self.tail = Some(last);
+                        source.seek_to(last);
+                        continue;
+                    }
+                }
+                return Ok(CatchUpStep::Done(self.landed.take()));
+            }
+            if let Some(pts) = source.last_pts_sec() {
+                if let Some(prev) = self.last_read_pts {
+                    self.frame_gap = self.frame_gap.max(pts - prev);
+                }
+                self.last_read_pts = Some(pts);
+            }
+            if let Some(frame) = frame {
+                let pts = frame.pts_sec;
+                if self.tail.is_none() && playing && pts >= goal - 0.05 {
+                    return Ok(CatchUpStep::Done(Some(frame)));
+                }
+                if pts > goal + 0.001 {
+                    return Ok(CatchUpStep::Done(self.landed.take().or(Some(frame))));
+                }
+                if progress_due {
+                    self.last_shown_at = Instant::now();
+                    return Ok(CatchUpStep::Pending(Some(frame)));
+                }
+                self.landed = Some(frame);
+            }
+            if started.elapsed() >= budget {
+                return Ok(CatchUpStep::Pending(None));
+            }
+        }
+    }
+}
+
 fn read_first_verifiable_frame(
     decoder: &mut ActiveDecoder,
     seek_pos: f64,
@@ -5676,6 +5840,9 @@ struct ActiveSlot {
     dxva_generation: u64,
     ever_decoded: bool,
     errors: Vec<String>,
+    catch_up: Option<SeekCatchUp>,
+    /// The video ended before the audio and one seek has already failed to find more of it.
+    end_confirmed: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5921,7 +6088,7 @@ fn video_decoder_worker_loop(
                 let paused_with_frame = !guard.clock.is_playing
                     && guard.latest_frame.is_some()
                     && guard.clock.seek_epoch == last_seek_epoch
-                    && active_slot.is_some()
+                    && active_slot.as_ref().is_some_and(|slot| slot.catch_up.is_none())
                     && !config_changed;
                 if paused_with_frame {
                     guard = match shared.1.wait(guard) {
@@ -5988,7 +6155,7 @@ fn video_decoder_worker_loop(
                     sw.session_id,
                     &mut sw_errors,
                 ) {
-                    Some((attempt_idx, decoder, first_frame)) => {
+                    Some((attempt_idx, mut decoder, first_frame)) => {
                         let (src_w, src_h) = decoder.src_size();
                         let actual_backend = first_frame.backend;
                         let mut old_proxy: Option<VideoRangeProxy> = None;
@@ -6027,6 +6194,13 @@ fn video_decoder_worker_loop(
                             }
                         }
                         if swapped {
+                            let catch_up = SeekCatchUp::after_open(
+                                &mut decoder,
+                                first_frame.pts_sec,
+                                live_seek,
+                            );
+                            let landed = catch_up.is_none();
+                            let show_first = landed || !has_latest_frame(&shared);
                             let old_slot = active_slot.replace(ActiveSlot {
                                 session_id: sw.session_id,
                                 stream_idx: sw.stream_idx,
@@ -6042,6 +6216,8 @@ fn video_decoder_worker_loop(
                                 dxva_generation: clock.dxva_generation,
                                 ever_decoded: true,
                                 errors: sw_errors,
+                                catch_up,
+                                end_confirmed: false,
                             });
                             last_clock_pos = live_seek;
                             last_clock_snapshot_at = Instant::now();
@@ -6058,11 +6234,11 @@ fn video_decoder_worker_loop(
                                 clock.hw_accel_enabled,
                                 actual_backend,
                             );
-                            publish_frame(&shared, &wake_hwnd, sw.session_id, first_frame);
-                            if let Ok(mut st) = shared.0.lock() {
-                                if st.clock.active && st.clock.session_id == sw.session_id {
-                                    st.completed_seek_epoch = st.completed_seek_epoch.max(clock.seek_epoch);
-                                }
+                            if show_first {
+                                publish_frame(&shared, &wake_hwnd, sw.session_id, first_frame);
+                            }
+                            if landed {
+                                mark_seek_completed(&shared, sw.session_id, clock.seek_epoch);
                             }
                             drop(old_slot);
                             drop(old_proxy);
@@ -6150,7 +6326,7 @@ fn video_decoder_worker_loop(
                 clock.session_id,
                 &mut errors,
             ) {
-                Some((attempt_idx, decoder, first_frame)) => {
+                Some((attempt_idx, mut decoder, first_frame)) => {
                     let (src_w, src_h) = decoder.src_size();
                     let actual_backend = first_frame.backend;
                     last_clock_pos = initial_seek;
@@ -6168,11 +6344,13 @@ fn video_decoder_worker_loop(
                         clock.hw_accel_enabled,
                         actual_backend,
                     );
-                    publish_frame(&shared, &wake_hwnd, clock.session_id, first_frame);
-                    if let Ok(mut st) = shared.0.lock() {
-                        if st.clock.active && st.clock.session_id == clock.session_id {
-                            st.completed_seek_epoch = st.completed_seek_epoch.max(clock.seek_epoch);
-                        }
+                    let catch_up =
+                        SeekCatchUp::after_open(&mut decoder, first_frame.pts_sec, initial_seek);
+                    if catch_up.is_none() || !has_latest_frame(&shared) {
+                        publish_frame(&shared, &wake_hwnd, clock.session_id, first_frame);
+                    }
+                    if catch_up.is_none() {
+                        mark_seek_completed(&shared, clock.session_id, clock.seek_epoch);
                     }
                     active_slot = Some(ActiveSlot {
                         session_id: clock.session_id,
@@ -6189,6 +6367,8 @@ fn video_decoder_worker_loop(
                         dxva_generation: clock.dxva_generation,
                         ever_decoded: true,
                         errors,
+                        catch_up,
+                        end_confirmed: false,
                     });
                 }
                 None => {
@@ -6241,41 +6421,36 @@ fn video_decoder_worker_loop(
 
         let mut seek_completed_epoch_opt: Option<u64> = None;
         if let Some(ref mut slot) = active_slot {
-            match evaluate_video_sync_action(slot.decoder.last_pts_sec(), target_pos, seek_req) {
-                VideoSyncAction::SeekTo(pos) => {
-                    slot.decoder.seek_to(pos);
-                    let mut landed: Option<DecodedVideoFrame> = None;
-                    for step in 0..24 {
-                        let seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                        let want_pixels = landed.is_none()
-                            || step == 23
-                            || slot.decoder.last_pts_sec().map_or(true, |p| p >= pos - 0.12);
-                        match slot.decoder.read_frame(want_pixels, seq) {
-                            Ok(Some(frame)) => {
-                                let pts = frame.pts_sec;
-                                let old = landed.replace(frame);
-                                drop(old);
-                                if pts >= pos - 0.05 {
-                                    break;
-                                }
-                            }
-                            Ok(None) => {
-                                if slot.decoder.eof() {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                decode_err = Some(err);
-                                break;
-                            }
-                        }
-                    }
-                    frame_to_publish = landed;
-                    if decode_err.is_none() {
-                        seek_completed_epoch_opt = Some(clock.seek_epoch);
-                    }
+            if seek_req {
+                slot.end_confirmed = false;
+            }
+            let seek_now = seek_req
+                || slot.catch_up.as_ref().is_some_and(|c| c.needs_new_seek(target_pos));
+            let past_end = slot.decoder.eof()
+                && slot.decoder.last_pts_sec().is_some_and(|p| target_pos >= p);
+            let action = if slot.catch_up.is_some() && !seek_now {
+                None
+            } else {
+                Some(evaluate_video_sync_action(
+                    slot.decoder.last_pts_sec(),
+                    target_pos,
+                    seek_now,
+                ))
+            };
+            match action {
+                None => {}
+                Some(VideoSyncAction::SeekTo(_)) if past_end && !seek_now && slot.end_confirmed => {
+                    wait_dur_opt = Some(Duration::from_millis(80));
                 }
-                VideoSyncAction::DropBehind => {
+                Some(VideoSyncAction::DropBehind) if slot.decoder.eof() => {
+                    wait_dur_opt = Some(Duration::from_millis(80));
+                }
+                Some(VideoSyncAction::SeekTo(pos)) => {
+                    slot.end_confirmed = past_end && !seek_now;
+                    slot.decoder.seek_to(pos);
+                    slot.catch_up = Some(SeekCatchUp::new(pos));
+                }
+                Some(VideoSyncAction::DropBehind) => {
                     let mut newest: Option<DecodedVideoFrame> = None;
                     let mut skipped = 0u64;
                     for step in 0..6 {
@@ -6318,16 +6493,17 @@ fn video_decoder_worker_loop(
                         }
                     }
                 }
-                VideoSyncAction::Wait(wait_dur) => {
+                Some(VideoSyncAction::Wait(wait_dur)) => {
                     wait_dur_opt = Some(wait_dur);
                 }
-                VideoSyncAction::PresentNow => {
+                Some(VideoSyncAction::PresentNow) => {
                     if slot.decoder.eof() {
                         wait_dur_opt = Some(Duration::from_millis(80));
                     } else {
                         let seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
                         match slot.decoder.read_frame(true, seq) {
                             Ok(Some(frame)) => {
+                                slot.end_confirmed = false;
                                 frame_to_publish = Some(frame);
                             }
                             Ok(None) => {
@@ -6338,6 +6514,24 @@ fn video_decoder_worker_loop(
                             }
                         }
                     }
+                }
+            }
+
+            if let Some(ref mut catch_up) = slot.catch_up {
+                match catch_up.step(
+                    &mut slot.decoder,
+                    target_pos,
+                    clock.is_playing,
+                    Duration::from_millis(12),
+                    &frame_seq,
+                ) {
+                    Ok(CatchUpStep::Pending(frame)) => frame_to_publish = frame,
+                    Ok(CatchUpStep::Done(frame)) => {
+                        frame_to_publish = frame;
+                        slot.catch_up = None;
+                        seek_completed_epoch_opt = Some(clock.seek_epoch);
+                    }
+                    Err(err) => decode_err = Some(err),
                 }
             }
 
@@ -6405,12 +6599,14 @@ fn video_decoder_worker_loop(
                     dxva_generation,
                     ever_decoded,
                     mut errors,
+                    catch_up: _,
+                    end_confirmed: _,
                 } = failed;
                 drop(decoder);
                 errors.push(format!("{}: {err}", reported_backend.badge_label()));
 
                 let next_attempt = attempt_idx.saturating_add(1);
-                if let Some((new_idx, new_decoder, first_frame)) = open_slot_from_attempt(
+                if let Some((new_idx, mut new_decoder, first_frame)) = open_slot_from_attempt(
                     mf_opt,
                     &source,
                     clock.stream_width,
@@ -6438,7 +6634,14 @@ fn video_decoder_worker_loop(
                         hw_requested,
                         actual_backend,
                     );
-                    publish_frame(&shared, &wake_hwnd, session_id, first_frame);
+                    let catch_up =
+                        SeekCatchUp::after_open(&mut new_decoder, first_frame.pts_sec, target_pos);
+                    if catch_up.is_none() || !has_latest_frame(&shared) {
+                        publish_frame(&shared, &wake_hwnd, session_id, first_frame);
+                    }
+                    if catch_up.is_none() {
+                        mark_seek_completed(&shared, session_id, clock.seek_epoch);
+                    }
                     active_slot = Some(ActiveSlot {
                         session_id,
                         stream_idx,
@@ -6454,6 +6657,8 @@ fn video_decoder_worker_loop(
                         dxva_generation,
                         ever_decoded: true,
                         errors,
+                        catch_up,
+                        end_confirmed: false,
                     });
                 } else if is_session_active(&shared, session_id) {
                     let combined = errors.join("；");
@@ -6741,6 +6946,231 @@ mod tests {
         let cap_720 = plan_stream_order(&streams, BiliVideoCodecPref::Auto, 720, sw_caps, false);
         assert_eq!(cap_720[0], 3);
         assert_eq!(cap_720.len(), streams.len());
+    }
+
+    #[test]
+    fn plan_stream_order_uses_short_side_for_portrait() {
+        let portrait: Vec<BiliDashVideoStream> = [(80, 1080), (64, 720), (32, 480)]
+            .into_iter()
+            .map(|(qn, short)| {
+                let mut s = make_stream(qn, short, BiliVideoCodec::Avc, 1_000_000);
+                s.width = short;
+                s.height = short * 16 / 9;
+                s
+            })
+            .collect();
+        let caps = VideoCodecCapabilities::default();
+        for (cap, first) in [(1080, 0), (720, 1), (480, 2)] {
+            let order = plan_stream_order(&portrait, BiliVideoCodecPref::Auto, cap, caps, false);
+            assert_eq!(order[0], first, "cap {cap}");
+        }
+    }
+
+    /// 30 fps source with a keyframe every `gop` seconds, like Media Foundation: a seek lands on
+    /// the keyframe before the position.
+    struct FakeSource {
+        gop: f64,
+        duration: f64,
+        next: f64,
+        last: Option<f64>,
+        eof: bool,
+        seeks: Vec<f64>,
+        reads: usize,
+        converted: usize,
+    }
+
+    impl FakeSource {
+        fn new(gop: f64, duration: f64) -> Self {
+            Self {
+                gop,
+                duration,
+                next: 0.0,
+                last: None,
+                eof: false,
+                seeks: Vec::new(),
+                reads: 0,
+                converted: 0,
+            }
+        }
+    }
+
+    impl FrameSource for FakeSource {
+        fn last_pts_sec(&self) -> Option<f64> {
+            self.last
+        }
+
+        fn eof(&self) -> bool {
+            self.eof
+        }
+
+        fn seek_to(&mut self, pos_sec: f64) {
+            self.seeks.push(pos_sec);
+            self.next = (pos_sec.min(self.duration - 0.01) / self.gop).floor() * self.gop;
+            self.last = Some(pos_sec);
+            self.eof = false;
+        }
+
+        fn read_frame(
+            &mut self,
+            decode_pixels: bool,
+            seq: u64,
+        ) -> Result<Option<DecodedVideoFrame>, String> {
+            if self.next >= self.duration - 1e-6 {
+                self.eof = true;
+                return Ok(None);
+            }
+            self.reads += 1;
+            let pts = self.next;
+            self.last = Some(pts);
+            self.next += 1.0 / 30.0;
+            if !decode_pixels {
+                return Ok(None);
+            }
+            self.converted += 1;
+            Ok(Some(DecodedVideoFrame::from_bgra(2, 2, pts, seq, Arc::new(vec![0; 16]))))
+        }
+    }
+
+    fn run_catch_up(
+        cu: &mut SeekCatchUp,
+        src: &mut FakeSource,
+        target: f64,
+        playing: bool,
+    ) -> Option<f64> {
+        let seq = AtomicU64::new(0);
+        for _ in 0..100_000 {
+            match cu.step(src, target, playing, Duration::ZERO, &seq).unwrap() {
+                CatchUpStep::Pending(_) => assert!(!cu.needs_new_seek(target)),
+                CatchUpStep::Done(f) => return f.map(|f| f.pts_sec),
+            }
+        }
+        panic!("catch-up never finished");
+    }
+
+    #[test]
+    fn seek_catch_up_reaches_target_with_one_seek_and_few_conversions() {
+        for playing in [false, true] {
+            let mut src = FakeSource::new(10.0, 60.0);
+            src.seek_to(19.5);
+            let mut cu = SeekCatchUp::new(19.5);
+            let pts = run_catch_up(&mut cu, &mut src, 19.5, playing).unwrap();
+            assert!((pts - 19.5).abs() < 0.051, "playing={playing} pts={pts}");
+            if !playing {
+                assert!(pts <= 19.501 && pts > 19.5 - 0.034, "pts={pts}");
+            }
+            assert_eq!(src.seeks.len(), 1);
+            assert!(src.reads > 280, "must decode from the keyframe: {}", src.reads);
+            assert!(src.converted <= 6, "converted {} frames", src.converted);
+        }
+    }
+
+    #[test]
+    fn seek_catch_up_shows_last_frame_past_the_end() {
+        let mut src = FakeSource::new(10.0, 24.0);
+        src.seek_to(30.0);
+        let mut cu = SeekCatchUp::new(30.0);
+        let pts = run_catch_up(&mut cu, &mut src, 30.0, false).unwrap();
+        assert!(pts > 23.9, "pts={pts}");
+        assert!(src.eof, "the end must be known afterwards");
+        assert_eq!(src.seeks.len(), 2);
+    }
+
+    #[test]
+    fn seek_catch_up_reseeks_only_when_it_helps() {
+        let mut cu = SeekCatchUp::new(100.0);
+        cu.last_read_pts = Some(95.0);
+        assert!(!cu.needs_new_seek(100.0));
+        assert!(!cu.needs_new_seek(104.0));
+        assert!(cu.needs_new_seek(90.0));
+        assert!(cu.needs_new_seek(113.0));
+        cu.last_read_pts = Some(112.5);
+        assert!(!cu.needs_new_seek(113.0));
+
+        let mut src = FakeSource::new(10.0, 60.0);
+        assert!(SeekCatchUp::after_open(&mut src, 9.98, 10.0).is_none());
+        assert!(SeekCatchUp::after_open(&mut src, 10.0, 18.0).is_some());
+        assert!(src.seeks.is_empty());
+        assert!(SeekCatchUp::after_open(&mut src, 0.0, 40.0).is_some());
+        assert_eq!(src.seeks, vec![40.0]);
+    }
+
+    /// Drives the real worker on a local file with a 10 s keyframe interval. Runs only when
+    /// `AM_LIGHT_LONG_GOP_MP4` names such a file (30 fps, at least 24 s).
+    #[test]
+    fn long_gop_seek_lands_on_target_and_idles_past_the_end() {
+        let Some(path) = std::env::var_os("AM_LIGHT_LONG_GOP_MP4").map(PathBuf::from) else {
+            return;
+        };
+        let eng = BiliVideoEngine::new();
+        if let Ok(mut st) = eng.shared.0.lock() {
+            st.clock.active = true;
+            st.clock.session_id = 1;
+            st.clock.source = Some(VideoMediaSource::LocalFile(path));
+            st.clock.stream_width = 1280;
+            st.clock.stream_height = 720;
+        }
+        eng.ensure_worker_started();
+        let wait_for = |what: &str, ok: &dyn Fn(f64) -> bool| -> f64 {
+            let t0 = Instant::now();
+            loop {
+                let pts = eng.latest_frame().map(|f| f.pts_sec);
+                if let Some(p) = pts.filter(|p| ok(*p)) {
+                    eprintln!("LONG_GOP {what}: pts={p:.3} after {} ms", t0.elapsed().as_millis());
+                    return p;
+                }
+                assert!(t0.elapsed() < Duration::from_secs(8), "{what}: stuck at {pts:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for("open", &|_| true);
+
+        // Paused seek far from the keyframe: exactly the frame that covers the position.
+        for target in [7.31, 9.95, 12.5, 3.2] {
+            eng.sync_audio_clock(target, false, true);
+            wait_for("paused seek", &|p| p <= target + 0.001 && p > target - 1.0 / 30.0 - 0.001);
+        }
+
+        // Playing after a seek: the picture catches up with the clock and then stays with it.
+        let t0 = Instant::now();
+        eng.sync_audio_clock(16.0, true, true);
+        let mut in_sync_since: Option<Instant> = None;
+        while in_sync_since.is_none_or(|t| t.elapsed() < Duration::from_millis(1000)) {
+            assert!(t0.elapsed() < Duration::from_secs(7), "never stayed in sync");
+            let now = 16.0 + t0.elapsed().as_secs_f64();
+            eng.sync_audio_clock(now, true, false);
+            std::thread::sleep(Duration::from_millis(16));
+            if (eng.latest_frame().unwrap().pts_sec - now).abs() > 0.2 {
+                in_sync_since = None;
+            } else if in_sync_since.is_none() {
+                eprintln!("LONG_GOP playing: in sync after {} ms", t0.elapsed().as_millis());
+                in_sync_since = Some(Instant::now());
+            }
+        }
+
+        // The clock runs past the end of the video: last frame stays, the worker sleeps.
+        eng.sync_audio_clock(23.8, true, true);
+        wait_for("tail", &|p| p > 23.7);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(1500) {
+            eng.sync_audio_clock(23.8 + t0.elapsed().as_secs_f64() * 3.0, true, false);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let before = eng.frame_seq_counter.load(Ordering::Acquire);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(1000) {
+            eng.sync_audio_clock(28.3 + t0.elapsed().as_secs_f64(), true, false);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let reads = eng.frame_seq_counter.load(Ordering::Acquire) - before;
+        eprintln!("LONG_GOP reads per second past the end={reads}");
+        assert!(reads <= 40, "worker spins past the end: {reads} reads/s");
+
+        // Seeking past the end while paused still shows the last frame.
+        eng.sync_audio_clock(2.0, false, true);
+        wait_for("back", &|p| p < 2.1);
+        eng.sync_audio_clock(23.99, false, true);
+        wait_for("paused tail", &|p| p > 23.9);
+        eng.stop();
     }
 
     #[test]
