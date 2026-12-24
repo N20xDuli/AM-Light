@@ -1096,3 +1096,366 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
         assert_eq!(r.total_d2d_end_draw_errors(), 0, "zero D2D EndDraw errors across all 5 proofs");
     });
 }
+
+fn feed(n: usize) -> Vec<BiliFeedVideoItem> {
+    let titles = [
+        "【4K 现场】夏夜音乐节全程回放：从日落唱到星光，安可三首一刀未剪",
+        "十分钟看懂混音",
+        "How a grand piano is made, from the forest to the concert hall (full documentary)",
+        "录音棚的一天",
+        "把旧吉他修到能上台：换弦、调桥、打磨品丝，新手也能跟着做的完整教程",
+    ];
+    (0..n)
+        .map(|i| BiliFeedVideoItem {
+            bvid: format!("BVfeed{i:06}"),
+            title: titles[i % titles.len()].to_string(),
+            author: ["午夜录音室", "UP 小林", "Studio North"][i % 3].to_string(),
+            cover_url: Some(format!("https://test.local/cover/{}.bmp", i % 6)),
+            duration_sec: 65.0 + 247.0 * i as f64,
+            play_count: 1_200 + 38_000 * i as u64,
+            danmaku_count: 40 + 900 * i as u64,
+            pubdate: 1_764_411_420,
+            reason: (i % 4 == 1).then(|| "3万点赞".to_string()),
+            track_input: track(&format!("bili:BVfeed{i:06}"), titles[i % titles.len()]),
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn home_ui(n: usize) -> AppUi {
+    let mut ui = AppUi::new(0);
+    ui.settings.language = AppLanguage::ZhCn;
+    i18n::set_active_language(AppLanguage::ZhCn);
+    ui.settings.reduce_motion = false;
+    ui.settings.playback_backend = PlaybackBackend::Bilibili;
+    ui.settings.bili_ui_mode = BiliUiMode::Video;
+    ui.route = PageRoute::Home;
+    ui.is_window_focused = true;
+    ui.bili_home.feed_items = feed(n);
+    ui
+}
+
+/// Draws frames until nothing moves any more and returns how many it took.
+fn frames_to_rest(ui: &mut AppUi, r: &mut D2DRenderer) -> usize {
+    for n in 0..400 {
+        ui.step_and_render_ex(r, 0.016, false);
+        if !ui.has_settling_toggle && !ui.has_settling_hover {
+            return n;
+        }
+    }
+    panic!("still moving after 400 frames");
+}
+
+#[test]
+fn bili_carousel_turns_comes_to_rest_and_waits_under_the_pointer() {
+    with_renderer(|r| {
+        let mut ui = home_ui(30);
+        frames_to_rest(&mut ui, r);
+        let hero = ui.bili_home.carousel_rect;
+        assert!(hero.w > 300.0, "{hero:?}");
+        assert!(ui.marquee_next_wake_ms().is_some(), "an idle window must wake for the next slide");
+
+        // Back from the first slide goes round the short way and lands exactly on the last.
+        ui.execute_action(UiAction::BiliCarouselStep(-1));
+        ui.step_and_render_ex(r, 0.016, false);
+        assert!(ui.bili_home.carousel_pos.value < 0.0, "must not run through all slides");
+        assert!(ui.has_settling_toggle);
+        let n = frames_to_rest(&mut ui, r);
+        assert!((5..120).contains(&n), "{n} frames");
+        assert_eq!(ui.bili_home.carousel_pos.value, 4.0);
+
+        // Time is up, but the pointer rests on it. After it leaves the full wait starts again.
+        ui.bili_home.carousel_last_advance = Instant::now() - std::time::Duration::from_secs(30);
+        ui.mouse_pos = (hero.center_x(), hero.y + 60.0);
+        ui.step_and_render_ex(r, 0.016, false);
+        ui.mouse_pos = (-9999.0, -9999.0);
+        frames_to_rest(&mut ui, r);
+        assert_eq!(ui.bili_home.carousel_idx, 4);
+        assert!(ui.marquee_next_wake_ms().is_some_and(|ms| ms > 4_000));
+        ui.bili_home.carousel_last_advance = Instant::now() - std::time::Duration::from_secs(30);
+        ui.step_and_render_ex(r, 0.016, false);
+        assert_eq!(ui.bili_home.carousel_idx, 0);
+    });
+}
+
+#[test]
+fn bili_carousel_drag_turns_the_page_and_a_click_plays_the_slide() {
+    with_renderer(|r| {
+        let mut ui = home_ui(30);
+        frames_to_rest(&mut ui, r);
+        let hero = ui.bili_home.carousel_rect;
+        let (x, y) = (hero.center_x(), hero.y + 80.0);
+        ui.on_mouse_down(x, y);
+        ui.on_mouse_move(x - 90.0, y);
+        ui.step_and_render_ex(r, 0.016, false);
+        assert!((ui.bili_home.carousel_pos.value - 90.0 / hero.w).abs() < 0.01, "follows the pointer");
+        ui.on_mouse_up(x - 90.0, y);
+        assert_eq!(ui.bili_home.carousel_idx, 1);
+        assert_ne!(ui.smtc.adam_id.as_deref(), Some("bili:BVfeed000000"), "a drag must not play");
+        frames_to_rest(&mut ui, r);
+        ui.on_mouse_down(x, y);
+        ui.on_mouse_up(x + 1.0, y);
+        assert_eq!(ui.smtc.adam_id.as_deref(), Some("bili:BVfeed000001"));
+    });
+}
+
+#[test]
+fn bili_player_bar_and_menus_fade_and_settle_while_paused() {
+    with_renderer(|r| {
+        let mut ui = AppUi::new(0);
+        open_stage(&mut ui, 1000);
+        ui.settings.reduce_motion = false;
+        ui.bili_video_stage.page_info = Some(sample_rich_page_info(1920, 1080));
+        ui.bili_video_engine
+            .inject_test_frame(640, 360, synthetic_video_frame_bgra(640, 360, 0));
+        ui.smtc.status = "Paused".to_string();
+        for _ in 0..120 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        // Pausing with the bar hidden: it has to come back completely, without a mouse move.
+        ui.bili_video_stage.hud_alpha = 0.0;
+        assert!(ui.bili_video_stage.is_animating(false, false));
+        // An open menu closes softly and takes no clicks on the way.
+        ui.execute_action(UiAction::ToggleBiliVideoPopover(BiliVideoPopover::Quality));
+        for _ in 0..60 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        assert!(ui.bili_video_stage.popover_rect.w > 100.0);
+        ui.execute_action(UiAction::CloseBiliVideoPopover);
+        ui.step_and_render_ex(r, 0.016, false);
+        assert_eq!(ui.bili_video_stage.popover_shown, Some(BiliVideoPopover::Quality));
+        assert!(!ui
+            .hit_regions
+            .iter()
+            .any(|h| matches!(h.action, UiAction::SetBiliVideoMaxHeight(_))));
+        for _ in 0..200 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        assert_eq!(ui.bili_video_stage.hud_alpha, 1.0);
+        assert_eq!(ui.bili_video_stage.popover_shown, None);
+        assert!(!ui.bili_video_stage.is_animating(false, false));
+        assert!(!ui.has_settling_toggle && !ui.has_settling_hover, "paused page must come to rest");
+    });
+}
+
+#[test]
+fn bili_long_comment_opens_and_folds() {
+    with_renderer(|r| {
+        let mut ui = AppUi::new(0);
+        open_stage(&mut ui, 1000);
+        ui.bili_video_stage.page_info = Some(sample_rich_page_info(1920, 1080));
+        let mut items = sample_rich_bili_comments();
+        items[0].content = "很长的评论，一行接着一行。".repeat(60);
+        ui.bili_video_stage.comments = items;
+        ui.step_and_render_ex(r, 0.016, false);
+        let folded = ui.bili_video_stage.left_max_scroll_y;
+        let more = ui.hit_regions.iter().find_map(|h| match &h.action {
+            UiAction::ToggleBiliCommentExpand(id) => Some(id.clone()),
+            _ => None,
+        });
+        assert_eq!(more.as_deref(), Some("rc-1"));
+        ui.execute_action(UiAction::ToggleBiliCommentExpand("rc-1".to_string()));
+        ui.step_and_render_ex(r, 0.016, false);
+        assert!(ui.bili_video_stage.left_max_scroll_y > folded + 60.0);
+        ui.execute_action(UiAction::ToggleBiliCommentExpand("rc-1".to_string()));
+        ui.step_and_render_ex(r, 0.016, false);
+        assert!((ui.bili_video_stage.left_max_scroll_y - folded).abs() < 1.0);
+    });
+}
+
+/// Pictures of the Bilibili pages for looking at: set AM_LIGHT_BILI_SHOTS to a folder.
+#[test]
+#[ignore = "writes pictures to AM_LIGHT_BILI_SHOTS"]
+fn bili_page_pictures() {
+    let Some(dir) = std::env::var_os("AM_LIGHT_BILI_SHOTS").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).expect("picture folder");
+    with_renderer(|r| {
+        for i in 0..6u32 {
+            let bmp = encode_bgra_bmp(480, 270, &synthetic_video_frame_bgra(480, 270, (i % 3) as u8));
+            for large in [false, true] {
+                r.insert_artwork_bytes(format!("https://test.local/cover/{i}.bmp"), &bmp, large);
+            }
+        }
+        r.insert_artwork_bytes(TEST_EMOTE_DOGE_URL.to_string(), &synthetic_emote_bmp(false), false);
+        r.insert_artwork_bytes(TEST_EMOTE_ZAN_URL.to_string(), &synthetic_emote_bmp(true), false);
+        let save = |r: &mut D2DRenderer, name: &str| {
+            r.save_backbuffer_to_png(&dir.join(format!("{name}.png"))).expect("save png");
+        };
+        let light = |ui: &mut AppUi, r: &mut D2DRenderer, on: bool| {
+            ui.settings.theme_mode = if on { AppThemeMode::Light } else { AppThemeMode::Dark };
+            Theme::set_light_mode(on);
+            r.set_light_mode(on);
+        };
+
+        // Home: at rest, half way to the next slide, a card under the pointer, loading.
+        for (theme, on) in [("dark", false), ("light", true)] {
+            let mut ui = home_ui(30);
+            light(&mut ui, r, on);
+            for _ in 0..60 {
+                ui.step_and_render_ex(r, 0.016, false);
+            }
+            save(r, &format!("home_{theme}"));
+            ui.execute_action(UiAction::BiliCarouselStep(1));
+            for _ in 0..7 {
+                ui.step_and_render_ex(r, 0.016, false);
+            }
+            save(r, &format!("home_{theme}_turning"));
+            let card = ui
+                .hit_regions
+                .iter()
+                .filter(|h| matches!(h.action, UiAction::PlayBiliVideo { .. }))
+                .nth(2)
+                .map(|h| h.rect)
+                .unwrap();
+            ui.mouse_pos = (card.center_x() + 40.0, card.y + 60.0);
+            ui.smtc.adam_id = Some("bili:BVfeed000006:1".to_string());
+            ui.smtc.title = "x".to_string();
+            for _ in 0..60 {
+                ui.step_and_render_ex(r, 0.016, false);
+            }
+            save(r, &format!("home_{theme}_hover"));
+            ui.mouse_pos = (-9999.0, -9999.0);
+            ui.bili_home.feed_items.clear();
+            ui.bili_home.feed_loading = true;
+            ui.step_and_render_ex(r, 0.016, false);
+            save(r, &format!("home_{theme}_loading"));
+            ui.bili_home.feed_loading = false;
+            ui.bili_home.feed_error = Some("网络连接失败，请检查网络后重试".to_string());
+            ui.step_and_render_ex(r, 0.016, false);
+            save(r, &format!("home_{theme}_error"));
+        }
+
+        // Social pages.
+        use crate::bilibili_api::{BiliDynamicItem, BiliDynamicUp, BiliMessageItem, BiliMessageTab};
+        let mut ui = home_ui(12);
+        light(&mut ui, r, true);
+        ui.settings.bili_cookie = "test".to_string();
+        ui.route = PageRoute::BiliDynamic;
+        ui.bili_social.dyn_filter = bilibili_api::BiliDynamicFilter::All;
+        ui.bili_social.dyn_ups = (0..30)
+            .map(|i| BiliDynamicUp { mid: i + 1, name: format!("UP {i} 号录音室"), has_update: i % 3 == 0, ..Default::default() })
+            .collect();
+        ui.bili_social.dyn_up_page_offset = 5;
+        ui.bili_social.dyn_items = (0..6)
+            .map(|i| BiliDynamicItem {
+                id: format!("d{i}"),
+                author_name: "午夜录音室".to_string(),
+                pub_label: "3小时前".to_string(),
+                text: ["新曲上线，欢迎来听。", &"今天把整套设备重新接了一遍，顺手写了一篇长文讲讲声卡、话放和监听之间的关系。".repeat(6)][i % 2].to_string(),
+                video: (i % 3 == 0).then(|| feed(6)[i % 5].clone()),
+                forward_author: (i == 1).then(|| "Studio North".to_string()),
+                forward_text: (i == 1).then(|| "Recording a string quartet in one take: microphones, room and nerves. ".repeat(6)),
+                like_count: 1234,
+                comment_count: 56,
+                ..Default::default()
+            })
+            .collect();
+        for _ in 0..60 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        save(r, "dynamic_light");
+        ui.route = PageRoute::BiliMessages;
+        ui.bili_social.msg_tab = BiliMessageTab::At;
+        ui.bili_social.unread.reply = 3;
+        ui.bili_social.msg_items = (0..8)
+            .map(|i| BiliMessageItem {
+                id: format!("m{i}"),
+                tab: BiliMessageTab::At,
+                sender_name: "声学研究所".to_string(),
+                summary: "这段和声进行太漂亮了，求问第二段副歌里叠的是什么音色，是合成器还是真的弦乐？我听了好几遍都没分辨出来，麻烦解答一下。".to_string(),
+                source_title: "【Hi-Res 现场】夕阳录音棚不插电特别篇 · 原声母带直出".to_string(),
+                source_bvid: Some(BVID.to_string()),
+                timestamp: 1_764_411_420,
+                unread: i < 2,
+                ..Default::default()
+            })
+            .collect();
+        for _ in 0..60 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        save(r, "messages_light");
+        ui.bili_social.msg_items.clear();
+        ui.bili_social.msg_loading = true;
+        ui.step_and_render_ex(r, 0.016, false);
+        save(r, "messages_light_loading");
+
+        // Video page.
+        for (name, lang) in [("zh", AppLanguage::ZhCn), ("en", AppLanguage::En), ("ja", AppLanguage::Ja)] {
+            let mut ui = AppUi::new(0);
+            light(&mut ui, r, false);
+            open_stage(&mut ui, 1000);
+            ui.settings.language = lang;
+            i18n::set_active_language(lang);
+            ui.settings.reduce_motion = false;
+            ui.smtc.duration_sec = 5248.0;
+            ui.smtc.position_sec = 1888.0;
+            ui.smtc.status = "Paused".to_string();
+            let mut info = sample_rich_page_info(1920, 1080);
+            for rel in &mut info.related_videos {
+                rel.cover_url = Some("https://test.local/cover/1.bmp".to_string());
+            }
+            ui.bili_video_stage.page_info = Some(info);
+            ui.bili_video_stage.comments = sample_rich_bili_comments();
+            ui.bili_video_stage.comments[1].content = "很长的评论，一行接着一行。".repeat(40);
+            ui.bili_video_stage.comments[2].content = "Absolutely wonderful performance, the arrangement around @BVtest breathes so naturally that you forget it is a recording.".to_string();
+            ui.bili_video_stage.comments_total = Some(1840);
+            ui.bili_video_stage.desc_expanded = true;
+            ui.bili_video_stage.danmaku_items = ["前方高能", "这个混音太干净了", "收藏", "泪目", "Bravo!"]
+                .iter()
+                .enumerate()
+                .map(|(i, t)| crate::bili_danmaku::DanmakuItem {
+                    time_sec: 1884.0 + i as f64 * 0.7,
+                    mode: crate::bili_danmaku::DanmakuMode::Scroll,
+                    font_size: 25.0,
+                    color_rgb: [0xFFFFFF, 0xFFD54F, 0x101010, 0x66CCFF, 0xFFFFFF][i],
+                    timestamp: i as u64,
+                    text: t.to_string(),
+                    advanced: None,
+                })
+                .collect();
+            ui.bili_video_stage.danmaku_rev = 1;
+            ui.settings.bili_danmaku_opacity = 0.6;
+            ui.bili_video_engine
+                .inject_test_frame(640, 360, synthetic_video_frame_bgra(640, 360, 0));
+            ui.bili_video_stage.video_aspect_override_for_test = Some((1920, 1080));
+            for _ in 0..40 {
+                ui.step_and_render_ex(r, 0.016, false);
+            }
+            let pr = ui.bili_video_stage.player_rect;
+            ui.mouse_pos = (pr.x + pr.w * 0.62, pr.bottom() - 41.0);
+            for _ in 0..40 {
+                ui.step_and_render_ex(r, 0.016, false);
+            }
+            save(r, &format!("video_{name}_seek_hover"));
+            for (pop, menu) in [
+                (BiliVideoPopover::Quality, "quality"),
+                (BiliVideoPopover::Codec, "codec"),
+                (BiliVideoPopover::DanmakuSettings, "danmaku"),
+                (BiliVideoPopover::PlayerSettings, "player"),
+            ] {
+                ui.execute_action(UiAction::ToggleBiliVideoPopover(pop));
+                for _ in 0..40 {
+                    ui.step_and_render_ex(r, 0.016, false);
+                }
+                save(r, &format!("video_{name}_menu_{menu}"));
+                ui.execute_action(UiAction::CloseBiliVideoPopover);
+            }
+            ui.is_window_fullscreen = true;
+            ui.mouse_pos = (700.0, 770.0);
+            for _ in 0..40 {
+                ui.step_and_render_ex(r, 0.016, false);
+            }
+            save(r, &format!("video_{name}_fullscreen"));
+            ui.is_window_fullscreen = false;
+            ui.mouse_pos = (-9999.0, -9999.0);
+            ui.bili_video_stage.left_scroll_target_y = 260.0;
+            for _ in 0..60 {
+                ui.step_and_render_ex(r, 0.016, false);
+            }
+            save(r, &format!("video_{name}_comments"));
+        }
+        i18n::set_active_language(AppLanguage::ZhCn);
+    });
+}

@@ -1934,12 +1934,21 @@ impl AppUi {
         .1
     }
 
-    /// Returns milliseconds until the next marquee cycle starts after a 3-second pause (when idle),
-    /// so `lib.rs` can sleep at 0% CPU in `GetMessageW` and wake cleanly via a one-shot Win32 timer.
+    /// Returns milliseconds until something moves by itself again (when idle): the next marquee
+    /// cycle after its 3-second pause, or the next slide of the Bilibili carousel. `lib.rs` can so
+    /// sleep at 0% CPU in `GetMessageW` and wake cleanly via a one-shot Win32 timer.
     pub fn marquee_next_wake_ms(&self) -> Option<u32> {
         if self.settings.reduce_motion || self.is_window_minimized {
             return None;
         }
+        let marquee = self.marquee_wake_ms();
+        match self.bili_carousel_wake_ms() {
+            Some(ms) => Some(marquee.map_or(ms, |m| m.min(ms))),
+            None => marquee,
+        }
+    }
+
+    fn marquee_wake_ms(&self) -> Option<u32> {
         if self.show_lyrics_overlay {
             return self
                 .lyrics_view
@@ -3265,23 +3274,27 @@ impl AppUi {
                 self.bili_home.active_tab.hash(&mut rh);
                 self.bili_home.feed_items.len().hash(&mut rh);
                 self.bili_home.carousel_idx.hash(&mut rh);
+                self.bili_home.motion_seq.hash(&mut rh);
                 self.bili_home.feed_loading.hash(&mut rh);
                 self.bili_social.unread.total().hash(&mut rh);
             }
             PageRoute::BiliDynamic => {
                 self.bili_social.dyn_filter.hash(&mut rh);
                 self.bili_social.dyn_selected_mid.hash(&mut rh);
+                self.bili_home.motion_seq.hash(&mut rh);
                 self.bili_social.dyn_items.len().hash(&mut rh);
                 self.bili_social.dyn_loading.hash(&mut rh);
             }
             PageRoute::BiliMessages => {
                 self.bili_social.msg_tab.hash(&mut rh);
+                self.bili_home.motion_seq.hash(&mut rh);
                 self.bili_social.msg_items.len().hash(&mut rh);
                 self.bili_social.msg_loading.hash(&mut rh);
                 self.bili_social.unread.total().hash(&mut rh);
             }
             PageRoute::BiliFavorites => {
                 self.bili_social.fav_selected_id.hash(&mut rh);
+                self.bili_home.motion_seq.hash(&mut rh);
                 self.bili_social.fav_folders.len().hash(&mut rh);
                 self.bili_social.fav_tracks.len().hash(&mut rh);
                 self.bili_social.fav_loading.hash(&mut rh);

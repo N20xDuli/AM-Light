@@ -503,6 +503,74 @@ impl D2DRenderer {
         );
     }
 
+    /// Draws wrapped text verbatim. When it does not fit `rect`, the last line that does ends in "…".
+    pub fn draw_text_wrapped_ellipsis(
+        &mut self,
+        text: &str,
+        rect: RectF,
+        size: f32,
+        weight: u16,
+        color: Color,
+        align: TextAlign,
+    ) {
+        if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 || color.a <= 0.001 {
+            return;
+        }
+        let size_tenths = (size * 10.0).round().clamp(60.0, 1200.0) as u64;
+        let w_q = (rect.w * 2.0).round().clamp(2.0, 16_000.0) as u32;
+        let h_q = (rect.h * 2.0).round().clamp(2.0, 8_000.0) as u32;
+        let mut key: u64 = 0x9ae1_6a3b_2f90_404f;
+        for &b in text.as_bytes() {
+            key = (key ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+        key ^= (size_tenths << 48)
+            | ((weight as u64) << 36)
+            | ((align as u64) << 32)
+            | ((w_q as u64 & 0xFFFF) << 16)
+            | (h_q as u64 & 0xFFFF);
+        key = key.wrapping_mul(0x0100_0000_01b3);
+
+        let cached = self.text_layout_cache.get_touch(&key).cloned();
+        let layout = match cached {
+            Some(layout) => layout,
+            None => {
+                let Some((fmt, ellipsis)) =
+                    self.get_or_create_format(size, weight, align, false, true, false)
+                else {
+                    return;
+                };
+                let utf16: Vec<u16> = text.encode_utf16().collect();
+                let made = unsafe {
+                    self.dwrite
+                        .CreateTextLayout(&utf16, &fmt, (w_q as f32) * 0.5, (h_q as f32) * 0.5)
+                };
+                let Ok(layout) = made else {
+                    return;
+                };
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                unsafe {
+                    let _ = layout.SetTrimming(&trim, &ellipsis);
+                }
+                let max_layouts = if self.aggressive_memory_release { 320 } else { 1024 };
+                self.text_layout_cache.insert(key, layout.clone(), max_layouts);
+                layout
+            }
+        };
+        let brush = self.brush(color);
+        unsafe {
+            self.dc.DrawTextLayout(
+                pt2(rect.x, rect.y),
+                &layout,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+        }
+    }
+
     /// Returns `true` ONLY for truly ticking numeric readouts (`-mm:ss` countdown timers and live
     /// telemetry readouts like `143.8 FPS`, `-12.4 dB`, `6.9 ms`, `-14.2 LUFS`) so static track
     /// durations (`"3:42"`), row indices (`"1"`), sample rates (`"44.1 kHz"`), and sync offsets

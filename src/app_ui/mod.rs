@@ -225,6 +225,7 @@ pub mod cache_stats;
 pub use cache_stats::{CacheMemCounts, CacheOverviewSnapshot, PlatformCacheEntry};
 mod page_bili_home;
 mod page_bili_social;
+mod page_bili_ui;
 mod page_bili_video;
 mod page_custom_sources;
 mod page_detail;
