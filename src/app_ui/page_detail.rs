@@ -2241,7 +2241,7 @@ impl AppUi {
                         12.8,
                         weight,
                         if sel {
-                            Color::rgb(255, 255, 255)
+                            Theme::on_accent(Theme::accent())
                         } else {
                             Theme::text_primary()
                         },

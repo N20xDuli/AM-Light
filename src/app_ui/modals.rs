@@ -819,7 +819,7 @@ impl AppUi {
                 right_specs.push((
                     i18n::translate_ui_text("打开并同步 Apple Music").into_owned(),
                     GlassBtnVariant::Tinted(Theme::accent()),
-                    Color::rgb(255, 255, 255),
+                    Theme::on_accent(Theme::accent()),
                     UiAction::SyncAmLibraryAndVerify {
                         playlist_id: tm.created_playlist_id.clone(),
                     },
@@ -4032,7 +4032,7 @@ impl AppUi {
             ok_btn,
             13.2,
             600,
-            Color::rgb(255, 255, 255),
+            Theme::on_accent(Theme::accent()),
             TextAlign::Center,
             true,
             false,

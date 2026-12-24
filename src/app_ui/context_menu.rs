@@ -3677,7 +3677,7 @@ impl AppUi {
                                         r.fill_rounded_rect(
                                             pr,
                                             pr.h * 0.5,
-                                            Color::rgba(255, 255, 255, 0.10),
+                                            Theme::ink(0.10),
                                         );
                                     }
                                     r.draw_text(

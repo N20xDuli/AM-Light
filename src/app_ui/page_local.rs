@@ -1432,7 +1432,7 @@ impl AppUi {
                 self.glass_off(),
             );
             let up_fg = if self.local_am_upload_running {
-                Color::rgb(255, 255, 255)
+                Theme::on_accent(Theme::signal_amber())
             } else {
                 Theme::text_primary()
             };
@@ -1475,7 +1475,7 @@ impl AppUi {
                     cancel_btn,
                     12.0,
                     600,
-                    Color::rgb(255, 255, 255),
+                    Theme::on_accent(Theme::accent()),
                     TextAlign::Center,
                     true,
                     false,
@@ -1514,7 +1514,11 @@ impl AppUi {
                     sync_btn,
                     12.2,
                     600,
-                    Color::rgb(255, 255, 255),
+                    Theme::on_accent(if self.am_sync_running {
+                        Theme::signal_amber()
+                    } else {
+                        Theme::accent()
+                    }),
                     TextAlign::Center,
                     true,
                     false,
@@ -1774,7 +1778,7 @@ impl AppUi {
                     .iter()
                     .all(|t| self.local_batch.selected_ids.contains(&t.id));
             let has_sel = sel_cnt > 0;
-            let white_fg = Color::rgb(255, 255, 255);
+            let tint_fg = Theme::on_accent(Theme::accent());
 
             // Left cluster: [播放] [下一首播放] [加入歌单] [从列表中移除]
             let left_specs: [(SfIcon, &str, UiAction, bool, bool); 4] = [
@@ -1839,7 +1843,7 @@ impl AppUi {
                     glass_off,
                 );
                 let fg = if is_pl_open || (is_primary && has_sel) {
-                    white_fg
+                    tint_fg
                 } else if !has_sel {
                     Theme::text_muted()
                 } else if is_danger && hov {
@@ -1848,7 +1852,7 @@ impl AppUi {
                     Theme::text_primary()
                 };
                 let ic_col = if is_pl_open || (is_primary && has_sel) {
-                    white_fg
+                    tint_fg
                 } else if !has_sel {
                     Theme::text_muted()
                 } else if is_danger && hov {
@@ -2021,7 +2025,7 @@ impl AppUi {
                 .clamp(100.0, 172.0);
             let play_r = RectF::new(lx, toolbar_y, play_w, btn_h);
             let play_hov = allow_hov && play_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let white_fg = Color::rgb(255, 255, 255);
+            let tint_fg = Theme::on_accent(Theme::accent());
             r.draw_liquid_glass_button(
                 play_r,
                 btn_h * 0.5,
@@ -2034,14 +2038,14 @@ impl AppUi {
             r.draw_icon(
                 SfIcon::Play,
                 RectF::new(play_r.x + 15.5, play_r.y + (btn_h - 13.0) * 0.5, 13.0, 13.0),
-                white_fg,
+                tint_fg,
             );
             r.draw_text(
                 play_lbl,
                 RectF::new(play_r.x + 33.0, play_r.y, play_r.w - 42.0, play_r.h),
                 13.0,
                 600,
-                white_fg,
+                tint_fg,
                 TextAlign::Left,
                 true,
                 false,
@@ -2111,7 +2115,7 @@ impl AppUi {
                 SfIcon::MoreDots,
                 RectF::new(more_r.x + 9.5, more_r.y + 9.5, 15.0, 15.0),
                 if self.local_more_menu_open {
-                    white_fg
+                    tint_fg
                 } else if more_hov {
                     Theme::text_primary()
                 } else {
@@ -2765,7 +2769,7 @@ impl AppUi {
         if checked || partial {
             r.fill_rounded_rect(rect, rad, Theme::accent());
             if checked {
-                r.draw_icon(SfIcon::Check, rect.inset(3.2, 3.2), Color::rgb(255, 255, 255));
+                r.draw_icon(SfIcon::Check, rect.inset(3.2, 3.2), Theme::on_accent(Theme::accent()));
             } else {
                 let dash = RectF::new(
                     rect.center_x() - 4.5,
@@ -2773,7 +2777,7 @@ impl AppUi {
                     9.0,
                     2.0,
                 );
-                r.fill_rounded_rect(dash, 1.0, Color::rgb(255, 255, 255));
+                r.fill_rounded_rect(dash, 1.0, Theme::on_accent(Theme::accent()));
             }
         } else {
             r.fill_rounded_rect(rect, rad, Theme::ink(if hovered { 0.10 } else { 0.04 }));
@@ -4240,7 +4244,7 @@ impl AppUi {
                     retry_btn,
                     12.8,
                     600,
-                    Color::rgb(255, 255, 255),
+                    Theme::on_accent(Theme::accent()),
                     TextAlign::Center,
                     true,
                     false,
@@ -4607,8 +4611,10 @@ impl AppUi {
             self.mouse_pos,
             self.glass_off(),
         );
-        let sync_fg = if self.am_sync_running || pending_cnt > 0 {
-            Color::rgb(255, 255, 255)
+        let sync_fg = if self.am_sync_running {
+            Theme::on_accent(Theme::signal_amber())
+        } else if pending_cnt > 0 {
+            Theme::on_accent(Theme::accent())
         } else {
             Theme::text_primary()
         };
@@ -4667,7 +4673,7 @@ impl AppUi {
                 12.2,
                 500,
                 if self.downloads_paused {
-                    Color::rgb(255, 255, 255)
+                    Theme::on_accent(Theme::signal_amber())
                 } else {
                     Theme::text_primary()
                 },
@@ -4705,7 +4711,7 @@ impl AppUi {
                 self.glass_off(),
             );
             let dl_up_fg = if self.local_am_upload_running {
-                Color::rgb(255, 255, 255)
+                Theme::on_accent(Theme::signal_amber())
             } else {
                 Theme::text_primary()
             };
@@ -4778,7 +4784,7 @@ impl AppUi {
             };
             let card_h = 46.0 + status_line_h + rows_h + extra_hint_h + 12.0;
             let card = RectF::new(x0, y, w, card_h);
-            r.fill_rounded_rect(card, 14.0, Color::rgba(250, 45, 72, 0.08));
+            r.fill_rounded_rect(card, 14.0, Theme::accent().with_alpha(0.08));
             r.stroke_rounded_rect(card, 14.0, Theme::accent().with_alpha(0.32), 1.0);
 
             let mut cy = card.y + 12.0;
@@ -4969,7 +4975,7 @@ impl AppUi {
                             del_r,
                             7.0,
                             if del_hov {
-                                Color::rgba(250, 45, 72, 0.30)
+                                Theme::signal_red().with_alpha(0.30)
                             } else {
                                 Theme::ink(0.08)
                             },
@@ -5020,24 +5026,16 @@ impl AppUi {
 
                     let badge = ent.status.short_badge();
                     let badge_r = RectF::new(action_right - 98.0, prow.y + 12.0, 98.0, 22.0);
-                    let (bg_c, fg_c) = match &ent.status {
-                        am_import::AmSyncVerifyStatus::Syncing => (
-                            Color::rgba(255, 184, 0, 0.18),
-                            Theme::signal_amber(),
-                        ),
-                        am_import::AmSyncVerifyStatus::LocalIngestedAwaitingCloud => (
-                            Color::rgba(92, 184, 255, 0.18),
-                            Color::rgba(148, 212, 255, 0.96),
-                        ),
-                        am_import::AmSyncVerifyStatus::VerifyFailed(_) => (
-                            Color::rgba(250, 45, 72, 0.22),
-                            Color::rgba(255, 130, 146, 0.98),
-                        ),
-                        _ => (
-                            Color::rgba(250, 45, 72, 0.16),
-                            Color::rgba(255, 136, 152, 0.96),
-                        ),
+                    let tone = match &ent.status {
+                        am_import::AmSyncVerifyStatus::Syncing => Theme::signal_amber(),
+                        am_import::AmSyncVerifyStatus::LocalIngestedAwaitingCloud => {
+                            Theme::signal_cyan()
+                        }
+                        _ => Theme::signal_red(),
                     };
+                    // A tinted pill needs text lighter (dark mode) or darker than its own tint.
+                    let bg_c = tone.with_alpha(0.16);
+                    let fg_c = tone.lerp(Theme::text_primary(), 0.30);
                     r.fill_rounded_rect(badge_r, 8.0, bg_c);
                     r.draw_text(
                         badge,
@@ -5128,7 +5126,11 @@ impl AppUi {
                 self.mouse_pos,
                 self.glass_off(),
             );
-            r.draw_icon(SfIcon::Trash, del_btn.inset(6.0, 6.0), Color::rgb(255, 255, 255));
+            r.draw_icon(
+                SfIcon::Trash,
+                del_btn.inset(6.0, 6.0),
+                Theme::on_accent(Theme::accent()),
+            );
 
             self.hit_regions.push(HitRegion {
                 rect: rev_btn,
