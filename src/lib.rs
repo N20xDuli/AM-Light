@@ -3385,6 +3385,20 @@ mod win_app {
             }
 
             WM_SETTINGCHANGE => {
+                let contrast_changed = WIN_CTX.with(|cell| {
+                    let Ok(mut borrow) = cell.try_borrow_mut() else {
+                        return false;
+                    };
+                    let Some(ctx) = borrow.as_mut() else {
+                        return false;
+                    };
+                    let changed = ctx.ui.refresh_system_contrast();
+                    ctx.dirty |= changed;
+                    changed
+                });
+                if contrast_changed {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 if lparam_is_immersive_color_set(lparam) {
                     let mut changed_light: Option<bool> = None;
                     WIN_CTX.with(|cell| {

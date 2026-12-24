@@ -100,6 +100,34 @@ pub fn detect_system_light_theme() -> bool {
     false
 }
 
+/// Whether a Windows contrast theme (Settings > Accessibility > Contrast themes) is on.
+#[cfg(target_os = "windows")]
+pub fn detect_system_high_contrast() -> bool {
+    const SPI_GETHIGHCONTRAST: u32 = 0x0042;
+    const HCF_HIGHCONTRASTON: u32 = 1;
+
+    #[repr(C)]
+    struct HighContrast {
+        size: u32,
+        flags: u32,
+        default_scheme: *mut u16,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, data: *mut HighContrast, ini: u32) -> i32;
+    }
+
+    let size = std::mem::size_of::<HighContrast>() as u32;
+    let mut info = HighContrast { size, flags: 0, default_scheme: std::ptr::null_mut() };
+    let ok = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, size, &mut info, 0) };
+    ok != 0 && info.flags & HCF_HIGHCONTRASTON != 0
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn detect_system_high_contrast() -> bool {
+    false
+}
+
 /// Semantic color role customizable per Dark / Light theme palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ThemeColorRole {
@@ -359,6 +387,7 @@ pub const THEME_PRESETS: [ThemePreset; 6] = [
 ];
 
 static ACTIVE_LIGHT_THEME: AtomicBool = AtomicBool::new(false);
+static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
 static SCOPED_DARK_DEPTH: AtomicU32 = AtomicU32::new(0);
 
 /// User 4-slot custom palette resolved per appearance, packed as `0x01RRGGBB` (`0` = built-in default).
@@ -1077,6 +1106,18 @@ impl Theme {
         ACTIVE_LIGHT_THEME.load(Ordering::Relaxed)
     }
 
+    /// While a Windows contrast theme is on, greys move close to the primary text colour, borders
+    /// and separators become clearly visible and surfaces are opaque.
+    #[inline]
+    pub fn set_high_contrast(on: bool) {
+        HIGH_CONTRAST.store(on, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn is_high_contrast() -> bool {
+        HIGH_CONTRAST.load(Ordering::Relaxed)
+    }
+
     // --- Dynamic Semantic Theme Getters (Apple HIG Light & Dark Mode + 4-Slot Custom Palette) ---
     #[inline]
     pub fn bg_primary() -> Color {
@@ -1136,6 +1177,9 @@ impl Theme {
 
     #[inline]
     pub fn row_hover() -> Color {
+        if Self::is_high_contrast() {
+            return Self::ink(0.14);
+        }
         if Self::is_light() {
             Self::LIGHT_HAIRLINE_INK.with_alpha(0.04)
         } else {
@@ -1201,6 +1245,9 @@ impl Theme {
 
     #[inline]
     pub fn sidebar_selected() -> Color {
+        if Self::is_high_contrast() {
+            return Self::ink(0.24);
+        }
         if Self::is_light() {
             Self::LIGHT_HAIRLINE_INK.with_alpha(0.07)
         } else {
@@ -1244,6 +1291,9 @@ impl Theme {
 
     #[inline]
     pub fn glass_rim_subtle() -> Color {
+        if Self::is_high_contrast() {
+            return Self::ink(0.50);
+        }
         if Self::is_light() {
             Self::LIGHT_HAIRLINE_INK.with_alpha(0.08)
         } else {
@@ -1283,6 +1333,9 @@ impl Theme {
 
     #[inline]
     pub fn text_secondary() -> Color {
+        if Self::is_high_contrast() {
+            return Self::text_primary().lerp(Self::bg_primary(), 0.10);
+        }
         if let Some(c) = Self::load_ext(&EXT_TEXT_SECONDARY_DARK, &EXT_TEXT_SECONDARY_LIGHT) {
             return c;
         }
@@ -1301,6 +1354,9 @@ impl Theme {
 
     #[inline]
     pub fn text_muted() -> Color {
+        if Self::is_high_contrast() {
+            return Self::text_primary().lerp(Self::bg_primary(), 0.18);
+        }
         if !Self::custom_slots_suppressed() {
             let (dark, light) = (&MUTED_ON_DARK, &MUTED_ON_LIGHT);
             if let Some(c) = Self::load_slot_for(dark, light, Self::is_light()) {
@@ -1316,6 +1372,9 @@ impl Theme {
 
     #[inline]
     pub fn separator() -> Color {
+        if Self::is_high_contrast() {
+            return Self::ink(0.50);
+        }
         if let Some(c) = Self::load_ext(&EXT_BORDER_DARK, &EXT_BORDER_LIGHT) {
             return c;
         }
@@ -1370,6 +1429,9 @@ impl Theme {
 
     #[inline]
     pub fn card_border() -> Color {
+        if Self::is_high_contrast() {
+            return Self::ink(0.50);
+        }
         if let Some(c) = Self::load_ext(&EXT_BORDER_DARK, &EXT_BORDER_LIGHT) {
             return c;
         }
@@ -1403,6 +1465,9 @@ impl Theme {
 
     #[inline]
     pub fn control_border() -> Color {
+        if Self::is_high_contrast() {
+            return Self::ink(0.60);
+        }
         if Self::is_light() {
             Self::LIGHT_HAIRLINE_INK.with_alpha(0.08)
         } else {
@@ -1877,6 +1942,24 @@ mod light_theme_token_tests {
         }
         Theme::reset_custom_palettes();
         assert_eq!(Theme::text_muted(), Theme::LIGHT_TEXT_MUTED);
+        Theme::set_light_mode(prev);
+    }
+
+    #[test]
+    fn contrast_themes_strengthen_greys_and_lines() {
+        let prev = Theme::is_light();
+        for light in [false, true] {
+            Theme::set_light_mode(light);
+            let bg = Theme::bg_primary();
+            let line = |c: Color| bg.lerp(c.with_alpha(1.0), c.a).contrast_ratio(bg);
+            let normal = line(Theme::separator());
+            Theme::set_high_contrast(true);
+            // WCAG AAA for text, 3:1 for the edges of controls.
+            assert!(Theme::text_secondary().contrast_ratio(bg) >= 7.0);
+            assert!(Theme::text_muted().contrast_ratio(bg) >= 7.0);
+            assert!(line(Theme::separator()) > normal && line(Theme::control_border()) >= 3.0);
+            Theme::set_high_contrast(false);
+        }
         Theme::set_light_mode(prev);
     }
 

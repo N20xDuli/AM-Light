@@ -1545,7 +1545,7 @@ impl AppSettings {
     /// of `reduce_transparency` or `liquid_glass_enabled` in existing tests.
     #[inline]
     pub fn effective_surface_style(&self) -> UiSurfaceStyle {
-        if self.reduce_transparency {
+        if self.reduce_transparency || Theme::is_high_contrast() {
             UiSurfaceStyle::Solid
         } else if self.ui_surface_style == UiSurfaceStyle::Solid {
             if self.liquid_glass_enabled {
