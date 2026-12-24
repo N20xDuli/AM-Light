@@ -1552,17 +1552,7 @@ impl AppUi {
             {
                 return self.draw_spotify_empty_prompt(r, x0, y, w);
             }
-            r.draw_text(
-                "暂无内容",
-                RectF::new(x0, y + 20.0, w, 28.0),
-                14.5,
-                400,
-                Theme::text_secondary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            return y + 80.0;
+            return self.draw_library_empty_state(r, x0, y, w, SfIcon::MusicNote, "暂无歌曲");
         }
 
         if self.is_bili_video_mode() {
@@ -2711,46 +2701,24 @@ impl AppUi {
         w: f32,
         msg: &str,
     ) -> f32 {
-        r.draw_text(
-            msg,
-            RectF::new(x0, y0 + 24.0, w, 26.0),
-            14.2,
-            500,
-            Theme::text_secondary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        if !self.local_filter_query.trim().is_empty() {
-            let clr_r = RectF::new(x0, y0 + 58.0, 98.0, 32.0);
-            let hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
-                && clr_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.draw_liquid_glass_button(
-                clr_r,
-                16.0,
-                GlassBtnVariant::Regular,
-                hov,
-                self.mouse_down && hov,
-                self.mouse_pos,
-                self.glass_off(),
-            );
-            r.draw_text(
-                "清除筛选",
-                clr_r,
-                12.4,
-                500,
-                Theme::text_primary(),
-                TextAlign::Center,
-                true,
-                false,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: clr_r,
-                action: UiAction::ClearLocalFilter,
-            });
-            return y0 + 106.0;
-        }
-        y0 + 80.0
+        let filtered = !self.local_filter_query.trim().is_empty();
+        self.draw_empty_state(
+            r,
+            x0,
+            y0 - self.scroll_y,
+            w,
+            EmptyState {
+                icon: SfIcon::Search,
+                title: msg,
+                body: if filtered { "请检查拼写，或换个关键词。" } else { "" },
+                actions: if filtered {
+                    vec![("清除筛选", UiAction::ClearLocalFilter)]
+                } else {
+                    Vec::new()
+                },
+                accent: Theme::accent(),
+            },
+        )
     }
 
     /// Helper: renders a crisp rounded checkbox (unchecked, checked, or indeterminate partial dash).
@@ -3662,100 +3630,24 @@ impl AppUi {
         y: f32,
         w: f32,
     ) -> f32 {
-        let card_w = w.min(680.0);
-        let pad = 28.0f32;
-        let acc = PlaybackBackend::Local.accent_color();
-        let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
-
-        let actions: [(&str, f32, bool, UiAction); 4] = [
-            ("添加音乐文件夹", 132.0, true, UiAction::PickLocalFolder),
-            ("添加歌词文件夹", 126.0, false, UiAction::PickLyricsLibraryDir),
-            ("打开音频文件", 110.0, false, UiAction::PickLocalAudioFiles),
-            ("添加网络位置", 104.0, false, UiAction::OpenSettingsForLocalNas),
-        ];
-        let mut bx = x0 + pad;
-        let mut by = y + 12.0 + pad + 82.0;
-        let max_bx = x0 + card_w - pad;
-        let mut placed: Vec<(RectF, &str, bool, UiAction)> = Vec::with_capacity(4);
-        for (lbl, bw, primary, act) in actions {
-            let bw = Self::fitted_w(r, lbl, 13.0, 600, 28.0, bw);
-            if bx > x0 + pad && bx + bw > max_bx {
-                bx = x0 + pad;
-                by += 42.0;
-            }
-            placed.push((RectF::new(bx, by, bw, 34.0), lbl, primary, act));
-            bx += bw + 10.0;
-        }
-        let card_h = (by + 34.0 + pad - (y + 12.0)).max(176.0);
-        let card = RectF::new(x0, y + 12.0, card_w, card_h);
-
-        r.fill_rounded_rect(card, 18.0, Theme::bg_elevated());
-        r.stroke_rounded_rect(card, 18.0, acc.with_alpha(0.28), 1.0);
-
-        let badge = RectF::new(card.x + pad, card.y + pad, 56.0, 56.0);
-        r.fill_rounded_rect(badge, 14.0, acc.with_alpha(0.16));
-        r.stroke_rounded_rect(badge, 14.0, acc.with_alpha(0.32), 1.0);
-        r.draw_icon(SfIcon::Folder, badge.inset(14.0, 14.0), acc);
-
-        let text_x = badge.right() + 18.0;
-        let text_w = (card.right() - pad - text_x).max(140.0);
-        r.draw_text(
-            "添加音乐",
-            RectF::new(text_x, card.y + pad, text_w, 26.0),
-            18.0,
-            700,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        r.draw_text(
-            "支持 FLAC、ALAC、WAV、MP3、AAC 和 Opus，也可将文件拖到此处",
-            RectF::new(text_x, card.y + pad + 30.0, text_w, 40.0),
-            13.2,
-            400,
-            Theme::text_secondary(),
-            TextAlign::Left,
-            false,
-            true,
-        );
-
-        let glass_off = self.glass_off();
-        for (br, lbl, primary, act) in placed {
-            let hov = allow_hov && br.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.draw_liquid_glass_button(
-                br,
-                br.h * 0.5,
-                if primary {
-                    GlassBtnVariant::Tinted(Theme::accent())
-                } else {
-                    GlassBtnVariant::Regular
-                },
-                hov,
-                self.mouse_down && hov,
-                self.mouse_pos,
-                glass_off,
-            );
-            r.draw_text(
-                lbl,
-                br,
-                12.8,
-                if primary { 700 } else { 500 },
-                if primary {
-                    Color::rgb(255, 255, 255)
-                } else {
-                    Theme::text_primary()
-                },
-                TextAlign::Center,
-                true,
-                false,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: br,
-                action: act,
-            });
-        }
-        card.bottom() + 24.0
+        self.draw_empty_state(
+            r,
+            x0,
+            y,
+            w,
+            EmptyState {
+                icon: SfIcon::Folder,
+                title: "添加音乐",
+                body: "支持 FLAC、ALAC、WAV、MP3、AAC 和 Opus，也可将文件拖到此处",
+                actions: vec![
+                    ("添加音乐文件夹", UiAction::PickLocalFolder),
+                    ("打开音频文件", UiAction::PickLocalAudioFiles),
+                    ("添加歌词文件夹", UiAction::PickLyricsLibraryDir),
+                    ("添加网络位置", UiAction::OpenSettingsForLocalNas),
+                ],
+                accent: Theme::accent(),
+            },
+        )
     }
 
     pub(in crate::app_ui) fn draw_spotify_empty_prompt(
@@ -3765,47 +3657,23 @@ impl AppUi {
         y: f32,
         w: f32,
     ) -> f32 {
-        let card = RectF::new(x0, y + 12.0, w.min(640.0), 132.0);
-        let acc = PlaybackBackend::Spotify.accent_color();
-        r.fill_rounded_rect(card, 16.0, Theme::bg_elevated());
-        r.stroke_rounded_rect(card, 16.0, acc.with_alpha(0.35), 1.0);
-        r.draw_text(
-            "登录 Spotify",
-            RectF::new(card.x + 22.0, card.y + 18.0, card.w - 44.0, 26.0),
-            17.5,
-            700,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        r.draw_text(
-            "登录后可同步歌单和收藏，并播放完整歌曲。",
-            RectF::new(card.x + 22.0, card.y + 50.0, card.w - 44.0, 40.0),
-            12.8,
-            400,
-            Theme::text_secondary(),
-            TextAlign::Left,
-            false,
-            true,
-        );
-        let mut bx = card.x + 22.0;
-        let by = card.bottom() - 46.0;
-        for (lbl, bw, tint, act) in [
-            ("登录", 162.0f32, Some(acc), UiAction::StartSpotifyLogin),
-            ("粘贴 sp_dc 或令牌", 122.0, None, UiAction::PasteSpotifyToken),
-            (
-                "查看帮助",
-                104.0,
-                None,
-                UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Sources),
-            ),
-        ] {
-            let br = RectF::new(bx, by, bw, 32.0);
-            self.draw_ipad_pill_btn(r, br, lbl, tint, false, Some(act));
-            bx += bw + 10.0;
-        }
-        card.bottom() + 24.0
+        self.draw_empty_state(
+            r,
+            x0,
+            y,
+            w,
+            EmptyState {
+                icon: SfIcon::PersonSquare,
+                title: "登录 Spotify",
+                body: "登录后可同步歌单和收藏，并播放完整歌曲。",
+                actions: vec![
+                    ("登录", UiAction::StartSpotifyLogin),
+                    ("粘贴 sp_dc 或令牌", UiAction::PasteSpotifyToken),
+                    ("查看帮助", Self::sources_help()),
+                ],
+                accent: PlaybackBackend::Spotify.accent_color(),
+            },
+        )
     }
 
     pub(in crate::app_ui) fn draw_connect_account_prompt(
@@ -3815,92 +3683,27 @@ impl AppUi {
         y: f32,
         w: f32,
     ) -> f32 {
-        let card = RectF::new(x0, y + 12.0, w.min(600.0), 128.0);
-        let acc = self.settings.playback_backend.accent_color();
-        r.fill_rounded_rect(card, 16.0, Theme::bg_elevated());
-        r.stroke_rounded_rect(card, 16.0, Theme::separator(), 1.0);
-        r.draw_text(
-            "同步资料库",
-            RectF::new(card.x + 22.0, card.y + 18.0, card.w - 44.0, 24.0),
-            16.5,
-            700,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        let step1_ok = self.official_account.signed_in || self.agent_status.connected;
-        let step_line = if step1_ok {
-            "已连接 Apple Music 应用。粘贴授权令牌后可同步播放列表和收藏。"
-        } else {
-            "请先在 Apple Music 应用中登录并播放任意歌曲 1 秒，再粘贴授权令牌。"
-        };
-        r.draw_text(
-            step_line,
-            RectF::new(card.x + 22.0, card.y + 46.0, card.w - 44.0, 22.0),
-            12.2,
-            500,
-            if step1_ok {
-                Theme::signal_green()
-            } else {
-                Theme::signal_amber()
+        let app_ready = self.official_account.signed_in || self.agent_status.connected;
+        self.draw_empty_state(
+            r,
+            x0,
+            y,
+            w,
+            EmptyState {
+                icon: SfIcon::Albums,
+                title: "同步资料库",
+                body: if app_ready {
+                    "已连接 Apple Music 应用。粘贴授权令牌后可同步播放列表和收藏。"
+                } else {
+                    "请先在 Apple Music 应用中登录并播放任意歌曲 1 秒，再粘贴授权令牌。"
+                },
+                actions: vec![
+                    ("粘贴令牌", UiAction::PasteUserToken),
+                    ("查看帮助", Self::sources_help()),
+                ],
+                accent: self.settings.playback_backend.accent_color(),
             },
-            TextAlign::Left,
-            true,
-            false,
-        );
-        let paste_btn = RectF::new(card.x + 22.0, card.bottom() - 44.0, 146.0, 32.0);
-        let phov = paste_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.draw_liquid_glass_button(
-            paste_btn,
-            16.0,
-            GlassBtnVariant::Tinted(acc),
-            phov,
-            self.mouse_down,
-            self.mouse_pos,
-            self.glass_off(),
-        );
-        r.draw_text(
-            "粘贴令牌",
-            paste_btn,
-            13.0,
-            600,
-            Theme::on_accent(acc),
-            TextAlign::Center,
-            true,
-            false,
-        );
-        self.hit_regions.push(HitRegion {
-            rect: paste_btn,
-            action: UiAction::PasteUserToken,
-        });
-
-        let btn = RectF::new(paste_btn.right() + 10.0, card.bottom() - 44.0, 128.0, 32.0);
-        let bhov = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.draw_liquid_glass_button(
-            btn,
-            16.0,
-            GlassBtnVariant::Regular,
-            bhov,
-            self.mouse_down,
-            self.mouse_pos,
-            self.glass_off(),
-        );
-        r.draw_text(
-            "查看帮助",
-            btn,
-            13.0,
-            500,
-            Theme::text_primary(),
-            TextAlign::Center,
-            true,
-            false,
-        );
-        self.hit_regions.push(HitRegion {
-            rect: btn,
-            action: UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Sources),
-        });
-        card.bottom() + 24.0
+        )
     }
 
     pub(in crate::app_ui) fn draw_backend_login_empty_prompt(
@@ -3911,511 +3714,66 @@ impl AppUi {
         w: f32,
     ) -> f32 {
         let be = self.settings.playback_backend;
-        let acc = be.accent_color();
-        let (title, body, primary_lbl, primary_act) = match be {
-            PlaybackBackend::NetEase => (
-                "登录网易云音乐",
-                "登录后可同步歌单和推荐。",
-                "扫码登录",
-                UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Sources),
-            ),
-            PlaybackBackend::QQMusic => (
-                "登录 QQ 音乐",
-                "登录后可同步歌单和推荐。",
-                "扫码登录",
-                UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Sources),
-            ),
-            PlaybackBackend::KuGou => (
-                "登录酷狗音乐",
-                "登录后可同步歌单和推荐。",
-                "扫码登录",
-                UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Sources),
-            ),
-            PlaybackBackend::Bilibili => (
-                "登录 B 站",
-                "登录后可同步收藏夹并使用更高音质。",
-                "扫码登录",
-                UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Sources),
-            ),
+        let (title, body) = match be {
+            PlaybackBackend::NetEase => ("登录网易云音乐", "登录后可同步歌单和推荐。"),
+            PlaybackBackend::QQMusic => ("登录 QQ 音乐", "登录后可同步歌单和推荐。"),
+            PlaybackBackend::KuGou => ("登录酷狗音乐", "登录后可同步歌单和推荐。"),
+            PlaybackBackend::Bilibili => ("登录 B 站", "登录后可同步收藏夹并使用更高音质。"),
             _ => return y + 24.0,
         };
-        let card = RectF::new(x0, y + 12.0, w.min(600.0), 130.0);
-        r.fill_rounded_rect(card, 16.0, Theme::bg_elevated());
-        r.stroke_rounded_rect(card, 16.0, acc.with_alpha(0.32), 1.0);
-        r.draw_text(
-            title,
-            RectF::new(card.x + 22.0, card.y + 18.0, card.w - 44.0, 26.0),
-            17.0,
-            700,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        r.draw_text(
-            body,
-            RectF::new(card.x + 22.0, card.y + 48.0, card.w - 44.0, 40.0),
-            12.6,
-            400,
-            Theme::text_secondary(),
-            TextAlign::Left,
-            false,
-            true,
-        );
-        let by = card.bottom() - 44.0;
-        let p_r = RectF::new(card.x + 22.0, by, 132.0, 32.0);
-        self.draw_ipad_pill_btn(r, p_r, primary_lbl, Some(acc), false, Some(primary_act));
-        let g_r = RectF::new(p_r.right() + 10.0, by, 116.0, 32.0);
-        self.draw_ipad_pill_btn(
+        self.draw_empty_state(
             r,
-            g_r,
-            "查看帮助",
-            None,
-            false,
-            Some(UiAction::OpenSettingsSubpage(
-                settings_nav::SettingsSectionId::Sources,
-            )),
-        );
-        card.bottom() + 24.0
+            x0,
+            y,
+            w,
+            EmptyState {
+                icon: SfIcon::PersonSquare,
+                title,
+                body,
+                actions: vec![("扫码登录", Self::sources_help())],
+                accent: be.accent_color(),
+            },
+        )
     }
 
-    pub(in crate::app_ui) fn draw_search_page(&mut self, r: &mut D2DRenderer, x0: f32, mut y: f32, w: f32) -> f32 {
-        let trimmed = self.search_query.trim().to_string();
-        let hdr = if trimmed.is_empty() {
-            self.settings.playback_backend.search_placeholder().to_string()
-        } else {
-            format!("“{}” 的搜索结果", trimmed)
+    /// The settings page with sign-in and help for every music source.
+    fn sources_help() -> UiAction {
+        UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Sources)
+    }
+
+    /// What a library page shows when there is nothing in it and no sign-in is missing.
+    pub(in crate::app_ui) fn draw_library_empty_state(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        y: f32,
+        w: f32,
+        icon: SfIcon,
+        title: &str,
+    ) -> f32 {
+        let signed_out = match self.settings.playback_backend {
+            PlaybackBackend::NetEase => !self.netease_account.logged_in,
+            PlaybackBackend::QQMusic => !self.qq_account.logged_in,
+            PlaybackBackend::KuGou => !self.kugou_account.logged_in,
+            PlaybackBackend::Bilibili => !self.bili_account.logged_in,
+            _ => false,
         };
-        r.draw_text(
-            &hdr,
-            RectF::new(x0, y, (w - 150.0).max(200.0), 36.0),
-            26.0,
-            700,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        if self.search_loading && !trimmed.is_empty() {
-            let sp_cx = x0 + w - 102.0;
-            let sp_cy = y + 18.0;
-            r.draw_loading_spinner(
-                sp_cx,
-                sp_cy,
-                7.5,
-                self.spinner_phase,
-                Theme::accent(),
-            );
-            r.draw_text(
-                "搜索中...",
-                RectF::new(sp_cx + 14.0, y + 6.0, 86.0, 24.0),
-                12.8,
-                500,
-                Theme::text_secondary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
+        if signed_out {
+            return self.draw_backend_login_empty_prompt(r, x0, y, w);
         }
-        y += 44.0;
-
-        // Ultra-fast flat iPadOS capsule filter tabs (zero heavy Liquid Glass refraction passes!)
-        let filter_specs: [(&str, Option<usize>); 5] = [
-            ("热门结果", None),
-            ("歌曲", (!self.search_songs.is_empty()).then_some(self.search_songs.len())),
-            ("艺人", (!self.search_artists.is_empty()).then_some(self.search_artists.len())),
-            ("专辑", (!self.search_albums.is_empty()).then_some(self.search_albums.len())),
-            (
-                if self.settings.playback_backend == PlaybackBackend::Bilibili {
-                    "收藏夹"
-                } else {
-                    "播放列表"
-                },
-                (!self.search_playlists.is_empty()).then_some(self.search_playlists.len()),
-            ),
-        ];
-        let mut fx = x0;
-        for (i, (label, cnt_opt)) in filter_specs.iter().enumerate() {
-            let sel = self.search_filter == (i as u8);
-            let txt = match cnt_opt {
-                Some(n) => format!("{label} {n}"),
-                None => (*label).to_string(),
-            };
-            let pill_w = (txt.chars().count() as f32 * 10.5 + 32.0).clamp(78.0, 128.0);
-            let pill = RectF::new(fx, y, pill_w, 30.0);
-            let hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
-                && pill.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let hov_t = self.eval_hover_alpha(fnv1a_hover_key("srch_pill", label), hov);
-            let bg = if sel {
-                Theme::accent()
-            } else {
-                Theme::ink(0.065 + 0.055 * hov_t)
-            };
-            r.fill_rounded_rect(pill, 15.0, bg);
-            if !sel && !Theme::is_light() {
-                r.stroke_rounded_rect_inset(
-                    pill,
-                    15.0,
-                    Theme::ink(0.08 + 0.08 * hov_t),
-                    0.9,
-                );
-            }
-            r.draw_text(
-                &txt,
-                pill,
-                12.8,
-                if sel { 600 } else { 500 },
-                if sel { Color::rgb(255, 255, 255) } else { Theme::text_primary() },
-                TextAlign::Center,
-                true,
-                false,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: pill,
-                action: UiAction::SetSearchFilter(i as u8),
-            });
-            fx += pill_w + 8.0;
-        }
-        y += 44.0;
-
-        if trimmed.is_empty() {
-            let empty_hint = match self.settings.playback_backend {
-                PlaybackBackend::Bilibili => {
-                    "也可粘贴 BV 号或 B 站链接"
-                }
-                PlaybackBackend::Local => {
-                    "搜索歌曲、专辑或艺人"
-                }
-                PlaybackBackend::Spotify => {
-                    "也可粘贴 Spotify 链接"
-                }
-                _ => {
-                    "搜索歌曲、专辑或艺人"
-                }
-            };
-            r.draw_text(
-                empty_hint,
-                RectF::new(x0, y + 8.0, w, 26.0),
-                14.0,
-                400,
-                Theme::text_secondary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            y += 46.0;
-
-            if !self.search_recent_queries.is_empty() {
-                r.draw_text(
-                    "最近搜索",
-                    RectF::new(x0, y, 160.0, 24.0),
-                    16.0,
-                    700,
-                    Theme::text_primary(),
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                let clr_r = RectF::new(x0 + w - 64.0, y, 64.0, 24.0);
-                let clr_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
-                    && clr_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-                r.draw_text(
-                    "清除",
-                    clr_r,
-                    13.0,
-                    500,
-                    if clr_hov { Theme::text_primary() } else { Theme::accent() },
-                    TextAlign::Right,
-                    true,
-                    false,
-                );
-                self.hit_regions.push(HitRegion {
-                    rect: clr_r,
-                    action: UiAction::ClearRecentSearches,
-                });
-                y += 32.0;
-
-                let recent = self.search_recent_queries.clone();
-                let mut rx = x0;
-                let mut ry = y;
-                for q in recent {
-                    let chip_w = (q.chars().count() as f32 * 11.5 + 28.0).clamp(64.0, 240.0);
-                    if rx + chip_w > x0 + w && rx > x0 {
-                        rx = x0;
-                        ry += 36.0;
-                    }
-                    let chip = RectF::new(rx, ry, chip_w, 29.0);
-                    let hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
-                        && chip.contains(self.mouse_pos.0, self.mouse_pos.1);
-                    let hov_t = self.eval_hover_alpha(fnv1a_hover_key("srch_rec", &q), hov);
-                    r.fill_rounded_rect(
-                        chip,
-                        14.5,
-                        Theme::ink(0.07 + 0.06 * hov_t),
-                    );
-                    if !Theme::is_light() {
-                        r.stroke_rounded_rect_inset(chip, 14.5, Theme::ink(0.10), 0.9);
-                    }
-                    r.draw_text(
-                        &q,
-                        chip.inset(10.0, 0.0),
-                        12.8,
-                        500,
-                        Theme::text_primary(),
-                        TextAlign::Center,
-                        true,
-                        false,
-                    );
-                    self.hit_regions.push(HitRegion {
-                        rect: chip,
-                        action: UiAction::RunSearchQuery(q),
-                    });
-                    rx += chip_w + 8.0;
-                }
-                y = ry + 48.0;
-            }
-            return y + 20.0;
-        }
-
-        // Instant 0ms Local Library Matches (shown immediately while online search loads or alongside Overview!)
-        if self.search_filter == 0
-            && (!self.search_local_cards.is_empty() || !self.search_local_songs.is_empty())
-        {
-            r.draw_text(
-                "来自你的资料库",
-                RectF::new(x0, y, w, 26.0),
-                17.5,
-                700,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            y += 32.0;
-            if !self.search_local_songs.is_empty() {
-                let ls = std::mem::take(&mut self.search_local_songs);
-                y = self.draw_tracklist_rows(r, x0, y, w, &ls, TrackListSource::SearchLocalSongs);
-                self.search_local_songs = ls;
-                y += 12.0;
-            }
-            if !self.search_local_cards.is_empty() {
-                let lc = std::mem::take(&mut self.search_local_cards);
-                y = self.draw_media_card_grid(r, x0, y, w, &lc);
-                self.search_local_cards = lc;
-                y += 18.0;
-            }
-        }
-
-        let has_remote = !self.search_songs.is_empty()
-            || !self.search_artists.is_empty()
-            || !self.search_albums.is_empty()
-            || !self.search_playlists.is_empty();
-
-        if self.search_loading && !has_remote {
-            y = self.draw_skeleton_track_rows(r, x0, y, w, 5);
-            y += 10.0;
-            y = self.draw_skeleton_card_grid(r, x0, y, w, 1);
-            return y + 24.0;
-        }
-
-        if let Some(err) = self.search_error.clone() {
-            if !has_remote {
-                let card = RectF::new(x0, y + 6.0, w.min(560.0), 86.0);
-                r.fill_rounded_rect(card, 12.0, Theme::ink(0.05));
-                r.stroke_rounded_rect(card, 12.0, Theme::ink(0.09), 1.0);
-                r.draw_text(
-                    &format!("搜索失败：{err}"),
-                    RectF::new(card.x + 16.0, card.y + 14.0, card.w - 32.0, 22.0),
-                    13.5,
-                    500,
-                    Theme::text_primary(),
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                let retry_btn = RectF::new(card.x + 16.0, card.y + 44.0, 84.0, 28.0);
-                r.fill_rounded_rect(retry_btn, 14.0, Theme::accent());
-                r.draw_text(
-                    "重试",
-                    retry_btn,
-                    12.8,
-                    600,
-                    Color::rgb(255, 255, 255),
-                    TextAlign::Center,
-                    true,
-                    false,
-                );
-                self.hit_regions.push(HitRegion {
-                    rect: retry_btn,
-                    action: UiAction::RefreshCurrentView,
-                });
-                return card.bottom() + 28.0;
-            }
-        }
-
-        if !self.search_loading
-            && !has_remote
-            && self.search_local_cards.is_empty()
-            && self.search_local_songs.is_empty()
-            && self.last_search_typed.is_none()
-        {
-            r.draw_text(
-                &format!("没有“{trimmed}”的搜索结果"),
-                RectF::new(x0, y + 14.0, w, 28.0),
-                14.2,
-                400,
-                Theme::text_secondary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            return y + 72.0;
-        }
-
-        // Section helper for Overview "查看全部 ›" links
-        let draw_section_hdr = |r: &mut D2DRenderer,
-                                    hit_regions: &mut Vec<HitRegion>,
-                                    title: &str,
-                                    total_n: usize,
-                                    overview_cap: usize,
-                                    target_filter: u8,
-                                    cur_filter: u8,
-                                    sy: f32| {
-            r.draw_text(
+        self.draw_empty_state(
+            r,
+            x0,
+            y,
+            w,
+            EmptyState {
+                icon,
                 title,
-                RectF::new(x0, sy, (w - 110.0).max(160.0), 26.0),
-                18.0,
-                700,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            if cur_filter == 0 && total_n > overview_cap {
-                let more_r = RectF::new(x0 + w - 96.0, sy + 2.0, 96.0, 24.0);
-                r.draw_text(
-                    &format!("查看全部 ({total_n}) ›"),
-                    more_r,
-                    12.6,
-                    500,
-                    Theme::accent(),
-                    TextAlign::Right,
-                    true,
-                    false,
-                );
-                hit_regions.push(HitRegion {
-                    rect: more_r,
-                    action: UiAction::SetSearchFilter(target_filter),
-                });
-            }
-        };
-
-        let is_bili = self.settings.playback_backend == PlaybackBackend::Bilibili;
-        let songs_overview_cap = if is_bili { 16 } else { 5 };
-        let cards_overview_cap = if is_bili { 12 } else { 6 };
-
-        if (self.search_filter == 0 || self.search_filter == 1) && !self.search_songs.is_empty() {
-            let total_s = self.search_songs.len();
-            let cur_f = self.search_filter;
-            draw_section_hdr(
-                r,
-                &mut self.hit_regions,
-                "歌曲",
-                total_s,
-                songs_overview_cap,
-                1,
-                cur_f,
-                y,
-            );
-            y += 32.0;
-            let s = std::mem::take(&mut self.search_songs);
-            let lim = if self.search_filter == 0 {
-                s.len().min(songs_overview_cap)
-            } else {
-                s.len()
-            };
-            y = if self.is_bili_video_mode() {
-                self.draw_bili_video_track_grid(r, x0, y, w, &s[..lim], "bsrch")
-            } else {
-                self.draw_tracklist_rows(r, x0, y, w, &s[..lim], TrackListSource::SearchSongs)
-            };
-            self.search_songs = s;
-            y += 22.0;
-        }
-
-        if (self.search_filter == 0 || self.search_filter == 2) && !self.search_artists.is_empty() {
-            let total_ar = self.search_artists.len();
-            let cur_f = self.search_filter;
-            draw_section_hdr(r, &mut self.hit_regions, "艺人", total_ar, 6, 2, cur_f, y);
-            y += 32.0;
-            let ar = std::mem::take(&mut self.search_artists);
-            let lim = if self.search_filter == 0 {
-                ar.len().min(6)
-            } else {
-                ar.len()
-            };
-            y = self.draw_media_card_grid(r, x0, y, w, &ar[..lim]);
-            self.search_artists = ar;
-            y += 22.0;
-        }
-
-        if (self.search_filter == 0 || self.search_filter == 3) && !self.search_albums.is_empty() {
-            let total_al = self.search_albums.len();
-            let cur_f = self.search_filter;
-            draw_section_hdr(
-                r,
-                &mut self.hit_regions,
-                if is_bili { "视频与分 P" } else { "专辑" },
-                total_al,
-                cards_overview_cap,
-                3,
-                cur_f,
-                y,
-            );
-            y += 32.0;
-            let a = std::mem::take(&mut self.search_albums);
-            let lim = if self.search_filter == 0 {
-                a.len().min(cards_overview_cap)
-            } else {
-                a.len()
-            };
-            y = self.draw_media_card_grid(r, x0, y, w, &a[..lim]);
-            self.search_albums = a;
-            y += 22.0;
-        }
-
-        if (self.search_filter == 0 || self.search_filter == 4) && !self.search_playlists.is_empty()
-        {
-            let total_pl = self.search_playlists.len();
-            let cur_f = self.search_filter;
-            draw_section_hdr(
-                r,
-                &mut self.hit_regions,
-                if is_bili { "收藏夹与合集" } else { "播放列表" },
-                total_pl,
-                6,
-                4,
-                cur_f,
-                y,
-            );
-            y += 32.0;
-            let p = std::mem::take(&mut self.search_playlists);
-            let lim = if self.search_filter == 0 {
-                p.len().min(6)
-            } else {
-                p.len()
-            };
-            y = self.draw_media_card_grid(r, x0, y, w, &p[..lim]);
-            self.search_playlists = p;
-            y += 18.0;
-        }
-
-        // Bilibili multi-page search pagination bar (`上一页` / `第 N / M 页 (共 X 条)` / `下一页`)
-        if is_bili && (has_remote || self.search_num_pages > 1) {
-            y = self.draw_bili_search_pagination_bar(r, x0, y + 6.0, w);
-        }
-
-        y
+                body: "添加到资料库的内容会显示在这里。",
+                actions: vec![("刷新", UiAction::RefreshCurrentView)],
+                accent: Theme::accent(),
+            },
+        )
     }
 
     pub(in crate::app_ui) fn draw_bili_search_pagination_bar(
@@ -4503,7 +3861,7 @@ impl AppUi {
     }
 
     /// Width of a button: its translated label plus `pad`, never below `min`.
-    fn fitted_w(r: &mut D2DRenderer, label: &str, size: f32, weight: u16, pad: f32, min: f32) -> f32 {
+    pub(in crate::app_ui) fn fitted_w(r: &mut D2DRenderer, label: &str, size: f32, weight: u16, pad: f32, min: f32) -> f32 {
         let text = i18n::translate_ui_text(label);
         (r.measure_single_line_text_width(&text, size, weight).ceil() + pad).max(min)
     }

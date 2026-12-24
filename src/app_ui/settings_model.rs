@@ -1022,6 +1022,9 @@ pub struct AppSettings {
     /// Persisted sort mode for Local Music (defaults to alphabetical `TitleAsc`).
     #[serde(default = "default_local_music_sort_mode")]
     pub local_music_sort_mode: LocalMusicSortMode,
+    /// Recent searches shown on the search page, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_searches: Vec<String>,
     pub hidden_sidebar_keys: Vec<String>,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
@@ -1409,6 +1412,7 @@ impl Default for AppSettings {
             player_bar_show_progress_time: false,
             player_bar_volume_expanded: false,
             local_music_sort_mode: default_local_music_sort_mode(),
+            recent_searches: Vec::new(),
             bili_ui_mode: BiliUiMode::Video,
             bili_danmaku_opacity: default_bili_danmaku_opacity(),
             bili_danmaku_font_scale: default_bili_danmaku_font_scale(),

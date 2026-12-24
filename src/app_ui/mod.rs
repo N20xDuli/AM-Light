@@ -104,6 +104,7 @@ pub use page_local::{
 };
 pub use context_menu::{compute_cascading_submenu_rect, is_in_submenu_hover_corridor};
 pub use sidebar::{concentric_top_bar_metrics, sidebar_footer_corner_radii};
+use empty_state::{label_on, EmptyState};
 pub(in crate::app_ui) use sidebar::SidebarBackdropMode;
 
 /// 3-tier visual rendering optimization profile persisted in `AppSettings::visual_render_tier`.
@@ -211,6 +212,7 @@ mod alpha_index;
 mod comments_modal;
 mod compact;
 mod context_menu;
+mod empty_state;
 mod fetch;
 mod helpers;
 mod input;
@@ -231,6 +233,7 @@ mod page_detail;
 mod page_home;
 mod page_local;
 mod page_plugins;
+mod page_search;
 mod page_settings;
 mod language_fonts;
 mod playback_and_sync;

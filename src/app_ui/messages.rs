@@ -583,6 +583,9 @@ impl AppUi {
                             self.search_loading = false;
                             self.search_task_abort = None;
                             self.search_error = Some(e);
+                            if self.search_completed_query != self.last_dispatched_query {
+                                self.clear_search_results();
+                            }
                         }
                     }
                 },

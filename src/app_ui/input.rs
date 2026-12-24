@@ -581,6 +581,7 @@ impl AppUi {
             let q = self.search_query.trim().to_string();
             if !q.is_empty() {
                 self.dispatch_search(q);
+                self.store_recent_searches();
             }
             return true;
         }

@@ -1793,7 +1793,10 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::Navigate(_) => "Navigate",
         UiAction::OpenContainerFromCard { .. } => "OpenContainerFromCard",
         UiAction::NavigateBack => "NavigateBack",
-        UiAction::FocusSearch | UiAction::ClearSearch | UiAction::RunSearchQuery(_) => "Search",
+        UiAction::FocusSearch
+        | UiAction::ClearSearch
+        | UiAction::RunSearchQuery(_)
+        | UiAction::RemoveRecentSearch(_) => "Search",
         UiAction::PlayContainer { .. } => "PlayContainer",
         UiAction::PlayDetailTracks { .. } => "PlayDetailTracks",
         UiAction::PlayTrackList { .. } => "PlayTrackList",

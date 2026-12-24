@@ -738,17 +738,12 @@ impl AppUi {
             {
                 return self.draw_spotify_empty_prompt(r, x0, y, w);
             }
-            r.draw_text(
-                "暂无内容",
-                RectF::new(x0, y + 20.0, w, 28.0),
-                14.5,
-                400,
-                Theme::text_secondary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            return y + 80.0;
+            let (icon, title) = if route_tag == 1 {
+                (SfIcon::PersonSquare, "暂无艺人")
+            } else {
+                (SfIcon::Albums, "暂无专辑")
+            };
+            return self.draw_library_empty_state(r, x0, y, w, icon, title);
         }
 
         let grouped = self.get_or_build_alpha_card_groups(route_tag, cards);

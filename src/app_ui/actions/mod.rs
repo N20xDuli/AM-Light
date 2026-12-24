@@ -377,10 +377,16 @@ impl AppUi {
                     self.search_sel_anchor = None;
                     self.search_focused = false;
                     self.dispatch_search(clean);
+                    self.store_recent_searches();
                 }
             }
             UiAction::ClearRecentSearches => {
                 self.search_recent_queries.clear();
+                self.store_recent_searches();
+            }
+            UiAction::RemoveRecentSearch(q) => {
+                self.search_recent_queries.retain(|x| *x != q);
+                self.store_recent_searches();
             }
             UiAction::PlayContainer { kind, id, shuffle } => {
                 self.handle_action_play_container(kind, id, shuffle);

@@ -2649,6 +2649,14 @@ impl AppUi {
         }
     }
 
+    pub(in crate::app_ui) fn clear_search_results(&mut self) {
+        self.search_artists.clear();
+        self.search_albums.clear();
+        self.search_playlists.clear();
+        self.search_songs.clear();
+        self.search_results_rev = self.search_results_rev.wrapping_add(1);
+    }
+
     pub fn cancel_in_flight_search(&mut self) {
         if let Some(h) = self.search_task_abort.take() {
             h.abort();
@@ -2848,16 +2856,35 @@ impl AppUi {
         }
     }
 
+    /// Remembers a search. While the box has focus every pause sends the text so far, so a text
+    /// that grows replaces its own beginning, and one that shrinks leaves the longer one alone.
     pub(in crate::app_ui) fn record_recent_search(&mut self, q: &str) {
         let clean = q.trim();
         if clean.is_empty() {
             return;
         }
-        let lower = clean.to_ascii_lowercase();
-        self.search_recent_queries
-            .retain(|x| x.to_ascii_lowercase() != lower);
+        let lower = clean.to_lowercase();
+        if self.search_focused {
+            if let Some(top) = self.search_recent_queries.first().map(|t| t.to_lowercase()) {
+                if top.len() > lower.len() && top.starts_with(&lower) {
+                    return;
+                }
+                if lower.starts_with(&top) {
+                    self.search_recent_queries.remove(0);
+                }
+            }
+        }
+        self.search_recent_queries.retain(|x| x.to_lowercase() != lower);
         self.search_recent_queries.insert(0, clean.to_string());
         self.search_recent_queries.truncate(8);
+    }
+
+    /// Keeps the recent searches for the next start.
+    pub(in crate::app_ui) fn store_recent_searches(&mut self) {
+        if self.settings.recent_searches != self.search_recent_queries {
+            self.settings.recent_searches = self.search_recent_queries.clone();
+            self.save_settings();
+        }
     }
 
     pub fn dispatch_search(&mut self, query: String) {
@@ -2898,11 +2925,11 @@ impl AppUi {
         self.search_page = target_page;
         self.search_loading = true;
         self.search_error = None;
+        // While typing, the page keeps the last answer (dimmed) until the next one is here.
         if self.search_completed_query != q {
-            self.search_artists.clear();
-            self.search_albums.clear();
-            self.search_playlists.clear();
-            self.search_songs.clear();
+            if !self.search_focused {
+                self.clear_search_results();
+            }
             self.search_num_pages = 1;
             self.search_total_results = 0;
             self.search_has_more = false;

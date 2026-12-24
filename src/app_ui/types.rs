@@ -1472,6 +1472,7 @@ pub enum UiAction {
     SetArtistReleaseTab(usize),
     RunSearchQuery(String),
     ClearRecentSearches,
+    RemoveRecentSearch(String),
     PlayContainer {
         kind: String,
         id: String,
