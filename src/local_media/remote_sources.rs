@@ -292,7 +292,7 @@ pub(super) async fn webdav_propfind(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("WebDAV 请求失败: {e}"))?;
+        .map_err(|e| format!("WebDAV 请求失败: {}", e.without_url()))?;
     let status = resp.status();
     if status.as_u16() == 401 || status.as_u16() == 403 {
         crate::logger::warn("webdav", &format!("sign-in refused: HTTP {}", status.as_u16()));
@@ -304,7 +304,7 @@ pub(super) async fn webdav_propfind(
     let text = resp
         .text()
         .await
-        .map_err(|e| format!("读取 WebDAV XML 失败: {e}"))?;
+        .map_err(|e| format!("读取 WebDAV XML 失败: {}", e.without_url()))?;
     Ok(parse_webdav_propfind_xml(&text))
 }
 
@@ -636,11 +636,12 @@ pub(super) async fn subsonic_get_json(
     extra_params: &[(&str, &str)],
 ) -> Result<Value, String> {
     let url = build_subsonic_url(source, endpoint, extra_params)?;
+    // The address holds what is needed to sign in, so no error may repeat it.
     let resp = LOCAL_HTTP
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("Subsonic 连接失败: {e}"))?;
+        .map_err(|e| format!("Subsonic 连接失败: {}", e.without_url()))?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("Subsonic 返回 HTTP {}", status.as_u16()));
@@ -648,7 +649,7 @@ pub(super) async fn subsonic_get_json(
     let val: Value = resp
         .json()
         .await
-        .map_err(|e| format!("解析 Subsonic JSON 失败: {e}"))?;
+        .map_err(|e| format!("解析 Subsonic JSON 失败: {}", e.without_url()))?;
     let _ = parse_subsonic_envelope(&val)?;
     Ok(val)
 }
