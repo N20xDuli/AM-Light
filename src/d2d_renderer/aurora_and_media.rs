@@ -17,6 +17,49 @@ pub(in crate::d2d_renderer) struct AuroraCacheKey {
     crop_q: [i32; 4],
 }
 
+/// Cover that colours the lyrics background.
+#[derive(Clone)]
+struct MeshCover {
+    bmp: ID2D1Bitmap1,
+    w: f32,
+    h: f32,
+}
+
+/// Blend of the lyrics background from one song's cover to the next.
+#[derive(Default)]
+pub(in crate::d2d_renderer) struct MeshCoverFade {
+    cur: Option<MeshCover>,
+    from: Option<MeshCover>,
+    started: Option<std::time::Instant>,
+    missing_since: Option<std::time::Instant>,
+}
+
+impl MeshCoverFade {
+    const FADE_SEC: f32 = 0.9;
+    /// How long the old cover keeps colouring the background while the new one loads.
+    const HOLD_SEC: f32 = 2.5;
+
+    fn progress(&self) -> f32 {
+        let t = self
+            .started
+            .map_or(1.0, |t| t.elapsed().as_secs_f32() / Self::FADE_SEC)
+            .clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
+/// Extra dark veil over the lyrics background for bright covers, so that white text stays readable.
+/// `0.0` for everything up to a medium-light cover. The palette is capped at 0.72 per channel.
+fn aurora_bright_veil(palette: &[Color; 4]) -> f32 {
+    let luma = palette
+        .iter()
+        .map(|c| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b)
+        .sum::<f32>()
+        / 4.0;
+    let t = ((luma - 0.46) / 0.24).clamp(0.0, 1.0);
+    0.24 * t * t * (3.0 - 2.0 * t)
+}
+
 /// Physical-pixel `B8G8R8A8_UNORM` cache surface holding the exact D2D FP16 upscaled + TPDF
 /// dithered aurora frame between 30 Hz bakes.
 struct AuroraOutputCache {
@@ -272,21 +315,38 @@ impl D2DRenderer {
         if self.target_bitmap.is_none() || self.mesh_blur_effect.is_none() {
             return false;
         }
-        let art_bmp = artwork_key.and_then(|k| {
+        let found = artwork_key.and_then(|k| {
             let stem = crate::viz_support::artwork_canonical_stem(k);
             let art = self
                 .hero_cache
                 .get(&stem)
                 .or_else(|| self.thumb_cache.get(&stem))?;
             self.touch_art_entry(art);
-            Some((art.bitmap.clone(), art.width as f32, art.height as f32))
+            let cover = MeshCover {
+                bmp: art.bitmap.clone(),
+                w: art.width as f32,
+                h: art.height as f32,
+            };
+            Some((stem, cover))
         });
-        let Some((cov_bmp, aw, ah)) = art_bmp else {
-            return false;
+        let (stem, cover) = if let Some(found) = found {
+            self.mesh_cover_fade.missing_since = None;
+            found
+        } else {
+            let fade = &mut self.mesh_cover_fade;
+            let holds = artwork_key.is_some()
+                && !self.mesh_last_art_stem.is_empty()
+                && fade
+                    .missing_since
+                    .get_or_insert_with(std::time::Instant::now)
+                    .elapsed()
+                    .as_secs_f32()
+                    < MeshCoverFade::HOLD_SEC;
+            let Some(cover) = fade.cur.clone().filter(|_| holds) else {
+                return false;
+            };
+            (self.mesh_last_art_stem.clone(), cover)
         };
-        let stem = artwork_key
-            .map(crate::viz_support::artwork_canonical_stem)
-            .unwrap_or_default();
 
         let use_fp16 = self.use_fp16_aurora();
         // Always render full 384x384 FP16 (or 320x320 Legacy) mesh regardless of `VisualRenderTier`.
@@ -294,7 +354,8 @@ impl D2DRenderer {
         let half_f: f32 = mesh_f * 0.5;
         let scale_f: f32 = mesh_f / 320.0;
         let crop_inset: f32 = if use_fp16 { 20.0 } else { 16.0 };
-        let veil_alpha = if free_blur { 0.24f32 } else { 0.34f32 };
+        let veil_alpha =
+            if free_blur { 0.24f32 } else { 0.34f32 } + aurora_bright_veil(palette);
 
         unsafe {
             let (ready, need_alloc) = self.ensure_lyrics_mesh_surfaces();
@@ -325,6 +386,20 @@ impl D2DRenderer {
 
             if need_rebake {
                 self.mesh_last_fallback_bake_at = None;
+                let fade = &mut self.mesh_cover_fade;
+                if self.mesh_last_art_stem != stem {
+                    // The old cover is worth blending from only if it is what the page shows now.
+                    let on_screen = !need_alloc && !self.mesh_last_art_stem.is_empty();
+                    fade.from = fade.cur.take().filter(|_| on_screen);
+                    fade.started = fade.from.is_some().then(std::time::Instant::now);
+                }
+                fade.cur = Some(cover.clone());
+                let fade_t = fade.progress();
+                let fade_from = fade.from.clone();
+                if fade_t >= 1.0 {
+                    fade.from = None;
+                    fade.started = None;
+                }
                 self.suspend_dirty_clip();
                 self.dc.SetTarget(src_bmp);
                 self.dc.SetDpi(96.0, 96.0);
@@ -341,135 +416,27 @@ impl D2DRenderer {
                     right: mesh_f,
                     bottom: mesh_f,
                 };
-                let cov_dst = D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: aw,
-                    bottom: ah,
-                };
-                let hw = aw * 0.5;
-                let hh = ah * 0.5;
                 let breath = 1.0 + bass_energy * 0.10;
-
-                // Layer 1: Full-bleed overscaled anchor cover so all 4 edges stay outside canvas
-                {
-                    let ang = phase * 0.14;
-                    let (sa, ca) = ang.sin_cos();
-                    let draw_sz = 560.0 * scale_f * breath;
-                    let sx = draw_sz / aw.max(1.0);
-                    let sy = draw_sz / ah.max(1.0);
-                    let m11 = sx * ca;
-                    let m12 = sx * sa;
-                    let m21 = -sy * sa;
-                    let m22 = sy * ca;
-                    let cx = half_f + (phase * 0.21).sin() * (24.0 * scale_f);
-                    let cy = half_f + (phase * 0.17).cos() * (20.0 * scale_f);
-                    self.dc.SetTransform(&Matrix3x2 {
-                        M11: m11,
-                        M12: m12,
-                        M21: m21,
-                        M22: m22,
-                        M31: cx - hw * m11 - hh * m21,
-                        M32: cy - hw * m12 - hh * m22,
-                    });
-                    self.dc.DrawBitmap(
-                        &cov_bmp,
-                        Some(&cov_dst),
-                        0.92,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
-                        None,
-                        None,
-                    );
-                }
-
-                // Layer 2: 3 counter-orbiting cover currents masked by radial opacity gradient
-                let feather_opt = if use_fp16 {
-                    self.mesh_feather_brush.as_ref()
-                } else {
-                    self.mesh_feather_brush_legacy
-                        .as_ref()
-                        .or(self.mesh_feather_brush.as_ref())
-                };
-                if let Some(feather) = feather_opt {
-                    let currents = [
-                        (
-                            half_f + (phase * 0.28).cos() * (76.0 * scale_f),
-                            half_f + (phase * 0.22).sin() * (68.0 * scale_f),
-                            -phase * 0.25 + 1.1,
-                            370.0 * scale_f * breath,
-                            148.0 * scale_f,
-                            132.0 * scale_f,
-                            if free_blur { 0.86f32 } else { 0.78f32 },
-                        ),
-                        (
-                            half_f + (phase * 0.23 + 2.1).sin() * (82.0 * scale_f),
-                            half_f + (phase * 0.31 + 0.8).cos() * (74.0 * scale_f),
-                            phase * 0.21 + 2.6,
-                            356.0 * scale_f,
-                            142.0 * scale_f,
-                            154.0 * scale_f,
-                            if free_blur { 0.80 } else { 0.72 },
-                        ),
-                        (
-                            half_f + (phase * 0.19 + 4.2).cos() * (68.0 * scale_f),
-                            half_f + (phase * 0.26 + 3.4).sin() * (76.0 * scale_f),
-                            -phase * 0.18 + 4.3,
-                            384.0 * scale_f * breath,
-                            152.0 * scale_f,
-                            138.0 * scale_f,
-                            if free_blur { 0.74 } else { 0.66 },
-                        ),
-                    ];
-                    for (ox, oy, ang, draw_sz, rx, ry, alpha) in currents {
+                match fade_from.filter(|_| fade_t < 1.0) {
+                    Some(from) => {
+                        self.paint_mesh_cover(&from, phase, breath, mesh_f, use_fp16, free_blur);
                         self.dc.SetTransform(&Matrix3x2::identity());
-                        feather.SetOpacity(alpha);
-                        feather.SetTransform(&Matrix3x2 {
-                            M11: rx,
-                            M12: 0.0,
-                            M21: 0.0,
-                            M22: ry,
-                            M31: ox,
-                            M32: oy,
-                        });
-                        if let Ok(opacity_brush) = feather.cast() {
-                            let lp = D2D1_LAYER_PARAMETERS1 {
-                                contentBounds: full_mesh_rc,
-                                geometricMask: std::mem::ManuallyDrop::new(None),
-                                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                maskTransform: Matrix3x2::identity(),
-                                opacity: 1.0,
-                                opacityBrush: std::mem::ManuallyDrop::new(Some(opacity_brush)),
-                                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                            };
-                            self.dc.PushLayer(&lp, None);
-
-                            let (sa, ca) = ang.sin_cos();
-                            let sx = draw_sz / aw.max(1.0);
-                            let sy = draw_sz / ah.max(1.0);
-                            let m11 = sx * ca;
-                            let m12 = sx * sa;
-                            let m21 = -sy * sa;
-                            let m22 = sy * ca;
-                            self.dc.SetTransform(&Matrix3x2 {
-                                M11: m11,
-                                M12: m12,
-                                M21: m21,
-                                M22: m22,
-                                M31: ox - hw * m11 - hh * m21,
-                                M32: oy - hw * m12 - hh * m22,
-                            });
-                            self.dc.DrawBitmap(
-                                &cov_bmp,
-                                Some(&cov_dst),
-                                1.0,
-                                D2D1_INTERPOLATION_MODE_LINEAR,
-                                None,
-                                None,
-                            );
-                            self.dc.SetTransform(&Matrix3x2::identity());
-                            self.dc.PopLayer();
-                            let _ = std::mem::ManuallyDrop::into_inner(lp.opacityBrush);
-                        }
+                        let lp = D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: full_mesh_rc,
+                            geometricMask: std::mem::ManuallyDrop::new(None),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: Matrix3x2::identity(),
+                            opacity: fade_t,
+                            opacityBrush: std::mem::ManuallyDrop::new(None),
+                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                        };
+                        self.dc.PushLayer(&lp, None);
+                        self.paint_mesh_cover(&cover, phase, breath, mesh_f, use_fp16, free_blur);
+                        self.dc.SetTransform(&Matrix3x2::identity());
+                        self.dc.PopLayer();
+                    }
+                    None => {
+                        self.paint_mesh_cover(&cover, phase, breath, mesh_f, use_fp16, free_blur);
                     }
                 }
 
@@ -654,6 +621,164 @@ impl D2DRenderer {
             }
         }
         true
+    }
+
+    /// Paints one cover as the ground of the lyrics background: a full-bleed anchor and three
+    /// slowly orbiting, feathered copies. The caller has set the mesh surface as target.
+    unsafe fn paint_mesh_cover(
+        &self,
+        cover: &MeshCover,
+        phase: f32,
+        breath: f32,
+        mesh_f: f32,
+        use_fp16: bool,
+        free_blur: bool,
+    ) {
+        unsafe {
+            let (aw, ah) = (cover.w, cover.h);
+            let half_f = mesh_f * 0.5;
+            let scale_f = mesh_f / 320.0;
+            let full_mesh_rc = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: mesh_f,
+                bottom: mesh_f,
+            };
+            let cov_dst = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: aw,
+                bottom: ah,
+            };
+            let hw = aw * 0.5;
+            let hh = ah * 0.5;
+            // Layer 1: Full-bleed overscaled anchor cover so all 4 edges stay outside canvas
+            {
+                let ang = phase * 0.14;
+                let (sa, ca) = ang.sin_cos();
+                let draw_sz = 560.0 * scale_f * breath;
+                let sx = draw_sz / aw.max(1.0);
+                let sy = draw_sz / ah.max(1.0);
+                let m11 = sx * ca;
+                let m12 = sx * sa;
+                let m21 = -sy * sa;
+                let m22 = sy * ca;
+                let cx = half_f + (phase * 0.21).sin() * (24.0 * scale_f);
+                let cy = half_f + (phase * 0.17).cos() * (20.0 * scale_f);
+                self.dc.SetTransform(&Matrix3x2 {
+                    M11: m11,
+                    M12: m12,
+                    M21: m21,
+                    M22: m22,
+                    M31: cx - hw * m11 - hh * m21,
+                    M32: cy - hw * m12 - hh * m22,
+                });
+                self.dc.DrawBitmap(
+                    &cover.bmp,
+                    Some(&cov_dst),
+                    0.92,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+
+            // Layer 2: 3 counter-orbiting cover currents masked by radial opacity gradient
+            let feather_opt = if use_fp16 {
+                self.mesh_feather_brush.as_ref()
+            } else {
+                self.mesh_feather_brush_legacy
+                    .as_ref()
+                    .or(self.mesh_feather_brush.as_ref())
+            };
+            if let Some(feather) = feather_opt {
+                let currents = [
+                    (
+                        half_f + (phase * 0.28).cos() * (76.0 * scale_f),
+                        half_f + (phase * 0.22).sin() * (68.0 * scale_f),
+                        -phase * 0.25 + 1.1,
+                        370.0 * scale_f * breath,
+                        148.0 * scale_f,
+                        132.0 * scale_f,
+                        if free_blur { 0.86f32 } else { 0.78f32 },
+                    ),
+                    (
+                        half_f + (phase * 0.23 + 2.1).sin() * (82.0 * scale_f),
+                        half_f + (phase * 0.31 + 0.8).cos() * (74.0 * scale_f),
+                        phase * 0.21 + 2.6,
+                        356.0 * scale_f,
+                        142.0 * scale_f,
+                        154.0 * scale_f,
+                        if free_blur { 0.80 } else { 0.72 },
+                    ),
+                    (
+                        half_f + (phase * 0.19 + 4.2).cos() * (68.0 * scale_f),
+                        half_f + (phase * 0.26 + 3.4).sin() * (76.0 * scale_f),
+                        -phase * 0.18 + 4.3,
+                        384.0 * scale_f * breath,
+                        152.0 * scale_f,
+                        138.0 * scale_f,
+                        if free_blur { 0.74 } else { 0.66 },
+                    ),
+                ];
+                for (ox, oy, ang, draw_sz, rx, ry, alpha) in currents {
+                    self.dc.SetTransform(&Matrix3x2::identity());
+                    feather.SetOpacity(alpha);
+                    feather.SetTransform(&Matrix3x2 {
+                        M11: rx,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: ry,
+                        M31: ox,
+                        M32: oy,
+                    });
+                    if let Ok(opacity_brush) = feather.cast() {
+                        let lp = D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: full_mesh_rc,
+                            geometricMask: std::mem::ManuallyDrop::new(None),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: Matrix3x2::identity(),
+                            opacity: 1.0,
+                            opacityBrush: std::mem::ManuallyDrop::new(Some(opacity_brush)),
+                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                        };
+                        self.dc.PushLayer(&lp, None);
+
+                        let (sa, ca) = ang.sin_cos();
+                        let sx = draw_sz / aw.max(1.0);
+                        let sy = draw_sz / ah.max(1.0);
+                        let m11 = sx * ca;
+                        let m12 = sx * sa;
+                        let m21 = -sy * sa;
+                        let m22 = sy * ca;
+                        self.dc.SetTransform(&Matrix3x2 {
+                            M11: m11,
+                            M12: m12,
+                            M21: m21,
+                            M22: m22,
+                            M31: ox - hw * m11 - hh * m21,
+                            M32: oy - hw * m12 - hh * m22,
+                        });
+                        self.dc.DrawBitmap(
+                            &cover.bmp,
+                            Some(&cov_dst),
+                            1.0,
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                            None,
+                            None,
+                        );
+                        self.dc.SetTransform(&Matrix3x2::identity());
+                        self.dc.PopLayer();
+                        let _ = std::mem::ManuallyDrop::into_inner(lp.opacityBrush);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `true` while the lyrics background still blends over to a new cover.
+    pub fn lyrics_aurora_is_fading(&self) -> bool {
+        self.mesh_cover_fade.started.is_some()
     }
 
     /// Renders the fallback Lyrics aurora background (used while artwork is missing/loading).
@@ -1617,6 +1742,27 @@ impl D2DRenderer {
             1.0
         };
         self.paint_cached_artwork_entry(art, rect, radius, opacity * fade_mul);
+        true
+    }
+
+    /// Paints a cached cover at exactly `opacity`, without the plate and fade-in that
+    /// [`Self::draw_rounded_artwork`] gives a cover seen for the first time. For callers that run a
+    /// crossfade of their own.
+    pub fn draw_rounded_artwork_flat(
+        &self,
+        key: &str,
+        hero_res: bool,
+        rect: RectF,
+        radius: f32,
+        opacity: f32,
+    ) -> bool {
+        let Some((_, art)) = self.lookup_cached_artwork(key, hero_res) else {
+            return false;
+        };
+        self.touch_art_entry(art);
+        if rect.w > 1.0 && rect.h > 1.0 && opacity > 0.001 {
+            self.paint_cached_artwork_entry(art, rect, radius, opacity);
+        }
         true
     }
 
@@ -5271,6 +5417,22 @@ pub(in crate::d2d_renderer) fn extract_quadrant_palette(bgra: &[u8], w: u32, h: 
         }
     }
     out
+}
+
+#[cfg(test)]
+mod aurora_veil_tests {
+    use super::*;
+
+    #[test]
+    fn only_bright_covers_get_a_darker_veil() {
+        let flat = |v: f32| [Color { r: v, g: v, b: v, a: 1.0 }; 4];
+        assert_eq!(aurora_bright_veil(&flat(0.10)), 0.0);
+        assert_eq!(aurora_bright_veil(&flat(0.45)), 0.0);
+        let light = aurora_bright_veil(&flat(0.60));
+        let white = aurora_bright_veil(&flat(0.72));
+        assert!(light > 0.05 && light < white, "{light} {white}");
+        assert!(white > 0.22 && white < 0.25);
+    }
 }
 
 #[cfg(test)]

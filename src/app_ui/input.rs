@@ -208,6 +208,13 @@ impl AppUi {
                 self.lyrics_view.on_queue_wheel(px);
                 return;
             }
+            if let Some(volume) = self
+                .lyrics_view
+                .volume_after_wheel(self.mouse_pos, px, self.smtc.volume)
+            {
+                self.execute_action(UiAction::SetVolumeRatio(volume));
+                return;
+            }
             if self
                 .lyrics_view
                 .lyrics_column_rect
@@ -2904,7 +2911,12 @@ impl AppUi {
                 self.spawn_pick_local_lyrics_dialog();
             }
             LyricsHitAction::ToggleLyricsVisible => {
-                if self.lyrics_view.show_queue {
+                if !self.lyrics_view.lyrics_available() {
+                    // Nothing to show or hide for this song: say so, and keep lyrics on for the next.
+                    self.lyrics_view.show_queue = false;
+                    self.lyrics_view.show_lyrics = true;
+                    self.set_banner("暂无歌词".to_string(), false);
+                } else if self.lyrics_view.show_queue {
                     self.lyrics_view.show_queue = false;
                     self.lyrics_view.show_lyrics = true;
                 } else {
@@ -2937,7 +2949,7 @@ impl AppUi {
                     } else {
                         420.0
                     };
-                    let row_h = 56.0f32;
+                    let row_h = LyricsViewState::QUEUE_ROW_STRIDE;
                     let max_est = ((q.len() as f32) * row_h - vis_h).max(0.0);
                     self.lyrics_view.set_queue_tracks(q);
                     self.lyrics_queue_sync_epoch = self.lyrics_queue_version;

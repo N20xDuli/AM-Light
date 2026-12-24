@@ -1422,6 +1422,7 @@ impl D2DRenderer {
                 mesh_last_bake_at: None,
                 mesh_last_fallback_bake_at: None,
                 mesh_last_art_stem: String::new(),
+                mesh_cover_fade: Default::default(),
                 mesh_last_free_blur: false,
                 mesh_last_pipeline: LyricsAuroraPipeline::HighPrecision,
                 mesh_aurora_bake_seq: 0,
@@ -1688,6 +1689,7 @@ impl D2DRenderer {
         self.mesh_last_bake_at = None;
         self.mesh_last_fallback_bake_at = None;
         self.mesh_last_art_stem.clear();
+        self.mesh_cover_fade = Default::default();
         self.radial_glow_cache.borrow_mut().clear();
         self.gpu_staging_dirty = true;
     }

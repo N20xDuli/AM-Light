@@ -2098,7 +2098,7 @@ mod win_app {
                     WIN_CTX.with(|cell| {
                         if let Ok(borrow) = cell.try_borrow() {
                             if let Some(ctx) = borrow.as_ref() {
-                                hide_cursor = ctx.ui.should_hide_video_cursor();
+                                hide_cursor = ctx.ui.should_hide_idle_cursor();
                                 if !hide_cursor {
                                     let (lx, ly) = ctx.ui.mouse_pos;
                                     over_text = ctx.ui.is_text_cursor_at(lx, ly);
@@ -4172,10 +4172,8 @@ mod win_app {
                                 watchdog::mark_ui_first_frame_ready();
                                 ctx.dirty = false;
                                 pacing = ctx.ui.effective_frame_pacing();
-                                if ctx.ui.bili_video_stage.open && ctx.ui.is_window_fullscreen {
-                                    if ctx.ui.should_hide_video_cursor() {
-                                        let _ = SetCursor(None);
-                                    }
+                                if ctx.ui.is_window_fullscreen && ctx.ui.should_hide_idle_cursor() {
+                                    let _ = SetCursor(None);
                                 }
                             }
                         } else {
