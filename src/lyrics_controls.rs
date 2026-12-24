@@ -2,6 +2,7 @@
 //! change, plus the text swap of the title and artist lines.
 
 use super::*;
+use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
 
 /// A control of the lyrics page that reacts to the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,10 +24,11 @@ pub(crate) enum LyricsControl {
     Lyrics,
     Queue,
     Comments,
+    Artist,
 }
 
 impl LyricsControl {
-    const COUNT: usize = 17;
+    const COUNT: usize = 18;
 
     pub(super) fn of(action: &LyricsHitAction) -> Option<Self> {
         Some(match action {
@@ -47,6 +49,7 @@ impl LyricsControl {
             LyricsHitAction::ToggleLyricsVisible => Self::Lyrics,
             LyricsHitAction::ToggleLyricsQueue => Self::Queue,
             LyricsHitAction::OpenComments => Self::Comments,
+            LyricsHitAction::GoToArtist => Self::Artist,
             _ => return None,
         })
     }
@@ -213,6 +216,36 @@ pub(super) fn centered_square(rect: RectF, size: f32) -> RectF {
         size,
         size,
     )
+}
+
+/// Click target around `rect`, at least `side` in both directions.
+pub(super) fn min_target(rect: RectF, side: f32) -> RectF {
+    rect.inset(
+        ((rect.w - side) * 0.5).min(0.0),
+        ((rect.h - side) * 0.5).min(0.0),
+    )
+}
+
+struct OutgoingLine {
+    layouts: Vec<(IDWriteTextLayout, f32, f32)>,
+    x: f32,
+    y: f32,
+    pivot_x: f32,
+    pivot_y: f32,
+    scale: f32,
+    alpha: f32,
+}
+
+/// Lyric lines of the previous song on their way out.
+pub(crate) struct OutgoingLines {
+    lines: Vec<OutgoingLine>,
+    clip: RectF,
+    /// `1.0 -> 0.0`
+    left: f32,
+}
+
+impl OutgoingLines {
+    const SEC: f32 = 0.24;
 }
 
 /// One text line that fades the old text out before the new one comes in.
@@ -402,6 +435,12 @@ impl LyricsViewState {
         self.cover_swap.step(dt, reduce_motion);
         self.title_swap.step(dt, reduce_motion);
         self.artist_swap.step(dt, reduce_motion);
+        if let Some(out) = self.outgoing_lines.as_mut() {
+            out.left -= dt / OutgoingLines::SEC;
+            if out.left <= 0.0 || reduce_motion {
+                self.outgoing_lines = None;
+            }
+        }
         if self.secondary_fade < 1.0 {
             self.secondary_fade = if reduce_motion {
                 1.0
@@ -435,6 +474,85 @@ impl LyricsViewState {
         self.artist_swap = TextSwap::default();
         self.secondary_fade = 1.0;
         self.aurora_fading = false;
+        self.outgoing_lines = None;
+        self.lines_on_screen = false;
+    }
+
+    /// Keeps the lines of the last frame, so that they can fade out after their song is gone.
+    pub(super) fn capture_outgoing_lines(&mut self, reduce_motion: bool) {
+        if reduce_motion {
+            return;
+        }
+        let max_w = f32::from(self.cached_layout_key.max_w_q);
+        let mut lines = Vec::with_capacity(self.visible_lines_scratch.len());
+        for slot in self.visible_lines_scratch.drain(..) {
+            let Some(cl) = self.cached_line_layouts.get(slot.idx) else {
+                continue;
+            };
+            let extra = [
+                (&cl.bg_layout, cl.bg_dy, 0.72),
+                (&cl.romaji_layout, cl.romaji_dy, 0.58),
+                (&cl.trans_layout, cl.tr_dy, 0.68),
+            ];
+            let mut layouts = vec![(cl.main_layout.clone(), 0.0, 1.0)];
+            layouts.extend(
+                extra
+                    .into_iter()
+                    .filter_map(|(lay, dy, a)| lay.clone().map(|lay| (lay, dy, a))),
+            );
+            // The far lines were blurred and are drawn sharp here, so keep them fainter.
+            let rest = slot.rest_alpha * if slot.render_sigma > 0.5 { 0.6 } else { 1.0 };
+            lines.push(OutgoingLine {
+                layouts,
+                x: slot.origin_x,
+                y: slot.screen_y,
+                pivot_x: if cl.align == TextAlign::Right {
+                    slot.origin_x + max_w
+                } else {
+                    slot.origin_x
+                },
+                pivot_y: slot.screen_y + cl.main_h * 0.5,
+                scale: slot.scale,
+                alpha: rest + (0.99 - rest) * slot.active_w,
+            });
+        }
+        self.outgoing_lines = (!lines.is_empty()).then_some(OutgoingLines {
+            lines,
+            clip: self.last_lines_clip,
+            left: 1.0,
+        });
+    }
+
+    pub(super) fn draw_outgoing_lines(&self, r: &mut D2DRenderer, alpha: f32) {
+        let Some(out) = self.outgoing_lines.as_ref() else {
+            return;
+        };
+        let t = out.left.clamp(0.0, 1.0);
+        let alpha = t * t * (3.0 - 2.0 * t) * alpha;
+        if alpha <= 0.004 {
+            return;
+        }
+        let (top, bot) = lyric_fade_bands(out.clip.h);
+        r.set_lyrics_subpixel_text_mode(true);
+        r.push_clip(out.clip);
+        let faded = r.push_vertical_fade_layer(out.clip, top, bot);
+        for line in &out.lines {
+            r.set_transform(&scale_about(line.scale, line.pivot_x, line.pivot_y));
+            for (layout, dy, mul) in &line.layouts {
+                r.draw_text_layout_subpixel(
+                    layout,
+                    line.x,
+                    line.y + dy,
+                    Color::rgba(255, 255, 255, line.alpha * mul * alpha),
+                );
+            }
+        }
+        r.reset_transform();
+        if faded {
+            r.pop_layer();
+        }
+        r.pop_clip();
+        r.set_lyrics_subpixel_text_mode(false);
     }
 
     /// `false` once it is known that the song on show has no lyrics.
@@ -449,6 +567,7 @@ impl LyricsViewState {
             || self.artist_swap.is_moving()
             || self.secondary_fade < 1.0
             || self.aurora_fading
+            || self.outgoing_lines.is_some()
     }
 
     /// Album cover with its rim. A new song's cover fades in over the old one.
@@ -542,7 +661,7 @@ impl LyricsViewState {
         );
     }
 
-    /// Artist line under the title. Artist names are never translated.
+    /// Artist line under the title, empty if the song names none. Artist names are never translated.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_stage_artist(
         &mut self,
@@ -556,12 +675,20 @@ impl LyricsViewState {
     ) {
         let artist = if playback_loading {
             crate::i18n::translate_ui_text("正在加载…")
-        } else if raw_artist.is_empty() {
-            crate::i18n::translate_ui_text("未在播放")
         } else {
             raw_artist.into()
         };
         self.artist_swap.set(&artist, !reduce_motion);
+        // The name leads to the artist's page.
+        let alpha = alpha + (0.96 - alpha).max(0.0) * self.controls.hover(LyricsControl::Artist);
+        if !playback_loading && !artist.is_empty() {
+            let text_w = r.measure_single_line_text_width(&artist, size, 500).min(rect.w);
+            self.hit_zones.push(LyricsHitZone {
+                rect: RectF::new(rect.x, rect.y - 2.0, text_w, rect.h.max(28.0)),
+                action: LyricsHitAction::GoToArtist,
+                line_idx: None,
+            });
+        }
         let (old_a, new_a) = self.artist_swap.alphas();
         for (text, a) in [
             (self.artist_swap.prev.as_str(), old_a),

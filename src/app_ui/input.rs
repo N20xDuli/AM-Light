@@ -2907,6 +2907,18 @@ impl AppUi {
             LyricsHitAction::OpenListenTogether => {
                 self.execute_action(UiAction::OpenListenTogetherModal);
             }
+            LyricsHitAction::GoToArtist => {
+                let mut artists =
+                    backends::split_artist_names(&self.smtc.artist, Some(&self.smtc.title));
+                if artists.len() >= 2 {
+                    self.execute_action(UiAction::OpenArtistPicker {
+                        artists,
+                        source_title: self.smtc.title.clone(),
+                    });
+                } else if let Some(artist) = artists.pop() {
+                    self.execute_action(UiAction::GoToArtistExact(artist));
+                }
+            }
             LyricsHitAction::ImportLocalLyrics => {
                 self.spawn_pick_local_lyrics_dialog();
             }

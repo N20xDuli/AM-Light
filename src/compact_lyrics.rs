@@ -462,6 +462,7 @@ impl LyricsViewState {
         self.last_draw_dots_btn_rect = layout.dots_btn;
 
         // Animated Lyrics panel (GPU Gaussian blur-fade-in via `lyrics_reveal_progress` + smooth slide)
+        self.draw_outgoing_lines(r, (1.0 - q_t) * sa);
         let lyr_alpha = (lyr_spring_t * (1.0 - q_t * 0.85) * sa).clamp(0.0, 1.0);
         if lyr_alpha > 0.01 && (loading || lyrics.is_some()) {
             let lyr_dy = (1.0 - lyr_spring_t) * 24.0;
@@ -913,6 +914,10 @@ impl LyricsViewState {
                 LyricsHitAction::WinToggleMaximize,
             ),
             (SfIcon::WinMinimize, LyricsHitAction::WinMinimize),
+            (
+                if self.is_fullscreen { SfIcon::FullscreenExit } else { SfIcon::FullscreenEnter },
+                LyricsHitAction::ToggleFullscreen,
+            ),
         ]
         .into_iter()
         .enumerate()
