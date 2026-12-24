@@ -1928,6 +1928,7 @@ impl AppUi {
             self.narrow_sidebar_overlay_open = false;
             self.search_focused = false;
             self.minimal_nav_stack = vec![MinimalNavPage::Root];
+            self.minimal_scroll_stack.clear();
             // Default Minimal Mode sections: Discover collapsed, Library collapsed, Playlists expanded!
             self.minimal_sec_discover_open = false;
             self.minimal_sec_library_open = false;
@@ -2029,22 +2030,34 @@ impl AppUi {
         let next_page = MinimalNavPage::List(target_route);
         if self.minimal_nav_stack.last() != Some(&next_page) {
             self.minimal_nav_stack.push(next_page);
+            self.minimal_scroll_stack.push(self.minimal_scroll_target_y);
             if self.minimal_nav_stack.len() > 16 {
                 self.minimal_nav_stack.remove(1);
+                self.minimal_scroll_stack.remove(1);
             }
+            self.begin_minimal_page_slide(1.0);
         }
         self.minimal_scroll_y = 0.0;
         self.minimal_scroll_target_y = 0.0;
         self.minimal_scroll_vel_y = 0.0;
     }
 
+    /// Lets the next page slide in, from the right (`1.0`) or back from the left (`-1.0`).
+    fn begin_minimal_page_slide(&mut self, dir: f32) {
+        self.route_trans = if self.settings.reduce_motion { 1.0 } else { 0.0 };
+        self.route_trans_dir = dir;
+    }
+
     pub fn minimal_navigate_back(&mut self) {
         self.cache_current_detail_for_history();
+        let mut scroll = 0.0;
         if self.minimal_nav_stack.len() > 1 {
             self.minimal_nav_stack.pop();
+            scroll = self.minimal_scroll_stack.pop().unwrap_or(0.0);
+            self.begin_minimal_page_slide(-1.0);
         }
-        self.minimal_scroll_y = 0.0;
-        self.minimal_scroll_target_y = 0.0;
+        self.minimal_scroll_y = scroll;
+        self.minimal_scroll_target_y = scroll;
         self.minimal_scroll_vel_y = 0.0;
         if let MinimalNavPage::List(route) = self.minimal_current_page() {
             if let PageRoute::ContainerDetail {
@@ -2351,20 +2364,28 @@ impl AppUi {
             r.fill_circle(dot_cx, dot_cy, 3.4, Theme::accent());
         }
 
+        // Pages push in from the right and return from the left, title and list together.
+        let slide = if self.settings.reduce_motion {
+            1.0
+        } else {
+            1.0 - (1.0 - self.route_trans.clamp(0.0, 1.0)).powi(4)
+        };
+        let slide_dx = (1.0 - slide) * 40.0 * self.route_trans_dir;
+
         let cur_page = self.minimal_current_page();
         match &cur_page {
             MinimalNavPage::Root => {
                 r.draw_icon(
                     SfIcon::MusicNote,
                     RectF::new(11.0, 14.0, 14.0, 14.0),
-                    Theme::accent(),
+                    Theme::accent().with_alpha(slide),
                 );
                 r.draw_text(
                     "AM Light",
                     RectF::new(30.0, 8.0, (exp_r.x - 36.0).max(60.0), 26.0),
                     13.0,
                     600,
-                    Theme::text_primary(),
+                    Theme::text_primary().with_alpha(slide),
                     TextAlign::Left,
                     true,
                     false,
@@ -2391,10 +2412,15 @@ impl AppUi {
                 let title = self.minimal_route_title(route);
                 r.draw_text(
                     &title,
-                    RectF::new(back_r.right() + 6.0, 8.0, (exp_r.x - back_r.right() - 12.0).max(40.0), 26.0),
+                    RectF::new(
+                        back_r.right() + 8.0 + slide_dx.max(0.0) * 0.5,
+                        8.0,
+                        (exp_r.x - back_r.right() - 14.0).max(40.0),
+                        26.0,
+                    ),
                     12.8,
                     600,
-                    Theme::text_primary(),
+                    Theme::text_primary().with_alpha(slide),
                     TextAlign::Left,
                     true,
                     false,
@@ -2411,10 +2437,21 @@ impl AppUi {
         let list_clip = RectF::new(0.0, top_h, win.w, (win.h - top_h).max(48.0));
         self.minimal_list_rect = list_clip;
         r.push_clip(list_clip);
+        let sliding = slide < 0.999;
+        let pushed_slide = sliding && r.push_opacity_layer(list_clip, slide);
+        if sliding {
+            r.set_transform(&windows_numerics::Matrix3x2::translation(slide_dx, 0.0));
+        }
         let content_h = match cur_page {
             MinimalNavPage::Root => self.draw_minimal_root_sidebar(r, list_clip),
             MinimalNavPage::List(route) => self.draw_minimal_list_view(r, list_clip, &route),
         };
+        if sliding {
+            r.reset_transform();
+        }
+        if pushed_slide {
+            r.pop_layer();
+        }
         r.pop_clip();
 
         let scroll_bottom_pad = MINIMAL_PILL_HEIGHT + MINIMAL_PILL_MARGIN_BOTTOM + 10.0;

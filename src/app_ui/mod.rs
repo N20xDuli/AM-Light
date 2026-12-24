@@ -324,6 +324,8 @@ pub struct AppUi {
     // Minimal Mode (compact sidebar-width square window: sidebar + drill-down list + bottom Now Playing bar)
     pub minimal_mode: bool,
     pub minimal_nav_stack: Vec<MinimalNavPage>,
+    /// Scroll offset each page below the top of `minimal_nav_stack` was left at.
+    minimal_scroll_stack: Vec<f32>,
     pub minimal_sec_discover_open: bool,
     pub minimal_sec_library_open: bool,
     pub minimal_sec_playlists_open: bool,

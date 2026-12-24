@@ -242,6 +242,7 @@ impl AppUi {
             last_comments_hover_hit: None,
             minimal_mode: false,
             minimal_nav_stack: vec![MinimalNavPage::Root],
+            minimal_scroll_stack: Vec::new(),
             minimal_sec_discover_open: false,
             minimal_sec_library_open: false,
             minimal_sec_playlists_open: true,
