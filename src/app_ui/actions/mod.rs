@@ -327,7 +327,10 @@ impl AppUi {
                 self.search_focused = true;
                 self.search_cursor = self.search_query.len();
                 if self.route != PageRoute::Search {
+                    // The search box is in the drawer, so that has to stay.
+                    let drawer = self.narrow_sidebar_overlay_open;
                     self.navigate_to(PageRoute::Search);
+                    self.narrow_sidebar_overlay_open = drawer;
                 }
             }
             UiAction::ClearSearch => {

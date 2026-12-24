@@ -497,6 +497,13 @@ pub fn is_xbutton1_wparam(wparam_val: usize) -> bool {
     ((wparam_val >> 16) & 0xFFFF) as u16 == 1
 }
 
+/// Returns `true` when a `WM_XBUTTONUP` `wParam` identifies mouse side-forward button `XBUTTON2` (`2`).
+#[cfg(feature = "full-app")]
+#[inline]
+pub fn is_xbutton2_wparam(wparam_val: usize) -> bool {
+    ((wparam_val >> 16) & 0xFFFF) as u16 == 2
+}
+
 /// Turns the four modifier keys into `(ctrl, alt)` as shortcuts should see them. Windows reports
 /// AltGr as left Ctrl + right Alt; that pair types a character and is no shortcut modifier.
 #[cfg(feature = "full-app")]
@@ -648,6 +655,7 @@ pub fn compute_fullscreen_restore_plan(
 #[cfg(all(feature = "full-app", target_os = "windows"))]
 mod win_app {
     mod settings;
+    mod touch;
     use crate::am_agent;
     use crate::app_ui::{
         AppThemeMode, AppUi, CloseWindowAction, GlobalHotkeyBinding, GlobalHotkeySlot, PageRoute,
@@ -683,11 +691,12 @@ mod win_app {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{SetWaitableTimer, WaitForSingleObject};
     use windows::Win32::UI::Input::Ime::{
-        ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM,
+        ImmAssociateContextEx, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT,
+        COMPOSITIONFORM, HIMC, IACE_DEFAULT,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
-        HOT_KEY_MODIFIERS, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_F5,
+        HOT_KEY_MODIFIERS, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_F10, VK_F5,
         VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_MENU, VK_OEM_COMMA, VK_RCONTROL,
         VK_RETURN, VK_RMENU, VK_RWIN, VK_SHIFT,
     };
@@ -701,11 +710,11 @@ mod win_app {
         RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
         SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, WindowFromPoint, GWL_EXSTYLE,
         GWL_STYLE, HICON,
-        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
-        HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION,
+        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT,
+        HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION,
         MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
-        NCCALCSIZE_PARAMS, PM_REMOVE, QS_INPUT, QS_POSTMESSAGE, SIZE_MINIMIZED, SM_CXSCREEN,
-        SM_CYSCREEN,
+        NCCALCSIZE_PARAMS, PM_REMOVE, QS_INPUT, QS_POSTMESSAGE, SC_KEYMENU, SIZE_MINIMIZED,
+        SM_CXSCREEN, SM_CYSCREEN,
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
         SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT,
@@ -713,8 +722,9 @@ mod win_app {
         WM_DESTROY,
         WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
         WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_IME_STARTCOMPOSITION,
-        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-        WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NULL, WM_PAINT,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+        WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NULL, WM_PAINT,
         WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_SIZING, WM_SYSCHAR,
         WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WNDCLASSEXW,
         WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
@@ -744,6 +754,10 @@ mod win_app {
         in_sizemove: bool,
         last_modal_render: Instant,
         high_surrogate: Option<u16>,
+        /// Whether the input method is attached to the window, which it is only for text boxes.
+        ime_attached: bool,
+        /// Height of the panning finger on the last step, in DIP.
+        pan_y: Option<f32>,
         cached_hmon: isize,
         last_mon_poll: Instant,
         monitor_hz: u32,
@@ -821,6 +835,34 @@ mod win_app {
         };
         let _ = ImmSetCompositionWindow(himc, &cf);
         let _ = ImmReleaseContext(hwnd, himc);
+    }
+
+    /// Lets the input method take keys only while a text box has the focus. Otherwise it would
+    /// swallow shortcuts such as `L` and open its own window for them.
+    unsafe fn sync_ime(hwnd: HWND) {
+        let change = WIN_CTX.with(|cell| {
+            let mut borrow = cell.try_borrow_mut().ok()?;
+            let ctx = borrow.as_mut()?;
+            let want = ctx.ui.text_input_active();
+            (std::mem::replace(&mut ctx.ime_attached, want) != want).then_some(want)
+        });
+        if let Some(attach) = change {
+            let flags = if attach { IACE_DEFAULT } else { 0 };
+            let _ = ImmAssociateContextEx(hwnd, HIMC::default(), flags);
+        }
+    }
+
+    /// Client position in DIP of a screen point packed into a message.
+    unsafe fn screen_lparam_to_dip(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
+        let (x, y) = (lparam.0 as i16, (lparam.0 >> 16) as i16);
+        screen_to_dip(hwnd, i32::from(x), i32::from(y))
+    }
+
+    unsafe fn screen_to_dip(hwnd: HWND, x: i32, y: i32) -> (f32, f32) {
+        let mut pt = POINT { x, y };
+        let _ = ScreenToClient(hwnd, &mut pt);
+        let scale = dpi_scale_for_hwnd(hwnd);
+        (pt.x as f32 / scale, pt.y as f32 / scale)
     }
 
     /// Moves the window to `rect`. Crossing to a monitor with another DPI makes `WM_DPICHANGED`
@@ -1941,6 +1983,22 @@ mod win_app {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
+            // The maximise button belongs to the frame only so that Windows shows its snap layouts;
+            // from here on the press is an ordinary one.
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wparam.0 == HTMAXBUTTON as usize => {
+                let _ = SetCapture(hwnd);
+                let (lx, ly) = screen_lparam_to_dip(hwnd, lparam);
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.on_mouse_down(lx, ly);
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+
             // Disable OS caption double-click maximize toggle while borderless fullscreen is active.
             WM_NCLBUTTONDBLCLK => {
                 if is_ctx_fullscreen() {
@@ -2008,15 +2066,20 @@ mod win_app {
 
                 let mut interactive = false;
                 let mut in_minimal = false;
+                let mut maximize_button = false;
                 WIN_CTX.with(|cell| {
                     if let Ok(borrow) = cell.try_borrow() {
                         if let Some(ctx) = borrow.as_ref() {
                             interactive = ctx.ui.is_interactive_at(lx, ly);
                             in_minimal = ctx.ui.minimal_mode;
+                            maximize_button = ctx.ui.is_maximize_button_at(lx, ly);
                         }
                     }
                 });
 
+                if maximize_button {
+                    return LRESULT(HTMAXBUTTON as isize);
+                }
                 if interactive {
                     return LRESULT(HTCLIENT as isize);
                 }
@@ -2102,7 +2165,7 @@ mod win_app {
                                 if !hide_cursor {
                                     let (lx, ly) = ctx.ui.mouse_pos;
                                     over_text = ctx.ui.is_text_cursor_at(lx, ly);
-                                    over_btn = !over_text && ctx.ui.is_interactive_at(lx, ly);
+                                    over_btn = !over_text && ctx.ui.wants_hand_cursor_at(lx, ly);
                                 }
                             }
                         }
@@ -2329,6 +2392,11 @@ mod win_app {
 
             WM_SYSCOMMAND => {
                 let cmd = crate::window_transition::syscommand_code(wparam.0);
+                // There is no menu bar: Alt or F10 alone would only eat the next key press, and
+                // Alt with a letter beep. Alt+Space still opens the window menu.
+                if cmd == SC_KEYMENU as usize && lparam.0 != b' ' as isize {
+                    return LRESULT(0);
+                }
                 if cmd == crate::window_transition::SC_MINIMIZE_CMD {
                     let mut intercept_for_anim = false;
                     WIN_CTX.with(|cell| {
@@ -2694,6 +2762,7 @@ mod win_app {
                         }
                     }
                 });
+                sync_ime(hwnd);
                 LRESULT(0)
             }
 
@@ -2704,13 +2773,17 @@ mod win_app {
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
-                            ctx.ui.on_mouse_up(px / scale, py / scale);
-                            ctx.dirty = true;
+                            // A press that began elsewhere, or was cancelled, is no click.
+                            if ctx.ui.mouse_down {
+                                ctx.ui.on_mouse_up(px / scale, py / scale);
+                                ctx.dirty = true;
+                            }
                         }
                     }
                 });
                 // After `on_mouse_up`: releasing sends WM_CAPTURECHANGED, which drops the drag.
                 let _ = ReleaseCapture();
+                sync_ime(hwnd);
                 LRESULT(0)
             }
 
@@ -2731,11 +2804,17 @@ mod win_app {
             }
 
             WM_XBUTTONUP => {
-                if crate::is_xbutton1_wparam(wparam.0) {
+                let back = crate::is_xbutton1_wparam(wparam.0);
+                if back || crate::is_xbutton2_wparam(wparam.0) {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
-                                if ctx.ui.trigger_back_navigation() {
+                                let went = if back {
+                                    ctx.ui.trigger_back_navigation()
+                                } else {
+                                    ctx.ui.trigger_forward_navigation()
+                                };
+                                if went {
                                     ctx.ui.note_user_interaction();
                                     ctx.dirty = true;
                                 }
@@ -2747,13 +2826,54 @@ mod win_app {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
-            WM_MOUSEWHEEL => {
-                let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                const MK_SHIFT: usize = 0x04;
+                const MK_CONTROL: usize = 0x08;
+                let delta = f32::from((wparam.0 >> 16) as i16) / 120.0;
+                if wparam.0 & MK_CONTROL != 0 {
+                    // Ctrl+wheel and touchpad pinches mean zoom, not scrolling.
+                    return LRESULT(0);
+                }
+                let sideways = msg == WM_MOUSEHWHEEL;
+                let (lx, ly) = screen_lparam_to_dip(hwnd, lparam);
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
-                            ctx.ui.on_wheel(delta);
-                            ctx.dirty = true;
+                            if ctx.ui.mouse_pos.0 < -9000.0 {
+                                // The window has just come up under a resting pointer.
+                                ctx.ui.on_mouse_move(lx, ly);
+                            }
+                            let mut used = false;
+                            if sideways {
+                                used = ctx.ui.on_wheel_h(delta, lx, ly);
+                            } else if wparam.0 & MK_SHIFT != 0 {
+                                used = ctx.ui.on_wheel_h(-delta, lx, ly);
+                            }
+                            if !used && !sideways {
+                                ctx.ui.on_wheel(delta);
+                                used = true;
+                            }
+                            ctx.dirty |= used;
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+
+            touch::WM_GESTURE => {
+                let Some(pan) = touch::read_pan(lparam) else {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                };
+                let (x, y) = screen_to_dip(hwnd, pan.x, pan.y);
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            let last = ctx.pan_y.take().filter(|_| !pan.begins);
+                            if let Some(last) = last {
+                                ctx.ui.on_pan(y - last, x, y);
+                                ctx.dirty = true;
+                            }
+                            ctx.pan_y = (!pan.ends).then_some(y);
                         }
                     }
                 });
@@ -2839,6 +2959,26 @@ mod win_app {
                     });
                     return LRESULT(0);
                 }
+                let mut handled = false;
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            // Shift+F10, the other menu key, arrives here too.
+                            handled = if vk == VK_F10.0 {
+                                ctx.ui.on_focus_key(vk, ctrl, alt_down, shift, is_repeat)
+                            } else {
+                                ctx.ui.on_app_shortcut(vk, ctrl, alt_down, shift, is_repeat)
+                            };
+                            if handled {
+                                ctx.ui.note_user_interaction();
+                                ctx.dirty = true;
+                            }
+                        }
+                    }
+                });
+                if handled {
+                    return LRESULT(0);
+                }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
@@ -2905,9 +3045,12 @@ mod win_app {
                             } else if ctx.ui.on_bili_video_key_down(vk, ctrl, alt, shift, is_repeat) {
                                 suppress_default = true;
                                 handled = true;
-                            } else if ctx.ui.on_playback_shortcut(vk, ctrl, alt, shift, is_repeat) {
+                            } else if ctx.ui.on_playback_shortcut(vk, ctrl, alt, shift, is_repeat)
+                                || ctx.ui.on_app_shortcut(vk, ctrl, alt, shift, is_repeat)
+                            {
                                 handled = true;
                             } else if !ctx.ui.search_focused
+                                && !ctx.ui.key_focus_visible()
                                 && !ctx.ui.show_settings_overlay
                                 && !ctx.ui.show_lyrics_overlay
                                 && ((ctx.ui.route == PageRoute::LibAlbums
@@ -2918,15 +3061,8 @@ mod win_app {
                             {
                                 // Left (0x25), Right (0x27), Enter (0x0D) navigation in Cover Flow Easter Egg!
                                 handled = ctx.ui.on_cover_flow_key(vk);
-                            } else if ctrl && vk == b'F' as u16 {
-                                if ctx.ui.show_settings_overlay {
-                                    ctx.ui.settings_overlay_focus_search();
-                                } else {
-                                    ctx.ui.execute_action(UiAction::FocusSearch);
-                                    if !ctx.ui.search_query.is_empty() {
-                                        ctx.ui.search_select_all();
-                                    }
-                                }
+                            } else if ctrl && !shift && vk == b'F' as u16 {
+                                ctx.ui.search_from_shortcut();
                                 handled = true;
                             } else if ctrl && vk == VK_OEM_COMMA.0 {
                                 ctx.ui.execute_action(UiAction::Navigate(PageRoute::Settings));
@@ -2946,6 +3082,9 @@ mod win_app {
                                 if k_ok {
                                     handled = true;
                                     clip_to_write = clip_opt;
+                                } else {
+                                    handled =
+                                        ctx.ui.on_focus_key(vk, ctrl, alt, shift, is_repeat);
                                 }
                             }
                             if handled {
@@ -2959,6 +3098,7 @@ mod win_app {
                 if let Some(txt) = clip_to_write {
                     write_clip_quick(&txt);
                 }
+                sync_ime(hwnd);
 
                 if handled || suppress_default {
                     LRESULT(0)
@@ -2990,6 +3130,7 @@ mod win_app {
 
             WM_CHAR => {
                 let cu = wparam.0 as u16;
+                let is_repeat = (lparam.0 & (1 << 30)) != 0;
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 let alt = GetKeyState(VK_MENU.0 as i32) < 0;
                 if !crate::is_typed_char(cu, ctrl, alt) {
@@ -3008,6 +3149,10 @@ mod win_app {
                                 char::from_u32(cu as u32)
                             };
                             if let Some(ch) = decoded_char {
+                                // Holding Space must not flip between play and pause.
+                                if is_repeat && !ctx.ui.text_input_active() {
+                                    return;
+                                }
                                 if ctx.ui.on_char_input(ch) {
                                     ctx.dirty = true;
                                 }
@@ -3015,6 +3160,7 @@ mod win_app {
                         }
                     }
                 });
+                sync_ime(hwnd);
                 LRESULT(0)
             }
 
@@ -4023,6 +4169,8 @@ mod win_app {
                     in_sizemove: false,
                     last_modal_render: Instant::now(),
                     high_surrogate: None,
+                    ime_attached: true,
+                    pan_y: None,
                     cached_hmon: init_hmon,
                     last_mon_poll: init_mon_poll,
                     monitor_hz: init_mon_hz,
@@ -4063,6 +4211,7 @@ mod win_app {
             set_maximize_transition_suppressed(false);
             let _ = InvalidateRect(Some(hwnd), None, false);
             sync_global_hotkeys_for_hwnd(hwnd);
+            sync_ime(hwnd);
 
             // High-resolution kernel timer on Win10 1803+, falling back to standard waitable timer on Win7/8
             let hr_timer: Option<HANDLE> = win_compat::create_waitable_timer_compat();

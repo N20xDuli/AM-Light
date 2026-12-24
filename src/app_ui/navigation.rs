@@ -2707,6 +2707,7 @@ impl AppUi {
             } else {
                 self.nav_history.push(prev_entry);
             }
+            self.nav_forward.clear();
             while self.nav_history.len() > 24 {
                 self.nav_history.remove(0);
             }
@@ -2947,7 +2948,8 @@ impl AppUi {
                     || self.show_sidebar_footer_popover
                     || self.show_output_device_popover
                     || self.show_queue_popover
-                    || self.show_more_popover))
+                    || self.show_more_popover
+                    || self.narrow_sidebar_overlay_open))
         {
             return self.handle_escape_key();
         }
@@ -2981,6 +2983,27 @@ impl AppUi {
             return true;
         }
         false
+    }
+
+    /// Returns to the page that Back last left, as `Alt+Right` and the side button do in Apple Music.
+    pub fn trigger_forward_navigation(&mut self) -> bool {
+        if self.minimal_mode
+            || self.show_lyrics_overlay
+            || self.show_settings_overlay
+            || self.bili_video_stage.open
+            || self.has_blocking_modal()
+        {
+            return false;
+        }
+        let Some(entry) = self.nav_forward.pop().filter(|e| e.route != self.route) else {
+            return false;
+        };
+        let further = std::mem::take(&mut self.nav_forward);
+        self.navigate_to(entry.route);
+        self.nav_forward = further;
+        self.scroll_y = entry.scroll_y;
+        self.scroll_target_y = entry.scroll_y;
+        true
     }
 }
 

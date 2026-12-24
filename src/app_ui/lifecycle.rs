@@ -208,6 +208,7 @@ impl AppUi {
             wake_hwnd,
             route: PageRoute::Home,
             nav_history: Vec::new(),
+            nav_forward: Vec::new(),
             detail_history_cache: Vec::with_capacity(16),
             route_trans: 1.0,
             route_trans_dir: 1.0,
@@ -553,6 +554,9 @@ impl AppUi {
             latched_lyrics_clarity_track_key: String::new(),
             mouse_pos: (-100.0, -100.0),
             mouse_down: false,
+            press_target: None,
+            wheel_h_left: 0.0,
+            key_focus: key_focus::KeyFocus::default(),
             active_drag: None,
             last_drag_ipc: now - std::time::Duration::from_secs(1),
             last_repeat_trigger: None,
@@ -3081,6 +3085,7 @@ impl AppUi {
         self.mouse_pos.0.to_bits().hash(&mut h);
         self.mouse_pos.1.to_bits().hash(&mut h);
         self.mouse_down.hash(&mut h);
+        self.key_focus.hash_view(&mut h);
         let mut hover_fold = 0u64;
         for (&k, &v) in &self.hover_alphas {
             let bands = self.hover_backdrop_bands.get(&k).copied().unwrap_or(0);
@@ -5593,7 +5598,10 @@ impl AppUi {
         if self.is_window_minimized {
             return false;
         }
-        if self.window_transition.is_active() || self.lyrics_webview_host.is_mounting() {
+        if self.window_transition.is_active()
+            || self.lyrics_webview_host.is_mounting()
+            || self.key_focus.is_waiting()
+        {
             return true;
         }
         if self.playback_loading
@@ -5944,11 +5952,67 @@ impl AppUi {
         })
     }
 
-    /// Returns true if `(lx, ly)` hovers the editable text area of the search box or NAS editor (`IDC_IBEAM`).
+    /// Whether a click at `(lx, ly)` does something, for the hand cursor. Unlike
+    /// `is_interactive_at`, only what lies on top counts, and not the area around a dialog.
+    pub fn wants_hand_cursor_at(&self, lx: f32, ly: f32) -> bool {
+        if self.show_settings_overlay && !self.settings_overlay_has_child_modal() {
+            return self.settings_overlay_is_interactive_at(lx, ly);
+        }
+        let on_lyrics =
+            self.show_lyrics_overlay && !self.has_blocking_modal() && self.context_menu.is_none();
+        if on_lyrics {
+            return self.is_interactive_at(lx, ly);
+        }
+        match self.hit_regions.iter().rev().find(|h| h.rect.contains(lx, ly)) {
+            Some(h) => {
+                !matches!(h.action, UiAction::SwallowClick)
+                    && !(h.rect.w >= self.last_win_w - 1.0 && h.rect.h >= self.last_win_h - 1.0)
+            }
+            None => {
+                self.route == PageRoute::Visualizer
+                    && !self.bili_video_stage.open
+                    && self.is_interactive_at(lx, ly)
+            }
+        }
+    }
+
+    /// Whether the maximise button lies at `(lx, ly)`. Windows 11 shows its snap layouts there.
+    pub fn is_maximize_button_at(&self, lx: f32, ly: f32) -> bool {
+        if self.show_settings_overlay || self.has_blocking_modal() || self.context_menu.is_some() {
+            return false;
+        }
+        if self.show_lyrics_overlay {
+            let top = self.lyrics_view.hit_zones.iter().rev().find(|z| z.rect.contains(lx, ly));
+            return top.is_some_and(|z| matches!(z.action, LyricsHitAction::WinToggleMaximize));
+        }
+        let top = self.hit_regions.iter().rev().find(|h| h.rect.contains(lx, ly));
+        top.is_some_and(|h| matches!(h.action, UiAction::WindowToggleMaximize))
+    }
+
+    /// Whether `(lx, ly)` lies on text that can be edited (`IDC_IBEAM`).
     pub fn is_text_cursor_at(&self, lx: f32, ly: f32) -> bool {
-        if self.route == PageRoute::Settings && self.hit_regions.iter().any(|hit| {
-            matches!(hit.action, UiAction::FocusLyricsLanguageSearch) && hit.rect.contains(lx, ly)
-        }) {
+        if self.show_settings_overlay && !self.settings_overlay_has_child_modal() {
+            let panel = self.settings_overlay_rect;
+            return self
+                .settings_overlay_surface
+                .as_ref()
+                .is_some_and(|s| s.is_text_field_at(lx - panel.x, ly - panel.y));
+        }
+        if self
+            .local_playlist_dialog
+            .as_ref()
+            .is_some_and(|d| d.input_rect.contains(lx, ly))
+        {
+            return true;
+        }
+        if !self.show_lyrics_overlay
+            && self
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|h| h.rect.contains(lx, ly))
+                .is_some_and(|h| is_text_field_action(&h.action))
+        {
             return true;
         }
         if self.show_lyrics_overlay
@@ -6030,6 +6094,21 @@ impl AppUi {
         }
         self.track_motion_urls.insert(track_key, video_url);
     }
+}
+
+/// Regions of text boxes, apart from the main search box, whose region also covers its icon.
+pub(in crate::app_ui) fn is_text_field_action(action: &UiAction) -> bool {
+    matches!(
+        action,
+        UiAction::FocusLocalFilter
+            | UiAction::FocusBiliDanmakuInput
+            | UiAction::FocusTokenBox
+            | UiAction::FocusNasField(_)
+            | UiAction::FocusCustomSourceUrlInput
+            | UiAction::PluginFocusInput(_)
+            | UiAction::FocusNetworkProxyUrl(_)
+            | UiAction::FocusLyricsLanguageSearch
+    )
 }
 
 #[inline]

@@ -1742,6 +1742,7 @@ impl AppUi {
             if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
+            self.draw_key_focus(r);
             self.decay_unvisited_hover_alphas(dt);
             self.has_active_glass_motion = r.has_active_glass_motion();
             if self.theme_crossfade_t > 0.004 {
@@ -1837,6 +1838,7 @@ impl AppUi {
             if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
+            self.draw_key_focus(r);
             self.has_active_glass_motion = r.has_active_glass_motion();
             self.sync_window_transition_to_renderer(r);
             let sync_int = if live_resize_no_vsync {
@@ -1949,6 +1951,7 @@ impl AppUi {
             if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
+            self.draw_key_focus(r);
             self.has_active_glass_motion = r.has_active_glass_motion();
             self.sync_window_transition_to_renderer(r);
             let sync_int = if live_resize_no_vsync {
@@ -2303,6 +2306,8 @@ impl AppUi {
             self.draw_alpha_index_overlay(r, content_area);
             self.draw_page_scrollbar_overlay(r, content_area);
         }
+        self.key_focus.content_end = self.hit_regions.len();
+        self.key_focus.chrome_start = usize::MAX;
 
         // Immediately sync URL-keyed viewport motion slots & scroll-active prefetch window right after drawing Home!
         // - Already-cached MP4s & warm-paused slots activate IMMEDIATELY (0ms debounce) even while fast scrolling!
@@ -2607,6 +2612,7 @@ impl AppUi {
                 false
             };
             let hit_len_before_chrome = self.hit_regions.len();
+            self.key_focus.chrome_start = hit_len_before_chrome;
             self.draw_top_floating_nav(r, content_area, nav_sb_t);
             if compact && !viz_fullscreen {
                 self.draw_compact_dock(r, win_rect);
@@ -2871,6 +2877,7 @@ impl AppUi {
             }
             r.set_light_mode(prev_light);
         }
+        self.draw_key_focus(r);
         self.maybe_dispatch_hover_detail_prefetch();
         self.maybe_flush_viewport_local_covers();
 
