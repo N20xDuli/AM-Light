@@ -2713,6 +2713,7 @@ impl AppUi {
             self.scroll_y = 0.0;
             self.scroll_target_y = 0.0;
             self.scroll_vel_y = 0.0;
+            self.shelves.forget(&next);
         }
         self.route_trans = if self.settings.reduce_motion { 1.0 } else { 0.0 };
         self.route_trans_dir = 1.0;

@@ -298,6 +298,7 @@ impl AppUi {
             || self.am_sync_running
             || self.sidebar_playlists_refreshing
             || (self.route == PageRoute::LocalMusic && self.local_scanning)
+            || self.is_showing_loading_skeleton()
             || (self.settings.playback_backend == PlaybackBackend::Bilibili
                 && (self.bili_home.feed_loading
                     || self.bili_social.msg_loading
@@ -1123,6 +1124,7 @@ impl AppUi {
                 dt,
             );
         }
+        self.shelves.step(dt, anim_dt, self.settings.reduce_motion);
         self.step_popover_and_modal_scrolls(dt);
         self.step_local_ui_animations(anim_dt);
         {
@@ -1511,6 +1513,8 @@ impl AppUi {
             && self.settings.live_eq_icon_spectrum
             && !self.settings.reduce_motion
             && self.last_sidebar_eq_rect.is_some();
+        let eq_visible = sidebar_eq_visible
+            || (!self.settings.reduce_motion && !self.shelves.bars.is_empty());
         self.home_eq_cadence_accum_sec = (self.home_eq_cadence_accum_sec + dt).min(0.5);
         let cadence_sec = (self.motion_art.active_cadence_ms().clamp(16, 100) as f32) / 1000.0;
         let should_step_eq = if !was_settled_home_candidate {
@@ -1519,9 +1523,9 @@ impl AppUi {
             false
         } else if has_active_home_motion {
             motion_changed
-                || (sidebar_eq_visible && self.home_eq_cadence_accum_sec >= cadence_sec * 2.5)
+                || (eq_visible && self.home_eq_cadence_accum_sec >= cadence_sec * 2.5)
         } else {
-            sidebar_eq_visible && self.home_eq_cadence_accum_sec >= cadence_sec
+            eq_visible && self.home_eq_cadence_accum_sec >= cadence_sec
         };
 
         if should_step_eq {
@@ -1593,11 +1597,16 @@ impl AppUi {
                 }
             }
 
-            if was_settled_home_candidate && sidebar_eq_visible {
+            if was_settled_home_candidate && eq_visible {
                 let eq_changed = (0..5).any(|i| (self.eq_bars_smooth[i] - prev_eq[i]).abs() > 0.004);
                 if eq_changed {
-                    if let Some(eq_r) = self.last_sidebar_eq_rect {
+                    if let Some(eq_r) = self.last_sidebar_eq_rect.filter(|_| sidebar_eq_visible) {
                         dirty_rects.push(eq_r);
+                    }
+                    for bars in &self.shelves.bars {
+                        dirty_rects.push(*bars);
+                        dirty_top_glass |= bars.y < 78.0;
+                        dirty_bottom_glass |= bars.bottom() > win_h - 106.0;
                     }
                 }
             }

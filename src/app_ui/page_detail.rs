@@ -320,6 +320,9 @@ impl AppUi {
         self.detail_desc_rect = RectF::default();
         self.detail_desc_max_scroll_y = 0.0;
         self.alpha_index.visible = false;
+        let loading = self.is_showing_loading_skeleton()
+            && !matches!(self.route, PageRoute::ContainerDetail { .. });
+        self.shelves.begin_frame(&self.route, area, loading);
         let cover_flow_active = self.is_any_cover_flow_active();
         // Nonlinear quintic ease-out page transition (`1 - (1 - t)^4`) across ALL routes!
         // Keep `art_rect` / destination cards rock-steady during Hero Cover Launch or Cover Return flights!
