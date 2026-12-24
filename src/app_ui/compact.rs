@@ -677,47 +677,49 @@ impl AppUi {
             rect: now,
             action: UiAction::ToggleLyricsOverlay,
         });
-        let art = self.smtc.artwork_url.clone();
-        self.compact_art(
-            r,
-            art.as_deref(),
-            RectF::new(now.x + 10.0, now.y + 8.0, 40.0, 40.0),
-        );
-        let text_w = now.w - 195.0;
+        self.draw_player_cover(r, RectF::new(now.x + 10.0, now.y + 8.0, 40.0, 40.0), 8.0);
+        let idle = self.smtc.title.is_empty() && !self.playback_loading;
         let title = if self.smtc.title.is_empty() {
-            "未在播放"
+            "未在播放".to_string()
         } else {
-            &self.smtc.title
+            self.smtc.title.clone()
         };
-        r.draw_text(
-            title,
-            RectF::new(now.x + 60.0, now.y + 7.0, text_w, 22.0),
-            14.0,
-            600,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        r.draw_text(
-            &self.smtc.artist,
-            RectF::new(now.x + 60.0, now.y + 28.0, text_w, 20.0),
-            12.5,
-            400,
-            Theme::text_secondary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        let play_icon = if self.smtc.status == "Playing" {
-            SfIcon::Pause
+        let artist = if self.player_fx.loading_shown() {
+            "正在加载…".to_string()
         } else {
-            SfIcon::Play
+            self.smtc.artist.clone()
         };
-        for (i, (icon, action)) in [
-            (SfIcon::Prev, UiAction::PrevTrack),
-            (play_icon, UiAction::TogglePlayPause),
-            (SfIcon::Next, UiAction::NextTrack),
+        let texts = RectF::new(now.x + 60.0, now.y, now.w - 198.0, now.h);
+        let title_y = if artist.is_empty() { 17.0 } else { 7.0 };
+        let title_rect = RectF::new(texts.x, texts.y + title_y, texts.w, 22.0);
+        let artist_rect = RectF::new(texts.x, texts.y + 28.0, texts.w, 20.0);
+        r.push_clip(RectF::new(texts.x - 4.0, texts.y, texts.w + 8.0, texts.h));
+        let (dx, alpha) = self.draw_leaving_song(
+            r,
+            (&title, title_rect, 14.0, 600),
+            (&artist, artist_rect, 12.5),
+        );
+        let fade = |c: Color| c.with_alpha(c.a * alpha);
+        for (text, rect, size, weight, color) in [
+            (&title, title_rect, 14.0, 600, Theme::text_primary()),
+            (&artist, artist_rect, 12.5, 400, Theme::text_secondary()),
+        ] {
+            r.draw_text(
+                text,
+                RectF::new(rect.x + dx, rect.y, rect.w, rect.h),
+                size,
+                weight,
+                fade(color),
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
+        r.pop_clip();
+        for (i, (press, action)) in [
+            (Fx::PressPrev, UiAction::PrevTrack),
+            (Fx::PressPlay, UiAction::TogglePlayPause),
+            (Fx::PressNext, UiAction::NextTrack),
         ]
         .into_iter()
         .enumerate()
@@ -728,11 +730,33 @@ impl AppUi {
                 40.0,
                 40.0,
             );
-            if rect.contains(self.mouse_pos.0, self.mouse_pos.1) {
-                r.fill_rounded_rect(rect, 20.0, Theme::control_fill_hover());
+            let hov = rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov_t = self.eval_hover_alpha(fnv1a_hover_key("compact_dock", "btn") ^ i as u64, hov);
+            let fill = Theme::control_fill_hover();
+            r.fill_rounded_rect(rect, 20.0, fill.with_alpha(fill.a * hov_t));
+            let scale = self
+                .player_fx
+                .press_scale(press, hov && self.mouse_down && self.active_drag.is_none());
+            let glyph = rect.inset(10.0, 10.0);
+            let ink = Theme::text_primary();
+            if i == 1 {
+                self.draw_play_state(r, glyph, 11.0, ink, scale);
+            } else {
+                r.draw_skip_icon(
+                    glyph,
+                    ink.with_alpha(if idle { ink.a * 0.34 } else { ink.a }),
+                    i == 2,
+                    self.player_fx.skip_t(i == 2),
+                    scale,
+                );
             }
-            r.draw_icon(icon, rect.inset(10.0, 10.0), Theme::text_primary());
             self.hit_regions.push(HitRegion { rect, action });
+        }
+        if self.smtc.duration_sec > 0.5 {
+            let line = RectF::new(now.x + 24.0, now.bottom() - 4.0, now.w - 48.0, 2.0);
+            r.fill_rounded_rect(line, 1.0, Theme::ink(0.12));
+            let frac = (self.smtc.position_sec / self.smtc.duration_sec).clamp(0.0, 1.0) as f32;
+            crate::lyrics_view::draw_smooth_progress_fill(r, line, frac, Theme::ink(0.72));
         }
         self.hit_regions.push(HitRegion {
             rect: tabs,

@@ -317,7 +317,7 @@ fn queue_popover_offers_editing_only_where_the_list_is_ours() {
         ui.step_and_render_ex(&mut renderer, 0.016, true);
         // Hover the third row.
         let pop = ui.queue_popover_rect;
-        ui.on_mouse_move(pop.x + 60.0, pop.y + 40.0 + 2.0 * 40.0 + 19.0);
+        ui.on_mouse_move(pop.x + 60.0, ui.queue_row_y(2) + 20.0);
         ui.step_and_render_ex(&mut renderer, 0.016, true);
         let has = |f: fn(&UiAction) -> bool| ui.hit_regions.iter().any(|h| f(&h.action));
         (
@@ -340,7 +340,8 @@ fn queue_popover_offers_editing_only_where_the_list_is_ours() {
     ui.hybrid_queue_active = true;
     hits(&mut ui);
     let pop = ui.queue_popover_rect;
-    let row_y = |i: f32| pop.y + 40.0 + i * 40.0 + 19.0;
+    let rows = [0, 1, 2, 3].map(|i| ui.queue_row_y(i) + 20.0);
+    let row_y = |i: f32| rows[i as usize];
     ui.on_mouse_down(pop.x + 60.0, row_y(2.0));
     ui.on_mouse_move(pop.x + 60.0, row_y(3.0));
     hits_nothing_started(&ui);

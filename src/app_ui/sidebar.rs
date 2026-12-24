@@ -4996,7 +4996,7 @@ impl AppUi {
         r: &mut D2DRenderer,
         rect: RectF,
         repeat: bool,
-        dot_y: f32,
+        in_popover: bool,
     ) {
         let (key, press, on, icon, action) = if repeat {
             let icon = if self.repeat_mode.is_one() {
@@ -5004,18 +5004,27 @@ impl AppUi {
             } else {
                 SfIcon::Repeat
             };
-            ("rep", Fx::PressRepeat, Fx::Repeat, icon, UiAction::ToggleRepeatMode)
+            (["rep", "q_rep"], Fx::PressRepeat, Fx::Repeat, icon, UiAction::ToggleRepeatMode)
         } else {
             (
-                "shuf",
+                ["shuf", "q_shuf"],
                 Fx::PressShuffle,
                 Fx::Shuffle,
                 SfIcon::Shuffle,
                 UiAction::ToggleShuffleMode,
             )
         };
-        let hov_t = self.draw_bar_button_plate(r, rect, key, GlassBtnVariant::Subtle, 0.0);
-        let scale = self.bar_press_scale(press, rect);
+        let key = key[usize::from(in_popover)];
+        let (hov_t, scale, dot_y) = if in_popover {
+            let hov = rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov_t = self.eval_hover_alpha(fnv1a_hover_key("mini_btn", key), hov);
+            let fill = Theme::control_fill_hover();
+            r.fill_rounded_rect(rect, rect.h * 0.5, fill.with_alpha(fill.a * hov_t));
+            (hov_t, 1.0, rect.bottom() - 2.0)
+        } else {
+            let hov_t = self.draw_bar_button_plate(r, rect, key, GlassBtnVariant::Subtle, 0.0);
+            (hov_t, self.bar_press_scale(press, rect), rect.bottom() + 2.0)
+        };
         let on = self.player_fx.get(on).clamp(0.0, 1.0);
         r.draw_icon_transformed(
             icon,
@@ -5204,7 +5213,7 @@ impl AppUi {
             match slot {
                 ResolvedSlot::Builtin(id @ ("shuffle" | "repeat")) if fit.play_modes => {
                     let rect = RectF::new(left_x, cy - 14.0, 28.0, 28.0);
-                    self.draw_play_mode_button(r, rect, *id == "repeat", rect.bottom() + 2.0);
+                    self.draw_play_mode_button(r, rect, *id == "repeat", false);
                     left_x = rect.right() + 4.0;
                     left_count += 1;
                 }

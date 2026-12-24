@@ -2402,6 +2402,25 @@ impl AppUi {
                 }
     }
 
+    /// Lists the output devices again unless that was done a moment ago.
+    pub(in crate::app_ui) fn refresh_output_devices_if_stale(&self) {
+        let fresh = !self.devices.is_empty()
+            && self
+                .last_devices_refreshed_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4));
+        if fresh || self.wake_hwnd == 0 {
+            return;
+        }
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            if let Ok(Ok(devs)) = tokio::task::spawn_blocking(audio_viz::list_output_devices).await {
+                let _ = tx.send(AsyncMsg::DevicesLoaded(devs));
+                Self::post_ui_wake(hwnd);
+            }
+        });
+    }
+
     pub fn refresh_devices_and_prefs(&self, connect_agent: bool) {
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;

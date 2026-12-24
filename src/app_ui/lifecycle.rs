@@ -711,6 +711,7 @@ impl AppUi {
             mini_marquee_text_w: 0.0,
             mini_marquee_box_w: 0.0,
             player_fx: PlayerFx::default(),
+            queue_fx: QueueFx::default(),
             queue_popover_rect: RectF::default(),
             queue_scroll_y: 0.0,
             queue_scroll_target_y: 0.0,
@@ -747,6 +748,8 @@ impl AppUi {
             sidebar_footer_popover_rect: RectF::default(),
             more_popover_artist_submenu_open: false,
             more_popover_artist_row_rect: RectF::default(),
+            more_popover_submenu_devices: false,
+            more_popover_devices_row_rect: RectF::default(),
             more_popover_submenu_rect: RectF::default(),
             more_popover_submenu_scroll_y: 0.0,
             more_popover_submenu_max_scroll_y: 0.0,
@@ -5308,7 +5311,7 @@ impl AppUi {
         {
             return true;
         }
-        if !self.top_bar_guard_spring.is_settled_norm() || self.player_fx.is_animating() {
+        if !self.top_bar_guard_spring.is_settled_norm() || self.player_ui_moves() {
             return true;
         }
         if self.route == PageRoute::Settings
@@ -5617,7 +5620,7 @@ impl AppUi {
         {
             return true;
         }
-        if !self.top_bar_guard_spring.is_settled_norm() || self.player_fx.is_animating() {
+        if !self.top_bar_guard_spring.is_settled_norm() || self.player_ui_moves() {
             return true;
         }
         if self.route == PageRoute::Settings

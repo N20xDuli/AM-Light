@@ -1980,6 +1980,7 @@ pub enum UiAction {
     ToggleContextArtistSubmenu,
     ToggleContextSortSubmenu,
     ToggleMorePopoverArtistSubmenu,
+    ToggleMorePopoverDevicesSubmenu,
     SetDetailSortField(DetailSortField),
     SetDetailSortDescending(bool),
     AddTrackToPlaylist {

@@ -101,296 +101,26 @@ enum CascadingSubmenuItem {
     Divider,
 }
 
+/// Glyph for an output device, judged by the name Windows gives it.
+pub(in crate::app_ui) fn output_device_icon(name: &str) -> SfIcon {
+    let name = name.to_lowercase();
+    let is = |words: &[&str]| words.iter().any(|w| name.contains(w));
+    if is(&[
+        "headphone", "headset", "earphone", "airpods", "buds", "hands-free", "耳机", "耳機",
+        "头戴", "ヘッドホン", "ヘッドセット", "イヤホン", "헤드폰", "헤드셋", "이어폰",
+    ]) {
+        SfIcon::Headphones
+    } else if is(&["hdmi", "display", "monitor", "显示", "顯示", "ディスプレイ", "디스플레이"]) {
+        SfIcon::Monitor
+    } else {
+        SfIcon::Speaker
+    }
+}
+
 impl AppUi {
     // ========================================================================
     // Floating Popovers (Up Next Queue & Volume/Output Quick Popover) + Banner
     // ========================================================================
-    pub(in crate::app_ui) fn draw_queue_popover(&mut self, r: &mut D2DRenderer, area: RectF) {
-        let is_closing = !self.show_queue_popover;
-        let open_t = if self.settings.reduce_motion {
-            if is_closing { 0.0 } else { 1.0 }
-        } else {
-            self.queue_popover_anim_t.clamp(0.0, 1.0)
-        };
-        if open_t <= 0.012 {
-            return;
-        }
-        let q = self.active_queue_tracks_cached();
-        let pop_w = 336.0;
-        let pop_h = 368.0f32.min((area.h - 140.0).max(220.0));
-        let computed_pop = RectF::new(
-            (area.center_x() + Theme::MINI_PLAYER_MAX_WIDTH * 0.5 - pop_w)
-                .min(area.right() - pop_w - 18.0),
-            area.bottom()
-                - Theme::MINI_PLAYER_HEIGHT
-                - Theme::MINI_PLAYER_BOTTOM_MARGIN
-                - pop_h
-                - 10.0,
-            pop_w,
-            pop_h,
-        );
-        let pop = if is_closing && self.queue_popover_rect.w > 10.0 && self.queue_popover_rect.h > 10.0
-        {
-            self.queue_popover_rect
-        } else {
-            self.queue_popover_rect = computed_pop;
-            computed_pop
-        };
-        let hit_mark = self.hit_regions.len();
-        if !is_closing {
-            // Swallow background clicks on popover glass so they never click underlying rows!
-            self.hit_regions.push(HitRegion {
-                rect: pop,
-                action: UiAction::SwallowClick,
-            });
-        }
-        let anchor = if self.queue_popover_anchor.w > 4.0 && self.queue_popover_anchor.h > 4.0 {
-            self.queue_popover_anchor
-        } else {
-            RectF::new(pop.right() - 28.0, pop.bottom() + 18.0, 32.0, 32.0)
-        };
-        let pose = compute_liquid_glass_more_pose(pop, anchor, 26.0, open_t, is_closing);
-        r.draw_liquid_glass_more_popover(
-            pose.rect,
-            pose.radius,
-            pose.alpha,
-            pose.shadow_scale,
-            pose.blur_boost,
-            self.glass_off(),
-        );
-        if pose.alpha <= 0.015 {
-            if is_closing {
-                self.hit_regions.truncate(hit_mark);
-            }
-            return;
-        }
-        let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
-        let upcoming_at = self.cached_queue_upcoming_at;
-        let can_clear = self.base_queue_editable() && q.len() > upcoming_at;
-        let clear_w = if can_clear { 56.0 } else { 0.0 };
-        r.draw_text(
-            "待播清单",
-            RectF::new(pop.x + 16.0, pop.y + 12.0, pop.w - 32.0 - clear_w, 22.0),
-            14.0,
-            700,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        if can_clear {
-            let btn = RectF::new(pop.right() - 12.0 - clear_w, pop.y + 9.0, clear_w, 28.0);
-            let hov = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.draw_text(
-                "清除",
-                RectF::new(btn.x, btn.y + 5.0, btn.w - 4.0, 18.0),
-                12.6,
-                500,
-                Theme::accent().with_alpha(if hov { 0.72 } else { 1.0 }),
-                TextAlign::Right,
-                true,
-                false,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: btn,
-                action: UiAction::ClearUpcomingQueue,
-            });
-        }
-
-        if q.is_empty() {
-            self.queue_max_scroll_y = 0.0;
-            self.queue_scroll_y = 0.0;
-            self.queue_scroll_target_y = 0.0;
-            self.queue_scroll_vel_y = 0.0;
-            r.draw_text(
-                "待播清单为空",
-                RectF::new(pop.x + 16.0, pop.center_y() - 14.0, pop.w - 32.0, 28.0),
-                13.0,
-                400,
-                Theme::text_secondary(),
-                TextAlign::Center,
-                true,
-                false,
-            );
-            Self::end_popover_morph_content(r, morph_guard);
-            if is_closing {
-                self.hit_regions.truncate(hit_mark);
-            }
-            return;
-        }
-
-        let list_rect = RectF::new(pop.x + 6.0, pop.y + 40.0, pop.w - 12.0, pop.h - 48.0);
-        let row_stride = 40.0f32;
-        let total_h = (q.len() as f32) * row_stride;
-        self.queue_max_scroll_y = (total_h - list_rect.h).max(0.0);
-        self.queue_scroll_target_y = self.queue_scroll_target_y.clamp(0.0, self.queue_max_scroll_y);
-        self.queue_scroll_y = self.queue_scroll_y.clamp(0.0, self.queue_max_scroll_y);
-
-        // Row being dragged and the row it would drop on; the rows in between make room.
-        let drag = match self.active_drag {
-            Some(ActiveDrag::QueueRow(d)) if d.moved && d.from < q.len() => {
-                let my = self.mouse_pos.1;
-                let step = if my < list_rect.y + 20.0 {
-                    -5.0
-                } else if my > list_rect.bottom() - 20.0 {
-                    5.0
-                } else {
-                    0.0
-                };
-                self.queue_scroll_y =
-                    (self.queue_scroll_y + step).clamp(0.0, self.queue_max_scroll_y);
-                self.queue_scroll_target_y = self.queue_scroll_y;
-                Some((d.from, self.queue_drop_row(my)))
-            }
-            _ => None,
-        };
-
-        let right_pad = if self.queue_max_scroll_y > 1.0 { 16.0 } else { 10.0 };
-        r.push_clip(list_rect);
-        let q_start = (((self.queue_scroll_y / row_stride).floor() as isize) - 1)
-            .clamp(0, q.len() as isize) as usize;
-        let q_end = ((((self.queue_scroll_y + list_rect.h) / row_stride).ceil() as isize) + 1)
-            .clamp(q_start as isize, q.len() as isize) as usize;
-        // The dragged row comes last, on top of the others.
-        let rows = (q_start..q_end)
-            .filter(|i| drag.is_none_or(|(from, _)| *i != from))
-            .chain(drag.map(|(from, _)| from));
-        for idx in rows {
-            let tr = &q[idx];
-            let lifted = drag.is_some_and(|(from, _)| from == idx);
-            let slot = match drag {
-                Some((from, to)) if from == idx => to,
-                Some((from, to)) if from < idx && idx <= to => idx - 1,
-                Some((from, to)) if to <= idx && idx < from => idx + 1,
-                _ => idx,
-            };
-            let y = if lifted {
-                (self.mouse_pos.1 - 19.0)
-                    .clamp(list_rect.y, (list_rect.bottom() - 38.0).max(list_rect.y))
-            } else {
-                list_rect.y + (slot as f32) * row_stride - self.queue_scroll_y
-            };
-            if y + 38.0 < list_rect.y || y > list_rect.bottom() {
-                continue;
-            }
-            let row = RectF::new(pop.x + 10.0, y, pop.w - 10.0 - right_pad, 38.0);
-            let clip_y0 = row.y.max(list_rect.y);
-            let clip_y1 = row.bottom().min(list_rect.bottom());
-            let hit_r = RectF::new(row.x, clip_y0, row.w, (clip_y1 - clip_y0).max(0.0));
-            // By position: the same song may be in the list more than once.
-            let is_cur = match upcoming_at.checked_sub(1) {
-                Some(cur) => idx == cur,
-                None => self
-                    .smtc
-                    .adam_id
-                    .as_deref()
-                    .is_some_and(|a| a == tr.effective_adam_id_str()),
-            };
-            let hovered = drag.is_none()
-                && hit_r.h > 1.0
-                && hit_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-            if lifted {
-                // Opaque: it covers the rows it passes over.
-                let base = Theme::bg_tertiary().with_alpha(1.0);
-                r.fill_rounded_rect(row, 8.0, base.lerp(Theme::text_primary(), 0.14));
-            } else if is_cur {
-                r.fill_rounded_rect(row, 8.0, Theme::row_active());
-            } else if hovered {
-                r.fill_rounded_rect(row, 8.0, Theme::row_hover());
-            }
-            let removable = hovered && self.queue_row_editable(idx, upcoming_at);
-            let text_w = row.w - 46.0 - if removable { 26.0 } else { 0.0 };
-            r.draw_text(
-                &format!("{}.", slot + 1),
-                RectF::new(row.x + 6.0, row.y + 3.0, 26.0, 18.0),
-                11.4,
-                if is_cur { 600 } else { 400 },
-                if is_cur {
-                    Theme::accent()
-                } else {
-                    Theme::text_muted()
-                },
-                TextAlign::Right,
-                true,
-                false,
-            );
-            r.draw_text(
-                &tr.name,
-                RectF::new(row.x + 38.0, row.y + 3.0, text_w, 18.0),
-                13.0,
-                if is_cur { 600 } else { 400 },
-                if is_cur {
-                    Theme::accent()
-                } else {
-                    Theme::text_primary()
-                },
-                TextAlign::Left,
-                true,
-                false,
-            );
-            r.draw_text(
-                &tr.artist_name,
-                RectF::new(row.x + 38.0, row.y + 19.0, text_w, 15.0),
-                11.2,
-                400,
-                Theme::text_secondary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            if hit_r.h > 2.0 {
-                self.hit_regions.push(HitRegion {
-                    rect: hit_r,
-                    action: UiAction::JumpQueueIndex(idx),
-                });
-            }
-            if removable {
-                let btn = RectF::new(row.right() - 30.0, row.y + 5.0, 28.0, 28.0);
-                let over = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-                r.draw_icon(
-                    SfIcon::WinClose,
-                    btn.inset(8.5, 8.5),
-                    if over {
-                        Theme::text_primary()
-                    } else {
-                        Theme::text_secondary()
-                    },
-                );
-                let y0 = btn.y.max(list_rect.y);
-                let y1 = btn.bottom().min(list_rect.bottom());
-                if y1 - y0 > 2.0 {
-                    self.hit_regions.push(HitRegion {
-                        rect: RectF::new(btn.x, y0, btn.w, y1 - y0),
-                        action: UiAction::RemoveQueueIndex(idx),
-                    });
-                }
-            }
-        }
-        r.pop_clip();
-
-        // Translucent scrollbar indicator when queue exceeds viewport
-        if self.queue_max_scroll_y > 1.0 {
-            let track_h = (list_rect.h - 8.0).max(20.0);
-            let thumb_h = ((list_rect.h / total_h.max(1.0)) * track_h).clamp(24.0, track_h);
-            let frac = (self.queue_scroll_y / self.queue_max_scroll_y).clamp(0.0, 1.0);
-            let thumb_y = list_rect.y + 4.0 + frac * (track_h - thumb_h);
-            r.fill_rounded_rect(
-                RectF::new(pop.right() - 8.0, list_rect.y + 4.0, 3.5, track_h),
-                2.0,
-                Theme::ink(0.08),
-            );
-            r.fill_rounded_rect(
-                RectF::new(pop.right() - 8.0, thumb_y, 3.5, thumb_h),
-                2.0,
-                Theme::ink(0.32),
-            );
-        }
-        Self::end_popover_morph_content(r, morph_guard);
-        if is_closing {
-            self.hit_regions.truncate(hit_mark);
-        }
-    }
-
     pub(in crate::app_ui) fn draw_more_popover(&mut self, r: &mut D2DRenderer, area: RectF) {
         let is_closing = !self.show_more_popover;
         let open_t = if self.settings.reduce_motion {
@@ -409,10 +139,11 @@ impl AppUi {
         } else {
             Vec::new()
         };
-        if more_artist_submenu_items.len() < 2 {
+        if more_artist_submenu_items.len() < 2 && !self.more_popover_submenu_devices {
             self.more_popover_artist_submenu_open = false;
         }
         self.more_popover_artist_row_rect = RectF::default();
+        self.more_popover_devices_row_rect = RectF::default();
         let has_album = !self.smtc.album.trim().is_empty();
         let mut extra_rows = 0usize;
         let mut content_w = 224.0f32;
@@ -500,6 +231,7 @@ impl AppUi {
         // The volume row stays here only while the player bar has no room for its own slider.
         let show_volume_row = !self.bar_volume_visible;
         let pop_h = if show_volume_row { 128.0 } else { 62.0 }
+            + 38.0
             + sleep_sec_h
             + extra_sec_h
             + exclusive_sec_h
@@ -587,6 +319,59 @@ impl AppUi {
         self.hit_regions.push(HitRegion {
             rect: set_btn,
             action: UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Audio),
+        });
+        iy += 38.0;
+
+        // Output device, chosen in a submenu
+        let dev_row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, 38.0);
+        self.more_popover_devices_row_rect = dev_row;
+        let dev_open = self.more_popover_artist_submenu_open && self.more_popover_submenu_devices;
+        let dev_hov = dev_row.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let dev_hov_t =
+            self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "devices"), dev_hov || dev_open);
+        if dev_hov_t > 0.005 {
+            r.fill_rounded_rect(dev_row, dev_row.h * 0.5, lgd_hover_pill(dev_hov_t));
+        }
+        let (dev_icon, dev_name) = self.current_output_device();
+        r.draw_icon(
+            dev_icon,
+            RectF::new(dev_row.x + 14.0, dev_row.center_y() - 8.5, 17.0, 17.0),
+            Theme::text_primary().with_alpha(0.88),
+        );
+        let dev_label_w = text_w(r, "输出设备", 13.2, 600);
+        r.draw_text(
+            "输出设备",
+            RectF::new(dev_row.x + 38.0, dev_row.y, dev_label_w, dev_row.h),
+            13.2,
+            600,
+            Theme::text_primary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        let dev_name_x = dev_row.x + 38.0 + dev_label_w + 10.0;
+        let dev_name_r =
+            RectF::new(dev_name_x, dev_row.y, dev_row.right() - 26.0 - dev_name_x, dev_row.h);
+        if dev_name_r.w > 24.0 {
+            r.draw_text(
+                &dev_name,
+                dev_name_r,
+                11.6,
+                400,
+                Theme::text_secondary(),
+                TextAlign::Right,
+                true,
+                false,
+            );
+        }
+        r.draw_icon(
+            SfIcon::ChevronRight,
+            RectF::new(dev_row.right() - 22.0, dev_row.center_y() - 5.5, 11.0, 11.0),
+            Theme::text_secondary().with_alpha(0.72 + 0.16 * dev_hov_t),
+        );
+        self.hit_regions.push(HitRegion {
+            rect: dev_row,
+            action: UiAction::ToggleMorePopoverDevicesSubmenu,
         });
         iy += 48.0;
 
@@ -754,7 +539,9 @@ impl AppUi {
                 if has_sub {
                     self.more_popover_artist_row_rect = row;
                 }
-                let sub_open = has_sub && self.more_popover_artist_submenu_open;
+                let sub_open = has_sub
+                    && self.more_popover_artist_submenu_open
+                    && !self.more_popover_submenu_devices;
                 let hov = row.contains(self.mouse_pos.0, self.mouse_pos.1);
                 let hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_row", &lbl), hov || sub_open);
                 if hov_t > 0.005 {
@@ -832,17 +619,7 @@ impl AppUi {
                 exclusive_sub_h > 16.5,
             );
             let sw = RectF::new(ex_row.right() - 44.0, ex_row.center_y() - 9.5, 34.0, 19.0);
-            r.fill_rounded_rect(
-                sw,
-                9.5,
-                if ex_on {
-                    Theme::signal_green().with_alpha(0.92)
-                } else {
-                    Theme::ink(0.18)
-                },
-            );
-            let knob_x = if ex_on { sw.right() - 9.5 } else { sw.x + 9.5 };
-            r.fill_circle(knob_x, sw.center_y(), 7.0, Color::rgb(255, 255, 255));
+            self.draw_menu_switch(r, sw, Fx::ExclusiveSwitch);
             self.hit_regions.push(HitRegion {
                 rect: ex_row,
                 action,
@@ -853,7 +630,6 @@ impl AppUi {
         // 2: Desktop Lyrics Overlay toggle + quick Unlock pill when locked
         {
             r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
-            let dl_on = self.settings.desktop_lyrics_enabled;
             let show_unlock = dl_show_unlock;
             let dl_row_h = desktop_lyrics_sec_h - 8.0;
             let dl_row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, dl_row_h);
@@ -904,17 +680,7 @@ impl AppUi {
                     false,
                 );
             }
-            r.fill_rounded_rect(
-                sw,
-                9.5,
-                if dl_on {
-                    Theme::signal_green().with_alpha(0.92)
-                } else {
-                    Theme::ink(0.18)
-                },
-            );
-            let knob_x = if dl_on { sw.right() - 9.5 } else { sw.x + 9.5 };
-            r.fill_circle(knob_x, sw.center_y(), 7.0, Color::rgb(255, 255, 255));
+            self.draw_menu_switch(r, sw, Fx::DesktopLyricsSwitch);
             self.hit_regions.push(HitRegion {
                 rect: dl_row,
                 action: UiAction::ToggleDesktopLyrics,
@@ -946,19 +712,22 @@ impl AppUi {
         // 1 (bottom-most): Volume Header & Slider
         if show_volume_row {
             r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
-            let vol = self
-                .smtc
-                .volume
-                .unwrap_or(self.settings.playback_volume)
-                .clamp(0.0, 1.0) as f32;
-            r.draw_icon(
-                SfIcon::Speaker,
-                RectF::new(pop.x + 18.0, iy + 8.0, 15.0, 15.0),
-                Theme::text_secondary(),
+            let vol = self.current_volume();
+            let shown = self.player_fx.get(Fx::Volume).clamp(0.0, 1.0);
+            let speaker = RectF::new(pop.x + 14.0, iy + 1.0, 28.0, 28.0);
+            r.draw_speaker_icon(
+                speaker.inset(5.5, 5.5),
+                Theme::text_primary().with_alpha(0.88),
+                vol,
+                self.player_fx.get(Fx::Muted),
             );
+            self.hit_regions.push(HitRegion {
+                rect: speaker,
+                action: UiAction::ToggleBiliMute,
+            });
             r.draw_text(
                 &format!("播放音量  {:.0}%", vol * 100.0),
-                RectF::new(pop.x + 40.0, iy + 5.0, pop.w - 58.0, 20.0),
+                RectF::new(pop.x + 46.0, iy + 5.0, pop.w - 64.0, 20.0),
                 13.2,
                 600,
                 Theme::text_primary(),
@@ -968,9 +737,17 @@ impl AppUi {
             );
             let vbar = RectF::new(pop.x + 18.0, iy + 36.0, pop.w - 36.0, 6.0);
             r.fill_rounded_rect(vbar, 3.0, Theme::ink(0.16));
-            r.fill_rounded_rect(
-                RectF::new(vbar.x, vbar.y, (vbar.w * vol).max(6.0), vbar.h),
-                3.0,
+            if shown > 0.005 {
+                r.fill_rounded_rect(
+                    RectF::new(vbar.x, vbar.y, (vbar.w * shown).max(6.0), vbar.h),
+                    3.0,
+                    Theme::text_primary(),
+                );
+            }
+            r.fill_circle(
+                vbar.x + vbar.w * shown,
+                vbar.center_y(),
+                5.5,
                 Theme::text_primary(),
             );
             self.hit_regions.push(HitRegion {
@@ -979,9 +756,14 @@ impl AppUi {
             });
         }
         Self::end_popover_morph_content(r, morph_guard);
-        let sub_want = !is_closing
-            && self.more_popover_artist_submenu_open
-            && more_artist_submenu_items.len() >= 2;
+        let sub_devices = self.more_popover_submenu_devices;
+        let anchor_row = if sub_devices {
+            self.more_popover_devices_row_rect
+        } else {
+            self.more_popover_artist_row_rect
+        };
+        let has_sub_items = sub_devices || more_artist_submenu_items.len() >= 2;
+        let sub_want = !is_closing && self.more_popover_artist_submenu_open && has_sub_items;
         let sub_spring = if self.settings.reduce_motion {
             if sub_want { 1.0 } else { 0.0 }
         } else {
@@ -992,20 +774,20 @@ impl AppUi {
         } else {
             sub_spring
         };
-        if sub_t > 0.012
-            && more_artist_submenu_items.len() >= 2
-            && self.more_popover_artist_row_rect.w > 1.0
-        {
-            let sub_items: Vec<CascadingSubmenuItem> = more_artist_submenu_items
-                .into_iter()
-                .map(|name| CascadingSubmenuItem::Option {
-                    label: name.clone(),
-                    action: UiAction::GoToArtistExact(name),
-                    selected: false,
-                })
-                .collect();
+        if sub_t > 0.012 && has_sub_items && anchor_row.w > 1.0 {
+            let sub_items: Vec<CascadingSubmenuItem> = if sub_devices {
+                self.output_device_submenu_items()
+            } else {
+                more_artist_submenu_items
+                    .into_iter()
+                    .map(|name| CascadingSubmenuItem::Option {
+                        label: name.clone(),
+                        action: UiAction::GoToArtistExact(name),
+                        selected: false,
+                    })
+                    .collect()
+            };
             let full_win = RectF::new(0.0, 0.0, r.logical_width(), r.logical_height());
-            let anchor_row = self.more_popover_artist_row_rect;
             let mut sy = self.more_popover_submenu_scroll_y;
             let (sr, max_sy) = self.draw_cascading_submenu_panel(
                 r,
@@ -1014,7 +796,7 @@ impl AppUi {
                 full_win,
                 &sub_items,
                 false,
-                "more_art_sub",
+                if sub_devices { "more_dev_sub" } else { "more_art_sub" },
                 sub_t,
                 !sub_want,
                 !is_closing && sub_want,
@@ -1161,11 +943,8 @@ impl AppUi {
         }
         let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
 
-        let vol = self
-            .smtc
-            .volume
-            .unwrap_or(self.settings.playback_volume)
-            .clamp(0.0, 1.0) as f32;
+        let vol = self.current_volume();
+        let shown = self.player_fx.get(Fx::Volume).clamp(0.0, 1.0);
         let dragging = matches!(self.active_drag, Some(ActiveDrag::VerticalVolume(_)));
         let pct_label = if vol <= 0.005 {
             "0%".to_string()
@@ -1195,8 +974,8 @@ impl AppUi {
             track_h,
         );
         r.fill_rounded_rect(track, track_w * 0.5, Theme::ink(0.16));
-        if vol > 0.005 {
-            let fill_h = (track.h * vol).max(track_w);
+        if shown > 0.005 {
+            let fill_h = (track.h * shown).max(track_w);
             let fill_r = RectF::new(track.x, track.bottom() - fill_h, track.w, fill_h);
             r.fill_rounded_rect(
                 fill_r,
@@ -1208,7 +987,7 @@ impl AppUi {
                 },
             );
         }
-        let knob_cy = (track.bottom() - track.h * vol).clamp(track.y, track.bottom());
+        let knob_cy = (track.bottom() - track.h * shown).clamp(track.y, track.bottom());
         let knob_r = if dragging { 6.5 } else { 5.5 };
         r.fill_circle(track.center_x(), knob_cy, knob_r, Color::rgb(255, 255, 255));
         if Theme::is_light() {
@@ -1235,17 +1014,12 @@ impl AppUi {
         if mhov_t > 0.005 {
             r.fill_rounded_rect(mute_r, 15.0, Theme::control_fill_hover().with_alpha(0.75 * mhov_t));
         }
-        r.draw_icon(SfIcon::Speaker, mute_r.inset(7.0, 7.0), Theme::text_primary());
-        if vol <= 0.005 {
-            r.draw_line(
-                mute_r.x + 8.0,
-                mute_r.y + 8.0,
-                mute_r.right() - 8.0,
-                mute_r.bottom() - 8.0,
-                Theme::text_primary(),
-                1.5,
-            );
-        }
+        r.draw_speaker_icon(
+            mute_r.inset(6.0, 6.0),
+            Theme::text_primary(),
+            vol,
+            self.player_fx.get(Fx::Muted),
+        );
         self.hit_regions.push(HitRegion {
             rect: mute_r,
             action: UiAction::ToggleBiliMute,
@@ -1437,9 +1211,14 @@ impl AppUi {
                 let rh = Theme::row_hover();
                 r.fill_rounded_rect(follow_row, 10.0, rh.with_alpha(rh.a * hov_t));
             }
+            r.draw_icon(
+                SfIcon::Speaker,
+                RectF::new(follow_row.x + 13.0, follow_row.center_y() - 9.0, 18.0, 18.0),
+                if follow_active { ios_blue } else { Theme::text_secondary() },
+            );
             r.draw_text(
                 "跟随系统默认",
-                RectF::new(follow_row.x + 12.0, follow_row.y + 6.0, follow_row.w - 42.0, 18.0),
+                RectF::new(follow_row.x + 42.0, follow_row.y + 6.0, follow_row.w - 72.0, 18.0),
                 13.4,
                 600,
                 if follow_active {
@@ -1456,7 +1235,7 @@ impl AppUi {
                 .unwrap_or("使用 Windows 默认设备");
             r.draw_text(
                 sub_txt,
-                RectF::new(follow_row.x + 12.0, follow_row.y + 25.0, follow_row.w - 42.0, 16.0),
+                RectF::new(follow_row.x + 42.0, follow_row.y + 25.0, follow_row.w - 72.0, 16.0),
                 11.4,
                 400,
                 Theme::text_secondary(),
@@ -1536,9 +1315,14 @@ impl AppUi {
                     let rh = Theme::row_hover();
                     r.fill_rounded_rect(row, 10.0, rh.with_alpha(rh.a * hov_t));
                 }
-                r.draw_text(
+                r.draw_icon(
+                    output_device_icon(&dev_name),
+                    RectF::new(row.x + 13.0, row.center_y() - 9.0, 18.0, 18.0),
+                    if is_selected { ios_blue } else { Theme::text_secondary() },
+                );
+                r.draw_text_raw(
                     &dev_name,
-                    RectF::new(row.x + 12.0, row.y + 5.0, row.w - 42.0, 18.0),
+                    RectF::new(row.x + 42.0, row.y + 5.0, row.w - 72.0, 18.0),
                     13.0,
                     if is_selected { 600 } else { 400 },
                     if is_selected {
@@ -1552,13 +1336,13 @@ impl AppUi {
                 );
                 let spec_txt = format!("{:.1}kHz / {}bit", dev_sr as f32 / 1000.0, dev_bits);
                 let spec_w = if dev_is_default {
-                    (row.w - 108.0).max(96.0)
+                    (row.w - 138.0).max(96.0)
                 } else {
-                    row.w - 42.0
+                    row.w - 72.0
                 };
                 r.draw_mono_text(
                     &spec_txt,
-                    RectF::new(row.x + 12.0, row.y + 24.0, spec_w, 16.0),
+                    RectF::new(row.x + 42.0, row.y + 24.0, spec_w, 16.0),
                     11.2,
                     400,
                     Theme::text_secondary(),
@@ -4317,6 +4101,61 @@ impl AppUi {
         (sub_r, max_scroll_y)
     }
 
+    /// Opens the artist or output device submenu of the more popover, also from the other one.
+    pub(in crate::app_ui) fn open_more_popover_submenu(&mut self, devices: bool) {
+        if self.more_popover_submenu_devices != devices {
+            self.more_popover_submenu_open_spring.snap(0.0);
+        }
+        self.more_popover_submenu_devices = devices;
+        self.more_popover_artist_submenu_open = true;
+        self.more_popover_submenu_scroll_y = 0.0;
+        Self::trigger_open_spring(
+            &mut self.more_popover_submenu_open_spring,
+            self.settings.reduce_motion,
+        );
+    }
+
+    /// Icon and name of the device the music goes to.
+    fn current_output_device(&self) -> (SfIcon, String) {
+        let chosen = self.settings.preferred_output_device_id.trim();
+        let device = self
+            .devices
+            .iter()
+            .find(|d| !self.settings.follow_system_default_output && d.id == chosen)
+            .or_else(|| self.devices.iter().find(|d| d.is_default));
+        match device {
+            Some(d) => (output_device_icon(&d.name), d.name.clone()),
+            None => (SfIcon::Speaker, "系统默认".to_string()),
+        }
+    }
+
+    fn output_device_submenu_items(&self) -> Vec<CascadingSubmenuItem> {
+        let follow = self.settings.follow_system_default_output;
+        let chosen = self.settings.preferred_output_device_id.trim();
+        let row = |icon, label: &str, action, selected| CascadingSubmenuItem::IconOption {
+            icon,
+            label: label.to_string(),
+            action,
+            selected,
+            toggle_state: None,
+        };
+        let mut items = vec![row(
+            SfIcon::Speaker,
+            "跟随系统默认",
+            UiAction::SelectFollowSystemDefaultOutput,
+            follow,
+        )];
+        if !self.devices.is_empty() {
+            items.push(CascadingSubmenuItem::Divider);
+        }
+        items.extend(self.devices.iter().map(|d| {
+            let selected = !follow && (chosen == d.id || (chosen.is_empty() && d.is_default));
+            let action = UiAction::SelectOutputDevice(d.id.clone());
+            row(output_device_icon(&d.name), &d.name, action, selected)
+        }));
+        items
+    }
+
     pub(in crate::app_ui) fn update_cascading_submenu_hover(&mut self, x: f32, y: f32) {
         let mut trigger_ctx_sub: Option<bool> = None; // Some(switched)
         if let Some(cm) = &mut self.context_menu {
@@ -4374,23 +4213,19 @@ impl AppUi {
             return;
         }
         if self.show_more_popover {
-            if self.more_popover_artist_row_rect.w > 1.0
-                && self.more_popover_artist_row_rect.contains(x, y)
-            {
-                if !self.more_popover_artist_submenu_open {
-                    self.more_popover_artist_submenu_open = true;
-                    self.more_popover_submenu_scroll_y = 0.0;
-                    Self::trigger_open_spring(
-                        &mut self.more_popover_submenu_open_spring,
-                        self.settings.reduce_motion,
-                    );
+            let (artists, devices) =
+                (self.more_popover_artist_row_rect, self.more_popover_devices_row_rect);
+            let over = |row: RectF| row.w > 1.0 && row.contains(x, y);
+            let open_row = if self.more_popover_submenu_devices { devices } else { artists };
+            if over(artists) || over(devices) {
+                let wants_devices = over(devices);
+                if !self.more_popover_artist_submenu_open
+                    || self.more_popover_submenu_devices != wants_devices
+                {
+                    self.open_more_popover_submenu(wants_devices);
                 }
             } else if self.more_popover_artist_submenu_open
-                && !is_in_submenu_hover_corridor(
-                    (x, y),
-                    self.more_popover_artist_row_rect,
-                    self.more_popover_submenu_rect,
-                )
+                && !is_in_submenu_hover_corridor((x, y), open_row, self.more_popover_submenu_rect)
                 && self.more_popover_rect.contains(x, y)
             {
                 self.more_popover_artist_submenu_open = false;

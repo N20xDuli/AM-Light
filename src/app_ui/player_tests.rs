@@ -283,3 +283,132 @@ fn an_idle_player_dims_the_skip_buttons() {
     assert!(hit(&ui, |a| matches!(a, UiAction::GoToArtistByName(_))).is_none());
     st.done();
 }
+
+#[test]
+fn the_queue_shows_covers_and_makes_room_while_a_song_is_dragged() {
+    for light in [false, true] {
+        let name = if light { "light" } else { "dark" };
+        let (mut st, mut ui) = stage_with(light, 24);
+        ui.hybrid_queue_index = 3;
+        play(&mut ui, 3);
+        st.r.resize(1280, 760, 1.5);
+        st.settle(&mut ui);
+        ui.execute_action(UiAction::ToggleQueuePopover);
+        st.settle(&mut ui);
+        st.keep(&format!("queue_{name}"));
+        // Opens at the current song, with the past ones above.
+        let top = ui.queue_popover_rect.y + 40.0;
+        assert!((ui.queue_row_y(3) - top).abs() < 30.0);
+        assert!(ui.queue_row_y(4) - ui.queue_row_y(3) > ui.queue_row_y(5) - ui.queue_row_y(4));
+
+        let x = ui.queue_popover_rect.x + 120.0;
+        let (from, to) = (ui.queue_row_y(4) + 20.0, ui.queue_row_y(6) + 20.0);
+        ui.on_mouse_down(x, from);
+        ui.on_mouse_move(x, from + 30.0);
+        st.frames(&mut ui, 3);
+        assert!(ui.moves_besides_playback());
+        ui.on_mouse_move(x, to);
+        st.settle(&mut ui);
+        st.keep(&format!("queue_{name}_drag"));
+        ui.on_mouse_up(x, to);
+        let ids: Vec<&str> = ui.hybrid_queue[4..7].iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["local:5", "local:6", "local:4"]);
+        st.settle(&mut ui);
+
+        // Held at the lower edge the list scrolls on by itself, also while paused.
+        ui.smtc.status = "Paused".to_string();
+        let y = ui.queue_row_y(5) + 20.0;
+        ui.on_mouse_down(x, y);
+        ui.on_mouse_move(x, ui.queue_popover_rect.bottom() - 6.0);
+        let before = ui.queue_scroll_y;
+        for _ in 0..30 {
+            st.frames(&mut ui, 1);
+            assert!(ui.needs_continuous_animation());
+        }
+        assert!(ui.queue_scroll_y > before + 150.0, "{before} {}", ui.queue_scroll_y);
+        ui.cancel_pointer_drag();
+        st.settle(&mut ui);
+
+        // Removing a song closes the gap and comes to rest.
+        ui.on_mouse_move(x, ui.queue_popover_rect.y + 120.0);
+        st.settle(&mut ui);
+        let row = ui
+            .hit_regions
+            .iter()
+            .find_map(|h| match h.action {
+                UiAction::RemoveQueueIndex(i) => Some(i),
+                _ => None,
+            })
+            .expect("remove button");
+        let len = ui.hybrid_queue.len();
+        ui.execute_action(UiAction::RemoveQueueIndex(row));
+        assert_eq!(ui.hybrid_queue.len(), len - 1);
+        st.frames(&mut ui, 1);
+        assert!(ui.moves_besides_playback());
+        st.settle(&mut ui);
+        st.done();
+    }
+}
+
+#[test]
+fn an_empty_queue_says_what_belongs_there() {
+    let (mut st, mut ui) = stage_with(true, 0);
+    st.r.resize(1100, 700, 1.0);
+    ui.execute_action(UiAction::ToggleQueuePopover);
+    st.settle(&mut ui);
+    st.keep("queue_empty");
+    st.done();
+}
+
+#[test]
+fn the_compact_dock_follows_the_player() {
+    for (songs, name) in [(6, "dock"), (0, "dock_idle")] {
+        let (mut st, mut ui) = stage_with(songs == 0, songs);
+        st.r.resize(440, 780, 1.5);
+        st.settle(&mut ui);
+        st.keep(name);
+        if songs > 0 {
+            ui.execute_action(UiAction::NextTrack);
+            st.frames(&mut ui, 7);
+            st.keep("dock_change");
+            assert!(ui.moves_besides_playback());
+        }
+        st.done();
+    }
+}
+
+#[test]
+fn the_output_device_is_chosen_from_the_player_bar() {
+    let (mut st, mut ui) = stage_with(true, 6);
+    ui.devices = [("a", "Speakers (Realtek(R) Audio)", true), ("b", "耳机 (AirPods Pro)", false)]
+        .map(|(id, name, is_default)| AudioOutputDevice {
+            id: id.to_string(),
+            name: name.to_string(),
+            sample_rate: 48_000,
+            bit_depth: 24,
+            is_default,
+            ..Default::default()
+        })
+        .to_vec();
+    st.r.resize(1280, 760, 1.25);
+    ui.execute_action(UiAction::ToggleMorePopover);
+    st.settle(&mut ui);
+    let row = hit(&ui, |a| matches!(a, UiAction::ToggleMorePopoverDevicesSubmenu)).expect("row");
+    assert!(ui.more_popover_rect.y > 0.0);
+    ui.on_mouse_move(row.center_x(), row.center_y());
+    st.settle(&mut ui);
+    st.keep("more_devices");
+    let device =
+        hit(&ui, |a| matches!(a, UiAction::SelectOutputDevice(id) if id == "b")).expect("device");
+    ui.on_mouse_move(device.center_x(), device.center_y());
+    st.settle(&mut ui);
+    ui.on_mouse_down(device.center_x(), device.center_y());
+    ui.on_mouse_up(device.center_x(), device.center_y());
+    assert!(!ui.settings.follow_system_default_output);
+    assert_eq!(ui.settings.preferred_output_device_id, "b");
+    st.settle(&mut ui);
+    st.keep("more_devices_chosen");
+    assert!(ui.show_more_popover, "the menu stays open to show the choice");
+    ui.execute_action(UiAction::SelectFollowSystemDefaultOutput);
+    st.done();
+}

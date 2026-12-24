@@ -638,20 +638,7 @@ impl AppUi {
                         &mut self.queue_popover_open_spring,
                         self.settings.reduce_motion,
                     );
-                    let q = self.active_queue_tracks();
-                    let cur_idx = self
-                        .smtc
-                        .adam_id
-                        .as_deref()
-                        .and_then(|aid| q.iter().position(|t| t.effective_adam_id() == aid))
-                        .unwrap_or(0);
-                    let content_h = (q.len() as f32) * 40.0;
-                    let max_scroll = (content_h - 292.0).max(0.0);
-                    self.queue_max_scroll_y = max_scroll;
-                    let init_q = ((cur_idx as f32) * 40.0 - 108.0).clamp(0.0, max_scroll);
-                    self.queue_scroll_y = init_q;
-                    self.queue_scroll_target_y = init_q;
-                    self.queue_scroll_vel_y = 0.0;
+                    self.queue_fx = QueueFx::default();
                 }
             }
             UiAction::ToggleMorePopover => {
@@ -663,6 +650,7 @@ impl AppUi {
                     self.more_popover_submenu_scroll_y = 0.0;
                     self.more_popover_submenu_open_spring.snap(0.0);
                     self.more_popover_anim_t = if self.settings.reduce_motion { 1.0 } else { 0.0 };
+                    self.refresh_output_devices_if_stale();
                     Self::trigger_open_spring(
                         &mut self.more_popover_open_spring,
                         self.settings.reduce_motion,
@@ -2773,22 +2761,7 @@ impl AppUi {
                         &mut self.output_device_popover_open_spring,
                         self.settings.reduce_motion,
                     );
-                    let stale = self.devices.is_empty()
-                        || self
-                            .last_devices_refreshed_at
-                            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(4));
-                    if stale && self.wake_hwnd != 0 {
-                        let tx = self.tx.clone();
-                        let hwnd = self.wake_hwnd;
-                        self.rt.spawn(async move {
-                            if let Ok(Ok(devs)) =
-                                tokio::task::spawn_blocking(audio_viz::list_output_devices).await
-                            {
-                                let _ = tx.send(AsyncMsg::DevicesLoaded(devs));
-                                Self::post_ui_wake(hwnd);
-                            }
-                        });
-                    }
+                    self.refresh_output_devices_if_stale();
                 }
             }
             UiAction::CloseOutputDevicePopover => {
@@ -4417,14 +4390,14 @@ impl AppUi {
                     );
                 }
             }
-            UiAction::ToggleMorePopoverArtistSubmenu => {
-                self.more_popover_artist_submenu_open = !self.more_popover_artist_submenu_open;
-                if self.more_popover_artist_submenu_open {
-                    self.more_popover_submenu_scroll_y = 0.0;
-                    Self::trigger_open_spring(
-                        &mut self.more_popover_submenu_open_spring,
-                        self.settings.reduce_motion,
-                    );
+            UiAction::ToggleMorePopoverArtistSubmenu | UiAction::ToggleMorePopoverDevicesSubmenu => {
+                let devices = matches!(act, UiAction::ToggleMorePopoverDevicesSubmenu);
+                if self.more_popover_artist_submenu_open
+                    && self.more_popover_submenu_devices == devices
+                {
+                    self.more_popover_artist_submenu_open = false;
+                } else {
+                    self.open_more_popover_submenu(devices);
                 }
             }
             UiAction::SetDetailSortField(field) => {

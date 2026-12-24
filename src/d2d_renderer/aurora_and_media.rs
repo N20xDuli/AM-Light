@@ -2812,6 +2812,15 @@ impl D2DRenderer {
                         add_poly(&player_glyphs::speaker_beside_slash(above), true, true);
                     }
                 }
+                IconGeomKind::HeadphonesBand => {
+                    let mut pts = [(-0.62f32, 0.16f32); 15];
+                    for (k, slot) in pts[1..14].iter_mut().enumerate() {
+                        let a = PI + (k as f32 / 12.0) * PI;
+                        *slot = (0.62 * a.cos(), -0.02 + 0.62 * a.sin());
+                    }
+                    pts[14] = (0.62, 0.16);
+                    add_poly(&pts, false, false);
+                }
                 IconGeomKind::SkipArrow(forward) => {
                     add_poly(&player_glyphs::skip_arrow(forward), true, true);
                 }
@@ -3517,6 +3526,16 @@ impl D2DRenderer {
             SfIcon::Speaker => {
                 self.fill_cached_icon_geom(IconGeomKind::SpeakerBodyFill, cx, cy, s, color);
                 self.stroke_cached_icon_geom(IconGeomKind::SpeakerWaveStroke, cx, cy, s, color, sw);
+            }
+            SfIcon::Headphones => {
+                self.stroke_cached_icon_geom(IconGeomKind::HeadphonesBand, cx, cy, s, color, sw);
+                for x in [-0.72f32, 0.42] {
+                    self.fill_rounded_rect(
+                        RectF::new(cx + s * x, cy + s * 0.08, s * 0.30, s * 0.60),
+                        s * 0.13,
+                        color,
+                    );
+                }
             }
             SfIcon::Folder => {
                 self.stroke_cached_icon_geom(IconGeomKind::FolderStroke, cx, cy, s, color, sw);

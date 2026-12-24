@@ -19,9 +19,12 @@ pub(in crate::app_ui) enum Fx {
     Spinner,
     Volume,
     Muted,
+    /// Switches of the more popover.
+    ExclusiveSwitch,
+    DesktopLyricsSwitch,
 }
 
-const FX_COUNT: usize = Fx::Muted as usize + 1;
+const FX_COUNT: usize = Fx::DesktopLyricsSwitch as usize + 1;
 /// Songs that start sooner than this never show a spinner.
 const SPINNER_DELAY_SEC: f32 = 0.16;
 const SKIP_SEC: f32 = 0.34;
@@ -42,6 +45,8 @@ pub(in crate::app_ui) struct FxTargets<'a> {
     pub repeat: bool,
     pub volume: f32,
     pub volume_dragged: bool,
+    pub exclusive_output: bool,
+    pub desktop_lyrics: bool,
     pub title: &'a str,
     pub artist: &'a str,
     pub cover: Option<&'a str>,
@@ -165,6 +170,8 @@ impl PlayerFx {
             (Fx::Pause, on(to.playing)),
             (Fx::Spinner, on(self.loading_shown())),
             (Fx::Muted, on(to.volume <= 0.005)),
+            (Fx::ExclusiveSwitch, on(to.exclusive_output)),
+            (Fx::DesktopLyricsSwitch, on(to.desktop_lyrics)),
         ] {
             self.aim(fx, target, 520.0, 40.0);
         }
@@ -245,6 +252,12 @@ impl AppUi {
                         | ActiveDrag::LyricsVolume(_)
                 )
             ),
+            exclusive_output: if self.is_am_exclusive_ui_eligible() {
+                self.settings.am_exclusive_enabled
+            } else {
+                self.settings.local_bitperfect_enabled
+            },
+            desktop_lyrics: self.settings.desktop_lyrics_enabled,
             title: &self.smtc.title,
             artist: &self.smtc.artist,
             cover,
@@ -252,6 +265,10 @@ impl AppUi {
             snap: self.settings.reduce_motion || out_of_sight,
         };
         self.player_fx.step(dt, &to);
+        if !self.show_queue_popover && self.queue_popover_anim_t <= 0.008 {
+            // The next time it opens at the current song again.
+            self.queue_fx = QueueFx::default();
+        }
     }
 
     /// Play/pause glyph, or the spinner while a song is loading.
@@ -361,6 +378,16 @@ impl AppUi {
         (fx.song_dir * SONG_SLIDE_DIP * (1.0 - e), here)
     }
 
+    /// Small switch of the more popover.
+    pub(in crate::app_ui) fn draw_menu_switch(&self, r: &D2DRenderer, rect: RectF, fx: Fx) {
+        let t = self.player_fx.get(fx).clamp(0.0, 1.0);
+        let on = Theme::signal_green().with_alpha(0.92);
+        r.fill_rounded_rect(rect, rect.h * 0.5, Theme::ink(0.18).lerp(on, t));
+        let pad = rect.h * 0.5;
+        let x = rect.x + pad + (rect.w - 2.0 * pad) * t;
+        r.fill_circle(x, rect.center_y(), pad - 2.5, Color::rgb(255, 255, 255));
+    }
+
     /// Small label above a slider's knob. `bottom` is its lower edge; it stays within `span`.
     pub(in crate::app_ui) fn draw_value_bubble(
         r: &mut D2DRenderer,
@@ -408,6 +435,8 @@ mod tests {
             repeat: false,
             volume: 0.5,
             volume_dragged: false,
+            exclusive_output: false,
+            desktop_lyrics: true,
             title,
             artist: "Artist",
             cover,
