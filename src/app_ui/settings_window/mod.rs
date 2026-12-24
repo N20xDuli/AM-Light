@@ -1058,6 +1058,16 @@ impl SettingsSurface {
         self.links.iter().any(|(rect, _)| rect.contains(x, y))
             || self.hits.iter().any(|h| h.rect.contains(x, y))
     }
+    pub(crate) fn is_text_field_at(&self, x: f32, y: f32) -> bool {
+        if let Some((_, link)) = self.links.iter().rev().find(|(rect, _)| rect.contains(x, y)) {
+            return matches!(link, Link::Search);
+        }
+        self.hits
+            .iter()
+            .rev()
+            .find(|h| h.rect.contains(x, y))
+            .is_some_and(|h| lifecycle::is_text_field_action(&h.action))
+    }
     pub(crate) fn motion(&mut self, ui: &mut AppUi, x: f32, y: f32) {
         self.pointer = (x, y);
         if let Some(knob) = ui.settings_controls.switch_drag.as_mut().filter(|_| self.pressed) {

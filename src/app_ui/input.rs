@@ -377,6 +377,32 @@ impl AppUi {
         }
     }
 
+    /// Horizontal wheel, touchpad swipe or Shift+wheel at `(x, y)`; positive notches go right.
+    /// Returns whether something scrolled.
+    pub fn on_wheel_h(&mut self, notches: f32, x: f32, y: f32) -> bool {
+        self.note_user_interaction();
+        if self.has_blocking_modal()
+            || self.context_menu.is_some()
+            || self.show_settings_overlay
+            || self.show_lyrics_overlay
+            || self.bili_video_stage.open
+            || self.minimal_mode
+        {
+            return false;
+        }
+        if self.is_any_cover_flow_active() && x > self.last_sb_right_x && y > TOP_BAR_GUARD_H {
+            // A touchpad sends many small steps: turn one cover per half notch.
+            self.wheel_h_left += notches * 2.0;
+            let covers = self.wheel_h_left.trunc();
+            self.wheel_h_left -= covers;
+            for _ in 0..covers.abs().min(8.0) as u32 {
+                self.on_cover_flow_key(if covers > 0.0 { 0x27 } else { 0x25 });
+            }
+            return true;
+        }
+        false
+    }
+
     pub(in crate::app_ui) fn clamp_search_byte_idx(&self, raw: usize) -> usize {
         text_edit::clamp_idx(&self.search_query, raw)
     }
@@ -467,6 +493,9 @@ impl AppUi {
 
     pub fn on_char_input(&mut self, ch: char) -> bool {
         self.note_user_interaction();
+        if self.activate_key_focus(ch) {
+            return true;
+        }
         if self.close_prompt_open {
             if let Some(prompt) = self.confirm_prompt.as_ref() {
                 if ch == '\r' {
@@ -567,11 +596,13 @@ impl AppUi {
         if !self.search_focused {
             // Global shortcuts when not typing in search box
             match ch {
+                // The key press already did it, in `on_bili_video_key_down`.
+                ' ' if self.bili_video_stage.open && !self.has_blocking_modal() => return true,
                 ' ' => {
                     self.execute_action(UiAction::TogglePlayPause);
                     return true;
                 }
-                'l' | 'L' => {
+                'l' | 'L' if !self.has_blocking_modal() => {
                     self.execute_action(UiAction::ToggleLyricsOverlay);
                     return true;
                 }
@@ -590,6 +621,11 @@ impl AppUi {
             let q = self.search_query.trim().to_string();
             if !q.is_empty() {
                 self.dispatch_search(q);
+                if self.narrow_sidebar_overlay_open {
+                    // The results lie below the drawer.
+                    self.search_focused = false;
+                    self.execute_action(UiAction::CloseNarrowSidebarOverlay);
+                }
             }
             return true;
         }
@@ -1027,6 +1063,10 @@ impl AppUi {
         }
         self.mouse_pos = (x, y);
         self.tooltip.silence();
+        if !self.settings_window_view {
+            self.press_target = Some(self.pointer_target(x, y));
+            self.key_focus.on_pointer_down(x, y);
+        }
         let now = Instant::now();
         self.last_mouse_move_at = now;
         self.last_user_interaction_at = now;
@@ -1407,11 +1447,18 @@ impl AppUi {
         self.mouse_pos = (x, y);
         self.note_user_interaction();
         self.mouse_down = false;
+        let pressed = self.press_target.take();
 
         if self.active_drag.is_some() {
             self.apply_drag_at_xy(x, y, true);
             self.active_drag = None;
             self.plugins_ui.active_slider_drag = None;
+            return true;
+        }
+
+        // Dragging away before letting go takes a click back.
+        if pressed.is_some_and(|p| p != self.pointer_target(x, y)) {
+            self.lyrics_view.animator.set_pressed_line(None);
             return true;
         }
 
@@ -1685,6 +1732,45 @@ impl AppUi {
         false
     }
 
+    /// Identifies what a click at this point would act on; 0 for nothing.
+    fn pointer_target(&self, x: f32, y: f32) -> u64 {
+        // The settings surface compares its own presses.
+        if self.show_settings_overlay && !self.settings_overlay_has_child_modal() {
+            return 0;
+        }
+        let on_lyrics =
+            self.show_lyrics_overlay && !self.has_blocking_modal() && self.context_menu.is_none();
+        let hit = self.hit_regions.iter().rev().find(|h| {
+            h.rect.contains(x, y)
+                && (!on_lyrics || matches!(h.action, UiAction::ToggleBiliVideoStage))
+        });
+        if let Some(h) = hit {
+            return key_focus::action_key(&h.action);
+        }
+        if on_lyrics {
+            // Lines move under a resting pointer while a song plays, so any line will do.
+            return self
+                .lyrics_view
+                .hit_zones
+                .iter()
+                .rev()
+                .find(|z| z.rect.contains(x, y))
+                .map_or(0, |z| match z.line_idx {
+                    Some(_) => 1,
+                    None => key_focus::debug_key(&z.action),
+                });
+        }
+        if self.route != PageRoute::Visualizer {
+            return 0;
+        }
+        self.viz_state
+            .hit_zones
+            .iter()
+            .rev()
+            .find(|z| z.rect.contains(x, y))
+            .map_or(0, |z| key_focus::debug_key(&z.action))
+    }
+
     /// Forgets a press or drag whose button-up will never arrive. Returns whether one was active.
     pub fn cancel_pointer_drag(&mut self) -> bool {
         let was_active = self.mouse_down || self.active_drag.is_some();
@@ -1693,6 +1779,7 @@ impl AppUi {
             self.save_settings();
         }
         self.mouse_down = false;
+        self.press_target = None;
         self.active_drag = None;
         self.plugins_ui.active_slider_drag = None;
         self.compact_tab_drag_x = None;
@@ -1705,7 +1792,7 @@ impl AppUi {
         was_active
     }
 
-    fn current_playhead_sec(&self) -> f64 {
+    pub(in crate::app_ui) fn current_playhead_sec(&self) -> f64 {
         if self.smtc.status == "Playing" {
             let rate = if self.effective_playing_backend().uses_native_stream_player() {
                 native_player::get_playback_rate()
@@ -1752,6 +1839,8 @@ impl AppUi {
             || self.recording_global_hotkey.is_some()
             || self.has_blocking_modal()
             || self.bili_video_stage.confirm.is_some()
+            // While the ring shows, these belong to it.
+            || (self.key_focus.visible && matches!(vk, SPACE | LEFT | UP | RIGHT | DOWN))
         {
             return false;
         }
@@ -1903,7 +1992,7 @@ impl AppUi {
         const L: u16 = b'L' as u16;
         if !ctrl
             || shift
-            || !matches!((vk, alt), (LEFT | RIGHT, _) | (UP | DOWN | L, false))
+            || !matches!((vk, alt), (LEFT | RIGHT | DOWN, _) | (UP | L, false))
             || self.text_input_active()
             || self.recording_global_hotkey.is_some()
             || self.has_blocking_modal()
@@ -1931,6 +2020,11 @@ impl AppUi {
             LEFT | RIGHT if is_repeat => {}
             RIGHT => self.execute_action(UiAction::NextTrack),
             LEFT => self.execute_action(UiAction::PrevTrack),
+            DOWN if alt => {
+                if !is_repeat {
+                    self.execute_action(UiAction::ToggleBiliMute);
+                }
+            }
             UP | DOWN => {
                 let step = if vk == UP { 0.05 } else { -0.05 };
                 let volume = self.settings.playback_volume + step;
@@ -1955,6 +2049,145 @@ impl AppUi {
         true
     }
 
+    /// Shortcuts that lead around the app, as in Apple Music. Returns whether the key was used.
+    pub fn on_app_shortcut(
+        &mut self,
+        vk: u16,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        is_repeat: bool,
+    ) -> bool {
+        const F: u16 = b'F' as u16;
+        const R: u16 = b'R' as u16;
+        const U: u16 = b'U' as u16;
+        const DIGIT_1: u16 = b'1' as u16;
+        const DIGIT_9: u16 = b'9' as u16;
+        const RIGHT: u16 = 0x27;
+        const BROWSER_BACK: u16 = 0xA6;
+        const BROWSER_FORWARD: u16 = 0xA7;
+        const BROWSER_REFRESH: u16 = 0xA8;
+        const OEM_LBRACKET: u16 = 0xDB;
+        const OEM_RBRACKET: u16 = 0xDD;
+        if self.recording_global_hotkey.is_some() {
+            return false;
+        }
+        match (vk, ctrl, alt, shift) {
+            (BROWSER_BACK, ..) | (OEM_LBRACKET, true, false, false) => {
+                self.trigger_back_navigation();
+            }
+            (BROWSER_FORWARD, ..)
+            | (OEM_RBRACKET, true, false, false)
+            | (RIGHT, false, true, false) => {
+                self.trigger_forward_navigation();
+            }
+            (BROWSER_REFRESH, ..) | (R, true, false, false) => {
+                if !is_repeat && !self.has_blocking_modal() {
+                    self.execute_action(UiAction::RefreshCurrentView);
+                }
+            }
+            (F, true, false, true) => {
+                if !is_repeat && !self.has_blocking_modal() {
+                    self.toggle_full_screen_player();
+                }
+            }
+            (U, true, true, false) => {
+                if is_repeat || self.has_blocking_modal() || self.bili_video_stage.open {
+                    return true;
+                }
+                if self.show_lyrics_overlay {
+                    self.handle_lyrics_action(LyricsHitAction::ToggleLyricsQueue);
+                } else if !self.minimal_mode && !self.show_settings_overlay {
+                    self.execute_action(UiAction::ToggleQueuePopover);
+                }
+            }
+            (DIGIT_1..=DIGIT_9, true, false, false) => {
+                return !is_repeat && self.open_sidebar_entry(usize::from(vk - DIGIT_1));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Puts the caret into the search box, which may first have to come on screen.
+    pub fn search_from_shortcut(&mut self) {
+        if self.has_blocking_modal() || self.minimal_mode {
+            return;
+        }
+        if self.show_settings_overlay {
+            self.settings_overlay_focus_search();
+            return;
+        }
+        if self.show_lyrics_overlay {
+            self.show_lyrics_overlay = false;
+            self.sync_fullscreen_eligibility();
+            self.update_viz_subscription();
+        }
+        self.execute_action(UiAction::FocusSearch);
+        if !self.search_query.is_empty() {
+            self.search_select_all();
+        }
+        let narrow = self.last_win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH;
+        let sidebar_shown = if narrow {
+            self.narrow_sidebar_overlay_open
+        } else {
+            !self.settings.sidebar_collapsed
+        };
+        // The compact layout and the video pages have a search box of their own.
+        if !sidebar_shown && self.last_win_w >= Theme::COMPACT_WIDTH && !self.is_bili_video_mode() {
+            self.execute_action(UiAction::ToggleSidebar);
+        }
+    }
+
+    /// The lyrics page filling the screen, or back to the window from there.
+    fn toggle_full_screen_player(&mut self) {
+        if self.minimal_mode || self.smtc.title.trim().is_empty() {
+            return;
+        }
+        if self.show_lyrics_overlay && self.is_window_fullscreen {
+            self.set_fullscreen_mode(false);
+            return;
+        }
+        if !self.show_lyrics_overlay {
+            self.close_settings_overlay();
+            self.execute_action(UiAction::ToggleLyricsOverlay);
+        }
+        self.set_fullscreen_mode(true);
+    }
+
+    /// Opens the page of the sidebar entry at `index`, counted from the top without hidden ones.
+    fn open_sidebar_entry(&mut self, index: usize) -> bool {
+        if self.minimal_mode || self.has_blocking_modal() || self.is_bili_video_mode() {
+            return false;
+        }
+        let first = [
+            ("home", PageRoute::Home),
+            ("browse", PageRoute::Browse),
+            ("radio", PageRoute::Radio),
+            ("viz", PageRoute::Visualizer),
+        ];
+        let library = self.sidebar_library_items_for();
+        let shown = |key: &str| !self.settings.hidden_sidebar_keys.iter().any(|k| k == key);
+        let entry = first
+            .into_iter()
+            .chain(library.into_iter().map(|(key, _, _, route)| (key, route)))
+            .filter(|(key, _)| shown(key))
+            .nth(index);
+        let Some((_, route)) = entry else {
+            return false;
+        };
+        self.close_settings_overlay();
+        if self.route == route {
+            // Opening the same page again would switch Cover Flow on.
+            self.show_lyrics_overlay = false;
+            self.sync_fullscreen_eligibility();
+            self.update_viz_subscription();
+        } else {
+            self.execute_action(UiAction::Navigate(route));
+        }
+        true
+    }
+
     /// A dialog that must be answered before anything behind it reacts.
     pub(in crate::app_ui) fn has_blocking_modal(&self) -> bool {
         self.center_prompt_open()
@@ -1970,6 +2203,7 @@ impl AppUi {
     pub fn on_right_click(&mut self, x: f32, y: f32) -> bool {
         self.mouse_pos = (x, y);
         self.tooltip.silence();
+        self.key_focus.hide();
         self.note_user_interaction();
         if self.has_blocking_modal() {
             return false;
@@ -2573,12 +2807,6 @@ impl AppUi {
         self.set_fullscreen_mode(true)
     }
 
-    /// Unified layered `Esc` dismissal priority:
-    /// 1. Modals, context menu, and floating popovers
-    /// 2. Inline search / filter / NAS text editors
-    /// 3. Borderless fullscreen (exits fullscreen FIRST while leaving Lyrics overlay open!)
-    /// 4. Lyrics overlay (pressing `Esc` again closes Lyrics)
-    /// 5. Minimal Mode subpage back / Albums Cover Flow / Settings docked overview
     pub fn handle_global_hotkey(&mut self, slot: GlobalHotkeySlot) -> bool {
         if !self.settings.global_hotkeys_enabled || self.recording_global_hotkey.is_some() {
             return false;
@@ -2652,6 +2880,13 @@ impl AppUi {
         true
     }
 
+    /// Unified layered `Esc` dismissal priority:
+    /// 1. Modals, context menu, and floating popovers
+    /// 2. Inline search / filter / NAS text editors
+    /// 3. Borderless fullscreen (exits fullscreen FIRST while leaving Lyrics overlay open!)
+    /// 4. Lyrics overlay (pressing `Esc` again closes Lyrics)
+    /// 5. Sidebar edit mode / Minimal Mode subpage back / Cover Flow / Settings docked overview
+    /// 6. The keyboard focus ring
     pub fn handle_escape_key(&mut self) -> bool {
         if self.route == PageRoute::Settings && self.settings_nav.lyrics_font_language_picker_open {
             self.execute_action(UiAction::ToggleLyricsLanguageFontPicker);
@@ -2745,6 +2980,14 @@ impl AppUi {
             self.show_sidebar_footer_popover = false;
             return true;
         }
+        if self.narrow_sidebar_overlay_open
+            && !self.show_lyrics_overlay
+            && !self.bili_video_stage.open
+        {
+            self.search_focused = false;
+            self.execute_action(UiAction::CloseNarrowSidebarOverlay);
+            return true;
+        }
         if self.show_queue_popover || self.show_more_popover {
             if self.show_more_popover && self.more_popover_artist_submenu_open {
                 self.more_popover_artist_submenu_open = false;
@@ -2809,6 +3052,10 @@ impl AppUi {
             self.update_viz_subscription();
             return true;
         }
+        if self.sidebar_edit_mode && !self.minimal_mode {
+            self.execute_action(UiAction::ToggleSidebarEdit);
+            return true;
+        }
         if self.minimal_mode && self.minimal_nav_stack.len() > 1 {
             self.execute_action(UiAction::MinimalNavigateBack);
             return true;
@@ -2829,7 +3076,7 @@ impl AppUi {
             self.execute_action(UiAction::SettingsNavigateRoot);
             return true;
         }
-        false
+        self.key_focus.hide()
     }
 
     pub fn handle_lyrics_action(&mut self, act: LyricsHitAction) {

@@ -473,6 +473,7 @@ impl AppUi {
             || self.spotify_token_box_focused
             || self.language_picker_focused()
             || self.plugins_ui.focused_input.is_some()
+            || self.local_playlist_dialog.is_some()
             || self.focused_text_field().is_some()
             || (self.show_settings_overlay && self.settings_overlay_text_field_focused())
     }

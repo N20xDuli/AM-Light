@@ -218,6 +218,7 @@ use dialog_buttons::{dialog_button_width, dialog_buttons_height, layout_dialog_b
 mod fetch;
 mod helpers;
 mod input;
+mod key_focus;
 mod lifecycle;
 mod live_tick;
 mod menu_nav;
@@ -305,6 +306,8 @@ pub struct AppUi {
     // Navigation, Page Transitions & Smooth Inertial Scroll
     pub route: PageRoute,
     pub nav_history: Vec<NavHistoryEntry>,
+    /// Pages left with Back, which Forward returns to. Going anywhere else clears them.
+    pub nav_forward: Vec<NavHistoryEntry>,
     detail_history_cache: Vec<(String, ContainerDetailData, Option<DetailExtraMeta>)>,
     pub route_trans: f32,
     pub route_trans_dir: f32,
@@ -694,6 +697,11 @@ pub struct AppUi {
     // Pointer, Dragging & Hit-testing
     pub mouse_pos: (f32, f32),
     pub mouse_down: bool,
+    /// What the button went down on. A click counts only if it comes up on the same thing.
+    press_target: Option<u64>,
+    /// Rest of a horizontal wheel movement too small to turn a cover.
+    wheel_h_left: f32,
+    pub(in crate::app_ui) key_focus: key_focus::KeyFocus,
     pub active_drag: Option<ActiveDrag>,
     last_drag_ipc: Instant,
     last_repeat_trigger: Option<Instant>,

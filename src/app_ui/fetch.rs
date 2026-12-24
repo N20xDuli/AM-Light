@@ -1267,6 +1267,7 @@ impl AppUi {
         self.nav_history
             .retain(|entry| Self::is_route_compatible_with_backend(&entry.route, next));
         self.nav_history.dedup_by(|b, a| a.route == b.route);
+        self.nav_forward.clear();
         let next_prefix = format!("{next:?}:");
         self.detail_history_cache.retain(|(k, d, _)| {
             k.starts_with(&next_prefix)

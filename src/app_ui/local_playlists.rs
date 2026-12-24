@@ -35,7 +35,7 @@ pub struct LocalPlaylistDialog {
     kind: DialogKind,
     /// The text being edited, or the playlist about to be deleted.
     name: String,
-    input_rect: RectF,
+    pub(in crate::app_ui) input_rect: RectF,
 }
 
 impl AppUi {
