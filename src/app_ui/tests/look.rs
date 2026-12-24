@@ -61,3 +61,25 @@ fn every_icon_draws_at_every_scale() {
     drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn borders_and_separators_are_one_sharp_pixel() {
+    let (hwnd, com_init, mut r) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightHairlineTest"));
+    let white = Color::rgb(255, 255, 255);
+    for dpi in [1.0f32, 1.25, 1.5] {
+        r.resize((200.0 * dpi) as u32, (120.0 * dpi) as u32, dpi);
+        r.begin_draw(Color::rgb(0, 0, 0));
+        r.stroke_rounded_rect(RectF::new(20.0, 20.0, 80.0, 40.0), 8.0, white, 1.0);
+        r.draw_line(20.0, 80.0, 100.0, 80.0, white, 1.0);
+        let (stride, px) = finish(&mut r, &format!("hairline-{dpi}.png"));
+        let at = |x: f32, y: usize| px[(y * stride + (x * dpi) as usize) * 4];
+        for (what, x, top) in [("border", 60.0, 20.0), ("separator", 60.0, 80.0)] {
+            let first = (top * dpi) as usize;
+            let column: Vec<u8> = (first - 2..first + 3).map(|y| at(x, y)).collect();
+            assert_eq!(column, [0, 0, 255, 0, 0], "{what} at {dpi}x");
+        }
+    }
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
