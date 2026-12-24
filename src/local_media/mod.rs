@@ -68,7 +68,7 @@ const ONLINE_COVER_MATCH_NO_ARTIST_THRESHOLD: f32 = 0.74;
 const ONLINE_COVER_ALBUM_MATCH_THRESHOLD: f32 = 0.80;
 
 const MAX_LOCAL_SCAN_DEPTH: usize = 16;
-const MAX_LOCAL_FILES_PER_SOURCE: usize = 20_000;
+const MAX_LOCAL_FILES_PER_SOURCE: usize = 50_000;
 const MAX_WEBDAV_DEPTH: usize = 5;
 const MAX_WEBDAV_FILES: usize = 2_000;
 const MAX_EMBEDDED_ART_BYTES: usize = 12 * 1024 * 1024;
@@ -380,25 +380,9 @@ fn load_disk_index_from_path(path: &Path) -> DiskIndexFile {
 }
 
 fn save_disk_index_to_path(path: &Path, index: &DiskIndexFile) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string(index)
+    let json = serde_json::to_vec(index)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let seq = SALT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!("local_library.{}.{seq}.tmp", std::process::id()));
-    fs::write(&tmp, json.as_bytes())?;
-    match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = fs::remove_file(path);
-            let res = fs::rename(&tmp, path);
-            if res.is_err() {
-                let _ = fs::remove_file(&tmp);
-            }
-            res
-        }
-    }
+    crate::plugins::secret_store::atomic_write_bytes(path, &json).map_err(std::io::Error::other)
 }
 
 // ============================================================================

@@ -141,28 +141,9 @@ pub(super) fn load_cover_cache_file_from_path(path: &Path) -> LocalCoverCacheFil
 }
 
 pub(super) fn save_cover_cache_file_to_path(path: &Path, cache: &LocalCoverCacheFile) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string(cache)
+    let json = serde_json::to_vec(cache)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let seq = SALT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(
-        "local_cover_cache.{}.{seq}.tmp",
-        std::process::id()
-    ));
-    fs::write(&tmp, json.as_bytes())?;
-    match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = fs::remove_file(path);
-            let res = fs::rename(&tmp, path);
-            if res.is_err() {
-                let _ = fs::remove_file(&tmp);
-            }
-            res
-        }
-    }
+    crate::plugins::secret_store::atomic_write_bytes(path, &json).map_err(std::io::Error::other)
 }
 
 pub(super) fn prune_cover_cache_entries(cache: &mut LocalCoverCacheFile, now_secs: u64, max_entries: usize) {
