@@ -1276,6 +1276,7 @@ fn test_v0212_windows_smtc_publisher_timeline_commands_and_self_loop_guard() {
             position_sec: 12.345,
             duration_sec: 223.0,
             track_key: "稻香\x1f周杰伦\x1f魔杰座".to_string(),
+            ..Default::default()
         };
         let need_thumb = smtc::sync_publisher_state(&payload, true);
         assert!(need_thumb);

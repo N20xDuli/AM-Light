@@ -258,6 +258,16 @@ impl AppUi {
                             self.control_player("seek", Some(clamped));
                         }
                     }
+                    smtc::SmtcPublishedCommand::Shuffle(on) => {
+                        if self.shuffle_on != on {
+                            self.apply_shuffle_mode(on);
+                        }
+                    }
+                    smtc::SmtcPublishedCommand::Repeat(mode) => {
+                        if self.repeat_mode != mode {
+                            self.apply_repeat_mode(mode);
+                        }
+                    }
                 }
             }
         }
