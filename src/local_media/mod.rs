@@ -57,7 +57,7 @@ const SIDECAR_ARTWORK_NAMES: &[&str] = &[
 ];
 
 const SIDECAR_ARTWORK_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp"];
-const DISK_INDEX_VERSION: u32 = 3;
+const DISK_INDEX_VERSION: u32 = 4;
 const LOCAL_COVER_CACHE_VERSION: u32 = 1;
 const LOCAL_COVER_CACHE_MAX_ENTRIES: usize = 4_000;
 const LOCAL_COVER_NEGATIVE_TTL_SECS: u64 = 24 * 3600;
@@ -157,6 +157,10 @@ struct TrackRecord {
     sample_rate: u32,
     bit_depth: u32,
     track_number: Option<u32>,
+    disc_number: Option<u32>,
+    /// `TPE2` and its equivalents; `None` when the file does not name one.
+    album_artist: Option<String>,
+    compilation: bool,
     file_size_bytes: u64,
     mtime_secs: u64,
     folder_id: String,
@@ -206,6 +210,12 @@ struct DiskIndexEntry {
     artist: String,
     album: String,
     track_number: Option<u32>,
+    #[serde(default)]
+    disc_number: Option<u32>,
+    #[serde(default)]
+    album_artist: Option<String>,
+    #[serde(default)]
+    compilation: bool,
     year: Option<String>,
     duration_sec: f64,
     sample_rate: u32,

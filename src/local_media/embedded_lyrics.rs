@@ -1180,21 +1180,23 @@ pub(super) fn get_or_load_dir_inventory<'a>(
     (key, inv)
 }
 
-pub(super) fn is_disc_subfolder_name(name: &str) -> bool {
+/// The number in the name of a folder that holds one disc of an album (`CD1`, `Disc 2`).
+pub(super) fn disc_subfolder_number(name: &str) -> Option<u32> {
     let compact: String = name
         .trim()
         .to_ascii_lowercase()
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
         .collect();
-    for prefix in ["cd", "disc", "disk"] {
-        if let Some(rest) = compact.strip_prefix(prefix) {
-            if !rest.is_empty() && rest.len() <= 2 && rest.bytes().all(|b| b.is_ascii_digit()) {
-                return true;
-            }
-        }
-    }
-    false
+    ["cd", "disc", "disk"]
+        .iter()
+        .filter_map(|prefix| compact.strip_prefix(prefix))
+        .find(|rest| rest.len() <= 2 && rest.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|rest| rest.parse().ok())
+}
+
+pub(super) fn is_disc_subfolder_name(name: &str) -> bool {
+    disc_subfolder_number(name).is_some()
 }
 
 /// Resolves local artwork in strict priority order using O(1) per-directory cached image
@@ -1381,10 +1383,14 @@ pub(super) fn build_local_track_record(
             .unwrap_or_else(|| "未知艺人".to_string());
         let album_from_tag = parsed.album.is_some();
         let album = parsed.album.unwrap_or_else(|| {
-            if folder_name.is_empty() || folder_name.ends_with(':') {
+            let of_disc = is_disc_subfolder_name(&folder_name)
+                .then(|| parent_dir.parent()?.file_name()?.to_str())
+                .flatten();
+            let name = of_disc.unwrap_or(&folder_name);
+            if name.is_empty() || name.ends_with(':') {
                 "未知专辑".to_string()
             } else {
-                folder_name.clone()
+                name.to_string()
             }
         });
         let track_number = parsed.track_number.or(fn_track_no);
@@ -1408,6 +1414,9 @@ pub(super) fn build_local_track_record(
             artist,
             album,
             track_number,
+            disc_number: parsed.disc_number,
+            album_artist: parsed.album_artist,
+            compilation: parsed.compilation,
             year: parsed.year,
             duration_sec: parsed.duration_sec,
             sample_rate: parsed.sample_rate,
@@ -1472,6 +1481,9 @@ pub(super) fn build_local_track_record(
         sample_rate: entry.sample_rate,
         bit_depth: entry.bit_depth,
         track_number: entry.track_number,
+        disc_number: entry.disc_number.or_else(|| disc_subfolder_number(&folder_name)),
+        album_artist: entry.album_artist,
+        compilation: entry.compilation,
         file_size_bytes: if entry.file_size > 0 {
             entry.file_size
         } else {
@@ -1553,6 +1565,9 @@ pub(super) fn parse_m3u_playlist(
                 base_dir.join(line)
             }
         };
+        // Players write paths relative to the playlist (`..\Artist\song.mp3`), which must lead to
+        // the same song as the scan found.
+        let candidate = std::path::absolute(&candidate).unwrap_or(candidate);
         let key = canonical_path_key(&candidate);
         if let Some(tr) = track_lookup.get(&key) {
             tracks.push(tr.clone());
@@ -1629,6 +1644,10 @@ pub(super) fn scan_local_and_smb_sources_with_index(
             entries: HashMap::new(),
         });
     let mut index_dirty = false;
+    // The first scan of a large network library takes minutes. What it has read is kept when the
+    // app is closed before the end.
+    const INDEX_SAVE_INTERVAL: Duration = Duration::from_secs(30);
+    let mut last_index_save = std::time::Instant::now();
     let mut dir_cache: HashMap<String, DirImageInventory> = HashMap::new();
     let mut records: Vec<TrackRecord> = Vec::new();
     let mut m3u_files: Vec<(PathBuf, String, LocalSourceKind)> = Vec::new();
@@ -1682,6 +1701,7 @@ pub(super) fn scan_local_and_smb_sources_with_index(
         while let Some((dir, depth)) = stack.pop() {
             let Ok(rd) = fs::read_dir(&dir) else {
                 scan_complete = false;
+                unreachable_root_keys.push(canonical_path_key(&dir));
                 continue;
             };
             // Collect entries & reuse Windows FindNextFileW metadata with ZERO extra per-file stat() calls
@@ -1703,6 +1723,13 @@ pub(super) fn scan_local_and_smb_sources_with_index(
             dir_cache
                 .entry(dir_key)
                 .or_insert_with(|| DirImageInventory::from_dir_entries(&entries));
+
+            if index_dirty && last_index_save.elapsed() >= INDEX_SAVE_INTERVAL {
+                if let Some(ref idx_path) = index_path {
+                    let _ = save_disk_index_to_path(idx_path, &disk_index);
+                }
+                last_index_save = std::time::Instant::now();
+            }
 
             for (entry_path, meta) in entries {
                 if count_for_src >= MAX_LOCAL_FILES_PER_SOURCE {
