@@ -508,6 +508,7 @@ impl AppUi {
         );
         if !ctx_spring_alive && self.context_menu_anim_t <= 0.006 {
             self.closing_context_menu = None;
+            self.menu_nav.hot = None;
         }
         let want_ctx_sub = self
             .context_menu
@@ -627,6 +628,7 @@ impl AppUi {
             rm,
         );
         self.update_volume_popover_hover(self.mouse_pos, dt);
+        self.step_tooltip(anim_dt);
         if rm {
             self.volume_popover_anim_t = if self.show_volume_popover { 1.0 } else { 0.0 };
         } else if self.show_volume_popover {
@@ -1743,6 +1745,7 @@ impl AppUi {
                 self.draw_close_prompt_modal(r, win_rect);
             }
             self.decay_unvisited_hover_alphas(dt);
+            self.draw_tooltip(r, win_rect);
             self.has_active_glass_motion = r.has_active_glass_motion();
             if self.theme_crossfade_t > 0.004 {
                 let t = self.theme_crossfade_t.clamp(0.0, 1.0);
@@ -1837,6 +1840,7 @@ impl AppUi {
             if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
+            self.draw_tooltip(r, win_rect);
             self.has_active_glass_motion = r.has_active_glass_motion();
             self.sync_window_transition_to_renderer(r);
             let sync_int = if live_resize_no_vsync {
@@ -1949,6 +1953,7 @@ impl AppUi {
             if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
+            self.draw_tooltip(r, win_rect);
             self.has_active_glass_motion = r.has_active_glass_motion();
             self.sync_window_transition_to_renderer(r);
             let sync_int = if live_resize_no_vsync {
@@ -2871,6 +2876,7 @@ impl AppUi {
             }
             r.set_light_mode(prev_light);
         }
+        self.draw_tooltip(r, win_rect);
         self.maybe_dispatch_hover_detail_prefetch();
         self.maybe_flush_viewport_local_covers();
 

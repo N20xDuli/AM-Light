@@ -216,6 +216,7 @@ mod helpers;
 mod input;
 mod lifecycle;
 mod live_tick;
+mod menu_nav;
 use live_tick::MiniProgress;
 mod local_playlists;
 mod messages;
@@ -247,6 +248,7 @@ mod settings_window;
 pub(crate) use settings_window::{SettingsSurface, SettingsWindowCmd, SETTINGS_TITLEBAR_H};
 mod sidebar;
 mod text_edit;
+mod tooltip;
 use text_edit::{FieldTextStyle, TextFieldId};
 mod types;
 
@@ -731,6 +733,7 @@ pub struct AppUi {
     home_eq_cadence_accum_sec: f32,
     last_sidebar_eq_rect: Option<RectF>,
     live: live_tick::LiveTick,
+    tooltip: tooltip::Tooltip,
     last_visible_playing_row_rect: Option<RectF>,
     last_detail_hero_rect: Option<RectF>,
     last_detail_hero_radius: f32,
@@ -809,6 +812,7 @@ pub struct AppUi {
     pub pending_detail_motion_url: Option<String>,
     // Unified `•••` Liquid Glass Context Menu + Cross-Platform Playlist Transfer Modal + Play Next Queue
     pub context_menu: Option<ContextMenuState>,
+    menu_nav: menu_nav::MenuNav,
     pub artist_picker_modal: Option<ArtistPickerModal>,
     pub transfer_modal: Option<PlaylistTransferState>,
     pub bg_playlist_transfer: Option<PlaylistTransferState>,

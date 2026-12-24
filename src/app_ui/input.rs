@@ -6,6 +6,7 @@ impl AppUi {
     // ========================================================================
 
     pub fn on_wheel(&mut self, delta_notches: f32) {
+        self.tooltip.silence();
         let now = Instant::now();
         self.last_user_interaction_at = now;
         let dt_ms = self
@@ -58,8 +59,9 @@ impl AppUi {
             }
             if cm.max_scroll_y > 0.0 && cm.menu_rect.contains(self.mouse_pos.0, self.mouse_pos.1) {
                 cm.scroll_y = (cm.scroll_y - px).clamp(0.0, cm.max_scroll_y);
-                return;
             }
+            // What lies under an open menu does not move.
+            return;
         }
         if self.show_more_popover
             && self.more_popover_artist_submenu_open
@@ -478,6 +480,10 @@ impl AppUi {
         if self.local_playlist_dialog_input(ch) {
             return true;
         }
+        if self.context_menu.is_some() && !self.has_blocking_modal() {
+            self.menu_char_input(ch);
+            return true;
+        }
         if self.show_settings_overlay && !self.settings_window_view {
             return self.settings_overlay_text(ch);
         }
@@ -792,6 +798,9 @@ impl AppUi {
             self.apply_drag_at_xy(x, y, false);
             return true;
         }
+        if moved {
+            self.menu_nav.hot = None;
+        }
         if moved
             && !self.mouse_down
             && !self.show_settings_overlay
@@ -1014,6 +1023,7 @@ impl AppUi {
             self.settings_nav.lyrics_font_language_search_focused = false;
         }
         self.mouse_pos = (x, y);
+        self.tooltip.silence();
         let now = Instant::now();
         self.last_mouse_move_at = now;
         self.last_user_interaction_at = now;
@@ -1948,6 +1958,7 @@ impl AppUi {
 
     pub fn on_right_click(&mut self, x: f32, y: f32) -> bool {
         self.mouse_pos = (x, y);
+        self.tooltip.silence();
         self.note_user_interaction();
         if self.has_blocking_modal() {
             return false;
@@ -1975,10 +1986,32 @@ impl AppUi {
             }
             return true;
         }
-        if self.context_menu.is_some() {
-            self.context_menu = None;
+        if let Some(menu) = self.context_menu.take() {
+            // Like the system's own menus: a right-click on something else opens its menu there.
+            let beneath = self
+                .hit_regions
+                .iter()
+                .position(|hr| matches!(hr.action, UiAction::CloseContextMenu));
+            if menu.menu_rect.contains(x, y) || menu.submenu_rect.contains(x, y) {
+                return true;
+            }
+            if let Some(at) = beneath {
+                self.hit_regions.truncate(at);
+            }
+            if self.open_context_menu_at(x, y) {
+                self.context_menu_open_spring.snap(0.0);
+                self.context_menu_anim_t = 0.0;
+                Self::trigger_open_spring(
+                    &mut self.context_menu_open_spring,
+                    self.settings.reduce_motion,
+                );
+            }
             return true;
         }
+        self.open_context_menu_at(x, y)
+    }
+
+    fn open_context_menu_at(&mut self, x: f32, y: f32) -> bool {
         if self.show_lyrics_overlay
             || self.show_settings_overlay
             || self.bili_video_stage.open
@@ -2624,11 +2657,9 @@ impl AppUi {
             self.execute_action(UiAction::CloseArtistPicker);
             return true;
         }
-        if let Some(cm) = &mut self.context_menu {
+        if let Some(cm) = &self.context_menu {
             if cm.has_floating_submenu() {
-                cm.show_sort_submenu = false;
-                cm.show_artist_submenu = false;
-                cm.show_display_submenu = false;
+                self.leave_context_submenu();
                 return true;
             }
             self.execute_action(UiAction::CloseContextMenu);

@@ -102,7 +102,7 @@ pub struct ContextMenuState {
     pub show_display_submenu: bool,
     pub show_artist_submenu: bool,
     pub show_sort_submenu: bool,
-    /// `0` = none, `1` = sort, `2` = artist, `3` = display (tracks the last floating submenu for smooth close morphs).
+    /// `0` = none, `1` = sort, `2` = artist, `3` = display, `4` = playlists (tracks the last floating submenu for smooth close morphs).
     pub last_floating_submenu: u8,
     pub from_lyrics: bool,
     pub scroll_y: f32,
@@ -111,6 +111,7 @@ pub struct ContextMenuState {
     pub sort_row_rect: RectF,
     pub artist_row_rect: RectF,
     pub display_row_rect: RectF,
+    pub playlist_row_rect: RectF,
     pub submenu_anchor_row: RectF,
     pub submenu_rect: RectF,
     pub submenu_scroll_y: f32,
@@ -139,6 +140,7 @@ impl ContextMenuState {
             sort_row_rect: RectF::default(),
             artist_row_rect: RectF::default(),
             display_row_rect: RectF::default(),
+            playlist_row_rect: RectF::default(),
             submenu_anchor_row: RectF::default(),
             submenu_rect: RectF::default(),
             submenu_scroll_y: 0.0,
@@ -148,7 +150,46 @@ impl ContextMenuState {
 
     #[inline]
     pub fn has_floating_submenu(&self) -> bool {
-        self.show_sort_submenu || self.show_artist_submenu || self.show_display_submenu
+        self.floating_submenu() != 0
+    }
+
+    /// The open submenu, numbered as in `last_floating_submenu`.
+    pub fn floating_submenu(&self) -> u8 {
+        if self.show_sort_submenu {
+            1
+        } else if self.show_artist_submenu {
+            2
+        } else if self.show_display_submenu {
+            3
+        } else if self.show_playlist_submenu {
+            4
+        } else {
+            0
+        }
+    }
+
+    pub fn set_floating_submenu(&mut self, kind: u8) {
+        self.show_sort_submenu = kind == 1;
+        self.show_artist_submenu = kind == 2;
+        self.show_display_submenu = kind == 3;
+        self.show_playlist_submenu = kind == 4;
+        if kind != 0 {
+            self.last_floating_submenu = kind;
+            self.submenu_scroll_y = 0.0;
+        }
+    }
+
+    /// The submenu whose row lies at this point.
+    pub fn submenu_row_at(&self, x: f32, y: f32) -> u8 {
+        [
+            self.sort_row_rect,
+            self.artist_row_rect,
+            self.display_row_rect,
+            self.playlist_row_rect,
+        ]
+        .iter()
+        .position(|row| row.w > 1.0 && row.contains(x, y))
+        .map_or(0, |i| i as u8 + 1)
     }
 }
 

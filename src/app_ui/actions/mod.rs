@@ -4333,90 +4333,10 @@ impl AppUi {
             UiAction::CloseContextMenu => {
                 self.context_menu = None;
             }
-            UiAction::ToggleContextPlaylistSubmenu => {
-                if let Some(ref mut cm) = self.context_menu {
-                    cm.show_playlist_submenu = !cm.show_playlist_submenu;
-                    if cm.show_playlist_submenu {
-                        cm.show_artist_submenu = false;
-                        cm.show_sort_submenu = false;
-                        cm.scroll_y = 0.0;
-                    }
-                }
-            }
-            UiAction::ToggleContextDisplaySubmenu => {
-                let mut opened = false;
-                let mut switched = false;
-                if let Some(cm) = &mut self.context_menu {
-                    switched = cm.show_artist_submenu || cm.show_sort_submenu;
-                    cm.show_display_submenu = !cm.show_display_submenu;
-                    if cm.show_display_submenu {
-                        cm.show_playlist_submenu = false;
-                        cm.show_artist_submenu = false;
-                        cm.show_sort_submenu = false;
-                        cm.last_floating_submenu = 3;
-                        cm.submenu_scroll_y = 0.0;
-                        opened = true;
-                    }
-                }
-                if opened {
-                    if switched && !self.settings.reduce_motion {
-                        self.context_submenu_open_spring.snap(0.35);
-                    }
-                    Self::trigger_open_spring(
-                        &mut self.context_submenu_open_spring,
-                        self.settings.reduce_motion,
-                    );
-                }
-            }
-            UiAction::ToggleContextArtistSubmenu => {
-                let mut opened = false;
-                let mut switched = false;
-                if let Some(cm) = &mut self.context_menu {
-                    switched = cm.show_sort_submenu || cm.show_display_submenu;
-                    cm.show_artist_submenu = !cm.show_artist_submenu;
-                    if cm.show_artist_submenu {
-                        cm.show_playlist_submenu = false;
-                        cm.show_sort_submenu = false;
-                        cm.show_display_submenu = false;
-                        cm.last_floating_submenu = 2;
-                        cm.submenu_scroll_y = 0.0;
-                        opened = true;
-                    }
-                }
-                if opened {
-                    if switched && !self.settings.reduce_motion {
-                        self.context_submenu_open_spring.snap(0.35);
-                    }
-                    Self::trigger_open_spring(
-                        &mut self.context_submenu_open_spring,
-                        self.settings.reduce_motion,
-                    );
-                }
-            }
-            UiAction::ToggleContextSortSubmenu => {
-                let mut opened = false;
-                let mut switched = false;
-                if let Some(ref mut cm) = self.context_menu {
-                    switched = cm.show_artist_submenu;
-                    cm.show_sort_submenu = !cm.show_sort_submenu;
-                    if cm.show_sort_submenu {
-                        cm.show_playlist_submenu = false;
-                        cm.show_artist_submenu = false;
-                        cm.last_floating_submenu = 1;
-                        cm.submenu_scroll_y = 0.0;
-                        opened = true;
-                    }
-                }
-                if opened {
-                    if switched && !self.settings.reduce_motion {
-                        self.context_submenu_open_spring.snap(0.35);
-                    }
-                    Self::trigger_open_spring(
-                        &mut self.context_submenu_open_spring,
-                        self.settings.reduce_motion,
-                    );
-                }
-            }
+            UiAction::ToggleContextSortSubmenu => self.toggle_context_submenu(1),
+            UiAction::ToggleContextArtistSubmenu => self.toggle_context_submenu(2),
+            UiAction::ToggleContextDisplaySubmenu => self.toggle_context_submenu(3),
+            UiAction::ToggleContextPlaylistSubmenu => self.toggle_context_submenu(4),
             UiAction::ToggleMorePopoverArtistSubmenu => {
                 self.more_popover_artist_submenu_open = !self.more_popover_artist_submenu_open;
                 if self.more_popover_artist_submenu_open {

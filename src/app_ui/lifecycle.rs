@@ -611,6 +611,7 @@ impl AppUi {
             home_eq_cadence_accum_sec: 0.0,
             last_sidebar_eq_rect: None,
             live: Default::default(),
+            tooltip: Default::default(),
             last_visible_playing_row_rect: None,
             last_detail_hero_rect: None,
             last_detail_hero_radius: 14.0,
@@ -690,6 +691,7 @@ impl AppUi {
             pending_detail_artwork: None,
             pending_detail_motion_url: None,
             context_menu: None,
+            menu_nav: Default::default(),
             artist_picker_modal: None,
             transfer_modal: None,
             bg_playlist_transfer: None,
@@ -1959,6 +1961,11 @@ impl AppUi {
             crate::d2d_renderer::MARQUEE_DEFAULT_PAUSE_SEC,
         )
         .and_then(|s| (s > 0.0).then(|| ((s * 1000.0).ceil() as u32).clamp(16, 4000)))
+    }
+
+    /// Milliseconds until something at rest wants a frame by itself, for the timer of `lib.rs`.
+    pub fn next_idle_wake_ms(&self) -> Option<u32> {
+        [self.marquee_next_wake_ms(), self.tooltip.wake_ms()].into_iter().flatten().min()
     }
 
     pub fn set_test_mini_player_marquee_metrics(
@@ -4130,6 +4137,7 @@ impl AppUi {
                     self.volume_popover_anim_t > 0.004
                 });
         ctx_linear_active
+            || self.tooltip.needs_frame()
             || more_linear_active
             || queue_linear_active
             || output_linear_active
@@ -4321,6 +4329,7 @@ impl AppUi {
             || self.closing_whats_new_modal.is_some()
             || self.banner_text.is_some()
             || self.closing_banner_toast.is_some()
+            || self.tooltip.is_visible()
     }
 
     /// Pushes a single rounded-rectangle geometric clip + opacity layer matching `morph.radius`
@@ -5486,6 +5495,10 @@ impl AppUi {
         }
         if self.has_active_ui_motion() {
             return resolve_cap_sync_and_hz(FpsCap::VSync, mon, 120);
+        }
+        if self.tooltip.wake_ms().is_some() {
+            // The slower rates below would show the label of a button late.
+            return (0, 12, Some(83_000_000));
         }
         if self.has_active_custom_bg_animation {
             let adap_hz = resolve_adaptive_60_72_hz(mon);
