@@ -1106,13 +1106,20 @@ impl AppUi {
         });
     }
 
-    pub(in crate::app_ui) fn apply_binaural_async(&self, cfg: BinauralConfig) {
+    pub(in crate::app_ui) fn apply_binaural_async(&mut self, cfg: BinauralConfig) {
+        // The next change starts from this one, whether or not it has been applied by then.
+        self.binaural.config = cfg.clone();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
+        let turn = self.binaural_lane.enter();
         self.rt.spawn(async move {
+            let Some(_busy) = turn.wait().await else {
+                return;
+            };
             match tokio::task::spawn_blocking(move || binaural_dsp::apply_binaural_config(cfg))
                 .await
             {
+                Ok(_) if !turn.is_newest() => return,
                 Ok(Ok(st)) => {
                     let _ = tx.send(AsyncMsg::BinauralUpdated(st));
                     if let Ok(Ok(devs)) =
@@ -1122,6 +1129,9 @@ impl AppUi {
                     }
                 }
                 Ok(Err(e)) => {
+                    let _ = tx.send(AsyncMsg::BinauralUpdated(
+                        binaural_dsp::get_binaural_status(),
+                    ));
                     let _ = tx.send(AsyncMsg::BannerError(e));
                 }
                 _ => {}
@@ -1144,7 +1154,7 @@ impl AppUi {
         self.rt.spawn(async move {
             match am_api::add_to_library(&kind, &id, Some(utok), Some(sf)).await {
                 Ok(()) => {
-                    let _ = tx.send(AsyncMsg::BannerNotice("已添加到资料库".to_string()));
+                    let _ = tx.send(AsyncMsg::AmLibraryItemAdded);
                 }
                 Err(e) => {
                     let _ = tx.send(AsyncMsg::BannerError(e));

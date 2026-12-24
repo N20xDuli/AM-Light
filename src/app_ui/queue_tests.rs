@@ -627,3 +627,32 @@ fn every_native_queue_tag_counts_as_the_native_player() {
         assert!(!is_native_player_tag(be.mode_tag()), "{be:?}");
     }
 }
+
+#[test]
+fn a_search_typed_before_leaving_the_page_does_not_pull_the_user_back() {
+    let mut ui = AppUi::new(0);
+    for q in ["tay", "taylor", "taylor s"] {
+        let key = ui.search_cache_key_for_page(q, 1);
+        ui.put_search_cache(key, SearchCatalogPayload { songs: songs(&[q]), ..Default::default() });
+    }
+    ui.route = PageRoute::Search;
+    let typed = |ui: &mut AppUi, q: &str| {
+        ui.search_query = q.to_string();
+        ui.typed_search_route = Some(ui.route.clone());
+        if q == "taylor s" {
+            ui.route = PageRoute::Radio;
+            ui.scroll_y = 50.0;
+        }
+        ui.dispatch_typed_search(q.to_string());
+    };
+    typed(&mut ui, "tay");
+    typed(&mut ui, "taylor");
+    assert_eq!(ui.search_recent_queries, ["taylor"], "one search, typed in two steps");
+    typed(&mut ui, "tay");
+    assert_eq!(ui.search_recent_queries, ["taylor"], "erasing is not searching");
+    typed(&mut ui, "taylor s");
+    assert_eq!(ui.route, PageRoute::Radio);
+    assert_eq!(ui.scroll_y, 50.0);
+    assert_eq!(ui.search_songs[0].id, "taylor s", "the results are ready for the way back");
+    assert_eq!(ui.search_recent_queries, ["taylor s"]);
+}

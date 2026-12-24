@@ -360,6 +360,8 @@ pub struct AppUi {
     pub(in crate::app_ui) field_edit: text_edit::FieldEdit,
     pub search_filter: u8, // 0=All, 1=Songs, 2=Artists, 3=Albums, 4=Playlists
     pub last_search_typed: Option<Instant>,
+    /// Page the search text was last edited on.
+    typed_search_route: Option<PageRoute>,
     pub last_dispatched_query: String,
     pub search_loading: bool,
     pub search_error: Option<String>,
@@ -700,6 +702,7 @@ pub struct AppUi {
     control_dispatch_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     play_pause_lane: queue_control::CommandLane,
     volume_lane: queue_control::CommandLane,
+    binaural_lane: queue_control::CommandLane,
     smtc_seek_pre_univ: i64,
     native_seek_wait_seq: u64,
     pub lyrics_fetched_with_dur: f64,

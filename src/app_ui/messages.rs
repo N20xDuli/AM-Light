@@ -549,7 +549,7 @@ impl AppUi {
                         self.search_debounce_abort = None;
                         let q = self.search_query.trim().to_string();
                         if !q.is_empty() && q != self.last_dispatched_query {
-                            self.dispatch_search(q);
+                            self.dispatch_typed_search(q);
                         }
                     }
                 }
@@ -2412,6 +2412,16 @@ impl AppUi {
                     }
                 }
                 AsyncMsg::BannerNotice(s) => self.set_banner(s, false),
+                AsyncMsg::AmLibraryItemAdded => {
+                    // The library pages read their lists anew the next time they are opened.
+                    for be in [PlaybackBackend::AppleMusicNative, PlaybackBackend::AppleMusicWeb] {
+                        for key in ["recent", "artists", "albums", "songs", "playlists"] {
+                            self.lib_route_fetched_at
+                                .remove(&Self::lib_route_cache_key(be, key));
+                        }
+                    }
+                    self.set_banner("已添加到资料库".to_string(), false);
+                }
                 // Says nothing about a song being started: that is `TrackStartFailed`.
                 AsyncMsg::BannerError(s) => self.set_banner(s, true),
                 AsyncMsg::TrackStartFailed { request, error, auto } => {
@@ -3835,7 +3845,7 @@ impl AppUi {
                 self.search_debounce_abort = None;
                 let q = self.search_query.trim().to_string();
                 if !q.is_empty() && q != self.last_dispatched_query {
-                    self.dispatch_search(q);
+                    self.dispatch_typed_search(q);
                 }
             }
         }
