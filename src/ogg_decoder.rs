@@ -275,7 +275,8 @@ pub(crate) struct LoopbackHttpRangeMediaSource {
 
 impl LoopbackHttpRangeMediaSource {
     const READ_AHEAD_BYTES: u64 = 256 * 1024;
-    const IO_TIMEOUT: StdDuration = StdDuration::from_secs(12);
+    /// Longer than the proxy keeps retrying a flaky upstream; stopping the track closes the socket.
+    const IO_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 
     pub(crate) fn open(url: &str) -> Result<Self, String> {
         let parsed = url::Url::parse(url).map_err(|e| format!("无效的本地音频流地址: {e}"))?;
