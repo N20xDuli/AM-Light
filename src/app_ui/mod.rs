@@ -211,6 +211,8 @@ mod alpha_index;
 mod comments_modal;
 mod compact;
 mod context_menu;
+mod detail_parts;
+use detail_parts::*;
 mod fetch;
 mod helpers;
 mod input;
@@ -249,6 +251,8 @@ mod sidebar;
 mod sidebar_nav;
 mod text_edit;
 use text_edit::{FieldTextStyle, TextFieldId};
+mod track_row;
+use track_row::*;
 mod types;
 
 pub use alpha_index::*;
@@ -422,6 +426,7 @@ pub struct AppUi {
     pub last_detail_hb_pill_layout: Option<(RectF, RectF, RectF)>,
     spotify_auth_epoch: u64,
     pub detail_data: Option<ContainerDetailData>,
+    pub(in crate::app_ui) detail_ui: DetailPageUi,
     pub detail_loading: bool,
     pub detail_error: Option<String>,
     pub artist_release_tab: usize, // 0 = 全部, 1..=N = specific ArtistReleaseSection
@@ -975,6 +980,8 @@ impl AppUi {
     }
 }
 
+#[cfg(test)]
+mod detail_tests;
 #[cfg(test)]
 mod input_tests;
 #[cfg(test)]

@@ -320,13 +320,17 @@ impl AppUi {
                 .detail_desc_rect
                 .contains(self.mouse_pos.0, self.mouse_pos.1)
         {
-            self.detail_desc_scroll_target_y = (self.detail_desc_scroll_target_y - px * 0.65)
+            let next = (self.detail_desc_scroll_target_y - px * 0.65)
                 .clamp(0.0, self.detail_desc_max_scroll_y);
-            if self.settings.reduce_motion {
-                self.detail_desc_scroll_y = self.detail_desc_scroll_target_y;
-                self.detail_desc_scroll_vel_y = 0.0;
+            // At either end the text hands the wheel on to the page.
+            if (next - self.detail_desc_scroll_target_y).abs() > 0.01 {
+                self.detail_desc_scroll_target_y = next;
+                if self.settings.reduce_motion {
+                    self.detail_desc_scroll_y = next;
+                    self.detail_desc_scroll_vel_y = 0.0;
+                }
+                return;
             }
-            return;
         }
         if self.last_win_w >= Theme::COMPACT_WIDTH
             && self.route == PageRoute::LibAlbums

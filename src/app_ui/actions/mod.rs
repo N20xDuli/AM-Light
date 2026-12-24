@@ -4437,6 +4437,18 @@ impl AppUi {
                     self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
                 }
             }
+            UiAction::CycleDetailSort(field) => {
+                self.detail_sort_mode = self.detail_sort_mode.cycled(field);
+                self.persist_current_detail_sort();
+                self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+            }
+            UiAction::ToggleDetailDescription => {
+                self.detail_ui.desc_open = !self.detail_ui.desc_open;
+                self.detail_desc_scroll_target_y = 0.0;
+            }
+            UiAction::ToggleAllTopSongs => {
+                self.detail_ui.all_top_songs = !self.detail_ui.all_top_songs;
+            }
             UiAction::SetDetailSortDescending(desc) => {
                 if self.detail_sort_mode.descending != desc {
                     self.detail_sort_mode.descending = desc;

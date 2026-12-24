@@ -339,6 +339,7 @@ impl AppUi {
             last_detail_hb_pill_layout: None,
             spotify_auth_epoch: 0,
             detail_data: None,
+            detail_ui: DetailPageUi::default(),
             detail_loading: false,
             detail_error: None,
             artist_release_tab: 0,
@@ -3253,6 +3254,7 @@ impl AppUi {
                 self.artist_release_tab.hash(&mut rh);
                 self.detail_sort_mode.hash(&mut rh);
                 self.detail_desc_scroll_y.to_bits().hash(&mut rh);
+                self.detail_ui.hash_view(&mut rh);
             }
             PageRoute::Search => {
                 self.search_query.hash(&mut rh);
@@ -3398,6 +3400,7 @@ impl AppUi {
                 self.artist_release_tab.hash(&mut ch);
                 self.detail_sort_mode.hash(&mut ch);
                 self.detail_desc_scroll_y.to_bits().hash(&mut ch);
+                self.detail_ui.hash_view(&mut ch);
                 if self.detail_loading {
                     self.pending_detail_id.hash(&mut ch);
                     self.pending_detail_title.hash(&mut ch);
@@ -4472,6 +4475,7 @@ impl AppUi {
             && self.detail_extra_tags.is_empty()
             && self.detail_initial_track_index.is_none()
             && self.detail_is_subscribed.is_none()
+            && self.detail_ui.about.is_empty()
         {
             None
         } else {
@@ -4480,6 +4484,7 @@ impl AppUi {
                 extra_tags: self.detail_extra_tags.clone(),
                 initial_track_index: self.detail_initial_track_index,
                 is_subscribed: self.detail_is_subscribed,
+                about: self.detail_ui.about.clone(),
             })
         }
     }
@@ -4490,11 +4495,13 @@ impl AppUi {
             self.detail_extra_tags = meta.extra_tags;
             self.detail_initial_track_index = meta.initial_track_index;
             self.detail_is_subscribed = meta.is_subscribed;
+            self.detail_ui.about = meta.about;
         } else {
             self.detail_creator = None;
             self.detail_extra_tags.clear();
             self.detail_initial_track_index = None;
             self.detail_is_subscribed = None;
+            self.detail_ui.about = DetailAbout::default();
         }
     }
 
@@ -5396,6 +5403,7 @@ impl AppUi {
             || self.local_master_scroll_vel_y.abs() > 1.5
             || (self.detail_desc_scroll_y - self.detail_desc_scroll_target_y).abs() > 0.25
             || self.detail_desc_scroll_vel_y.abs() > 1.5
+            || self.detail_ui.is_animating()
         {
             return true;
         }
@@ -5710,6 +5718,7 @@ impl AppUi {
             || self.local_master_scroll_vel_y.abs() > 1.5
             || (self.detail_desc_scroll_y - self.detail_desc_scroll_target_y).abs() > 0.25
             || self.detail_desc_scroll_vel_y.abs() > 1.5
+            || self.detail_ui.is_animating()
         {
             return true;
         }

@@ -51,7 +51,7 @@ fn open_stage(ui: &mut AppUi, cid: u64) {
     assert_eq!(ui.bili_video_stage.active_cid, cid);
 }
 
-fn with_renderer(f: impl FnOnce(&mut D2DRenderer)) {
+pub(super) fn with_renderer(f: impl FnOnce(&mut D2DRenderer)) {
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(
             None,

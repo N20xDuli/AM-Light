@@ -1188,6 +1188,7 @@ pub struct DetailExtraMeta {
     pub extra_tags: Vec<String>,
     pub initial_track_index: Option<usize>,
     pub is_subscribed: Option<bool>,
+    pub about: DetailAbout,
 }
 
 impl DetailExtraMeta {
@@ -1211,6 +1212,7 @@ impl DetailExtraMeta {
             extra_tags: det.extra_tags.clone(),
             initial_track_index: det.initial_track_index,
             is_subscribed: det.is_subscribed,
+            about: DetailAbout::default(),
         }
     }
 }
@@ -1982,6 +1984,10 @@ pub enum UiAction {
     ToggleMorePopoverArtistSubmenu,
     SetDetailSortField(DetailSortField),
     SetDetailSortDescending(bool),
+    /// Column title: ascending, descending, back to the list's own order.
+    CycleDetailSort(DetailSortField),
+    ToggleDetailDescription,
+    ToggleAllTopSongs,
     AddTrackToPlaylist {
         playlist_id: String,
         playlist_name: String,
@@ -2258,6 +2264,17 @@ pub enum DetailSortField {
 pub struct DetailSortMode {
     pub field: DetailSortField,
     pub descending: bool,
+}
+
+impl DetailSortMode {
+    /// What a click on a column title does: ascending, descending, back to the list's own order.
+    pub fn cycled(self, field: DetailSortField) -> Self {
+        match (self.field == field, self.descending) {
+            (false, _) => Self { field, descending: false },
+            (true, false) => Self { field, descending: true },
+            (true, true) => Self::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]

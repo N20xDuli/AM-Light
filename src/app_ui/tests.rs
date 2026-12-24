@@ -2785,6 +2785,7 @@ fn backend_switch_guards_and_detail_extra_meta_cache_regression() {
             extra_tags: vec!["Hi-Res".to_string(), "多P合集".to_string()],
             initial_track_index: Some(1),
             is_subscribed: Some(true),
+            ..Default::default()
         };
         ui.route = PageRoute::ContainerDetail {
             kind: det.kind.clone(),
