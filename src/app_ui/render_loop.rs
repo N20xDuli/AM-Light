@@ -2089,6 +2089,14 @@ impl AppUi {
                 let rows_y0 = (62.0 - self.scroll_y + trans_dy) + art_sz + 28.0;
                 let row_h = Theme::TRACK_ROW_HEIGHT;
                 let row_w = inner_w + 16.0;
+                let row_paint = TrackRowPaint {
+                    style: TrackRowStyle {
+                        has_albums: lists_albums(&diff.new_tracks),
+                        ..Default::default()
+                    },
+                    glass_off: true,
+                    ..Default::default()
+                };
                 diff.bake_slots.clear();
                 let mut next_slot = 0usize;
                 for (e_idx, ent) in diff.entries.iter().enumerate() {
@@ -2117,26 +2125,14 @@ impl AppUi {
                             self.request_artwork_sized(r, u, false, 160);
                         }
                         if let Some(pad) = r.begin_row_fx_bake(next_slot, row_w, row_h) {
-                            Self::render_track_row_visuals(
+                            Self::paint_track_row(
                                 r,
                                 pad + 8.0,
                                 pad,
                                 inner_w,
                                 disp_num,
                                 tr,
-                                false,
-                                false,
-                                false,
-                                0.0,
-                                [0.0; 5],
-                                false,
-                                false,
-                                false,
-                                0.0,
-                                0.0,
-                                false,
-                                (0.0, 0.0),
-                                true,
+                                &row_paint,
                             );
                             r.end_row_fx_bake();
                             diff.bake_slots.insert(e_idx, next_slot);

@@ -1823,7 +1823,7 @@ impl AppUi {
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|t| parse_track_from_am_json(t, None, None))
+                    .filter_map(|t| Some(with_am_marks(parse_track_from_am_json(t, None, None)?, t, false)))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
@@ -2315,7 +2315,10 @@ impl AppUi {
                     let fb_art = if is_album { artwork_url.as_deref() } else { None };
                     let tracks: Vec<AgentTrackInput> = raw_track_items
                         .iter()
-                        .filter_map(|t| parse_track_from_am_json(t, fb_album, fb_art))
+                        .filter_map(|t| {
+                            let tr = parse_track_from_am_json(t, fb_album, fb_art)?;
+                            Some(with_am_marks(tr, t, is_album))
+                        })
                         .collect();
 
                     Ok(ContainerDetailData {
@@ -2384,7 +2387,10 @@ impl AppUi {
                     let fb_art = if is_album { artwork_url.as_deref() } else { None };
                     let tracks: Vec<AgentTrackInput> = all_track_items
                         .iter()
-                        .filter_map(|t| parse_track_from_am_json(t, fb_album, fb_art))
+                        .filter_map(|t| {
+                            let tr = parse_track_from_am_json(t, fb_album, fb_art)?;
+                            Some(with_am_marks(tr, t, is_album))
+                        })
                         .collect();
 
                     Ok(ContainerDetailData {

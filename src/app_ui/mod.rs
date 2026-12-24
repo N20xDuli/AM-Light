@@ -211,6 +211,8 @@ mod alpha_index;
 mod comments_modal;
 mod compact;
 mod context_menu;
+mod detail_parts;
+use detail_parts::*;
 mod fetch;
 mod helpers;
 mod input;
@@ -248,6 +250,8 @@ pub(crate) use settings_window::{SettingsSurface, SettingsWindowCmd, SETTINGS_TI
 mod sidebar;
 mod text_edit;
 use text_edit::{FieldTextStyle, TextFieldId};
+mod track_row;
+use track_row::*;
 mod types;
 
 pub use alpha_index::*;
@@ -967,6 +971,8 @@ impl AppUi {
     }
 }
 
+#[cfg(test)]
+mod detail_tests;
 #[cfg(test)]
 mod input_tests;
 #[cfg(test)]

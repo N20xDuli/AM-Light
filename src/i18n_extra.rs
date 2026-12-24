@@ -17,6 +17,7 @@ type Row = (&'static str, [&'static str; 4]);
 
 #[rustfmt::skip]
 static ROWS: &[Row] = &[
+    ("碟片 {n}", ["光碟 {}", "Disc {}", "ディスク{}", "디스크 {}"]),
     ("播放控制栏", ["播放控制列", "Playback Bar", "再生コントロールバー", "재생 컨트롤 바"]),
     ("进度条两侧显示时间", ["進度條兩側顯示時間", "Show Progress Bar Timestamps", "シークバー両端に再生時間を表示", "진행 막대 양쪽에 재생 시간 표시"]),
     ("音量调节默认展开", ["音量調節預設展開", "Expand Volume Slider by Default", "音量スライダーを常に展開", "볼륨 슬라이더 기본 펼침"]),

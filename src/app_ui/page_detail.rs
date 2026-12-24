@@ -2131,7 +2131,8 @@ impl AppUi {
         }
 
         let tracks_top_y = y;
-        let album_fallback_art = if detail.kind.contains("album") {
+        let is_album = detail.kind.contains("album");
+        let album_fallback_art = if is_album {
             detail
                 .artwork_url
                 .clone()
@@ -2142,14 +2143,21 @@ impl AppUi {
         let mut out_y = if self.is_bili_video_mode() {
             self.draw_bili_video_track_grid(r, x0, y + 6.0, w, &hybrid_tracks, "bdet")
         } else {
-            self.draw_tracklist_rows_with_fallback(
+            self.draw_styled_tracklist(
                 r,
                 x0,
                 y,
                 w,
-                &hybrid_tracks,
+                hybrid_tracks,
                 TrackListSource::DetailTracks,
-                album_fallback_art.as_deref(),
+                &TrackRowStyle {
+                    numbered: is_album,
+                    fallback_art: album_fallback_art.as_deref(),
+                    album_artist: if is_album { album_artist_of(&detail) } else { "" },
+                    has_albums: lists_albums(hybrid_tracks),
+                    album_sub: is_artist,
+                    hide_hires: is_album && all_hires(&detail.tracks),
+                },
             )
         };
         out_y = self.draw_bili_fav_detail_more(r, x0, out_y, w, &detail);
@@ -2351,444 +2359,6 @@ impl AppUi {
         out_y
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::app_ui) fn render_track_row_visuals(
-        r: &mut D2DRenderer,
-        x0: f32,
-        ry: f32,
-        w: f32,
-        track_num: usize,
-        tr: &AgentTrackInput,
-        is_cur: bool,
-        is_row_loading: bool,
-        is_playing_now: bool,
-        hov_t: f32,
-        bars5: [f32; 5],
-        show_source_badge: bool,
-        reserve_upload_col: bool,
-        show_quick_download: bool,
-        upload_hov_t: f32,
-        dots_hov_t: f32,
-        mouse_down: bool,
-        mouse_pos: (f32, f32),
-        glass_off: bool,
-    ) {
-        Self::render_track_row_visuals_with_fallback(
-            r,
-            x0,
-            ry,
-            w,
-            track_num,
-            tr,
-            None,
-            is_cur,
-            is_row_loading,
-            is_playing_now,
-            hov_t,
-            bars5,
-            show_source_badge,
-            reserve_upload_col,
-            show_quick_download,
-            upload_hov_t,
-            dots_hov_t,
-            mouse_down,
-            mouse_pos,
-            glass_off,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::app_ui) fn render_track_row_visuals_with_fallback(
-        r: &mut D2DRenderer,
-        x0: f32,
-        ry: f32,
-        w: f32,
-        track_num: usize,
-        tr: &AgentTrackInput,
-        fallback_art: Option<&str>,
-        is_cur: bool,
-        is_row_loading: bool,
-        is_playing_now: bool,
-        hov_t: f32,
-        bars5: [f32; 5],
-        show_source_badge: bool,
-        reserve_upload_col: bool,
-        show_quick_download: bool,
-        upload_hov_t: f32,
-        dots_hov_t: f32,
-        mouse_down: bool,
-        mouse_pos: (f32, f32),
-        glass_off: bool,
-    ) {
-        let row_h = Theme::TRACK_ROW_HEIGHT;
-        let ne_acc = netease_api::inspect_ne_track_access(tr);
-        let is_pending_sync = tr.audio_traits.iter().any(|t| t == "am-pending-sync")
-            || tr.id.starts_with(am_import::AM_PENDING_ID_PREFIX);
-        let pending_badge_lbl = tr
-            .audio_traits
-            .iter()
-            .find_map(|t| t.strip_prefix("am-pending-badge:"));
-        let is_ne_inline = show_source_badge && ne_acc.is_netease;
-        let show_quick_upload = is_ne_inline && !is_pending_sync;
-        let artist_col_x = x0 + w * 0.56;
-        let dur_col_x = if reserve_upload_col || show_quick_upload || show_quick_download {
-            x0 + w - 114.0
-        } else {
-            x0 + w - 82.0
-        };
-        let row = RectF::new(x0 - 8.0, ry, w + 16.0, row_h);
-
-        if is_cur || is_row_loading {
-            r.fill_rounded_rect(row, 9.0, Theme::row_active());
-        } else if hov_t > 0.005 {
-            let rh = Theme::row_hover();
-            r.fill_rounded_rect(
-                row,
-                9.0,
-                rh.with_alpha(rh.a * hov_t),
-            );
-        }
-
-        let thumb = RectF::new(x0, ry + 7.0, 42.0, 42.0);
-        let drew_art = if tr.artwork_url.is_some() || fallback_art.is_some() {
-            r.draw_rounded_artwork_with_underlay(
-                tr.artwork_url.as_deref(),
-                fallback_art,
-                false,
-                thumb,
-                6.0,
-                1.0,
-            )
-        } else {
-            false
-        };
-        if !drew_art {
-            r.fill_rounded_rect(thumb, 6.0, Theme::bg_elevated());
-            r.draw_mono_text(
-                &format!("{track_num}"),
-                thumb,
-                12.0,
-                500,
-                Theme::text_muted(),
-                TextAlign::Center,
-                true,
-            );
-        }
-        if is_row_loading {
-            // Keep track thumbnail clean while playback buffers (loading spinner lives on controls only).
-        } else if is_cur && is_playing_now {
-            r.fill_rounded_rect(thumb, 6.0, Color::rgba(0, 0, 0, 0.48));
-            r.draw_live_equalizer_bars(thumb.inset(9.5, 10.0), Theme::accent(), &bars5, true);
-        } else if is_cur {
-            r.fill_rounded_rect(thumb, 6.0, Color::rgba(0, 0, 0, 0.44));
-            r.draw_icon(SfIcon::Play, thumb.inset(11.0, 11.0), Theme::accent());
-        } else if hov_t > 0.005 {
-            r.fill_rounded_rect(thumb, 6.0, Color::rgba(0, 0, 0, 0.44 * hov_t));
-            r.draw_icon(
-                SfIcon::Play,
-                thumb.inset(11.0, 11.0),
-                Color::rgba(255, 255, 255, hov_t),
-            );
-        }
-
-        let mut title_x = thumb.right() + 14.0;
-        let mut title_right_limit = artist_col_x - 16.0;
-
-        if is_ne_inline {
-            let icon_color = if ne_acc.play == netease_api::NePlayAccess::Unavailable {
-                Color::rgba(148, 150, 162, 0.72)
-            } else if ne_acc.requires_vip {
-                Color::rgba(245, 195, 66, 1.0)
-            } else {
-                Color::rgba(236, 65, 65, 1.0)
-            };
-            let ne_icon_r = RectF::new(title_x, ry + (row_h - 16.0) * 0.5, 16.0, 16.0);
-            r.draw_icon(SfIcon::NetEaseCloud, ne_icon_r, icon_color);
-            title_x += 22.0;
-
-            if let Some(badge_lbl) = pending_badge_lbl.or_else(|| ne_acc.row_badge_text()) {
-                let badge_w = (badge_lbl.chars().count() as f32 * 10.8 + 16.0).clamp(48.0, 112.0);
-                if title_right_limit - title_x > badge_w + 54.0 {
-                    let badge_r = RectF::new(
-                        title_right_limit - badge_w,
-                        ry + (row_h - 19.0) * 0.5,
-                        badge_w,
-                        19.0,
-                    );
-                    let (bg_col, fg_col) = if Theme::is_light() {
-                        if is_pending_sync {
-                            (Theme::accent().with_alpha(0.12), Theme::accent().lerp(Color::rgb(0, 0, 0), 0.2))
-                        } else if ne_acc.play == netease_api::NePlayAccess::Unavailable {
-                            (Color::rgba(0, 0, 0, 0.06), Color::rgb(98, 98, 106))
-                        } else if ne_acc.requires_vip {
-                            (Color::rgba(198, 128, 0, 0.14), Color::rgb(154, 96, 0))
-                        } else {
-                            (Color::rgba(0, 0, 0, 0.06), Theme::text_secondary())
-                        }
-                    } else if is_pending_sync {
-                        (
-                            Theme::accent().with_alpha(0.18),
-                            Theme::accent().lerp(Color::rgb(255, 255, 255), 0.45).with_alpha(0.96),
-                        )
-                    } else if ne_acc.play == netease_api::NePlayAccess::Unavailable
-                        && ne_acc.no_copyright
-                    {
-                        (
-                            Color::rgba(150, 152, 165, 0.16),
-                            Color::rgba(186, 188, 198, 0.85),
-                        )
-                    } else if ne_acc.requires_vip {
-                        (
-                            Color::rgba(245, 195, 66, 0.18),
-                            Color::rgba(252, 214, 102, 0.96),
-                        )
-                    } else {
-                        (
-                            Color::rgba(255, 255, 255, 0.10),
-                            Color::rgba(220, 222, 230, 0.88),
-                        )
-                    };
-                    r.fill_rounded_rect(badge_r, 6.0, bg_col);
-                    r.stroke_rounded_rect(badge_r, 6.0, fg_col.with_alpha(0.32), 0.75);
-                    r.draw_text(
-                        badge_lbl,
-                        badge_r,
-                        10.2,
-                        600,
-                        fg_col,
-                        TextAlign::Center,
-                        true,
-                        false,
-                    );
-                    title_right_limit = badge_r.x - 8.0;
-                }
-            }
-        } else if show_source_badge && is_pending_sync {
-            let up_ic_r = RectF::new(title_x, ry + (row_h - 15.0) * 0.5, 15.0, 15.0);
-            r.draw_icon(SfIcon::UploadCloud, up_ic_r, Theme::accent());
-            title_x += 21.0;
-
-            let badge_lbl = pending_badge_lbl.unwrap_or("待同步");
-            let badge_w = (badge_lbl.chars().count() as f32 * 10.8 + 16.0).clamp(48.0, 112.0);
-            if title_right_limit - title_x > badge_w + 54.0 {
-                let badge_r = RectF::new(
-                    title_right_limit - badge_w,
-                    ry + (row_h - 19.0) * 0.5,
-                    badge_w,
-                    19.0,
-                );
-                let (bg_col, fg_col) = if Theme::is_light() {
-                    (Theme::accent().with_alpha(0.12), Theme::accent().lerp(Color::rgb(0, 0, 0), 0.2))
-                } else {
-                    (
-                        Theme::accent().with_alpha(0.18),
-                        Theme::accent().lerp(Color::rgb(255, 255, 255), 0.45).with_alpha(0.96),
-                    )
-                };
-                r.fill_rounded_rect(badge_r, 6.0, bg_col);
-                r.stroke_rounded_rect(badge_r, 6.0, fg_col.with_alpha(0.32), 0.75);
-                r.draw_text(
-                    badge_lbl,
-                    badge_r,
-                    10.2,
-                    600,
-                    fg_col,
-                    TextAlign::Center,
-                    true,
-                    false,
-                );
-                title_right_limit = badge_r.x - 8.0;
-            }
-        } else if tr.id.starts_with("bili:")
-            || tr.kind.as_deref().is_some_and(|k| k.starts_with("bili-"))
-        {
-            if let Some(badge_lbl) = bilibili_api::bili_audio_badge_from_traits(&tr.audio_traits) {
-                if badge_lbl == "Hi-Res" {
-                    let badge_w = 58.0f32;
-                    if title_right_limit - title_x > badge_w + 54.0 {
-                        let badge_r = RectF::new(
-                            title_right_limit - badge_w,
-                            ry + (row_h - 15.0) * 0.5,
-                            badge_w,
-                            15.0,
-                        );
-                        r.draw_hires_badge(badge_r, false, Theme::text_secondary());
-                        title_right_limit = badge_r.x - 8.0;
-                    }
-                } else {
-                    let badge_w = (badge_lbl.chars().count() as f32 * 8.4 + 14.0).clamp(42.0, 74.0);
-                    if title_right_limit - title_x > badge_w + 54.0 {
-                        let badge_r = RectF::new(
-                            title_right_limit - badge_w,
-                            ry + (row_h - 19.0) * 0.5,
-                            badge_w,
-                            19.0,
-                        );
-                        let (bg_col, fg_col) = if Theme::is_light() {
-                            match badge_lbl {
-                                "FLAC" => (Color::rgba(15, 118, 110, 0.13), Color::rgb(13, 110, 102)),
-                                _ => (Color::rgba(29, 78, 216, 0.12), Color::rgb(29, 78, 216)),
-                            }
-                        } else {
-                            match badge_lbl {
-                                "FLAC" => (
-                                    Color::rgba(48, 209, 192, 0.16),
-                                    Color::rgb(64, 224, 208),
-                                ),
-                                _ => (
-                                    Color::rgba(148, 178, 255, 0.18),
-                                    Color::rgb(176, 198, 255),
-                                ),
-                            }
-                        };
-                        r.fill_rounded_rect(badge_r, 6.0, bg_col);
-                        r.stroke_rounded_rect(badge_r, 6.0, fg_col.with_alpha(0.36), 0.75);
-                        r.draw_text(
-                            badge_lbl,
-                            badge_r,
-                            10.2,
-                            600,
-                            fg_col,
-                            TextAlign::Center,
-                            true,
-                            false,
-                        );
-                        title_right_limit = badge_r.x - 8.0;
-                    }
-                }
-            }
-        } else if tr.audio_traits.iter().any(|t| t == "hi-res-lossless") {
-            let badge_w = 58.0f32;
-            if title_right_limit - title_x > badge_w + 54.0 {
-                let badge_r = RectF::new(
-                    title_right_limit - badge_w,
-                    ry + (row_h - 15.0) * 0.5,
-                    badge_w,
-                    15.0,
-                );
-                r.draw_hires_badge(badge_r, false, Theme::text_secondary());
-                title_right_limit = badge_r.x - 8.0;
-            }
-        }
-
-        let title_w = (title_right_limit - title_x).max(60.0);
-        let title_color = if is_cur || is_row_loading {
-            Theme::accent()
-        } else if is_ne_inline && ne_acc.play == netease_api::NePlayAccess::Unavailable {
-            Theme::text_muted()
-        } else {
-            Theme::text_primary()
-        };
-        r.draw_text(
-            &tr.name,
-            RectF::new(title_x, ry, title_w, row_h),
-            14.5,
-            if is_cur || is_row_loading { 600 } else { 400 },
-            title_color,
-            TextAlign::Left,
-            true,
-            false,
-        );
-
-        let artist_w = (dur_col_x - artist_col_x - 12.0).max(60.0);
-        r.draw_text(
-            &tr.artist_name,
-            RectF::new(artist_col_x, ry, artist_w, row_h),
-            13.8,
-            400,
-            Theme::text_secondary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-
-        r.draw_mono_text(
-            &format_dur(tr.duration_sec),
-            RectF::new(dur_col_x, ry, 46.0, row_h),
-            13.2,
-            400,
-            Theme::text_secondary(),
-            TextAlign::Right,
-            true,
-        );
-
-        if show_quick_upload {
-            let up_btn = RectF::new(x0 + w - 60.0, ry + 14.0, 28.0, 28.0);
-            let up_a = upload_hov_t.clamp(0.0, 1.0);
-            if up_a > 0.005 {
-                let up_hov = up_a > 0.35 && up_btn.contains(mouse_pos.0, mouse_pos.1);
-                r.draw_liquid_glass_button_alpha(
-                    up_btn,
-                    14.0,
-                    GlassBtnVariant::Regular,
-                    up_hov,
-                    mouse_down && up_hov,
-                    mouse_pos,
-                    glass_off,
-                    up_a,
-                );
-            }
-            let up_color = if ne_acc.play == netease_api::NePlayAccess::Unavailable
-                || ne_acc.download == netease_api::NeDownloadAccess::Restricted
-            {
-                Theme::text_muted()
-                    .with_alpha(0.65)
-                    .lerp(Theme::signal_amber(), up_a)
-            } else {
-                Theme::text_secondary().lerp(Theme::accent(), up_a)
-            };
-            r.draw_icon(SfIcon::UploadCloud, up_btn.inset(5.5, 5.5), up_color);
-        } else if show_quick_download {
-            let dl_btn = RectF::new(x0 + w - 60.0, ry + 14.0, 28.0, 28.0);
-            let dl_a = upload_hov_t.clamp(0.0, 1.0);
-            if dl_a > 0.005 {
-                let dl_hov = dl_a > 0.35 && dl_btn.contains(mouse_pos.0, mouse_pos.1);
-                r.draw_liquid_glass_button_alpha(
-                    dl_btn,
-                    14.0,
-                    GlassBtnVariant::Regular,
-                    dl_hov,
-                    mouse_down && dl_hov,
-                    mouse_pos,
-                    glass_off,
-                    dl_a,
-                );
-            }
-            let dl_color = Theme::text_secondary().lerp(Theme::accent(), dl_a);
-            r.draw_icon(SfIcon::DownloadCircle, dl_btn.inset(5.5, 5.5), dl_color);
-        }
-
-        let dots = RectF::new(x0 + w - 28.0, ry + 14.0, 28.0, 28.0);
-        let dots_a = dots_hov_t.clamp(0.0, 1.0);
-        if dots_a > 0.005 {
-            let d_hov = dots_a > 0.35 && dots.contains(mouse_pos.0, mouse_pos.1);
-            r.draw_liquid_glass_button_alpha(
-                dots,
-                14.0,
-                GlassBtnVariant::Regular,
-                d_hov,
-                mouse_down && d_hov,
-                mouse_pos,
-                glass_off,
-                dots_a,
-            );
-        }
-        r.draw_icon(
-            SfIcon::MoreDots,
-            dots.inset(6.5, 6.5),
-            Theme::text_secondary().lerp(Theme::text_primary(), dots_a),
-        );
-
-        r.draw_line(
-            thumb.right() + 14.0,
-            ry + row_h,
-            x0 + w,
-            ry + row_h,
-            Theme::separator(),
-            1.0,
-        );
-    }
-
     pub(in crate::app_ui) fn draw_tracklist_rows(
         &mut self,
         r: &mut D2DRenderer,
@@ -2798,11 +2368,12 @@ impl AppUi {
         tracks: &[AgentTrackInput],
         source: TrackListSource,
     ) -> f32 {
-        self.draw_tracklist_rows_with_fallback(r, x0, y, w, tracks, source, None)
+        let style = TrackRowStyle { has_albums: lists_albums(tracks), ..Default::default() };
+        self.draw_styled_tracklist(r, x0, y, w, tracks, source, &style)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::app_ui) fn draw_tracklist_rows_with_fallback(
+    pub(in crate::app_ui) fn draw_styled_tracklist(
         &mut self,
         r: &mut D2DRenderer,
         x0: f32,
@@ -2810,168 +2381,41 @@ impl AppUi {
         w: f32,
         tracks: &[AgentTrackInput],
         source: TrackListSource,
-        fallback_art: Option<&str>,
+        style: &TrackRowStyle<'_>,
     ) -> f32 {
         let win_h = r.logical_height();
-        let row_h = Theme::TRACK_ROW_HEIGHT;
+        let row_h = style.row_height();
         let pre_top = if self.scroll_vel_y < -40.0 { -960.0 } else { -360.0 };
         let pre_bot = if self.scroll_vel_y > 40.0 {
             win_h + 1080.0
         } else {
             win_h + 560.0
         };
-        let bars5 = self.eq_bars_smooth;
-        let is_playing_now = self.smtc.status == "Playing";
-        let allow_page_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
-        let glass_off = self.glass_off();
 
         if matches!(source, TrackListSource::DetailTracks) {
             if let Some(diff) = self.playlist_diff_anim.take() {
-                let raw_t =
-                    (diff.started_at.elapsed().as_secs_f32() / diff.duration_sec).clamp(0.0, 1.0);
-                let ease_move = raw_t * raw_t * raw_t * (raw_t * (raw_t * 6.0 - 15.0) + 10.0);
-                let ease_in = raw_t * raw_t * raw_t;
-                let ease_out = 1.0 - (1.0 - raw_t).powi(3);
-
-                // Pass 1: Removed rows (Gaussian blur-out fade)
-                for (e_idx, ent) in diff.entries.iter().enumerate() {
-                    if let PlaylistDiffKind::Removed { old_idx } = ent.kind {
-                        let ry = y + (old_idx as f32) * row_h;
-                        if ry + row_h < -32.0 || ry > win_h + 32.0 {
-                            continue;
-                        }
-                        let alpha = (1.0 - ease_out).clamp(0.0, 1.0);
-                        let sigma = ease_in * 12.0;
-                        if let Some(&slot) = diff.bake_slots.get(&e_idx) {
-                            r.draw_row_fx_blurred(slot, x0 - 8.0, ry, sigma, alpha);
-                        }
-                    }
-                }
-
-                // Pass 2: Added rows (Gaussian blur-in fade)
-                for (e_idx, ent) in diff.entries.iter().enumerate() {
-                    if let PlaylistDiffKind::Added { new_idx } = ent.kind {
-                        let ry = y + (new_idx as f32) * row_h;
-                        if ry + row_h < -32.0 || ry > win_h + 32.0 {
-                            continue;
-                        }
-                        let alpha = ease_out;
-                        let sigma = (1.0 - ease_out) * 12.0;
-                        if let Some(&slot) = diff.bake_slots.get(&e_idx) {
-                            r.draw_row_fx_blurred(slot, x0 - 8.0, ry, sigma, alpha);
-                        }
-                    }
-                }
-
-                // Pass 3: Retained / reordered rows (zero blur, nonlinear slide to new index!)
-                for ent in &diff.entries {
-                    if let PlaylistDiffKind::KeptOrMoved { old_idx, new_idx } = ent.kind {
-                        let Some(tr) = diff.new_tracks.get(new_idx) else {
-                            continue;
-                        };
-                        let cur_idx_f =
-                            (old_idx as f32) + ((new_idx as f32) - (old_idx as f32)) * ease_move;
-                        let ry = y + cur_idx_f * row_h;
-                        if ry + row_h >= pre_top && ry <= pre_bot {
-                            if let Some(ref u) = tr.artwork_url {
-                                self.request_artwork_sized(r, u, false, 160);
-                            }
-                        }
-                        if ry + row_h < 0.0 || ry > win_h {
-                            continue;
-                        }
-                        let eff_id = tr.effective_adam_id_str();
-                        let is_cur = self
-                            .smtc
-                            .adam_id
-                            .as_deref()
-                            .is_some_and(|a| !a.is_empty() && a == eff_id);
-                        let is_row_loading = self.playback_loading
-                            && self
-                                .playback_loading_track_id
-                                .as_deref()
-                                .is_some_and(|tid| !tid.is_empty() && tid == eff_id);
-                        let row = RectF::new(x0 - 8.0, ry, w + 16.0, row_h);
-                        if is_cur {
-                            self.last_visible_playing_row_rect = Some(row);
-                        }
-                        let dots = RectF::new(x0 + w - 28.0, ry + 14.0, 28.0, 28.0);
-                        self.maybe_record_live_track_ctx_anchor(tr, dots);
-                        let is_hov =
-                            allow_page_hov && row.contains(self.mouse_pos.0, self.mouse_pos.1);
-                        let dots_hov =
-                            allow_page_hov && dots.contains(self.mouse_pos.0, self.mouse_pos.1);
-                        let hov_key = fnv1a_hover_key("tr_det", &ent.track_key);
-                        let hov_t = self.eval_hover_alpha(hov_key, is_hov);
-                        let dots_hov_t =
-                            self.eval_hover_alpha(hov_key ^ 0x444F_5453_u64, dots_hov);
-                        Self::render_track_row_visuals_with_fallback(
-                            r,
-                            x0,
-                            ry,
-                            w,
-                            new_idx + 1,
-                            tr,
-                            fallback_art,
-                            is_cur,
-                            is_row_loading,
-                            is_playing_now,
-                            hov_t,
-                            bars5,
-                            false,
-                            false,
-                            false,
-                            0.0,
-                            dots_hov_t,
-                            self.mouse_down,
-                            self.mouse_pos,
-                            glass_off,
-                        );
-                        self.hit_regions.push(HitRegion {
-                            rect: RectF::new(row.x, row.y, row.w - 36.0, row.h),
-                            action: UiAction::PlayTrackList {
-                                source,
-                                index: new_idx,
-                            },
-                        });
-                        self.hit_regions.push(HitRegion {
-                            rect: dots,
-                            action: UiAction::OpenTrackContextMenu {
-                                track: tr.clone(),
-                                anchor: dots,
-                            },
-                        });
-                    }
-                }
-
-                let old_h = (diff.old_tracks.len() as f32) * row_h;
-                let new_h = (diff.new_tracks.len() as f32) * row_h;
+                let out_y = self.draw_playlist_diff(r, x0, y, w, &diff, source, style, pre_top, pre_bot);
                 self.playlist_diff_anim = Some(diff);
-                return y + old_h + (new_h - old_h) * ease_move;
+                return out_y;
             }
         }
 
-        // O(1) arithmetic virtualization jump to the exact prefetch/visible window (eliminates O(N) scan on 5,000-track playlists!)
+        // Extra space above the first song of each disc. Empty unless the album has several.
+        let discs = if style.numbered && self.detail_sort_mode == DetailSortMode::default() {
+            disc_starts(tracks)
+        } else {
+            Vec::new()
+        };
+        let discs_h = discs.len() as f32 * DISC_HEADER_H;
+
+        // The visible window follows from the scroll position, so 5,000 songs cost as much as 20.
         let total_tracks = tracks.len();
-        let start_idx = if total_tracks == 0 {
-            0
-        } else {
-            (((pre_top - y) / row_h).floor() as isize).clamp(0, total_tracks as isize) as usize
-        };
-        let end_idx = if total_tracks == 0 {
-            0
-        } else {
-            ((((pre_bot - y) / row_h).ceil() as isize) + 1).clamp(start_idx as isize, total_tracks as isize)
-                as usize
-        };
+        let start_idx = (((pre_top - y - discs_h) / row_h).floor().max(0.0) as usize).min(total_tracks);
+        let end_idx = (((pre_bot - y) / row_h).ceil().max(0.0) as usize + 1)
+            .clamp(start_idx, total_tracks);
 
         let show_source_badge = self.settings.playback_backend.is_apple_music();
-        let reserve_upload_col = show_source_badge
-            && tracks.iter().take(40).any(|t| {
-                (t.id.starts_with("ne:") || t.kind.as_deref() == Some("ne-song"))
-                    && !t.audio_traits.iter().any(|a| a == "am-pending-sync")
-            });
-
+        let reserve_button = self.lists_quick_button(tracks);
         let detail_stagger_active = matches!(source, TrackListSource::DetailTracks)
             && self.detail_load_fx.tracks_reveal_t < 0.999
             && !self.settings.reduce_motion;
@@ -2980,17 +2424,19 @@ impl AppUi {
 
         for idx in start_idx..end_idx {
             let tr = &tracks[idx];
-            let ry = y + (idx as f32) * row_h;
+            let disc_at = discs.iter().filter(|&&(at, _)| at <= idx).count();
+            let ry = y + (idx as f32) * row_h + disc_at as f32 * DISC_HEADER_H;
 
-            // Directional velocity-aware cover prefetch BEFORE frustum culling!
-            if ry + row_h >= pre_top && ry <= pre_bot {
+            // Fetch covers a little ahead of the scroll direction. Numbered rows show none.
+            if !style.numbered && ry + row_h >= pre_top && ry <= pre_bot {
                 if let Some(ref u) = tr.artwork_url {
                     self.request_artwork_sized(r, u, false, 160);
                 }
             }
 
-            // Frustum cull offscreen track rows!
-            if ry + row_h < 0.0 || ry > win_h {
+            let disc = discs.iter().find(|&&(at, _)| at == idx).map(|&(_, n)| n);
+            let top = if disc.is_some() { ry - DISC_HEADER_H } else { ry };
+            if ry + row_h < 0.0 || top > win_h {
                 continue;
             }
             let (row_alpha, row_dy) = if detail_stagger_active {
@@ -3003,136 +2449,270 @@ impl AppUi {
             if row_alpha <= 0.004 {
                 continue;
             }
-            if tr.artwork_url.is_none() {
+            if !style.numbered && tr.artwork_url.is_none() {
                 self.enqueue_viewport_coverless_local_track(tr);
             }
 
             let draw_ry = ry + row_dy;
-            let row = RectF::new(x0 - 8.0, draw_ry, w + 16.0, row_h);
-            let eff_id = tr.effective_adam_id_str();
-            let is_cur = self
-                .smtc
-                .adam_id
-                .as_deref()
-                .is_some_and(|a| !a.is_empty() && (a == eff_id || a == tr.id));
-            if is_cur {
-                self.last_visible_playing_row_rect = Some(row);
+            let layer = RectF::new(x0 - 10.0, top + row_dy - 2.0, w + 20.0, ry + row_h - top + 4.0);
+            let pushed_row_layer = row_alpha < 0.995 && r.push_opacity_layer(layer, row_alpha);
+            if let Some(n) = disc {
+                r.draw_text(
+                    &format!("碟片 {n}"),
+                    RectF::new(x0, draw_ry - DISC_HEADER_H + 10.0, w, DISC_HEADER_H - 12.0),
+                    13.0,
+                    600,
+                    Theme::text_secondary(),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
             }
-            let is_row_loading = self.playback_loading
-                && self
-                    .playback_loading_track_id
-                    .as_deref()
-                    .is_some_and(|tid| !tid.is_empty() && (tid == eff_id || tid == tr.id));
-            let is_hov = allow_page_hov && row.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let dots = RectF::new(x0 + w - 28.0, draw_ry + 14.0, 28.0, 28.0);
-            self.maybe_record_live_track_ctx_anchor(tr, dots);
-            let dots_hov = allow_page_hov && dots.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let hov_key = fnv1a_hover_key(
-                match source {
-                    TrackListSource::HomeSongs => "tr_home",
-                    TrackListSource::SearchSongs => "tr_srch",
-                    TrackListSource::SearchLocalSongs => "tr_srch_loc",
-                    TrackListSource::LibrarySongs => "tr_lib",
-                    TrackListSource::LocalMusicSongs => "tr_loc_music",
-                    TrackListSource::DetailTracks => "tr_det",
-                },
-                if eff_id.is_empty() { &tr.name } else { eff_id },
-            ) ^ (idx as u64);
-            let hov_t = self.eval_hover_alpha(hov_key, is_hov);
-
-            let is_pending_sync = tr.audio_traits.iter().any(|a| a == "am-pending-sync")
-                || tr.id.starts_with(am_import::AM_PENDING_ID_PREFIX);
-            let is_ne_inline = show_source_badge
-                && !is_pending_sync
-                && (tr.id.starts_with("ne:") || tr.kind.as_deref() == Some("ne-song"));
-            let show_quick_download = !is_ne_inline
-                && matches!(
-                    self.settings.playback_backend,
-                    PlaybackBackend::CustomSource
-                        | PlaybackBackend::NetEase
-                        | PlaybackBackend::QQMusic
-                        | PlaybackBackend::KuGou
-                        | PlaybackBackend::Bilibili
-                )
-                && self.is_track_downloadable(tr);
-            let up_btn = RectF::new(x0 + w - 60.0, draw_ry + 14.0, 28.0, 28.0);
-            let upload_hov = (is_ne_inline || show_quick_download)
-                && allow_page_hov
-                && up_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let upload_hov_t = if is_ne_inline || show_quick_download {
-                self.eval_hover_alpha(hov_key ^ 0x5550_4C44_u64, upload_hov)
-            } else {
-                0.0
-            };
-            let dots_hov_t = self.eval_hover_alpha(hov_key ^ 0x444F_5453_u64, dots_hov);
-
-            let pushed_row_layer = if row_alpha < 0.995 {
-                r.push_opacity_layer(row.inset(-2.0, -2.0), row_alpha)
-            } else {
-                false
-            };
-            Self::render_track_row_visuals_with_fallback(
-                r,
-                x0,
-                draw_ry,
-                w,
-                idx + 1,
-                tr,
-                fallback_art,
-                is_cur,
-                is_row_loading,
-                is_playing_now,
-                hov_t,
-                bars5,
-                show_source_badge,
-                reserve_upload_col || show_quick_download,
-                show_quick_download,
-                upload_hov_t,
-                dots_hov_t,
-                self.mouse_down,
-                self.mouse_pos,
-                glass_off,
-            );
+            self.draw_track_row(r, x0, draw_ry, w, tr, idx, source, style, show_source_badge, reserve_button);
             if pushed_row_layer {
                 r.pop_layer();
             }
+        }
+        y + (total_tracks as f32) * row_h + discs_h
+    }
 
-            let right_controls_w = if is_ne_inline || show_quick_download {
-                68.0
-            } else {
-                36.0
-            };
-            let play_row_rect = RectF::new(row.x, row.y, (row.w - right_controls_w).max(80.0), row.h);
-            self.hit_regions.push(HitRegion {
-                rect: play_row_rect,
-                action: UiAction::PlayTrackList {
-                    source,
-                    index: idx,
-                },
-            });
-            if is_ne_inline {
-                self.hit_regions.push(HitRegion {
-                    rect: up_btn,
-                    action: UiAction::ImportTrackToAmLibrary {
-                        track: tr.clone(),
-                        target_playlist: None,
-                    },
-                });
-            } else if show_quick_download {
-                self.hit_regions.push(HitRegion {
-                    rect: up_btn,
-                    action: UiAction::DownloadTrack(tr.clone()),
-                });
+    /// Whether rows of this list may show a download or import button left of `•••`.
+    fn lists_quick_button(&self, tracks: &[AgentTrackInput]) -> bool {
+        match self.settings.playback_backend {
+            PlaybackBackend::CustomSource
+            | PlaybackBackend::NetEase
+            | PlaybackBackend::QQMusic
+            | PlaybackBackend::KuGou
+            | PlaybackBackend::Bilibili => tracks.iter().take(40).any(|t| self.is_track_downloadable(t)),
+            b => {
+                b.is_apple_music()
+                    && tracks.iter().take(40).any(|t| {
+                        (t.id.starts_with("ne:") || t.kind.as_deref() == Some("ne-song"))
+                            && !t.audio_traits.iter().any(|a| a == "am-pending-sync")
+                    })
             }
+        }
+    }
+
+    /// Paints one row and registers everything on it that can be clicked.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_track_row(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        ry: f32,
+        w: f32,
+        tr: &AgentTrackInput,
+        idx: usize,
+        source: TrackListSource,
+        style: &TrackRowStyle<'_>,
+        show_source_badge: bool,
+        reserve_button: bool,
+    ) {
+        let row_h = style.row_height();
+        let (mx, my) = self.mouse_pos;
+        let allow_hov = my >= TOP_BAR_GUARD_H;
+        let row = RectF::new(x0 - 8.0, ry, w + 16.0, row_h);
+        let eff_id = tr.effective_adam_id_str();
+        let is_cur = self
+            .smtc
+            .adam_id
+            .as_deref()
+            .is_some_and(|a| !a.is_empty() && (a == eff_id || a == tr.id));
+        if is_cur {
+            self.last_visible_playing_row_rect = Some(row);
+        }
+        let is_loading = self.playback_loading
+            && self
+                .playback_loading_track_id
+                .as_deref()
+                .is_some_and(|tid| !tid.is_empty() && (tid == eff_id || tid == tr.id));
+        let is_playing = self.smtc.status == "Playing";
+        let is_hov = allow_hov && row.contains(mx, my);
+        let btn_y = ry + (row_h - 28.0) * 0.5;
+        let dots = RectF::new(x0 + w - 28.0, btn_y, 28.0, 28.0);
+        self.maybe_record_live_track_ctx_anchor(tr, dots);
+        let hov_key = fnv1a_hover_key(
+            match source {
+                TrackListSource::HomeSongs => "tr_home",
+                TrackListSource::SearchSongs => "tr_srch",
+                TrackListSource::SearchLocalSongs => "tr_srch_loc",
+                TrackListSource::LibrarySongs => "tr_lib",
+                TrackListSource::LocalMusicSongs => "tr_loc_music",
+                TrackListSource::DetailTracks => "tr_det",
+            },
+            if eff_id.is_empty() { &tr.name } else { eff_id },
+        ) ^ (idx as u64);
+        let hov_t = self.eval_hover_alpha(hov_key, is_hov);
+
+        let is_pending_sync = tr.audio_traits.iter().any(|a| a == "am-pending-sync")
+            || tr.id.starts_with(am_import::AM_PENDING_ID_PREFIX);
+        let is_ne_inline = show_source_badge
+            && !is_pending_sync
+            && (tr.id.starts_with("ne:") || tr.kind.as_deref() == Some("ne-song"));
+        let show_download = !is_ne_inline
+            && matches!(
+                self.settings.playback_backend,
+                PlaybackBackend::CustomSource
+                    | PlaybackBackend::NetEase
+                    | PlaybackBackend::QQMusic
+                    | PlaybackBackend::KuGou
+                    | PlaybackBackend::Bilibili
+            )
+            && self.is_track_downloadable(tr);
+        let has_button = is_ne_inline || show_download;
+        let side_btn = RectF::new(x0 + w - 60.0, btn_y, 28.0, 28.0);
+        let button_hov_t = if has_button {
+            let hov = allow_hov && side_btn.contains(mx, my);
+            self.eval_hover_alpha(hov_key ^ 0x5550_4C44_u64, hov)
+        } else {
+            0.0
+        };
+        let dots_hov = allow_hov && dots.contains(mx, my);
+        let dots_hov_t = self.eval_hover_alpha(hov_key ^ 0x444F_5453_u64, dots_hov);
+        let reserve_button = reserve_button || has_button;
+        let cols = style.columns(w, reserve_button);
+        let link = if is_hov {
+            self.track_link_at(r, tr, x0, ry, &cols, style)
+        } else {
+            None
+        };
+
+        let paint = TrackRowPaint {
+            style: *style,
+            is_cur,
+            is_loading,
+            is_playing,
+            hov_t,
+            bars: self.eq_bars_smooth,
+            show_source_badge,
+            reserve_button,
+            show_download,
+            button_hov_t,
+            dots_hov_t,
+            link: link.map(|(l, _)| l),
+            mouse_down: self.mouse_down,
+            mouse_pos: self.mouse_pos,
+            glass_off: self.glass_off(),
+        };
+        let number = if style.numbered { track_number(tr, idx) } else { idx + 1 };
+        Self::paint_track_row(r, x0, ry, w, number, tr, &paint);
+
+        let right_controls_w = if has_button { 68.0 } else { 36.0 };
+        self.hit_regions.push(HitRegion {
+            rect: RectF::new(row.x, row.y, (row.w - right_controls_w).max(80.0), row.h),
+            action: UiAction::PlayTrackList { source, index: idx },
+        });
+        if is_cur && !is_loading {
+            // The glyph on the current song shows pause or play, so it must do just that.
             self.hit_regions.push(HitRegion {
-                rect: dots,
-                action: UiAction::OpenTrackContextMenu {
-                    track: tr.clone(),
-                    anchor: dots,
+                rect: RectF::new(row.x, row.y, cols.title_x - 4.0, row.h),
+                action: UiAction::TogglePlayPause,
+            });
+        }
+        if let Some((which, rect)) = link {
+            self.hit_regions.push(HitRegion {
+                rect,
+                action: match which {
+                    TrackLink::Artist => UiAction::GoToArtistByName(tr.artist_name.clone()),
+                    TrackLink::Album => UiAction::GoToAlbumByName {
+                        album_name: tr.album_name.clone(),
+                        artist_name: tr.artist_name.clone(),
+                    },
                 },
             });
         }
-        y + (total_tracks as f32) * row_h
+        if is_ne_inline {
+            self.hit_regions.push(HitRegion {
+                rect: side_btn,
+                action: UiAction::ImportTrackToAmLibrary {
+                    track: tr.clone(),
+                    target_playlist: None,
+                },
+            });
+        } else if show_download {
+            self.hit_regions.push(HitRegion {
+                rect: side_btn,
+                action: UiAction::DownloadTrack(tr.clone()),
+            });
+        }
+        self.hit_regions.push(HitRegion {
+            rect: dots,
+            action: UiAction::OpenTrackContextMenu {
+                track: tr.clone(),
+                anchor: dots,
+            },
+        });
+    }
+
+    /// The list while a refreshed playlist slides its rows to their new places.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_playlist_diff(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        y: f32,
+        w: f32,
+        diff: &PlaylistDiffAnimState,
+        source: TrackListSource,
+        style: &TrackRowStyle<'_>,
+        pre_top: f32,
+        pre_bot: f32,
+    ) -> f32 {
+        let win_h = r.logical_height();
+        let row_h = style.row_height();
+        let raw_t = (diff.started_at.elapsed().as_secs_f32() / diff.duration_sec).clamp(0.0, 1.0);
+        let ease_move = raw_t * raw_t * raw_t * (raw_t * (raw_t * 6.0 - 15.0) + 10.0);
+        let ease_in = raw_t * raw_t * raw_t;
+        let ease_out = 1.0 - (1.0 - raw_t).powi(3);
+
+        // Removed rows blur out first, added rows blur in, both below the rows that move.
+        for pass_added in [false, true] {
+            for (e_idx, ent) in diff.entries.iter().enumerate() {
+                let (idx, alpha, sigma) = match ent.kind {
+                    PlaylistDiffKind::Removed { old_idx } if !pass_added => {
+                        (old_idx, (1.0 - ease_out).clamp(0.0, 1.0), ease_in * 12.0)
+                    }
+                    PlaylistDiffKind::Added { new_idx } if pass_added => {
+                        (new_idx, ease_out, (1.0 - ease_out) * 12.0)
+                    }
+                    _ => continue,
+                };
+                let ry = y + (idx as f32) * row_h;
+                if ry + row_h < -32.0 || ry > win_h + 32.0 {
+                    continue;
+                }
+                if let Some(&slot) = diff.bake_slots.get(&e_idx) {
+                    r.draw_row_fx_blurred(slot, x0 - 8.0, ry, sigma, alpha);
+                }
+            }
+        }
+
+        let show_source_badge = self.settings.playback_backend.is_apple_music();
+        let reserve_button = self.lists_quick_button(&diff.new_tracks);
+        for ent in &diff.entries {
+            let PlaylistDiffKind::KeptOrMoved { old_idx, new_idx } = ent.kind else {
+                continue;
+            };
+            let Some(tr) = diff.new_tracks.get(new_idx) else {
+                continue;
+            };
+            let cur_idx_f = (old_idx as f32) + ((new_idx as f32) - (old_idx as f32)) * ease_move;
+            let ry = y + cur_idx_f * row_h;
+            if ry + row_h >= pre_top && ry <= pre_bot {
+                if let Some(ref u) = tr.artwork_url {
+                    self.request_artwork_sized(r, u, false, 160);
+                }
+            }
+            if ry + row_h < 0.0 || ry > win_h {
+                continue;
+            }
+            self.draw_track_row(r, x0, ry, w, tr, new_idx, source, style, show_source_badge, reserve_button);
+        }
+
+        let old_h = (diff.old_tracks.len() as f32) * row_h;
+        let new_h = (diff.new_tracks.len() as f32) * row_h;
+        y + old_h + (new_h - old_h) * ease_move
     }
 
     // ========================================================================
