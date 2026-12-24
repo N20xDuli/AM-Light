@@ -1621,7 +1621,7 @@ impl AppUi {
             if self.is_showing_loading_skeleton() {
                 return self.draw_skeleton_card_grid(r, x0, y, w, 2);
             }
-            return self.draw_page_notice(r, x0, y, w, SfIcon::Clock, "暂无记录", "", None);
+            return self.draw_shelf_notice(r, x0, y, w, SfIcon::Clock, "暂无记录", "", None);
         }
 
         let cache_key = Some((self.recent_history_rev, be));
@@ -1648,7 +1648,7 @@ impl AppUi {
                 }
                 _ => "暂无听歌记录",
             };
-            return self.draw_page_notice(
+            return self.draw_shelf_notice(
                 r,
                 x0,
                 y,
@@ -2413,7 +2413,7 @@ impl AppUi {
 
     /// Centred message for a page without content, with an optional button.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::app_ui) fn draw_page_notice(
+    pub(in crate::app_ui) fn draw_shelf_notice(
         &mut self,
         r: &mut D2DRenderer,
         x0: f32,
@@ -2467,7 +2467,7 @@ impl AppUi {
 
     /// An online page that stays empty after loading: most often there is no connection.
     fn draw_load_failed_notice(&mut self, r: &mut D2DRenderer, x0: f32, y: f32, w: f32) -> f32 {
-        self.draw_page_notice(
+        self.draw_shelf_notice(
             r,
             x0,
             y,
@@ -2833,7 +2833,7 @@ impl AppUi {
             if self.route == PageRoute::Radio {
                 return self.draw_load_failed_notice(r, x0, y, w);
             }
-            return self.draw_page_notice(r, x0, y, w, SfIcon::Albums, "暂无内容", "", None);
+            return self.draw_shelf_notice(r, x0, y, w, SfIcon::Albums, "暂无内容", "", None);
         }
 
         let revealing = self.begin_page_reveal(r, y);

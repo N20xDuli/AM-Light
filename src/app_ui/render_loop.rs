@@ -1981,7 +1981,7 @@ impl AppUi {
             self.has_active_glass_motion = r.has_active_glass_motion();
             if self.theme_crossfade_t > 0.004 {
                 let t = self.theme_crossfade_t.clamp(0.0, 1.0);
-                r.draw_theme_crossfade_overlay(t * t * (3.0 - 2.0 * t));
+                r.draw_crossfade_overlay(win_rect, t * t * (3.0 - 2.0 * t));
             }
             self.sync_window_transition_to_renderer(r);
             let sync_int = if live_resize_no_vsync {
