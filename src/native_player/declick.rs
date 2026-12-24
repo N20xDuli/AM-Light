@@ -87,7 +87,7 @@ pub(super) struct StreamFade {
 impl StreamFade {
     /// The shared engine picks up a new level once per period.
     const ENGINE_PERIOD: Duration = Duration::from_millis(10);
-    const FADE_IN: Duration = Duration::from_millis(30);
+    const FADE_IN: Duration = Duration::from_millis(50);
 
     pub(super) unsafe fn of_client(client: &IAudioClient) -> Self {
         let volume = client.GetService::<IAudioStreamVolume>().ok();
@@ -112,7 +112,7 @@ impl StreamFade {
     /// Call right before stopping a running stream mid-song; returns once the device is silent.
     pub(super) unsafe fn fade_out(&mut self) {
         self.fading_in_since = None;
-        for level in [0.45, 0.12, 0.0] {
+        for level in [0.8, 0.6, 0.4, 0.2, 0.0] {
             if !self.set_level(level) {
                 return;
             }

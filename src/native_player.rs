@@ -45,6 +45,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 mod bitperfect;
 mod declick;
+mod handover;
+pub use handover::set_next_song_callback;
 pub use bitperfect::{
     bitperfect_status_rev, bitperfect_status_text, is_enabled as is_bitperfect_enabled,
     set_enabled as set_bitperfect_enabled,
@@ -1682,8 +1684,14 @@ fn clamp_wasapi_write_avail(
     step_src_per_out: f64,
     eof: bool,
 ) -> u32 {
-    if eof || raw_avail == 0 {
-        return raw_avail;
+    if eof {
+        // Only what is left plus the filter's tail: silence behind the last note would delay the
+        // next song.
+        let left = (pcm_len + SINC_HALF + 1) as f64 / step_src_per_out.max(1e-6);
+        return raw_avail.min((left.ceil() as u32).max(64));
+    }
+    if raw_avail == 0 {
+        return 0;
     }
     let usable_src = pcm_len.saturating_sub(SINC_HALF + 2);
     if usable_src == 0 {
@@ -7347,6 +7355,8 @@ fn render_audio_source_pass(
         };
         match probe {
             bitperfect::Probe::Lossless(source) => {
+                // Exclusive access would cut off the shared stream still playing the last song.
+                handover::wait_for_previous_song(gen, stop, false);
                 match bitperfect::render_bitperfect_loop(
                     source,
                     source_url_or_path,
@@ -7508,6 +7518,10 @@ fn render_audio_source_pass(
         let mut played_src_frames: f64 = 0.0;
         let mut last_state_sync = Instant::now();
         let mut natural_finished = false;
+        let mut next_announced = false;
+        // The next song was started while this one still had audio queued.
+        let mut handed_over = false;
+        let mut handover_considered = false;
 
         while !stop.load(Ordering::Acquire) && PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
             // 1. Check pause, volume, and pending seek (lock-free fast path at 50-100 Hz;
@@ -8435,6 +8449,7 @@ fn render_audio_source_pass(
             // (matching MSDN's `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` contract so strict USB/Bluetooth/APO
             // drivers drain and signal the event handle immediately without starving).
             if !client_running {
+                handover::wait_for_previous_song(gen, stop, true);
                 let mut resume_ok = true;
                 let mut resume_pos: Option<f64> = None;
                 let mut prefilled_frames: u64 = 0;
@@ -8504,6 +8519,7 @@ fn render_audio_source_pass(
                         }
                     }
                     if resume_ok {
+                        handover::wait_for_previous_song(gen, stop, false);
                         s.fade.before_start(prefilled_frames == 0);
                         match s.client.Start() {
                             Ok(()) => {
@@ -8777,6 +8793,7 @@ fn render_audio_source_pass(
                     s.out_sr,
                     started_at.map(|t| t.elapsed()),
                 );
+                handover::announce_when_near_end(gen, pos_sec, file_dur_sec, &mut next_announced);
                 if onset_ready {
                     let critical_sync = need_resume_wake || awaiting_audible_onset;
                     let synced = sync_audible_clock_and_settle_seek(
@@ -8797,7 +8814,23 @@ fn render_audio_source_pass(
                 }
             }
 
-            // 5. Check clean EOF once ring drained
+            // 5. Nearly over and another song follows: start it now, so that it is ready when the
+            //    rest of this one has been heard.
+            if eof && !handover_considered && !rate_active && !awaiting_audible_onset {
+                let queued = padding.saturating_add(avail);
+                let left_sec = pcm_stereo.len() as f64 / f64::from(src_sr.max(1))
+                    + f64::from(queued) / f64::from(s.out_sr.max(1));
+                if left_sec <= handover::START_NEXT_AHEAD_SEC {
+                    handover_considered = true;
+                    if handover::has_next(gen) {
+                        handover::song_heard_out_in(Duration::from_secs_f64(left_sec));
+                        handed_over = true;
+                        break;
+                    }
+                }
+            }
+
+            // 6. Check clean EOF once ring drained
             if eof && pcm_stereo.is_empty() {
                 let queued_sec = f64::from(s.buf_frames) / f64::from(s.out_sr.max(1));
                 let end = wait_for_device_drain(
@@ -8819,8 +8852,55 @@ fn render_audio_source_pass(
             }
         }
 
+        if handed_over {
+            dispatch_natural_eof(gen, stop);
+        }
         if let Some(ref mut s) = wasapi {
-            if client_running && !natural_finished {
+            // Between the two steps of a session change it can look like the user's for a moment.
+            let mut taken_over = 0u8;
+            let mut interrupted = || {
+                taken_over = if handover::user_took_over() { taken_over + 1 } else { 0 };
+                taken_over >= 2
+            };
+            while handed_over && !pcm_stereo.is_empty() && !interrupted() {
+                let Ok(padding) = s.client.GetCurrentPadding() else {
+                    break;
+                };
+                let avail = clamp_wasapi_write_avail(
+                    s.buf_frames.saturating_sub(padding),
+                    pcm_stereo.len(),
+                    step_src_per_out,
+                    true,
+                );
+                if avail < 64 {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                let Ok(ptr) = s.render.GetBuffer(avail) else {
+                    break;
+                };
+                let out_slice =
+                    std::slice::from_raw_parts_mut(ptr as *mut f32, avail as usize * s.out_ch);
+                declick::render_frames(out_slice, s.out_ch, &mut gain_ramp, || {
+                    resampler.next_output(&mut pcm_stereo, &mut played_src_frames)
+                });
+                if crate::plugins::audio_dsp::is_chain_active() {
+                    crate::plugins::audio_dsp::process_native_pcm(out_slice, s.out_sr, s.out_ch);
+                }
+                if s.render.ReleaseBuffer(avail, 0).is_err() {
+                    break;
+                }
+            }
+            let heard_out = natural_finished
+                || (handed_over
+                    && wait_for_device_drain(
+                        || s.client.GetCurrentPadding().ok(),
+                        &mut interrupted,
+                        Duration::from_secs_f64(
+                            f64::from(s.buf_frames) / f64::from(s.out_sr.max(1)) + 0.25,
+                        ),
+                    ) == DrainEnd::Drained);
+            if client_running && !heard_out {
                 s.fade.fade_out();
             }
             let _ = s.client.Stop();
@@ -11353,9 +11433,11 @@ mod tests {
         );
         assert_eq!(
             clamp_wasapi_write_avail(24_000, 100, 1.0, true),
-            24_000,
-            "EOF drains cleanly without clamping"
+            125,
+            "at EOF the rest of the song and the filter tail go out, without padding"
         );
+        assert_eq!(clamp_wasapi_write_avail(24_000, 0, 1.0, true), 64);
+        assert_eq!(clamp_wasapi_write_avail(80, 5_000, 1.0, true), 80);
 
         // 2. Onset resolver settles cleanly via exact delta, IAudioClock cross-check, or bounded buf drainage
         let (ok_hold, pos_hold) = resolve_audible_onset_and_pos(
