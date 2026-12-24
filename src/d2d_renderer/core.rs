@@ -1,5 +1,13 @@
 use super::*;
 
+/// Lines up to this width are hairlines and get fitted to the pixel grid.
+const HAIRLINE_MAX_DIP: f32 = 1.05;
+
+/// Whole physical pixels for a hairline: one up to 150 %, two at 200 %.
+fn hairline_px(width: f32, dpi_scale: f32) -> f32 {
+    (width * dpi_scale + 0.25).floor().max(1.0)
+}
+
 impl D2DRenderer {
     pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi_scale: f32) -> Result<Self, String> {
         unsafe {
@@ -3121,7 +3129,7 @@ impl D2DRenderer {
                     let frame_r = RectF::new(0.55, 0.55, (lw - 1.1).max(1.0), (lh - 1.1).max(1.0));
                     let rim_rad = (rad - 0.5).max(0.0);
                     if self.light_mode {
-                        self.stroke_rounded_rect(
+                        self.stroke_rounded_rect_raw(
                             frame_r,
                             rim_rad,
                             Color::rgba(0, 0, 0, 0.15 * rim_a),
@@ -4092,6 +4100,18 @@ impl D2DRenderer {
         &self.solid_brush
     }
 
+    /// Nearest whole number of physical pixels (at least one), in DIP.
+    #[inline]
+    pub(in crate::d2d_renderer) fn snap_len(&self, v: f32) -> f32 {
+        (v * self.dpi_scale).round().max(1.0) / self.dpi_scale
+    }
+
+    /// Nearest physical pixel edge, in DIP.
+    #[inline]
+    pub(in crate::d2d_renderer) fn snap_pos(&self, v: f32) -> f32 {
+        (v * self.dpi_scale).round() / self.dpi_scale
+    }
+
     pub fn fill_rect(&self, r: RectF, color: Color) {
         if r.w <= 0.0 || r.h <= 0.0 || color.a <= 0.001 {
             return;
@@ -4135,7 +4155,32 @@ impl D2DRenderer {
         }
     }
 
+    /// Borders of up to one DIP are hairlines: a whole number of physical pixels wide and, when the
+    /// box sits on the pixel grid, drawn just inside its edge instead of half in and half out,
+    /// which would smear one line over two pixels.
     pub fn stroke_rounded_rect(&self, r: RectF, radius: f32, color: Color, width: f32) {
+        if width > HAIRLINE_MAX_DIP || width <= 0.0 {
+            self.stroke_rounded_rect_raw(r, radius, color, width);
+            return;
+        }
+        let px = hairline_px(width, self.dpi_scale);
+        let width = px / self.dpi_scale;
+        let on_grid = [r.x, r.y, r.right(), r.bottom()].into_iter().all(|v| {
+            let v = v * self.dpi_scale;
+            (v - v.round()).abs() < 0.02
+        });
+        let half = if on_grid && px % 2.0 == 1.0 { width * 0.5 } else { 0.0 };
+        self.stroke_rounded_rect_raw(r.inset(half, half), (radius - half).max(0.0), color, width);
+    }
+
+    /// Strokes the exact outline of `r`, half of the width on each side of its edge.
+    pub(in crate::d2d_renderer) fn stroke_rounded_rect_raw(
+        &self,
+        r: RectF,
+        radius: f32,
+        color: Color,
+        width: f32,
+    ) {
         if !r.w.is_finite()
             || !r.h.is_finite()
             || r.w <= 0.0
@@ -4189,7 +4234,7 @@ impl D2DRenderer {
         if ir.w <= 0.5 || ir.h <= 0.5 {
             return;
         }
-        self.stroke_rounded_rect(ir, (radius - half).max(0.0), color, width);
+        self.stroke_rounded_rect_raw(ir, (radius - half).max(0.0), color, width);
     }
 
     /// Fills a continuous-curvature rounded rectangle with independent corner radii `[tl, tr, br, bl]`.
@@ -4304,6 +4349,24 @@ impl D2DRenderer {
     pub fn draw_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, color: Color, width: f32) {
         if color.a <= 0.001 {
             return;
+        }
+        // A separator is a hairline: put it on whole pixels instead of across two.
+        let (mut x0, mut y0, mut x1, mut y1, mut width) = (x0, y0, x1, y1, width);
+        if width <= HAIRLINE_MAX_DIP && (x0 == x1 || y0 == y1) {
+            let px = hairline_px(width, self.dpi_scale);
+            let center = |v: f32| {
+                let v = v * self.dpi_scale;
+                let v = if px % 2.0 == 1.0 { (v + 0.01).floor() + 0.5 } else { v.round() };
+                v / self.dpi_scale
+            };
+            if y0 == y1 {
+                y0 = center(y0);
+                y1 = y0;
+            } else {
+                x0 = center(x0);
+                x1 = x0;
+            }
+            width = px / self.dpi_scale;
         }
         unsafe {
             self.dc.DrawLine(
@@ -5037,7 +5100,7 @@ impl D2DRenderer {
                 let irad = (rad - 1.0).max(0.0);
                 let inner_a = ((0.78 + ht * 0.14) * op.min(1.0)).clamp(0.0, 0.92);
                 if inner_a > 0.005 {
-                    self.stroke_rounded_rect(
+                    self.stroke_rounded_rect_raw(
                         ir,
                         irad,
                         Color::rgba(255, 255, 255, inner_a),
@@ -5049,7 +5112,7 @@ impl D2DRenderer {
         }
         // Subtle outer hairline dark separation keeps crystal capsules distinct over white covers
         if dark_sep_alpha > 0.005 {
-            self.stroke_rounded_rect(
+            self.stroke_rounded_rect_raw(
                 r.inset(-0.45, -0.45),
                 (rad + 0.45).min(r.h * 0.5 + 0.45),
                 Color::rgba(0, 0, 0, dark_sep_alpha),
@@ -5295,7 +5358,7 @@ impl D2DRenderer {
             } else {
                 0.28
             };
-            self.stroke_rounded_rect(
+            self.stroke_rounded_rect_raw(
                 pill.inset(0.4, 0.4),
                 (radius - 0.4).max(1.0),
                 border_base.with_alpha(border_a * op),
@@ -5562,7 +5625,7 @@ impl D2DRenderer {
         }
     }
 
-    /// Soft diffused ambient elevation drawn STRICTLY OUTSIDE `rect` using 5 concentric hardware
+    /// Soft diffused ambient elevation drawn STRICTLY OUTSIDE `rect` using concentric hardware
     /// `ID2D1DeviceContext::DrawRoundedRectangle` bands whose alpha follows a Gaussian
     /// (`peak_a * exp(-k^2 / 2s^2)`), drifting downward by up to `dy`.
     /// Zero COM geometry allocations, zero `squircle_geom_cache` thrashing, zero transform churn,
@@ -5579,22 +5642,27 @@ impl D2DRenderer {
         let dy = dy.clamp(0.0, reach * 0.75);
         let sigma = spread * 0.52;
         let rad = squircle::clamp_continuous_radius(rect.w, rect.h, radius);
-        // 5 contiguous radial bands `[d0, d1]` covering `0 .. 2.15 * spread`, reusing the button's
+        // Contiguous radial bands `[d0, d1]` covering `0 .. 2.15 * spread`, reusing the button's
         // single cached unit squircle geometry via affine scaling (0 extra squircle cache builds,
-        // 0 COM allocations, 100% continuous-curvature silhouette).
-        const BANDS: [(f32, f32); 5] = [
-            (0.00, 0.28),
-            (0.28, 0.64),
-            (0.64, 1.08),
-            (1.08, 1.58),
-            (1.58, 2.15),
+        // 0 COM allocations, 100% continuous-curvature silhouette). Thin enough that neighbours
+        // differ by about three 8-bit levels: wider ones show as rings on a white page.
+        const BANDS: [(f32, f32); 9] = [
+            (0.00, 0.14),
+            (0.14, 0.32),
+            (0.32, 0.52),
+            (0.52, 0.72),
+            (0.72, 0.92),
+            (0.92, 1.14),
+            (1.14, 1.40),
+            (1.40, 1.72),
+            (1.72, 2.15),
         ];
         unsafe {
             if squircle::is_exact_circle_rect(rect.w, rect.h, rad) {
                 for &(f0, f1) in &BANDS {
                     let d0 = f0 * spread;
                     let d1 = f1 * spread;
-                    let sw = (d1 - d0).max(0.75);
+                    let sw = d1 - d0;
                     let k_mid = (d0 + d1) * 0.5;
                     let a = peak_a * (-(k_mid * k_mid) / (2.0 * sigma * sigma)).exp();
                     if a < 0.002 {
@@ -5606,7 +5674,7 @@ impl D2DRenderer {
                         radiusX: rect.w * 0.5 + k_mid,
                         radiusY: rect.h * 0.5 + k_mid + drift * 0.5,
                     };
-                    self.dc.DrawEllipse(&el, self.brush(color.with_alpha(a)), sw + 0.08, None);
+                    self.dc.DrawEllipse(&el, self.brush(color.with_alpha(a)), sw, None);
                 }
                 return;
             }
@@ -5614,7 +5682,7 @@ impl D2DRenderer {
                 for &(f0, f1) in &BANDS {
                     let d0 = f0 * spread;
                     let d1 = f1 * spread;
-                    let sw = (d1 - d0).max(0.75);
+                    let sw = d1 - d0;
                     let k_mid = (d0 + d1) * 0.5;
                     let a = peak_a * (-(k_mid * k_mid) / (2.0 * sigma * sigma)).exp();
                     if a < 0.002 {
@@ -5628,7 +5696,7 @@ impl D2DRenderer {
                         rect.h + k_mid * 2.0 + drift,
                     );
                     self.dc
-                        .DrawRectangle(&to_d2d_rect(br), self.brush(color.with_alpha(a)), sw + 0.08, None);
+                        .DrawRectangle(&to_d2d_rect(br), self.brush(color.with_alpha(a)), sw, None);
                 }
                 return;
             }
@@ -5642,7 +5710,7 @@ impl D2DRenderer {
             for &(f0, f1) in &BANDS {
                 let d0 = f0 * spread;
                 let d1 = f1 * spread;
-                let sw = (d1 - d0).max(0.75);
+                let sw = d1 - d0;
                 let k_mid = (d0 + d1) * 0.5;
                 let a = peak_a * (-(k_mid * k_mid) / (2.0 * sigma * sigma)).exp();
                 if a < 0.002 {
@@ -5662,7 +5730,7 @@ impl D2DRenderer {
                 self.dc.DrawGeometry(
                     &unit_geom,
                     self.brush(color.with_alpha(a)),
-                    (sw + 0.08) / avg_scale,
+                    sw / avg_scale,
                     None,
                 );
             }
@@ -5802,7 +5870,7 @@ impl D2DRenderer {
             } else {
                 Color::rgba(255, 255, 255, 0.44 * strength)
             };
-            self.stroke_rounded_rect(br, (rad - 0.5).max(0.0), rim_col, 1.0);
+            self.stroke_rounded_rect_raw(br, (rad - 0.5).max(0.0), rim_col, 1.0);
         }
     }
 
@@ -5868,5 +5936,18 @@ fn font_collection_has_family(col: &IDWriteFontCollection, family: &str) -> bool
         col.FindFamilyName(&fam_h, &mut idx, &mut exists)
             .is_ok()
             && exists.as_bool()
+    }
+}
+
+#[cfg(test)]
+mod hairline_tests {
+    use super::*;
+
+    #[test]
+    fn hairlines_are_whole_pixels_at_every_scale() {
+        let px = [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0].map(|dpi| hairline_px(1.0, dpi));
+        assert_eq!(px, [1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0]);
+        assert_eq!(hairline_px(0.75, 1.0), 1.0);
+        assert_eq!(hairline_px(0.5, 1.0), 1.0);
     }
 }

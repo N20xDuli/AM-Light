@@ -100,6 +100,34 @@ pub fn detect_system_light_theme() -> bool {
     false
 }
 
+/// Whether a Windows contrast theme (Settings > Accessibility > Contrast themes) is on.
+#[cfg(target_os = "windows")]
+pub fn detect_system_high_contrast() -> bool {
+    const SPI_GETHIGHCONTRAST: u32 = 0x0042;
+    const HCF_HIGHCONTRASTON: u32 = 1;
+
+    #[repr(C)]
+    struct HighContrast {
+        size: u32,
+        flags: u32,
+        default_scheme: *mut u16,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, data: *mut HighContrast, ini: u32) -> i32;
+    }
+
+    let size = std::mem::size_of::<HighContrast>() as u32;
+    let mut info = HighContrast { size, flags: 0, default_scheme: std::ptr::null_mut() };
+    let ok = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, size, &mut info, 0) };
+    ok != 0 && info.flags & HCF_HIGHCONTRASTON != 0
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn detect_system_high_contrast() -> bool {
+    false
+}
+
 /// Semantic color role customizable per Dark / Light theme palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ThemeColorRole {
@@ -359,6 +387,7 @@ pub const THEME_PRESETS: [ThemePreset; 6] = [
 ];
 
 static ACTIVE_LIGHT_THEME: AtomicBool = AtomicBool::new(false);
+static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
 static SCOPED_DARK_DEPTH: AtomicU32 = AtomicU32::new(0);
 
 /// User 4-slot custom palette resolved per appearance, packed as `0x01RRGGBB` (`0` = built-in default).
@@ -371,6 +400,11 @@ static SURFACE_ON_DARK: AtomicU32 = AtomicU32::new(0);
 static SURFACE_ON_LIGHT: AtomicU32 = AtomicU32::new(0);
 static TEXT_ON_DARK: AtomicU32 = AtomicU32::new(0);
 static TEXT_ON_LIGHT: AtomicU32 = AtomicU32::new(0);
+/// Secondary and muted text mixed from the custom slots above; `0` keeps the built-in greys.
+static SECONDARY_ON_DARK: AtomicU32 = AtomicU32::new(0);
+static SECONDARY_ON_LIGHT: AtomicU32 = AtomicU32::new(0);
+static MUTED_ON_DARK: AtomicU32 = AtomicU32::new(0);
+static MUTED_ON_LIGHT: AtomicU32 = AtomicU32::new(0);
 /// Optional extended `.amtheme.json` v2 token overrides, packed as `(1 << 32) | 0xRRGGBBAA` (`0` = unset).
 static EXT_TEXT_SECONDARY_DARK: AtomicU64 = AtomicU64::new(0);
 static EXT_TEXT_SECONDARY_LIGHT: AtomicU64 = AtomicU64::new(0);
@@ -800,6 +834,50 @@ impl Theme {
         };
         TEXT_ON_DARK.store(dark_txt, Ordering::Relaxed);
         TEXT_ON_LIGHT.store(light_txt, Ordering::Relaxed);
+        Self::derive_text_greys();
+    }
+
+    /// Mixes secondary and muted text for custom palettes. The greys must stay readable on the
+    /// least favourable surface too: nested cards in dark mode, the sidebar and the settings
+    /// canvas in light mode, all a step away from the plain page.
+    fn derive_text_greys() {
+        for (is_light, secondary, muted) in [
+            (false, &SECONDARY_ON_DARK, &MUTED_ON_DARK),
+            (true, &SECONDARY_ON_LIGHT, &MUTED_ON_LIGHT),
+        ] {
+            let canvas = Self::load_slot_for(&CANVAS_ON_DARK, &CANVAS_ON_LIGHT, is_light);
+            let surface = Self::load_slot_for(&SURFACE_ON_DARK, &SURFACE_ON_LIGHT, is_light);
+            let text = Self::load_slot_for(&TEXT_ON_DARK, &TEXT_ON_LIGHT, is_light);
+            if canvas.is_none() && surface.is_none() && text.is_none() {
+                secondary.store(0, Ordering::Relaxed);
+                muted.store(0, Ordering::Relaxed);
+                continue;
+            }
+            let (canvas_def, surface_def, text_def, step_ink, step) = if is_light {
+                (
+                    Self::LIGHT_BG_PRIMARY,
+                    Self::LIGHT_BG_ELEVATED,
+                    Self::LIGHT_TEXT_PRIMARY,
+                    Self::LIGHT_HAIRLINE_INK,
+                    0.055,
+                )
+            } else {
+                let white = Color::rgb(255, 255, 255);
+                (Self::BG_PRIMARY, Self::BG_ELEVATED, Self::TEXT_PRIMARY, white, 0.065)
+            };
+            let canvas = canvas.unwrap_or(canvas_def);
+            let nested = surface.unwrap_or(surface_def).lerp(step_ink, step);
+            let page = if is_light { canvas.lerp(step_ink, 0.032) } else { canvas };
+            let text = text.unwrap_or(text_def);
+            // A stricter floor for the first keeps it the stronger of the two.
+            for (slot, mix, floor) in
+                [(secondary, 0.34, TEXT_MIN_CONTRAST + 1.0), (muted, 0.44, TEXT_MIN_CONTRAST)]
+            {
+                let grey = text.lerp(canvas, mix);
+                let grey = ensure_dual_contrast(grey, page, nested, floor);
+                slot.store(pack_rgb(grey), Ordering::Relaxed);
+            }
+        }
     }
 
     /// Applies both Dark and Light 4-slot palettes verbatim without contrast-mutating the author's
@@ -817,6 +895,7 @@ impl Theme {
         ACCENT_ON_LIGHT.store(pack_opt(light.accent_rgb), Ordering::Relaxed);
         TEXT_ON_DARK.store(pack_opt(dark.text_rgb), Ordering::Relaxed);
         TEXT_ON_LIGHT.store(pack_opt(light.text_rgb), Ordering::Relaxed);
+        Self::derive_text_greys();
     }
 
     /// Applies optional extended `.amtheme.json` v2 semantic token overrides for Dark & Light
@@ -1027,6 +1106,18 @@ impl Theme {
         ACTIVE_LIGHT_THEME.load(Ordering::Relaxed)
     }
 
+    /// While a Windows contrast theme is on, greys move close to the primary text colour, borders
+    /// and separators become clearly visible and surfaces are opaque.
+    #[inline]
+    pub fn set_high_contrast(on: bool) {
+        HIGH_CONTRAST.store(on, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn is_high_contrast() -> bool {
+        HIGH_CONTRAST.load(Ordering::Relaxed)
+    }
+
     // --- Dynamic Semantic Theme Getters (Apple HIG Light & Dark Mode + 4-Slot Custom Palette) ---
     #[inline]
     pub fn bg_primary() -> Color {
@@ -1086,6 +1177,9 @@ impl Theme {
 
     #[inline]
     pub fn row_hover() -> Color {
+        if Self::is_high_contrast() {
+            return Self::ink(0.14);
+        }
         if Self::is_light() {
             Self::LIGHT_HAIRLINE_INK.with_alpha(0.04)
         } else {
@@ -1151,6 +1245,9 @@ impl Theme {
 
     #[inline]
     pub fn sidebar_selected() -> Color {
+        if Self::is_high_contrast() {
+            return Self::ink(0.24);
+        }
         if Self::is_light() {
             Self::LIGHT_HAIRLINE_INK.with_alpha(0.07)
         } else {
@@ -1194,6 +1291,9 @@ impl Theme {
 
     #[inline]
     pub fn glass_rim_subtle() -> Color {
+        if Self::is_high_contrast() {
+            return Self::ink(0.50);
+        }
         if Self::is_light() {
             Self::LIGHT_HAIRLINE_INK.with_alpha(0.08)
         } else {
@@ -1233,17 +1333,17 @@ impl Theme {
 
     #[inline]
     pub fn text_secondary() -> Color {
+        if Self::is_high_contrast() {
+            return Self::text_primary().lerp(Self::bg_primary(), 0.10);
+        }
         if let Some(c) = Self::load_ext(&EXT_TEXT_SECONDARY_DARK, &EXT_TEXT_SECONDARY_LIGHT) {
             return c;
         }
-        if Self::load_custom_text().is_some()
-            || Self::load_custom_canvas().is_some()
-            || Self::load_custom_surface().is_some()
-        {
-            let tp = Self::text_primary();
-            let bg = Self::bg_primary();
-            let surf = Self::bg_elevated();
-            return ensure_dual_contrast(tp.lerp(bg, 0.34), bg, surf, TEXT_MIN_CONTRAST);
+        if !Self::custom_slots_suppressed() {
+            let (dark, light) = (&SECONDARY_ON_DARK, &SECONDARY_ON_LIGHT);
+            if let Some(c) = Self::load_slot_for(dark, light, Self::is_light()) {
+                return c;
+            }
         }
         if Self::is_light() {
             Self::LIGHT_TEXT_SECONDARY
@@ -1254,14 +1354,14 @@ impl Theme {
 
     #[inline]
     pub fn text_muted() -> Color {
-        if Self::load_custom_text().is_some()
-            || Self::load_custom_canvas().is_some()
-            || Self::load_custom_surface().is_some()
-        {
-            let tp = Self::text_primary();
-            let bg = Self::bg_primary();
-            let surf = Self::bg_elevated();
-            return ensure_dual_contrast(tp.lerp(bg, 0.44), bg, surf, TEXT_MIN_CONTRAST);
+        if Self::is_high_contrast() {
+            return Self::text_primary().lerp(Self::bg_primary(), 0.18);
+        }
+        if !Self::custom_slots_suppressed() {
+            let (dark, light) = (&MUTED_ON_DARK, &MUTED_ON_LIGHT);
+            if let Some(c) = Self::load_slot_for(dark, light, Self::is_light()) {
+                return c;
+            }
         }
         if Self::is_light() {
             Self::LIGHT_TEXT_MUTED
@@ -1272,6 +1372,9 @@ impl Theme {
 
     #[inline]
     pub fn separator() -> Color {
+        if Self::is_high_contrast() {
+            return Self::ink(0.50);
+        }
         if let Some(c) = Self::load_ext(&EXT_BORDER_DARK, &EXT_BORDER_LIGHT) {
             return c;
         }
@@ -1326,6 +1429,9 @@ impl Theme {
 
     #[inline]
     pub fn card_border() -> Color {
+        if Self::is_high_contrast() {
+            return Self::ink(0.50);
+        }
         if let Some(c) = Self::load_ext(&EXT_BORDER_DARK, &EXT_BORDER_LIGHT) {
             return c;
         }
@@ -1359,6 +1465,9 @@ impl Theme {
 
     #[inline]
     pub fn control_border() -> Color {
+        if Self::is_high_contrast() {
+            return Self::ink(0.60);
+        }
         if Self::is_light() {
             Self::LIGHT_HAIRLINE_INK.with_alpha(0.08)
         } else {
@@ -1664,15 +1773,15 @@ impl Theme {
         }
     }
 
-    /// Picks the highest-contrast readable label color (white vs `#1D1D1F`) on a solid accent fill.
+    /// Label colour on a solid accent fill: white, as on Apple's own tinted buttons, unless the
+    /// accent is too light to carry it (yellow, mint, apricot), then near-black.
     #[inline]
     pub fn on_accent(accent: Color) -> Color {
         let white = Color::rgb(255, 255, 255);
-        let dark = Self::LIGHT_TEXT_PRIMARY;
-        if white.contrast_ratio(accent) >= dark.contrast_ratio(accent) {
+        if white.contrast_ratio(accent) >= 2.8 {
             white
         } else {
-            dark
+            Self::LIGHT_TEXT_PRIMARY
         }
     }
 }
@@ -1792,6 +1901,65 @@ mod light_theme_token_tests {
         Theme::set_accent_rgb(None);
         assert!(!Theme::has_custom_accent());
         assert_eq!(Theme::accent(), Theme::ACCENT_RED);
+        Theme::set_light_mode(prev);
+    }
+
+    #[test]
+    fn labels_on_accent_fills_are_white_like_apple_until_the_accent_is_too_light() {
+        let white = Color::rgb(255, 255, 255);
+        assert_eq!(Theme::on_accent(Theme::ACCENT_RED), white);
+        assert_eq!(Theme::on_accent(Theme::ACCENT_RED_HOVER), white);
+        assert_eq!(Theme::on_accent(Color::rgb(0, 113, 227)), white);
+        for light in [Theme::SIGNAL_AMBER, Color::rgb(52, 211, 153), Color::rgb(245, 166, 91)] {
+            let label = Theme::on_accent(light);
+            assert_eq!(label, Theme::LIGHT_TEXT_PRIMARY);
+            assert!(label.contrast_ratio(light) >= TEXT_MIN_CONTRAST);
+        }
+    }
+
+    #[test]
+    fn preset_greys_stay_readable_on_every_page_surface() {
+        let prev = Theme::is_light();
+        for preset in &THEME_PRESETS {
+            Theme::apply_custom_palettes(&preset.dark, &preset.light);
+            for light in [false, true] {
+                Theme::set_light_mode(light);
+                for bg in [
+                    Theme::bg_primary(),
+                    Theme::bg_elevated(),
+                    Theme::bg_tertiary(),
+                    Theme::sidebar_opaque(),
+                    Theme::settings_canvas_bg(),
+                ] {
+                    for fg in [Theme::text_primary(), Theme::text_secondary(), Theme::text_muted()] {
+                        let ratio = fg.contrast_ratio(bg);
+                        assert!(ratio >= 4.45, "{} light={light}: {ratio:.2}", preset.id);
+                    }
+                    let strength = |c: Color| c.contrast_ratio(bg);
+                    assert!(strength(Theme::text_secondary()) > strength(Theme::text_muted()));
+                }
+            }
+        }
+        Theme::reset_custom_palettes();
+        assert_eq!(Theme::text_muted(), Theme::LIGHT_TEXT_MUTED);
+        Theme::set_light_mode(prev);
+    }
+
+    #[test]
+    fn contrast_themes_strengthen_greys_and_lines() {
+        let prev = Theme::is_light();
+        for light in [false, true] {
+            Theme::set_light_mode(light);
+            let bg = Theme::bg_primary();
+            let line = |c: Color| bg.lerp(c.with_alpha(1.0), c.a).contrast_ratio(bg);
+            let normal = line(Theme::separator());
+            Theme::set_high_contrast(true);
+            // WCAG AAA for text, 3:1 for the edges of controls.
+            assert!(Theme::text_secondary().contrast_ratio(bg) >= 7.0);
+            assert!(Theme::text_muted().contrast_ratio(bg) >= 7.0);
+            assert!(line(Theme::separator()) > normal && line(Theme::control_border()) >= 3.0);
+            Theme::set_high_contrast(false);
+        }
         Theme::set_light_mode(prev);
     }
 

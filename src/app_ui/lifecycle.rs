@@ -198,6 +198,7 @@ impl AppUi {
         );
         set_active_playing_backend(settings.playback_backend);
         Theme::set_light_mode(settings.theme_mode.resolve_is_light());
+        Theme::set_high_contrast(crate::theme::detect_system_high_contrast());
         Theme::set_accent_rgb(settings.custom_accent_rgb);
         web_am_player::set_seed_user_token(&settings.user_token);
         let mut ui = Self {
@@ -1278,6 +1279,19 @@ impl AppUi {
         } else {
             false
         }
+    }
+
+    /// Follows a Windows contrast theme being switched on or off. Returns `true` on a change.
+    pub fn refresh_system_contrast(&mut self) -> bool {
+        let on = crate::theme::detect_system_high_contrast();
+        if on == Theme::is_high_contrast() {
+            return false;
+        }
+        Theme::set_high_contrast(on);
+        self.settings.sync_theme_globals();
+        self.backdrop_fp.valid = false;
+        self.settled_home_baseline_valid = false;
+        true
     }
 
     pub fn sync_local_library_watcher_and_lyrics_index(&self) {

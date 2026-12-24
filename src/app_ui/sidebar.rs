@@ -732,7 +732,7 @@ impl AppUi {
                 13.0,
                 600,
                 if self.sidebar_edit_mode {
-                    Color::rgb(255, 255, 255)
+                    Theme::on_accent(Theme::accent())
                 } else {
                     Theme::text_primary()
                 },
@@ -3390,14 +3390,14 @@ impl AppUi {
                     r.draw_icon(
                         SfIcon::Play,
                         RectF::new(play_r.x + 11.0, play_r.y + 7.5, 11.0, 11.0),
-                        Color::rgb(255, 255, 255),
+                        Theme::on_accent(Theme::accent()),
                     );
                     r.draw_text(
                         "播放",
                         RectF::new(play_r.x + 25.0, play_r.y, 36.0, 26.0),
                         11.8,
                         600,
-                        Color::rgb(255, 255, 255),
+                        Theme::on_accent(Theme::accent()),
                         TextAlign::Left,
                         true,
                         false,
@@ -4727,7 +4727,7 @@ impl AppUi {
                         SfIcon::MoreDots,
                         hr.inset(8.5, 8.5),
                         if is_active {
-                            Color::rgb(255, 255, 255)
+                            Theme::on_accent(Theme::accent())
                         } else {
                             Theme::text_primary()
                         },
@@ -5384,7 +5384,7 @@ impl AppUi {
                         );
                     }
                     let fg = if active {
-                        Color::rgb(255, 255, 255)
+                        Theme::on_accent(Theme::accent())
                     } else {
                         Theme::text_primary()
                     };
