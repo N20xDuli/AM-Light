@@ -1339,9 +1339,7 @@ impl AppUi {
                 self.motion_fade_alphas.clear();
                 self.last_card_motion_seqs.clear();
                 self.drawn_home_motion_seqs.clear();
-                if self.show_lyrics_overlay || !motion_on {
-                    self.has_settling_motion_fade = false;
-                }
+                self.has_settling_motion_fade = false;
             }
             self.motion_art.sync_visible_urls(&[]);
             self.motion_art.sync_prefetch_urls(&[]);
@@ -1679,6 +1677,7 @@ impl AppUi {
 
         // Fast path when Minimal Mode is active (compact sidebar-width square window: ONLY sidebar/list + bottom Now Playing bar!)
         if self.minimal_mode {
+            self.drop_covered_page_animations(r);
             self.unmount_lyrics_webview();
             self.settled_home_baseline_valid = false;
             r.release_lyrics_transition_surfaces();
@@ -1858,6 +1857,7 @@ impl AppUi {
         // Fast path when Lyrics view is fully expanded (`lyr_open_t >= 0.996`)
         // Lyrics Overlay stays intentionally dark & artwork-driven per Apple HIG `dark-mode.md`.
         if lyr_open_t >= 0.996 {
+            self.drop_covered_page_animations(r);
             let _lyrics_dark_guard = ScopedDarkTheme::enter();
             r.set_light_mode(false);
             self.settled_home_baseline_valid = false;
@@ -2963,6 +2963,16 @@ impl AppUi {
             }
         } else if self.window_transition.take_needs_dcomp_reset() {
             r.clear_window_transition_dcomp();
+        }
+    }
+
+    /// These end while the page draws them, so they would keep frames coming forever behind
+    /// something that covers the page.
+    fn drop_covered_page_animations(&mut self, r: &mut D2DRenderer) {
+        self.cover_launch_anim = None;
+        self.cover_return_anim = None;
+        if self.playlist_diff_anim.take().is_some() {
+            r.release_row_fx_surfaces();
         }
     }
 

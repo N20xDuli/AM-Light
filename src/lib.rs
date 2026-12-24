@@ -234,6 +234,91 @@ pub fn compute_monotonic_sw_wait_ns(
     deadline.saturating_duration_since(now).as_nanos() as u64
 }
 
+/// Whether anyone can see this session's screen, from the messages Windows sends about it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionScreen {
+    locked: bool,
+    disconnected: bool,
+    display_off: bool,
+}
+
+impl SessionScreen {
+    /// `wParam` of `WM_WTSSESSION_CHANGE`.
+    pub fn on_session_change(&mut self, event: usize) {
+        match event {
+            // WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT
+            1 | 3 => self.disconnected = false,
+            // WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT
+            2 | 4 => self.disconnected = true,
+            // WTS_SESSION_LOCK, WTS_SESSION_UNLOCK
+            7 => self.locked = true,
+            8 => self.locked = false,
+            _ => {}
+        }
+    }
+
+    /// Value of `GUID_SESSION_DISPLAY_STATUS`: 0 off, 1 on, 2 dimmed.
+    pub fn on_display_status(&mut self, status: u32) {
+        self.display_off = status == 0;
+    }
+
+    pub fn is_out_of_sight(self) -> bool {
+        self.locked || self.disconnected || self.display_off
+    }
+}
+
+/// Rest of one monitor refresh (in nanoseconds) for a frame that nothing but input asked for.
+/// Mice report up to 8000 times a second, far more often than the screen can show.
+pub fn min_frame_wait_ns(since_last_frame: std::time::Duration, monitor_hz: u32) -> u64 {
+    let refresh_ns = 1_000_000_000u64 / monitor_hz.clamp(30, 240) as u64;
+    refresh_ns.saturating_sub(since_last_frame.as_nanos().min(u64::MAX as u128) as u64)
+}
+
+/// The compositor's refresh clock in performance-counter ticks: one past vblank and the exact period.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VblankClock {
+    pub vblank: i64,
+    pub period: i64,
+    pub ticks_per_sec: i64,
+}
+
+impl VblankClock {
+    fn runs_at(&self, monitor_hz: u32) -> bool {
+        self.period > 0
+            && self.ticks_per_sec > 0
+            // Windows reports 59.94 Hz as 59 or 60.
+            && (self.ticks_per_sec as f64 / self.period as f64 - monitor_hz as f64).abs() < 1.5
+    }
+}
+
+/// How long a VSync frame waits after a `Present` that did not block, which is the usual case
+/// while the present queue has room.
+///
+/// Waiting for `1 / Hz` would let the timer's lateness and the rounded refresh rate add up until a
+/// refresh goes by without a new frame, about once a second. The wait ends on a vblank instead.
+/// Without a matching clock (another monitor's rate, no compositor) it stays a little short, so
+/// the queue fills up and `Present` itself blocks until the vblank.
+pub fn vsync_wait_ns(
+    clock: Option<VblankClock>,
+    now_ticks: i64,
+    since_frame_start: std::time::Duration,
+    sync_interval: u32,
+    monitor_hz: u32,
+) -> u64 {
+    let refreshes = sync_interval.max(1) as i64;
+    let elapsed_ns = since_frame_start.as_nanos().min(u64::MAX as u128) as u64;
+    if let Some(c) = clock.filter(|c| c.runs_at(monitor_hz)) {
+        let elapsed = (since_frame_start.as_secs_f64() * c.ticks_per_sec as f64) as i64;
+        // The vblank nearest to `refreshes` periods after the one this frame began at.
+        let earliest = now_ticks - elapsed + refreshes * c.period - c.period / 2;
+        let n = (earliest - c.vblank).div_euclid(c.period) + 1;
+        let ticks = (c.vblank + n * c.period - now_ticks).max(0);
+        return (ticks as f64 * 1e9 / c.ticks_per_sec as f64) as u64;
+    }
+    let refresh_ns = 1_000_000_000u64 / monitor_hz.max(30) as u64;
+    (refresh_ns * refreshes as u64 * 9 / 10).saturating_sub(elapsed_ns)
+}
+
 /// Formats the Windows notification-area tooltip for the current playing track.
 #[cfg(feature = "full-app")]
 pub fn format_tray_tooltip(track_title: &str) -> String {
@@ -704,7 +789,7 @@ mod win_app {
         HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
         HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION,
         MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
-        NCCALCSIZE_PARAMS, PM_REMOVE, QS_INPUT, QS_POSTMESSAGE, SIZE_MINIMIZED, SM_CXSCREEN,
+        NCCALCSIZE_PARAMS, PM_REMOVE, QS_ALLINPUT, SIZE_MINIMIZED, SM_CXSCREEN,
         SM_CYSCREEN,
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
         SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
@@ -733,14 +818,23 @@ mod win_app {
     const IDM_TRAY_DESKTOP_LYRICS_ABOVE_TASKBAR: usize = 40008;
 
     const SIZEMOVE_TIMER_ID: usize = 0xA117;
-    const MARQUEE_WAKE_TIMER_ID: usize = 0xA118;
+    const IDLE_WAKE_TIMER_ID: usize = 0xA118;
     const TRAY_TOOLTIP_FLUSH_TIMER_ID: usize = 0xA119;
     const TRAY_REGISTER_RETRY_TIMER_ID: usize = 0xA11A;
+    const CLOAK_POLL_TIMER_ID: usize = 0xA11B;
+    const WM_POWERBROADCAST: u32 = 0x0218;
+    const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
 
     struct WindowContext {
         renderer: D2DRenderer,
         ui: AppUi,
         dirty: bool,
+        screen: crate::SessionScreen,
+        /// On another virtual desktop.
+        cloaked: bool,
+        last_cloak_check: Instant,
+        /// Shown, but out of sight: locked, display off or cloaked. Frames stop as if minimised.
+        concealed: bool,
         in_sizemove: bool,
         last_modal_render: Instant,
         high_surrogate: Option<u16>,
@@ -1437,6 +1531,27 @@ mod win_app {
         }
     }
 
+    /// Concealing pauses the page the way minimising does, but has no restore animation.
+    fn was_minimized(ctx: &WindowContext) -> bool {
+        ctx.ui.is_window_minimized && !ctx.concealed
+    }
+
+    unsafe fn update_concealed(hwnd: HWND, ctx: &mut WindowContext, was_animating: bool) {
+        // Switching virtual desktops sends no message, so it is looked up while frames are drawn
+        // and polled until the window is back.
+        if ctx.concealed
+            || (was_animating && ctx.last_cloak_check.elapsed() >= Duration::from_millis(500))
+        {
+            ctx.last_cloak_check = Instant::now();
+            ctx.cloaked = win_compat::is_window_cloaked(hwnd);
+        }
+        let concealed = ctx.cloaked || ctx.screen.is_out_of_sight();
+        if ctx.concealed && !concealed {
+            ctx.dirty = true;
+        }
+        ctx.concealed = concealed;
+    }
+
     fn cancel_pending_minimize_in_ctx(ctx: &mut WindowContext) -> bool {
         if ctx.ui.cancel_pending_minimize_transition() {
             let _ = ctx.ui.window_transition.take_needs_dcomp_reset();
@@ -1616,7 +1731,7 @@ mod win_app {
             if let Ok(mut borrow) = cell.try_borrow_mut() {
                 if let Some(ctx) = borrow.as_mut() {
                     if !cancel_pending_minimize_in_ctx(ctx)
-                        && (restoring_from_hidden_or_iconic || ctx.ui.is_window_minimized)
+                        && (restoring_from_hidden_or_iconic || was_minimized(ctx))
                     {
                         // Pre-arm RestoreFromMinimize BEFORE ShowWindow so frame 0 starts at
                         // opacity 0.0 / scale 0.90 / +28 DIP with ZERO 1-frame full-opacity flash!
@@ -2231,8 +2346,8 @@ mod win_app {
             }
 
             WM_TIMER => {
-                if wparam.0 == MARQUEE_WAKE_TIMER_ID {
-                    let _ = KillTimer(Some(hwnd), MARQUEE_WAKE_TIMER_ID);
+                if wparam.0 == IDLE_WAKE_TIMER_ID {
+                    let _ = KillTimer(Some(hwnd), IDLE_WAKE_TIMER_ID);
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
@@ -2370,7 +2485,7 @@ mod win_app {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
                                 if !cancel_pending_minimize_in_ctx(ctx)
-                                    && (IsIconic(hwnd).as_bool() || ctx.ui.is_window_minimized)
+                                    && (IsIconic(hwnd).as_bool() || was_minimized(ctx))
                                 {
                                     // Pre-arm RestoreFromMinimize BEFORE DefWindowProcW unhides the HWND
                                     // so frame 0 is already at opacity 0.0 (zero 1-frame full-opacity flash).
@@ -2401,7 +2516,7 @@ mod win_app {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
                                 if !cancel_pending_minimize_in_ctx(ctx)
-                                    && ctx.ui.is_window_minimized
+                                    && was_minimized(ctx)
                                     && !ctx.ui.window_transition.is_kind(
                                         crate::window_transition::WindowTransitionKind::RestoreFromMinimize,
                                     )
@@ -2444,7 +2559,7 @@ mod win_app {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
-                                let was_min = ctx.ui.is_window_minimized;
+                                let was_min = was_minimized(ctx);
                                 ctx.ui.resume_from_minimize();
                                 if was_min
                                     && !ctx.ui.window_transition.is_kind(
@@ -2495,6 +2610,30 @@ mod win_app {
                 res
             }
 
+            WM_WTSSESSION_CHANGE => {
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.screen.on_session_change(wparam.0);
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+
+            WM_POWERBROADCAST => {
+                if let Some(status) = win_compat::session_display_status(wparam, lparam) {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.screen.on_display_status(status);
+                            }
+                        }
+                    });
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
             WM_DISPLAYCHANGE => {
                 let in_fs = is_ctx_fullscreen();
                 if in_fs || IsZoomed(hwnd).as_bool() {
@@ -2542,6 +2681,8 @@ mod win_app {
                         if let Some(ctx) = borrow.as_mut() {
                             ctx.ui.is_window_focused = !deactivated;
                             if !deactivated {
+                                // Only a window in sight is activated, should the unlock message get lost.
+                                ctx.screen = crate::SessionScreen::default();
                                 // Cancel-on-activate safety: abort any in-flight deferred minimize
                                 // glide-out immediately so the window stays visible & responsive!
                                 let _ = cancel_pending_minimize_in_ctx(ctx);
@@ -2625,7 +2766,8 @@ mod win_app {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
                                 let _ = sync_window_geometry_if_needed(hwnd, ctx, false);
-                                if ctx.in_sizemove {
+                                // WM_SIZE has already drawn the new size, and the timer keeps animations going.
+                                if ctx.in_sizemove && ctx.dirty {
                                     let dt = ctx
                                         .last_modal_render
                                         .elapsed()
@@ -2641,7 +2783,7 @@ mod win_app {
                                         ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
                                     }
                                     ctx.dirty = false;
-                                } else {
+                                } else if !ctx.in_sizemove {
                                     ctx.dirty = true;
                                 }
                             }
@@ -3017,6 +3159,9 @@ mod win_app {
                 });
                 LRESULT(0)
             }
+
+            // The main loop drains the queue after any message and redraws if that changed something.
+            WM_APP_AUDIO_WAKE if wparam.0 == audio_viz::WAKE_DRAIN_ONLY => LRESULT(0),
 
             WM_APP_AUDIO_WAKE => {
                 WIN_CTX.with(|cell| {
@@ -4020,6 +4165,10 @@ mod win_app {
                     renderer,
                     ui,
                     dirty: true,
+                    screen: crate::SessionScreen::default(),
+                    cloaked: false,
+                    last_cloak_check: Instant::now(),
+                    concealed: false,
                     in_sizemove: false,
                     last_modal_render: Instant::now(),
                     high_surrogate: None,
@@ -4064,6 +4213,8 @@ mod win_app {
             let _ = InvalidateRect(Some(hwnd), None, false);
             sync_global_hotkeys_for_hwnd(hwnd);
 
+            win_compat::watch_session_screen(hwnd);
+
             // High-resolution kernel timer on Win10 1803+, falling back to standard waitable timer on Win7/8
             let hr_timer: Option<HANDLE> = win_compat::create_waitable_timer_compat();
 
@@ -4079,15 +4230,23 @@ mod win_app {
                 watchdog::start_ui_watchdog(hwnd.0 as isize, crate::sync_guard::current_tid());
             }
 
+            let mut was_animating = false;
             while running {
-                let is_minimized = IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool();
+                let is_hidden = IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool();
+                let mut is_minimized = is_hidden;
+                let mut cloaked = false;
                 let mut animating = false;
 
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
-                            if !is_minimized {
+                            if is_hidden {
+                                ctx.concealed = false;
+                            } else {
                                 let _ = sync_window_geometry_if_needed(hwnd, ctx, false);
+                                update_concealed(hwnd, ctx, was_animating);
+                                is_minimized = ctx.concealed;
+                                cloaked = ctx.concealed && ctx.cloaked;
                             }
                             let force_mon = ctx.force_mon_refresh;
                             ctx.force_mon_refresh = false;
@@ -4096,7 +4255,8 @@ mod win_app {
                             if is_minimized {
                                 let was_min = ctx.ui.is_window_minimized;
                                 ctx.ui.pause_motion_art_for_minimize();
-                                if !was_min
+                                if is_hidden
+                                    && !was_min
                                     && (ctx.ui.is_aggressive_memory_trim_enabled()
                                         || ctx.ui.has_pending_heavy_mem_trim())
                                 {
@@ -4119,6 +4279,8 @@ mod win_app {
                         crate::logger::warn("ui", "Skipped re-entrant WIN_CTX borrow in main loop tick");
                     }
                 });
+
+                was_animating = animating;
 
                 // Only transition EcoQoS / timer-resolution guard on visible-animating <-> idle/minimized changes!
                 eco_qos_guard.apply(is_minimized, animating);
@@ -4148,6 +4310,7 @@ mod win_app {
                     last_frame = Instant::now();
 
                     let mut pacing = (1u32, 60u32, None::<u64>);
+                    let mut monitor_hz = 60u32;
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
@@ -4172,6 +4335,7 @@ mod win_app {
                                 watchdog::mark_ui_first_frame_ready();
                                 ctx.dirty = false;
                                 pacing = ctx.ui.effective_frame_pacing();
+                                monitor_hz = ctx.monitor_hz;
                                 if ctx.ui.bili_video_stage.open && ctx.ui.is_window_fullscreen {
                                     if ctx.ui.should_hide_video_cursor() {
                                         let _ = SetCursor(None);
@@ -4191,16 +4355,22 @@ mod win_app {
                     }
 
                     // Single-source pacing:
-                    // - Focused hardware VSync (`sync_interval > 0`): driven by DXGI VBlank; only guard occluded early return.
+                    // - Focused hardware VSync (`sync_interval > 0`): `Present` blocks only once two frames are
+                    //   queued; otherwise the frame waits for the compositor's next vblank here.
                     // - Unfocused visible Lyrics & software-paced paths (`sync_interval == 0`): driven SOLELY by the
                     //   monotonic high-res waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) with zero beat-frequency jitter!
                     let (sync_interval, resolved_hz, sw_target_ns) = pacing;
                     let wait_ns = if sync_interval > 0 {
                         next_sw_deadline = None;
-                        let elapsed_ns = frame_start.elapsed().as_nanos() as u64;
-                        let min_ns = 1_000_000_000u64 / (resolved_hz.max(30) as u64);
-                        if elapsed_ns + 1_800_000 < min_ns {
-                            min_ns.saturating_sub(elapsed_ns)
+                        let elapsed = frame_start.elapsed();
+                        if elapsed < Duration::from_secs(1) / resolved_hz.max(30) {
+                            crate::vsync_wait_ns(
+                                win_compat::compositor_vblank_clock(),
+                                crate::plugins::clock_shm::query_qpc(),
+                                elapsed,
+                                sync_interval,
+                                monitor_hz,
+                            )
                         } else {
                             0
                         }
@@ -4221,7 +4391,9 @@ mod win_app {
                             let due_100ns = -((wait_ns / 100) as i64);
                             if SetWaitableTimer(th, &due_100ns, 0, None, None, false).is_ok() {
                                 if resolved_hz <= 35 {
-                                    // Wake immediately (<0.1ms) on mouse/wheel/key input or WM_APP_AUDIO_WAKE (new motion frame)!
+                                    // Wake immediately (<0.1ms) on mouse/wheel/key input or WM_APP_AUDIO_WAKE (new motion frame),
+                                    // and on global hotkeys and sent messages (activation, snapping) that would
+                                    // otherwise sit out a 125-250 ms tick.
                                     let handles = [th];
                                     let wait_ms = ((wait_ns / 1_000_000) as u32)
                                         .saturating_add(12)
@@ -4229,9 +4401,18 @@ mod win_app {
                                     let _ = MsgWaitForMultipleObjectsEx(
                                         Some(&handles),
                                         wait_ms,
-                                        QS_INPUT | QS_POSTMESSAGE,
+                                        QS_ALLINPUT,
                                         MWMO_INPUTAVAILABLE,
                                     );
+                                    let rest_ns =
+                                        crate::min_frame_wait_ns(frame_start.elapsed(), monitor_hz);
+                                    let due_100ns = -((rest_ns / 100) as i64);
+                                    if rest_ns >= 250_000
+                                        && SetWaitableTimer(th, &due_100ns, 0, None, None, false)
+                                            .is_ok()
+                                    {
+                                        let _ = WaitForSingleObject(th, 50);
+                                    }
                                 } else {
                                     let wait_ms = ((wait_ns / 1_000_000) as u32)
                                         .saturating_add(16)
@@ -4261,10 +4442,8 @@ mod win_app {
                     };
 
                     if should_draw {
-                        let min_idle_ns = 1_000_000_000u64 / (idle_mon_hz as u64);
-                        let elapsed_ns = last_frame.elapsed().as_nanos() as u64;
-                        if elapsed_ns < min_idle_ns {
-                            let wait_ns = min_idle_ns - elapsed_ns;
+                        let wait_ns = crate::min_frame_wait_ns(last_frame.elapsed(), idle_mon_hz);
+                        if wait_ns > 0 {
                             if let Some(th) = hr_timer {
                                 let due_100ns = -((wait_ns / 100).max(1) as i64);
                                 if SetWaitableTimer(th, &due_100ns, 0, None, None, false).is_ok() {
@@ -4330,7 +4509,7 @@ mod win_app {
                         }
                     }
 
-                    let mut marquee_wake_ms: Option<u32> = None;
+                    let mut idle_wake_ms: Option<u32> = None;
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
@@ -4342,18 +4521,21 @@ mod win_app {
                                     ctx.renderer.release_row_fx_surfaces();
                                     ctx.renderer.trim_gpu_staging_if_dirty();
                                 } else {
-                                    marquee_wake_ms = ctx.ui.marquee_next_wake_ms();
+                                    idle_wake_ms = ctx.ui.idle_next_wake_ms();
                                 }
                             }
                         }
                     });
-                    if let Some(ms) = marquee_wake_ms {
-                        let _ = SetTimer(Some(hwnd), MARQUEE_WAKE_TIMER_ID, ms, None);
+                    if let Some(ms) = idle_wake_ms {
+                        let _ = SetTimer(Some(hwnd), IDLE_WAKE_TIMER_ID, ms, None);
                     } else {
-                        let _ = KillTimer(Some(hwnd), MARQUEE_WAKE_TIMER_ID);
+                        let _ = KillTimer(Some(hwnd), IDLE_WAKE_TIMER_ID);
                     }
-
-
+                    if cloaked {
+                        let _ = SetTimer(Some(hwnd), CLOAK_POLL_TIMER_ID, 100, None);
+                    } else {
+                        let _ = KillTimer(Some(hwnd), CLOAK_POLL_TIMER_ID);
+                    }
 
                     // Restore OS default power throttling before blocking in GetMessageW!
                     eco_qos_guard.apply(is_minimized, false);
@@ -4380,7 +4562,8 @@ mod win_app {
                             DispatchMessageW(&msg);
                         }
                     }
-                    last_frame = Instant::now() - std::time::Duration::from_millis(16);
+                    // Time spent asleep is no frame time, but a frame drawn just now still counts for pacing.
+                    last_frame = last_frame.max(Instant::now() - Duration::from_millis(16));
                 }
             }
 
@@ -4935,5 +5118,83 @@ mod tray_tests {
         let out = recover_tray_icon_registration(|| false, || {}, || false, || false, || {});
         assert_eq!(out, TrayRegistrationOutcome::Failed);
         assert!(!out.is_ready());
+    }
+}
+
+#[cfg(test)]
+mod frame_pacing_tests {
+    use super::{min_frame_wait_ns, vsync_wait_ns, SessionScreen, VblankClock};
+    use std::time::Duration;
+
+    #[test]
+    fn a_locked_disconnected_or_dark_screen_is_out_of_sight() {
+        let mut s = SessionScreen::default();
+        assert!(!s.is_out_of_sight());
+        // Fast user switching locks as well; both have to end.
+        s.on_session_change(7);
+        s.on_session_change(2);
+        s.on_session_change(1);
+        assert!(s.is_out_of_sight());
+        s.on_session_change(8);
+        assert!(!s.is_out_of_sight());
+        s.on_display_status(2);
+        assert!(!s.is_out_of_sight(), "dimmed is still readable");
+        s.on_display_status(0);
+        assert!(s.is_out_of_sight());
+        s.on_display_status(1);
+        s.on_session_change(5);
+        assert_eq!(s, SessionScreen::default());
+    }
+
+    #[test]
+    fn vsync_wait_lands_on_vblanks_without_drifting() {
+        const FREQ: i64 = 10_000_000;
+        for (mon, true_hz) in [
+            (59u32, 59.94f64),
+            (60, 59.94),
+            (60, 60.0),
+            (120, 119.88),
+            (143, 143.98),
+            (165, 164.8),
+            (240, 239.76),
+        ] {
+            let period = (FREQ as f64 / true_hz).round() as i64;
+            let clock = VblankClock { vblank: 7_777, period, ticks_per_sec: FREQ };
+            for k in 1..=2i64 {
+                // Every frame renders for 2 ms and the timer fires 0.4 ms late.
+                let mut start = clock.vblank + 50 * period + 4_000;
+                for frame in 1..=2_000i64 {
+                    let now = start + 20_000;
+                    let wait = vsync_wait_ns(
+                        Some(clock),
+                        now,
+                        Duration::from_nanos(20_000 * 100),
+                        k as u32,
+                        mon,
+                    );
+                    start = now + wait as i64 / 100 + 4_000;
+                    let refreshes = (start - clock.vblank) / period - 50;
+                    assert_eq!(refreshes, frame * k, "{mon} Hz, every {k} refreshes");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vsync_wait_leaves_room_for_present_without_a_matching_clock() {
+        let elapsed = Duration::from_millis(3);
+        let other_monitor = VblankClock { vblank: 1, period: 69_444, ticks_per_sec: 10_000_000 };
+        for clock in [None, Some(other_monitor)] {
+            let wait = vsync_wait_ns(clock, 1_000_000, elapsed, 1, 60);
+            assert!((11_500_000..12_500_000).contains(&wait), "{wait}");
+            assert_eq!(vsync_wait_ns(clock, 1_000_000, Duration::from_millis(17), 1, 60), 0);
+        }
+    }
+
+    #[test]
+    fn input_driven_frames_stay_within_the_refresh_rate() {
+        assert_eq!(min_frame_wait_ns(Duration::from_millis(2), 100), 8_000_000);
+        assert_eq!(min_frame_wait_ns(Duration::from_millis(16), 144), 0);
+        assert_eq!(min_frame_wait_ns(Duration::from_secs(3600), 60), 0);
     }
 }

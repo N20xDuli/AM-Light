@@ -558,6 +558,9 @@ mod win32_impl {
     #[cfg(feature = "full-app")]
     use windows::Win32::Foundation::{SetLastError, WIN32_ERROR};
     use windows::Win32::Graphics::DirectComposition::IDCompositionDevice;
+    use windows::Win32::Graphics::Dwm::{
+        DwmGetCompositionTimingInfo, DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_TIMING_INFO,
+    };
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
     use windows::Win32::Graphics::Gdi::{
         GetDC, GetDeviceCaps, MonitorFromWindow, ReleaseDC, HMONITOR, LOGPIXELSX,
@@ -818,6 +821,74 @@ mod win32_impl {
         )
         .or_else(|_| CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS.0))
         .ok()
+    }
+
+    /// The compositor's current refresh clock; `None` while it does not run.
+    pub fn compositor_vblank_clock() -> Option<crate::VblankClock> {
+        let mut info = DWM_TIMING_INFO {
+            cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info` is a sized out-parameter; since Windows 8.1 only a null window is accepted.
+        unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut info) }.ok()?;
+        (info.qpcVBlank > 0 && info.qpcRefreshPeriod > 0).then(|| crate::VblankClock {
+            vblank: info.qpcVBlank as i64,
+            period: info.qpcRefreshPeriod as i64,
+            ticks_per_sec: crate::plugins::clock_shm::query_qpc_freq(),
+        })
+    }
+
+    /// Whether the compositor keeps a shown window out of sight, as on another virtual desktop.
+    pub fn is_window_cloaked(hwnd: HWND) -> bool {
+        let mut cloaked = 0u32;
+        // SAFETY: the out-parameter is a `u32` of the size passed. Windows 7 answers with an error.
+        let res = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut c_void,
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        res.is_ok() && cloaked != 0
+    }
+
+    /// `GUID_SESSION_DISPLAY_STATUS` (Windows 8 and later).
+    const SESSION_DISPLAY_STATUS: GUID = GUID::from_u128(0x2b84c20e_ad23_4ddf_93db_05ffbd7efca5);
+    const PBT_POWERSETTINGCHANGE: usize = 0x8013;
+
+    #[repr(C)]
+    struct PowerBroadcastSetting {
+        setting: GUID,
+        data_len: u32,
+        data: u32,
+    }
+
+    /// Asks Windows to tell `hwnd` when the session is locked or its display goes dark.
+    pub unsafe fn watch_session_screen(hwnd: HWND) {
+        type RegisterSession = unsafe extern "system" fn(HWND, u32) -> BOOL;
+        type RegisterPower = unsafe extern "system" fn(HANDLE, *const GUID, u32) -> *mut c_void;
+        if let Some(register) = loaded_or_load_module(w!("wtsapi32.dll"))
+            .and_then(|m| load_proc::<RegisterSession>(m, s!("WTSRegisterSessionNotification")))
+        {
+            // NOTIFY_FOR_THIS_SESSION = 0
+            let _ = register(hwnd, 0);
+        }
+        if let Some(register) = loaded_or_load_module(w!("user32.dll"))
+            .and_then(|m| load_proc::<RegisterPower>(m, s!("RegisterPowerSettingNotification")))
+        {
+            // DEVICE_NOTIFY_WINDOW_HANDLE = 0
+            let _ = register(HANDLE(hwnd.0), &SESSION_DISPLAY_STATUS, 0);
+        }
+    }
+
+    /// The display status in a `WM_POWERBROADCAST`, if it is about the session's display.
+    pub unsafe fn session_display_status(wparam: WPARAM, lparam: LPARAM) -> Option<u32> {
+        if wparam.0 != PBT_POWERSETTINGCHANGE {
+            return None;
+        }
+        let setting = (lparam.0 as *const PowerBroadcastSetting).as_ref()?;
+        (setting.setting == SESSION_DISPLAY_STATUS && setting.data_len == 4).then_some(setting.data)
     }
 
     // ---- Dynamic DWM Window Attributes (Vista+ dwmapi, graceful Win10/11 attribute probes) ----
