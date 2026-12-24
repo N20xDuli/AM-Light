@@ -624,6 +624,7 @@ pub struct D2DRenderer {
     mesh_last_bake_at: Option<std::time::Instant>,
     mesh_last_fallback_bake_at: Option<std::time::Instant>,
     mesh_last_art_stem: String,
+    mesh_cover_fade: aurora_and_media::MeshCoverFade,
     mesh_last_free_blur: bool,
     mesh_last_pipeline: LyricsAuroraPipeline,
     mesh_aurora_bake_seq: u64,

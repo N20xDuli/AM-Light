@@ -1794,6 +1794,20 @@ impl AppUi {
                 dt,
                 self.settings.reduce_motion,
             );
+            let (pointer, mouse_down) = if self.has_blocking_modal_above_lyrics() {
+                ((-9999.0, -9999.0), false)
+            } else {
+                (self.mouse_pos, self.mouse_down)
+            };
+            self.lyrics_view.step_controls(
+                pointer,
+                mouse_down,
+                self.shuffle_on,
+                self.repeat_on,
+                is_playing_now,
+                anim_dt,
+                self.settings.reduce_motion,
+            );
         }
 
         // Hide Listen Together completely on the Lyrics Overlay (matching Minimal Mode icon behavior!)

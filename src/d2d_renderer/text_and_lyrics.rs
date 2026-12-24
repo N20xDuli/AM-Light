@@ -1,5 +1,26 @@
 use super::*;
 
+/// Largest bitmap a single lyric line gets.
+const LYRICS_LINE_MAX_PX_W: f32 = 2800.0;
+const LYRICS_LINE_MAX_PX_H: f32 = 960.0;
+
+/// Raster scale of a lyric line that still fits the largest bitmap. A very wide or tall line gets a
+/// little softer; without this it would be cropped and then stretched back over its box.
+fn fit_lyrics_line_scale(scale: f32, dip_w: f32, dip_h: f32) -> f32 {
+    scale
+        .min(LYRICS_LINE_MAX_PX_W / dip_w.max(1.0))
+        .min(LYRICS_LINE_MAX_PX_H / dip_h.max(1.0))
+}
+
+fn lyrics_line_bitmap_px(dip_w: f32, dip_h: f32, scale: f32) -> (u32, u32) {
+    // The tolerance keeps a line that exactly fits from being rounded up past the limit.
+    let px = |dip: f32, min: f32, max: f32| (dip * scale - 0.01).ceil().clamp(min, max) as u32;
+    (
+        px(dip_w, 32.0, LYRICS_LINE_MAX_PX_W),
+        px(dip_h, 24.0, LYRICS_LINE_MAX_PX_H),
+    )
+}
+
 impl D2DRenderer {
     /// Renders the user's configured custom background (SolidColor with zero-banding GPU dither,
     /// static/animated WIC bitmap, static/animated Vector SVG with SMIL & CSS `@keyframes`, or
@@ -2431,6 +2452,7 @@ impl D2DRenderer {
         }
         self.lyrics_mesh_bmp = None;
         self.lyrics_mesh_out_bmp = None;
+        self.mesh_cover_fade = Default::default();
         self.aurora_opt.reset();
         for slot in &mut self.row_fx_slots {
             slot.bitmap = None;
@@ -2779,9 +2801,13 @@ impl D2DRenderer {
         align: TextAlign,
         main_layout: &IDWriteTextLayout,
         bg_layout: Option<(&IDWriteTextLayout, f32)>,
+        romaji_layout: Option<(&IDWriteTextLayout, f32)>,
         trans_layout: Option<(&IDWriteTextLayout, f32)>,
     ) {
-        let scale = self.effective_lyrics_blur_scale();
+        let pad_dip = 24.0f32;
+        let dip_w = (vocal_max_w + pad_dip * 2.0).clamp(64.0, 2400.0);
+        let dip_h = (total_h + pad_dip * 2.0).clamp(32.0, 820.0);
+        let scale = fit_lyrics_line_scale(self.effective_lyrics_blur_scale(), dip_w, dip_h);
         if let Some(existing) = self.lyrics_bmp_cache.get_touch(&key) {
             if (existing.scale - scale).abs() < 0.01 {
                 return;
@@ -2792,16 +2818,7 @@ impl D2DRenderer {
             return;
         }
 
-        let pad_dip = 24.0f32;
-        let dip_w = (vocal_max_w + pad_dip * 2.0).clamp(64.0, 2400.0);
-        let dip_h = (total_h + pad_dip * 2.0).clamp(32.0, 820.0);
-        let max_px_w = if self.lyrics_aa_enabled && self.lyrics_aa_mode == LyricsAntialiasingMode::High {
-            2800
-        } else {
-            2400
-        };
-        let px_w = ((dip_w * scale).ceil() as u32).clamp(32, max_px_w);
-        let px_h = ((dip_h * scale).ceil() as u32).clamp(24, 960);
+        let (px_w, px_h) = lyrics_line_bitmap_px(dip_w, dip_h, scale);
 
         unsafe {
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -2880,6 +2897,15 @@ impl D2DRenderer {
                 self.dc.SetTransform(&scale_xf);
             }
 
+            if let Some((rom_lay, rom_dy)) = romaji_layout {
+                self.draw_text_layout_subpixel(
+                    rom_lay,
+                    pad_dip,
+                    pad_dip + rom_dy,
+                    Color::rgba(255, 255, 255, 0.58),
+                );
+            }
+
             if let Some((tr_lay, tr_dy)) = trans_layout {
                 self.draw_text_layout_subpixel(
                     tr_lay,
@@ -2946,8 +2972,7 @@ impl D2DRenderer {
             return false;
         }
 
-        let b_px_w = ((dip_w * scale).ceil() as u32).clamp(32, 2400);
-        let b_px_h = ((dip_h * scale).ceil() as u32).clamp(24, 720);
+        let (b_px_w, b_px_h) = lyrics_line_bitmap_px(dip_w, dip_h, scale);
         let sigma_px = ((sigma_q as f32) * 0.5) * scale;
 
         unsafe {
@@ -4361,6 +4386,32 @@ impl D2DRenderer {
         );
     }
 
+}
+
+#[cfg(test)]
+mod lyric_line_bitmap_tests {
+    use super::*;
+
+    #[test]
+    fn a_lyric_line_bitmap_keeps_the_shape_of_its_line() {
+        // Wide 4K column at High antialiasing, a tall wrapped line, and an ordinary one.
+        for (dip_w, dip_h, scale) in [
+            (1300.0f32, 130.0f32, 2.5f32),
+            (700.0, 460.0, 2.5),
+            (2400.0, 820.0, 2.0),
+            (520.0, 110.0, 1.25),
+        ] {
+            let fitted = fit_lyrics_line_scale(scale, dip_w, dip_h);
+            let (w, h) = lyrics_line_bitmap_px(dip_w, dip_h, fitted);
+            assert!(w as f32 <= LYRICS_LINE_MAX_PX_W && h as f32 <= LYRICS_LINE_MAX_PX_H);
+            let (sx, sy) = (w as f32 / dip_w, h as f32 / dip_h);
+            assert!(
+                (sx - sy).abs() < 0.02,
+                "{dip_w}x{dip_h} at {scale}: {sx} across, {sy} down"
+            );
+        }
+        assert_eq!(fit_lyrics_line_scale(1.25, 520.0, 110.0), 1.25);
+    }
 }
 
 #[cfg(test)]

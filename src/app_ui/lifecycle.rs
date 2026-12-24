@@ -5931,25 +5931,8 @@ impl AppUi {
             if (self.lyrics_view.cover_scale - 0.83).abs() > 0.005 {
                 return true;
             }
-            if self.lyrics_view.animator.user_scroll_offset.abs() > 0.25
-                || self.lyrics_view.animator.user_scroll_vel.abs() > 0.5
-            {
-                return true;
-            }
-            if self
-                .lyrics_view
-                .animator
-                .line_states
-                .iter()
-                .any(|s| {
-                    !s.y_spring.is_settled()
-                        || !s.press_spring.is_settled()
-                        || !s.blur_spring.is_settled()
-                        || !s.active_blend.is_settled_norm()
-                        || s.char_lifts.iter().any(|l| !l.is_settled_norm())
-                        || s.bg_char_lifts.iter().any(|l| !l.is_settled_norm())
-                })
-            {
+            // Lines only step while there are lyrics to step.
+            if self.current_lyrics.is_some() && self.lyrics_view.animator.is_moving() {
                 return true;
             }
         }
@@ -5989,6 +5972,21 @@ impl AppUi {
             }
         }
         false
+    }
+
+    /// The mouse cursor gets out of the way in full screen once the pointer has rested a while.
+    pub fn should_hide_idle_cursor(&self) -> bool {
+        self.should_hide_video_cursor()
+            || self.should_hide_viz_cursor()
+            || (self.show_lyrics_overlay
+                && self.is_window_fullscreen
+                && self.lyrics_open_spring.value > 0.99
+                && self.mouse_pos.0 >= 0.0
+                && self.mouse_pos.1 >= 0.0
+                && self.last_mouse_move_at.elapsed().as_secs_f32() > 2.4
+                && self.active_drag.is_none()
+                && self.context_menu.is_none()
+                && !self.has_blocking_modal_above_lyrics())
     }
 
     /// Returns true if `(lx, ly)` (logical DIP) hovers an interactive button, input box, or slider.

@@ -22592,6 +22592,7 @@ fn dispersion_default_zero_migration_and_turkey_storefront_support() {
 mod local_library;
 mod look;
 mod overlays;
+mod lyrics_page;
 mod perf_pages;
 mod ui_gallery;
 mod shelves;
