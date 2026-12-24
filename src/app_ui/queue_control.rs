@@ -129,13 +129,15 @@ impl AppUi {
         current.map_or(0, |i| i + 1)
     }
 
-    /// Plays `tr` right after the current song; the list goes on behind it.
-    pub(in crate::app_ui) fn play_inserted_track(&mut self, tr: AgentTrackInput) {
+    /// Puts `tracks` right after the current song and plays the last of them; the list goes on
+    /// behind it.
+    fn play_inserted_tracks(&mut self, tracks: Vec<AgentTrackInput>) {
         let at = if self.hybrid_queue_active && !self.hybrid_queue.is_empty() {
             (self.hybrid_queue_index + 1).min(self.hybrid_queue.len())
         } else {
             self.adopt_engine_queue()
         };
+        let skipped = tracks.len().saturating_sub(1);
         if !self.hybrid_original_queue.is_empty() {
             let original_at = at
                 .checked_sub(1)
@@ -146,19 +148,26 @@ impl AppUi {
                         .position(|t| same_queue_song(t, cur))
                 })
                 .map_or(self.hybrid_original_queue.len(), |p| p + 1);
-            self.hybrid_original_queue.insert(original_at, tr.clone());
+            self.hybrid_original_queue
+                .splice(original_at..original_at, tracks.iter().cloned());
         }
-        self.hybrid_queue.insert(at, tr);
-        self.play_single_hybrid_track_at(at, None);
+        self.hybrid_queue.splice(at..at, tracks);
+        self.play_single_hybrid_track_at(at + skipped, None);
     }
 
     /// Starts the first "play next" song, if there is one.
     pub(in crate::app_ui) fn play_queued_next(&mut self) -> bool {
-        let Some(tr) = self.play_next_queue.pop_front() else {
+        self.play_waiting_song(0)
+    }
+
+    /// Starts the "play next" song at `idx`. Those in front of it are skipped, not kept waiting.
+    pub(in crate::app_ui) fn play_waiting_song(&mut self, idx: usize) -> bool {
+        if idx >= self.play_next_queue.len() {
             return false;
-        };
+        }
+        let tracks: Vec<AgentTrackInput> = self.play_next_queue.drain(..=idx).collect();
         self.play_next_changed();
-        self.play_inserted_track(tr);
+        self.play_inserted_tracks(tracks);
         true
     }
 

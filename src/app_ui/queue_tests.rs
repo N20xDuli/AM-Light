@@ -538,3 +538,21 @@ fn every_native_queue_tag_counts_as_the_native_player() {
         assert!(!is_native_player_tag(be.mode_tag()), "{be:?}");
     }
 }
+
+#[test]
+fn choosing_a_waiting_song_skips_the_ones_before_it_and_keeps_the_shuffled_order() {
+    let be = PlaybackBackend::Spotify;
+    let mut ui = ui_playing(be, &["sp:3", "sp:1", "sp:2"], "sp:3");
+    ui.shuffle_on = true;
+    ui.play_next_queue = songs(&["sp:a", "sp:b", "sp:c"]).into();
+    let row = {
+        let (q, _, _) = ui.active_queue_tracks_with_offset();
+        assert_eq!(ids(&q), ["sp:3", "sp:a", "sp:b", "sp:c", "sp:1", "sp:2"]);
+        q.iter().position(|t| t.id == "sp:b").unwrap()
+    };
+    ui.execute_action(UiAction::JumpQueueIndex(row));
+    assert_eq!(ui.smtc.title, song("sp:b").name);
+    let (q, _, _) = ui.active_queue_tracks_with_offset();
+    assert_eq!(ids(&q), ["sp:3", "sp:a", "sp:b", "sp:c", "sp:1", "sp:2"]);
+    assert_eq!(ids(&Vec::from(ui.play_next_queue.clone())), ["sp:c"]);
+}

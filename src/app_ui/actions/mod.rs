@@ -679,10 +679,7 @@ impl AppUi {
                     if self.hybrid_queue_active {
                         match target {
                             QueueJumpTarget::PlayNext(pn_idx) => {
-                                if let Some(tr) = self.play_next_queue.remove(pn_idx) {
-                                    self.play_next_changed();
-                                    self.play_inserted_track(tr);
-                                }
+                                self.play_waiting_song(pn_idx);
                             }
                             QueueJumpTarget::Base(base_idx) => {
                                 self.play_single_hybrid_track_at(base_idx, None);
@@ -695,7 +692,9 @@ impl AppUi {
                                 let homogeneous = q.iter().all(|t| {
                                     self.queued_track_backend(t, playing_be) == playing_be
                                 });
-                                if homogeneous && idx < q.len() {
+                                // Handed over anew while shuffle is on, the list would get
+                                // another order than the one shown.
+                                if homogeneous && !self.shuffle_on && idx < q.len() {
                                     self.play_next_queue.clear();
                                     self.play_next_changed();
                                     self.play_tracks_async_for_backend(
@@ -704,13 +703,13 @@ impl AppUi {
                                         None,
                                         Some(playing_be),
                                     );
-                                } else if let Some(tr) = self.play_next_queue.remove(pn_idx) {
-                                    self.play_next_changed();
-                                    self.play_inserted_track(tr);
+                                } else {
+                                    self.play_waiting_song(pn_idx);
                                 }
                             }
                             QueueJumpTarget::Base(base_idx) => {
                                 if pn_len > 0
+                                    && !self.shuffle_on
                                     && idx < insert_at
                                     && q.iter().all(|t| {
                                         self.queued_track_backend(t, playing_be) == playing_be
