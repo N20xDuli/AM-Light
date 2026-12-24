@@ -1199,7 +1199,7 @@ impl AppUi {
         let card_h = 152.0f32 + plugin_row_extra_h;
         let foot_h = Self::settings_footer_height(r, active_be.description(), cw);
         let sec_h = 27.0 + card_h + 6.0 + foot_h + 18.0;
-        if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+        if settings_widgets::near_view(y, sec_h, view_h) {
             let cy = Self::draw_ipad_section_header(r, cx, y, cw, "音源");
             let card = RectF::new(cx, cy, cw, card_h);
             Self::draw_ipad_card_box(r, card, false);
@@ -1220,13 +1220,6 @@ impl AppUi {
                     UiAction::SetPlaybackBackend(be),
                 )
             });
-            self.draw_ipad_segmented(
-                r,
-                RectF::new(cx + 16.0, cy + 10.0, cw - 32.0, 36.0),
-                row1_items,
-                11.8,
-                false,
-            );
 
             // Row 2: Local & NAS / Bilibili Audio / Spotify / Custom Source / External SMTC
             let be_row2: [PlaybackBackend; 5] = [
@@ -1244,13 +1237,15 @@ impl AppUi {
                     UiAction::SetPlaybackBackend(be),
                 )
             });
-            self.draw_ipad_segmented(
-                r,
-                RectF::new(cx + 16.0, cy + 52.0, cw - 32.0, 36.0),
-                row2_items,
-                11.8,
-                false,
-            );
+            // Both lines in the size that suits the longest name.
+            let room = (cw - 32.0 - 6.0) / 5.0 - 6.0;
+            let size = be_row1.iter().chain(&be_row2).fold(11.8, |size, be| {
+                Self::fitting_size(r, &i18n::ui_label(be.short_label()), size, 600, room, 8.8)
+            });
+            for (dy, items) in [(10.0, row1_items), (52.0, row2_items)] {
+                let rect = RectF::new(cx + 16.0, cy + dy, cw - 32.0, 36.0);
+                self.draw_ipad_segmented(r, rect, items, size, false);
+            }
 
             if !plugin_backends.is_empty() {
                 let mut px = cx + 16.0;
@@ -1672,7 +1667,7 @@ impl AppUi {
         let card_h = header_h + stepper_h + callout_h;
         let sec_h = card_h + 18.0;
 
-        if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+        if settings_widgets::near_view(y, sec_h, view_h) {
             let card = RectF::new(cx, y, cw, card_h);
             Self::draw_ipad_card_box(r, card, false);
             let mut py = y;
@@ -1892,7 +1887,7 @@ impl AppUi {
         }
         let card_h = faqs.len() as f32 * 62.0;
         let sec_h = 27.0 + card_h + 22.0;
-        if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+        if settings_widgets::near_view(y, sec_h, view_h) {
             let mut py = Self::draw_ipad_section_header(r, cx, y, cw, "常见问题");
             Self::draw_ipad_card_box(r, RectF::new(cx, py, cw, card_h), false);
             for (i, faq) in faqs.iter().enumerate() {

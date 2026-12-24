@@ -2198,41 +2198,11 @@ impl AppUi {
             cur
         };
 
-        let is_light = Theme::is_light();
-        let off_col = if is_light {
-            if hovered && !disabled {
-                Color::rgba(120, 120, 128, 0.32)
-            } else {
-                Color::rgba(120, 120, 128, 0.22)
-            }
-        } else if hovered && !disabled {
-            Color::rgba(134, 134, 142, 0.44)
-        } else {
-            Color::rgba(120, 120, 128, 0.36)
-        };
-        let on_col = Color::rgb(52, 199, 89);
-        let mut track_col = off_col.lerp(on_col, pos);
-        let alpha_mul = if disabled { 0.44 } else { 1.0 };
-        track_col = track_col.with_alpha(track_col.a * alpha_mul);
-        r.fill_rounded_rect(sw, sw.h * 0.5, track_col);
-
-        let knob_r = 11.5f32;
-        let knob_x = sw.x + 14.0 + pos * (sw.w - 28.0);
-        let knob_y = sw.center_y();
-        if r.surface_style() != UiSurfaceStyle::FrostedGlass && !disabled {
-            r.fill_circle(
-                knob_x,
-                knob_y + 1.0,
-                knob_r + 0.3,
-                Color::rgba(0, 0, 0, if is_light { 0.07 } else { 0.24 }),
-            );
-        }
-        r.fill_circle(
-            knob_x,
-            knob_y,
-            knob_r,
-            Color::rgba(255, 255, 255, if disabled { 0.72 } else { 1.0 }),
-        );
+        let key = self.settings_place_key("plugin_switch", anim_key, sw);
+        let hover = self.eval_hover_alpha(key, hovered && !disabled);
+        let held = !disabled && self.settings_pointer(hit_rect).1;
+        let held = self.settings_press_amount(key, held);
+        settings_widgets::paint_switch(r, sw, pos, held, hover, !disabled);
 
         if !disabled {
             if let Some(act) = action {
@@ -2279,6 +2249,13 @@ impl AppUi {
         let pill_rad = seg_h * 0.5;
         let sel_idx = options.iter().position(|o| o.value == selected_value);
         let top_guard = self.settings_top_guard_y();
+        if self.settings_window_view {
+            self.settings_controls.drawn.push(settings_widgets::DrawnControl::Segments {
+                rect,
+                selected: sel_idx,
+                count: n,
+            });
+        }
 
         let mut hov_alphas = vec![0.0f32; n];
         for (i, opt) in options.iter().enumerate() {
@@ -2428,7 +2405,7 @@ impl AppUi {
         row_h: f32,
         view_h: f32,
     ) {
-        if py + row_h < -60.0 || py > view_h + 60.0 {
+        if !settings_widgets::near_view(py, row_h, view_h) {
             return;
         }
         let is_light = Theme::is_light();
@@ -2441,11 +2418,6 @@ impl AppUi {
             Theme::text_secondary()
         } else {
             Color::rgba(255, 255, 255, 0.52)
-        };
-        let input_bg = if is_light {
-            Color::rgba(118, 118, 128, 0.095)
-        } else {
-            Color::rgba(255, 255, 255, 0.065)
         };
 
         match &field.control {
@@ -2789,13 +2761,7 @@ impl AppUi {
                 self.plugins_ui
                     .field_input_rects
                     .push((target.clone(), box_r));
-                let border = if focused {
-                    accent.with_alpha(0.85)
-                } else {
-                    Theme::card_border()
-                };
-                r.fill_rounded_rect(box_r, 9.0, input_bg);
-                r.stroke_rounded_rect_inset(box_r, 9.0, border, if focused { 1.4 } else { 1.0 });
+                self.draw_settings_field_box(r, box_r, focused);
 
                 let stored = self
                     .plugins_ui
@@ -2898,13 +2864,7 @@ impl AppUi {
                 self.plugins_ui
                     .field_input_rects
                     .push((target.clone(), box_r));
-                let border = if focused {
-                    accent.with_alpha(0.85)
-                } else {
-                    Theme::card_border()
-                };
-                r.fill_rounded_rect(box_r, 9.0, input_bg);
-                r.stroke_rounded_rect_inset(box_r, 9.0, border, if focused { 1.4 } else { 1.0 });
+                self.draw_settings_field_box(r, box_r, focused);
 
                 let draft_len = self
                     .plugins_ui
@@ -2998,8 +2958,7 @@ impl AppUi {
                 let gap = 7.0f32;
                 let box_w = (inner_w - clear_w - pick_w - gap * 2.0).max(120.0);
                 let box_r = RectF::new(inner_x, box_y, box_w, 32.0);
-                r.fill_rounded_rect(box_r, 9.0, input_bg);
-                r.stroke_rounded_rect(box_r, 9.0, Theme::card_border(), 1.0);
+                self.draw_settings_field_box(r, box_r, false);
 
                 let cur_path = self
                     .plugins_ui
@@ -3133,7 +3092,7 @@ impl AppUi {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("插件设置");
-        if py + 28.0 >= -60.0 && py <= view_h + 60.0 {
+        if settings_widgets::near_view(py, 28.0, view_h) {
             r.draw_text(
                 title,
                 RectF::new(cx + 18.0, py + 6.0, cw - 36.0, 18.0),
@@ -3148,7 +3107,7 @@ impl AppUi {
         py += 28.0;
 
         for (i, field) in schema.fields.iter().enumerate() {
-            if i > 0 && py >= -60.0 && py <= view_h + 60.0 {
+            if i > 0 && settings_widgets::near_view(py, 0.0, view_h) {
                 Self::draw_ipad_divider(r, cx, cw, py);
             }
             let fh = measure_schema_field_height(r, field, cw);
@@ -3166,13 +3125,13 @@ impl AppUi {
             if sec.fields.is_empty() && sec.title.trim().is_empty() {
                 continue;
             }
-            if py >= -60.0 && py <= view_h + 60.0 {
+            if settings_widgets::near_view(py, 0.0, view_h) {
                 Self::draw_ipad_divider(r, cx, cw, py);
             }
             let sec_desc = sec.description.as_deref().map(str::trim).unwrap_or("");
             let has_desc = !sec_desc.is_empty();
             let hdr_h = if has_desc { 42.0 } else { 28.0 };
-            if py + hdr_h >= -60.0 && py <= view_h + 60.0 {
+            if settings_widgets::near_view(py, hdr_h, view_h) {
                 r.draw_text(
                     &sec.title,
                     RectF::new(cx + 18.0, py + 7.0, cw - 36.0, 17.0),
@@ -3198,7 +3157,7 @@ impl AppUi {
             }
             py += hdr_h;
             for (i, field) in sec.fields.iter().enumerate() {
-                if i > 0 && py >= -60.0 && py <= view_h + 60.0 {
+                if i > 0 && settings_widgets::near_view(py, 0.0, view_h) {
                     Self::draw_ipad_divider(r, cx, cw, py);
                 }
                 let fh = measure_schema_field_height(r, field, cw);
@@ -3208,7 +3167,7 @@ impl AppUi {
         }
         // Compact footer utility strip: open config JSON or this plugin's folder.
         Self::draw_ipad_divider(r, cx, cw, py);
-        if py + SCHEMA_FOOTER_H >= -60.0 && py <= view_h + 60.0 {
+        if settings_widgets::near_view(py, SCHEMA_FOOTER_H, view_h) {
             let bh = 26.0f32;
             let by = py + (SCHEMA_FOOTER_H - bh) * 0.5;
             let gap = 7.0f32;
@@ -3256,7 +3215,7 @@ impl AppUi {
         });
         let val_w = (inner_w - lbl_w - 8.0).max(80.0);
         for (lbl, val) in &info.rows {
-            if py + 24.0 >= -60.0 && py <= view_h + 60.0 {
+            if settings_widgets::near_view(py, 24.0, view_h) {
                 r.draw_text(
                     &i18n::ui_label(lbl),
                     RectF::new(inner_x, py, lbl_w, 22.0),
@@ -3283,7 +3242,7 @@ impl AppUi {
         if hint_lines > 0 {
             py += 4.0;
             let hh = (hint_lines as f32) * 16.5;
-            if py + hh >= -60.0 && py <= view_h + 60.0 {
+            if settings_widgets::near_view(py, hh, view_h) {
                 r.draw_text(
                     info.hint,
                     RectF::new(inner_x, py, inner_w, hh + 2.0),
@@ -3298,7 +3257,7 @@ impl AppUi {
             py += hh;
         }
         py += 10.0;
-        if py + 28.0 >= -60.0 && py <= view_h + 60.0 {
+        if settings_widgets::near_view(py, 28.0, view_h) {
             let bh = 28.0f32;
             let gap = 7.0f32;
             let mut bx = inner_x;
@@ -3359,7 +3318,7 @@ impl AppUi {
             let reason_h = (reason_lines as f32) * 17.0;
             let detail_h = (detail_lines as f32) * 16.0;
             let card_h = 12.0 + 21.0 + 4.0 + reason_h + 3.0 + detail_h + 12.0;
-            if y + card_h >= -60.0 && y <= view_h + 60.0 {
+            if settings_widgets::near_view(y, card_h, view_h) {
                 let card = RectF::new(cx, y, cw, card_h);
                 let amber = Theme::signal_amber();
                 r.fill_rounded_rect(
@@ -3437,7 +3396,7 @@ impl AppUi {
             let foot_h = (foot_lines as f32) * 16.5;
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
 
-            if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+            if settings_widgets::near_view(y, sec_h, view_h) {
                 let cy = Self::draw_ipad_section_header(r, cx, y, cw, "导入");
                 let card = RectF::new(cx, cy, cw, card_h);
                 Self::draw_ipad_card_box(r, card, false);
@@ -3456,18 +3415,7 @@ impl AppUi {
 
                 let url_focused =
                     matches!(self.plugins_ui.focused_input, Some(PluginFocusedInput::Url));
-                let input_bg = if is_light {
-                    Color::rgba(118, 118, 128, 0.095)
-                } else {
-                    Color::rgba(255, 255, 255, 0.065)
-                };
-                let input_border = if url_focused {
-                    accent.with_alpha(0.85)
-                } else {
-                    Theme::card_border()
-                };
-                r.fill_rounded_rect(input_r, 9.0, input_bg);
-                r.stroke_rounded_rect_inset(input_r, 9.0, input_border, if url_focused { 1.4 } else { 1.0 });
+                self.draw_settings_field_box(r, input_r, url_focused);
 
                 let (disp_url, url_col) = if self.plugins_ui.url_input.is_empty() {
                     if url_focused {
@@ -3630,7 +3578,7 @@ impl AppUi {
         } else {
             format!("已安装插件 ({})", plugins.len())
         };
-        if y + 27.0 >= -60.0 && y <= view_h + 60.0 {
+        if settings_widgets::near_view(y, 27.0, view_h) {
             y = Self::draw_ipad_section_header(r, cx, y, cw, &hdr_title);
         } else {
             y += 27.0;
@@ -3638,7 +3586,7 @@ impl AppUi {
 
         if plugins.is_empty() {
             let empty_h = 84.0f32;
-            if y + empty_h >= -60.0 && y <= view_h + 60.0 {
+            if settings_widgets::near_view(y, empty_h, view_h) {
                 let card = RectF::new(cx, y, cw, empty_h);
                 Self::draw_ipad_card_box(r, card, true);
                 r.draw_icon(
@@ -3814,7 +3762,7 @@ impl AppUi {
             };
             let card_h = header_h + schema_h;
 
-            if y + card_h >= -60.0 && y <= view_h + 60.0 {
+            if settings_widgets::near_view(y, card_h, view_h) {
                 let card = RectF::new(cx, y, cw, card_h);
                 Self::draw_ipad_card_box(r, card, false);
 
@@ -4108,7 +4056,7 @@ impl AppUi {
         let foot_h = (foot_lines as f32) * 16.5;
         let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
 
-        if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+        if settings_widgets::near_view(y, sec_h, view_h) {
             let cy = Self::draw_ipad_section_header(r, cx, y, cw, "界面布局");
             let card = RectF::new(cx, cy, cw, card_h);
             Self::draw_ipad_card_box(r, card, false);
@@ -4211,15 +4159,16 @@ impl AppUi {
         let foot_h = (foot_lines as f32) * 16.5;
         let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
 
-        if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+        if settings_widgets::near_view(y, sec_h, view_h) {
             let cy = Self::draw_ipad_section_header(r, cx, y, cw, "直播与桌面挂件");
             let card = RectF::new(cx, cy, cw, card_h);
             Self::draw_ipad_card_box(r, card, false);
 
             // Row 1: Default-OFF toggle
-            self.draw_ipad_toggle_row(
+            self.draw_settings_toggle_row(
                 r,
                 RectF::new(cx, cy, cw, row1_h),
+                settings_widgets::RowKind::First,
                 SettingsToggleId::CompanionGateway,
                 "本地挂件接口",
                 "用于 OBS 浏览器源和桌面挂件，仅限本机。",

@@ -1459,6 +1459,8 @@ pub enum SfIcon {
     Flame,
     /// Rounded dual-antenna TV glyph (Bilibili brand mark).
     BiliTv,
+    /// Circled "i" (About).
+    Info,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

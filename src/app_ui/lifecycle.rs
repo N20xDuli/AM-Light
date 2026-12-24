@@ -671,6 +671,7 @@ impl AppUi {
             settings_nav: settings_nav::SettingsNavState::new(),
             settings_window_view: false,
             settings_locating: false,
+            settings_controls: Default::default(),
             settings_hwnd: 0,
             pending_settings_section: None,
             pending_settings_detail: None,
