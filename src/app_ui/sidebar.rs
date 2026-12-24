@@ -881,29 +881,46 @@ impl AppUi {
 
         // Scrollable Sidebar Navigation Items (reserve 58px at bottom for user/settings bar)
         let footer_reserve = if layout.sidebar.hide_footer { 12.0 } else { 58.0 };
-        let nav_clip = RectF::new(x0, y, sb.w - 1.0, (sb.h - y - footer_reserve).max(80.0));
+        let nav_clip = RectF::new(x0, y, sb.w - 1.0, (sb.bottom() - y - footer_reserve).max(80.0));
         self.sidebar_nav_rect = nav_clip;
+        let sel_row = self.sidebar_selected_row(&layout, edit_t);
+        self.track_sidebar_selection(sel_row, nav_clip.h);
         r.push_clip(nav_clip);
+        let pushed_fade = self.push_sidebar_edge_fade(r, nav_clip);
 
         let nav_origin_y = y;
         y -= self.sidebar_scroll_y;
 
         // Smoothly gliding active-route selection pill (drawn behind sidebar rows!)
-        let sel_pill_alpha = self.sidebar_sel_alpha_spring.value.clamp(0.0, 1.0) * (1.0 - edit_t);
+        let sel_pill_alpha = self.sidebar_sel_alpha_spring.value.clamp(0.0, 1.0)
+            * (1.0 - edit_t)
+            * sel_row.map_or(1.0, |row| row.alpha);
         if self.sidebar_sel_initialized && sel_pill_alpha > 0.008 {
             let sel_y = nav_origin_y + self.sidebar_sel_y_spring.value - self.sidebar_scroll_y;
             let sel_pill = RectF::new(x0 + 10.0, sel_y, sb.w - 20.0, 36.0);
+            // At rest it is cut together with its row by the section that opens or closes.
+            let sel_clip = sel_row
+                .and_then(|row| row.section)
+                .filter(|_| self.sidebar_sel_y_spring.is_settled())
+                .map(|(top, bottom)| {
+                    RectF::new(x0, y + top, sb.w - 1.0, (bottom - top).max(0.0))
+                });
             if sel_pill.bottom() >= nav_clip.y && sel_pill.y <= nav_clip.bottom() {
                 let sb_sel = Theme::sidebar_selected();
+                if let Some(clip) = sel_clip {
+                    r.push_clip(clip);
+                }
                 r.fill_rounded_rect(
                     sel_pill,
                     9.0,
                     sb_sel.with_alpha(sb_sel.a * sel_pill_alpha),
                 );
+                if sel_clip.is_some() {
+                    r.pop_clip();
+                }
             }
         }
 
-        let mut found_sel_rel_y: Option<f32> = None;
         let is_bili = self.settings.playback_backend == PlaybackBackend::Bilibili;
         let mut drew_any_section = false;
 
@@ -934,12 +951,6 @@ impl AppUi {
                                     self.settings.hidden_sidebar_keys.iter().any(|k| k == key);
                                 if hidden && edit_t <= 0.005 {
                                     continue;
-                                }
-                                if !hidden
-                                    && !self.sidebar_edit_mode
-                                    && self.route == *target_route
-                                {
-                                    found_sel_rel_y = Some(y - nav_origin_y + self.sidebar_scroll_y);
                                 }
                                 y = self.draw_sidebar_row(
                                     r,
@@ -1014,11 +1025,7 @@ impl AppUi {
 
         if lib_t > 0.004 {
             let lib_items = self.sidebar_library_items_for();
-            let lib_slots = if is_bili {
-                &layout.sidebar.library_bilibili
-            } else {
-                &layout.sidebar.library_standard
-            };
+            let lib_slots = self.sidebar_library_slots(&layout);
             let mut full_lib_h = 0.0f32;
             for slot in lib_slots {
                 match slot {
@@ -1064,14 +1071,6 @@ impl AppUi {
                                 self.settings.hidden_sidebar_keys.iter().any(|k| k == key);
                             if hidden && edit_t <= 0.005 {
                                 continue;
-                            }
-                            if !hidden
-                                && !self.sidebar_edit_mode
-                                && lib_t > 0.45
-                                && self.route == *target_route
-                            {
-                                found_sel_rel_y =
-                                    Some(inner_y - nav_origin_y + self.sidebar_scroll_y);
                             }
                             inner_y = self.draw_sidebar_row(
                                 r,
@@ -1119,7 +1118,8 @@ impl AppUi {
             let ref_btn = RectF::new(pl_hdr.right() - 44.0, pl_hdr.y + 3.0, 22.0, 22.0);
             let ref_hov = show_pl_refresh
                 && nav_clip.contains(self.mouse_pos.0, self.mouse_pos.1)
-                && ref_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+                && RectF::new(ref_btn.x - 3.0, pl_hdr.y, 28.0, pl_hdr.h)
+                    .contains(self.mouse_pos.0, self.mouse_pos.1);
             let ph_hov = nav_clip.contains(self.mouse_pos.0, self.mouse_pos.1)
                 && pl_hdr.contains(self.mouse_pos.0, self.mouse_pos.1)
                 && !ref_hov;
@@ -1176,7 +1176,8 @@ impl AppUi {
                 });
             }
             if show_pl_refresh {
-                if let Some(clipped_ref) = intersect_rect(ref_btn, nav_clip) {
+                let ref_hit = RectF::new(ref_btn.x - 3.0, pl_hdr.y, 28.0, pl_hdr.h);
+                if let Some(clipped_ref) = intersect_rect(ref_hit, nav_clip) {
                     self.hit_regions.push(HitRegion {
                         rect: clipped_ref,
                         action: UiAction::RefreshPlaylistsManual,
@@ -1222,13 +1223,6 @@ impl AppUi {
 
             if !pushed_sec || sec_clip.h > 0.5 {
                 if !hidden_all || edit_t > 0.005 {
-                    if !hidden_all
-                        && !self.sidebar_edit_mode
-                        && pl_t > 0.45
-                        && self.route == PageRoute::LibPlaylists
-                    {
-                        found_sel_rel_y = Some(inner_y - nav_origin_y + self.sidebar_scroll_y);
-                    }
                     inner_y = self.draw_sidebar_row(
                         r,
                         x0,
@@ -1250,19 +1244,16 @@ impl AppUi {
                     .filter(|pl| !is_bili || Self::is_bili_sidebar_favorite_card(pl))
                     .chain(pls_extra.iter())
                 {
-                    if let Some(sel_y) = self.draw_sidebar_playlist_entry_row(
+                    self.draw_sidebar_playlist_entry_row(
                         r,
                         x0,
                         sb.w,
                         inner_y,
-                        nav_origin_y,
                         active_clip,
                         pl,
                         pl_t,
                         row_alpha,
-                    ) {
-                        found_sel_rel_y = Some(sel_y);
-                    }
+                    );
                     inner_y += 37.0;
                 }
             }
@@ -1360,19 +1351,16 @@ impl AppUi {
                             .iter()
                             .filter(|pl| Self::is_valid_bili_sidebar_season_card(pl))
                         {
-                            if let Some(sel_y) = self.draw_sidebar_playlist_entry_row(
+                            self.draw_sidebar_playlist_entry_row(
                                 r,
                                 x0,
                                 sb.w,
                                 inner_y,
-                                nav_origin_y,
                                 active_clip,
                                 pl,
                                 bs_t,
                                 row_alpha,
-                            ) {
-                                found_sel_rel_y = Some(sel_y);
-                            }
+                            );
                             inner_y += 37.0;
                         }
                     }
@@ -1389,28 +1377,6 @@ impl AppUi {
             }
         }
 
-        // Update sliding selection pill spring target!
-        if let Some(rel_y) = found_sel_rel_y {
-            if !self.sidebar_sel_initialized
-                || self.sidebar_sel_alpha_spring.value < 0.08
-                || self.settings.reduce_motion
-            {
-                self.sidebar_sel_y_spring.snap(rel_y);
-                self.sidebar_sel_initialized = true;
-            } else {
-                self.sidebar_sel_y_spring.target = rel_y;
-            }
-            self.sidebar_sel_alpha_spring.target = 1.0;
-            if self.settings.reduce_motion {
-                self.sidebar_sel_alpha_spring.snap(1.0);
-            }
-        } else {
-            self.sidebar_sel_alpha_spring.target = 0.0;
-            if self.settings.reduce_motion {
-                self.sidebar_sel_alpha_spring.snap(0.0);
-            }
-        }
-
         let nav_total_h = (y + self.sidebar_scroll_y) - nav_origin_y + 8.0;
         self.sidebar_max_scroll_y = (nav_total_h - nav_clip.h).max(0.0);
         if self.sidebar_scroll_target_y > self.sidebar_max_scroll_y {
@@ -1420,6 +1386,10 @@ impl AppUi {
             self.sidebar_scroll_y = self.sidebar_max_scroll_y;
         }
 
+        if pushed_fade {
+            r.pop_layer();
+        }
+        self.draw_sidebar_scroll_indicator(r, nav_clip);
         r.pop_clip();
 
         // Bottom Account / Settings Footer (`sb.x`-relative) with concentric bottom-left corner radius
@@ -2972,23 +2942,17 @@ impl AppUi {
         x0: f32,
         sb_w: f32,
         inner_y: f32,
-        nav_origin_y: f32,
         active_clip: RectF,
         pl: &MediaCardItem,
         sec_t: f32,
         row_alpha: f32,
-    ) -> Option<f32> {
+    ) {
         let row = RectF::new(x0 + 10.0, inner_y, sb_w - 20.0, 36.0);
         let is_sel = !self.sidebar_edit_mode
             && matches!(
                 &self.route,
                 PageRoute::ContainerDetail { id, .. } if id == &pl.id
             );
-        let sel_rel_y = if is_sel && sec_t > 0.45 {
-            Some(inner_y - nav_origin_y + self.sidebar_scroll_y)
-        } else {
-            None
-        };
         if row.bottom() >= active_clip.y && row.y <= active_clip.bottom() {
             let is_hov = active_clip.h > 1.0
                 && active_clip.contains(self.mouse_pos.0, self.mouse_pos.1)
@@ -3085,7 +3049,6 @@ impl AppUi {
                 }
             }
         }
-        sel_rel_y
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4166,7 +4129,7 @@ impl AppUi {
     }
 
     #[inline]
-    fn is_layout_plugin_button_active(&self, plugin_id: &str) -> bool {
+    pub(in crate::app_ui) fn is_layout_plugin_button_active(&self, plugin_id: &str) -> bool {
         if self
             .plugins_ui
             .effective_safe_mode()

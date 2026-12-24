@@ -1154,6 +1154,15 @@ impl AppUi {
                 sb_drag,
                 self.settings.reduce_motion,
             );
+            self.sidebar_scrollbar.step(
+                dt,
+                self.sidebar_scroll_y,
+                self.sidebar_scroll_vel_y,
+                if self.sidebar_nav_rect.w > 0.0 { self.sidebar_max_scroll_y } else { 0.0 },
+                false,
+                false,
+                self.settings.reduce_motion,
+            );
             let alpha_drag = matches!(self.active_drag, Some(ActiveDrag::AlphaIndexScrub(_)));
             self.alpha_index
                 .step(dt, alpha_drag, self.settings.reduce_motion);

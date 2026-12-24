@@ -310,10 +310,12 @@ impl AppUi {
             UiAction::ToggleSectionLibrary => {
                 self.sec_library_open = !self.sec_library_open;
                 self.sec_library_spring.target = if self.sec_library_open { 1.0 } else { 0.0 };
+                self.remember_sidebar_section("library", self.sec_library_open);
             }
             UiAction::ToggleSectionPlaylists => {
                 self.sec_playlists_open = !self.sec_playlists_open;
                 self.sec_playlists_spring.target = if self.sec_playlists_open { 1.0 } else { 0.0 };
+                self.remember_sidebar_section("playlists", self.sec_playlists_open);
             }
             UiAction::ToggleSectionBiliSeasons => {
                 self.sec_bili_seasons_open = !self.sec_bili_seasons_open;
@@ -322,6 +324,7 @@ impl AppUi {
                 if self.settings.reduce_motion {
                     self.sec_bili_seasons_spring.snap(t);
                 }
+                self.remember_sidebar_section("bili_seasons", self.sec_bili_seasons_open);
             }
             UiAction::FocusSearch => {
                 self.search_focused = true;

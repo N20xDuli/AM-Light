@@ -73,6 +73,11 @@ impl AppUi {
         lyrics_view.show_romaji = settings.lyrics_show_romaji;
 
         let init_sb = if settings.sidebar_collapsed { 0.0 } else { 1.0 };
+        let sec_open = |key: &str| !settings.sidebar_closed_sections.iter().any(|k| k == key);
+        let (lib_open, pls_open, seasons_open) =
+            (sec_open("library"), sec_open("playlists"), sec_open("bili_seasons"));
+        let sec_spring =
+            |open: bool| lyrics::Spring1D::new(if open { 1.0 } else { 0.0 }, 1.0, 380.0, 39.0);
         let now = Instant::now();
         let playlist_cache = if wake_hwnd != 0 {
             PlaylistDiskCache::load()
@@ -223,21 +228,23 @@ impl AppUi {
             sidebar_scroll_target_y: 0.0,
             sidebar_scroll_vel_y: 0.0,
             sidebar_max_scroll_y: 0.0,
+            sidebar_scrollbar: PageScrollbarState::default(),
             last_wheel_inst: None,
             wheel_streak: 1.0,
             sidebar_nav_rect: RectF::default(),
             sidebar_edit_mode: false,
-            sec_library_open: true,
-            sec_playlists_open: true,
-            sec_bili_seasons_open: true,
+            sec_library_open: lib_open,
+            sec_playlists_open: pls_open,
+            sec_bili_seasons_open: seasons_open,
             sidebar_open_spring: lyrics::Spring1D::new(init_sb, 1.0, 380.0, 39.0),
-            sec_library_spring: lyrics::Spring1D::new(1.0, 1.0, 380.0, 39.0),
-            sec_playlists_spring: lyrics::Spring1D::new(1.0, 1.0, 380.0, 39.0),
-            sec_bili_seasons_spring: lyrics::Spring1D::new(1.0, 1.0, 380.0, 39.0),
+            sec_library_spring: sec_spring(lib_open),
+            sec_playlists_spring: sec_spring(pls_open),
+            sec_bili_seasons_spring: sec_spring(seasons_open),
             sidebar_edit_spring: lyrics::Spring1D::new(0.0, 1.0, 380.0, 39.0),
             sidebar_sel_y_spring: lyrics::Spring1D::new(0.0, 1.0, 420.0, 41.0),
             sidebar_sel_alpha_spring: lyrics::Spring1D::new(1.0, 1.0, 380.0, 39.0),
             sidebar_sel_initialized: false,
+            sidebar_sel_key: 0,
             last_hovered_interactive: false,
             last_comments_hover_hit: None,
             minimal_mode: false,
@@ -3077,6 +3084,7 @@ impl AppUi {
         self.scroll_y.to_bits().hash(&mut h);
         self.sidebar_scroll_y.to_bits().hash(&mut h);
         ((self.page_scrollbar.activity_t.clamp(0.0, 1.0) * 255.0).round() as u32).hash(&mut h);
+        ((self.sidebar_scrollbar.activity_t.clamp(0.0, 1.0) * 255.0).round() as u32).hash(&mut h);
         ((self.page_scrollbar.hover_t.clamp(0.0, 1.0) * 255.0).round() as u32).hash(&mut h);
         sb_layout_w.to_bits().hash(&mut h);
         ((tb_guard_a.clamp(0.0, 1.0) * 255.0).round() as u32).hash(&mut h);
@@ -5294,6 +5302,7 @@ impl AppUi {
             || self
                 .page_scrollbar
                 .is_animating(matches!(self.active_drag, Some(ActiveDrag::PageScrollbar { .. })))
+            || self.sidebar_scrollbar.is_animating(false)
             || self
                 .alpha_index
                 .is_animating(matches!(self.active_drag, Some(ActiveDrag::AlphaIndexScrub(_))))
@@ -5608,6 +5617,7 @@ impl AppUi {
             || self
                 .page_scrollbar
                 .is_animating(matches!(self.active_drag, Some(ActiveDrag::PageScrollbar { .. })))
+            || self.sidebar_scrollbar.is_animating(false)
             || self
                 .alpha_index
                 .is_animating(matches!(self.active_drag, Some(ActiveDrag::AlphaIndexScrub(_))))
