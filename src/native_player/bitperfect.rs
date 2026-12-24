@@ -2058,6 +2058,7 @@ unsafe fn render_bitperfect_inner(
     let mut last_default_probe = Instant::now();
     let mut device_failures = 0usize;
     let mut natural_finished = false;
+    let mut next_announced = false;
     // Set when the switch is turned off mid-track: the position the regular path continues from.
     let mut switch_out: Option<f64> = None;
     // Set on pause: the device is released and the track resumes from here.
@@ -2329,6 +2330,7 @@ unsafe fn render_bitperfect_inner(
         // 5. Publish the audible position from the device clock.
         let played = sink.played_sec();
         last_pos = audible(&sink, seek_base_sec, &mut tl);
+        handover::announce_when_near_end(gen, last_pos, info.dur_sec, &mut next_announced);
         if awaiting_onset {
             if played > onset_ref_sec + 0.001
                 && sync_audible_clock_and_settle_seek(

@@ -877,6 +877,10 @@ impl AppUi {
             // Wire seamless queue auto-advance & next/prev for all native streaming backends
             // (NetEase / QQ Music / Local & NAS / Bilibili / AM Pending local playback)
             let rt_handle = ui.rt.handle().clone();
+            let warm_rt = rt_handle.clone();
+            native_player::set_next_song_callback(std::sync::Arc::new(move |tag, track, gen| {
+                warm_rt.spawn(async move { prepare_next_native_track(&tag, &track, gen).await });
+            }));
             let adv_tx = ui.tx.clone();
             let adv_hwnd = wake_hwnd;
             native_player::set_auto_advance_gen_callback(std::sync::Arc::new(
