@@ -233,20 +233,14 @@ impl AppUi {
             }
             return;
         }
-        if !self.settings.player_bar_volume_expanded
-            && self.bar_volume_visible
-            && ((self.show_volume_popover
-                && self.volume_popover_rect.w > 0.0
-                && self
-                    .volume_popover_rect
-                    .inset(-6.0, -6.0)
-                    .contains(self.mouse_pos.0, self.mouse_pos.1))
-                || (self.volume_popover_anchor.w > 0.0
-                    && self
-                        .volume_popover_anchor
-                        .inset(-6.0, -6.0)
-                        .contains(self.mouse_pos.0, self.mouse_pos.1)))
+        let on_volume = |rect: RectF| {
+            rect.w > 0.0 && rect.inset(-6.0, -6.0).contains(self.mouse_pos.0, self.mouse_pos.1)
+        };
+        if self.bar_volume_visible
+            && (on_volume(self.player_fx.volume_slot)
+                || (self.show_volume_popover && on_volume(self.volume_popover_rect)))
         {
+            self.player_fx.note_volume();
             let delta = (delta_notches * 0.05).clamp(-0.20, 0.20) as f64;
             let cur = self
                 .smtc
@@ -2051,6 +2045,28 @@ impl AppUi {
         }
     }
 
+    /// The current song as a list entry, for its menu.
+    fn current_song_track(&self) -> AgentTrackInput {
+        if let Some(tr) = self
+            .cached_queue_upcoming_at
+            .checked_sub(1)
+            .and_then(|i| self.cached_queue_tracks.get(i))
+            .filter(|tr| tr.name == self.smtc.title && tr.artist_name == self.smtc.artist)
+        {
+            return tr.clone();
+        }
+        AgentTrackInput {
+            id: self.smtc.adam_id.clone().unwrap_or_default(),
+            catalog_id: self.smtc.adam_id.clone(),
+            name: self.smtc.title.clone(),
+            artist_name: self.smtc.artist.clone(),
+            album_name: self.smtc.album.clone(),
+            duration_sec: self.smtc.duration_sec,
+            artwork_url: self.smtc.artwork_url.clone(),
+            ..Default::default()
+        }
+    }
+
     /// The "•••" menu of whatever song or container lies under the pointer, opened at the pointer.
     fn context_menu_action_at(&self, x: f32, y: f32) -> Option<UiAction> {
         let anchor = RectF::new(x, y, 1.0, 1.0);
@@ -2120,6 +2136,12 @@ impl AppUi {
                     .then(|| self.local_visible_track_at(*index))
                     .flatten()
                     .map(track_menu),
+                // Cover and title in the player bar; the lyrics button is smaller.
+                UiAction::ToggleLyricsOverlay
+                    if hr.rect.w > 60.0 && !self.smtc.title.is_empty() =>
+                {
+                    Some(track_menu(self.current_song_track()))
+                }
                 UiAction::OpenDetailContextMenu { .. } => {
                     Some(UiAction::OpenDetailContextMenu { anchor })
                 }

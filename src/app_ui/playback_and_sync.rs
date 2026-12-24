@@ -740,6 +740,7 @@ impl AppUi {
 
         if is_next || is_prev {
             self.note_user_navigation();
+            self.player_fx.skipped(is_next);
         }
         if is_next && self.play_queued_next() {
             return;

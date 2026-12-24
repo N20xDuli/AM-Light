@@ -370,6 +370,7 @@ mod text_and_lyrics;
 mod types;
 mod language_fonts;
 mod live_parts;
+mod player_glyphs;
 pub(crate) use language_fonts::LanguageFontSet;
 use language_fonts::{apply_ui_text_locale, ui_text_key_seed, UI_BASELINE_EM, UI_LINE_HEIGHT_EM};
 

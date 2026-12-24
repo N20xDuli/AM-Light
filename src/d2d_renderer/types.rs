@@ -1449,6 +1449,8 @@ pub enum SfIcon {
     Layers,
     /// Clean rounded solid surface square (Solid mode).
     SquareBox,
+    /// Over-ear headphones (output device).
+    Headphones,
     /// Horizontal text alignment icons (Lyrics alignment).
     AlignLeft,
     AlignCenter,
@@ -1521,6 +1523,13 @@ pub(in crate::d2d_renderer) enum IconGeomKind {
     PersonShoulders,
     MusicNoteFill,
     TranslateStrokes,
+    SpeakerBodyFill,
+    SpeakerWaveStroke,
+    /// Loudspeaker cut in two along the mute slash.
+    SpeakerCutFill,
+    HeadphonesBand,
+    /// One arrow of the skip glyphs; `true` points forward.
+    SkipArrow(bool),
     FullscreenEnter,
     FullscreenExit,
     NetEaseSwirl,

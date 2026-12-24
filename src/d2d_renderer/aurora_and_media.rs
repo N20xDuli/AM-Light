@@ -2801,6 +2801,34 @@ impl D2DRenderer {
                     add_poly(&[(0.02, 0.70), (0.36, -0.08), (0.70, 0.70)], false, false);
                     add_poly(&[(0.15, 0.42), (0.57, 0.42)], false, false);
                 }
+                IconGeomKind::SpeakerBodyFill => {
+                    add_poly(&player_glyphs::SPEAKER_BODY, true, true);
+                }
+                IconGeomKind::SpeakerCutFill => {
+                    for above in [true, false] {
+                        add_poly(&player_glyphs::speaker_beside_slash(above), true, true);
+                    }
+                }
+                IconGeomKind::HeadphonesBand => {
+                    let mut pts = [(-0.62f32, 0.16f32); 15];
+                    for (k, slot) in pts[1..14].iter_mut().enumerate() {
+                        let a = PI + (k as f32 / 12.0) * PI;
+                        *slot = (0.62 * a.cos(), -0.02 + 0.62 * a.sin());
+                    }
+                    pts[14] = (0.62, 0.16);
+                    add_poly(&pts, false, false);
+                }
+                IconGeomKind::SkipArrow(forward) => {
+                    add_poly(&player_glyphs::skip_arrow(forward), true, true);
+                }
+                IconGeomKind::SpeakerWaveStroke => {
+                    let mut pts = [(0.0f32, 0.0f32); 7];
+                    for (k, slot) in pts.iter_mut().enumerate() {
+                        let a = -0.65 + (k as f32 / 6.0) * 1.30;
+                        *slot = (0.16 + 0.42 * a.cos(), 0.42 * a.sin());
+                    }
+                    add_poly(&pts, false, false);
+                }
                 IconGeomKind::NetEaseSwirl => {
                     // Signature NetEase Cloud Music treble-clef / vinyl swirl centered inside circular badge
                     let mut pts = Vec::with_capacity(28);
@@ -3302,6 +3330,16 @@ impl D2DRenderer {
             SfIcon::MoreDots => {
                 for x_off in [-0.52f32, 0.0, 0.52] {
                     self.fill_circle(cx + s * x_off, cy, s * 0.15, color);
+                }
+            }
+            SfIcon::Headphones => {
+                self.stroke_cached_icon_geom(IconGeomKind::HeadphonesBand, cx, cy, s, color, sw);
+                for x in [-0.72f32, 0.42] {
+                    self.fill_rounded_rect(
+                        RectF::new(cx + s * x, cy + s * 0.08, s * 0.30, s * 0.60),
+                        s * 0.13,
+                        color,
+                    );
                 }
             }
             // Caption glyphs are hairlines on the pixel grid, like the ones Windows draws itself.

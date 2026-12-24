@@ -2038,6 +2038,7 @@ pub enum UiAction {
     ToggleContextArtistSubmenu,
     ToggleContextSortSubmenu,
     ToggleMorePopoverArtistSubmenu,
+    ToggleMorePopoverDevicesSubmenu,
     SetDetailSortField(DetailSortField),
     SetDetailSortDescending(bool),
     /// Column title: ascending, descending, back to the list's own order.

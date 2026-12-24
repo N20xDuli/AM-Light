@@ -24,15 +24,30 @@ pub(in crate::app_ui) struct MiniProgress {
     pub labels: Option<(RectF, RectF)>,
     pub track_col: Color,
     pub fill_col: Color,
+    /// 0 = thin line, 1 = thick line with a knob (under the pointer or being dragged).
+    pub grow: f32,
 }
 
+const PROGRESS_KNOB_R: f32 = 5.0;
+
 impl MiniProgress {
+    fn center_y(&self) -> f32 {
+        // Moves up a little so that the knob stays inside the bar.
+        self.bar.center_y() - 1.5 * self.grow
+    }
+
+    /// Lower edge for a time label that never touches what `draw` repaints.
+    pub fn bubble_bottom(&self) -> f32 {
+        self.center_y().min(self.area().y) - 2.0
+    }
+
     fn area(&self) -> RectF {
         let mut a = self.bar;
         if let Some((l, t)) = self.labels {
             a = RectF::new(l.x, l.y, t.right() - l.x, l.h);
         }
-        a.inset(-2.0, -2.0)
+        let knob = PROGRESS_KNOB_R * self.grow;
+        a.inset(-2.0 - knob, -2.0 - knob * 0.8)
     }
 
     pub fn draw(&self, r: &mut D2DRenderer, position_sec: f64, duration_sec: f64) {
@@ -54,9 +69,19 @@ impl MiniProgress {
                 );
             }
         }
-        r.fill_rounded_rect(self.bar, 1.5, self.track_col);
+        let h = self.bar.h + 2.5 * self.grow;
+        let bar = RectF::new(self.bar.x, self.center_y() - h * 0.5, self.bar.w, h);
+        r.fill_rounded_rect(bar, h * 0.5, self.track_col);
         let frac = (position_sec / duration_sec).clamp(0.0, 1.0) as f32;
-        crate::lyrics_view::draw_smooth_progress_fill(r, self.bar, frac, self.fill_col);
+        crate::lyrics_view::draw_smooth_progress_fill(r, bar, frac, self.fill_col);
+        if self.grow > 0.01 {
+            r.fill_circle(
+                bar.x + bar.w * frac,
+                self.center_y(),
+                PROGRESS_KNOB_R * self.grow,
+                self.fill_col.with_alpha(1.0),
+            );
+        }
     }
 }
 

@@ -1475,6 +1475,8 @@ impl AppUi {
             && custom_bg_active_now
             && r.has_active_custom_bg_animation(&custom_bg_cfg, self.settings.reduce_motion);
 
+        self.step_player_fx(r, anim_dt);
+
         // Pre-compute layout geometry needed by R4 Cadence Alignment & Dirty-Rect Plan
         let on_visualizer_page = self.route == PageRoute::Visualizer && !self.show_lyrics_overlay;
         let viz_fullscreen = on_visualizer_page && self.is_window_fullscreen;
@@ -1699,6 +1701,13 @@ impl AppUi {
                     let k = if raw_5[i] > self.eq_bars_smooth[i] { atk } else { rel };
                     self.eq_bars_smooth[i] += (raw_5[i] - self.eq_bars_smooth[i]) * k;
                 }
+            } else if self.settings.reduce_motion {
+                // Still bars, shaped like the visualizer icon, mark the song that is playing.
+                self.eq_bars_smooth = if is_playing_now {
+                    [0.38, 0.76, 1.0, 0.72, 0.42]
+                } else {
+                    [0.0; 5]
+                };
             } else {
                 let decay = (-12.0 * eq_dt).exp();
                 for b in &mut self.eq_bars_smooth {

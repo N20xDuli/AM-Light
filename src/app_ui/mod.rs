@@ -242,7 +242,11 @@ mod page_plugins;
 mod page_settings;
 mod language_fonts;
 mod playback_and_sync;
+mod player_fx;
+use player_fx::{Fx, PlayerFx};
 mod queue_control;
+mod queue_popover;
+use queue_popover::QueueFx;
 mod queue_session;
 mod render_loop;
 mod runtime_ctx;
@@ -862,6 +866,8 @@ pub struct AppUi {
     mini_marquee_start: Instant,
     mini_marquee_text_w: f32,
     mini_marquee_box_w: f32,
+    player_fx: PlayerFx,
+    queue_fx: QueueFx,
     pub queue_popover_rect: RectF,
     pub queue_scroll_y: f32,
     pub queue_scroll_target_y: f32,
@@ -900,6 +906,9 @@ pub struct AppUi {
     pub sidebar_footer_popover_rect: RectF,
     pub more_popover_artist_submenu_open: bool,
     pub more_popover_artist_row_rect: RectF,
+    /// The open submenu lists output devices instead of artists.
+    pub more_popover_submenu_devices: bool,
+    pub more_popover_devices_row_rect: RectF,
     pub more_popover_submenu_rect: RectF,
     pub more_popover_submenu_scroll_y: f32,
     pub more_popover_submenu_max_scroll_y: f32,
@@ -1007,6 +1016,8 @@ impl AppUi {
 mod detail_tests;
 #[cfg(test)]
 mod input_tests;
+#[cfg(test)]
+mod player_tests;
 #[cfg(test)]
 mod queue_tests;
 #[cfg(test)]
