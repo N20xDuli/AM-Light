@@ -1170,7 +1170,7 @@ impl AppUi {
             self.resume_seek_sec = None;
             // A start still under way belongs to the cleared list: its failure must not bring it back.
             self.restored_list_start = None;
-            self.play_start_seq = self.play_start_seq.wrapping_add(1);
+            self.new_start_request();
             self.hybrid_queue_active = false;
             self.hybrid_queue.clear();
             self.hybrid_original_queue.clear();

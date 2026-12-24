@@ -16,6 +16,75 @@ pub enum StartRequest {
     Native(u64),
 }
 
+/// Goes along with a start in the background, which takes seconds. Once the user has chosen
+/// something else, its player must not be told to play and its answer must not be shown.
+#[derive(Clone)]
+pub(in crate::app_ui) struct StartTicket {
+    seq: u64,
+    newest: tokio::sync::watch::Receiver<u64>,
+}
+
+impl StartTicket {
+    pub(in crate::app_ui) fn is_newest(&self) -> bool {
+        *self.newest.borrow() == self.seq
+    }
+
+    /// Completes `work`, or gives it up with `None` as soon as there is a newer start.
+    pub(in crate::app_ui) async fn unless_outdated<T>(
+        &self,
+        work: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        let mut newest = self.newest.clone();
+        tokio::select! {
+            _ = newest.wait_for(|seq| *seq != self.seq) => None,
+            res = work => Some(res),
+        }
+    }
+
+    pub(in crate::app_ui) fn failed(&self, error: impl Into<String>, auto: bool) -> AsyncMsg {
+        AsyncMsg::TrackStartFailed {
+            request: StartRequest::Ui(self.seq),
+            error: error.into(),
+            auto,
+        }
+    }
+}
+
+/// Commands that replace each other (Play and Pause, volume) and are sent faster than a player
+/// answers. They reach it one at a time and only the newest of those still waiting does, so the
+/// state chosen last is the one that stays.
+#[derive(Clone, Default)]
+pub(in crate::app_ui) struct CommandLane {
+    newest: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    busy: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+pub(in crate::app_ui) struct CommandTurn {
+    seq: u64,
+    lane: CommandLane,
+}
+
+impl CommandLane {
+    pub(in crate::app_ui) fn enter(&self) -> CommandTurn {
+        CommandTurn {
+            seq: self.newest.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1,
+            lane: self.clone(),
+        }
+    }
+}
+
+impl CommandTurn {
+    pub(in crate::app_ui) fn is_newest(&self) -> bool {
+        self.lane.newest.load(std::sync::atomic::Ordering::Acquire) == self.seq
+    }
+
+    /// `None` when a newer command has taken over.
+    pub(in crate::app_ui) async fn wait(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let turn = self.lane.busy.lock().await;
+        self.is_newest().then_some(turn)
+    }
+}
+
 /// A press on a queue row, which becomes a reorder once the pointer moves.
 #[derive(Clone, Copy, Debug)]
 pub struct QueueRowDrag {
@@ -171,6 +240,19 @@ impl AppUi {
         true
     }
 
+    /// Makes every start still under way an outdated one.
+    pub(in crate::app_ui) fn new_start_request(&mut self) {
+        self.play_start_seq = self.play_start_seq.wrapping_add(1);
+        self.newest_start.send_replace(self.play_start_seq);
+    }
+
+    pub(in crate::app_ui) fn start_ticket(&self) -> StartTicket {
+        StartTicket {
+            seq: self.play_start_seq,
+            newest: self.newest_start.subscribe(),
+        }
+    }
+
     pub(in crate::app_ui) fn clear_playback_loading(&mut self) {
         self.playback_loading = false;
         self.playback_loading_started = None;
@@ -191,7 +273,7 @@ impl AppUi {
     pub(in crate::app_ui) fn note_container_start(&mut self) {
         self.note_user_navigation();
         self.pending_hybrid_start = None;
-        self.play_start_seq = self.play_start_seq.wrapping_add(1);
+        self.new_start_request();
     }
 
     /// Transport commands while the mixed queue's song still has to be started (restored from the

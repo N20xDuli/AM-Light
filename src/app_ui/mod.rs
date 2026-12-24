@@ -607,8 +607,13 @@ pub struct AppUi {
 
     // Cached active queue slice (O(1) Arc clone instead of per-frame Vec<AgentTrackInput> deep clone!)
     play_next_queue_ver: u64,
+    /// Song and position the player was at when a start was requested. Until the new song is
+    /// ready, the web player and Spotify go on reporting it.
+    loading_replaces: Option<(String, f64)>,
     /// Bumped for every start requested from the UI; see `StartRequest`.
     play_start_seq: u64,
+    /// `play_start_seq` as seen by the starts running in the background; see `StartTicket`.
+    newest_start: tokio::sync::watch::Sender<u64>,
     /// Playback is being started by the app itself (next song, skipped song), not by the user.
     auto_starting: bool,
     consecutive_play_failures: u32,
@@ -693,6 +698,8 @@ pub struct AppUi {
     pub optimistic_pause_until: Option<Instant>,
     pub post_resume_sync_until: Option<Instant>,
     control_dispatch_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    play_pause_lane: queue_control::CommandLane,
+    volume_lane: queue_control::CommandLane,
     smtc_seek_pre_univ: i64,
     native_seek_wait_seq: u64,
     pub lyrics_fetched_with_dur: f64,

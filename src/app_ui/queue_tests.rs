@@ -522,21 +522,74 @@ fn a_hidden_visualizer_control_asks_for_no_frames() {
 }
 
 #[test]
-fn every_native_queue_tag_counts_as_the_native_player() {
-    for be in [
-        PlaybackBackend::NetEase,
-        PlaybackBackend::QQMusic,
-        PlaybackBackend::KuGou,
-        PlaybackBackend::Local,
-        PlaybackBackend::Bilibili,
-        PlaybackBackend::CustomSource,
-    ] {
-        assert!(is_native_player_tag(be.mode_tag()), "{be:?}");
-        assert_eq!(native_tag_to_backend(be.mode_tag()), be);
+fn only_the_newest_start_is_heard() {
+    let mut ui = ui_playing(PlaybackBackend::Spotify, &["sp:1"], "sp:1");
+    ui.note_container_start();
+    let album = ui.start_ticket();
+    assert!(album.is_newest());
+    let answer = ui.rt.block_on(album.unless_outdated(async { 7 }));
+    assert_eq!(answer, Some(7));
+
+    // A song is chosen while the album is still being fetched.
+    ui.note_container_start();
+    assert!(!album.is_newest());
+    let answer = ui.rt.block_on(album.unless_outdated(std::future::pending::<()>()));
+    assert_eq!(answer, None);
+    ui.begin_optimistic_playback_loading(Some(&song("sp:2")), None);
+    let AsyncMsg::TrackStartFailed { request, error, auto } = album.failed("late", false) else {
+        panic!("a failed start has its own message");
+    };
+    ui.on_track_start_failed(request, error, auto);
+    assert!(ui.playback_loading, "the song chosen last is still on its way");
+    assert_eq!(banner(&ui), "");
+}
+
+#[test]
+fn the_song_being_replaced_does_not_come_back_while_the_next_one_loads() {
+    let be = PlaybackBackend::Spotify;
+    let mut ui = ui_playing(be, &["sp:1", "sp:2"], "sp:1");
+    ui.begin_optimistic_playback_loading(Some(&song("sp:2")), None);
+    ui.on_playback_state_changed(state("sp:1", be, "Playing", 60.4, 200.0));
+    assert!(ui.playback_loading);
+    assert_eq!(ui.smtc.title, song("sp:2").name);
+    // Another choice before the second song starts: the player is still at the first.
+    ui.begin_optimistic_playback_loading(Some(&song("sp:3")), None);
+    ui.on_playback_state_changed(state("sp:1", be, "Playing", 60.8, 200.0));
+    assert_eq!(ui.smtc.title, song("sp:3").name);
+    ui.on_playback_state_changed(state("sp:3", be, "Playing", 0.2, 200.0));
+    assert!(!ui.playback_loading);
+
+    // The same song started over is recognised by its position.
+    ui.on_playback_state_changed(state("sp:3", be, "Playing", 60.0, 200.0));
+    ui.begin_optimistic_playback_loading(Some(&song("sp:3")), None);
+    ui.on_playback_state_changed(state("sp:3", be, "Playing", 60.2, 200.0));
+    assert!(ui.playback_loading);
+    ui.on_playback_state_changed(state("sp:3", be, "Playing", 0.2, 200.0));
+    assert!(!ui.playback_loading);
+}
+
+#[test]
+fn quick_play_and_pause_presses_end_in_the_last_one() {
+    let ui = AppUi::new(0);
+    let lane = super::queue_control::CommandLane::default();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let presses: Vec<_> = (0..5).map(|i| (i, lane.enter())).collect();
+    let tasks: Vec<_> = presses
+        .into_iter()
+        .rev()
+        .map(|(i, turn)| {
+            let sent = sent.clone();
+            ui.rt.spawn(async move {
+                if turn.wait().await.is_some() {
+                    sent.lock().unwrap().push(i);
+                }
+            })
+        })
+        .collect();
+    for t in tasks {
+        ui.rt.block_on(t).unwrap();
     }
-    for be in [PlaybackBackend::Spotify, PlaybackBackend::AppleMusicWeb] {
-        assert!(!is_native_player_tag(be.mode_tag()), "{be:?}");
-    }
+    assert_eq!(*sent.lock().unwrap(), [4]);
 }
 
 #[test]
@@ -555,4 +608,22 @@ fn choosing_a_waiting_song_skips_the_ones_before_it_and_keeps_the_shuffled_order
     let (q, _, _) = ui.active_queue_tracks_with_offset();
     assert_eq!(ids(&q), ["sp:3", "sp:a", "sp:b", "sp:c", "sp:1", "sp:2"]);
     assert_eq!(ids(&Vec::from(ui.play_next_queue.clone())), ["sp:c"]);
+}
+
+#[test]
+fn every_native_queue_tag_counts_as_the_native_player() {
+    for be in [
+        PlaybackBackend::NetEase,
+        PlaybackBackend::QQMusic,
+        PlaybackBackend::KuGou,
+        PlaybackBackend::Local,
+        PlaybackBackend::Bilibili,
+        PlaybackBackend::CustomSource,
+    ] {
+        assert!(is_native_player_tag(be.mode_tag()), "{be:?}");
+        assert_eq!(native_tag_to_backend(be.mode_tag()), be);
+    }
+    for be in [PlaybackBackend::Spotify, PlaybackBackend::AppleMusicWeb] {
+        assert!(!is_native_player_tag(be.mode_tag()), "{be:?}");
+    }
 }

@@ -502,7 +502,11 @@ impl AppUi {
                 let sp_tok = non_empty_opt(&self.settings.spotify_token);
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
+                let turn = self.volume_lane.enter();
                 self.rt.spawn(async move {
+                    let Some(_busy) = turn.wait().await else {
+                        return;
+                    };
                     let res = match backend {
                         PlaybackBackend::NetEase
                         | PlaybackBackend::QQMusic
@@ -529,7 +533,7 @@ impl AppUi {
                         }
                         PlaybackBackend::ExternalSmtc => return,
                     };
-                    if let Ok(st) = res {
+                    if let (Ok(st), true) = (res, turn.is_newest()) {
                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                         Self::post_ui_wake(hwnd);
                     }

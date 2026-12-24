@@ -2412,13 +2412,8 @@ impl AppUi {
                     }
                 }
                 AsyncMsg::BannerNotice(s) => self.set_banner(s, false),
-                AsyncMsg::BannerError(s) => {
-                    self.playback_loading = false;
-                    self.playback_loading_started = None;
-                    self.playback_loading_track_id = None;
-                    self.playback_loading_container_id = None;
-                    self.set_banner(s, true);
-                }
+                // Says nothing about a song being started: that is `TrackStartFailed`.
+                AsyncMsg::BannerError(s) => self.set_banner(s, true),
                 AsyncMsg::TrackStartFailed { request, error, auto } => {
                     self.on_track_start_failed(request, error, auto);
                 }
@@ -4023,6 +4018,12 @@ impl AppUi {
         track: Option<&AgentTrackInput>,
         container_id: Option<String>,
     ) {
+        if !self.playback_loading {
+            self.loading_replaces = Some((
+                smtc_meta_key(&self.smtc.title, &self.smtc.artist),
+                self.live_position(),
+            ));
+        }
         self.playback_loading = true;
         self.playback_loading_started = Some(Instant::now());
         self.playback_loading_container_id = container_id;
@@ -4173,6 +4174,16 @@ impl AppUi {
                 .playback_loading_started
                 .map(|t| t.elapsed().as_millis())
                 .unwrap_or(9999);
+
+            if elapsed_ms < 5200
+                && matches!(st.backend_mode.as_str(), "web-am" | "spotify")
+                && self.loading_replaces.as_ref().is_some_and(|(song, at)| {
+                    // The same song started over reports from 0:00 again.
+                    *song == cur_mk && *at > 2.0 && st.position_sec > *at - 1.0
+                })
+            {
+                return;
+            }
 
             // Adopt resolved `storeAdamID` immediately once `resolved_epoch >= loading_cmd_epoch`
             // (eliminates the 5.2s `0.00s` freeze on `i.xxxx` library tracks & regional store aliases!)
