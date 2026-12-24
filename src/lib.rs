@@ -1702,7 +1702,7 @@ mod win_app {
             let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(lbl_song.as_ptr()));
         }
         let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_SHOW, PCWSTR(lbl_show.as_ptr()));
-        // Bold, because a double click on the tray icon does the same.
+        // Bold, because clicking the tray icon does the same.
         let _ = SetMenuDefaultItem(hmenu, IDM_TRAY_SHOW as u32, 0);
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_PLAY_PAUSE, PCWSTR(lbl_play.as_ptr()));
