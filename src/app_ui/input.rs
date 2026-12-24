@@ -1321,6 +1321,14 @@ impl AppUi {
             return true;
         }
 
+        if self.bili_carousel_takes_press(x, y) {
+            self.active_drag = Some(ActiveDrag::BiliCarousel {
+                start_x: x,
+                cur_x: x,
+                dragged: false,
+            });
+        }
+
         let was_search = self.search_focused;
         let was_tok = self.token_box_focused;
         let was_nas = self.nas_editor.focused_field;
@@ -2240,6 +2248,7 @@ impl AppUi {
                     }
                 }
             }
+            ActiveDrag::BiliCarousel { .. } => self.drag_bili_carousel(x, y, commit),
             ActiveDrag::BinauralWidth(bar) => {
                 let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
                 let width = 0.60 + t * 1.00; // 0.60 .. 1.60

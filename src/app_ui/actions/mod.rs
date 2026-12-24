@@ -4968,8 +4968,14 @@ impl AppUi {
                     self.bili_video_stage.active_popover = None;
                 } else {
                     self.bili_video_stage.active_popover = Some(pop);
+                    // The same menu reopened while it fades out turns round where it is.
+                    let from = if self.bili_video_stage.popover_shown == Some(pop) {
+                        self.bili_video_stage.popover_open_t
+                    } else {
+                        0.0
+                    };
                     self.bili_video_stage.popover_open_t =
-                        if self.settings.reduce_motion { 1.0 } else { 0.18 };
+                        if self.settings.reduce_motion { 1.0 } else { from.max(0.18) };
                     self.bili_video_stage.danmaku_focused = false;
                 }
             }
@@ -5418,6 +5424,19 @@ impl AppUi {
                 }
                 if self.wake_hwnd != 0 {
                     self.save_settings();
+                }
+            }
+            UiAction::ToggleBiliCommentExpand(id) => {
+                let open = &mut self.bili_video_stage.expanded_comments;
+                if !open.remove(&id) {
+                    open.insert(id);
+                }
+            }
+            UiAction::RetryBiliVideoComments => {
+                let sort = self.bili_video_stage.comments_sort;
+                let track_id = self.bili_video_stage.active_track_id.clone();
+                if !track_id.is_empty() {
+                    self.dispatch_bili_video_comments(track_id, sort);
                 }
             }
             UiAction::ToggleBiliVideoDesc => {

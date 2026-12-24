@@ -1823,8 +1823,6 @@ impl AppUi {
             self.settled_home_baseline_valid = false;
             r.release_lyrics_transition_surfaces();
             self.release_inactive_visualizer_resources(r, false);
-            self.hover_alphas.clear();
-            self.hover_backdrop_bands.clear();
             self.hit_regions.clear();
             let vid_plan = DirtyFramePlan::full();
             self.last_dirty_plan = vid_plan.clone();
@@ -1852,7 +1850,12 @@ impl AppUi {
             if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
+            self.decay_unvisited_hover_alphas(dt);
             self.has_active_glass_motion = r.has_active_glass_motion();
+            if self.theme_crossfade_t > 0.004 {
+                let t = self.theme_crossfade_t.clamp(0.0, 1.0);
+                r.draw_theme_crossfade_overlay(t * t * (3.0 - 2.0 * t));
+            }
             self.sync_window_transition_to_renderer(r);
             let sync_int = if live_resize_no_vsync {
                 0

@@ -1257,6 +1257,11 @@ pub enum ActiveDrag {
         cur_y: f32,
         dragged: bool,
     },
+    BiliCarousel {
+        start_x: f32,
+        cur_x: f32,
+        dragged: bool,
+    },
     BinauralWidth(RectF),
     BinauralRoom(RectF),
     WindowCornerRadius(RectF),
@@ -2079,6 +2084,9 @@ pub enum UiAction {
     ShareBiliVideo,
     ToggleBiliFollowUp,
     ToggleBiliVideoCommentSort,
+    RetryBiliVideoComments,
+    /// Shows a long comment in full, or folds it again.
+    ToggleBiliCommentExpand(String),
     FocusBiliDanmakuInput,
     SubmitBiliDanmaku,
     SelectBiliHomeTab(BiliHomeTab),
