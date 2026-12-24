@@ -5625,7 +5625,7 @@ impl D2DRenderer {
         }
     }
 
-    /// Soft diffused ambient elevation drawn STRICTLY OUTSIDE `rect` using 5 concentric hardware
+    /// Soft diffused ambient elevation drawn STRICTLY OUTSIDE `rect` using concentric hardware
     /// `ID2D1DeviceContext::DrawRoundedRectangle` bands whose alpha follows a Gaussian
     /// (`peak_a * exp(-k^2 / 2s^2)`), drifting downward by up to `dy`.
     /// Zero COM geometry allocations, zero `squircle_geom_cache` thrashing, zero transform churn,
@@ -5642,22 +5642,27 @@ impl D2DRenderer {
         let dy = dy.clamp(0.0, reach * 0.75);
         let sigma = spread * 0.52;
         let rad = squircle::clamp_continuous_radius(rect.w, rect.h, radius);
-        // 5 contiguous radial bands `[d0, d1]` covering `0 .. 2.15 * spread`, reusing the button's
+        // Contiguous radial bands `[d0, d1]` covering `0 .. 2.15 * spread`, reusing the button's
         // single cached unit squircle geometry via affine scaling (0 extra squircle cache builds,
-        // 0 COM allocations, 100% continuous-curvature silhouette).
-        const BANDS: [(f32, f32); 5] = [
-            (0.00, 0.28),
-            (0.28, 0.64),
-            (0.64, 1.08),
-            (1.08, 1.58),
-            (1.58, 2.15),
+        // 0 COM allocations, 100% continuous-curvature silhouette). Thin enough that neighbours
+        // differ by about three 8-bit levels: wider ones show as rings on a white page.
+        const BANDS: [(f32, f32); 9] = [
+            (0.00, 0.14),
+            (0.14, 0.32),
+            (0.32, 0.52),
+            (0.52, 0.72),
+            (0.72, 0.92),
+            (0.92, 1.14),
+            (1.14, 1.40),
+            (1.40, 1.72),
+            (1.72, 2.15),
         ];
         unsafe {
             if squircle::is_exact_circle_rect(rect.w, rect.h, rad) {
                 for &(f0, f1) in &BANDS {
                     let d0 = f0 * spread;
                     let d1 = f1 * spread;
-                    let sw = (d1 - d0).max(0.75);
+                    let sw = d1 - d0;
                     let k_mid = (d0 + d1) * 0.5;
                     let a = peak_a * (-(k_mid * k_mid) / (2.0 * sigma * sigma)).exp();
                     if a < 0.002 {
@@ -5669,7 +5674,7 @@ impl D2DRenderer {
                         radiusX: rect.w * 0.5 + k_mid,
                         radiusY: rect.h * 0.5 + k_mid + drift * 0.5,
                     };
-                    self.dc.DrawEllipse(&el, self.brush(color.with_alpha(a)), sw + 0.08, None);
+                    self.dc.DrawEllipse(&el, self.brush(color.with_alpha(a)), sw, None);
                 }
                 return;
             }
@@ -5677,7 +5682,7 @@ impl D2DRenderer {
                 for &(f0, f1) in &BANDS {
                     let d0 = f0 * spread;
                     let d1 = f1 * spread;
-                    let sw = (d1 - d0).max(0.75);
+                    let sw = d1 - d0;
                     let k_mid = (d0 + d1) * 0.5;
                     let a = peak_a * (-(k_mid * k_mid) / (2.0 * sigma * sigma)).exp();
                     if a < 0.002 {
@@ -5691,7 +5696,7 @@ impl D2DRenderer {
                         rect.h + k_mid * 2.0 + drift,
                     );
                     self.dc
-                        .DrawRectangle(&to_d2d_rect(br), self.brush(color.with_alpha(a)), sw + 0.08, None);
+                        .DrawRectangle(&to_d2d_rect(br), self.brush(color.with_alpha(a)), sw, None);
                 }
                 return;
             }
@@ -5705,7 +5710,7 @@ impl D2DRenderer {
             for &(f0, f1) in &BANDS {
                 let d0 = f0 * spread;
                 let d1 = f1 * spread;
-                let sw = (d1 - d0).max(0.75);
+                let sw = d1 - d0;
                 let k_mid = (d0 + d1) * 0.5;
                 let a = peak_a * (-(k_mid * k_mid) / (2.0 * sigma * sigma)).exp();
                 if a < 0.002 {
@@ -5725,7 +5730,7 @@ impl D2DRenderer {
                 self.dc.DrawGeometry(
                     &unit_geom,
                     self.brush(color.with_alpha(a)),
-                    (sw + 0.08) / avg_scale,
+                    sw / avg_scale,
                     None,
                 );
             }

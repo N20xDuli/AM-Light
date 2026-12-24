@@ -1587,6 +1587,18 @@ impl D2DRenderer {
         }
     }
 
+    /// One-pixel line just inside a list-sized cover, so white artwork does not run into a white
+    /// page and black artwork does not vanish on a black one. Cards and hero covers get theirs
+    /// from the page that draws them.
+    fn draw_artwork_edge(&self, rect: RectF, radius: f32, opacity: f32) {
+        if !(24.0..=64.0).contains(&rect.w.max(rect.h)) {
+            return;
+        }
+        let px = 1.0 / self.dpi_scale;
+        let col = Theme::ink(if Theme::is_light() { 0.08 } else { 0.10 } * opacity.clamp(0.0, 1.0));
+        self.stroke_rounded_rect_inset(rect, radius, col, px);
+    }
+
     pub fn draw_rounded_artwork(
         &self,
         key: &str,
@@ -1606,17 +1618,14 @@ impl D2DRenderer {
         // Smooth 180ms cubic ease-out fade-in ONLY on brand-new unseen covers;
         // already-cached or resolution-upgraded covers render at full opacity with ZERO black frame!
         let fade_mul = if let Some(fm) = Self::artwork_fade_mul(art) {
-            let placeholder_bg = if self.light_mode {
-                Theme::LIGHT_BG_ELEVATED
-            } else {
-                Theme::BG_ELEVATED
-            };
+            let placeholder_bg = Theme::bg_elevated();
             self.fill_rounded_rect(rect, radius, placeholder_bg);
             fm
         } else {
             1.0
         };
         self.paint_cached_artwork_entry(art, rect, radius, opacity * fade_mul);
+        self.draw_artwork_edge(rect, radius, opacity);
         true
     }
 
@@ -1655,19 +1664,17 @@ impl D2DRenderer {
                         // and crossfade the newly-uploaded high-res primary seamlessly on top.
                         self.paint_cached_artwork_entry(fb_art, rect, radius, opacity);
                         self.paint_cached_artwork_entry(p_art, rect, radius, opacity * fade_mul);
+                        self.draw_artwork_edge(rect, radius, opacity);
                         return true;
                     }
                 }
-                let placeholder_bg = if self.light_mode {
-                    Theme::LIGHT_BG_ELEVATED
-                } else {
-                    Theme::BG_ELEVATED
-                };
+                let placeholder_bg = Theme::bg_elevated();
                 self.fill_rounded_rect(rect, radius, placeholder_bg);
                 self.paint_cached_artwork_entry(p_art, rect, radius, opacity * fade_mul);
             } else {
                 self.paint_cached_artwork_entry(p_art, rect, radius, opacity);
             }
+            self.draw_artwork_edge(rect, radius, opacity);
             return true;
         }
 
@@ -1677,17 +1684,14 @@ impl D2DRenderer {
                 return true;
             }
             let fade_mul = if let Some(fm) = Self::artwork_fade_mul(fb_art) {
-                let placeholder_bg = if self.light_mode {
-                    Theme::LIGHT_BG_ELEVATED
-                } else {
-                    Theme::BG_ELEVATED
-                };
+                let placeholder_bg = Theme::bg_elevated();
                 self.fill_rounded_rect(rect, radius, placeholder_bg);
                 fm
             } else {
                 1.0
             };
             self.paint_cached_artwork_entry(fb_art, rect, radius, opacity * fade_mul);
+            self.draw_artwork_edge(rect, radius, opacity);
             return true;
         }
 
@@ -2012,6 +2016,7 @@ impl D2DRenderer {
             });
             self.fill_continuous_rounded_rect_with_brush(rect, radius, brush);
         }
+        self.draw_artwork_edge(rect, radius, a);
         true
     }
 
