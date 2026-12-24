@@ -1058,8 +1058,13 @@ impl AppUi {
                         // wall-clock drift and prevents poisoning `playhead_startup_floor_sec`.
                         self.smtc.position_sec = self.playhead_anchor_sec;
                     } else {
+                        let rate = if self.effective_playing_backend().uses_native_stream_player() {
+                            native_player::get_playback_rate()
+                        } else {
+                            1.0
+                        };
                         let live = self.playhead_anchor_sec
-                            + self.playhead_anchor_inst.elapsed().as_secs_f64();
+                            + self.playhead_anchor_inst.elapsed().as_secs_f64() * rate;
                         let clamped_live = if self.smtc.duration_sec > 0.0 {
                             live.min(self.smtc.duration_sec)
                         } else {

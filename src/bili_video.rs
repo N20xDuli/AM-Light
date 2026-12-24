@@ -1510,6 +1510,36 @@ impl BiliVideoEngine {
             .unwrap_or(false)
     }
 
+    /// Test-only helper to inject a synthetic decoded BGRA frame and transition status to `Playing`
+    /// so offline UI tests can verify startup A/V sync gating, ambient glow, and aspect layouts.
+    #[cfg(test)]
+    pub fn inject_test_frame(&self, width: u32, height: u32, bgra: Vec<u8>) {
+        if let Ok(mut st) = self.shared.0.lock() {
+            let seq = st
+                .latest_frame
+                .as_ref()
+                .map_or(1, |f| f.frame_seq.wrapping_add(1));
+            st.clock.active = true;
+            st.completed_seek_epoch = st.clock.seek_epoch;
+            st.latest_frame = Some(DecodedVideoFrame::from_bgra(
+                width,
+                height,
+                st.clock.position_sec,
+                seq,
+                Arc::new(bgra),
+            ));
+            st.decoded_frames = seq;
+            st.status = Some(BiliVideoStatus::Playing {
+                width,
+                height,
+                codecs: "hev1.1.6.L120.90".to_string(),
+                codec: BiliVideoCodec::Hevc,
+                backend: BiliDecodeBackend::MediaFoundationHardware,
+                fallback_note: None,
+            });
+        }
+    }
+
     /// Returns `true` when a decoded frame for the latest seek epoch is loaded and playing.
     pub fn is_seek_settled(&self) -> bool {
         self.shared
@@ -6403,8 +6433,9 @@ fn video_decoder_worker_loop(
             last_clock_pos = clock.position_sec;
             last_clock_snapshot_at = Instant::now();
         }
+        let playback_rate = crate::native_player::get_playback_rate();
         let target_pos = if clock.is_playing {
-            last_clock_pos + last_clock_snapshot_at.elapsed().as_secs_f64().min(0.25)
+            last_clock_pos + last_clock_snapshot_at.elapsed().as_secs_f64().min(0.25) * playback_rate
         } else {
             clock.position_sec
         };
@@ -6453,9 +6484,10 @@ fn video_decoder_worker_loop(
                 Some(VideoSyncAction::DropBehind) => {
                     let mut newest: Option<DecodedVideoFrame> = None;
                     let mut skipped = 0u64;
-                    for step in 0..6 {
+                    let max_steps = if playback_rate > 1.25 { 12usize } else { 6usize };
+                    for step in 0..max_steps {
                         let seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                        let want_pixels = step == 5;
+                        let want_pixels = step + 1 == max_steps;
                         match slot.decoder.read_frame(want_pixels, seq) {
                             Ok(Some(f)) => {
                                 newest = Some(f);

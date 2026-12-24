@@ -130,13 +130,32 @@ impl AppUi {
                 self.bili_video_stage.pointer_in_player = true;
                 self.bili_video_stage.pointer_left_player_at = None;
                 self.bili_video_stage.last_player_activity_at = now;
+                let portrait_swipe_wheel = !in_vol
+                    && !self.is_window_fullscreen
+                    && self.bili_video_stage.active_aspect_class
+                        == page_bili_video::BiliVideoAspectClass::Portrait
+                    && !self.settings.bili_portrait_scroll_volume;
+                if portrait_swipe_wheel {
+                    let cooled = self
+                        .bili_video_stage
+                        .portrait_last_wheel_switch_at
+                        .is_none_or(|t| now.duration_since(t).as_millis() >= 300);
+                    if cooled && delta_notches.abs() > 0.01 {
+                        self.bili_video_stage.portrait_last_wheel_switch_at = Some(now);
+                        let step = if delta_notches < 0.0 { 1 } else { -1 };
+                        self.step_bili_portrait_video(step);
+                    }
+                    return;
+                }
                 let delta = (delta_notches * 0.05).clamp(-0.20, 0.20) as f64;
                 let cur = self
                     .smtc
                     .volume
                     .unwrap_or(self.settings.playback_volume)
                     .clamp(0.0, 1.0);
-                self.execute_action(UiAction::SetVolumeRatio((cur + delta).clamp(0.0, 1.0)));
+                let next = (cur + delta).clamp(0.0, 1.0);
+                self.execute_action(UiAction::SetVolumeRatio(next));
+                self.show_bili_shortcut_osd(format!("音量 {:.0}%", next * 100.0));
                 return;
             }
             if !self.is_window_fullscreen {
@@ -1259,6 +1278,34 @@ impl AppUi {
             }
         }
 
+        // Portrait Bilibili video vertical swipe gesture (TikTok/Douyin style):
+        // starts when pressing directly on the portrait video surface outside buttons/controls.
+        if self.bili_video_stage.open
+            && !self.is_window_fullscreen
+            && self.bili_video_stage.active_aspect_class
+                == page_bili_video::BiliVideoAspectClass::Portrait
+            && self.bili_video_stage.active_popover.is_none()
+            && self.bili_video_stage.confirm.is_none()
+            && self.bili_video_stage.player_rect.w > 10.0
+            && self.bili_video_stage.player_rect.contains(x, y)
+        {
+            let top_hit = self
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|hr| hr.rect.contains(x, y))
+                .map(|hr| &hr.action);
+            let on_embedded_bar = y >= self.bili_video_stage.player_rect.bottom() - 48.0;
+            if !on_embedded_bar && matches!(top_hit, None | Some(UiAction::SwallowClick)) {
+                self.active_drag = Some(ActiveDrag::BiliPortraitSwipe {
+                    start_y: y,
+                    cur_y: y,
+                    dragged: false,
+                });
+                return true;
+            }
+        }
+
         if self.center_prompt_open()
             || self.show_output_device_popover
             || self.show_sidebar_footer_popover
@@ -1420,7 +1467,10 @@ impl AppUi {
                 .find(|hr| hr.rect.contains(x, y))
                 .map(|hr| hr.action.clone());
             if let Some(act) = hit {
-                if matches!(act, UiAction::Comments(_) | UiAction::SwallowClick) {
+                if matches!(
+                    act,
+                    UiAction::Comments(_) | UiAction::OpenCommentLink(_) | UiAction::SwallowClick
+                ) {
                     self.execute_action(act);
                 }
             }
@@ -1462,6 +1512,7 @@ impl AppUi {
                             | UiAction::ToggleBiliDanmakuFilter(_)
                             | UiAction::ResetBiliDanmakuSettings
                             | UiAction::SetBiliVideoAspectMode(_)
+                            | UiAction::ToggleBiliPortraitScrollMode
                             | UiAction::ToggleBiliVideoStats
                             | UiAction::ToggleBiliLoopSingle
                     );
@@ -1635,10 +1686,184 @@ impl AppUi {
 
     fn current_playhead_sec(&self) -> f64 {
         if self.smtc.status == "Playing" {
-            self.playhead_anchor_sec + self.playhead_anchor_inst.elapsed().as_secs_f64()
+            let rate = if self.effective_playing_backend().uses_native_stream_player() {
+                native_player::get_playback_rate()
+            } else {
+                1.0
+            };
+            self.playhead_anchor_sec + self.playhead_anchor_inst.elapsed().as_secs_f64() * rate
         } else {
             self.playhead_anchor_sec
         }
+    }
+
+    /// Bilibili Web player keyboard shortcuts active while the Bilibili video stage is open:
+    /// `F` fullscreen, `M` mute, `Space` play/pause, `D` danmaku, `←` seek -5s,
+    /// `→` short press seek +5s / long press (>=280ms) 2.0x speed boost,
+    /// `↑`/`↓` volume ±5%, `[`/`]` prev/next episode, `Q`/`W`/`E` like/coin/favorite.
+    pub fn on_bili_video_key_down(
+        &mut self,
+        vk: u16,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        is_repeat: bool,
+    ) -> bool {
+        const SPACE: u16 = 0x20;
+        const LEFT: u16 = 0x25;
+        const UP: u16 = 0x26;
+        const RIGHT: u16 = 0x27;
+        const DOWN: u16 = 0x28;
+        const OEM_LBRACKET: u16 = 0xDB;
+        const OEM_RBRACKET: u16 = 0xDD;
+        const F: u16 = b'F' as u16;
+        const M: u16 = b'M' as u16;
+        const D: u16 = b'D' as u16;
+        const Q: u16 = b'Q' as u16;
+        const W: u16 = b'W' as u16;
+        const E: u16 = b'E' as u16;
+
+        if !self.bili_video_stage.open
+            || ctrl
+            || alt
+            || shift
+            || self.text_input_active()
+            || self.recording_global_hotkey.is_some()
+            || self.has_blocking_modal()
+            || self.bili_video_stage.confirm.is_some()
+        {
+            return false;
+        }
+        match vk {
+            F => {
+                if !is_repeat {
+                    let was_fs = self.is_window_fullscreen;
+                    self.execute_action(UiAction::ToggleFullscreen);
+                    self.show_bili_shortcut_osd(if was_fs { "退出全屏" } else { "全屏" });
+                }
+                true
+            }
+            M => {
+                if !is_repeat {
+                    self.execute_action(UiAction::ToggleBiliMute);
+                    let muted = self
+                        .smtc
+                        .volume
+                        .unwrap_or(self.settings.playback_volume)
+                        <= 0.005;
+                    self.show_bili_shortcut_osd(if muted { "已静音" } else { "取消静音" });
+                }
+                true
+            }
+            SPACE => {
+                if !is_repeat {
+                    let was_playing = self.smtc.status == "Playing";
+                    self.execute_action(UiAction::TogglePlayPause);
+                    self.show_bili_shortcut_osd(if was_playing { "暂停" } else { "播放" });
+                }
+                true
+            }
+            D => {
+                if !is_repeat {
+                    self.execute_action(UiAction::ToggleBiliDanmaku);
+                    self.show_bili_shortcut_osd(if self.bili_video_stage.danmaku_enabled {
+                        "弹幕已开启"
+                    } else {
+                        "弹幕已关闭"
+                    });
+                }
+                true
+            }
+            LEFT => {
+                let dur = self.smtc.duration_sec;
+                if dur > 0.5 {
+                    let target = (self.current_playhead_sec() - 5.0).clamp(0.0, (dur - 0.05).max(0.0));
+                    self.on_bili_video_seek_commit(target, None);
+                    self.show_bili_shortcut_osd("快退 5 秒");
+                }
+                true
+            }
+            RIGHT => {
+                if !is_repeat && self.bili_video_stage.right_key_down_at.is_none() {
+                    self.bili_video_stage.right_key_down_at = Some(Instant::now());
+                    self.bili_video_stage.right_key_long_press_active = false;
+                } else {
+                    self.step_bili_video_hold_shortcuts();
+                }
+                true
+            }
+            UP | DOWN => {
+                let step = if vk == UP { 0.05 } else { -0.05 };
+                let cur = self
+                    .smtc
+                    .volume
+                    .unwrap_or(self.settings.playback_volume)
+                    .clamp(0.0, 1.0);
+                let next = (cur + step).clamp(0.0, 1.0);
+                self.execute_action(UiAction::SetVolumeRatio(next));
+                self.show_bili_shortcut_osd(format!("音量 {:.0}%", next * 100.0));
+                true
+            }
+            OEM_LBRACKET => {
+                if !is_repeat {
+                    self.execute_action(UiAction::PrevTrack);
+                    self.show_bili_shortcut_osd("上一集");
+                }
+                true
+            }
+            OEM_RBRACKET => {
+                if !is_repeat {
+                    self.execute_action(UiAction::NextTrack);
+                    self.show_bili_shortcut_osd("下一集");
+                }
+                true
+            }
+            Q => {
+                if !is_repeat {
+                    self.execute_action(UiAction::ToggleBiliVideoLike);
+                }
+                true
+            }
+            W => {
+                if !is_repeat {
+                    self.execute_action(UiAction::CoinBiliVideo);
+                }
+                true
+            }
+            E => {
+                if !is_repeat {
+                    self.execute_action(UiAction::ToggleBiliVideoFavorite);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Handles key release events (`WM_KEYUP` / `WM_SYSKEYUP`), finalizing Bilibili short-press
+    /// Right Arrow seek (+5s) or releasing long-press 2.0x speed boost back to 1.0x.
+    pub fn on_key_up(&mut self, vk: u16) -> bool {
+        const RIGHT: u16 = 0x27;
+        if vk == RIGHT && self.bili_video_stage.right_key_down_at.is_some() {
+            let was_boost = self.bili_video_stage.right_key_long_press_active;
+            self.release_bili_speed_boost();
+            if !was_boost && self.bili_video_stage.open {
+                let dur = self.smtc.duration_sec;
+                if dur > 0.5 {
+                    let target =
+                        (self.current_playhead_sec() + 5.0).clamp(0.0, (dur - 0.05).max(0.0));
+                    self.on_bili_video_seek_commit(target, None);
+                    self.show_bili_shortcut_osd("快进 5 秒");
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Cleans up held shortcut state (such as Right-Arrow 2.0x speed hold) when the window loses focus.
+    pub fn on_window_focus_lost(&mut self) {
+        self.release_bili_speed_boost();
     }
 
     /// Playback shortcuts of Apple Music for Windows. Returns whether the key was used.
@@ -1971,6 +2196,41 @@ impl AppUi {
                     .to_bili_danmaku_config(self.bili_video_stage.danmaku_enabled);
                 if commit && self.wake_hwnd != 0 {
                     self.save_settings();
+                }
+            }
+            ActiveDrag::BiliPortraitSwipe {
+                start_y,
+                cur_y: _,
+                dragged,
+            } => {
+                let dy = y - start_y;
+                let now_dragged = dragged || dy.abs() > 8.0;
+                if !commit {
+                    self.bili_video_stage.portrait_swipe_offset_y = if now_dragged {
+                        dy.clamp(-160.0, 160.0)
+                    } else {
+                        0.0
+                    };
+                    self.bili_video_stage.portrait_swipe_vel_y = 0.0;
+                    self.active_drag = Some(ActiveDrag::BiliPortraitSwipe {
+                        start_y,
+                        cur_y: y,
+                        dragged: now_dragged,
+                    });
+                } else {
+                    const SWIPE_THRESHOLD: f32 = 68.0;
+                    if dy <= -SWIPE_THRESHOLD {
+                        self.step_bili_portrait_video(1);
+                    } else if dy >= SWIPE_THRESHOLD {
+                        self.step_bili_portrait_video(-1);
+                    } else if !now_dragged {
+                        self.bili_video_stage.portrait_swipe_offset_y = 0.0;
+                        self.bili_video_stage.portrait_swipe_vel_y = 0.0;
+                        self.execute_action(UiAction::TogglePlayPause);
+                    } else if self.settings.reduce_motion {
+                        self.bili_video_stage.portrait_swipe_offset_y = 0.0;
+                        self.bili_video_stage.portrait_swipe_vel_y = 0.0;
+                    }
                 }
             }
             ActiveDrag::BinauralWidth(bar) => {

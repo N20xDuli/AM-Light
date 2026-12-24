@@ -2758,6 +2758,7 @@ mod tests {
                         time_text: "2026/04/12".into(),
                         ip_location: "来自京都".into(),
                         liked_count: 1842,
+                        ..Default::default()
                     },
                     SongCommentItem {
                         id: "2".into(),
@@ -2767,6 +2768,7 @@ mod tests {
                         time_text: "2026/04/15".into(),
                         ip_location: "来自上海".into(),
                         liked_count: 936,
+                        ..Default::default()
                     },
                     SongCommentItem {
                         id: "3".into(),
@@ -2776,6 +2778,7 @@ mod tests {
                         time_text: "2026/04/18".into(),
                         ip_location: "来自杭州".into(),
                         liked_count: 412,
+                        ..Default::default()
                     },
                 ],
                 error: None,

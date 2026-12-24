@@ -99,6 +99,52 @@ impl CommentSortTab {
     }
 }
 
+/// An inline Bilibili comment emote parsed from `content.emote`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommentEmote {
+    /// Emote token appearing inside comment text, e.g. `[doge]`.
+    pub token: String,
+    /// Normalized HTTPS image URL for this emote.
+    pub url: String,
+    /// Emote size tier (`1` = standard inline icon, `2` = large sticker).
+    pub size: u8,
+}
+
+/// A highlighted jump link parsed from Bilibili `content.jump_url`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommentJumpLink {
+    /// Exact substring occurring inside `content.message`.
+    pub keyword: String,
+    /// Display text rendered in Bilibili blue (falls back to `keyword`).
+    pub title: String,
+    /// Destination URL (or search query URL).
+    pub url: String,
+}
+
+/// Click target of a highlighted link segment inside a comment.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CommentLinkTarget {
+    Url(String),
+    BiliVideo(String),
+    Timestamp(f64),
+    Mention(String),
+}
+
+/// One tokenized rich-text piece of a comment body.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CommentRichSegment {
+    Text(String),
+    Emote {
+        token: String,
+        url: String,
+        size: u8,
+    },
+    Link {
+        display: String,
+        target: CommentLinkTarget,
+    },
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SongCommentItem {
     pub id: String,
@@ -110,6 +156,9 @@ pub struct SongCommentItem {
     /// Display-ready location such as `来自浙江`, empty when the platform does not expose one.
     pub ip_location: String,
     pub liked_count: u64,
+    pub liked: bool,
+    pub emotes: Vec<CommentEmote>,
+    pub jump_links: Vec<CommentJumpLink>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -379,6 +428,7 @@ fn parse_ncm_comment(v: &Value) -> Option<SongCommentItem> {
             .map(format_location)
             .unwrap_or_default(),
         liked_count: u64_field(v.get("likedCount")).unwrap_or(0),
+        ..Default::default()
     })
 }
 
@@ -417,6 +467,7 @@ fn parse_qm_comment(v: &Value) -> Option<SongCommentItem> {
         time_text: if time > 0 { format_comment_date(time) } else { String::new() },
         ip_location: format_location(&str_field(v, "ip_location")),
         liked_count: u64_field(v.get("praisenum")).unwrap_or(0),
+        ..Default::default()
     })
 }
 
@@ -458,6 +509,7 @@ fn parse_kg_comment(v: &Value) -> Option<SongCommentItem> {
         liked_count: u64_field(v.pointer("/like/count"))
             .or_else(|| u64_field(v.pointer("/like/likenum")))
             .unwrap_or(0),
+        ..Default::default()
     })
 }
 
@@ -535,6 +587,71 @@ fn parse_bili_comment(v: &Value) -> Option<SongCommentItem> {
         .and_then(Value::as_str)
         .map(format_location)
         .unwrap_or_default();
+    let liked = v.get("action").and_then(Value::as_i64) == Some(1);
+    let mut emotes = Vec::new();
+    if let Some(emote_map) = v.pointer("/content/emote").and_then(Value::as_object) {
+        for (k, ev) in emote_map {
+            let token = ev
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(k.as_str())
+                .to_string();
+            let raw_url = ev
+                .get("url")
+                .and_then(Value::as_str)
+                .or_else(|| ev.get("gif_url").and_then(Value::as_str));
+            if let Some(url) = crate::bilibili_api::normalize_bili_cover_url(raw_url) {
+                if !token.is_empty() {
+                    let size = ev
+                        .pointer("/meta/size")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1)
+                        .clamp(1, 2) as u8;
+                    emotes.push(CommentEmote { token, url, size });
+                }
+            }
+        }
+        emotes.sort_by(|a, b| b.token.len().cmp(&a.token.len()));
+    }
+    let mut jump_links = Vec::new();
+    if let Some(jmap) = v.pointer("/content/jump_url").and_then(Value::as_object) {
+        for (k, jv) in jmap {
+            let keyword = k.trim().to_string();
+            if keyword.is_empty() {
+                continue;
+            }
+            let title = jv
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&keyword)
+                .to_string();
+            let raw_url = jv
+                .get("pc_url")
+                .and_then(Value::as_str)
+                .or_else(|| jv.get("app_url").and_then(Value::as_str))
+                .or_else(|| jv.pointer("/extra/url").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("");
+            let url = if !raw_url.is_empty() {
+                if raw_url.starts_with("//") {
+                    format!("https:{raw_url}")
+                } else {
+                    raw_url.to_string()
+                }
+            } else if keyword.starts_with("http://") || keyword.starts_with("https://") {
+                keyword.clone()
+            } else {
+                String::new()
+            };
+            jump_links.push(CommentJumpLink { keyword, title, url });
+        }
+        jump_links.sort_by(|a, b| b.keyword.len().cmp(&a.keyword.len()));
+    }
     Some(SongCommentItem {
         id,
         user_name,
@@ -547,7 +664,339 @@ fn parse_bili_comment(v: &Value) -> Option<SongCommentItem> {
         },
         ip_location,
         liked_count: u64_field(v.get("like")).unwrap_or(0),
+        liked,
+        emotes,
+        jump_links,
     })
+}
+
+fn is_url_stop_char(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '<' | '>'
+                | '"'
+                | '\''
+                | '，'
+                | '。'
+                | '！'
+                | '？'
+                | '；'
+                | '：'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '、'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | ']'
+                | ')'
+        )
+}
+
+fn is_mention_char(c: char) -> bool {
+    !c.is_whitespace()
+        && !matches!(
+            c,
+            '@' | ':'
+                | '：'
+                | ','
+                | '，'
+                | '.'
+                | '。'
+                | '!'
+                | '！'
+                | '?'
+                | '？'
+                | ';'
+                | '；'
+                | '('
+                | ')'
+                | '（'
+                | '）'
+                | '['
+                | ']'
+                | '【'
+                | '】'
+                | '/'
+                | '\\'
+                | '"'
+                | '\''
+        )
+}
+
+fn extract_bili_vid_from_url(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.contains("bilibili.com/video/") || lower.contains("b23.tv/")) {
+        return None;
+    }
+    if let Some(pos) = lower.find("bv") {
+        let slice = &url[pos..];
+        if slice.len() >= 12
+            && slice.as_bytes()[2..12]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric())
+        {
+            return Some(format!("BV{}", &slice[2..12]));
+        }
+    }
+    if let Some(pos) = lower.find("/av") {
+        let rest = &url[pos + 3..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 2 {
+            return Some(format!("av{digits}"));
+        }
+    }
+    None
+}
+
+fn match_bili_video_token(rest: &str, prev_char: Option<char>) -> Option<(usize, String)> {
+    if prev_char.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 12
+        && (bytes[0] == b'B' || bytes[0] == b'b')
+        && (bytes[1] == b'V' || bytes[1] == b'v')
+        && bytes[2..12].iter().all(|b| b.is_ascii_alphanumeric())
+    {
+        let after = rest[12..].chars().next();
+        if !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            let id = format!("BV{}", &rest[2..12]);
+            return Some((12, id));
+        }
+    }
+    if bytes.len() >= 4
+        && (bytes[0] == b'a' || bytes[0] == b'A')
+        && (bytes[1] == b'v' || bytes[1] == b'V')
+        && bytes[2].is_ascii_digit()
+    {
+        let mut end = 2usize;
+        while end < bytes.len() && bytes[end].is_ascii_digit() && end < 14 {
+            end += 1;
+        }
+        let digit_len = end - 2;
+        let after = rest[end..].chars().next();
+        if digit_len >= 2 && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Some((end, format!("av{}", &rest[2..end])));
+        }
+    }
+    None
+}
+
+fn match_timestamp_token(rest: &str, prev_char: Option<char>) -> Option<(usize, String, f64)> {
+    if prev_char.is_some_and(|c| c.is_ascii_digit() || c == ':' || c == '：' || c == '.') {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut parts: [u64; 3] = [0; 3];
+    let mut count = 0usize;
+    loop {
+        let start = pos;
+        while pos < rest.len() && rest.as_bytes()[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        let dlen = pos - start;
+        if dlen == 0 || dlen > 3 || count >= 3 {
+            return None;
+        }
+        parts[count] = rest[start..pos].parse::<u64>().ok()?;
+        count += 1;
+        if pos < rest.len() {
+            if rest.as_bytes()[pos] == b':' {
+                pos += 1;
+                continue;
+            }
+            if rest[pos..].starts_with('：') {
+                pos += '：'.len_utf8();
+                continue;
+            }
+        }
+        break;
+    }
+    if count < 2 {
+        return None;
+    }
+    let after = rest[pos..].chars().next();
+    if after.is_some_and(|c| c.is_ascii_digit() || c == ':' || c == '：') {
+        return None;
+    }
+    let (secs, valid) = if count == 2 {
+        // MM:SS -> seconds must be 2 digits (`< 60`), minutes reasonable (`< 600`)
+        let (m, s) = (parts[0], parts[1]);
+        let sep_idx = rest[..pos].rfind(|c| c == ':' || c == '：')?;
+        let sep_len = if rest[sep_idx..].starts_with('：') {
+            '：'.len_utf8()
+        } else {
+            1
+        };
+        let sec_digits = pos - (sep_idx + sep_len);
+        (
+            (m * 60 + s) as f64,
+            sec_digits == 2 && s < 60 && m < 600,
+        )
+    } else {
+        let (h, m, s) = (parts[0], parts[1], parts[2]);
+        ((h * 3600 + m * 60 + s) as f64, h < 24 && m < 60 && s < 60)
+    };
+    if !valid {
+        return None;
+    }
+    Some((pos, rest[..pos].to_string(), secs))
+}
+
+/// Tokenizes a comment string into plain text, inline Bilibili emotes (`content.emote`),
+/// Bilibili `jump_url` links, `https?://` URLs, `BV`/`av` video IDs, `MM:SS` / `HH:MM:SS`
+/// seek timestamps, and `@username` mentions.
+pub fn parse_comment_rich_segments(
+    content: &str,
+    emotes: &[CommentEmote],
+    jump_links: &[CommentJumpLink],
+) -> Vec<CommentRichSegment> {
+    let mut out: Vec<CommentRichSegment> = Vec::new();
+    let mut text_buf = String::new();
+    let flush_text = |buf: &mut String, out: &mut Vec<CommentRichSegment>| {
+        if !buf.is_empty() {
+            out.push(CommentRichSegment::Text(std::mem::take(buf)));
+        }
+    };
+
+    let mut i = 0usize;
+    let mut prev_char: Option<char> = None;
+    while i < content.len() {
+        let rest = &content[i..];
+
+        // 1. Bilibili emotes (`[doge]`, `[热词系列_赞]`, etc.)
+        if rest.starts_with('[') && !emotes.is_empty() {
+            if let Some(em) = emotes.iter().find(|e| !e.token.is_empty() && rest.starts_with(&e.token)) {
+                flush_text(&mut text_buf, &mut out);
+                out.push(CommentRichSegment::Emote {
+                    token: em.token.clone(),
+                    url: em.url.clone(),
+                    size: em.size.clamp(1, 2),
+                });
+                i += em.token.len();
+                prev_char = Some(']');
+                continue;
+            }
+        }
+
+        // 2. Bilibili `content.jump_url` keywords
+        if !jump_links.is_empty() {
+            if let Some(jl) = jump_links
+                .iter()
+                .find(|j| !j.keyword.is_empty() && rest.starts_with(&j.keyword))
+            {
+                flush_text(&mut text_buf, &mut out);
+                let target = if let Some(vid) = extract_bili_vid_from_url(&jl.url)
+                    .or_else(|| match_bili_video_token(&jl.keyword, None).map(|(_, v)| v))
+                {
+                    CommentLinkTarget::BiliVideo(vid)
+                } else if jl.url.starts_with("http://") || jl.url.starts_with("https://") {
+                    CommentLinkTarget::Url(jl.url.clone())
+                } else {
+                    CommentLinkTarget::Mention(jl.title.clone())
+                };
+                out.push(CommentRichSegment::Link {
+                    display: jl.title.clone(),
+                    target,
+                });
+                i += jl.keyword.len();
+                prev_char = jl.keyword.chars().last();
+                continue;
+            }
+        }
+
+        // 3. Explicit http(s):// URL
+        if rest.starts_with("https://") || rest.starts_with("http://") {
+            let mut end = 0usize;
+            for (idx, ch) in rest.char_indices() {
+                if is_url_stop_char(ch) {
+                    break;
+                }
+                end = idx + ch.len_utf8();
+            }
+            let url_str = rest[..end].trim_end_matches(['.', ',', ';', '!', '?']);
+            if url_str.len() > 10 {
+                flush_text(&mut text_buf, &mut out);
+                let target = if let Some(vid) = extract_bili_vid_from_url(url_str) {
+                    CommentLinkTarget::BiliVideo(vid)
+                } else {
+                    CommentLinkTarget::Url(url_str.to_string())
+                };
+                out.push(CommentRichSegment::Link {
+                    display: url_str.to_string(),
+                    target,
+                });
+                i += url_str.len();
+                prev_char = url_str.chars().last();
+                continue;
+            }
+        }
+
+        // 4. Standalone BV / av video reference
+        if let Some((len, vid)) = match_bili_video_token(rest, prev_char) {
+            flush_text(&mut text_buf, &mut out);
+            out.push(CommentRichSegment::Link {
+                display: rest[..len].to_string(),
+                target: CommentLinkTarget::BiliVideo(vid),
+            });
+            i += len;
+            prev_char = rest[..len].chars().last();
+            continue;
+        }
+
+        // 5. Seek timestamp (`MM:SS` or `HH:MM:SS`)
+        if rest.as_bytes()[0].is_ascii_digit() {
+            if let Some((len, disp, sec)) = match_timestamp_token(rest, prev_char) {
+                flush_text(&mut text_buf, &mut out);
+                out.push(CommentRichSegment::Link {
+                    display: disp,
+                    target: CommentLinkTarget::Timestamp(sec),
+                });
+                i += len;
+                prev_char = rest[..len].chars().last();
+                continue;
+            }
+        }
+
+        // 6. `@username` mention (skip email addresses like `a@b.com`)
+        if rest.starts_with('@') && !prev_char.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            let after_at = &rest[1..];
+            let mut end = 0usize;
+            let mut n_chars = 0usize;
+            for (idx, ch) in after_at.char_indices() {
+                if !is_mention_char(ch) || n_chars >= 24 {
+                    break;
+                }
+                end = idx + ch.len_utf8();
+                n_chars += 1;
+            }
+            if n_chars >= 1 {
+                let name = &after_at[..end];
+                flush_text(&mut text_buf, &mut out);
+                out.push(CommentRichSegment::Link {
+                    display: format!("@{name}"),
+                    target: CommentLinkTarget::Mention(name.to_string()),
+                });
+                i += 1 + end;
+                prev_char = name.chars().last();
+                continue;
+            }
+        }
+
+        let ch = rest.chars().next().unwrap();
+        text_buf.push(ch);
+        i += ch.len_utf8();
+        prev_char = Some(ch);
+    }
+    flush_text(&mut text_buf, &mut out);
+    out
 }
 
 // ============================================================================
@@ -1239,5 +1688,117 @@ mod tests {
         assert_eq!(leg_total, 48);
         assert_eq!(leg_items.len(), 1);
         assert!(parse_bili_comments_page(&json!({"code": -404, "message": "啥都木有"})).is_err());
+    }
+
+    #[test]
+    fn bili_comments_parse_emotes_jump_links_and_rich_segments() {
+        let j = json!({
+            "code": 0,
+            "data": {
+                "cursor": { "all_count": 10 },
+                "replies": [{
+                    "rpid_str": "8801",
+                    "ctime": 1739605219i64,
+                    "like": 666,
+                    "action": 1,
+                    "member": { "uname": "音乐课代表", "avatar": "//i0.hdslb.com/a.jpg" },
+                    "content": {
+                        "message": "空降 01:25 副歌太顶了[doge] 同款合集看 BV1xx411c7mD @老番茄 更多见 https://www.bilibili.com/read/cv12345 联系 a@b.com",
+                        "emote": {
+                            "[doge]": {
+                                "text": "[doge]",
+                                "url": "//i0.hdslb.com/bfs/emote/doge.png",
+                                "meta": { "size": 1 }
+                            }
+                        },
+                        "jump_url": {
+                            "同款合集": {
+                                "title": "同款高燃合集",
+                                "pc_url": "https://search.bilibili.com/all?keyword=ost"
+                            }
+                        }
+                    },
+                    "reply_control": { "location": "IP属地：北京" }
+                }]
+            }
+        });
+        let (items, _) = parse_bili_comments_page(&j).unwrap();
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert!(item.liked, "action == 1 marks comment as liked");
+        assert_eq!(item.emotes.len(), 1);
+        assert_eq!(item.emotes[0].token, "[doge]");
+        assert_eq!(item.emotes[0].url, "https://i0.hdslb.com/bfs/emote/doge.png");
+        assert_eq!(item.jump_links.len(), 1);
+        assert_eq!(item.jump_links[0].title, "同款高燃合集");
+
+        let segs = parse_comment_rich_segments(&item.content, &item.emotes, &item.jump_links);
+        assert!(
+            segs.iter().any(|s| matches!(
+                s,
+                CommentRichSegment::Link {
+                    display,
+                    target: CommentLinkTarget::Timestamp(sec)
+                } if display == "01:25" && (*sec - 85.0).abs() < 0.01
+            )),
+            "timestamp 01:25 must be parsed: {segs:?}"
+        );
+        assert!(
+            segs.iter().any(|s| matches!(
+                s,
+                CommentRichSegment::Emote { token, .. } if token == "[doge]"
+            )),
+            "emote [doge] must be tokenized: {segs:?}"
+        );
+        assert!(
+            segs.iter().any(|s| matches!(
+                s,
+                CommentRichSegment::Link {
+                    display,
+                    target: CommentLinkTarget::Url(u)
+                } if display == "同款高燃合集" && u.contains("search.bilibili.com")
+            )),
+            "jump_url keyword must become highlighted link: {segs:?}"
+        );
+        assert!(
+            segs.iter().any(|s| matches!(
+                s,
+                CommentRichSegment::Link {
+                    target: CommentLinkTarget::BiliVideo(v),
+                    ..
+                } if v == "BV1xx411c7mD"
+            )),
+            "BV id must become BiliVideo link: {segs:?}"
+        );
+        assert!(
+            segs.iter().any(|s| matches!(
+                s,
+                CommentRichSegment::Link {
+                    display,
+                    target: CommentLinkTarget::Mention(name)
+                } if display == "@老番茄" && name == "老番茄"
+            )),
+            "@mention must be parsed: {segs:?}"
+        );
+        assert!(
+            segs.iter().any(|s| matches!(
+                s,
+                CommentRichSegment::Link {
+                    target: CommentLinkTarget::Url(u),
+                    ..
+                } if u == "https://www.bilibili.com/read/cv12345"
+            )),
+            "https URL must be parsed: {segs:?}"
+        );
+        assert!(
+            !segs.iter().any(|s| matches!(
+                s,
+                CommentRichSegment::Link {
+                    target: CommentLinkTarget::Mention(n),
+                    ..
+                } if n.starts_with('b')
+            )),
+            "email address a@b.com must not be parsed as @mention: {segs:?}"
+        );
     }
 }

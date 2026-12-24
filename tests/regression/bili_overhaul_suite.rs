@@ -704,6 +704,7 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
                 },
             ],
             related_videos: items.iter().skip(3).take(5).cloned().collect(),
+            ..Default::default()
         });
         ui.bili_video_stage.comments_loading = false;
         ui.bili_video_stage.comments_total = Some(418);
@@ -717,6 +718,7 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
                 time_text: "2026/12/17".to_string(),
                 ip_location: "来自上海".to_string(),
                 liked_count: 156,
+                ..Default::default()
             },
             SongCommentItem {
                 id: "c2".to_string(),
@@ -726,6 +728,7 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
                 time_text: "2026/12/16".to_string(),
                 ip_location: "来自北京".to_string(),
                 liked_count: 89,
+                ..Default::default()
             },
         ];
         let mut av1_frame = synth_video_frame_bgra(1280, 720);

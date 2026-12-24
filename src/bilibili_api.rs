@@ -556,6 +556,10 @@ pub struct BiliVideoPageInfo {
     /// `None` until the account's own coins on this video are known.
     pub is_coined: Option<bool>,
     pub is_favored: bool,
+    /// Intrinsic display width in pixels from Bilibili `dimension` (after `rotate == 1` swap), `0` if unknown.
+    pub video_width: u32,
+    /// Intrinsic display height in pixels from Bilibili `dimension` (after `rotate == 1` swap), `0` if unknown.
+    pub video_height: u32,
     /// Parts (P1, P2, ...) of this video; empty when it has only one.
     pub parts: Vec<BiliVideoEpisode>,
     pub collection_title: Option<String>,
@@ -5440,7 +5444,33 @@ pub fn parse_video_page_info_from_detail(
     }
 
     let mut parts: Vec<BiliVideoEpisode> = Vec::new();
+    let mut video_width: u32 = 0;
+    let mut video_height: u32 = 0;
+    let extract_dim = |obj: &Value| -> Option<(u32, u32)> {
+        let dim = obj.get("dimension").filter(|v| v.is_object())?;
+        let w = dim.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let h = dim.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let rot = dim.get("rotate").and_then(Value::as_u64).unwrap_or(0);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        if rot == 1 {
+            Some((h, w))
+        } else {
+            Some((w, h))
+        }
+    };
     if let Some(pages) = view.get("pages").and_then(Value::as_array) {
+        if let Some(matched_page) = pages
+            .iter()
+            .find(|p| p.get("cid").and_then(Value::as_u64) == Some(cid))
+            .or_else(|| pages.first())
+        {
+            if let Some((w, h)) = extract_dim(matched_page) {
+                video_width = w;
+                video_height = h;
+            }
+        }
         if pages.len() > 1 {
             for (idx, p) in pages.iter().enumerate() {
                 let p_cid = p.get("cid").and_then(Value::as_u64).unwrap_or(0);
@@ -5485,6 +5515,13 @@ pub fn parse_video_page_info_from_detail(
         }
     }
 
+    if video_width == 0 || video_height == 0 {
+        if let Some((w, h)) = extract_dim(view) {
+            video_width = w;
+            video_height = h;
+        }
+    }
+
     let related_videos: Vec<BiliFeedVideoItem> =
         parse_ranking_video_response(json, "/data/Related", 30)
             .into_iter()
@@ -5517,6 +5554,8 @@ pub fn parse_video_page_info_from_detail(
         is_liked: false,
         is_coined: None,
         is_favored: false,
+        video_width,
+        video_height,
         parts,
         collection_title,
         collection_episodes,
@@ -13348,6 +13387,30 @@ Set-Cookie: DedeUserID__ckMd5=deadbeef; Path=/";
         let mp = parse_video_page_info_from_detail(&multip_json, 0).unwrap();
         assert_eq!(mp.collection_title, None);
         assert!(mp.collection_episodes.is_empty());
+
+        // Dimension extraction including per-page dimension and `rotate == 1` swap for portrait clips
+        let dim_json = json!({
+            "code": 0,
+            "data": {
+                "View": {
+                    "bvid": "BV17x411w7KC",
+                    "aid": 999,
+                    "cid": 6001,
+                    "title": "竖屏拍摄测试",
+                    "owner": { "mid": 77, "name": "UP" },
+                    "dimension": { "width": 1920, "height": 1080, "rotate": 1 },
+                    "pages": [
+                        { "cid": 6001, "page": 1, "part": "P1", "duration": 30, "dimension": { "width": 1920, "height": 1080, "rotate": 1 } },
+                        { "cid": 6002, "page": 2, "part": "P2", "duration": 40, "dimension": { "width": 1440, "height": 1080, "rotate": 0 } }
+                    ]
+                },
+                "Related": []
+            }
+        });
+        let p1 = parse_video_page_info_from_detail(&dim_json, 6001).unwrap();
+        assert_eq!((p1.video_width, p1.video_height), (1080, 1920));
+        let p2 = parse_video_page_info_from_detail(&dim_json, 6002).unwrap();
+        assert_eq!((p2.video_width, p2.video_height), (1440, 1080));
         assert_eq!(mp.parts.len(), 2);
         assert_eq!(mp.parts[1].cid, 5002);
         assert_eq!(mp.parts[1].title, "P2 Track 2");

@@ -713,10 +713,10 @@ mod win_app {
         WM_DESTROY,
         WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
         WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_IME_STARTCOMPOSITION,
-        WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
         WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NULL, WM_PAINT,
         WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_SIZING, WM_SYSCHAR,
-        WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WNDCLASSEXW,
+        WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WNDCLASSEXW,
         WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
         WS_SYSMENU, WS_THICKFRAME,
     };
@@ -2546,6 +2546,7 @@ mod win_app {
                                 // glide-out immediately so the window stays visible & responsive!
                                 let _ = cancel_pending_minimize_in_ctx(ctx);
                             } else {
+                                ctx.ui.on_window_focus_lost();
                                 // P1-6: Restrict heavy SetProcessWorkingSetSize / IDXGIDevice3::Trim()
                                 // to minimized state; visible unfocused windows (e.g. second-monitor
                                 // Lyrics) only run zero-stall lightweight cache shrink!
@@ -2901,6 +2902,9 @@ mod win_app {
                             } else if ctrl && vk == b'M' as u16 {
                                 ctx.ui.execute_action(UiAction::ToggleMinimalMode);
                                 handled = true;
+                            } else if ctx.ui.on_bili_video_key_down(vk, ctrl, alt, shift, is_repeat) {
+                                suppress_default = true;
+                                handled = true;
                             } else if ctx.ui.on_playback_shortcut(vk, ctrl, alt, shift, is_repeat) {
                                 handled = true;
                             } else if !ctx.ui.search_focused
@@ -2957,6 +2961,27 @@ mod win_app {
                 }
 
                 if handled || suppress_default {
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+
+            WM_KEYUP | WM_SYSKEYUP => {
+                let vk = wparam.0 as u16;
+                let mut handled = false;
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            if ctx.ui.on_key_up(vk) {
+                                ctx.ui.note_user_interaction();
+                                ctx.dirty = true;
+                                handled = true;
+                            }
+                        }
+                    }
+                });
+                if handled {
                     LRESULT(0)
                 } else {
                     DefWindowProcW(hwnd, msg, wparam, lparam)

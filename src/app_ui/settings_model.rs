@@ -850,6 +850,10 @@ pub struct AppSettings {
     pub bili_danmaku_prevent_overlap_hud: bool,
     #[serde(default)]
     pub bili_video_aspect_mode: BiliVideoAspectMode,
+    /// When `false` (default), mouse wheel over a portrait Bilibili video switches prev/next video
+    /// (TikTok/Douyin style). When `true`, mouse wheel adjusts playback volume instead.
+    #[serde(default)]
+    pub bili_portrait_scroll_volume: bool,
     #[serde(default)]
     pub spotify_token: String,
     #[serde(default)]
@@ -1418,6 +1422,7 @@ impl Default for AppSettings {
             bili_danmaku_show_advanced: true,
             bili_danmaku_prevent_overlap_hud: true,
             bili_video_aspect_mode: BiliVideoAspectMode::Default,
+            bili_portrait_scroll_volume: false,
             hidden_sidebar_keys: Vec::new(),
             auto_check_updates: true,
             playback_proxy_enabled: false,

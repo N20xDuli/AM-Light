@@ -11685,6 +11685,7 @@ fn comments_modal_state_tabs_platforms_pagination_cache_and_epoch_cancellation()
             time_text: "2023/04/28".to_string(),
             ip_location: "来自浙江".to_string(),
             liked_count: 2388,
+            ..Default::default()
         }],
         error: None,
     };
@@ -11970,6 +11971,7 @@ fn comments_modal_offscreen_d2d_visual_proof_zero_errors() {
             time_text: "2023/04/28".into(),
             ip_location: "来自浙江".into(),
             liked_count: 3421,
+            ..Default::default()
         },
         SongCommentItem {
             id: "2".into(),
@@ -11979,6 +11981,7 @@ fn comments_modal_offscreen_d2d_visual_proof_zero_errors() {
             time_text: "2023/05/20".into(),
             ip_location: "来自上海".into(),
             liked_count: 2388,
+            ..Default::default()
         },
         SongCommentItem {
             id: "3".into(),
@@ -11988,6 +11991,7 @@ fn comments_modal_offscreen_d2d_visual_proof_zero_errors() {
             time_text: "2024/02/29".into(),
             ip_location: "来自福建".into(),
             liked_count: 1756,
+            ..Default::default()
         },
         SongCommentItem {
             id: "4".into(),
@@ -11997,6 +12001,7 @@ fn comments_modal_offscreen_d2d_visual_proof_zero_errors() {
             time_text: "2024/03/05".into(),
             ip_location: "来自河北".into(),
             liked_count: 1427,
+            ..Default::default()
         },
         SongCommentItem {
             id: "5".into(),
@@ -12006,6 +12011,7 @@ fn comments_modal_offscreen_d2d_visual_proof_zero_errors() {
             time_text: "2023/04/28".into(),
             ip_location: "来自广东".into(),
             liked_count: 1383,
+            ..Default::default()
         },
         SongCommentItem {
             id: "6".into(),
@@ -12015,6 +12021,7 @@ fn comments_modal_offscreen_d2d_visual_proof_zero_errors() {
             time_text: "2024/06/12".into(),
             ip_location: "来自北京".into(),
             liked_count: 912,
+            ..Default::default()
         },
     ];
     let ep = ui.comments_modal.epoch;
@@ -20081,6 +20088,7 @@ fn comments_modal_perf_benchmark_30_items() {
             time_text: format!("2026/12/{:02}", (i % 28) + 1),
             ip_location: format!("来自{}", ["上海", "北京", "广东", "浙江", "四川"][i % 5]),
             liked_count: 1200 + (i as u64) * 37,
+            ..Default::default()
         })
         .collect();
     let ep = ui.comments_modal.epoch;
@@ -20388,6 +20396,7 @@ fn polish_batch_local_search_banner_hover_and_comments_proof() {
                     time_text: "2026/12/16".into(),
                     ip_location: "来自上海".into(),
                     liked_count: 500 + i as u64 * 111,
+                    ..Default::default()
                 })
                 .collect(),
             error: None,

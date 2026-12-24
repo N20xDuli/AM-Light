@@ -955,8 +955,12 @@ impl AppUi {
             cards.reserve(cur.items.len());
             let mut y_off = 0.0f32;
             for it in &cur.items {
-                let body_h =
-                    r.measure_wrapped_text_height_raw(&it.content, body_w, CARD_BODY_SIZE, 400);
+                let body_h = page_bili_video::measure_rich_comment_height(
+                    r,
+                    it,
+                    body_w,
+                    CARD_BODY_SIZE,
+                );
                 let height = comment_card_height_from_body(body_h);
                 let like_txt = format_like_count(it.liked_count);
                 let like_w = r.measure_single_line_text_width(&like_txt, 12.5, 450).ceil();
@@ -1001,7 +1005,7 @@ impl AppUi {
             }
             let card = RectF::new(list.x, y, card_w, cached.height);
             if card.bottom() >= list.y {
-                self.draw_comment_card(r, card, item, cached, body_w, pal);
+                self.draw_comment_card(r, card, list, item, cached, body_w, pal);
             }
         }
         r.pop_clip();
@@ -1021,10 +1025,12 @@ impl AppUi {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_comment_card(
         &mut self,
         r: &mut D2DRenderer,
         card: RectF,
+        clip_r: RectF,
         item: &SongCommentItem,
         cached: &CachedCommentCard,
         body_w: f32,
@@ -1065,20 +1071,29 @@ impl AppUi {
             cached.like_w + 1.0,
             20.0,
         );
+        let like_col = if item.liked {
+            page_bili_home::bili_pink_text(self.comments_modal.light)
+        } else {
+            pal.text_secondary
+        };
         r.draw_text_raw(
             &cached.like_txt,
             like_r,
             12.5,
-            450,
-            pal.text_secondary,
+            if item.liked { 600 } else { 450 },
+            like_col,
             TextAlign::Right,
             true,
             false,
         );
         r.draw_icon(
-            SfIcon::ThumbUp,
+            if item.liked {
+                SfIcon::ThumbUpFilled
+            } else {
+                SfIcon::ThumbUp
+            },
             RectF::new(like_r.x - 19.0, like_r.center_y() - 7.5, 15.0, 15.0),
-            pal.text_secondary,
+            like_col,
         );
 
         let name_w = (like_r.x - 28.0 - tx).max(40.0);
@@ -1102,15 +1117,15 @@ impl AppUi {
             true,
             false,
         );
-        r.draw_text_raw(
-            &item.content,
-            RectF::new(tx, card.y + CARD_HEADER_H, body_w, cached.body_h + 2.0),
+        self.draw_rich_comment_body(
+            r,
+            item,
+            RectF::new(tx, card.y + CARD_HEADER_H, body_w, cached.body_h + 4.0),
+            clip_r,
             CARD_BODY_SIZE,
-            400,
             pal.text_primary,
-            TextAlign::Left,
-            false,
-            true,
+            page_bili_home::bili_blue_text(self.comments_modal.light),
+            self.comments_modal.light,
         );
     }
 

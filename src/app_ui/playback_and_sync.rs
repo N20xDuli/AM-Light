@@ -717,10 +717,12 @@ impl AppUi {
             }
         }
 
-        match effective_act.to_ascii_lowercase().as_str() {
-            "pause" | "stop" => self.paused_by_user = true,
-            "play" => self.paused_by_user = false,
-            _ => {}
+        if !self.bili_video_stage.internal_seek_pause_guard {
+            match effective_act.to_ascii_lowercase().as_str() {
+                "pause" | "stop" => self.paused_by_user = true,
+                "play" => self.paused_by_user = false,
+                _ => {}
+            }
         }
         let is_next = effective_act.eq_ignore_ascii_case("next");
         let is_prev = effective_act.eq_ignore_ascii_case("prev");
@@ -733,6 +735,7 @@ impl AppUi {
                 || effective_act.eq_ignore_ascii_case("stop"))
         {
             self.clear_bili_video_seek_wait();
+            self.clear_bili_video_startup_wait();
         }
 
         if is_next || is_prev {

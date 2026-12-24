@@ -32,6 +32,8 @@ use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCOMPOSITION_BORDER_MODE_INHERIT,
     DCOMPOSITION_BORDER_MODE_SOFT,
 };
+#[cfg(feature = "full-app")]
+use windows::Win32::Graphics::Direct2D::ID2D1Brush;
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D12DAffineTransform, CLSID_D2D1ArithmeticComposite, CLSID_D2D1Border,
     CLSID_D2D1ColorMatrix, CLSID_D2D1Crop, CLSID_D2D1DisplacementMap, CLSID_D2D1GaussianBlur,
@@ -647,6 +649,17 @@ pub struct D2DRenderer {
     sidebar_reflect_baked_key: Option<SidebarReflectBakedKey>,
     motion_textures: HashMap<String, MotionTextureEntry>,
     motion_lru_clock: u64,
+    // Reusable GPU resources for YouTube-style video bottom ambient glow (zero CPU readback!)
+    #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
+    video_ambient_bmp: Option<ID2D1Bitmap1>,
+    #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
+    video_ambient_blur_effect: Option<ID2D1Effect>,
+    #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
+    video_ambient_last_seq: u64,
+    #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
+    video_ambient_last_bake: Option<std::time::Instant>,
+    #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
+    video_ambient_seeded: bool,
 
     // Reusable bitmap + ring-buffer cursor for Spek waterfall (O(1) single-column GPU uploads!)
     pub waterfall_bmp: Option<ID2D1Bitmap1>,

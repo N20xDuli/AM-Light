@@ -1558,7 +1558,11 @@ impl AppUi {
                 _ => 0.0,
             };
             if let Some(ref u) = detail.artwork_url {
-                self.request_artwork(r, u, true);
+                if detail.kind == "bili-up" {
+                    self.request_artwork_sized(r, u, true, 512);
+                } else {
+                    self.request_artwork(r, u, true);
+                }
             } else if let Some(ref fb) = fallback_pending_art {
                 self.request_artwork(r, fb, false);
             }

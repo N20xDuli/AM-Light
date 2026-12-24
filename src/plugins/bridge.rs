@@ -1249,6 +1249,7 @@ fn plugin_comments_to_page_result(
             time_text: it.time_text,
             ip_location: it.ip_location,
             liked_count: it.liked_count,
+            ..Default::default()
         })
         .collect();
     let total = page.total.or(Some(items.len() as u64));

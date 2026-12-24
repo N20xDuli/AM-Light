@@ -323,7 +323,38 @@ static ACTIVE_DOWNLOAD_ABORT: Lazy<Mutex<Option<(u64, u64, tokio::task::AbortHan
 static ACTIVE_DOWNLOAD_GEN: AtomicU64 = AtomicU64::new(0);
 static LAST_ERROR: Lazy<RwLock<Option<PlaybackFault>>> = Lazy::new(|| RwLock::new(None));
 static SAVED_VOLUME_BITS: AtomicU64 = AtomicU64::new(0.85_f64.to_bits());
+static PLAYBACK_RATE_BITS: AtomicU64 = AtomicU64::new(1.0_f64.to_bits());
 static SNAPSHOT_REV: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the native player's real-time playback speed multiplier (`0.5..=3.0`, e.g. `2.0` during
+/// Bilibili long-press Right Arrow). Values near `1.0` snap to exact `1.0` (zero-overhead bypass).
+pub fn set_playback_rate(rate: f64) {
+    let clamped = if rate.is_finite() {
+        rate.clamp(0.5, 3.0)
+    } else {
+        1.0
+    };
+    let clean = if (clamped - 1.0).abs() < 0.01 {
+        1.0
+    } else {
+        clamped
+    };
+    let prev = f64::from_bits(PLAYBACK_RATE_BITS.swap(clean.to_bits(), Ordering::AcqRel));
+    if (prev - clean).abs() > 1e-4 {
+        notify_player_worker();
+    }
+}
+
+/// Returns the native player's current playback speed multiplier (`1.0` normally).
+#[inline]
+pub fn get_playback_rate() -> f64 {
+    let v = f64::from_bits(PLAYBACK_RATE_BITS.load(Ordering::Acquire));
+    if v.is_finite() && (0.5..=3.0).contains(&v) {
+        v
+    } else {
+        1.0
+    }
+}
 static QUEUE_REV: AtomicU64 = AtomicU64::new(0);
 static LAST_UI_SNAPSHOT: Lazy<RwLock<UiPlaybackCache>> = Lazy::new(|| {
     RwLock::new(UiPlaybackCache {
@@ -374,7 +405,7 @@ fn snapshot_locked(g: &PlayerShared) -> SmtcState {
                     .clamp(0.0, 0.25)
             })
             .unwrap_or(0.0);
-        g.position_sec + extra
+        g.position_sec + extra * get_playback_rate()
     } else {
         g.position_sec
     };
@@ -1703,6 +1734,75 @@ const SINC_TABLE_CACHE_CAP: usize = 32;
 /// Reuses precomputed `Arc<[f32]>` across track switches (0 Bessel math on track change!).
 static SINC_TABLE_CACHE: Lazy<Mutex<HashMap<(u32, u32), Arc<[f32]>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Pitch-preserving stereo Hann Overlap-Add (OLA) time-scaler for fast-forward playback
+/// (`rate != 1.0`, e.g. Bilibili long-press Right Arrow `2.0x`). Completely bypassed at `1.0x`.
+struct AudioTempoOla {
+    out_q: VecDeque<[f32; 2]>,
+    prev_tail: Vec<[f32; 2]>,
+    fade_in: Vec<f32>,
+    active: bool,
+}
+
+impl AudioTempoOla {
+    const HOP_OUT: usize = 1024;
+    const GRAIN: usize = Self::HOP_OUT * 2;
+
+    fn new() -> Self {
+        let mut fade_in = Vec::with_capacity(Self::HOP_OUT);
+        for i in 0..Self::HOP_OUT {
+            let phase = (i as f32) / (Self::HOP_OUT as f32);
+            fade_in.push(0.5 * (1.0 - (std::f32::consts::PI * phase).cos()));
+        }
+        Self {
+            out_q: VecDeque::with_capacity(Self::GRAIN * 2),
+            prev_tail: Vec::new(),
+            fade_in,
+            active: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.out_q.clear();
+        self.prev_tail.clear();
+        self.active = false;
+    }
+
+    /// Produces pitch-preserved stretched frames into `out_q` while consuming source frames from
+    /// `src_pcm` at `rate`× real time. Returns how many source frames were consumed.
+    fn refill(&mut self, src_pcm: &mut VecDeque<[f32; 2]>, rate: f64, min_out: usize, eof: bool) {
+        self.active = true;
+        let hop_in = ((Self::HOP_OUT as f64) * rate).round().max(64.0) as usize;
+        let need_src = Self::GRAIN.max(hop_in);
+        while self.out_q.len() < min_out && src_pcm.len() >= need_src {
+            if self.prev_tail.len() == Self::HOP_OUT {
+                for i in 0..Self::HOP_OUT {
+                    let wi = self.fade_in[i];
+                    let wo = 1.0 - wi;
+                    let a = self.prev_tail[i];
+                    let b = src_pcm[i];
+                    self.out_q.push_back([a[0] * wo + b[0] * wi, a[1] * wo + b[1] * wi]);
+                }
+            } else {
+                for i in 0..Self::HOP_OUT {
+                    self.out_q.push_back(src_pcm[i]);
+                }
+            }
+            self.prev_tail.clear();
+            for i in 0..Self::HOP_OUT {
+                self.prev_tail.push(src_pcm[Self::HOP_OUT + i]);
+            }
+            for _ in 0..hop_in {
+                let _ = src_pcm.pop_front();
+            }
+        }
+        if eof && self.out_q.is_empty() && !src_pcm.is_empty() {
+            while let Some(fr) = src_pcm.pop_front() {
+                self.out_q.push_back(fr);
+            }
+        }
+    }
+}
 
 pub(crate) struct PolyphaseSincResampler {
     src_sr: u32,
@@ -4896,6 +4996,7 @@ fn clear_player_fields_locked(
 
 /// Bounded-timeout stop & clear for UI / `WM_DESTROY` callers so exit can NEVER hang indefinitely.
 pub fn stop_and_clear_timed(timeout: Duration) -> Result<(), LockFault> {
+    set_playback_rate(1.0);
     let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     cancel_downloads_older_than_inner(next_gen);
     NATIVE_ACTIVE.store(false, Ordering::Release);
@@ -4951,6 +5052,7 @@ pub fn start_playback_file_for_gen(
             return Err(DOWNLOAD_CANCELLED_ERR.to_string());
         }
     }
+    set_playback_rate(1.0);
 
     // Perform blocking disk I/O BEFORE mutating `PLAYER` or bumping `PLAY_SESSION_GEN`
     // so a superseded stale track never kills a newer session or spawns a dead worker.
@@ -5173,6 +5275,7 @@ fn start_playback_range_stream_inner(
             return Err(DOWNLOAD_CANCELLED_ERR.to_string());
         }
     }
+    set_playback_rate(1.0);
 
     // Start RangeProxyServer BEFORE mutating `PLAYER` or bumping `PLAY_SESSION_GEN`.
     // `RangeProxyServer` stays armed so if `expected_gen` is superseded before lock commit,
@@ -7197,6 +7300,7 @@ fn render_audio_source_pass(
 
         // Decoded stereo f32 ring buffer at `src_sr`
         let mut pcm_stereo: VecDeque<[f32; 2]> = VecDeque::with_capacity(src_sr as usize);
+        let mut tempo_ola = AudioTempoOla::new();
         let mut ogg_pcm_buf: Vec<f32> = Vec::new();
         let mut eof = false;
         let mut played_src_frames: f64 = 0.0;
@@ -7289,6 +7393,7 @@ fn render_audio_source_pass(
                 };
                 if seek_ok {
                     pcm_stereo.clear();
+                    tempo_ola.reset();
                     eof = false;
                     resampler.reset();
                     played_src_frames = 0.0;
@@ -7592,15 +7697,24 @@ fn render_audio_source_pass(
             const MAX_SEEK_PREROLL_SAMPLES: usize = 2048;
             let mut empty_reads = 0usize;
             let mut consecutive_stream_ticks = 0usize;
+            let cur_rate = get_playback_rate();
+            let rate_active = (cur_rate - 1.0).abs() >= 0.01;
+            if !rate_active && tempo_ola.active {
+                tempo_ola.reset();
+                resampler.reset();
+            }
+            let eff_step = step_src_per_out * cur_rate;
             let refill_target = compute_wasapi_refill_target(
                 src_sr,
                 wasapi.as_ref().map(|s| s.buf_frames),
-                step_src_per_out,
-            );
+                eff_step,
+            )
+            .max(if rate_active { AudioTempoOla::GRAIN * 3 } else { 0 });
             let urgent_min = compute_wasapi_urgent_min(
                 wasapi.as_ref().map(|s| s.buf_frames),
-                step_src_per_out,
-            );
+                eff_step,
+            )
+            .max(if rate_active { AudioTempoOla::GRAIN * 2 } else { 0 });
             let pre_write_target = if !client_running || pending_seek_align.is_some() {
                 refill_target
             } else {
@@ -8288,7 +8402,21 @@ fn render_audio_source_pass(
                 continue;
             };
             let raw_avail = s.buf_frames.saturating_sub(padding);
-            let avail = clamp_wasapi_write_avail(raw_avail, pcm_stereo.len(), step_src_per_out, eof);
+            let cur_rate = get_playback_rate();
+            let rate_active = (cur_rate - 1.0).abs() >= 0.01;
+            if !rate_active && tempo_ola.active {
+                tempo_ola.reset();
+                resampler.reset();
+            }
+            let eff_step = step_src_per_out * cur_rate;
+            let avail = if rate_active {
+                let want_stretched =
+                    ((raw_avail as f64) * step_src_per_out).ceil() as usize + SINC_TAPS * 2;
+                tempo_ola.refill(&mut pcm_stereo, cur_rate, want_stretched, eof);
+                clamp_wasapi_write_avail(raw_avail, tempo_ola.out_q.len(), step_src_per_out, eof)
+            } else {
+                clamp_wasapi_write_avail(raw_avail, pcm_stereo.len(), step_src_per_out, eof)
+            };
             if avail < 64 {
                 // Hardware WASAPI ring is full: opportunistically top up `pcm_stereo` toward 0.50s
                 // in small steps (checking pause/seek/stop between packets) before sleeping!
@@ -8414,18 +8542,38 @@ fn render_audio_source_pass(
 
             // Perceptual loudness curve (`vol^1.35`) feels natural like Apple Music slider
             let gain = vol.clamp(0.0, 1.0).powf(1.35);
-            for f in 0..avail as usize {
-                let lr = resampler.next_output(&mut pcm_stereo, &mut played_src_frames);
-                let l = lr[0] * gain;
-                let r = lr[1] * gain;
-                let base = f * out_ch;
-                if out_ch == 1 {
-                    out_slice[base] = (l + r) * 0.5;
-                } else {
-                    out_slice[base] = l;
-                    out_slice[base + 1] = r;
-                    for c in 2..out_ch {
-                        out_slice[base + c] = 0.0;
+            if rate_active {
+                let mut stretched_consumed = 0.0f64;
+                for f in 0..avail as usize {
+                    let lr = resampler.next_output(&mut tempo_ola.out_q, &mut stretched_consumed);
+                    let l = lr[0] * gain;
+                    let r = lr[1] * gain;
+                    let base = f * out_ch;
+                    if out_ch == 1 {
+                        out_slice[base] = (l + r) * 0.5;
+                    } else {
+                        out_slice[base] = l;
+                        out_slice[base + 1] = r;
+                        for c in 2..out_ch {
+                            out_slice[base + c] = 0.0;
+                        }
+                    }
+                }
+                played_src_frames += stretched_consumed * cur_rate;
+            } else {
+                for f in 0..avail as usize {
+                    let lr = resampler.next_output(&mut pcm_stereo, &mut played_src_frames);
+                    let l = lr[0] * gain;
+                    let r = lr[1] * gain;
+                    let base = f * out_ch;
+                    if out_ch == 1 {
+                        out_slice[base] = (l + r) * 0.5;
+                    } else {
+                        out_slice[base] = l;
+                        out_slice[base + 1] = r;
+                        for c in 2..out_ch {
+                            out_slice[base + c] = 0.0;
+                        }
                     }
                 }
             }
@@ -8463,7 +8611,7 @@ fn render_audio_source_pass(
                     seek_base_sec,
                     played_src_frames,
                     cur_padding,
-                    step_src_per_out,
+                    eff_step,
                     src_sr,
                 );
                 let hw_delta_sec = if awaiting_audible_onset {
@@ -11565,5 +11713,37 @@ mod tests {
                 .map(|(_, at)| at),
             Some(90.0)
         );
+    }
+
+    #[test]
+    fn playback_rate_clamps_and_tempo_ola_accelerates_at_2x() {
+        set_playback_rate(1.0);
+        assert_eq!(get_playback_rate(), 1.0);
+        set_playback_rate(2.0);
+        assert_eq!(get_playback_rate(), 2.0);
+        set_playback_rate(10.0);
+        assert_eq!(get_playback_rate(), 3.0);
+        set_playback_rate(1.0005);
+        assert_eq!(get_playback_rate(), 1.0);
+
+        let mut ola = AudioTempoOla::new();
+        let total_src = 16384usize;
+        let mut src: VecDeque<[f32; 2]> = (0..total_src)
+            .map(|i| {
+                let s = ((i as f32) * 0.05).sin() * 0.6;
+                [s, -s]
+            })
+            .collect();
+        ola.refill(&mut src, 2.0, 12000, true);
+        // At 2.0x, ~16384 source frames yield roughly ~8192 output frames with bounded finite amplitude.
+        assert!(
+            ola.out_q.len() >= 7000 && ola.out_q.len() <= 9600,
+            "expected ~8192 output frames at 2.0x, got {}",
+            ola.out_q.len()
+        );
+        assert!(ola
+            .out_q
+            .iter()
+            .all(|[l, r]| l.is_finite() && r.is_finite() && l.abs() <= 1.05 && r.abs() <= 1.05));
     }
 }

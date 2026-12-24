@@ -5058,6 +5058,104 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            UiAction::ToggleBiliPortraitScrollMode => {
+                self.settings.bili_portrait_scroll_volume =
+                    !self.settings.bili_portrait_scroll_volume;
+                let msg = if self.settings.bili_portrait_scroll_volume {
+                    "已切换为滚轮调音量"
+                } else {
+                    "已切换为滑动切视频"
+                };
+                self.show_bili_shortcut_osd(msg);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::BiliPortraitStepVideo(delta) => {
+                self.step_bili_portrait_video(delta);
+            }
+            UiAction::OpenCommentLink(target) => {
+                use crate::comments::CommentLinkTarget;
+                match target {
+                    CommentLinkTarget::Timestamp(sec) => {
+                        if self.comments_modal.open {
+                            self.comments_modal.close();
+                        }
+                        let dur = self.smtc.duration_sec;
+                        let clamped = if dur > 0.5 {
+                            sec.clamp(0.0, (dur - 0.05).max(0.0))
+                        } else {
+                            sec.max(0.0)
+                        };
+                        let total = clamped.floor() as u64;
+                        let h = total / 3600;
+                        let m = (total % 3600) / 60;
+                        let s = total % 60;
+                        let ts_lbl = if h > 0 {
+                            format!("跳转至 {h}:{m:02}:{s:02}")
+                        } else {
+                            format!("跳转至 {m:02}:{s:02}")
+                        };
+                        if self.bili_video_stage.open && self.is_playing_bilibili_track() {
+                            self.on_bili_video_seek_commit(clamped, None);
+                            self.show_bili_shortcut_osd(ts_lbl);
+                        } else if dur > 0.5 {
+                            self.smtc.position_sec = clamped;
+                            self.playhead_anchor_sec = clamped;
+                            self.playhead_anchor_inst = Instant::now();
+                            self.control_player("seek", Some(clamped));
+                            self.set_banner(ts_lbl, false);
+                        }
+                    }
+                    CommentLinkTarget::BiliVideo(vid) => {
+                        if self.comments_modal.open {
+                            self.comments_modal.close();
+                        }
+                        let tr = AgentTrackInput {
+                            id: format!("bili:{vid}"),
+                            catalog_id: Some(vid.clone()),
+                            kind: Some("bili-video".to_string()),
+                            name: vid,
+                            artist_name: String::new(),
+                            album_name: String::new(),
+                            duration_sec: 0.0,
+                            artwork_url: None,
+                            audio_traits: Vec::new(),
+                        };
+                        self.last_clicked_hit_rect = None;
+                        self.execute_action(UiAction::PlayBiliVideo {
+                            track: tr,
+                            open_stage: true,
+                        });
+                    }
+                    CommentLinkTarget::Url(url) => {
+                        let trimmed = url.trim();
+                        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                            if self.wake_hwnd != 0 {
+                                open_external_browser(trimmed);
+                            } else {
+                                self.set_banner(format!("已打开链接：{trimmed}"), false);
+                            }
+                        }
+                    }
+                    CommentLinkTarget::Mention(name) => {
+                        if self.comments_modal.open {
+                            self.comments_modal.close();
+                        }
+                        if self.bili_video_stage.open {
+                            self.close_bili_video_stage_ex(false);
+                        }
+                        let q = name.trim().to_string();
+                        if !q.is_empty() {
+                            self.search_query = q.clone();
+                            self.navigate_to(PageRoute::Search);
+                            if self.wake_hwnd != 0 {
+                                self.dispatch_search(q);
+                            }
+                        }
+                    }
+                }
+            }
             UiAction::ToggleBiliVideoStats => {
                 self.bili_video_stage.show_video_stats = !self.bili_video_stage.show_video_stats;
             }

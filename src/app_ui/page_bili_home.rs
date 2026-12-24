@@ -2819,7 +2819,7 @@ impl AppUi {
             if let Some(ref u) = item.artwork_url {
                 let trimmed = u.trim();
                 if !trimmed.is_empty() {
-                    self.request_artwork_with_priority(r, trimmed, false, true);
+                    self.request_artwork_sized(r, trimmed, false, 480);
                     drew = r.draw_rounded_artwork(trimmed, false, art_r, art_rad, 1.0);
                 }
             }

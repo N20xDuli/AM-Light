@@ -472,3 +472,627 @@ fn bili_favourites_detail_page_loads_past_the_first_batch() {
         assert_eq!(ui.detail_data.as_ref().unwrap().tracks.len(), 190, "late batch is dropped");
     });
 }
+
+fn synthetic_video_frame_bgra(width: u32, height: u32, palette_kind: u8) -> Vec<u8> {
+    let mut out = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        let fy = y as f32 / height.max(1) as f32;
+        for x in 0..width {
+            let fx = x as f32 / width.max(1) as f32;
+            let (r, g, b) = match palette_kind {
+                // Warm sunset / stage neon at bottom (shows off YouTube-style ambient glow vividly!)
+                0 => {
+                    let top = (24.0 + 36.0 * fx, 28.0 + 22.0 * (1.0 - fx), 58.0 + 54.0 * fx);
+                    let bot = (
+                        245.0 * (1.0 - fx * 0.45) + 40.0 * fx,
+                        92.0 + 70.0 * (1.0 - (fx - 0.5).abs() * 2.0).max(0.0),
+                        115.0 + 115.0 * fx,
+                    );
+                    let t = fy.powf(1.35);
+                    (
+                        top.0 + (bot.0 - top.0) * t,
+                        top.1 + (bot.1 - top.1) * t,
+                        top.2 + (bot.2 - top.2) * t,
+                    )
+                }
+                // Classic cinema amber / cyan for 4:3
+                1 => {
+                    let t = fy.powf(1.2);
+                    (
+                        32.0 + 210.0 * t * (1.0 - fx * 0.55),
+                        46.0 + 145.0 * t,
+                        72.0 + 165.0 * t * fx,
+                    )
+                }
+                // Neon pink / cobalt concert portrait for 9:16
+                _ => {
+                    let t = fy.powf(1.1);
+                    (
+                        36.0 + 208.0 * t * (0.35 + 0.65 * (1.0 - fx)),
+                        32.0 + 96.0 * t,
+                        78.0 + 168.0 * t * (0.3 + 0.7 * fx),
+                    )
+                }
+            };
+            let idx = ((y * width + x) * 4) as usize;
+            out[idx] = b.clamp(0.0, 255.0) as u8;
+            out[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            out[idx + 2] = r.clamp(0.0, 255.0) as u8;
+            out[idx + 3] = 255;
+        }
+    }
+    out
+}
+
+fn encode_bgra_bmp(width: u32, height: u32, bgra: &[u8]) -> Vec<u8> {
+    let pixel_bytes = (width * height * 4) as u32;
+    let file_size = 54 + pixel_bytes;
+    let mut out = Vec::with_capacity(file_size as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(-(height as i32)).to_le_bytes()); // top-down
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&pixel_bytes.to_le_bytes());
+    out.extend_from_slice(&2835u32.to_le_bytes());
+    out.extend_from_slice(&2835u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(bgra);
+    out
+}
+
+fn synthetic_emote_bmp(pink_style: bool) -> Vec<u8> {
+    let sz = 32u32;
+    let mut bgra = vec![0u8; (sz * sz * 4) as usize];
+    let c = sz as f32 * 0.5;
+    for y in 0..sz {
+        for x in 0..sz {
+            let dx = x as f32 + 0.5 - c;
+            let dy = y as f32 + 0.5 - c;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = ((y * sz + x) * 4) as usize;
+            if dist <= 14.2 {
+                let (mut r, mut g, mut b) = if pink_style {
+                    (251u8, 114u8, 153u8)
+                } else {
+                    (255u8, 206u8, 86u8)
+                };
+                // Cute eyes + smirk for [doge] or white sparkle for [热词系列_赞]
+                let eye_l = ((dx + 4.5).hypot(dy + 2.5)) < 2.1;
+                let eye_r = ((dx - 4.5).hypot(dy + 2.5)) < 2.1;
+                let smile = dy > 2.0 && dy < 7.5 && (dx.hypot(dy - 1.5) - 5.2).abs() < 1.25;
+                if eye_l || eye_r || smile {
+                    if pink_style {
+                        r = 255;
+                        g = 255;
+                        b = 255;
+                    } else {
+                        r = 56;
+                        g = 38;
+                        b = 18;
+                    }
+                }
+                bgra[idx] = b;
+                bgra[idx + 1] = g;
+                bgra[idx + 2] = r;
+                bgra[idx + 3] = 255;
+            }
+        }
+    }
+    encode_bgra_bmp(sz, sz, &bgra)
+}
+
+const TEST_EMOTE_DOGE_URL: &str = "https://test.local/bili_emote/doge.bmp";
+const TEST_EMOTE_ZAN_URL: &str = "https://test.local/bili_emote/zan.bmp";
+
+fn sample_rich_bili_comments() -> Vec<crate::comments::SongCommentItem> {
+    use crate::comments::{CommentEmote, CommentJumpLink, SongCommentItem};
+    vec![
+        SongCommentItem {
+            id: "rc-1".into(),
+            user_name: "音质课代表".into(),
+            avatar_url: String::new(),
+            content: "空降 01:28 副歌弦乐进场直接起鸡皮疙瘩[doge] 前作合集指路 BV1xx411c7mD @声学研究所".into(),
+            time_text: "2026/12/20".into(),
+            ip_location: "来自上海".into(),
+            liked_count: 12840,
+            liked: true,
+            emotes: vec![CommentEmote {
+                token: "[doge]".into(),
+                url: TEST_EMOTE_DOGE_URL.into(),
+                size: 1,
+            }],
+            jump_links: Vec::new(),
+        },
+        SongCommentItem {
+            id: "rc-2".into(),
+            user_name: "午夜单曲循环".into(),
+            avatar_url: String::new(),
+            content: "完整录音棚设备清单见 https://www.bilibili.com/read/cv99881 ，重点听 00:42 鼓点瞬态[热词系列_赞]".into(),
+            time_text: "2026/12/21".into(),
+            ip_location: "来自广东".into(),
+            liked_count: 3560,
+            liked: false,
+            emotes: vec![CommentEmote {
+                token: "[热词系列_赞]".into(),
+                url: TEST_EMOTE_ZAN_URL.into(),
+                size: 1,
+            }],
+            jump_links: vec![CommentJumpLink {
+                keyword: "录音棚设备清单".into(),
+                title: "录音棚设备清单".into(),
+                url: "https://search.bilibili.com/all?keyword=studio".into(),
+            }],
+        },
+        SongCommentItem {
+            id: "rc-3".into(),
+            user_name: "窗边听雨".into(),
+            avatar_url: String::new(),
+            content: "竖屏和 4:3 老素材都能自适应排版太舒服了，下滑评论时视频自动缩半不挡字！".into(),
+            time_text: "2026/12/22".into(),
+            ip_location: "来自浙江".into(),
+            liked_count: 918,
+            liked: false,
+            emotes: Vec::new(),
+            jump_links: Vec::new(),
+        },
+        SongCommentItem {
+            id: "rc-4".into(),
+            user_name: "黑胶收藏家".into(),
+            avatar_url: String::new(),
+            content: "底部的动态光晕很有氛围感，配深色模式看现场 Live 特别沉浸。".into(),
+            time_text: "2026/12/23".into(),
+            ip_location: "来自北京".into(),
+            liked_count: 425,
+            liked: false,
+            emotes: Vec::new(),
+            jump_links: Vec::new(),
+        },
+        SongCommentItem {
+            id: "rc-5".into(),
+            user_name: "编曲笔记".into(),
+            avatar_url: String::new(),
+            content: "02:10 这里的和声转调太丝滑了，长按右方向键 2 倍速找段落也超级顺手。".into(),
+            time_text: "2026/12/23".into(),
+            ip_location: "来自四川".into(),
+            liked_count: 289,
+            liked: false,
+            emotes: Vec::new(),
+            jump_links: Vec::new(),
+        },
+        SongCommentItem {
+            id: "rc-6".into(),
+            user_name: "吉他手小林".into(),
+            avatar_url: String::new(),
+            content: "求扒谱！木吉他扫弦的泛音好干净。".into(),
+            time_text: "2026/12/24".into(),
+            ip_location: "来自江苏".into(),
+            liked_count: 142,
+            liked: false,
+            emotes: Vec::new(),
+            jump_links: Vec::new(),
+        },
+    ]
+}
+
+fn sample_rich_page_info(video_w: u32, video_h: u32) -> BiliVideoPageInfo {
+    BiliVideoPageInfo {
+        bvid: BVID.to_string(),
+        aid: 170001,
+        cid: 1000,
+        title: "【Hi-Res 现场】夕阳录音棚不插电特别篇 · 原声母带直出".to_string(),
+        desc: "本次使用 96kHz/24bit 全模拟话放直录，支持无损音轨与动态底部光晕。".to_string(),
+        pubdate: 1764411420,
+        tname: "音乐现场".to_string(),
+        copyright: 1,
+        pic: None,
+        owner_mid: 884801,
+        owner_name: "JLRS 百万录音棚".to_string(),
+        owner_face: None,
+        owner_fans: Some(1_280_000),
+        is_following: true,
+        view: 428_500,
+        danmaku: 3_210,
+        like: 54_200,
+        coin: 21_600,
+        favorite: 38_900,
+        share: 6_420,
+        reply: 1_840,
+        is_liked: true,
+        is_coined: Some(false),
+        is_favored: true,
+        video_width: video_w,
+        video_height: video_h,
+        parts: vec![
+            episode(BVID, 1000, "P1 夕阳序曲 (Live)"),
+            episode(BVID, 1001, "P2 晴天不插电版"),
+            episode(BVID, 1002, "P3 幕后混音花絮"),
+        ],
+        collection_title: Some("合集 · 录音棚精选 Live".to_string()),
+        collection_episodes: vec![
+            episode(BVID, 1000, "01 夕阳录音棚特别篇"),
+            episode("BV1aa411c7m1", 2001, "02 雨夜钢琴独奏"),
+            episode("BV1bb411c7m2", 2002, "03 弦乐四重奏现场"),
+        ],
+        related_videos: vec![
+            BiliFeedVideoItem {
+                bvid: "BV1cc411c7m3".to_string(),
+                cid: Some(3001),
+                title: "【竖屏 Live】吉他指弹即兴演奏 · 深夜霓虹".to_string(),
+                author: "指弹工作室".to_string(),
+                play_count: 182_000,
+                danmaku_count: 910,
+                duration_sec: 194.0,
+                track_input: track("bili:BV1cc411c7m3:3001", "【竖屏 Live】吉他指弹即兴演奏"),
+                ..Default::default()
+            },
+            BiliFeedVideoItem {
+                bvid: "BV1dd411c7m4".to_string(),
+                cid: Some(3002),
+                title: "4:3 复古胶片质感 MV 调色与声场混音拆解".to_string(),
+                author: "胶片影音馆".to_string(),
+                play_count: 96_400,
+                danmaku_count: 420,
+                duration_sec: 312.0,
+                track_input: track("bili:BV1dd411c7m4:3002", "4:3 复古胶片质感 MV 拆解"),
+                ..Default::default()
+            },
+            BiliFeedVideoItem {
+                bvid: "BV1ee411c7m5".to_string(),
+                cid: Some(3003),
+                title: "人声母带 EQ 实战：让中频通透不刺耳".to_string(),
+                author: "混音师阿哲".to_string(),
+                play_count: 245_000,
+                danmaku_count: 1_530,
+                duration_sec: 485.0,
+                track_input: track("bili:BV1ee411c7m5:3003", "人声母带 EQ 实战"),
+                ..Default::default()
+            },
+        ],
+    }
+}
+
+#[test]
+fn bili_shortcuts_and_long_press_speed_boost() {
+    let mut ui = AppUi::new(0);
+    open_stage(&mut ui, 1000);
+    ui.smtc.duration_sec = 200.0;
+    ui.smtc.position_sec = 40.0;
+    ui.playhead_anchor_sec = 40.0;
+    ui.playhead_anchor_inst = Instant::now();
+    ui.settings.playback_volume = 0.50;
+    ui.smtc.volume = Some(0.50);
+    native_player::set_playback_rate(1.0);
+
+    // M mutes and restores volume
+    assert!(ui.on_bili_video_key_down(b'M' as u16, false, false, false, false));
+    assert_eq!(ui.settings.playback_volume, 0.0);
+    assert!(ui.on_bili_video_key_down(b'M' as u16, false, false, false, false));
+    assert!((ui.settings.playback_volume - 0.50).abs() < 0.01);
+
+    // D toggles danmaku
+    let dm0 = ui.bili_video_stage.danmaku_enabled;
+    assert!(ui.on_bili_video_key_down(b'D' as u16, false, false, false, false));
+    assert_ne!(ui.bili_video_stage.danmaku_enabled, dm0);
+
+    // Up / Down adjusts volume by 5%
+    assert!(ui.on_bili_video_key_down(0x26, false, false, false, false));
+    assert!((ui.settings.playback_volume - 0.55).abs() < 0.01);
+    assert!(ui.on_bili_video_key_down(0x28, false, false, false, false));
+    assert!((ui.settings.playback_volume - 0.50).abs() < 0.01);
+
+    // Left seeks -5s
+    assert!(ui.on_bili_video_key_down(0x25, false, false, false, false));
+    assert!((ui.smtc.position_sec - 35.0).abs() < 1.0);
+
+    // Short Right press + key up seeks +5s without engaging 2.0x speed
+    assert!(ui.on_bili_video_key_down(0x27, false, false, false, false));
+    assert!(!ui.bili_video_stage.right_key_long_press_active);
+    assert!(ui.on_key_up(0x27));
+    assert!((ui.smtc.position_sec - 40.0).abs() < 1.0);
+    assert_eq!(native_player::get_playback_rate(), 1.0);
+
+    // Long Right press (>=280ms) activates 2.0x boost; key up restores 1.0x without extra +5s seek
+    assert!(ui.on_bili_video_key_down(0x27, false, false, false, false));
+    ui.bili_video_stage.right_key_down_at =
+        Some(Instant::now() - std::time::Duration::from_millis(320));
+    ui.step_bili_video_hold_shortcuts();
+    assert!(ui.bili_video_stage.right_key_long_press_active);
+    assert_eq!(native_player::get_playback_rate(), 2.0);
+    let pos_before_release = ui.smtc.position_sec;
+    assert!(ui.on_key_up(0x27));
+    assert!(!ui.bili_video_stage.right_key_long_press_active);
+    assert_eq!(native_player::get_playback_rate(), 1.0);
+    assert!((ui.smtc.position_sec - pos_before_release).abs() < 0.5);
+
+    // Focus loss cleanly releases active speed boost
+    ui.bili_video_stage.right_key_down_at =
+        Some(Instant::now() - std::time::Duration::from_millis(350));
+    ui.step_bili_video_hold_shortcuts();
+    assert_eq!(native_player::get_playback_rate(), 2.0);
+    ui.on_window_focus_lost();
+    assert!(!ui.bili_video_stage.right_key_long_press_active);
+    assert_eq!(native_player::get_playback_rate(), 1.0);
+
+    // F toggles fullscreen; Q likes video
+    assert!(ui.on_bili_video_key_down(b'F' as u16, false, false, false, false));
+    assert!(ui.is_window_fullscreen);
+    assert!(ui.on_bili_video_key_down(b'F' as u16, false, false, false, false));
+    assert!(!ui.is_window_fullscreen);
+    assert!(ui.on_bili_video_key_down(b'Q' as u16, false, false, false, false));
+    assert!(ui.bili_video_stage.liked);
+
+    // Typing in Danmaku input suppresses single-key shortcuts
+    ui.bili_video_stage.danmaku_focused = true;
+    assert!(!ui.on_bili_video_key_down(b'F' as u16, false, false, false, false));
+    assert!(!ui.on_bili_video_key_down(b'M' as u16, false, false, false, false));
+}
+
+#[test]
+fn bili_av_startup_sync_gate_and_up_page_close() {
+    let mut ui = AppUi::new(0);
+    open_stage(&mut ui, 1000);
+    ui.bili_video_engine.stop();
+    assert!(!ui.bili_video_engine.has_frame());
+
+    // Bug #8: Audio arrives as Playing before first video frame -> gate holds audio paused at 0.0s
+    ui.smtc.status = "Playing".to_string();
+    ui.smtc.position_sec = 0.8;
+    ui.arm_bili_video_startup_wait();
+    assert!(ui.bili_video_stage.awaiting_startup_video_ready);
+    assert!(ui.bili_video_stage.startup_hold_audio_paused);
+    assert_eq!(ui.smtc.position_sec, 0.0);
+
+    // Simulate incoming PlaybackUpdated("Playing") while video frame is still absent
+    ui.smtc.status = "Playing".to_string();
+    ui.smtc.position_sec = 0.6;
+    ui.sync_bili_video_stage_track_and_clock(false);
+    assert_eq!(ui.smtc.status, "Paused", "audio must stay held until frame 0 arrives");
+    assert_eq!(ui.smtc.position_sec, 0.0);
+
+    // Deliver first decoded video frame -> startup gate releases & audio resumes in lockstep
+    let frame = synthetic_video_frame_bgra(320, 180, 0);
+    ui.bili_video_engine.inject_test_frame(320, 180, frame);
+    assert!(ui.bili_video_engine.has_frame());
+    ui.sync_bili_video_stage_track_and_clock(false);
+    assert!(!ui.bili_video_stage.awaiting_startup_video_ready);
+    assert_eq!(ui.smtc.status, "Playing", "audio must resume once frame 0 is ready");
+
+    // Bug #9: Clicking an UP主 homepage immediately closes the video stage, stops decoder,
+    // and schedules GPU video texture release so the UP homepage never drops frames.
+    ui.execute_action(UiAction::Navigate(PageRoute::ContainerDetail {
+        kind: "bili-up".to_string(),
+        id: "884801".to_string(),
+        title_hint: "JLRS 百万录音棚".to_string(),
+    }));
+    assert!(!ui.bili_video_stage.open, "navigating to UP page must close video overlay");
+    assert!(!ui.bili_video_engine.is_active(), "decoder must stop when navigating to UP page");
+    assert!(ui.bili_video_stage.pending_release_tex, "GPU video texture must be released");
+}
+
+#[test]
+fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
+    use super::page_bili_video::{
+        classify_bili_video_aspect, compute_bili_video_layout_for_aspect, BiliVideoAspectClass,
+    };
+    use crate::comments::CommentLinkTarget;
+
+    // 1. Aspect ratio classifier
+    assert_eq!(classify_bili_video_aspect(1920, 1080), BiliVideoAspectClass::Widescreen);
+    assert_eq!(classify_bili_video_aspect(1920, 1200), BiliVideoAspectClass::Widescreen);
+    assert_eq!(classify_bili_video_aspect(1440, 1080), BiliVideoAspectClass::SquareOr4x3);
+    assert_eq!(classify_bili_video_aspect(1080, 1080), BiliVideoAspectClass::SquareOr4x3);
+    assert_eq!(classify_bili_video_aspect(1080, 1920), BiliVideoAspectClass::Portrait);
+    assert_eq!(classify_bili_video_aspect(900, 1200), BiliVideoAspectClass::Portrait);
+
+    // 2. Pure layout invariants for 16:9, 4:3, 1:1, and 9:16
+    let win = RectF::new(0.0, 0.0, 1280.0, 820.0);
+    let lay_16x9_full = compute_bili_video_layout_for_aspect(win, 44.0, BiliVideoAspectClass::Widescreen, 1920, 1080, 0.0);
+    let lay_16x9_half = compute_bili_video_layout_for_aspect(win, 44.0, BiliVideoAspectClass::Widescreen, 1920, 1080, 1.0);
+    assert!(
+        (lay_16x9_half.player_rect.h - lay_16x9_full.player_rect.h * 0.5).abs() <= 2.0,
+        "16:9 comment scroll must shrink player to 50%: full={}, half={}",
+        lay_16x9_full.player_rect.h,
+        lay_16x9_half.player_rect.h
+    );
+
+    let lay_4x3_full = compute_bili_video_layout_for_aspect(win, 44.0, BiliVideoAspectClass::SquareOr4x3, 1440, 1080, 0.0);
+    let lay_4x3_half = compute_bili_video_layout_for_aspect(win, 44.0, BiliVideoAspectClass::SquareOr4x3, 1440, 1080, 1.0);
+    assert!(
+        lay_4x3_full.player_rect.h > lay_16x9_full.player_rect.h + 40.0,
+        "4:3 immersive left video must be taller than 16:9: 4x3={}, 16x9={}",
+        lay_4x3_full.player_rect.h,
+        lay_16x9_full.player_rect.h
+    );
+    assert!(
+        (lay_4x3_half.player_rect.h - lay_4x3_full.player_rect.h * 0.5).abs() <= 2.0,
+        "4:3 comment scroll must shrink player to 50% identically to 16:9"
+    );
+
+    let lay_port = compute_bili_video_layout_for_aspect(win, 44.0, BiliVideoAspectClass::Portrait, 1080, 1920, 0.0);
+    assert!(lay_port.portrait_three_col);
+    let right_col = lay_port.right_scroll_rect.expect("portrait 3-column right column");
+    assert!(
+        lay_port.left_scroll_rect.right() <= lay_port.player_rect.x + 1.0
+            && lay_port.player_rect.right() <= right_col.x + 1.0,
+        "portrait 3-column must order [left comments | center video | right playlist+related]"
+    );
+
+    // 3. Full offscreen Direct2D render + interactive behavior + visual proof PNG capture
+    with_renderer(|r| {
+        let proof_dir = std::env::var_os("AMLIGHT_BILI_VIDEO_PROOF_DIR").map(PathBuf::from);
+        let save = |r: &mut D2DRenderer, name: &str| {
+            if let Some(ref d) = proof_dir {
+                let _ = std::fs::create_dir_all(d);
+                r.save_backbuffer_to_png(&d.join(name)).expect("save proof png");
+            }
+        };
+
+        let mut ui = AppUi::new(0);
+        ui.settings.theme_mode = AppThemeMode::Dark;
+        Theme::set_light_mode(false);
+        r.set_light_mode(false);
+        open_stage(&mut ui, 1000);
+        ui.smtc.duration_sec = 248.0;
+        ui.smtc.position_sec = 88.0;
+        ui.playhead_anchor_sec = 88.0;
+        ui.playhead_anchor_inst = Instant::now();
+        ui.bili_video_stage.liked = true;
+        ui.bili_video_stage.is_favored = true;
+        ui.bili_video_stage.page_info = Some(sample_rich_page_info(1920, 1080));
+        ui.bili_video_stage.comments = sample_rich_bili_comments();
+        ui.bili_video_stage.comments_total = Some(1840);
+
+        // Seed synthetic inline emote bitmaps so proofs render real emote imagery end-to-end.
+        assert!(r.insert_artwork_bytes(
+            TEST_EMOTE_DOGE_URL.to_string(),
+            &synthetic_emote_bmp(false),
+            false
+        ));
+        assert!(r.insert_artwork_bytes(
+            TEST_EMOTE_ZAN_URL.to_string(),
+            &synthetic_emote_bmp(true),
+            false
+        ));
+
+        // Proof 1: 16:9 Widescreen + YouTube bottom ambient glow + rich comment emotes/links + ThumbsUp
+        ui.bili_video_engine
+            .inject_test_frame(640, 360, synthetic_video_frame_bgra(640, 360, 0));
+        ui.bili_video_stage.video_aspect_override_for_test = Some((1920, 1080));
+        for _ in 0..3 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        let h_full = ui.bili_video_stage.player_rect.h;
+        assert!(ui.bili_video_stage.comment_scroll_shrink_t < 0.01);
+        assert!(
+            ui.hit_regions
+                .iter()
+                .any(|hr| matches!(hr.action, UiAction::OpenCommentLink(CommentLinkTarget::BiliVideo(_)))),
+            "BV comment link must be clickable on initial view"
+        );
+        save(r, "01_bili_16x9_ambient_and_rich_comments.png");
+
+        // Scroll comments down to trigger 50% player height shrink while keeping comments #1..#6 visible!
+        ui.bili_video_stage.left_scroll_target_y = 220.0;
+        ui.bili_video_stage.left_scroll_y = 220.0;
+        for _ in 0..3 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        let h_shrunk = ui.bili_video_stage.player_rect.h;
+        assert!(
+            (h_shrunk - h_full * 0.5).abs() <= 2.5,
+            "16:9 comment scroll must shrink player to half height: full={h_full}, shrunk={h_shrunk}"
+        );
+        assert!(
+            ui.hit_regions
+                .iter()
+                .any(|hr| matches!(hr.action, UiAction::OpenCommentLink(CommentLinkTarget::Timestamp(_)))),
+            "timestamp comment link must be clickable"
+        );
+        assert!(
+            ui.hit_regions
+                .iter()
+                .any(|hr| matches!(hr.action, UiAction::OpenCommentLink(CommentLinkTarget::Url(_)))),
+            "URL / jump_url comment link must be clickable"
+        );
+        // Proof 2: 16:9 after scrolling down into comments -> half-height video + rich comments visible!
+        save(r, "02_bili_16x9_comment_scroll_half.png");
+
+        // Verify clicking timestamp link jumps playhead
+        ui.execute_action(UiAction::OpenCommentLink(CommentLinkTarget::Timestamp(88.0)));
+        assert!((ui.smtc.position_sec - 88.0).abs() < 1.0);
+        ui.bili_video_stage.shortcut_osd = None;
+
+        // Proof 3: 4:3 Immersive left video + right playlist/related + ambient glow (and 50% scroll shrink!)
+        ui.bili_video_stage.left_scroll_target_y = 0.0;
+        ui.bili_video_stage.left_scroll_y = 0.0;
+        ui.bili_video_engine
+            .inject_test_frame(480, 360, synthetic_video_frame_bgra(480, 360, 1));
+        ui.bili_video_stage.video_aspect_override_for_test = Some((1440, 1080));
+        for _ in 0..3 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        let h_4x3_full = ui.bili_video_stage.player_rect.h;
+        assert!(h_4x3_full > h_full + 40.0);
+        save(r, "03_bili_4x3_immersive_and_ambient.png");
+
+        ui.bili_video_stage.left_scroll_target_y = 260.0;
+        ui.bili_video_stage.left_scroll_y = 260.0;
+        for _ in 0..3 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        let h_4x3_shrunk = ui.bili_video_stage.player_rect.h;
+        assert!(
+            (h_4x3_shrunk - h_4x3_full * 0.5).abs() <= 2.5,
+            "4:3 comment scroll must shrink to half height identically to 16:9"
+        );
+
+        // Proof 4: 9:16 Portrait 3-column layout [Left: Comments | Center: TikTok Video | Right: Playlist + Related]
+        ui.bili_video_stage.left_scroll_target_y = 0.0;
+        ui.bili_video_stage.left_scroll_y = 0.0;
+        ui.bili_video_engine
+            .inject_test_frame(360, 640, synthetic_video_frame_bgra(360, 640, 2));
+        ui.bili_video_stage.video_aspect_override_for_test = Some((1080, 1920));
+        ui.bili_video_stage.page_info = Some(sample_rich_page_info(1080, 1920));
+        for _ in 0..3 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        assert_eq!(ui.bili_video_stage.active_aspect_class, BiliVideoAspectClass::Portrait);
+        save(r, "04_bili_portrait_3col_tiktok.png");
+
+        // Verify Portrait TikTok mouse-drag swipe up switches to next video, and swipe down goes back!
+        let pr = ui.bili_video_stage.player_rect;
+        let orig_id = ui.smtc.adam_id.clone();
+        ui.on_mouse_down(pr.center_x(), pr.center_y() + 60.0);
+        assert!(matches!(ui.active_drag, Some(ActiveDrag::BiliPortraitSwipe { .. })));
+        ui.on_mouse_move(pr.center_x(), pr.center_y() - 50.0);
+        ui.on_mouse_up(pr.center_x(), pr.center_y() - 50.0);
+        assert_ne!(ui.smtc.adam_id, orig_id, "upward portrait swipe must switch to next video");
+        assert_eq!(ui.bili_video_stage.portrait_history_stack.len(), 1);
+
+        // Swipe down restores previous video from portrait history
+        ui.on_mouse_down(pr.center_x(), pr.center_y() - 50.0);
+        ui.on_mouse_move(pr.center_x(), pr.center_y() + 50.0);
+        ui.on_mouse_up(pr.center_x(), pr.center_y() + 50.0);
+        assert_eq!(ui.smtc.adam_id, orig_id, "downward portrait swipe must restore previous video");
+
+        // Verify Portrait scroll-mode toggle: default wheel switches video; toggled wheel adjusts volume
+        ui.bili_video_stage.page_info = Some(sample_rich_page_info(1080, 1920));
+        ui.bili_video_stage.portrait_last_wheel_switch_at = None;
+        ui.mouse_pos = (pr.center_x(), pr.center_y());
+        assert!(!ui.settings.bili_portrait_scroll_volume);
+        ui.on_wheel(-1.0);
+        assert_ne!(ui.smtc.adam_id, orig_id, "wheel down in portrait default mode must switch video");
+
+        let switched_id = ui.smtc.adam_id.clone();
+        ui.execute_action(UiAction::ToggleBiliPortraitScrollMode);
+        assert!(ui.settings.bili_portrait_scroll_volume);
+        ui.settings.playback_volume = 0.50;
+        ui.smtc.volume = Some(0.50);
+        ui.on_wheel(1.0);
+        assert_eq!(ui.smtc.adam_id, switched_id, "scroll-volume mode must not switch video on wheel");
+        assert!((ui.settings.playback_volume - 0.55).abs() < 0.01);
+
+        // Proof 5: Long-press Right Arrow 2.0x speed-boost capsule over 16:9 live video
+        ui.bili_video_engine
+            .inject_test_frame(640, 360, synthetic_video_frame_bgra(640, 360, 0));
+        ui.bili_video_stage.video_aspect_override_for_test = Some((1920, 1080));
+        ui.bili_video_stage.page_info = Some(sample_rich_page_info(1920, 1080));
+        ui.bili_video_stage.comments = sample_rich_bili_comments();
+        ui.bili_video_stage.right_key_down_at =
+            Some(Instant::now() - std::time::Duration::from_millis(350));
+        ui.step_bili_video_hold_shortcuts();
+        for _ in 0..3 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        save(r, "05_bili_speed_boost_2x_osd.png");
+        ui.release_bili_speed_boost();
+        assert_eq!(r.total_d2d_end_draw_errors(), 0, "zero D2D EndDraw errors across all 5 proofs");
+    });
+}

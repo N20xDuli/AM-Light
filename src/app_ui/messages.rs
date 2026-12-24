@@ -5194,6 +5194,12 @@ impl AppUi {
             };
 
         self.smtc = st;
+        if self.bili_video_stage.open
+            && self.bili_video_stage.awaiting_startup_video_ready
+            && self.is_playing_bilibili_track()
+        {
+            self.sync_bili_video_stage_track_and_clock(false);
+        }
         if self.smtc.status == "Playing" && !self.playback_loading {
             if self.smtc.position_sec > 1.0 {
                 self.consecutive_play_failures = 0;

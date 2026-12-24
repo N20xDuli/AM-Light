@@ -2720,6 +2720,12 @@ impl AppUi {
         self.alpha_index.reset_for_route();
         self.detail_load_fx.reset();
         self.show_lyrics_overlay = false;
+        if self.bili_video_stage.open {
+            // Navigating to another route (such as clicking an UP主 profile from the video stage)
+            // must immediately close the video overlay, halt high-res video decoding, and release
+            // its GPU texture so the destination page renders at full frame rate!
+            self.close_bili_video_stage_ex(false);
+        }
         self.show_queue_popover = false;
         self.show_more_popover = false;
         self.show_output_device_popover = false;

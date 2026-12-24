@@ -1397,6 +1397,7 @@ pub enum SfIcon {
     Search,
     ChevronLeft,
     ChevronRight,
+    ChevronUp,
     ChevronDown,
     SidebarLeft,
     Play,
@@ -1432,8 +1433,10 @@ pub enum SfIcon {
     Heartbeat,
     /// Speech bubble with tail and two text lines (song comments).
     Comment,
-    /// Outlined thumbs-up (comment like count).
+    /// Outlined thumbs-up (Bilibili web style like icon).
     ThumbUp,
+    /// Solid filled thumbs-up (Bilibili web style liked state).
+    ThumbUpFilled,
     /// Outlined sun with 8 radial rays (Light mode / Classic).
     Sun,
     /// Outlined crescent moon (Dark mode).
