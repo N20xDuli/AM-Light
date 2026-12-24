@@ -558,6 +558,7 @@ mod win32_impl {
     #[cfg(feature = "full-app")]
     use windows::Win32::Foundation::{SetLastError, WIN32_ERROR};
     use windows::Win32::Graphics::DirectComposition::IDCompositionDevice;
+    use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
     use windows::Win32::Graphics::Gdi::{
         GetDC, GetDeviceCaps, MonitorFromWindow, ReleaseDC, HMONITOR, LOGPIXELSX,
@@ -818,6 +819,21 @@ mod win32_impl {
         )
         .or_else(|_| CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS.0))
         .ok()
+    }
+
+    /// The compositor's current refresh clock; `None` while it does not run.
+    pub fn compositor_vblank_clock() -> Option<crate::VblankClock> {
+        let mut info = DWM_TIMING_INFO {
+            cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info` is a sized out-parameter; since Windows 8.1 only a null window is accepted.
+        unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut info) }.ok()?;
+        (info.qpcVBlank > 0 && info.qpcRefreshPeriod > 0).then(|| crate::VblankClock {
+            vblank: info.qpcVBlank as i64,
+            period: info.qpcRefreshPeriod as i64,
+            ticks_per_sec: crate::plugins::clock_shm::query_qpc_freq(),
+        })
     }
 
     // ---- Dynamic DWM Window Attributes (Vista+ dwmapi, graceful Win10/11 attribute probes) ----
