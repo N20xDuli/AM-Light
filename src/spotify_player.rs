@@ -2451,6 +2451,8 @@ struct SpotifyRuntime {
     captured_bearer_token: Option<String>,
     active_gen: u64,
     load_seq: u64,
+    /// The last load that started or failed; differs from `load_seq` while one is under way.
+    settled_load_seq: u64,
     active_reaper_gen: u64,
     queue: Vec<AgentTrackInput>,
     original_queue: Vec<AgentTrackInput>,
@@ -2490,6 +2492,7 @@ impl Default for SpotifyRuntime {
             captured_bearer_token: None,
             active_gen: 0,
             load_seq: 0,
+            settled_load_seq: 0,
             active_reaper_gen: 0,
             queue: Vec::new(),
             original_queue: Vec::new(),
@@ -3950,8 +3953,11 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
                 g.last_state.status = "Paused".to_string();
                 g.last_state.sampled_at = None;
                 g.saved_resume_pos_sec = 0.0;
+                // A song the user chose may still be loading; the queue already points at it.
+                let load_under_way = g.load_seq != g.settled_load_seq;
                 if let Some(i) =
                     index_after_song_end(get_repeat_mode(), g.queue.len(), g.queue_index)
+                        .filter(|_| !load_under_way)
                 {
                     g.queue_index = i;
                     auto_advance_next =
@@ -4672,8 +4678,11 @@ async fn load_and_play_single_track(
                 RUNTIME_LOCK_TIMEOUT,
                 "spotify_player::load_and_play_single_track.err_idle",
             ) {
-                if g.load_seq == my_load_seq && !g.is_playing_live && g.idle_since.is_none() {
-                    g.idle_since = Some(Instant::now());
+                if g.load_seq == my_load_seq {
+                    g.settled_load_seq = my_load_seq;
+                    if !g.is_playing_live && g.idle_since.is_none() {
+                        g.idle_since = Some(Instant::now());
+                    }
                 }
             }
             return Err(err);
@@ -4716,6 +4725,7 @@ async fn load_and_play_single_track(
         {
             CommitDecision::Cancelled("Spotify 已重启，请重试")
         } else {
+            g.settled_load_seq = my_load_seq;
             g.active_gen = g.active_gen.wrapping_add(1).max(1);
             let next_gen = g.active_gen;
             g.active_bitrate_kbps = kbps;
@@ -5215,6 +5225,7 @@ pub async fn control(
                 .map(|mut g| {
                     if act == "stop" {
                         g.load_seq = g.load_seq.wrapping_add(1).max(1);
+                        g.settled_load_seq = g.load_seq;
                     }
                     if g.is_playing_live {
                         if let Some(at) = g.raw_pos_at {
@@ -8005,6 +8016,20 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
         assert_eq!(st_seek0.position_sec, 0.0);
         assert!(!st_seek0.position_is_calibrated);
         assert_eq!(st_seek0.sampled_at, None);
+
+        // 4. The song ends while a song the user picked is still loading: the queue keeps pointing
+        //    at the picked one instead of advancing past it.
+        {
+            let mut g = RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::startup_onset.ended")
+                .unwrap();
+            g.queue = vec![AgentTrackInput::default(); 3];
+            g.queue_index = 1;
+            g.settled_load_seq = 4;
+            g.load_seq = 5;
+        }
+        handle_micro_player_event(&live_host, &json!({ "gen": 11, "type": "ended", "t": 200.0 }));
+        assert_eq!(RUNTIME.lock_timeout(Duration::from_secs(2), "test").unwrap().queue_index, 1);
 
         {
             let mut g = RUNTIME
