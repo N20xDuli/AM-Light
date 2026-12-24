@@ -2934,6 +2934,18 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "オーディオ出力をシステム既定に設定しました",
             "오디오 출력을 시스템 기본값으로 설정했습니다"
         ]),
+        ("所选输出设备未连接，已改用系统默认设备", [
+            "所選輸出裝置未連接，已改用系統預設裝置",
+            "The selected output device isn't connected. Using the system default.",
+            "選択した出力デバイスが接続されていないため、システムの既定を使用します",
+            "선택한 출력 장치가 연결되어 있지 않아 시스템 기본 장치를 사용합니다"
+        ]),
+        ("输出设备已断开，已暂停播放", [
+            "輸出裝置已中斷連接，已暫停播放",
+            "Output device disconnected. Playback paused.",
+            "出力デバイスが切断されたため一時停止しました",
+            "출력 장치 연결이 끊겨 재생을 일시 정지했습니다"
+        ]),
         ("音频输出设备切换失败，请检查输出设备设置", [
             "音訊輸出裝置切換失敗，請檢查輸出裝置設定",
             "Failed to switch audio output device. Please check your output device settings.",
