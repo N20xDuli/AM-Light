@@ -44,6 +44,7 @@ use windows::Win32::System::Variant::VT_I8;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 mod bitperfect;
+mod declick;
 pub use bitperfect::{
     bitperfect_status_rev, bitperfect_status_text, is_enabled as is_bitperfect_enabled,
     set_enabled as set_bitperfect_enabled,
@@ -6543,6 +6544,7 @@ struct WasapiRenderSession {
     buf_frames: u32,
     evt_guard: Option<EventHandleGuard>,
     use_event_callback: bool,
+    fade: declick::StreamFade,
 }
 
 unsafe fn query_wasapi_clock_ticks(s: &WasapiRenderSession) -> Option<u64> {
@@ -6670,6 +6672,7 @@ unsafe fn open_wasapi_render_session(
             .filter(|&f| f > 0)
             .map(|freq| (clk, freq))
     });
+    let fade = declick::StreamFade::of_client(&client);
 
     Ok(WasapiRenderSession {
         active_device_id,
@@ -6681,6 +6684,7 @@ unsafe fn open_wasapi_render_session(
         buf_frames,
         evt_guard,
         use_event_callback,
+        fade,
     })
 }
 
@@ -7271,6 +7275,7 @@ fn render_audio_source_pass(
             .map(|g| g.paused)
             .unwrap_or(false);
         let mut client_running = false;
+        let mut gain_ramp = declick::GainRamp::new(0.0);
         let mut force_rebind = false;
         let mut need_resume_wake = true;
         let mut awaiting_audible_onset = !initial_paused;
@@ -7403,7 +7408,8 @@ fn render_audio_source_pass(
                     read_error_recoveries = 0;
                     if client_running && !paused {
                         let mut wasapi_reset_ok = true;
-                        if let Some(ref s) = wasapi {
+                        if let Some(ref mut s) = wasapi {
+                            s.fade.fade_out();
                             if let Err(e) = s.client.Stop() {
                                 crate::logger::warn(
                                     "native_player",
@@ -7498,7 +7504,8 @@ fn render_audio_source_pass(
                 note_output_playing(None);
                 if client_running {
                     let mut exact_pause_pos: Option<f64> = None;
-                    if let Some(ref s) = wasapi {
+                    if let Some(ref mut s) = wasapi {
+                        s.fade.fade_out();
                         if let Err(e) = s.client.Stop() {
                             crate::logger::warn(
                                 "native_player",
@@ -7637,7 +7644,10 @@ fn render_audio_source_pass(
             }
 
             if need_rebind || wasapi.is_none() {
-                if let Some(ref s) = wasapi {
+                if let Some(ref mut s) = wasapi {
+                    if client_running {
+                        s.fade.fade_out();
+                    }
                     let _ = s.client.Stop();
                     if let Ok(discarded_pad) = s.client.GetCurrentPadding() {
                         played_src_frames = subtract_discarded_padding_from_played_frames(
@@ -8270,7 +8280,7 @@ fn render_audio_source_pass(
                 let mut resume_pos: Option<f64> = None;
                 let mut prefilled_frames: u64 = 0;
                 let mut start_clock_ticks: Option<u64> = None;
-                if let Some(ref s) = wasapi {
+                if let Some(ref mut s) = wasapi {
                     if need_reset_on_resume {
                         if let Err(e) = s.client.Reset() {
                             crate::logger::warn(
@@ -8298,23 +8308,25 @@ fn render_audio_source_pass(
                                         prefill as usize * out_ch,
                                     );
                                     let frames_before_buf = played_src_frames;
-                                    let gain = vol.clamp(0.0, 1.0).powf(1.35);
-                                    for f in 0..prefill as usize {
-                                        let lr = resampler
-                                            .next_output(&mut pcm_stereo, &mut played_src_frames);
-                                        let l = lr[0] * gain;
-                                        let r = lr[1] * gain;
-                                        let base = f * out_ch;
-                                        if out_ch == 1 {
-                                            out_slice[base] = (l + r) * 0.5;
-                                        } else {
-                                            out_slice[base] = l;
-                                            out_slice[base + 1] = r;
-                                            for c in 2..out_ch {
-                                                out_slice[base + c] = 0.0;
-                                            }
-                                        }
-                                    }
+                                    let starts_song = seek_base_sec + played_src_frames
+                                        / f64::from(src_sr.max(1))
+                                        < 0.05;
+                                    gain_ramp.restart(
+                                        declick::volume_gain(vol),
+                                        starts_song,
+                                        s.out_sr,
+                                    );
+                                    declick::render_frames(
+                                        out_slice,
+                                        out_ch,
+                                        &mut gain_ramp,
+                                        || {
+                                            resampler.next_output(
+                                                &mut pcm_stereo,
+                                                &mut played_src_frames,
+                                            )
+                                        },
+                                    );
                                     if crate::plugins::audio_dsp::is_chain_active() {
                                         crate::plugins::audio_dsp::process_native_pcm(
                                             out_slice, s.out_sr, out_ch,
@@ -8333,6 +8345,7 @@ fn render_audio_source_pass(
                         }
                     }
                     if resume_ok {
+                        s.fade.before_start(prefilled_frames == 0);
                         match s.client.Start() {
                             Ok(()) => {
                                 start_clock_ticks = query_wasapi_clock_ticks(s);
@@ -8388,9 +8401,10 @@ fn render_audio_source_pass(
             }
 
             // 3. Render into WASAPI buffer (recover cleanly on device invalidation/unplug)
-            let Some(ref s) = wasapi else {
+            let Some(ref mut s) = wasapi else {
                 continue;
             };
+            s.fade.tick();
             let Ok(padding) = s.client.GetCurrentPadding() else {
                 let _ = s.client.Stop();
                 unheard_out_frames = s.buf_frames;
@@ -8540,42 +8554,17 @@ fn render_audio_source_pass(
                 std::slice::from_raw_parts_mut(ptr as *mut f32, avail as usize * out_ch);
             let frames_before_buf = played_src_frames;
 
-            // Perceptual loudness curve (`vol^1.35`) feels natural like Apple Music slider
-            let gain = vol.clamp(0.0, 1.0).powf(1.35);
+            gain_ramp.set_target(declick::volume_gain(vol), s.out_sr);
             if rate_active {
                 let mut stretched_consumed = 0.0f64;
-                for f in 0..avail as usize {
-                    let lr = resampler.next_output(&mut tempo_ola.out_q, &mut stretched_consumed);
-                    let l = lr[0] * gain;
-                    let r = lr[1] * gain;
-                    let base = f * out_ch;
-                    if out_ch == 1 {
-                        out_slice[base] = (l + r) * 0.5;
-                    } else {
-                        out_slice[base] = l;
-                        out_slice[base + 1] = r;
-                        for c in 2..out_ch {
-                            out_slice[base + c] = 0.0;
-                        }
-                    }
-                }
+                declick::render_frames(out_slice, out_ch, &mut gain_ramp, || {
+                    resampler.next_output(&mut tempo_ola.out_q, &mut stretched_consumed)
+                });
                 played_src_frames += stretched_consumed * cur_rate;
             } else {
-                for f in 0..avail as usize {
-                    let lr = resampler.next_output(&mut pcm_stereo, &mut played_src_frames);
-                    let l = lr[0] * gain;
-                    let r = lr[1] * gain;
-                    let base = f * out_ch;
-                    if out_ch == 1 {
-                        out_slice[base] = (l + r) * 0.5;
-                    } else {
-                        out_slice[base] = l;
-                        out_slice[base + 1] = r;
-                        for c in 2..out_ch {
-                            out_slice[base + c] = 0.0;
-                        }
-                    }
-                }
+                declick::render_frames(out_slice, out_ch, &mut gain_ramp, || {
+                    resampler.next_output(&mut pcm_stereo, &mut played_src_frames)
+                });
             }
             if crate::plugins::audio_dsp::is_chain_active() {
                 crate::plugins::audio_dsp::process_native_pcm(out_slice, s.out_sr, out_ch);
@@ -8671,7 +8660,10 @@ fn render_audio_source_pass(
             }
         }
 
-        if let Some(ref s) = wasapi {
+        if let Some(ref mut s) = wasapi {
+            if client_running && !natural_finished {
+                s.fade.fade_out();
+            }
             let _ = s.client.Stop();
         }
 
