@@ -10,6 +10,9 @@ pub(super) struct ParsedAudioMeta {
     pub(super) artist: Option<String>,
     pub(super) album: Option<String>,
     pub(super) track_number: Option<u32>,
+    pub(super) disc_number: Option<u32>,
+    pub(super) album_artist: Option<String>,
+    pub(super) compilation: bool,
     pub(super) year: Option<String>,
     pub(super) duration_sec: f64,
     pub(super) sample_rate: u32,
@@ -253,12 +256,73 @@ pub(super) fn looks_like_gbk_multibyte(slice: &[u8]) -> bool {
     gb2312_pairs > 0 && gb2312_pairs >= ext_pairs
 }
 
+/// Strict decoding of text in a Windows code page: `None` when any byte does not belong to it.
+fn decode_ansi(cp: u32, bytes: &[u8]) -> Option<String> {
+    use windows::Win32::Globalization::{MultiByteToWideChar, MB_ERR_INVALID_CHARS};
+    // SAFETY: both slices are valid for the lengths they carry.
+    let needed = unsafe { MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, bytes, None) };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: as above.
+    let written = unsafe { MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, bytes, Some(&mut wide)) };
+    wide.truncate(written.max(0) as usize);
+    (!wide.is_empty()).then(|| String::from_utf16_lossy(&wide))
+}
+
+fn ansi_codepage() -> u32 {
+    // SAFETY: no arguments, no preconditions.
+    unsafe { windows::Win32::Globalization::GetACP() }
+}
+
+/// Whether double-byte text has at least two characters and all of them start with a byte in
+/// `leads`. Single high bytes, as in Western Latin-1 text, are refused.
+fn all_double_byte(slice: &[u8], leads: impl Fn(u8) -> bool) -> bool {
+    let (mut i, mut pairs) = (0, 0);
+    while i < slice.len() {
+        if slice[i] < 0x80 {
+            i += 1;
+            continue;
+        }
+        if !leads(slice[i]) || slice.get(i + 1).is_none_or(|&b| b < 0x40) {
+            return false;
+        }
+        pairs += 1;
+        i += 2;
+    }
+    pairs >= 2
+}
+
+/// Punctuation, kana and level 1 kanji. GB2312 text never uses these first bytes.
+fn looks_like_shift_jis(slice: &[u8]) -> bool {
+    all_double_byte(slice, |b| (0x81..=0x98).contains(&b))
+}
+
+/// Tags without an encoding are in the code page of the computer that wrote them, which for Big5
+/// and Korean text is only a safe guess when it is also this computer's.
+fn looks_like_local_ansi(slice: &[u8]) -> bool {
+    match ansi_codepage() {
+        // Common Big5 characters; GB2312 text soon has one that starts above 0xC6.
+        950 => all_double_byte(slice, |b| (0xA1..=0xC6).contains(&b)),
+        949 => all_double_byte(slice, |b| (0xB0..=0xC8).contains(&b)),
+        _ => false,
+    }
+}
+
+fn is_mostly_kana(text: &str) -> bool {
+    let wide = text.chars().filter(|c| !c.is_ascii()).count();
+    let kana = text.chars().filter(|c| ('\u{3041}'..='\u{30FE}').contains(c)).count();
+    kana * 3 >= wide
+}
+
 /// Decodes ID3v2 `enc == 0` text frames:
 /// 1. Pure ASCII fast path.
 /// 2. Strict UTF-8 (handles taggers that write UTF-8 while setting encoding byte `0`).
 /// 3. Strict Win32 GBK/GB18030 (`936` / `54936`, `MB_ERR_INVALID_CHARS`) accepted ONLY when byte
 ///    pairs match genuine GB2312/GBK distribution and decode to CJK/Kana/CJK punctuation so
-///    Western Latin-1 (`Café`, `Björk`, `Motörhead`) stays intact!
+///    Western Latin-1 (`Café`, `Björk`, `Motörhead`) stays intact! Shift-JIS is tried before it
+///    when the text is mostly kana and after it otherwise; Big5 and Korean only on such systems.
 /// 4. ISO-8859-1 fallback.
 pub(super) fn decode_id3_latin1_or_gbk(bytes: &[u8]) -> String {
     let slice = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
@@ -271,27 +335,24 @@ pub(super) fn decode_id3_latin1_or_gbk(bytes: &[u8]) -> String {
     if let Ok(utf8) = std::str::from_utf8(slice) {
         return utf8.to_string();
     }
-    #[cfg(target_os = "windows")]
-    {
-        use windows::Win32::Globalization::{MultiByteToWideChar, MB_ERR_INVALID_CHARS};
-        if slice.len() <= (i32::MAX as usize) / 2 && looks_like_gbk_multibyte(slice) {
-            for cp in [936u32, 54936u32] {
-                let needed = unsafe { MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, slice, None) };
-                if needed > 0 {
-                    let mut wide = vec![0u16; needed as usize];
-                    let written = unsafe {
-                        MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, slice, Some(&mut wide))
-                    };
-                    if written > 0 {
-                        wide.truncate(written as usize);
-                        let decoded = String::from_utf16_lossy(&wide);
-                        if has_cjk_or_kana_or_cjk_punct(&decoded) {
-                            return decoded;
-                        }
-                    }
-                }
+    let sjis = decode_ansi(932, slice).filter(|_| looks_like_shift_jis(slice));
+    if let Some(text) = sjis.as_ref().filter(|t| is_mostly_kana(t)) {
+        return text.clone();
+    }
+    if looks_like_local_ansi(slice) {
+        if let Some(text) = decode_ansi(ansi_codepage(), slice) {
+            return text;
+        }
+    }
+    if looks_like_gbk_multibyte(slice) {
+        for cp in [936u32, 54936] {
+            if let Some(text) = decode_ansi(cp, slice).filter(|t| has_cjk_or_kana_or_cjk_punct(t)) {
+                return text;
             }
         }
+    }
+    if let Some(text) = sjis {
+        return text;
     }
     slice.iter().map(|&b| b as char).collect()
 }
@@ -323,49 +384,106 @@ pub(super) fn decode_id3_text(enc: u8, bytes: &[u8]) -> String {
     match enc {
         // ISO-8859-1 (with smart UTF-8 & GBK/GB18030 detection for legacy Chinese MP3 tags)
         0 => decode_id3_latin1_or_gbk(bytes),
-        // UTF-16 with BOM (LE or BE)
-        1 => {
-            if bytes.len() < 2 {
-                return String::new();
-            }
-            let (is_be, body) = if bytes[0] == 0xFE && bytes[1] == 0xFF {
-                (true, &bytes[2..])
-            } else if bytes[0] == 0xFF && bytes[1] == 0xFE {
-                (false, &bytes[2..])
-            } else {
-                (false, bytes)
+        // UTF-16 with BOM (1), UTF-16BE without (2). Some taggers leave out or add the BOM.
+        1 | 2 => {
+            let (is_be, body) = match bytes {
+                [0xFE, 0xFF, rest @ ..] => (true, rest),
+                [0xFF, 0xFE, rest @ ..] => (false, rest),
+                _ => {
+                    // Western text shows its byte order by where the zero bytes are.
+                    let zeros = |at: usize| {
+                        bytes.chunks_exact(2).filter(|p| p[at] == 0 && p[1 - at] != 0).count()
+                    };
+                    match zeros(0).cmp(&zeros(1)) {
+                        std::cmp::Ordering::Greater if zeros(0) > 1 => (true, bytes),
+                        std::cmp::Ordering::Less if zeros(1) > 1 => (false, bytes),
+                        _ => (enc == 2, bytes),
+                    }
+                }
             };
-            let mut u16s = Vec::with_capacity(body.len() / 2);
-            for pair in body.chunks_exact(2) {
-                let code = if is_be {
-                    u16::from_be_bytes([pair[0], pair[1]])
-                } else {
-                    u16::from_le_bytes([pair[0], pair[1]])
-                };
-                if code == 0 {
-                    break;
-                }
-                u16s.push(code);
-            }
-            String::from_utf16_lossy(&u16s)
-        }
-        // UTF-16BE without BOM
-        2 => {
-            let mut u16s = Vec::with_capacity(bytes.len() / 2);
-            for pair in bytes.chunks_exact(2) {
-                let code = u16::from_be_bytes([pair[0], pair[1]]);
-                if code == 0 {
-                    break;
-                }
-                u16s.push(code);
-            }
-            String::from_utf16_lossy(&u16s)
+            let units: Vec<u16> = body
+                .chunks_exact(2)
+                .map(|p| {
+                    let pair = [p[0], p[1]];
+                    if is_be { u16::from_be_bytes(pair) } else { u16::from_le_bytes(pair) }
+                })
+                .take_while(|&u| u != 0)
+                .collect();
+            String::from_utf16_lossy(&units)
         }
         // UTF-8
         _ => {
             let slice = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
             String::from_utf8_lossy(slice).into_owned()
         }
+    }
+}
+
+/// All values of an ID3 text frame. ID3v2.4 separates several artists with a NUL character.
+fn decode_id3_values(enc: u8, bytes: &[u8]) -> String {
+    let mut values: Vec<String> = Vec::new();
+    let mut push = |raw: &[u8]| {
+        if let Some(v) = clean_tag_string(&decode_id3_text(enc, raw)) {
+            if !values.contains(&v) {
+                values.push(v);
+            }
+        }
+    };
+    if matches!(enc, 1 | 2) {
+        let bom = bytes.get(..2).filter(|b| matches!(b, [0xFE, 0xFF] | [0xFF, 0xFE]));
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let end = rest
+                .chunks_exact(2)
+                .position(|p| p == [0, 0])
+                .map_or(rest.len(), |i| i * 2);
+            match bom.filter(|_| !rest.starts_with(&[0xFE, 0xFF]) && !rest.starts_with(&[0xFF, 0xFE])) {
+                Some(bom) => push(&[bom, &rest[..end]].concat()),
+                None => push(&rest[..end]),
+            }
+            rest = rest.get(end + 2..).unwrap_or(&[]);
+        }
+    } else {
+        bytes.split(|&b| b == 0).for_each(push);
+    }
+    values.join(" / ")
+}
+
+/// Takes over one text frame, named as in ID3v2.3/2.4.
+fn apply_id3_text_frame(id: &[u8], payload: &[u8], meta: &mut ParsedAudioMeta) {
+    let Some((&enc, body)) = payload.split_first() else {
+        return;
+    };
+    if id == b"TPE1" {
+        if let Some(s) = clean_tag_string(&decode_id3_values(enc, body)) {
+            meta.artist = Some(s);
+        }
+        return;
+    }
+    let text = decode_id3_text(enc, body);
+    let Some(value) = clean_tag_string(&text) else {
+        return;
+    };
+    match id {
+        b"TIT2" => meta.title = Some(value),
+        b"TPE2" => meta.album_artist = Some(value),
+        b"TALB" => meta.album = Some(value),
+        b"TRCK" => meta.track_number = parse_track_number_str(&value).or(meta.track_number),
+        b"TPOS" => meta.disc_number = parse_track_number_str(&value).or(meta.disc_number),
+        b"TCMP" => meta.compilation = value == "1",
+        b"TYER" | b"TDRC" => {
+            if meta.year.is_none() {
+                meta.year = parse_year_str(&value);
+            }
+        }
+        b"TLEN" => {
+            if meta.duration_sec <= 0.0 {
+                if let Some(ms) = value.parse::<f64>().ok().filter(|ms| *ms > 0.0 && *ms < 86_400_000.0) {
+                    meta.duration_sec = ms / 1000.0;
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -403,7 +521,6 @@ pub(super) fn parse_id3v2_bytes(data: &[u8], meta: &mut ParsedAudioMeta) -> Opti
     };
 
     let mut has_front_cover = false;
-    let mut fallback_artist: Option<String> = None;
 
     // ID3v2.2 uses 6-byte frame headers (3-byte ID + 3-byte big-endian size) and `PIC` frames
     if ver_major == 2 {
@@ -420,62 +537,20 @@ pub(super) fn parse_id3v2_bytes(data: &[u8], meta: &mut ParsedAudioMeta) -> Opti
                 | ((body[pos + 4] as usize) << 8)
                 | (body[pos + 5] as usize);
             pos += 6;
-            if frame_size == 0 {
-                break;
-            }
             let actual_size = frame_size.min(body.len().saturating_sub(pos));
             let payload = &body[pos..pos + actual_size];
             pos += actual_size;
 
             match fid {
-                b"TT2" | b"TP1" | b"TP2" | b"TAL" | b"TRK" | b"TYE" | b"TLE" => {
-                    if payload.is_empty() {
-                        continue;
-                    }
-                    let text = decode_id3_text(payload[0], &payload[1..]);
-                    match fid {
-                        b"TT2" => {
-                            if let Some(s) = clean_tag_string(&text) {
-                                meta.title = Some(s);
-                            }
-                        }
-                        b"TP1" => {
-                            if let Some(s) = clean_tag_string(&text) {
-                                meta.artist = Some(s);
-                            }
-                        }
-                        b"TP2" => {
-                            if let Some(s) = clean_tag_string(&text) {
-                                fallback_artist = Some(s);
-                            }
-                        }
-                        b"TAL" => {
-                            if let Some(s) = clean_tag_string(&text) {
-                                meta.album = Some(s);
-                            }
-                        }
-                        b"TRK" => {
-                            if let Some(n) = parse_track_number_str(&text) {
-                                meta.track_number = Some(n);
-                            }
-                        }
-                        b"TYE" => {
-                            if meta.year.is_none() {
-                                meta.year = parse_year_str(&text);
-                            }
-                        }
-                        b"TLE" => {
-                            if meta.duration_sec <= 0.0 {
-                                if let Ok(ms) = text.trim().parse::<f64>() {
-                                    if ms > 0.0 && ms < 86_400_000.0 {
-                                        meta.duration_sec = ms / 1000.0;
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                b"TT2" => apply_id3_text_frame(b"TIT2", payload, meta),
+                b"TP1" => apply_id3_text_frame(b"TPE1", payload, meta),
+                b"TP2" => apply_id3_text_frame(b"TPE2", payload, meta),
+                b"TAL" => apply_id3_text_frame(b"TALB", payload, meta),
+                b"TRK" => apply_id3_text_frame(b"TRCK", payload, meta),
+                b"TPA" => apply_id3_text_frame(b"TPOS", payload, meta),
+                b"TCP" => apply_id3_text_frame(b"TCMP", payload, meta),
+                b"TYE" => apply_id3_text_frame(b"TYER", payload, meta),
+                b"TLE" => apply_id3_text_frame(b"TLEN", payload, meta),
                 b"PIC" => {
                     // enc (1) + image_format (3, e.g. "JPG"/"PNG") + pic_type (1) + desc + img
                     if payload.len() < 7 {
@@ -528,7 +603,7 @@ pub(super) fn parse_id3v2_bytes(data: &[u8], meta: &mut ParsedAudioMeta) -> Opti
             }
         }
         if meta.artist.is_none() {
-            meta.artist = fallback_artist;
+            meta.artist = meta.album_artist.clone();
         }
         return Some(total_size);
     }
@@ -559,8 +634,16 @@ pub(super) fn parse_id3v2_bytes(data: &[u8], meta: &mut ParsedAudioMeta) -> Opti
         let mut frame_size = if ver_major == 4 {
             let ss = decode_synchsafe_u32(sz_bytes) as usize;
             let raw_u32 = u32::from_be_bytes(sz_bytes) as usize;
-            // Some taggers mistakenly write non-synchsafe sizes in ID3v2.4
-            if sz_bytes.iter().any(|&b| (b & 0x80) != 0) && pos + 10 + raw_u32 <= body.len() {
+            // Some taggers (old iTunes) write plain sizes in ID3v2.4. The right reading ends at
+            // another frame, the padding or the end of the tag.
+            let ends_well = |size: usize| {
+                let end = pos + 10 + size;
+                end <= body.len()
+                    && body[end..].iter().take(4).all(|b| {
+                        *b == 0 || b.is_ascii_uppercase() || b.is_ascii_digit()
+                    })
+            };
+            if ss != raw_u32 && !ends_well(ss) && ends_well(raw_u32) {
                 raw_u32
             } else {
                 ss
@@ -570,11 +653,8 @@ pub(super) fn parse_id3v2_bytes(data: &[u8], meta: &mut ParsedAudioMeta) -> Opti
         };
 
         pos += 10;
-        if frame_size == 0 || pos + frame_size > body.len() {
-            if frame_size == 0 {
-                break;
-            }
-            frame_size = body.len().saturating_sub(pos);
+        if pos + frame_size > body.len() {
+            frame_size = body.len() - pos;
         }
 
         let mut payload = &body[pos..pos + frame_size];
@@ -596,54 +676,7 @@ pub(super) fn parse_id3v2_bytes(data: &[u8], meta: &mut ParsedAudioMeta) -> Opti
         }
 
         match fid {
-            b"TIT2" | b"TPE1" | b"TPE2" | b"TALB" | b"TRCK" | b"TYER" | b"TDRC" | b"TLEN" => {
-                if payload.is_empty() {
-                    continue;
-                }
-                let text = decode_id3_text(payload[0], &payload[1..]);
-                match fid {
-                    b"TIT2" => {
-                        if let Some(s) = clean_tag_string(&text) {
-                            meta.title = Some(s);
-                        }
-                    }
-                    b"TPE1" => {
-                        if let Some(s) = clean_tag_string(&text) {
-                            meta.artist = Some(s);
-                        }
-                    }
-                    b"TPE2" => {
-                        if let Some(s) = clean_tag_string(&text) {
-                            fallback_artist = Some(s);
-                        }
-                    }
-                    b"TALB" => {
-                        if let Some(s) = clean_tag_string(&text) {
-                            meta.album = Some(s);
-                        }
-                    }
-                    b"TRCK" => {
-                        if let Some(n) = parse_track_number_str(&text) {
-                            meta.track_number = Some(n);
-                        }
-                    }
-                    b"TYER" | b"TDRC" => {
-                        if meta.year.is_none() {
-                            meta.year = parse_year_str(&text);
-                        }
-                    }
-                    b"TLEN" => {
-                        if meta.duration_sec <= 0.0 {
-                            if let Ok(ms) = text.trim().parse::<f64>() {
-                                if ms > 0.0 && ms < 86_400_000.0 {
-                                    meta.duration_sec = ms / 1000.0;
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            _ if fid[0] == b'T' => apply_id3_text_frame(fid, payload, meta),
             b"APIC" => {
                 if payload.len() < 8 {
                     continue;
@@ -705,7 +738,7 @@ pub(super) fn parse_id3v2_bytes(data: &[u8], meta: &mut ParsedAudioMeta) -> Opti
     }
 
     if meta.artist.is_none() {
-        meta.artist = fallback_artist;
+        meta.artist = meta.album_artist.clone();
     }
 
     Some(total_size)
@@ -998,7 +1031,7 @@ pub(super) fn parse_vorbis_comment_block(block: &[u8], meta: &mut ParsedAudioMet
         as usize;
     pos += 4;
 
-    let mut album_artist: Option<String> = None;
+    let mut artists: Vec<String> = Vec::new();
     let mut has_front_cover = false;
     for _ in 0..count.min(512) {
         if pos + 4 > block.len() {
@@ -1060,16 +1093,15 @@ pub(super) fn parse_vorbis_comment_block(block: &[u8], meta: &mut ParsedAudioMet
                             meta.title = Some(s);
                         }
                     }
-                    "ARTIST" => {
-                        if let Some(s) = clean_tag_string(&v) {
-                            meta.artist = Some(s);
-                        }
-                    }
+                    // One field per artist.
+                    "ARTIST" => artists.extend(clean_tag_string(&v).filter(|s| !artists.contains(s))),
                     "ALBUMARTIST" | "ALBUM ARTIST" => {
-                        if let Some(s) = clean_tag_string(&v) {
-                            album_artist = Some(s);
-                        }
+                        meta.album_artist = clean_tag_string(&v).or(meta.album_artist.take());
                     }
+                    "DISCNUMBER" | "DISC" => {
+                        meta.disc_number = parse_track_number_str(&v).or(meta.disc_number);
+                    }
+                    "COMPILATION" => meta.compilation = v.trim() == "1",
                     "ALBUM" => {
                         if let Some(s) = clean_tag_string(&v) {
                             meta.album = Some(s);
@@ -1090,8 +1122,10 @@ pub(super) fn parse_vorbis_comment_block(block: &[u8], meta: &mut ParsedAudioMet
             }
         }
     }
-    if meta.artist.is_none() {
-        meta.artist = album_artist;
+    if !artists.is_empty() {
+        meta.artist = Some(artists.join(" / "));
+    } else if meta.artist.is_none() {
+        meta.artist = meta.album_artist.clone();
     }
 }
 
@@ -1244,7 +1278,6 @@ pub(super) fn parse_flac_reader<R: Read + Seek>(reader: &mut R, file_size: u64) 
 
 pub(super) fn parse_mp4_ilst(data: &[u8], meta: &mut ParsedAudioMeta) {
     let mut pos = 0usize;
-    let mut album_artist: Option<String> = None;
 
     while pos + 8 <= data.len() {
         let size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
@@ -1306,7 +1339,7 @@ pub(super) fn parse_mp4_ilst(data: &[u8], meta: &mut ParsedAudioMeta) {
                     }
                     b"aART" => {
                         if let Some(s) = clean_tag_string(&String::from_utf8_lossy(payload)) {
-                            album_artist = Some(s);
+                            meta.album_artist = Some(s);
                         }
                     }
                     b"\xA9alb" => {
@@ -1319,14 +1352,19 @@ pub(super) fn parse_mp4_ilst(data: &[u8], meta: &mut ParsedAudioMeta) {
                             meta.year = Some(s);
                         }
                     }
-                    b"trkn" => {
+                    b"trkn" | b"disk" => {
                         if payload.len() >= 4 {
                             let n = u16::from_be_bytes([payload[2], payload[3]]) as u32;
                             if n > 0 {
-                                meta.track_number = Some(n);
+                                if atom == b"trkn" {
+                                    meta.track_number = Some(n);
+                                } else {
+                                    meta.disc_number = Some(n);
+                                }
                             }
                         }
                     }
+                    b"cpil" => meta.compilation = payload.first() == Some(&1),
                     b"covr" => {
                         if meta.embedded_artwork.is_none()
                             && payload.len() <= MAX_EMBEDDED_ART_BYTES
@@ -1344,7 +1382,7 @@ pub(super) fn parse_mp4_ilst(data: &[u8], meta: &mut ParsedAudioMeta) {
     }
 
     if meta.artist.is_none() {
-        meta.artist = album_artist;
+        meta.artist = meta.album_artist.clone();
     }
 }
 
@@ -1646,7 +1684,7 @@ pub(super) fn parse_wav_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -
                     meta.sample_rate = sample_rate;
                     meta.bit_depth = bits;
                     if byte_rate > 0 {
-                        meta.bitrate_kbps = (byte_rate * 8) / 1000;
+                        meta.bitrate_kbps = (u64::from(byte_rate) * 8 / 1000) as u32;
                     }
                     if sample_rate > 48_000 || bits >= 24 {
                         push_unique_trait(&mut meta.audio_traits, "hi-res-lossless");
@@ -1672,7 +1710,7 @@ pub(super) fn parse_wav_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -
                         if ipos + sub_sz > list.len() {
                             break;
                         }
-                        let val = String::from_utf8_lossy(&list[ipos..ipos + sub_sz]);
+                        let val = decode_id3_latin1_or_gbk(&list[ipos..ipos + sub_sz]);
                         match sub_id {
                             b"INAM" => {
                                 if let Some(s) = clean_tag_string(&val) {
@@ -1978,13 +2016,13 @@ pub(super) fn parse_aiff_reader<R: Read + Seek>(reader: &mut R, file_size: u64) 
             b"NAME" if csize > 0 && csize <= 65_536 => {
                 let mut buf = vec![0u8; csize as usize];
                 if reader.read_exact(&mut buf).is_ok() && meta.title.is_none() {
-                    meta.title = clean_tag_string(&String::from_utf8_lossy(&buf));
+                    meta.title = clean_tag_string(&decode_id3_latin1_or_gbk(&buf));
                 }
             }
             b"AUTH" if csize > 0 && csize <= 65_536 => {
                 let mut buf = vec![0u8; csize as usize];
                 if reader.read_exact(&mut buf).is_ok() && meta.artist.is_none() {
-                    meta.artist = clean_tag_string(&String::from_utf8_lossy(&buf));
+                    meta.artist = clean_tag_string(&decode_id3_latin1_or_gbk(&buf));
                 }
             }
             b"ID3 " | b"id3 " | b"ID32" if csize >= 10 && csize <= MAX_TAG_READ_BYTES as u64 => {

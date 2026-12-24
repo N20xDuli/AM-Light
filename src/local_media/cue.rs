@@ -239,6 +239,7 @@ fn cue_track_records(whole: &TrackRecord, sheet: &CueSheet, file: &CueFile) -> V
                 .unwrap_or_else(|| whole.track.artist_name.clone());
             rec.track.duration_sec = clip.duration_sec();
             rec.track_number = Some(cue.number);
+            rec.album_artist = whole.album_artist.clone().or_else(|| sheet.performer.clone());
             rec.file_size_bytes = clip.share_of(whole.file_size_bytes);
             rec.clip = Some(clip);
             rec

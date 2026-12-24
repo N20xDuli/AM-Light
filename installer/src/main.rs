@@ -356,6 +356,7 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     fn SHBrowseForFolderW(lpbi: *mut BROWSEINFOW) -> *mut c_void;
+    fn IsUserAnAdmin() -> i32;
     fn SHGetPathFromIDListW(pidl: *const c_void, psz_path: *mut u16) -> i32;
     fn SHGetFolderPathW(
         hwnd: *mut c_void,
@@ -411,6 +412,15 @@ extern "system" {
     ) -> i32;
     fn RegCloseKey(h_key: isize) -> i32;
     fn RegDeleteTreeW(h_key: isize, lp_sub_key: *const u16) -> i32;
+    fn RegGetValueW(
+        h_key: isize,
+        lp_sub_key: *const u16,
+        lp_value: *const u16,
+        dw_flags: u32,
+        pdw_type: *mut u32,
+        pv_data: *mut u16,
+        pcb_data: *mut u32,
+    ) -> i32;
     fn RegOpenKeyExW(
         h_key: isize,
         lp_sub_key: *const u16,
@@ -445,7 +455,37 @@ fn special_folder(csidl: i32) -> Option<PathBuf> {
     (!s.is_empty()).then(|| PathBuf::from(s))
 }
 
+/// The folder the last installation registered, if AM Light is still there.
+fn registered_install_dir() -> Option<PathBuf> {
+    const RRF_RT_REG_SZ: u32 = 2;
+    let mut buf = [0u16; 1024];
+    let mut bytes = size_of_val(&buf) as u32;
+    // SAFETY: the names are NUL-terminated and `bytes` is the size of `buf`.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            to_w(UNINSTALL_KEY_SUB).as_ptr(),
+            to_w("InstallLocation").as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr(),
+            &mut bytes,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0)?;
+    let dir = PathBuf::from(String::from_utf16(&buf[..end]).ok()?);
+    dir.join("AM-Light.exe").is_file().then_some(dir)
+}
+
+/// An installed AM Light is updated where it is; a second copy elsewhere would leave the old one
+/// behind without an uninstaller.
 fn default_install_dir() -> PathBuf {
+    if let Some(dir) = registered_install_dir() {
+        return dir;
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         return PathBuf::from(local).join("Programs").join("AM-Light");
     }
@@ -1461,11 +1501,23 @@ fn perform_install(opts: &InstallOpts) -> Result<PathBuf, String> {
     Ok(target_exe)
 }
 
+/// Starts the app with the rights of the signed-in user. Started directly by an installer that
+/// runs as administrator it would inherit them, and Windows then blocks dropping files on it.
+fn spawn_app(target_exe: &Path, work_dir: &Path) -> std::io::Result<()> {
+    // SAFETY: no arguments, no preconditions.
+    if target_exe.is_file() && unsafe { IsUserAnAdmin() } != 0 {
+        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        // The Explorer that is already running takes over the request.
+        let explorer = Path::new(&windows).join("explorer.exe");
+        if std::process::Command::new(explorer).arg(target_exe).spawn().is_ok() {
+            return Ok(());
+        }
+    }
+    std::process::Command::new(target_exe).current_dir(work_dir).spawn().map(|_| ())
+}
+
 fn launch_installed_app(target_exe: &Path, work_dir: &Path) -> Result<(), String> {
-    std::process::Command::new(target_exe)
-        .current_dir(work_dir)
-        .spawn()
-        .map(|_| ())
+    spawn_app(target_exe, work_dir)
         .map_err(|e| {
             format!(
                 "AM Light 已成功安装到：\n{}\n\n但自动启动失败（{}）：{e}",
@@ -1717,15 +1769,33 @@ fn perform_silent_update(
     write_install_summary_txt(target_dir, APP_VERSION, am_ver);
 
     if launch_after {
-        let _ = std::process::Command::new(&target_exe)
-            .current_dir(target_dir)
-            .spawn();
+        let _ = spawn_app(&target_exe, target_dir);
     }
     Ok(())
 }
 
+/// A process that was just ended, or a virus scanner, may hold the file for a moment.
+fn remove_file_with_retry(path: &Path, max_wait_ms: u32) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if start.elapsed().as_millis() >= u128::from(max_wait_ms) => {
+                return Err(format!(
+                    "无法删除 {}：{e}\n\n如果 AM Light 安装在需要管理员权限的目录，请以管理员身份运行卸载程序。",
+                    path.display()
+                ));
+            }
+            Err(_) => unsafe { Sleep(150) },
+        }
+    }
+}
+
 fn perform_uninstall(dir: &Path, clean_shortcuts: bool) -> Result<(), String> {
     terminate_running_am_light();
+    // First of all: when it fails, the entry in the Windows settings must stay for another try.
+    remove_file_with_retry(&dir.join("AM-Light.exe"), 3000)?;
 
     if clean_shortcuts {
         if let Some(desktop) = special_folder(CSIDL_DESKTOPDIRECTORY) {
@@ -1741,7 +1811,6 @@ fn perform_uninstall(dir: &Path, clean_shortcuts: bool) -> Result<(), String> {
     }
 
     for fname in [
-        "AM-Light.exe",
         "amp_proxy.dll",
         "settings.json",
         "install-summary.txt",
@@ -2413,8 +2482,10 @@ fn main() {
                 )
             } == IDYES;
         let result = perform_uninstall(&target_dir, !no_shortcuts);
-        let data_left =
-            delete_data && !remove_user_data(&user_data_dirs(), &configured_download_dirs());
+        let removed = result.is_ok();
+        let data_left = removed
+            && delete_data
+            && !remove_user_data(&user_data_dirs(), &configured_download_dirs());
         match result {
             Ok(()) if !silent => unsafe {
                 MessageBoxW(
@@ -2438,6 +2509,9 @@ fn main() {
                 );
             },
             _ => {}
+        }
+        if !removed {
+            std::process::exit(1);
         }
         remove_uninstaller_and_empty_dir(&target_dir);
         return;
@@ -2472,6 +2546,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_uninstall_that_cannot_delete_the_app_reports_it() {
+        let dir = scratch_dir("uninstall_locked");
+        let exe = dir.join("AM-Light.exe");
+        assert!(remove_file_with_retry(&exe, 0).is_ok());
+        fs::write(&exe, b"x").unwrap();
+        let open = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new().read(true).share_mode(1).open(&exe).unwrap()
+        };
+        assert!(remove_file_with_retry(&exe, 200).is_err());
+        assert!(exe.is_file());
+        drop(open);
+        assert!(remove_file_with_retry(&exe, 1000).is_ok());
+        assert!(!exe.exists());
+    }
 
     #[test]
     fn uninstall_question_names_waiting_songs_only_when_there_are_some() {

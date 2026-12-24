@@ -2100,3 +2100,213 @@ fn watch_events_cover_dotted_folders_and_cover_images() {
     assert_eq!(hits(false, r"Album\cover.jpg"), (true, false));
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn id3_text(id: &[u8; 4], enc: u8, text: &[u8]) -> Vec<u8> {
+    let mut frame = id.to_vec();
+    frame.extend_from_slice(&(text.len() as u32 + 1).to_be_bytes());
+    frame.extend_from_slice(&[0, 0, enc]);
+    frame.extend_from_slice(text);
+    frame
+}
+
+fn id3_tag(version: u8, frames: &[Vec<u8>]) -> Vec<u8> {
+    let body = frames.concat();
+    let n = body.len() as u32;
+    let size = [(n >> 21) as u8 & 0x7F, (n >> 14) as u8 & 0x7F, (n >> 7) as u8 & 0x7F, n as u8 & 0x7F];
+    [b"ID3".as_slice(), &[version, 0, 0], &size, &body].concat()
+}
+
+#[test]
+fn id3_reads_disc_album_artist_and_every_artist() {
+    let mut meta = ParsedAudioMeta::default();
+    let tag = id3_tag(
+        4,
+        &[
+            id3_text(b"TPE1", 3, "周杰伦\0费玉清".as_bytes()),
+            b"TCOM\0\0\0\0\0\0".to_vec(),
+            id3_text(b"TPE2", 3, "周杰伦".as_bytes()),
+            id3_text(b"TPOS", 0, b"2/3"),
+            id3_text(b"TCMP", 0, b"1"),
+            id3_text(b"TRCK", 0, b"07/12"),
+        ],
+    );
+    parse_id3v2_bytes(&tag, &mut meta);
+    assert_eq!(meta.artist.as_deref(), Some("周杰伦 / 费玉清"));
+    assert_eq!(meta.album_artist.as_deref(), Some("周杰伦"));
+    assert_eq!((meta.disc_number, meta.track_number), (Some(2), Some(7)));
+    assert!(meta.compilation);
+
+    let utf16: Vec<u8> = "\u{FEFF}A\0\u{FEFF}B".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut meta = ParsedAudioMeta::default();
+    parse_id3v2_bytes(&id3_tag(4, &[id3_text(b"TPE1", 1, &utf16)]), &mut meta);
+    assert_eq!(meta.artist.as_deref(), Some("A / B"));
+}
+
+#[test]
+fn id3v24_with_plain_frame_sizes_keeps_the_frames_after_a_long_one() {
+    // 256 bytes written as a plain number read as 128 when taken for a synchsafe one.
+    let long = id3_text(b"TIT2", 0, &[b'x'; 255]);
+    assert_eq!(long[4..8], [0, 0, 1, 0]);
+    let mut meta = ParsedAudioMeta::default();
+    parse_id3v2_bytes(&id3_tag(4, &[long, id3_text(b"TALB", 0, b"Album")]), &mut meta);
+    assert_eq!(meta.title.map(|t| t.len()), Some(255));
+    assert_eq!(meta.album.as_deref(), Some("Album"));
+}
+
+#[test]
+fn text_without_a_byte_order_mark_is_read_in_the_right_order() {
+    let be: Vec<u8> = "Song".encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let le: Vec<u8> = "Song".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    assert_eq!(decode_id3_text(1, &be), "Song");
+    assert_eq!(decode_id3_text(1, &le), "Song");
+    assert_eq!(decode_id3_text(2, &be), "Song");
+    let one: Vec<u8> = "一生".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    assert_eq!(decode_id3_text(1, &one), "一生");
+    let marked: Vec<u8> = "\u{FEFF}晴天".encode_utf16().flat_map(u16::to_be_bytes).collect();
+    assert_eq!(decode_id3_text(2, &marked), "晴天");
+}
+
+#[test]
+fn shift_jis_tags_are_readable_and_others_stay_as_they_are() {
+    // "さくら", "千本桜", "Love ソング" in Shift-JIS.
+    assert_eq!(decode_id3_latin1_or_gbk(b"\x82\xB3\x82\xAD\x82\xE7"), "さくら");
+    assert_eq!(decode_id3_latin1_or_gbk(b"\x90\xE7\x96\x7B\x8D\xF7"), "千本桜");
+    assert_eq!(decode_id3_latin1_or_gbk(b"Love \x83\x5C\x83\x93\x83\x4F"), "Love ソング");
+    // "七里香" in GBK, and Western names.
+    assert_eq!(decode_id3_latin1_or_gbk(b"\xC6\xDF\xC0\xEF\xCF\xE3"), "七里香");
+    assert_eq!(decode_id3_latin1_or_gbk(b"Mot\xF6rhead"), "Motörhead");
+    assert_eq!(decode_id3_latin1_or_gbk(b"H\xE4agen D\xF8ds"), "Häagen Døds");
+}
+
+#[test]
+fn every_artist_field_of_a_flac_is_kept() {
+    let mut block = 0u32.to_le_bytes().to_vec();
+    let fields = ["ARTIST=A", "ARTIST=B", "ALBUMARTIST=A", "DISCNUMBER=2/2", "COMPILATION=0"];
+    block.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+    for f in fields {
+        block.extend_from_slice(&(f.len() as u32).to_le_bytes());
+        block.extend_from_slice(f.as_bytes());
+    }
+    let mut meta = ParsedAudioMeta::default();
+    parse_vorbis_comment_block(&block, &mut meta);
+    assert_eq!(meta.artist.as_deref(), Some("A / B"));
+    assert_eq!(meta.album_artist.as_deref(), Some("A"));
+    assert_eq!(meta.disc_number, Some(2));
+    assert!(!meta.compilation);
+}
+
+fn album_song(dir: &str, album: &str, artist: &str, no: u32) -> TrackRecord {
+    let path = PathBuf::from(format!(r"D:\Music\{dir}\{no:02}.mp3"));
+    let folder_name = dir.rsplit('\\').next().unwrap().to_string();
+    TrackRecord {
+        track: AgentTrackInput {
+            id: format!("{dir}/{artist}/{no}"),
+            catalog_id: None,
+            kind: None,
+            name: format!("{artist} {no}"),
+            artist_name: artist.to_string(),
+            album_name: album.to_string(),
+            duration_sec: 1.0,
+            artwork_url: None,
+            audio_traits: Vec::new(),
+        },
+        track_number: Some(no),
+        disc_number: disc_subfolder_number(&folder_name),
+        folder_id: dir.to_string(),
+        folder_name,
+        album_from_tag: true,
+        local_path: Some(path),
+        ..Default::default()
+    }
+}
+
+fn snapshot_of(records: Vec<TrackRecord>) -> CachedSnapshot {
+    build_snapshot(&[], String::new(), records, Vec::new(), Vec::new(), Vec::new())
+}
+
+fn album_song_ids(snap: &CachedSnapshot, card: &LocalCard) -> Vec<String> {
+    snap.album_tracks[&card.id].1.iter().map(|&i| snap.records[i].track.id.clone()).collect()
+}
+
+#[test]
+fn discs_of_an_album_follow_each_other() {
+    let snap = snapshot_of(vec![
+        album_song(r"X\CD2", "Double", "A", 1),
+        album_song(r"X\CD1", "Double", "A", 2),
+        album_song(r"X\CD2", "Double", "A", 2),
+        album_song(r"X\CD1", "Double", "A", 1),
+    ]);
+    assert_eq!(snap.bundle.albums.len(), 1);
+    assert_eq!(
+        album_song_ids(&snap, &snap.bundle.albums[0]),
+        [r"X\CD1/A/1", r"X\CD1/A/2", r"X\CD2/A/1", r"X\CD2/A/2"]
+    );
+}
+
+#[test]
+fn albums_with_the_same_name_by_two_artists_stay_apart() {
+    let snap = snapshot_of(vec![
+        album_song(r"Queen\GH", "Greatest Hits", "Queen", 1),
+        album_song(r"Queen\GH", "Greatest Hits", "Queen / David Bowie", 2),
+        album_song(r"ABBA\GH", "Greatest Hits", "ABBA", 1),
+        album_song(r"ABBA\GH", "Greatest Hits", "ABBA", 2),
+    ]);
+    let mut subtitles: Vec<&str> =
+        snap.bundle.albums.iter().map(|c| c.subtitle.as_str()).collect();
+    subtitles.sort_unstable();
+    assert_eq!(subtitles, ["ABBA · 2 首", "Queen · 2 首"]);
+    for artist in &snap.bundle.artists {
+        assert_eq!(snap.artist_tracks[&artist.id].2.len(), 1);
+    }
+}
+
+#[test]
+fn a_compilation_is_one_album() {
+    // One folder and no album artist.
+    let snap = snapshot_of(vec![
+        album_song("Now", "Now 50", "A", 1),
+        album_song("Now", "Now 50", "B", 2),
+        album_song("Now", "Now 50", "C", 3),
+    ]);
+    assert_eq!(snap.bundle.albums.len(), 1);
+    assert_eq!(snap.bundle.albums[0].subtitle, "群星 · 3 首");
+    // A folder per artist, with the album artist tag.
+    let mut songs = vec![
+        album_song("A", "Now 50", "A", 1),
+        album_song("B", "Now 50", "B", 1),
+        album_song("C", "Now 50", "C", 3),
+    ];
+    for s in &mut songs {
+        s.album_artist = Some("Various Artists".to_string());
+    }
+    let snap = snapshot_of(songs);
+    assert_eq!(snap.bundle.albums.len(), 1);
+    assert_eq!(snap.bundle.albums[0].subtitle, "Various Artists · 3 首");
+    // The id of an album with a unique name does not depend on its artists.
+    assert_eq!(
+        snap.bundle.albums[0].id,
+        format!("alb-{}", &md5_hex(b"now 50")[..16])
+    );
+}
+
+#[test]
+fn playlist_paths_through_a_parent_folder_lead_to_the_scanned_song() {
+    let dir = crate::paths::ScopedTestDataDir::temp_unique("m3u_parent");
+    let (songs, lists) = (dir.root().join("Songs"), dir.root().join("Lists"));
+    fs::create_dir_all(&songs).unwrap();
+    fs::create_dir_all(&lists).unwrap();
+    fs::write(songs.join("a.wav"), build_test_wav(44_100, 2, 16, 1)).unwrap();
+    fs::write(lists.join("mix.m3u8"), "..\\Songs\\a.wav\n").unwrap();
+    let src = LocalNasSource {
+        id: "s".to_string(),
+        path_or_url: dir.root().to_string_lossy().into_owned(),
+        enabled: true,
+        recursive: true,
+        ..Default::default()
+    };
+    let (records, lists, _, extra) =
+        scan_local_and_smb_sources_with_index(vec![src], None);
+    assert_eq!(records.len(), 1);
+    assert!(extra.is_empty());
+    assert_eq!(lists[0].tracks[0].id, records[0].track.id);
+}

@@ -1764,9 +1764,11 @@ impl AppSettings {
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp_name = format!("settings_v2.{}.{seq}.tmp", std::process::id());
         let tmp_path = path.with_file_name(tmp_name);
+        let mut tmp_created = false;
         let wrote_tmp = (|| -> std::io::Result<()> {
             use std::io::Write;
             let mut f = fs::File::create(&tmp_path)?;
+            tmp_created = true;
             f.write_all(content.as_bytes())?;
             if durable_sync {
                 f.sync_all()?;
@@ -1784,9 +1786,36 @@ impl AppSettings {
             }
         }
         let _ = fs::remove_file(&tmp_path);
+        if let Err(e) = wrote_tmp {
+            // Writing in place truncates the file first, so on a full disk it would lose the old
+            // content too. It only helps in a folder that refuses new files.
+            if tmp_created || e.kind() == std::io::ErrorKind::StorageFull {
+                crate::logger::warn("Settings", &format!("could not save {}: {e}", path.display()));
+                return;
+            }
+        }
         if fs::write(path, content).is_err() {
             std::thread::sleep(std::time::Duration::from_millis(24));
             let _ = fs::write(path, content);
+        }
+    }
+
+    /// Writes the newest snapshot of a debounced save, once every earlier save has reached the
+    /// disk. An older snapshot can therefore never land last, and a save made while the window
+    /// closes waits for one that is still running.
+    pub(in crate::app_ui) fn write_pending<T>(
+        dirty: &std::sync::atomic::AtomicBool,
+        pending: &std::sync::Mutex<Option<T>>,
+        write: impl FnOnce(T),
+    ) {
+        static DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+        if !dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let snapshot = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(snapshot) = snapshot {
+            write(snapshot);
         }
     }
 
@@ -2362,5 +2391,31 @@ mod lenient_settings_load_tests {
         let before = corrupt_copies(&file);
         let _ = AppSettings::load_from_paths(&[file.clone()]);
         assert_eq!(corrupt_copies(&file), before);
+    }
+
+    #[test]
+    fn a_debounced_save_waits_for_the_one_before_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let dirty = Arc::new(AtomicBool::new(true));
+        let pending = Arc::new(Mutex::new(Some(1)));
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (d, p, w) = (Arc::clone(&dirty), Arc::clone(&pending), Arc::clone(&written));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let slow = std::thread::spawn(move || {
+            AppSettings::write_pending(&d, &p, |v| {
+                started_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                w.lock().unwrap().push(v);
+            });
+        });
+        started_rx.recv().unwrap();
+        *pending.lock().unwrap() = Some(2);
+        dirty.store(true, Ordering::Release);
+        AppSettings::write_pending(&dirty, &pending, |v| written.lock().unwrap().push(v));
+        assert_eq!(*written.lock().unwrap(), [1, 2]);
+        AppSettings::write_pending(&dirty, &pending, |v| written.lock().unwrap().push(v));
+        assert_eq!(written.lock().unwrap().len(), 2);
+        slow.join().unwrap();
     }
 }

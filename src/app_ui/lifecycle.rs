@@ -2020,16 +2020,12 @@ impl AppUi {
             if gen_arc.load(std::sync::atomic::Ordering::Acquire) != gen {
                 return;
             }
-            if !dirty_arc.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                return;
-            }
-            let to_write = snap_arc.lock().ok().and_then(|mut g| g.take());
-            if let Some(cfg) = to_write {
-                let _ = tokio::task::spawn_blocking(move || {
+            let _ = tokio::task::spawn_blocking(move || {
+                AppSettings::write_pending(&dirty_arc, &snap_arc, |cfg| {
                     cfg.save_to_paths(&AppSettings::config_paths());
-                })
-                .await;
-            }
+                });
+            })
+            .await;
         });
     }
 
@@ -2188,31 +2184,15 @@ impl AppUi {
         if self.wake_hwnd == 0 {
             return;
         }
-        if self
-            .settings_dirty
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
-            let to_write = self
-                .pending_settings_disk
-                .lock()
-                .ok()
-                .and_then(|mut g| g.take())
-                .unwrap_or_else(|| self.settings.clone());
-            to_write.save_to_paths(&AppSettings::config_paths());
-        }
-        if self
-            .playlist_cache_dirty
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
-            if let Some(path) = PlaylistDiskCache::cache_path() {
-                let to_write = self
-                    .pending_playlist_cache_disk
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.take())
-                    .unwrap_or_else(|| self.playlist_cache.clone());
-                to_write.save_to_path(&path);
-            }
+        AppSettings::write_pending(&self.settings_dirty, &self.pending_settings_disk, |cfg| {
+            cfg.save_to_paths(&AppSettings::config_paths());
+        });
+        if let Some(path) = PlaylistDiskCache::cache_path() {
+            AppSettings::write_pending(
+                &self.playlist_cache_dirty,
+                &self.pending_playlist_cache_disk,
+                |cache| cache.save_to_path(&path),
+            );
         }
         if PENDING_SYNC_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
             PENDING_SYNC_SAVE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -2225,19 +2205,12 @@ impl AppUi {
             am_import::save_virtual_playlists(&self.am_virtual_playlists);
         }
         local_media::save_user_library_blocking();
-        if self
-            .play_history_dirty
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
-            if let Some(path) = PlayHistoryDiskStore::cache_path() {
-                let to_write = self
-                    .pending_play_history_disk
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.take())
-                    .unwrap_or_else(|| self.play_history_store.clone());
-                to_write.save_to_path(&path);
-            }
+        if let Some(path) = PlayHistoryDiskStore::cache_path() {
+            AppSettings::write_pending(
+                &self.play_history_dirty,
+                &self.pending_play_history_disk,
+                |store| store.save_to_path(&path),
+            );
         }
     }
 

@@ -1057,7 +1057,9 @@ fn is_common_file_extension(ext: &str) -> bool {
 }
 
 pub(super) const WATCH_DEBOUNCE_WINDOW: Duration = Duration::from_millis(400);
-pub(super) const WATCH_DEBOUNCE_MAX_BURST: Duration = Duration::from_millis(2000);
+/// Each event in a burst leads to a scan of all folders, and songs being copied into the library
+/// cause events for as long as the copy runs.
+pub(super) const WATCH_DEBOUNCE_MAX_BURST: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(super) struct DebounceInner {

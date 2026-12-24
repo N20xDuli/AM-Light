@@ -3451,8 +3451,8 @@ impl PlayHistoryDiskStore {
 
     pub fn save_to_path(&self, path: &std::path::Path) {
         if let Ok(txt) = serde_json::to_string(self) {
-            // Non-critical rebuildable cache: keep atomic tmp+rename without blocking `sync_all()`.
-            AppSettings::write_file_atomically_ex(&path.to_path_buf(), &txt, false);
+            // The local listening history exists nowhere else, so it has to survive a power loss.
+            AppSettings::write_file_atomically_ex(&path.to_path_buf(), &txt, true);
         }
     }
 
