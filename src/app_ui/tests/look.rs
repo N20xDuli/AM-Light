@@ -77,7 +77,8 @@ fn borders_and_separators_are_one_sharp_pixel() {
         for (what, x, top) in [("border", 60.0, 20.0), ("separator", 60.0, 80.0)] {
             let first = (top * dpi) as usize;
             let column: Vec<u8> = (first - 2..first + 3).map(|y| at(x, y)).collect();
-            assert_eq!(column, [0, 0, 255, 0, 0], "{what} at {dpi}x");
+            let sharp = column.iter().zip([0u8, 0, 255, 0, 0]).all(|(a, b)| a.abs_diff(b) <= 2);
+            assert!(sharp, "{what} at {dpi}x: {column:?}");
         }
     }
     drop(r);

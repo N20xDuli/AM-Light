@@ -335,7 +335,9 @@ fn right_click_opens_the_menu_of_the_item_under_the_pointer() {
         frames(&mut ui, &mut r);
         let rect = ui.context_menu.as_ref().unwrap().menu_rect;
         assert!((rect.x - x).abs() < 1.0, "menu starts at the pointer: {rect:?} vs {x}");
-        assert!(ui.on_right_click(x, y) && ui.context_menu.is_none());
+        // A second right-click opens the menu again at the pointer, as the system's own menus do.
+        assert!(ui.on_right_click(x, y) && ui.context_menu.is_some());
+        ui.context_menu = None;
         frames(&mut ui, &mut r);
 
         ui.show_queue_popover = true;

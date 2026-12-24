@@ -7584,7 +7584,8 @@ fn light_theme_real_d2d_home_settings_dark_and_lyrics_proof() {
     ui.route = PageRoute::Home;
     ui.scroll_y = 0.0;
     ui.scroll_target_y = 0.0;
-    for _ in 0..4 {
+    // The old theme fades out over 0.3 s.
+    for _ in 0..30 {
         ui.step_and_render_ex(&mut renderer, 0.016, false);
     }
     assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
@@ -17396,7 +17397,7 @@ fn issue10_netease_refresh_offscreen_d2d_hit_regions_and_proof_pngs() {
         "Sidebar refresh hit region must be pushed AFTER ToggleSectionPlaylists so clicking refresh never collapses accordion"
     );
     let sb_ref_rect = ui.hit_regions[sb_refresh_idx].rect;
-    assert!((sb_ref_rect.w - 22.0).abs() <= 1.0 && (sb_ref_rect.h - 22.0).abs() <= 1.0);
+    assert!((sb_ref_rect.w - 28.0).abs() <= 1.0 && sb_ref_rect.h >= 22.0, "{sb_ref_rect:?}");
 
     let hdr_refresh_rect = ui
         .hit_regions

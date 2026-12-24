@@ -201,8 +201,9 @@ fn local_playlists_are_created_edited_and_kept_after_restart() {
     }));
     assert_eq!(shown(&ui), ["local:b", "local:c"]);
     ui.execute_action(UiAction::LocalPlaylist(LocalPlaylistAction::Rename(card.id.clone())));
+    // The whole name is selected, so typing replaces it.
     ui.on_char_input('\u{08}');
-    ui.on_paste_text("2\n");
+    ui.on_paste_text("跑步 2\n");
     ui.on_char_input('\r');
     assert_eq!(ui.local_playlists[0].title, "跑步 2");
 
