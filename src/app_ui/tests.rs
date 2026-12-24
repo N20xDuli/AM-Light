@@ -22590,6 +22590,7 @@ fn dispersion_default_zero_migration_and_turkey_storefront_support() {
 
 mod local_library;
 mod perf_pages;
+mod ui_gallery;
 
 #[test]
 fn cached_default_text_settings_draw_the_same_text_as_none() {

@@ -3637,7 +3637,7 @@ impl D2DRenderer {
         }
     }
 
-    pub(in crate::d2d_renderer) fn write_bgra_to_png(
+    pub(crate) fn write_bgra_to_png(
         &self,
         w: u32,
         h: u32,
