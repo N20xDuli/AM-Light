@@ -2313,13 +2313,15 @@ impl AppUi {
             (min_r, SfIcon::WinMinimize, false, UiAction::WindowMinimize),
             (cls_r, SfIcon::WinClose, true, UiAction::WindowClose),
         ] {
-            let raw_hov = br.contains(self.mouse_pos.0, self.mouse_pos.1);
+            // The buttons are small; the space between them and the bar's height count as well.
+            let hit = RectF::new(br.x - 2.5, 2.0, br.w + 5.0, top_h - 4.0);
+            let raw_hov = hit.contains(self.mouse_pos.0, self.mouse_pos.1);
             let hov = raw_hov && btn_hover_fx;
             r.draw_liquid_glass_button(
                 br,
                 btn_sz * 0.5,
                 if is_close && hov {
-                    GlassBtnVariant::Tinted(Theme::accent())
+                    GlassBtnVariant::Tinted(Theme::ACCENT_RED)
                 } else {
                     GlassBtnVariant::Regular
                 },
@@ -2333,14 +2335,12 @@ impl AppUi {
                 br.inset(6.5, 6.5),
                 if is_close && hov {
                     Color::rgb(255, 255, 255)
-                } else if hov {
-                    Theme::text_primary()
                 } else {
-                    Theme::text_secondary()
+                    self.chrome_icon_color(if hov { 1.0 } else { 0.0 })
                 },
             );
             self.hit_regions.push(HitRegion {
-                rect: br,
+                rect: hit,
                 action: act,
             });
         }
@@ -2372,7 +2372,8 @@ impl AppUi {
             }
             MinimalNavPage::List(route) => {
                 let back_r = RectF::new(10.0, btn_y, btn_sz, btn_sz);
-                let back_hov = back_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let back_hit = RectF::new(2.0, 2.0, back_r.right(), top_h - 4.0);
+                let back_hov = back_hit.contains(self.mouse_pos.0, self.mouse_pos.1);
                 r.draw_liquid_glass_button(
                     back_r,
                     btn_sz * 0.5,
@@ -2384,7 +2385,7 @@ impl AppUi {
                 );
                 r.draw_icon(SfIcon::ChevronLeft, back_r.inset(6.5, 6.5), Theme::text_primary());
                 self.hit_regions.push(HitRegion {
-                    rect: back_r,
+                    rect: back_hit,
                     action: UiAction::MinimalNavigateBack,
                 });
                 let title = self.minimal_route_title(route);
@@ -4423,6 +4424,70 @@ impl AppUi {
         y + step_h
     }
 
+    /// Icon colour of the window chrome: it steps back while another window is in front.
+    fn chrome_icon_color(&self, hover_t: f32) -> Color {
+        let rest = if self.is_window_focused {
+            Theme::text_secondary()
+        } else {
+            Theme::text_muted().with_alpha(0.62)
+        };
+        rest.lerp(Theme::text_primary(), hover_t)
+    }
+
+    /// One minimize / maximize / close button in the top right corner of `area`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_caption_button(
+        &mut self,
+        r: &mut D2DRenderer,
+        area: RectF,
+        rect: RectF,
+        key: &str,
+        icon: SfIcon,
+        is_close: bool,
+        action: UiAction,
+    ) {
+        // With the window filling the screen, the buttons can be hit at the very edge, and the
+        // close button in the corner.
+        let hit = if self.is_window_maximized || self.is_window_fullscreen {
+            let right = if is_close { area.right() } else { rect.right() + 4.0 };
+            RectF::new(rect.x - 4.0, area.y, right - rect.x + 4.0, rect.bottom() + 4.0 - area.y)
+        } else {
+            rect
+        };
+        let raw_hov = hit.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let hov = raw_hov && self.liquid_glass_button_hover_allowed();
+        let hov_t = self.eval_hover_alpha(fnv1a_hover_key("tb_win", key), hov);
+        let radius = rect.h * 0.5;
+        r.draw_liquid_glass_floating_button(
+            rect,
+            radius,
+            GlassBtnVariant::Regular,
+            raw_hov,
+            self.mouse_down,
+            self.mouse_pos,
+            self.glass_off(),
+        );
+        if is_close && hov_t > 0.005 {
+            r.draw_liquid_glass_button_alpha(
+                rect,
+                radius,
+                GlassBtnVariant::Tinted(Theme::ACCENT_RED),
+                raw_hov,
+                self.mouse_down,
+                self.mouse_pos,
+                self.glass_off(),
+                hov_t,
+            );
+        }
+        let color = if is_close {
+            self.chrome_icon_color(0.0).lerp(Color::rgb(255, 255, 255), hov_t)
+        } else {
+            self.chrome_icon_color(hov_t)
+        };
+        r.draw_icon(icon, rect.inset(9.5, 9.5), color);
+        self.hit_regions.push(HitRegion { rect: hit, action });
+    }
+
     // ========================================================================
     // Floating Top Immersive Bar (`<` Back + Reopen Sidebar + Functional + Window Controls)
     // Shared concentric corner geometry (`concentric_top_bar_metrics`), 100% level with Sidebar!
@@ -4552,40 +4617,7 @@ impl AppUi {
                 ("fs_min", min_r, SfIcon::WinMinimize, false, UiAction::WindowMinimize),
                 ("fs_cls", cls_r, SfIcon::WinClose, true, UiAction::WindowClose),
             ] {
-                let raw_hov = wr.contains(self.mouse_pos.0, self.mouse_pos.1);
-                let hov = raw_hov && btn_hover_fx;
-                let hov_t = self.eval_hover_alpha(fnv1a_hover_key("tb_win", btn_key), hov);
-                r.draw_liquid_glass_floating_button(
-                    wr,
-                    br,
-                    GlassBtnVariant::Regular,
-                    raw_hov,
-                    self.mouse_down,
-                    self.mouse_pos,
-                    self.glass_off(),
-                );
-                if is_close && hov_t > 0.005 {
-                    r.draw_liquid_glass_button_alpha(
-                        wr,
-                        br,
-                        GlassBtnVariant::Tinted(Theme::accent()),
-                        raw_hov,
-                        self.mouse_down,
-                        self.mouse_pos,
-                        self.glass_off(),
-                        hov_t,
-                    );
-                }
-                let ic_col = if is_close {
-                    Theme::text_secondary().lerp(Color::rgb(255, 255, 255), hov_t)
-                } else {
-                    Theme::text_secondary().lerp(Theme::text_primary(), hov_t)
-                };
-                r.draw_icon(ic, wr.inset(9.5, 9.5), ic_col);
-                self.hit_regions.push(HitRegion {
-                    rect: wr,
-                    action: act,
-                });
+                self.draw_caption_button(r, area, wr, btn_key, ic, is_close, act);
             }
 
             // One-click Exit Full Screen Liquid Glass pill (`[FullscreenExit] 退出全屏`)
@@ -4653,41 +4685,7 @@ impl AppUi {
             let wr = RectF::new(win_cursor_r - bh, ty, bh, bh);
             win_cursor_r = wr.x - 8.0;
             win_count += 1;
-            let raw_hov = wr.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let hov = raw_hov && btn_hover_fx;
-            let hov_t = self.eval_hover_alpha(fnv1a_hover_key("tb_win", btn_key), hov);
-            r.draw_liquid_glass_floating_button(
-                wr,
-                br,
-                GlassBtnVariant::Regular,
-                raw_hov,
-                self.mouse_down,
-                self.mouse_pos,
-                self.glass_off(),
-            );
-            if is_close && hov_t > 0.005 {
-                r.draw_liquid_glass_button_alpha(
-                    wr,
-                    br,
-                    GlassBtnVariant::Tinted(Theme::accent()),
-                    raw_hov,
-                    self.mouse_down,
-                    self.mouse_pos,
-                    self.glass_off(),
-                    hov_t,
-                );
-            }
-
-            let ic_col = if is_close {
-                Theme::text_secondary().lerp(Color::rgb(255, 255, 255), hov_t)
-            } else {
-                Theme::text_secondary().lerp(Theme::text_primary(), hov_t)
-            };
-            r.draw_icon(ic, wr.inset(9.5, 9.5), ic_col);
-            self.hit_regions.push(HitRegion {
-                rect: wr,
-                action: act,
-            });
+            self.draw_caption_button(r, area, wr, btn_key, ic, is_close, act);
         }
 
         // Top-right Unified Liquid Glass Functional Buttons (slot-ordered, right-aligned before window controls)
@@ -4710,6 +4708,7 @@ impl AppUi {
                     let is_active = self.route == PageRoute::Settings;
                     let has_err_badge = self.playback_mismatch_unread_count > 0;
                     let hov = hr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                    let hov_t = self.eval_hover_alpha(fnv1a_hover_key("tb_fn", "settings"), hov);
                     r.draw_liquid_glass_floating_button(
                         hr,
                         br,
@@ -4729,7 +4728,7 @@ impl AppUi {
                         if is_active {
                             Color::rgb(255, 255, 255)
                         } else {
-                            Theme::text_primary()
+                            self.chrome_icon_color(hov_t)
                         },
                     );
                     if has_err_badge {
@@ -4767,7 +4766,7 @@ impl AppUi {
                     r.draw_icon(
                         SfIcon::MinimalMode,
                         min_mode_r.inset(8.5, 8.5),
-                        Theme::text_secondary().lerp(Theme::text_primary(), hov_t),
+                        self.chrome_icon_color(hov_t),
                     );
                     self.hit_regions.push(HitRegion {
                         rect: min_mode_r,
@@ -4797,7 +4796,7 @@ impl AppUi {
                     r.draw_icon(
                         SfIcon::FullscreenEnter,
                         fs_r.inset(9.5, 9.5),
-                        Theme::text_secondary().lerp(Theme::text_primary(), hov_t),
+                        self.chrome_icon_color(hov_t),
                     );
                     self.hit_regions.push(HitRegion {
                         rect: fs_r,
@@ -4836,7 +4835,7 @@ impl AppUi {
                         if lt_tinted {
                             Color::rgb(255, 255, 255)
                         } else {
-                            Theme::text_secondary().lerp(Theme::text_primary(), lt_hov_t)
+                            self.chrome_icon_color(lt_hov_t)
                         },
                     );
                     if lt_active {
@@ -4873,7 +4872,7 @@ impl AppUi {
                     r.draw_icon(
                         SfIcon::Heartbeat,
                         hb_r.inset(8.5, 8.5),
-                        Theme::text_secondary().lerp(Theme::text_primary(), hb_hov_t),
+                        self.chrome_icon_color(hb_hov_t),
                     );
                     let (seed_song, seed_playlist) =
                         if matches!(self.route, PageRoute::ContainerDetail { .. }) {
