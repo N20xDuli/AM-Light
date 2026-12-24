@@ -719,6 +719,25 @@ impl D2DRenderer {
                     .CreateTextLayout(&utf16, &fmt, (w_q as f32) * 0.5, (h_q as f32) * 0.5)
             {
                 apply_ui_text_locale(&layout, text, utf16.len());
+                #[cfg(test)]
+                if std::env::var_os("AM_LIGHT_TEXT_AUDIT").is_some() {
+                    let han = text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+                    if translate && han {
+                        println!("HAN\t{text}");
+                    }
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    let _ = layout.GetMetrics(&mut m);
+                    if wrap {
+                        if m.height > rect.h + 1.0 {
+                            println!("TALL\t{text}\t{:.0}x{:.0} needs {:.0}\tsize {size}", rect.w, rect.h, m.height);
+                        }
+                    } else {
+                        let need = self.measure_single_line_text_width(text, size, weight);
+                        if need > rect.w + 0.6 {
+                            println!("CUT\t{text}\t{:.0} needs {need:.0}\tsize {size}", rect.w);
+                        }
+                    }
+                }
                 if mono {
                     if let Some(ref typo) = self.mono_typography {
                         let _ = layout.SetTypography(

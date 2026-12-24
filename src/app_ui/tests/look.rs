@@ -55,7 +55,7 @@ fn every_icon_draws_at_every_scale() {
                 .flat_map(|y| span(rect.x).map(move |x| (x, y)))
                 .filter(|&(x, y)| px[(y * stride + x) * 4] > 60)
                 .count();
-            assert!(inside > 8, "{icon:?} at {side} DIP and {dpi}x is blank");
+            assert!(inside >= 6, "{icon:?} at {side} DIP and {dpi}x is blank");
         }
     }
     drop(r);

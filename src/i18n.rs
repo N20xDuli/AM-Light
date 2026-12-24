@@ -1389,7 +1389,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ]),
         ("发现新版本", ["發現新版本", "Update Available", "新しいバージョンが利用可能", "새 업데이트 사용 가능"]),
         ("自动更新", ["自動更新", "Auto Update", "自動アップデート", "자동 업데이트"]),
-        ("跳过本次更新", ["跳過本次更新", "Skip This Version", "このバージョンをスキップ", "이번 버전 건너뛰기"]),
+        ("跳过本次更新", ["跳過本次更新", "Skip This Version", "今回はスキップ", "이번 버전 건너뛰기"]),
         ("正在下载更新安装包...", [
             "正在下載更新安裝包…",
             "Downloading update installer…",
@@ -1416,7 +1416,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("点击「自动更新」下载并静默安装最新安装包，更新完成后自动重启。", [
             "點擊「自動更新」下載並靜默安裝最新安裝包，更新完成後自動重新啟動。",
             "Click Auto Update to download and silently install the update, then relaunch automatically.",
-            "「自動アップデート」をクリックして最新版を取得・サイレント更新後に自動再起動します。",
+            "「自動アップデート」をクリックすると、最新版をダウンロードしてインストールし、自動で再起動します。",
             "'자동 업데이트'를 눌러 최신 설치 파일을 다운로드·자동 설치 후 자동으로 재시작합니다."
         ]),
         ("• 体验优化与问题修复", [
