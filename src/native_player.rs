@@ -2001,13 +2001,7 @@ impl PolyphaseSincResampler {
         if self.exact_ratio > 0 {
             let base = self.exact_phase_idx * SINC_TAPS;
             let row = &self.table[base..base + SINC_TAPS];
-            let mut acc_l = 0.0f32;
-            let mut acc_r = 0.0f32;
-            for k in 0..SINC_TAPS {
-                let w = row[k];
-                acc_l += sl[k] * w;
-                acc_r += sr[k] * w;
-            }
+            let out = fir_stereo(sl, sr, row, row, 0.0);
             self.exact_phase_idx += 1;
             if self.exact_phase_idx >= self.exact_ratio {
                 self.exact_phase_idx = 0;
@@ -2018,24 +2012,17 @@ impl PolyphaseSincResampler {
                     self.push_ring([0.0, 0.0]);
                 }
             }
-            return [acc_l, acc_r];
+            return out;
         }
 
         let scaled = (self.phase * (SINC_PHASES as f64)).clamp(0.0, SINC_PHASES as f64);
         let p0 = (scaled.floor() as usize).min(SINC_PHASES - 1);
         let p1 = p0 + 1;
         let alpha = (scaled - (p0 as f64)) as f32;
-        let one_minus = 1.0 - alpha;
         let row0 = &self.table[p0 * SINC_TAPS..(p0 + 1) * SINC_TAPS];
         let row1 = &self.table[p1 * SINC_TAPS..(p1 + 1) * SINC_TAPS];
 
-        let mut acc_l = 0.0f32;
-        let mut acc_r = 0.0f32;
-        for k in 0..SINC_TAPS {
-            let w = row0[k] * one_minus + row1[k] * alpha;
-            acc_l += sl[k] * w;
-            acc_r += sr[k] * w;
-        }
+        let out = fir_stereo(sl, sr, row0, row1, alpha);
 
         self.phase += self.step;
         while self.phase >= 1.0 {
@@ -2048,7 +2035,51 @@ impl PolyphaseSincResampler {
             }
         }
 
-        [acc_l, acc_r]
+        out
+    }
+}
+
+/// Both channels through the filter row `alpha` of the way from `row0` to `row1`. Four lanes at a
+/// time by hand: the compiler may not reorder float sums, so it leaves the plain loop scalar.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn fir_stereo(l: &[f32], r: &[f32], row0: &[f32], row1: &[f32], alpha: f32) -> [f32; 2] {
+    use std::arch::x86_64::*;
+    const _: () = assert!(SINC_TAPS % 4 == 0);
+    assert!(
+        l.len() == SINC_TAPS
+            && r.len() == SINC_TAPS
+            && row0.len() == SINC_TAPS
+            && row1.len() == SINC_TAPS
+    );
+    let sum = |v: __m128| -> f32 {
+        let mut lanes = [0.0f32; 4];
+        unsafe { _mm_storeu_ps(lanes.as_mut_ptr(), v) };
+        (lanes[0] + lanes[2]) + (lanes[1] + lanes[3])
+    };
+    // SAFETY: SSE2 is part of the x86_64 baseline and every slice holds SINC_TAPS samples.
+    unsafe {
+        let a = _mm_set1_ps(alpha);
+        let (mut acc_l, mut acc_r) = (_mm_setzero_ps(), _mm_setzero_ps());
+        for k in (0..SINC_TAPS).step_by(4) {
+            let w0 = _mm_loadu_ps(row0.as_ptr().add(k));
+            let w1 = _mm_loadu_ps(row1.as_ptr().add(k));
+            let w = _mm_add_ps(w0, _mm_mul_ps(_mm_sub_ps(w1, w0), a));
+            acc_l = _mm_add_ps(acc_l, _mm_mul_ps(_mm_loadu_ps(l.as_ptr().add(k)), w));
+            acc_r = _mm_add_ps(acc_r, _mm_mul_ps(_mm_loadu_ps(r.as_ptr().add(k)), w));
+        }
+        [sum(acc_l), sum(acc_r)]
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn fir_stereo(l: &[f32], r: &[f32], row0: &[f32], row1: &[f32], alpha: f32) -> [f32; 2] {
+    let mut out = [0.0f32; 2];
+    for k in 0..SINC_TAPS {
+        let w = row0[k] + (row1[k] - row0[k]) * alpha;
+        out[0] += l[k] * w;
+        out[1] += r[k] * w;
     }
 }
 
