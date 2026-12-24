@@ -3435,6 +3435,13 @@ mod win_app {
                 if contrast_changed {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.dirty |= ctx.ui.refresh_windows_motion_settings();
+                        }
+                    }
+                });
                 if lparam_is_immersive_color_set(lparam) {
                     let mut changed_light: Option<bool> = None;
                     WIN_CTX.with(|cell| {
@@ -4030,6 +4037,7 @@ mod win_app {
             crate::am_exclusive::register_wake_hwnd(hwnd_usize);
             let smtc_ok = crate::smtc::init_publisher(hwnd_usize);
             let mut ui = AppUi::new(hwnd_usize);
+            let _ = ui.refresh_windows_motion_settings();
             let saved_placement = ui.settings.window_placement.filter(|p| p.is_sane());
             apply_dwm_window_theme(hwnd, ui.effective_light_theme());
             ui.attach_dxgi_device_manager(

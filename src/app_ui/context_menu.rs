@@ -149,7 +149,14 @@ impl AppUi {
         } else {
             RectF::new(pop.right() - 28.0, pop.bottom() + 18.0, 32.0, 32.0)
         };
-        let pose = compute_liquid_glass_more_pose(pop, anchor, 26.0, open_t, is_closing);
+        let pose = compute_turned_menu_pose(
+            pop,
+            anchor,
+            26.0,
+            open_t,
+            is_closing,
+            &self.menu_turns.queue,
+        );
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,
@@ -530,7 +537,14 @@ impl AppUi {
         } else {
             RectF::new(pop.right() - 28.0, pop.bottom() + 18.0, 32.0, 32.0)
         };
-        let pose = compute_liquid_glass_more_pose(pop, anchor, 28.0, open_t, is_closing);
+        let pose = compute_turned_menu_pose(
+            pop,
+            anchor,
+            28.0,
+            open_t,
+            is_closing,
+            &self.menu_turns.more,
+        );
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,
@@ -1018,6 +1032,7 @@ impl AppUi {
                 sub_t,
                 !sub_want,
                 !is_closing && sub_want,
+                self.menu_turns.more_submenu,
                 &mut sy,
             );
             self.more_popover_submenu_scroll_y = sy;
@@ -1144,7 +1159,14 @@ impl AppUi {
             RectF::new(pop.center_x() - 16.0, pop.bottom() + 10.0, 32.0, 32.0)
         };
         let corner_r = pop_w * 0.5;
-        let pose = compute_liquid_glass_more_pose(pop, eff_anchor, corner_r, open_t, is_closing);
+        let pose = compute_turned_menu_pose(
+            pop,
+            eff_anchor,
+            corner_r,
+            open_t,
+            is_closing,
+            &self.menu_turns.volume,
+        );
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,
@@ -1341,7 +1363,14 @@ impl AppUi {
         } else {
             RectF::new(pop.right() - 44.0, morph_y - 16.0, 36.0, 32.0)
         };
-        let pose = compute_liquid_glass_more_pose(pop, eff_anchor, 26.0, open_t, is_closing);
+        let pose = compute_turned_menu_pose(
+            pop,
+            eff_anchor,
+            26.0,
+            open_t,
+            is_closing,
+            &self.menu_turns.output,
+        );
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,
@@ -2006,13 +2035,9 @@ impl AppUi {
         }) else {
             return;
         };
-        let is_np_early = matches!(
-            cm.target,
-            ContextMenuTarget::NowPlaying | ContextMenuTarget::LyricsTranslate
-        );
         let open_t = if self.settings.reduce_motion {
             if is_closing { 0.0 } else { 1.0 }
-        } else if is_np_early {
+        } else if cm.opens_on_clock() {
             self.context_menu_anim_t.clamp(0.0, 1.0)
         } else {
             self.context_menu_open_spring.value
@@ -3290,7 +3315,14 @@ impl AppUi {
         }
 
         let popover_rad = if is_now_playing { 28.0 } else { 24.0 };
-        let pose = compute_liquid_glass_more_pose(menu_r, live_anchor, popover_rad, open_t, is_closing);
+        let pose = compute_turned_menu_pose(
+            menu_r,
+            live_anchor,
+            popover_rad,
+            open_t,
+            is_closing,
+            &self.menu_turns.context,
+        );
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,
@@ -3996,6 +4028,7 @@ impl AppUi {
                     sub_t,
                     !sub_want,
                     !is_closing && sub_want,
+                    self.menu_turns.context_submenu,
                     &mut cm.submenu_scroll_y,
                 );
                 cm.submenu_max_scroll_y = max_sy;
@@ -4031,6 +4064,7 @@ impl AppUi {
         open_t: f32,
         is_closing: bool,
         emit_hits: bool,
+        turn: MenuTurn,
         scroll_y: &mut f32,
     ) -> (RectF, f32) {
         let has_icons = items
@@ -4098,7 +4132,8 @@ impl AppUi {
             parent_rect.x - 10.0
         };
         let morph_anchor = RectF::new(edge_x, anchor_row.y, 20.0, anchor_row.h.max(24.0));
-        let pose = compute_liquid_glass_more_pose(sub_r, morph_anchor, 24.0, open_t, is_closing);
+        let pose =
+            compute_turned_menu_pose(sub_r, morph_anchor, 24.0, open_t, is_closing, &turn);
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,

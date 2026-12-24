@@ -1232,7 +1232,7 @@ impl D2DRenderer {
                 needs_dcomp_commit: false,
                 swap_buffer_count,
                 target_bitmap: None,
-                theme_crossfade_bmp: None,
+                crossfade_bmp: None,
                 has_presented_frame: false,
                 modal_blur_cap_bmp: None,
                 modal_blur_half_bmp: None,
@@ -2492,7 +2492,7 @@ impl D2DRenderer {
         self.unbind_glass_effect_inputs();
         self.invalidate_dirty_history_full();
         self.in_lyrics_transition_sheet = false;
-        self.theme_crossfade_bmp = None;
+        self.crossfade_bmp = None;
         self.live.reset();
         self.modal_blur_cap_bmp = None;
         self.modal_blur_half_bmp = None;
@@ -3264,15 +3264,15 @@ impl D2DRenderer {
         }
     }
 
-    /// Captures the last presented swapchain buffer on the GPU into `theme_crossfade_bmp`
-    /// so Light/Dark theme toggles can crossfade smoothly without stalling on CPU readback.
-    pub fn capture_theme_crossfade_snapshot(&mut self) -> bool {
+    /// Captures the last presented swapchain buffer on the GPU into `crossfade_bmp`
+    /// so theme and page changes can crossfade smoothly without stalling on CPU readback.
+    pub fn capture_crossfade_snapshot(&mut self) -> bool {
         use windows::Win32::Graphics::Direct3D11::{
             ID3D11Resource, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
             D3D11_USAGE_DEFAULT,
         };
         if !self.has_presented_frame {
-            self.theme_crossfade_bmp = None;
+            self.crossfade_bmp = None;
             return false;
         }
         unsafe {
@@ -3340,12 +3340,13 @@ impl D2DRenderer {
             let Ok(bmp) = self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) else {
                 return false;
             };
-            self.theme_crossfade_bmp = Some(bmp);
+            self.crossfade_bmp = Some(bmp);
             true
         }
     }
 
-    pub fn draw_theme_crossfade_overlay(&mut self, alpha: f32) {
+    /// Draws `area` of the snapshot at its own place over the new frame.
+    pub fn draw_crossfade_overlay(&mut self, area: RectF, alpha: f32) {
         let a = if alpha.is_finite() {
             alpha.clamp(0.0, 1.0)
         } else {
@@ -3354,30 +3355,32 @@ impl D2DRenderer {
         if a <= 0.002 {
             return;
         }
-        let Some(ref bmp) = self.theme_crossfade_bmp else {
+        let Some(ref bmp) = self.crossfade_bmp else {
             return;
         };
-        let dst = D2D_RECT_F {
-            left: 0.0,
-            top: 0.0,
-            right: self.logical_width(),
-            bottom: self.logical_height(),
+        let scale = self.dpi_scale.max(0.1);
+        let on_pixel = |v: f32| (v * scale).round() / scale;
+        let part = D2D_RECT_F {
+            left: on_pixel(area.x.max(0.0)),
+            top: on_pixel(area.y.max(0.0)),
+            right: on_pixel(area.right().min(self.logical_width())),
+            bottom: on_pixel(area.bottom().min(self.logical_height())),
         };
         unsafe {
             self.dc.SetTransform(&Matrix3x2::identity());
             self.dc.DrawBitmap(
                 bmp,
-                Some(&dst),
+                Some(&part),
                 a,
                 D2D1_INTERPOLATION_MODE_LINEAR,
-                None,
+                Some(&part),
                 None,
             );
         }
     }
 
-    pub fn clear_theme_crossfade_snapshot(&mut self) {
-        self.theme_crossfade_bmp = None;
+    pub fn clear_crossfade_snapshot(&mut self) {
+        self.crossfade_bmp = None;
     }
 
     /// Captures the current D2D backbuffer, downscales it 0.5× onto an offscreen target,

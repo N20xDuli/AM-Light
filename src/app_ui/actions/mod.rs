@@ -636,7 +636,6 @@ impl AppUi {
                 self.show_more_popover = false;
                 self.show_sidebar_footer_popover = false;
                 if self.show_queue_popover {
-                    self.queue_popover_anim_t = if self.settings.reduce_motion { 1.0 } else { 0.0 };
                     Self::trigger_open_spring(
                         &mut self.queue_popover_open_spring,
                         self.settings.reduce_motion,
@@ -665,7 +664,6 @@ impl AppUi {
                     self.more_popover_artist_submenu_open = false;
                     self.more_popover_submenu_scroll_y = 0.0;
                     self.more_popover_submenu_open_spring.snap(0.0);
-                    self.more_popover_anim_t = if self.settings.reduce_motion { 1.0 } else { 0.0 };
                     Self::trigger_open_spring(
                         &mut self.more_popover_open_spring,
                         self.settings.reduce_motion,
@@ -2771,7 +2769,6 @@ impl AppUi {
                     self.output_device_scroll_y = 0.0;
                     self.output_device_scroll_target_y = 0.0;
                     self.output_device_scroll_vel_y = 0.0;
-                    self.output_device_popover_anim_t = if self.settings.reduce_motion { 1.0 } else { 0.0 };
                     Self::trigger_open_spring(
                         &mut self.output_device_popover_open_spring,
                         self.settings.reduce_motion,
@@ -6245,7 +6242,7 @@ impl AppUi {
                 }
             }
             UiAction::ToggleReduceMotion => {
-                self.settings.reduce_motion = !self.settings.reduce_motion;
+                self.settings.toggle_reduce_motion();
                 self.save_settings();
                 self.sync_desktop_lyrics();
             }

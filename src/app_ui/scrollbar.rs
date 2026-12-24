@@ -140,14 +140,14 @@ impl PageScrollbarState {
         };
 
         let hov_rate = if target_hover > self.hover_t { 18.0 } else { 11.0 };
-        let hov_k = (1.0 - (-hov_rate * dt).exp()).clamp(0.02, 1.0);
+        let hov_k = 1.0 - (-hov_rate * dt).exp();
         self.hover_t += (target_hover - self.hover_t) * hov_k;
         if (target_hover - self.hover_t).abs() < 0.004 {
             self.hover_t = target_hover;
         }
 
         let act_rate = if target_act > self.activity_t { 16.0 } else { 5.2 };
-        let act_k = (1.0 - (-act_rate * dt).exp()).clamp(0.02, 1.0);
+        let act_k = 1.0 - (-act_rate * dt).exp();
         self.activity_t += (target_act - self.activity_t) * act_k;
         if (target_act - self.activity_t).abs() < 0.004 {
             self.activity_t = target_act;

@@ -2744,8 +2744,8 @@ impl AppUi {
             self.scroll_target_y = 0.0;
             self.scroll_vel_y = 0.0;
         }
-        self.route_trans = if self.settings.reduce_motion { 1.0 } else { 0.0 };
-        self.route_trans_dir = 1.0;
+        self.scroll_restore = None;
+        self.begin_route_transition(1.0);
         self.page_scrollbar.reset_for_route(self.scroll_y);
         self.alpha_index.reset_for_route();
         self.detail_load_fx.reset();

@@ -1410,32 +1410,6 @@ pub(in crate::app_ui) fn format_dur(sec: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-/// Critically-damped 2nd-order smooth scroll integrator (`zeta = 1.0`, `omega = 21.5`).
-/// Builds velocity smoothly without instantaneous jumps and settles with zero overshoot or steppiness!
-pub(in crate::app_ui) fn step_critically_damped_scroll(pos: &mut f32, vel: &mut f32, target: f32, dt_sec: f32) {
-    let dt = dt_sec.clamp(0.001, 0.05);
-    if (*pos - target).abs() < 0.12 && vel.abs() < 0.8 {
-        *pos = target;
-        *vel = 0.0;
-        return;
-    }
-    let steps = ((dt / 0.004).ceil() as usize).clamp(1, 16);
-    let h = dt / (steps as f32);
-    let omega = 21.5f32;
-    let k = omega * omega;
-    let c = 2.0 * omega;
-    for _ in 0..steps {
-        let err = *pos - target;
-        let acc = -k * err - c * (*vel);
-        *vel += acc * h;
-        *pos += (*vel) * h;
-    }
-    if (*pos - target).abs() < 0.12 && vel.abs() < 0.8 {
-        *pos = target;
-        *vel = 0.0;
-    }
-}
-
 pub(in crate::app_ui) fn fnv1a_hover_key(ns: &str, id: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in ns.as_bytes() {

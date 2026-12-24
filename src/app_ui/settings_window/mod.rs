@@ -882,7 +882,11 @@ impl SettingsSurface {
                 ui.output_device_scroll_y = ui.output_device_scroll_target_y;
             });
         } else {
-            let step = delta * 108.0;
+            // Over the player, `on_wheel` has seen the message already.
+            if self.detached {
+                ui.wheel.note(delta, Instant::now());
+            }
+            let step = ui.wheel.travel(delta, 560., 108. / 84.);
             self.scroll_target = (self.scroll_target - step).clamp(0., self.max_scroll);
             if ui.settings.reduce_motion {
                 self.scroll = self.scroll_target;
@@ -1106,11 +1110,17 @@ impl SettingsSurface {
             ui.scroll_y = self.scroll_target;
             self.scroll_vel = 0.;
         } else {
-            step_critically_damped_scroll(
+            let omega = ui.wheel.omega();
+            if self.drag.is_none() {
+                self.scroll_target =
+                    rest_on_pixel(self.scroll_target, self.max_scroll, r.dpi_scale);
+            }
+            step_scroll(
                 &mut ui.scroll_y,
                 &mut self.scroll_vel,
                 self.scroll_target,
                 dt,
+                omega,
             );
         }
         let sidebar = (w * 0.24).clamp(184., 234.);

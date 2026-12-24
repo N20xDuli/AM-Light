@@ -5139,7 +5139,11 @@ impl AppUi {
                 RowKind::Next,
                 SettingsToggleId::AppearanceReduceMotion,
                 "减弱动态效果",
-                "同时停用动态封面和实时频谱图标。",
+                if self.settings.reduce_motion_from_windows {
+                    "Windows 已关闭动画效果，因此自动打开。"
+                } else {
+                    "同时停用动态封面和实时频谱图标。"
+                },
                 self.settings.reduce_motion,
                 UiAction::ToggleReduceMotion,
             );

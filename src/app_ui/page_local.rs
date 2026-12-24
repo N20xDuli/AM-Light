@@ -1001,6 +1001,11 @@ impl AppUi {
         }
 
         let k_more = dt_c;
+        self.local_anim.more_turn.follow(
+            &mut self.local_anim.more_popover_t,
+            more_target < 0.5,
+            k_more,
+        );
         if more_target > 0.5 {
             self.local_anim.more_popover_t = (self.local_anim.more_popover_t + k_more / 0.52).min(1.0);
         } else {
@@ -1054,6 +1059,7 @@ impl AppUi {
         let search_focus_target = if self.local_filter_focused { 1.0f32 } else { 0.0f32 };
         (self.local_anim.batch_t - batch_target).abs() > 0.004
             || (self.local_anim.more_popover_t - more_target).abs() > 0.004
+            || self.local_anim.more_turn.is_blending()
             || self.local_anim.sort_reveal_t < 0.996
             || (self.local_anim.search_focus_t - search_focus_target).abs() > 0.004
             || (self.local_anim.search_w_init
@@ -3437,7 +3443,14 @@ impl AppUi {
             });
         }
 
-        let pose = compute_liquid_glass_more_pose(menu_r, anchor, 22.0, open_t, is_closing);
+        let pose = compute_turned_menu_pose(
+            menu_r,
+            anchor,
+            22.0,
+            open_t,
+            is_closing,
+            &self.local_anim.more_turn,
+        );
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,

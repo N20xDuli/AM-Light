@@ -222,6 +222,8 @@ use live_tick::MiniProgress;
 mod local_playlists;
 mod messages;
 mod modals;
+mod motion;
+use motion::*;
 mod navigation;
 pub mod cache_stats;
 pub use cache_stats::{CacheMemCounts, CacheOverviewSnapshot, PlatformCacheEntry};
@@ -297,6 +299,11 @@ pub struct AppUi {
     detail_history_cache: Vec<(String, ContainerDetailData, Option<DetailExtraMeta>)>,
     pub route_trans: f32,
     pub route_trans_dir: f32,
+    /// Opacity left of the old page while it fades over the new one, `1.0` at the start.
+    page_fade_t: f32,
+    page_fade_pending: bool,
+    page_stretch: PageStretch,
+    scroll_restore: Option<ScrollRestore>,
     pub lyrics_open_spring: lyrics::Spring1D,
     pub scroll_y: f32,
     pub scroll_target_y: f32,
@@ -310,8 +317,8 @@ pub struct AppUi {
     pub sidebar_scroll_vel_y: f32,
     pub sidebar_max_scroll_y: f32,
     sidebar_scrollbar: PageScrollbarState,
-    last_wheel_inst: Option<Instant>,
-    wheel_streak: f32,
+    wheel: WheelState,
+    wheel_glide: WheelGlide,
     pub sidebar_nav_rect: RectF,
     pub sidebar_edit_mode: bool,
     pub sec_library_open: bool,
@@ -897,6 +904,7 @@ pub struct AppUi {
     pub queue_popover_anim_t: f32,
     pub output_device_popover_anim_t: f32,
     pub context_menu_anim_t: f32,
+    menu_turns: MenuTurns,
     pub lt_modal_open_spring: lyrics::Spring1D,
     pub transfer_modal_open_spring: lyrics::Spring1D,
     pub update_modal_open_spring: lyrics::Spring1D,

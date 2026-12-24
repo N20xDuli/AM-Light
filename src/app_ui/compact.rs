@@ -279,7 +279,7 @@ impl AppUi {
         }
         self.hit_regions.truncate(next);
         self.max_scroll_y = (y - origin + 16.0 - safe_band.h).max(0.0);
-        self.scroll_target_y = self.scroll_target_y.min(self.max_scroll_y);
+        self.settle_page_scroll_bounds();
     }
 
     fn compact_art(&mut self, r: &mut D2DRenderer, url: Option<&str>, rect: RectF) {

@@ -962,6 +962,12 @@ pub struct AppSettings {
     #[serde(default)]
     pub aggressive_memory_release: bool,
     pub reduce_motion: bool,
+    /// `reduce_motion` is on only because animation effects are off in Windows. Never saved.
+    #[serde(skip)]
+    pub reduce_motion_from_windows: bool,
+    /// The person wants animations here although they are off in Windows.
+    #[serde(default)]
+    pub animate_despite_windows: bool,
     pub reduce_transparency: bool,
     pub lyrics_free_blur: bool,
     #[serde(default)]
@@ -1388,6 +1394,8 @@ impl Default for AppSettings {
             live_eq_icon_spectrum: true,
             aggressive_memory_release: false,
             reduce_motion: false,
+            reduce_motion_from_windows: false,
+            animate_despite_windows: false,
             reduce_transparency: false,
             lyrics_free_blur: false,
             lyrics_aurora_pipeline: LyricsAuroraPipeline::HighPrecision,
@@ -1973,7 +1981,38 @@ impl AppSettings {
         Some(s)
     }
 
+    /// Follows "Animation effects" in Windows. Returns whether `reduce_motion` changed.
+    pub fn follow_windows_animations(&mut self, windows_on: bool) -> bool {
+        if windows_on {
+            self.animate_despite_windows = false;
+        }
+        let was = self.reduce_motion;
+        if !windows_on && !self.reduce_motion && !self.animate_despite_windows {
+            self.reduce_motion = true;
+            self.reduce_motion_from_windows = true;
+        } else if windows_on && self.reduce_motion_from_windows {
+            self.reduce_motion = false;
+            self.reduce_motion_from_windows = false;
+        }
+        self.reduce_motion != was
+    }
+
+    /// The person's own choice. Turning it off against Windows holds until Windows changes.
+    pub fn toggle_reduce_motion(&mut self) {
+        self.reduce_motion = !self.reduce_motion;
+        self.animate_despite_windows = self.reduce_motion_from_windows && !self.reduce_motion;
+        self.reduce_motion_from_windows = false;
+    }
+
     pub fn save_to_paths(&self, paths: &[PathBuf]) {
+        if self.reduce_motion_from_windows {
+            let own = Self {
+                reduce_motion: false,
+                reduce_motion_from_windows: false,
+                ..self.clone()
+            };
+            return own.save_to_paths(paths);
+        }
         if let Ok(txt) = serde_json::to_string_pretty(self) {
             for (idx, p) in paths.iter().enumerate() {
                 // Only `sync_all()` the primary settings file; secondary mirror stays atomic
