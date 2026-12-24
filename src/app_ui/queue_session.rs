@@ -116,7 +116,7 @@ impl SavedQueue {
 }
 
 impl AppUi {
-    fn live_position(&self) -> f64 {
+    pub(in crate::app_ui) fn live_position(&self) -> f64 {
         if self.smtc.status == "Playing" {
             self.playhead_anchor_sec + self.playhead_anchor_inst.elapsed().as_secs_f64()
         } else {

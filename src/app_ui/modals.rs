@@ -2569,6 +2569,7 @@ impl AppUi {
 
         self.note_container_start();
         self.activate_playing_backend(PlaybackBackend::NetEase);
+        let ticket = self.start_ticket();
         let transition_gen = native_player::begin_track_transition_gen();
         if let Some(idx) = existing_idx {
             let tr = room_q[idx].clone();
@@ -2590,8 +2591,9 @@ impl AppUi {
             };
             let Some((q, idx)) = resolved_queue else {
                 fail_native_start(transition_gen).await;
-                let _ = tx.send(AsyncMsg::BannerError(
-                    "无法解析一起听房间曲目信息，请稍后重试".to_string(),
+                let _ = tx.send(ticket.failed(
+                    "无法解析一起听房间曲目信息，请稍后重试",
+                    false,
                 ));
                 Self::post_ui_wake(hwnd);
                 return;
@@ -2620,7 +2622,7 @@ impl AppUi {
                 }
                 Ok(Err(e)) => {
                     if !native_player::is_download_cancelled_err(&e) {
-                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        let _ = tx.send(ticket.failed(e, false));
                     }
                 }
                 Err(_) => {
@@ -2628,9 +2630,9 @@ impl AppUi {
                         "playback",
                         "play_remote_listen_together_track timed out after 25s",
                     );
-                    let _ = tx.send(AsyncMsg::ClearPlaybackLoading);
-                    let _ = tx.send(AsyncMsg::BannerError(
-                        "播放启动超时，已自动恢复界面，请在设置查看日志".to_string(),
+                    let _ = tx.send(ticket.failed(
+                        "播放启动超时，已自动恢复界面，请在设置查看日志",
+                        false,
                     ));
                 }
             }

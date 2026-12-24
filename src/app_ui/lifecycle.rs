@@ -268,6 +268,7 @@ impl AppUi {
             field_edit: Default::default(),
             search_filter: 0,
             last_search_typed: None,
+            typed_search_route: None,
             last_dispatched_query: String::new(),
             search_loading: false,
             search_error: None,
@@ -502,7 +503,9 @@ impl AppUi {
             playlist_cache_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_playlist_cache_disk: std::sync::Arc::new(std::sync::Mutex::new(None)),
             play_next_queue_ver: 0,
+            loading_replaces: None,
             play_start_seq: 0,
+            newest_start: Default::default(),
             auto_starting: false,
             consecutive_play_failures: 0,
             last_user_nav: None,
@@ -574,6 +577,9 @@ impl AppUi {
             optimistic_pause_until: None,
             post_resume_sync_until: None,
             control_dispatch_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            play_pause_lane: Default::default(),
+            volume_lane: Default::default(),
+            binaural_lane: Default::default(),
             smtc_seek_pre_univ: 0,
             native_seek_wait_seq: 0,
             lyrics_fetched_with_dur: 0.0,
@@ -831,6 +837,7 @@ impl AppUi {
             netease_personal_fm_refilling: false,
             netease_personal_fm_gen: 0,
             netease_personal_fm_last_err_at: None,
+            netease_personal_fm_checked_rev: None,
             custom_source_ui: page_custom_sources::CustomSourceUiState {
                 registry: if wake_hwnd != 0 {
                     crate::custom_sources::load_registry()

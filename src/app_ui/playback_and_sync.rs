@@ -17,7 +17,7 @@ impl AppUi {
         let acc = netease_api::inspect_ne_track_access(tr);
         match acc.play {
             netease_api::NePlayAccess::Unavailable => {
-                if !acc.no_copyright && acc.requires_vip && self.netease_account.is_vip {
+                if !ne_track_blocked(tr, self.netease_account.is_vip) {
                     return true;
                 }
                 if let Some((msg, is_err)) = acc.play_blocked_banner(&tr.name) {
@@ -266,8 +266,8 @@ impl AppUi {
             self.note_user_navigation();
         }
         self.pending_hybrid_start = None;
-        self.play_start_seq = self.play_start_seq.wrapping_add(1);
-        let request = StartRequest::Ui(self.play_start_seq);
+        self.new_start_request();
+        let ticket = self.start_ticket();
         let clamped_idx = start_index.min(tracks.len() - 1);
         let first_id = tracks[clamped_idx].id.clone();
         let fallback_be = backend_override.unwrap_or(self.settings.playback_backend);
@@ -369,7 +369,7 @@ impl AppUi {
                     Ok(Err(e)) => {
                         if !native_player::is_download_cancelled_err(&e) {
                             fail_native_start(transition_gen).await;
-                            let _ = tx.send(AsyncMsg::TrackStartFailed { request, error: e, auto });
+                            let _ = tx.send(ticket.failed(e, auto));
                         }
                     }
                     Err(_) => {
@@ -378,11 +378,7 @@ impl AppUi {
                             &format!("Native track start timed out after 25s (backend={:?})", target_be),
                         );
                         fail_native_start(transition_gen).await;
-                        let _ = tx.send(AsyncMsg::TrackStartFailed {
-                            request,
-                            error: "播放超时，请重试".to_string(),
-                            auto,
-                        });
+                        let _ = tx.send(ticket.failed("播放超时，请重试", auto));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -398,32 +394,41 @@ impl AppUi {
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
             self.rt.spawn(async move {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(25),
-                    web_am_player::play_tracks(tracks, clamped_idx, &sf, hide_w),
-                )
+                match tokio::time::timeout(std::time::Duration::from_secs(25), async {
+                    // Opening the player can take seconds, and several starts may wait for it.
+                    web_am_player::ensure_started(&sf, !hide_w).await?;
+                    if !ticket.is_newest() {
+                        return Ok(None);
+                    }
+                    web_am_player::play_tracks(tracks, clamped_idx, &sf, hide_w)
+                        .await
+                        .map(Some)
+                })
                 .await
                 {
-                    Ok(Ok(st)) => {
+                    Ok(Ok(None)) => return,
+                    Ok(Ok(Some(mut st))) => {
                         let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
                         if get_active_playing_backend() != PlaybackBackend::AppleMusicWeb {
                             let _ = web_am_player::control("pause", None).await;
                             return;
                         }
+                        if !ticket.is_newest() {
+                            return;
+                        }
+                        if ticket.is_paused() {
+                            st = web_am_player::control("pause", None).await.unwrap_or(st);
+                        }
                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                     }
                     Ok(Err(e)) => {
                         let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
-                        let _ = tx.send(AsyncMsg::TrackStartFailed { request, error: e, auto });
+                        let _ = tx.send(ticket.failed(e, auto));
                     }
                     Err(_) => {
                         crate::logger::error("playback", "Web AM track start timed out after 25s");
                         let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
-                        let _ = tx.send(AsyncMsg::TrackStartFailed {
-                            request,
-                            error: "播放超时，请重试".to_string(),
-                            auto,
-                        });
+                        let _ = tx.send(ticket.failed("播放超时，请重试", auto));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -444,7 +449,7 @@ impl AppUi {
                 )
                 .await
                 {
-                    Ok(Ok(st)) => {
+                    Ok(Ok(mut st)) => {
                         let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                             spotify_player::get_status(),
                         ));
@@ -452,24 +457,28 @@ impl AppUi {
                             let _ = spotify_player::control("pause", None, tok.as_deref()).await;
                             return;
                         }
+                        if !ticket.is_newest() {
+                            return;
+                        }
+                        if ticket.is_paused() {
+                            st = spotify_player::control("pause", None, tok.as_deref())
+                                .await
+                                .unwrap_or(st);
+                        }
                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                     }
                     Ok(Err(e)) => {
                         let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                             spotify_player::get_status(),
                         ));
-                        let _ = tx.send(AsyncMsg::TrackStartFailed { request, error: e, auto });
+                        let _ = tx.send(ticket.failed(e, auto));
                     }
                     Err(_) => {
                         crate::logger::error("playback", "Spotify track start timed out after 25s");
                         let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                             spotify_player::get_status(),
                         ));
-                        let _ = tx.send(AsyncMsg::TrackStartFailed {
-                            request,
-                            error: "播放超时，请重试".to_string(),
-                            auto,
-                        });
+                        let _ = tx.send(ticket.failed("播放超时，请重试", auto));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -524,21 +533,20 @@ impl AppUi {
                         let _ = tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
                         return;
                     }
+                    if !ticket.is_newest() {
+                        return;
+                    }
                     let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                 }
                 Ok(Ok(Err(e))) => {
-                    let _ = tx.send(AsyncMsg::TrackStartFailed { request, error: e, auto });
+                    let _ = tx.send(ticket.failed(e, auto));
                 }
                 Ok(Err(e)) => {
-                    let _ = tx.send(AsyncMsg::BannerError(e.to_string()));
+                    let _ = tx.send(ticket.failed(e.to_string(), auto));
                 }
                 Err(_) => {
                     crate::logger::error("playback", "AM Native track start timed out after 25s");
-                    let _ = tx.send(AsyncMsg::TrackStartFailed {
-                        request,
-                        error: "播放超时，请重试".to_string(),
-                        auto,
-                    });
+                    let _ = tx.send(ticket.failed("播放超时，请重试", auto));
                 }
             }
             Self::post_ui_wake(hwnd);
@@ -558,7 +566,8 @@ impl AppUi {
         }
         let clamped = base_idx.min(base.len() - 1);
         self.note_user_navigation();
-        self.play_start_seq = self.play_start_seq.wrapping_add(1);
+        self.new_start_request();
+        let ticket = self.start_ticket();
         self.optimistic_pause_until = None;
         self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
 
@@ -575,13 +584,15 @@ impl AppUi {
                     .await
                 {
                     Ok(Ok(st)) => {
-                        let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                        if ticket.is_newest() {
+                            let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                        }
                     }
                     Ok(Err(e)) => {
-                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        let _ = tx.send(ticket.failed(e, false));
                     }
                     Err(e) => {
-                        let _ = tx.send(AsyncMsg::BannerError(e.to_string()));
+                        let _ = tx.send(ticket.failed(e.to_string(), false));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -605,18 +616,18 @@ impl AppUi {
                         let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                             spotify_player::get_status(),
                         ));
-                        let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                        if ticket.is_newest() {
+                            let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                        }
                     }
                     Ok(Err(e)) => {
                         let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                             spotify_player::get_status(),
                         ));
-                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        let _ = tx.send(ticket.failed(e, false));
                     }
                     Err(_) => {
-                        let _ = tx.send(AsyncMsg::BannerError(
-                            "播放超时，请重试".to_string(),
-                        ));
+                        let _ = tx.send(ticket.failed("播放超时，请重试", false));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -636,18 +647,18 @@ impl AppUi {
                 .await
                 {
                     Ok(Ok(Ok(st))) => {
-                        let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                        if ticket.is_newest() {
+                            let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                        }
                     }
                     Ok(Ok(Err(e))) => {
-                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        let _ = tx.send(ticket.failed(e, false));
                     }
                     Ok(Err(e)) => {
-                        let _ = tx.send(AsyncMsg::BannerError(e.to_string()));
+                        let _ = tx.send(ticket.failed(e.to_string(), false));
                     }
                     Err(_) => {
-                        let _ = tx.send(AsyncMsg::BannerError(
-                            "播放超时，请重试".to_string(),
-                        ));
+                        let _ = tx.send(ticket.failed("播放超时，请重试", false));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -678,15 +689,15 @@ impl AppUi {
                 let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
                 match res {
                     Ok(Ok(st)) => {
-                        let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                        if ticket.is_newest() {
+                            let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                        }
                     }
                     Ok(Err(e)) => {
-                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        let _ = tx.send(ticket.failed(e, false));
                     }
                     Err(_) => {
-                        let _ = tx.send(AsyncMsg::BannerError(
-                            "播放超时，请重试".to_string(),
-                        ));
+                        let _ = tx.send(ticket.failed("播放超时，请重试", false));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -695,6 +706,21 @@ impl AppUi {
         }
 
         self.play_tracks_async_for_backend(base, clamped, None, Some(playing_be));
+    }
+
+    /// What to say when there is no next (or previous) song in the list Spotify plays.
+    fn spotify_list_ends(&self, forward: bool) -> Option<&'static str> {
+        let base = self.base_queue_tracks();
+        let at = self.current_base_index(&base)?;
+        // Which of two equal songs is playing is not known.
+        if base.iter().filter(|t| same_queue_song(t, &base[at])).count() > 1 {
+            return None;
+        }
+        if forward {
+            (at + 1 == base.len()).then_some("已是最后一首")
+        } else {
+            (at == 0).then_some("已是第一首")
+        }
     }
 
     pub(in crate::app_ui) fn control_player(&mut self, action: &str, seek_sec: Option<f64>) {
@@ -719,8 +745,14 @@ impl AppUi {
 
         if !self.bili_video_stage.internal_seek_pause_guard {
             match effective_act.to_ascii_lowercase().as_str() {
-                "pause" | "stop" => self.paused_by_user = true,
-                "play" => self.paused_by_user = false,
+                "pause" | "stop" => {
+                    self.paused_by_user = true;
+                    self.newest_start.send_modify(|n| n.paused = true);
+                }
+                "play" => {
+                    self.paused_by_user = false;
+                    self.newest_start.send_modify(|n| n.paused = false);
+                }
                 _ => {}
             }
         }
@@ -773,6 +805,26 @@ impl AppUi {
                         self.set_banner("已是第一首".to_string(), false);
                         return;
                     }
+                }
+            }
+            // The other players restart a song well under way and stop at the ends of the list by
+            // themselves.
+            if matches!(backend, PlaybackBackend::Spotify | PlaybackBackend::AppleMusicWeb)
+                && is_prev
+                && !self.playback_loading
+                && self.live_position() > 4.0
+            {
+                self.control_player("seek", Some(0.0));
+                return;
+            }
+            if backend == PlaybackBackend::Spotify
+                && !self.hybrid_queue_active
+                && !self.repeat_on
+                && !self.repeat_mode.is_active()
+            {
+                if let Some(edge) = self.spotify_list_ends(is_next) {
+                    self.set_banner(edge.to_string(), false);
+                    return;
                 }
             }
         } else if (effective_act.eq_ignore_ascii_case("play")
@@ -864,7 +916,7 @@ impl AppUi {
                 self.last_smtc_timeline_univ = 0;
                 self.lyrics_view.animator.reset_word_clamps();
                 if !should_restart_only {
-                    self.play_start_seq = self.play_start_seq.wrapping_add(1);
+                    self.new_start_request();
                     self.playback_loading = true;
                     self.playback_loading_started = Some(Instant::now());
                     self.playback_loading_track_id = None;
@@ -988,7 +1040,15 @@ impl AppUi {
         let dispatch_seq_arc = self.control_dispatch_seq.clone();
         let coalesce_nav_or_seek = is_next || is_prev || act.eq_ignore_ascii_case("seek");
         let is_seek_cmd = act.eq_ignore_ascii_case("seek");
+        let play_pause = (act.eq_ignore_ascii_case("play") || act.eq_ignore_ascii_case("pause"))
+            .then(|| self.play_pause_lane.enter());
         let suppress_native_nav_snapshot = backend.uses_native_stream_player() && (is_next || is_prev);
+        let native_nav = suppress_native_nav_snapshot.then(|| self.start_ticket());
+        // The native player's Next and Previous start a song; other commands only failed to act.
+        let failed = move |error: String| match &native_nav {
+            Some(ticket) => ticket.failed(error, false),
+            None => AsyncMsg::BannerError(error),
+        };
         let builtin = self.settings.use_builtin_service;
         let sp_tok = non_empty_opt(&self.settings.spotify_token);
         let tx = self.tx.clone();
@@ -999,6 +1059,13 @@ impl AppUi {
             {
                 return;
             }
+            let _turn = match &play_pause {
+                Some(p) => match p.wait().await {
+                    Some(turn) => Some(turn),
+                    None => return,
+                },
+                None => None,
+            };
             let act_for_log = act.clone();
             let tx_inner = tx.clone();
             let timed = tokio::time::timeout(std::time::Duration::from_secs(12), async move {
@@ -1027,9 +1094,7 @@ impl AppUi {
                             backend, act_for_log
                         ),
                     );
-                    let _ = tx.send(AsyncMsg::BannerError(
-                        "操作超时，请重试".to_string(),
-                    ));
+                    let _ = tx.send(failed("操作超时，请重试".to_string()));
                 }
                 Ok(Ok(st)) if suppress_native_nav_snapshot => {
                     // If backend returned idle/inactive state, clear `playback_loading` immediately
@@ -1039,10 +1104,15 @@ impl AppUi {
                     }
                 }
                 Ok(Ok(st)) => {
-                    if !coalesce_nav_or_seek
-                        || dispatch_seq_arc.load(std::sync::atomic::Ordering::Acquire)
-                            == dispatch_seq
-                    {
+                    let outdated = match &play_pause {
+                        Some(p) => !p.is_newest(),
+                        None => {
+                            coalesce_nav_or_seek
+                                && dispatch_seq_arc.load(std::sync::atomic::Ordering::Acquire)
+                                    != dispatch_seq
+                        }
+                    };
+                    if !outdated {
                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                     }
                 }
@@ -1053,7 +1123,7 @@ impl AppUi {
                             .ok();
                         let _ = tx.send(AsyncMsg::PlaybackControlRejected { error: e, refresh });
                     } else {
-                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        let _ = tx.send(failed(e));
                     }
                 }
             }
@@ -1085,13 +1155,20 @@ impl AppUi {
         });
     }
 
-    pub(in crate::app_ui) fn apply_binaural_async(&self, cfg: BinauralConfig) {
+    pub(in crate::app_ui) fn apply_binaural_async(&mut self, cfg: BinauralConfig) {
+        // The next change starts from this one, whether or not it has been applied by then.
+        self.binaural.config = cfg.clone();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
+        let turn = self.binaural_lane.enter();
         self.rt.spawn(async move {
+            let Some(_busy) = turn.wait().await else {
+                return;
+            };
             match tokio::task::spawn_blocking(move || binaural_dsp::apply_binaural_config(cfg))
                 .await
             {
+                Ok(_) if !turn.is_newest() => return,
                 Ok(Ok(st)) => {
                     let _ = tx.send(AsyncMsg::BinauralUpdated(st));
                     if let Ok(Ok(devs)) =
@@ -1101,6 +1178,9 @@ impl AppUi {
                     }
                 }
                 Ok(Err(e)) => {
+                    let _ = tx.send(AsyncMsg::BinauralUpdated(
+                        binaural_dsp::get_binaural_status(),
+                    ));
                     let _ = tx.send(AsyncMsg::BannerError(e));
                 }
                 _ => {}
@@ -1123,7 +1203,7 @@ impl AppUi {
         self.rt.spawn(async move {
             match am_api::add_to_library(&kind, &id, Some(utok), Some(sf)).await {
                 Ok(()) => {
-                    let _ = tx.send(AsyncMsg::BannerNotice("已添加到资料库".to_string()));
+                    let _ = tx.send(AsyncMsg::AmLibraryItemAdded);
                 }
                 Err(e) => {
                     let _ = tx.send(AsyncMsg::BannerError(e));

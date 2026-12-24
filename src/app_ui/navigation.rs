@@ -1056,7 +1056,14 @@ impl AppUi {
         let same_session = self
             .active_play_session
             .as_ref()
-            .is_some_and(|s| s.track_key == cur_key);
+            .is_some_and(|s| {
+                // Repeated: from the end straight back to the start is another play.
+                let replayed = s.accumulated_sec >= threshold_sec
+                    && dur_sec > 4.0
+                    && s.last_pos_sec >= dur_sec - 3.5
+                    && pos_sec < 3.0;
+                s.track_key == cur_key && !replayed
+            });
 
         if !same_session {
             if let Some(prev) = self.active_play_session.take() {
@@ -1332,21 +1339,23 @@ impl AppUi {
         // Preserve already-known track artwork URLs across SWR background revalidations so an
         // already-displayed track cover never dips to `None` / black while metadata updates.
         if let Some(ref prev) = self.detail_data {
-            if prev.id == data.id {
+            if prev.id == data.id && data.tracks.iter().any(|t| t.artwork_url.is_none()) {
+                let mut known: HashMap<&str, &String> = HashMap::new();
+                for pt in &prev.tracks {
+                    if let Some(art) = &pt.artwork_url {
+                        for id in [pt.effective_adam_id_str(), pt.id.as_str()] {
+                            if !id.is_empty() {
+                                known.entry(id).or_insert(art);
+                            }
+                        }
+                    }
+                }
                 for tr in &mut data.tracks {
                     if tr.artwork_url.is_none() {
-                        let eff = tr.effective_adam_id_str();
-                        if let Some(prev_art) = prev
-                            .tracks
-                            .iter()
-                            .find(|pt| {
-                                (!eff.is_empty() && pt.effective_adam_id_str() == eff)
-                                    || pt.id == tr.id
-                            })
-                            .and_then(|pt| pt.artwork_url.clone())
-                        {
-                            tr.artwork_url = Some(prev_art);
-                        }
+                        tr.artwork_url = known
+                            .get(tr.effective_adam_id_str())
+                            .or_else(|| known.get(tr.id.as_str()))
+                            .map(|art| art.to_string());
                     }
                 }
             }

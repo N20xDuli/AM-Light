@@ -405,6 +405,13 @@ impl AppUi {
                 } else {
                     start_index.min(list.len() - 1)
                 };
+                let custom_source = self.settings.playback_backend == PlaybackBackend::CustomSource
+                    || self.effective_playing_backend() == PlaybackBackend::CustomSource;
+                let idx = if custom_source {
+                    idx
+                } else {
+                    first_playable(&list, idx, self.netease_account.is_vip)
+                };
                 if !self.check_netease_track_play_access(&list[idx]) {
                     return;
                 }
@@ -502,7 +509,11 @@ impl AppUi {
                 let sp_tok = non_empty_opt(&self.settings.spotify_token);
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
+                let turn = self.volume_lane.enter();
                 self.rt.spawn(async move {
+                    let Some(_busy) = turn.wait().await else {
+                        return;
+                    };
                     let res = match backend {
                         PlaybackBackend::NetEase
                         | PlaybackBackend::QQMusic
@@ -529,7 +540,7 @@ impl AppUi {
                         }
                         PlaybackBackend::ExternalSmtc => return,
                     };
-                    if let Ok(st) = res {
+                    if let (Ok(st), true) = (res, turn.is_newest()) {
                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                         Self::post_ui_wake(hwnd);
                     }
@@ -679,10 +690,7 @@ impl AppUi {
                     if self.hybrid_queue_active {
                         match target {
                             QueueJumpTarget::PlayNext(pn_idx) => {
-                                if let Some(tr) = self.play_next_queue.remove(pn_idx) {
-                                    self.play_next_changed();
-                                    self.play_inserted_track(tr);
-                                }
+                                self.play_waiting_song(pn_idx);
                             }
                             QueueJumpTarget::Base(base_idx) => {
                                 self.play_single_hybrid_track_at(base_idx, None);
@@ -695,7 +703,9 @@ impl AppUi {
                                 let homogeneous = q.iter().all(|t| {
                                     self.queued_track_backend(t, playing_be) == playing_be
                                 });
-                                if homogeneous && idx < q.len() {
+                                // Handed over anew while shuffle is on, the list would get
+                                // another order than the one shown.
+                                if homogeneous && !self.shuffle_on && idx < q.len() {
                                     self.play_next_queue.clear();
                                     self.play_next_changed();
                                     self.play_tracks_async_for_backend(
@@ -704,13 +714,13 @@ impl AppUi {
                                         None,
                                         Some(playing_be),
                                     );
-                                } else if let Some(tr) = self.play_next_queue.remove(pn_idx) {
-                                    self.play_next_changed();
-                                    self.play_inserted_track(tr);
+                                } else {
+                                    self.play_waiting_song(pn_idx);
                                 }
                             }
                             QueueJumpTarget::Base(base_idx) => {
                                 if pn_len > 0
+                                    && !self.shuffle_on
                                     && idx < insert_at
                                     && q.iter().all(|t| {
                                         self.queued_track_backend(t, playing_be) == playing_be

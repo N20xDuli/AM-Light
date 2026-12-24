@@ -785,6 +785,7 @@ pub enum AsyncMsg {
     },
     BannerNotice(String),
     BannerError(String),
+    AmLibraryItemAdded,
     /// A song could not be started. `auto`: it was not the user who asked for it.
     TrackStartFailed {
         request: StartRequest,

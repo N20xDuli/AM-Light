@@ -520,3 +520,235 @@ fn a_hidden_visualizer_control_asks_for_no_frames() {
     ui.immersive_viz_hud_alpha = 1.0;
     assert!(ui.viz_switcher_in_view());
 }
+
+#[test]
+fn only_the_newest_start_is_heard() {
+    let mut ui = ui_playing(PlaybackBackend::Spotify, &["sp:1"], "sp:1");
+    ui.note_container_start();
+    let album = ui.start_ticket();
+    assert!(album.is_newest());
+    let answer = ui.rt.block_on(album.unless_outdated(async { 7 }));
+    assert_eq!(answer, Some(7));
+
+    assert!(!album.is_paused());
+    ui.control_player("pause", None);
+    assert!(album.is_paused());
+    ui.control_player("play", None);
+    assert!(!album.is_paused());
+    ui.control_player("pause", None);
+
+    // A song is chosen while the album is still being fetched.
+    ui.note_container_start();
+    assert!(!album.is_newest());
+    assert!(!ui.start_ticket().is_paused(), "the pause was for the album");
+    let answer = ui.rt.block_on(album.unless_outdated(std::future::pending::<()>()));
+    assert_eq!(answer, None);
+    ui.begin_optimistic_playback_loading(Some(&song("sp:2")), None);
+    let AsyncMsg::TrackStartFailed { request, error, auto } = album.failed("late", false) else {
+        panic!("a failed start has its own message");
+    };
+    ui.on_track_start_failed(request, error, auto);
+    assert!(ui.playback_loading, "the song chosen last is still on its way");
+    assert_eq!(banner(&ui), "");
+}
+
+#[test]
+fn the_song_being_replaced_does_not_come_back_while_the_next_one_loads() {
+    let be = PlaybackBackend::Spotify;
+    let mut ui = ui_playing(be, &["sp:1", "sp:2"], "sp:1");
+    ui.begin_optimistic_playback_loading(Some(&song("sp:2")), None);
+    ui.on_playback_state_changed(state("sp:1", be, "Playing", 60.4, 200.0));
+    assert!(ui.playback_loading);
+    assert_eq!(ui.smtc.title, song("sp:2").name);
+    // Another choice before the second song starts: the player is still at the first.
+    ui.begin_optimistic_playback_loading(Some(&song("sp:3")), None);
+    ui.on_playback_state_changed(state("sp:1", be, "Playing", 60.8, 200.0));
+    assert_eq!(ui.smtc.title, song("sp:3").name);
+    ui.on_playback_state_changed(state("sp:3", be, "Playing", 0.2, 200.0));
+    assert!(!ui.playback_loading);
+
+    // The same song started over is recognised by its position.
+    ui.on_playback_state_changed(state("sp:3", be, "Playing", 60.0, 200.0));
+    ui.begin_optimistic_playback_loading(Some(&song("sp:3")), None);
+    ui.on_playback_state_changed(state("sp:3", be, "Playing", 60.2, 200.0));
+    assert!(ui.playback_loading);
+    ui.on_playback_state_changed(state("sp:3", be, "Playing", 0.2, 200.0));
+    assert!(!ui.playback_loading);
+}
+
+#[test]
+fn quick_play_and_pause_presses_end_in_the_last_one() {
+    let ui = AppUi::new(0);
+    let lane = super::queue_control::CommandLane::default();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let presses: Vec<_> = (0..5).map(|i| (i, lane.enter())).collect();
+    let tasks: Vec<_> = presses
+        .into_iter()
+        .rev()
+        .map(|(i, turn)| {
+            let sent = sent.clone();
+            ui.rt.spawn(async move {
+                if turn.wait().await.is_some() {
+                    sent.lock().unwrap().push(i);
+                }
+            })
+        })
+        .collect();
+    for t in tasks {
+        ui.rt.block_on(t).unwrap();
+    }
+    assert_eq!(*sent.lock().unwrap(), [4]);
+}
+
+#[test]
+fn choosing_a_waiting_song_skips_the_ones_before_it_and_keeps_the_shuffled_order() {
+    let be = PlaybackBackend::Spotify;
+    let mut ui = ui_playing(be, &["sp:3", "sp:1", "sp:2"], "sp:3");
+    ui.shuffle_on = true;
+    ui.play_next_queue = songs(&["sp:a", "sp:b", "sp:c"]).into();
+    let row = {
+        let (q, _, _) = ui.active_queue_tracks_with_offset();
+        assert_eq!(ids(&q), ["sp:3", "sp:a", "sp:b", "sp:c", "sp:1", "sp:2"]);
+        q.iter().position(|t| t.id == "sp:b").unwrap()
+    };
+    ui.execute_action(UiAction::JumpQueueIndex(row));
+    assert_eq!(ui.smtc.title, song("sp:b").name);
+    let (q, _, _) = ui.active_queue_tracks_with_offset();
+    assert_eq!(ids(&q), ["sp:3", "sp:a", "sp:b", "sp:c", "sp:1", "sp:2"]);
+    assert_eq!(ids(&Vec::from(ui.play_next_queue.clone())), ["sp:c"]);
+}
+
+#[test]
+fn every_native_queue_tag_counts_as_the_native_player() {
+    for be in [
+        PlaybackBackend::NetEase,
+        PlaybackBackend::QQMusic,
+        PlaybackBackend::KuGou,
+        PlaybackBackend::Local,
+        PlaybackBackend::Bilibili,
+        PlaybackBackend::CustomSource,
+    ] {
+        assert!(is_native_player_tag(be.mode_tag()), "{be:?}");
+        assert_eq!(native_tag_to_backend(be.mode_tag()), be);
+    }
+    for be in [PlaybackBackend::Spotify, PlaybackBackend::AppleMusicWeb] {
+        assert!(!is_native_player_tag(be.mode_tag()), "{be:?}");
+    }
+}
+
+#[test]
+fn a_search_typed_before_leaving_the_page_does_not_pull_the_user_back() {
+    let mut ui = AppUi::new(0);
+    for q in ["tay", "taylor", "taylor s"] {
+        let key = ui.search_cache_key_for_page(q, 1);
+        ui.put_search_cache(key, SearchCatalogPayload { songs: songs(&[q]), ..Default::default() });
+    }
+    ui.route = PageRoute::Search;
+    let typed = |ui: &mut AppUi, q: &str| {
+        ui.search_query = q.to_string();
+        ui.typed_search_route = Some(ui.route.clone());
+        if q == "taylor s" {
+            ui.route = PageRoute::Radio;
+            ui.scroll_y = 50.0;
+        }
+        ui.dispatch_typed_search(q.to_string());
+    };
+    typed(&mut ui, "tay");
+    typed(&mut ui, "taylor");
+    assert_eq!(ui.search_recent_queries, ["taylor"], "one search, typed in two steps");
+    typed(&mut ui, "tay");
+    assert_eq!(ui.search_recent_queries, ["taylor"], "erasing is not searching");
+    typed(&mut ui, "taylor s");
+    assert_eq!(ui.route, PageRoute::Radio);
+    assert_eq!(ui.scroll_y, 50.0);
+    assert_eq!(ui.search_songs[0].id, "taylor s", "the results are ready for the way back");
+    assert_eq!(ui.search_recent_queries, ["taylor s"]);
+}
+
+#[test]
+fn a_repeated_song_is_played_again_in_the_history() {
+    let be = PlaybackBackend::Local;
+    let mut ui = ui_playing(be, &["local:1"], "local:1");
+    let heard = |ui: &mut AppUi, pos: f64| {
+        let s = ui.active_play_session.as_mut().unwrap();
+        (s.accumulated_sec, s.last_pos_sec) = (120.0, pos);
+        (s.reported_local, s.reported_cloud) = (true, true);
+    };
+    let starts_anew = |ui: &mut AppUi| {
+        ui.smtc.position_sec = 0.4;
+        ui.update_active_play_session(be);
+        !ui.active_play_session.as_ref().unwrap().reported_local
+    };
+    heard(&mut ui, 90.0);
+    assert!(!starts_anew(&mut ui), "going back in the song is the same play");
+    heard(&mut ui, 199.0);
+    assert!(starts_anew(&mut ui));
+}
+
+#[test]
+fn covers_already_shown_survive_a_refresh_without_them() {
+    let mut ui = AppUi::new(0);
+    ui.route = PageRoute::ContainerDetail {
+        kind: "albums".to_string(),
+        id: "9".to_string(),
+        title_hint: String::new(),
+    };
+    let detail = |tracks: Vec<AgentTrackInput>| ContainerDetailData {
+        kind: "albums".to_string(),
+        id: "9".to_string(),
+        title: String::new(),
+        subtitle: String::new(),
+        description: String::new(),
+        artwork_url: None,
+        motion_video_url: None,
+        tracks,
+        related_albums: Vec::new(),
+        release_sections: Vec::new(),
+    };
+    let mut shown = songs(&["i.a", "2", "3"]);
+    shown[0].catalog_id = Some("1".to_string());
+    shown[0].artwork_url = Some("a".to_string());
+    shown[1].artwork_url = Some("b".to_string());
+    ui.apply_loaded_container_detail(detail(shown));
+    let mut fresh = songs(&["1", "2", "3"]);
+    fresh[1].artwork_url = Some("new".to_string());
+    ui.apply_loaded_container_detail(detail(fresh));
+    let covers: Vec<_> = ui.detail_data.as_ref().unwrap().tracks.iter()
+        .map(|t| t.artwork_url.as_deref())
+        .collect();
+    assert_eq!(covers, [Some("a"), Some("new"), None]);
+}
+
+#[test]
+fn the_play_button_of_a_list_passes_over_songs_that_cannot_be_played() {
+    let mut list = songs(&["ne:1", "ne:2", "ne:3"]);
+    list[0].audio_traits = vec!["ne:play-none".to_string(), "ne:no-copyright".to_string()];
+    list[2].audio_traits = vec!["ne:play-none".to_string(), "vip".to_string()];
+    assert_eq!(first_playable(&list, 0, false), 1);
+    assert_eq!(first_playable(&list, 2, false), 1, "goes on from the top");
+    assert_eq!(first_playable(&list, 2, true), 2);
+    assert_eq!(first_playable(&list[..1], 0, true), 0);
+}
+
+#[test]
+fn previous_and_the_ends_of_the_list_work_the_same_on_spotify() {
+    let be = PlaybackBackend::Spotify;
+    let mut ui = ui_playing(be, &["sp:1", "sp:2"], "sp:1");
+    ui.control_player("prev", None);
+    assert_eq!(ui.smtc.title, song("sp:1").name);
+    assert!(ui.smtc.position_sec < 1.0, "a song under way starts over");
+    assert_eq!(banner(&ui), "");
+    ui.control_player("prev", None);
+    assert_eq!(banner(&ui), "已是第一首");
+
+    ui.banner_text = None;
+    ui.control_player("next", None);
+    assert_eq!(banner(&ui), "");
+    ui.on_playback_state_changed(state("sp:2", be, "Playing", 60.0, 200.0));
+    ui.control_player("next", None);
+    assert_eq!(banner(&ui), "已是最后一首");
+    ui.banner_text = None;
+    ui.apply_repeat_mode(RepeatMode::All);
+    ui.control_player("next", None);
+    assert_eq!(banner(&ui), "");
+}

@@ -138,6 +138,14 @@ pub fn native_tag_to_backend(tag: &str) -> PlaybackBackend {
     }
 }
 
+/// Whether a state's `backend_mode` is a queue tag of the native player.
+pub(in crate::app_ui) fn is_native_player_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "netease" | "qqmusic" | "kugou" | "local" | "am-pending" | "bilibili" | "custom-source"
+    )
+}
+
 pub fn track_playback_backend(tr: &AgentTrackInput, fallback: PlaybackBackend) -> PlaybackBackend {
     if tr.id.starts_with(am_import::AM_PENDING_ID_PREFIX)
         || tr.id.starts_with("local:")
@@ -352,6 +360,8 @@ pub struct AppUi {
     pub(in crate::app_ui) field_edit: text_edit::FieldEdit,
     pub search_filter: u8, // 0=All, 1=Songs, 2=Artists, 3=Albums, 4=Playlists
     pub last_search_typed: Option<Instant>,
+    /// Page the search text was last edited on.
+    typed_search_route: Option<PageRoute>,
     pub last_dispatched_query: String,
     pub search_loading: bool,
     pub search_error: Option<String>,
@@ -599,8 +609,13 @@ pub struct AppUi {
 
     // Cached active queue slice (O(1) Arc clone instead of per-frame Vec<AgentTrackInput> deep clone!)
     play_next_queue_ver: u64,
+    /// Song and position the player was at when a start was requested. Until the new song is
+    /// ready, the web player and Spotify go on reporting it.
+    loading_replaces: Option<(String, f64)>,
     /// Bumped for every start requested from the UI; see `StartRequest`.
     play_start_seq: u64,
+    /// `play_start_seq` as seen by the starts running in the background; see `StartTicket`.
+    newest_start: tokio::sync::watch::Sender<queue_control::NewestStart>,
     /// Playback is being started by the app itself (next song, skipped song), not by the user.
     auto_starting: bool,
     consecutive_play_failures: u32,
@@ -685,6 +700,9 @@ pub struct AppUi {
     pub optimistic_pause_until: Option<Instant>,
     pub post_resume_sync_until: Option<Instant>,
     control_dispatch_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    play_pause_lane: queue_control::CommandLane,
+    volume_lane: queue_control::CommandLane,
+    binaural_lane: queue_control::CommandLane,
     smtc_seek_pre_univ: i64,
     native_seek_wait_seq: u64,
     pub lyrics_fetched_with_dur: f64,
@@ -943,6 +961,8 @@ pub struct AppUi {
     pub netease_personal_fm_refilling: bool,
     netease_personal_fm_gen: u64,
     netease_personal_fm_last_err_at: Option<Instant>,
+    /// State of the queue last looked at for a refill.
+    netease_personal_fm_checked_rev: Option<u64>,
     pub custom_source_ui: page_custom_sources::CustomSourceUiState,
     pub(in crate::app_ui) network_proxy_editor: Option<(NetworkProxyTarget, String)>,
     pub plugins_ui: page_plugins::PluginsUiState,

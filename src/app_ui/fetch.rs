@@ -117,6 +117,7 @@ impl AppUi {
             }
             Err(e) => {
                 self.netease_personal_fm_last_err_at = Some(Instant::now());
+                self.netease_personal_fm_checked_rev = None;
                 if is_initial {
                     self.netease_personal_fm_active = false;
                     self.playback_loading = false;
@@ -158,7 +159,14 @@ impl AppUi {
         {
             return;
         }
+        // Called on every wake: one look at each state of the queue is enough. It also keeps a batch
+        // that brought nothing new from being asked for again and again.
+        let queue_rev = native_player::queue_rev();
+        if self.netease_personal_fm_checked_rev == Some(queue_rev) {
+            return;
+        }
         let (cur_idx, q_len, q_ids) = native_player::get_queue_progress();
+        self.netease_personal_fm_checked_rev = Some(queue_rev);
         for id in &q_ids {
             self.record_personal_fm_seen_id(id);
         }
@@ -1191,7 +1199,7 @@ impl AppUi {
             self.resume_seek_sec = None;
             // A start still under way belongs to the cleared list: its failure must not bring it back.
             self.restored_list_start = None;
-            self.play_start_seq = self.play_start_seq.wrapping_add(1);
+            self.new_start_request();
             self.hybrid_queue_active = false;
             self.hybrid_queue.clear();
             self.hybrid_original_queue.clear();
@@ -2825,6 +2833,7 @@ impl AppUi {
             h.abort();
         }
         self.search_debounce_gen = self.search_debounce_gen.wrapping_add(1);
+        self.typed_search_route = Some(self.route.clone());
         self.refresh_local_search_matches();
 
         let q = self.search_query.trim().to_string();
@@ -2881,6 +2890,27 @@ impl AppUi {
         self.search_recent_queries.truncate(8);
     }
 
+    /// Searches for text the user has stopped typing, without pressing Enter.
+    pub(in crate::app_ui) fn dispatch_typed_search(&mut self, query: String) {
+        let recent = self.search_recent_queries.clone();
+        // Whoever opened another page right after typing stays there; the results wait.
+        let left = self.typed_search_route.take().is_some_and(|r| r != self.route);
+        if left {
+            self.start_search(query.clone(), 1, false);
+        } else {
+            self.dispatch_search(query.clone());
+        }
+        // Text on its way to a longer one, or being erased, is no search of its own.
+        let typed = query.to_lowercase();
+        if let Some(newest) = recent.first().map(|q| q.to_lowercase()) {
+            if newest != typed && newest.starts_with(&typed) {
+                self.search_recent_queries = recent;
+            } else if newest != typed && typed.starts_with(&newest) {
+                self.search_recent_queries.remove(1);
+            }
+        }
+    }
+
     pub fn dispatch_search(&mut self, query: String) {
         self.dispatch_search_page(query, 1, false);
     }
@@ -2890,6 +2920,16 @@ impl AppUi {
     }
 
     pub fn dispatch_search_page(&mut self, query: String, page: u32, force_refresh: bool) {
+        if query.trim().is_empty() {
+            return;
+        }
+        if self.route != PageRoute::Search {
+            self.navigate_to(PageRoute::Search);
+        }
+        self.start_search(query, page, force_refresh);
+    }
+
+    fn start_search(&mut self, query: String, page: u32, force_refresh: bool) {
         let q = query.trim().to_string();
         if q.is_empty() {
             return;
@@ -2902,13 +2942,11 @@ impl AppUi {
         self.record_recent_search(&q);
         self.refresh_local_search_matches();
 
-        if self.route != PageRoute::Search {
-            self.navigate_to(PageRoute::Search);
-        }
-
         if !force_refresh && self.try_apply_cached_search_page(&q, target_page) {
-            self.scroll_y = 0.0;
-            self.scroll_target_y = 0.0;
+            if self.route == PageRoute::Search {
+                self.scroll_y = 0.0;
+                self.scroll_target_y = 0.0;
+            }
             return;
         }
 
