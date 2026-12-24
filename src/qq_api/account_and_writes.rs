@@ -831,6 +831,9 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<QQCard>, Strin
             .map_err(|e| format!("解析歌单失败: {e}"))
     };
     let (musicu_res, legacy_res) = tokio::join!(musicu_fut, legacy_fut);
+    if let (Err(e), Err(_)) = (&musicu_res, &legacy_res) {
+        return Err(e.clone());
+    }
     let musicu_json = musicu_res.unwrap_or(Value::Null);
     let legacy_json = legacy_res.unwrap_or(Value::Null);
 

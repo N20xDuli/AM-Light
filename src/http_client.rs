@@ -448,6 +448,30 @@ pub fn updater_client() -> Result<Arc<reqwest::Client>, String> {
     client(Pool::Updater)
 }
 
+/// Awaits `futs` concurrently on the current task and returns their outputs in order.
+pub async fn join_ordered<F: std::future::Future>(
+    futs: impl IntoIterator<Item = F>,
+) -> Vec<F::Output> {
+    let mut slots: Vec<(std::pin::Pin<Box<F>>, Option<F::Output>)> =
+        futs.into_iter().map(|f| (Box::pin(f), None)).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (fut, out) in slots.iter_mut().filter(|(_, out)| out.is_none()) {
+            match fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(v) => *out = Some(v),
+                std::task::Poll::Pending => pending = true,
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    slots.into_iter().filter_map(|(_, out)| out).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

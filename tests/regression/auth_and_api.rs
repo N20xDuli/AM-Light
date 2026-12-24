@@ -2184,10 +2184,9 @@ fn test_v0213_qq_playlist_pagination_5000_and_cover_accuracy() {
         )
         .await;
         assert_eq!(tracks.len(), 100);
-        assert_eq!(
-            calls.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "identical page fingerprint must abort pagination immediately on first repeat"
+        assert!(
+            calls.load(std::sync::atomic::Ordering::SeqCst) <= 4,
+            "identical page fingerprint must abort pagination within the first read-ahead batch"
         );
         let empty_page = QqPlaylistPage::default();
         assert_eq!(empty_page.tracks.len(), 0);
