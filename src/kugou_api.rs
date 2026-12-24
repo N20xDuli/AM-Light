@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const KG_APPID: &str = "1005";
 const KG_CLIENTVER: &str = "20489";
@@ -2693,21 +2693,22 @@ pub async fn fetch_platform_detail(
     }
 }
 
-async fn fetch_rank_detail(
-    rank_id_str: &str,
-    title_hint: &str,
+const KG_RANK_PAGE: usize = 100;
+
+async fn fetch_rank_page(
+    rank_id: u64,
     cookie: Option<&str>,
-) -> Result<PlatformDetail, String> {
-    let rank_id = rank_id_str.trim().parse::<u64>().unwrap_or(8888);
+    page: usize,
+) -> Result<KgTrackPage, String> {
     let body = json!({
         "show_portrait_mv": 1,
         "show_type_total": 1,
         "filter_original_remarks": 1,
         "area_code": 1,
-        "pagesize": 100,
+        "pagesize": KG_RANK_PAGE,
         "rank_cid": 0,
         "type": 1,
-        "page": 1,
+        "page": page,
         "rank_id": rank_id,
     });
     let json = kg_send_json(KgReqOpts {
@@ -2726,12 +2727,18 @@ async fn fetch_rank_detail(
     })
     .await?;
     check_kg_status(&json, "获取酷狗榜单歌曲失败")?;
-    let tracks: Vec<AgentTrackInput> = json
-        .pointer("/data/songlist")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(|v| parse_track_value(v, None, None)).collect())
-        .unwrap_or_default();
-    let total = value_as_u64(json.pointer("/data/total")) as usize;
+    Ok(KgTrackPage::parse(&json, &["/data/songlist"], &["/data/total"]))
+}
+
+async fn fetch_rank_detail(
+    rank_id_str: &str,
+    title_hint: &str,
+    cookie: Option<&str>,
+) -> Result<PlatformDetail, String> {
+    let rank_id = rank_id_str.trim().parse::<u64>().unwrap_or(8888);
+    let page = |p| fetch_rank_page(rank_id, cookie, p);
+    let list = collect_kg_pages(page(1).await?, KG_RANK_PAGE, page).await;
+    let (tracks, total) = (list.tracks, list.total);
     Ok(PlatformDetail {
         id: rank_id.to_string(),
         kind: "kg-rank".to_string(),
@@ -2746,6 +2753,195 @@ async fn fetch_rank_detail(
         tracks,
         ..Default::default()
     })
+}
+
+const KG_LIST_PAGE: usize = 300;
+const KG_LIST_MAX_TRACKS: usize = 5000;
+const KG_PAGE_CONCURRENCY: usize = 4;
+
+#[derive(Default)]
+struct KgTrackPage {
+    tracks: Vec<AgentTrackInput>,
+    raw_len: usize,
+    total: usize,
+}
+
+impl KgTrackPage {
+    fn parse(json: &Value, list_keys: &[&str], total_keys: &[&str]) -> Self {
+        let items = list_keys
+            .iter()
+            .find_map(|k| json.pointer(k).and_then(Value::as_array));
+        Self {
+            tracks: items
+                .map(|a| a.iter().filter_map(|v| parse_track_value(v, None, None)).collect())
+                .unwrap_or_default(),
+            raw_len: items.map_or(0, Vec::len),
+            total: total_keys
+                .iter()
+                .map(|k| value_as_u64(json.pointer(k)) as usize)
+                .find(|&n| n > 0)
+                .unwrap_or(0),
+        }
+    }
+
+    fn ends(&self) -> Option<(&str, &str)> {
+        Some((self.tracks.first()?.id.as_str(), self.tracks.last()?.id.as_str()))
+    }
+}
+
+/// Reads pages 2.. behind `first`, several at a time once the list's total is known. A page that
+/// fails twice ends the list, keeping what was read before it.
+async fn collect_kg_pages<F, Fut>(first: KgTrackPage, page_size: usize, fetch: F) -> KgTrackPage
+where
+    F: Fn(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<KgTrackPage, String>>,
+{
+    let mut all = first;
+    if all.raw_len < page_size || (all.total > 0 && all.raw_len >= all.total) {
+        return all;
+    }
+    let (last_page, width) = if all.total > 0 {
+        (all.total.min(KG_LIST_MAX_TRACKS).div_ceil(page_size), KG_PAGE_CONCURRENCY)
+    } else {
+        (KG_LIST_MAX_TRACKS.div_ceil(page_size), 1)
+    };
+    let fetch = |page| {
+        let fetch = &fetch;
+        async move {
+            match fetch(page).await {
+                Ok(p) => Ok(p),
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    fetch(page).await
+                }
+            }
+        }
+    };
+    let mut prev_ends = all.ends().map(|(a, b)| (a.to_string(), b.to_string()));
+    let mut next = 2usize;
+    while next <= last_page {
+        let batch = next..(next + width).min(last_page + 1);
+        next = batch.end;
+        for page in crate::http_client::join_ordered(batch.map(&fetch)).await {
+            let Ok(page) = page else {
+                return all;
+            };
+            let ends = page.ends().map(|(a, b)| (a.to_string(), b.to_string()));
+            // An endpoint that ignores the page number answers the same page again.
+            if page.raw_len == 0 || (ends.is_some() && ends == prev_ends) {
+                return all;
+            }
+            prev_ends = ends;
+            all.tracks.extend(page.tracks);
+            all.raw_len += page.raw_len;
+            if page.raw_len < page_size {
+                return all;
+            }
+        }
+    }
+    all
+}
+
+/// One page of a playlist in the account's own cloud list, private ones and "我喜欢" included.
+async fn fetch_owned_list_page(
+    listid: u64,
+    auth: &KuGouCookieAuth,
+    cookie: Option<&str>,
+    page: usize,
+) -> Result<KgTrackPage, String> {
+    let body = json!({
+        "listid": listid,
+        "userid": auth.userid,
+        "type": 0,
+        "page": page,
+        "pagesize": KG_LIST_PAGE,
+        "area_code": 1,
+        "allplatform": 1,
+        "show_cover": 1,
+        "token": auth.token,
+    });
+    let json = kg_send_json(KgReqOpts {
+        base: KG_GATEWAY_BASE,
+        path: "/v4/get_list_all_file_v3",
+        is_post: true,
+        params: Vec::new(),
+        body: Some(body.to_string()),
+        content_type: Some("application/json;charset=utf-8"),
+        extra_headers: vec![("x-router", "cloudlist.service.kugou.com".to_string())],
+        sign_mode: SignMode::Android,
+        encrypt_key: false,
+        clear_default_params: false,
+        cookie,
+        force_dfid: None,
+    })
+    .await?;
+    check_kg_status(&json, "获取酷狗个人歌单失败")?;
+    Ok(KgTrackPage::parse(&json, &["/data/songs", "/data/info"], &["/data/count", "/data/total"]))
+}
+
+/// One page of a public collection, with the list's own metadata when the answer carries it.
+async fn fetch_public_list_page(
+    gcid: &str,
+    cookie: Option<&str>,
+    page: usize,
+) -> Result<(KgTrackPage, Option<Value>), String> {
+    let begin_idx = (page - 1) * KG_LIST_PAGE;
+    let mut json = kg_send_json(KgReqOpts {
+        base: KG_GATEWAY_BASE,
+        path: "/pubsongs/v2/get_other_list_file_nofilt",
+        is_post: false,
+        params: vec![
+            ("area_code".to_string(), "1".to_string()),
+            ("begin_idx".to_string(), begin_idx.to_string()),
+            ("plat".to_string(), "1".to_string()),
+            ("type".to_string(), "1".to_string()),
+            ("mode".to_string(), "1".to_string()),
+            ("personal_switch".to_string(), "1".to_string()),
+            ("pagesize".to_string(), KG_LIST_PAGE.to_string()),
+            ("global_collection_id".to_string(), gcid.to_string()),
+        ],
+        body: None,
+        content_type: None,
+        extra_headers: Vec::new(),
+        sign_mode: SignMode::Android,
+        encrypt_key: false,
+        clear_default_params: false,
+        cookie,
+        force_dfid: None,
+    })
+    .await?;
+    check_kg_status(&json, "获取酷狗歌单失败")?;
+    let parsed = KgTrackPage::parse(&json, &["/data/songs", "/data/info"], &["/data/count"]);
+    Ok((parsed, json.pointer_mut("/data/list_info").map(Value::take)))
+}
+
+async fn fetch_public_list_meta(
+    gcid: &str,
+    auth: &KuGouCookieAuth,
+    cookie: Option<&str>,
+) -> Option<Value> {
+    let body = json!({
+        "data": [{ "global_collection_id": gcid }],
+        "userid": auth.userid,
+        "token": auth.token,
+    });
+    let mut json = kg_send_json(KgReqOpts {
+        base: KG_GATEWAY_BASE,
+        path: "/v3/get_list_info",
+        is_post: true,
+        params: Vec::new(),
+        body: Some(body.to_string()),
+        content_type: Some("application/json;charset=utf-8"),
+        extra_headers: vec![("x-router", "pubsongs.kugou.com".to_string())],
+        sign_mode: SignMode::Android,
+        encrypt_key: false,
+        clear_default_params: false,
+        cookie,
+        force_dfid: None,
+    })
+    .await
+    .ok()?;
+    json.pointer_mut("/data/0").map(Value::take)
 }
 
 async fn fetch_playlist_detail(
@@ -2765,183 +2961,72 @@ async fn fetch_playlist_detail(
     } else {
         (None, (!trimmed.is_empty()).then(|| trimmed.to_string()))
     };
+    let auth = cookie.map(parse_kugou_cookie).unwrap_or_default();
+
+    let meta_fut = async {
+        match gcid_opt.as_deref() {
+            Some(gcid) => fetch_public_list_meta(gcid, &auth, cookie).await,
+            None => None,
+        }
+    };
+    let tracks_fut = async {
+        let mut owned: Result<KgTrackPage, String> = Ok(KgTrackPage::default());
+        if let Some(listid) = listid_opt.filter(|_| auth.has_auth()) {
+            let page = |p| fetch_owned_list_page(listid, &auth, cookie, p);
+            owned = match page(1).await {
+                Ok(first) => Ok(collect_kg_pages(first, KG_LIST_PAGE, page).await),
+                Err(e) => Err(e),
+            };
+        }
+        // Public copy of the list, also when the account's own list came back empty.
+        let gcid = match gcid_opt.as_deref() {
+            Some(gcid) if !owned.as_ref().is_ok_and(|p| !p.tracks.is_empty()) => gcid,
+            _ => return owned.map(|p| (p, None)),
+        };
+        match fetch_public_list_page(gcid, cookie, 1).await {
+            Ok((first, info)) => {
+                let page = |p| async move {
+                    fetch_public_list_page(gcid, cookie, p).await.map(|(page, _)| page)
+                };
+                Ok((collect_kg_pages(first, KG_LIST_PAGE, page).await, info))
+            }
+            Err(e) => match owned {
+                Ok(own) if listid_opt.is_some() && auth.has_auth() => Ok((own, None)),
+                _ => Err(e),
+            },
+        }
+    };
+    let (meta, tracks_res) = tokio::join!(meta_fut, tracks_fut);
+    let (list, list_info) = tracks_res?;
 
     let mut title = title_hint.to_string();
     let mut description = String::new();
     let mut artwork_url = None;
     let mut creator_name = None;
-    let mut tracks = Vec::new();
-    let mut total_count = 0usize;
-
-    // 1. User's own cloudlist (`listid:<id>`) — supports private & "我喜欢" playlists.
-    if let Some(listid) = listid_opt {
-        let auth = cookie.map(parse_kugou_cookie).unwrap_or_default();
-        if auth.has_auth() {
-            for page in 1..=5 {
-                let body = json!({
-                    "listid": listid,
-                    "userid": auth.userid,
-                    "type": 0,
-                    "page": page,
-                    "pagesize": 300,
-                    "area_code": 1,
-                    "allplatform": 1,
-                    "show_cover": 1,
-                    "token": auth.token,
-                });
-                let Ok(json) = kg_send_json(KgReqOpts {
-                    base: KG_GATEWAY_BASE,
-                    path: "/v4/get_list_all_file_v3",
-                    is_post: true,
-                    params: Vec::new(),
-                    body: Some(body.to_string()),
-                    content_type: Some("application/json;charset=utf-8"),
-                    extra_headers: vec![("x-router", "cloudlist.service.kugou.com".to_string())],
-                    sign_mode: SignMode::Android,
-                    encrypt_key: false,
-                    clear_default_params: false,
-                    cookie,
-                    force_dfid: None,
-                })
-                .await
-                else {
-                    break;
-                };
-                if total_count == 0 {
-                    total_count = value_as_u64(
-                        json.pointer("/data/count")
-                            .or_else(|| json.pointer("/data/total")),
-                    ) as usize;
-                }
-                let arr_opt = json
-                    .pointer("/data/songs")
-                    .or_else(|| json.pointer("/data/info"))
-                    .and_then(Value::as_array);
-                let Some(arr) = arr_opt else {
-                    break;
-                };
-                let page_len = arr.len();
-                for v in arr {
-                    if let Some(t) = parse_track_value(v, None, None) {
-                        tracks.push(t);
-                    }
-                }
-                if page_len < 300 || (total_count > 0 && tracks.len() >= total_count) {
-                    break;
-                }
-            }
+    let mut total_count = list.total;
+    let tracks = list.tracks;
+    if let Some(meta) = &meta {
+        if let Some(n) = first_non_empty_str(meta, &["name", "specialname"]) {
+            title = n;
+        }
+        description = first_non_empty_str(meta, &["intro"]).unwrap_or_default();
+        artwork_url = first_non_empty_str(meta, &["pic", "imgurl"])
+            .and_then(|s| normalize_cover_url(&s));
+        creator_name = first_non_empty_str(meta, &["list_create_username", "nickname"]);
+        if total_count == 0 {
+            total_count = value_as_u64(meta.get("count")) as usize;
         }
     }
-
-    // 2. Public collection (`global_collection_id`) metadata & tracks (or fallback when `listid` returned empty).
-    if let Some(ref gcid) = gcid_opt {
-        let auth = cookie.map(parse_kugou_cookie).unwrap_or_default();
-        let info_body = json!({
-            "data": [{ "global_collection_id": gcid }],
-            "userid": auth.userid,
-            "token": auth.token,
-        });
-        if let Ok(info_j) = kg_send_json(KgReqOpts {
-            base: KG_GATEWAY_BASE,
-            path: "/v3/get_list_info",
-            is_post: true,
-            params: Vec::new(),
-            body: Some(info_body.to_string()),
-            content_type: Some("application/json;charset=utf-8"),
-            extra_headers: vec![("x-router", "pubsongs.kugou.com".to_string())],
-            sign_mode: SignMode::Android,
-            encrypt_key: false,
-            clear_default_params: false,
-            cookie,
-            force_dfid: None,
-        })
-        .await
-        {
-            if let Some(meta) = info_j.pointer("/data/0") {
-                if let Some(n) = first_non_empty_str(meta, &["name", "specialname"]) {
-                    title = n;
-                }
-                if let Some(intro) = first_non_empty_str(meta, &["intro"]) {
-                    description = intro;
-                }
-                if let Some(pic) = first_non_empty_str(meta, &["pic", "imgurl"])
-                    .and_then(|s| normalize_cover_url(&s))
-                {
-                    artwork_url = Some(pic);
-                }
-                creator_name = first_non_empty_str(meta, &["list_create_username", "nickname"]);
-                let c = value_as_u64(meta.get("count")) as usize;
-                if c > 0 {
-                    total_count = c;
-                }
-            }
+    if let Some(info) = &list_info {
+        if title.is_empty() {
+            title = first_non_empty_str(info, &["name"]).unwrap_or_default();
         }
-
-        if tracks.is_empty() {
-            for page in 0..3 {
-                let begin_idx = page * 300;
-                let Ok(tj) = kg_send_json(KgReqOpts {
-                    base: KG_GATEWAY_BASE,
-                    path: "/pubsongs/v2/get_other_list_file_nofilt",
-                    is_post: false,
-                    params: vec![
-                        ("area_code".to_string(), "1".to_string()),
-                        ("begin_idx".to_string(), begin_idx.to_string()),
-                        ("plat".to_string(), "1".to_string()),
-                        ("type".to_string(), "1".to_string()),
-                        ("mode".to_string(), "1".to_string()),
-                        ("personal_switch".to_string(), "1".to_string()),
-                        ("pagesize".to_string(), "300".to_string()),
-                        ("global_collection_id".to_string(), gcid.clone()),
-                    ],
-                    body: None,
-                    content_type: None,
-                    extra_headers: Vec::new(),
-                    sign_mode: SignMode::Android,
-                    encrypt_key: false,
-                    clear_default_params: false,
-                    cookie,
-                    force_dfid: None,
-                })
-                .await
-                else {
-                    break;
-                };
-                if let Some(li) = tj.pointer("/data/list_info") {
-                    if title.is_empty() {
-                        if let Some(n) = first_non_empty_str(li, &["name"]) {
-                            title = n;
-                        }
-                    }
-                    if artwork_url.is_none() {
-                        artwork_url = first_non_empty_str(li, &["pic", "imgurl"])
-                            .and_then(|s| normalize_cover_url(&s));
-                    }
-                    if description.is_empty() {
-                        description = first_non_empty_str(li, &["intro"]).unwrap_or_default();
-                    }
-                }
-                let c = value_as_u64(tj.pointer("/data/count")) as usize;
-                if c > 0 {
-                    total_count = c;
-                }
-                let Some(arr) = tj
-                    .pointer("/data/songs")
-                    .or_else(|| tj.pointer("/data/info"))
-                    .and_then(Value::as_array)
-                else {
-                    break;
-                };
-                let page_len = arr.len();
-                for v in arr {
-                    if let Some(t) = parse_track_value(v, None, None) {
-                        tracks.push(t);
-                    }
-                }
-                if page_len < 300 || (total_count > 0 && tracks.len() >= total_count) {
-                    break;
-                }
-            }
+        if artwork_url.is_none() {
+            artwork_url = first_non_empty_str(info, &["pic", "imgurl"])
+                .and_then(|s| normalize_cover_url(&s));
+        }
+        if description.is_empty() {
+            description = first_non_empty_str(info, &["intro"]).unwrap_or_default();
         }
     }
 
@@ -3160,6 +3245,9 @@ async fn fetch_artist_detail(
         }),
     );
 
+    if let (Err(e), Err(_)) = (&songs_res, &info_res) {
+        return Err(e.clone());
+    }
     let data = info_res
         .ok()
         .and_then(|j| j.get("data").cloned())
@@ -3232,78 +3320,104 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<KuGouUserPlayl
         return Ok(Vec::new());
     }
     let _ = ensure_registered_dfid(Some(raw_cookie)).await;
-    let body = json!({
-        "userid": auth.userid,
-        "token": auth.token,
-        "total_ver": 979,
-        "type": 2,
-        "page": 1,
-        "pagesize": 100,
-    });
-    let json = kg_send_json(KgReqOpts {
-        base: KG_GATEWAY_BASE,
-        path: "/v7/get_all_list",
-        is_post: true,
-        params: vec![
-            ("plat".to_string(), "1".to_string()),
-            ("userid".to_string(), auth.userid.to_string()),
-            ("token".to_string(), auth.token.clone()),
-        ],
-        body: Some(body.to_string()),
-        content_type: Some("application/json;charset=utf-8"),
-        extra_headers: vec![("x-router", "cloudlist.service.kugou.com".to_string())],
-        sign_mode: SignMode::Android,
-        encrypt_key: false,
-        clear_default_params: false,
-        cookie: Some(raw_cookie),
-        force_dfid: None,
-    })
-    .await?;
-    check_kg_status(&json, "获取酷狗个人歌单失败")?;
-    let mut out = Vec::new();
-    if let Some(arr) = json.pointer("/data/info").and_then(Value::as_array) {
-        for item in arr {
-            if value_as_u64(item.get("is_del")) == 1 || value_as_u64(item.get("is_drop")) == 1 {
-                continue;
-            }
-            let Some(name) = first_non_empty_str(item, &["name"]) else {
-                continue;
-            };
-            // Skip built-in empty history/default system buckets with type == 1 & name "默认收藏"? Keep user playlists + "我喜欢".
-            let listid = value_as_u64(item.get("listid"));
-            let gcid = first_non_empty_str(item, &["global_collection_id", "list_create_gid"])
-                .unwrap_or_default();
-            let count = value_as_u64(item.get("count")) as u32;
-            let is_def = value_as_u64(item.get("is_def"));
-            let is_liked = listid == 2 || is_def == 2 || name == "我喜欢";
-            let create_uid = value_as_u64(item.get("list_create_userid"));
-            let is_owned = create_uid == 0 || create_uid == auth.userid;
-            let id = if listid > 0 && is_owned {
-                if gcid.is_empty() {
-                    format!("listid:{listid}")
-                } else {
-                    format!("listid:{listid}|{gcid}")
-                }
-            } else if !gcid.is_empty() {
-                gcid.clone()
-            } else if listid > 0 {
+    const PAGE: usize = 100;
+    const MAX_PAGES: usize = 10;
+    let fetch = |page: usize| {
+        let auth = &auth;
+        async move {
+            let body = json!({
+                "userid": auth.userid,
+                "token": auth.token,
+                "total_ver": 979,
+                "type": 2,
+                "page": page,
+                "pagesize": PAGE,
+            });
+            let mut json = kg_send_json(KgReqOpts {
+                base: KG_GATEWAY_BASE,
+                path: "/v7/get_all_list",
+                is_post: true,
+                params: vec![
+                    ("plat".to_string(), "1".to_string()),
+                    ("userid".to_string(), auth.userid.to_string()),
+                    ("token".to_string(), auth.token.clone()),
+                ],
+                body: Some(body.to_string()),
+                content_type: Some("application/json;charset=utf-8"),
+                extra_headers: vec![("x-router", "cloudlist.service.kugou.com".to_string())],
+                sign_mode: SignMode::Android,
+                encrypt_key: false,
+                clear_default_params: false,
+                cookie: Some(raw_cookie),
+                force_dfid: None,
+            })
+            .await?;
+            check_kg_status(&json, "获取酷狗个人歌单失败")?;
+            Ok::<Vec<Value>, String>(match json.pointer_mut("/data/info").map(Value::take) {
+                Some(Value::Array(items)) => items,
+                _ => Vec::new(),
+            })
+        }
+    };
+    let mut items = fetch(1).await?;
+    let mut full = items.len() >= PAGE;
+    for page in 2..=MAX_PAGES {
+        if !full {
+            break;
+        }
+        let Ok(more) = fetch(page).await else {
+            break;
+        };
+        full = more.len() >= PAGE;
+        items.extend(more);
+    }
+    let mut out: Vec<KuGouUserPlaylist> = Vec::new();
+    let mut seen = HashSet::new();
+    for item in &items {
+        if value_as_u64(item.get("is_del")) == 1 || value_as_u64(item.get("is_drop")) == 1 {
+            continue;
+        }
+        let Some(name) = first_non_empty_str(item, &["name"]) else {
+            continue;
+        };
+        // Skip built-in empty history/default system buckets with type == 1 & name "默认收藏"? Keep user playlists + "我喜欢".
+        let listid = value_as_u64(item.get("listid"));
+        let gcid = first_non_empty_str(item, &["global_collection_id", "list_create_gid"])
+            .unwrap_or_default();
+        let count = value_as_u64(item.get("count")) as u32;
+        let is_def = value_as_u64(item.get("is_def"));
+        let is_liked = listid == 2 || is_def == 2 || name == "我喜欢";
+        let create_uid = value_as_u64(item.get("list_create_userid"));
+        let is_owned = create_uid == 0 || create_uid == auth.userid;
+        let id = if listid > 0 && is_owned {
+            if gcid.is_empty() {
                 format!("listid:{listid}")
             } else {
-                continue;
-            };
-            let artwork_url = first_non_empty_str(item, &["pic", "imgurl", "create_user_pic"])
-                .and_then(|s| normalize_cover_url(&s));
-            out.push(KuGouUserPlaylist {
-                id,
-                listid,
-                global_collection_id: gcid,
-                name,
-                count,
-                artwork_url,
-                is_liked,
-                is_owned,
-            });
+                format!("listid:{listid}|{gcid}")
+            }
+        } else if !gcid.is_empty() {
+            gcid.clone()
+        } else if listid > 0 {
+            format!("listid:{listid}")
+        } else {
+            continue;
+        };
+        // A server that ignores the page number sends the same lists again.
+        if !seen.insert(id.clone()) {
+            continue;
         }
+        let artwork_url = first_non_empty_str(item, &["pic", "imgurl", "create_user_pic"])
+            .and_then(|s| normalize_cover_url(&s));
+        out.push(KuGouUserPlaylist {
+            id,
+            listid,
+            global_collection_id: gcid,
+            name,
+            count,
+            artwork_url,
+            is_liked,
+            is_owned,
+        });
     }
     Ok(out)
 }
@@ -4373,6 +4487,46 @@ mod tests {
         let dl = parse_daily_song_list(&daily);
         assert_eq!(dl.len(), 1);
         assert_eq!(dl[0].name, "夜曲");
+    }
+
+    fn track_page(ids: std::ops::Range<usize>, total: usize) -> KgTrackPage {
+        KgTrackPage {
+            raw_len: ids.len(),
+            tracks: ids
+                .map(|i| AgentTrackInput { id: format!("kg:{i}"), ..Default::default() })
+                .collect(),
+            total,
+        }
+    }
+
+    #[tokio::test]
+    async fn long_kugou_lists_are_read_to_the_end_in_order() {
+        let calls = std::sync::Mutex::new(Vec::new());
+        let fetch = |p: usize| {
+            calls.lock().unwrap().push(p);
+            // Page 3 fails once.
+            let fail = p == 3 && calls.lock().unwrap().iter().filter(|&&c| c == 3).count() == 1;
+            async move {
+                if fail {
+                    return Err("reset".to_string());
+                }
+                Ok(track_page((p - 1) * 300..(p * 300).min(2000), 2000))
+            }
+        };
+        let all = collect_kg_pages(track_page(0..300, 2000), 300, fetch).await;
+        assert_eq!(all.tracks.len(), 2000);
+        assert!(all.tracks.iter().enumerate().all(|(i, t)| t.id == format!("kg:{i}")));
+        assert_eq!(*calls.lock().unwrap(), [2, 3, 4, 5, 3, 6, 7]);
+
+        // Unknown total: one page at a time until a short one.
+        let fetch = |p: usize| async move { Ok(track_page((p - 1) * 300..(p * 300).min(650), 0)) };
+        let all = collect_kg_pages(track_page(0..300, 0), 300, fetch).await;
+        assert_eq!(all.tracks.len(), 650);
+
+        // The server ignores the page number.
+        let fetch = |_| async { Ok(track_page(0..300, 900)) };
+        let all = collect_kg_pages(track_page(0..300, 900), 300, fetch).await;
+        assert_eq!(all.tracks.len(), 300);
     }
 
     #[test]
