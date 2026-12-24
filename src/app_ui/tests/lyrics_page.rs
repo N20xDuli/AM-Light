@@ -22,7 +22,7 @@ struct Page {
 }
 
 impl Page {
-    fn new(title: windows::core::PCWSTR) -> (Self, HWND, bool) {
+    fn new(title: windows::core::PCWSTR) -> (Self, windows::Win32::Foundation::HWND, bool) {
         let (hwnd, com, r) = create_offscreen_test_renderer(title);
         let mut ui = AppUi::new(0);
         ui.settings.language = AppLanguage::ZhCn;
