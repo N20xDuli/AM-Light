@@ -1666,6 +1666,53 @@ impl AppSettings {
     }
 }
 
+/// Returns the largest part of `value` that `accepts` takes: the value itself, or a container
+/// without its rejected entries.
+fn salvage_json(
+    value: &serde_json::Value,
+    accepts: &dyn Fn(&serde_json::Value) -> bool,
+) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    if accepts(value) {
+        return Some(value.clone());
+    }
+    let reduced = match value {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .filter_map(|item| {
+                    salvage_json(item, &|v| accepts(&Value::Array(vec![v.clone()])))
+                })
+                .collect(),
+        ),
+        Value::Object(fields) => {
+            // Fields without a default need their siblings present, so each one is judged by
+            // removing it first and only then on its own.
+            for key in fields.keys() {
+                let mut rest = fields.clone();
+                rest.remove(key);
+                let rest = Value::Object(rest);
+                if accepts(&rest) {
+                    return Some(rest);
+                }
+            }
+            Value::Object(
+                fields
+                    .iter()
+                    .filter_map(|(k, item)| {
+                        salvage_json(item, &|v| {
+                            accepts(&Value::Object([(k.clone(), v.clone())].into_iter().collect()))
+                        })
+                        .map(|v| (k.clone(), v))
+                    })
+                    .collect(),
+            )
+        }
+        _ => return None,
+    };
+    accepts(&reduced).then_some(reduced)
+}
+
 impl AppSettings {
     pub fn config_paths() -> Vec<PathBuf> {
         crate::paths::settings_v2_paths(true)
@@ -1709,11 +1756,79 @@ impl AppSettings {
         }
     }
 
+    /// Parses settings bytes. A field that does not deserialize falls back to its default while
+    /// every other field is kept. `None` means the bytes are not a JSON object at all.
+    fn parse_lenient(raw: &[u8]) -> Option<Self> {
+        let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
+        if let Ok(s) = serde_json::from_slice::<Self>(raw) {
+            return Some(s);
+        }
+        let serde_json::Value::Object(fields) = serde_json::from_slice(raw).ok()? else {
+            return None;
+        };
+        let accepts = |v: &serde_json::Value| serde_json::from_value::<Self>(v.clone()).is_ok();
+        let mut kept = serde_json::Map::new();
+        for (key, value) in fields {
+            let salvaged = salvage_json(&value, &|v| {
+                accepts(&serde_json::Value::Object(
+                    [(key.clone(), v.clone())].into_iter().collect(),
+                ))
+            });
+            if salvaged.as_ref() != Some(&value) {
+                crate::logger::warn("Settings", &format!("unreadable value in \"{key}\" was reset"));
+            }
+            if let Some(v) = salvaged {
+                kept.insert(key, v);
+            }
+        }
+        serde_json::from_value(serde_json::Value::Object(kept)).ok()
+    }
+
+    /// Keeps the bytes of an unparseable settings file next to it before a save replaces them.
+    fn keep_corrupt_copy(path: &std::path::Path, raw: &[u8]) {
+        const MAX_KEPT: usize = 3;
+        if raw.iter().all(|b| b.is_ascii_whitespace() || *b == 0) {
+            return;
+        }
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        else {
+            return;
+        };
+        let prefix = format!("{name}.corrupt-");
+        let mut existing: Vec<PathBuf> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| e.path())
+            .collect();
+        existing.sort();
+        if existing.last().and_then(|p| fs::read(p).ok()).as_deref() == Some(raw) {
+            return;
+        }
+        let stamp: String = crate::logger::format_local_timestamp()
+            .chars()
+            .map(|c| if c.is_ascii_digit() { c } else { '-' })
+            .collect();
+        if let Err(e) = fs::write(dir.join(format!("{prefix}{stamp}")), raw) {
+            crate::logger::warn("Settings", &format!("could not keep the corrupt settings file: {e}"));
+            return;
+        }
+        let excess = (existing.len() + 1).saturating_sub(MAX_KEPT);
+        for old in existing.iter().take(excess) {
+            let _ = fs::remove_file(old);
+        }
+    }
+
     pub(in crate::app_ui) fn load_from_paths_raw(paths: &[PathBuf]) -> Option<Self> {
         let mut parsed_list: Vec<(std::time::SystemTime, Self)> = Vec::new();
         for p in paths {
-            if let Ok(txt) = fs::read_to_string(p) {
-                if let Ok(mut s) = serde_json::from_str::<Self>(&txt) {
+            if let Ok(raw) = fs::read(p) {
+                let parsed = Self::parse_lenient(&raw);
+                if parsed.is_none() {
+                    Self::keep_corrupt_copy(p, &raw);
+                }
+                if let Some(mut s) = parsed {
                     s.user_token = am_api::normalize_user_token(&s.user_token);
                     s.perf_policy.sanitize();
                     if !s.netease_cookie.trim().is_empty() {
@@ -2142,5 +2257,74 @@ mod visual_render_tier_settings_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lenient_settings_load_tests {
+    use super::*;
+
+    fn scratch_file(tag: &str) -> (crate::paths::ScopedTestDataDir, PathBuf) {
+        let guard = crate::paths::ScopedTestDataDir::temp_unique(tag);
+        let dir = crate::paths::roaming_root().expect("test data dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        (guard, dir.join("settings_v2.json"))
+    }
+
+    fn corrupt_copies(file: &std::path::Path) -> usize {
+        std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .count()
+    }
+
+    #[test]
+    fn one_unknown_value_only_resets_its_own_field() {
+        let (_guard, file) = scratch_file("lenient_settings_enum");
+        let mut s = AppSettings::default();
+        s.storefront = "jp".into();
+        s.skipped_update_version = "v9.9.9".into();
+        s.lyrics_library_dirs = vec!["a".into(), "b".into()];
+        let mut json = serde_json::to_value(&s).unwrap();
+        json["visual_render_tier"] = serde_json::json!("from_a_newer_version");
+        json["lyrics_library_dirs"][0] = serde_json::json!(5);
+        json["lyrics_tagged_emphasis_fx"]["glow"] = serde_json::json!("maybe");
+        std::fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let loaded = AppSettings::load_from_paths(&[file.clone()]).expect("still loads");
+        assert_eq!(loaded.storefront, "jp");
+        assert_eq!(loaded.skipped_update_version, "v9.9.9");
+        assert_eq!(loaded.visual_render_tier, AppSettings::default().visual_render_tier);
+        assert_eq!(loaded.lyrics_library_dirs, vec!["b".to_string()]);
+        assert_eq!(corrupt_copies(&file), 0);
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_reset_settings() {
+        let json = serde_json::json!({ "storefront": "jp" }).to_string();
+        let loaded = AppSettings::parse_lenient(format!("\u{feff}{json}").as_bytes());
+        assert_eq!(loaded.map(|s| s.storefront).as_deref(), Some("jp"));
+    }
+
+    #[test]
+    fn a_file_that_is_not_json_is_copied_and_copies_stay_limited() {
+        let (_guard, file) = scratch_file("lenient_settings_corrupt");
+        std::fs::write(&file, b"{\"storefront\": \"jp\", ").unwrap();
+        assert!(AppSettings::load_from_paths(&[file.clone()]).is_none());
+        assert_eq!(corrupt_copies(&file), 1);
+        // The same content again needs no second copy.
+        assert!(AppSettings::load_from_paths(&[file.clone()]).is_none());
+        assert_eq!(corrupt_copies(&file), 1);
+        for i in 0..6 {
+            std::fs::write(&file, format!("broken {i}")).unwrap();
+            let _ = AppSettings::load_from_paths(&[file.clone()]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!((1..=3).contains(&corrupt_copies(&file)));
+        std::fs::write(&file, b"").unwrap();
+        let before = corrupt_copies(&file);
+        let _ = AppSettings::load_from_paths(&[file.clone()]);
+        assert_eq!(corrupt_copies(&file), before);
     }
 }

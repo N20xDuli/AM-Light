@@ -1403,8 +1403,12 @@ impl AppUi {
             None
         };
 
+        let is_skipped = !manual
+            && updater::is_skipped_version(&self.settings.skipped_update_version, &info.tag);
+
         // Silent background pre-download for next-launch install when enabled!
         if !manual
+            && !is_skipped
             && self.settings.auto_download_silent_install
             && staged.is_none()
             && self.wake_hwnd != 0
@@ -1413,10 +1417,6 @@ impl AppUi {
             self.start_update_download_async(info.clone(), false);
         }
 
-        let is_skipped = !manual
-            && !self.settings.skipped_update_version.is_empty()
-            && updater::normalize_version(&self.settings.skipped_update_version)
-                == updater::normalize_version(&info.tag);
         if !is_skipped {
             let notes_lines = format_release_notes_preview(&info.notes, 6);
             let status_text = if staged.is_some() {
