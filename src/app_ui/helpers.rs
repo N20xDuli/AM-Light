@@ -771,6 +771,106 @@ pub(in crate::app_ui) async fn start_fetched_list(
     started
 }
 
+/// The song after the current one, looked up while the current one was still playing.
+struct PreparedStart {
+    tag: &'static str,
+    track_id: String,
+    quality_tag: String,
+    stream: backends::ResolvedAudioStream,
+    seed: Option<native_player::ProgressiveSeed>,
+    at: std::time::Instant,
+}
+
+static PREPARED_START: std::sync::Mutex<Option<PreparedStart>> = std::sync::Mutex::new(None);
+/// Stream addresses expire; an older preparation is looked up again.
+const PREPARED_START_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn take_prepared_start(tag: &str, track_id: &str, quality_tag: &str) -> Option<PreparedStart> {
+    PREPARED_START
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .filter(|p| {
+            p.tag == tag
+                && p.track_id == track_id
+                && p.quality_tag == quality_tag
+                && p.at.elapsed() < PREPARED_START_TTL
+        })
+}
+
+/// Looks up the NetEase / QQ Music / Kugou song that follows the one of session `gen` and fetches
+/// its first block, so that it starts without a pause.
+pub(in crate::app_ui) async fn prepare_next_native_track(
+    backend_tag: &str,
+    track: &AgentTrackInput,
+    gen: u64,
+) {
+    let played_another_way = ["local:", "webdav:", "subsonic:", "bili:"]
+        .into_iter()
+        .chain([crate::custom_sources::CUSTOM_TRACK_ID_PREFIX, am_import::AM_PENDING_ID_PREFIX])
+        .any(|prefix| track.id.starts_with(prefix));
+    if played_another_way || !matches!(backend_tag, "netease" | "qqmusic" | "kugou") {
+        return;
+    }
+    let (tag, quality_tag) = catalog_stream_source(backend_tag, track);
+    let Ok(stream) = resolve_catalog_stream(tag, track).await else {
+        return;
+    };
+    let cache_key = native_player::stream_cache_key_for(&stream, tag, &track.id, &quality_tag);
+    let cached = tokio::task::spawn_blocking(move || {
+        native_player::find_cached_stream_for_key(cache_key).is_some()
+    })
+    .await
+    .unwrap_or(false);
+    let seed = if cached || !native_player::is_progressive_stream_eligible(&stream) {
+        None
+    } else {
+        native_player::probe_progressive_stream(&stream, Some(gen)).await.ok()
+    };
+    if native_player::current_session_gen() == gen {
+        *PREPARED_START.lock().unwrap_or_else(|e| e.into_inner()) = Some(PreparedStart {
+            tag,
+            track_id: track.id.clone(),
+            quality_tag,
+            stream,
+            seed,
+            at: std::time::Instant::now(),
+        });
+    }
+}
+
+/// Catalog service of a song and the quality wanted from it, as the stream cache names them.
+fn catalog_stream_source(backend_tag: &str, track: &AgentTrackInput) -> (&'static str, String) {
+    if backend_tag == "netease" || track.id.starts_with("ne:") {
+        ("netease", format!("{:?}", runtime_ctx::netease_stream_creds().1))
+    } else if backend_tag == "kugou" || track.id.starts_with("kg:") {
+        ("kugou", format!("{:?}", runtime_ctx::kugou_stream_creds().1))
+    } else {
+        ("qqmusic", format!("{:?}", runtime_ctx::qq_stream_creds().1))
+    }
+}
+
+async fn resolve_catalog_stream(
+    tag: &str,
+    track: &AgentTrackInput,
+) -> Result<backends::ResolvedAudioStream, String> {
+    let catalog_id = track.catalog_id.as_deref();
+    match tag {
+        "netease" => {
+            let (ck, q) = runtime_ctx::netease_stream_creds();
+            netease_api::resolve_song_stream(&track.id, q, ck.as_deref()).await
+        }
+        "kugou" => {
+            let (ck, q) = runtime_ctx::kugou_stream_creds();
+            kugou_api::resolve_song_stream(&track.id, catalog_id, q, ck.as_deref()).await
+        }
+        _ => {
+            let (ck, q) = runtime_ctx::qq_stream_creds();
+            qq_api::resolve_song_stream(&track.id, catalog_id, q, ck.as_deref()).await
+        }
+    }
+}
+
 pub(in crate::app_ui) async fn resolve_and_start_native_track(
     backend_tag: &str,
     queue_replace: Option<(Vec<AgentTrackInput>, usize)>,
@@ -1030,36 +1130,11 @@ pub(in crate::app_ui) async fn resolve_and_start_native_track(
         .map_err(|e| e.to_string())?;
     }
 
-    let is_ne = backend_tag == "netease" || track.id.starts_with("ne:");
-    let is_kg = backend_tag == "kugou" || track.id.starts_with("kg:");
-    let (stream, quality_tag) = if is_ne {
-        let (ck, q) = runtime_ctx::netease_stream_creds();
-        let q_tag = format!("{q:?}");
-        (
-            netease_api::resolve_song_stream(&track.id, q, ck.as_deref()).await?,
-            q_tag,
-        )
-    } else if is_kg {
-        let (ck, q) = runtime_ctx::kugou_stream_creds();
-        let q_tag = format!("{q:?}");
-        (
-            kugou_api::resolve_song_stream(
-                &track.id,
-                track.catalog_id.as_deref(),
-                q,
-                ck.as_deref(),
-            )
-            .await?,
-            q_tag,
-        )
-    } else {
-        let (ck, q) = runtime_ctx::qq_stream_creds();
-        let q_tag = format!("{q:?}");
-        (
-            qq_api::resolve_song_stream(&track.id, track.catalog_id.as_deref(), q, ck.as_deref())
-                .await?,
-            q_tag,
-        )
+    let (tag_str, quality_tag) = catalog_stream_source(backend_tag, track);
+    let mut prepared = take_prepared_start(tag_str, &track.id, &quality_tag);
+    let stream = match prepared.as_mut().map(|p| std::mem::take(&mut p.stream)) {
+        Some(stream) => stream,
+        None => resolve_catalog_stream(tag_str, track).await?,
     };
 
     if let Some(eg) = expected_gen {
@@ -1067,14 +1142,6 @@ pub(in crate::app_ui) async fn resolve_and_start_native_track(
             return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
         }
     }
-
-    let tag_str = if is_ne {
-        "netease"
-    } else if is_kg {
-        "kugou"
-    } else {
-        "qqmusic"
-    };
 
     // 1. Persistent keyed cache hit -> play the local file immediately (no audio download).
     let cache_key = native_player::stream_cache_key_for(&stream, tag_str, &track.id, &quality_tag);
@@ -1102,7 +1169,11 @@ pub(in crate::app_ui) async fn resolve_and_start_native_track(
     //    (first block validated up front; every fetched block is written through to the keyed cache).
     //    Any setup failure keeps the blocking full-download fallback below.
     if native_player::is_progressive_stream_eligible(&stream) {
-        match native_player::probe_progressive_stream(&stream, expected_gen).await {
+        let probed = match prepared.and_then(|p| p.seed) {
+            Some(seed) => Ok(seed),
+            None => native_player::probe_progressive_stream(&stream, expected_gen).await,
+        };
+        match probed {
             Ok(seed) => {
                 let tag_s = tag_str.to_string();
                 let stream_p = stream.clone();
@@ -2547,5 +2618,36 @@ pub fn eval_visualizer_hud_target(
         1.0
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod prepared_start_tests {
+    use super::*;
+
+    #[test]
+    fn a_prepared_song_is_used_once_and_only_for_the_same_song_and_quality() {
+        let prepare = |at: std::time::Instant| {
+            *PREPARED_START.lock().unwrap_or_else(|e| e.into_inner()) = Some(PreparedStart {
+                tag: "netease",
+                track_id: "ne:1".to_string(),
+                quality_tag: "Lossless".to_string(),
+                stream: Default::default(),
+                seed: None,
+                at,
+            });
+        };
+        let now = std::time::Instant::now();
+        prepare(now);
+        assert!(take_prepared_start("netease", "ne:1", "Lossless").is_some());
+        assert!(take_prepared_start("netease", "ne:1", "Lossless").is_none());
+        prepare(now);
+        assert!(take_prepared_start("netease", "ne:2", "Lossless").is_none());
+        prepare(now);
+        assert!(take_prepared_start("netease", "ne:1", "Standard").is_none());
+        if let Some(long_ago) = now.checked_sub(PREPARED_START_TTL) {
+            prepare(long_ago);
+            assert!(take_prepared_start("netease", "ne:1", "Lossless").is_none());
+        }
     }
 }
