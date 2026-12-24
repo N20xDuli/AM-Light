@@ -708,6 +708,21 @@ impl AppUi {
         self.play_tracks_async_for_backend(base, clamped, None, Some(playing_be));
     }
 
+    /// What to say when there is no next (or previous) song in the list Spotify plays.
+    fn spotify_list_ends(&self, forward: bool) -> Option<&'static str> {
+        let base = self.base_queue_tracks();
+        let at = self.current_base_index(&base)?;
+        // Which of two equal songs is playing is not known.
+        if base.iter().filter(|t| same_queue_song(t, &base[at])).count() > 1 {
+            return None;
+        }
+        if forward {
+            (at + 1 == base.len()).then_some("已是最后一首")
+        } else {
+            (at == 0).then_some("已是第一首")
+        }
+    }
+
     pub(in crate::app_ui) fn control_player(&mut self, action: &str, seek_sec: Option<f64>) {
         let backend = self.effective_playing_backend();
         // Deterministically resolve `"toggle"` on the UI thread into explicit `"pause"` / `"play"`
@@ -790,6 +805,26 @@ impl AppUi {
                         self.set_banner("已是第一首".to_string(), false);
                         return;
                     }
+                }
+            }
+            // The other players restart a song well under way and stop at the ends of the list by
+            // themselves.
+            if matches!(backend, PlaybackBackend::Spotify | PlaybackBackend::AppleMusicWeb)
+                && is_prev
+                && !self.playback_loading
+                && self.live_position() > 4.0
+            {
+                self.control_player("seek", Some(0.0));
+                return;
+            }
+            if backend == PlaybackBackend::Spotify
+                && !self.hybrid_queue_active
+                && !self.repeat_on
+                && !self.repeat_mode.is_active()
+            {
+                if let Some(edge) = self.spotify_list_ends(is_next) {
+                    self.set_banner(edge.to_string(), false);
+                    return;
                 }
             }
         } else if (effective_act.eq_ignore_ascii_case("play")

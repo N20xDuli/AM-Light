@@ -729,3 +729,26 @@ fn the_play_button_of_a_list_passes_over_songs_that_cannot_be_played() {
     assert_eq!(first_playable(&list, 2, true), 2);
     assert_eq!(first_playable(&list[..1], 0, true), 0);
 }
+
+#[test]
+fn previous_and_the_ends_of_the_list_work_the_same_on_spotify() {
+    let be = PlaybackBackend::Spotify;
+    let mut ui = ui_playing(be, &["sp:1", "sp:2"], "sp:1");
+    ui.control_player("prev", None);
+    assert_eq!(ui.smtc.title, song("sp:1").name);
+    assert!(ui.smtc.position_sec < 1.0, "a song under way starts over");
+    assert_eq!(banner(&ui), "");
+    ui.control_player("prev", None);
+    assert_eq!(banner(&ui), "已是第一首");
+
+    ui.banner_text = None;
+    ui.control_player("next", None);
+    assert_eq!(banner(&ui), "");
+    ui.on_playback_state_changed(state("sp:2", be, "Playing", 60.0, 200.0));
+    ui.control_player("next", None);
+    assert_eq!(banner(&ui), "已是最后一首");
+    ui.banner_text = None;
+    ui.apply_repeat_mode(RepeatMode::All);
+    ui.control_player("next", None);
+    assert_eq!(banner(&ui), "");
+}

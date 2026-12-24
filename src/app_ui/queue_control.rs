@@ -107,7 +107,7 @@ pub struct QueueRowDrag {
     pub moved: bool,
 }
 
-fn same_queue_song(a: &AgentTrackInput, b: &AgentTrackInput) -> bool {
+pub(in crate::app_ui) fn same_queue_song(a: &AgentTrackInput, b: &AgentTrackInput) -> bool {
     (!a.id.is_empty() && a.id == b.id) || (a.name == b.name && a.artist_name == b.artist_name)
 }
 
