@@ -25,7 +25,7 @@ pub(in crate::app_ui) struct ShelfCard<'a> {
     pub artist: bool,
     pub station: bool,
     /// An editorial song has no track data of its own: play it from what the card shows.
-    bare_song: bool,
+    pub bare_song: bool,
 }
 
 impl<'a> ShelfCard<'a> {
