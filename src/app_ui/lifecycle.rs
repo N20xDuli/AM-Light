@@ -5968,7 +5968,7 @@ impl AppUi {
         if !self.search_box_rect.contains(lx, ly) {
             return false;
         }
-        if !self.search_query.is_empty() && lx >= self.search_box_rect.right() - 28.0 {
+        if !self.search_query.is_empty() && lx >= self.search_box_rect.right() - sidebar::SEARCH_CLEAR_W {
             return false;
         }
         lx >= self.search_box_rect.x + 28.0

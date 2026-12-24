@@ -230,6 +230,24 @@ pub(in crate::app_ui) fn random_start_index(len: usize) -> usize {
     crate::backends::random_start_index(len)
 }
 
+/// Largest size up to `size` at which a UI label fits `max_w` on one line, never below `min_size`.
+pub(in crate::app_ui) fn fit_text_size(
+    r: &mut D2DRenderer,
+    label: &str,
+    weight: u16,
+    size: f32,
+    min_size: f32,
+    max_w: f32,
+) -> f32 {
+    let w = r.measure_single_line_text_width(&i18n::translate_ui_text(label), size, weight);
+    if w <= max_w {
+        size
+    } else {
+        // Text formats are cached by tenths of a DIP.
+        (size * max_w / w.max(1.0) * 10.0).floor().max(min_size * 10.0) / 10.0
+    }
+}
+
 pub(in crate::app_ui) fn intersect_rect(a: RectF, b: RectF) -> Option<RectF> {
     let x1 = a.x.max(b.x);
     let y1 = a.y.max(b.y);

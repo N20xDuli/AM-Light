@@ -102,6 +102,11 @@ pub(crate) fn resolve_minimal_pill_subtitle(
 pub(in crate::app_ui) const SIDEBAR_FOOTER_MARGIN: f32 = 8.0;
 /// Height of the sidebar bottom-left account/settings button.
 pub(in crate::app_ui) const SIDEBAR_FOOTER_H: f32 = 44.0;
+/// Gap between the window edge and the overlay sidebar of narrow windows.
+const SIDEBAR_DRAWER_INSET: f32 = 8.0;
+const SIDEBAR_DRAWER_RADIUS: f32 = 16.0;
+/// Width of the button that empties the search box, at its right end.
+pub(in crate::app_ui) const SEARCH_CLEAR_W: f32 = 34.0;
 
 /// Controls how [`AppUi::draw_ipad_sidebar`] paints its background surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2179,7 +2184,12 @@ impl AppUi {
             Theme::accent(),
         );
 
-        let text_vp = RectF::new(sbox.x + 36.0, sbox.y, (sbox.w - 64.0).max(24.0), sbox.h);
+        let text_vp = RectF::new(
+            sbox.x + 36.0,
+            sbox.y,
+            (sbox.w - 36.0 - SEARCH_CLEAR_W).max(24.0),
+            sbox.h,
+        );
         self.search_cursor = self.clamp_search_byte_idx(self.search_cursor);
         if self.search_char_xs_query != self.search_query {
             self.search_char_xs = r.compute_single_line_char_xs(&self.search_query, 14.0, 400);
@@ -2264,16 +2274,19 @@ impl AppUi {
             action: UiAction::FocusSearch,
         });
         if !self.search_query.is_empty() {
-            let clr = RectF::new(sbox.right() - 28.0, sbox.y + 6.0, 22.0, 24.0);
-            r.draw_text(
-                "×",
-                clr,
-                15.0,
-                600,
-                Theme::text_secondary(),
-                TextAlign::Center,
-                true,
-                false,
+            let clr = RectF::new(sbox.right() - SEARCH_CLEAR_W, sbox.y, SEARCH_CLEAR_W, sbox.h);
+            let clr_hov = clr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let clr_t = self.eval_hover_alpha(fnv1a_hover_key("search", "clear"), clr_hov);
+            let (cx, cy) = (clr.x + 15.0, clr.center_y());
+            r.fill_circle(cx, cy, 8.0, Theme::ink(0.36 + 0.24 * clr_t));
+            r.draw_icon(
+                SfIcon::WinClose,
+                RectF::new(cx - 6.0, cy - 6.0, 12.0, 12.0),
+                if Theme::is_light() {
+                    Color::rgb(255, 255, 255)
+                } else {
+                    Color::rgb(24, 24, 28)
+                },
             );
             self.hit_regions.push(HitRegion {
                 rect: clr,
@@ -2890,8 +2903,37 @@ impl AppUi {
             "am-virtual-playlist" => SfIcon::UploadCloud,
             "bili-toview" => SfIcon::Clock,
             "bili-season" | "bili-series" => SfIcon::Albums,
-            _ => SfIcon::Star,
+            _ => SfIcon::MusicNote,
         }
+    }
+
+    /// Stands in for a playlist's missing artwork. The favourites list keeps its bright tile with
+    /// the star; every other list gets a quiet one.
+    fn draw_sidebar_playlist_placeholder(
+        r: &mut D2DRenderer,
+        thumb: RectF,
+        pl: &MediaCardItem,
+        alpha: f32,
+    ) {
+        let favourites = netease_api::is_liked_music_playlist(&pl.title, None)
+            || matches!(
+                pl.title.trim(),
+                "喜爱的歌曲" | "喜愛的歌曲" | "Favourite Songs" | "お気に入りの曲" | "좋아하는 노래"
+            );
+        let (tile, icon, ink) = if favourites {
+            let tile = if Theme::is_light() {
+                Color::rgb(232, 232, 238)
+            } else {
+                Color::rgb(245, 245, 247)
+            };
+            (tile, SfIcon::Star, Theme::accent())
+        } else {
+            let icon = Self::sidebar_playlist_placeholder_icon(&pl.kind);
+            let ink = if icon == SfIcon::MusicNote { Theme::text_muted() } else { Theme::accent() };
+            (Theme::ink(0.10), icon, ink)
+        };
+        r.fill_rounded_rect(thumb, 5.0, tile.with_alpha(tile.a * alpha));
+        r.draw_icon(icon, thumb.inset(thumb.w * 0.19, thumb.h * 0.19), ink.with_alpha(alpha));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2935,17 +2977,7 @@ impl AppUi {
                 drew_t = r.draw_rounded_artwork(u, false, thumb, 5.0, row_alpha);
             }
             if !drew_t {
-                let ph_bg = if Theme::is_light() {
-                    Color::rgb(232, 232, 238)
-                } else {
-                    Color::rgb(245, 245, 247)
-                };
-                r.fill_rounded_rect(thumb, 5.0, ph_bg.with_alpha(row_alpha));
-                r.draw_icon(
-                    Self::sidebar_playlist_placeholder_icon(&pl.kind),
-                    thumb.inset(4.5, 4.5),
-                    Theme::accent().with_alpha(row_alpha),
-                );
+                Self::draw_sidebar_playlist_placeholder(r, thumb, pl, row_alpha);
             }
 
             let pl_pending = self.settings.playback_backend.is_apple_music()
@@ -3061,17 +3093,7 @@ impl AppUi {
             drew = r.draw_rounded_artwork(u, false, thumb, 5.0, a);
         }
         if !drew {
-            let ph_bg = if Theme::is_light() {
-                Color::rgb(232, 232, 238)
-            } else {
-                Color::rgb(245, 245, 247)
-            };
-            r.fill_rounded_rect(thumb, 5.0, ph_bg.with_alpha(a));
-            r.draw_icon(
-                Self::sidebar_playlist_placeholder_icon(&pl.kind),
-                thumb.inset(4.0, 4.0),
-                Theme::accent().with_alpha(a),
-            );
+            Self::draw_sidebar_playlist_placeholder(r, thumb, pl, a);
         }
         let pl_pending = self.settings.playback_backend.is_apple_music()
             && self.pending_sync_count_for_playlist(&pl.id) > 0;

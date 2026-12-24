@@ -1856,10 +1856,12 @@ impl AppUi {
             r.fill_rounded_rect(cr, 9.0, bg);
             r.stroke_rounded_rect_inset(cr, 9.0, border, if chip.active { 1.0 } else { 0.75 });
             r.fill_circle(cr.x + 11.0, cr.center_y(), 3.5, chip.accent);
+            let label_r = RectF::new(cr.x + 19.0, cr.y, cr.w - 23.0, cr.h);
+            let label_size = fit_text_size(r, &chip.label, 600, 11.6, 10.0, label_r.w - 1.0);
             r.draw_text(
                 &chip.label,
-                RectF::new(cr.x + 20.0, cr.y, cr.w - 25.0, cr.h),
-                11.6,
+                label_r,
+                label_size,
                 if chip.active { 600 } else { 500 },
                 if chip.active {
                     Theme::text_primary()
