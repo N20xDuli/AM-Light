@@ -234,6 +234,39 @@ pub fn compute_monotonic_sw_wait_ns(
     deadline.saturating_duration_since(now).as_nanos() as u64
 }
 
+/// Whether anyone can see this session's screen, from the messages Windows sends about it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionScreen {
+    locked: bool,
+    disconnected: bool,
+    display_off: bool,
+}
+
+impl SessionScreen {
+    /// `wParam` of `WM_WTSSESSION_CHANGE`.
+    pub fn on_session_change(&mut self, event: usize) {
+        match event {
+            // WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT
+            1 | 3 => self.disconnected = false,
+            // WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT
+            2 | 4 => self.disconnected = true,
+            // WTS_SESSION_LOCK, WTS_SESSION_UNLOCK
+            7 => self.locked = true,
+            8 => self.locked = false,
+            _ => {}
+        }
+    }
+
+    /// Value of `GUID_SESSION_DISPLAY_STATUS`: 0 off, 1 on, 2 dimmed.
+    pub fn on_display_status(&mut self, status: u32) {
+        self.display_off = status == 0;
+    }
+
+    pub fn is_out_of_sight(self) -> bool {
+        self.locked || self.disconnected || self.display_off
+    }
+}
+
 /// Rest of one monitor refresh (in nanoseconds) for a frame that nothing but input asked for.
 /// Mice report up to 8000 times a second, far more often than the screen can show.
 pub fn min_frame_wait_ns(since_last_frame: std::time::Duration, monitor_hz: u32) -> u64 {
@@ -788,11 +821,20 @@ mod win_app {
     const MARQUEE_WAKE_TIMER_ID: usize = 0xA118;
     const TRAY_TOOLTIP_FLUSH_TIMER_ID: usize = 0xA119;
     const TRAY_REGISTER_RETRY_TIMER_ID: usize = 0xA11A;
+    const CLOAK_POLL_TIMER_ID: usize = 0xA11B;
+    const WM_POWERBROADCAST: u32 = 0x0218;
+    const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
 
     struct WindowContext {
         renderer: D2DRenderer,
         ui: AppUi,
         dirty: bool,
+        screen: crate::SessionScreen,
+        /// On another virtual desktop.
+        cloaked: bool,
+        last_cloak_check: Instant,
+        /// Shown, but out of sight: locked, display off or cloaked. Frames stop as if minimised.
+        concealed: bool,
         in_sizemove: bool,
         last_modal_render: Instant,
         high_surrogate: Option<u16>,
@@ -1489,6 +1531,27 @@ mod win_app {
         }
     }
 
+    /// Concealing pauses the page the way minimising does, but has no restore animation.
+    fn was_minimized(ctx: &WindowContext) -> bool {
+        ctx.ui.is_window_minimized && !ctx.concealed
+    }
+
+    unsafe fn update_concealed(hwnd: HWND, ctx: &mut WindowContext, was_animating: bool) {
+        // Switching virtual desktops sends no message, so it is looked up while frames are drawn
+        // and polled until the window is back.
+        if ctx.concealed
+            || (was_animating && ctx.last_cloak_check.elapsed() >= Duration::from_millis(500))
+        {
+            ctx.last_cloak_check = Instant::now();
+            ctx.cloaked = win_compat::is_window_cloaked(hwnd);
+        }
+        let concealed = ctx.cloaked || ctx.screen.is_out_of_sight();
+        if ctx.concealed && !concealed {
+            ctx.dirty = true;
+        }
+        ctx.concealed = concealed;
+    }
+
     fn cancel_pending_minimize_in_ctx(ctx: &mut WindowContext) -> bool {
         if ctx.ui.cancel_pending_minimize_transition() {
             let _ = ctx.ui.window_transition.take_needs_dcomp_reset();
@@ -1668,7 +1731,7 @@ mod win_app {
             if let Ok(mut borrow) = cell.try_borrow_mut() {
                 if let Some(ctx) = borrow.as_mut() {
                     if !cancel_pending_minimize_in_ctx(ctx)
-                        && (restoring_from_hidden_or_iconic || ctx.ui.is_window_minimized)
+                        && (restoring_from_hidden_or_iconic || was_minimized(ctx))
                     {
                         // Pre-arm RestoreFromMinimize BEFORE ShowWindow so frame 0 starts at
                         // opacity 0.0 / scale 0.90 / +28 DIP with ZERO 1-frame full-opacity flash!
@@ -2422,7 +2485,7 @@ mod win_app {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
                                 if !cancel_pending_minimize_in_ctx(ctx)
-                                    && (IsIconic(hwnd).as_bool() || ctx.ui.is_window_minimized)
+                                    && (IsIconic(hwnd).as_bool() || was_minimized(ctx))
                                 {
                                     // Pre-arm RestoreFromMinimize BEFORE DefWindowProcW unhides the HWND
                                     // so frame 0 is already at opacity 0.0 (zero 1-frame full-opacity flash).
@@ -2453,7 +2516,7 @@ mod win_app {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
                                 if !cancel_pending_minimize_in_ctx(ctx)
-                                    && ctx.ui.is_window_minimized
+                                    && was_minimized(ctx)
                                     && !ctx.ui.window_transition.is_kind(
                                         crate::window_transition::WindowTransitionKind::RestoreFromMinimize,
                                     )
@@ -2496,7 +2559,7 @@ mod win_app {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
-                                let was_min = ctx.ui.is_window_minimized;
+                                let was_min = was_minimized(ctx);
                                 ctx.ui.resume_from_minimize();
                                 if was_min
                                     && !ctx.ui.window_transition.is_kind(
@@ -2547,6 +2610,30 @@ mod win_app {
                 res
             }
 
+            WM_WTSSESSION_CHANGE => {
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.screen.on_session_change(wparam.0);
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+
+            WM_POWERBROADCAST => {
+                if let Some(status) = win_compat::session_display_status(wparam, lparam) {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.screen.on_display_status(status);
+                            }
+                        }
+                    });
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
             WM_DISPLAYCHANGE => {
                 let in_fs = is_ctx_fullscreen();
                 if in_fs || IsZoomed(hwnd).as_bool() {
@@ -2594,6 +2681,8 @@ mod win_app {
                         if let Some(ctx) = borrow.as_mut() {
                             ctx.ui.is_window_focused = !deactivated;
                             if !deactivated {
+                                // Only a window in sight is activated, should the unlock message get lost.
+                                ctx.screen = crate::SessionScreen::default();
                                 // Cancel-on-activate safety: abort any in-flight deferred minimize
                                 // glide-out immediately so the window stays visible & responsive!
                                 let _ = cancel_pending_minimize_in_ctx(ctx);
@@ -4073,6 +4162,10 @@ mod win_app {
                     renderer,
                     ui,
                     dirty: true,
+                    screen: crate::SessionScreen::default(),
+                    cloaked: false,
+                    last_cloak_check: Instant::now(),
+                    concealed: false,
                     in_sizemove: false,
                     last_modal_render: Instant::now(),
                     high_surrogate: None,
@@ -4117,6 +4210,8 @@ mod win_app {
             let _ = InvalidateRect(Some(hwnd), None, false);
             sync_global_hotkeys_for_hwnd(hwnd);
 
+            win_compat::watch_session_screen(hwnd);
+
             // High-resolution kernel timer on Win10 1803+, falling back to standard waitable timer on Win7/8
             let hr_timer: Option<HANDLE> = win_compat::create_waitable_timer_compat();
 
@@ -4132,15 +4227,23 @@ mod win_app {
                 watchdog::start_ui_watchdog(hwnd.0 as isize, crate::sync_guard::current_tid());
             }
 
+            let mut was_animating = false;
             while running {
-                let is_minimized = IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool();
+                let is_hidden = IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool();
+                let mut is_minimized = is_hidden;
+                let mut cloaked = false;
                 let mut animating = false;
 
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
-                            if !is_minimized {
+                            if is_hidden {
+                                ctx.concealed = false;
+                            } else {
                                 let _ = sync_window_geometry_if_needed(hwnd, ctx, false);
+                                update_concealed(hwnd, ctx, was_animating);
+                                is_minimized = ctx.concealed;
+                                cloaked = ctx.concealed && ctx.cloaked;
                             }
                             let force_mon = ctx.force_mon_refresh;
                             ctx.force_mon_refresh = false;
@@ -4149,7 +4252,8 @@ mod win_app {
                             if is_minimized {
                                 let was_min = ctx.ui.is_window_minimized;
                                 ctx.ui.pause_motion_art_for_minimize();
-                                if !was_min
+                                if is_hidden
+                                    && !was_min
                                     && (ctx.ui.is_aggressive_memory_trim_enabled()
                                         || ctx.ui.has_pending_heavy_mem_trim())
                                 {
@@ -4172,6 +4276,8 @@ mod win_app {
                         crate::logger::warn("ui", "Skipped re-entrant WIN_CTX borrow in main loop tick");
                     }
                 });
+
+                was_animating = animating;
 
                 // Only transition EcoQoS / timer-resolution guard on visible-animating <-> idle/minimized changes!
                 eco_qos_guard.apply(is_minimized, animating);
@@ -4422,8 +4528,11 @@ mod win_app {
                     } else {
                         let _ = KillTimer(Some(hwnd), MARQUEE_WAKE_TIMER_ID);
                     }
-
-
+                    if cloaked {
+                        let _ = SetTimer(Some(hwnd), CLOAK_POLL_TIMER_ID, 100, None);
+                    } else {
+                        let _ = KillTimer(Some(hwnd), CLOAK_POLL_TIMER_ID);
+                    }
 
                     // Restore OS default power throttling before blocking in GetMessageW!
                     eco_qos_guard.apply(is_minimized, false);
@@ -5011,8 +5120,28 @@ mod tray_tests {
 
 #[cfg(test)]
 mod frame_pacing_tests {
-    use super::{min_frame_wait_ns, vsync_wait_ns, VblankClock};
+    use super::{min_frame_wait_ns, vsync_wait_ns, SessionScreen, VblankClock};
     use std::time::Duration;
+
+    #[test]
+    fn a_locked_disconnected_or_dark_screen_is_out_of_sight() {
+        let mut s = SessionScreen::default();
+        assert!(!s.is_out_of_sight());
+        // Fast user switching locks as well; both have to end.
+        s.on_session_change(7);
+        s.on_session_change(2);
+        s.on_session_change(1);
+        assert!(s.is_out_of_sight());
+        s.on_session_change(8);
+        assert!(!s.is_out_of_sight());
+        s.on_display_status(2);
+        assert!(!s.is_out_of_sight(), "dimmed is still readable");
+        s.on_display_status(0);
+        assert!(s.is_out_of_sight());
+        s.on_display_status(1);
+        s.on_session_change(5);
+        assert_eq!(s, SessionScreen::default());
+    }
 
     #[test]
     fn vsync_wait_lands_on_vblanks_without_drifting() {
