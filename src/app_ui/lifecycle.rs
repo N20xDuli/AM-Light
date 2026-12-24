@@ -710,6 +710,7 @@ impl AppUi {
             mini_marquee_start: now,
             mini_marquee_text_w: 0.0,
             mini_marquee_box_w: 0.0,
+            player_fx: PlayerFx::default(),
             queue_popover_rect: RectF::default(),
             queue_scroll_y: 0.0,
             queue_scroll_target_y: 0.0,
@@ -5307,7 +5308,7 @@ impl AppUi {
         {
             return true;
         }
-        if !self.top_bar_guard_spring.is_settled_norm() {
+        if !self.top_bar_guard_spring.is_settled_norm() || self.player_fx.is_animating() {
             return true;
         }
         if self.route == PageRoute::Settings
@@ -5616,7 +5617,7 @@ impl AppUi {
         {
             return true;
         }
-        if !self.top_bar_guard_spring.is_settled_norm() {
+        if !self.top_bar_guard_spring.is_settled_norm() || self.player_fx.is_animating() {
             return true;
         }
         if self.route == PageRoute::Settings

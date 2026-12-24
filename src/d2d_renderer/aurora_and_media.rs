@@ -2805,18 +2805,15 @@ impl D2DRenderer {
                     add_poly(&[(-0.52, 0.04), (-0.12, 0.46), (0.56, -0.42)], false, false);
                 }
                 IconGeomKind::SpeakerBodyFill => {
-                    add_poly(
-                        &[
-                            (-0.64, -0.24),
-                            (-0.32, -0.24),
-                            (0.06, -0.58),
-                            (0.06, 0.58),
-                            (-0.32, 0.24),
-                            (-0.64, 0.24),
-                        ],
-                        true,
-                        true,
-                    );
+                    add_poly(&player_glyphs::SPEAKER_BODY, true, true);
+                }
+                IconGeomKind::SpeakerCutFill => {
+                    for above in [true, false] {
+                        add_poly(&player_glyphs::speaker_beside_slash(above), true, true);
+                    }
+                }
+                IconGeomKind::SkipArrow(forward) => {
+                    add_poly(&player_glyphs::skip_arrow(forward), true, true);
                 }
                 IconGeomKind::SpeakerWaveStroke => {
                     let mut pts = [(0.0f32, 0.0f32); 7];

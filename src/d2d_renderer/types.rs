@@ -1528,6 +1528,10 @@ pub(in crate::d2d_renderer) enum IconGeomKind {
     CheckStroke,
     SpeakerBodyFill,
     SpeakerWaveStroke,
+    /// Loudspeaker cut in two along the mute slash.
+    SpeakerCutFill,
+    /// One arrow of the skip glyphs; `true` points forward.
+    SkipArrow(bool),
     FolderStroke,
     RefreshArc,
     SparklesFill,

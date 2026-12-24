@@ -234,6 +234,8 @@ mod page_plugins;
 mod page_settings;
 mod language_fonts;
 mod playback_and_sync;
+mod player_fx;
+use player_fx::{Fx, PlayerFx};
 mod queue_control;
 mod queue_session;
 mod render_loop;
@@ -829,6 +831,7 @@ pub struct AppUi {
     mini_marquee_start: Instant,
     mini_marquee_text_w: f32,
     mini_marquee_box_w: f32,
+    player_fx: PlayerFx,
     pub queue_popover_rect: RectF,
     pub queue_scroll_y: f32,
     pub queue_scroll_target_y: f32,
@@ -969,6 +972,8 @@ impl AppUi {
 
 #[cfg(test)]
 mod input_tests;
+#[cfg(test)]
+mod player_tests;
 #[cfg(test)]
 mod queue_tests;
 #[cfg(test)]

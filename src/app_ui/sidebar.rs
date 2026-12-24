@@ -10,6 +10,43 @@ const MINI_VOLUME_SLOT_W: f32 = 116.0;
 const MINI_VOLUME_COLLAPSED_SLOT_W: f32 = 36.0;
 /// Narrowest title/artist column (and progress line) before the player bar drops extras.
 const MINI_META_MIN_W: f32 = 150.0;
+/// What the player bar still has room for next to a title of `MINI_META_MIN_W`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app_ui) struct BarFit {
+    pub volume: bool,
+    /// Otherwise the sleep timer shows as a clock only.
+    pub sleep_label: bool,
+    /// Shuffle and repeat; the queue popover has them as well.
+    pub play_modes: bool,
+    /// Otherwise the video button shows as an icon only.
+    pub video_label: bool,
+}
+
+/// `widths` are those of volume, sleep timer, shuffle + repeat and video button, 0 when absent.
+/// They give way in this order.
+pub(in crate::app_ui) fn fit_player_bar(room: f32, widths: [f32; 4]) -> BarFit {
+    let [volume, sleep, modes, video] = widths;
+    let mut fit = BarFit { volume: true, sleep_label: true, play_modes: true, video_label: true };
+    let title_w = |fit: &BarFit| {
+        room - if fit.volume { volume } else { 0.0 }
+            - if fit.sleep_label { sleep } else { sleep.min(36.0) }
+            - if fit.play_modes { modes } else { 0.0 }
+            - if fit.video_label { video } else { video.min(38.0) }
+    };
+    for step in 0..4 {
+        if title_w(&fit) >= MINI_META_MIN_W {
+            break;
+        }
+        match step {
+            0 => fit.volume = false,
+            1 => fit.sleep_label = false,
+            2 => fit.play_modes = false,
+            _ => fit.video_label = false,
+        }
+    }
+    fit
+}
+
 /// Minimal Mode floating Now Playing glass capsule metrics (concentric with 40 DIP cover & ring).
 pub(crate) const MINIMAL_PILL_HEIGHT: f32 = 54.0;
 pub(crate) const MINIMAL_PILL_MARGIN_X: f32 = 8.0;
@@ -4919,44 +4956,97 @@ impl AppUi {
         }
     }
 
-    fn draw_mini_player_volume(&mut self, r: &mut D2DRenderer, slot: RectF, expanded: bool) {
-        let vol = self
-            .smtc
-            .volume
-            .unwrap_or(self.settings.playback_volume)
-            .clamp(0.0, 1.0) as f32;
-        let btn = RectF::new(slot.x, slot.y, 32.0, 32.0);
-        self.volume_popover_anchor = btn;
-        let hov = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let active_pop = !expanded && self.show_volume_popover;
-        let hov_t = self.eval_hover_alpha(
-            fnv1a_hover_key("mini_btn", "volume"),
-            hov || active_pop,
-        );
-        let bg_a = if active_pop { 1.0 } else { hov_t };
-        if bg_a > 0.005 {
+    /// Glass plate behind a hovered player-bar button. Returns the hover strength.
+    fn draw_bar_button_plate(
+        &mut self,
+        r: &mut D2DRenderer,
+        rect: RectF,
+        key: &str,
+        variant: GlassBtnVariant,
+        min_alpha: f32,
+    ) -> f32 {
+        let hov = rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let hov_t = self.eval_hover_alpha(fnv1a_hover_key("mini_btn", key), hov);
+        let alpha = hov_t.max(min_alpha);
+        if alpha > 0.005 {
             r.draw_liquid_glass_button_alpha(
-                btn,
-                16.0,
-                GlassBtnVariant::Regular,
-                hov || active_pop,
+                rect,
+                rect.h * 0.5,
+                variant,
+                hov,
                 self.mouse_down && hov,
                 self.mouse_pos,
                 self.glass_off(),
-                bg_a,
+                alpha,
             );
         }
-        r.draw_icon(SfIcon::Speaker, btn.inset(7.0, 7.0), Theme::text_primary());
-        if vol <= 0.005 {
-            r.draw_line(
-                btn.x + 8.0,
-                btn.y + 8.0,
-                btn.right() - 8.0,
-                btn.bottom() - 8.0,
-                Theme::text_primary(),
-                1.6,
-            );
+        hov_t
+    }
+
+    fn bar_press_scale(&mut self, fx: Fx, rect: RectF) -> f32 {
+        let down = self.mouse_down
+            && self.active_drag.is_none()
+            && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+        self.player_fx.press_scale(fx, down)
+    }
+
+    /// Shuffle / repeat button: accent glyph and a dot while on.
+    pub(in crate::app_ui) fn draw_play_mode_button(
+        &mut self,
+        r: &mut D2DRenderer,
+        rect: RectF,
+        repeat: bool,
+        dot_y: f32,
+    ) {
+        let (key, press, on, icon, action) = if repeat {
+            let icon = if self.repeat_mode.is_one() {
+                SfIcon::RepeatOne
+            } else {
+                SfIcon::Repeat
+            };
+            ("rep", Fx::PressRepeat, Fx::Repeat, icon, UiAction::ToggleRepeatMode)
+        } else {
+            (
+                "shuf",
+                Fx::PressShuffle,
+                Fx::Shuffle,
+                SfIcon::Shuffle,
+                UiAction::ToggleShuffleMode,
+            )
+        };
+        let hov_t = self.draw_bar_button_plate(r, rect, key, GlassBtnVariant::Subtle, 0.0);
+        let scale = self.bar_press_scale(press, rect);
+        let on = self.player_fx.get(on).clamp(0.0, 1.0);
+        r.draw_icon_transformed(
+            icon,
+            RectF::new(rect.center_x() - 8.5, rect.center_y() - 8.5, 17.0, 17.0),
+            Theme::ink(0.56 + 0.30 * hov_t).lerp(Theme::accent(), on),
+            0.0,
+            scale,
+        );
+        if on > 0.01 {
+            r.fill_circle(rect.center_x(), dot_y, 1.8 * on, Theme::accent());
         }
+        self.hit_regions.push(HitRegion {
+            rect: rect.inset(-2.0, -4.0),
+            action,
+        });
+    }
+
+    fn draw_mini_player_volume(&mut self, r: &mut D2DRenderer, slot: RectF, expanded: bool) {
+        let vol = self.current_volume();
+        let shown = self.player_fx.get(Fx::Volume).clamp(0.0, 1.0);
+        let btn = RectF::new(slot.x, slot.y, 32.0, 32.0);
+        self.volume_popover_anchor = btn;
+        self.player_fx.volume_slot = slot;
+        let open = if !expanded && self.show_volume_popover { 1.0 } else { 0.0 };
+        self.draw_bar_button_plate(r, btn, "volume", GlassBtnVariant::Regular, open);
+        r.draw_speaker_icon(
+            btn.inset(6.5, 6.5),
+            Theme::text_primary(),
+            vol,
+            self.player_fx.get(Fx::Muted),
+        );
         self.hit_regions.push(HitRegion {
             rect: btn,
             action: UiAction::ToggleBiliMute,
@@ -4968,16 +5058,37 @@ impl AppUi {
                 slot.right() - btn.right() - 6.0,
                 4.0,
             );
-            r.fill_rounded_rect(bar, 2.0, Theme::ink(0.16));
-            if vol > 0.005 {
+            let hit = RectF::new(bar.x - 2.0, slot.y, bar.w + 8.0, slot.h);
+            let dragging = matches!(self.active_drag, Some(ActiveDrag::PopoverVolume(_)));
+            let grow = self.eval_hover_alpha(
+                fnv1a_hover_key("mini_btn", "volume_bar"),
+                dragging || hit.contains(self.mouse_pos.0, self.mouse_pos.1),
+            );
+            let h = bar.h + 1.5 * grow;
+            let line = RectF::new(bar.x, slot.center_y() - h * 0.5, bar.w, h);
+            r.fill_rounded_rect(line, h * 0.5, Theme::ink(0.16));
+            if shown > 0.005 {
                 r.fill_rounded_rect(
-                    RectF::new(bar.x, bar.y, (bar.w * vol).max(4.0), bar.h),
-                    2.0,
+                    RectF::new(line.x, line.y, (line.w * shown).max(h), h),
+                    h * 0.5,
                     Theme::text_primary(),
                 );
             }
+            let knob_x = line.x + line.w * shown;
+            if grow > 0.01 {
+                r.fill_circle(knob_x, slot.center_y(), 5.0 * grow, Theme::text_primary());
+            }
+            let note = if dragging { 1.0 } else { self.player_fx.volume_note_alpha() };
+            Self::draw_value_bubble(
+                r,
+                &format!("{:.0}%", vol * 100.0),
+                knob_x,
+                slot.center_y() - 9.0,
+                (slot.x, slot.right() + 12.0),
+                note,
+            );
             self.hit_regions.push(HitRegion {
-                rect: RectF::new(bar.x - 2.0, slot.y, bar.w + 8.0, slot.h),
+                rect: hit,
                 action: UiAction::ScrubPopoverVolume(bar),
             });
         }
@@ -4987,6 +5098,7 @@ impl AppUi {
     // Bottom Center Floating Liquid Glass MiniPlayer Capsule (1:1 with Screenshot!)
     // ========================================================================
     pub(in crate::app_ui) fn draw_floating_mini_player(&mut self, r: &mut D2DRenderer, area: RectF) {
+        use crate::plugins::ui_layout::ResolvedSlot;
         let pill_w = (area.w - 48.0).clamp(380.0, Theme::MINI_PLAYER_MAX_WIDTH);
         let pill_h = Theme::MINI_PLAYER_HEIGHT;
         let pill_x = area.center_x() - pill_w * 0.5;
@@ -5017,121 +5129,124 @@ impl AppUi {
             self.plugins_ui.effective_safe_mode().bypass_third_party_plugins,
         ));
         let cy = pill.center_y();
-        let is_playing = self.smtc.status == "Playing";
+        let idle = self.smtc.title.is_empty() && !self.playback_loading;
+
+        // What fits: the title keeps `MINI_META_MIN_W`, extras give way one after another.
+        let sleep_badge_opt = self.sleep_timer.short_badge();
+        let show_bili_video_pill = self.is_playing_bilibili_track();
+        let volume_expanded = self.settings.player_bar_volume_expanded;
+        let volume_slot_w = if volume_expanded {
+            MINI_VOLUME_SLOT_W
+        } else {
+            MINI_VOLUME_COLLAPSED_SLOT_W
+        };
+        // An external player keeps its own volume, so a slider here would do nothing.
+        let wants_volume = self.effective_playing_backend() != PlaybackBackend::ExternalSmtc
+            && layout.player_bar.right.iter().any(|s| matches!(s, ResolvedSlot::Builtin("volume")));
+        let mut slots_w = 0.0f32;
+        let mut play_modes_w = 0.0f32;
+        for slot in &layout.player_bar.left {
+            match slot {
+                ResolvedSlot::Builtin("shuffle" | "repeat") => play_modes_w += 32.0,
+                ResolvedSlot::Builtin("prev" | "next") => slots_w += 36.0,
+                ResolvedSlot::Builtin("play_pause") => slots_w += 42.0,
+                ResolvedSlot::Plugin(btn) if self.is_layout_plugin_button_active(&btn.plugin_id) => {
+                    slots_w += Self::measure_slot_plugin_btn_w(r, btn, 30.0, 120.0) + 4.0;
+                }
+                _ => {}
+            }
+        }
+        for slot in &layout.player_bar.right {
+            match slot {
+                ResolvedSlot::Builtin("volume") => {}
+                ResolvedSlot::Builtin(_) => slots_w += 36.0,
+                ResolvedSlot::Plugin(btn) if self.is_layout_plugin_button_active(&btn.plugin_id) => {
+                    slots_w += Self::measure_slot_plugin_btn_w(r, btn, 32.0, 124.0) + 4.0;
+                }
+                ResolvedSlot::Plugin(_) => {}
+            }
+        }
+        let cover_w = if layout.player_bar.hide_cover { 0.0 } else { 54.0 };
+        // 12 + 4 at the left end, 18 at the right one.
+        let room = pill.w - 34.0 - slots_w - cover_w;
+        let sleep_full_w = sleep_badge_opt
+            .as_ref()
+            .map_or(0.0, |b| (b.chars().count() as f32 * 8.2 + 16.0).clamp(64.0, 96.0));
+        let fit = fit_player_bar(
+            room,
+            [
+                if wants_volume { volume_slot_w } else { 0.0 },
+                if sleep_full_w > 0.0 { sleep_full_w + 10.0 } else { 0.0 },
+                play_modes_w,
+                if show_bili_video_pill { 66.0 } else { 0.0 },
+            ],
+        );
+        let sleep_badge_w = if fit.sleep_label { sleep_full_w } else { sleep_full_w.min(26.0) };
+        let bili_video_pill_w = match (show_bili_video_pill, fit.video_label) {
+            (false, _) => 0.0,
+            (true, true) => 58.0,
+            (true, false) => 30.0,
+        };
+        let extra_pills_w = (if sleep_badge_w > 0.0 {
+            sleep_badge_w + 10.0
+        } else {
+            0.0
+        }) + (if bili_video_pill_w > 0.0 {
+            bili_video_pill_w + 8.0
+        } else {
+            0.0
+        });
 
         // Left Transport Cluster (slot-ordered, 4 DIP gap preserves exact default 180 DIP span!)
         let mut left_x = pill.x + 12.0;
         let mut left_count = 0usize;
         for slot in &layout.player_bar.left {
             match slot {
-                crate::plugins::ui_layout::ResolvedSlot::Builtin("shuffle") => {
-                    let shuf_r = RectF::new(left_x, cy - 14.0, 28.0, 28.0);
-                    let shuf_hov = shuf_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-                    let shuf_hov_t =
-                        self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "shuf"), shuf_hov);
-                    if shuf_hov_t > 0.005 {
-                        r.draw_liquid_glass_button_alpha(
-                            shuf_r,
-                            14.0,
-                            GlassBtnVariant::Subtle,
-                            shuf_hov,
-                            self.mouse_down && shuf_hov,
-                            self.mouse_pos,
-                            self.glass_off(),
-                            shuf_hov_t,
-                        );
-                    }
-                    let shuf_col = if self.shuffle_on {
-                        if Theme::is_light() {
-                            Theme::accent()
-                        } else {
-                            Color::rgb(255, 255, 255)
-                        }
+                ResolvedSlot::Builtin(id @ ("shuffle" | "repeat")) if fit.play_modes => {
+                    let rect = RectF::new(left_x, cy - 14.0, 28.0, 28.0);
+                    self.draw_play_mode_button(r, rect, *id == "repeat", rect.bottom() + 2.0);
+                    left_x = rect.right() + 4.0;
+                    left_count += 1;
+                }
+                ResolvedSlot::Builtin(id @ ("prev" | "next")) => {
+                    let forward = *id == "next";
+                    let rect = RectF::new(left_x, cy - 16.0, 32.0, 32.0);
+                    let (press, action) = if forward {
+                        (Fx::PressNext, UiAction::NextTrack)
                     } else {
-                        Theme::ink(0.56 + 0.30 * shuf_hov_t)
+                        (Fx::PressPrev, UiAction::PrevTrack)
                     };
-                    r.draw_icon(SfIcon::Shuffle, shuf_r.inset(5.5, 5.5), shuf_col);
-                    if self.shuffle_on {
-                        r.fill_circle(
-                            shuf_r.center_x(),
-                            shuf_r.bottom() + 2.0,
-                            1.8,
-                            if Theme::is_light() {
-                                Theme::accent()
-                            } else {
-                                Color::rgba(255, 255, 255, 0.94)
-                            },
-                        );
+                    if !idle {
+                        self.draw_bar_button_plate(r, rect, id, GlassBtnVariant::Regular, 0.0);
                     }
+                    let scale = self.bar_press_scale(press, rect);
+                    let ink = Theme::text_primary();
+                    r.draw_skip_icon(
+                        rect.inset(7.0, 7.0),
+                        ink.with_alpha(if idle { ink.a * 0.34 } else { ink.a }),
+                        forward,
+                        self.player_fx.skip_t(forward),
+                        scale,
+                    );
                     self.hit_regions.push(HitRegion {
-                        rect: shuf_r,
-                        action: UiAction::ToggleShuffleMode,
+                        rect: rect.inset(-2.0, -4.0),
+                        action,
                     });
-                    left_x = shuf_r.right() + 4.0;
+                    left_x = rect.right() + 4.0;
                     left_count += 1;
                 }
-                crate::plugins::ui_layout::ResolvedSlot::Builtin("prev") => {
-                    let prev_r = RectF::new(left_x, cy - 16.0, 32.0, 32.0);
-                    let prev_hov = prev_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-                    let prev_hov_t =
-                        self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "prev"), prev_hov);
-                    if prev_hov_t > 0.005 {
-                        r.draw_liquid_glass_button_alpha(
-                            prev_r,
-                            16.0,
-                            GlassBtnVariant::Regular,
-                            prev_hov,
-                            self.mouse_down && prev_hov,
-                            self.mouse_pos,
-                            self.glass_off(),
-                            prev_hov_t,
-                        );
-                    }
-                    r.draw_icon(SfIcon::Prev, prev_r.inset(7.0, 7.0), Theme::text_primary());
-                    self.hit_regions.push(HitRegion {
-                        rect: prev_r,
-                        action: UiAction::PrevTrack,
-                    });
-                    left_x = prev_r.right() + 4.0;
-                    left_count += 1;
-                }
-                crate::plugins::ui_layout::ResolvedSlot::Builtin("play_pause") => {
+                ResolvedSlot::Builtin("play_pause") => {
                     let play_r = RectF::new(left_x, cy - 19.0, 38.0, 38.0);
-                    let play_hov = play_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-                    let play_hov_t =
-                        self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "play"), play_hov);
-                    let play_bg_a = if self.playback_loading { 1.0 } else { play_hov_t };
-                    if play_bg_a > 0.005 {
-                        r.draw_liquid_glass_button_alpha(
-                            play_r,
-                            19.0,
-                            GlassBtnVariant::Regular,
-                            play_hov,
-                            self.mouse_down && play_hov,
-                            self.mouse_pos,
-                            self.glass_off(),
-                            play_bg_a,
-                        );
-                    }
-                    if self.playback_loading {
-                        r.draw_loading_spinner(
-                            play_r.center_x(),
-                            cy,
-                            11.5,
-                            self.spinner_phase,
-                            Theme::text_primary(),
-                        );
-                    } else {
-                        r.draw_icon(
-                            if is_playing {
-                                SfIcon::Pause
-                            } else {
-                                SfIcon::Play
-                            },
-                            play_r.inset(7.0, 7.0),
-                            Theme::text_primary(),
-                        );
-                    }
+                    let waiting = self.player_fx.get(Fx::Spinner);
+                    self.draw_bar_button_plate(r, play_r, "play", GlassBtnVariant::Regular, waiting);
+                    let scale = self.bar_press_scale(Fx::PressPlay, play_r);
+                    self.draw_play_state(
+                        r,
+                        play_r.inset(7.0, 7.0),
+                        11.5,
+                        Theme::text_primary(),
+                        scale,
+                    );
                     self.hit_regions.push(HitRegion {
                         rect: play_r,
                         action: UiAction::TogglePlayPause,
@@ -5139,87 +5254,7 @@ impl AppUi {
                     left_x = play_r.right() + 4.0;
                     left_count += 1;
                 }
-                crate::plugins::ui_layout::ResolvedSlot::Builtin("next") => {
-                    let next_r = RectF::new(left_x, cy - 16.0, 32.0, 32.0);
-                    let next_hov = next_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-                    let next_hov_t =
-                        self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "next"), next_hov);
-                    if next_hov_t > 0.005 {
-                        r.draw_liquid_glass_button_alpha(
-                            next_r,
-                            16.0,
-                            GlassBtnVariant::Regular,
-                            next_hov,
-                            self.mouse_down && next_hov,
-                            self.mouse_pos,
-                            self.glass_off(),
-                            next_hov_t,
-                        );
-                    }
-                    r.draw_icon(SfIcon::Next, next_r.inset(7.0, 7.0), Theme::text_primary());
-                    self.hit_regions.push(HitRegion {
-                        rect: next_r,
-                        action: UiAction::NextTrack,
-                    });
-                    left_x = next_r.right() + 4.0;
-                    left_count += 1;
-                }
-                crate::plugins::ui_layout::ResolvedSlot::Builtin("repeat") => {
-                    let rep_r = RectF::new(left_x, cy - 14.0, 28.0, 28.0);
-                    let rep_hov = rep_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-                    let rep_hov_t =
-                        self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "rep"), rep_hov);
-                    let rep_active = self.repeat_mode.is_active() || self.repeat_on;
-                    if rep_hov_t > 0.005 {
-                        r.draw_liquid_glass_button_alpha(
-                            rep_r,
-                            14.0,
-                            GlassBtnVariant::Subtle,
-                            rep_hov,
-                            self.mouse_down && rep_hov,
-                            self.mouse_pos,
-                            self.glass_off(),
-                            rep_hov_t,
-                        );
-                    }
-                    let rep_col = if rep_active {
-                        if Theme::is_light() {
-                            Theme::accent()
-                        } else {
-                            Color::rgb(255, 255, 255)
-                        }
-                    } else {
-                        Theme::ink(0.56 + 0.30 * rep_hov_t)
-                    };
-                    r.draw_icon(
-                        if self.repeat_mode.is_one() {
-                            SfIcon::RepeatOne
-                        } else {
-                            SfIcon::Repeat
-                        },
-                        rep_r.inset(5.5, 5.5),
-                        rep_col,
-                    );
-                    if rep_active {
-                        r.fill_circle(
-                            rep_r.center_x(),
-                            rep_r.bottom() + 2.0,
-                            1.8,
-                            if Theme::is_light() {
-                                Theme::accent()
-                            } else {
-                                Color::rgba(255, 255, 255, 0.94)
-                            },
-                        );
-                    }
-                    self.hit_regions.push(HitRegion {
-                        rect: rep_r,
-                        action: UiAction::ToggleRepeatMode,
-                    });
-                    left_x = rep_r.right() + 4.0;
-                    left_count += 1;
-                }
-                crate::plugins::ui_layout::ResolvedSlot::Plugin(btn) => {
+                ResolvedSlot::Plugin(btn) => {
                     if self.is_layout_plugin_button_active(&btn.plugin_id) {
                         let bw = Self::measure_slot_plugin_btn_w(r, btn, 30.0, 120.0);
                         let pr = RectF::new(left_x, cy - 15.0, bw, 30.0);
@@ -5242,76 +5277,30 @@ impl AppUi {
             art_x
         } else {
             let art_rect = RectF::new(art_x, cy - 21.0, 42.0, 42.0);
-            if let Some(ref u) = self.smtc.artwork_url.clone() {
-                self.request_artwork_sized(r, u, false, 160);
-            }
-            let drew_cov = self
-                .smtc
-                .artwork_url
-                .as_deref()
-                .map(|u| r.draw_rounded_artwork(u, false, art_rect, 8.0, 1.0))
-                .unwrap_or(false);
-            if !drew_cov {
-                r.fill_rounded_rect(art_rect, 8.0, Theme::control_fill());
-                r.draw_icon(SfIcon::MusicNote, art_rect.inset(11.0, 11.0), Theme::text_muted());
+            self.draw_player_cover(r, art_rect, 8.0);
+            let hov = art_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov_t = self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "cover"), hov);
+            if hov_t > 0.005 {
+                r.fill_rounded_rect(art_rect, 8.0, Color::rgba(0, 0, 0, 0.46 * hov_t));
+                r.draw_icon_transformed(
+                    SfIcon::FullscreenEnter,
+                    art_rect.inset(12.0, 12.0),
+                    Color::rgba(255, 255, 255, 0.96 * hov_t),
+                    0.0,
+                    0.8 + 0.2 * hov_t,
+                );
             }
             art_rect.right() + 12.0
         };
 
-        let show_bili_video_pill = self.is_playing_bilibili_track();
-        let bili_video_pill_w = if show_bili_video_pill { 58.0 } else { 0.0 };
-        let sleep_badge_opt = self.sleep_timer.short_badge();
-        let sleep_badge_w = if let Some(ref b) = sleep_badge_opt {
-            (b.chars().count() as f32 * 8.2 + 16.0).clamp(64.0, 96.0)
-        } else {
-            0.0
-        };
-        let extra_pills_w = (if sleep_badge_w > 0.0 {
-            sleep_badge_w + 10.0
-        } else {
-            0.0
-        }) + (if bili_video_pill_w > 0.0 {
-            bili_video_pill_w + 8.0
-        } else {
-            0.0
-        });
-
-        let volume_expanded = self.settings.player_bar_volume_expanded;
-        let volume_slot_w = if volume_expanded {
-            MINI_VOLUME_SLOT_W
-        } else {
-            MINI_VOLUME_COLLAPSED_SLOT_W
-        };
-        // The volume slot is the first to go when title and artist would get too narrow.
-        let volume_slot_fits = {
-            let slots_w: f32 = layout
-                .player_bar
-                .right
-                .iter()
-                .map(|slot| match slot {
-                    crate::plugins::ui_layout::ResolvedSlot::Builtin("volume") => volume_slot_w,
-                    crate::plugins::ui_layout::ResolvedSlot::Builtin(_) => 36.0,
-                    crate::plugins::ui_layout::ResolvedSlot::Plugin(btn)
-                        if self.is_layout_plugin_button_active(&btn.plugin_id) =>
-                    {
-                        Self::measure_slot_plugin_btn_w(r, btn, 32.0, 124.0) + 4.0
-                    }
-                    crate::plugins::ui_layout::ResolvedSlot::Plugin(_) => 0.0,
-                })
-                .sum();
-            pill.right() - 18.0 - slots_w - extra_pills_w - meta_x >= MINI_META_MIN_W
-        };
         // Right Cluster (slot-ordered, right-aligned so `meta_rect` & progress bar flex cleanly)
         let mut r_cursor = pill.right() - 18.0;
         let mut right_count = 0usize;
         let min_meta_right = meta_x + 76.0;
         for slot in layout.player_bar.right.iter().rev() {
             match slot {
-                crate::plugins::ui_layout::ResolvedSlot::Builtin("volume") => {
-                    // An external player keeps its own volume, so a slider here would do nothing.
-                    if volume_slot_fits
-                        && self.effective_playing_backend() != PlaybackBackend::ExternalSmtc
-                    {
+                ResolvedSlot::Builtin("volume") => {
+                    if wants_volume && fit.volume {
                         let vr = if volume_expanded {
                             RectF::new(
                                 r_cursor - MINI_VOLUME_SLOT_W,
@@ -5328,7 +5317,7 @@ impl AppUi {
                         right_count += 1;
                     }
                 }
-                crate::plugins::ui_layout::ResolvedSlot::Builtin(id) => {
+                ResolvedSlot::Builtin(id) => {
                     let (btn_key, ic_opt, active, act) = match *id {
                         "more" => (
                             "more",
@@ -5364,25 +5353,17 @@ impl AppUi {
                     } else if *id == "queue" {
                         self.queue_popover_anchor = br;
                     }
-                    let bhov = br.contains(self.mouse_pos.0, self.mouse_pos.1);
-                    let bhov_t = self.eval_hover_alpha(fnv1a_hover_key("mini_btn", btn_key), bhov);
-                    let bg_op = if active { 1.0 } else { bhov_t };
-                    if bg_op > 0.005 {
-                        r.draw_liquid_glass_button_alpha(
-                            br,
-                            16.0,
-                            if active {
-                                GlassBtnVariant::Tinted(Theme::accent())
-                            } else {
-                                GlassBtnVariant::Regular
-                            },
-                            bhov,
-                            self.mouse_down && bhov,
-                            self.mouse_pos,
-                            self.glass_off(),
-                            bg_op,
-                        );
-                    }
+                    self.draw_bar_button_plate(
+                        r,
+                        br,
+                        btn_key,
+                        if active {
+                            GlassBtnVariant::Tinted(Theme::accent())
+                        } else {
+                            GlassBtnVariant::Regular
+                        },
+                        if active { 1.0 } else { 0.0 },
+                    );
                     let fg = if active {
                         Color::rgb(255, 255, 255)
                     } else {
@@ -5406,7 +5387,7 @@ impl AppUi {
                         action: act,
                     });
                 }
-                crate::plugins::ui_layout::ResolvedSlot::Plugin(btn) => {
+                ResolvedSlot::Plugin(btn) => {
                     if !self.is_layout_plugin_button_active(&btn.plugin_id) {
                         continue;
                     }
@@ -5440,18 +5421,19 @@ impl AppUi {
         } else {
             self.smtc.title.clone()
         };
+        let artist = self.smtc.artist.clone();
         let sub_owned: String;
         let playing_be = self.effective_playing_backend();
         let show_cross_source_tag =
             !self.smtc.title.is_empty() && playing_be != self.settings.playback_backend;
-        let sub_str: &str = if self.playback_loading {
-            if self.smtc.artist.is_empty() {
+        let sub_str: &str = if self.player_fx.loading_shown() {
+            if artist.is_empty() {
                 "正在加载…"
             } else {
-                sub_owned = format!("{} · 正在加载…", self.smtc.artist);
+                sub_owned = format!("{} · 正在加载…", artist);
                 &sub_owned
             }
-        } else if self.smtc.artist.is_empty() {
+        } else if artist.is_empty() {
             if show_cross_source_tag {
                 sub_owned = playing_be.short_label().to_string();
                 &sub_owned
@@ -5459,43 +5441,78 @@ impl AppUi {
                 "未在播放"
             }
         } else if show_cross_source_tag {
-            sub_owned = format!("{} · {}", self.smtc.artist, playing_be.short_label());
+            sub_owned = format!("{} · {}", artist, playing_be.short_label());
             &sub_owned
         } else {
-            &self.smtc.artist
+            &artist
         };
         if self.mini_marquee_title_key != title_str {
             self.mini_marquee_title_key = title_str.clone();
-            self.mini_marquee_start = Instant::now();
+            self.mini_marquee_text_w = r.measure_single_line_text_width(&title_str, 13.8, 600);
+            // A new title stands still for one pause before it starts to scroll.
+            let run = (self.mini_marquee_text_w + d2d_renderer::MARQUEE_DEFAULT_GAP_DIP)
+                / d2d_renderer::MARQUEE_DEFAULT_SPEED_DIP_S;
+            let now = Instant::now();
+            self.mini_marquee_start = now
+                .checked_sub(std::time::Duration::from_secs_f32(run))
+                .unwrap_or(now);
         }
         let title_rect = RectF::new(meta_rect.x, pill.y + 11.0, meta_rect.w, 20.0);
+        let sub_rect = RectF::new(meta_rect.x, pill.y + 30.0, meta_rect.w, 18.0);
         self.mini_marquee_text_w = r.measure_single_line_text_width(&title_str, 13.8, 600);
         self.mini_marquee_box_w = title_rect.w;
         let marquee_elapsed = self.mini_marquee_start.elapsed().as_secs_f32();
+        // The artist's name works as a link, like in Apple Music.
+        let artist_w = if idle || artist.is_empty() {
+            0.0
+        } else {
+            r.measure_single_line_text_width(&artist, 12.0, 400).min(sub_rect.w)
+        };
+        let artist_hit = RectF::new(sub_rect.x - 2.0, sub_rect.y - 1.0, artist_w + 4.0, 21.0);
+        let artist_hov = artist_w > 1.0
+            && self.active_drag.is_none()
+            && artist_hit.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let artist_t = self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "artist"), artist_hov);
+        r.push_clip(RectF::new(meta_rect.x - 5.0, pill.y, meta_rect.w + 9.0, pill.h));
+        let (dx, alpha) = self.draw_leaving_song(
+            r,
+            (&title_str, title_rect, 13.8, 600),
+            (sub_str, sub_rect, 12.0),
+        );
+        let fade = |c: Color| c.with_alpha(c.a * alpha);
         let _ = r.draw_marquee_text(
             &title_str,
-            title_rect,
+            RectF::new(title_rect.x + dx, title_rect.y, title_rect.w, title_rect.h),
             13.8,
             600,
-            Theme::text_primary(),
+            fade(Theme::text_primary()),
             true,
             marquee_elapsed,
             self.settings.reduce_motion,
         );
         r.draw_text(
             sub_str,
-            RectF::new(meta_rect.x, pill.y + 30.0, meta_rect.w, 18.0),
+            RectF::new(sub_rect.x + dx, sub_rect.y, sub_rect.w, sub_rect.h),
             12.0,
             400,
-            if self.playback_loading {
-                Theme::text_primary().with_alpha(0.86)
-            } else {
-                Theme::text_secondary()
-            },
+            fade(Theme::text_secondary().lerp(Theme::text_primary(), artist_t)),
             TextAlign::Left,
             true,
             false,
         );
+        if artist_t > 0.01 {
+            let y = sub_rect.y + 16.0;
+            let ink = Theme::text_primary();
+            r.draw_line(
+                sub_rect.x + 0.5,
+                y,
+                sub_rect.x + artist_w - 0.5,
+                y,
+                ink.with_alpha(ink.a * 0.7 * artist_t),
+                1.0,
+            );
+        }
+        r.pop_clip();
 
         // Clicking cover or song metadata opens LyricsBlossom Immersive Synced Lyrics View!
         let open_lyrics_zone = RectF::new(
@@ -5508,6 +5525,12 @@ impl AppUi {
             rect: open_lyrics_zone,
             action: UiAction::ToggleLyricsOverlay,
         });
+        if artist_w > 1.0 {
+            self.hit_regions.push(HitRegion {
+                rect: artist_hit,
+                action: UiAction::GoToArtistByName(artist),
+            });
+        }
 
         // Progress bar hairline along bottom of track info (indeterminate shimmer while buffering!)
         let mut pb = RectF::new(
@@ -5516,6 +5539,7 @@ impl AppUi {
             right_cluster_start - art_x - 8.0,
             3.0,
         );
+        let mut seek_note = None;
         if !layout.player_bar.hide_progress && pb.w > 40.0 {
             let pb_track_col = if Theme::is_light() {
                 Color::rgba(0, 0, 0, 0.12)
@@ -5527,7 +5551,7 @@ impl AppUi {
             } else {
                 Color::rgba(255, 255, 255, 0.86)
             };
-            if self.playback_loading {
+            if self.player_fx.loading_shown() {
                 r.fill_rounded_rect(pb, 1.5, pb_track_col);
                 let (seg_r, seg_a) = crate::lyrics_view::eval_loading_progress_segment(
                     pb,
@@ -5552,22 +5576,38 @@ impl AppUi {
                         pb = RectF::new(pb.x + left_w, pb.y, pb.w - left_w - right_w, pb.h);
                     }
                 }
+                let seek_hit = RectF::new(pb.x - 4.0, pill.bottom() - 15.0, pb.w + 8.0, 21.0);
+                let scrubbing = matches!(self.active_drag, Some(ActiveDrag::MiniPlayerSeek(_)));
+                let over = self.active_drag.is_none()
+                    && seek_hit.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let grow = self
+                    .eval_hover_alpha(fnv1a_hover_key("mini_btn", "progress"), scrubbing || over);
                 let line = MiniProgress {
                     bar: pb,
                     labels,
                     track_col: pb_track_col,
                     fill_col: pb_fill_col,
+                    grow,
                 };
                 if r.live_collecting() {
                     self.live.progress = Some(line);
                 } else {
                     line.draw(r, self.smtc.position_sec, self.smtc.duration_sec);
                 }
-                let seek_hit = RectF::new(pb.x, pill.bottom() - 13.0, pb.w, 13.0);
                 self.hit_regions.push(HitRegion {
                     rect: seek_hit,
                     action: UiAction::ScrubMiniPlayerSeek(pb),
                 });
+                if scrubbing || over {
+                    // Time under the pointer.
+                    let at = ((self.mouse_pos.0 - pb.x) / pb.w).clamp(0.0, 1.0);
+                    seek_note = Some((
+                        format_dur(at as f64 * self.smtc.duration_sec),
+                        pb.x + pb.w * at,
+                        line.bubble_bottom(),
+                        grow,
+                    ));
+                }
             }
         }
 
@@ -5589,15 +5629,19 @@ impl AppUi {
                 acc.with_alpha(0.22 + 0.12 * shov_t),
             );
             r.stroke_rounded_rect(sr, 12.0, acc.with_alpha(0.55), 1.0);
-            r.draw_mono_text(
-                badge,
-                sr.inset(4.0, 0.0),
-                10.8,
-                600,
-                Theme::text_primary(),
-                TextAlign::Center,
-                true,
-            );
+            if fit.sleep_label {
+                r.draw_mono_text(
+                    badge,
+                    sr.inset(4.0, 0.0),
+                    10.8,
+                    600,
+                    Theme::text_primary(),
+                    TextAlign::Center,
+                    true,
+                );
+            } else {
+                r.draw_icon(SfIcon::Clock, sr.inset(6.0, 5.0), Theme::text_primary());
+            }
             self.hit_regions.push(HitRegion {
                 rect: sr,
                 action: UiAction::ToggleMorePopover,
@@ -5631,26 +5675,24 @@ impl AppUi {
                 bili_pink.with_alpha(if active { 0.90 } else { 0.52 }),
                 0.9,
             );
-            r.draw_text(
-                "视频",
-                vr,
-                11.8,
-                600,
-                if active {
-                    Color::rgb(255, 255, 255)
-                } else {
-                    Theme::text_primary()
-                },
-                TextAlign::Center,
-                true,
-                false,
-            );
+            let ink = if active {
+                Color::rgb(255, 255, 255)
+            } else {
+                Theme::text_primary()
+            };
+            if fit.video_label {
+                r.draw_text("视频", vr, 11.8, 600, ink, TextAlign::Center, true, false);
+            } else {
+                r.draw_icon(SfIcon::BiliTv, vr.inset(6.0, 4.0), ink);
+            }
             self.hit_regions.push(HitRegion {
                 rect: vr,
                 action: UiAction::ToggleBiliVideoStage,
             });
         }
-
+        if let Some((time, x, bottom, alpha)) = seek_note {
+            Self::draw_value_bubble(r, &time, x, bottom, (art_x, right_cluster_start), alpha);
+        }
     }
 }
 

@@ -368,6 +368,7 @@ mod text_and_lyrics;
 mod types;
 mod language_fonts;
 mod live_parts;
+mod player_glyphs;
 pub(crate) use language_fonts::LanguageFontSet;
 
 pub use arc_ring::{

@@ -1361,6 +1361,8 @@ impl AppUi {
             && custom_bg_active_now
             && r.has_active_custom_bg_animation(&custom_bg_cfg, self.settings.reduce_motion);
 
+        self.step_player_fx(r, anim_dt);
+
         // Pre-compute layout geometry needed by R4 Cadence Alignment & Dirty-Rect Plan
         let on_visualizer_page = self.route == PageRoute::Visualizer && !self.show_lyrics_overlay;
         let viz_fullscreen = on_visualizer_page && self.is_window_fullscreen;
