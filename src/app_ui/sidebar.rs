@@ -4,8 +4,10 @@ use super::*;
 const MINIMAL_ROW_H: f32 = 38.0;
 /// Minimal Mode media row vertical stride (row height + 2 DIP gap).
 const MINIMAL_ROW_STRIDE: f32 = MINIMAL_ROW_H + 2.0;
-/// Speaker button plus slider in the player bar (`volume` slot).
+/// Speaker button plus inline slider in the player bar (`volume` slot when expanded).
 const MINI_VOLUME_SLOT_W: f32 = 116.0;
+/// Collapsed speaker trigger button in the player bar (`volume` slot when hover popover is used).
+const MINI_VOLUME_COLLAPSED_SLOT_W: f32 = 36.0;
 /// Narrowest title/artist column (and progress line) before the player bar drops extras.
 const MINI_META_MIN_W: f32 = 150.0;
 /// Minimal Mode floating Now Playing glass capsule metrics (concentric with 40 DIP cover & ring).
@@ -4917,25 +4919,31 @@ impl AppUi {
         }
     }
 
-    fn draw_mini_player_volume(&mut self, r: &mut D2DRenderer, slot: RectF) {
+    fn draw_mini_player_volume(&mut self, r: &mut D2DRenderer, slot: RectF, expanded: bool) {
         let vol = self
             .smtc
             .volume
             .unwrap_or(self.settings.playback_volume)
             .clamp(0.0, 1.0) as f32;
         let btn = RectF::new(slot.x, slot.y, 32.0, 32.0);
+        self.volume_popover_anchor = btn;
         let hov = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let hov_t = self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "volume"), hov);
-        if hov_t > 0.005 {
+        let active_pop = !expanded && self.show_volume_popover;
+        let hov_t = self.eval_hover_alpha(
+            fnv1a_hover_key("mini_btn", "volume"),
+            hov || active_pop,
+        );
+        let bg_a = if active_pop { 1.0 } else { hov_t };
+        if bg_a > 0.005 {
             r.draw_liquid_glass_button_alpha(
                 btn,
                 16.0,
                 GlassBtnVariant::Regular,
-                hov,
+                hov || active_pop,
                 self.mouse_down && hov,
                 self.mouse_pos,
                 self.glass_off(),
-                hov_t,
+                bg_a,
             );
         }
         r.draw_icon(SfIcon::Speaker, btn.inset(7.0, 7.0), Theme::text_primary());
@@ -4953,24 +4961,26 @@ impl AppUi {
             rect: btn,
             action: UiAction::ToggleBiliMute,
         });
-        let bar = RectF::new(
-            btn.right() + 2.0,
-            slot.center_y() - 2.0,
-            slot.right() - btn.right() - 6.0,
-            4.0,
-        );
-        r.fill_rounded_rect(bar, 2.0, Theme::ink(0.16));
-        if vol > 0.005 {
-            r.fill_rounded_rect(
-                RectF::new(bar.x, bar.y, (bar.w * vol).max(4.0), bar.h),
-                2.0,
-                Theme::text_primary(),
+        if expanded {
+            let bar = RectF::new(
+                btn.right() + 2.0,
+                slot.center_y() - 2.0,
+                slot.right() - btn.right() - 6.0,
+                4.0,
             );
+            r.fill_rounded_rect(bar, 2.0, Theme::ink(0.16));
+            if vol > 0.005 {
+                r.fill_rounded_rect(
+                    RectF::new(bar.x, bar.y, (bar.w * vol).max(4.0), bar.h),
+                    2.0,
+                    Theme::text_primary(),
+                );
+            }
+            self.hit_regions.push(HitRegion {
+                rect: RectF::new(bar.x - 2.0, slot.y, bar.w + 8.0, slot.h),
+                action: UiAction::ScrubPopoverVolume(bar),
+            });
         }
-        self.hit_regions.push(HitRegion {
-            rect: RectF::new(bar.x - 2.0, slot.y, bar.w + 8.0, slot.h),
-            action: UiAction::ScrubPopoverVolume(bar),
-        });
     }
 
     // ========================================================================
@@ -5266,6 +5276,12 @@ impl AppUi {
             0.0
         });
 
+        let volume_expanded = self.settings.player_bar_volume_expanded;
+        let volume_slot_w = if volume_expanded {
+            MINI_VOLUME_SLOT_W
+        } else {
+            MINI_VOLUME_COLLAPSED_SLOT_W
+        };
         // The volume slot is the first to go when title and artist would get too narrow.
         let volume_slot_fits = {
             let slots_w: f32 = layout
@@ -5273,9 +5289,7 @@ impl AppUi {
                 .right
                 .iter()
                 .map(|slot| match slot {
-                    crate::plugins::ui_layout::ResolvedSlot::Builtin("volume") => {
-                        MINI_VOLUME_SLOT_W
-                    }
+                    crate::plugins::ui_layout::ResolvedSlot::Builtin("volume") => volume_slot_w,
                     crate::plugins::ui_layout::ResolvedSlot::Builtin(_) => 36.0,
                     crate::plugins::ui_layout::ResolvedSlot::Plugin(btn)
                         if self.is_layout_plugin_button_active(&btn.plugin_id) =>
@@ -5298,15 +5312,19 @@ impl AppUi {
                     if volume_slot_fits
                         && self.effective_playing_backend() != PlaybackBackend::ExternalSmtc
                     {
-                        let vr = RectF::new(
-                            r_cursor - MINI_VOLUME_SLOT_W,
-                            cy - 16.0,
-                            MINI_VOLUME_SLOT_W,
-                            32.0,
-                        );
-                        self.draw_mini_player_volume(r, vr);
+                        let vr = if volume_expanded {
+                            RectF::new(
+                                r_cursor - MINI_VOLUME_SLOT_W,
+                                cy - 16.0,
+                                MINI_VOLUME_SLOT_W,
+                                32.0,
+                            )
+                        } else {
+                            RectF::new(r_cursor - 32.0, cy - 16.0, 32.0, 32.0)
+                        };
+                        self.draw_mini_player_volume(r, vr, volume_expanded);
                         self.bar_volume_visible = true;
-                        r_cursor = vr.x;
+                        r_cursor = if volume_expanded { vr.x } else { vr.x - 4.0 };
                         right_count += 1;
                     }
                 }
@@ -5518,18 +5536,21 @@ impl AppUi {
                 );
                 r.fill_rounded_rect(seg_r, pb.h * 0.5, Theme::ink(seg_a));
             } else if self.smtc.duration_sec > 0.5 {
-                // Elapsed / remaining time on both ends, dropped after the volume slot.
+                // Elapsed / remaining time on both ends (opt-in via Settings, OFF by default).
                 // Sized for the longest value so the line keeps its ends while time ticks.
-                let left_w = format_dur(self.smtc.duration_sec).len() as f32 * 5.8 + 4.0;
-                let right_w = left_w + 5.0;
                 let mut labels = None;
-                if meta_rect.w >= MINI_META_MIN_W && pb.w - left_w - right_w >= MINI_META_MIN_W {
-                    let time_y = pb.center_y() - 7.5;
-                    labels = Some((
-                        RectF::new(pb.x, time_y, left_w, 14.0),
-                        RectF::new(pb.right() - right_w, time_y, right_w, 14.0),
-                    ));
-                    pb = RectF::new(pb.x + left_w, pb.y, pb.w - left_w - right_w, pb.h);
+                if self.settings.player_bar_show_progress_time {
+                    let left_w = format_dur(self.smtc.duration_sec).len() as f32 * 5.8 + 4.0;
+                    let right_w = left_w + 5.0;
+                    if meta_rect.w >= MINI_META_MIN_W && pb.w - left_w - right_w >= MINI_META_MIN_W
+                    {
+                        let time_y = pb.center_y() - 7.5;
+                        labels = Some((
+                            RectF::new(pb.x, time_y, left_w, 14.0),
+                            RectF::new(pb.right() - right_w, time_y, right_w, 14.0),
+                        ));
+                        pb = RectF::new(pb.x + left_w, pb.y, pb.w - left_w - right_w, pb.h);
+                    }
                 }
                 let line = MiniProgress {
                     bar: pb,

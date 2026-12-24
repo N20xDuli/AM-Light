@@ -3852,7 +3852,38 @@ impl AppUi {
                 UiAction::ScrubAnimationSpeed,
             );
         }
-        y + group_height(header, h, 0.0)
+        y += group_height(header, h, 0.0);
+
+        let bar_header = "播放控制栏";
+        let bar_h = ROW_H + NOTE_H;
+        if on_screen(y, group_height(bar_header, bar_h, 0.0), view_h) {
+            let mut next = row_cursor(
+                cx,
+                Self::draw_settings_card(r, cx, y, cw, bar_header, bar_h),
+                cw,
+            );
+            self.draw_settings_toggle_row(
+                r,
+                next(ROW_H),
+                RowKind::First,
+                SettingsToggleId::AppearancePlayerBarShowProgressTime,
+                "进度条两侧显示时间",
+                "",
+                self.settings.player_bar_show_progress_time,
+                UiAction::TogglePlayerBarShowProgressTime,
+            );
+            self.draw_settings_toggle_row(
+                r,
+                next(NOTE_H),
+                RowKind::Next,
+                SettingsToggleId::AppearancePlayerBarVolumeExpanded,
+                "音量调节默认展开",
+                "关闭时鼠标靠近音量图标弹出竖向浮窗。",
+                self.settings.player_bar_volume_expanded,
+                UiAction::TogglePlayerBarVolumeExpanded,
+            );
+        }
+        y + group_height(bar_header, bar_h, 0.0)
     }
 
     fn draw_settings_subpage_lyrics(

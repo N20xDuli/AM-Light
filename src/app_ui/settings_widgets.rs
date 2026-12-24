@@ -22,6 +22,8 @@ pub(in crate::app_ui) enum SettingsToggleId {
     AppearanceSidebarButtonsRecessed = 207,
     AppearanceSidebarFooterShowUserProfile = 211,
     AppearanceSidebarFooterCapsuleButton = 212,
+    AppearancePlayerBarShowProgressTime = 213,
+    AppearancePlayerBarVolumeExpanded = 214,
     AppearanceSearchBarGlass = 208,
     AppearanceSearchBarRecessed = 209,
     AppearanceLiquidGlassButtonHover = 210,

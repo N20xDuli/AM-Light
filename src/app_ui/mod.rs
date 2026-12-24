@@ -150,11 +150,23 @@ pub fn track_playback_backend(tr: &AgentTrackInput, fallback: PlaybackBackend) -
     } else if tr.id.starts_with("bili:") {
         PlaybackBackend::Bilibili
     } else if tr.id.starts_with("ne:") {
-        PlaybackBackend::NetEase
+        if fallback == PlaybackBackend::CustomSource {
+            PlaybackBackend::CustomSource
+        } else {
+            PlaybackBackend::NetEase
+        }
     } else if tr.id.starts_with("qq:") {
-        PlaybackBackend::QQMusic
+        if fallback == PlaybackBackend::CustomSource {
+            PlaybackBackend::CustomSource
+        } else {
+            PlaybackBackend::QQMusic
+        }
     } else if tr.id.starts_with("kg:") {
-        PlaybackBackend::KuGou
+        if fallback == PlaybackBackend::CustomSource {
+            PlaybackBackend::CustomSource
+        } else {
+            PlaybackBackend::KuGou
+        }
     } else if tr.id.starts_with("sp:") {
         PlaybackBackend::Spotify
     } else {
@@ -840,8 +852,15 @@ pub struct AppUi {
     seen_toggle_ids_this_frame: std::collections::HashSet<u64>,
     pub queue_popover_anchor: RectF,
     pub more_popover_anchor: RectF,
-    /// The player bar drew its own volume slider, so the more popover leaves its row out.
+    /// The player bar drew its own volume control (inline slider or collapsed speaker trigger),
+    /// so the more popover leaves its volume row out.
     pub bar_volume_visible: bool,
+    pub show_volume_popover: bool,
+    pub volume_popover_anchor: RectF,
+    pub volume_popover_rect: RectF,
+    pub volume_popover_open_spring: lyrics::Spring1D,
+    pub volume_popover_anim_t: f32,
+    pub volume_popover_leave_sec: f32,
     pub more_popover_rect: RectF,
     pub sidebar_footer_popover_anchor: RectF,
     pub sidebar_footer_popover_anchor_radius: f32,

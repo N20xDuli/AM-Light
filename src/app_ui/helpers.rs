@@ -1802,7 +1802,9 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::PrevTrack => "PrevTrack",
         UiAction::NextTrack => "NextTrack",
         UiAction::SeekRatio(_) | UiAction::ScrubMiniPlayerSeek(_) => "Seek",
-        UiAction::SetVolumeRatio(_) | UiAction::ScrubPopoverVolume(_) => "SetVolume",
+        UiAction::SetVolumeRatio(_)
+        | UiAction::ScrubPopoverVolume(_)
+        | UiAction::ScrubVerticalVolume(_) => "SetVolume",
         UiAction::ToggleShuffleMode => "ToggleShuffleMode",
         UiAction::ToggleRepeatMode => "ToggleRepeatMode",
         UiAction::ToggleLyricsOverlay => "ToggleLyricsOverlay",

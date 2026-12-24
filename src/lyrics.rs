@@ -23,7 +23,7 @@ pub struct LyricSyllable {
 }
 
 /// Piecewise syllable timing keyframe within a merged multi-syllable `LyricCharUnit`
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LyricSubSpan {
     pub frac_start: f32,
     pub frac_end: f32,
@@ -149,7 +149,7 @@ impl LyricsEmphasisEffectConfig {
 }
 
 /// Per-character (`字`) or per-word timing & UTF-16 glyph slice subdivided from `LyricSyllable`
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LyricCharUnit {
     pub ch_str: String,
     pub start_sec: f64,

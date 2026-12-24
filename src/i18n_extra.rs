@@ -17,6 +17,12 @@ type Row = (&'static str, [&'static str; 4]);
 
 #[rustfmt::skip]
 static ROWS: &[Row] = &[
+    ("播放控制栏", ["播放控制列", "Playback Bar", "再生コントロールバー", "재생 컨트롤 바"]),
+    ("进度条两侧显示时间", ["進度條兩側顯示時間", "Show Progress Bar Timestamps", "シークバー両端に再生時間を表示", "진행 막대 양쪽에 재생 시간 표시"]),
+    ("音量调节默认展开", ["音量調節預設展開", "Expand Volume Slider by Default", "音量スライダーを常に展開", "볼륨 슬라이더 기본 펼침"]),
+    ("关闭时鼠标靠近音量图标弹出竖向浮窗。", ["關閉時滑鼠靠近音量圖示彈出直向浮窗。", "When off, hover over the volume button to open a vertical popover.", "オフのときは音量アイコンにカーソルを合わせると縦型のポップオーバーを表示します。", "끄면 볼륨 아이콘에 마우스를 올릴 때 세로 팝오버가 열립니다."]),
+    ("已切换至自定义音源，当前队列下一首起将由「{}」解析播放", ["已切換至自訂音源，目前佇列下一首起將由「{}」解析播放", "Switched to Custom Source; upcoming queue tracks will play via “{}”", "カスタム音源に切り替えました。キューの次の曲から「{}」で再生します", "사용자 지정 음원으로 전환했습니다. 다음 곡부터 ‘{}’에서 재생합니다"]),
+    ("已切换至自定义音源，请先启用自定义音源脚本；当前队列仍由原音源播放", ["已切換至自訂音源，請先啟用自訂音源腳本；目前佇列仍由原音源播放", "Switched to Custom Source. Enable a source script first; the current queue continues on the previous source", "カスタム音源に切り替えました。先に音源スクリプトを有効にしてください。現在のキューは元の音源で再生を続けます", "사용자 지정 음원으로 전환했습니다. 먼저 스크립트를 활성화하세요. 현재 대기열은 이전 음원으로 계속 재생됩니다"]),
     ("左下侧栏入口使用胶囊样式", ["左下側邊欄入口使用膠囊樣式", "Capsule Bottom-Left Sidebar Button", "左下のサイドバーボタンをカプセルにする", "왼쪽 하단 사이드바 버튼을 캡슐형으로 표시"]),
     ("动画速度", ["動畫速度", "Animation Speed", "アニメーション速度", "애니메이션 속도"]),
     ("新增内容", ["新增內容", "New Features", "新機能", "새 기능"]),

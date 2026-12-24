@@ -228,6 +228,8 @@ index! {
         "左下侧栏入口使用胶囊样式", "侧栏 胶囊 圆形 pill capsule" => ToggleSidebarFooterCapsuleButton,
         "窗口圆角", "沉浸式窗口边框圆角 直角" => SetWindowCornerRadius(_),
         "动画速度", "动效速度 过渡速度 弹簧 speed animation" => SetAnimationSpeed(_),
+        "进度条两侧显示时间", "播放控制栏 进度条 时间 播放时间 剩余时间 progress time" => TogglePlayerBarShowProgressTime,
+        "音量调节默认展开", "播放控制栏 音量 展开 折叠 浮窗 volume slider popover" => TogglePlayerBarVolumeExpanded,
     }
     Lyrics () => {
         "歌词", "歌词与桌面歌词",

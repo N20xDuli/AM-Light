@@ -626,6 +626,31 @@ impl AppUi {
             anim_dt,
             rm,
         );
+        self.update_volume_popover_hover(self.mouse_pos, dt);
+        if rm {
+            self.volume_popover_anim_t = if self.show_volume_popover { 1.0 } else { 0.0 };
+        } else if self.show_volume_popover {
+            if self.volume_popover_open_spring.value >= 0.998
+                && self.volume_popover_open_spring.velocity.abs() < 0.001
+                && self.volume_popover_anim_t == 0.0
+            {
+                self.volume_popover_anim_t = 1.0;
+            } else {
+                self.volume_popover_anim_t = (self.volume_popover_anim_t + anim_dt / 0.52).min(1.0);
+            }
+        } else {
+            self.volume_popover_anim_t = (self.volume_popover_anim_t - anim_dt / 0.28).max(0.0);
+        }
+        let _ = Self::step_overlay_spring(
+            &mut self.volume_popover_open_spring,
+            self.show_volume_popover,
+            220.0,
+            26.0,
+            420.0,
+            41.0,
+            anim_dt,
+            rm,
+        );
         let sb_visible = !self.settings.sidebar_collapsed || self.narrow_sidebar_overlay_open;
         if !sb_visible || self.show_lyrics_overlay || self.minimal_mode {
             self.show_sidebar_footer_popover = false;
@@ -2632,6 +2657,27 @@ impl AppUi {
             || self.queue_popover_anim_t > 0.008
         {
             self.draw_queue_popover(r, content_area);
+        }
+        if !self.bar_volume_visible {
+            self.show_volume_popover = false;
+            self.volume_popover_leave_sec = 0.0;
+        }
+        if !self.show_volume_popover && !self.settings.player_bar_volume_expanded && self.bar_volume_visible {
+            // If `volume_popover_anchor` was just populated on this frame and pointer is already hovering it, open immediately.
+            self.update_volume_popover_hover(bg_real_mouse.0, 0.0);
+            if self.show_volume_popover && self.volume_popover_anim_t == 0.0 {
+                self.volume_popover_anim_t = if self.settings.reduce_motion {
+                    1.0
+                } else {
+                    (anim_dt / 0.52).min(1.0)
+                };
+            }
+        }
+        if self.show_volume_popover
+            || self.volume_popover_open_spring.value > 0.012
+            || self.volume_popover_anim_t > 0.008
+        {
+            self.draw_volume_popover(r, content_area);
         }
         self.draw_plugin_status_pills(r, content_area);
         if self.show_more_popover

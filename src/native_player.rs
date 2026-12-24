@@ -1045,6 +1045,39 @@ pub fn install_transition_queue(
     Some(live_index)
 }
 
+/// Retargets the live native queue's `backend_tag` (e.g. `"netease"` -> `"custom-source"`)
+/// without interrupting audio output or clearing the queue, so subsequent Next/Prev/EOF
+/// resolutions dispatch through the new backend seamlessly.
+pub fn set_backend_tag(backend_tag: &str) -> bool {
+    let update = match PLAYER.lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::set_backend_tag") {
+        Ok(mut g) if g.active || !g.queue.is_empty() => {
+            if g.backend_tag == backend_tag {
+                return true;
+            }
+            g.backend_tag = backend_tag.to_string();
+            Some((next_snapshot_rev(), snapshot_locked(&g)))
+        }
+        _ => None,
+    };
+    if let Some((sr, st)) = update {
+        publish_ui_snapshot(sr, &st);
+        wake_ui();
+        true
+    } else {
+        false
+    }
+}
+
+/// Returns the current live native queue backend tag (e.g. `"netease"`, `"custom-source"`).
+pub fn current_backend_tag() -> Option<String> {
+    PLAYER
+        .try_lock_tracked("native_player::current_backend_tag")
+        .ok()
+        .flatten()
+        .filter(|g| g.active || !g.queue.is_empty())
+        .map(|g| g.backend_tag.clone())
+}
+
 /// Where the song of session `gen` should begin; a position meant for another session is dropped.
 fn take_resume_at_locked(g: &mut PlayerShared, gen: u64) -> f64 {
     match g.resume_at_sec.take() {

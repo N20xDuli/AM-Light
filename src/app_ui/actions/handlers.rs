@@ -2866,6 +2866,11 @@ impl AppUi {
             && !(self.settings.lyrics_auto_hide_trad_zh_translation
                 && self.lyrics_view.current_lyrics_is_redundant_trad_zh);
 
+        let (_, lyrics_target_hz, _) = resolve_cap_sync_and_hz(
+            self.settings.lyrics_fps_cap,
+            self.current_monitor_hz.clamp(30, 500),
+            self.settings.lyrics_custom_fps,
+        );
         self.desktop_lyrics.sync(DesktopLyricsInputs {
             enabled: self.settings.desktop_lyrics_enabled,
             main_hwnd: self.wake_hwnd,
@@ -2896,6 +2901,19 @@ impl AppUi {
                 line_transition: self.settings.desktop_lyrics_line_transition,
                 reduce_motion: self.settings.reduce_motion,
                 animation_speed: self.settings.animation_speed.clamp(0.5, 2.0),
+                lyrics_motion: crate::desktop_lyrics::DesktopLyricsMotionSync {
+                    lift_distance: self.settings.lyrics_lift_distance,
+                    latin_by_word: self.settings.lyrics_latin_by_word,
+                    latin_long_word_float: self.settings.lyrics_latin_long_word_float,
+                    frontier_wave: self.settings.lyrics_frontier_wave,
+                    cjk_wave_shear: self.settings.lyrics_cjk_wave_shear,
+                    auto_emphasis: self.settings.lyrics_auto_emphasis,
+                    tagged_emphasis_fx: self.settings.lyrics_tagged_emphasis_fx,
+                    auto_emphasis_fx: self.settings.lyrics_auto_emphasis_fx,
+                    non_emphasis_effect: self.settings.lyrics_non_emphasis_effect,
+                    end_hold_glow: self.settings.lyrics_end_hold_glow,
+                    target_fps_hz: lyrics_target_hz.clamp(30, 144),
+                },
             },
             fonts: crate::desktop_lyrics::DesktopLyricsFonts {
                 base_path: self

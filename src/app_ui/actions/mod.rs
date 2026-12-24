@@ -489,7 +489,11 @@ impl AppUi {
                 spotify_player::set_saved_volume(v);
                 let dragging_vol = matches!(
                     self.active_drag,
-                    Some(ActiveDrag::LyricsVolume(_) | ActiveDrag::PopoverVolume(_))
+                    Some(
+                        ActiveDrag::LyricsVolume(_)
+                            | ActiveDrag::PopoverVolume(_)
+                            | ActiveDrag::VerticalVolume(_)
+                    )
                 );
                 if self.wake_hwnd != 0 && !dragging_vol {
                     self.save_settings();
@@ -537,6 +541,10 @@ impl AppUi {
             }
             UiAction::ScrubPopoverVolume(bar) => {
                 let ratio = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0) as f64;
+                self.execute_action(UiAction::SetVolumeRatio(ratio));
+            }
+            UiAction::ScrubVerticalVolume(bar) => {
+                let ratio = ((bar.bottom() - self.mouse_pos.1) / bar.h.max(1.0)).clamp(0.0, 1.0) as f64;
                 self.execute_action(UiAction::SetVolumeRatio(ratio));
             }
             UiAction::ScrubPageScrollbar { track, thumb } => {
@@ -1044,10 +1052,15 @@ impl AppUi {
                 match crate::custom_sources::set_active_source(&id) {
                     Ok(reg) => {
                         self.custom_source_ui.registry = reg;
+                        let prev_playing = self.effective_playing_backend();
+                        let handed_over =
+                            self.try_handover_queue_to_custom_source(prev_playing, true);
                         if let Some(act) = self.custom_source_ui.registry.active_source() {
                             let msg = format!("已切换当前音源为「{}」", act.meta.name);
                             self.custom_source_ui.status_msg = Some((msg.clone(), false));
-                            self.set_banner(msg, false);
+                            if !handed_over {
+                                self.set_banner(msg, false);
+                            }
                         }
                     }
                     Err(e) => {
@@ -1060,13 +1073,21 @@ impl AppUi {
                 match crate::custom_sources::set_source_enabled(&id, enabled) {
                     Ok(reg) => {
                         self.custom_source_ui.registry = reg;
+                        let handed_over = if enabled {
+                            let prev_playing = self.effective_playing_backend();
+                            self.try_handover_queue_to_custom_source(prev_playing, true)
+                        } else {
+                            false
+                        };
                         let msg = if enabled {
                             "已启用自定义音源".to_string()
                         } else {
                             "已停用自定义音源".to_string()
                         };
                         self.custom_source_ui.status_msg = Some((msg.clone(), false));
-                        self.set_banner(msg, false);
+                        if !handed_over {
+                            self.set_banner(msg, false);
+                        }
                     }
                     Err(e) => {
                         self.custom_source_ui.status_msg = Some((e.clone(), true));
@@ -4122,6 +4143,28 @@ impl AppUi {
             UiAction::ToggleSidebarFooterCapsuleButton => {
                 self.settings.sidebar_footer_capsule_button =
                     !self.settings.sidebar_footer_capsule_button;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::TogglePlayerBarShowProgressTime => {
+                self.settings.player_bar_show_progress_time =
+                    !self.settings.player_bar_show_progress_time;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::TogglePlayerBarVolumeExpanded => {
+                self.settings.player_bar_volume_expanded =
+                    !self.settings.player_bar_volume_expanded;
+                if self.settings.player_bar_volume_expanded {
+                    self.show_volume_popover = false;
+                    self.volume_popover_leave_sec = 0.0;
+                    self.volume_popover_anim_t = 0.0;
+                    self.volume_popover_open_spring.snap(0.0);
+                }
                 self.backdrop_fp.valid = false;
                 if self.wake_hwnd != 0 {
                     self.save_settings();

@@ -25,7 +25,14 @@ use crate::d2d_renderer::lyrics_glyphs::{
     draw_color_glyph_cluster, draw_color_glyph_cluster_monochrome, draw_glyph_span,
     shape_text_layout, ShapedLyricLine,
 };
-use crate::lyrics::ParsedLyrics;
+use crate::lyrics::{
+    eval_frontier_scale_delta, LyricCharUnit, LyricsAnimator, LyricsEmphasisEffectConfig,
+    LyricsLiftDistance, NonEmphasisLyricsEffect, ParsedLyrics, Spring1D,
+};
+use crate::lyrics_view::{
+    eval_latin_char_float_offset_with_scale, eval_lyric_unit_visual_plan_with_fx,
+    eval_restrained_cjk_wave_motion, is_cjk_ideographic_unit,
+};
 use serde::{Deserialize, Serialize};
 
 use windows::core::{s, w, Interface, HSTRING};
@@ -41,7 +48,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Brush, ID2D1Factory, ID2D1LinearGradientBrush, ID2D1PathGeometry,
     ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
     D2D1_ARC_SIZE_SMALL, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, D2D1_ELLIPSE,
+    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
     D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
@@ -167,6 +174,17 @@ const HOVER_FADE_SEC: f32 = 0.16;
 const DRAG_THRESHOLD_PX: i32 = 3;
 /// Clock disagreement (seconds) above which a new playhead anchor is pushed to the overlay.
 pub const CLOCK_RESYNC_TOLERANCE_SEC: f64 = 0.04;
+
+/// Resolves the overlay's target frame period from synced display / lyrics FPS cap (`30..=144 Hz`).
+#[inline]
+pub fn frame_interval_for_hz(target_fps_hz: u32) -> Duration {
+    let hz = if target_fps_hz == 0 {
+        60
+    } else {
+        target_fps_hz.clamp(30, 144)
+    };
+    Duration::from_nanos(1_000_000_000u64 / hz as u64)
+}
 
 #[inline]
 pub fn clamp_font_size(v: f32) -> f32 {
@@ -298,10 +316,18 @@ pub struct DesktopLyricLine {
     pub romaji: Option<String>,
     /// Empty for line-synced lyrics (whole line highlights at once).
     pub words: Vec<DesktopLyricWord>,
+    /// Full lyrics-page word/CJK unit metadata (`lyrics_latin_by_word == true`).
+    pub word_units: Vec<LyricCharUnit>,
+    /// Full lyrics-page per-character unit metadata (`lyrics_latin_by_word == false`).
+    pub char_units: Vec<LyricCharUnit>,
     /// Optional attached background vocal (`x-bg`) text.
     pub bg_text: Option<String>,
     /// Word/syllable timing for `bg_text` (empty when untimed / line-synced).
     pub bg_words: Vec<DesktopLyricWord>,
+    /// Full lyrics-page word/CJK unit metadata for `bg_text`.
+    pub bg_word_units: Vec<LyricCharUnit>,
+    /// Full lyrics-page per-character unit metadata for `bg_text`.
+    pub bg_char_units: Vec<LyricCharUnit>,
     /// Start/end timestamp for `bg_text` (defaults to line start/end when untimed).
     pub bg_start_sec: f64,
     pub bg_end_sec: f64,
@@ -318,6 +344,28 @@ impl DesktopLyricLine {
             self.end_sec.max(self.bg_end_sec)
         } else {
             self.end_sec
+        }
+    }
+
+    #[inline]
+    pub fn units_for_mode(&self, latin_by_word: bool) -> &[LyricCharUnit] {
+        if latin_by_word && !self.word_units.is_empty() {
+            &self.word_units
+        } else if !self.char_units.is_empty() {
+            &self.char_units
+        } else {
+            &self.word_units
+        }
+    }
+
+    #[inline]
+    pub fn bg_units_for_mode(&self, latin_by_word: bool) -> &[LyricCharUnit] {
+        if latin_by_word && !self.bg_word_units.is_empty() {
+            &self.bg_word_units
+        } else if !self.bg_char_units.is_empty() {
+            &self.bg_char_units
+        } else {
+            &self.bg_word_units
         }
     }
 }
@@ -379,6 +427,68 @@ fn extract_words(
     }
 }
 
+fn validate_char_units(units: &[LyricCharUnit], text_u16_len: u32) -> bool {
+    !units.is_empty()
+        && units.iter().all(|u| {
+            u.start_sec.is_finite()
+                && u.end_sec.is_finite()
+                && u.end_sec >= u.start_sec
+                && u.utf16_len > 0
+                && u.utf16_start.saturating_add(u.utf16_len) <= text_u16_len
+        })
+}
+
+fn extract_char_units(
+    units: &[LyricCharUnit],
+    syllables: &[crate::lyrics::LyricSyllable],
+    text_u16_len: u32,
+) -> Vec<LyricCharUnit> {
+    if !units.is_empty() {
+        let filtered: Vec<LyricCharUnit> = units
+            .iter()
+            .filter(|u| u.utf16_len > 0)
+            .cloned()
+            .collect();
+        if validate_char_units(&filtered, text_u16_len) {
+            return filtered;
+        }
+    }
+    let from_syls: Vec<LyricCharUnit> = syllables
+        .iter()
+        .filter(|s| s.utf16_len > 0)
+        .map(|s| {
+            let alnum = s
+                .text
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .count()
+                .min(u16::MAX as usize) as u16;
+            let dur = (s.end_sec - s.start_sec).max(0.0);
+            LyricCharUnit {
+                ch_str: s.text.clone(),
+                start_sec: s.start_sec,
+                end_sec: s.end_sec,
+                word_dur_sec: dur,
+                utf16_start: s.utf16_start,
+                utf16_len: s.utf16_len,
+                is_sustained: s.is_sustained,
+                is_explicit_emphasis: s.is_explicit_emphasis,
+                sub_spans: Vec::new(),
+                parent_word_start_sec: s.start_sec,
+                parent_word_end_sec: s.end_sec,
+                word_char_idx: 0,
+                word_char_count: 1,
+                word_alnum_count: alnum,
+            }
+        })
+        .collect();
+    if validate_char_units(&from_syls, text_u16_len) {
+        from_syls
+    } else {
+        Vec::new()
+    }
+}
+
 impl DesktopLyricsTrack {
     pub fn from_parsed(parsed: &ParsedLyrics) -> Self {
         let mut lines: Vec<DesktopLyricLine> = parsed
@@ -389,6 +499,17 @@ impl DesktopLyricsTrack {
                 let text_len = l.text.encode_utf16().count() as u32;
                 let words = if l.has_word_sync {
                     extract_words(&l.word_cjk_units, &l.syllables, text_len)
+                } else {
+                    Vec::new()
+                };
+                let word_units = if l.has_word_sync {
+                    extract_char_units(&l.word_cjk_units, &l.syllables, text_len)
+                } else {
+                    Vec::new()
+                };
+                let char_units = if l.has_word_sync {
+                    let cu = extract_char_units(&l.char_units, &l.syllables, text_len);
+                    if cu.is_empty() { word_units.clone() } else { cu }
                 } else {
                     Vec::new()
                 };
@@ -403,12 +524,16 @@ impl DesktopLyricsTrack {
                     .as_ref()
                     .filter(|t| !t.trim().is_empty())
                     .cloned();
-                let bg_words = match bg_text.as_deref() {
+                let (bg_words, bg_word_units, bg_char_units) = match bg_text.as_deref() {
                     Some(bt) => {
                         let bg_u16 = bt.encode_utf16().count() as u32;
-                        extract_words(&l.bg_word_cjk_units, &l.bg_syllables, bg_u16)
+                        let bw = extract_words(&l.bg_word_cjk_units, &l.bg_syllables, bg_u16);
+                        let bwu = extract_char_units(&l.bg_word_cjk_units, &l.bg_syllables, bg_u16);
+                        let bcu_raw = extract_char_units(&l.bg_char_units, &l.bg_syllables, bg_u16);
+                        let bcu = if bcu_raw.is_empty() { bwu.clone() } else { bcu_raw };
+                        (bw, bwu, bcu)
                     }
-                    None => Vec::new(),
+                    None => (Vec::new(), Vec::new(), Vec::new()),
                 };
                 let (bg_start_sec, bg_end_sec) = match l.bg_time_range() {
                     Some((s, e)) => (s, e.max(s)),
@@ -432,8 +557,12 @@ impl DesktopLyricsTrack {
                         .map(|t| t.trim().to_string())
                         .filter(|t| !t.is_empty()),
                     words,
+                    word_units,
+                    char_units,
                     bg_text,
                     bg_words,
+                    bg_word_units,
+                    bg_char_units,
                     bg_start_sec,
                     bg_end_sec,
                     is_duet_secondary: l.is_duet_secondary,
@@ -879,6 +1008,42 @@ impl DesktopLyricsLineTransition {
     }
 }
 
+/// Lyrics-page motion & typography dynamics synced directly into floating desktop lyrics so
+/// per-word/per-character float, emphasis scaling, frontier wave, and refresh cadence match 1:1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DesktopLyricsMotionSync {
+    pub lift_distance: LyricsLiftDistance,
+    pub latin_by_word: bool,
+    pub latin_long_word_float: bool,
+    pub frontier_wave: bool,
+    pub cjk_wave_shear: bool,
+    pub auto_emphasis: bool,
+    pub tagged_emphasis_fx: LyricsEmphasisEffectConfig,
+    pub auto_emphasis_fx: LyricsEmphasisEffectConfig,
+    pub non_emphasis_effect: NonEmphasisLyricsEffect,
+    pub end_hold_glow: bool,
+    /// Target refresh cadence in Hz (`30..=144`), synced from display refresh rate & lyrics FPS cap.
+    pub target_fps_hz: u32,
+}
+
+impl Default for DesktopLyricsMotionSync {
+    fn default() -> Self {
+        Self {
+            lift_distance: LyricsLiftDistance::Large,
+            latin_by_word: true,
+            latin_long_word_float: true,
+            frontier_wave: true,
+            cjk_wave_shear: false,
+            auto_emphasis: true,
+            tagged_emphasis_fx: LyricsEmphasisEffectConfig::all_on(),
+            auto_emphasis_fx: LyricsEmphasisEffectConfig::all_on(),
+            non_emphasis_effect: NonEmphasisLyricsEffect::None,
+            end_hold_glow: false,
+            target_fps_hz: 60,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DesktopLyricsStyle {
     pub font_size: f32,
@@ -901,6 +1066,7 @@ pub struct DesktopLyricsStyle {
     pub line_transition: DesktopLyricsLineTransition,
     pub reduce_motion: bool,
     pub animation_speed: f32,
+    pub lyrics_motion: DesktopLyricsMotionSync,
 }
 
 impl Default for DesktopLyricsStyle {
@@ -924,6 +1090,7 @@ impl Default for DesktopLyricsStyle {
             line_transition: DesktopLyricsLineTransition::SlideFade,
             reduce_motion: false,
             animation_speed: 1.0,
+            lyrics_motion: DesktopLyricsMotionSync::default(),
         }
     }
 }
@@ -1060,6 +1227,330 @@ pub struct LineTransitionDraw<'a> {
     pub progress: f32,
     pub direction: i8,
     pub mode: DesktopLyricsLineTransition,
+    /// When `Some`, overrides polynomial progress kinematics with continuous 2nd-order `Spring1D`
+    /// line scroll, scale, opacity, and 50ms cascade stagger matching `LyricsAnimator`.
+    pub spring_override: Option<LineTransitionKinematics>,
+}
+
+/// Optional live per-unit `Spring1D::char_lift` offsets supplied by [`DesktopLyricsSpringEngine`].
+#[derive(Default)]
+pub struct LiveWordLiftValues<'a> {
+    pub primary: &'a [f32],
+    pub secondary: &'a [f32],
+    /// Monotonic word-clamped lyric time (already including `+SWEEP_HEADSTART_SEC`).
+    pub primary_word_time_sec: Option<f64>,
+    pub secondary_word_time_sec: Option<f64>,
+}
+
+/// Continuous 2nd-order `Spring1D` motion engine mirroring `LyricsAnimator` (`src/lyrics.rs`):
+/// - `Spring1D::line_change` (`k=92, c=19.2`, critically damped cushion settle) for vertical scroll
+/// - `Spring1D::new(_, 1.0, 108.0, 17.5)` for organic focus scale
+/// - `Spring1D::new(_, 1.0, 115.0, 18.8)` for focus opacity blend
+/// - `LyricsAnimator::LINE_DELAY_SEC` (`50ms`) cascade stagger on the incoming secondary line
+/// - `Spring1D::char_lift` (`k=135, c=18.2`, buoyant ~190ms rise) per singing word/character
+pub struct DesktopLyricsSpringEngine {
+    pub in_y: Spring1D,
+    pub in_scale: Spring1D,
+    pub in_alpha: Spring1D,
+    pub out_y: Spring1D,
+    pub out_scale: Spring1D,
+    pub out_alpha: Spring1D,
+    pub sec_y: Spring1D,
+    pub sec_pending_y: f32,
+    pub sec_stagger_rem: f32,
+    pub sec_alpha: Spring1D,
+    pub primary_lifts: Vec<Spring1D>,
+    pub secondary_lifts: Vec<Spring1D>,
+    pub primary_line_key: Option<(usize, usize, usize)>,
+    pub secondary_line_key: Option<(usize, usize, usize)>,
+    pub max_word_t_primary: f64,
+    pub max_word_t_secondary: f64,
+    pub has_outgoing: bool,
+}
+
+impl Default for DesktopLyricsSpringEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DesktopLyricsSpringEngine {
+    pub fn new() -> Self {
+        Self {
+            in_y: Spring1D::line_change(0.0),
+            in_scale: Spring1D::new(1.0, 1.0, 108.0, 17.5),
+            in_alpha: Spring1D::new(1.0, 1.0, 115.0, 18.8),
+            out_y: Spring1D::line_change(0.0),
+            out_scale: Spring1D::new(1.0, 1.0, 108.0, 17.5),
+            out_alpha: Spring1D::new(0.0, 1.0, 115.0, 18.8),
+            sec_y: Spring1D::line_change(0.0),
+            sec_pending_y: 0.0,
+            sec_stagger_rem: 0.0,
+            sec_alpha: Spring1D::new(1.0, 1.0, 115.0, 18.8),
+            primary_lifts: Vec::new(),
+            secondary_lifts: Vec::new(),
+            primary_line_key: None,
+            secondary_line_key: None,
+            max_word_t_primary: -1.0,
+            max_word_t_secondary: -1.0,
+            has_outgoing: false,
+        }
+    }
+
+    pub fn snap_settled(&mut self) {
+        self.in_y.snap(0.0);
+        self.in_scale.snap(1.0);
+        self.in_alpha.snap(1.0);
+        self.out_y.snap(0.0);
+        self.out_scale.snap(1.0);
+        self.out_alpha.snap(0.0);
+        self.sec_y.snap(0.0);
+        self.sec_pending_y = 0.0;
+        self.sec_stagger_rem = 0.0;
+        self.sec_alpha.snap(1.0);
+        self.has_outgoing = false;
+    }
+
+    pub fn trigger_line_change(
+        &mut self,
+        mode: DesktopLyricsLineTransition,
+        direction: i8,
+        promote_from_secondary: bool,
+        line_step_dip: f32,
+        font_size: f32,
+        reduce_motion: bool,
+    ) {
+        if reduce_motion || mode == DesktopLyricsLineTransition::Off {
+            self.snap_settled();
+            return;
+        }
+        let dir = match direction.cmp(&0) {
+            std::cmp::Ordering::Less => -1.0f32,
+            std::cmp::Ordering::Greater => 1.0f32,
+            std::cmp::Ordering::Equal => 0.0f32,
+        };
+        let step = line_step_dip.max((clamp_font_size(font_size) * 0.95).max(18.0));
+        let prev_in_y = self.in_y.value;
+        let prev_in_vel = self.in_y.velocity;
+        let prev_sec_y = self.sec_y.value;
+        let prev_sec_vel = self.sec_y.velocity;
+
+        match mode {
+            DesktopLyricsLineTransition::Crossfade => {
+                self.out_y.snap(0.0);
+                self.out_scale.snap(1.0);
+                self.out_alpha.snap(1.0);
+                self.out_alpha.target = 0.0;
+                self.in_y.snap(0.0);
+                self.in_scale.snap(1.0);
+                self.in_alpha.snap(0.0);
+                self.in_alpha.target = 1.0;
+                self.sec_y.snap(0.0);
+                self.sec_pending_y = 0.0;
+                self.sec_stagger_rem = 0.0;
+                self.sec_alpha.snap(0.0);
+                self.sec_alpha.target = 1.0;
+            }
+            DesktopLyricsLineTransition::SlideFade => {
+                // Outgoing primary continues organically from wherever row 1 currently sits!
+                self.out_y.value = prev_in_y;
+                self.out_y.velocity = prev_in_vel;
+                self.out_scale.value = self.in_scale.value;
+                self.out_scale.velocity = self.in_scale.velocity;
+                self.out_alpha.value = self.in_alpha.value.clamp(0.35, 1.0);
+                self.out_alpha.velocity = 0.0;
+                self.out_alpha.target = 0.0;
+
+                if promote_from_secondary && dir > 0.0 {
+                    // Row 2 literally promotes upward into Row 1 with continuous position & velocity!
+                    self.out_y.target = -step;
+                    self.out_scale.target = LyricsAnimator::DESELECTED_SCALE;
+
+                    self.in_y.value = step + prev_sec_y;
+                    self.in_y.velocity = prev_sec_vel;
+                    self.in_y.target = 0.0;
+                    self.in_scale.value = 0.91;
+                    self.in_scale.velocity = 0.0;
+                    self.in_scale.target = 1.0;
+                    // Never flash blank: hand off cleanly from secondary resting alpha (0.88) -> 1.0
+                    self.in_alpha.value = 0.88;
+                    self.in_alpha.velocity = 0.0;
+                    self.in_alpha.target = 1.0;
+
+                    // New secondary enters with exact Lyrics Page 50ms cascade wave stagger!
+                    self.sec_y.value = step * 0.72;
+                    self.sec_y.velocity = 0.0;
+                    self.sec_y.target = step * 0.72;
+                    self.sec_pending_y = 0.0;
+                    self.sec_stagger_rem = LyricsAnimator::LINE_DELAY_SEC;
+                    self.sec_alpha.value = 0.0;
+                    self.sec_alpha.velocity = 0.0;
+                    self.sec_alpha.target = 1.0;
+                } else {
+                    let dist = (clamp_font_size(font_size) * 0.48).clamp(11.0, 22.0);
+                    self.out_y.target = -dir * dist;
+                    self.out_scale.target = LyricsAnimator::DESELECTED_SCALE;
+
+                    self.in_y.value = dir * dist;
+                    self.in_y.velocity = 0.0;
+                    self.in_y.target = 0.0;
+                    self.in_scale.value = LyricsAnimator::DESELECTED_SCALE;
+                    self.in_scale.velocity = 0.0;
+                    self.in_scale.target = 1.0;
+                    self.in_alpha.value = 0.0;
+                    self.in_alpha.velocity = 0.0;
+                    self.in_alpha.target = 1.0;
+
+                    self.sec_y.value = dir * dist * 0.72;
+                    self.sec_y.velocity = 0.0;
+                    self.sec_y.target = dir * dist * 0.72;
+                    self.sec_pending_y = 0.0;
+                    self.sec_stagger_rem = LyricsAnimator::LINE_DELAY_SEC;
+                    self.sec_alpha.value = 0.0;
+                    self.sec_alpha.velocity = 0.0;
+                    self.sec_alpha.target = 1.0;
+                }
+            }
+            DesktopLyricsLineTransition::Off => unreachable!(),
+        }
+        self.has_outgoing = true;
+    }
+
+    pub fn step_line_springs(&mut self, anim_dt: f32, reduce_motion: bool) {
+        if reduce_motion {
+            self.snap_settled();
+            return;
+        }
+        if self.sec_stagger_rem > 0.0 {
+            self.sec_stagger_rem = (self.sec_stagger_rem - anim_dt).max(0.0);
+            if self.sec_stagger_rem <= 0.0 {
+                self.sec_y.target = self.sec_pending_y;
+            }
+        } else {
+            self.sec_y.target = self.sec_pending_y;
+        }
+        self.in_y.step(anim_dt);
+        self.in_scale.step(anim_dt);
+        self.in_alpha.step(anim_dt);
+        self.out_y.step(anim_dt);
+        self.out_scale.step(anim_dt);
+        self.out_alpha.step(anim_dt);
+        self.sec_y.step(anim_dt);
+        self.sec_alpha.step(anim_dt);
+        if self.has_outgoing
+            && self.out_alpha.value <= 0.004
+            && self.in_y.is_settled()
+            && self.sec_y.is_settled()
+            && self.sec_stagger_rem <= 0.0
+            && self.in_scale.is_settled_norm()
+            && self.in_alpha.is_settled_norm()
+            && self.sec_alpha.is_settled_norm()
+        {
+            self.has_outgoing = false;
+            self.out_alpha.snap(0.0);
+        }
+    }
+
+    pub fn line_kinematics(&self) -> LineTransitionKinematics {
+        LineTransitionKinematics {
+            out_alpha: if self.has_outgoing {
+                self.out_alpha.value.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            out_dy: self.out_y.value,
+            out_scale: self.out_scale.value.clamp(0.82, 1.15),
+            in_alpha: self.in_alpha.value.clamp(0.0, 1.0),
+            in_dy: self.in_y.value,
+            in_scale: self.in_scale.value.clamp(0.82, 1.15),
+            sec_in_alpha: self.sec_alpha.value.clamp(0.0, 1.0),
+            sec_in_dy: self.sec_y.value,
+        }
+    }
+
+    /// Steps per-character/word `Spring1D::char_lift` springs using the exact `LyricsAnimator::step`
+    /// headstart (`+0.10s`), monotonic `<0.80s` anti-jitter clamp, smooth 35-65ms entry ramp, and
+    /// persistent buoyant active-line lift. Returns the clamped `t_word` for synchronized sweep.
+    pub fn step_word_lifts(
+        &mut self,
+        is_primary: bool,
+        line_key: Option<(usize, usize, usize)>,
+        units: &[LyricCharUnit],
+        playhead_sec: f64,
+        font_size: f32,
+        lift_scale: f32,
+        float_enabled: bool,
+        reduce_motion: bool,
+        anim_dt: f32,
+    ) -> f64 {
+        let (lifts, stored_key, max_t) = if is_primary {
+            (&mut self.primary_lifts, &mut self.primary_line_key, &mut self.max_word_t_primary)
+        } else {
+            (&mut self.secondary_lifts, &mut self.secondary_line_key, &mut self.max_word_t_secondary)
+        };
+        if *stored_key != line_key || lifts.len() != units.len() {
+            *stored_key = line_key;
+            *lifts = vec![Spring1D::char_lift(0.0); units.len()];
+            *max_t = -1.0;
+        }
+        let raw_tw = playhead_sec + LyricsAnimator::SWEEP_HEADSTART_SEC;
+        let t_word = if *max_t >= 0.0 && raw_tw < *max_t && (*max_t - raw_tw) < 0.80 {
+            *max_t
+        } else {
+            *max_t = raw_tw;
+            raw_tw
+        };
+        if !float_enabled || reduce_motion || units.is_empty() {
+            for sp in lifts.iter_mut() {
+                sp.snap(0.0);
+            }
+            return t_word;
+        }
+        let size_scale = (clamp_font_size(font_size) / FONT_SIZE_DEFAULT).clamp(0.75, 1.45);
+        let char_lift_dist = LyricsAnimator::CHAR_LIFT_PX * lift_scale.clamp(0.0, 1.0) * size_scale;
+        for (idx, cu) in units.iter().enumerate() {
+            let target = if t_word > cu.start_sec {
+                let ramp = (cu.end_sec - cu.start_sec).clamp(0.035, 0.065);
+                let u = ((t_word - cu.start_sec) / ramp).clamp(0.0, 1.0) as f32;
+                -char_lift_dist * (u * u * (3.0 - 2.0 * u))
+            } else {
+                0.0
+            };
+            let sp = &mut lifts[idx];
+            sp.target = target;
+            if target != 0.0 || sp.value.abs() > 1e-4 || sp.velocity.abs() > 1e-4 {
+                sp.step(anim_dt);
+                if target == 0.0 && sp.value.abs() <= 1e-4 && sp.velocity.abs() <= 1e-4 {
+                    sp.snap(0.0);
+                }
+            }
+        }
+        t_word
+    }
+
+    pub fn has_active_motion(&self) -> bool {
+        self.has_outgoing
+            || self.sec_stagger_rem > 0.0
+            || !self.in_y.is_settled()
+            || !self.sec_y.is_settled()
+            || !self.in_scale.is_settled_norm()
+            || !self.in_alpha.is_settled_norm()
+            || !self.sec_alpha.is_settled_norm()
+            || self.primary_lifts.iter().any(|sp| {
+                (sp.value - sp.target).abs() > 0.015 || sp.velocity.abs() > 0.05
+            })
+            || self.secondary_lifts.iter().any(|sp| {
+                (sp.value - sp.target).abs() > 0.015 || sp.velocity.abs() > 0.05
+            })
+    }
+
+    pub fn primary_lift_values(&self) -> Vec<f32> {
+        self.primary_lifts.iter().map(|sp| sp.value).collect()
+    }
+
+    pub fn secondary_lift_values(&self) -> Vec<f32> {
+        self.secondary_lifts.iter().map(|sp| sp.value).collect()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1890,16 +2381,45 @@ enum SpanFill {
     SweepFrontier,
 }
 
+#[derive(Clone, Copy)]
+enum SweepRegion {
+    Full,
+    Frontier {
+        frontier_x: f32,
+        feather_half: f32,
+        is_rtl: bool,
+    },
+}
+
 #[derive(Clone)]
 struct GlyphSpanSlice {
     run_idx: usize,
     glyph_range: std::ops::Range<usize>,
     dy: f32,
+    scale: f32,
+    shear: f32,
+    pivot_x: f32,
+    pivot_y: f32,
     active_boost: f32,
     fill: SpanFill,
     /// `Some(cluster_idx)` for an individual color-emoji / COLR cluster.
     color_cluster_idx: Option<usize>,
     center_x_dip: f32,
+}
+
+#[inline]
+fn mul_matrix3x2(
+    a: windows_numerics::Matrix3x2,
+    b: windows_numerics::Matrix3x2,
+) -> windows_numerics::Matrix3x2 {
+    windows_numerics::Matrix3x2 {
+        M11: a.M11 * b.M11 + a.M12 * b.M21,
+        M12: a.M11 * b.M12 + a.M12 * b.M22,
+        M21: a.M21 * b.M11 + a.M22 * b.M21,
+        M22: a.M21 * b.M12 + a.M22 * b.M22,
+        M31: a.M31 * b.M11 + a.M32 * b.M21 + b.M31,
+        M32: a.M31 * b.M12 + a.M32 * b.M22 + b.M32,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1920,8 +2440,12 @@ struct VocalDrawParams<'a> {
     line_text: &'a str,
     word_spans: &'a [(f32, f32)],
     words: &'a [DesktopLyricWord],
+    units: &'a [LyricCharUnit],
+    live_lifts: &'a [f32],
+    motion: DesktopLyricsMotionSync,
+    reduce_motion: bool,
+    base_xf: windows_numerics::Matrix3x2,
     origin: windows_numerics::Vector2,
-    w_dip: f32,
     h_dip: f32,
     font_size: f32,
     opacity: f32,
@@ -2314,13 +2838,22 @@ impl OverlayRenderer {
     }
 
     pub fn render(&mut self, inp: &OverlayRenderInput<'_>) -> Result<(), String> {
-        self.render_with_transition(inp, None)
+        self.render_with_motion(inp, None, None)
     }
 
     pub fn render_with_transition(
         &mut self,
         inp: &OverlayRenderInput<'_>,
         transition: Option<&LineTransitionDraw<'_>>,
+    ) -> Result<(), String> {
+        self.render_with_motion(inp, transition, None)
+    }
+
+    pub fn render_with_motion(
+        &mut self,
+        inp: &OverlayRenderInput<'_>,
+        transition: Option<&LineTransitionDraw<'_>>,
+        live_lifts: Option<&LiveWordLiftValues<'_>>,
     ) -> Result<(), String> {
         let w = inp.width_px.max(1);
         let h = inp.height_px.max(1);
@@ -2367,8 +2900,10 @@ impl OverlayRenderer {
             inp.frame.primary_is_rtl,
         );
         let line_at = |index| inp.track.zip(index).and_then(|(t, i): (_, usize)| t.lines.get(i));
+        let by_word = inp.style.lyrics_motion.latin_by_word;
         let primary_line = line_at(inp.frame.line_idx);
         let primary_words = primary_line.map_or(&[][..], |l| l.words.as_slice());
+        let primary_units = primary_line.map_or(&[][..], |l| l.units_for_mode(by_word));
         let primary_language = primary_line.and_then(|l| l.language.as_deref());
         let primary_spans = primary_line.map_or(&[][..], |l| l.language_spans.as_slice());
         let (primary, primary_spans, primary_shaped) = self.cached_layout(
@@ -2409,6 +2944,21 @@ impl OverlayRenderer {
                 .zip(inp.frame.secondary_line_idx)
                 .and_then(|(t, i)| t.lines.get(i))
                 .map(|l| l.words.as_slice())
+                .unwrap_or(&[]),
+            SecondaryKind::Translation | SecondaryKind::NextLine => &[],
+        };
+        let secondary_units: &[LyricCharUnit] = match inp.frame.secondary_kind {
+            SecondaryKind::BackgroundVocal => inp
+                .track
+                .zip(inp.frame.secondary_line_idx)
+                .and_then(|(t, i)| t.lines.get(i))
+                .map(|l| l.bg_units_for_mode(by_word))
+                .unwrap_or(&[]),
+            SecondaryKind::DuetVocal => inp
+                .track
+                .zip(inp.frame.secondary_line_idx)
+                .and_then(|(t, i)| t.lines.get(i))
+                .map(|l| l.units_for_mode(by_word))
                 .unwrap_or(&[]),
             SecondaryKind::Translation | SecondaryKind::NextLine => &[],
         };
@@ -2463,14 +3013,16 @@ impl OverlayRenderer {
         let line_step_dip = (line2_y - line1_y).max(font_size * 0.95);
         let kin = transition
             .map(|tr| {
-                eval_line_transition_kinematics_ex(
-                    tr.progress,
-                    tr.direction,
-                    tr.mode,
-                    font_size,
-                    tr.promote_from_secondary,
-                    line_step_dip,
-                )
+                tr.spring_override.unwrap_or_else(|| {
+                    eval_line_transition_kinematics_ex(
+                        tr.progress,
+                        tr.direction,
+                        tr.mode,
+                        font_size,
+                        tr.promote_from_secondary,
+                        line_step_dip,
+                    )
+                })
             })
             .unwrap_or(LineTransitionKinematics {
                 out_alpha: 0.0,
@@ -2697,10 +3249,32 @@ impl OverlayRenderer {
             // 2. Incoming active line glide-in + scale-settle + fade-in
             let in_op = (opacity * kin.in_alpha).clamp(0.0, 1.0);
             let outline_r = (font_size * 0.05).max(1.2);
+            let primary_live_lifts = live_lifts.map_or(&[][..], |l| l.primary);
+            let secondary_live_lifts = live_lifts.map_or(&[][..], |l| l.secondary);
+            let primary_t = live_lifts
+                .and_then(|l| l.primary_word_time_sec)
+                .unwrap_or(inp.frame.lyric_time_sec);
+            let secondary_t = live_lifts
+                .and_then(|l| l.secondary_word_time_sec)
+                .unwrap_or(inp.frame.lyric_time_sec);
             if in_op > 0.004 {
-                if (kin.in_scale - 1.0).abs() > 0.001 {
-                    apply_scale_xf(rt, kin.in_scale, w_dip * 0.5, line1_y + line1_h * 0.5 + kin.in_dy);
-                }
+                let in_base_xf = if (kin.in_scale - 1.0).abs() > 0.001 {
+                    let sc = kin.in_scale;
+                    let cx = w_dip * 0.5;
+                    let cy = line1_y + line1_h * 0.5 + kin.in_dy;
+                    let xf = windows_numerics::Matrix3x2 {
+                        M11: sc,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: sc,
+                        M31: cx * (1.0 - sc),
+                        M32: cy * (1.0 - sc),
+                    };
+                    rt.SetTransform(&xf);
+                    xf
+                } else {
+                    identity_xf
+                };
                 let origin1 = v2(PAD_X, line1_y + kin.in_dy);
                 let cjk_primary = crate::lyrics::cjk_glow_density_scale(inp.frame.primary)
                     .clamp(0.68, 1.0);
@@ -2714,13 +3288,17 @@ impl OverlayRenderer {
                         line_text: inp.frame.primary,
                         word_spans: &primary_spans,
                         words: primary_words,
+                        units: primary_units,
+                        live_lifts: primary_live_lifts,
+                        motion: inp.style.lyrics_motion,
+                        reduce_motion: inp.style.reduce_motion,
+                        base_xf: in_base_xf,
                         origin: origin1,
-                        w_dip,
                         h_dip,
                         font_size,
                         opacity: in_op,
                         sweep: inp.frame.sweep,
-                        lyric_time_sec: inp.frame.lyric_time_sec,
+                        lyric_time_sec: primary_t,
                         sung_rgb: primary_sung,
                         unsung_rgb,
                         unsung_alpha_mul: 1.0,
@@ -2735,9 +3313,7 @@ impl OverlayRenderer {
                         cjk_glow_factor: cjk_primary,
                     },
                 );
-                if (kin.in_scale - 1.0).abs() > 0.001 {
-                    rt.SetTransform(&identity_xf);
-                }
+                rt.SetTransform(&identity_xf);
             }
 
             let sec_op = (opacity * kin.sec_in_alpha).clamp(0.0, 1.0);
@@ -2790,13 +3366,17 @@ impl OverlayRenderer {
                                     line_text: sec_txt,
                                     word_spans: sec_spans,
                                     words: secondary_words,
+                                    units: secondary_units,
+                                    live_lifts: secondary_live_lifts,
+                                    motion: inp.style.lyrics_motion,
+                                    reduce_motion: inp.style.reduce_motion,
+                                    base_xf: identity_xf,
                                     origin: origin2,
-                                    w_dip,
                                     h_dip,
                                     font_size: duet_font_sz,
                                     opacity: sec_op,
                                     sweep: inp.frame.secondary_sweep,
-                                    lyric_time_sec: inp.frame.lyric_time_sec,
+                                    lyric_time_sec: secondary_t,
                                     sung_rgb: sec_sung,
                                     unsung_rgb,
                                     unsung_alpha_mul: 0.90,
@@ -2811,6 +3391,7 @@ impl OverlayRenderer {
                                     cjk_glow_factor: cjk_sec,
                                 },
                             );
+                            rt.SetTransform(&identity_xf);
                         }
                         SecondaryKind::BackgroundVocal => {
                             let bg_font_sz = secondary_font_size(font_size);
@@ -2825,13 +3406,17 @@ impl OverlayRenderer {
                                     line_text: sec_txt,
                                     word_spans: sec_spans,
                                     words: secondary_words,
+                                    units: secondary_units,
+                                    live_lifts: secondary_live_lifts,
+                                    motion: inp.style.lyrics_motion,
+                                    reduce_motion: inp.style.reduce_motion,
+                                    base_xf: identity_xf,
                                     origin: origin2,
-                                    w_dip,
                                     h_dip,
                                     font_size: bg_font_sz,
                                     opacity: sec_op,
                                     sweep: inp.frame.secondary_sweep,
-                                    lyric_time_sec: inp.frame.lyric_time_sec,
+                                    lyric_time_sec: secondary_t,
                                     sung_rgb: bg_sung,
                                     unsung_rgb,
                                     unsung_alpha_mul: 0.58,
@@ -2846,6 +3431,7 @@ impl OverlayRenderer {
                                     cjk_glow_factor: cjk_sec,
                                 },
                             );
+                            rt.SetTransform(&identity_xf);
                         }
                         SecondaryKind::Translation | SecondaryKind::NextLine => {
                             Self::draw_legible_text(
@@ -2935,34 +3521,298 @@ impl OverlayRenderer {
     fn build_glyph_slices(
         shaped: &ShapedLyricLine,
         p: &VocalDrawParams<'_>,
-        sung_span: Option<(f32, f32)>,
+        sweep_region: Option<SweepRegion>,
     ) -> Vec<GlyphSpanSlice> {
         let _ = (p.word_spans, p.h_dip);
-        let word_dys: Vec<f32> = if p.float_enabled {
-            p.words
+        let float_on = p.float_enabled && !p.reduce_motion;
+        let lift_scale = p.motion.lift_distance.scale();
+        let size_scale = (clamp_font_size(p.font_size) / FONT_SIZE_DEFAULT).clamp(0.75, 1.45);
+        let char_lift_dist = LyricsAnimator::CHAR_LIFT_PX * lift_scale * size_scale * p.float_scale;
+        let by_word = p.motion.latin_by_word;
+        let t_sweep = p.lyric_time_sec;
+
+        #[derive(Clone, Copy)]
+        struct UnitMotionEval {
+            base_lift: f32,
+            prog: f32,
+            max_scale_delta: f32,
+            is_cjk: bool,
+            word_dur: f64,
+            latin_char_float_enabled: bool,
+            emph_float_enabled: bool,
+            single_char_float_active: bool,
+            eff_lift_y: f32,
+            single_char_scale: f32,
+            use_cjk_wave: bool,
+        }
+
+        let unit_evals: Vec<UnitMotionEval> = if float_on && !p.units.is_empty() {
+            p.units
                 .iter()
-                .map(|w| {
-                    let raw = eval_word_float_offset_dip(w, p.lyric_time_sec, p.font_size)
-                        * p.float_scale;
-                    if raw.abs() < 0.04 { 0.0 } else { raw }
+                .enumerate()
+                .map(|(ui, cu)| {
+                    let base_lift = if let Some(&live_dy) = p.live_lifts.get(ui) {
+                        live_dy * p.float_scale
+                    } else if t_sweep > cu.start_sec {
+                        let ramp = (cu.end_sec - cu.start_sec).clamp(0.035, 0.065);
+                        let u = ((t_sweep - cu.start_sec) / ramp).clamp(0.0, 1.0) as f32;
+                        -char_lift_dist * (u * u * (3.0 - 2.0 * u))
+                    } else {
+                        0.0
+                    };
+                    let prog = cu.sweep_progress(t_sweep);
+                    let plan = eval_lyric_unit_visual_plan_with_fx(
+                        cu,
+                        p.motion.auto_emphasis,
+                        p.motion.tagged_emphasis_fx,
+                        p.motion.auto_emphasis_fx,
+                        p.motion.non_emphasis_effect,
+                        p.motion.latin_long_word_float,
+                        p.reduce_motion,
+                    );
+                    let max_scale_delta = (plan.peak_scale - 1.0).max(0.0);
+                    let is_cjk = is_cjk_ideographic_unit(&cu.ch_str);
+                    let word_dur = cu.effective_word_dur_sec();
+                    let single_char_latin_float =
+                        !is_cjk && !by_word && plan.latin_char_float_enabled;
+                    let single_char_word_prog = if single_char_latin_float {
+                        cu.parent_word_sweep_progress(t_sweep)
+                    } else {
+                        0.0
+                    };
+                    let single_char_float_active = single_char_latin_float
+                        && single_char_word_prog > 0.002
+                        && single_char_word_prog < 0.996;
+                    let eff_lift_y = if single_char_float_active {
+                        eval_latin_char_float_offset_with_scale(
+                            cu.word_local_u(),
+                            single_char_word_prog,
+                            base_lift,
+                            word_dur,
+                            false,
+                            plan.emph_float_enabled,
+                            lift_scale * size_scale * p.float_scale,
+                        )
+                    } else {
+                        base_lift
+                    };
+                    let single_char_scale = if single_char_float_active && max_scale_delta > 0.0001
+                    {
+                        1.0 + eval_frontier_scale_delta(
+                            cu.word_local_u(),
+                            single_char_word_prog,
+                            max_scale_delta,
+                            false,
+                        )
+                    } else {
+                        1.0
+                    };
+                    let cjk_char_dur = (cu.end_sec - cu.start_sec).max(0.0);
+                    let use_cjk_wave = is_cjk
+                        && p.motion.frontier_wave
+                        && p.motion.cjk_wave_shear
+                        && cjk_char_dur >= 0.16;
+                    UnitMotionEval {
+                        base_lift,
+                        prog,
+                        max_scale_delta,
+                        is_cjk,
+                        word_dur,
+                        latin_char_float_enabled: plan.latin_char_float_enabled,
+                        emph_float_enabled: plan.emph_float_enabled,
+                        single_char_float_active,
+                        eff_lift_y,
+                        single_char_scale,
+                        use_cjk_wave,
+                    }
                 })
                 .collect()
         } else {
             Vec::new()
         };
 
+        let word_dys: Vec<f32> = if float_on && unit_evals.is_empty() {
+            p.words
+                .iter()
+                .map(|w| {
+                    let raw = eval_word_float_offset_dip(w, t_sweep, p.font_size) * p.float_scale;
+                    if raw.abs() < 0.02 { 0.0 } else { raw }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Pre-count non-whitespace clusters per unit for smooth staggered Latin long-word float.
+        let mut unit_cluster_counts: Vec<usize> = vec![0; p.units.len()];
+        let line_u16: Vec<u16> = p.line_text.encode_utf16().collect();
+        let is_u16_ws = |u16_pos: u32| -> bool {
+            line_u16
+                .get(u16_pos as usize)
+                .is_some_and(|&c| matches!(c, 0x0020 | 0x0009 | 0x000A | 0x000D | 0x3000))
+        };
+        let find_unit_idx = |u16_start: u32, u16_len: u32| -> Option<usize> {
+            if p.units.is_empty() {
+                return None;
+            }
+            let cl_end = u16_start.saturating_add(u16_len.max(1));
+            let idx = p
+                .units
+                .partition_point(|u| u.utf16_start <= u16_start)
+                .saturating_sub(1);
+            if let Some(u) = p.units.get(idx) {
+                let u_end = u.utf16_start.saturating_add(u.utf16_len);
+                if u16_start < u_end && cl_end > u.utf16_start {
+                    return Some(idx);
+                }
+            }
+            p.units.iter().position(|u| {
+                let u_end = u.utf16_start.saturating_add(u.utf16_len);
+                u.utf16_len > 0 && u16_start < u_end && cl_end > u.utf16_start
+            })
+        };
+        if !unit_evals.is_empty() {
+            for run in &shaped.runs {
+                for cl in &run.clusters {
+                    if !cl.glyph_range.is_empty() && !is_u16_ws(cl.u16_start) {
+                        if let Some(uidx) = find_unit_idx(cl.u16_start, cl.u16_len) {
+                            unit_cluster_counts[uidx] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let mut unit_cluster_seen: Vec<usize> = vec![0; p.units.len()];
+
         let mut slices: Vec<GlyphSpanSlice> = Vec::new();
         for (ri, run) in shaped.runs.iter().enumerate() {
             let run_rtl = run.is_rtl();
             let pad = run.overhang_margin();
+            let run_cy = p.origin.Y + run.visual_center_y();
             for (ci, cl) in run.clusters.iter().enumerate() {
                 if cl.glyph_range.is_empty() {
                     continue;
                 }
-                let dy = if !p.float_enabled || p.words.is_empty() {
-                    0.0
+                let (x_lo, x_hi) = run.cluster_x_bounds(cl);
+                let wl = p.origin.X + x_lo;
+                let wr = p.origin.X + x_hi;
+                let cx_dip = 0.5 * (wl + wr);
+                let cluster_w = (wr - wl).max(1.0);
+                let is_ws = is_u16_ws(cl.u16_start);
+
+                let (dy, scale, shear) = if !float_on {
+                    (0.0f32, 1.0f32, 0.0f32)
+                } else if !unit_evals.is_empty() {
+                    if run_rtl {
+                        let (ws, we) = Self::word_range_for_u16(p.line_text, cl.u16_start);
+                        let mut best_dy = 0.0f32;
+                        let mut best_sc = 1.0f32;
+                        for (ui, u) in p.units.iter().enumerate() {
+                            let u_end = u.utf16_start.saturating_add(u.utf16_len);
+                            if u_end > ws && u.utf16_start < we {
+                                let ev = unit_evals[ui];
+                                if ev.base_lift.abs() > best_dy.abs() {
+                                    best_dy = ev.base_lift;
+                                }
+                                if ev.max_scale_delta > 0.0001 && ev.prog > 0.002 && ev.prog < 0.996 {
+                                    let sc = 1.0
+                                        + eval_frontier_scale_delta(
+                                            0.5,
+                                            ev.prog,
+                                            ev.max_scale_delta,
+                                            true,
+                                        );
+                                    if sc > best_sc {
+                                        best_sc = sc;
+                                    }
+                                }
+                            }
+                        }
+                        (best_dy, best_sc, 0.0)
+                    } else if let Some(uidx) = find_unit_idx(cl.u16_start, cl.u16_len) {
+                        let ev = unit_evals[uidx];
+                        let non_ws_count = unit_cluster_counts[uidx];
+                        let local_u = if !is_ws && non_ws_count > 1 {
+                            let k = unit_cluster_seen[uidx];
+                            unit_cluster_seen[uidx] = (k + 1).min(non_ws_count - 1);
+                            k as f32 / (non_ws_count - 1) as f32
+                        } else {
+                            0.5
+                        };
+                        if by_word
+                            && !ev.is_cjk
+                            && ev.latin_char_float_enabled
+                            && non_ws_count > 1
+                            && ev.prog > 0.002
+                            && ev.prog < 0.996
+                        {
+                            if is_ws {
+                                (ev.base_lift, 1.0, 0.0)
+                            } else {
+                                let gl = eval_latin_char_float_offset_with_scale(
+                                    local_u,
+                                    ev.prog,
+                                    ev.base_lift,
+                                    ev.word_dur,
+                                    false,
+                                    ev.emph_float_enabled,
+                                    lift_scale * size_scale * p.float_scale,
+                                );
+                                let gs = if ev.max_scale_delta > 0.0001 {
+                                    1.0 + eval_frontier_scale_delta(
+                                        local_u,
+                                        ev.prog,
+                                        ev.max_scale_delta,
+                                        false,
+                                    )
+                                } else {
+                                    1.0
+                                };
+                                (gl, gs, 0.0)
+                            }
+                        } else if ev.use_cjk_wave && ev.prog > 0.002 && ev.prog < 0.996 {
+                            let (clift, cshear) = eval_restrained_cjk_wave_motion(
+                                ev.eff_lift_y,
+                                cluster_w,
+                                ev.prog,
+                                false,
+                                true,
+                            );
+                            let sc = if ev.max_scale_delta > 0.0001 {
+                                1.0 + eval_frontier_scale_delta(
+                                    0.5,
+                                    ev.prog,
+                                    ev.max_scale_delta,
+                                    false,
+                                )
+                            } else {
+                                1.0
+                            };
+                            (clift, sc, cshear)
+                        } else {
+                            let sc = if ev.single_char_float_active {
+                                ev.single_char_scale
+                            } else if ev.max_scale_delta > 0.0001
+                                && ev.prog > 0.002
+                                && ev.prog < 0.996
+                            {
+                                1.0 + eval_frontier_scale_delta(
+                                    0.5,
+                                    ev.prog,
+                                    ev.max_scale_delta,
+                                    false,
+                                )
+                            } else {
+                                1.0
+                            };
+                            (ev.eff_lift_y, sc, 0.0)
+                        }
+                    } else {
+                        (0.0, 1.0, 0.0)
+                    }
+                } else if p.words.is_empty() {
+                    (0.0, 1.0, 0.0)
                 } else if run_rtl {
-                    // Keep every glyph of an RTL cursive word locked to one vertical offset.
                     let (ws, we) = Self::word_range_for_u16(p.line_text, cl.u16_start);
                     let mut best = 0.0f32;
                     for (wi, w) in p.words.iter().enumerate() {
@@ -2974,7 +3824,7 @@ impl OverlayRenderer {
                             }
                         }
                     }
-                    best
+                    (best, 1.0, 0.0)
                 } else {
                     let cl_end = cl.u16_start.saturating_add(cl.u16_len.max(1));
                     let mut idx = p
@@ -2997,20 +3847,35 @@ impl OverlayRenderer {
                             matched = true;
                         }
                     }
-                    if matched { word_dys[idx] } else { 0.0 }
+                    (if matched { word_dys[idx] } else { 0.0 }, 1.0, 0.0)
                 };
-                let active_boost = if dy < -0.5 { 1.18 } else { 1.0 };
-                let (x_lo, x_hi) = run.cluster_x_bounds(cl);
-                let wl = p.origin.X + x_lo;
-                let wr = p.origin.X + x_hi;
-                let fill = match sung_span {
+
+                let dy = if dy.abs() < 0.015 { 0.0 } else { dy };
+                let scale = if (scale - 1.0).abs() < 0.002 { 1.0 } else { scale };
+                let shear = if shear.abs() < 0.0005 { 0.0 } else { shear };
+                let active_boost = if dy < -0.5 || scale > 1.01 { 1.18 } else { 1.0 };
+
+                let fill = match sweep_region {
                     None => SpanFill::Unsung,
-                    Some((s_lo, s_hi)) => {
-                        let left_clear = s_lo <= 0.01 || s_lo <= wl - pad;
-                        let right_clear = s_hi >= p.w_dip - 0.01 || s_hi >= wr + pad;
-                        if left_clear && right_clear {
+                    Some(SweepRegion::Full) => SpanFill::Sung,
+                    Some(SweepRegion::Frontier {
+                        frontier_x,
+                        feather_half,
+                        is_rtl,
+                    }) => {
+                        let band_lo = frontier_x - feather_half - pad;
+                        let band_hi = frontier_x + feather_half + pad;
+                        if is_rtl {
+                            if wl >= band_hi {
+                                SpanFill::Sung
+                            } else if wr <= band_lo {
+                                SpanFill::Unsung
+                            } else {
+                                SpanFill::SweepFrontier
+                            }
+                        } else if wr <= band_lo {
                             SpanFill::Sung
-                        } else if s_hi <= wl - pad || s_lo >= wr + pad {
+                        } else if wl >= band_hi {
                             SpanFill::Unsung
                         } else {
                             SpanFill::SweepFrontier
@@ -3018,9 +3883,12 @@ impl OverlayRenderer {
                     }
                 };
 
-                if !cl.is_color_glyph {
+                let is_unit_xf = scale == 1.0 && shear == 0.0;
+                if !cl.is_color_glyph && is_unit_xf {
                     if let Some(last) = slices.last_mut() {
                         if last.color_cluster_idx.is_none()
+                            && last.scale == 1.0
+                            && last.shear == 0.0
                             && last.run_idx == ri
                             && last.glyph_range.end == cl.glyph_range.start
                             && last.fill == fill
@@ -3036,10 +3904,14 @@ impl OverlayRenderer {
                     run_idx: ri,
                     glyph_range: cl.glyph_range.clone(),
                     dy,
+                    scale,
+                    shear,
+                    pivot_x: cx_dip,
+                    pivot_y: run_cy,
                     active_boost,
                     fill,
                     color_cluster_idx: cl.is_color_glyph.then_some(ci),
-                    center_x_dip: 0.5 * (wl + wr),
+                    center_x_dip: cx_dip,
                 });
             }
         }
@@ -3048,58 +3920,26 @@ impl OverlayRenderer {
 
     unsafe fn make_sweep_gradient(
         rt: &ID2D1RenderTarget,
-        s_lo: f32,
-        s_hi: f32,
-        w_dip: f32,
+        frontier_x: f32,
+        feather_half: f32,
+        is_rtl: bool,
         col_in: D2D1_COLOR_F,
         col_out: D2D1_COLOR_F,
     ) -> Option<(ID2D1LinearGradientBrush, f32, f32)> {
-        let half = 0.5f32;
-        if s_lo <= 0.01 {
-            let x0 = s_hi - half;
-            let x1 = s_hi + half;
-            let stops = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: col_in },
-                D2D1_GRADIENT_STOP { position: 1.0, color: col_out },
-            ];
-            let coll = rt
-                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-                .ok()?;
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: v2(x0, 0.0),
-                endPoint: v2(x1, 0.0),
-            };
-            let grad = rt.CreateLinearGradientBrush(&props, None, &coll).ok()?;
-            return Some((grad, x0, x1));
-        }
-        if s_hi >= w_dip - 0.01 {
-            let x0 = s_lo - half;
-            let x1 = s_lo + half;
-            let stops = [
+        let half = feather_half.clamp(0.5, 20.0);
+        let x0 = frontier_x - half;
+        let x1 = frontier_x + half;
+        let stops = if is_rtl {
+            [
                 D2D1_GRADIENT_STOP { position: 0.0, color: col_out },
                 D2D1_GRADIENT_STOP { position: 1.0, color: col_in },
-            ];
-            let coll = rt
-                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-                .ok()?;
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: v2(x0, 0.0),
-                endPoint: v2(x1, 0.0),
-            };
-            let grad = rt.CreateLinearGradientBrush(&props, None, &coll).ok()?;
-            return Some((grad, x0, x1));
-        }
-        let x0 = s_lo - half;
-        let x1 = (s_hi + half).max(x0 + 1.0);
-        let span = (x1 - x0).max(1.0);
-        let p_in_lo = ((s_lo + half - x0) / span).clamp(0.0, 1.0);
-        let p_in_hi = ((s_hi - half - x0) / span).clamp(p_in_lo, 1.0);
-        let stops = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: col_out },
-            D2D1_GRADIENT_STOP { position: p_in_lo, color: col_in },
-            D2D1_GRADIENT_STOP { position: p_in_hi, color: col_in },
-            D2D1_GRADIENT_STOP { position: 1.0, color: col_out },
-        ];
+            ]
+        } else {
+            [
+                D2D1_GRADIENT_STOP { position: 0.0, color: col_in },
+                D2D1_GRADIENT_STOP { position: 1.0, color: col_out },
+            ]
+        };
         let coll = rt
             .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
             .ok()?;
@@ -3111,17 +3951,89 @@ impl OverlayRenderer {
         Some((grad, x0, x1))
     }
 
+    fn resolve_sweep_region(p: &VocalDrawParams<'_>) -> Option<SweepRegion> {
+        let base_half = (p.font_size * 0.34).clamp(6.0, 15.0);
+        match p.sweep {
+            Sweep::None => None,
+            Sweep::Full => Some(SweepRegion::Full),
+            Sweep::Words { word, frac } => {
+                // Prefer full `LyricCharUnit` piecewise `sub_syllables` sweep when available.
+                let (u16_start, u16_len, prog, is_first, is_last) = if !p.units.is_empty() {
+                    let started = p.units.partition_point(|u| u.start_sec <= p.lyric_time_sec);
+                    if started == 0 {
+                        if word == 0 && frac <= 0.002 {
+                            return None;
+                        }
+                        let w = p.words.get(word)?;
+                        (
+                            w.utf16_start,
+                            w.utf16_len,
+                            frac.clamp(0.0, 1.0),
+                            word == 0,
+                            word + 1 >= p.words.len(),
+                        )
+                    } else {
+                        let idx = started - 1;
+                        let cu = &p.units[idx];
+                        (
+                            cu.utf16_start,
+                            cu.utf16_len,
+                            cu.sweep_progress(p.lyric_time_sec),
+                            idx == 0,
+                            idx + 1 >= p.units.len(),
+                        )
+                    }
+                } else {
+                    let w = p.words.get(word)?;
+                    (
+                        w.utf16_start,
+                        w.utf16_len,
+                        frac.clamp(0.0, 1.0),
+                        word == 0,
+                        word + 1 >= p.words.len(),
+                    )
+                };
+                if is_first && prog <= 0.002 {
+                    return None;
+                }
+                if is_last && prog >= 0.996 {
+                    return Some(SweepRegion::Full);
+                }
+                let hit = |pos: u32, trailing: bool| -> Option<f32> {
+                    let (mut x, mut y) = (0.0f32, 0.0f32);
+                    let mut m = DWRITE_HIT_TEST_METRICS::default();
+                    unsafe { p.layout.HitTestTextPosition(pos, trailing, &mut x, &mut y, &mut m) }
+                        .ok()?;
+                    Some(x)
+                };
+                let x0 = hit(u16_start, false)?;
+                let x1 = hit(u16_start + u16_len.saturating_sub(1), true)?;
+                let is_rtl = x1 < x0;
+                let mut frontier = x0 + (x1 - x0) * prog.clamp(0.0, 1.0);
+                let mut feather_half = base_half;
+                if is_first {
+                    feather_half = base_half.min(((frontier - x0).abs() * 1.25).max(1.0));
+                }
+                if is_last && prog > 0.80 {
+                    let tail = ((prog - 0.80) / 0.20).clamp(0.0, 1.0);
+                    let sign = if is_rtl { -1.0f32 } else { 1.0f32 };
+                    frontier += sign * base_half * tail;
+                }
+                Some(SweepRegion::Frontier {
+                    frontier_x: p.origin.X + frontier,
+                    feather_half,
+                    is_rtl,
+                })
+            }
+        }
+    }
+
     unsafe fn draw_vocal_line(
         rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         p: &VocalDrawParams<'_>,
     ) {
-        let sung_span: Option<(f32, f32)> = match p.sweep {
-            Sweep::None => None,
-            Sweep::Full => Some((0.0, p.w_dip)),
-            Sweep::Words { word, frac } => sweep_clip_x(p.layout, p.words, word, frac)
-                .map(|(lo, hi)| (p.origin.X + lo, p.origin.X + hi)),
-        };
+        let sweep_region = Self::resolve_sweep_region(p);
 
         let Some(shaped) = p.shaped else {
             Self::draw_legible_text(
@@ -3134,7 +4046,7 @@ impl OverlayRenderer {
                 p.outline_enabled,
                 None,
             );
-            let col = if sung_span.is_some() {
+            let col = if sweep_region.is_some() {
                 color(
                     p.sung_rgb[0],
                     p.sung_rgb[1],
@@ -3159,31 +4071,35 @@ impl OverlayRenderer {
             return;
         };
 
-        let slices = Self::build_glyph_slices(shaped, p, sung_span);
+        let slices = Self::build_glyph_slices(shaped, p, sweep_region);
         if slices.is_empty() {
             return;
         }
         let has_frontier = slices.iter().any(|s| s.fill == SpanFill::SweepFrontier);
         let solid_brush: &ID2D1Brush = brush;
 
-        // Pass 1: Soft radiant optical glow behind the outline & glyph fill (zero `PushAxisAlignedClip`).
+        let slice_has_xf = |sl: &GlyphSpanSlice| sl.scale != 1.0 || sl.shear != 0.0;
+        let apply_slice_xf = |sl: &GlyphSpanSlice| -> (f32, bool) {
+            if slice_has_xf(sl) {
+                let local_xf = windows_numerics::Matrix3x2 {
+                    M11: sl.scale,
+                    M12: sl.shear,
+                    M21: 0.0,
+                    M22: sl.scale,
+                    M31: sl.pivot_x * (1.0 - sl.scale),
+                    M32: sl.pivot_y * (1.0 - sl.scale) + sl.dy - sl.pivot_x * sl.shear,
+                };
+                rt.SetTransform(&mul_matrix3x2(local_xf, p.base_xf));
+                (p.origin.Y, true)
+            } else {
+                (p.origin.Y + sl.dy, false)
+            }
+        };
+
+        // Pass 1: Soft radiant optical glow behind the outline & glyph fill (optimized 8+4 taps).
         if p.glow_enabled && p.glow_intensity > 0.01 {
-            if let Some((s_lo, s_hi)) = sung_span {
-                const OUTER_DIRS: [(f32, f32); 12] = [
-                    (1.0, 0.0),
-                    (0.8660, 0.5),
-                    (0.5, 0.8660),
-                    (0.0, 1.0),
-                    (-0.5, 0.8660),
-                    (-0.8660, 0.5),
-                    (-1.0, 0.0),
-                    (-0.8660, -0.5),
-                    (-0.5, -0.8660),
-                    (0.0, -1.0),
-                    (0.5, -0.8660),
-                    (0.8660, -0.5),
-                ];
-                const INNER_DIRS: [(f32, f32); 8] = [
+            if let Some(sr) = sweep_region {
+                const OUTER_DIRS: [(f32, f32); 8] = [
                     (1.0, 0.0),
                     (0.7071, 0.7071),
                     (0.0, 1.0),
@@ -3192,6 +4108,12 @@ impl OverlayRenderer {
                     (-0.7071, -0.7071),
                     (0.0, -1.0),
                     (0.7071, -0.7071),
+                ];
+                const INNER_DIRS: [(f32, f32); 4] = [
+                    (1.0, 0.0),
+                    (0.0, 1.0),
+                    (-1.0, 0.0),
+                    (0.0, -1.0),
                 ];
                 let glow_rgb = [
                     p.sung_rgb[0] + (1.0 - p.sung_rgb[0]) * 0.14,
@@ -3203,11 +4125,17 @@ impl OverlayRenderer {
                     if sl.fill == SpanFill::Unsung {
                         continue;
                     }
-                    if sl.color_cluster_idx.is_some()
-                        && sl.fill == SpanFill::SweepFrontier
-                        && (sl.center_x_dip < s_lo || sl.center_x_dip > s_hi)
-                    {
-                        continue;
+                    if sl.color_cluster_idx.is_some() && sl.fill == SpanFill::SweepFrontier {
+                        if let SweepRegion::Frontier { frontier_x, is_rtl, .. } = sr {
+                            let in_sung = if is_rtl {
+                                sl.center_x_dip >= frontier_x
+                            } else {
+                                sl.center_x_dip <= frontier_x
+                            };
+                            if !in_sung {
+                                continue;
+                            }
+                        }
                     }
                     let g = (p.glow_intensity * p.glow_scale * p.cjk_glow_factor * sl.active_boost)
                         .clamp(0.0, 1.25);
@@ -3217,10 +4145,10 @@ impl OverlayRenderer {
                     let op = p.opacity * p.sung_alpha_mul;
                     let r_out = (p.font_size * 0.21).clamp(4.2, 9.8) * (0.72 + 0.28 * g.min(1.0));
                     let r_in = (p.font_size * 0.095).clamp(2.2, 4.8) * (0.76 + 0.24 * g.min(1.0));
-                    let a_out = (0.056 * g * op).clamp(0.0, 0.24);
-                    let a_in = (0.11 * g * op).clamp(0.0, 0.36);
+                    let a_out = (0.082 * g * op).clamp(0.0, 0.30);
+                    let a_in = (0.195 * g * op).clamp(0.0, 0.48);
                     let run = &shaped.runs[sl.run_idx];
-                    let base_y = p.origin.Y + sl.dy;
+                    let (base_y, xf_pushed) = apply_slice_xf(sl);
 
                     for (dirs, radius, alpha) in [
                         (&OUTER_DIRS[..], r_out, a_out),
@@ -3228,22 +4156,34 @@ impl OverlayRenderer {
                     ] {
                         let ring_col = color(glow_rgb[0], glow_rgb[1], glow_rgb[2], alpha);
                         if sl.fill == SpanFill::SweepFrontier && sl.color_cluster_idx.is_none() {
-                            if let Some((grad, gx0, gx1)) =
-                                Self::make_sweep_gradient(rt, s_lo, s_hi, p.w_dip, ring_col, clear_glow)
+                            if let SweepRegion::Frontier {
+                                frontier_x,
+                                feather_half,
+                                is_rtl,
+                            } = sr
                             {
-                                let gb: &ID2D1Brush = &grad;
-                                for &(ux, uy) in dirs {
-                                    let dx = ux * radius;
-                                    let dy = uy * radius;
-                                    grad.SetStartPoint(v2(gx0 + dx, 0.0));
-                                    grad.SetEndPoint(v2(gx1 + dx, 0.0));
-                                    draw_glyph_span(
-                                        rt,
-                                        run,
-                                        sl.glyph_range.clone(),
-                                        (p.origin.X + dx, base_y + dy),
-                                        gb,
-                                    );
+                                if let Some((grad, gx0, gx1)) = Self::make_sweep_gradient(
+                                    rt,
+                                    frontier_x,
+                                    feather_half,
+                                    is_rtl,
+                                    ring_col,
+                                    clear_glow,
+                                ) {
+                                    let gb: &ID2D1Brush = &grad;
+                                    for &(ux, uy) in dirs {
+                                        let dx = ux * radius;
+                                        let dy = uy * radius;
+                                        grad.SetStartPoint(v2(gx0 + dx, 0.0));
+                                        grad.SetEndPoint(v2(gx1 + dx, 0.0));
+                                        draw_glyph_span(
+                                            rt,
+                                            run,
+                                            sl.glyph_range.clone(),
+                                            (p.origin.X + dx, base_y + dy),
+                                            gb,
+                                        );
+                                    }
                                 }
                             }
                         } else {
@@ -3272,11 +4212,14 @@ impl OverlayRenderer {
                             }
                         }
                     }
+                    if xf_pushed {
+                        rt.SetTransform(&p.base_xf);
+                    }
                 }
             }
         }
 
-        // Pass 2: Drop shadow + crisp dark outline (coalesce adjacent slices sharing `(run_idx, dy)`).
+        // Pass 2: Drop shadow + crisp dark outline (coalesce adjacent unit-xf slices sharing `(run_idx, dy)`).
         const DIRS: [(f32, f32); 8] = [
             (1.0, 0.0),
             (0.7071, 0.7071),
@@ -3317,8 +4260,8 @@ impl OverlayRenderer {
                 }
             };
             if p.outline_enabled {
-                brush.SetColor(&color(0.0, 0.0, 0.0, 0.13 * p.opacity));
-                for &(ux, uy) in &DIRS {
+                brush.SetColor(&color(0.0, 0.0, 0.0, 0.24 * p.opacity));
+                for &(ux, uy) in &SOFT_DIRS {
                     tap(ux * shadow_r, shadow_dy + uy * shadow_r);
                 }
                 brush.SetColor(&color(0.02, 0.02, 0.03, 0.62 * p.opacity));
@@ -3335,8 +4278,12 @@ impl OverlayRenderer {
         let mut idx = 0usize;
         while idx < slices.len() {
             let sl = &slices[idx];
-            if sl.color_cluster_idx.is_some() {
-                draw_legible_span(sl.run_idx, &sl.glyph_range, sl.color_cluster_idx, p.origin.Y + sl.dy);
+            if sl.color_cluster_idx.is_some() || slice_has_xf(sl) {
+                let (base_y, xf_pushed) = apply_slice_xf(sl);
+                draw_legible_span(sl.run_idx, &sl.glyph_range, sl.color_cluster_idx, base_y);
+                if xf_pushed {
+                    rt.SetTransform(&p.base_xf);
+                }
                 idx += 1;
                 continue;
             }
@@ -3345,6 +4292,7 @@ impl OverlayRenderer {
             while end_idx < slices.len() {
                 let next = &slices[end_idx];
                 if next.color_cluster_idx.is_none()
+                    && !slice_has_xf(next)
                     && next.run_idx == sl.run_idx
                     && range.end == next.glyph_range.start
                     && (next.dy - sl.dy).abs() < 0.02
@@ -3359,7 +4307,7 @@ impl OverlayRenderer {
             idx = end_idx;
         }
 
-        // Pass 3: Unsung base fill + sung accent fill (linear gradient brush on frontier cluster, zero clip).
+        // Pass 3: Unsung base fill + sung accent fill (feathered linear gradient brush on frontier, zero clip).
         let sung_col = color(
             p.sung_rgb[0],
             p.sung_rgb[1],
@@ -3373,24 +4321,45 @@ impl OverlayRenderer {
             p.opacity * p.unsung_alpha_mul,
         );
         let frontier_grad = if has_frontier {
-            sung_span.and_then(|(s_lo, s_hi)| {
-                Self::make_sweep_gradient(rt, s_lo, s_hi, p.w_dip, sung_col, unsung_col)
-                    .map(|(g, _, _)| g)
-            })
+            match sweep_region {
+                Some(SweepRegion::Frontier {
+                    frontier_x,
+                    feather_half,
+                    is_rtl,
+                }) => Self::make_sweep_gradient(
+                    rt,
+                    frontier_x,
+                    feather_half,
+                    is_rtl,
+                    sung_col,
+                    unsung_col,
+                )
+                .map(|(g, _, _)| g),
+                _ => None,
+            }
         } else {
             None
         };
         for sl in &slices {
             let run = &shaped.runs[sl.run_idx];
-            let origin = (p.origin.X, p.origin.Y + sl.dy);
+            let (base_y, xf_pushed) = apply_slice_xf(sl);
+            let origin = (p.origin.X, base_y);
             if let Some(ci) = sl.color_cluster_idx {
                 let col = match sl.fill {
                     SpanFill::Sung => sung_col,
                     SpanFill::Unsung => unsung_col,
                     SpanFill::SweepFrontier => {
-                        let in_sung = sung_span.is_some_and(|(s_lo, s_hi)| {
-                            sl.center_x_dip >= s_lo && sl.center_x_dip <= s_hi
-                        });
+                        let in_sung = match sweep_region {
+                            Some(SweepRegion::Full) => true,
+                            Some(SweepRegion::Frontier { frontier_x, is_rtl, .. }) => {
+                                if is_rtl {
+                                    sl.center_x_dip >= frontier_x
+                                } else {
+                                    sl.center_x_dip <= frontier_x
+                                }
+                            }
+                            None => false,
+                        };
                         if in_sung { sung_col } else { unsung_col }
                     }
                 };
@@ -3405,6 +4374,9 @@ impl OverlayRenderer {
                     col,
                     brush,
                 );
+                if xf_pushed {
+                    rt.SetTransform(&p.base_xf);
+                }
                 continue;
             }
             match sl.fill {
@@ -3425,6 +4397,9 @@ impl OverlayRenderer {
                         draw_glyph_span(rt, run, sl.glyph_range.clone(), origin, solid_brush);
                     }
                 }
+            }
+            if xf_pushed {
+                rt.SetTransform(&p.base_xf);
             }
         }
     }
@@ -3459,6 +4434,7 @@ impl OverlayRenderer {
             (0.7071, -0.7071),
         ];
         let draw_tap = |dx: f32, dy: f32| {
+            let opts = D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
             if let Some((l, r, h_dip)) = clip_x {
                 rt.PushAxisAlignedClip(
                     &D2D_RECT_F {
@@ -3469,27 +4445,17 @@ impl OverlayRenderer {
                     },
                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                 );
-                rt.DrawTextLayout(
-                    v2(origin.X + dx, origin.Y + dy),
-                    layout,
-                    brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                );
+                rt.DrawTextLayout(v2(origin.X + dx, origin.Y + dy), layout, brush, opts);
                 rt.PopAxisAlignedClip();
             } else {
-                rt.DrawTextLayout(
-                    v2(origin.X + dx, origin.Y + dy),
-                    layout,
-                    brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                );
+                rt.DrawTextLayout(v2(origin.X + dx, origin.Y + dy), layout, brush, opts);
             }
         };
         let shadow_r = outline_r * 1.9;
         let shadow_dy = outline_r * 1.4;
         if outline_enabled {
-            brush.SetColor(&color(0.0, 0.0, 0.0, 0.13 * opacity));
-            for (ux, uy) in DIRS {
+            brush.SetColor(&color(0.0, 0.0, 0.0, 0.24 * opacity));
+            for (ux, uy) in SOFT_DIRS {
                 draw_tap(ux * shadow_r, shadow_dy + uy * shadow_r);
             }
             brush.SetColor(&color(0.02, 0.02, 0.03, 0.62 * opacity));
@@ -3902,29 +4868,6 @@ impl OverlayRenderer {
     }
 }
 
-/// Horizontal clip span (layout-relative DIPs) covering the sung part of a word-synced line.
-/// Handles RTL lines, where the sung region grows leftwards from the line's start edge.
-fn sweep_clip_x(
-    layout: &IDWriteTextLayout,
-    words: &[DesktopLyricWord],
-    word: usize,
-    frac: f32,
-) -> Option<(f32, f32)> {
-    let w = words.get(word)?;
-    let hit = |pos: u32, trailing: bool| -> Option<f32> {
-        let (mut x, mut y) = (0.0f32, 0.0f32);
-        let mut m = DWRITE_HIT_TEST_METRICS::default();
-        unsafe { layout.HitTestTextPosition(pos, trailing, &mut x, &mut y, &mut m) }.ok()?;
-        Some(x)
-    };
-    let line_start = hit(0, false)?;
-    let x0 = hit(w.utf16_start, false)?;
-    let x1 = hit(w.utf16_start + w.utf16_len.saturating_sub(1), true)?;
-    let frontier = x0 + (x1 - x0) * frac.clamp(0.0, 1.0);
-    let (lo, hi) = (line_start.min(frontier), line_start.max(frontier));
-    (hi - lo > 0.01).then_some((lo, hi))
-}
-
 // ============================================================================================
 // Overlay window thread
 // ============================================================================================
@@ -4081,8 +5024,6 @@ struct RenderedLineSnapshot {
 #[derive(Clone, Debug)]
 struct ActiveLineTransition {
     outgoing: RenderedLineSnapshot,
-    started_at: Instant,
-    duration_sec: f32,
     direction: i8,
     promote_from_secondary: bool,
     mode: DesktopLyricsLineTransition,
@@ -4109,6 +5050,7 @@ struct OverlayState {
     volume_dragging: bool,
     pre_mute_volume: f32,
     last_tick: Instant,
+    next_frame_at: Option<Instant>,
     last_zorder_watch: Instant,
     hovered_button: Option<OverlayButton>,
     pressed_button: Option<OverlayButton>,
@@ -4119,6 +5061,7 @@ struct OverlayState {
     last_visual_key: Option<u64>,
     last_rendered_line: Option<RenderedLineSnapshot>,
     active_transition: Option<ActiveLineTransition>,
+    spring_engine: DesktopLyricsSpringEngine,
 }
 
 thread_local! {
@@ -4294,6 +5237,7 @@ fn run_overlay(shared: &Arc<Shared>, main_hwnd: usize) {
                 volume_dragging: false,
                 pre_mute_volume: init_vol,
                 last_tick: now_init,
+                next_frame_at: None,
                 last_zorder_watch: now_init,
                 hovered_button: None,
                 pressed_button: None,
@@ -4304,6 +5248,7 @@ fn run_overlay(shared: &Arc<Shared>, main_hwnd: usize) {
                 last_visual_key: None,
                 last_rendered_line: None,
                 active_transition: None,
+                spring_engine: DesktopLyricsSpringEngine::new(),
             });
         });
         with_state(|st| st.tick(Instant::now()));
@@ -4511,6 +5456,17 @@ impl OverlayState {
         let locked = snap.style.locked;
         if resized || snap.style.reduce_motion || snap.style.line_transition == DesktopLyricsLineTransition::Off {
             self.active_transition = None;
+            self.spring_engine.snap_settled();
+        }
+        // Reset monotonic word clamp on explicit track switch or significant backward seek.
+        let prev_ptr = self.snap.track.as_deref().map_or(0usize, |t| t.lines.as_ptr() as usize);
+        let next_ptr = snap.track.as_deref().map_or(0usize, |t| t.lines.as_ptr() as usize);
+        let now_snap = Instant::now();
+        if prev_ptr != next_ptr
+            || snap.position_at(now_snap) + 0.50 < self.snap.position_at(now_snap)
+        {
+            self.spring_engine.max_word_t_primary = -1.0;
+            self.spring_engine.max_word_t_secondary = -1.0;
         }
         self.snap = snap;
         self.set_locked_style(locked);
@@ -4672,17 +5628,26 @@ impl OverlayState {
         }
 
         let t = self.snap.position_at(now);
+        // Align line-change trigger headstart (`+0.10s`) with `LyricsAnimator::ANIMATION_HEADSTART_SEC`
+        // so the promoted line arrives cleanly on the vocal onset!
+        let t_line = if self.snap.playing {
+            t + LyricsAnimator::ANIMATION_HEADSTART_SEC
+        } else {
+            t
+        };
         let track = self.snap.track.clone();
         let frame = resolve_frame_ex(
             track.as_deref(),
             &self.snap.title_artist,
-            t,
+            t_line,
             self.snap.style.show_translation,
             self.snap.style.single_line,
             self.snap.style.multi_vocal_enabled,
         );
 
         let cur_track_ptr = track.as_deref().map_or(0usize, |tr| tr.lines.as_ptr() as usize);
+        let font_size = clamp_font_size(self.snap.style.font_size);
+        let line_step_dip = (primary_line_h(font_size) + 2.0).max(font_size * 0.95);
         let eff_mode = if self.snap.style.reduce_motion {
             DesktopLyricsLineTransition::Off
         } else {
@@ -4695,8 +5660,7 @@ impl OverlayState {
         });
         if line_changed {
             if let Some(prev) = self.last_rendered_line.take() {
-                let dur = eff_mode.duration_sec() / anim_spd;
-                if eff_mode != DesktopLyricsLineTransition::Off && dur > 0.001 && !prev.primary.trim().is_empty() {
+                if eff_mode != DesktopLyricsLineTransition::Off && !prev.primary.trim().is_empty() {
                     let same_track = prev.track_ptr == cur_track_ptr;
                     let direction = if eff_mode == DesktopLyricsLineTransition::Crossfade || !same_track {
                         0
@@ -4714,16 +5678,23 @@ impl OverlayState {
                             && prev.secondary_line_idx == frame.line_idx)
                             || (!prev.secondary_is_translation
                                 && prev.secondary.as_deref() == Some(frame.primary)));
+                    self.spring_engine.trigger_line_change(
+                        eff_mode,
+                        direction,
+                        promote_from_secondary,
+                        line_step_dip,
+                        font_size,
+                        self.snap.style.reduce_motion,
+                    );
                     self.active_transition = Some(ActiveLineTransition {
                         outgoing: prev,
-                        started_at: now,
-                        duration_sec: dur,
                         direction,
                         promote_from_secondary,
                         mode: eff_mode,
                     });
                 } else {
                     self.active_transition = None;
+                    self.spring_engine.snap_settled();
                 }
             }
         }
@@ -4746,20 +5717,76 @@ impl OverlayState {
             was_sung: !matches!(frame.sweep, Sweep::None),
         });
 
-        let transition_progress = if let Some(ref tr) = self.active_transition {
-            let elapsed = now.saturating_duration_since(tr.started_at).as_secs_f32();
-            let p = (elapsed / tr.duration_sec.max(0.01)).clamp(0.0, 1.0);
-            if p >= 1.0 {
-                self.active_transition = None;
-                None
-            } else {
-                Some(p)
-            }
-        } else {
-            None
-        };
+        self.spring_engine
+            .step_line_springs(anim_dt, self.snap.style.reduce_motion);
+        if !self.spring_engine.has_outgoing {
+            self.active_transition = None;
+        }
+        let spring_kin = self.spring_engine.line_kinematics();
 
-        let key = self.visual_key(&frame, track.as_deref(), transition_progress);
+        let by_word = self.snap.style.lyrics_motion.latin_by_word;
+        let lift_scale = self.snap.style.lyrics_motion.lift_distance.scale();
+        let primary_units: &[LyricCharUnit] = track
+            .as_deref()
+            .zip(frame.line_idx)
+            .and_then(|(tr, i)| tr.lines.get(i))
+            .map(|l| l.units_for_mode(by_word))
+            .unwrap_or(&[]);
+        let primary_key = frame
+            .line_idx
+            .map(|i| (cur_track_ptr, i, usize::from(by_word)));
+        let primary_word_t = self.spring_engine.step_word_lifts(
+            true,
+            primary_key,
+            primary_units,
+            t,
+            font_size,
+            lift_scale,
+            self.snap.style.float_enabled,
+            self.snap.style.reduce_motion,
+            anim_dt,
+        );
+        let secondary_units: &[LyricCharUnit] = match frame.secondary_kind {
+            SecondaryKind::BackgroundVocal => track
+                .as_deref()
+                .zip(frame.secondary_line_idx)
+                .and_then(|(tr, i)| tr.lines.get(i))
+                .map(|l| l.bg_units_for_mode(by_word))
+                .unwrap_or(&[]),
+            SecondaryKind::DuetVocal => track
+                .as_deref()
+                .zip(frame.secondary_line_idx)
+                .and_then(|(tr, i)| tr.lines.get(i))
+                .map(|l| l.units_for_mode(by_word))
+                .unwrap_or(&[]),
+            SecondaryKind::Translation | SecondaryKind::NextLine => &[],
+        };
+        let secondary_key = frame.secondary_line_idx.map(|i| {
+            (
+                cur_track_ptr,
+                i,
+                ((frame.secondary_kind as usize) << 1) | usize::from(by_word),
+            )
+        });
+        let secondary_word_t = self.spring_engine.step_word_lifts(
+            false,
+            secondary_key,
+            secondary_units,
+            t,
+            secondary_font_size(font_size),
+            lift_scale,
+            self.snap.style.float_enabled,
+            self.snap.style.reduce_motion,
+            anim_dt,
+        );
+
+        let key = self.visual_key(
+            &frame,
+            track.as_deref(),
+            Some(spring_kin),
+            primary_word_t,
+            secondary_word_t,
+        );
         if !self.dirty && self.last_visual_key == Some(key) {
             return;
         }
@@ -4781,24 +5808,34 @@ impl OverlayState {
             playing: self.snap.playing,
             volume: self.snap.volume,
         };
-        let tr_draw = self.active_transition.as_ref().zip(transition_progress).map(|(tr, p)| {
-            LineTransitionDraw {
-                outgoing_primary: tr.outgoing.primary.as_str(),
-                outgoing_secondary: tr.outgoing.secondary.as_deref(),
-                outgoing_romaji: tr.outgoing.romaji.as_deref(),
-                outgoing_secondary_is_translation: tr.outgoing.secondary_is_translation,
-                outgoing_primary_is_duet_secondary: tr.outgoing.primary_is_duet_secondary,
-                outgoing_primary_is_rtl: tr.outgoing.primary_is_rtl,
-                outgoing_secondary_is_duet_secondary: tr.outgoing.secondary_is_duet_secondary,
-                outgoing_secondary_is_rtl: tr.outgoing.secondary_is_rtl,
-                outgoing_was_sung: tr.outgoing.was_sung,
-                promote_from_secondary: tr.promote_from_secondary,
-                progress: p,
-                direction: tr.direction,
-                mode: tr.mode,
-            }
+        let tr_draw = self.active_transition.as_ref().map(|tr| LineTransitionDraw {
+            outgoing_primary: tr.outgoing.primary.as_str(),
+            outgoing_secondary: tr.outgoing.secondary.as_deref(),
+            outgoing_romaji: tr.outgoing.romaji.as_deref(),
+            outgoing_secondary_is_translation: tr.outgoing.secondary_is_translation,
+            outgoing_primary_is_duet_secondary: tr.outgoing.primary_is_duet_secondary,
+            outgoing_primary_is_rtl: tr.outgoing.primary_is_rtl,
+            outgoing_secondary_is_duet_secondary: tr.outgoing.secondary_is_duet_secondary,
+            outgoing_secondary_is_rtl: tr.outgoing.secondary_is_rtl,
+            outgoing_was_sung: tr.outgoing.was_sung,
+            promote_from_secondary: tr.promote_from_secondary,
+            progress: 0.5,
+            direction: tr.direction,
+            mode: tr.mode,
+            spring_override: Some(spring_kin),
         });
-        if let Err(e) = self.renderer.render_with_transition(&inp, tr_draw.as_ref()) {
+        let primary_lifts_buf = self.spring_engine.primary_lift_values();
+        let secondary_lifts_buf = self.spring_engine.secondary_lift_values();
+        let live_lifts = LiveWordLiftValues {
+            primary: &primary_lifts_buf,
+            secondary: &secondary_lifts_buf,
+            primary_word_time_sec: Some(primary_word_t),
+            secondary_word_time_sec: Some(secondary_word_t),
+        };
+        if let Err(e) =
+            self.renderer
+                .render_with_motion(&inp, tr_draw.as_ref(), Some(&live_lifts))
+        {
             crate::logger::warn("desktop_lyrics", &format!("render failed: {e}"));
             self.dirty = true;
             return;
@@ -4810,7 +5847,9 @@ impl OverlayState {
         &self,
         frame: &DisplayFrame<'_>,
         track: Option<&DesktopLyricsTrack>,
-        transition_progress: Option<f32>,
+        spring_kin: Option<LineTransitionKinematics>,
+        primary_word_t: f64,
+        secondary_word_t: f64,
     ) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         fnv_mix(&mut h, frame.primary.as_bytes());
@@ -4843,7 +5882,7 @@ impl OverlayState {
             let (tag, w, f): (u8, u64, u32) = match sw {
                 Sweep::None => (0, 0, 0),
                 Sweep::Full => (1, 0, 0),
-                Sweep::Words { word, frac } => (2, word as u64, (frac * 1024.0) as u32),
+                Sweep::Words { word, frac } => (2, word as u64, (frac * 4096.0) as u32),
             };
             fnv_mix(h, &[tag]);
             fnv_mix(h, &w.to_le_bytes());
@@ -4851,6 +5890,12 @@ impl OverlayState {
         };
         mix_sweep(&mut h, frame.sweep);
         mix_sweep(&mut h, frame.secondary_sweep);
+        if matches!(frame.sweep, Sweep::Words { .. }) {
+            fnv_mix(&mut h, &((primary_word_t * 240.0).round() as i64).to_le_bytes());
+        }
+        if matches!(frame.secondary_sweep, Sweep::Words { .. }) {
+            fnv_mix(&mut h, &((secondary_word_t * 240.0).round() as i64).to_le_bytes());
+        }
         fnv_mix(
             &mut h,
             &[
@@ -4861,47 +5906,34 @@ impl OverlayState {
             ],
         );
         if self.snap.style.float_enabled {
-            let fsz = clamp_font_size(self.snap.style.font_size);
-            if let Some(words) = track
-                .zip(frame.line_idx)
-                .and_then(|(tr, i)| tr.lines.get(i))
-                .map(|l| l.words.as_slice())
-            {
-                for w in words {
-                    let dy = eval_word_float_offset_dip(w, frame.lyric_time_sec, fsz);
-                    if dy.abs() >= 0.04 {
-                        fnv_mix(&mut h, &((dy * 32.0).round() as i16).to_le_bytes());
-                    }
+            for sp in &self.spring_engine.primary_lifts {
+                if sp.value.abs() >= 0.015 {
+                    fnv_mix(&mut h, &((sp.value * 128.0).round() as i32).to_le_bytes());
                 }
             }
-            let sec_words: &[DesktopLyricWord] = match frame.secondary_kind {
-                SecondaryKind::BackgroundVocal => track
-                    .zip(frame.secondary_line_idx)
-                    .and_then(|(tr, i)| tr.lines.get(i))
-                    .map(|l| l.bg_words.as_slice())
-                    .unwrap_or(&[]),
-                SecondaryKind::DuetVocal => track
-                    .zip(frame.secondary_line_idx)
-                    .and_then(|(tr, i)| tr.lines.get(i))
-                    .map(|l| l.words.as_slice())
-                    .unwrap_or(&[]),
-                SecondaryKind::Translation | SecondaryKind::NextLine => &[],
-            };
-            for w in sec_words {
-                let dy = eval_word_float_offset_dip(w, frame.lyric_time_sec, secondary_font_size(fsz));
-                if dy.abs() >= 0.04 {
-                    fnv_mix(&mut h, &((dy * 32.0).round() as i16).to_le_bytes());
+            for sp in &self.spring_engine.secondary_lifts {
+                if sp.value.abs() >= 0.015 {
+                    fnv_mix(&mut h, &((sp.value * 128.0).round() as i32).to_le_bytes());
                 }
             }
         }
-        if let (Some(tr), Some(p)) = (self.active_transition.as_ref(), transition_progress) {
-            fnv_mix(&mut h, &[0xfb, tr.direction as u8, tr.mode as u8]);
-            fnv_mix(&mut h, &((p * 256.0).round() as u32).to_le_bytes());
+        if let Some(kin) = spring_kin {
+            fnv_mix(&mut h, &[0xfb]);
+            fnv_mix(&mut h, &((kin.in_dy * 128.0).round() as i32).to_le_bytes());
+            fnv_mix(&mut h, &((kin.in_scale * 2048.0).round() as i32).to_le_bytes());
+            fnv_mix(&mut h, &((kin.in_alpha * 1024.0).round() as i32).to_le_bytes());
+            fnv_mix(&mut h, &((kin.out_dy * 128.0).round() as i32).to_le_bytes());
+            fnv_mix(&mut h, &((kin.out_alpha * 1024.0).round() as i32).to_le_bytes());
+            fnv_mix(&mut h, &((kin.sec_in_dy * 128.0).round() as i32).to_le_bytes());
+            fnv_mix(&mut h, &((kin.sec_in_alpha * 1024.0).round() as i32).to_le_bytes());
+        }
+        if let Some(tr) = self.active_transition.as_ref() {
+            fnv_mix(&mut h, &[tr.direction as u8, tr.mode as u8]);
             fnv_mix(&mut h, tr.outgoing.primary.as_bytes());
         }
-        fnv_mix(&mut h, &((self.hover_t * 64.0) as u32).to_le_bytes());
-        fnv_mix(&mut h, &((self.unlock_reveal_t * 64.0) as u32).to_le_bytes());
-        fnv_mix(&mut h, &((self.unlock_hover_t * 64.0) as u32).to_le_bytes());
+        fnv_mix(&mut h, &((self.hover_t * 256.0) as u32).to_le_bytes());
+        fnv_mix(&mut h, &((self.unlock_reveal_t * 256.0) as u32).to_le_bytes());
+        fnv_mix(&mut h, &((self.unlock_hover_t * 256.0) as u32).to_le_bytes());
         fnv_mix(&mut h, &((self.snap.volume * 200.0).round() as u32).to_le_bytes());
         let btn = |b: Option<OverlayButton>| b.map_or(0xff, |b| b as u8);
         fnv_mix(
@@ -4957,11 +5989,12 @@ impl OverlayState {
         }
     }
 
-    fn next_delay(&self, now: Instant) -> Option<Duration> {
+    fn next_delay(&mut self, now: Instant) -> Option<Duration> {
         if self.hidden {
+            self.next_frame_at = None;
             return None;
         }
-        let target = if self.hover && !self.snap.style.locked {
+        let target = if (self.hover || self.volume_dragging) && !self.snap.style.locked {
             1.0
         } else {
             0.0
@@ -4971,22 +6004,31 @@ impl OverlayState {
         } else {
             0.0
         };
-        let anim_delay = if self.hover_t != target
+        let frame_period = frame_interval_for_hz(self.snap.style.lyrics_motion.target_fps_hz);
+        let continuous_motion = self.hover_t != target
             || (self.snap.style.locked
                 && (self.unlock_hover_t != utgt
                     || (self.unlock_reveal_t > 0.004 && self.unlock_reveal_t < 0.996)))
             || self.active_transition.is_some()
-        {
-            Some(FRAME_INTERVAL)
+            || self.spring_engine.has_active_motion();
+
+        let anim_delay = if continuous_motion {
+            Some(frame_period)
         } else {
+            let t_clock = if self.snap.playing {
+                self.snap.position_at(now) + LyricsAnimator::ANIMATION_HEADSTART_SEC
+            } else {
+                self.snap.position_at(now)
+            };
             let base = next_frame_delay_ex(
                 self.snap.track.as_deref(),
-                self.snap.position_at(now),
+                t_clock,
                 self.snap.playing,
                 self.snap.style.float_enabled,
                 self.snap.style.multi_vocal_enabled,
                 self.snap.style.single_line,
-            );
+            )
+            .map(|d| if d <= FRAME_INTERVAL { frame_period } else { d });
             if self.snap.style.locked {
                 let poll = Duration::from_millis(50);
                 Some(base.map_or(poll, |d| d.min(poll)))
@@ -4994,7 +6036,25 @@ impl OverlayState {
                 base
             }
         };
-        effective_overlay_wait_delay(anim_delay, self.snap.style.above_taskbar, self.hidden)
+
+        let effective =
+            effective_overlay_wait_delay(anim_delay, self.snap.style.above_taskbar, self.hidden);
+        match effective {
+            Some(d) if d <= frame_period => {
+                // Monotonic deadline pacing: absorb render + UpdateLayeredWindow cost inside
+                // `frame_period` so 60 / 120 / 144 Hz stays rock-steady with zero 50fps drift!
+                let next_at = match self.next_frame_at {
+                    Some(prev) if prev + frame_period > now => prev + frame_period,
+                    _ => now + frame_period,
+                };
+                self.next_frame_at = Some(next_at);
+                Some(next_at.saturating_duration_since(now).max(Duration::from_micros(500)))
+            }
+            other => {
+                self.next_frame_at = None;
+                other
+            }
+        }
     }
 
     fn local_dip(&self, lparam: LPARAM) -> (f32, f32) {
@@ -6565,6 +7625,7 @@ mod tests {
             progress: 0.35,
             direction: 1,
             mode: DesktopLyricsLineTransition::SlideFade,
+            spring_override: None,
         };
         renderer
             .render_with_transition(
@@ -6590,6 +7651,257 @@ mod tests {
         let (_, _, px) = renderer.read_pixels().expect("read_pixels");
         let ink = px.chunks_exact(4).filter(|p| p[3] > 60).count();
         assert!(ink > 600, "mid-transition render must draw visible pixels, got {ink}");
+        assert_eq!(renderer.end_draw_errors(), 0);
+        drop(renderer);
+        if com_ok {
+            unsafe { CoUninitialize(); }
+        }
+    }
+
+    #[test]
+    fn desktop_lyrics_spring_engine_aligns_with_lyrics_page_lift_and_cascade() {
+        let parsed = ParsedLyrics {
+            lines: vec![
+                word_line(
+                    0.0,
+                    &[
+                        ("光", 0.0, 0.35),
+                        ("影", 0.35, 0.70),
+                        ("流", 0.70, 1.05),
+                        ("转", 1.05, 1.45),
+                    ],
+                    None,
+                ),
+                word_line(
+                    1.6,
+                    &[
+                        ("Shimmering ", 1.6, 2.35),
+                        ("waves ", 2.35, 3.00),
+                        ("rise", 3.00, 3.60),
+                    ],
+                    None,
+                ),
+                word_line(
+                    3.8,
+                    &[("第三句轻盈上浮", 3.8, 5.0)],
+                    None,
+                ),
+            ],
+            ..Default::default()
+        };
+        let track = DesktopLyricsTrack::from_parsed(&parsed);
+        let units = &track.lines[0].word_units;
+        assert_eq!(units.len(), 4);
+
+        // 1. Per-unit Spring1D::char_lift rises buoyantly AND stays buoyantly lifted across the
+        //    active line (matching LyricsAnimator — never snapping back down on word 0 while word 1 sings).
+        let mut eng = DesktopLyricsSpringEngine::new();
+        for step in 0..45 {
+            let t = step as f64 * 0.016;
+            let _ = eng.step_word_lifts(
+                true,
+                Some((1, 0, 1)),
+                units,
+                t,
+                34.0,
+                LyricsLiftDistance::Large.scale(),
+                true,
+                false,
+                0.016,
+            );
+        }
+        let lift_w0_large = eng.primary_lifts[0].value;
+        let lift_w1_large = eng.primary_lifts[1].value;
+        let lift_w3_large = eng.primary_lifts[3].value;
+        assert!(
+            lift_w0_large < -2.2,
+            "already-sung word 0 must stay buoyantly lifted like Lyrics Page, got {lift_w0_large:.3}"
+        );
+        assert!(
+            lift_w1_large < -1.5,
+            "currently-singing word 1 must lift smoothly upward, got {lift_w1_large:.3}"
+        );
+        assert!(
+            lift_w3_large.abs() < 0.05,
+            "future unsung word 3 must remain at baseline 0, got {lift_w3_large:.3}"
+        );
+
+        // 2. Lift distance scale (`Small` vs `Large`) proportionally scales the spring target.
+        let mut eng_small = DesktopLyricsSpringEngine::new();
+        for step in 0..45 {
+            let t = step as f64 * 0.016;
+            let _ = eng_small.step_word_lifts(
+                true,
+                Some((1, 0, 1)),
+                units,
+                t,
+                34.0,
+                LyricsLiftDistance::Small.scale(),
+                true,
+                false,
+                0.016,
+            );
+        }
+        assert!(
+            eng_small.primary_lifts[0].value.abs() < lift_w0_large.abs() * 0.55,
+            "Small lift scale must proportionally reduce lift ({:.3} vs {:.3})",
+            eng_small.primary_lifts[0].value,
+            lift_w0_large
+        );
+
+        // 3. Monotonic <0.80s playhead jitter guard prevents backward micro-jitter from resetting sweep.
+        let tw_hi = eng.step_word_lifts(
+            true,
+            Some((1, 0, 1)),
+            units,
+            0.80,
+            34.0,
+            1.0,
+            true,
+            false,
+            0.016,
+        );
+        let tw_jitter = eng.step_word_lifts(
+            true,
+            Some((1, 0, 1)),
+            units,
+            0.76,
+            34.0,
+            1.0,
+            true,
+            false,
+            0.016,
+        );
+        assert!((tw_jitter - tw_hi).abs() < 1e-6, "small backward jitter must clamp monotonically");
+
+        // 4. Spring1D::line_change promotion + 50ms secondary cascade stagger + velocity preservation.
+        eng.trigger_line_change(
+            DesktopLyricsLineTransition::SlideFade,
+            1,
+            true,
+            42.0,
+            34.0,
+            false,
+        );
+        let k_start = eng.line_kinematics();
+        assert!(k_start.in_dy > 40.0 && k_start.in_alpha >= 0.85, "promoted line starts at row 2 without blank flash");
+        eng.step_line_springs(0.035, false);
+        let k_stagger = eng.line_kinematics();
+        assert!(
+            k_stagger.in_dy < k_start.in_dy - 1.5,
+            "primary line moves immediately while secondary holds during 50ms cascade stagger"
+        );
+        assert!(
+            (k_stagger.sec_in_dy - k_start.sec_in_dy).abs() < 0.05,
+            "secondary line must hold during initial 50ms stagger ({} vs {})",
+            k_stagger.sec_in_dy,
+            k_start.sec_in_dy
+        );
+        for _ in 0..8 {
+            eng.step_line_springs(0.016, false);
+        }
+        let k_mid = eng.line_kinematics();
+        assert!(k_mid.sec_in_dy < k_start.sec_in_dy - 2.0, "secondary line cascades upward after 50ms");
+        let vel_before = eng.in_y.velocity;
+        assert!(vel_before < -10.0, "primary must carry upward velocity before rapid next-line trigger");
+        eng.trigger_line_change(
+            DesktopLyricsLineTransition::SlideFade,
+            1,
+            true,
+            42.0,
+            34.0,
+            false,
+        );
+        assert!(
+            (eng.out_y.velocity - vel_before).abs() < 1e-3,
+            "rapid line advance must preserve outgoing spring velocity seamlessly"
+        );
+
+        // 5. High-refresh pacing aligns with monitor refresh rate (30..=144 Hz).
+        assert_eq!(frame_interval_for_hz(120), Duration::from_nanos(8_333_333));
+        assert_eq!(frame_interval_for_hz(60), Duration::from_nanos(16_666_666));
+
+        // 6. Visual proof via `render_with_motion` (feathered sweep + per-word lift + Latin staggered float).
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        let mut renderer = OverlayRenderer::new().expect("OverlayRenderer::new");
+        let fonts = DesktopLyricsFonts::default();
+        let style = DesktopLyricsStyle {
+            font_size: 38.0,
+            font_weight: FONT_WEIGHT_BOLD,
+            accent: [250, 45, 72],
+            unsung_color: [245, 245, 250],
+            float_enabled: true,
+            glow_enabled: true,
+            glow_intensity: 0.78,
+            outline_enabled: true,
+            show_translation: false,
+            ..Default::default()
+        };
+        let mut proof_eng = DesktopLyricsSpringEngine::new();
+        let line2_units = &track.lines[1].word_units;
+        let mut last_tw = 2.0;
+        for step in 0..42 {
+            let t = 1.55 + step as f64 * 0.016;
+            last_tw = proof_eng.step_word_lifts(
+                true,
+                Some((2, 1, 1)),
+                line2_units,
+                t,
+                style.font_size,
+                1.0,
+                true,
+                false,
+                0.016,
+            );
+        }
+        let lifts: Vec<f32> = proof_eng.primary_lifts.iter().map(|s| s.value).collect();
+        let frame = resolve_frame_ex(Some(&track), "Motion Parity", 2.20, true, false, false);
+        let live_lifts = LiveWordLiftValues {
+            primary: &lifts,
+            secondary: &[],
+            primary_word_time_sec: Some(last_tw),
+            secondary_word_time_sec: None,
+        };
+        renderer
+            .render_with_motion(
+                &OverlayRenderInput {
+                    width_px: 960,
+                    height_px: 190,
+                    scale: 1.0,
+                    style,
+                    fonts: &fonts,
+                    frame,
+                    track: Some(&track),
+                    hover_t: 0.0,
+                    unlock_reveal_t: 0.0,
+                    unlock_hover_t: 0.0,
+                    hovered_button: None,
+                    pressed_button: None,
+                    playing: true,
+                    volume: 0.72,
+                },
+                None,
+                Some(&live_lifts),
+            )
+            .expect("render_with_motion");
+        let (pw, ph, px) = renderer.read_pixels().expect("read_pixels");
+        let ink = px.chunks_exact(4).filter(|p| p[3] > 80).count();
+        assert!(ink > 600, "render_with_motion must produce visible glyphs, got {ink}");
+        if let Some(dir) = std::env::var_os("AMLIGHT_DESKTOP_LYRICS_PROOF_DIR").map(std::path::PathBuf::from) {
+            let _ = std::fs::create_dir_all(&dir);
+            write_png(
+                &dir.join("desktop_lyrics_motion_parity_dark.png"),
+                pw,
+                ph,
+                &composite(&px, [18, 18, 22]),
+            );
+            write_png(
+                &dir.join("desktop_lyrics_motion_parity_light.png"),
+                pw,
+                ph,
+                &composite(&px, [242, 242, 247]),
+            );
+        }
         assert_eq!(renderer.end_draw_errors(), 0);
         drop(renderer);
         if com_ok {

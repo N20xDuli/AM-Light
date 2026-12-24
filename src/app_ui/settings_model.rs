@@ -1009,6 +1009,12 @@ pub struct AppSettings {
     pub liquid_glass_tint_alpha: f32,
     #[serde(default = "default_playback_volume")]
     pub playback_volume: f64,
+    /// Show elapsed / remaining timestamps on both ends of the bottom player bar progress line (default OFF).
+    #[serde(default)]
+    pub player_bar_show_progress_time: bool,
+    /// Keep the bottom player bar volume slider expanded inline instead of a collapsed hover popover (default OFF).
+    #[serde(default)]
+    pub player_bar_volume_expanded: bool,
     /// Persisted sort mode for Local Music (defaults to alphabetical `TitleAsc`).
     #[serde(default = "default_local_music_sort_mode")]
     pub local_music_sort_mode: LocalMusicSortMode,
@@ -1396,6 +1402,8 @@ impl Default for AppSettings {
             liquid_glass_tint_rgb: None,
             liquid_glass_tint_alpha: default_liquid_glass_tint_alpha(),
             playback_volume: default_playback_volume(),
+            player_bar_show_progress_time: false,
+            player_bar_volume_expanded: false,
             local_music_sort_mode: default_local_music_sort_mode(),
             bili_ui_mode: BiliUiMode::Video,
             bili_danmaku_opacity: default_bili_danmaku_opacity(),

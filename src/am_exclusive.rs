@@ -1,5 +1,5 @@
 //! Windows WASAPI Exclusive (SRC bypass) audio engine integration for AM-Light's
-//! Apple Music Native backend, compatible with AntiOblivionis/AMExclusive IPC protocol 2.2.
+//! Apple Music Native backend, compatible with AntiOblivionis/AMExclusive IPC protocol 2.3.
 //!
 //! Architecture:
 //! - Pure wire layout (`WireIpcMessage`, 1680 bytes), UTF-16 framing, error localization,
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 pub const IPC_MAGIC: u32 = 0x5049_4D41; // "AMIP" little-endian
 pub const IPC_PROTOCOL_MAJOR: u16 = 2;
-pub const IPC_PROTOCOL_MINOR: u16 = 2;
+pub const IPC_PROTOCOL_MINOR: u16 = 3;
 pub const IPC_ENDPOINT_ID_CHARS: usize = 256;
 pub const IPC_ENDPOINT_NAME_CHARS: usize = 128;
 pub const IPC_FORMAT_CHARS: usize = 160;
@@ -47,6 +47,9 @@ pub const WIRE_MSG_GOODBYE: u16 = 8;
 pub const WIRE_MSG_TRANSPORT_INTENT: u16 = 9;
 pub const WIRE_MSG_SET_HARDWARE_BUFFER: u16 = 10;
 pub const WIRE_MSG_SET_ALLOW_RESAMPLING: u16 = 11;
+pub const WIRE_MSG_SET_OUTPUT_OVERRIDE_16: u16 = 12;
+pub const WIRE_MSG_SET_OUTPUT_OVERRIDE_24: u16 = 13;
+pub const WIRE_MSG_OUTPUT_OVERRIDE_RESULT: u16 = 14;
 
 pub const WIRE_STATE_OFF: u16 = 0;
 pub const WIRE_STATE_REQUESTED: u16 = 1;
@@ -128,7 +131,7 @@ pub struct WireFileTime {
     pub dw_high_date_time: u32,
 }
 
-/// Wire-compatible representation of `ammod::ipc::Message` (protocol 2.2, 1680 bytes).
+/// Wire-compatible representation of `ammod::ipc::Message` (protocol 2.3, 1680 bytes).
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct WireIpcMessage {
@@ -150,7 +153,10 @@ pub struct WireIpcMessage {
     pub hardware_buffer_ms: u32,
     pub enabled_intent: u8,
     pub allow_resampling: u8,
-    pub reserved: [u8; 6],
+    // Protocol 2.3 reuses the six formerly reserved bytes. Older peers send zeroes.
+    pub output_override_16: u8,
+    pub output_override_24: u8,
+    pub active_sample_rate: u32,
     pub endpoint_id: [u16; IPC_ENDPOINT_ID_CHARS],
     pub endpoint_name: [u16; IPC_ENDPOINT_NAME_CHARS],
     pub format: [u16; IPC_FORMAT_CHARS],
@@ -180,7 +186,9 @@ impl Default for WireIpcMessage {
             hardware_buffer_ms: DEFAULT_HARDWARE_BUFFER_MS,
             enabled_intent: 0,
             allow_resampling: 0,
-            reserved: [0; 6],
+            output_override_16: 0,
+            output_override_24: 0,
+            active_sample_rate: 0,
             endpoint_id: [0; IPC_ENDPOINT_ID_CHARS],
             endpoint_name: [0; IPC_ENDPOINT_NAME_CHARS],
             format: [0; IPC_FORMAT_CHARS],
@@ -1797,8 +1805,10 @@ mod win_runtime {
 
         let dll_path = dir.join("am_exclusive_hook.dll");
         let needs_extract = match fs::metadata(&dll_path) {
-            Ok(meta) => meta.len() != AM_EXCLUSIVE_HOOK_DLL_BYTES.len() as u64,
-            Err(_) => true,
+            Ok(meta) if meta.len() == AM_EXCLUSIVE_HOOK_DLL_BYTES.len() as u64 => {
+                fs::read(&dll_path).map_or(true, |cur| cur.as_slice() != AM_EXCLUSIVE_HOOK_DLL_BYTES)
+            }
+            _ => true,
         };
         let mut extracted = false;
         if needs_extract {
@@ -3201,7 +3211,9 @@ mod tests {
         assert_eq!(offset_of!(WireIpcMessage, hardware_buffer_ms), 68);
         assert_eq!(offset_of!(WireIpcMessage, enabled_intent), 72);
         assert_eq!(offset_of!(WireIpcMessage, allow_resampling), 73);
-        assert_eq!(offset_of!(WireIpcMessage, reserved), 74);
+        assert_eq!(offset_of!(WireIpcMessage, output_override_16), 74);
+        assert_eq!(offset_of!(WireIpcMessage, output_override_24), 75);
+        assert_eq!(offset_of!(WireIpcMessage, active_sample_rate), 76);
         assert_eq!(offset_of!(WireIpcMessage, endpoint_id), 80);
         assert_eq!(offset_of!(WireIpcMessage, endpoint_name), 592);
         assert_eq!(offset_of!(WireIpcMessage, format), 848);

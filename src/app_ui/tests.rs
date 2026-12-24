@@ -9058,8 +9058,58 @@ fn player_bar_volume_and_times_give_way_to_the_title_in_order() {
         (volume.is_some(), progress.x > title.x + 5.0, title.w - 54.0)
     };
 
+    // Default state: progress timestamps OFF and volume control collapsed into hover vertical popover.
+    assert!(!ui.settings.player_bar_show_progress_time);
+    assert!(!ui.settings.player_bar_volume_expanded);
+    let (inline_vol_def, times_def, title_w_def) = frame(&mut ui, 1280, "bar_1280_default_collapsed");
+    assert!(!inline_vol_def && !times_def && title_w_def >= 150.0, "{inline_vol_def} {times_def} {title_w_def}");
+    assert!(ui.bar_volume_visible && ui.volume_popover_anchor.w >= 30.0);
+    assert!(!ui.show_volume_popover);
+
+    // Hovering over the collapsed speaker icon pops open the vertical top-to-bottom volume popover.
+    let anchor = ui.volume_popover_anchor;
+    ui.on_mouse_move(anchor.center_x(), anchor.center_y());
+    frame(&mut ui, 1280, "bar_1280_vol_popover_dark");
+    assert!(ui.show_volume_popover, "hovering collapsed volume icon must open vertical popover");
+    assert!(
+        ui.volume_popover_rect.h > ui.volume_popover_rect.w * 2.0,
+        "collapsed volume popover must be vertical (top-to-bottom), got {:?}",
+        ui.volume_popover_rect
+    );
+    let vbar = ui
+        .hit_regions
+        .iter()
+        .find_map(|h| match h.action {
+            UiAction::ScrubVerticalVolume(bar) => Some(bar),
+            _ => None,
+        })
+        .expect("vertical volume slider inside popover");
+    // Drag to 75% from bottom up
+    let drag_y = vbar.bottom() - vbar.h * 0.75;
+    ui.on_mouse_down(vbar.center_x(), drag_y);
+    ui.on_mouse_up(vbar.center_x(), drag_y);
+    assert!(
+        (ui.settings.playback_volume - 0.75).abs() < 0.03,
+        "vertical drag should set volume to ~0.75, got {}",
+        ui.settings.playback_volume
+    );
+    // Light mode proof of vertical volume popover (zero Light Mode knob shadow)
+    ui.settings.theme_mode = AppThemeMode::Light;
+    Theme::set_light_mode(true);
+    frame(&mut ui, 1280, "bar_1280_vol_popover_light");
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    // Moving pointer away closes the vertical popover cleanly.
+    ui.on_mouse_move(100.0, 100.0);
+    frame(&mut ui, 1280, "bar_1280_vol_popover_closed");
+    assert!(!ui.show_volume_popover);
+
+    // Enable both opt-in toggles: timestamps ON + expanded inline horizontal volume slider (no popover).
+    ui.settings.player_bar_show_progress_time = true;
+    ui.settings.player_bar_volume_expanded = true;
     let (volume, times, title_w) = frame(&mut ui, 1280, "bar_1280");
     assert!(volume && times && title_w >= 150.0, "{volume} {times} {title_w}");
+    assert!(!ui.show_volume_popover);
     let (volume, times, title_w) = frame(&mut ui, 620, "bar_620");
     assert!(!volume && times && title_w >= 150.0, "{volume} {times} {title_w}");
     let mut dropped_volume = false;
@@ -9116,6 +9166,132 @@ fn player_bar_volume_and_times_give_way_to_the_title_in_order() {
     drop(ui);
     drop(renderer);
     destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn issue_16_custom_source_handover_routes_netease_qq_kugou_queue() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("issue_16_cs_handover");
+    struct BackendRestoreGuard {
+        playback: backends::BackendId,
+        playing: backends::BackendId,
+    }
+    impl Drop for BackendRestoreGuard {
+        fn drop(&mut self) {
+            set_active_playback_backend_id(self.playback);
+            set_active_playing_backend_id(self.playing);
+        }
+    }
+    let _backend_guard = BackendRestoreGuard {
+        playback: get_active_playback_backend_id(),
+        playing: get_active_playing_backend_id(),
+    };
+
+    // 1. Track routing under CustomSource fallback routes ne:/qq:/kg: to CustomSource while keeping
+    //    local/bilibili/spotify/am-pending pinned to their dedicated engines.
+    let mk = |id: &str| AgentTrackInput {
+        id: id.to_string(),
+        name: "Track".to_string(),
+        artist_name: "Artist".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        track_playback_backend(&mk("ne:186016"), PlaybackBackend::CustomSource),
+        PlaybackBackend::CustomSource
+    );
+    assert_eq!(
+        track_playback_backend(&mk("qq:001234"), PlaybackBackend::CustomSource),
+        PlaybackBackend::CustomSource
+    );
+    assert_eq!(
+        track_playback_backend(&mk("kg:hash99"), PlaybackBackend::CustomSource),
+        PlaybackBackend::CustomSource
+    );
+    assert_eq!(
+        track_playback_backend(&mk("ne:186016"), PlaybackBackend::NetEase),
+        PlaybackBackend::NetEase
+    );
+    assert_eq!(
+        track_playback_backend(&mk("local:abc"), PlaybackBackend::CustomSource),
+        PlaybackBackend::Local
+    );
+    assert_eq!(
+        track_playback_backend(&mk("bili:BV1xx"), PlaybackBackend::CustomSource),
+        PlaybackBackend::Bilibili
+    );
+    assert_eq!(
+        track_playback_backend(&mk("sp:track1"), PlaybackBackend::CustomSource),
+        PlaybackBackend::Spotify
+    );
+
+    // 2. NetEase VIP play-access check must not block playback when routed through CustomSource.
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.playing_backend = Some(PlaybackBackend::NetEase);
+    ui.netease_account.is_vip = false;
+    let vip_track = AgentTrackInput {
+        id: "ne:99999".to_string(),
+        name: "VIP Song".to_string(),
+        artist_name: "Artist".to_string(),
+        kind: Some("ne-song".to_string()),
+        audio_traits: vec!["vip".to_string(), "ne:play-none".to_string()],
+        ..Default::default()
+    };
+    assert!(!ui.check_netease_track_play_access(&vip_track));
+    ui.settings.playback_backend = PlaybackBackend::CustomSource;
+    assert!(ui.check_netease_track_play_access(&vip_track));
+
+    // 3. Switching NetEase -> CustomSource with NO enabled source keeps NetEase playing and warns.
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.playing_backend = Some(PlaybackBackend::NetEase);
+    set_active_playing_backend(PlaybackBackend::NetEase);
+    ui.smtc = SmtcState {
+        active: true,
+        title: "晴天".to_string(),
+        artist: "周杰伦".to_string(),
+        status: "Playing".to_string(),
+        backend_mode: "netease".to_string(),
+        ..Default::default()
+    };
+    ui.custom_source_ui.registry = crate::custom_sources::CustomSourceRegistry::default();
+    ui.switch_playback_backend(PlaybackBackend::CustomSource);
+    assert_eq!(ui.settings.playback_backend, PlaybackBackend::CustomSource);
+    assert_eq!(ui.effective_playing_backend(), PlaybackBackend::NetEase);
+    assert!(
+        ui.banner_text
+            .as_ref()
+            .is_some_and(|(m, is_err, _)| *is_err && m.contains("请先启用自定义音源脚本")),
+        "missing custom source should surface a clear warning banner"
+    );
+
+    // 4. With an enabled custom source, switching NetEase -> CustomSource hands over queue seamlessly!
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.playing_backend = Some(PlaybackBackend::NetEase);
+    set_active_playing_backend(PlaybackBackend::NetEase);
+    ui.smtc.backend_mode = "netease".to_string();
+    ui.custom_source_ui.registry = crate::custom_sources::CustomSourceRegistry {
+        active_source_id: Some("src-lx".to_string()),
+        sources: vec![crate::custom_sources::CustomSourceRecord {
+            id: "src-lx".to_string(),
+            meta: crate::custom_sources::CustomSourceMeta {
+                name: "洛雪测试音源".to_string(),
+                ..Default::default()
+            },
+            enabled: true,
+            ..Default::default()
+        }],
+    };
+    ui.switch_playback_backend(PlaybackBackend::CustomSource);
+    assert_eq!(ui.settings.playback_backend, PlaybackBackend::CustomSource);
+    assert_eq!(ui.effective_playing_backend(), PlaybackBackend::CustomSource);
+    assert_eq!(get_active_playing_backend(), PlaybackBackend::CustomSource);
+    assert_eq!(ui.smtc.backend_mode, "custom-source");
+    assert_eq!(ui.smtc.status, "Playing", "current playing song must not be interrupted");
+    assert!(
+        ui.banner_text
+            .as_ref()
+            .is_some_and(|(m, is_err, _)| !*is_err && m.contains("洛雪测试音源")),
+        "handover should announce active custom source name"
+    );
 }
 
 #[test]

@@ -226,6 +226,29 @@ impl AppUi {
             }
             return;
         }
+        if !self.settings.player_bar_volume_expanded
+            && self.bar_volume_visible
+            && ((self.show_volume_popover
+                && self.volume_popover_rect.w > 0.0
+                && self
+                    .volume_popover_rect
+                    .inset(-6.0, -6.0)
+                    .contains(self.mouse_pos.0, self.mouse_pos.1))
+                || (self.volume_popover_anchor.w > 0.0
+                    && self
+                        .volume_popover_anchor
+                        .inset(-6.0, -6.0)
+                        .contains(self.mouse_pos.0, self.mouse_pos.1)))
+        {
+            let delta = (delta_notches * 0.05).clamp(-0.20, 0.20) as f64;
+            let cur = self
+                .smtc
+                .volume
+                .unwrap_or(self.settings.playback_volume)
+                .clamp(0.0, 1.0);
+            self.execute_action(UiAction::SetVolumeRatio((cur + delta).clamp(0.0, 1.0)));
+            return;
+        }
         if self.minimal_mode && self.context_menu.is_none() {
             if self.minimal_list_rect.w <= 0.0
                 || self
@@ -888,7 +911,13 @@ impl AppUi {
         // Only wake idle/paused renders when pointer actually hits/leaves an interactive control,
         // enters/exits topbar or open glass popover, or while hover/toggle/glass springs are settling!
         // Never return unconditionally (eliminates paused 125-300+ FPS mouse storms!).
+        let near_vol_trigger = !self.settings.player_bar_volume_expanded
+            && self.bar_volume_visible
+            && self.volume_popover_anchor.w > 0.0
+            && self.volume_popover_anchor.inset(-8.0, -8.0).contains(x, y);
         let near_glass_overlay = now_in_tb
+            || near_vol_trigger
+            || self.show_volume_popover
             || self.context_menu.is_some()
             || self.show_queue_popover
             || self.show_more_popover
@@ -940,12 +969,18 @@ impl AppUi {
             || self.has_active_glass_motion
             || self.last_hovered_interactive
             || self.banner_hovered
+            || self.show_volume_popover
+            || self.volume_popover_anim_t > 0.004
             || self.top_bar_guard_spring.value > 0.004;
         self.mouse_pos = (-9999.0, -9999.0);
         self.last_hovered_interactive = false;
         self.last_comments_hover_hit = None;
         self.banner_hovered = false;
         self.banner_hover_last_at = None;
+        if !matches!(self.active_drag, Some(ActiveDrag::VerticalVolume(_))) {
+            self.show_volume_popover = false;
+            self.volume_popover_leave_sec = 0.0;
+        }
         if self.bili_video_stage.open {
             self.bili_video_stage.pointer_in_player = false;
             self.bili_video_stage
@@ -967,6 +1002,16 @@ impl AppUi {
         self.active_drag = None;
         self.plugins_ui.active_slider_drag = None;
         self.field_edit.note_click(x, y);
+        if self.show_volume_popover {
+            let in_vol_pop = self.volume_popover_rect.w > 0.0
+                && self.volume_popover_rect.contains(x, y);
+            let in_vol_btn = self.volume_popover_anchor.w > 0.0
+                && self.volume_popover_anchor.contains(x, y);
+            if !in_vol_pop && !in_vol_btn {
+                self.show_volume_popover = false;
+                self.volume_popover_leave_sec = 0.0;
+            }
+        }
 
         if self.center_prompt_open()
             || self.artist_picker_modal.is_some()
@@ -1038,6 +1083,11 @@ impl AppUi {
                 UiAction::ScrubPopoverVolume(bar_r) => {
                     self.active_drag = Some(ActiveDrag::PopoverVolume(bar_r));
                     self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubVerticalVolume(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::VerticalVolume(bar_r));
+                    self.apply_drag_at_xy(x, y, false);
                     return true;
                 }
                 UiAction::ScrubBiliDanmakuOpacity(bar_r) => {
@@ -1879,6 +1929,18 @@ impl AppUi {
             }
             ActiveDrag::LyricsVolume(bar) | ActiveDrag::PopoverVolume(bar) => {
                 let ratio = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0) as f64;
+                self.settings.playback_volume = ratio;
+                self.smtc.volume = Some(ratio);
+                if send_now {
+                    self.last_drag_ipc = Instant::now();
+                    self.execute_action(UiAction::SetVolumeRatio(ratio));
+                }
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::VerticalVolume(bar) => {
+                let ratio = ((bar.bottom() - y) / bar.h.max(1.0)).clamp(0.0, 1.0) as f64;
                 self.settings.playback_volume = ratio;
                 self.smtc.volume = Some(ratio);
                 if send_now {

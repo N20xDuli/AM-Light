@@ -928,7 +928,7 @@ impl AppUi {
             return;
         }
         if self.settings.playback_backend != PlaybackBackend::CustomSource {
-            self.switch_playback_backend(PlaybackBackend::CustomSource);
+            self.switch_playback_backend_inner(PlaybackBackend::CustomSource, true);
         } else {
             self.clear_page_mem_cache();
             self.home_sections.clear();
@@ -952,7 +952,72 @@ impl AppUi {
         }
     }
 
+    /// Hands over an active NetEase / QQ Music / KuGou playback queue to Custom Source without
+    /// interrupting the currently playing audio, so all subsequent tracks (next/prev/auto-advance/
+    /// queue jump) resolve via the active enabled custom source script (Issue #16).
+    /// Returns `true` when the active queue was handed over to Custom Source.
+    pub(in crate::app_ui) fn try_handover_queue_to_custom_source(
+        &mut self,
+        prev_playing: PlaybackBackend,
+        announce: bool,
+    ) -> bool {
+        if self.settings.playback_backend != PlaybackBackend::CustomSource
+            || get_active_playback_backend_id().is_plugin()
+            || !matches!(
+                prev_playing,
+                PlaybackBackend::NetEase | PlaybackBackend::QQMusic | PlaybackBackend::KuGou
+            )
+        {
+            return false;
+        }
+        let has_queue = self.has_active_playback()
+            || self.playback_loading
+            || native_player::is_active()
+            || !self.hybrid_queue.is_empty();
+        if !has_queue {
+            return false;
+        }
+        let active_name = self
+            .custom_source_ui
+            .registry
+            .active_source()
+            .map(|s| s.meta.name.clone())
+            .or_else(|| {
+                let reg = crate::custom_sources::load_registry();
+                let name = reg.active_source().map(|s| s.meta.name.clone());
+                self.custom_source_ui.registry = reg;
+                name
+            });
+        let Some(src_name) = active_name else {
+            if announce {
+                self.set_banner(
+                    "已切换至自定义音源，请先启用自定义音源脚本；当前队列仍由原音源播放"
+                        .to_string(),
+                    true,
+                );
+            }
+            return false;
+        };
+        self.playing_backend = Some(PlaybackBackend::CustomSource);
+        set_active_playing_backend(PlaybackBackend::CustomSource);
+        let _ = native_player::set_backend_tag("custom-source");
+        if self.smtc.active {
+            self.smtc.backend_mode = "custom-source".to_string();
+        }
+        if announce {
+            self.set_banner(
+                format!("已切换至自定义音源，当前队列下一首起将由「{src_name}」解析播放"),
+                false,
+            );
+        }
+        true
+    }
+
     pub fn switch_playback_backend(&mut self, next: PlaybackBackend) {
+        self.switch_playback_backend_inner(next, false);
+    }
+
+    fn switch_playback_backend_inner(&mut self, next: PlaybackBackend, for_plugin: bool) {
         self.show_sidebar_footer_popover = false;
         let prev = self.settings.playback_backend;
         let prev_playing = self.effective_playing_backend();
@@ -995,6 +1060,9 @@ impl AppUi {
                 None
             };
             set_active_playing_backend(next);
+        }
+        if !for_plugin && keep_playing && next == PlaybackBackend::CustomSource {
+            self.try_handover_queue_to_custom_source(prev_playing, true);
         }
         self.sync_am_exclusive_config();
         if takeover_external {

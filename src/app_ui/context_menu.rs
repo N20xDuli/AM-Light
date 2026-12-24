@@ -1032,6 +1032,231 @@ impl AppUi {
         }
     }
 
+    /// Evaluates hover proximity, corridor retention, and brief leave grace for the collapsed
+    /// player-bar vertical volume popover.
+    pub(in crate::app_ui) fn update_volume_popover_hover(&mut self, mouse: (f32, f32), dt: f32) {
+        let can_show = !self.settings.player_bar_volume_expanded
+            && self.bar_volume_visible
+            && self.volume_popover_anchor.w > 4.0
+            && !self.minimal_mode
+            && !self.show_lyrics_overlay
+            && !self.show_more_popover
+            && !self.show_queue_popover
+            && !self.show_sidebar_footer_popover
+            && self.context_menu.is_none()
+            && !self.has_blocking_secondary_overlay();
+        if !can_show {
+            self.show_volume_popover = false;
+            self.volume_popover_leave_sec = 0.0;
+            return;
+        }
+        let dragging = matches!(self.active_drag, Some(ActiveDrag::VerticalVolume(_)));
+        let (mx, my) = mouse;
+        let anchor = self.volume_popover_anchor;
+        let near_anchor = anchor.inset(-6.0, -8.0).contains(mx, my);
+        let in_open_corridor = if self.show_volume_popover && self.volume_popover_rect.w > 4.0 {
+            let pop = self.volume_popover_rect;
+            let corr_x = pop.x.min(anchor.x) - 6.0;
+            let corr_r = pop.right().max(anchor.right()) + 6.0;
+            let corr_y = pop.y - 6.0;
+            let corr_b = anchor.bottom() + 8.0;
+            RectF::new(corr_x, corr_y, (corr_r - corr_x).max(0.0), (corr_b - corr_y).max(0.0))
+                .contains(mx, my)
+        } else {
+            false
+        };
+        if dragging || near_anchor || in_open_corridor {
+            if !self.show_volume_popover {
+                self.show_volume_popover = true;
+                if self.settings.reduce_motion {
+                    self.volume_popover_anim_t = 1.0;
+                    self.volume_popover_open_spring.snap(1.0);
+                } else {
+                    Self::trigger_open_spring(
+                        &mut self.volume_popover_open_spring,
+                        self.settings.reduce_motion,
+                    );
+                }
+            }
+            self.volume_popover_leave_sec = 0.0;
+        } else if self.show_volume_popover {
+            if self.settings.reduce_motion || mx < -9000.0 || my < -9000.0 {
+                self.show_volume_popover = false;
+                self.volume_popover_leave_sec = 0.0;
+            } else {
+                self.volume_popover_leave_sec += dt.clamp(0.0, 0.1);
+                if self.volume_popover_leave_sec >= 0.16 {
+                    self.show_volume_popover = false;
+                    self.volume_popover_leave_sec = 0.0;
+                }
+            }
+        }
+    }
+
+    /// Vertical top-to-bottom Liquid Glass volume popover anchored above the collapsed speaker
+    /// icon in the bottom playback control bar.
+    pub(in crate::app_ui) fn draw_volume_popover(&mut self, r: &mut D2DRenderer, area: RectF) {
+        if self.settings.player_bar_volume_expanded {
+            return;
+        }
+        let is_closing = !self.show_volume_popover;
+        let open_t = if self.settings.reduce_motion {
+            if is_closing { 0.0 } else { 1.0 }
+        } else {
+            self.volume_popover_anim_t.clamp(0.0, 1.0)
+        };
+        if open_t <= 0.012 {
+            return;
+        }
+        let anchor = self.volume_popover_anchor;
+        if anchor.w <= 4.0 && self.volume_popover_rect.w <= 4.0 {
+            return;
+        }
+        let pop_w = 46.0f32;
+        let pop_h = 168.0f32;
+        let min_x = area.x + 12.0;
+        let max_x = (area.right() - pop_w - 12.0).max(min_x);
+        let pop_x = (anchor.center_x() - pop_w * 0.5).clamp(min_x, max_x);
+        let min_y = area.y + TOP_BAR_GUARD_H + 8.0;
+        let pop_y = (anchor.y - 25.0 - pop_h).max(min_y);
+        let computed = RectF::new(pop_x, pop_y, pop_w, pop_h);
+        let pop = if is_closing
+            && self.volume_popover_rect.w > 10.0
+            && self.volume_popover_rect.h > 10.0
+        {
+            self.volume_popover_rect
+        } else {
+            self.volume_popover_rect = computed;
+            computed
+        };
+
+        let hit_mark = self.hit_regions.len();
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: pop,
+                action: UiAction::SwallowClick,
+            });
+        }
+
+        let eff_anchor = if anchor.w > 4.0 && anchor.h > 4.0 {
+            anchor
+        } else {
+            RectF::new(pop.center_x() - 16.0, pop.bottom() + 10.0, 32.0, 32.0)
+        };
+        let corner_r = pop_w * 0.5;
+        let pose = compute_liquid_glass_more_pose(pop, eff_anchor, corner_r, open_t, is_closing);
+        r.draw_liquid_glass_more_popover(
+            pose.rect,
+            pose.radius,
+            pose.alpha,
+            pose.shadow_scale,
+            pose.blur_boost,
+            self.glass_off(),
+        );
+        if pose.alpha <= 0.015 {
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+            }
+            return;
+        }
+        let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
+
+        let vol = self
+            .smtc
+            .volume
+            .unwrap_or(self.settings.playback_volume)
+            .clamp(0.0, 1.0) as f32;
+        let dragging = matches!(self.active_drag, Some(ActiveDrag::VerticalVolume(_)));
+        let pct_label = if vol <= 0.005 {
+            "0%".to_string()
+        } else {
+            format!("{:.0}%", vol * 100.0)
+        };
+        r.draw_mono_text(
+            &pct_label,
+            RectF::new(pop.x + 2.0, pop.y + 10.0, pop.w - 4.0, 16.0),
+            10.5,
+            600,
+            if dragging {
+                Theme::text_primary()
+            } else {
+                Theme::text_secondary()
+            },
+            TextAlign::Center,
+            true,
+        );
+
+        let track_w = 6.0f32;
+        let track_h = 90.0f32;
+        let track = RectF::new(
+            pop.center_x() - track_w * 0.5,
+            pop.y + 34.0,
+            track_w,
+            track_h,
+        );
+        r.fill_rounded_rect(track, track_w * 0.5, Theme::ink(0.16));
+        if vol > 0.005 {
+            let fill_h = (track.h * vol).max(track_w);
+            let fill_r = RectF::new(track.x, track.bottom() - fill_h, track.w, fill_h);
+            r.fill_rounded_rect(
+                fill_r,
+                track_w * 0.5,
+                if dragging {
+                    Theme::accent()
+                } else {
+                    Theme::text_primary()
+                },
+            );
+        }
+        let knob_cy = (track.bottom() - track.h * vol).clamp(track.y, track.bottom());
+        let knob_r = if dragging { 6.5 } else { 5.5 };
+        r.fill_circle(track.center_x(), knob_cy, knob_r, Color::rgb(255, 255, 255));
+        if Theme::is_light() {
+            r.stroke_rounded_rect(
+                RectF::new(
+                    track.center_x() - knob_r,
+                    knob_cy - knob_r,
+                    knob_r * 2.0,
+                    knob_r * 2.0,
+                ),
+                knob_r,
+                Theme::ink(0.20),
+                1.0,
+            );
+        }
+        self.hit_regions.push(HitRegion {
+            rect: RectF::new(pop.x + 3.0, track.y - 6.0, pop.w - 6.0, track.h + 12.0),
+            action: UiAction::ScrubVerticalVolume(track),
+        });
+
+        let mute_r = RectF::new(pop.center_x() - 15.0, pop.bottom() - 36.0, 30.0, 30.0);
+        let mhov = mute_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let mhov_t = self.eval_hover_alpha(fnv1a_hover_key("vol_pop", "mute"), mhov);
+        if mhov_t > 0.005 {
+            r.fill_rounded_rect(mute_r, 15.0, Theme::control_fill_hover().with_alpha(0.75 * mhov_t));
+        }
+        r.draw_icon(SfIcon::Speaker, mute_r.inset(7.0, 7.0), Theme::text_primary());
+        if vol <= 0.005 {
+            r.draw_line(
+                mute_r.x + 8.0,
+                mute_r.y + 8.0,
+                mute_r.right() - 8.0,
+                mute_r.bottom() - 8.0,
+                Theme::text_primary(),
+                1.5,
+            );
+        }
+        self.hit_regions.push(HitRegion {
+            rect: mute_r,
+            action: UiAction::ToggleBiliMute,
+        });
+
+        Self::end_popover_morph_content(r, morph_guard);
+        if is_closing {
+            self.hit_regions.truncate(hit_mark);
+        }
+    }
+
     pub(in crate::app_ui) fn draw_output_device_popover(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
         let is_closing = !self.show_output_device_popover;
         let open_t = if self.settings.reduce_motion {

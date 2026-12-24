@@ -734,6 +734,12 @@ impl AppUi {
             queue_popover_anchor: RectF::default(),
             more_popover_anchor: RectF::default(),
             bar_volume_visible: false,
+            show_volume_popover: false,
+            volume_popover_anchor: RectF::default(),
+            volume_popover_rect: RectF::default(),
+            volume_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 220.0, 26.0),
+            volume_popover_anim_t: 0.0,
+            volume_popover_leave_sec: 0.0,
             more_popover_rect: RectF::default(),
             sidebar_footer_popover_anchor: RectF::default(),
             sidebar_footer_popover_anchor_radius: 10.0,
@@ -4116,10 +4122,18 @@ impl AppUi {
             } else {
                 self.output_device_popover_anim_t > 0.004
             };
+        let volume_linear_active = !rm
+            && (self.volume_popover_leave_sec > 0.0
+                || if self.show_volume_popover {
+                    self.volume_popover_anim_t < 0.996
+                } else {
+                    self.volume_popover_anim_t > 0.004
+                });
         ctx_linear_active
             || more_linear_active
             || queue_linear_active
             || output_linear_active
+            || volume_linear_active
             || Self::overlay_spring_is_animating(
                 &self.context_menu_open_spring,
                 self.context_menu.is_some(),
@@ -4154,6 +4168,11 @@ impl AppUi {
         ) || Self::overlay_spring_is_animating(
             &self.output_device_popover_open_spring,
             self.show_output_device_popover,
+            true,
+            rm,
+        ) || Self::overlay_spring_is_animating(
+            &self.volume_popover_open_spring,
+            self.show_volume_popover,
             true,
             rm,
         ) || self.sidebar_footer_popover_morph.is_animating(rm) || Self::overlay_spring_is_animating(
@@ -4279,6 +4298,9 @@ impl AppUi {
             || self.show_output_device_popover
             || self.output_device_popover_open_spring.value > 0.012
             || self.output_device_popover_anim_t > 0.008
+            || self.show_volume_popover
+            || self.volume_popover_open_spring.value > 0.012
+            || self.volume_popover_anim_t > 0.008
             || self.show_sidebar_footer_popover
             || self.sidebar_footer_popover_morph.is_visible()
             || self.center_prompt_open()

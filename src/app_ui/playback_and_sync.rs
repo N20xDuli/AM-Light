@@ -6,6 +6,11 @@ impl AppUi {
         &mut self,
         tr: &AgentTrackInput,
     ) -> bool {
+        if self.settings.playback_backend == PlaybackBackend::CustomSource
+            || self.effective_playing_backend() == PlaybackBackend::CustomSource
+        {
+            return true;
+        }
         if !(tr.id.starts_with("ne:") || tr.kind.as_deref() == Some("ne-song")) {
             return true;
         }
@@ -324,8 +329,16 @@ impl AppUi {
                 )
                 .await
                 {
-                    Ok(Ok(st)) => {
-                        if get_active_playing_backend() != target_be {
+                    Ok(Ok(mut st)) => {
+                        let active_now = get_active_playing_backend();
+                        let handed_over_to_cs = active_now == PlaybackBackend::CustomSource
+                            && matches!(
+                                target_be,
+                                PlaybackBackend::NetEase
+                                    | PlaybackBackend::QQMusic
+                                    | PlaybackBackend::KuGou
+                            );
+                        if active_now != target_be && !handed_over_to_cs {
                             let _ = tokio::task::spawn_blocking(|| {
                                 let _ = native_player::stop_and_clear_timed(
                                     std::time::Duration::from_millis(400),
@@ -333,6 +346,13 @@ impl AppUi {
                             })
                             .await;
                             return;
+                        }
+                        if handed_over_to_cs {
+                            let _ = tokio::task::spawn_blocking(|| {
+                                let _ = native_player::set_backend_tag("custom-source");
+                            })
+                            .await;
+                            st.backend_mode = "custom-source".to_string();
                         }
                         if is_ne
                             && st

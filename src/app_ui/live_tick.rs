@@ -76,6 +76,8 @@ impl AppUi {
             && !self.narrow_sidebar_overlay_open
             && !self.local_more_menu_open
             && self.local_anim.more_popover_t <= 0.012
+            && !self.show_volume_popover
+            && self.volume_popover_anim_t <= 0.008
             && !self.local_batch.playlist_menu_open
             && self.local_folder_modal.is_none()
             && self.rendered_home_motion_cards.is_empty()
@@ -94,6 +96,11 @@ impl AppUi {
         (self.mouse_pos.0.to_bits(), self.mouse_pos.1.to_bits(), self.mouse_down).hash(&mut h);
         self.smtc.adam_id.hash(&mut h);
         self.smtc.duration_sec.to_bits().hash(&mut h);
+        (
+            self.settings.player_bar_show_progress_time,
+            self.settings.player_bar_volume_expanded,
+        )
+            .hash(&mut h);
         self.sleep_timer.short_badge().hash(&mut h);
         // At rest the sidebar shows the plain icon instead of the bars.
         self.eq_bars_smooth.iter().any(|&v| v > 0.02).hash(&mut h);
