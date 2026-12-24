@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::ResolvedLang;
 
 struct Face {
     collection: Option<IDWriteFontCollection>,
@@ -93,6 +94,89 @@ impl LanguageFontSet {
             }
         }
     }
+}
+
+/// Line box of single-line UI text in em: the ascent and descent of the bundled Inter, which put
+/// half the cap height exactly on the middle of the box.
+pub(super) const UI_BASELINE_EM: f32 = 0.96875;
+pub(super) const UI_LINE_HEIGHT_EM: f32 = 1.20996;
+
+/// The UI language decides which font and glyph shapes Chinese characters get, so cached layouts
+/// and widths of one language are not reused for another.
+pub(super) fn ui_text_key_seed(seed: u64) -> u64 {
+    seed ^ crate::i18n::active_resolved_language() as u64
+}
+
+pub(super) fn apply_ui_text_locale(layout: &IDWriteTextLayout, text: &str, utf16_len: usize) {
+    let Some(tag) = ui_text_locale(text, crate::i18n::active_resolved_language()) else {
+        return;
+    };
+    let range = DWRITE_TEXT_RANGE {
+        startPosition: 0,
+        length: utf16_len as u32,
+    };
+    unsafe {
+        let _ = layout.SetLocaleName(&HSTRING::from(tag), range);
+    }
+}
+
+/// Locale whose fonts should draw `text`, or `None` for the zh-CN default of UI text formats.
+/// Windows' Japanese and Traditional Chinese fonts lack Simplified-only characters; a title with
+/// one of those stays on the default font as a whole instead of mixing two.
+fn ui_text_locale(text: &str, ui: ResolvedLang) -> Option<&'static str> {
+    if text.is_ascii() {
+        return None;
+    }
+    // The middle dot and the long vowel mark also turn up in Chinese titles.
+    let has_kana = text.chars().any(|c| is_kana(c) && !matches!(c, '・' | 'ー' | '･'));
+    let (tag, code_page) = match ui {
+        _ if has_kana => ("ja-JP", 932),
+        ResolvedLang::Ja => ("ja-JP", 932),
+        ResolvedLang::ZhTw => ("zh-TW", 950),
+        _ => return None,
+    };
+    han_fits_code_page(text, code_page).then_some(tag)
+}
+
+fn han_fits_code_page(text: &str, code_page: u32) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WideCharToMultiByte(
+            code_page: u32,
+            flags: u32,
+            wide: *const u16,
+            wide_len: i32,
+            multi: *mut u8,
+            multi_len: i32,
+            default_char: *const u8,
+            used_default: *mut i32,
+        ) -> i32;
+    }
+    const WC_NO_BEST_FIT_CHARS: u32 = 0x400;
+    let han: Vec<u16> = text
+        .chars()
+        .filter(|c| matches!(*c as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff))
+        .map(|c| c as u16)
+        .take(256)
+        .collect();
+    if han.is_empty() {
+        return true;
+    }
+    let mut out = [0u8; 512];
+    let mut used_default = 0i32;
+    let written = unsafe {
+        WideCharToMultiByte(
+            code_page,
+            WC_NO_BEST_FIT_CHARS,
+            han.as_ptr(),
+            han.len() as i32,
+            out.as_mut_ptr(),
+            out.len() as i32,
+            std::ptr::null(),
+            &mut used_default,
+        )
+    };
+    written > 0 && used_default == 0
 }
 
 fn normalized_tag(tag: &str) -> String {
@@ -199,6 +283,24 @@ fn language_runs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_text_picks_glyph_shapes_for_its_language() {
+        use ResolvedLang::{En, Ja, Ko, ZhCn, ZhTw};
+        assert_eq!(ui_text_locale("Library", Ja), None);
+        assert_eq!(ui_text_locale("資料庫", ZhTw), Some("zh-TW"));
+        assert_eq!(ui_text_locale("資料庫", ZhCn), None);
+        assert_eq!(ui_text_locale("最近追加した項目", Ja), Some("ja-JP"));
+        assert_eq!(ui_text_locale("検索", Ja), Some("ja-JP"));
+        // Simplified-only characters are missing from both fonts.
+        assert_eq!(ui_text_locale("我爱你", Ja), None);
+        assert_eq!(ui_text_locale("简单爱", ZhTw), None);
+        // Japanese titles keep one font in every UI language.
+        for ui in [ZhCn, ZhTw, En, Ja, Ko] {
+            assert_eq!(ui_text_locale("夜に駆ける", ui), Some("ja-JP"));
+        }
+        assert_eq!(ui_text_locale("乔治・哈里森", ZhCn), None);
+    }
 
     #[test]
     fn mixed_scripts_keep_language_ranges_without_claiming_embedded_latin() {

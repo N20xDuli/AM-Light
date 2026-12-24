@@ -455,6 +455,16 @@ impl D2DRenderer {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             });
 
+            // One line box for every script: a CJK fallback font would otherwise bring its own
+            // ascent and drop its row below the Latin text beside it.
+            if vcenter && !wrap && !lyrics_cjk {
+                let _ = fmt.SetLineSpacing(
+                    DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                    size * UI_LINE_HEIGHT_EM,
+                    size * UI_BASELINE_EM,
+                );
+            }
+
             let ell = self.dwrite.CreateEllipsisTrimmingSign(&fmt).ok()?;
             if !wrap {
                 let trim = DWRITE_TRIMMING {
@@ -652,7 +662,7 @@ impl D2DRenderer {
         let h_q = (rect.h * 2.0).round().clamp(2.0, 8_000.0) as u32;
 
         // Fast 64-bit FNV-1a key over text + typography + quantized layout box
-        let mut h64: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h64: u64 = ui_text_key_seed(0xcbf2_9ce4_8422_2325);
         if !bypass_cache {
             for &b in text.as_bytes() {
                 h64 ^= b as u64;
@@ -708,6 +718,7 @@ impl D2DRenderer {
                 self.dwrite
                     .CreateTextLayout(&utf16, &fmt, (w_q as f32) * 0.5, (h_q as f32) * 0.5)
             {
+                apply_ui_text_locale(&layout, text, utf16.len());
                 if mono {
                     if let Some(ref typo) = self.mono_typography {
                         let _ = layout.SetTypography(
@@ -790,6 +801,7 @@ impl D2DRenderer {
             let Ok(layout) = self.dwrite.CreateTextLayout(&utf16, &fmt, 16_000.0, 64.0) else {
                 return vec![(0, 0.0), (text.len(), (text.chars().count() as f32) * size * 0.7)];
             };
+            apply_ui_text_locale(&layout, text, utf16.len());
             let mut out = Vec::with_capacity(text.chars().count() + 1);
             let mut u16_pos = 0u32;
             for (b_idx, ch) in text.char_indices() {
@@ -824,7 +836,7 @@ impl D2DRenderer {
         }
         let size_tenths = (size * 10.0).round().clamp(60.0, 1200.0) as u16;
         let h_q = (box_h.max(8.0) * 2.0).round().clamp(16.0, 8000.0) as u32;
-        let mut h64: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h64: u64 = ui_text_key_seed(0xcbf2_9ce4_8422_2325);
         for &b in text.as_bytes() {
             h64 ^= b as u64;
             h64 = h64.wrapping_mul(0x0100_0000_01b3);
@@ -849,6 +861,7 @@ impl D2DRenderer {
                 .dwrite
                 .CreateTextLayout(&utf16, &fmt, 16_384.0, (h_q as f32) * 0.5)
                 .ok()?;
+            apply_ui_text_locale(&layout, text, utf16.len());
             let mut metrics = DWRITE_TEXT_METRICS::default();
             let text_w = if layout.GetMetrics(&mut metrics).is_ok() {
                 metrics.widthIncludingTrailingWhitespace.max(metrics.width).max(0.0)
@@ -873,7 +886,7 @@ impl D2DRenderer {
             return 0.0;
         }
         let size_tenths = (size * 10.0).round().clamp(60.0, 1200.0) as u16;
-        let mut h64: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h64: u64 = ui_text_key_seed(0xcbf2_9ce4_8422_2325);
         for &b in text.as_bytes() {
             h64 ^= b as u64;
             h64 = h64.wrapping_mul(0x0100_0000_01b3);
@@ -898,6 +911,7 @@ impl D2DRenderer {
             else {
                 return 0.0;
             };
+            apply_ui_text_locale(&layout, text, utf16.len());
             let mut metrics = DWRITE_TEXT_METRICS::default();
             if layout.GetMetrics(&mut metrics).is_ok() {
                 metrics
@@ -956,7 +970,7 @@ impl D2DRenderer {
         };
         let size_tenths = (size * 10.0).round().clamp(60.0, 1200.0) as u16;
         let w_q = (max_w * 2.0).round().clamp(2.0, 32_000.0) as u64;
-        let mut h64: u64 = 0x84222325_cbf29ce4;
+        let mut h64: u64 = ui_text_key_seed(0x84222325_cbf29ce4);
         for &b in text.as_bytes() {
             h64 ^= b as u64;
             h64 = h64.wrapping_mul(0x0100_0000_01b3);
@@ -978,6 +992,7 @@ impl D2DRenderer {
             let Ok(layout) = self.dwrite.CreateTextLayout(&utf16, &fmt, max_w, 100_000.0) else {
                 return 0.0;
             };
+            apply_ui_text_locale(&layout, text, utf16.len());
             let mut metrics = DWRITE_TEXT_METRICS::default();
             if layout.GetMetrics(&mut metrics).is_ok() {
                 metrics.height.max(0.0)
