@@ -2749,10 +2749,6 @@ mod win_app {
 
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
-                // Pinching on a touchpad arrives as Ctrl with fractions of a notch.
-                if wparam.0 & 0x0008 != 0 && delta.fract() != 0.0 {
-                    return LRESULT(0);
-                }
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {

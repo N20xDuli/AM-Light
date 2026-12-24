@@ -8,7 +8,8 @@ impl AppUi {
     pub fn on_wheel(&mut self, delta_notches: f32) {
         let now = Instant::now();
         self.last_user_interaction_at = now;
-        let px = self.wheel.travel(delta_notches, now, self.last_win_h, 1.0);
+        self.wheel.note(delta_notches, now);
+        let px = self.wheel.travel(delta_notches, self.last_win_h, 1.0);
 
         if self.center_prompt_open() {
             return;
@@ -300,6 +301,11 @@ impl AppUi {
             && self
                 .detail_desc_rect
                 .contains(self.mouse_pos.0, self.mouse_pos.1)
+            && self.wheel.goes_to_box(
+                px,
+                self.detail_desc_scroll_target_y,
+                self.detail_desc_max_scroll_y,
+            )
         {
             self.detail_desc_scroll_target_y = (self.detail_desc_scroll_target_y - px * 0.65)
                 .clamp(0.0, self.detail_desc_max_scroll_y);
@@ -347,6 +353,7 @@ impl AppUi {
             return;
         }
         if self.route != PageRoute::Visualizer {
+            self.wheel.goes_to_page();
             let wanted = self.scroll_target_y - px;
             self.scroll_target_y = wanted.clamp(0.0, self.max_scroll_y);
             let over = self.scroll_target_y - wanted;

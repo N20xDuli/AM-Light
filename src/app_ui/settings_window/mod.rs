@@ -882,9 +882,11 @@ impl SettingsSurface {
                 ui.output_device_scroll_y = ui.output_device_scroll_target_y;
             });
         } else {
-            let step = ui
-                .wheel
-                .travel(delta, Instant::now(), 560., 108. / 84.);
+            // Over the player, `on_wheel` has seen the message already.
+            if self.detached {
+                ui.wheel.note(delta, Instant::now());
+            }
+            let step = ui.wheel.travel(delta, 560., 108. / 84.);
             self.scroll_target = (self.scroll_target - step).clamp(0., self.max_scroll);
             if ui.settings.reduce_motion {
                 self.scroll = self.scroll_target;

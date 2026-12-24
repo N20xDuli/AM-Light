@@ -3133,7 +3133,7 @@ impl AppUi {
                                 ab.derived = target_derived;
                                 ab.derived_palette_tag = pal;
                             } else {
-                                let k = (1.0 - (-8.5 * self.frame_dt).exp()).clamp(0.05, 0.42);
+                                let k = (1.0 - (-8.5 * self.frame_dt).exp()).min(0.42);
                                 ab.derived = ab.derived.lerp(target_derived, k);
                                 for i in 0..4 {
                                     ab.palette[i] = ab.palette[i].lerp(pal[i], k);

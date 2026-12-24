@@ -88,7 +88,8 @@ pub(in crate::app_ui) fn step_scroll(
 pub(in crate::app_ui) fn rest_on_pixel(target: f32, max: f32, scale: f32) -> f32 {
     let scale = scale.max(0.5);
     let snapped = (target * scale).round() / scale;
-    if snapped > max {
+    // A target past the end stays as it is: the page may not be laid out yet.
+    if snapped > max && target <= max {
         ((max * scale).floor() / scale).max(0.0)
     } else {
         snapped.max(0.0)
@@ -104,6 +105,8 @@ pub(in crate::app_ui) struct WheelState {
     precise: bool,
     /// Notches collected for things that move in whole steps.
     steps: f32,
+    /// Whether this gesture belongs to a box within the page instead of the page.
+    in_box: Option<bool>,
 }
 
 impl Default for WheelState {
@@ -113,25 +116,14 @@ impl Default for WheelState {
             streak: 1.0,
             precise: false,
             steps: 0.0,
+            in_box: None,
         }
     }
 }
 
 impl WheelState {
-    /// Takes the next message and returns its travel in DIP. `notch_scale` fits the notch of a
-    /// wheel to the density of the page; a touchpad always follows the finger.
-    pub fn travel(&mut self, notches: f32, now: Instant, page_h: f32, notch_scale: f32) -> f32 {
-        self.travel_with(notches, now, page_h, notch_scale, WHEEL_LINES.load(Ordering::Relaxed))
-    }
-
-    fn travel_with(
-        &mut self,
-        notches: f32,
-        now: Instant,
-        page_h: f32,
-        notch_scale: f32,
-        lines: u32,
-    ) -> f32 {
+    /// Takes note of the next message. Call once for each, before [`Self::travel`].
+    pub fn note(&mut self, notches: f32, now: Instant) {
         let gap = self
             .last_at
             .map_or(f32::MAX, |t| now.duration_since(t).as_secs_f32());
@@ -139,28 +131,37 @@ impl WheelState {
         if gap > GESTURE_GAP_SEC {
             self.precise = false;
             self.steps = 0.0;
+            self.in_box = None;
         }
         if (notches - notches.round()).abs() > 1e-3 {
             self.precise = true;
         }
-        if gap < 0.095 {
-            self.streak = (self.streak + 0.24).min(1.92);
-        } else if gap > 0.220 {
+        if self.precise || gap > 0.220 {
             self.streak = 1.0;
+        } else if gap < 0.095 {
+            self.streak = (self.streak + 0.24).min(1.92);
         } else {
             self.streak = (self.streak * 0.85).max(1.0);
         }
+    }
+
+    /// Travel of the current message in DIP. `notch_scale` fits a notch to the density of the
+    /// page; a touchpad always follows the finger.
+    pub fn travel(&self, notches: f32, page_h: f32, notch_scale: f32) -> f32 {
+        self.travel_for(notches, page_h, notch_scale, WHEEL_LINES.load(Ordering::Relaxed))
+    }
+
+    fn travel_for(&self, notches: f32, page_h: f32, notch_scale: f32, lines: u32) -> f32 {
         let page = (page_h * 0.85).max(120.0);
         if lines == LINES_ARE_PAGES {
             return notches * page;
         }
         let lines = lines as f32;
         if self.precise {
-            self.streak = 1.0;
-            return notches * lines * TOUCHPAD_LINE_DIP;
+            notches * lines * TOUCHPAD_LINE_DIP
+        } else {
+            notches * (lines * NOTCH_LINE_DIP * notch_scale * self.streak).min(page)
         }
-        let per_notch = (lines * NOTCH_LINE_DIP * notch_scale * self.streak).min(page);
-        notches * per_notch
     }
 
     /// Whole steps for things like Cover Flow, where a touchpad must not race through the covers.
@@ -172,6 +173,19 @@ impl WheelState {
         let whole = self.steps.trunc();
         self.steps -= whole;
         whole as i32
+    }
+
+    /// Whether the message goes to a scrolling box under the pointer. The first message of a
+    /// gesture decides: a page being scrolled is not caught by a box that passes under the
+    /// pointer, and a box that is already at its end lets the page move.
+    pub fn goes_to_box(&mut self, px: f32, pos: f32, max: f32) -> bool {
+        let has_room = if px < 0.0 { pos < max - 0.5 } else { pos > 0.5 };
+        *self.in_box.get_or_insert(has_room)
+    }
+
+    /// The pointer is over the page itself.
+    pub fn goes_to_page(&mut self) {
+        self.in_box = Some(false);
     }
 
     /// Whether the gesture under way comes from a touchpad.
@@ -667,8 +681,9 @@ mod tests {
 
     #[test]
     fn a_notch_follows_the_windows_setting() {
-        let now = Instant::now();
-        let notch = |lines| WheelState::default().travel_with(-1.0, now, 800.0, 1.0, lines);
+        let mut wheel = WheelState::default();
+        wheel.note(-1.0, Instant::now());
+        let notch = |lines| wheel.travel_for(-1.0, 800.0, 1.0, lines);
         assert_eq!(notch(3), -84.0);
         assert_eq!(notch(1), -28.0);
         assert_eq!(notch(0), 0.0);
@@ -679,20 +694,20 @@ mod tests {
     #[test]
     fn fast_notches_speed_up_but_a_touchpad_follows_the_finger() {
         let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
+        let step = |wheel: &mut WheelState, notches: f32, ms: u64| {
+            wheel.note(notches, start + Duration::from_millis(ms));
+            wheel.travel_for(notches, 800.0, 1.0, 3)
+        };
         let mut wheel = WheelState::default();
-        let first = wheel.travel_with(1.0, at(0), 800.0, 1.0, 3);
-        let second = wheel.travel_with(1.0, at(40), 800.0, 1.0, 3);
+        let first = step(&mut wheel, 1.0, 0);
+        let second = step(&mut wheel, 1.0, 40);
         assert!(second > first);
 
         let mut pad = WheelState::default();
-        let mut sum = 0.0;
-        for i in 0..40 {
-            sum += pad.travel_with(0.05, at(i * 8), 800.0, 1.0, 3);
-        }
+        let sum: f32 = (0..40).map(|i| step(&mut pad, 0.05, i * 8)).sum();
         assert!((sum - 200.0).abs() < 0.01, "two notches worth make {sum}");
         assert!(pad.precise);
-        pad.travel_with(1.0, at(5000), 800.0, 1.0, 3);
+        step(&mut pad, 1.0, 5000);
         assert!(!pad.precise, "a pause ends the gesture");
     }
 
@@ -748,6 +763,7 @@ mod tests {
         assert!((rest_on_pixel(100.4, 900.0, 1.5) * 1.5).fract() < 1e-3);
         assert_eq!(rest_on_pixel(900.7, 900.7, 1.0), 900.0, "stays within the page");
         assert_eq!(rest_on_pixel(0.3, 0.3, 1.0), 0.0);
+        assert_eq!(rest_on_pixel(700.0, 200.0, 1.0), 700.0, "a page still to be laid out");
     }
 
     fn differ(a: MenuShape, b: MenuShape) -> f32 {
@@ -885,6 +901,35 @@ mod tests {
     }
 
     #[test]
+    fn a_description_box_neither_catches_nor_blocks_the_page() {
+        let mut ui = page_ui();
+        ui.route = PageRoute::ContainerDetail {
+            kind: "albums".to_string(),
+            id: "1".to_string(),
+            title_hint: String::new(),
+        };
+        ui.detail_desc_rect = RectF::new(700.0, 350.0, 300.0, 100.0);
+        ui.detail_desc_max_scroll_y = 60.0;
+        // The gesture started on the page, then the box came under the pointer.
+        ui.mouse_pos = (400.0, 400.0);
+        ui.on_wheel(-1.0);
+        ui.mouse_pos = (800.0, 400.0);
+        ui.on_wheel(-1.0);
+        assert_eq!(ui.detail_desc_scroll_target_y, 0.0);
+        let page = ui.scroll_target_y;
+        assert!(page > 100.0);
+        // A new gesture on the box scrolls it, and does not run on into the page.
+        ui.wheel = WheelState::default();
+        ui.on_wheel(-1.0);
+        ui.on_wheel(-1.0);
+        assert_eq!((ui.detail_desc_scroll_target_y, ui.scroll_target_y), (60.0, page));
+        // At its end, the next gesture moves the page.
+        ui.wheel = WheelState::default();
+        ui.on_wheel(-1.0);
+        assert!(ui.scroll_target_y > page);
+    }
+
+    #[test]
     fn going_back_waits_for_the_page_to_load() {
         let mut ui = page_ui();
         ui.scroll_y = 700.0;
@@ -931,5 +976,99 @@ mod tests {
         let there = ui.artist_picker_modal.as_ref().unwrap().scroll_y;
         assert!((there - 84.0).abs() < 0.01, "{there}");
         assert!(!ui.wheel_glide.is_moving());
+    }
+
+    fn songs(n: usize) -> Vec<AgentTrackInput> {
+        (0..n)
+            .map(|i| AgentTrackInput {
+                id: format!("local:{i}"),
+                name: format!("Song {i}"),
+                artist_name: "Artist".to_string(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// Draws a change of page and of menus. Set `AM_LIGHT_MOTION_PROOF_DIR` to look at it.
+    #[test]
+    fn pages_crossfade_and_menus_turn_round_on_screen() {
+        use crate::app_ui::tests::{create_offscreen_test_renderer, destroy_offscreen_test_window};
+        let dir = std::env::var_os("AM_LIGHT_MOTION_PROOF_DIR").map(PathBuf::from);
+        let (hwnd, com, mut r) =
+            create_offscreen_test_renderer(windows::core::w!("AM Light motion"));
+        r.resize(1280, 800, 1.0);
+        let shot = |r: &mut D2DRenderer, name: &str| {
+            if let Some(d) = &dir {
+                std::fs::create_dir_all(d).unwrap();
+                r.save_backbuffer_to_png(&d.join(name)).unwrap();
+            }
+        };
+        const DT: f32 = 1.0 / 60.0;
+        let mut ui = page_ui();
+        ui.settings.playback_backend = PlaybackBackend::Local;
+        ui.settings.theme_mode = AppThemeMode::Light;
+        ui.lib_songs = songs(80);
+        ui.mouse_pos = (-9999.0, -9999.0);
+        for _ in 0..40 {
+            ui.step_and_render(&mut r, DT);
+        }
+        assert!(!ui.has_active_ui_motion_excluding_motion_fade());
+        shot(&mut r, "page_0_before.png");
+        ui.on_wheel(-6.0);
+        for _ in 0..60 {
+            ui.step_and_render(&mut r, DT);
+        }
+        let scrolled = ui.scroll_y;
+        assert!(scrolled > 400.0 && scrolled.fract() == 0.0, "{scrolled}");
+
+        ui.navigate_to(PageRoute::LibRecent);
+        ui.step_and_render(&mut r, DT);
+        assert_eq!(ui.page_fade_t, 1.0, "the old page is still there");
+        for i in 1..30 {
+            assert!(ui.moves_besides_playback() || ui.page_fade_t == 0.0);
+            ui.step_and_render(&mut r, DT);
+            if [2, 5, 8].contains(&i) {
+                shot(&mut r, &format!("page_1_forward_{i}.png"));
+            }
+        }
+        assert_eq!((ui.page_fade_t, ui.route_trans), (0.0, 1.0));
+        shot(&mut r, "page_2_after.png");
+
+        ui.execute_action(UiAction::NavigateBack);
+        for _ in 0..30 {
+            ui.step_and_render(&mut r, DT);
+        }
+        assert_eq!(ui.route, PageRoute::LibSongs);
+        assert_eq!(ui.scroll_y, scrolled, "back where it was");
+
+        // No movement, but still a fade.
+        ui.settings.reduce_motion = true;
+        ui.navigate_to(PageRoute::LibRecent);
+        ui.step_and_render(&mut r, DT);
+        assert_eq!((ui.page_fade_t, ui.page_shift_y()), (1.0, 0.0));
+        for _ in 0..20 {
+            ui.step_and_render(&mut r, DT);
+        }
+        assert_eq!(ui.page_fade_t, 0.0);
+        ui.settings.reduce_motion = false;
+
+        // Closed after 100 ms, opened again after another 60.
+        ui.execute_action(UiAction::ToggleQueuePopover);
+        let mut last = ui.menu_turns.queue.shape(ui.queue_popover_anim_t);
+        for i in 0..40 {
+            if i == 6 || i == 10 {
+                ui.execute_action(UiAction::ToggleQueuePopover);
+            }
+            ui.step_and_render(&mut r, DT);
+            let now = ui.menu_turns.queue.shape(ui.queue_popover_anim_t);
+            assert!((now.scale - last.scale).abs() < 0.16, "frame {i}: {last:?} -> {now:?}");
+            last = now;
+            if [5, 6, 9, 10, 11].contains(&i) {
+                shot(&mut r, &format!("menu_{i:02}.png"));
+            }
+        }
+        assert!((last.scale - 1.0).abs() < 0.01 && !ui.menu_turns.is_blending());
+        assert_eq!(r.total_d2d_end_draw_errors(), 0);
+        destroy_offscreen_test_window(hwnd, com);
     }
 }
