@@ -138,6 +138,14 @@ pub fn native_tag_to_backend(tag: &str) -> PlaybackBackend {
     }
 }
 
+/// Whether a state's `backend_mode` is a queue tag of the native player.
+pub(in crate::app_ui) fn is_native_player_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "netease" | "qqmusic" | "kugou" | "local" | "am-pending" | "bilibili" | "custom-source"
+    )
+}
+
 pub fn track_playback_backend(tr: &AgentTrackInput, fallback: PlaybackBackend) -> PlaybackBackend {
     if tr.id.starts_with(am_import::AM_PENDING_ID_PREFIX)
         || tr.id.starts_with("local:")

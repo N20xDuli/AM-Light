@@ -2002,11 +2002,7 @@ impl AppUi {
                     // Monotonic native-stream guard: never let an out-of-order/stale async snapshot
                     // (e.g. intermediate `"Paused"` from `control("next")` or older track) clobber
                     // the live authoritative `native_player` state!
-                    if matches!(
-                        st.backend_mode.as_str(),
-                        "netease" | "qqmusic" | "local" | "am-pending" | "bilibili" | "custom-source"
-                    ) && native_player::is_active()
-                    {
+                    if is_native_player_tag(&st.backend_mode) && native_player::is_active() {
                         let cur_seq = native_player::state_seq();
                         let live = native_player::get_playback_state();
                         let same_live_track = (!st.title.is_empty()
@@ -4208,18 +4204,8 @@ impl AppUi {
                 let epoch_resolved = live_agent
                     .as_ref()
                     .is_some_and(|(_, _, _, _, ep)| *ep > 0 && *ep >= self.loading_cmd_epoch);
-                let is_native_or_managed = matches!(
-                    st.backend_mode.as_str(),
-                    "netease"
-                        | "qqmusic"
-                        | "kugou"
-                        | "local"
-                        | "am-pending"
-                        | "bilibili"
-                        | "custom-source"
-                        | "web-am"
-                        | "spotify"
-                );
+                let is_native_or_managed = is_native_player_tag(&st.backend_mode)
+                    || matches!(st.backend_mode.as_str(), "web-am" | "spotify");
                 let got_match = st.adam_id.as_deref() == Some(want_aid.as_str())
                     || (epoch_resolved && st.backend_mode == "agent")
                     || (is_native_or_managed
@@ -4415,17 +4401,8 @@ impl AppUi {
             }
         }
 
-        let is_managed_backend = matches!(
-            st.backend_mode.as_str(),
-            "agent"
-                | "netease"
-                | "qqmusic"
-                | "local"
-                | "am-pending"
-                | "bilibili"
-                | "web-am"
-                | "spotify"
-        );
+        let is_managed_backend = is_native_player_tag(&st.backend_mode)
+            || matches!(st.backend_mode.as_str(), "agent" | "web-am" | "spotify");
         let is_external_smtc = live_agent.is_none() && !is_managed_backend;
 
         // Compensate sample age accurately across BOTH managed backends (`native_player`,

@@ -520,3 +520,21 @@ fn a_hidden_visualizer_control_asks_for_no_frames() {
     ui.immersive_viz_hud_alpha = 1.0;
     assert!(ui.viz_switcher_in_view());
 }
+
+#[test]
+fn every_native_queue_tag_counts_as_the_native_player() {
+    for be in [
+        PlaybackBackend::NetEase,
+        PlaybackBackend::QQMusic,
+        PlaybackBackend::KuGou,
+        PlaybackBackend::Local,
+        PlaybackBackend::Bilibili,
+        PlaybackBackend::CustomSource,
+    ] {
+        assert!(is_native_player_tag(be.mode_tag()), "{be:?}");
+        assert_eq!(native_tag_to_backend(be.mode_tag()), be);
+    }
+    for be in [PlaybackBackend::Spotify, PlaybackBackend::AppleMusicWeb] {
+        assert!(!is_native_player_tag(be.mode_tag()), "{be:?}");
+    }
+}
