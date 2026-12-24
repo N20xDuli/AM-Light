@@ -4092,6 +4092,18 @@ impl D2DRenderer {
         &self.solid_brush
     }
 
+    /// Nearest whole number of physical pixels (at least one), in DIP.
+    #[inline]
+    pub(in crate::d2d_renderer) fn snap_len(&self, v: f32) -> f32 {
+        (v * self.dpi_scale).round().max(1.0) / self.dpi_scale
+    }
+
+    /// Nearest physical pixel edge, in DIP.
+    #[inline]
+    pub(in crate::d2d_renderer) fn snap_pos(&self, v: f32) -> f32 {
+        (v * self.dpi_scale).round() / self.dpi_scale
+    }
+
     pub fn fill_rect(&self, r: RectF, color: Color) {
         if r.w <= 0.0 || r.h <= 0.0 || color.a <= 0.001 {
             return;

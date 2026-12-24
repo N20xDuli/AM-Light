@@ -1380,7 +1380,7 @@ pub enum TextAlign {
     Right,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SfIcon {
     House,
     Grid,
@@ -1512,30 +1512,16 @@ pub enum GpuShaderDrawOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
 pub(in crate::d2d_renderer) enum IconGeomKind {
+    /// Stroked or filled part of an `icon_art` glyph.
+    ArtStroke(SfIcon),
+    ArtFill(SfIcon),
     RadioArcs,
-    MicArc,
     PersonShoulders,
-    DownloadArrow,
-    StarFill,
     MusicNoteFill,
-    PlayFill,
-    PrevFill,
-    NextFill,
-    ShuffleStrokes,
-    RepeatArrow,
-    RepeatOneDigit,
     TranslateStrokes,
-    CheckStroke,
-    SpeakerBodyFill,
-    SpeakerWaveStroke,
-    FolderStroke,
-    RefreshArc,
-    SparklesFill,
-    WinRestoreBack,
     FullscreenEnter,
     FullscreenExit,
     NetEaseSwirl,
-    UploadArrow,
     ListenTogetherPeople,
     HeartOutline,
     HeartbeatPulse,

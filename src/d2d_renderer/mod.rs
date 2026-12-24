@@ -363,6 +363,7 @@ mod arc_ring;
 mod aurora_and_media;
 mod core;
 mod glass;
+mod icon_art;
 pub mod lyrics_glyphs;
 mod squircle;
 mod text_and_lyrics;
@@ -370,8 +371,8 @@ mod types;
 mod language_fonts;
 mod live_parts;
 pub(crate) use language_fonts::LanguageFontSet;
-
 use language_fonts::{apply_ui_text_locale, ui_text_key_seed, UI_BASELINE_EM, UI_LINE_HEIGHT_EM};
+
 pub use arc_ring::{
     eval_indeterminate_arc_geometry, eval_progress_arc_geometry, ProgressArcGeometry,
     ProgressArcKind,
