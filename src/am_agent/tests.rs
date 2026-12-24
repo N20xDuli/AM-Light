@@ -5273,3 +5273,27 @@ fn live_shuffle_pending_upcoming_replace_waits_for_settlement_and_supports_immed
         other => panic!("expected ExplicitStart to shuffled next T2, got {other:?}"),
     }
 }
+
+#[test]
+fn lost_connection_stops_and_keeps_the_playhead_for_resume() {
+    let mut snap = SharedSnapshot::default();
+    snap.connected = true;
+    snap.active = true;
+    snap.status = "Playing".to_string();
+    snap.title = "Song".to_string();
+    snap.duration_sec = 200.0;
+    snap.queue_tracks = vec![sample_track("4000", Some("4000"), "Song", "A")];
+    snap.anchor_pos_sec = 30.0;
+    snap.anchor_instant = Instant::now().checked_sub(Duration::from_secs(12));
+    snap.mark_connection_lost();
+
+    let pos = snap.current_position_sec();
+    assert!((41.9..60.0).contains(&pos), "resumes where it stopped, got {pos}");
+    assert_eq!(snap.anchor_instant, None);
+    let state = snap.to_smtc_state();
+    assert!(!state.active);
+    assert_eq!(state.status, "Stopped");
+    assert_eq!(state.backend_mode, "");
+    assert_eq!(snap.title, "Song");
+    assert_eq!(snap.queue_tracks.len(), 1);
+}

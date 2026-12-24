@@ -356,6 +356,33 @@ impl SharedSnapshot {
         pos.max(0.0)
     }
 
+    /// The `AMPLibraryAgent` session is gone without a clean shutdown. The song and queue stay so
+    /// that Play can resume them, so the playhead is frozen where it stopped.
+    pub(in crate::am_agent) fn mark_connection_lost(&mut self) {
+        self.anchor_pos_sec = self.current_position_sec();
+        self.anchor_instant = None;
+        self.connected = false;
+        self.active = false;
+        self.desired_playing = false;
+        self.play_btn_shows_pause = false;
+        self.awaiting_audio_onset = false;
+        self.onset_playing_confirmed_at = None;
+        self.scrubber_indeterminate = false;
+        self.audio_onset_watch_epoch = 0;
+        self.seeking_in_flight = 0;
+        self.optimistic_seek_target = None;
+        self.optimistic_pause_until = None;
+        self.post_resume_resync_until = None;
+        self.cmd_in_flight = false;
+        self.pending_play_tracks = false;
+        self.transition_from_pqi = None;
+        self.pqi_id = None;
+        self.agent_pid = None;
+        self.status = "Stopped".to_string();
+        self.settled_play_epoch = 0;
+        self.pending_expectation = None;
+    }
+
     pub(in crate::am_agent) fn cache_lyrics_bounded(&mut self, aid: String, lyrics_body: String, is_ttml: bool) {
         if aid.is_empty() || lyrics_body.trim().is_empty() {
             return;

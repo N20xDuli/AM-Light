@@ -32,6 +32,30 @@ impl Drop for WorkerTxResetGuard {
     }
 }
 
+/// Publishes a session that died, or whose reconnect failed, as stopped; otherwise the last song
+/// would keep "playing" with nobody left to correct it.
+fn publish_lost_connection() {
+    {
+        let mut snap = match SHARED.write() {
+            Ok(s) => s,
+            Err(poisoned) => {
+                report_shared_poison_once("publish_lost_connection");
+                poisoned.into_inner()
+            }
+        };
+        if !snap.connected {
+            return;
+        }
+        snap.mark_connection_lost();
+        LAST_KNOWN_CONNECTED.store(false, Ordering::Release);
+        LAST_KNOWN_ACTIVE.store(false, Ordering::Release);
+    }
+    clear_optimistic_pause_atomic();
+    crate::audio_viz::clear_amp_agent_audio_onset_watch();
+    bump_state_seq();
+    crate::audio_viz::wake_registered_ui_window();
+}
+
 pub(in crate::am_agent::win) unsafe fn execute_worker_play_tracks(
     session: &mut Option<AgentSession>,
     last_queue_sync: &mut Instant,
@@ -778,6 +802,9 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
             let mut last_queue_sync = Instant::now();
 
             loop {
+                if session.is_none() {
+                    publish_lost_connection();
+                }
                 let timeout = if session.is_some() {
                     let has_pending_queue_work = session
                         .as_ref()
@@ -2516,20 +2543,6 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                             if let Some(sess) = session.as_mut() {
                                 if sess.sync_queue_state().is_err() {
                                     session = None;
-                                    LAST_KNOWN_CONNECTED.store(false, Ordering::Release);
-                                    LAST_KNOWN_ACTIVE.store(false, Ordering::Release);
-                                    if let Ok(mut snap) = SHARED.write() {
-                                        snap.connected = false;
-                                        snap.active = false;
-                                        snap.desired_playing = false;
-                                        snap.awaiting_audio_onset = false;
-                                        snap.onset_playing_confirmed_at = None;
-                                        snap.audio_onset_watch_epoch = 0;
-                                        snap.status = "Stopped".to_string();
-                                        snap.settled_play_epoch = 0;
-                                        snap.pending_expectation = None;
-                                    }
-                                    crate::audio_viz::clear_amp_agent_audio_onset_watch();
                                 }
                             }
                         }

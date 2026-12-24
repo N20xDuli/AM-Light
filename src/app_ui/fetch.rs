@@ -238,6 +238,8 @@ impl AppUi {
             position_sec: live_pos,
             duration_sec: dur,
             track_key: track_key.clone(),
+            shuffle: self.shuffle_on,
+            repeat: self.repeat_mode,
         };
         let need_thumb = smtc::sync_publisher_state(&payload, force_timeline);
 
@@ -272,9 +274,19 @@ impl AppUi {
                 if let Some(url) = art_url_opt {
                     let target_url = upgrade_artwork_request_url(&url, false);
                     self.rt.spawn(async move {
-                        if let Ok(bytes) = am_api::fetch_artwork_bytes(&target_url, false).await {
-                            let _ = tx.send(AsyncMsg::SmtcThumbnailBytesReady { track_key, bytes });
-                            Self::post_ui_wake(hwnd);
+                        // Nothing asks for this cover again while the song plays, so a dropped
+                        // connection must not leave the media card blank.
+                        for retry_after_sec in [4, 15, 0] {
+                            if let Ok(bytes) =
+                                am_api::fetch_artwork_bytes(&target_url, false).await
+                            {
+                                let _ =
+                                    tx.send(AsyncMsg::SmtcThumbnailBytesReady { track_key, bytes });
+                                Self::post_ui_wake(hwnd);
+                                return;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(retry_after_sec))
+                                .await;
                         }
                     });
                 } else if let Some(b64) = thumb_b64_opt {
@@ -754,6 +766,7 @@ impl AppUi {
                 });
             }
         }
+        self.sync_smtc_publisher(false);
     }
 
     /// Hot-switches 3-state repeat mode (`Off -> All -> One`) across all engines and
@@ -785,6 +798,7 @@ impl AppUi {
                 });
             }
         }
+        self.sync_smtc_publisher(false);
     }
 
     /// Switches the active audio playback engine to `target` with strict single-song mutual exclusion.
