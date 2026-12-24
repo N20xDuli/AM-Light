@@ -477,7 +477,7 @@ impl AppUi {
                 return true;
             }
         }
-        if self.local_playlist_dialog_input(ch) {
+        if self.local_playlist_dialog_input(ch) || self.dialog_char_input(ch) {
             return true;
         }
         if self.context_menu.is_some() && !self.has_blocking_modal() {

@@ -27,13 +27,12 @@ pub fn compute_local_search_target_width(
     (query_text_w.max(0.0).ceil() + 68.0).clamp(min_active, cap)
 }
 
-/// Computes a safe banner toast width for any window/area width (including 264 DIP Minimal Mode)
-/// without ever violating `f32::clamp(min <= max)`.
-pub fn banner_toast_width_for_area(area_w: f32, msg: &str) -> f32 {
+/// Width of the banner toast around content `content_w` wide, for any window width (including
+/// 264 DIP Minimal Mode).
+pub fn banner_toast_width_for_area(area_w: f32, content_w: f32) -> f32 {
     let margin = if area_w < 360.0 { 24.0 } else { 60.0 };
     let max_w = (area_w - margin).max(120.0);
-    let min_w = 220.0f32.min(max_w);
-    (msg.chars().count() as f32 * 14.0 + 48.0).clamp(min_w, max_w)
+    (content_w + 36.0).clamp(120.0, max_w)
 }
 
 #[inline]

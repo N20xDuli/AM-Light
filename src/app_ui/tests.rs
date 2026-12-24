@@ -609,16 +609,16 @@ fn close_window_action_modal_click_guard_and_settings_persistence_roundtrip() {
     assert_eq!(ui.smtc.status, "Playing");
 
     // 4. Banner toast width never panics in Minimal Mode (264 DIP) or ultra-narrow layouts
-    let tray_err = "托盘图标不可用，已最小化到任务栏";
-    let min_bw = banner_toast_width_for_area(Theme::MINIMAL_MODE_SIZE, tray_err);
+    let tray_err_w = 215.0;
+    let min_bw = banner_toast_width_for_area(Theme::MINIMAL_MODE_SIZE, tray_err_w);
     assert!(
         (220.0..=240.0).contains(&min_bw),
         "minimal mode banner width out of range: {min_bw}"
     );
-    let tiny_bw = banner_toast_width_for_area(150.0, tray_err);
+    let tiny_bw = banner_toast_width_for_area(150.0, tray_err_w);
     assert!((120.0..=126.0).contains(&tiny_bw));
-    let norm_bw = banner_toast_width_for_area(1240.0, "OK");
-    assert!((220.0..=1180.0).contains(&norm_bw));
+    assert_eq!(banner_toast_width_for_area(1240.0, tray_err_w), tray_err_w + 36.0);
+    assert_eq!(banner_toast_width_for_area(1240.0, 18.0), 120.0);
 }
 
 fn read_app_ui_prod_sources_concat() -> String {

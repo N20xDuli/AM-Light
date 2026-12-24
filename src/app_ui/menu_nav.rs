@@ -8,6 +8,8 @@ const VK_UP: u16 = 0x26;
 const VK_RIGHT: u16 = 0x27;
 const VK_DOWN: u16 = 0x28;
 const VK_TAB: u16 = 0x09;
+/// How long the pointer may cross other rows on its way to an open submenu.
+const AIM: std::time::Duration = std::time::Duration::from_millis(260);
 /// Letters typed within this time of each other look for one word.
 const TYPING: std::time::Duration = std::time::Duration::from_millis(900);
 
@@ -30,6 +32,9 @@ pub(in crate::app_ui) struct MenuNav {
     pub hot: Option<(bool, usize)>,
     typed: String,
     typed_at: Option<Instant>,
+    pointer: (f32, f32),
+    /// Last time the pointer moved towards the submenu while on another row.
+    aim: Option<Instant>,
 }
 
 impl MenuNav {
@@ -43,6 +48,11 @@ impl MenuNav {
 
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Whether a frame is needed to see if the pointer has stopped on its way to the submenu.
+    pub fn is_aiming(&self) -> bool {
+        self.aim.is_some()
     }
 }
 
@@ -268,6 +278,52 @@ impl AppUi {
         }
     }
 
+    /// Opens and closes submenus as the pointer moves over the rows of the context menu.
+    pub(in crate::app_ui) fn hover_context_menu(&mut self, x: f32, y: f32) {
+        let from = std::mem::replace(&mut self.menu_nav.pointer, (x, y));
+        let Some(cm) = &self.context_menu else {
+            return;
+        };
+        let (kind, open) = (cm.submenu_row_at(x, y), cm.floating_submenu());
+        if open != 0 && (kind == open || cm.submenu_rect.contains(x, y)) {
+            self.menu_nav.aim = None;
+            return;
+        }
+        let side = if cm.submenu_rect.center_x() >= cm.menu_rect.center_x() { 1.0 } else { -1.0 };
+        let aims = open != 0
+            && cm.menu_rect.contains(x, y)
+            && (x - from.0) * side > 0.4
+            && is_in_submenu_hover_corridor((x, y), cm.submenu_anchor_row, cm.submenu_rect);
+        if aims {
+            self.menu_nav.aim = Some(Instant::now());
+        } else {
+            self.settle_context_submenu(x, y);
+        }
+    }
+
+    /// The submenu that belongs to the row under the pointer, or none.
+    fn settle_context_submenu(&mut self, x: f32, y: f32) {
+        self.menu_nav.aim = None;
+        let Some(cm) = &mut self.context_menu else {
+            return;
+        };
+        let kind = cm.submenu_row_at(x, y);
+        if kind != 0 {
+            self.open_context_submenu(kind);
+        } else if cm.menu_rect.contains(x, y) && !cm.submenu_rect.contains(x, y) {
+            cm.set_floating_submenu(0);
+        }
+    }
+
+    pub(in crate::app_ui) fn step_menu_aim(&mut self) {
+        if self.context_menu.is_none() {
+            self.menu_nav.aim = None;
+        } else if self.menu_nav.aim.is_some_and(|t| t.elapsed() >= AIM) {
+            let (x, y) = self.mouse_pos;
+            self.settle_context_submenu(x, y);
+        }
+    }
+
     /// Opens submenu `kind` of the context menu, in place of another one if there is one.
     pub(in crate::app_ui) fn open_context_submenu(&mut self, kind: u8) {
         let Some(cm) = &mut self.context_menu else {
@@ -369,6 +425,44 @@ mod tests {
             assert_eq!(ui.menu_nav.hot, Some((false, 1)));
         }
         assert!(ui.handle_escape_key() && ui.context_menu.is_none());
+    }
+
+    #[test]
+    fn crossing_other_rows_on_the_way_to_a_submenu_keeps_it_open() {
+        let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("menu_aim");
+        let mut ui = open_menu();
+        {
+            let cm = ui.context_menu.as_mut().unwrap();
+            cm.menu_rect = RectF::new(0.0, 0.0, 200.0, 120.0);
+            cm.playlist_row_rect = RectF::new(0.0, 30.0, 200.0, 28.0);
+            cm.artist_row_rect = RectF::new(0.0, 60.0, 200.0, 28.0);
+        }
+        ui.hover_context_menu(100.0, 40.0);
+        assert!(ui.context_menu.as_ref().unwrap().show_playlist_submenu);
+        {
+            let cm = ui.context_menu.as_mut().unwrap();
+            cm.submenu_anchor_row = cm.playlist_row_rect;
+            cm.submenu_rect = RectF::new(204.0, 24.0, 200.0, 300.0);
+        }
+        // Down and to the right, over "Go to Artist".
+        ui.hover_context_menu(140.0, 66.0);
+        assert!(ui.context_menu.as_ref().unwrap().show_playlist_submenu);
+        assert!(ui.menu_nav.is_aiming() && ui.has_active_overlay_motion());
+        ui.hover_context_menu(210.0, 90.0);
+        assert!(!ui.menu_nav.is_aiming(), "arrived");
+        // Straight down is a choice of that row, and so is staying there.
+        ui.hover_context_menu(140.0, 40.0);
+        ui.hover_context_menu(140.0, 66.0);
+        assert!(ui.context_menu.as_ref().unwrap().show_artist_submenu);
+        ui.hover_context_menu(140.0, 40.0);
+        ui.hover_context_menu(150.0, 66.0);
+        assert!(ui.context_menu.as_ref().unwrap().show_playlist_submenu);
+        ui.mouse_pos = (150.0, 66.0);
+        std::thread::sleep(AIM);
+        ui.step_menu_aim();
+        assert!(ui.context_menu.as_ref().unwrap().show_artist_submenu && !ui.menu_nav.is_aiming());
+        ui.hover_context_menu(60.0, 5.0);
+        assert!(!ui.context_menu.as_ref().unwrap().has_floating_submenu());
     }
 
     #[test]

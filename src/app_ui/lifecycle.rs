@@ -529,6 +529,8 @@ impl AppUi {
             banner_hovered: false,
             banner_can_expand: false,
             banner_hover_last_at: None,
+            banner_swap_t: 1.0,
+            banner_swap_from_w: 0.0,
             playback_loading: false,
             playback_loading_started: None,
             playback_loading_track_id: None,
@@ -789,6 +791,8 @@ impl AppUi {
             banner_toast_spring: lyrics::Spring1D::new(0.0, 1.0, 320.0, 25.0),
             banner_expand_spring: lyrics::Spring1D::new(0.0, 1.0, 340.0, 28.0),
             closing_context_menu: None,
+            closing_local_folder_modal: None,
+            local_folder_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
             closing_transfer_modal: None,
             closing_update_modal: None,
             closing_whats_new_modal: None,
@@ -1965,7 +1969,16 @@ impl AppUi {
 
     /// Milliseconds until something at rest wants a frame by itself, for the timer of `lib.rs`.
     pub fn next_idle_wake_ms(&self) -> Option<u32> {
-        [self.marquee_next_wake_ms(), self.tooltip.wake_ms()].into_iter().flatten().min()
+        let banner_ends = self.banner_text.as_ref().filter(|_| !self.banner_hovered).map(
+            |(_, _, shown_at)| {
+                let left = self.banner_duration_ms.max(1500) as u128;
+                left.saturating_sub(shown_at.elapsed().as_millis()) as u32 + 1
+            },
+        );
+        [self.marquee_next_wake_ms(), self.tooltip.wake_ms(), banner_ends]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     pub fn set_test_mini_player_marquee_metrics(
@@ -4138,6 +4151,8 @@ impl AppUi {
                 });
         ctx_linear_active
             || self.tooltip.needs_frame()
+            || self.menu_nav.is_aiming()
+            || self.banner_swap_t < 1.0
             || more_linear_active
             || queue_linear_active
             || output_linear_active
@@ -4207,6 +4222,11 @@ impl AppUi {
             &self.artist_picker_modal_open_spring,
             self.artist_picker_modal.is_some(),
             self.closing_artist_picker_modal.is_some(),
+            rm,
+        ) || Self::overlay_spring_is_animating(
+            &self.local_folder_open_spring,
+            self.local_folder_modal.is_some(),
+            self.closing_local_folder_modal.is_some(),
             rm,
         ) || Self::overlay_spring_is_animating(
             &self.local_playlist_dialog_spring,
@@ -4314,6 +4334,7 @@ impl AppUi {
             || self.center_prompt_open()
             || self.close_prompt_open_spring.value > 0.012
             || self.closing_local_playlist_dialog.is_some()
+            || self.closing_local_folder_modal.is_some()
             || self.artist_picker_modal.is_some()
             || self.closing_artist_picker_modal.is_some()
             || self.context_menu.is_some()
@@ -4323,6 +4344,7 @@ impl AppUi {
             || self.listen_together.modal_open
             || self.lt_modal_open_spring.value > 0.012
             || self.comments_modal.open
+            || self.comments_modal.open_t > 0.0
             || self.update_modal.is_some()
             || self.closing_update_modal.is_some()
             || self.whats_new_modal.is_some()

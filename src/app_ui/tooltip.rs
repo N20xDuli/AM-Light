@@ -211,6 +211,7 @@ impl AppUi {
             || self.show_volume_popover
             || self.show_output_device_popover
             || self.show_sidebar_footer_popover
+            || (self.bili_video_stage.open && self.bili_video_stage.active_popover.is_some())
             || self.local_more_menu_open
             || self.local_batch.playlist_menu_open
             || (self.show_queue_popover && !self.queue_popover_rect.contains(x, y))
@@ -342,9 +343,31 @@ impl AppUi {
             | UiAction::OpenLocalVisibleTrackContextMenu { .. }
             | UiAction::ToggleLocalMoreMenu => ("更多", ""),
             UiAction::ToggleDesktopLyrics => ("桌面悬浮歌词", ""),
-            UiAction::ToggleBiliMute => self.tip_mute(),
+            UiAction::ToggleBiliMute => {
+                let keys = if self.bili_video_stage.open { "M" } else { "" };
+                (self.tip_mute().0, keys)
+            }
             UiAction::ToggleBiliVideoStage => ("打开视频", ""),
             UiAction::OpenCommentsModal => ("评论", ""),
+            // Video page
+            UiAction::CloseBiliVideoStage => ("关闭视频", "Esc"),
+            UiAction::SwitchBiliVideoToLyrics => ("歌词", ""),
+            UiAction::ToggleBiliDanmaku if self.bili_video_stage.danmaku_enabled => {
+                ("隐藏弹幕", "D")
+            }
+            UiAction::ToggleBiliDanmaku => ("显示弹幕", "D"),
+            UiAction::ToggleBiliVideoPopover(BiliVideoPopover::DanmakuSettings) => {
+                ("弹幕设置", "")
+            }
+            UiAction::ToggleBiliVideoPopover(BiliVideoPopover::PlayerSettings) => ("播放设置", ""),
+            UiAction::SubmitBiliDanmaku => ("发送", ""),
+            UiAction::BiliPortraitStepVideo(step) if *step < 0 => ("上一个视频", ""),
+            UiAction::BiliPortraitStepVideo(_) => ("下一个视频", ""),
+            UiAction::ToggleBiliVideoLike => ("点赞", ""),
+            UiAction::ToggleBiliVideoDislike => ("不喜欢", ""),
+            UiAction::CoinBiliVideo => ("投币", ""),
+            UiAction::ToggleBiliVideoFavorite => ("收藏", ""),
+            UiAction::ShareBiliVideo => ("分享", ""),
             UiAction::OpenListenTogetherModal => ("一起听", ""),
             UiAction::StartNetEaseHeartbeatMode { .. } => ("心动模式", ""),
             // Top bar and sidebar

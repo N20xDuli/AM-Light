@@ -150,7 +150,6 @@ impl CommentsModalState {
         platform: CommentPlatform,
     ) -> Option<(u64, CommentsFetchRequest)> {
         if !self.open {
-            self.open_t = 0.0;
             self.last_frame_at = None;
         }
         self.open = true;
@@ -293,10 +292,19 @@ impl CommentsModalState {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.open
-            && (self.loading
-                || self.open_t < 0.999
-                || (self.scroll_y - self.scroll_target_y).abs() > 0.25)
+        if !self.open {
+            return self.open_t > 0.0;
+        }
+        self.loading
+            || self.open_t < 0.999
+            || (self.scroll_y - self.scroll_target_y).abs() > 0.25
+    }
+
+    /// Fades a closed modal out. Opening is timed while it is drawn.
+    pub fn step_closing(&mut self, dt: f32, reduce_motion: bool) {
+        if !self.open && self.open_t > 0.0 {
+            self.open_t = if reduce_motion { 0.0 } else { (self.open_t - dt / 0.14).max(0.0) };
+        }
     }
 
     pub fn scroll_by(&mut self, px: f32, reduce_motion: bool) {
@@ -592,7 +600,19 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn draw_comments_modal(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
+        let light = self.comments_modal.light;
+        let prev_theme_light = Theme::is_light();
+        let prev_r_light = r.is_light_mode();
         if !self.comments_modal.open {
+            if self.comments_modal.open_t > 0.01 {
+                let hits = self.hit_regions.len();
+                Theme::set_light_mode(light);
+                r.set_light_mode(light);
+                self.draw_comments_modal_inner(r, win_rect, light);
+                Theme::set_light_mode(prev_theme_light);
+                r.set_light_mode(prev_r_light);
+                self.hit_regions.truncate(hits);
+            }
             return;
         }
         self.sync_comments_modal_track();
@@ -620,9 +640,6 @@ impl AppUi {
             }
         }
 
-        let light = self.comments_modal.light;
-        let prev_theme_light = Theme::is_light();
-        let prev_r_light = r.is_light_mode();
         Theme::set_light_mode(light);
         r.set_light_mode(light);
         self.draw_comments_modal_inner(r, win_rect, light);

@@ -629,6 +629,7 @@ impl AppUi {
         );
         self.update_volume_popover_hover(self.mouse_pos, dt);
         self.step_tooltip(anim_dt);
+        self.step_menu_aim();
         if rm {
             self.volume_popover_anim_t = if self.show_volume_popover { 1.0 } else { 0.0 };
         } else if self.show_volume_popover {
@@ -795,6 +796,22 @@ impl AppUi {
         ) {
             self.closing_artist_picker_modal = None;
         }
+        self.comments_modal.step_closing(anim_dt, rm);
+        if let Some(modal) = &self.local_folder_modal {
+            self.closing_local_folder_modal = Some(modal.clone());
+        }
+        if !Self::step_overlay_spring(
+            &mut self.local_folder_open_spring,
+            self.local_folder_modal.is_some(),
+            300.0,
+            26.0,
+            380.0,
+            39.0,
+            anim_dt,
+            rm,
+        ) {
+            self.closing_local_folder_modal = None;
+        }
         if self.local_playlist_dialog.is_some() {
             self.closing_local_playlist_dialog = None;
         }
@@ -829,6 +846,7 @@ impl AppUi {
                 self.closing_banner_toast = Some((msg.clone(), is_err));
             }
         }
+        self.banner_swap_t = if rm { 1.0 } else { (self.banner_swap_t + anim_dt / 0.22).min(1.0) };
         let banner_visible = Self::step_overlay_spring(
             &mut self.banner_toast_spring,
             self.banner_text.is_some(),
@@ -1821,9 +1839,7 @@ impl AppUi {
             }
             self.live_ctx_anchor_this_frame = None;
             self.draw_bili_video_stage(r, win_rect);
-            if self.comments_modal.open {
-                self.draw_comments_modal(r, win_rect);
-            }
+            self.draw_comments_modal(r, win_rect);
             if let Some((msg, is_err)) = self
                 .banner_text
                 .as_ref()
@@ -1915,9 +1931,7 @@ impl AppUi {
             if self.listen_together.modal_open || self.lt_modal_open_spring.value > 0.012 {
                 self.draw_listen_together_modal(r, win_rect);
             }
-            if self.comments_modal.open {
-                self.draw_comments_modal(r, win_rect);
-            }
+            self.draw_comments_modal(r, win_rect);
             if (self.update_modal.is_some()
                 || (self.closing_update_modal.is_some()
                     && self.update_modal_open_spring.value > 0.012))
@@ -2742,9 +2756,7 @@ impl AppUi {
         {
             self.draw_context_menu(r, win_rect);
         }
-        if self.local_folder_modal.is_some() {
-            self.draw_local_folder_picker_modal(r, win_rect);
-        }
+        self.draw_local_folder_picker_modal(r, win_rect);
         if self.transfer_modal.is_some()
             || (self.closing_transfer_modal.is_some()
                 && self.transfer_modal_open_spring.value > 0.012)
@@ -2858,9 +2870,7 @@ impl AppUi {
         {
             self.draw_artist_picker_modal(r, win_rect);
         }
-        if self.comments_modal.open {
-            self.draw_comments_modal(r, win_rect);
-        }
+        self.draw_comments_modal(r, win_rect);
         self.draw_local_playlist_dialog(r, win_rect);
         if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
             self.draw_close_prompt_modal(r, win_rect);
@@ -2871,9 +2881,7 @@ impl AppUi {
             r.set_light_mode(false);
             self.hit_regions.clear();
             self.draw_bili_video_stage(r, win_rect);
-            if self.comments_modal.open {
-                self.draw_comments_modal(r, win_rect);
-            }
+            self.draw_comments_modal(r, win_rect);
             r.set_light_mode(prev_light);
         }
         self.draw_tooltip(r, win_rect);

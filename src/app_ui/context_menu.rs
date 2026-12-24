@@ -4239,16 +4239,8 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn update_cascading_submenu_hover(&mut self, x: f32, y: f32) {
-        if let Some(cm) = &mut self.context_menu {
-            let kind = cm.submenu_row_at(x, y);
-            if kind != 0 {
-                self.open_context_submenu(kind);
-            } else if cm.has_floating_submenu()
-                && !is_in_submenu_hover_corridor((x, y), cm.submenu_anchor_row, cm.submenu_rect)
-                && cm.menu_rect.contains(x, y)
-            {
-                cm.set_floating_submenu(0);
-            }
+        if self.context_menu.is_some() {
+            self.hover_context_menu(x, y);
             return;
         }
         if self.show_more_popover {
