@@ -618,6 +618,13 @@ fn parse_file_artwork_path(url: &str) -> Option<std::path::PathBuf> {
     }
 }
 
+/// A captive portal, proxy or CDN can answer an artwork URL with HTTP 200 and an HTML or JSON page.
+/// Caching that on disk would leave the cover blank long after the network is back to normal.
+fn is_plausible_image_body(bytes: &[u8]) -> bool {
+    let body = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes).trim_ascii_start();
+    bytes.len() >= 16 && !matches!(body.first(), None | Some(b'<') | Some(b'{'))
+}
+
 /// Fetches album/playlist artwork bytes with bounded disk-read concurrency (`ART_DISK_READ_SEM(8)`),
 /// atomic `.tmp -> rename` disk caching, periodic runtime LRU pruning (`640 files / 64 MiB`),
 /// and immediate post-semaphore `art_epoch` cancellation checks to eliminate HOL blocking and
@@ -718,7 +725,7 @@ pub async fn fetch_artwork_bytes_if_current(
         let read_res = tokio::task::spawn_blocking(move || std::fs::read(p_read)).await;
         drop(disk_permit);
         if let Ok(Ok(cached)) = read_res {
-            if cached.len() >= 16 {
+            if is_plausible_image_body(&cached) {
                 if is_stale() {
                     return Err("CANCELLED".to_string());
                 }
@@ -788,11 +795,8 @@ pub async fn fetch_artwork_bytes_if_current(
         let res = req.send().await;
         match res {
             Ok(resp) if resp.status().is_success() => {
-                let bytes = resp
-                    .bytes()
-                    .await
-                    .map_err(|e| format!("读取封面字节失败: {e}"))?;
-                if bytes.len() >= 16 {
+                let bytes = resp.bytes().await.unwrap_or_default();
+                if is_plausible_image_body(&bytes) {
                     if let Some(p) = disk_path.clone() {
                         if let Ok(write_permit) = Lazy::force(&ART_WRITE_SEM).try_acquire() {
                             let wb = bytes.clone();
@@ -836,8 +840,11 @@ pub async fn fetch_artwork_bytes(url: &str, high_priority: bool) -> Result<Vec<u
 pub struct DevTokenSingleflight {
     cache: Mutex<Option<CachedDevToken>>,
     fetch_lock: tokio::sync::Mutex<()>,
-    refresh_gen: AtomicU64,
+    /// Last token that got a 401 although the web player still ships it, and when that was checked.
+    confirmed_current: Mutex<Option<(String, u64)>>,
 }
+
+const DEV_TOKEN_CONFIRMED_TTL_SECS: u64 = 600;
 
 impl Default for DevTokenSingleflight {
     fn default() -> Self {
@@ -850,7 +857,7 @@ impl DevTokenSingleflight {
         Self {
             cache: Mutex::new(None),
             fetch_lock: tokio::sync::Mutex::new(()),
-            refresh_gen: AtomicU64::new(0),
+            confirmed_current: Mutex::new(None),
         }
     }
 
@@ -860,12 +867,6 @@ impl DevTokenSingleflight {
                 .exp
                 .map(|exp| exp > now_secs.saturating_add(120))
                 .unwrap_or(true)
-    }
-
-    pub fn invalidate(&self) {
-        if let Ok(mut guard) = self.cache.lock() {
-            *guard = None;
-        }
     }
 
     pub fn get_cached(&self, now_secs: u64) -> Option<CachedDevToken> {
@@ -879,14 +880,12 @@ impl DevTokenSingleflight {
         if let Ok(mut guard) = self.cache.lock() {
             *guard = Some(tok);
         }
-        self.refresh_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Returns a valid cached token immediately, or serializes behind `fetch_lock` so only one
     /// concurrent caller executes `fetcher`; waiters reuse the freshly fetched token.
     pub async fn get_or_fetch<F, Fut>(
         &self,
-        force_refresh: bool,
         now_secs: u64,
         fetcher: F,
     ) -> Result<CachedDevToken, String>
@@ -894,21 +893,52 @@ impl DevTokenSingleflight {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<CachedDevToken, String>>,
     {
-        if !force_refresh {
-            if let Some(tok) = self.get_cached(now_secs) {
-                return Ok(tok);
-            }
+        if let Some(tok) = self.get_cached(now_secs) {
+            return Ok(tok);
         }
-        let gen_before = self.refresh_gen.load(Ordering::Acquire);
         let _sf_guard = self.fetch_lock.lock().await;
-        if !force_refresh || self.refresh_gen.load(Ordering::Acquire) != gen_before {
-            if let Some(tok) = self.get_cached(now_secs) {
-                return Ok(tok);
-            }
+        if let Some(tok) = self.get_cached(now_secs) {
+            return Ok(tok);
         }
         let tok = fetcher().await?;
         self.put_cached(tok.clone());
         Ok(tok)
+    }
+
+    /// Resolves the token to retry with after `rejected` got an HTTP 401. A token another caller
+    /// already refreshed is reused, and `None` means a retry is pointless: the web player still
+    /// ships `rejected`, so the 401 is about something else (typically the account's user token).
+    pub async fn replace_rejected<F, Fut>(
+        &self,
+        rejected: &str,
+        now_secs: u64,
+        fetcher: F,
+    ) -> Option<CachedDevToken>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<CachedDevToken, String>>,
+    {
+        let _sf_guard = self.fetch_lock.lock().await;
+        if let Some(tok) = self.get_cached(now_secs).filter(|t| t.token != rejected) {
+            return Some(tok);
+        }
+        let confirmed = |c: &Option<(String, u64)>| {
+            c.as_ref().is_some_and(|(tok, at)| {
+                tok == rejected && now_secs.saturating_sub(*at) < DEV_TOKEN_CONFIRMED_TTL_SECS
+            })
+        };
+        if self.confirmed_current.lock().is_ok_and(|c| confirmed(&c)) {
+            return None;
+        }
+        let tok = fetcher().await.ok()?;
+        self.put_cached(tok.clone());
+        if tok.token == rejected {
+            if let Ok(mut c) = self.confirmed_current.lock() {
+                *c = Some((tok.token, now_secs));
+            }
+            return None;
+        }
+        Some(tok)
     }
 }
 
@@ -1088,125 +1118,131 @@ pub fn normalize_user_token(raw: &str) -> String {
         .collect::<String>()
 }
 
-pub fn invalidate_dev_token_cache() {
-    DEV_TOKEN_SF.invalidate();
-    if let Some(p) = dev_token_disk_path() {
-        let _ = std::fs::remove_file(p);
-    }
-}
-
 pub async fn get_public_dev_token(
-    force_refresh: bool,
     storefront_hint: Option<&str>,
 ) -> Result<CachedDevToken, String> {
-    let now = now_unix_secs();
-    let sf_hint_owned = storefront_hint.map(str::to_string);
     DEV_TOKEN_SF
-        .get_or_fetch(force_refresh, now, move || async move {
-            if !force_refresh {
-                if let Some(p) = dev_token_disk_path() {
-                    let disk_opt = tokio::task::spawn_blocking(move || {
-                        let txt = std::fs::read_to_string(p).ok()?;
-                        serde_json::from_str::<CachedDevToken>(&txt).ok()
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    if let Some(disk_tok) = disk_opt {
-                        if DevTokenSingleflight::token_is_valid(&disk_tok, now_unix_secs()) {
-                            return Ok(disk_tok);
-                        }
+        .get_or_fetch(now_unix_secs(), move || async move {
+            if let Some(p) = dev_token_disk_path() {
+                let disk_opt = tokio::task::spawn_blocking(move || {
+                    let txt = std::fs::read_to_string(p).ok()?;
+                    serde_json::from_str::<CachedDevToken>(&txt).ok()
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(disk_tok) = disk_opt {
+                    if DevTokenSingleflight::token_is_valid(&disk_tok, now_unix_secs()) {
+                        return Ok(disk_tok);
                     }
                 }
             }
-
-            let mut storefronts = Vec::new();
-            if let Some(ref sf) = sf_hint_owned {
-                let sf_clean = sf.trim().to_ascii_lowercase();
-                if !sf_clean.is_empty() && sf_clean.chars().all(|c| c.is_ascii_alphanumeric()) {
-                    storefronts.push(sf_clean);
-                }
-            }
-            for fallback in ["cn", "us"] {
-                if !storefronts.iter().any(|s| s == fallback) {
-                    storefronts.push(fallback.to_string());
-                }
-            }
-
-            let mut errors = Vec::new();
-            for sf in storefronts {
-                let page_url = format!("{WEB_ORIGIN}/{sf}/browse");
-                let html = match HTTP_CLIENT.get(&page_url).send().await {
-                    Ok(resp) if resp.status().is_success() => match resp.text().await {
-                        Ok(t) => t,
-                        Err(e) => {
-                            errors.push(format!("{page_url}: 读取 HTML 失败 ({e})"));
-                            continue;
-                        }
-                    },
-                    Ok(resp) => {
-                        errors.push(format!("{page_url}: HTTP {}", resp.status()));
-                        continue;
-                    }
-                    Err(e) => {
-                        errors.push(format!("{page_url}: 网络请求失败 ({e})"));
-                        continue;
-                    }
-                };
-
-                let mut bundle_paths = Vec::new();
-                for cap in SCRIPT_SRC_RE.captures_iter(&html) {
-                    let p = cap[1].to_string();
-                    if !bundle_paths.contains(&p) {
-                        bundle_paths.push(p);
-                    }
-                }
-
-                if bundle_paths.is_empty() {
-                    errors.push(format!("{page_url}: 未找到 index-*.js bundle"));
-                    continue;
-                }
-
-                for bundle_path in bundle_paths {
-                    let bundle_url = format!("{WEB_ORIGIN}{bundle_path}");
-                    let js_text = match HTTP_CLIENT.get(&bundle_url).send().await {
-                        Ok(resp) if resp.status().is_success() => match resp.text().await {
-                            Ok(t) => t,
-                            Err(e) => {
-                                errors.push(format!("{bundle_url}: 读取 JS 失败 ({e})"));
-                                continue;
-                            }
-                        },
-                        Ok(resp) => {
-                            errors.push(format!("{bundle_url}: HTTP {}", resp.status()));
-                            continue;
-                        }
-                        Err(e) => {
-                            errors.push(format!("{bundle_url}: 网络失败 ({e})"));
-                            continue;
-                        }
-                    };
-
-                    if let Some(tok) = extract_best_dev_token(&js_text, now_unix_secs()) {
-                        if let Some(p) = dev_token_disk_path() {
-                            if let Ok(json_str) = serde_json::to_string(&tok) {
-                                tokio::task::spawn_blocking(move || {
-                                    let _ = std::fs::write(p, json_str);
-                                });
-                            }
-                        }
-                        return Ok(tok);
-                    }
-                    errors.push(format!("{bundle_url}: bundle 中未匹配到有效 Developer JWT"));
-                }
-            }
-
-            Err(format!(
-                "获取 Apple Music Developer Token 失败: {}",
-                errors.join(" | ")
-            ))
+            download_public_dev_token(storefront_hint).await
         })
         .await
+}
+
+/// The developer token to retry with after `rejected` got a 401, if there is a different one.
+async fn replace_rejected_dev_token(
+    rejected: &str,
+    storefront_hint: Option<&str>,
+) -> Option<String> {
+    DEV_TOKEN_SF
+        .replace_rejected(rejected, now_unix_secs(), || {
+            download_public_dev_token(storefront_hint)
+        })
+        .await
+        .map(|tok| tok.token)
+}
+
+async fn download_public_dev_token(
+    storefront_hint: Option<&str>,
+) -> Result<CachedDevToken, String> {
+    let mut storefronts = Vec::new();
+    if let Some(sf) = storefront_hint {
+        let sf_clean = sf.trim().to_ascii_lowercase();
+        if !sf_clean.is_empty() && sf_clean.chars().all(|c| c.is_ascii_alphanumeric()) {
+            storefronts.push(sf_clean);
+        }
+    }
+    for fallback in ["cn", "us"] {
+        if !storefronts.iter().any(|s| s == fallback) {
+            storefronts.push(fallback.to_string());
+        }
+    }
+
+    let mut errors = Vec::new();
+    for sf in storefronts {
+        let page_url = format!("{WEB_ORIGIN}/{sf}/browse");
+        let html = match HTTP_CLIENT.get(&page_url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    errors.push(format!("{page_url}: 读取 HTML 失败 ({e})"));
+                    continue;
+                }
+            },
+            Ok(resp) => {
+                errors.push(format!("{page_url}: HTTP {}", resp.status()));
+                continue;
+            }
+            Err(e) => {
+                errors.push(format!("{page_url}: 网络请求失败 ({e})"));
+                continue;
+            }
+        };
+
+        let mut bundle_paths = Vec::new();
+        for cap in SCRIPT_SRC_RE.captures_iter(&html) {
+            let p = cap[1].to_string();
+            if !bundle_paths.contains(&p) {
+                bundle_paths.push(p);
+            }
+        }
+
+        if bundle_paths.is_empty() {
+            errors.push(format!("{page_url}: 未找到 index-*.js bundle"));
+            continue;
+        }
+
+        for bundle_path in bundle_paths {
+            let bundle_url = format!("{WEB_ORIGIN}{bundle_path}");
+            let js_text = match HTTP_CLIENT.get(&bundle_url).send().await {
+                Ok(resp) if resp.status().is_success() => match resp.text().await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        errors.push(format!("{bundle_url}: 读取 JS 失败 ({e})"));
+                        continue;
+                    }
+                },
+                Ok(resp) => {
+                    errors.push(format!("{bundle_url}: HTTP {}", resp.status()));
+                    continue;
+                }
+                Err(e) => {
+                    errors.push(format!("{bundle_url}: 网络失败 ({e})"));
+                    continue;
+                }
+            };
+
+            if let Some(tok) = extract_best_dev_token(&js_text, now_unix_secs()) {
+                if let Some(p) = dev_token_disk_path() {
+                    if let Ok(json_str) = serde_json::to_string(&tok) {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = std::fs::write(p, json_str);
+                        });
+                    }
+                }
+                return Ok(tok);
+            }
+            errors.push(format!("{bundle_url}: bundle 中未匹配到有效 Developer JWT"));
+        }
+    }
+
+    Err(format!(
+        "获取 Apple Music Developer Token 失败: {}",
+        errors.join(" | ")
+    ))
 }
 
 fn build_amp_url(path: &str) -> Result<String, String> {
@@ -1279,13 +1315,37 @@ fn is_retryable_amp_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
 }
 
+/// Most call sites spell out Simplified Chinese; what is shown has to follow the UI language, as
+/// album and artist pages would otherwise name the same things differently.
+fn localize_amp_url(url: String, locale: &str) -> String {
+    const WRITTEN: &str = "l=zh-Hans-CN";
+    let Some(at) = url.find("?l=zh-Hans-CN").or_else(|| url.find("&l=zh-Hans-CN")) else {
+        return url;
+    };
+    let (head, tail) = (&url[..at + 1], &url[at + 1 + WRITTEN.len()..]);
+    if tail.is_empty() || tail.starts_with('&') {
+        format!("{head}l={locale}{tail}")
+    } else {
+        url
+    }
+}
+
 pub async fn fetch_am_api(
     path: String,
     user_token: Option<String>,
     dev_token: Option<String>,
     storefront_hint: Option<String>,
 ) -> Result<Value, String> {
-    let url = build_amp_url(&path)?;
+    let url = localize_amp_url(build_amp_url(&path)?, crate::i18n::am_api_locale());
+    fetch_amp_url(url, user_token, dev_token, storefront_hint).await
+}
+
+async fn fetch_amp_url(
+    url: String,
+    user_token: Option<String>,
+    dev_token: Option<String>,
+    storefront_hint: Option<String>,
+) -> Result<Value, String> {
     let normalized_user = user_token
         .as_deref()
         .map(normalize_user_token)
@@ -1302,7 +1362,7 @@ pub async fn fetch_am_api(
     let mut effective_dev = match &custom_dev {
         Some(t) => t.clone(),
         None => {
-            get_public_dev_token(false, storefront_hint.as_deref())
+            get_public_dev_token(storefront_hint.as_deref())
                 .await?
                 .token
         }
@@ -1321,10 +1381,10 @@ pub async fn fetch_am_api(
                     && !refreshed_dev
                 {
                     refreshed_dev = true;
-                    invalidate_dev_token_cache();
-                    if let Ok(fresh) = get_public_dev_token(true, storefront_hint.as_deref()).await
+                    if let Some(fresh) =
+                        replace_rejected_dev_token(&effective_dev, storefront_hint.as_deref()).await
                     {
-                        effective_dev = fresh.token;
+                        effective_dev = fresh;
                         if let Ok(retry) =
                             send_amp_get(&url, &effective_dev, normalized_user.as_deref()).await
                         {
@@ -2158,12 +2218,24 @@ async fn send_amp_post(
     Ok((status, body))
 }
 
+struct AmpWriteError {
+    /// The request reached the server, so the write may exist although no answer came back.
+    may_have_applied: bool,
+    message: String,
+}
+
+impl From<AmpWriteError> for String {
+    fn from(e: AmpWriteError) -> Self {
+        e.message
+    }
+}
+
 async fn send_amp_post_json(
     url: &str,
     dev_token: &str,
     user_token: &str,
     payload: &Value,
-) -> Result<(reqwest::StatusCode, String), String> {
+) -> Result<(reqwest::StatusCode, String), AmpWriteError> {
     let mut req = HTTP_CLIENT
         .post(url)
         .header("Authorization", format!("Bearer {dev_token}"))
@@ -2179,12 +2251,18 @@ async fn send_amp_post_json(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("请求 amp-api JSON 写入失败: {e}"))?;
+        .map_err(|e| AmpWriteError {
+            may_have_applied: !e.is_connect(),
+            message: format!("请求 amp-api JSON 写入失败: {e}"),
+        })?;
     let status = resp.status();
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("读取响应失败: {e}"))?;
+        .map_err(|e| AmpWriteError {
+            may_have_applied: true,
+            message: format!("读取响应失败: {e}"),
+        })?;
     Ok((status, body))
 }
 
@@ -2258,12 +2336,13 @@ pub async fn create_library_playlist(
     };
 
     let url = format!("{AMP_API_BASE}v1/me/library/playlists");
-    let dev = get_public_dev_token(false, storefront_hint.as_deref()).await?;
+    let dev = get_public_dev_token(storefront_hint.as_deref()).await?;
     let (mut status, mut body) = send_amp_post_json(&url, &dev.token, &normalized_user, &payload).await?;
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        invalidate_dev_token_cache();
-        if let Ok(fresh) = get_public_dev_token(true, storefront_hint.as_deref()).await {
-            let retry = send_amp_post_json(&url, &fresh.token, &normalized_user, &payload).await?;
+        if let Some(fresh) =
+            replace_rejected_dev_token(&dev.token, storefront_hint.as_deref()).await
+        {
+            let retry = send_amp_post_json(&url, &fresh, &normalized_user, &payload).await?;
             status = retry.0;
             body = retry.1;
         }
@@ -2284,7 +2363,7 @@ pub async fn create_library_playlist(
             &remaining,
             Some(normalized_user),
             storefront_hint,
-            true,
+            Some(batches[0].len()),
         )
         .await?;
     }
@@ -2297,7 +2376,7 @@ async fn add_tracks_to_library_playlist_internal(
     song_ids: &[String],
     user_token: Option<String>,
     storefront_hint: Option<String>,
-    retry_404_after_create: bool,
+    new_playlist_len: Option<usize>,
 ) -> Result<(), String> {
     let normalized_user = user_token
         .as_deref()
@@ -2316,7 +2395,7 @@ async fn add_tracks_to_library_playlist_internal(
         return Err("没有可添加的有效歌曲 ID".to_string());
     }
     let url = format!("{AMP_API_BASE}v1/me/library/playlists/{pid}/tracks");
-    let mut dev_tok = get_public_dev_token(false, storefront_hint.as_deref())
+    let mut dev_tok = get_public_dev_token(storefront_hint.as_deref())
         .await?
         .token;
     let backoffs_ms = [350u64, 800, 1500];
@@ -2340,45 +2419,81 @@ async fn add_tracks_to_library_playlist_internal(
         let mut refreshed_dev = false;
 
         for attempt in 0..=backoffs_ms.len() {
-            match send_amp_post_json(&url, &dev_tok, &normalized_user, &payload).await {
-                Ok((mut status, mut body)) => {
-                    if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed_dev {
-                        refreshed_dev = true;
-                        invalidate_dev_token_cache();
-                        if let Ok(fresh) =
-                            get_public_dev_token(true, storefront_hint.as_deref()).await
-                        {
-                            dev_tok = fresh.token;
-                            if let Ok(retry) =
-                                send_amp_post_json(&url, &dev_tok, &normalized_user, &payload).await
-                            {
-                                status = retry.0;
-                                body = retry.1;
-                            }
-                        }
-                    }
-                    if status.is_success() {
-                        break;
-                    }
-                    let should_retry = is_retryable_amp_status(status)
-                        || (retry_404_after_create && status == reqwest::StatusCode::NOT_FOUND);
-                    if should_retry && attempt < backoffs_ms.len() {
-                        tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt])).await;
-                        continue;
-                    }
-                    return Err(format_apple_api_error(status, &body));
+            let mut sent = send_amp_post_json(&url, &dev_tok, &normalized_user, &payload).await;
+            if !refreshed_dev
+                && matches!(&sent, Ok((s, _)) if *s == reqwest::StatusCode::UNAUTHORIZED)
+            {
+                refreshed_dev = true;
+                if let Some(fresh) =
+                    replace_rejected_dev_token(&dev_tok, storefront_hint.as_deref()).await
+                {
+                    dev_tok = fresh;
+                    sent = send_amp_post_json(&url, &dev_tok, &normalized_user, &payload).await;
                 }
-                Err(e) => {
-                    if attempt < backoffs_ms.len() {
-                        tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt])).await;
-                        continue;
-                    }
-                    return Err(e);
+            }
+            let (retry, err) = match sent {
+                Ok((status, _)) if status.is_success() => break,
+                Ok((status, body)) => (
+                    playlist_append_retry(status, new_playlist_len.is_some()),
+                    format_apple_api_error(status, &body),
+                ),
+                Err(e) if e.may_have_applied => (AppendRetry::IfMissing, e.message),
+                Err(e) => (AppendRetry::Resend, e.message),
+            };
+            if retry == AppendRetry::Never || attempt == backoffs_ms.len() {
+                return Err(err);
+            }
+            tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt])).await;
+            if retry == AppendRetry::IfMissing {
+                // Appending is not idempotent. Only a playlist this call is filling has a known
+                // length, so only there can a lost answer be told from a lost request.
+                let Some(first_len) = new_playlist_len else {
+                    return Err(err);
+                };
+                let offset = first_len + batch_idx * DEFAULT_LIBRARY_WRITE_BATCH;
+                let probe = format!("v1/me/library/playlists/{pid}/tracks?limit=1&offset={offset}");
+                match fetch_am_api(
+                    probe,
+                    Some(normalized_user.clone()),
+                    None,
+                    storefront_hint.clone(),
+                )
+                .await
+                {
+                    Ok(json) if amp_page_has_items(&json) => break,
+                    Ok(_) => {}
+                    Err(e) if e.contains("HTTP 404") => {}
+                    Err(_) => return Err(err),
                 }
             }
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppendRetry {
+    Never,
+    /// The server refused the batch, so sending it again cannot duplicate it.
+    Resend,
+    /// The batch may have been stored; send it again only if it is not in the playlist.
+    IfMissing,
+}
+
+fn playlist_append_retry(status: reqwest::StatusCode, just_created: bool) -> AppendRetry {
+    match status.as_u16() {
+        429 | 500 | 503 => AppendRetry::Resend,
+        502 | 504 => AppendRetry::IfMissing,
+        // A new playlist can take a moment to become visible to the tracks endpoint.
+        404 if just_created => AppendRetry::Resend,
+        _ => AppendRetry::Never,
+    }
+}
+
+fn amp_page_has_items(json: &Value) -> bool {
+    json.get("data")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
 }
 
 /// Appends catalog/library tracks to an existing Apple Music cloud library playlist
@@ -2389,7 +2504,7 @@ pub async fn add_tracks_to_library_playlist(
     user_token: Option<String>,
     storefront_hint: Option<String>,
 ) -> Result<(), String> {
-    add_tracks_to_library_playlist_internal(playlist_id, song_ids, user_token, storefront_hint, false)
+    add_tracks_to_library_playlist_internal(playlist_id, song_ids, user_token, storefront_hint, None)
         .await
 }
 
@@ -2805,8 +2920,11 @@ pub async fn search_best_song_match(
         format!("{clean_t} {primary_artist}")
     };
     let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
-    let path = format!("v1/catalog/{sf}/search?term={enc}&types=songs&limit=8&l=zh-Hans-CN");
-    let json = fetch_am_api(path, user_token, None, Some(sf.to_string())).await.ok()?;
+    // The titles to match come from the Chinese services, so keep the catalog's Chinese names.
+    let url = format!(
+        "{AMP_API_BASE}v1/catalog/{sf}/search?term={enc}&types=songs&limit=8&l=zh-Hans-CN"
+    );
+    let json = fetch_amp_url(url, user_token, None, Some(sf.to_string())).await.ok()?;
     let arr = json.pointer("/results/songs/data").and_then(Value::as_array)?;
     let mut best: Option<(f32, crate::am_agent::AgentTrackInput)> = None;
     for node in arr {
@@ -2872,7 +2990,7 @@ async fn fetch_am_api_status(
         return Err(LibraryCheckError::AuthExpired);
     }
     let url = build_amp_url(path).map_err(LibraryCheckError::Transient)?;
-    let mut effective_dev = get_public_dev_token(false, storefront_hint)
+    let mut effective_dev = get_public_dev_token(storefront_hint)
         .await
         .map_err(LibraryCheckError::Transient)?
         .token;
@@ -2883,9 +3001,10 @@ async fn fetch_am_api_status(
             Ok((mut status, mut body)) => {
                 if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed_dev {
                     refreshed_dev = true;
-                    invalidate_dev_token_cache();
-                    if let Ok(fresh) = get_public_dev_token(true, storefront_hint).await {
-                        effective_dev = fresh.token;
+                    if let Some(fresh) =
+                        replace_rejected_dev_token(&effective_dev, storefront_hint).await
+                    {
+                        effective_dev = fresh;
                         if let Ok(retry) =
                             send_amp_get(&url, &effective_dev, Some(&normalized_user)).await
                         {
@@ -3528,12 +3647,14 @@ pub async fn fetch_station_next_tracks(
         "{AMP_API_BASE}v1/me/stations/next-tracks/{clean_id}?limit={lim}&extend=audioTraits&l=zh-Hans-CN"
     );
 
-    let dev = get_public_dev_token(false, storefront_hint.as_deref()).await?;
+    let dev = get_public_dev_token(storefront_hint.as_deref()).await?;
     let (mut status, mut body) = send_amp_post(&url, &dev.token, &normalized_user).await?;
 
     if status.as_u16() == 401 {
-        if let Ok(fresh) = get_public_dev_token(true, storefront_hint.as_deref()).await {
-            let retry = send_amp_post(&url, &fresh.token, &normalized_user).await?;
+        if let Some(fresh) =
+            replace_rejected_dev_token(&dev.token, storefront_hint.as_deref()).await
+        {
+            let retry = send_amp_post(&url, &fresh, &normalized_user).await?;
             status = retry.0;
             body = retry.1;
         }
@@ -3579,13 +3700,14 @@ pub async fn add_to_library(
     }
 
     let url = format!("{AMP_API_BASE}v1/me/library?ids[{resource_type}]={clean_id}");
-    let dev = get_public_dev_token(false, storefront_hint.as_deref()).await?;
+    let dev = get_public_dev_token(storefront_hint.as_deref()).await?;
     let (mut status, mut body) = send_amp_post(&url, &dev.token, &normalized_user).await?;
 
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        invalidate_dev_token_cache();
-        if let Ok(fresh) = get_public_dev_token(true, storefront_hint.as_deref()).await {
-            let retry = send_amp_post(&url, &fresh.token, &normalized_user).await?;
+        if let Some(fresh) =
+            replace_rejected_dev_token(&dev.token, storefront_hint.as_deref()).await
+        {
+            let retry = send_amp_post(&url, &fresh, &normalized_user).await?;
             status = retry.0;
             body = retry.1;
         }
@@ -3631,7 +3753,7 @@ pub async fn verify_am_auth(
     user_token: Option<String>,
     storefront: Option<String>,
 ) -> Result<AuthVerifyResult, String> {
-    let dev = match get_public_dev_token(false, storefront.as_deref()).await {
+    let mut dev = match get_public_dev_token(storefront.as_deref()).await {
         Ok(d) => d,
         Err(err) => {
             return Ok(AuthVerifyResult {
@@ -3674,11 +3796,11 @@ pub async fn verify_am_auth(
     let (mut status, mut body) = send_amp_get(&account_url, &dev.token, Some(&normalized)).await?;
 
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        invalidate_dev_token_cache();
-        if let Ok(fresh) = get_public_dev_token(true, storefront.as_deref()).await {
-            let retry = send_amp_get(&account_url, &fresh.token, Some(&normalized)).await?;
+        if let Some(fresh) = replace_rejected_dev_token(&dev.token, storefront.as_deref()).await {
+            let retry = send_amp_get(&account_url, &fresh, Some(&normalized)).await?;
             status = retry.0;
             body = retry.1;
+            dev.token = fresh;
         }
     }
 
@@ -6397,6 +6519,86 @@ mod tests {
 
         set_test_local_art_dirs(None, None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn dev_token(token: &str) -> CachedDevToken {
+        CachedDevToken {
+            token: token.to_string(),
+            kid: None,
+            exp: Some(9_999_999),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_401s_downloads_the_web_player_token_once() {
+        let sf = DevTokenSingleflight::new();
+        sf.put_cached(dev_token("old"));
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let fetch = |tok: &'static str| {
+            let calls = &calls;
+            move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(dev_token(tok))
+            }
+        };
+
+        // The second 401 for `old` arrives after the first caller already refreshed.
+        for _ in 0..3 {
+            let tok = sf.replace_rejected("old", 1_000, fetch("new")).await;
+            assert_eq!(tok.map(|t| t.token).as_deref(), Some("new"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A 401 caused by the account's own token: the public token has not changed.
+        for _ in 0..3 {
+            assert!(sf.replace_rejected("new", 1_000, fetch("new")).await.is_none());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(sf.get_cached(1_000).map(|t| t.token).as_deref(), Some("new"));
+
+        let later = 1_000 + DEV_TOKEN_CONFIRMED_TTL_SECS;
+        let tok = sf.replace_rejected("new", later, fetch("newer")).await;
+        assert_eq!(tok.map(|t| t.token).as_deref(), Some("newer"));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn playlist_appends_are_resent_only_when_that_cannot_duplicate_tracks() {
+        let retry = |code: u16, created| {
+            playlist_append_retry(reqwest::StatusCode::from_u16(code).unwrap(), created)
+        };
+        assert_eq!(retry(429, false), AppendRetry::Resend);
+        assert_eq!(retry(503, false), AppendRetry::Resend);
+        assert_eq!(retry(504, false), AppendRetry::IfMissing);
+        assert_eq!(retry(404, true), AppendRetry::Resend);
+        assert_eq!(retry(404, false), AppendRetry::Never);
+        assert_eq!(retry(403, true), AppendRetry::Never);
+        assert!(amp_page_has_items(&serde_json::json!({"data": [{"id": "i.1"}]})));
+        assert!(!amp_page_has_items(&serde_json::json!({"data": []})));
+    }
+
+    #[test]
+    fn catalog_requests_follow_the_ui_language() {
+        let loc = |u: &str| localize_amp_url(u.to_string(), "en-US");
+        assert_eq!(loc("https://a/v1/x?limit=5&l=zh-Hans-CN"), "https://a/v1/x?limit=5&l=en-US");
+        assert_eq!(loc("https://a/v1/x?l=zh-Hans-CN&limit=5"), "https://a/v1/x?l=en-US&limit=5");
+        for untouched in [
+            "https://a/v1/x?limit=5",
+            "https://a/v1/x?l=ja-JP",
+            "https://a/v1/x?l%5Blyrics%5D=zh-Hans-CN",
+        ] {
+            assert_eq!(loc(untouched), untouched);
+        }
+    }
+
+    #[test]
+    fn error_pages_are_not_cached_as_artwork() {
+        assert!(is_plausible_image_body(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00\x48"));
+        assert!(is_plausible_image_body(b"RIFF\x24\x00\x00\x00WEBPVP8 rest"));
+        assert!(!is_plausible_image_body(b"\r\n<!DOCTYPE html><html></html>"));
+        assert!(!is_plausible_image_body(b"\xef\xbb\xbf<html><body>login</body></html>"));
+        assert!(!is_plausible_image_body(b"{\"code\":-404,\"message\":\"\"}"));
+        assert!(!is_plausible_image_body(b"\xff\xd8"));
     }
 
     #[test]
