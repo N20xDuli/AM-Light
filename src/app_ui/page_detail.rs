@@ -694,6 +694,9 @@ impl AppUi {
         };
 
         r.pop_clip();
+        if matches!(self.route, PageRoute::ContainerDetail { .. }) {
+            self.draw_detail_scroll_edge(r, area, drew_custom_bg);
+        }
         if pushed_trans {
             r.pop_layer();
         }
@@ -1242,6 +1245,7 @@ impl AppUi {
             } => (id.clone(), kind.clone(), title_hint.clone()),
             _ => (String::new(), String::new(), String::new()),
         };
+        self.detail_ui.show_page(&route_id);
         let is_route_artist = is_artist_media_kind(&route_kind)
             || self
                 .detail_data
@@ -1410,17 +1414,14 @@ impl AppUi {
                 }
             }
 
-            if !pending_title.is_empty() {
-                r.draw_text(
-                    &pending_title,
-                    RectF::new(rx, y + 24.0, rw, 36.0),
-                    26.0,
-                    700,
-                    Theme::text_primary(),
-                    TextAlign::Left,
-                    false,
-                    false,
-                );
+            // Same place and size as the loaded page, so nothing jumps when the songs arrive.
+            let title_bottom = if !pending_title.is_empty() {
+                let title = if route_kind.contains("album") {
+                    std::borrow::Cow::Borrowed(pending_title.as_str())
+                } else {
+                    i18n::translate_ui_text(&pending_title)
+                };
+                draw_hero_title(r, &title, rx, y, rw)
             } else {
                 let a = self.skeleton_pulse_alpha(0.0);
                 r.fill_rounded_rect(
@@ -1428,22 +1429,23 @@ impl AppUi {
                     8.0,
                     Theme::ink(a * 1.45),
                 );
-            }
+                y + 60.0
+            };
             // Sleek pulsing hero metadata & action pills + skeleton tracklist rows!
             let a1 = self.skeleton_pulse_alpha(0.25);
             let a2 = self.skeleton_pulse_alpha(0.50);
             r.fill_rounded_rect(
-                RectF::new(rx, y + 66.0, (rw * 0.34).clamp(110.0, 220.0), 16.0),
+                RectF::new(rx, title_bottom + 6.0, (rw * 0.34).clamp(110.0, 220.0), 16.0),
                 6.0,
                 Theme::ink(a1 * 1.2),
             );
             r.fill_rounded_rect(
-                RectF::new(rx, y + 96.0, (rw * 0.62).clamp(160.0, 400.0), 12.0),
+                RectF::new(rx, title_bottom + 36.0, (rw * 0.62).clamp(160.0, 400.0), 12.0),
                 5.0,
                 Theme::ink(a2),
             );
             r.fill_rounded_rect(
-                RectF::new(rx, y + 116.0, (rw * 0.44).clamp(120.0, 300.0), 12.0),
+                RectF::new(rx, title_bottom + 56.0, (rw * 0.44).clamp(120.0, 300.0), 12.0),
                 5.0,
                 Theme::ink(a2 * 0.9),
             );
@@ -1482,53 +1484,31 @@ impl AppUi {
                 .detail_error
                 .as_deref()
                 .unwrap_or("无法加载内容，请检查网络和登录状态");
-            let card = RectF::new(x0, y + 36.0, w.min(540.0), 144.0);
-            r.fill_rounded_rect(card, 14.0, Theme::bg_elevated());
-            r.stroke_rounded_rect(card, 14.0, Theme::separator(), 1.0);
-            r.draw_text(
-                "加载失败",
-                RectF::new(card.x + 20.0, card.y + 18.0, card.w - 40.0, 24.0),
-                16.5,
-                700,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            r.draw_text(
-                err_msg,
-                RectF::new(card.x + 20.0, card.y + 48.0, card.w - 40.0, 40.0),
-                13.0,
-                400,
-                Theme::text_secondary(),
-                TextAlign::Left,
-                true,
-                true,
-            );
-            let retry_r = RectF::new(card.x + 20.0, card.bottom() - 44.0, 88.0, 30.0);
-            self.draw_ipad_pill_btn(
-                r,
-                retry_r,
-                "重试",
-                Some(Theme::accent()),
-                false,
-                Some(UiAction::RefreshCurrentView),
-            );
-            if self.settings.playback_backend == PlaybackBackend::Bilibili && !self.bili_is_logged_in() {
-                let login_r = RectF::new(retry_r.right() + 10.0, card.bottom() - 44.0, 124.0, 30.0);
-                self.draw_ipad_pill_btn(
-                    r,
-                    login_r,
-                    "前往设置登录",
-                    None,
-                    false,
-                    Some(UiAction::Navigate(PageRoute::Settings)),
-                );
+            let btn_y = Self::draw_page_notice(r, SfIcon::Albums, "加载失败", err_msg, x0, y + 40.0, w);
+            let needs_login = self.settings.playback_backend == PlaybackBackend::Bilibili
+                && !self.bili_is_logged_in();
+            let mut buttons = vec![("重试", Some(Theme::accent()), UiAction::RefreshCurrentView)];
+            if needs_login {
+                buttons.push(("前往设置登录", None, UiAction::Navigate(PageRoute::Settings)));
+            }
+            let widths: Vec<f32> = buttons
+                .iter()
+                .map(|(label, ..)| {
+                    let label = i18n::translate_ui_text(label);
+                    r.measure_single_line_text_width(&label, 13.5, 600) + 44.0
+                })
+                .collect();
+            let total = widths.iter().sum::<f32>() + 10.0 * (buttons.len() - 1) as f32;
+            let mut bx = x0 + (w - total) * 0.5;
+            for ((label, tint, action), bw) in buttons.into_iter().zip(widths) {
+                let rect = RectF::new(bx, btn_y, bw, 36.0);
+                self.draw_ipad_pill_btn(r, rect, label, tint, false, Some(action));
+                bx += bw + 10.0;
             }
             if let Some((cur_r, cur_rad, ref fly_art, _)) = launch_anim_frame {
                 draw_flying_cover(self, r, cur_r, cur_rad, fly_art.as_deref(), None);
             }
-            return card.bottom() + 80.0;
+            return btn_y + 116.0;
         };
 
         let is_artist = is_artist_media_kind(&detail.kind);
@@ -1623,173 +1603,41 @@ impl AppUi {
         let rx = art_rect.right() + 28.0;
         let rw = (x0 + w - rx).max(140.0);
 
-        r.draw_text(
-            &detail.title,
-            RectF::new(rx, y + 24.0, rw, 36.0),
-            26.0,
-            700,
-            Theme::text_primary(),
-            TextAlign::Left,
-            false,
-            false,
-        );
-        let sub_rect = RectF::new(rx, y + 60.0, rw.min(420.0), 26.0);
-        let artist_seg = if !is_artist && detail.kind.contains("album") {
-            album_subtitle_artist_segment(&detail.subtitle)
+        let hybrid_arc_opt = if self.detail_sort_mode != DetailSortMode::default()
+            || (self.settings.playback_backend.is_apple_music()
+                && (am_import::is_virtual_playlist_id(&detail.id)
+                    || detail.kind == "am-virtual-playlist"
+                    || self.pending_sync_count_for_playlist(&detail.id) > 0))
+        {
+            Some(self.detail_tracks_sorted_arc_for(&detail))
         } else {
-            ""
+            None
         };
-        let hero_artists = if !artist_seg.is_empty() {
-            backends::split_artist_names(artist_seg, None)
+        let hybrid_tracks: &[AgentTrackInput] = hybrid_arc_opt
+            .as_deref()
+            .unwrap_or(detail.tracks.as_slice());
+
+        let is_album = detail.kind.contains("album") && !is_artist;
+        // An album title is a name. Playlist titles can be ours ("每日推荐") and are translated.
+        let title = if is_album {
+            std::borrow::Cow::Borrowed(detail.title.as_str())
         } else {
-            Vec::new()
+            i18n::translate_ui_text(&detail.title)
         };
-        let hero_creator = self.detail_creator.clone();
-        let can_click_artist = hero_creator.is_some() || !hero_artists.is_empty();
-        let sub_hov = can_click_artist
-            && self.mouse_pos.1 >= TOP_BAR_GUARD_H
-            && sub_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.draw_text(
-            &detail.subtitle,
-            sub_rect,
-            18.5,
-            500,
-            if sub_hov {
-                Theme::accent()
-            } else if can_click_artist {
-                Theme::accent().with_alpha(0.88)
-            } else {
-                Theme::text_primary().with_alpha(0.90)
-            },
-            TextAlign::Left,
-            false,
-            false,
-        );
-        if can_click_artist {
-            let act = if let Some((cname, ckind, cid)) = hero_creator {
-                UiAction::Navigate(PageRoute::ContainerDetail {
-                    kind: ckind,
-                    id: cid,
-                    title_hint: cname,
-                })
-            } else if hero_artists.len() == 1 {
-                UiAction::GoToArtistExact(hero_artists[0].clone())
-            } else {
-                UiAction::OpenArtistPicker {
-                    artists: hero_artists,
-                    source_title: detail.title.clone(),
-                }
-            };
-            self.hit_regions.push(HitRegion {
-                rect: sub_rect,
-                action: act,
-            });
-        }
-
-        let mut desc_y = y + 96.0;
-        let detail_has_hires_tracks = detail
-            .tracks
-            .iter()
-            .any(|t| t.audio_traits.iter().any(|tr| tr == "hi-res-lossless"));
-        let has_hires_tag = self
-            .detail_extra_tags
-            .iter()
-            .any(|t| t.trim().eq_ignore_ascii_case("Hi-Res"));
-        if !self.detail_extra_tags.is_empty() || detail_has_hires_tracks {
-            let mut tx_chip = rx;
-            let max_chip_x = rx + rw.min(560.0);
-            if detail_has_hires_tracks && !has_hires_tag {
-                let bw = 66.0f32;
-                let br = RectF::new(tx_chip, y + 91.5, bw, 17.0);
-                r.draw_hires_badge(br, false, Theme::text_secondary());
-                tx_chip += bw + 8.0;
-            }
-            for tag in self.detail_extra_tags.iter().take(4) {
-                let t = tag.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                if t.eq_ignore_ascii_case("Hi-Res") {
-                    let bw = 66.0f32;
-                    if tx_chip + bw > max_chip_x && tx_chip > rx {
-                        break;
-                    }
-                    let cr = RectF::new(tx_chip, y + 91.5, bw, 17.0);
-                    r.draw_hires_badge(cr, false, Theme::text_secondary());
-                    tx_chip += bw + 8.0;
-                    continue;
-                }
-                let tw = (t.chars().count() as f32 * 8.2 + 16.0).clamp(44.0, 164.0);
-                if tx_chip + tw > max_chip_x && tx_chip > rx {
-                    break;
-                }
-                let cr = RectF::new(tx_chip, y + 90.0, tw, 20.0);
-                r.fill_rounded_rect(cr, 10.0, Theme::control_fill());
-                if !Theme::is_light() {
-                    r.stroke_rounded_rect(cr, 10.0, Theme::control_border(), 1.0);
-                }
-                r.draw_text(
-                    t,
-                    cr.inset(6.0, 0.0),
-                    10.6,
-                    500,
-                    Theme::text_secondary(),
-                    TextAlign::Center,
-                    true,
-                    false,
-                );
-                tx_chip += tw + 6.0;
-            }
-            desc_y = y + 116.0;
-        }
-
+        let title_bottom = draw_hero_title(r, &title, rx, y, rw);
+        self.draw_hero_credit(r, &detail, rx, title_bottom, rw);
+        let credit_bottom = title_bottom + 26.0;
+        let mut text_bottom = self.draw_hero_facts(r, &detail, rx, credit_bottom + 4.0, rw);
         if !detail.description.is_empty() {
-            let desc_w = rw.min(560.0);
-            let desc_h = (hero_floor_y - 50.0 - desc_y).clamp(24.0, 62.0);
-            let desc_rect = RectF::new(rx, desc_y, desc_w, desc_h);
-            let full_h = r.measure_wrapped_text_height(&detail.description, desc_w, 13.5, 400);
-            let max_sc = (full_h - desc_h + 2.0).max(0.0);
-            self.detail_desc_max_scroll_y = max_sc;
-            if max_sc > 1.0 {
-                self.detail_desc_rect = desc_rect;
-                self.detail_desc_scroll_target_y =
-                    self.detail_desc_scroll_target_y.clamp(0.0, max_sc);
-                self.detail_desc_scroll_y = self.detail_desc_scroll_y.clamp(0.0, max_sc);
-                let sc = self.detail_desc_scroll_y;
-                let top_fade = (sc * 1.1).clamp(0.0, 13.0);
-                let bot_fade = ((max_sc - sc) * 1.1).clamp(0.0, 15.0);
-                r.push_clip(desc_rect);
-                let pushed_fade = (top_fade > 0.2 || bot_fade > 0.2)
-                    && r.push_scroll_box_fade_layer(desc_rect, top_fade, bot_fade);
-                r.draw_text(
-                    &detail.description,
-                    RectF::new(rx, desc_y - sc, desc_w, full_h + 8.0),
-                    13.5,
-                    400,
-                    Theme::text_secondary(),
-                    TextAlign::Left,
-                    false,
-                    true,
-                );
-                if pushed_fade {
-                    r.pop_layer();
-                }
-                r.pop_clip();
-            } else {
-                self.detail_desc_scroll_y = 0.0;
-                self.detail_desc_scroll_target_y = 0.0;
-                self.detail_desc_scroll_vel_y = 0.0;
-                r.draw_text(
-                    &detail.description,
-                    desc_rect,
-                    13.5,
-                    400,
-                    Theme::text_secondary(),
-                    TextAlign::Left,
-                    false,
-                    true,
-                );
-            }
+            let desc_y = text_bottom + 6.0;
+            text_bottom = self.draw_hero_description(
+                r,
+                &detail.description,
+                rx,
+                desc_y,
+                rw,
+                hero_floor_y - 50.0 - desc_y,
+            );
         }
 
         // Hero Action Row: [Shuffle] [▶ 播放] [+ 资料库] [↻] [•••]
@@ -1800,7 +1648,8 @@ impl AppUi {
         let allow_page_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
         let row_max_x = x0 + w;
         let mut next_bx = rx;
-        let mut btn_y = hero_floor_y - 42.0;
+        let first_btn_y = (hero_floor_y - 42.0).max(text_bottom + 12.0);
+        let mut btn_y = first_btn_y;
         let mut place_hero_btn = |btn_w: f32, gap_after: f32| -> RectF {
             if next_bx > rx && next_bx + btn_w > row_max_x {
                 next_bx = rx;
@@ -1810,8 +1659,12 @@ impl AppUi {
             next_bx = rect.right() + gap_after;
             rect
         };
+        // Nothing to play: the buttons stay in place but are dimmed and don't react.
+        let can_play = !hybrid_tracks.is_empty();
+        let dimmed = !can_play
+            && r.push_opacity_layer(RectF::new(rx - 8.0, first_btn_y - 8.0, rw + 16.0, 110.0), 0.38);
         let shuf_btn = place_hero_btn(42.0, 12.0);
-        let shuf_hov = allow_page_hov && shuf_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let shuf_hov = can_play && allow_page_hov && shuf_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
         r.draw_liquid_glass_button(
             shuf_btn,
             21.0,
@@ -1822,13 +1675,15 @@ impl AppUi {
             self.glass_off(),
         );
         r.draw_icon(SfIcon::Shuffle, shuf_btn.inset(11.0, 11.0), Theme::text_primary());
-        self.hit_regions.push(HitRegion {
-            rect: shuf_btn,
-            action: UiAction::PlayDetailTracks {
-                start_index: 0,
-                shuffle: true,
-            },
-        });
+        if can_play {
+            self.hit_regions.push(HitRegion {
+                rect: shuf_btn,
+                action: UiAction::PlayDetailTracks {
+                    start_index: 0,
+                    shuffle: true,
+                },
+            });
+        }
 
         let hero_start_idx = self
             .detail_initial_track_index
@@ -1853,7 +1708,7 @@ impl AppUi {
             .max((play_icon_w + play_gap + play_text_w + 32.0).ceil())
             .min(rw.max(play_min_w));
         let play_pill = place_hero_btn(play_pill_w, 12.0);
-        let play_hov = allow_page_hov && play_pill.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let play_hov = can_play && allow_page_hov && play_pill.contains(self.mouse_pos.0, self.mouse_pos.1);
         r.draw_liquid_glass_button(
             play_pill,
             21.0,
@@ -1907,13 +1762,18 @@ impl AppUi {
                 false,
             );
         }
-        self.hit_regions.push(HitRegion {
-            rect: play_pill,
-            action: UiAction::PlayDetailTracks {
-                start_index: hero_start_idx,
-                shuffle: false,
-            },
-        });
+        if dimmed {
+            r.pop_layer();
+        }
+        if can_play {
+            self.hit_regions.push(HitRegion {
+                rect: play_pill,
+                action: UiAction::PlayDetailTracks {
+                    start_index: hero_start_idx,
+                    shuffle: false,
+                },
+            });
+        }
 
         let is_virtual_pl =
             detail.kind == "am-virtual-playlist" || am_import::is_virtual_playlist_id(&detail.id);
@@ -1992,17 +1852,6 @@ impl AppUi {
             });
         }
 
-        let hybrid_arc_opt = if self.detail_sort_mode != DetailSortMode::default()
-            || (self.settings.playback_backend.is_apple_music()
-                && (is_virtual_pl || self.pending_sync_count_for_playlist(&detail.id) > 0))
-        {
-            Some(self.detail_tracks_sorted_arc_for(&detail))
-        } else {
-            None
-        };
-        let hybrid_tracks: &[AgentTrackInput] = hybrid_arc_opt
-            .as_deref()
-            .unwrap_or(detail.tracks.as_slice());
         let pending_pl_cnt = if self.settings.playback_backend.is_apple_music() {
             self.pending_sync_count_for_playlist(&detail.id)
         } else {
@@ -2123,50 +1972,39 @@ impl AppUi {
         r.draw_line(x0, y, x0 + w, y, Theme::separator(), 1.0);
         y += 2.0;
 
-        if is_artist && !hybrid_tracks.is_empty() {
-            y += 14.0;
-            r.draw_text(
-                "热门歌曲",
-                RectF::new(x0, y, w, 28.0),
-                20.0,
-                700,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            y += 34.0;
-        }
-
-        let tracks_top_y = y;
-        let is_album = detail.kind.contains("album");
-        let album_fallback_art = if is_album {
-            detail
-                .artwork_url
-                .clone()
-                .or_else(|| fallback_pending_art.clone())
-        } else {
-            None
+        let row_style = TrackRowStyle {
+            numbered: is_album,
+            album_artist: if is_album { album_artist_of(&detail) } else { "" },
+            has_albums: lists_albums(hybrid_tracks),
+            album_sub: is_artist,
+            hide_hires: is_album && all_hires(&detail.tracks),
         };
+        let mut tracks_top_y = y;
         let mut out_y = if self.is_bili_video_mode() {
-            self.draw_bili_video_track_grid(r, x0, y + 6.0, w, &hybrid_tracks, "bdet")
+            self.draw_bili_video_track_grid(r, x0, y + 6.0, w, hybrid_tracks, "bdet")
+        } else if hybrid_tracks.is_empty() {
+            // An artist without top songs still has albums below.
+            if is_artist {
+                y
+            } else {
+                Self::draw_empty_tracks(r, detail.kind.contains("playlist"), x0, y, w)
+            }
+        } else if is_artist {
+            self.draw_top_songs(r, hybrid_tracks, x0, y + 14.0, w, &row_style)
         } else {
-            self.draw_styled_tracklist(
-                r,
-                x0,
-                y,
-                w,
-                hybrid_tracks,
-                TrackListSource::DetailTracks,
-                &TrackRowStyle {
-                    numbered: is_album,
-                    fallback_art: album_fallback_art.as_deref(),
-                    album_artist: if is_album { album_artist_of(&detail) } else { "" },
-                    has_albums: lists_albums(hybrid_tracks),
-                    album_sub: is_artist,
-                    hide_hires: is_album && all_hires(&detail.tracks),
-                },
-            )
+            if !is_album && hybrid_tracks.len() > 1 {
+                let cols = row_style.columns(w, self.lists_quick_button(hybrid_tracks));
+                tracks_top_y = self.draw_sort_header(r, x0, y, w, &cols);
+            }
+            let source = TrackListSource::DetailTracks;
+            let bottom =
+                self.draw_styled_tracklist(r, x0, tracks_top_y, w, hybrid_tracks, source, &row_style);
+            // Bilibili folders load page by page, so their totals would be wrong.
+            if self.settings.playback_backend == PlaybackBackend::Bilibili {
+                bottom
+            } else {
+                self.draw_detail_footer(r, &detail, hybrid_tracks, x0, bottom, w)
+            }
         };
         out_y = self.draw_bili_fav_detail_more(r, x0, out_y, w, &detail);
 
@@ -2292,18 +2130,19 @@ impl AppUi {
                         };
                         let more_label = (total_n > overview_cap)
                             .then(|| format!("查看全部 ({total_n}) ›"));
-                        let more_w = more_label
-                            .as_deref()
-                            .map(|lbl| {
-                                let tr = i18n::translate_ui_text(lbl);
-                                let mw = r.measure_single_line_text_width(tr.as_ref(), 12.6, 500);
-                                (if mw > 1.0 { mw + 16.0 } else { 126.0 })
-                                    .clamp(104.0, (w * 0.42).max(130.0))
-                            })
-                            .unwrap_or(0.0);
+                        let more_w = more_label.as_deref().map_or(0.0, |label| {
+                            self.draw_heading_link(
+                                r,
+                                label,
+                                x0 + w,
+                                out_y - 1.0,
+                                (w * 0.42).max(130.0),
+                                UiAction::SetArtistReleaseTab(sec_idx + 1),
+                            )
+                        });
                         r.draw_text(
                             &sec.title,
-                            RectF::new(x0, out_y, (w - more_w - 12.0).max(140.0), 26.0),
+                            RectF::new(x0, out_y, (w - more_w - 16.0).max(140.0), 26.0),
                             17.5,
                             700,
                             Theme::text_primary(),
@@ -2311,29 +2150,6 @@ impl AppUi {
                             true,
                             false,
                         );
-                        if let Some(ref lbl) = more_label {
-                            let more_r = RectF::new(x0 + w - more_w, out_y + 1.0, more_w, 24.0);
-                            let more_hov =
-                                allow_page_hov && more_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-                            r.draw_text(
-                                lbl,
-                                more_r,
-                                12.6,
-                                500,
-                                if more_hov {
-                                    Theme::text_primary()
-                                } else {
-                                    Theme::accent()
-                                },
-                                TextAlign::Right,
-                                true,
-                                false,
-                            );
-                            self.hit_regions.push(HitRegion {
-                                rect: more_r,
-                                action: UiAction::SetArtistReleaseTab(sec_idx + 1),
-                            });
-                        }
                         out_y += 32.0;
                         let preview_len = total_n.min(overview_cap);
                         let sorted_sec = sort_media_cards(&sec.items, self.detail_sort_mode);
@@ -2485,7 +2301,7 @@ impl AppUi {
     }
 
     /// Whether rows of this list may show a download or import button left of `•••`.
-    fn lists_quick_button(&self, tracks: &[AgentTrackInput]) -> bool {
+    pub(in crate::app_ui) fn lists_quick_button(&self, tracks: &[AgentTrackInput]) -> bool {
         match self.settings.playback_backend {
             PlaybackBackend::CustomSource
             | PlaybackBackend::NetEase
@@ -2504,7 +2320,7 @@ impl AppUi {
 
     /// Paints one row and registers everything on it that can be clicked.
     #[allow(clippy::too_many_arguments)]
-    fn draw_track_row(
+    pub(in crate::app_ui) fn draw_track_row(
         &mut self,
         r: &mut D2DRenderer,
         x0: f32,

@@ -420,6 +420,7 @@ pub struct AppUi {
     pub last_detail_hb_pill_layout: Option<(RectF, RectF, RectF)>,
     spotify_auth_epoch: u64,
     pub detail_data: Option<ContainerDetailData>,
+    pub(in crate::app_ui) detail_ui: DetailPageUi,
     pub detail_loading: bool,
     pub detail_error: Option<String>,
     pub artist_release_tab: usize, // 0 = 全部, 1..=N = specific ArtistReleaseSection

@@ -1635,6 +1635,7 @@ impl AppUi {
             .map_or(true, |d| d.id != id || d.kind != kind)
         {
             self.detail_load_fx.reset();
+            self.detail_ui.about = DetailAbout::default();
             self.artist_release_tab = 0;
             self.sync_detail_sort_for_container(&kind, &id);
             self.detail_desc_scroll_y = 0.0;
@@ -1962,9 +1963,11 @@ impl AppUi {
             let meta = DetailExtraMeta::from_platform_detail(&det);
             return Ok((platform_detail_to_container(det), Some(meta)));
         }
-        Self::fetch_container_detail_api(sf, utok, kind, id, title_hint)
-            .await
-            .map(|d| (d, None))
+        let mut about = DetailAbout::default();
+        let det =
+            Self::fetch_am_container(sf, utok, kind, id, title_hint, false, &mut about).await?;
+        let meta = (!about.is_empty()).then(|| DetailExtraMeta { about, ..Default::default() });
+        Ok((det, meta))
     }
 
     pub async fn fetch_container_detail_api(
@@ -1986,6 +1989,21 @@ impl AppUi {
         id: String,
         title_hint: String,
         skip_editorial_video: bool,
+    ) -> Result<ContainerDetailData, String> {
+        let mut about = DetailAbout::default();
+        Self::fetch_am_container(sf, utok, kind, id, title_hint, skip_editorial_video, &mut about)
+            .await
+    }
+
+    /// Fills `about` along the way when the container is an Apple Music album.
+    async fn fetch_am_container(
+        sf: String,
+        utok: Option<String>,
+        kind: String,
+        id: String,
+        title_hint: String,
+        skip_editorial_video: bool,
+        about: &mut DetailAbout,
     ) -> Result<ContainerDetailData, String> {
                 if let Some(be) = Self::platform_detail_backend_for_kind(&kind) {
                     let ctx = runtime_ctx::fetch_context_for(be);
@@ -2311,6 +2329,9 @@ impl AppUi {
                         .map(|u| format_artwork_template(u, 600));
 
                     let is_album = kind == "library-albums";
+                    if let Some(root) = root.filter(|_| is_album) {
+                        *about = DetailAbout::from_am_album(root);
+                    }
                     let fb_album = is_album.then_some(title.as_str());
                     let fb_art = if is_album { artwork_url.as_deref() } else { None };
                     let tracks: Vec<AgentTrackInput> = raw_track_items
@@ -2383,6 +2404,9 @@ impl AppUi {
                     )
                     .await;
                     let is_album = kind.contains("album");
+                    if is_album {
+                        *about = DetailAbout::from_am_album(root);
+                    }
                     let fb_album = is_album.then_some(title.as_str());
                     let fb_art = if is_album { artwork_url.as_deref() } else { None };
                     let tracks: Vec<AgentTrackInput> = all_track_items

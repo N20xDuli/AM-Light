@@ -9,7 +9,6 @@ const EXPLICIT_BADGE: f32 = 14.0;
 pub(in crate::app_ui) struct TrackRowStyle<'a> {
     /// Album rows start with the track number; every other list shows the cover.
     pub numbered: bool,
-    pub fallback_art: Option<&'a str>,
     /// Rows by this artist don't repeat the name.
     pub album_artist: &'a str,
     /// Some rows name an album, so the list gets an album column when there is room.
@@ -450,7 +449,9 @@ impl AppUi {
             r.draw_icon(SfIcon::UploadCloud, side_btn.inset(5.5, 5.5), color);
         } else if p.show_download {
             Self::paint_row_button_glass(r, side_btn, p.button_hov_t, p);
-            let color = Theme::text_secondary().lerp(Theme::accent(), p.button_hov_t.clamp(0.0, 1.0));
+            let color = Theme::text_muted()
+                .lerp(Theme::text_secondary(), p.hov_t.clamp(0.0, 1.0))
+                .lerp(Theme::accent(), p.button_hov_t.clamp(0.0, 1.0));
             r.draw_icon(SfIcon::DownloadCircle, side_btn.inset(5.5, 5.5), color);
         }
         let dots = RectF::new(x0 + w - 28.0, btn_y, 28.0, 28.0);
@@ -536,15 +537,9 @@ impl AppUi {
         tr: &AgentTrackInput,
         p: &TrackRowPaint<'_>,
     ) {
-        let drew_art = (tr.artwork_url.is_some() || p.style.fallback_art.is_some())
-            && r.draw_rounded_artwork_with_underlay(
-                tr.artwork_url.as_deref(),
-                p.style.fallback_art,
-                false,
-                thumb,
-                6.0,
-                1.0,
-            );
+        let art = tr.artwork_url.as_deref();
+        let drew_art =
+            art.is_some() && r.draw_rounded_artwork_with_underlay(art, None, false, thumb, 6.0, 1.0);
         if !drew_art {
             r.fill_rounded_rect(thumb, 6.0, Theme::bg_elevated());
             r.draw_mono_text(

@@ -1124,6 +1124,7 @@ impl AppUi {
             );
         }
         self.step_popover_and_modal_scrolls(dt);
+        self.detail_ui.step(anim_dt, self.settings.reduce_motion);
         self.step_local_ui_animations(anim_dt);
         {
             let sb_drag = matches!(self.active_drag, Some(ActiveDrag::PageScrollbar { .. }));
@@ -2086,7 +2087,7 @@ impl AppUi {
                     (1.0 - ease_trans) * 18.0 * self.route_trans_dir
                 };
                 let art_sz = 228.0f32.min(inner_w * 0.34).max(164.0);
-                let rows_y0 = (62.0 - self.scroll_y + trans_dy) + art_sz + 28.0;
+                let rows_y0 = (62.0 - self.scroll_y + trans_dy) + art_sz + 28.0 + SORT_HEADER_H;
                 let row_h = Theme::TRACK_ROW_HEIGHT;
                 let row_w = inner_w + 16.0;
                 let row_paint = TrackRowPaint {
@@ -2373,7 +2374,9 @@ impl AppUi {
                 56.0,
                 4.0,
             );
-            r.fill_rounded_rect(grip, 2.0, Theme::ink(0.28 * tb_guard_a));
+            // The collapsed page title takes the grip's place.
+            let grip_a = 0.28 * tb_guard_a * (1.0 - self.detail_title_collapse_t());
+            r.fill_rounded_rect(grip, 2.0, Theme::ink(grip_a));
         }
 
         // 2. LAYER 2: Docked Sidebar (wide windows), Reverse Flying Cover, Unified Top Bar, Floating MiniPlayer
@@ -2604,6 +2607,9 @@ impl AppUi {
             };
             let hit_len_before_chrome = self.hit_regions.len();
             self.draw_top_floating_nav(r, content_area, nav_sb_t);
+            if !compact {
+                self.draw_collapsed_detail_title(r, content_area, hit_len_before_chrome);
+            }
             if compact && !viz_fullscreen {
                 self.draw_compact_dock(r, win_rect);
             } else {
