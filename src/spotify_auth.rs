@@ -1367,25 +1367,23 @@ pub async fn get_user_identity(
     force_refresh: bool,
     explicit_cred: Option<&str>,
 ) -> Result<SpotifyIdentity, String> {
-    if let Some(cred) = explicit_cred.map(str::trim).filter(|s| !s.is_empty()) {
-        if let ParsedSpotifyCredential::Cookie(_) = parse_spotify_credential(cred) {
-            // Only re-import if forced or no fresh user identity yet.
-            if let Some(id) = read_fresh_user_identity(force_refresh) {
-                return Ok(id);
-            }
-            let epoch = current_cookie_epoch();
-            return import_sp_dc_cookie_internal(cred, epoch, force_refresh).await;
-        }
-    }
-
     if let Some(id) = read_fresh_user_identity(force_refresh) {
         return Ok(id);
     }
 
+    let before = current_user_access_token_snapshot();
     let _single_flight = USER_RENEW_LOCK.lock().await;
     if let Some(id) = read_fresh_user_identity(false) {
-        if !force_refresh {
+        // A forced refresh is done too if another caller renewed the token during the wait.
+        if !force_refresh || before.as_deref() != Some(id.access_token.as_str()) {
             return Ok(id);
+        }
+    }
+
+    if let Some(cred) = explicit_cred.map(str::trim).filter(|s| !s.is_empty()) {
+        if let ParsedSpotifyCredential::Cookie(_) = parse_spotify_credential(cred) {
+            let epoch = current_cookie_epoch();
+            return import_sp_dc_cookie_internal(cred, epoch, force_refresh).await;
         }
     }
 
@@ -1478,9 +1476,10 @@ pub async fn get_guest_identity(force_refresh: bool) -> Result<SpotifyIdentity, 
     if let Some(id) = read_fresh_guest_identity(force_refresh) {
         return Ok(id);
     }
+    let before = read_fresh_guest_identity(false).map(|id| id.access_token);
     let _single_flight = GUEST_RENEW_LOCK.lock().await;
-    if !force_refresh {
-        if let Some(id) = read_fresh_guest_identity(false) {
+    if let Some(id) = read_fresh_guest_identity(false) {
+        if !force_refresh || before.as_deref() != Some(id.access_token.as_str()) {
             return Ok(id);
         }
     }
