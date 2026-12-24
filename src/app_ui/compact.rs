@@ -611,6 +611,10 @@ impl AppUi {
         if self.search_query.trim().is_empty() {
             return self.compact_recent_searches(r, clip, safe_band, y);
         }
+        // The narrow layout has no tab for library matches; they are part of "all" here.
+        if self.search_filter > 4 {
+            self.search_filter = 0;
+        }
         let col = (clip.w - 28.0) / 5.0;
         for (i, label) in ["全部", "歌曲", "艺人", "专辑", "播放列表"]
             .into_iter()

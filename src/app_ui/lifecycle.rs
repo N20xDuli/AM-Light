@@ -197,6 +197,7 @@ impl AppUi {
         sync_am_pending_runtime_paths(&init_pending_sync);
         let init_volume = settings.playback_volume.clamp(0.0, 1.0);
         let init_local_sort_mode = settings.local_music_sort_mode;
+        let init_recent_searches = settings.recent_searches.clone();
         let init_latched_uncompressed = should_disable_lyrics_cover_compression(
             settings.lyrics_cover_clarity,
             (1920, 1080),
@@ -287,7 +288,7 @@ impl AppUi {
             search_error: None,
             search_req_seq: 0,
             search_completed_query: String::new(),
-            search_recent_queries: Vec::new(),
+            search_recent_queries: init_recent_searches,
             search_cache: HashMap::with_capacity(32),
             search_debounce_gen: 0,
             search_debounce_abort: None,
@@ -3309,7 +3310,7 @@ impl AppUi {
             || self.has_active_album_bg_motion()
             || self.has_active_custom_bg_animation
             || (self.route == PageRoute::Settings && self.settings_nav.is_animating())
-            || (self.route == PageRoute::LocalMusic && self.is_local_anim_active())
+            || self.library_page_anim_active()
             || self.route == PageRoute::Visualizer
             || lyr_open_t > 0.004
             || max_trans_active;
@@ -3363,6 +3364,7 @@ impl AppUi {
                 self.local_anim.tab_pill_w.to_bits().hash(&mut rh);
                 self.local_anim.sort_reveal_t.to_bits().hash(&mut rh);
                 self.local_anim.more_popover_t.to_bits().hash(&mut rh);
+                self.local_anim.playlist_popover_t.to_bits().hash(&mut rh);
                 self.local_anim.search_focus_t.to_bits().hash(&mut rh);
                 self.local_anim.search_w.to_bits().hash(&mut rh);
                 self.local_folder_modal.is_some().hash(&mut rh);
@@ -3565,6 +3567,7 @@ impl AppUi {
                 self.local_anim.tab_pill_w.to_bits().hash(&mut ch);
                 self.local_anim.sort_reveal_t.to_bits().hash(&mut ch);
                 self.local_anim.more_popover_t.to_bits().hash(&mut ch);
+                self.local_anim.playlist_popover_t.to_bits().hash(&mut ch);
                 self.local_anim.search_focus_t.to_bits().hash(&mut ch);
                 self.local_anim.search_w.to_bits().hash(&mut ch);
                 self.local_track_file_sizes.len().hash(&mut ch);
@@ -5440,7 +5443,7 @@ impl AppUi {
         {
             return true;
         }
-        if self.route == PageRoute::LocalMusic && self.is_local_anim_active() {
+        if self.library_page_anim_active() {
             return true;
         }
         if (self.route == PageRoute::Visualizer && !self.show_lyrics_overlay)
@@ -5765,7 +5768,7 @@ impl AppUi {
         {
             return true;
         }
-        if self.route == PageRoute::LocalMusic && self.is_local_anim_active() {
+        if self.library_page_anim_active() {
             return true;
         }
         if self.route_trans < 0.998 {

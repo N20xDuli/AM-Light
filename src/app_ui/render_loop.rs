@@ -2862,8 +2862,7 @@ impl AppUi {
         } else {
             self.local_more_menu_rect = RectF::default();
         }
-        if self.local_batch.active
-            && self.local_batch.playlist_menu_open
+        if (self.local_batch.playlist_menu_open || self.local_anim.playlist_popover_t > 0.012)
             && self.route == PageRoute::LocalMusic
         {
             self.draw_local_batch_playlist_popover(r, win_rect);

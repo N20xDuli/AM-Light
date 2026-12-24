@@ -101,6 +101,7 @@ impl AppUi {
             && !self.narrow_sidebar_overlay_open
             && !self.local_more_menu_open
             && self.local_anim.more_popover_t <= 0.012
+            && self.local_anim.playlist_popover_t <= 0.012
             && !self.show_volume_popover
             && self.volume_popover_anim_t <= 0.008
             && !self.local_batch.playlist_menu_open
