@@ -647,8 +647,8 @@ impl AppUi {
     pub fn on_paste_text(&mut self, pasted: &str) -> bool {
         self.note_user_interaction();
         if self.local_playlist_dialog.is_some() {
-            for ch in pasted.trim().chars().filter(|c| !c.is_control()) {
-                self.local_playlist_dialog_input(ch);
+            if self.focused_text_field() == Some(TextFieldId::PlaylistName) {
+                self.text_field_paste(TextFieldId::PlaylistName, pasted);
             }
             return true;
         }
@@ -1307,6 +1307,12 @@ impl AppUi {
             }
         }
 
+        if self.local_playlist_dialog.is_some()
+            && self.field_edit.begin_select(TextFieldId::PlaylistName, x, y)
+        {
+            self.active_drag = Some(ActiveDrag::FieldTextSelect);
+            return true;
+        }
         if self.center_prompt_open()
             || self.show_output_device_popover
             || self.show_sidebar_footer_popover
@@ -2688,12 +2694,21 @@ impl AppUi {
             self.network_proxy_editor = None;
             return true;
         }
+        // The first Esc empties a search field, the next one leaves it.
         if self.search_focused {
+            if !self.search_query.is_empty() {
+                self.execute_action(UiAction::ClearSearch);
+                return true;
+            }
             self.search_focused = false;
             self.search_sel_anchor = None;
             return true;
         }
         if self.route == PageRoute::LocalMusic && self.local_filter_focused {
+            if !self.local_filter_query.is_empty() {
+                self.execute_action(UiAction::ClearLocalFilter);
+                return true;
+            }
             self.local_filter_focused = false;
             return true;
         }

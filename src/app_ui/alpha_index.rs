@@ -30,6 +30,11 @@ pub const ALPHA_CONTENT_EXTRA_RIGHT_PAD_DIP: f32 = 18.0;
 /// Minimum vertical pitch (DIP) per uncompressed index row before switching to compact `•` mode.
 pub const ALPHA_FULL_ROW_PITCH_DIP: f32 = 15.5;
 
+/// Side length (DIP) of the letter bubble next to the strip while scrubbing.
+const BUBBLE_SIZE: f32 = 58.0;
+/// Size the bubble grows from and shrinks to.
+const BUBBLE_HIDDEN_SCALE: f32 = 0.55;
+
 /// Returns the display label (`"A"`..`"Z"` or `"#"`) for bucket index `0..=26`.
 #[inline]
 pub fn alpha_bucket_label(bucket: usize) -> &'static str {
@@ -77,6 +82,10 @@ pub struct AlphaIndexState {
     pub indicator_y: f32,
     /// Smooth opacity (`0.0..=1.0`) for the floating Liquid Glass letter pill indicator.
     pub indicator_alpha: f32,
+    /// Size of the letter bubble (`1.0` = full), with a little bounce when it appears.
+    bubble_scale: lyrics::Spring1D,
+    /// Centre of the letter bubble; follows `indicator_y` without jumping from row to row.
+    bubble_y: lyrics::Spring1D,
     /// Currently hovered bucket (for subtle accent emphasis).
     pub hover_bucket: Option<usize>,
     /// Rev-keyed grouping cache `(route_tag, data_rev, data_len, backend_u8)` -> `Arc<AlphaGroupedIndices>`.
@@ -94,6 +103,8 @@ impl Default for AlphaIndexState {
             active_bucket: None,
             indicator_y: 0.0,
             indicator_alpha: 0.0,
+            bubble_scale: lyrics::Spring1D::new(BUBBLE_HIDDEN_SCALE, 1.0, 460.0, 28.0),
+            bubble_y: lyrics::Spring1D::new(0.0, 1.0, 900.0, 60.0),
             hover_bucket: None,
             cached_key: None,
             cached_buckets: std::sync::Arc::new(AlphaGroupedIndices::default()),
@@ -118,10 +129,14 @@ impl AlphaIndexState {
     #[inline]
     pub fn is_animating(&self, is_dragging: bool) -> bool {
         if is_dragging {
-            (1.0 - self.indicator_alpha).abs() > 0.005
+            (1.0 - self.indicator_alpha).abs() > 0.005 || !self.bubble_at_rest()
         } else {
             self.indicator_alpha > 0.005
         }
+    }
+
+    fn bubble_at_rest(&self) -> bool {
+        self.bubble_scale.is_settled_norm() && self.bubble_y.is_settled()
     }
 
     /// Steps the floating Liquid Glass letter pill opacity (`0.0 <-> 1.0`).
@@ -131,12 +146,25 @@ impl AlphaIndexState {
         } else {
             0.0f32
         };
+        if reduce_motion || (target > 0.0 && self.indicator_alpha <= 0.0) {
+            self.bubble_y.snap(self.indicator_y);
+        }
         if reduce_motion {
             self.indicator_alpha = target;
+            self.bubble_scale.snap(if target > 0.0 { 1.0 } else { BUBBLE_HIDDEN_SCALE });
             if target <= 0.0 {
                 self.active_bucket = None;
             }
             return;
+        }
+        self.bubble_scale.target = if target > 0.0 { 1.0 } else { BUBBLE_HIDDEN_SCALE };
+        self.bubble_y.target = self.indicator_y;
+        for spring in [&mut self.bubble_scale, &mut self.bubble_y] {
+            spring.step(dt);
+        }
+        if self.bubble_at_rest() {
+            self.bubble_scale.snap(self.bubble_scale.target);
+            self.bubble_y.snap(self.bubble_y.target);
         }
         let rate = if target > self.indicator_alpha {
             24.0
@@ -149,6 +177,7 @@ impl AlphaIndexState {
             self.indicator_alpha = target;
             if target <= 0.0 {
                 self.active_bucket = None;
+                self.bubble_scale.snap(BUBBLE_HIDDEN_SCALE);
             }
         }
     }
@@ -565,16 +594,22 @@ pub fn compute_alpha_strip_rects(content_area: RectF) -> Option<(RectF, RectF)> 
     Some((strip_rect, hit_rect))
 }
 
-/// Maps a vertical pointer coordinate `mouse_y` along `strip_rect` smoothly into a bucket `0..=26`.
-#[inline]
+/// The bucket under the pointer: the letter of the row it is on, and between two letters of a
+/// compressed strip one of those the dot stands for.
 pub fn alpha_bucket_from_strip_y(strip_rect: RectF, mouse_y: f32) -> usize {
-    if strip_rect.h <= 1.0 {
+    let slots = build_alpha_strip_slots(strip_rect.h);
+    if slots.is_empty() {
         return 0;
     }
-    let t = ((mouse_y - strip_rect.y) / strip_rect.h).clamp(0.0, 1.0);
-    (t * ((ALPHA_BUCKET_COUNT - 1) as f32))
-        .round()
-        .clamp(0.0, (ALPHA_BUCKET_COUNT - 1) as f32) as usize
+    let pos = ((mouse_y - strip_rect.y) / strip_rect.h).clamp(0.0, 1.0) * slots.len() as f32;
+    let row = (pos as usize).min(slots.len() - 1);
+    let slot = slots[row];
+    if !slot.is_dot || row == 0 || row + 1 >= slots.len() {
+        return slot.bucket;
+    }
+    let (before, after) = (slots[row - 1].bucket, slots[row + 1].bucket);
+    let hidden = after - before - 1;
+    before + 1 + (((pos - row as f32) * hidden as f32) as usize).min(hidden.saturating_sub(1))
 }
 
 /// Resolves the scroll target for `requested_bucket` against `section_offsets`.
@@ -875,7 +910,7 @@ impl AppUi {
                         RectF::new(art_r.right() - 40.0, art_r.bottom() - 40.0, 32.0, 32.0);
                     if hov_t > 0.08 {
                         let pc_hov = play_circle.contains(self.mouse_pos.0, self.mouse_pos.1);
-                        r.draw_liquid_glass_button(
+                        r.draw_liquid_glass_button_alpha(
                             play_circle,
                             16.0,
                             GlassBtnVariant::Regular,
@@ -883,6 +918,7 @@ impl AppUi {
                             self.mouse_down,
                             self.mouse_pos,
                             self.glass_off(),
+                            hov_t,
                         );
                         r.draw_icon(
                             SfIcon::Play,
@@ -1219,8 +1255,14 @@ impl AppUi {
             let sy = strip_rect.y + (i as f32) * slot_h;
             let row_rect = RectF::new(strip_rect.x, sy, strip_rect.w, slot_h);
             let populated = self.alpha_index.section_offsets[slot.bucket].is_some();
-            let is_active = (is_dragging && active_b == Some(slot.bucket))
-                || (!is_dragging && hov_b == Some(slot.bucket));
+            let marked = if is_dragging { active_b } else { hov_b };
+            let is_active = marked.is_some_and(|b| {
+                if slot.is_dot {
+                    i > 0 && slots[i - 1].bucket < b && slots.get(i + 1).is_some_and(|s| b < s.bucket)
+                } else {
+                    b == slot.bucket
+                }
+            });
 
             if slot.is_dot {
                 let dot_a = if is_active { 1.0 } else { 0.72 };
@@ -1264,12 +1306,14 @@ impl AppUi {
         let pill_a = self.alpha_index.indicator_alpha.clamp(0.0, 1.0);
         if pill_a > 0.01 {
             if let Some(b) = self.alpha_index.active_bucket {
-                let pill_sz = 46.0f32;
-                let pill_x = (strip_rect.x - pill_sz - 14.0).max(content_area.x + 12.0);
-                let min_cy = strip_rect.y + pill_sz * 0.5;
-                let max_cy = (strip_rect.bottom() - pill_sz * 0.5).max(min_cy);
-                let pill_cy = self.alpha_index.indicator_y.clamp(min_cy, max_cy);
+                // Grows out of the strip: the right edge stays where it is.
+                let pill_sz = BUBBLE_SIZE * self.alpha_index.bubble_scale.value.clamp(0.3, 1.2);
+                let pill_x = (strip_rect.x - 14.0 - pill_sz).max(content_area.x + 12.0);
+                let min_cy = strip_rect.y + BUBBLE_SIZE * 0.5;
+                let max_cy = (strip_rect.bottom() - BUBBLE_SIZE * 0.5).max(min_cy);
+                let pill_cy = self.alpha_index.bubble_y.value.clamp(min_cy, max_cy);
                 let pill_rect = RectF::new(pill_x, pill_cy - pill_sz * 0.5, pill_sz, pill_sz);
+                let pill_rad = pill_sz * 0.33;
 
                 let pushed = if pill_a < 0.995 {
                     r.push_opacity_layer(pill_rect.inset(-16.0, -16.0), pill_a)
@@ -1278,7 +1322,7 @@ impl AppUi {
                 };
                 r.draw_liquid_glass_floating_button(
                     pill_rect,
-                    15.0,
+                    pill_rad,
                     GlassBtnVariant::Regular,
                     false,
                     false,
@@ -1286,12 +1330,12 @@ impl AppUi {
                     self.glass_off(),
                 );
                 if !Theme::is_light() {
-                    r.stroke_rounded_rect(pill_rect, 15.0, accent.with_alpha(0.32), 1.0);
+                    r.stroke_rounded_rect(pill_rect, pill_rad, accent.with_alpha(0.32), 1.0);
                 }
                 r.draw_text(
                     alpha_bucket_label(b),
                     pill_rect,
-                    22.0,
+                    29.0,
                     700,
                     accent,
                     TextAlign::Center,
@@ -1308,5 +1352,58 @@ impl AppUi {
             rect: hit_rect,
             action: UiAction::ScrubAlphaIndex(strip_rect),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointer_picks_the_letter_it_is_on() {
+        for h in [620.0f32, 430.0, 300.0, 200.0] {
+            let strip = RectF::new(0.0, 50.0, 18.0, h);
+            let slots = build_alpha_strip_slots(h);
+            let row_h = h / slots.len() as f32;
+            for (i, slot) in slots.iter().enumerate().filter(|(_, s)| !s.is_dot) {
+                for f in [0.05, 0.5, 0.95] {
+                    let y = strip.y + (i as f32 + f) * row_h;
+                    assert_eq!(alpha_bucket_from_strip_y(strip, y), slot.bucket, "h {h} row {i} at {f}");
+                }
+            }
+            // Dragging down never goes back a letter, and every letter can be reached.
+            let mut seen = [false; ALPHA_BUCKET_COUNT];
+            let mut last = 0;
+            for step in 0..=(h as usize * 4) {
+                let b = alpha_bucket_from_strip_y(strip, strip.y + step as f32 * 0.25);
+                assert!(b >= last, "h {h}: {b} after {last}");
+                last = b;
+                seen[b] = true;
+            }
+            assert!(seen.iter().all(|s| *s), "h {h}: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn letter_bubble_settles_and_leaves_nothing_moving() {
+        let mut st = AlphaIndexState { visible: true, ..Default::default() };
+        st.active_bucket = Some(4);
+        st.indicator_y = 300.0;
+        st.step(1.0 / 120.0, true, false);
+        assert_eq!(st.bubble_y.value, 300.0, "it appears where the pointer is");
+        assert!(st.is_animating(true));
+        for _ in 0..240 {
+            st.step(1.0 / 120.0, true, false);
+        }
+        assert!(!st.is_animating(true));
+        assert_eq!(st.bubble_scale.value, 1.0);
+        st.indicator_y = 420.0;
+        st.step(1.0 / 120.0, true, false);
+        assert!(st.is_animating(true), "a move while dragging asks for frames");
+        for _ in 0..240 {
+            st.step(1.0 / 120.0, false, false);
+        }
+        assert!(!st.is_animating(false));
+        assert_eq!((st.active_bucket, st.bubble_scale.value), (None, BUBBLE_HIDDEN_SCALE));
     }
 }

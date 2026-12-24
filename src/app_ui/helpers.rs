@@ -1,5 +1,12 @@
 use super::*;
 
+/// Whether Ctrl and Shift are held, for clicks that select rows.
+pub(in crate::app_ui) fn selection_modifiers() -> (bool, bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+    let down = |vk: i32| unsafe { GetKeyState(vk) } < 0;
+    (down(i32::from(VK_CONTROL.0)), down(i32::from(VK_SHIFT.0)))
+}
+
 // ============================================================================
 // Pure Helper Functions
 // ============================================================================
@@ -1823,6 +1830,7 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::OpenDownloadsFolder => "OpenDownloadsFolder",
         UiAction::OpenLogsFolder => "OpenLogsFolder",
         UiAction::RevealDownload(_) => "RevealDownload",
+        UiAction::PlayDownload(_) => "PlayDownload",
         UiAction::DeleteDownload(_) => "DeleteDownload",
         UiAction::ConfirmPromptAccept => "ConfirmPromptAccept",
         UiAction::SetAppLanguage(_) => "SetAppLanguage",

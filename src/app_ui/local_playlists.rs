@@ -5,7 +5,7 @@ use super::*;
 
 /// Row id of "新建播放列表…" in lists of playlists a song can be added to.
 pub(in crate::app_ui) const NEW_LOCAL_PLAYLIST_ID: &str = "new-local-playlist";
-const MAX_NAME_CHARS: usize = 80;
+pub(in crate::app_ui) const MAX_NAME_CHARS: usize = 80;
 
 #[derive(Clone, Debug)]
 pub enum LocalPlaylistAction {
@@ -38,6 +38,17 @@ pub struct LocalPlaylistDialog {
     input_rect: RectF,
 }
 
+impl LocalPlaylistDialog {
+    /// Deleting only shows the name.
+    pub(in crate::app_ui) fn edits_name(&self) -> bool {
+        !matches!(self.kind, DialogKind::Delete(_))
+    }
+
+    pub(in crate::app_ui) fn name_mut(&mut self) -> &mut String {
+        &mut self.name
+    }
+}
+
 impl AppUi {
     /// Whether one of the small dialogs in the middle of the window blocks everything below it.
     pub(in crate::app_ui) fn center_prompt_open(&self) -> bool {
@@ -48,8 +59,12 @@ impl AppUi {
     pub fn local_playlist_ime_anchor(&self) -> Option<(f32, f32)> {
         self.local_playlist_dialog
             .as_ref()
-            .filter(|d| d.input_rect.w > 0.0)
-            .map(|d| (d.input_rect.x + 12.0, d.input_rect.bottom() + 2.0))
+            .filter(|d| d.edits_name() && d.input_rect.w > 0.0)
+            .map(|d| {
+                self.field_edit
+                    .caret_pos(TextFieldId::PlaylistName)
+                    .unwrap_or((d.input_rect.x + 12.0, d.input_rect.bottom() + 2.0))
+            })
     }
 
     pub(in crate::app_ui) fn detail_tracks_contain(&self, track_id: &str) -> bool {
@@ -157,6 +172,8 @@ impl AppUi {
     fn open_local_playlist_dialog(&mut self, kind: DialogKind, name: String) {
         self.search_focused = false;
         self.local_filter_focused = false;
+        // The old name starts selected, so typing replaces it.
+        self.field_edit.select_all(TextFieldId::PlaylistName, &name);
         self.local_playlist_dialog =
             Some(LocalPlaylistDialog { kind, name, input_rect: RectF::default() });
     }
@@ -246,18 +263,14 @@ impl AppUi {
 
     /// Takes every key while the dialog is open.
     pub(in crate::app_ui) fn local_playlist_dialog_input(&mut self, ch: char) -> bool {
-        let Some(dialog) = self.local_playlist_dialog.as_mut() else {
+        let Some(edits_name) = self.local_playlist_dialog.as_ref().map(|d| d.edits_name()) else {
             return false;
         };
         match ch {
             '\r' | '\n' => self.handle_local_playlist_action(LocalPlaylistAction::Confirm),
             '\u{1b}' => self.handle_local_playlist_action(LocalPlaylistAction::Cancel),
-            _ if matches!(dialog.kind, DialogKind::Delete(_)) => {}
-            '\u{08}' => {
-                dialog.name.pop();
-            }
-            _ if !ch.is_control() && dialog.name.chars().count() < MAX_NAME_CHARS => {
-                dialog.name.push(ch);
+            _ if edits_name => {
+                self.text_field_char(TextFieldId::PlaylistName, ch);
             }
             _ => {}
         }
@@ -361,24 +374,40 @@ impl AppUi {
                 dialog.input_rect = body;
                 r.fill_rounded_rect(body, 10.0, Theme::ink(0.06));
                 r.stroke_rounded_rect_inset(body, 10.0, Theme::accent().with_alpha(0.70), 1.2);
-                let empty = dialog.name.is_empty();
-                // A long name scrolls so that its end, where typing happens, stays visible.
-                let shown = format!("{}|", dialog.name);
-                let text_w = r.measure_single_line_text_width(&shown, 14.0, 400).ceil() + 4.0;
                 let field = body.inset(12.0, 0.0);
-                let overflow = (text_w - field.w).max(0.0);
-                r.push_clip(field);
-                r.draw_text(
-                    if empty { "播放列表名称" } else { &shown },
-                    RectF::new(field.x - overflow, field.y, field.w + overflow, field.h),
-                    14.0,
-                    400,
-                    if empty { Theme::text_muted() } else { Theme::text_primary() },
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                r.pop_clip();
+                if dialog.name.is_empty() {
+                    r.draw_text(
+                        "播放列表名称",
+                        field,
+                        14.0,
+                        400,
+                        Theme::text_muted(),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                }
+                if is_closing {
+                    r.draw_text_raw(
+                        &dialog.name,
+                        field,
+                        14.0,
+                        400,
+                        Theme::text_primary(),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                } else {
+                    let style = FieldTextStyle {
+                        size: 14.0,
+                        weight: 400,
+                        color: Theme::text_primary(),
+                        accent: Theme::accent(),
+                        mono: false,
+                    };
+                    self.draw_focused_text_field(r, TextFieldId::PlaylistName, field, style);
+                }
             }
 
             let btn_w = ((pw - 10.0) * 0.5).min(120.0);

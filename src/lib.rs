@@ -2886,7 +2886,9 @@ mod win_app {
                             } else if ctx.ui.local_playlist_dialog.is_some()
                                 && !(ctrl && vk == b'V' as u16)
                             {
-                                // Text reaches the dialog through WM_CHAR; shortcuts stay off.
+                                // Text reaches the dialog through WM_CHAR; only editing keys
+                                // work here, app shortcuts stay off.
+                                (handled, clip_to_write) = ctx.ui.on_text_key_down(vk, ctrl, shift);
                             } else if crate::is_f11_fullscreen_shortcut(vk, alt, ctrl, shift)
                                 || crate::is_alt_enter_fullscreen_shortcut(vk, alt, ctrl, shift)
                             {
@@ -2906,6 +2908,8 @@ mod win_app {
                                 suppress_default = true;
                                 handled = true;
                             } else if ctx.ui.on_playback_shortcut(vk, ctrl, alt, shift, is_repeat) {
+                                handled = true;
+                            } else if ctx.ui.on_local_music_key(vk, ctrl, alt, shift) {
                                 handled = true;
                             } else if !ctx.ui.search_focused
                                 && !ctx.ui.show_settings_overlay

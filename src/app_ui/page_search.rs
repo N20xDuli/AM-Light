@@ -264,8 +264,12 @@ impl AppUi {
 
         // The last answer stays, dimmed, until the one for the new text is here.
         let stale = searching && self.search_completed_query != query;
-        let dimmed = stale
-            && r.push_opacity_layer(RectF::new(x0 - 16.0, 0.0, w + 32.0, r.logical_height()), 0.45);
+        let opacity = if stale { 0.45 } else { 0.45 + 0.55 * self.local_anim.results_reveal_t };
+        let dimmed = opacity < 0.998
+            && r.push_opacity_layer(
+                RectF::new(x0 - 16.0, 0.0, w + 32.0, r.logical_height()),
+                opacity,
+            );
         y = self.draw_search_results(r, x0, y, w);
         if dimmed {
             r.pop_layer();

@@ -1522,6 +1522,7 @@ pub enum UiAction {
     OpenLogsFolder,
     TogglePauseDownloads(bool),
     RevealDownload(String),
+    PlayDownload(String),
     DeleteDownload(String),
     // Custom Audio Sources & Track Download Manager actions
     FocusCustomSourceUrlInput,
@@ -2380,6 +2381,12 @@ pub struct LocalBatchState {
     pub playlist_menu_first: usize,
     pub playlist_btn_rect: RectF,
     pub playlist_menu_rect: RectF,
+    /// The button the menu grows from; kept while it closes.
+    pub playlist_menu_anchor: RectF,
+    /// Last row clicked: where a Shift+click starts its range.
+    pub anchor_id: Option<String>,
+    /// Where the song rows are, to tell a click on a row from one on the Play button.
+    pub rows_rect: RectF,
 }
 
 #[derive(Clone, Debug)]
@@ -2396,11 +2403,16 @@ pub struct LocalUiAnimState {
     pub sort_reveal_t: f32,
     /// `•••` popover open/close animation progress (`0.0..=1.0`)
     pub more_popover_t: f32,
+    /// The same for the menu that adds selected songs to a playlist
+    pub playlist_popover_t: f32,
     /// Search pill focus/blur blend (`0.0..=1.0`) and animated width (DIP)
     pub search_focus_t: f32,
     pub search_w: f32,
     pub search_w_target: f32,
     pub search_w_init: bool,
+    /// Search page results fading in (`0.0..=1.0`), and the query they were last shown for
+    pub results_reveal_t: f32,
+    pub results_shown_for: String,
 }
 
 impl Default for LocalUiAnimState {
@@ -2414,10 +2426,13 @@ impl Default for LocalUiAnimState {
             tab_pill_init: false,
             sort_reveal_t: 1.0,
             more_popover_t: 0.0,
+            playlist_popover_t: 0.0,
             search_focus_t: 0.0,
             search_w: 138.0,
             search_w_target: 138.0,
             search_w_init: false,
+            results_reveal_t: 1.0,
+            results_shown_for: String::new(),
         }
     }
 }

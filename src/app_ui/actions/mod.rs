@@ -1247,6 +1247,10 @@ impl AppUi {
                     }
                 });
             }
+            UiAction::PlayDownload(p) => {
+                let _ = self.tx.send(AsyncMsg::LocalAudioFilesPicked(vec![PathBuf::from(p)]));
+                Self::post_ui_wake(self.wake_hwnd);
+            }
             UiAction::RevealDownload(p) => {
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
@@ -1746,6 +1750,7 @@ impl AppUi {
                     self.local_master_scroll_y = 0.0;
                     self.local_master_scroll_target_y = 0.0;
                     self.local_master_scroll_vel_y = 0.0;
+                    self.reveal_local_rows();
                 }
             }
             UiAction::SelectLocalMasterGroup { tab, key } => {
@@ -1762,10 +1767,19 @@ impl AppUi {
                         self.scroll_y = 0.0;
                         self.scroll_target_y = 0.0;
                         self.scroll_vel_y = 0.0;
+                        self.reveal_local_rows();
                     }
                 }
             }
             UiAction::PlayLocalVisibleTracks { index } => {
+                let (mx, my) = self.mouse_pos;
+                if self.local_batch.rows_rect.contains(mx, my) {
+                    let (ctrl, shift) = selection_modifiers();
+                    if ctrl || shift {
+                        self.handle_local_row_select(index, shift);
+                        return;
+                    }
+                }
                 self.local_more_menu_open = false;
                 let list = self.current_local_visible_tracks();
                 if !list.is_empty() {
@@ -1796,7 +1810,13 @@ impl AppUi {
                 self.handle_local_exit_batch_mode();
             }
             UiAction::LocalBatchToggleTrack(track_id) => {
-                self.handle_local_batch_toggle_track(track_id);
+                let visible = self.current_local_visible_tracks_arc();
+                match visible.iter().position(|t| t.id == track_id) {
+                    Some(index) if selection_modifiers().1 => {
+                        self.handle_local_row_select(index, true)
+                    }
+                    _ => self.handle_local_batch_toggle_track(track_id),
+                }
             }
             UiAction::LocalBatchToggleSelectAll => {
                 self.handle_local_batch_toggle_select_all();

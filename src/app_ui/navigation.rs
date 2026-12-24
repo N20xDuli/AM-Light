@@ -2653,6 +2653,7 @@ impl AppUi {
             self.local_batch.playlist_menu_open = false;
             self.local_anim.batch_t = 0.0;
             self.local_anim.more_popover_t = 0.0;
+            self.local_anim.playlist_popover_t = 0.0;
             self.local_anim.search_focus_t = 0.0;
             self.local_anim.search_w_init = false;
         }

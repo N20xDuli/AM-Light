@@ -3205,7 +3205,7 @@ impl AppUi {
             || self.has_active_album_bg_motion()
             || self.has_active_custom_bg_animation
             || (self.route == PageRoute::Settings && self.settings_nav.is_animating())
-            || (self.route == PageRoute::LocalMusic && self.is_local_anim_active())
+            || self.library_page_anim_active()
             || self.route == PageRoute::Visualizer
             || lyr_open_t > 0.004
             || max_trans_active;
@@ -3258,6 +3258,7 @@ impl AppUi {
                 self.local_anim.tab_pill_w.to_bits().hash(&mut rh);
                 self.local_anim.sort_reveal_t.to_bits().hash(&mut rh);
                 self.local_anim.more_popover_t.to_bits().hash(&mut rh);
+                self.local_anim.playlist_popover_t.to_bits().hash(&mut rh);
                 self.local_anim.search_focus_t.to_bits().hash(&mut rh);
                 self.local_anim.search_w.to_bits().hash(&mut rh);
                 self.local_folder_modal.is_some().hash(&mut rh);
@@ -3455,6 +3456,7 @@ impl AppUi {
                 self.local_anim.tab_pill_w.to_bits().hash(&mut ch);
                 self.local_anim.sort_reveal_t.to_bits().hash(&mut ch);
                 self.local_anim.more_popover_t.to_bits().hash(&mut ch);
+                self.local_anim.playlist_popover_t.to_bits().hash(&mut ch);
                 self.local_anim.search_focus_t.to_bits().hash(&mut ch);
                 self.local_anim.search_w.to_bits().hash(&mut ch);
                 self.local_track_file_sizes.len().hash(&mut ch);
@@ -5318,7 +5320,7 @@ impl AppUi {
         {
             return true;
         }
-        if self.route == PageRoute::LocalMusic && self.is_local_anim_active() {
+        if self.library_page_anim_active() {
             return true;
         }
         if (self.route == PageRoute::Visualizer && !self.show_lyrics_overlay)
@@ -5627,7 +5629,7 @@ impl AppUi {
         {
             return true;
         }
-        if self.route == PageRoute::LocalMusic && self.is_local_anim_active() {
+        if self.library_page_anim_active() {
             return true;
         }
         if self.route_trans < 0.998 {
