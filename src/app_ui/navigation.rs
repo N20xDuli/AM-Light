@@ -247,7 +247,7 @@ impl AppUi {
                             let mut cards: Vec<MediaCardItem> = Vec::new();
                             if !ck.trim().is_empty() {
                                 if let Ok(albs) =
-                                    netease_api::fetch_subscribed_albums(&ck, 60, 0).await
+                                    netease_api::fetch_subscribed_albums(&ck).await
                                 {
                                     cards = albs.into_iter().map(platform_card_to_media_card).collect();
                                 }
@@ -275,7 +275,7 @@ impl AppUi {
                             let mut cards: Vec<MediaCardItem> = Vec::new();
                             if !ck.trim().is_empty() {
                                 if let Ok(arts) =
-                                    netease_api::fetch_subscribed_artists(&ck, 60, 0).await
+                                    netease_api::fetch_subscribed_artists(&ck).await
                                 {
                                     cards = arts.into_iter().map(platform_card_to_media_card).collect();
                                 }

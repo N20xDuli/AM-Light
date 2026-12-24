@@ -656,6 +656,16 @@ pub fn inspect_ne_track_access(tr: &AgentTrackInput) -> NetEaseTrackAccess {
     }
 }
 
+fn non_empty_str(v: &Value) -> Option<&str> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// A cloud-disk upload that NetEase could not match to its catalog keeps the file's own tags in
+/// `pc` (`sn` title, `ar` artist, `alb` album, `fn` file name) and leaves the regular names null.
+fn cloud_disk_tag<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get("pc")?.get(key).and_then(non_empty_str)
+}
+
 pub fn parse_ne_song(v: &Value, fallback_art: Option<&str>) -> Option<AgentTrackInput> {
     parse_ne_song_with_privilege(v, v.get("privilege"), fallback_art)
 }
@@ -666,27 +676,35 @@ pub fn parse_ne_song_with_privilege(
     fallback_art: Option<&str>,
 ) -> Option<AgentTrackInput> {
     let raw_id = v.get("id").and_then(extract_positive_i64)?;
-    let name = v.get("name").and_then(Value::as_str)?.trim().to_string();
-    if name.is_empty() {
-        return None;
-    }
+    let name = v
+        .get("name")
+        .and_then(non_empty_str)
+        .or_else(|| cloud_disk_tag(v, "sn"))
+        .or_else(|| cloud_disk_tag(v, "fn"))?
+        .to_string();
     let artists_arr = v
         .get("ar")
-        .or_else(|| v.get("artists"))
-        .and_then(Value::as_array);
+        .and_then(Value::as_array)
+        .or_else(|| v.get("artists").and_then(Value::as_array));
     let artist_name = artists_arr
         .map(|arr| {
             arr.iter()
-                .filter_map(|a| a.get("name").and_then(Value::as_str))
+                .filter_map(|a| a.get("name").and_then(non_empty_str))
                 .collect::<Vec<_>>()
                 .join(" / ")
         })
+        .filter(|s| !s.is_empty())
+        .or_else(|| cloud_disk_tag(v, "ar").map(str::to_string))
         .unwrap_or_default();
 
-    let album_obj = v.get("al").or_else(|| v.get("album"));
+    let album_obj = v
+        .get("al")
+        .filter(|a| a.is_object())
+        .or_else(|| v.get("album"));
     let album_name = album_obj
         .and_then(|a| a.get("name"))
-        .and_then(Value::as_str)
+        .and_then(non_empty_str)
+        .or_else(|| cloud_disk_tag(v, "alb"))
         .unwrap_or_default()
         .to_string();
 
@@ -852,6 +870,16 @@ async fn ne_post_form_json(
     resp.json::<Value>()
         .await
         .map_err(|e| format!("网易云 JSON 解析失败: {e}"))
+}
+
+/// Describes an answer that lacks the requested data, e.g. `301` for an expired login.
+fn ne_missing_data_error(json: &Value) -> String {
+    let code = json.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if code == 301 {
+        "Cookie 已过期或无效，请重新扫码登录或粘贴最新 MUSIC_U".to_string()
+    } else {
+        format!("网易云 EAPI 返回状态 {code}")
+    }
 }
 
 fn now_unix_secs() -> u64 {
@@ -4271,6 +4299,9 @@ pub async fn fetch_user_playlists_categorized(
             Err(_) => break,
         };
         let Some(arr) = json.get("playlist").and_then(Value::as_array) else {
+            if all_raw.is_empty() {
+                return Err(ne_missing_data_error(&json));
+            }
             break;
         };
         if arr.is_empty() {
@@ -4405,142 +4436,170 @@ pub async fn set_song_liked(song_id: &str, liked: bool, cookie: &str) -> Result<
     }
 }
 
+/// Page size and page cap of the saved albums / followed artists lists.
+const NE_SUBLIST_PAGE: usize = 100;
+const NE_SUBLIST_MAX_PAGES: usize = 20;
+
+/// Reads every page of `/api/{album|artist}/sublist`. Fails only if the first page does.
+async fn fetch_all_sublist_items(entity: &str, cookie: &str) -> Result<Vec<Value>, String> {
+    let api_path = format!("/api/{entity}/sublist");
+    let mut items: Vec<Value> = Vec::new();
+    for _ in 0..NE_SUBLIST_MAX_PAGES {
+        let offset = items.len();
+        let plain_url = format!(
+            "https://music.163.com{api_path}?limit={NE_SUBLIST_PAGE}&offset={offset}&total=true"
+        );
+        let page = ne_eapi_or_get_json(
+            &api_path,
+            json!({"limit": NE_SUBLIST_PAGE, "offset": offset, "total": true}),
+            &plain_url,
+            Some(cookie),
+        )
+        .await;
+        let more = match page {
+            Ok(json) => match take_sublist_page(json, &mut items) {
+                Ok(more) => more,
+                Err(e) if items.is_empty() => return Err(e),
+                Err(_) => false,
+            },
+            Err(e) if items.is_empty() => return Err(e),
+            Err(_) => false,
+        };
+        if !more {
+            break;
+        }
+    }
+    Ok(items)
+}
+
+/// Appends one sublist page to `items` and tells whether another page follows.
+fn take_sublist_page(mut json: Value, items: &mut Vec<Value>) -> Result<bool, String> {
+    let Some(Value::Array(page)) = json.get_mut("data").map(Value::take) else {
+        return Err(ne_missing_data_error(&json));
+    };
+    let got = page.len();
+    items.extend(page);
+    Ok(got > 0
+        && json
+            .get("hasMore")
+            .and_then(Value::as_bool)
+            .unwrap_or(got >= NE_SUBLIST_PAGE))
+}
+
 /// Fetches the user's subscribed albums (`/api/album/sublist`).
-pub async fn fetch_subscribed_albums(
-    cookie: &str,
-    limit: usize,
-    offset: usize,
-) -> Result<Vec<PlatformCard>, String> {
+pub async fn fetch_subscribed_albums(cookie: &str) -> Result<Vec<PlatformCard>, String> {
     let norm = normalize_netease_cookie(cookie);
     if !has_music_u_cookie(&norm) {
         return Ok(Vec::new());
     }
-    let lim = limit.clamp(1, 100);
-    let plain_url =
-        format!("https://music.163.com/api/album/sublist?limit={lim}&offset={offset}&total=true");
-    let json = ne_eapi_or_get_json(
-        "/api/album/sublist",
-        json!({"limit": lim, "offset": offset, "total": true}),
-        &plain_url,
-        Some(&norm),
-    )
-    .await?;
+    let items = fetch_all_sublist_items("album", &norm).await?;
+    Ok(parse_subscribed_albums(&items))
+}
+
+fn parse_subscribed_albums(items: &[Value]) -> Vec<PlatformCard> {
     let mut out = Vec::new();
-    if let Some(arr) = json.get("data").and_then(Value::as_array) {
-        for item in arr {
-            let Some(id) = item.get("id").and_then(extract_positive_i64) else {
-                continue;
-            };
-            let title = item
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            if title.is_empty() {
-                continue;
-            }
-            let artist = item
-                .get("artists")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.get("name").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join(" / ")
-                })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "网易云专辑".to_string());
-            let cnt = item.get("size").and_then(Value::as_u64).unwrap_or(0);
-            let subtitle = if cnt > 0 {
-                format!("{artist} · {cnt} 首")
-            } else {
-                artist
-            };
-            let art = upgrade_https_cover(
-                item.get("picUrl")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-                480,
-            );
-            out.push(PlatformCard {
-                id: id.to_string(),
-                kind: "ne-album".to_string(),
-                title,
-                subtitle,
-                description: String::new(),
-                artwork_url: (!art.is_empty()).then_some(art),
-                badge: Some("已收藏专辑".to_string()),
-                item_count: u32::try_from(cnt).ok().filter(|&v| v > 0),
-                ..Default::default()
-            });
+    for item in items {
+        let Some(id) = item.get("id").and_then(extract_positive_i64) else {
+            continue;
+        };
+        let title = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            continue;
         }
+        let artist = item
+            .get("artists")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.get("name").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "网易云专辑".to_string());
+        let cnt = item.get("size").and_then(Value::as_u64).unwrap_or(0);
+        let subtitle = if cnt > 0 {
+            format!("{artist} · {cnt} 首")
+        } else {
+            artist
+        };
+        let art = upgrade_https_cover(
+            item.get("picUrl")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            480,
+        );
+        out.push(PlatformCard {
+            id: id.to_string(),
+            kind: "ne-album".to_string(),
+            title,
+            subtitle,
+            description: String::new(),
+            artwork_url: (!art.is_empty()).then_some(art),
+            badge: Some("已收藏专辑".to_string()),
+            item_count: u32::try_from(cnt).ok().filter(|&v| v > 0),
+            ..Default::default()
+        });
     }
-    Ok(out)
+    out
 }
 
 /// Fetches the user's followed/subscribed artists (`/api/artist/sublist`).
-pub async fn fetch_subscribed_artists(
-    cookie: &str,
-    limit: usize,
-    offset: usize,
-) -> Result<Vec<PlatformCard>, String> {
+pub async fn fetch_subscribed_artists(cookie: &str) -> Result<Vec<PlatformCard>, String> {
     let norm = normalize_netease_cookie(cookie);
     if !has_music_u_cookie(&norm) {
         return Ok(Vec::new());
     }
-    let lim = limit.clamp(1, 100);
-    let plain_url =
-        format!("https://music.163.com/api/artist/sublist?limit={lim}&offset={offset}&total=true");
-    let json = ne_eapi_or_get_json(
-        "/api/artist/sublist",
-        json!({"limit": lim, "offset": offset, "total": true}),
-        &plain_url,
-        Some(&norm),
-    )
-    .await?;
+    let items = fetch_all_sublist_items("artist", &norm).await?;
+    Ok(parse_subscribed_artists(&items))
+}
+
+fn parse_subscribed_artists(items: &[Value]) -> Vec<PlatformCard> {
     let mut out = Vec::new();
-    if let Some(arr) = json.get("data").and_then(Value::as_array) {
-        for item in arr {
-            let Some(id) = item.get("id").and_then(extract_positive_i64) else {
-                continue;
-            };
-            let name = item
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            if name.is_empty() {
-                continue;
-            }
-            let alb_cnt = item.get("albumSize").and_then(Value::as_u64).unwrap_or(0);
-            let subtitle = if alb_cnt > 0 {
-                format!("{alb_cnt} 张专辑")
-            } else {
-                "已关注歌手".to_string()
-            };
-            let art = upgrade_https_cover(
-                item.get("picUrl")
-                    .or_else(|| item.get("img1v1Url"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-                480,
-            );
-            out.push(PlatformCard {
-                id: id.to_string(),
-                kind: "ne-artist".to_string(),
-                title: name,
-                subtitle,
-                description: String::new(),
-                artwork_url: (!art.is_empty()).then_some(art),
-                badge: Some("已关注".to_string()),
-                item_count: u32::try_from(alb_cnt).ok().filter(|&v| v > 0),
-                ..Default::default()
-            });
+    for item in items {
+        let Some(id) = item.get("id").and_then(extract_positive_i64) else {
+            continue;
+        };
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
         }
+        let alb_cnt = item.get("albumSize").and_then(Value::as_u64).unwrap_or(0);
+        let subtitle = if alb_cnt > 0 {
+            format!("{alb_cnt} 张专辑")
+        } else {
+            "已关注歌手".to_string()
+        };
+        let art = upgrade_https_cover(
+            item.get("picUrl")
+                .or_else(|| item.get("img1v1Url"))
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            480,
+        );
+        out.push(PlatformCard {
+            id: id.to_string(),
+            kind: "ne-artist".to_string(),
+            title: name,
+            subtitle,
+            description: String::new(),
+            artwork_url: (!art.is_empty()).then_some(art),
+            badge: Some("已关注".to_string()),
+            item_count: u32::try_from(alb_cnt).ok().filter(|&v| v > 0),
+            ..Default::default()
+        });
     }
-    Ok(out)
+    out
 }
 
 // ============================================================================
@@ -4836,6 +4895,40 @@ pub fn group_artist_release_sections(
     (all_cards, sections)
 }
 
+/// Reads an artist's releases, newest first, following `more` for long discographies.
+async fn fetch_artist_albums(artist_id: &str, cookie: Option<&str>) -> Vec<Value> {
+    const PAGE: usize = 40;
+    const MAX_PAGES: usize = 8;
+    let api_path = format!("/api/artist/albums/{artist_id}");
+    let mut albums: Vec<Value> = Vec::new();
+    for _ in 0..MAX_PAGES {
+        let offset = albums.len();
+        let plain_url =
+            format!("https://music.163.com{api_path}?offset={offset}&limit={PAGE}");
+        let Ok(mut json) = ne_eapi_or_get_json(
+            &api_path,
+            json!({"limit": PAGE, "offset": offset, "total": true}),
+            &plain_url,
+            cookie,
+        )
+        .await
+        else {
+            break;
+        };
+        let Some(Value::Array(page)) = json.get_mut("hotAlbums").map(Value::take) else {
+            break;
+        };
+        if page.is_empty() {
+            break;
+        }
+        albums.extend(page);
+        if json.get("more").and_then(Value::as_bool) != Some(true) {
+            break;
+        }
+    }
+    albums
+}
+
 pub async fn fetch_container_detail(
     kind: &str,
     id: &str,
@@ -4965,7 +5058,9 @@ pub async fn fetch_container_detail(
             cookie,
         )
         .await?;
-        let alb = json.get("album").unwrap_or(&Value::Null);
+        let Some(alb) = json.get("album").filter(|v| v.is_object()) else {
+            return Err(ne_missing_data_error(&json));
+        };
         let title = alb
             .get("name")
             .and_then(Value::as_str)
@@ -5054,9 +5149,6 @@ pub async fn fetch_container_detail(
             return Err(format!("无效的网易云歌手 ID: {id}"));
         }
         let legacy_url = format!("https://music.163.com/api/v1/artist/{clean_id}");
-        let albums_eapi_path = format!("/api/artist/albums/{clean_id}");
-        let albums_plain_url =
-            format!("https://music.163.com/api/artist/albums/{clean_id}?offset=0&limit=40");
         let intro_form = [("id", clean_id.clone())];
         let simi_form = [("artistid", clean_id.clone())];
         let head_fut = ne_eapi_post_json(
@@ -5077,12 +5169,7 @@ pub async fn fetch_container_detail(
             }),
             cookie,
         );
-        let albums_fut = ne_eapi_or_get_json(
-            &albums_eapi_path,
-            json!({"limit": 40, "offset": 0, "total": true}),
-            &albums_plain_url,
-            cookie,
-        );
+        let albums_fut = fetch_artist_albums(&clean_id, cookie);
         let intro_fut = ne_eapi_or_post_json(
             "/api/artist/introduction",
             json!({"id": clean_id}),
@@ -5098,7 +5185,7 @@ pub async fn fetch_container_detail(
             cookie,
         );
 
-        let (head_res, legacy_res, songs_res, albums_res, intro_res, simi_res) =
+        let (head_res, legacy_res, songs_res, albums, intro_res, simi_res) =
             tokio::join!(head_fut, legacy_fut, songs_fut, albums_fut, intro_fut, simi_fut);
 
         let head_artist = head_res
@@ -5221,15 +5308,8 @@ pub async fn fetch_container_detail(
             .map(|j| parse_popular_artists_cards(j, 12))
             .unwrap_or_default();
 
-        let empty_arr = Vec::new();
-        let albums_slice = albums_res
-            .as_ref()
-            .ok()
-            .and_then(|aj| aj.get("hotAlbums").and_then(Value::as_array))
-            .map(Vec::as_slice)
-            .unwrap_or(&empty_arr);
         let (related_albums, release_sections) =
-            group_artist_release_sections(albums_slice, &title, similar_artists);
+            group_artist_release_sections(&albums, &title, similar_artists);
 
         let music_size = head_artist
             .and_then(|a| a.get("musicSize").and_then(Value::as_u64))
@@ -7320,6 +7400,53 @@ pub async fn fetch_lyrics_by_id(raw_song_id: &str, cookie: Option<&str>) -> Opti
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unmatched_cloud_disk_songs_show_the_tags_of_the_uploaded_file() {
+        let song = json!({
+            "id": 1901371647i64,
+            "name": null,
+            "ar": [{"id": 0, "name": null}],
+            "al": {"id": 0, "name": null, "picUrl": null},
+            "dt": 201_000,
+            "pc": {"sn": "Demo Take", "ar": "Home Band", "alb": "Garage", "fn": "take1.flac"}
+        });
+        let tr = parse_ne_song(&song, None).expect("cloud song is kept");
+        assert_eq!(tr.name, "Demo Take");
+        assert_eq!(tr.artist_name, "Home Band");
+        assert_eq!(tr.album_name, "Garage");
+
+        // Null short keys must not hide the long ones, and `pc` never overrides catalog names.
+        let song = json!({
+            "id": 5, "name": "Catalog", "ar": null, "al": null,
+            "artists": [{"name": "Singer"}], "album": {"name": "LP"},
+            "pc": {"sn": "x", "ar": "y", "alb": "z"}
+        });
+        let tr = parse_ne_song(&song, None).expect("song");
+        assert_eq!(
+            (tr.name.as_str(), tr.artist_name.as_str(), tr.album_name.as_str()),
+            ("Catalog", "Singer", "LP")
+        );
+        assert!(parse_ne_song(&json!({"id": 6, "name": " "}), None).is_none());
+    }
+
+    #[test]
+    fn saved_albums_follow_every_page_and_report_an_expired_login() {
+        let mut items = Vec::new();
+        let page = json!({"code": 200, "hasMore": true, "data": [{"id": 1, "name": "A"}]});
+        assert_eq!(take_sublist_page(page, &mut items), Ok(true));
+        let page = json!({"code": 200, "hasMore": false, "data": [{"id": 2, "name": "B"}]});
+        assert_eq!(take_sublist_page(page, &mut items), Ok(false));
+        let titles: Vec<String> =
+            parse_subscribed_albums(&items).into_iter().map(|c| c.title).collect();
+        assert_eq!(titles, ["A", "B"]);
+
+        // `hasMore` with nothing in the page must not loop.
+        let page = json!({"code": 200, "hasMore": true, "data": []});
+        assert_eq!(take_sublist_page(page, &mut items), Ok(false));
+        let err = take_sublist_page(json!({"code": 301}), &mut items).unwrap_err();
+        assert!(err.contains("MUSIC_U"), "{err}");
+    }
 
     #[test]
     fn liked_music_playlist_detection_matches_special_type_and_titles() {
