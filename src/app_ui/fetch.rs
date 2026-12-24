@@ -117,6 +117,7 @@ impl AppUi {
             }
             Err(e) => {
                 self.netease_personal_fm_last_err_at = Some(Instant::now());
+                self.netease_personal_fm_checked_rev = None;
                 if is_initial {
                     self.netease_personal_fm_active = false;
                     self.playback_loading = false;
@@ -158,7 +159,14 @@ impl AppUi {
         {
             return;
         }
+        // Called on every wake: one look at each state of the queue is enough. It also keeps a batch
+        // that brought nothing new from being asked for again and again.
+        let queue_rev = native_player::queue_rev();
+        if self.netease_personal_fm_checked_rev == Some(queue_rev) {
+            return;
+        }
         let (cur_idx, q_len, q_ids) = native_player::get_queue_progress();
+        self.netease_personal_fm_checked_rev = Some(queue_rev);
         for id in &q_ids {
             self.record_personal_fm_seen_id(id);
         }

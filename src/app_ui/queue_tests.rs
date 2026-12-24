@@ -656,3 +656,57 @@ fn a_search_typed_before_leaving_the_page_does_not_pull_the_user_back() {
     assert_eq!(ui.search_songs[0].id, "taylor s", "the results are ready for the way back");
     assert_eq!(ui.search_recent_queries, ["taylor s"]);
 }
+
+#[test]
+fn a_repeated_song_is_played_again_in_the_history() {
+    let be = PlaybackBackend::Local;
+    let mut ui = ui_playing(be, &["local:1"], "local:1");
+    let heard = |ui: &mut AppUi, pos: f64| {
+        let s = ui.active_play_session.as_mut().unwrap();
+        (s.accumulated_sec, s.last_pos_sec) = (120.0, pos);
+        (s.reported_local, s.reported_cloud) = (true, true);
+    };
+    let starts_anew = |ui: &mut AppUi| {
+        ui.smtc.position_sec = 0.4;
+        ui.update_active_play_session(be);
+        !ui.active_play_session.as_ref().unwrap().reported_local
+    };
+    heard(&mut ui, 90.0);
+    assert!(!starts_anew(&mut ui), "going back in the song is the same play");
+    heard(&mut ui, 199.0);
+    assert!(starts_anew(&mut ui));
+}
+
+#[test]
+fn covers_already_shown_survive_a_refresh_without_them() {
+    let mut ui = AppUi::new(0);
+    ui.route = PageRoute::ContainerDetail {
+        kind: "albums".to_string(),
+        id: "9".to_string(),
+        title_hint: String::new(),
+    };
+    let detail = |tracks: Vec<AgentTrackInput>| ContainerDetailData {
+        kind: "albums".to_string(),
+        id: "9".to_string(),
+        title: String::new(),
+        subtitle: String::new(),
+        description: String::new(),
+        artwork_url: None,
+        motion_video_url: None,
+        tracks,
+        related_albums: Vec::new(),
+        release_sections: Vec::new(),
+    };
+    let mut shown = songs(&["i.a", "2", "3"]);
+    shown[0].catalog_id = Some("1".to_string());
+    shown[0].artwork_url = Some("a".to_string());
+    shown[1].artwork_url = Some("b".to_string());
+    ui.apply_loaded_container_detail(detail(shown));
+    let mut fresh = songs(&["1", "2", "3"]);
+    fresh[1].artwork_url = Some("new".to_string());
+    ui.apply_loaded_container_detail(detail(fresh));
+    let covers: Vec<_> = ui.detail_data.as_ref().unwrap().tracks.iter()
+        .map(|t| t.artwork_url.as_deref())
+        .collect();
+    assert_eq!(covers, [Some("a"), Some("new"), None]);
+}

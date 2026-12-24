@@ -837,6 +837,7 @@ impl AppUi {
             netease_personal_fm_refilling: false,
             netease_personal_fm_gen: 0,
             netease_personal_fm_last_err_at: None,
+            netease_personal_fm_checked_rev: None,
             custom_source_ui: page_custom_sources::CustomSourceUiState {
                 registry: if wake_hwnd != 0 {
                     crate::custom_sources::load_registry()

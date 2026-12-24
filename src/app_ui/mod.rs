@@ -961,6 +961,8 @@ pub struct AppUi {
     pub netease_personal_fm_refilling: bool,
     netease_personal_fm_gen: u64,
     netease_personal_fm_last_err_at: Option<Instant>,
+    /// State of the queue last looked at for a refill.
+    netease_personal_fm_checked_rev: Option<u64>,
     pub custom_source_ui: page_custom_sources::CustomSourceUiState,
     pub(in crate::app_ui) network_proxy_editor: Option<(NetworkProxyTarget, String)>,
     pub plugins_ui: page_plugins::PluginsUiState,

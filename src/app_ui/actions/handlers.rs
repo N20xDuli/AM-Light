@@ -371,6 +371,7 @@ impl AppUi {
             let fm_gen = if is_personal_fm {
                 self.netease_personal_fm_seen_ids.clear();
                 self.netease_personal_fm_last_err_at = None;
+                self.netease_personal_fm_checked_rev = None;
                 self.netease_personal_fm_gen =
                     self.netease_personal_fm_gen.wrapping_add(1);
                 self.netease_personal_fm_active = true;
