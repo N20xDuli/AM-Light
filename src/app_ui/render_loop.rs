@@ -1585,6 +1585,13 @@ impl AppUi {
                     let k = if raw_5[i] > self.eq_bars_smooth[i] { atk } else { rel };
                     self.eq_bars_smooth[i] += (raw_5[i] - self.eq_bars_smooth[i]) * k;
                 }
+            } else if self.settings.reduce_motion {
+                // Still bars, shaped like the visualizer icon, mark the song that is playing.
+                self.eq_bars_smooth = if is_playing_now {
+                    [0.38, 0.76, 1.0, 0.72, 0.42]
+                } else {
+                    [0.0; 5]
+                };
             } else {
                 let decay = (-12.0 * eq_dt).exp();
                 for b in &mut self.eq_bars_smooth {

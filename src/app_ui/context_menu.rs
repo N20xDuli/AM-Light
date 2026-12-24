@@ -230,12 +230,14 @@ impl AppUi {
         };
         // The volume row stays here only while the player bar has no room for its own slider.
         let show_volume_row = !self.bar_volume_visible;
-        let pop_h = if show_volume_row { 128.0 } else { 62.0 }
-            + 38.0
+        let base_h = if show_volume_row { 128.0 } else { 62.0 }
             + sleep_sec_h
             + extra_sec_h
             + exclusive_sec_h
             + desktop_lyrics_sec_h;
+        // In a very low window the device row is the one to do without.
+        let devices_h = if base_h + 46.0 <= area.h - 98.0 { 46.0 } else { 0.0 };
+        let pop_h = base_h + devices_h;
         let computed_pop = RectF::new(
             (area.center_x() + Theme::MINI_PLAYER_MAX_WIDTH * 0.5 - pop_w - 40.0)
                 .min(area.right() - pop_w - 24.0),
@@ -323,57 +325,54 @@ impl AppUi {
         iy += 38.0;
 
         // Output device, chosen in a submenu
-        let dev_row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, 38.0);
-        self.more_popover_devices_row_rect = dev_row;
-        let dev_open = self.more_popover_artist_submenu_open && self.more_popover_submenu_devices;
-        let dev_hov = dev_row.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let dev_hov_t =
-            self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "devices"), dev_hov || dev_open);
-        if dev_hov_t > 0.005 {
-            r.fill_rounded_rect(dev_row, dev_row.h * 0.5, lgd_hover_pill(dev_hov_t));
-        }
-        let (dev_icon, dev_name) = self.current_output_device();
-        r.draw_icon(
-            dev_icon,
-            RectF::new(dev_row.x + 14.0, dev_row.center_y() - 8.5, 17.0, 17.0),
-            Theme::text_primary().with_alpha(0.88),
-        );
-        let dev_label_w = text_w(r, "输出设备", 13.2, 600);
-        r.draw_text(
-            "输出设备",
-            RectF::new(dev_row.x + 38.0, dev_row.y, dev_label_w, dev_row.h),
-            13.2,
-            600,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        let dev_name_x = dev_row.x + 38.0 + dev_label_w + 10.0;
-        let dev_name_r =
-            RectF::new(dev_name_x, dev_row.y, dev_row.right() - 26.0 - dev_name_x, dev_row.h);
-        if dev_name_r.w > 24.0 {
+        if devices_h > 0.0 {
+            let dev_row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, 46.0);
+            self.more_popover_devices_row_rect = dev_row;
+            let dev_open = self.more_popover_artist_submenu_open && self.more_popover_submenu_devices;
+            let dev_hov = dev_row.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let dev_hov_t =
+                self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "devices"), dev_hov || dev_open);
+            if dev_hov_t > 0.005 {
+                r.fill_rounded_rect(dev_row, 19.0, lgd_hover_pill(dev_hov_t));
+            }
+            let (dev_icon, dev_name) = self.current_output_device();
+            r.draw_icon(
+                dev_icon,
+                RectF::new(dev_row.x + 14.0, dev_row.center_y() - 8.5, 17.0, 17.0),
+                Theme::text_primary().with_alpha(0.88),
+            );
+            let dev_text_w = dev_row.w - 66.0;
             r.draw_text(
-                &dev_name,
-                dev_name_r,
-                11.6,
-                400,
-                Theme::text_secondary(),
-                TextAlign::Right,
+                "输出设备",
+                RectF::new(dev_row.x + 38.0, dev_row.y + 5.0, dev_text_w, 19.0),
+                13.2,
+                600,
+                Theme::text_primary(),
+                TextAlign::Left,
                 true,
                 false,
             );
+            r.draw_text(
+                &dev_name,
+                RectF::new(dev_row.x + 38.0, dev_row.y + 24.0, dev_text_w, 16.0),
+                11.2,
+                400,
+                Theme::text_secondary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_icon(
+                SfIcon::ChevronRight,
+                RectF::new(dev_row.right() - 22.0, dev_row.center_y() - 5.5, 11.0, 11.0),
+                Theme::text_secondary().with_alpha(0.72 + 0.16 * dev_hov_t),
+            );
+            self.hit_regions.push(HitRegion {
+                rect: dev_row,
+                action: UiAction::ToggleMorePopoverDevicesSubmenu,
+            });
         }
-        r.draw_icon(
-            SfIcon::ChevronRight,
-            RectF::new(dev_row.right() - 22.0, dev_row.center_y() - 5.5, 11.0, 11.0),
-            Theme::text_secondary().with_alpha(0.72 + 0.16 * dev_hov_t),
-        );
-        self.hit_regions.push(HitRegion {
-            rect: dev_row,
-            action: UiAction::ToggleMorePopoverDevicesSubmenu,
-        });
-        iy += 48.0;
+        iy += 10.0 + devices_h;
 
         // 5 (top): Sleep Timer (`定时关闭`)
         r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);

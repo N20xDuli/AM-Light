@@ -5426,7 +5426,7 @@ impl AppUi {
         );
 
         let title_str = if self.smtc.title.is_empty() {
-            self.settings.playback_backend.display_name().to_string()
+            i18n::ui_label(self.settings.playback_backend.display_name()).into_owned()
         } else {
             self.smtc.title.clone()
         };

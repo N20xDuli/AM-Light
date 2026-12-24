@@ -427,7 +427,8 @@ impl AppUi {
         let secs: f64 = upcoming.iter().map(|t| t.duration_sec.max(0.0)).sum();
         let minutes = (secs / 60.0).round() as u64;
         // Some sources report no lengths; a sum that leaves songs out would mislead.
-        let text = if minutes > 0 && upcoming.iter().all(|t| t.duration_sec > 0.5) {
+        let known = upcoming.len() > 1 && upcoming.iter().all(|t| t.duration_sec > 0.5);
+        let text = if known && minutes > 0 {
             format!("接下来 {} 首 · {} 分钟", upcoming.len(), minutes)
         } else {
             format!("接下来 {} 首", upcoming.len())
@@ -471,9 +472,15 @@ impl AppUi {
         let lift = if self.queue_fx.top_row == Some(idx) { self.queue_fx.lift } else { 0.0 };
         if lift > 0.0 {
             // Opaque: it covers the rows it passes over.
-            let base = Theme::bg_tertiary().with_alpha(1.0);
-            r.draw_ambient_shadow(row, 10.0, Color::rgb(0, 0, 0), 0.26 * lift, 3.0, 8.0);
-            r.fill_rounded_rect(row, 10.0, base.lerp(Theme::text_primary(), 0.08).with_alpha(lift));
+            let base = if Theme::is_light() {
+                r.draw_light_ambient_shadow(row, 10.0, 1.0, 0.0, lift);
+                Theme::bg_elevated()
+            } else {
+                r.draw_ambient_shadow(row, 10.0, Color::rgb(0, 0, 0), 0.22 * lift, 3.0, 10.0);
+                Theme::bg_tertiary().lerp(Theme::text_primary(), 0.08)
+            };
+            r.fill_rounded_rect(row, 10.0, base.with_alpha(lift));
+            r.stroke_rounded_rect_inset(row, 10.0, Theme::ink(0.08 * lift), 1.0);
         } else if is_cur {
             r.fill_rounded_rect(row, 10.0, Theme::row_active());
         } else if hovered {

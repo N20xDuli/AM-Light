@@ -152,8 +152,9 @@ fn a_song_change_moves_and_then_rests_on_the_plain_picture() {
         st.settle(&mut ui);
         st.keep(&format!("bar_{name}"));
 
+        // A title that fits, so that no marquee starts while the frames are drawn.
         ui.player_fx.skipped(true);
-        play(&mut ui, 2);
+        play(&mut ui, 3);
         st.frames(&mut ui, 8);
         assert!(ui.moves_besides_playback() && ui.has_active_ui_motion());
         st.keep(&format!("bar_{name}_change"));
@@ -394,7 +395,7 @@ fn the_output_device_is_chosen_from_the_player_bar() {
     ui.execute_action(UiAction::ToggleMorePopover);
     st.settle(&mut ui);
     let row = hit(&ui, |a| matches!(a, UiAction::ToggleMorePopoverDevicesSubmenu)).expect("row");
-    assert!(ui.more_popover_rect.y > 0.0);
+    assert!(ui.more_popover_rect.y > 0.0 && row.h >= 40.0);
     ui.on_mouse_move(row.center_x(), row.center_y());
     st.settle(&mut ui);
     st.keep("more_devices");
@@ -410,5 +411,22 @@ fn the_output_device_is_chosen_from_the_player_bar() {
     st.keep("more_devices_chosen");
     assert!(ui.show_more_popover, "the menu stays open to show the choice");
     ui.execute_action(UiAction::SelectFollowSystemDefaultOutput);
+    st.done();
+}
+
+#[test]
+fn reduced_motion_marks_the_playing_song_with_still_bars() {
+    let (mut st, mut ui) = stage_with(false, 6);
+    ui.settings.reduce_motion = true;
+    st.r.resize(1100, 700, 1.0);
+    st.frames(&mut ui, 2);
+    let bars = ui.eq_bars_smooth;
+    assert!(bars.iter().all(|&v| v > 0.3));
+    st.frames(&mut ui, 5);
+    assert_eq!(ui.eq_bars_smooth, bars);
+    ui.smtc.status = "Paused".to_string();
+    st.frames(&mut ui, 1);
+    assert_eq!(ui.eq_bars_smooth, [0.0; 5]);
+    assert!(!ui.needs_continuous_animation());
     st.done();
 }
