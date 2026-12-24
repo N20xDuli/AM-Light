@@ -1062,7 +1062,7 @@ impl AppUi {
                 back_btn.h,
             ),
             12.2,
-            if back_hov { 600 } else { 500 },
+            600,
             back_fg,
             TextAlign::Left,
             true,
@@ -1077,12 +1077,20 @@ impl AppUi {
         let text_pad = 72.0;
         let text_w = (area.w - text_pad * 2.0).max(160.0);
         let text_x = area.x + (area.w - text_w) * 0.5;
-        r.draw_text(
-            &cur_album.title,
+        // The caption fades out half way to the next cover, where it changes.
+        let caption_a = 1.0 - smoothstep(0.10, 0.46, (cur_f - cur_f.round()).abs());
+        let title = if is_playlists {
+            i18n::translate_ui_text(&cur_album.title)
+        } else {
+            std::borrow::Cow::Borrowed(cur_album.title.as_str())
+        };
+        let (ink, soft) = (Theme::text_primary(), Theme::text_secondary());
+        r.draw_text_raw(
+            &title,
             RectF::new(text_x, meta_y, text_w, 26.0),
             20.0,
             700,
-            Theme::text_primary(),
+            ink.with_alpha(ink.a * caption_a),
             TextAlign::Center,
             true,
             false,
@@ -1092,7 +1100,7 @@ impl AppUi {
             RectF::new(text_x, meta_y + 28.0, text_w, 20.0),
             13.5,
             500,
-            Theme::text_secondary(),
+            soft.with_alpha(soft.a * caption_a),
             TextAlign::Center,
             true,
             false,
