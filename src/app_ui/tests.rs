@@ -12980,8 +12980,9 @@ fn no_live_gold_framed_hires_badges_in_production_ui() {
         }
     }
     assert!(
-        found_live_monochrome >= 5,
-        "expected >= 5 monochrome draw_hires_badge(..., false, ...) call sites in live UI (found {found_live_monochrome})"
+        // Album, playlist and song lists share one row and one header.
+        found_live_monochrome >= 3,
+        "expected >= 3 monochrome draw_hires_badge(..., false, ...) call sites in live UI (found {found_live_monochrome})"
     );
 }
 

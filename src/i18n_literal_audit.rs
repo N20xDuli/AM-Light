@@ -26,6 +26,10 @@ const SKIPPED_FILES: &[(&str, &str)] = &[
 /// Single literals that may stay untranslated: `(file, texts separated by `|`, reason)`. A text ending in `…`
 /// matches the start of the literal.
 const ALLOWED: &[(&str, &str, &str)] = &[
+    ("app_ui/context_menu.rs", "耳机|耳機|头戴|顯示", "words looked for in device names, never drawn"),
+    ("app_ui/detail_parts.rs", "{y}年{m}月{d}日|藝人|專輯|時長|時間|曲", "all five languages are in place"),
+    ("app_ui/detail_parts.rs", "国g", "sample glyphs to measure a line"),
+    ("app_ui/page_bili_social.rs", "国", "sample glyph to measure a line"),
     ("app_ui/page_bili_home.rs", "广告|推广|会员购|创作中心|投稿|下载客户端|游戏中心|赞助|漫展|周边|创作者|B币",
         "words the page filters out, never drawn"),
     ("app_ui/actions/handlers.rs", "由 AM Light 导入", "description of the playlist created in the Apple Music library"),
