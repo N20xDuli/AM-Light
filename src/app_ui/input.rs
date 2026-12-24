@@ -8,56 +8,41 @@ impl AppUi {
     pub fn on_wheel(&mut self, delta_notches: f32) {
         let now = Instant::now();
         self.last_user_interaction_at = now;
-        let dt_ms = self
-            .last_wheel_inst
-            .map(|t| now.duration_since(t).as_millis() as f32)
-            .unwrap_or(500.0);
-        self.last_wheel_inst = Some(now);
-        if dt_ms < 95.0 {
-            self.wheel_streak = (self.wheel_streak + 0.24).min(1.92);
-        } else if dt_ms > 220.0 {
-            self.wheel_streak = 1.0;
-        } else {
-            self.wheel_streak = (self.wheel_streak * 0.85).max(1.0);
-        }
-        let px = delta_notches * 84.0 * self.wheel_streak;
+        let px = self.wheel.travel(delta_notches, now, self.last_win_h, 1.0);
 
         if self.center_prompt_open() {
             return;
         }
-        if let Some(ref mut fm) = self.local_folder_modal {
-            fm.scroll_y = (fm.scroll_y - px).clamp(0.0, fm.max_scroll_y);
+        if self.local_folder_modal.is_some() {
+            self.glide_wheel(GlideList::LocalFolders, px);
             return;
         }
         if self.local_more_menu_open || self.local_batch.playlist_menu_open {
             return;
         }
-        if let Some(ref mut ap) = self.artist_picker_modal {
-            ap.scroll_y = (ap.scroll_y - px).clamp(0.0, ap.max_scroll_y);
+        if self.artist_picker_modal.is_some() {
+            self.glide_wheel(GlideList::ArtistPicker, px);
             return;
         }
-        if let Some(ref mut wn) = self.whats_new_modal {
-            wn.scroll_y = (wn.scroll_y - px).clamp(0.0, wn.max_scroll_y);
+        if self.whats_new_modal.is_some() {
+            self.glide_wheel(GlideList::WhatsNew, px);
             return;
         }
-        if let Some(ref mut tm) = self.transfer_modal {
-            if tm.unmatched_max_scroll_y > 0.0 {
-                tm.unmatched_scroll_y =
-                    (tm.unmatched_scroll_y - px).clamp(0.0, tm.unmatched_max_scroll_y);
-            }
+        if self.transfer_modal.is_some() {
+            self.glide_wheel(GlideList::TransferUnmatched, px);
             return;
         }
-        if let Some(ref mut cm) = self.context_menu {
+        if let Some(ref cm) = self.context_menu {
+            let (mx, my) = self.mouse_pos;
             if cm.has_floating_submenu()
                 && cm.submenu_max_scroll_y > 0.0
-                && cm.submenu_rect.contains(self.mouse_pos.0, self.mouse_pos.1)
+                && cm.submenu_rect.contains(mx, my)
             {
-                cm.submenu_scroll_y =
-                    (cm.submenu_scroll_y - px).clamp(0.0, cm.submenu_max_scroll_y);
+                self.glide_wheel(GlideList::ContextSubmenu, px);
                 return;
             }
-            if cm.max_scroll_y > 0.0 && cm.menu_rect.contains(self.mouse_pos.0, self.mouse_pos.1) {
-                cm.scroll_y = (cm.scroll_y - px).clamp(0.0, cm.max_scroll_y);
+            if cm.max_scroll_y > 0.0 && cm.menu_rect.contains(mx, my) {
+                self.glide_wheel(GlideList::ContextMenu, px);
                 return;
             }
         }
@@ -68,8 +53,7 @@ impl AppUi {
                 .more_popover_submenu_rect
                 .contains(self.mouse_pos.0, self.mouse_pos.1)
         {
-            self.more_popover_submenu_scroll_y = (self.more_popover_submenu_scroll_y - px)
-                .clamp(0.0, self.more_popover_submenu_max_scroll_y);
+            self.glide_wheel(GlideList::MoreSubmenu, px);
             return;
         }
         if self.listen_together.modal_open {
@@ -334,9 +318,9 @@ impl AppUi {
             }
             let count = self.lib_cards.get("albums").map(|v| v.len()).unwrap_or(0);
             if count > 0 {
-                let step = if delta_notches > 0.0 { -1 } else { 1 };
+                let step = self.wheel.whole_steps(delta_notches);
                 let max_i = (count - 1) as i32;
-                self.cover_flow_target = (self.cover_flow_target + step).clamp(0, max_i);
+                self.cover_flow_target = (self.cover_flow_target - step).clamp(0, max_i);
                 if self.settings.reduce_motion {
                     self.cover_flow_index = self.cover_flow_target as f32;
                 }
@@ -352,10 +336,10 @@ impl AppUi {
             }
             let count = self.playlist_cover_flow_count();
             if count > 0 {
-                let step = if delta_notches > 0.0 { -1 } else { 1 };
+                let step = self.wheel.whole_steps(delta_notches);
                 let max_i = (count - 1) as i32;
                 self.playlists_cover_flow_target =
-                    (self.playlists_cover_flow_target + step).clamp(0, max_i);
+                    (self.playlists_cover_flow_target - step).clamp(0, max_i);
                 if self.settings.reduce_motion {
                     self.playlists_cover_flow_index = self.playlists_cover_flow_target as f32;
                 }
@@ -363,7 +347,17 @@ impl AppUi {
             return;
         }
         if self.route != PageRoute::Visualizer {
-            self.scroll_target_y = (self.scroll_target_y - px).clamp(0.0, self.max_scroll_y);
+            let wanted = self.scroll_target_y - px;
+            self.scroll_target_y = wanted.clamp(0.0, self.max_scroll_y);
+            let over = self.scroll_target_y - wanted;
+            if over != 0.0
+                && self.wheel.is_precise()
+                && !self.settings.reduce_motion
+                && self.max_scroll_y > 1.0
+                && self.route != PageRoute::LocalMusic
+            {
+                self.page_stretch.push(over);
+            }
             self.page_scrollbar
                 .note_scroll_activity(self.settings.reduce_motion);
             if self.settings.reduce_motion {
@@ -2865,7 +2859,6 @@ impl AppUi {
                         true,
                     ));
                     self.context_submenu_open_spring.snap(0.0);
-                    self.context_menu_anim_t = if self.settings.reduce_motion { 1.0 } else { 0.0 };
                     Self::trigger_open_spring(
                         &mut self.context_menu_open_spring,
                         self.settings.reduce_motion,
@@ -2890,7 +2883,6 @@ impl AppUi {
                         true,
                     ));
                     self.context_submenu_open_spring.snap(0.0);
-                    self.context_menu_anim_t = if self.settings.reduce_motion { 1.0 } else { 0.0 };
                     Self::trigger_open_spring(
                         &mut self.context_menu_open_spring,
                         self.settings.reduce_motion,

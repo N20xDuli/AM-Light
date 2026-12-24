@@ -143,7 +143,7 @@ impl AlphaIndexState {
         } else {
             14.0
         };
-        let k = (1.0 - (-rate * dt).exp()).clamp(0.02, 1.0);
+        let k = 1.0 - (-rate * dt).exp();
         self.indicator_alpha += (target - self.indicator_alpha) * k;
         if (target - self.indicator_alpha).abs() < 0.004 {
             self.indicator_alpha = target;

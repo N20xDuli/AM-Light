@@ -270,10 +270,15 @@ impl BiliVideoStageState {
 
     pub fn has_active_scroll(&self) -> bool {
         self.open
-            && ((self.left_scroll_y - self.left_scroll_target_y).abs() > 0.25
-                || self.left_scroll_vel_y.abs() > 1.5
-                || (self.right_scroll_y - self.right_scroll_target_y).abs() > 0.25
-                || self.right_scroll_vel_y.abs() > 1.5)
+            && (scroll_is_moving(
+                self.left_scroll_y,
+                self.left_scroll_vel_y,
+                self.left_scroll_target_y,
+            ) || scroll_is_moving(
+                self.right_scroll_y,
+                self.right_scroll_vel_y,
+                self.right_scroll_target_y,
+            ))
     }
 
     pub fn is_animating(&self, video_playing: bool, reduce_motion: bool) -> bool {
@@ -1716,11 +1721,12 @@ impl AppUi {
                 self.bili_video_stage.comment_scroll_shrink_t = shrink_target;
             }
             if !dragging_portrait {
-                step_critically_damped_scroll(
+                step_scroll(
                     &mut self.bili_video_stage.portrait_swipe_offset_y,
                     &mut self.bili_video_stage.portrait_swipe_vel_y,
                     0.0,
                     dt,
+                    SCROLL_OMEGA,
                 );
                 if self.bili_video_stage.portrait_swipe_offset_y.abs() < 0.35
                     && self.bili_video_stage.portrait_swipe_vel_y.abs() < 1.5
@@ -1729,6 +1735,7 @@ impl AppUi {
                     self.bili_video_stage.portrait_swipe_vel_y = 0.0;
                 }
             }
+            let omega = self.wheel.omega();
             self.bili_video_stage.left_scroll_target_y = self
                 .bili_video_stage
                 .left_scroll_target_y
@@ -1737,17 +1744,19 @@ impl AppUi {
                 .bili_video_stage
                 .right_scroll_target_y
                 .clamp(0.0, self.bili_video_stage.right_max_scroll_y.max(0.0));
-            step_critically_damped_scroll(
+            step_scroll(
                 &mut self.bili_video_stage.left_scroll_y,
                 &mut self.bili_video_stage.left_scroll_vel_y,
                 self.bili_video_stage.left_scroll_target_y,
                 dt,
+                omega,
             );
-            step_critically_damped_scroll(
+            step_scroll(
                 &mut self.bili_video_stage.right_scroll_y,
                 &mut self.bili_video_stage.right_scroll_vel_y,
                 self.bili_video_stage.right_scroll_target_y,
                 dt,
+                omega,
             );
         }
 

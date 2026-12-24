@@ -146,6 +146,14 @@ impl ContextMenuState {
         }
     }
 
+    /// The menus of the player open on the clock, all others on a spring.
+    pub(in crate::app_ui) fn opens_on_clock(&self) -> bool {
+        matches!(
+            self.target,
+            ContextMenuTarget::NowPlaying | ContextMenuTarget::LyricsTranslate
+        )
+    }
+
     #[inline]
     pub fn has_floating_submenu(&self) -> bool {
         self.show_sort_submenu || self.show_artist_submenu || self.show_display_submenu
@@ -2395,6 +2403,7 @@ pub struct LocalUiAnimState {
     pub sort_reveal_t: f32,
     /// `•••` popover open/close animation progress (`0.0..=1.0`)
     pub more_popover_t: f32,
+    pub(in crate::app_ui) more_turn: motion::MenuTurn,
     /// Search pill focus/blur blend (`0.0..=1.0`) and animated width (DIP)
     pub search_focus_t: f32,
     pub search_w: f32,
@@ -2413,6 +2422,7 @@ impl Default for LocalUiAnimState {
             tab_pill_init: false,
             sort_reveal_t: 1.0,
             more_popover_t: 0.0,
+            more_turn: motion::MenuTurn::default(),
             search_focus_t: 0.0,
             search_w: 138.0,
             search_w_target: 138.0,
@@ -2883,6 +2893,54 @@ fn lgd_table_lookup(tab: &[(f32, f32)], u: f32) -> f32 {
     tab[tab.len() - 1].1
 }
 
+/// Shape of a menu at progress `t` (`0.0` shut, `1.0` open) on its opening or closing curve.
+pub(in crate::app_ui) fn menu_shape(t: f32, closing: bool) -> motion::MenuShape {
+    let tc = t.clamp(0.0, 1.0);
+    if closing {
+        let v = 1.0 - tc;
+        motion::MenuShape {
+            scale: lgd_table_lookup(&LGD_CLOSE_SCALE_TABLE, v),
+            alpha: 1.0 - v,
+            content_scale: 1.0 + 1.41 * v.powf(1.41),
+            content_ty: -0.274 * v.powf(0.75),
+            radius_add: 1.5 * v.powf(4.0),
+        }
+    } else {
+        let u = tc;
+        motion::MenuShape {
+            scale: lgd_table_lookup(&LGD_OPEN_SCALE_TABLE, u),
+            alpha: smoothstep(0.0, 0.06, u),
+            content_scale: 1.0 + 1.41 * (1.0 - u).powf(6.7),
+            content_ty: -0.244 * (1.0 - u).powf(3.0),
+            radius_add: 1.5 * (1.0 - u).powf(4.0),
+        }
+    }
+}
+
+/// Progress at which the opening or closing curve first passes `scale`.
+pub(in crate::app_ui) fn menu_progress_at_scale(scale: f32, closing: bool) -> f32 {
+    let tab: &[(f32, f32)] = if closing {
+        &LGD_CLOSE_SCALE_TABLE
+    } else {
+        &LGD_OPEN_SCALE_TABLE
+    };
+    // The closing table falls, the opening one rises until its overshoot.
+    let sign = if closing { -1.0 } else { 1.0 };
+    let mut at = if (scale - tab[0].1) * sign <= 0.0 { 0.0 } else { 1.0 };
+    for w in tab.windows(2) {
+        let ((ua, sa), (ub, sb)) = (w[0], w[1]);
+        if (scale - sa) * sign > 0.0 && (scale - sb) * sign <= 0.0 {
+            at = ua + (ub - ua) * (scale - sa) / (sb - sa);
+            break;
+        }
+    }
+    if closing {
+        1.0 - at
+    } else {
+        at
+    }
+}
+
 /// Evaluates the LiquidGlassDeliverable open/close popover pose for normalized progress `open_t`.
 pub fn compute_liquid_glass_more_pose(
     target: RectF,
@@ -2891,7 +2949,6 @@ pub fn compute_liquid_glass_more_pose(
     open_t: f32,
     is_closing: bool,
 ) -> LiquidGlassMorePose {
-    let tc = open_t.clamp(0.0, 1.0);
     if !is_closing && (open_t - 1.0).abs() < 0.004 && open_t >= 0.996 {
         return LiquidGlassMorePose {
             rect: target,
@@ -2904,29 +2961,41 @@ pub fn compute_liquid_glass_more_pose(
             is_settled: true,
         };
     }
+    menu_pose(
+        target,
+        anchor_rect,
+        target_radius,
+        open_t,
+        menu_shape(open_t, is_closing),
+    )
+}
 
-    let (scale, alpha, content_scale, content_ty_ratio, radius_add) = if is_closing {
-        let v = (1.0 - tc).clamp(0.0, 1.0);
-        let c = 1.0 + 1.41 * v.powf(1.41);
-        (
-            lgd_table_lookup(&LGD_CLOSE_SCALE_TABLE, v),
-            (1.0 - v).clamp(0.0, 1.0),
-            c,
-            -0.274 * v.powf(0.75),
-            1.5 * v.powf(4.0),
-        )
+/// Pose of a menu that may have been turned round half way.
+pub(in crate::app_ui) fn compute_turned_menu_pose(
+    target: RectF,
+    anchor_rect: RectF,
+    target_radius: f32,
+    open_t: f32,
+    is_closing: bool,
+    turn: &motion::MenuTurn,
+) -> LiquidGlassMorePose {
+    if turn.is_blending() {
+        menu_pose(target, anchor_rect, target_radius, open_t, turn.shape(open_t))
     } else {
-        let u = tc;
-        let c = 1.0 + 1.41 * (1.0 - u).powf(6.7);
-        (
-            lgd_table_lookup(&LGD_OPEN_SCALE_TABLE, u),
-            smoothstep(0.0, 0.06, u),
-            c,
-            -0.244 * (1.0 - u).powf(3.0),
-            1.5 * (1.0 - u).powf(4.0),
-        )
-    };
+        compute_liquid_glass_more_pose(target, anchor_rect, target_radius, open_t, is_closing)
+    }
+}
 
+fn menu_pose(
+    target: RectF,
+    anchor_rect: RectF,
+    target_radius: f32,
+    open_t: f32,
+    shape: motion::MenuShape,
+) -> LiquidGlassMorePose {
+    let tc = open_t.clamp(0.0, 1.0);
+    let scale = shape.scale;
+    let alpha = shape.alpha.clamp(0.0, 1.0);
     let has_anchor = anchor_rect.w > 4.0 && anchor_rect.h > 4.0;
     let ax = if has_anchor {
         anchor_rect.center_x()
@@ -2944,17 +3013,17 @@ pub fn compute_liquid_glass_more_pose(
     let w = (target.w * scale).max(16.0);
     let h = (target.h * scale).max(16.0);
     let rect = RectF::new(x, y, w, h);
-    let radius = (target_radius * (1.0 + radius_add) * scale)
+    let radius = (target_radius * (1.0 + shape.radius_add) * scale)
         .min(w * 0.5)
         .min(h * 0.5);
-    let blur_t = ((content_scale - 1.0) / 0.35).clamp(0.0, 1.0);
+    let blur_t = ((shape.content_scale - 1.0) / 0.35).clamp(0.0, 1.0);
 
     LiquidGlassMorePose {
         rect,
         radius,
         alpha,
-        content_scale,
-        content_ty: content_ty_ratio * target.h,
+        content_scale: shape.content_scale,
+        content_ty: shape.content_ty * target.h,
         blur_boost: blur_t * 1.45,
         shadow_scale: (0.35 + 0.65 * tc) * alpha,
         is_settled: false,

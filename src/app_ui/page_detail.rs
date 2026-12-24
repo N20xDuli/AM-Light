@@ -329,12 +329,9 @@ impl AppUi {
             || self.album_bg_expand.as_ref().is_some_and(|ab| ab.is_closing);
         let trans_t = self.route_trans.clamp(0.0, 1.0);
         let ease = 1.0 - (1.0 - trans_t).powi(4);
-        let trans_dy = if self.settings.reduce_motion || has_hero_launch || has_hero_return {
-            0.0
-        } else {
-            (1.0 - ease) * 18.0 * self.route_trans_dir
-        };
-        let trans_alpha = if has_hero_launch || has_hero_return {
+        let trans_dy = self.page_shift_y();
+        // The new page is solid while the old one fades out above it.
+        let trans_alpha = if has_hero_launch || has_hero_return || self.page_fade_t > 0.0 {
             1.0
         } else {
             (0.20 + 0.80 * ease).clamp(0.0, 1.0)
@@ -705,9 +702,7 @@ impl AppUi {
         } else {
             let content_total_h = (end_y - trans_dy + self.scroll_y) + 164.0;
             self.max_scroll_y = (content_total_h - area.h).max(0.0);
-            if self.scroll_target_y > self.max_scroll_y {
-                self.scroll_target_y = self.max_scroll_y;
-            }
+            self.settle_page_scroll_bounds();
         }
     }
 

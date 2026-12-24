@@ -2749,6 +2749,10 @@ mod win_app {
 
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+                // Pinching on a touchpad arrives as Ctrl with fractions of a notch.
+                if wparam.0 & 0x0008 != 0 && delta.fract() != 0.0 {
+                    return LRESULT(0);
+                }
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
@@ -3385,6 +3389,13 @@ mod win_app {
             }
 
             WM_SETTINGCHANGE => {
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.dirty |= ctx.ui.refresh_windows_motion_settings();
+                        }
+                    }
+                });
                 if lparam_is_immersive_color_set(lparam) {
                     let mut changed_light: Option<bool> = None;
                     WIN_CTX.with(|cell| {
@@ -3955,6 +3966,7 @@ mod win_app {
             crate::am_exclusive::register_wake_hwnd(hwnd_usize);
             let smtc_ok = crate::smtc::init_publisher(hwnd_usize);
             let mut ui = AppUi::new(hwnd_usize);
+            let _ = ui.refresh_windows_motion_settings();
             let saved_placement = ui.settings.window_placement.filter(|p| p.is_sane());
             apply_dwm_window_theme(hwnd, ui.effective_light_theme());
             ui.attach_dxgi_device_manager(

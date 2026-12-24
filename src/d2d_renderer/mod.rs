@@ -415,7 +415,7 @@ pub struct D2DRenderer {
     pub needs_dcomp_commit: bool,
     pub swap_buffer_count: u32,
     pub target_bitmap: Option<ID2D1Bitmap1>,
-    theme_crossfade_bmp: Option<ID2D1Bitmap1>,
+    crossfade_bmp: Option<ID2D1Bitmap1>,
     has_presented_frame: bool,
     modal_blur_cap_bmp: Option<ID2D1Bitmap1>,
     modal_blur_half_bmp: Option<ID2D1Bitmap1>,

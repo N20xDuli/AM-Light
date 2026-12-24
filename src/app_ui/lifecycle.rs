@@ -211,6 +211,10 @@ impl AppUi {
             detail_history_cache: Vec::with_capacity(16),
             route_trans: 1.0,
             route_trans_dir: 1.0,
+            page_fade_t: 0.0,
+            page_fade_pending: false,
+            page_stretch: PageStretch::default(),
+            scroll_restore: None,
             lyrics_open_spring: lyrics::Spring1D::new(0.0, 1.0, 168.0, 26.2),
             scroll_y: 0.0,
             scroll_target_y: 0.0,
@@ -223,8 +227,8 @@ impl AppUi {
             sidebar_scroll_target_y: 0.0,
             sidebar_scroll_vel_y: 0.0,
             sidebar_max_scroll_y: 0.0,
-            last_wheel_inst: None,
-            wheel_streak: 1.0,
+            wheel: WheelState::default(),
+            wheel_glide: WheelGlide::default(),
             sidebar_nav_rect: RectF::default(),
             sidebar_edit_mode: false,
             sec_library_open: true,
@@ -778,6 +782,7 @@ impl AppUi {
             queue_popover_anim_t: 0.0,
             output_device_popover_anim_t: 0.0,
             context_menu_anim_t: 0.0,
+            menu_turns: MenuTurns::default(),
             lt_modal_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
             transfer_modal_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
             update_modal_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
@@ -1245,9 +1250,8 @@ impl AppUi {
         let is_light = mode.resolve_is_light();
         Theme::set_light_mode(is_light);
         self.settings.sync_theme_globals();
-        if is_light != prev_light && !self.settings.reduce_motion {
-            self.theme_crossfade_pending_capture = true;
-            self.theme_crossfade_t = 1.0;
+        if is_light != prev_light {
+            self.fade_whole_window();
         }
         self.backdrop_fp.valid = false;
         self.settled_home_baseline_valid = false;
@@ -1255,6 +1259,19 @@ impl AppUi {
             self.save_settings();
             Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_WINDOW_THEME);
         }
+    }
+
+    /// Reads the wheel speed and "Animation effects" of Windows. Returns whether the interface
+    /// has to be drawn again.
+    pub fn refresh_windows_motion_settings(&mut self) -> bool {
+        refresh_wheel_lines();
+        let changed = self
+            .settings
+            .follow_windows_animations(windows_animations_on());
+        if changed {
+            self.sync_desktop_lyrics();
+        }
+        changed
     }
 
     /// Re-evaluates Windows `AppsUseLightTheme` when `theme_mode == AppThemeMode::System`.
@@ -1268,10 +1285,7 @@ impl AppUi {
         Theme::set_light_mode(next_light);
         self.settings.sync_theme_globals();
         if next_light != prev_light {
-            if !self.settings.reduce_motion {
-                self.theme_crossfade_pending_capture = true;
-                self.theme_crossfade_t = 1.0;
-            }
+            self.fade_whole_window();
             self.backdrop_fp.valid = false;
             self.settled_home_baseline_valid = false;
             true
@@ -1712,14 +1726,8 @@ impl AppUi {
     #[inline]
     pub(in crate::app_ui) fn has_active_scroll_or_drag(&self) -> bool {
         self.active_drag.is_some()
-            || (self.scroll_y - self.scroll_target_y).abs() > 0.25
-            || self.scroll_vel_y.abs() > 1.5
-            || (self.sidebar_scroll_y - self.sidebar_scroll_target_y).abs() > 0.25
-            || self.sidebar_scroll_vel_y.abs() > 1.5
-            || (self.local_master_scroll_y - self.local_master_scroll_target_y).abs() > 0.25
-            || self.local_master_scroll_vel_y.abs() > 1.5
-            || (self.detail_desc_scroll_y - self.detail_desc_scroll_target_y).abs() > 0.25
-            || self.detail_desc_scroll_vel_y.abs() > 1.5
+            || self.page_scroll_is_moving()
+            || self.side_scrolls_are_moving()
             || self.has_active_queue_popover_scroll()
             || self.has_active_listen_together_scroll()
             || self.bili_video_stage.has_active_scroll()
@@ -1861,25 +1869,30 @@ impl AppUi {
             self.listen_together.modal_scroll_y = self.listen_together.modal_scroll_target_y;
             self.listen_together.modal_scroll_vel_y = 0.0;
         } else {
-            step_critically_damped_scroll(
+            let omega = self.wheel.omega();
+            step_scroll(
                 &mut self.queue_scroll_y,
                 &mut self.queue_scroll_vel_y,
                 self.queue_scroll_target_y,
                 dt,
+                omega,
             );
-            step_critically_damped_scroll(
+            step_scroll(
                 &mut self.output_device_scroll_y,
                 &mut self.output_device_scroll_vel_y,
                 self.output_device_scroll_target_y,
                 dt,
+                omega,
             );
-            step_critically_damped_scroll(
+            step_scroll(
                 &mut self.listen_together.modal_scroll_y,
                 &mut self.listen_together.modal_scroll_vel_y,
                 self.listen_together.modal_scroll_target_y,
                 dt,
+                omega,
             );
         }
+        self.step_wheel_glide(dt);
         if self
             .plugins_ui
             .step_animations(dt, self.settings.reduce_motion)
@@ -1888,27 +1901,51 @@ impl AppUi {
         }
     }
 
+    /// Sidebar, the left pane of Local Music and the description box of a detail page.
+    fn side_scrolls_are_moving(&self) -> bool {
+        scroll_is_moving(
+            self.sidebar_scroll_y,
+            self.sidebar_scroll_vel_y,
+            self.sidebar_scroll_target_y,
+        ) || scroll_is_moving(
+            self.local_master_scroll_y,
+            self.local_master_scroll_vel_y,
+            self.local_master_scroll_target_y,
+        ) || scroll_is_moving(
+            self.detail_desc_scroll_y,
+            self.detail_desc_scroll_vel_y,
+            self.detail_desc_scroll_target_y,
+        )
+    }
+
     #[inline]
     pub fn has_active_queue_popover_scroll(&self) -> bool {
         self.show_queue_popover
-            && ((self.queue_scroll_y - self.queue_scroll_target_y).abs() > 0.25
-                || self.queue_scroll_vel_y.abs() > 1.5)
+            && scroll_is_moving(
+                self.queue_scroll_y,
+                self.queue_scroll_vel_y,
+                self.queue_scroll_target_y,
+            )
     }
 
     #[inline]
     pub fn has_active_output_device_popover_scroll(&self) -> bool {
         self.show_output_device_popover
-            && ((self.output_device_scroll_y - self.output_device_scroll_target_y).abs() > 0.25
-                || self.output_device_scroll_vel_y.abs() > 1.5)
+            && scroll_is_moving(
+                self.output_device_scroll_y,
+                self.output_device_scroll_vel_y,
+                self.output_device_scroll_target_y,
+            )
     }
 
     #[inline]
     pub fn has_active_listen_together_scroll(&self) -> bool {
         self.listen_together.modal_open
-            && ((self.listen_together.modal_scroll_y - self.listen_together.modal_scroll_target_y)
-                .abs()
-                > 0.25
-                || self.listen_together.modal_scroll_vel_y.abs() > 1.5)
+            && scroll_is_moving(
+                self.listen_together.modal_scroll_y,
+                self.listen_together.modal_scroll_vel_y,
+                self.listen_together.modal_scroll_target_y,
+            )
     }
 
     pub fn set_test_lyrics_motion_url(&mut self, url: Option<String>) {
@@ -4098,6 +4135,9 @@ impl AppUi {
 
     pub(in crate::app_ui) fn has_active_overlay_motion(&self) -> bool {
         let rm = self.settings.reduce_motion;
+        if !rm && self.menu_turns.is_blending() {
+            return true;
+        }
         let ctx_linear_active = !rm
             && if self.context_menu.is_some() {
                 self.context_menu_anim_t < 0.996
@@ -5348,12 +5388,15 @@ impl AppUi {
         {
             return true;
         }
-        if (self.minimal_scroll_y - self.minimal_scroll_target_y).abs() > 0.25
-            || self.minimal_scroll_vel_y.abs() > 1.5
+        if scroll_is_moving(
+            self.minimal_scroll_y,
+            self.minimal_scroll_vel_y,
+            self.minimal_scroll_target_y,
+        ) || self.page_scroll_is_moving()
+            || self.wheel_glide.is_moving()
+            || self.page_fade_pending
+            || self.page_fade_t > 0.0
         {
-            return true;
-        }
-        if (self.scroll_y - self.scroll_target_y).abs() > 0.25 || self.scroll_vel_y.abs() > 1.5 {
             return true;
         }
         if (self.compact_tab_init
@@ -5365,13 +5408,7 @@ impl AppUi {
         {
             return true;
         }
-        if (self.sidebar_scroll_y - self.sidebar_scroll_target_y).abs() > 0.25
-            || self.sidebar_scroll_vel_y.abs() > 1.5
-            || (self.local_master_scroll_y - self.local_master_scroll_target_y).abs() > 0.25
-            || self.local_master_scroll_vel_y.abs() > 1.5
-            || (self.detail_desc_scroll_y - self.detail_desc_scroll_target_y).abs() > 0.25
-            || self.detail_desc_scroll_vel_y.abs() > 1.5
-        {
+        if self.side_scrolls_are_moving() {
             return true;
         }
         if self.has_active_queue_popover_scroll()
@@ -5652,12 +5689,15 @@ impl AppUi {
         {
             return true;
         }
-        if (self.minimal_scroll_y - self.minimal_scroll_target_y).abs() > 0.25
-            || self.minimal_scroll_vel_y.abs() > 1.5
+        if scroll_is_moving(
+            self.minimal_scroll_y,
+            self.minimal_scroll_vel_y,
+            self.minimal_scroll_target_y,
+        ) || self.page_scroll_is_moving()
+            || self.wheel_glide.is_moving()
+            || self.page_fade_pending
+            || self.page_fade_t > 0.0
         {
-            return true;
-        }
-        if (self.scroll_y - self.scroll_target_y).abs() > 0.25 || self.scroll_vel_y.abs() > 1.5 {
             return true;
         }
         if (self.compact_tab_init
@@ -5669,13 +5709,7 @@ impl AppUi {
         {
             return true;
         }
-        if (self.sidebar_scroll_y - self.sidebar_scroll_target_y).abs() > 0.25
-            || self.sidebar_scroll_vel_y.abs() > 1.5
-            || (self.local_master_scroll_y - self.local_master_scroll_target_y).abs() > 0.25
-            || self.local_master_scroll_vel_y.abs() > 1.5
-            || (self.detail_desc_scroll_y - self.detail_desc_scroll_target_y).abs() > 0.25
-            || self.detail_desc_scroll_vel_y.abs() > 1.5
-        {
+        if self.side_scrolls_are_moving() {
             return true;
         }
         if self.has_active_queue_popover_scroll()
