@@ -505,7 +505,7 @@ impl AppUi {
             play_next_queue_ver: 0,
             loading_replaces: None,
             play_start_seq: 0,
-            newest_start: tokio::sync::watch::Sender::new(0),
+            newest_start: Default::default(),
             auto_starting: false,
             consecutive_play_failures: 0,
             last_user_nav: None,

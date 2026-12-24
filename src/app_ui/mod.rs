@@ -615,7 +615,7 @@ pub struct AppUi {
     /// Bumped for every start requested from the UI; see `StartRequest`.
     play_start_seq: u64,
     /// `play_start_seq` as seen by the starts running in the background; see `StartTicket`.
-    newest_start: tokio::sync::watch::Sender<u64>,
+    newest_start: tokio::sync::watch::Sender<queue_control::NewestStart>,
     /// Playback is being started by the app itself (next song, skipped song), not by the user.
     auto_starting: bool,
     consecutive_play_failures: u32,

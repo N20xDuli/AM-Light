@@ -17,7 +17,7 @@ impl AppUi {
         let acc = netease_api::inspect_ne_track_access(tr);
         match acc.play {
             netease_api::NePlayAccess::Unavailable => {
-                if !acc.no_copyright && acc.requires_vip && self.netease_account.is_vip {
+                if !ne_track_blocked(tr, self.netease_account.is_vip) {
                     return true;
                 }
                 if let Some((msg, is_err)) = acc.play_blocked_banner(&tr.name) {
@@ -407,7 +407,7 @@ impl AppUi {
                 .await
                 {
                     Ok(Ok(None)) => return,
-                    Ok(Ok(Some(st))) => {
+                    Ok(Ok(Some(mut st))) => {
                         let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
                         if get_active_playing_backend() != PlaybackBackend::AppleMusicWeb {
                             let _ = web_am_player::control("pause", None).await;
@@ -415,6 +415,9 @@ impl AppUi {
                         }
                         if !ticket.is_newest() {
                             return;
+                        }
+                        if ticket.is_paused() {
+                            st = web_am_player::control("pause", None).await.unwrap_or(st);
                         }
                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                     }
@@ -446,7 +449,7 @@ impl AppUi {
                 )
                 .await
                 {
-                    Ok(Ok(st)) => {
+                    Ok(Ok(mut st)) => {
                         let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                             spotify_player::get_status(),
                         ));
@@ -456,6 +459,11 @@ impl AppUi {
                         }
                         if !ticket.is_newest() {
                             return;
+                        }
+                        if ticket.is_paused() {
+                            st = spotify_player::control("pause", None, tok.as_deref())
+                                .await
+                                .unwrap_or(st);
                         }
                         let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                     }
@@ -722,8 +730,14 @@ impl AppUi {
 
         if !self.bili_video_stage.internal_seek_pause_guard {
             match effective_act.to_ascii_lowercase().as_str() {
-                "pause" | "stop" => self.paused_by_user = true,
-                "play" => self.paused_by_user = false,
+                "pause" | "stop" => {
+                    self.paused_by_user = true;
+                    self.newest_start.send_modify(|n| n.paused = true);
+                }
+                "play" => {
+                    self.paused_by_user = false;
+                    self.newest_start.send_modify(|n| n.paused = false);
+                }
                 _ => {}
             }
         }

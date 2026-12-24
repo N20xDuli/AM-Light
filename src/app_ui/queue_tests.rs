@@ -530,9 +530,17 @@ fn only_the_newest_start_is_heard() {
     let answer = ui.rt.block_on(album.unless_outdated(async { 7 }));
     assert_eq!(answer, Some(7));
 
+    assert!(!album.is_paused());
+    ui.control_player("pause", None);
+    assert!(album.is_paused());
+    ui.control_player("play", None);
+    assert!(!album.is_paused());
+    ui.control_player("pause", None);
+
     // A song is chosen while the album is still being fetched.
     ui.note_container_start();
     assert!(!album.is_newest());
+    assert!(!ui.start_ticket().is_paused(), "the pause was for the album");
     let answer = ui.rt.block_on(album.unless_outdated(std::future::pending::<()>()));
     assert_eq!(answer, None);
     ui.begin_optimistic_playback_loading(Some(&song("sp:2")), None);
@@ -709,4 +717,15 @@ fn covers_already_shown_survive_a_refresh_without_them() {
         .map(|t| t.artwork_url.as_deref())
         .collect();
     assert_eq!(covers, [Some("a"), Some("new"), None]);
+}
+
+#[test]
+fn the_play_button_of_a_list_passes_over_songs_that_cannot_be_played() {
+    let mut list = songs(&["ne:1", "ne:2", "ne:3"]);
+    list[0].audio_traits = vec!["ne:play-none".to_string(), "ne:no-copyright".to_string()];
+    list[2].audio_traits = vec!["ne:play-none".to_string(), "vip".to_string()];
+    assert_eq!(first_playable(&list, 0, false), 1);
+    assert_eq!(first_playable(&list, 2, false), 1, "goes on from the top");
+    assert_eq!(first_playable(&list, 2, true), 2);
+    assert_eq!(first_playable(&list[..1], 0, true), 0);
 }

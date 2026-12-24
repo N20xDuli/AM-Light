@@ -405,6 +405,7 @@ impl AppUi {
                 } else {
                     start_index.min(list.len() - 1)
                 };
+                let idx = first_playable(&list, idx, self.netease_account.is_vip);
                 if !self.check_netease_track_play_access(&list[idx]) {
                     return;
                 }

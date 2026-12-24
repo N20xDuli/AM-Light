@@ -16,17 +16,31 @@ pub enum StartRequest {
     Native(u64),
 }
 
+#[derive(Default)]
+pub(in crate::app_ui) struct NewestStart {
+    seq: u64,
+    /// Pause was pressed before the song could be heard.
+    pub(in crate::app_ui) paused: bool,
+}
+
 /// Goes along with a start in the background, which takes seconds. Once the user has chosen
 /// something else, its player must not be told to play and its answer must not be shown.
 #[derive(Clone)]
 pub(in crate::app_ui) struct StartTicket {
     seq: u64,
-    newest: tokio::sync::watch::Receiver<u64>,
+    newest: tokio::sync::watch::Receiver<NewestStart>,
 }
 
 impl StartTicket {
     pub(in crate::app_ui) fn is_newest(&self) -> bool {
-        *self.newest.borrow() == self.seq
+        self.newest.borrow().seq == self.seq
+    }
+
+    /// The song has to come up paused. The web player, Spotify and the Apple Music client play
+    /// every song they are given.
+    pub(in crate::app_ui) fn is_paused(&self) -> bool {
+        let newest = self.newest.borrow();
+        newest.seq == self.seq && newest.paused
     }
 
     /// Completes `work`, or gives it up with `None` as soon as there is a newer start.
@@ -36,7 +50,7 @@ impl StartTicket {
     ) -> Option<T> {
         let mut newest = self.newest.clone();
         tokio::select! {
-            _ = newest.wait_for(|seq| *seq != self.seq) => None,
+            _ = newest.wait_for(|n| n.seq != self.seq) => None,
             res = work => Some(res),
         }
     }
@@ -95,6 +109,26 @@ pub struct QueueRowDrag {
 
 fn same_queue_song(a: &AgentTrackInput, b: &AgentTrackInput) -> bool {
     (!a.id.is_empty() && a.id == b.id) || (a.name == b.name && a.artist_name == b.artist_name)
+}
+
+/// Whether NetEase refuses to play `tr`. A VIP account may play what only lacks a subscription.
+pub(in crate::app_ui) fn ne_track_blocked(tr: &AgentTrackInput, is_vip: bool) -> bool {
+    let acc = netease_api::inspect_ne_track_access(tr);
+    acc.play == netease_api::NePlayAccess::Unavailable
+        && (acc.no_copyright || !acc.requires_vip || !is_vip)
+}
+
+/// Where a list whose Play button was pressed starts: at `idx`, or at the next song after it that
+/// can be played. `idx` when there is none.
+pub(in crate::app_ui) fn first_playable(
+    list: &[AgentTrackInput],
+    idx: usize,
+    is_vip: bool,
+) -> usize {
+    (idx..list.len())
+        .chain(0..idx)
+        .find(|&i| !ne_track_blocked(&list[i], is_vip))
+        .unwrap_or(idx)
 }
 
 impl AppUi {
@@ -243,7 +277,10 @@ impl AppUi {
     /// Makes every start still under way an outdated one.
     pub(in crate::app_ui) fn new_start_request(&mut self) {
         self.play_start_seq = self.play_start_seq.wrapping_add(1);
-        self.newest_start.send_replace(self.play_start_seq);
+        self.newest_start.send_replace(NewestStart {
+            seq: self.play_start_seq,
+            paused: false,
+        });
     }
 
     pub(in crate::app_ui) fn start_ticket(&self) -> StartTicket {

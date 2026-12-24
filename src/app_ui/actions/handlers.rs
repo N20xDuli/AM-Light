@@ -356,6 +356,7 @@ impl AppUi {
         // NetEase containers & stations (`ne-station`, `ne-playlist`, `ne-album`, `ne-daily`, `ne-song`)
         if kind.starts_with("ne-") || self.settings.playback_backend == PlaybackBackend::NetEase {
             let is_personal_fm = kind == "ne-station" && id == "fm";
+            let is_vip = self.netease_account.is_vip;
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
             let ck = non_empty_opt(&self.settings.netease_cookie);
@@ -435,7 +436,7 @@ impl AppUi {
                             } else {
                                 0
                             };
-                            (None, si)
+                            (None, first_playable(&tracks, si, is_vip))
                         };
                         match start_fetched_list("netease", tracks, start_idx, transition_gen).await
                         {
@@ -932,7 +933,7 @@ impl AppUi {
                         )
                         .await
                         {
-                            Ok(Ok(st)) => {
+                            Ok(Ok(mut st)) => {
                                 let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                                     spotify_player::get_status(),
                                 ));
@@ -942,6 +943,11 @@ impl AppUi {
                                 }
                                 if !ticket.is_newest() {
                                     return;
+                                }
+                                if ticket.is_paused() {
+                                    st = spotify_player::control("pause", None, tok_opt)
+                                        .await
+                                        .unwrap_or(st);
                                 }
                                 let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                             }
@@ -1020,7 +1026,10 @@ impl AppUi {
                 }
                 match res {
                     Ok(Ok(st)) => {
-                        if let Some(st) = st.filter(|_| ticket.is_newest()) {
+                        if let Some(mut st) = st.filter(|_| ticket.is_newest()) {
+                            if ticket.is_paused() {
+                                st = web_am_player::control("pause", None).await.unwrap_or(st);
+                            }
                             let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                         }
                     }
@@ -1100,10 +1109,18 @@ impl AppUi {
                 return;
             };
             match started {
-                Ok(Ok(st)) => {
+                Ok(Ok(mut st)) => {
                     if get_active_playing_backend() != PlaybackBackend::AppleMusicNative {
                         let _ = tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
                         return;
+                    }
+                    if ticket.is_paused() {
+                        // Pressed while the songs were still being fetched.
+                        if let Ok(Ok(paused)) =
+                            tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await
+                        {
+                            st = paused;
+                        }
                     }
                     let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                 }
