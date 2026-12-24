@@ -4918,7 +4918,7 @@ fn lyrics_language_picker_search_preview_and_independent_reset() {
     destroy_offscreen_test_window(hwnd, com);
 }
 
-fn create_offscreen_test_renderer(
+pub(super) fn create_offscreen_test_renderer(
     title: windows::core::PCWSTR,
 ) -> (windows::Win32::Foundation::HWND, bool, D2DRenderer) {
     use windows::core::w;
@@ -4950,7 +4950,7 @@ fn create_offscreen_test_renderer(
     (hwnd, com_init, renderer)
 }
 
-fn destroy_offscreen_test_window(hwnd: windows::Win32::Foundation::HWND, com_init: bool) {
+pub(super) fn destroy_offscreen_test_window(hwnd: windows::Win32::Foundation::HWND, com_init: bool) {
     use windows::Win32::System::Com::CoUninitialize;
     use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
     unsafe {

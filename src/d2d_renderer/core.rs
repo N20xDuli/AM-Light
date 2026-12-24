@@ -1239,6 +1239,7 @@ impl D2DRenderer {
                 bundled_inter_loaded,
                 in_memory_font_loader,
                 lyrics_text_params,
+                default_text_params: None,
                 lyrics_aliased_text_params,
                 lyrics_subpixel_mode: false,
                 lyrics_aa_enabled: true,
@@ -1497,6 +1498,7 @@ impl D2DRenderer {
                 pending_capture_path: None,
                 backbuffer_rotated_after_present: std::cell::Cell::new(false),
                 dirty_state: std::cell::RefCell::new(DirtyPresentationState::new()),
+                live: Default::default(),
             };
             renderer.recreate_backbuffer_target()?;
             Ok(renderer)
@@ -2477,6 +2479,7 @@ impl D2DRenderer {
         self.invalidate_dirty_history_full();
         self.in_lyrics_transition_sheet = false;
         self.theme_crossfade_bmp = None;
+        self.live.reset();
         self.modal_blur_cap_bmp = None;
         self.modal_blur_half_bmp = None;
         self.modal_blur_cap_size = (0, 0);
@@ -2517,6 +2520,7 @@ impl D2DRenderer {
             self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             self.dc
                 .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            self.default_text_params = self.dwrite.CreateRenderingParams().ok();
             self.target_bitmap = Some(bmp);
             Ok(())
         }
@@ -2875,7 +2879,8 @@ impl D2DRenderer {
         (self.height_px as f32) / self.dpi_scale
     }
 
-    pub fn begin_draw(&self, clear_color: Color) {
+    pub fn begin_draw(&mut self, clear_color: Color) {
+        self.live.reset();
         self.reset_per_frame_glass_stats();
         self.line_blur_slot_cursor.set(0);
         self.glass_local_fallback_pending_flush.set(false);
@@ -2928,6 +2933,7 @@ impl D2DRenderer {
             }
         }
 
+        self.live.reset();
         self.reset_per_frame_glass_stats();
         self.line_blur_slot_cursor.set(0);
         self.glass_local_fallback_pending_flush.set(false);
@@ -3222,6 +3228,7 @@ impl D2DRenderer {
             if hr_end.is_ok() && hr_pres.as_ref().is_some_and(|h| h.is_ok()) {
                 self.backbuffer_rotated_after_present.set(true);
                 self.has_presented_frame = true;
+                self.live.frame_presented(self.swap_buffer_count);
             }
             if self.needs_dcomp_commit {
                 self.needs_dcomp_commit = false;
@@ -4058,6 +4065,7 @@ impl D2DRenderer {
     }
 
     pub fn push_clip(&self, r: RectF) {
+        self.live.push_clip(r);
         unsafe {
             self.dc
                 .PushAxisAlignedClip(&to_d2d_rect(r), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -4065,6 +4073,7 @@ impl D2DRenderer {
     }
 
     pub fn pop_clip(&self) {
+        self.live.pop_clip();
         unsafe {
             self.dc.PopAxisAlignedClip();
         }

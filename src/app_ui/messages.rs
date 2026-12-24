@@ -140,9 +140,10 @@ impl AppUi {
         if cur_native_seq != self.last_native_seq {
             self.last_native_seq = cur_native_seq;
             if playing_be.uses_native_stream_player() && native_player::is_active() {
+                let shown = self.steady_playback();
                 let st = native_player::get_playback_state();
                 self.on_playback_state_changed(st);
-                changed = true;
+                changed |= shown.is_none() || shown != self.steady_playback();
             }
         }
         if let Some(notice) = native_player::take_output_notice() {
@@ -269,7 +270,12 @@ impl AppUi {
         let drain_start = Instant::now();
         let mut drain_budget_hit = false;
         while let Ok(msg) = self.rx.try_recv() {
-            changed = true;
+            // The regular position report changes nothing but the progress line.
+            let shown = match msg {
+                AsyncMsg::PlaybackUpdated(_) => self.steady_playback(),
+                _ => None,
+            };
+            changed |= shown.is_none();
             match msg {
                 AsyncMsg::HomeLoaded {
                     albums,
@@ -3624,6 +3630,7 @@ impl AppUi {
                     }
                 }
             }
+            changed |= shown.is_some() && shown != self.steady_playback();
             // Enforce a 10ms per-frame soft budget after processing at least 1 message so heavy
             // async bursts never hold `UiStage::Drain` across frames.
             if drain_start.elapsed() >= std::time::Duration::from_millis(10) {
@@ -4013,6 +4020,17 @@ impl AppUi {
         } else {
             self.playback_loading_track_id = None;
         }
+    }
+
+    /// What the window shows of the current song apart from its position. `None` unless it is
+    /// simply playing.
+    fn steady_playback(&self) -> Option<SmtcState> {
+        (self.smtc.status == "Playing" && !self.playback_loading).then(|| SmtcState {
+            position_sec: 0.0,
+            timeline_updated_univ: 0,
+            position_is_calibrated: false,
+            ..self.smtc.clone()
+        })
     }
 
     pub fn on_playback_state_changed(&mut self, mut st: SmtcState) {

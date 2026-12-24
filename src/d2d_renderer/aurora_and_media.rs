@@ -2324,7 +2324,11 @@ impl D2DRenderer {
         symmetric_waveform: bool,
     ) {
         let n = levels.len();
-        if n == 0 || rect.w <= 2.0 || rect.h <= 2.0 {
+        if n == 0
+            || rect.w <= 2.0
+            || rect.h <= 2.0
+            || self.live.defer_bars(rect, color, symmetric_waveform)
+        {
             return;
         }
         let cx = rect.center_x();

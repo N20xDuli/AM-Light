@@ -2115,6 +2115,8 @@ pub struct RenderFrameStats {
     pub present1_dirty_frames: u64,
     pub present_full_frames: u64,
     pub skipped_idle_frames: u64,
+    /// Ticks that repainted only the spectrum icons and the progress line.
+    pub live_ticks: u64,
     /// Cumulative count of `ID2D1DeviceContext::EndDraw` failures (e.g. `D2DERR_PUSH_POP_UNBALANCED`).
     /// Preserved across per-frame glass stat resets; cleared only by `reset_frame_stats()`.
     pub d2d_end_draw_errors: u64,
