@@ -2659,6 +2659,8 @@ impl AppUi {
         if self.is_aggressive_memory_trim_enabled() {
             self.pending_route_mem_trim = true;
         }
+        // Covers that failed while the network was down get another chance on the next page.
+        self.failed_art.retain(|key| key.contains("local-art://"));
         let new_art_epoch = self
             .art_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)

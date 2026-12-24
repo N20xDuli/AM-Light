@@ -506,6 +506,13 @@ impl AppUi {
         self.request_artwork_sized_ex(renderer, url, hero, target_dim, true);
     }
 
+    /// The new page may show the same cover. It was not requested again while this request was
+    /// pending, so the page needs another frame to do that.
+    fn report_artwork_cancelled(tx: &std::sync::mpsc::Sender<AsyncMsg>, hwnd: usize, req_key: String) {
+        let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
+        Self::post_ui_wake(hwnd);
+    }
+
     pub fn request_artwork_sized_ex(
         &mut self,
         renderer: &D2DRenderer,
@@ -567,7 +574,7 @@ impl AppUi {
         self.rt.spawn(async move {
             // Drop stale off-route thumbnail requests immediately before network/disk/WIC work!
             if !hero && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch {
-                let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
+                Self::report_artwork_cancelled(&tx, hwnd, req_key);
                 return;
             }
             match am_api::fetch_artwork_bytes_if_current(
@@ -579,14 +586,14 @@ impl AppUi {
             {
                 Ok(bytes) => {
                     if !hero && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch {
-                        let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
+                        Self::report_artwork_cancelled(&tx, hwnd, req_key);
                         return;
                     }
                     // Gate WIC image decodes with a bounded semaphore so bursty scrolling never
                     // starves playback-control `spawn_blocking` threads!
                     let _wic_permit = WIC_DECODE_SEM.acquire().await.ok();
                     if !hero && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch {
-                        let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
+                        Self::report_artwork_cancelled(&tx, hwnd, req_key);
                         return;
                     }
                     // Decode & scale WIC pixels off the UI thread so fast scrolling never stalls D2D!
@@ -598,7 +605,7 @@ impl AppUi {
                     .flatten();
                     drop(_wic_permit);
                     if !hero && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch {
-                        let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
+                        Self::report_artwork_cancelled(&tx, hwnd, req_key);
                         return;
                     }
                     if let Some(decoded) = decoded_opt {
@@ -616,7 +623,7 @@ impl AppUi {
                     }
                 }
                 Err(e) if e == "CANCELLED" => {
-                    let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
+                    Self::report_artwork_cancelled(&tx, hwnd, req_key);
                 }
                 Err(_) => {
                     let _ = tx.send(AsyncMsg::ArtworkFailed { req_key });
