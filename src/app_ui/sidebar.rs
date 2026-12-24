@@ -2984,21 +2984,20 @@ impl AppUi {
             } else {
                 46.0
             };
+            let title_r =
+                RectF::new(row.x + 40.0, row.y, (row.w - right_reserve).max(40.0), row.h);
+            let title_weight = if is_sel { 600 } else { 400 };
             r.draw_text(
                 &pl.title,
-                RectF::new(
-                    row.x + 40.0,
-                    row.y,
-                    (row.w - right_reserve).max(40.0),
-                    row.h,
-                ),
+                title_r,
                 13.8,
-                if is_sel { 600 } else { 400 },
+                title_weight,
                 Theme::text_primary().with_alpha(row_alpha),
                 TextAlign::Left,
                 true,
                 false,
             );
+            self.tip_cut_text(r, title_r, &pl.title, 13.8, title_weight);
             if pl_pending {
                 let dot_x = if show_sb_dots {
                     row.right() - 34.0

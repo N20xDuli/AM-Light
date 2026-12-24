@@ -290,8 +290,17 @@ impl AppUi {
         let is_delete = matches!(dialog.kind, DialogKind::Delete(_));
 
         r.fill_rect(win_rect, Theme::scrim(0.60 * open_t.clamp(0.0, 1.0)));
+        let (title, confirm) = match dialog.kind {
+            DialogKind::New(_) => ("新建播放列表", "创建"),
+            DialogKind::Rename(_) => ("重命名播放列表", "保存"),
+            DialogKind::Delete(_) => ("删除播放列表", "删除播放列表"),
+        };
         let mw = 400.0f32.min(win_rect.w - 24.0).max(200.0);
-        let mh = 184.0f32;
+        let widths = [
+            dialog_button_width(r, "取消", 13.0, 600, 84.0),
+            dialog_button_width(r, confirm, 13.0, 600, 84.0),
+        ];
+        let mh = 150.0 + dialog_buttons_height(&widths, mw - 48.0, 34.0);
         let modal =
             RectF::new(win_rect.center_x() - mw * 0.5, win_rect.center_y() - mh * 0.5, mw, mh);
         self.hit_regions.push(HitRegion {
@@ -320,11 +329,6 @@ impl AppUi {
             let morph_guard = self.begin_popover_morph_content(r, modal, &morph);
             let px = modal.x + 24.0;
             let pw = modal.w - 48.0;
-            let (title, confirm) = match dialog.kind {
-                DialogKind::New(_) => ("新建播放列表", "创建"),
-                DialogKind::Rename(_) => ("重命名播放列表", "保存"),
-                DialogKind::Delete(_) => ("删除播放列表", "删除播放列表"),
-            };
             r.draw_text(
                 title,
                 RectF::new(px, modal.y + 18.0, pw, 28.0),
@@ -381,40 +385,28 @@ impl AppUi {
                 r.pop_clip();
             }
 
-            let btn_w = ((pw - 10.0) * 0.5).min(120.0);
-            let btn_y = modal.bottom() - 52.0;
-            let confirm_r = RectF::new(px + pw - btn_w, btn_y, btn_w, 34.0);
-            let cancel_r = RectF::new(confirm_r.x - 10.0 - btn_w, btn_y, btn_w, 34.0);
+            let rects =
+                layout_dialog_buttons(&widths, px, pw, modal.bottom() - 18.0, 34.0, false);
             let enabled = !dialog.name.trim().is_empty();
             let accent = if is_delete { Color::rgb(255, 59, 48) } else { Theme::accent() };
             for (rect, label, variant, color, action) in [
                 (
-                    cancel_r,
+                    rects[0],
                     "取消",
                     GlassBtnVariant::Regular,
                     Theme::text_primary(),
                     LocalPlaylistAction::Cancel,
                 ),
                 (
-                    confirm_r,
+                    rects[1],
                     confirm,
                     if enabled { GlassBtnVariant::Tinted(accent) } else { GlassBtnVariant::Subtle },
                     if enabled { Color::rgb(255, 255, 255) } else { Theme::text_muted() },
                     LocalPlaylistAction::Confirm,
                 ),
             ] {
-                r.draw_liquid_glass_button(
-                    rect,
-                    17.0,
-                    variant,
-                    rect.contains(self.mouse_pos.0, self.mouse_pos.1),
-                    self.mouse_down,
-                    self.mouse_pos,
-                    self.glass_off(),
-                );
-                r.draw_text(label, rect, 13.0, 600, color, TextAlign::Center, true, false);
-                self.hit_regions
-                    .push(HitRegion { rect, action: UiAction::LocalPlaylist(action) });
+                let action = Some(UiAction::LocalPlaylist(action));
+                self.draw_modal_capsule_button(r, rect, variant, label, 13.0, 600, color, action);
             }
             Self::end_popover_morph_content(r, morph_guard);
         }

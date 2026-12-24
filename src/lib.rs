@@ -2919,6 +2919,8 @@ mod win_app {
                                 }
                             } else if vk == VK_ESCAPE.0 {
                                 handled = ctx.ui.handle_escape_key();
+                            } else if !ctrl && !alt && ctx.ui.on_menu_key_down(vk) {
+                                handled = true;
                             } else if ctx.ui.local_playlist_dialog.is_some()
                                 && !(ctrl && vk == b'V' as u16)
                             {
@@ -4431,7 +4433,7 @@ mod win_app {
                                     ctx.renderer.release_row_fx_surfaces();
                                     ctx.renderer.trim_gpu_staging_if_dirty();
                                 } else {
-                                    marquee_wake_ms = ctx.ui.marquee_next_wake_ms();
+                                    marquee_wake_ms = ctx.ui.next_idle_wake_ms();
                                 }
                             }
                         }

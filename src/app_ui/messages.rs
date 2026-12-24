@@ -3896,6 +3896,13 @@ impl AppUi {
 
     pub(in crate::app_ui) fn set_banner_with_duration(&mut self, msg: String, is_err: bool, duration_ms: u64) {
         self.banner_duration_ms = duration_ms.max(1500);
+        let replaces = self
+            .banner_text
+            .as_ref()
+            .is_some_and(|(old, old_err, _)| *old != msg || *old_err != is_err);
+        if replaces && !self.settings.reduce_motion && self.banner_toast_spring.value > 0.5 {
+            self.banner_swap_t = 0.0;
+        }
         self.banner_text = Some((msg, is_err, Instant::now()));
         self.banner_hovered = false;
         self.banner_can_expand = false;

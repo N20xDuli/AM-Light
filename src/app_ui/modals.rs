@@ -1,5 +1,11 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+enum BannerIcon {
+    Alert,
+    Done,
+}
+
 impl AppUi {
     /// Opens a Settings-style floating modal shell: backdrop blur + scrim, cubic ease-out lift,
     /// solid `Theme::settings_canvas_bg()` fill (no outer Liquid Glass), rounded 18 DIP clip.
@@ -90,10 +96,20 @@ impl AppUi {
         } else {
             Theme::settings_canvas_bg().lerp(tint, 0.58)
         };
-        Theme::on_accent(eff)
+        let white = Color::rgb(255, 255, 255);
+        // White like every coloured button of the system; dark only on light green or yellow.
+        if white.contrast_ratio(eff) >= 2.8 { white } else { Theme::on_accent(eff) }
     }
 
-    fn draw_modal_capsule_button(
+    /// `size`, or as much smaller as `text` needs to fit in `w`, but not below `min`.
+    fn fitted_size(r: &mut D2DRenderer, text: &str, w: f32, size: f32, min: f32) -> f32 {
+        let text = i18n::translate_ui_text(text);
+        let needs = r.measure_single_line_text_width(&text, size, 700) + 2.0;
+        (size * (w / needs.max(1.0)).min(1.0)).max(min)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app_ui) fn draw_modal_capsule_button(
         &mut self,
         r: &mut D2DRenderer,
         rect: RectF,
@@ -230,10 +246,8 @@ impl AppUi {
             346.0f32
         } else if tm.done {
             364.0f32
-        } else if has_toggle {
-            426.0f32
         } else {
-            356.0f32
+            (if has_toggle { 426.0f32 } else { 356.0f32 }) + if mw < 520.0 { 46.0 } else { 0.0 }
         }
         .min((win_rect.h - 40.0).max(280.0));
         let base_panel = RectF::new(
@@ -315,10 +329,12 @@ impl AppUi {
                 (PlaybackBackend::Spotify, "Spotify"),
             ];
             let gap = 10.0;
-            let bw = (pw - gap * 3.0) / 4.0;
-            let mut bx = px;
-            for (be, lbl) in targets {
-                let br = RectF::new(bx, cursor_y, bw, 36.0);
+            let cols = if mw < 520.0 { 2 } else { 4 };
+            let bw = (pw - gap * (cols - 1) as f32) / cols as f32;
+            for (i, (be, lbl)) in targets.into_iter().enumerate() {
+                let (col, row) = ((i % cols) as f32, (i / cols) as f32);
+                let br =
+                    RectF::new(px + col * (bw + gap), cursor_y + row * 46.0, bw, 36.0);
                 let sel = tm.target_backend == be;
                 let acc = be.accent_color();
                 self.draw_modal_capsule_button(
@@ -339,24 +355,18 @@ impl AppUi {
                     },
                     Some(UiAction::SelectTransferTarget(be)),
                 );
-                bx += bw + gap;
             }
-            cursor_y += 50.0;
+            cursor_y += if cols == 2 { 96.0 } else { 50.0 };
 
             // Optional fallback download row directly on sheet canvas (no inner card box)
             if is_am_target || is_ne_target {
                 r.draw_line(px, cursor_y, px + pw, cursor_y, Theme::separator(), 1.0);
                 cursor_y += 8.0;
-                let opt_r = RectF::new(px - 8.0, cursor_y, pw + 16.0, 56.0);
-                let opt_hov = opt_r.contains(self.mouse_pos.0, self.mouse_pos.1);
                 let is_on = if is_am_target {
                     tm.fallback_download_to_am_library
                 } else {
                     tm.fallback_download_to_netease_cloud
                 };
-                if opt_hov {
-                    r.fill_rounded_rect(opt_r, 12.0, Theme::row_hover());
-                }
                 let (title, desc, act) = if is_am_target {
                     (
                         "多源上传资料库 (实验性)",
@@ -370,6 +380,14 @@ impl AppUi {
                         UiAction::ToggleTransferNetEaseCloudUpload,
                     )
                 };
+                let desc_h = r
+                    .measure_wrapped_text_height(desc, pw - 56.0, 11.2, 400)
+                    .clamp(16.0, 32.0)
+                    .ceil();
+                let opt_r = RectF::new(px - 8.0, cursor_y, pw + 16.0, 40.0 + desc_h);
+                if opt_r.contains(self.mouse_pos.0, self.mouse_pos.1) {
+                    r.fill_rounded_rect(opt_r, 12.0, Theme::row_hover());
+                }
                 r.draw_text(
                     title,
                     RectF::new(px, opt_r.y + 8.0, pw - 56.0, 20.0),
@@ -382,13 +400,13 @@ impl AppUi {
                 );
                 r.draw_text(
                     desc,
-                    RectF::new(px, opt_r.y + 30.0, pw - 56.0, 18.0),
+                    RectF::new(px, opt_r.y + 30.0, pw - 56.0, desc_h + 2.0),
                     11.2,
                     400,
                     Theme::text_secondary(),
                     TextAlign::Left,
-                    true,
                     false,
+                    true,
                 );
                 let sw = RectF::new(px + pw - 38.0, opt_r.center_y() - 11.0, 38.0, 22.0);
                 r.fill_rounded_rect(
@@ -403,7 +421,7 @@ impl AppUi {
                 let knob_x = if is_on { sw.right() - 11.0 } else { sw.x + 11.0 };
                 r.fill_circle(knob_x, sw.center_y(), 8.4, Color::rgb(255, 255, 255));
                 self.hit_regions.push(HitRegion { rect: opt_r, action: act });
-                cursor_y += 64.0;
+                cursor_y += opt_r.h + 8.0;
             }
 
             // Readiness hint / error directly on sheet canvas below a hairline separator
@@ -468,8 +486,13 @@ impl AppUi {
             }
 
             // Bottom capsule buttons
-            let btn_y = modal.bottom() - 56.0;
-            let cancel_btn = RectF::new(px, btn_y, 102.0, 36.0);
+            let widths = [
+                dialog_button_width(r, "取消", 12.8, 500, 102.0),
+                dialog_button_width(r, "开始跨平台复制", 13.0, 600, 150.0),
+            ];
+            let rects =
+                layout_dialog_buttons(&widths, px, pw, modal.bottom() - 20.0, 36.0, true);
+            let (cancel_btn, go_btn) = (rects[0], rects[1]);
             self.draw_modal_capsule_button(
                 r,
                 cancel_btn,
@@ -480,7 +503,6 @@ impl AppUi {
                 Theme::text_primary(),
                 Some(UiAction::ClosePlaylistTransferModal),
             );
-            let go_btn = RectF::new(px + pw - 168.0, btn_y, 168.0, 36.0);
             let target_acc = tm.target_backend.accent_color();
             self.draw_modal_capsule_button(
                 r,
@@ -586,8 +608,13 @@ impl AppUi {
                 true,
             );
 
-            let btn_y = modal.bottom() - 56.0;
-            let stop_btn = RectF::new(px, btn_y, 118.0, 36.0);
+            let widths = [
+                dialog_button_width(r, "停止复制", 12.6, 500, 110.0),
+                dialog_button_width(r, "后台运行", 12.8, 600, 130.0),
+            ];
+            let rects =
+                layout_dialog_buttons(&widths, px, pw, modal.bottom() - 20.0, 36.0, true);
+            let (stop_btn, bg_btn) = (rects[0], rects[1]);
             self.draw_modal_capsule_button(
                 r,
                 stop_btn,
@@ -602,7 +629,6 @@ impl AppUi {
                 },
                 Some(UiAction::CancelPlaylistTransfer),
             );
-            let bg_btn = RectF::new(px + pw - 138.0, btn_y, 138.0, 36.0);
             let target_acc = tm.target_backend.accent_color();
             self.draw_modal_capsule_button(
                 r,
@@ -931,8 +957,25 @@ impl AppUi {
         let hit_mark = self.hit_regions.len();
         let is_light = Theme::is_light();
 
-        let mw = 516.0f32.min(win_rect.w - 40.0);
-        let mh = 376.0f32.min(win_rect.h - 48.0).max(310.0);
+        // The mini window (264 DIP) has room for the essentials only.
+        let tiny = win_rect.w < 340.0 || win_rect.h < 360.0;
+        let (edge, pad) = if tiny { (8.0f32, 16.0f32) } else { (20.0, 24.0) };
+        let mw = 516.0f32.min(win_rect.w - edge * 2.0);
+        let widths = [
+            dialog_button_width(r, "关闭自动检查", 12.4, 500, 104.0),
+            dialog_button_width(r, "跳过本次更新", 12.6, 500, 104.0),
+            dialog_button_width(r, "自动更新", 13.0, 600, 132.0),
+        ];
+        let buttons_h = dialog_buttons_height(&widths, mw - pad * 2.0, 34.0);
+        let line_heights: Vec<f32> = modal_st
+            .notes_lines
+            .iter()
+            .map(|line| {
+                r.measure_wrapped_text_height(line, mw - pad * 2.0, 12.6, 400).max(18.0).ceil()
+            })
+            .collect();
+        let notes_h = line_heights.iter().map(|h| h + 6.0).sum::<f32>().clamp(60.0, 210.0);
+        let mh = (184.0 + notes_h + buttons_h).min(win_rect.h - edge * 2.0);
         let base_panel = RectF::new(
             win_rect.center_x() - mw * 0.5,
             win_rect.center_y() - mh * 0.5,
@@ -966,81 +1009,82 @@ impl AppUi {
         } else {
             Color::rgb(10, 132, 255)
         };
-        let px = modal.x + 24.0;
-        let pw = modal.w - 48.0;
+        let px = modal.x + pad;
+        let pw = modal.w - pad * 2.0;
 
+        let title = format!("发现新版本 {}", modal_st.info.tag);
+        let title_size = Self::fitted_size(r, &title, pw - 40.0, 19.5, 13.5);
         r.draw_text(
-            &format!("发现新版本 {}", modal_st.info.tag),
-            RectF::new(px, modal.y + 20.0, pw - 92.0, 28.0),
-            19.5,
+            &title,
+            RectF::new(px, modal.y + 20.0, pw - 40.0, 28.0),
+            title_size,
             700,
             Theme::text_primary(),
             TextAlign::Left,
             true,
             false,
         );
-        let badge_r = RectF::new(modal.right() - 24.0 - 84.0, modal.y + 22.0, 84.0, 24.0);
-        r.fill_rounded_rect(
-            badge_r,
-            12.0,
-            ios_blue.with_alpha(if is_light { 0.14 } else { 0.24 }),
-        );
-        r.draw_mono_text(
-            &modal_st.info.tag,
-            badge_r,
-            11.8,
-            600,
-            if is_light {
-                ios_blue
-            } else {
-                Color::rgb(110, 185, 255)
-            },
-            TextAlign::Center,
-            true,
-        );
+        if !modal_st.downloading {
+            let close_btn = RectF::new(modal.right() - pad - 30.0, modal.y + 18.0, 32.0, 32.0);
+            self.draw_modal_close_capsule(r, close_btn, UiAction::CloseUpdateModal);
+        }
 
-        r.draw_text(
-            &format!(
-                "当前版本 {} → {}",
-                updater::current_display_version(),
-                modal_st.info.tag
-            ),
-            RectF::new(px, modal.y + 52.0, pw, 20.0),
-            12.8,
-            400,
-            Theme::text_secondary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-
-        // Release notes preview directly on sheet canvas (no nested box)
-        let notes_y = modal.y + 82.0;
-        let status_h = 50.0;
-        let notes_h = (modal.bottom() - 68.0 - status_h - 16.0 - notes_y).max(96.0);
-        r.draw_line(px, notes_y - 4.0, px + pw, notes_y - 4.0, Theme::separator(), 1.0);
-        let notes_bottom = notes_y + notes_h;
-        let mut ly = notes_y + 10.0;
-        for line in &modal_st.notes_lines {
-            if ly + 22.0 > notes_bottom - 4.0 {
-                break;
-            }
+        // Progress and errors take the place of the versions when both do not fit.
+        let has_status = modal_st.downloading
+            || modal_st.error_msg.is_some()
+            || modal_st.status_text.is_some();
+        if !(tiny && has_status) {
             r.draw_text(
-                line,
-                RectF::new(px, ly, pw, 20.0),
-                12.6,
+                &format!(
+                    "当前版本 {} → {}",
+                    updater::current_display_version(),
+                    modal_st.info.tag
+                ),
+                RectF::new(px, modal.y + 52.0, pw, 20.0),
+                12.8,
                 400,
-                Theme::ink(0.88),
+                Theme::text_secondary(),
                 TextAlign::Left,
                 true,
                 false,
             );
-            ly += 23.0;
+        }
+
+        let buttons_bottom = modal.bottom() - if tiny { 14.0 } else { 18.0 };
+        let rects = layout_dialog_buttons(&widths, px, pw, buttons_bottom, 34.0, true);
+        let buttons_top = buttons_bottom - buttons_h;
+
+        // Release notes preview directly on sheet canvas (no nested box)
+        let notes_y = modal.y + 82.0;
+        let status_h = 50.0;
+        let notes_bottom = buttons_top - 16.0 - status_h - 10.0;
+        let shows_notes = notes_bottom - notes_y > 40.0;
+        if shows_notes {
+            r.draw_line(px, notes_y - 4.0, px + pw, notes_y - 4.0, Theme::separator(), 1.0);
+            let mut ly = notes_y + 8.0;
+            for (line, line_h) in modal_st.notes_lines.iter().zip(line_heights) {
+                if ly + line_h > notes_bottom - 4.0 {
+                    break;
+                }
+                r.draw_text(
+                    line,
+                    RectF::new(px, ly, pw, line_h + 2.0),
+                    12.6,
+                    400,
+                    Theme::ink(0.88),
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+                ly += line_h + 6.0;
+            }
         }
 
         // Download progress / ready / error status strip separated by hairline
-        r.draw_line(px, notes_bottom + 4.0, px + pw, notes_bottom + 4.0, Theme::separator(), 1.0);
-        let st_box = RectF::new(px, notes_bottom + 10.0, pw, status_h);
+        if shows_notes {
+            r.draw_line(px, notes_bottom, px + pw, notes_bottom, Theme::separator(), 1.0);
+        }
+        let st_box = RectF::new(px, buttons_top - 12.0 - status_h, pw, status_h);
         if modal_st.downloading {
             let pct_i = (modal_st.download_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
             let dl_mb = (modal_st.downloaded_bytes as f64) / (1024.0 * 1024.0);
@@ -1087,7 +1131,7 @@ impl AppUi {
                 true,
                 false,
             );
-        } else {
+        } else if shows_notes || !tiny {
             r.draw_text(
                 "点击「自动更新」下载并静默安装最新安装包，更新完成后自动重启。",
                 st_box.inset(0.0, 6.0),
@@ -1100,18 +1144,7 @@ impl AppUi {
             );
         }
 
-        // Bottom 3-button row: capsule controls matching Settings/macOS sheet
-        let btn_y = modal.bottom() - 52.0;
-        let btn_h = 34.0;
-        let gap = 10.0;
-        let remind_w = 112.0;
-        let skip_w = 132.0;
-        let auto_w = (pw - remind_w - skip_w - gap * 2.0).max(120.0);
-
-        let remind_btn = RectF::new(px, btn_y, remind_w, btn_h);
-        let skip_btn = RectF::new(remind_btn.right() + gap, btn_y, skip_w, btn_h);
-        let auto_btn = RectF::new(skip_btn.right() + gap, btn_y, auto_w, btn_h);
-
+        let (remind_btn, skip_btn, auto_btn) = (rects[0], rects[1], rects[2]);
         self.draw_modal_capsule_button(
             r,
             remind_btn,
@@ -1670,7 +1703,7 @@ impl AppUi {
                 artist,
                 RectF::new(name_x, row.y, name_w, row.h),
                 if layout.compact { 12.6 } else { 13.6 },
-                if hov { 600 } else { 500 },
+                500,
                 Theme::text_primary(),
                 TextAlign::Left,
                 true,
@@ -1704,34 +1737,16 @@ impl AppUi {
             );
         }
 
-        let cancel_hov = layout.cancel_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.draw_liquid_glass_button(
+        self.draw_modal_capsule_button(
+            r,
             layout.cancel_btn,
-            10.0,
             GlassBtnVariant::Regular,
-            cancel_hov,
-            self.mouse_down,
-            self.mouse_pos,
-            self.glass_off(),
-        );
-        r.draw_text(
             "取消",
-            layout.cancel_btn,
             if layout.compact { 12.2 } else { 13.0 },
             500,
-            if cancel_hov {
-                Theme::text_primary()
-            } else {
-                Theme::text_secondary()
-            },
-            TextAlign::Center,
-            true,
-            false,
+            Theme::text_primary(),
+            Some(UiAction::CloseArtistPicker),
         );
-        self.hit_regions.push(HitRegion {
-            rect: layout.cancel_btn,
-            action: UiAction::CloseArtistPicker,
-        });
 
         Self::end_popover_morph_content(r, morph_guard);
         if is_closing {
@@ -1750,10 +1765,11 @@ impl AppUi {
         pw: f32,
         prompt: &ConfirmPrompt,
     ) {
+        let title_size = Self::fitted_size(r, prompt.title, pw, 19.5, 13.5);
         r.draw_text(
             prompt.title,
             RectF::new(px, modal.y + 20.0, pw, 28.0),
-            19.5,
+            title_size,
             700,
             Theme::text_primary(),
             TextAlign::Left,
@@ -1796,31 +1812,16 @@ impl AppUi {
                 (GlassBtnVariant::Tinted(blue), white),
             )
         };
-        let confirm_w = (r.measure_single_line_text_width(
-            &i18n::translate_ui_text(prompt.confirm_label),
-            13.0,
-            600,
-        ) + 36.0)
-            .clamp(80.0, (pw * 0.6).max(80.0));
-        let cancel_w = 80.0f32.min(pw - confirm_w - 10.0).max(40.0);
-        let btn_y = modal.bottom() - 52.0;
-        let confirm_r = RectF::new(px + pw - confirm_w, btn_y, confirm_w, 34.0);
-        let cancel_r = RectF::new(confirm_r.x - 10.0 - cancel_w, btn_y, cancel_w, 34.0);
+        let widths = [
+            dialog_button_width(r, "取消", 13.0, 600, 84.0),
+            dialog_button_width(r, prompt.confirm_label, 13.0, 600, 84.0),
+        ];
+        let rects = layout_dialog_buttons(&widths, px, pw, modal.bottom() - 18.0, 34.0, false);
         for (rect, label, (variant, color), action) in [
-            (cancel_r, "取消", cancel_look, UiAction::ClosePromptCancel),
-            (confirm_r, prompt.confirm_label, confirm_look, UiAction::ConfirmPromptAccept),
+            (rects[0], "取消", cancel_look, UiAction::ClosePromptCancel),
+            (rects[1], prompt.confirm_label, confirm_look, UiAction::ConfirmPromptAccept),
         ] {
-            r.draw_liquid_glass_button(
-                rect,
-                10.0,
-                variant,
-                rect.contains(self.mouse_pos.0, self.mouse_pos.1),
-                self.mouse_down,
-                self.mouse_pos,
-                self.glass_off(),
-            );
-            r.draw_text(label, rect, 13.0, 600, color, TextAlign::Center, true, false);
-            self.hit_regions.push(HitRegion { rect, action });
+            self.draw_modal_capsule_button(r, rect, variant, label, 13.0, 600, color, Some(action));
         }
     }
 
@@ -1857,11 +1858,15 @@ impl AppUi {
         } else {
             (win_rect.w - 12.0).max(200.0)
         };
-        let mh = if win_rect.h >= 244.0 {
-            206.0f32.min(win_rect.h - 40.0)
-        } else {
-            (win_rect.h - 16.0).max(196.0)
+        let pad_x = if mw < 340.0 { 14.0 } else { 24.0 };
+        let labels: Vec<&'static str> = match &self.confirm_prompt {
+            Some(prompt) => vec!["取消", prompt.confirm_label],
+            None => vec!["取消", "直接退出", "最小化到托盘"],
         };
+        let widths: Vec<f32> =
+            labels.iter().map(|label| dialog_button_width(r, label, 13.0, 600, 84.0)).collect();
+        let buttons_h = dialog_buttons_height(&widths, mw - pad_x * 2.0, 34.0);
+        let mh = (172.0 + buttons_h).min((win_rect.h - 16.0).max(196.0));
         let modal = RectF::new(
             win_rect.center_x() - mw * 0.5,
             win_rect.center_y() - mh * 0.5,
@@ -1899,7 +1904,6 @@ impl AppUi {
         }
         let morph_guard = self.begin_popover_morph_content(r, modal, &morph);
 
-        let pad_x = if mw < 340.0 { 14.0 } else { 24.0 };
         let px = modal.x + pad_x;
         let pw = modal.w - pad_x * 2.0;
 
@@ -1924,7 +1928,7 @@ impl AppUi {
         );
         r.draw_text(
             "要最小化到托盘还是退出？",
-            RectF::new(px, modal.y + 56.0, pw, 52.0),
+            RectF::new(px, modal.y + 52.0, pw, 40.0),
             13.4,
             400,
             Theme::text_secondary(),
@@ -1934,7 +1938,8 @@ impl AppUi {
         );
 
         // Remember choice checkbox row (default checked!)
-        let cb_row = RectF::new(px - 6.0, modal.bottom() - 98.0, pw + 12.0, 32.0);
+        let cb_row =
+            RectF::new(px - 6.0, modal.bottom() - buttons_h - 64.0, pw + 12.0, 32.0);
         let cb_hov = cb_row.contains(self.mouse_pos.0, self.mouse_pos.1);
         if cb_hov {
             r.fill_rounded_rect(cb_row, 8.0, Theme::row_hover());
@@ -1947,15 +1952,25 @@ impl AppUi {
             r.fill_rounded_rect(cb_box, 5.0, Theme::ink(0.05));
             r.stroke_rounded_rect_inset(cb_box, 5.0, Theme::ink(0.32), 1.2);
         }
+        let remember = "记住我的选择（可在设置中修改）";
+        let remember_r = RectF::new(
+            cb_box.right() + 10.0,
+            cb_row.y,
+            (cb_row.right() - cb_box.right() - 14.0).max(80.0),
+            cb_row.h,
+        );
+        let remember_w =
+            r.measure_single_line_text_width(&i18n::translate_ui_text(remember), 12.8, 400);
+        let wraps = remember_w > remember_r.w;
         r.draw_text(
-            "记住我的选择（可在设置中修改）",
-            RectF::new(cb_box.right() + 10.0, cb_row.y, (cb_row.right() - cb_box.right() - 14.0).max(80.0), cb_row.h),
-            12.8,
+            remember,
+            remember_r,
+            if wraps { 11.6 } else { 12.8 },
             400,
             Theme::ink(0.86),
             TextAlign::Left,
             true,
-            false,
+            wraps,
         );
         self.hit_regions.push(HitRegion {
             rect: cb_row,
@@ -1963,93 +1978,33 @@ impl AppUi {
         });
 
         // Bottom action buttons: [取消]    [直接退出] [最小化到托盘]
-        let btn_y = modal.bottom() - 52.0;
-        let btn_h = 34.0;
-        let gap = if mw < 300.0 { 6.0 } else { 10.0 };
-        let (cancel_w, exit_w, tray_w) = if pw >= 340.0 {
-            (80.0, 102.0, 134.0)
-        } else {
-            let avail = (pw - gap * 2.0).max(120.0);
-            (avail * 0.24, avail * 0.32, avail * 0.44)
-        };
-        let cancel_btn = RectF::new(px, btn_y, cancel_w, btn_h);
-        let tray_btn = RectF::new(px + pw - tray_w, btn_y, tray_w, btn_h);
-        let exit_btn = RectF::new(tray_btn.x - gap - exit_w, btn_y, exit_w, btn_h);
-
-        let cancel_hov = cancel_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.draw_liquid_glass_button(
-            cancel_btn,
-            10.0,
-            GlassBtnVariant::Regular,
-            cancel_hov,
-            self.mouse_down,
-            self.mouse_pos,
-            self.glass_off(),
-        );
-        r.draw_text(
-            "取消",
-            cancel_btn,
-            13.0,
-            500,
-            Theme::text_secondary(),
-            TextAlign::Center,
-            true,
-            false,
-        );
-        self.hit_regions.push(HitRegion {
-            rect: cancel_btn,
-            action: UiAction::ClosePromptCancel,
-        });
-
-        let exit_hov = exit_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.draw_liquid_glass_button(
-            exit_btn,
-            10.0,
-            GlassBtnVariant::Regular,
-            exit_hov,
-            self.mouse_down,
-            self.mouse_pos,
-            self.glass_off(),
-        );
-        r.draw_text(
-            "直接退出",
-            exit_btn,
-            13.0,
-            600,
-            Theme::text_primary(),
-            TextAlign::Center,
-            true,
-            false,
-        );
-        self.hit_regions.push(HitRegion {
-            rect: exit_btn,
-            action: UiAction::ClosePromptChoose(CloseWindowAction::Exit),
-        });
-
-        let tray_hov = tray_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.draw_liquid_glass_button(
-            tray_btn,
-            10.0,
-            GlassBtnVariant::Tinted(ios_blue),
-            tray_hov,
-            self.mouse_down,
-            self.mouse_pos,
-            self.glass_off(),
-        );
-        r.draw_text(
-            "最小化到托盘",
-            tray_btn,
-            13.0,
-            600,
-            Color::rgb(255, 255, 255),
-            TextAlign::Center,
-            true,
-            false,
-        );
-        self.hit_regions.push(HitRegion {
-            rect: tray_btn,
-            action: UiAction::ClosePromptChoose(CloseWindowAction::MinimizeToTray),
-        });
+        let rects = layout_dialog_buttons(&widths, px, pw, modal.bottom() - 18.0, 34.0, true);
+        let white = Color::rgb(255, 255, 255);
+        for (rect, label, variant, color, action) in [
+            (
+                rects[0],
+                labels[0],
+                GlassBtnVariant::Regular,
+                Theme::text_secondary(),
+                UiAction::ClosePromptCancel,
+            ),
+            (
+                rects[1],
+                labels[1],
+                GlassBtnVariant::Regular,
+                Theme::text_primary(),
+                UiAction::ClosePromptChoose(CloseWindowAction::Exit),
+            ),
+            (
+                rects[2],
+                labels[2],
+                GlassBtnVariant::Tinted(ios_blue),
+                white,
+                UiAction::ClosePromptChoose(CloseWindowAction::MinimizeToTray),
+            ),
+        ] {
+            self.draw_modal_capsule_button(r, rect, variant, label, 13.0, 600, color, Some(action));
+        }
         Self::end_popover_morph_content(r, morph_guard);
         if is_closing {
             self.hit_regions.truncate(hit_mark);
@@ -3687,20 +3642,23 @@ impl AppUi {
         let translated = i18n::translate_ui_text(msg);
         let tr = translated.as_ref();
         let single_w = r.measure_single_line_text_width(tr, 12.8, 500).ceil();
+        let icon = Self::banner_icon(msg, is_err);
+        let icon_w = if icon.is_some() { 23.0 } else { 0.0 };
         let compact_cap = if area.w < 360.0 {
             (area.w - 24.0).max(120.0)
         } else {
             (area.w - 60.0).min(560.0).max(220.0)
         };
-        let base_w = banner_toast_width_for_area(area.w, msg).min(compact_cap);
+        let base_w = banner_toast_width_for_area(area.w, single_w + icon_w).min(compact_cap);
         let exp_max_w = (area.w - if area.w < 360.0 { 16.0 } else { 40.0 }).max(base_w);
-        let exp_w = (single_w + 36.0).clamp(base_w, exp_max_w);
-        let wrap_w = (exp_w - 32.0).max(40.0);
+        let exp_w = (single_w + icon_w + 36.0).clamp(base_w, exp_max_w);
+        let wrap_w = (exp_w - 32.0 - icon_w).max(40.0);
         let wrapped_h = r
             .measure_wrapped_text_height_raw(tr, wrap_w, 12.8, 500)
             .ceil();
         let exp_h = (wrapped_h + 18.0).clamp(36.0, 220.0);
-        let can_expand = !is_closing && (single_w > (base_w - 32.0) + 1.0 || exp_h > 38.0);
+        let can_expand =
+            !is_closing && (single_w > (base_w - 32.0 - icon_w) + 1.0 || exp_h > 38.0);
         self.banner_can_expand = can_expand;
 
         let expand_t = if self.settings.reduce_motion {
@@ -3708,7 +3666,13 @@ impl AppUi {
         } else {
             self.banner_expand_spring.value.clamp(0.0, 1.0)
         };
+        // A new message in an open toast: the capsule glides to its width, the text fades in.
+        let swap = smoothstep(0.0, 1.0, self.banner_swap_t);
         let bw = base_w + (exp_w - base_w) * expand_t;
+        let bw = if swap < 1.0 { self.banner_swap_from_w + (bw - self.banner_swap_from_w) * swap } else { bw };
+        if swap >= 1.0 {
+            self.banner_swap_from_w = bw;
+        }
         let bh = 36.0 + (exp_h - 36.0) * expand_t;
         let cur_w = (bw * (0.78 + 0.22 * u)).max(84.0);
         let cur_h = (bh * (0.82 + 0.18 * u)).max(24.0);
@@ -3721,7 +3685,7 @@ impl AppUi {
         let content_alpha = if is_closing {
             smoothstep(0.45, 0.90, open_t)
         } else {
-            smoothstep(0.18, 0.65, open_t)
+            smoothstep(0.18, 0.65, open_t) * swap
         };
         let blur_boost = (1.0 - tc).powf(1.4) * 5.0;
         let tint = if is_err {
@@ -3749,23 +3713,36 @@ impl AppUi {
             if expand_t > 0.08 && exp_h > 38.0 {
                 // Keep final wrapped line breaks centered and clipped so lines do not reflow mid-spring.
                 let clip_r = toast.inset(12.0, 4.0);
+                let text_x = toast.center_x() - (wrap_w + icon_w) * 0.5 + icon_w;
+                if let Some(icon) = icon {
+                    let at = (text_x - icon_w * 0.5 - 4.0, toast.y + 18.0);
+                    Self::draw_banner_icon(r, icon, at, content_alpha);
+                }
                 let text_r = RectF::new(
-                    toast.center_x() - wrap_w * 0.5,
+                    text_x,
                     toast.y + ((toast.h - wrapped_h) * 0.5).max(8.0),
                     wrap_w,
                     (wrapped_h + 4.0).max(16.0),
                 );
                 r.push_clip(clip_r);
-                r.draw_text_raw(tr, text_r, 12.8, 500, toast_fg, TextAlign::Center, false, true);
+                let align = if icon.is_some() { TextAlign::Left } else { TextAlign::Center };
+                r.draw_text_raw(tr, text_r, 12.8, 500, toast_fg, align, false, true);
                 r.pop_clip();
             } else {
+                let room = (toast.w - 32.0 - icon_w).max(20.0);
+                let text_w = (single_w + 1.0).min(room);
+                let text_x = toast.center_x() - (text_w + icon_w) * 0.5 + icon_w;
+                if let Some(icon) = icon {
+                    let at = (text_x - icon_w * 0.5 - 4.0, toast.center_y());
+                    Self::draw_banner_icon(r, icon, at, content_alpha);
+                }
                 r.draw_text_raw(
                     tr,
-                    toast.inset(16.0, 0.0),
+                    RectF::new(text_x, toast.y, text_w, toast.h),
                     12.8,
                     500,
                     toast_fg,
-                    TextAlign::Center,
+                    TextAlign::Left,
                     true,
                     false,
                 );
@@ -3779,74 +3756,97 @@ impl AppUi {
         }
     }
 
+    /// An alert for errors, a tick once something is done, nothing for plain notes.
+    fn banner_icon(msg: &str, is_err: bool) -> Option<BannerIcon> {
+        if is_err {
+            Some(BannerIcon::Alert)
+        } else if msg.starts_with('已') {
+            Some(BannerIcon::Done)
+        } else {
+            None
+        }
+    }
+
+    fn draw_banner_icon(
+        r: &mut D2DRenderer,
+        icon: BannerIcon,
+        (cx, cy): (f32, f32),
+        alpha: f32,
+    ) {
+        let white = Color::rgba(255, 255, 255, alpha);
+        match icon {
+            BannerIcon::Alert => {
+                let ring = RectF::new(cx - 7.5, cy - 7.5, 15.0, 15.0);
+                r.stroke_rounded_rect_inset(ring, 7.5, white, 1.4);
+                r.draw_line(cx, cy - 3.8, cx, cy + 0.9, white, 1.6);
+                r.fill_circle(cx, cy + 3.5, 1.0, white);
+            }
+            BannerIcon::Done => {
+                r.fill_circle(cx, cy, 7.5, Theme::signal_green().with_alpha(alpha));
+                let mark = RectF::new(cx - 4.5, cy - 4.5, 9.0, 9.0);
+                r.draw_icon(SfIcon::Check, mark, white);
+            }
+        }
+    }
+
     /// Centered frosted `选择本地文件夹` directory checklist modal matching the Local Music redesign.
     pub(in crate::app_ui) fn draw_local_folder_picker_modal(
         &mut self,
         r: &mut D2DRenderer,
         win_rect: RectF,
     ) {
-        let Some(mut modal_state) = self.local_folder_modal.take() else {
+        let is_closing = self.local_folder_modal.is_none();
+        let taken = if is_closing {
+            self.closing_local_folder_modal.take()
+        } else {
+            self.local_folder_modal.take()
+        };
+        let Some(mut modal_state) = taken else {
             return;
         };
-
-        // Backdrop dimming scrim
-        r.fill_rect(win_rect, Theme::scrim(0.48));
-        self.hit_regions.push(HitRegion {
-            rect: win_rect,
-            action: UiAction::CloseLocalFolderPickerModal,
-        });
-
+        let hit_mark = self.hit_regions.len();
         let mw = 460.0f32.min((win_rect.w - 40.0).max(280.0));
-        let mh = 446.0f32.min((win_rect.h - 60.0).max(280.0));
-        let modal = RectF::new(
+        let rows = modal_state.entries.len().max(3) as f32;
+        let mh = (166.0 + rows * 40.0).min(446.0).min((win_rect.h - 60.0).max(280.0));
+        let base_panel = RectF::new(
             win_rect.center_x() - mw * 0.5,
             win_rect.center_y() - mh * 0.5,
             mw,
             mh,
         );
-        self.hit_regions.push(HitRegion {
-            rect: modal,
-            action: UiAction::SwallowClick,
-        });
-
-        // Frosted surface routed strictly through semantic Theme tokens
-        r.draw_liquid_glass_more_popover(modal, 22.0, 1.0, 1.0, 0.0, self.glass_off());
-
-        // Top header: centered bold title + top-right close `×`
-        let close_r = RectF::new(modal.right() - 42.0, modal.y + 14.0, 28.0, 28.0);
-        let close_hov = close_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-        if close_hov {
-            r.fill_rounded_rect(close_r, 14.0, Theme::row_hover());
-        }
-        r.draw_text(
-            "×",
-            close_r,
-            17.5,
-            500,
-            if close_hov {
-                Theme::text_primary()
+        let open_t = if self.settings.reduce_motion {
+            if is_closing { 0.0 } else { 1.0 }
+        } else {
+            self.local_folder_open_spring.value
+        };
+        let Some((modal, ease, pushed_fade, pushed_clip)) = self.begin_settings_style_modal_shell(
+            r,
+            win_rect,
+            base_panel,
+            open_t,
+            is_closing,
+            UiAction::CloseLocalFolderPickerModal,
+        ) else {
+            if is_closing {
+                self.closing_local_folder_modal = Some(modal_state);
             } else {
-                Theme::text_secondary()
-            },
-            TextAlign::Center,
-            true,
-            false,
-        );
-        self.hit_regions.push(HitRegion {
-            rect: close_r,
-            action: UiAction::CloseLocalFolderPickerModal,
-        });
+                self.local_folder_modal = Some(modal_state);
+            }
+            return;
+        };
 
         r.draw_text(
             "选择文件夹",
-            RectF::new(modal.x + 48.0, modal.y + 16.0, modal.w - 96.0, 26.0),
-            17.5,
+            RectF::new(modal.x + 24.0, modal.y + 20.0, modal.w - 92.0, 28.0),
+            19.5,
             700,
             Theme::text_primary(),
-            TextAlign::Center,
+            TextAlign::Left,
             true,
             false,
         );
+        let close_r = RectF::new(modal.right() - 20.0 - 32.0, modal.y + 18.0, 32.0, 32.0);
+        self.draw_modal_close_capsule(r, close_r, UiAction::CloseLocalFolderPickerModal);
 
         // Subtitle
         r.draw_text(
@@ -3978,70 +3978,39 @@ impl AppUi {
             Theme::separator(),
             1.0,
         );
-        let btn_w = 136.0f32;
-        let btn_h = 38.0f32;
-        let btn_gap = 16.0f32;
-        let total_bw = btn_w * 2.0 + btn_gap;
-        let bx0 = modal.center_x() - total_bw * 0.5;
-        let by = modal.bottom() - footer_h + 20.0;
-
-        let add_btn = RectF::new(bx0, by, btn_w, btn_h);
-        let add_hov = add_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.fill_rounded_rect(
-            add_btn,
-            btn_h * 0.5,
-            if add_hov {
-                Theme::row_hover()
-            } else {
-                Theme::bg_tertiary()
-            },
-        );
-        if !Theme::is_light() {
-            r.stroke_rounded_rect_inset(add_btn, btn_h * 0.5, Theme::separator(), 1.0);
-        }
-        r.draw_text(
+        let widths = [
+            dialog_button_width(r, "添加文件夹", 13.0, 500, 120.0),
+            dialog_button_width(r, "好", 13.0, 600, 104.0),
+        ];
+        let (x, w) = (modal.x + 24.0, modal.w - 48.0);
+        let rects = layout_dialog_buttons(&widths, x, w, modal.bottom() - 18.0, 36.0, true);
+        self.draw_modal_capsule_button(
+            r,
+            rects[0],
+            GlassBtnVariant::Regular,
             "添加文件夹",
-            add_btn,
-            13.2,
-            600,
+            13.0,
+            500,
             Theme::text_primary(),
-            TextAlign::Center,
-            true,
-            false,
+            Some(UiAction::AddFolderInLocalFolderModal),
         );
-        self.hit_regions.push(HitRegion {
-            rect: add_btn,
-            action: UiAction::AddFolderInLocalFolderModal,
-        });
-
-        let ok_btn = RectF::new(add_btn.right() + btn_gap, by, btn_w, btn_h);
-        let ok_hov = ok_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.fill_rounded_rect(
-            ok_btn,
-            btn_h * 0.5,
-            if ok_hov && self.mouse_down {
-                Theme::accent().with_alpha(0.84)
-            } else if ok_hov {
-                Theme::accent_hover()
-            } else {
-                Theme::accent()
-            },
-        );
-        r.draw_text(
-            &crate::i18n::ui_label("好"),
-            ok_btn,
-            13.2,
+        self.draw_modal_capsule_button(
+            r,
+            rects[1],
+            GlassBtnVariant::Tinted(Theme::accent()),
+            &i18n::ui_label("好"),
+            13.0,
             600,
-            Theme::on_accent(Theme::accent()),
-            TextAlign::Center,
-            true,
-            false,
+            Self::modal_tinted_fg(Theme::accent()),
+            Some(UiAction::ConfirmLocalFolderPickerModal),
         );
-        self.hit_regions.push(HitRegion {
-            rect: ok_btn,
-            action: UiAction::ConfirmLocalFolderPickerModal,
-        });
 
-        self.local_folder_modal = Some(modal_state);
+        Self::finish_settings_style_modal_shell(r, modal, ease, pushed_fade, pushed_clip);
+        if is_closing {
+            self.hit_regions.truncate(hit_mark);
+            self.closing_local_folder_modal = Some(modal_state);
+        } else {
+            self.local_folder_modal = Some(modal_state);
+        }
     }
 }

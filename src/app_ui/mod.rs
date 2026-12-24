@@ -213,11 +213,14 @@ mod compact;
 mod context_menu;
 mod detail_parts;
 use detail_parts::*;
+mod dialog_buttons;
+use dialog_buttons::{dialog_button_width, dialog_buttons_height, layout_dialog_buttons};
 mod fetch;
 mod helpers;
 mod input;
 mod lifecycle;
 mod live_tick;
+mod menu_nav;
 use live_tick::MiniProgress;
 mod local_playlists;
 mod messages;
@@ -254,6 +257,7 @@ pub(crate) use settings_window::{SettingsSurface, SettingsWindowCmd, SETTINGS_TI
 mod sidebar;
 mod sidebar_nav;
 mod text_edit;
+mod tooltip;
 use text_edit::{FieldTextStyle, TextFieldId};
 mod track_row;
 use track_row::*;
@@ -659,6 +663,9 @@ pub struct AppUi {
     pub banner_hovered: bool,
     pub banner_can_expand: bool,
     banner_hover_last_at: Option<Instant>,
+    /// 0 → 1 while a new message takes the place of the one on screen.
+    banner_swap_t: f32,
+    banner_swap_from_w: f32,
     pub playback_loading: bool,
     pub playback_loading_started: Option<Instant>,
     pub playback_loading_track_id: Option<String>,
@@ -754,6 +761,7 @@ pub struct AppUi {
     home_eq_cadence_accum_sec: f32,
     last_sidebar_eq_rect: Option<RectF>,
     live: live_tick::LiveTick,
+    tooltip: tooltip::Tooltip,
     last_visible_playing_row_rect: Option<RectF>,
     last_detail_hero_rect: Option<RectF>,
     last_detail_hero_radius: f32,
@@ -833,6 +841,7 @@ pub struct AppUi {
     pub pending_detail_motion_url: Option<String>,
     // Unified `•••` Liquid Glass Context Menu + Cross-Platform Playlist Transfer Modal + Play Next Queue
     pub context_menu: Option<ContextMenuState>,
+    menu_nav: menu_nav::MenuNav,
     pub artist_picker_modal: Option<ArtistPickerModal>,
     pub transfer_modal: Option<PlaylistTransferState>,
     pub bg_playlist_transfer: Option<PlaylistTransferState>,
@@ -917,6 +926,8 @@ pub struct AppUi {
     pub banner_toast_spring: lyrics::Spring1D,
     pub banner_expand_spring: lyrics::Spring1D,
     closing_context_menu: Option<ContextMenuState>,
+    closing_local_folder_modal: Option<LocalFolderPickerModalState>,
+    local_folder_open_spring: lyrics::Spring1D,
     closing_transfer_modal: Option<PlaylistTransferState>,
     closing_update_modal: Option<UpdateAvailableModalState>,
     closing_whats_new_modal: Option<WhatsNewModalState>,

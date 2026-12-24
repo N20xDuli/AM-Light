@@ -1662,6 +1662,7 @@ impl SettingsSurface {
                 ui.draw_output_device_popover(r, frame);
             }
             if ui.local_folder_modal.is_some() {
+                ui.local_folder_open_spring.snap(1.);
                 ui.draw_local_folder_picker_modal(r, frame);
             }
             if ui.listen_together.modal_open {
