@@ -158,7 +158,7 @@ impl D2DRenderer {
             }
             self.live.patches.push(LivePatch { px: *px, below });
         }
-        self.live.ready = !self.live.blocked.get();
+        self.live.ready = !self.live.blocked.get() && !self.live.patches.is_empty();
     }
 
     fn new_live_bitmap(&self, size: D2D_SIZE_U) -> Option<ID2D1Bitmap1> {
@@ -256,7 +256,11 @@ impl D2DRenderer {
             self.dc.EndDraw(None, None).and_then(|_| {
                 let params = DXGI_PRESENT_PARAMETERS {
                     DirtyRectsCount: rects.len() as u32,
-                    pDirtyRects: rects.as_mut_ptr(),
+                    pDirtyRects: if rects.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        rects.as_mut_ptr()
+                    },
                     pScrollRect: std::ptr::null_mut(),
                     pScrollOffset: std::ptr::null_mut(),
                 };

@@ -298,4 +298,31 @@ mod tests {
         drop(r);
         destroy_offscreen_test_window(hwnd, com_init);
     }
+
+    #[test]
+    fn empty_live_patches_skip_live_tick_without_present_errors() {
+        let (hwnd, com_init, small) =
+            create_offscreen_test_renderer(windows::core::w!("AMLightLiveTickEmpty"));
+        drop(small);
+        let mut r = D2DRenderer::new(hwnd, 1500, 1000, 1.25).expect("D2DRenderer::new");
+        let mut ui = playing_ui(PageRoute::Settings, UiSurfaceStyle::Solid);
+        ui.smtc.duration_sec = 0.0;
+        ui.settings.sidebar_collapsed = true;
+        ui.sidebar_open_spring.value = 0.0;
+        ui.sidebar_open_spring.target = 0.0;
+        ui.sidebar_open_spring.velocity = 0.0;
+        for _ in 0..60 {
+            frame(&mut ui, &mut r, None);
+        }
+        assert!(ui.fits_live_tick(), "settings page should be eligible for live tick");
+        frame(&mut ui, &mut r, Some(true));
+        assert!(!r.live_ready(), "empty live patches must not arm live tick");
+        ui.eq_bars_smooth = [0.2, 0.4, 0.6, 0.4, 0.2];
+        frame(&mut ui, &mut r, Some(true));
+        assert_eq!(r.frame_stats().live_ticks, 0);
+        assert_eq!(r.total_d2d_end_draw_errors(), 0);
+        drop(ui);
+        drop(r);
+        destroy_offscreen_test_window(hwnd, com_init);
+    }
 }

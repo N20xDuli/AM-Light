@@ -4397,6 +4397,7 @@ fn clear_player_fields_locked(
     g.audio_quality = None;
     g.stream_specs = None;
     g.last_updated = Instant::now();
+    *PLAYING_FILE.write().unwrap_or_else(|e| e.into_inner()) = None;
     NATIVE_ACTIVE.store(false, Ordering::Release);
     (
         g.worker_join.take(),
