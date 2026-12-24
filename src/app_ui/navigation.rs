@@ -964,16 +964,10 @@ impl AppUi {
             if gen_arc.load(std::sync::atomic::Ordering::Acquire) != gen {
                 return;
             }
-            if !dirty_arc.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                return;
-            }
-            let to_write = snap_arc.lock().ok().and_then(|mut g| g.take());
-            if let Some(store) = to_write {
-                let _ = tokio::task::spawn_blocking(move || {
-                    store.save_to_path(&path);
-                })
-                .await;
-            }
+            let _ = tokio::task::spawn_blocking(move || {
+                AppSettings::write_pending(&dirty_arc, &snap_arc, |store| store.save_to_path(&path));
+            })
+            .await;
         });
     }
 
@@ -1185,16 +1179,10 @@ impl AppUi {
             if gen_arc.load(std::sync::atomic::Ordering::Acquire) != gen {
                 return;
             }
-            if !dirty_arc.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                return;
-            }
-            let to_write = snap_arc.lock().ok().and_then(|mut g| g.take());
-            if let Some(cache) = to_write {
-                let _ = tokio::task::spawn_blocking(move || {
-                    cache.save_to_path(&path);
-                })
-                .await;
-            }
+            let _ = tokio::task::spawn_blocking(move || {
+                AppSettings::write_pending(&dirty_arc, &snap_arc, |cache| cache.save_to_path(&path));
+            })
+            .await;
         });
     }
 
