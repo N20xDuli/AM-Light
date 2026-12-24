@@ -3836,6 +3836,9 @@ fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
                 "新增液态玻璃灵动弹窗与专辑背景色彩展开动效".to_string(),
                 "支持自定义纯色、位图、矢量与动态 SVG 背景".to_string(),
             ],
+            sections: Vec::new(),
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
         });
         ui.whats_new_modal_open_spring = am_light_lib::lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0);
         ui.whats_new_modal_open_spring.target = 1.0;

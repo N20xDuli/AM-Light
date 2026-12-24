@@ -1000,11 +1000,11 @@ impl AppUi {
             self.local_anim.batch_t = batch_target;
         }
 
-        let k_more = 1.0 - (-20.0 * dt_c).exp();
-        self.local_anim.more_popover_t +=
-            (more_target - self.local_anim.more_popover_t) * k_more;
-        if (more_target - self.local_anim.more_popover_t).abs() < 0.004 {
-            self.local_anim.more_popover_t = more_target;
+        let k_more = dt_c;
+        if more_target > 0.5 {
+            self.local_anim.more_popover_t = (self.local_anim.more_popover_t + k_more / 0.52).min(1.0);
+        } else {
+            self.local_anim.more_popover_t = (self.local_anim.more_popover_t - k_more / 0.28).max(0.0);
         }
 
         if self.local_anim.sort_reveal_t < 1.0 {

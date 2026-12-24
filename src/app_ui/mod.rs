@@ -799,6 +799,7 @@ pub struct AppUi {
     pub context_menu: Option<ContextMenuState>,
     pub artist_picker_modal: Option<ArtistPickerModal>,
     pub transfer_modal: Option<PlaylistTransferState>,
+    pub bg_playlist_transfer: Option<PlaylistTransferState>,
     playlist_transfer_abort: Option<tokio::task::AbortHandle>,
     playlist_transfer_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     playlist_transfer_gen: u64,
@@ -860,6 +861,8 @@ pub struct AppUi {
     /// Linear wall-clock animation progress (`0.0..=1.0`, ~520ms open / ~280ms close)
     /// feeding `compute_liquid_glass_more_pose` without double-easing.
     pub more_popover_anim_t: f32,
+    pub queue_popover_anim_t: f32,
+    pub output_device_popover_anim_t: f32,
     pub context_menu_anim_t: f32,
     pub lt_modal_open_spring: lyrics::Spring1D,
     pub transfer_modal_open_spring: lyrics::Spring1D,

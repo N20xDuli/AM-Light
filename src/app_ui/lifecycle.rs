@@ -692,6 +692,7 @@ impl AppUi {
             context_menu: None,
             artist_picker_modal: None,
             transfer_modal: None,
+            bg_playlist_transfer: None,
             playlist_transfer_abort: None,
             playlist_transfer_cancel: None,
             playlist_transfer_gen: 0,
@@ -743,10 +744,10 @@ impl AppUi {
             more_popover_submenu_scroll_y: 0.0,
             more_popover_submenu_max_scroll_y: 0.0,
             lt_btn_anchor: RectF::default(),
-            context_menu_open_spring: lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0),
+            context_menu_open_spring: lyrics::Spring1D::new(0.0, 1.0, 220.0, 26.0),
             context_submenu_open_spring: lyrics::Spring1D::new(0.0, 1.0, 380.0, 29.0),
-            queue_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0),
-            more_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0),
+            queue_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 220.0, 26.0),
+            more_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 220.0, 26.0),
             sidebar_footer_popover_morph: crate::popover_morph::LrPopoverMorph::new(),
             compact_tab_x: crate::popover_morph::LrAnimated::new(
                 0.0,
@@ -768,6 +769,8 @@ impl AppUi {
             theme_crossfade_pending_capture: false,
             more_popover_submenu_open_spring: lyrics::Spring1D::new(0.0, 1.0, 380.0, 29.0),
             more_popover_anim_t: 0.0,
+            queue_popover_anim_t: 0.0,
+            output_device_popover_anim_t: 0.0,
             context_menu_anim_t: 0.0,
             lt_modal_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
             transfer_modal_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
@@ -812,7 +815,7 @@ impl AppUi {
             output_device_scroll_target_y: 0.0,
             output_device_scroll_vel_y: 0.0,
             output_device_max_scroll_y: 0.0,
-            output_device_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0),
+            output_device_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 220.0, 26.0),
             last_devices_refreshed_at: None,
             recording_global_hotkey: None,
             global_hotkey_conflicts: [false; 3],
@@ -1370,10 +1373,24 @@ impl AppUi {
         if let Some(ref mut tm) = self.transfer_modal {
             tm.running = false;
         }
+        self.bg_playlist_transfer = None;
     }
 
     pub fn is_playlist_transfer_in_flight(&self) -> bool {
         self.playlist_transfer_abort.is_some()
+    }
+
+    /// Returns `(progress_0_to_1, accent_color)` whenever a cross-platform playlist transfer
+    /// is actively running (either visible in modal or minimized in background).
+    pub fn active_playlist_transfer_progress(&self) -> Option<(f32, Color)> {
+        let tm = self
+            .transfer_modal
+            .as_ref()
+            .filter(|t| t.running)
+            .or_else(|| self.bg_playlist_transfer.as_ref().filter(|t| t.running))?;
+        let denom = tm.total.max(1) as f32;
+        let num = tm.completed.min(tm.total.max(1)) as f32;
+        Some(((num / denom).clamp(0.0, 1.0), tm.target_backend.accent_color()))
     }
 
     pub fn cancel_update_download(&mut self) {
@@ -1402,9 +1419,13 @@ impl AppUi {
         } else {
             summary.notes
         };
+        let sections = updater::parse_structured_changelog(&notes_src);
         self.whats_new_modal = Some(WhatsNewModalState {
             version: ver,
-            summary_lines: format_release_notes_preview(&notes_src, 8),
+            summary_lines: format_release_notes_preview(&notes_src, 64),
+            sections,
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
         });
     }
 
@@ -4083,8 +4104,22 @@ impl AppUi {
             } else {
                 self.more_popover_anim_t > 0.004
             };
+        let queue_linear_active = !rm
+            && if self.show_queue_popover {
+                self.queue_popover_anim_t < 0.996
+            } else {
+                self.queue_popover_anim_t > 0.004
+            };
+        let output_linear_active = !rm
+            && if self.show_output_device_popover {
+                self.output_device_popover_anim_t < 0.996
+            } else {
+                self.output_device_popover_anim_t > 0.004
+            };
         ctx_linear_active
             || more_linear_active
+            || queue_linear_active
+            || output_linear_active
             || Self::overlay_spring_is_animating(
                 &self.context_menu_open_spring,
                 self.context_menu.is_some(),
@@ -4237,10 +4272,13 @@ impl AppUi {
             || self.settings_overlay_open_t > 0.012
             || self.show_queue_popover
             || self.queue_popover_open_spring.value > 0.012
+            || self.queue_popover_anim_t > 0.008
             || self.show_more_popover
             || self.more_popover_open_spring.value > 0.012
+            || self.more_popover_anim_t > 0.008
             || self.show_output_device_popover
             || self.output_device_popover_open_spring.value > 0.012
+            || self.output_device_popover_anim_t > 0.008
             || self.show_sidebar_footer_popover
             || self.sidebar_footer_popover_morph.is_visible()
             || self.center_prompt_open()
@@ -5550,6 +5588,8 @@ impl AppUi {
                 .alpha_index
                 .is_animating(matches!(self.active_drag, Some(ActiveDrag::AlphaIndexScrub(_))))
             || self.am_sync_running
+            || self.is_playlist_transfer_in_flight()
+            || self.active_playlist_transfer_progress().is_some()
             || self.update_modal.as_ref().is_some_and(|m| m.downloading)
         {
             return true;

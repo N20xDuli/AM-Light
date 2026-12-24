@@ -225,7 +225,9 @@ index! {
         "搜索栏使用材质效果", "搜索栏开启液态玻璃 / 毛玻璃" [NOT_SOLID] => ToggleSearchBarGlass,
         "搜索栏凹陷样式", "凹 凸 recessed" => ToggleSearchBarRecessed,
         "左下侧栏显示个人头像与信息", "侧栏 账号 昵称 profile avatar" => ToggleSidebarFooterShowUserProfile,
+        "左下侧栏入口使用胶囊样式", "侧栏 胶囊 圆形 pill capsule" => ToggleSidebarFooterCapsuleButton,
         "窗口圆角", "沉浸式窗口边框圆角 直角" => SetWindowCornerRadius(_),
+        "动画速度", "动效速度 过渡速度 弹簧 speed animation" => SetAnimationSpeed(_),
     }
     Lyrics () => {
         "歌词", "歌词与桌面歌词",

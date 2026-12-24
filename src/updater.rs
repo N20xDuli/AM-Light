@@ -1353,15 +1353,310 @@ pub fn embedded_changelog_summary(version: &str) -> String {
              • 新增歌词页右下角翻译浮窗，提供开关翻译、开关发音与前往设置三项快捷操作\n\
              • 新增可选歌词音质标识（默认关闭），支持编码/规格/码率开关、图标样式、金色或单色图标与可选边框填充\n\
              • 新增按语言自定义歌词字体与详情页排序及浮层式级联子菜单\n\
+             • 新增无损直通（WASAPI 独占输出，暂停自动释放设备）（贡献者：@ShiomiMio）\n\
+             • 新增网易云音乐与 QQ 音乐更高音质档位（超清母带、臻品母带等）与 dev 构建时间戳\n\
+             • 重做设置结构并新增本地 CUE 分轨、本地歌单、播放队列跨重启恢复与输入法/快捷键支持（贡献者：@ShiomiMio）\n\
              【Bug 修复】\n\
              • 修复独立设置窗口在 Windows 11 下的圆角异常与打开白边闪烁问题\n\
              • 修复侧栏毛玻璃竖条纹（FP16 + 空间抖动）、宽窄切换与近方形窗口封面过小问题\n\
              • 修复本地搜索、评论性能、托盘图标注册与 DIB 兼容应用图标显示问题\n\
+             • 修复 Spotify 重复 EME 授权初始化导致的切歌中断，完善 429 限流保护（贡献者：@JayJiang511）\n\
+             • 修复 B 站视频长 GOP 跳转、竖屏清晰度、静音标记与弹幕密度问题（贡献者：@ShiomiMio）\n\
+             • 修复多声道混合、输出设备断开暂停、曲目结尾截断与队列边界行为（贡献者：@ShiomiMio）\n\
+             • 修复设置容错解析、下载移入回收站、跳过更新与卸载残留问题（贡献者：@ShiomiMio）\n\
+             • 修复网易云无会员歌曲误报为无版权的问题\n\
              【其他改动】\n\
              • 统一歌词页宽模式与窄模式的顶栏和右下角扁平图标样式，移除多余玻璃边框与填充\n\
-             • 重构逐字上浮缩放为无裁剪 DrawGlyphRun，统一全局液态玻璃方向性高光与三点浮窗展开节奏"
+             • 重构逐字上浮缩放为无裁剪 DrawGlyphRun，统一全局液态玻璃方向性高光与三点浮窗展开节奏\n\
+             • 降低播放时的 CPU 与 GPU 占用，支持静止态局部重绘（贡献者：@ShiomiMio）"
         ),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChangelogCategory {
+    NewFeatures,
+    BugFixes,
+    OtherChanges,
+    Experimental,
+}
+
+impl ChangelogCategory {
+    pub const ORDER: [Self; 4] = [
+        Self::NewFeatures,
+        Self::BugFixes,
+        Self::OtherChanges,
+        Self::Experimental,
+    ];
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::NewFeatures => "新增内容",
+            Self::BugFixes => "Bug 修复",
+            Self::OtherChanges => "其他改动",
+            Self::Experimental => "实验性 / 说明",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangelogEntry {
+    pub text: String,
+    pub contributor: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangelogSection {
+    pub category: ChangelogCategory,
+    pub entries: Vec<ChangelogEntry>,
+}
+
+fn is_valid_github_handle(raw: &str) -> bool {
+    let h = raw.trim().trim_start_matches('@');
+    !h.is_empty()
+        && h.len() <= 39
+        && h.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_external_contributor(raw_handle: &str) -> Option<String> {
+    let clean = raw_handle.trim().trim_start_matches('@');
+    if !is_valid_github_handle(clean) || clean.eq_ignore_ascii_case("N20xDuli") {
+        return None;
+    }
+    Some(format!("@{clean}"))
+}
+
+fn classify_changelog_heading(heading: &str) -> Option<ChangelogCategory> {
+    let low = heading.to_ascii_lowercase();
+    if low.contains("new contributor") || heading.contains("新贡献者") {
+        return None;
+    }
+    if heading.contains("实验")
+        || heading.contains("说明")
+        || heading.contains("注意")
+        || low.contains("experimental")
+        || low.contains("known")
+        || low.contains("warning")
+    {
+        Some(ChangelogCategory::Experimental)
+    } else if heading.contains("修复") || low.contains("bug") || low.contains("fix") {
+        Some(ChangelogCategory::BugFixes)
+    } else if heading.contains("新增")
+        || heading.contains("新功能")
+        || low.contains("new feature")
+        || low.contains("features")
+        || low.contains("added")
+        || low.contains("what's new")
+    {
+        Some(ChangelogCategory::NewFeatures)
+    } else if heading.contains("其他")
+        || heading.contains("优化")
+        || heading.contains("调整")
+        || low.contains("other")
+        || low.contains("improvement")
+        || low.contains("changed")
+        || low.contains("performance")
+    {
+        Some(ChangelogCategory::OtherChanges)
+    } else {
+        None
+    }
+}
+
+fn classify_changelog_entry_fallback(text: &str) -> ChangelogCategory {
+    let low = text.to_ascii_lowercase();
+    if text.contains("实验")
+        || text.contains("已知")
+        || text.contains("不推荐")
+        || low.contains("experimental")
+    {
+        ChangelogCategory::Experimental
+    } else if text.starts_with("修复")
+        || text.starts_with("修正")
+        || low.starts_with("fix")
+    {
+        ChangelogCategory::BugFixes
+    } else if text.starts_with("新增")
+        || text.starts_with("支持")
+        || low.starts_with("feat")
+        || low.starts_with("add")
+    {
+        ChangelogCategory::NewFeatures
+    } else {
+        ChangelogCategory::OtherChanges
+    }
+}
+
+fn extract_contributor_from_entry(raw: &str) -> (String, Option<String>) {
+    let mut text = raw.trim().to_string();
+    let mut contributor: Option<String> = None;
+
+    // 1. GitHub auto-generated release notes: "... by @handle in https://.../pull/123" or "... in #123"
+    if let Some(pos) = text.rfind(" by @") {
+        let after = &text[pos + 5..];
+        let handle_end = after
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            .unwrap_or(after.len());
+        let handle = &after[..handle_end];
+        let rest = after[handle_end..].trim();
+        if is_valid_github_handle(handle)
+            && (rest.is_empty() || rest.starts_with("in "))
+        {
+            contributor = is_external_contributor(handle);
+            let mut prefix = text[..pos].trim_end().to_string();
+            if let Some(in_rest) = rest.strip_prefix("in ") {
+                let loc = in_rest.trim();
+                if let Some(pr_num) = loc
+                    .rsplit("/pull/")
+                    .next()
+                    .filter(|s| loc.contains("/pull/") && s.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    if !prefix.contains(&format!("#{pr_num}")) {
+                        prefix.push_str(&format!(" (#{pr_num})"));
+                    }
+                } else if loc.starts_with('#')
+                    && loc[1..].bytes().all(|b| b.is_ascii_digit())
+                    && !prefix.contains(loc)
+                {
+                    prefix.push_str(&format!(" ({loc})"));
+                }
+            }
+            text = prefix;
+        }
+    }
+
+    // 2. Trailing parenthetical forms: （贡献者：@handle） / (by @handle) / （@handle 贡献） / (@handle)
+    if contributor.is_none() {
+        let pair = text
+            .strip_suffix('）')
+            .and_then(|s| s.rsplit_once('（'))
+            .or_else(|| text.strip_suffix(')').and_then(|s| s.rsplit_once('(')));
+        if let Some((before, inner_raw)) = pair {
+            let inner = inner_raw.trim();
+            let candidate = inner
+                .strip_prefix("贡献者：")
+                .or_else(|| inner.strip_prefix("贡献者:"))
+                .or_else(|| inner.strip_prefix("贡献："))
+                .or_else(|| inner.strip_prefix("贡献:"))
+                .or_else(|| inner.strip_prefix("by "))
+                .or_else(|| inner.strip_prefix("BY "))
+                .or_else(|| inner.strip_suffix("贡献"))
+                .unwrap_or(inner)
+                .trim();
+            if candidate.starts_with('@') && is_valid_github_handle(candidate) {
+                contributor = is_external_contributor(candidate);
+                text = before.trim_end().to_string();
+            }
+        }
+    }
+
+    (text, contributor)
+}
+
+/// Parses raw GitHub Release notes or built-in changelog text into categorized sections
+/// while stripping checksum noise and extracting external contributor handles.
+pub fn parse_structured_changelog(notes: &str) -> Vec<ChangelogSection> {
+    use std::collections::HashMap;
+    let mut buckets: HashMap<ChangelogCategory, Vec<ChangelogEntry>> = HashMap::new();
+    let mut current_cat: Option<ChangelogCategory> = None;
+    let mut skip_section = false;
+
+    for raw in notes.lines() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with("---")
+            || line.starts_with("```")
+            || line.starts_with("| ")
+            || line.starts_with("|---")
+        {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        if low.contains("sha256")
+            || low.contains("sha-256")
+            || low.contains("checksum")
+            || low.starts_with("full changelog:")
+            || (line.starts_with("AM Light v") && (line.contains("更新概要") || low.contains("what's new")))
+        {
+            continue;
+        }
+
+        // Heading detection: Markdown `##` / `###` or bracketed `【...】`
+        let bracket_heading = line
+            .strip_prefix('【')
+            .and_then(|s| s.strip_suffix('】'))
+            .map(str::trim);
+        let md_heading = line
+            .starts_with('#')
+            .then(|| line.trim_start_matches('#').trim());
+        if let Some(heading) = bracket_heading.or(md_heading) {
+            if heading.to_ascii_lowercase().contains("new contributor")
+                || heading.contains("新贡献者")
+            {
+                skip_section = true;
+                current_cat = None;
+                continue;
+            }
+            if let Some(cat) = classify_changelog_heading(heading) {
+                skip_section = false;
+                current_cat = Some(cat);
+                continue;
+            }
+            // Unknown markdown heading (e.g. "What's Changed") keeps parsing without skipping.
+            skip_section = false;
+            continue;
+        }
+
+        if skip_section || low.contains("made their first contribution") {
+            continue;
+        }
+
+        let cleaned = line
+            .trim_start_matches("- ")
+            .trim_start_matches("* ")
+            .trim_start_matches("• ")
+            .replace("**", "")
+            .replace('`', "");
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let (entry_text, contributor) = extract_contributor_from_entry(cleaned);
+        if entry_text.is_empty() {
+            continue;
+        }
+        let cat = current_cat.unwrap_or_else(|| classify_changelog_entry_fallback(&entry_text));
+        buckets
+            .entry(cat)
+            .or_default()
+            .push(ChangelogEntry {
+                text: entry_text,
+                contributor,
+            });
+    }
+
+    let mut sections = Vec::new();
+    for cat in ChangelogCategory::ORDER {
+        if let Some(entries) = buckets.remove(&cat) {
+            if !entries.is_empty() {
+                sections.push(ChangelogSection {
+                    category: cat,
+                    entries,
+                });
+            }
+        }
+    }
+    if sections.is_empty() {
+        sections.push(ChangelogSection {
+            category: ChangelogCategory::OtherChanges,
+            entries: vec![ChangelogEntry {
+                text: "体验优化与问题修复".to_string(),
+                contributor: None,
+            }],
+        });
+    }
+    sections
 }
 
 /// Consumes `just_updated_summary.json` if present (and matching or newer than `current_version`),
@@ -1601,5 +1896,52 @@ mod tests {
         assert_eq!(parse_semver("0.4.1-dev"), Some((0, 4, 1)));
         assert!(is_newer_version("0.4.1", "v0.4.2"));
         assert!(!is_newer_version("0.4.1", "v0.4.1-dev"));
+    }
+
+    #[test]
+    fn parse_structured_changelog_categorizes_and_extracts_contributors() {
+        let md = "\
+AM Light v0.4.1 更新概要 / What's New:
+### 新增内容
+- 新增无损直通独占输出（贡献者：@ShiomiMio）
+- 新增独立设置窗口（贡献者：@N20xDuli）
+### Bug 修复
+- 修复 Spotify 授权中断 by @JayJiang511 in https://github.com/N20xDuli/AM-Light/pull/14
+- 修复 B 站竖屏清晰度 by @ShiomiMio in #17
+### 其他改动
+- 优化播放时 CPU 占用 (@ShiomiMio)
+## New Contributors
+- @ShiomiMio made their first contribution in https://github.com/N20xDuli/AM-Light/pull/12
+**Windows x64 安装包校验（SHA-256）**
+- `AM-Light-Setup-v0.4.1-x64.exe`: `0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`
+**Full Changelog**: https://github.com/N20xDuli/AM-Light/compare/v0.4.0...v0.4.1";
+
+        let secs = parse_structured_changelog(md);
+        assert_eq!(secs.len(), 3);
+        assert_eq!(secs[0].category, ChangelogCategory::NewFeatures);
+        assert_eq!(secs[0].entries[0].text, "新增无损直通独占输出");
+        assert_eq!(secs[0].entries[0].contributor.as_deref(), Some("@ShiomiMio"));
+        assert_eq!(secs[0].entries[1].text, "新增独立设置窗口");
+        assert_eq!(secs[0].entries[1].contributor, None, "repo owner excluded");
+
+        assert_eq!(secs[1].category, ChangelogCategory::BugFixes);
+        assert_eq!(secs[1].entries[0].contributor.as_deref(), Some("@JayJiang511"));
+        assert!(secs[1].entries[0].text.contains("(#14)"));
+        assert!(!secs[1].entries[0].text.contains("https://"));
+        assert_eq!(secs[1].entries[1].contributor.as_deref(), Some("@ShiomiMio"));
+        assert!(secs[1].entries[1].text.contains("(#17)"));
+
+        assert_eq!(secs[2].category, ChangelogCategory::OtherChanges);
+        assert_eq!(secs[2].entries[0].contributor.as_deref(), Some("@ShiomiMio"));
+        assert_eq!(secs[2].entries[0].text, "优化播放时 CPU 占用");
+
+        // Auto-classification when headings are omitted
+        let plain = "- 新增某功能\n- 修复某崩溃\n- 实验性功能提示\n- 调整间距";
+        let auto = parse_structured_changelog(plain);
+        assert_eq!(auto.len(), 4);
+        assert_eq!(auto[0].category, ChangelogCategory::NewFeatures);
+        assert_eq!(auto[1].category, ChangelogCategory::BugFixes);
+        assert_eq!(auto[2].category, ChangelogCategory::OtherChanges);
+        assert_eq!(auto[3].category, ChangelogCategory::Experimental);
     }
 }

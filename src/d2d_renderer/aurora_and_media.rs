@@ -3842,16 +3842,8 @@ impl D2DRenderer {
         bmp: &ID2D1Bitmap1,
         inset_frac: f32,
     ) {
-        self.fill_circle(cx, cy, r, Color::rgb(255, 255, 255));
-        let rim = if self.light_mode {
-            Color::rgba(15, 23, 42, 0.12)
-        } else {
-            Color::rgba(255, 255, 255, 0.22)
-        };
-        self.stroke_circle(cx, cy, r - 0.4, rim, 0.75);
         let pad = r * inset_frac;
         let dest = RectF::new(cx - r + pad, cy - r + pad, (r - pad) * 2.0, (r - pad) * 2.0);
-        let clipped = self.push_rounded_clip(RectF::new(cx - r, cy - r, r * 2.0, r * 2.0), r);
         unsafe {
             self.dc.DrawBitmap(
                 bmp,
@@ -3861,9 +3853,6 @@ impl D2DRenderer {
                 None,
                 None,
             );
-        }
-        if clipped {
-            self.pop_layer();
         }
     }
 
@@ -3901,7 +3890,7 @@ impl D2DRenderer {
                     &self.platform_icon_kugou_bmp,
                     KUGOU_LOGO_PNG,
                 ) {
-                    self.draw_embedded_platform_icon_badge(cx, cy, r, &bmp, 0.08);
+                    self.draw_embedded_platform_icon_badge(cx, cy, r, &bmp, 0.02);
                     return;
                 }
             }
@@ -3910,7 +3899,7 @@ impl D2DRenderer {
                     &self.platform_icon_netease_bmp,
                     NETEASE_LOGO_PNG,
                 ) {
-                    self.draw_embedded_platform_icon_badge(cx, cy, r, &bmp, 0.12);
+                    self.draw_embedded_platform_icon_badge(cx, cy, r, &bmp, 0.04);
                     return;
                 }
             }

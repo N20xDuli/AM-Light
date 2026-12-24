@@ -36,6 +36,17 @@ impl AppUi {
             ap.scroll_y = (ap.scroll_y - px).clamp(0.0, ap.max_scroll_y);
             return;
         }
+        if let Some(ref mut wn) = self.whats_new_modal {
+            wn.scroll_y = (wn.scroll_y - px).clamp(0.0, wn.max_scroll_y);
+            return;
+        }
+        if let Some(ref mut tm) = self.transfer_modal {
+            if tm.unmatched_max_scroll_y > 0.0 {
+                tm.unmatched_scroll_y =
+                    (tm.unmatched_scroll_y - px).clamp(0.0, tm.unmatched_max_scroll_y);
+            }
+            return;
+        }
         if let Some(ref mut cm) = self.context_menu {
             if cm.has_floating_submenu()
                 && cm.submenu_max_scroll_y > 0.0
@@ -1084,6 +1095,11 @@ impl AppUi {
                     self.apply_drag_at(x, false);
                     return true;
                 }
+                UiAction::ScrubAnimationSpeed(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::AnimationSpeed(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
                 UiAction::ScrubLiquidGlassRefraction(bar_r) => {
                     self.active_drag = Some(ActiveDrag::LiquidGlassRefraction(bar_r));
                     self.apply_drag_at(x, false);
@@ -1921,6 +1937,17 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            ActiveDrag::AnimationSpeed(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let v = (((0.5 + t * 1.5) * 10.0).round() / 10.0).clamp(0.5, 2.0);
+                self.settings.animation_speed = v;
+                if commit {
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                    }
+                    self.sync_desktop_lyrics();
+                }
+            }
             ActiveDrag::LiquidGlassRefraction(bar) => {
                 let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
                 let v = ((t * 1.8) * 20.0).round() / 20.0;
@@ -2298,7 +2325,11 @@ impl AppUi {
             return true;
         }
         if self.transfer_modal.is_some() {
-            self.execute_action(UiAction::ClosePlaylistTransferModal);
+            if self.transfer_modal.as_ref().is_some_and(|tm| tm.running) {
+                self.execute_action(UiAction::MinimizePlaylistTransferModal);
+            } else {
+                self.execute_action(UiAction::ClosePlaylistTransferModal);
+            }
             return true;
         }
         if self.listen_together.modal_open {

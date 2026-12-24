@@ -1593,6 +1593,223 @@ impl AppUi {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn run_am_fallback_upload_batch(
+        unmatched: Vec<AgentTrackInput>,
+        created_pid: Option<String>,
+        pl_title: &str,
+        import_cfg: std::sync::Arc<am_import::AmImportConfig>,
+        cancel_bg: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        gen: u64,
+        base_completed: usize,
+        matched_n: usize,
+        total: usize,
+        tx: std::sync::mpsc::Sender<AsyncMsg>,
+        hwnd: usize,
+    ) -> (usize, usize, usize, Vec<AgentTrackInput>) {
+        let um_total = unmatched.len();
+        let mut fb_imported = 0usize;
+        let mut fb_failed = 0usize;
+        let mut fb_vip_blocked = 0usize;
+        let mut remaining_unmatched: Vec<AgentTrackInput> = Vec::new();
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        let mut jset = tokio::task::JoinSet::new();
+        for (u_idx, src) in unmatched.into_iter().enumerate() {
+            if cancel_bg.load(std::sync::atomic::Ordering::Acquire) {
+                jset.abort_all();
+                return (fb_imported, fb_failed, fb_vip_blocked, remaining_unmatched);
+            }
+            let Ok(permit) = sem.clone().acquire_owned().await else {
+                remaining_unmatched.push(src);
+                continue;
+            };
+            let cfg_c = std::sync::Arc::clone(&import_cfg);
+            let cancel_c = std::sync::Arc::clone(&cancel_bg);
+            jset.spawn(async move {
+                let _permit = permit;
+                let res =
+                    am_import::download_convert_and_import_track_to_am_library(&src, &cfg_c, cancel_c)
+                        .await;
+                (u_idx, src, res)
+            });
+        }
+        let mut um_done = 0usize;
+        while let Some(joined) = jset.join_next().await {
+            if cancel_bg.load(std::sync::atomic::Ordering::Acquire) {
+                jset.abort_all();
+                return (fb_imported, fb_failed, fb_vip_blocked, remaining_unmatched);
+            }
+            if let Ok((_, src, res)) = joined {
+                um_done += 1;
+                let status_tag = match res {
+                    Ok(ok_res) => {
+                        fb_imported += 1;
+                        let mut target_pls = Vec::new();
+                        if let Some(ref cpid) = created_pid {
+                            target_pls.push((cpid.clone(), pl_title.to_string()));
+                        }
+                        let entry = am_import::AmPendingSyncEntry {
+                            id: am_import::make_pending_entry_key(&ok_res.artist, &ok_res.title),
+                            title: ok_res.title.clone(),
+                            artist: ok_res.artist.clone(),
+                            album: if !ok_res.album.trim().is_empty() {
+                                ok_res.album.clone()
+                            } else {
+                                src.album_name.clone()
+                            },
+                            duration_sec: if ok_res.duration_sec > 0.5 {
+                                ok_res.duration_sec
+                            } else {
+                                src.duration_sec
+                            },
+                            artwork_url: ok_res
+                                .artwork_url
+                                .clone()
+                                .or_else(|| src.artwork_url.clone()),
+                            staged_path: ok_res.final_path.to_string_lossy().to_string(),
+                            source_track_id: src.id.clone(),
+                            source_platform: ok_res.source_platform.to_string(),
+                            output_format: ok_res.output_format.clone(),
+                            target_playlists: target_pls,
+                            linked_playlist_ids: Vec::new(),
+                            auto_add_filename: String::new(),
+                            pre_sync_existing_ids: Vec::new(),
+                            last_error: String::new(),
+                            added_at_unix: current_unix_sec(),
+                            status: am_import::AmSyncVerifyStatus::PendingLocal,
+                            synced_lib_id: None,
+                        };
+                        let _ = tx.send(AsyncMsg::AmPendingSyncUpserted(entry));
+                        format!("已添加 {}", ok_res.output_format)
+                    }
+                    Err(err) => {
+                        fb_failed += 1;
+                        if err.kind == am_import::AmImportFailureKind::VipTrialOnly {
+                            fb_vip_blocked += 1;
+                            remaining_unmatched.push(src.clone());
+                            "需要会员，已跳过".to_string()
+                        } else {
+                            remaining_unmatched.push(src.clone());
+                            "未找到，已跳过".to_string()
+                        }
+                    }
+                };
+                let _ = tx.send(AsyncMsg::PlaylistTransferProgress {
+                    gen,
+                    completed: base_completed + um_done,
+                    matched: matched_n,
+                    fallback_imported: fb_imported,
+                    fallback_failed: fb_failed,
+                    fallback_cloud_uploaded: 0,
+                    total,
+                    phase_label: "正在下载并导入资料库".to_string(),
+                    current_name: format!(
+                        "正在补充 {um_done}/{um_total}：{} - {}（{status_tag}）",
+                        src.name, src.artist_name
+                    ),
+                });
+                Self::post_ui_wake(hwnd);
+            }
+        }
+        (fb_imported, fb_failed, fb_vip_blocked, remaining_unmatched)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_ne_cloud_fallback_upload_batch(
+        unmatched: Vec<AgentTrackInput>,
+        ne_cookie: std::sync::Arc<String>,
+        import_cfg: std::sync::Arc<am_import::AmImportConfig>,
+        cancel_bg: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        gen: u64,
+        base_completed: usize,
+        matched_n: usize,
+        total: usize,
+        tx: std::sync::mpsc::Sender<AsyncMsg>,
+        hwnd: usize,
+    ) -> (Vec<String>, usize, Vec<AgentTrackInput>) {
+        let um_total = unmatched.len();
+        let mut uploaded_ids: Vec<String> = Vec::new();
+        let mut fb_failed = 0usize;
+        let mut remaining_unmatched: Vec<AgentTrackInput> = Vec::new();
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        let mut jset = tokio::task::JoinSet::new();
+        for (u_idx, src) in unmatched.into_iter().enumerate() {
+            if cancel_bg.load(std::sync::atomic::Ordering::Acquire) {
+                jset.abort_all();
+                return (uploaded_ids, fb_failed, remaining_unmatched);
+            }
+            let Ok(permit) = sem.clone().acquire_owned().await else {
+                remaining_unmatched.push(src);
+                continue;
+            };
+            let cfg_c = std::sync::Arc::clone(&import_cfg);
+            let ck_c = std::sync::Arc::clone(&ne_cookie);
+            let cancel_c = std::sync::Arc::clone(&cancel_bg);
+            jset.spawn(async move {
+                let _permit = permit;
+                let audio =
+                    am_import::download_track_audio_for_netease_cloud(&src, &cfg_c, cancel_c).await;
+                let res = match audio {
+                    Ok(payload) => {
+                        netease_api::upload_track_to_cloud_disk(
+                            &payload.bytes,
+                            &payload.file_ext,
+                            &payload.title,
+                            &payload.artist,
+                            &payload.album,
+                            payload.bitrate_kbps,
+                            ck_c.as_str(),
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e.message),
+                };
+                (u_idx, src, res)
+            });
+        }
+        let mut um_done = 0usize;
+        while let Some(joined) = jset.join_next().await {
+            if cancel_bg.load(std::sync::atomic::Ordering::Acquire) {
+                jset.abort_all();
+                return (uploaded_ids, fb_failed, remaining_unmatched);
+            }
+            if let Ok((_, src, res)) = joined {
+                um_done += 1;
+                let status_tag = match res {
+                    Ok(up) => {
+                        uploaded_ids.push(up.song_id);
+                        if up.instant_hit {
+                            "云盘秒传成功".to_string()
+                        } else {
+                            "已上传至云盘".to_string()
+                        }
+                    }
+                    Err(_) => {
+                        fb_failed += 1;
+                        remaining_unmatched.push(src.clone());
+                        "上传失败，已跳过".to_string()
+                    }
+                };
+                let _ = tx.send(AsyncMsg::PlaylistTransferProgress {
+                    gen,
+                    completed: base_completed + um_done,
+                    matched: matched_n,
+                    fallback_imported: 0,
+                    fallback_failed: fb_failed,
+                    fallback_cloud_uploaded: uploaded_ids.len(),
+                    total,
+                    phase_label: "正在上传至网易云云盘".to_string(),
+                    current_name: format!(
+                        "正在上传 {um_done}/{um_total}：{} - {}（{status_tag}）",
+                        src.name, src.artist_name
+                    ),
+                });
+                Self::post_ui_wake(hwnd);
+            }
+        }
+        (uploaded_ids, fb_failed, remaining_unmatched)
+    }
+
     pub(in crate::app_ui) fn handle_action_start_playlist_transfer(&mut self) {
         let Some(ref mut tm) = self.transfer_modal else {
             return;
@@ -1602,6 +1819,8 @@ impl AppUi {
         }
         let target = tm.target_backend;
         let fallback_upload = target.is_apple_music() && tm.fallback_download_to_am_library;
+        let fallback_ne_cloud =
+            target == PlaybackBackend::NetEase && tm.fallback_download_to_netease_cloud;
         if target.is_apple_music()
             && !fallback_upload
             && self.settings.user_token.trim().is_empty()
@@ -1626,10 +1845,16 @@ impl AppUi {
         tm.matched = 0;
         tm.fallback_imported = 0;
         tm.fallback_failed = 0;
+        tm.fallback_cloud_uploaded = 0;
+        tm.used_fallback_sync = fallback_upload || fallback_ne_cloud;
+        tm.phase_label = "正在匹配歌曲".to_string();
         tm.current_track_name = format!("正在匹配 0/{total}");
         tm.error_msg = None;
         tm.result_msg = None;
         tm.matched_tracks.clear();
+        tm.unmatched_tracks.clear();
+        tm.unmatched_scroll_y = 0.0;
+        tm.unmatched_max_scroll_y = 0.0;
 
         let gen = self.playlist_transfer_gen;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1724,7 +1949,9 @@ impl AppUi {
                         matched,
                         fallback_imported: 0,
                         fallback_failed: 0,
+                        fallback_cloud_uploaded: 0,
                         total: tot,
+                        phase_label: "正在匹配歌曲".to_string(),
                         current_name: format!("({completed}/{tot}) {name} - {artist}"),
                     });
                     Self::post_ui_wake(hwnd);
@@ -1739,7 +1966,7 @@ impl AppUi {
                 return;
             }
 
-            if matched_tracks.is_empty() && !(fallback_upload && !unmatched_tracks.is_empty()) {
+            if matched_tracks.is_empty() && !fallback_upload && !fallback_ne_cloud {
                 let _ = tx.send(AsyncMsg::PlaylistTransferDone {
                     gen,
                     ok: false,
@@ -1747,8 +1974,11 @@ impl AppUi {
                     target_backend: target,
                     created_playlist_id: None,
                     matched_tracks,
+                    unmatched_tracks,
                     fallback_imported: 0,
                     fallback_failed: 0,
+                    fallback_cloud_uploaded: 0,
+                    used_fallback_sync: false,
                 });
                 Self::post_ui_wake(hwnd);
                 return;
@@ -1756,9 +1986,6 @@ impl AppUi {
 
             match target {
                 PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
-                    // Entry point #4 pre-upload cloud library check: before downloading &
-                    // transcoding `unmatched_tracks`, check if any already exist in the
-                    // user's iCloud Library (`fetch_library_songs_snapshot`)!
                     let mut still_unmatched: Vec<AgentTrackInput> = Vec::new();
                     let mut cloud_reused_ids: Vec<String> = Vec::new();
                     if fallback_upload && !unmatched_tracks.is_empty() {
@@ -1838,9 +2065,6 @@ impl AppUi {
                         }
                     }
 
-                    // Pure local virtual playlist fallback when `user_token` is absent OR
-                    // cloud `create_library_playlist` failed with fallback upload enabled!
-                    // Preserves BOTH matched Apple Music tracks (as `VerifiedSynced`) AND unmatched fallback tracks!
                     if created_pid.is_none()
                         && fallback_upload
                         && (!matched_tracks.is_empty() || !still_unmatched.is_empty())
@@ -1884,9 +2108,9 @@ impl AppUi {
                     let mut fb_imported = 0usize;
                     let mut fb_failed = 0usize;
                     let mut fb_vip_blocked = 0usize;
+                    let remaining_unmatched: Vec<AgentTrackInput>;
 
                     if fallback_upload && !still_unmatched.is_empty() {
-                        let um_total = still_unmatched.len();
                         let import_cfg = std::sync::Arc::new(am_import::AmImportConfig {
                             netease_cookie: (!ne_ck.is_empty()).then_some((*ne_ck).clone()),
                             netease_quality: ne_q,
@@ -1895,116 +2119,32 @@ impl AppUi {
                             library_location_hint: lib_hint.clone(),
                             allow_other_streams: true,
                         });
-                        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
-                        let mut jset = tokio::task::JoinSet::new();
-                        for (u_idx, src) in still_unmatched.into_iter().enumerate() {
-                            if cancel_bg.load(std::sync::atomic::Ordering::Acquire) {
-                                jset.abort_all();
-                                return;
-                            }
-                            let Ok(permit) = sem.clone().acquire_owned().await else {
-                                break;
-                            };
-                            let cfg_c = std::sync::Arc::clone(&import_cfg);
-                            let cancel_c = std::sync::Arc::clone(&cancel_bg);
-                            jset.spawn(async move {
-                                let _permit = permit;
-                                let res =
-                                    am_import::download_convert_and_import_track_to_am_library(
-                                        &src, &cfg_c, cancel_c,
-                                    )
-                                    .await;
-                                (u_idx, src, res)
-                            });
-                        }
-
-                        let mut um_done = 0usize;
-                        while let Some(joined) = jset.join_next().await {
-                            if cancel_bg.load(std::sync::atomic::Ordering::Acquire) {
-                                jset.abort_all();
-                                return;
-                            }
-                            if let Ok((_, src, res)) = joined {
-                                um_done += 1;
-                                let status_tag = match res {
-                                    Ok(ok_res) => {
-                                        fb_imported += 1;
-                                        let mut target_pls = Vec::new();
-                                        if let Some(ref cpid) = created_pid {
-                                            target_pls.push((cpid.clone(), pl_title.clone()));
-                                        }
-                                        let entry = am_import::AmPendingSyncEntry {
-                                            id: am_import::make_pending_entry_key(
-                                                &ok_res.artist,
-                                                &ok_res.title,
-                                            ),
-                                            title: ok_res.title.clone(),
-                                            artist: ok_res.artist.clone(),
-                                            album: if !ok_res.album.trim().is_empty() {
-                                                ok_res.album.clone()
-                                            } else {
-                                                src.album_name.clone()
-                                            },
-                                            duration_sec: if ok_res.duration_sec > 0.5 {
-                                                ok_res.duration_sec
-                                            } else {
-                                                src.duration_sec
-                                            },
-                                            artwork_url: ok_res
-                                                .artwork_url
-                                                .clone()
-                                                .or_else(|| src.artwork_url.clone()),
-                                            staged_path: ok_res
-                                                .final_path
-                                                .to_string_lossy()
-                                                .to_string(),
-                                            source_track_id: src.id.clone(),
-                                            source_platform: ok_res
-                                                .source_platform
-                                                .to_string(),
-                                            output_format: ok_res.output_format.clone(),
-                                            target_playlists: target_pls,
-                                            linked_playlist_ids: Vec::new(),
-                                            auto_add_filename: String::new(),
-                                            pre_sync_existing_ids: Vec::new(),
-                                            last_error: String::new(),
-                                            added_at_unix: current_unix_sec(),
-                                            status: am_import::AmSyncVerifyStatus::PendingLocal,
-                                            synced_lib_id: None,
-                                        };
-                                        let _ = tx.send(AsyncMsg::AmPendingSyncUpserted(entry));
-                                        format!("已添加 {}", ok_res.output_format)
-                                    }
-                                    Err(err) => {
-                                        fb_failed += 1;
-                                        if err.kind == am_import::AmImportFailureKind::VipTrialOnly {
-                                            fb_vip_blocked += 1;
-                                            "需要会员，已跳过".to_string()
-                                        } else {
-                                            "未找到，已跳过".to_string()
-                                        }
-                                    }
-                                };
-                                let _ = tx.send(AsyncMsg::PlaylistTransferProgress {
-                                    gen,
-                                    completed: matched_n + um_done,
-                                    matched: matched_n,
-                                    fallback_imported: fb_imported,
-                                    fallback_failed: fb_failed,
-                                    total,
-                                    current_name: format!(
-                                        "正在补充 {um_done}/{um_total}：{} - {}（{status_tag}）",
-                                        src.name, src.artist_name
-                                    ),
-                                });
-                                Self::post_ui_wake(hwnd);
-                            }
-                        }
-                        let staged_cnt = am_import::list_staged_am_auto_add_files(
-                            lib_hint.as_deref(),
+                        let (imp, fail, vip, rem) = Self::run_am_fallback_upload_batch(
+                            still_unmatched,
+                            created_pid.clone(),
+                            &pl_title,
+                            import_cfg,
+                            std::sync::Arc::clone(&cancel_bg),
+                            gen,
+                            matched_n,
+                            matched_n,
+                            total,
+                            tx.clone(),
+                            hwnd,
                         )
-                        .len();
+                        .await;
+                        if cancel_bg.load(std::sync::atomic::Ordering::Acquire) {
+                            return;
+                        }
+                        fb_imported = imp;
+                        fb_failed = fail;
+                        fb_vip_blocked = vip;
+                        remaining_unmatched = rem;
+                        let staged_cnt =
+                            am_import::list_staged_am_auto_add_files(lib_hint.as_deref()).len();
                         let _ = tx.send(AsyncMsg::AmAutoAddPendingCountUpdated(staged_cnt));
+                    } else {
+                        remaining_unmatched = still_unmatched;
                     }
 
                     if let Some(e) = playlist_err {
@@ -2016,8 +2156,11 @@ impl AppUi {
                                 target_backend: target,
                                 created_playlist_id: None,
                                 matched_tracks,
+                                unmatched_tracks: remaining_unmatched,
                                 fallback_imported: fb_imported,
                                 fallback_failed: fb_failed,
+                                fallback_cloud_uploaded: 0,
+                                used_fallback_sync: fallback_upload,
                             });
                             Self::post_ui_wake(hwnd);
                             return;
@@ -2050,15 +2193,11 @@ impl AppUi {
                         } else {
                             format!("“{pl_title}”：已匹配 {matched_n}/{total} 首")
                         };
-                        format!("{head}{pending_part}{skip_part}{sync_hint}")
+                        format!("{head}{pending_part}{skip_part}{sync_hint}")
                     } else if used_virtual_playlist {
-                        format!(
-                            "已保存到本地播放列表“{pl_title}”：{matched_n}/{total} 首"
-                        )
+                        format!("已保存到本地播放列表“{pl_title}”：{matched_n}/{total} 首")
                     } else {
-                        format!(
-                            "已复制到“{pl_title}”：{matched_n}/{total} 首"
-                        )
+                        format!("已复制到“{pl_title}”：{matched_n}/{total} 首")
                     };
                     let _ = tx.send(AsyncMsg::PlaylistTransferDone {
                         gen,
@@ -2067,72 +2206,127 @@ impl AppUi {
                         target_backend: target,
                         created_playlist_id: created_pid,
                         matched_tracks,
+                        unmatched_tracks: remaining_unmatched,
                         fallback_imported: fb_imported,
                         fallback_failed: fb_failed,
+                        fallback_cloud_uploaded: 0,
+                        used_fallback_sync: fallback_upload,
                     });
                 }
                 PlaybackBackend::NetEase => {
                     let matched_n = matched_tracks.len();
-                    match netease_api::create_playlist(&pl_title, ne_ck.as_str()).await {
-                        Ok(pid) => {
-                            let ids: Vec<String> =
-                                matched_tracks.iter().map(|t| t.id.clone()).collect();
-                            match netease_api::add_tracks_to_playlist(&pid, &ids, ne_ck.as_str()).await {
-                                Ok(()) => {
-                                    let _ = tx.send(AsyncMsg::PlaylistTransferDone {
-                                        gen,
-                                        ok: true,
-                                        message: format!(
-                                            "已复制到“{pl_title}”：{matched_n}/{total} 首"
-                                        ),
-                                        target_backend: target,
-                                        created_playlist_id: Some(pid),
-                                        matched_tracks,
-                                        fallback_imported: 0,
-                                        fallback_failed: 0,
-                                    });
+                    let mut created_pid: Option<String> = None;
+                    let mut err_msg: Option<String> = None;
+                    if !matched_tracks.is_empty() || fallback_ne_cloud {
+                        match netease_api::create_playlist(&pl_title, ne_ck.as_str()).await {
+                            Ok(pid) => {
+                                if !matched_tracks.is_empty() {
+                                    let ids: Vec<String> =
+                                        matched_tracks.iter().map(|t| t.id.clone()).collect();
+                                    if let Err(e) = netease_api::add_tracks_to_playlist(
+                                        &pid,
+                                        &ids,
+                                        ne_ck.as_str(),
+                                    )
+                                    .await
+                                    {
+                                        err_msg = Some(format!("已创建歌单，但未能添加歌曲：{e}"));
+                                    }
                                 }
-                                Err(e) => {
-                                    let _ = tx.send(AsyncMsg::PlaylistTransferDone {
-                                        gen,
-                                        ok: false,
-                                        message: format!("已创建歌单，但未能添加歌曲：{e}"),
-                                        target_backend: target,
-                                        created_playlist_id: Some(pid),
-                                        matched_tracks,
-                                        fallback_imported: 0,
-                                        fallback_failed: 0,
-                                    });
+                                created_pid = Some(pid);
+                            }
+                            Err(e) => {
+                                err_msg = Some(e);
+                            }
+                        }
+                    }
+
+                    let mut cloud_uploaded = 0usize;
+                    let mut fb_failed = 0usize;
+                    let remaining_unmatched: Vec<AgentTrackInput>;
+                    if fallback_ne_cloud && !unmatched_tracks.is_empty() {
+                        let import_cfg = std::sync::Arc::new(am_import::AmImportConfig {
+                            netease_cookie: (!ne_ck.is_empty()).then_some((*ne_ck).clone()),
+                            netease_quality: ne_q,
+                            qq_cookie: (*qq_ck).clone(),
+                            qq_quality: qq_q,
+                            library_location_hint: lib_hint.clone(),
+                            allow_other_streams: true,
+                        });
+                        let (up_ids, fail_cnt, rem) = Self::run_ne_cloud_fallback_upload_batch(
+                            unmatched_tracks,
+                            std::sync::Arc::clone(&ne_ck),
+                            import_cfg,
+                            std::sync::Arc::clone(&cancel_bg),
+                            gen,
+                            matched_n,
+                            matched_n,
+                            total,
+                            tx.clone(),
+                            hwnd,
+                        )
+                        .await;
+                        if cancel_bg.load(std::sync::atomic::Ordering::Acquire) {
+                            return;
+                        }
+                        cloud_uploaded = up_ids.len();
+                        fb_failed = fail_cnt;
+                        remaining_unmatched = rem;
+                        if let Some(ref pid) = created_pid {
+                            if !up_ids.is_empty() {
+                                if let Err(e) = netease_api::add_tracks_to_playlist(
+                                    pid,
+                                    &up_ids,
+                                    ne_ck.as_str(),
+                                )
+                                .await
+                                {
+                                    err_msg = Some(format!("已上传至云盘，但未能加入歌单：{e}"));
                                 }
                             }
                         }
-                        Err(e) => {
-                            let _ = tx.send(AsyncMsg::PlaylistTransferDone {
-                                gen,
-                                ok: false,
-                                message: e,
-                                target_backend: target,
-                                created_playlist_id: None,
-                                matched_tracks,
-                                fallback_imported: 0,
-                                fallback_failed: 0,
-                            });
-                        }
+                    } else {
+                        remaining_unmatched = unmatched_tracks;
                     }
+
+                    let ok = err_msg.is_none();
+                    let message = err_msg.unwrap_or_else(|| {
+                        if cloud_uploaded > 0 {
+                            format!(
+                                "已复制到“{pl_title}”：{matched_n}/{total} 首，另上传 {cloud_uploaded} 首至网易云云盘"
+                            )
+                        } else {
+                            format!("已复制到“{pl_title}”：{matched_n}/{total} 首")
+                        }
+                    });
+                    let _ = tx.send(AsyncMsg::PlaylistTransferDone {
+                        gen,
+                        ok,
+                        message,
+                        target_backend: target,
+                        created_playlist_id: created_pid,
+                        matched_tracks,
+                        unmatched_tracks: remaining_unmatched,
+                        fallback_imported: 0,
+                        fallback_failed: fb_failed,
+                        fallback_cloud_uploaded: cloud_uploaded,
+                        used_fallback_sync: fallback_ne_cloud,
+                    });
                 }
                 PlaybackBackend::QQMusic => {
                     let matched_n = matched_tracks.len();
                     let _ = tx.send(AsyncMsg::PlaylistTransferDone {
                         gen,
                         ok: true,
-                        message: format!(
-                            "已匹配 {matched_n}/{total} 首，可切换到 QQ 音乐播放"
-                        ),
+                        message: format!("已匹配 {matched_n}/{total} 首，可切换到 QQ 音乐播放"),
                         target_backend: target,
                         created_playlist_id: None,
                         matched_tracks,
+                        unmatched_tracks,
                         fallback_imported: 0,
                         fallback_failed: 0,
+                        fallback_cloud_uploaded: 0,
+                        used_fallback_sync: false,
                     });
                 }
                 PlaybackBackend::Spotify => {
@@ -2159,8 +2353,11 @@ impl AppUi {
                                             target_backend: target,
                                             created_playlist_id: Some(pl.id),
                                             matched_tracks,
+                                            unmatched_tracks,
                                             fallback_imported: 0,
                                             fallback_failed: 0,
+                                            fallback_cloud_uploaded: 0,
+                                            used_fallback_sync: false,
                                         });
                                     }
                                     Err(e) => {
@@ -2171,8 +2368,11 @@ impl AppUi {
                                             target_backend: target,
                                             created_playlist_id: Some(pl.id),
                                             matched_tracks,
+                                            unmatched_tracks,
                                             fallback_imported: 0,
                                             fallback_failed: 0,
+                                            fallback_cloud_uploaded: 0,
+                                            used_fallback_sync: false,
                                         });
                                     }
                                 }
@@ -2185,8 +2385,11 @@ impl AppUi {
                                     target_backend: target,
                                     created_playlist_id: None,
                                     matched_tracks,
+                                    unmatched_tracks,
                                     fallback_imported: 0,
                                     fallback_failed: 0,
+                                    fallback_cloud_uploaded: 0,
+                                    used_fallback_sync: false,
                                 });
                             }
                         }
@@ -2200,8 +2403,11 @@ impl AppUi {
                             target_backend: target,
                             created_playlist_id: None,
                             matched_tracks,
+                            unmatched_tracks,
                             fallback_imported: 0,
                             fallback_failed: 0,
+                            fallback_cloud_uploaded: 0,
+                            used_fallback_sync: false,
                         });
                     }
                 }
@@ -2210,6 +2416,182 @@ impl AppUi {
                 | PlaybackBackend::Bilibili
                 | PlaybackBackend::KuGou
                 | PlaybackBackend::CustomSource => {}
+            }
+            Self::post_ui_wake(hwnd);
+        });
+        self.playlist_transfer_abort = Some(handle.abort_handle());
+        self.playlist_transfer_cancel = Some(cancel);
+    }
+
+    /// Stage-2 fallback download & upload/sync invoked from the transfer confirmation modal
+    /// when the user opted to download unmatched songs after an initial match-only pass.
+    pub(in crate::app_ui) fn handle_action_start_transfer_fallback_for_unmatched(&mut self) {
+        let Some(ref mut tm) = self.transfer_modal else {
+            return;
+        };
+        if tm.running || tm.unmatched_tracks.is_empty() {
+            return;
+        }
+        let target = tm.target_backend;
+        if !target.is_apple_music() && target != PlaybackBackend::NetEase {
+            return;
+        }
+        if target == PlaybackBackend::NetEase && self.settings.netease_cookie.trim().is_empty() {
+            tm.error_msg = Some("请先登录网易云音乐".to_string());
+            return;
+        }
+        let pl_title = tm.source_title.clone();
+        let existing_pid = tm.created_playlist_id.clone();
+        let prev_matched = tm.matched_tracks.clone();
+        let matched_n = prev_matched.len();
+        let unmatched = tm.unmatched_tracks.clone();
+        let um_total = unmatched.len();
+
+        self.cancel_playlist_transfer();
+        let Some(ref mut tm) = self.transfer_modal else {
+            return;
+        };
+        tm.running = true;
+        tm.done = false;
+        tm.used_fallback_sync = true;
+        tm.completed = 0;
+        tm.total = um_total;
+        tm.fallback_imported = 0;
+        tm.fallback_failed = 0;
+        tm.fallback_cloud_uploaded = 0;
+        tm.phase_label = if target.is_apple_music() {
+            "正在下载并导入资料库".to_string()
+        } else {
+            "正在上传至网易云云盘".to_string()
+        };
+        tm.current_track_name = format!("正在处理 0/{um_total}");
+        tm.error_msg = None;
+        tm.result_msg = None;
+
+        let gen = self.playlist_transfer_gen;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_bg = std::sync::Arc::clone(&cancel);
+        let ne_ck = std::sync::Arc::new(self.settings.netease_cookie.clone());
+        let ne_q = self.settings.netease_quality;
+        let qq_ck = std::sync::Arc::new(non_empty_opt(&self.settings.qq_cookie));
+        let qq_q = self.settings.qq_quality;
+        let lib_hint = self.audio_prefs.library_location_url.clone();
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+
+        let handle = self.rt.spawn(async move {
+            let import_cfg = std::sync::Arc::new(am_import::AmImportConfig {
+                netease_cookie: (!ne_ck.is_empty()).then_some((*ne_ck).clone()),
+                netease_quality: ne_q,
+                qq_cookie: (*qq_ck).clone(),
+                qq_quality: qq_q,
+                library_location_hint: lib_hint.clone(),
+                allow_other_streams: true,
+            });
+            if target.is_apple_music() {
+                let mut created_pid = existing_pid;
+                if created_pid.is_none() {
+                    let mut tmp_vpls = Vec::new();
+                    let vp = am_import::create_virtual_playlist(&mut tmp_vpls, &pl_title);
+                    created_pid = Some(vp.id.clone());
+                    let _ = tx.send(AsyncMsg::AmVirtualPlaylistCreated(vp));
+                }
+                let (fb_imported, fb_failed, _fb_vip, remaining_unmatched) =
+                    Self::run_am_fallback_upload_batch(
+                        unmatched,
+                        created_pid.clone(),
+                        &pl_title,
+                        import_cfg,
+                        std::sync::Arc::clone(&cancel_bg),
+                        gen,
+                        0,
+                        matched_n,
+                        um_total,
+                        tx.clone(),
+                        hwnd,
+                    )
+                    .await;
+                if cancel_bg.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                let staged_cnt =
+                    am_import::list_staged_am_auto_add_files(lib_hint.as_deref()).len();
+                let _ = tx.send(AsyncMsg::AmAutoAddPendingCountUpdated(staged_cnt));
+                let msg = if fb_imported > 0 {
+                    format!("已下载并暂存 {fb_imported} 首未命中歌曲，请打开 Apple Music 官方客户端完成同步")
+                } else {
+                    format!("未能下载任何未命中歌曲（失败 {fb_failed} 首）")
+                };
+                let _ = tx.send(AsyncMsg::PlaylistTransferDone {
+                    gen,
+                    ok: fb_imported > 0,
+                    message: msg,
+                    target_backend: target,
+                    created_playlist_id: created_pid,
+                    matched_tracks: prev_matched,
+                    unmatched_tracks: remaining_unmatched,
+                    fallback_imported: fb_imported,
+                    fallback_failed: fb_failed,
+                    fallback_cloud_uploaded: 0,
+                    used_fallback_sync: true,
+                });
+            } else {
+                let mut created_pid = existing_pid;
+                let (up_ids, fb_failed, remaining_unmatched) =
+                    Self::run_ne_cloud_fallback_upload_batch(
+                        unmatched,
+                        std::sync::Arc::clone(&ne_ck),
+                        import_cfg,
+                        std::sync::Arc::clone(&cancel_bg),
+                        gen,
+                        0,
+                        matched_n,
+                        um_total,
+                        tx.clone(),
+                        hwnd,
+                    )
+                    .await;
+                if cancel_bg.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                let cloud_uploaded = up_ids.len();
+                let mut err_msg: Option<String> = None;
+                if !up_ids.is_empty() {
+                    if created_pid.is_none() {
+                        match netease_api::create_playlist(&pl_title, ne_ck.as_str()).await {
+                            Ok(pid) => created_pid = Some(pid),
+                            Err(e) => err_msg = Some(e),
+                        }
+                    }
+                    if let Some(ref pid) = created_pid {
+                        if let Err(e) =
+                            netease_api::add_tracks_to_playlist(pid, &up_ids, ne_ck.as_str()).await
+                        {
+                            err_msg = Some(format!("已上传至云盘，但未能加入歌单：{e}"));
+                        }
+                    }
+                }
+                let ok = err_msg.is_none() && cloud_uploaded > 0;
+                let message = err_msg.unwrap_or_else(|| {
+                    if cloud_uploaded > 0 {
+                        format!("已将 {cloud_uploaded} 首未命中歌曲上传至网易云云盘并加入歌单")
+                    } else {
+                        format!("未能上传任何未命中歌曲（失败 {fb_failed} 首）")
+                    }
+                });
+                let _ = tx.send(AsyncMsg::PlaylistTransferDone {
+                    gen,
+                    ok,
+                    message,
+                    target_backend: target,
+                    created_playlist_id: created_pid,
+                    matched_tracks: prev_matched,
+                    unmatched_tracks: remaining_unmatched,
+                    fallback_imported: 0,
+                    fallback_failed: fb_failed,
+                    fallback_cloud_uploaded: cloud_uploaded,
+                    used_fallback_sync: true,
+                });
             }
             Self::post_ui_wake(hwnd);
         });
@@ -2492,6 +2874,7 @@ impl AppUi {
             title: &self.smtc.title,
             artist: &self.smtc.artist,
             playing,
+            volume: self.settings.playback_volume.clamp(0.0, 1.0) as f32,
             anchor_sec,
             anchor_at,
             style: DesktopLyricsStyle {
@@ -2512,6 +2895,7 @@ impl AppUi {
                 multi_vocal_enabled: self.settings.desktop_lyrics_multi_vocal_enabled,
                 line_transition: self.settings.desktop_lyrics_line_transition,
                 reduce_motion: self.settings.reduce_motion,
+                animation_speed: self.settings.animation_speed.clamp(0.5, 2.0),
             },
             fonts: crate::desktop_lyrics::DesktopLyricsFonts {
                 base_path: self
@@ -2591,6 +2975,17 @@ impl AppUi {
                         self.save_settings();
                     }
                 }
+            }
+            DesktopLyricsCommand::SetVolume => {
+                let v = (lparam.clamp(0, 1000) as f64) / 1000.0;
+                self.execute_action(UiAction::SetVolumeRatio(v));
+            }
+            DesktopLyricsCommand::ToggleTranslation => {
+                self.execute_action(UiAction::ToggleDesktopLyricsShowTranslation);
+            }
+            DesktopLyricsCommand::ToggleSingleLine => {
+                let next = !self.settings.desktop_lyrics_single_line;
+                self.execute_action(UiAction::SetDesktopLyricsSingleLine(next));
             }
         }
         self.sync_desktop_lyrics();

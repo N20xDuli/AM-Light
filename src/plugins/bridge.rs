@@ -2303,10 +2303,12 @@ am.register({
                 frame,
                 track: Some(&track),
                 hover_t: 0.0,
+                unlock_reveal_t: 0.0,
                 unlock_hover_t: 0.0,
                 hovered_button: None,
                 pressed_button: None,
                 playing: true,
+                volume: 0.72,
             })
             .expect("render romaji desktop lyrics");
     }

@@ -1908,6 +1908,11 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         }
         UiAction::CancelAmLibrarySync => "CancelAmLibrarySync",
         UiAction::StartPlaylistTransfer => "StartPlaylistTransfer",
+        UiAction::MinimizePlaylistTransferModal
+        | UiAction::ReopenPlaylistTransferModal
+        | UiAction::CancelPlaylistTransfer
+        | UiAction::ToggleTransferNetEaseCloudUpload
+        | UiAction::StartTransferFallbackForUnmatched => "PlaylistTransfer",
         UiAction::OpenPlaylistCardContextMenu { .. } => "OpenPlaylistCardContextMenu",
         UiAction::ExportCurrentDetailJson => "ExportCurrentDetailJson",
         UiAction::ExportPlaylistCardJson { .. } => "ExportPlaylistCardJson",

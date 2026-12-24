@@ -3759,7 +3759,7 @@ impl AppUi {
 
         let header = "侧栏与窗口";
         let bar_glass_h = if surface == UiSurfaceStyle::Solid { 0.0 } else { ROW_H };
-        let h = ROW_H * 3.0 + bar_glass_h + 54.0 + DEP_H;
+        let h = ROW_H * 4.0 + bar_glass_h + 54.0 + DEP_H + ROW_H;
         if on_screen(y, group_height(header, h, 0.0), view_h) {
             let mut next = row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, header, h), cw);
             self.draw_settings_toggle_row(
@@ -3804,6 +3804,16 @@ impl AppUi {
                 self.settings.sidebar_footer_show_user_profile,
                 UiAction::ToggleSidebarFooterShowUserProfile,
             );
+            self.draw_settings_toggle_row(
+                r,
+                next(ROW_H),
+                RowKind::Next,
+                SettingsToggleId::AppearanceSidebarFooterCapsuleButton,
+                "左下侧栏入口使用胶囊样式",
+                "",
+                self.settings.sidebar_footer_capsule_button,
+                UiAction::ToggleSidebarFooterCapsuleButton,
+            );
             let radius = self.settings.window_corner_radius.clamp(0.0, 28.0);
             self.draw_settings_segmented_row(
                 r,
@@ -3825,6 +3835,21 @@ impl AppUi {
                 matches!(self.active_drag, Some(ActiveDrag::WindowCornerRadius(_))),
                 None,
                 UiAction::ScrubWindowCornerRadius,
+            );
+            let anim_spd = clamp_animation_speed(self.settings.animation_speed);
+            self.draw_settings_slider_row(
+                r,
+                next(ROW_H),
+                RowKind::Next,
+                "动画速度",
+                &format!("{anim_spd:.1}x"),
+                (anim_spd - 0.5) / 1.5,
+                matches!(self.active_drag, Some(ActiveDrag::AnimationSpeed(_))),
+                Some((
+                    UiAction::SetAnimationSpeed((anim_spd - 0.1).max(0.5)),
+                    UiAction::SetAnimationSpeed((anim_spd + 0.1).min(2.0)),
+                )),
+                UiAction::ScrubAnimationSpeed,
             );
         }
         y + group_height(header, h, 0.0)

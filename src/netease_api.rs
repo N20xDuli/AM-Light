@@ -5865,6 +5865,329 @@ pub async fn add_tracks_to_playlist(
     manipulate_playlist_tracks("add", playlist_id, song_ids, cookie).await
 }
 
+/// Result returned when an audio file is uploaded to (or instant-matched in) NetEase Cloud Disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NeCloudUploadResult {
+    pub song_id: String,
+    pub instant_hit: bool,
+}
+
+fn sanitize_cloud_filename_stem(artist: &str, title: &str) -> String {
+    let raw = match (artist.trim(), title.trim()) {
+        ("", "") => "track".to_string(),
+        ("", t) => t.to_string(),
+        (a, "") => a.to_string(),
+        (a, t) => format!("{a} - {t}"),
+    };
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "track".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+fn normalize_cloud_audio_ext(file_ext: &str) -> &'static str {
+    match file_ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "flac" => "flac",
+        "m4a" | "mp4" | "aac" | "alac" => "m4a",
+        "wav" => "wav",
+        "ogg" => "ogg",
+        _ => "mp3",
+    }
+}
+
+fn cloud_audio_content_type(ext: &str) -> &'static str {
+    match ext {
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        _ => "audio/mpeg",
+    }
+}
+
+pub(crate) fn build_cloud_nos_upload_url(
+    host: &str,
+    object_key: &str,
+    offset: usize,
+    complete: bool,
+    context: Option<&str>,
+) -> String {
+    let clean_host = host.trim().trim_end_matches('/');
+    let encoded_key = object_key
+        .trim_start_matches('/')
+        .replace('/', "%2F")
+        .replace(' ', "%20");
+    let mut url = format!(
+        "{clean_host}/ymusic/{encoded_key}?offset={offset}&complete={}&version=1.0",
+        if complete { "true" } else { "false" }
+    );
+    if let Some(ctx) = context.map(str::trim).filter(|s| !s.is_empty()) {
+        url.push_str("&context=");
+        url.push_str(
+            &percent_encoding::utf8_percent_encode(ctx, percent_encoding::NON_ALPHANUMERIC)
+                .to_string(),
+        );
+    }
+    url
+}
+
+fn extract_cloud_song_id_from_json(v: &Value) -> Option<String> {
+    v.pointer("/privateCloud/songId")
+        .or_else(|| v.pointer("/privateCloud/simpleSong/id"))
+        .or_else(|| v.get("songId"))
+        .or_else(|| v.get("songid"))
+        .and_then(|x| {
+            x.as_i64()
+                .filter(|&id| id > 0)
+                .map(|id| id.to_string())
+                .or_else(|| {
+                    x.as_u64()
+                        .filter(|&id| id > 0)
+                        .map(|id| id.to_string())
+                })
+                .or_else(|| {
+                    x.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "0")
+                        .map(str::to_string)
+                })
+        })
+}
+
+async fn resolve_cloud_nos_upload_host(bucket: &str) -> String {
+    for scheme in ["https", "http"] {
+        let lbs_url = format!("{scheme}://wanproxy.127.net/lbs?version=1.0&bucketname={bucket}");
+        if let Ok(resp) = NE_HTTP
+            .get(&lbs_url)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        {
+            if let Ok(json) = resp.json::<Value>().await {
+                if let Some(host) = json
+                    .pointer("/upload/0")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                {
+                    return host.to_string();
+                }
+            }
+        }
+    }
+    "https://ymusic.nosdn.127.net".to_string()
+}
+
+/// Uploads an audio file to the logged-in user's NetEase Music Cloud Disk (`音乐云盘`).
+/// Supports instant hit (`needUpload == false`) and chunked NOS binary upload for large FLACs.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_track_to_cloud_disk(
+    audio_bytes: &[u8],
+    file_ext: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    bitrate_kbps: u32,
+    cookie: &str,
+) -> Result<NeCloudUploadResult, String> {
+    let norm = normalize_netease_cookie(cookie);
+    if !has_music_u_cookie(&norm) {
+        return Err("上传至网易云云盘需要先登录网易云账号".to_string());
+    }
+    if audio_bytes.is_empty() {
+        return Err("音频数据为空，无法上传至云盘".to_string());
+    }
+
+    let md5 = crate::listen_together::md5_hex(audio_bytes);
+    let ext = normalize_cloud_audio_ext(file_ext);
+    let stem = sanitize_cloud_filename_stem(artist, title);
+    let filename = format!("{stem}.{ext}");
+    let bitrate_bps = bitrate_kbps.clamp(128, 999) * 1000;
+    let clean_title = if title.trim().is_empty() {
+        stem.as_str()
+    } else {
+        title.trim()
+    };
+    let clean_artist = if artist.trim().is_empty() {
+        "未知艺人"
+    } else {
+        artist.trim()
+    };
+    let clean_album = if album.trim().is_empty() {
+        "未知专辑"
+    } else {
+        album.trim()
+    };
+
+    // Step A: Cloud check (instant upload / MD5 hit check)
+    let check_json = ne_eapi_post_json(
+        "/api/cloud/upload/check",
+        json!({
+            "bitrate": bitrate_bps.to_string(),
+            "ext": "",
+            "length": audio_bytes.len(),
+            "md5": md5,
+            "songId": "0",
+            "version": 1,
+        }),
+        Some(&norm),
+    )
+    .await?;
+    let need_upload = check_json
+        .get("needUpload")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let check_song_id = extract_cloud_song_id_from_json(&check_json)
+        .unwrap_or_else(|| "0".to_string());
+
+    // Step B: Allocate NOS upload token
+    let token_json = ne_eapi_post_json(
+        "/api/nos/token/alloc",
+        json!({
+            "bucket": "",
+            "ext": ext,
+            "filename": stem,
+            "local": false,
+            "nos_product": 3,
+            "type": "audio",
+            "md5": md5,
+        }),
+        Some(&norm),
+    )
+    .await?;
+    let token_res = token_json.get("result").unwrap_or(&token_json);
+    let bucket = token_res
+        .get("bucket")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("jd-musicrep-privatecloud-audio-public");
+    let object_key = token_res
+        .get("objectKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "网易云云盘未返回 objectKey".to_string())?;
+    let nos_token = token_res
+        .get("token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "网易云云盘未返回上传凭证".to_string())?;
+    let resource_id = token_res
+        .get("resourceId")
+        .and_then(|v| {
+            v.as_i64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                .or_else(|| v.as_str().map(str::to_string))
+        })
+        .unwrap_or_default();
+
+    // Step C: Upload binary stream to NOS (4 MiB chunks) if not instant-matched
+    if need_upload {
+        let host = resolve_cloud_nos_upload_host(bucket).await;
+        let content_type = cloud_audio_content_type(ext);
+        const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+        let mut offset = 0usize;
+        let mut context: Option<String> = None;
+        while offset < audio_bytes.len() {
+            let end = (offset + CHUNK_SIZE).min(audio_bytes.len());
+            let chunk = &audio_bytes[offset..end];
+            let complete = end >= audio_bytes.len();
+            let chunk_md5 = if offset == 0 && complete {
+                md5.clone()
+            } else {
+                crate::listen_together::md5_hex(chunk)
+            };
+            let url = build_cloud_nos_upload_url(
+                &host,
+                object_key,
+                offset,
+                complete,
+                context.as_deref(),
+            );
+            let resp = NE_HTTP
+                .post(&url)
+                .header("x-nos-token", nos_token)
+                .header("Content-MD5", &chunk_md5)
+                .header("Content-Type", content_type)
+                .timeout(Duration::from_secs(90))
+                .body(chunk.to_vec())
+                .send()
+                .await
+                .map_err(|e| format!("上传音频到网易云存储失败: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "上传音频到网易云存储失败 (HTTP {})",
+                    resp.status().as_u16()
+                ));
+            }
+            if !complete {
+                let body_json = resp.json::<Value>().await.unwrap_or(Value::Null);
+                context = body_json
+                    .get("context")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            offset = end;
+        }
+    }
+
+    // Step D: Sync track metadata info
+    let info_json = ne_eapi_post_json(
+        "/api/upload/cloud/info/v2",
+        json!({
+            "md5": md5,
+            "songid": check_song_id,
+            "filename": filename,
+            "song": clean_title,
+            "album": clean_album,
+            "artist": clean_artist,
+            "bitrate": bitrate_bps.to_string(),
+            "resourceId": resource_id,
+        }),
+        Some(&norm),
+    )
+    .await?;
+    let info_song_id = extract_cloud_song_id_from_json(&info_json)
+        .unwrap_or_else(|| check_song_id.clone());
+    if info_song_id == "0" || info_song_id.is_empty() {
+        return Err("网易云云盘同步元数据后未返回歌曲 ID".to_string());
+    }
+
+    // Step E: Publish to user's Cloud Disk
+    let pub_json = ne_eapi_post_json(
+        "/api/cloud/pub/v2",
+        json!({ "songid": info_song_id }),
+        Some(&norm),
+    )
+    .await?;
+    let pub_code = pub_json.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if pub_code != 200 && pub_code != 201 {
+        let msg = pub_json
+            .get("message")
+            .or_else(|| pub_json.get("msg"))
+            .and_then(Value::as_str)
+            .unwrap_or("发布云盘歌曲失败");
+        return Err(format!("网易云云盘发布失败 ({pub_code}): {msg}"));
+    }
+    let final_song_id = extract_cloud_song_id_from_json(&pub_json).unwrap_or(info_song_id);
+    Ok(NeCloudUploadResult {
+        song_id: final_song_id,
+        instant_hit: !need_upload,
+    })
+}
+
 /// Removes one or more songs from a user-owned NetEase playlist (`/api/playlist/manipulate/tracks`, `op=del`).
 pub async fn remove_tracks_from_playlist(
     playlist_id: &str,
@@ -8114,5 +8437,40 @@ mod tests {
         observe_ne_stream_failure_reason(&json!({"code": -110, "url": null}), &mut r3);
         assert_eq!(r3, NeStreamFailureReason::NoCopyright);
         assert!(format_ne_stream_failure_message(r3, false).contains("版权"));
+    }
+
+    #[test]
+    fn cloud_upload_url_and_helpers_format_correctly() {
+        let u1 = build_cloud_nos_upload_url(
+            "https://ymusic.nosdn.127.net/",
+            "obj/dir/song file.flac",
+            0,
+            true,
+            None,
+        );
+        assert_eq!(
+            u1,
+            "https://ymusic.nosdn.127.net/ymusic/obj%2Fdir%2Fsong%20file.flac?offset=0&complete=true&version=1.0"
+        );
+        let u2 = build_cloud_nos_upload_url(
+            "https://ymusic.nosdn.127.net",
+            "/a/b.mp3",
+            4096,
+            false,
+            Some("ctx+/1="),
+        );
+        assert!(u2.contains("offset=4096&complete=false&version=1.0&context=ctx%2B%2F1%3D"));
+        assert_eq!(normalize_cloud_audio_ext(".FLAC"), "flac");
+        assert_eq!(normalize_cloud_audio_ext("alac"), "m4a");
+        assert_eq!(normalize_cloud_audio_ext("unknown"), "mp3");
+        assert_eq!(sanitize_cloud_filename_stem("A/B:C", "Song*?"), "A_B_C - Song__");
+        assert_eq!(
+            extract_cloud_song_id_from_json(&json!({"privateCloud": {"songId": 123456}})).as_deref(),
+            Some("123456")
+        );
+        assert_eq!(
+            extract_cloud_song_id_from_json(&json!({"songId": "0"})),
+            None
+        );
     }
 }

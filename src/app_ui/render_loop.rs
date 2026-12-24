@@ -42,6 +42,7 @@ impl AppUi {
             1.0 / 60.0
         };
         let dt = raw_dt.min(0.08);
+        let anim_dt = (dt * clamp_animation_speed(self.settings.animation_speed)).min(0.16);
         self.frame_dt = dt;
         self.visited_hover_keys.clear();
         self.has_settling_hover = false;
@@ -398,77 +399,77 @@ impl AppUi {
                 .snap(self.sidebar_sel_alpha_spring.target);
         } else {
             if self.route_trans < 1.0 {
-                self.route_trans = (self.route_trans + dt / 0.25).min(1.0);
+                self.route_trans = (self.route_trans + anim_dt / 0.25).min(1.0);
             }
             if defer_lyrics_paint_for_minimal_restore {
                 self.lyrics_open_spring.snap(0.0);
             } else {
                 self.lyrics_open_spring.target = if self.show_lyrics_overlay { 1.0 } else { 0.0 };
-                self.lyrics_open_spring.step(dt);
+                self.lyrics_open_spring.step(anim_dt);
                 if self.lyrics_open_spring.is_settled_norm() {
                     self.lyrics_open_spring.snap(self.lyrics_open_spring.target);
                 }
             }
             self.sidebar_open_spring.target = want_sb;
-            self.sidebar_open_spring.step(dt);
+            self.sidebar_open_spring.step(anim_dt);
             if self.sidebar_open_spring.is_settled_norm() {
                 self.sidebar_open_spring.snap(self.sidebar_open_spring.target);
             }
             self.sec_library_spring.target = want_lib;
-            self.sec_library_spring.step(dt);
+            self.sec_library_spring.step(anim_dt);
             if self.sec_library_spring.is_settled_norm() {
                 self.sec_library_spring.snap(self.sec_library_spring.target);
             }
             self.sec_playlists_spring.target = want_pls;
-            self.sec_playlists_spring.step(dt);
+            self.sec_playlists_spring.step(anim_dt);
             if self.sec_playlists_spring.is_settled_norm() {
                 self.sec_playlists_spring.snap(self.sec_playlists_spring.target);
             }
             self.sec_bili_seasons_spring.target = want_bili_seasons;
-            self.sec_bili_seasons_spring.step(dt);
+            self.sec_bili_seasons_spring.step(anim_dt);
             if self.sec_bili_seasons_spring.is_settled_norm() {
                 self.sec_bili_seasons_spring
                     .snap(self.sec_bili_seasons_spring.target);
             }
             self.minimal_sec_discover_spring.target = want_min_disc;
-            self.minimal_sec_discover_spring.step(dt);
+            self.minimal_sec_discover_spring.step(anim_dt);
             if self.minimal_sec_discover_spring.is_settled_norm() {
                 self.minimal_sec_discover_spring
                     .snap(self.minimal_sec_discover_spring.target);
             }
             self.minimal_sec_library_spring.target = want_min_lib;
-            self.minimal_sec_library_spring.step(dt);
+            self.minimal_sec_library_spring.step(anim_dt);
             if self.minimal_sec_library_spring.is_settled_norm() {
                 self.minimal_sec_library_spring
                     .snap(self.minimal_sec_library_spring.target);
             }
             self.minimal_sec_playlists_spring.target = want_min_pls;
-            self.minimal_sec_playlists_spring.step(dt);
+            self.minimal_sec_playlists_spring.step(anim_dt);
             if self.minimal_sec_playlists_spring.is_settled_norm() {
                 self.minimal_sec_playlists_spring
                     .snap(self.minimal_sec_playlists_spring.target);
             }
             self.minimal_sec_bili_seasons_spring.target = want_min_bili_seasons;
-            self.minimal_sec_bili_seasons_spring.step(dt);
+            self.minimal_sec_bili_seasons_spring.step(anim_dt);
             if self.minimal_sec_bili_seasons_spring.is_settled_norm() {
                 self.minimal_sec_bili_seasons_spring
                     .snap(self.minimal_sec_bili_seasons_spring.target);
             }
             self.sidebar_edit_spring.target = want_edit;
-            self.sidebar_edit_spring.step(dt);
+            self.sidebar_edit_spring.step(anim_dt);
             if self.sidebar_edit_spring.is_settled_norm() {
                 self.sidebar_edit_spring.snap(self.sidebar_edit_spring.target);
             }
             self.top_bar_guard_spring.target = want_tb_guard;
-            self.top_bar_guard_spring.step(dt);
+            self.top_bar_guard_spring.step(anim_dt);
             if self.top_bar_guard_spring.is_settled_norm() {
                 self.top_bar_guard_spring.snap(self.top_bar_guard_spring.target);
             }
-            self.sidebar_sel_y_spring.step(dt);
+            self.sidebar_sel_y_spring.step(anim_dt);
             if self.sidebar_sel_y_spring.is_settled() {
                 self.sidebar_sel_y_spring.snap(self.sidebar_sel_y_spring.target);
             }
-            self.sidebar_sel_alpha_spring.step(dt);
+            self.sidebar_sel_alpha_spring.step(anim_dt);
             if self.sidebar_sel_alpha_spring.is_settled_norm() {
                 self.sidebar_sel_alpha_spring
                     .snap(self.sidebar_sel_alpha_spring.target);
@@ -490,10 +491,10 @@ impl AppUi {
             {
                 self.context_menu_anim_t = 1.0;
             } else {
-                self.context_menu_anim_t = (self.context_menu_anim_t + dt / 0.52).min(1.0);
+                self.context_menu_anim_t = (self.context_menu_anim_t + anim_dt / 0.52).min(1.0);
             }
         } else {
-            self.context_menu_anim_t = (self.context_menu_anim_t - dt / 0.28).max(0.0);
+            self.context_menu_anim_t = (self.context_menu_anim_t - anim_dt / 0.28).max(0.0);
         }
         let ctx_spring_alive = Self::step_overlay_spring(
             &mut self.context_menu_open_spring,
@@ -502,7 +503,7 @@ impl AppUi {
             26.0,
             420.0,
             41.0,
-            dt,
+            anim_dt,
             rm,
         );
         if !ctx_spring_alive && self.context_menu_anim_t <= 0.006 {
@@ -519,7 +520,7 @@ impl AppUi {
             29.0,
             460.0,
             42.0,
-            dt,
+            anim_dt,
             rm,
         ) {
             if let Some(ref mut cm) = self.context_menu {
@@ -527,14 +528,28 @@ impl AppUi {
                 cm.submenu_rect = RectF::default();
             }
         }
+        if rm {
+            self.queue_popover_anim_t = if self.show_queue_popover { 1.0 } else { 0.0 };
+        } else if self.show_queue_popover {
+            if self.queue_popover_open_spring.value >= 0.998
+                && self.queue_popover_open_spring.velocity.abs() < 0.001
+                && self.queue_popover_anim_t == 0.0
+            {
+                self.queue_popover_anim_t = 1.0;
+            } else {
+                self.queue_popover_anim_t = (self.queue_popover_anim_t + anim_dt / 0.52).min(1.0);
+            }
+        } else {
+            self.queue_popover_anim_t = (self.queue_popover_anim_t - anim_dt / 0.28).max(0.0);
+        }
         let _ = Self::step_overlay_spring(
             &mut self.queue_popover_open_spring,
             self.show_queue_popover,
-            280.0,
-            23.0,
+            220.0,
+            26.0,
             420.0,
-            40.0,
-            dt,
+            41.0,
+            anim_dt,
             rm,
         );
         if !self.show_more_popover {
@@ -549,10 +564,10 @@ impl AppUi {
             {
                 self.more_popover_anim_t = 1.0;
             } else {
-                self.more_popover_anim_t = (self.more_popover_anim_t + dt / 0.52).min(1.0);
+                self.more_popover_anim_t = (self.more_popover_anim_t + anim_dt / 0.52).min(1.0);
             }
         } else {
-            self.more_popover_anim_t = (self.more_popover_anim_t - dt / 0.28).max(0.0);
+            self.more_popover_anim_t = (self.more_popover_anim_t - anim_dt / 0.28).max(0.0);
         }
         let _ = Self::step_overlay_spring(
             &mut self.more_popover_open_spring,
@@ -561,7 +576,7 @@ impl AppUi {
             26.0,
             420.0,
             41.0,
-            dt,
+            anim_dt,
             rm,
         );
         if !Self::step_overlay_spring(
@@ -571,7 +586,7 @@ impl AppUi {
             29.0,
             460.0,
             42.0,
-            dt,
+            anim_dt,
             rm,
         ) {
             self.more_popover_submenu_rect = RectF::default();
@@ -579,19 +594,36 @@ impl AppUi {
         if rm {
             self.settings_overlay_open_t = if self.show_settings_overlay { 1.0 } else { 0.0 };
         } else if self.show_settings_overlay {
-            self.settings_overlay_open_t = (self.settings_overlay_open_t + dt / 0.17).min(1.0);
+            self.settings_overlay_open_t = (self.settings_overlay_open_t + anim_dt / 0.17).min(1.0);
         } else {
-            self.settings_overlay_open_t = (self.settings_overlay_open_t - dt / 0.12).max(0.0);
+            self.settings_overlay_open_t = (self.settings_overlay_open_t - anim_dt / 0.12).max(0.0);
+        }
+        let want_out_pop = self.show_output_device_popover
+            && (self.route == PageRoute::Settings || self.show_settings_overlay);
+        if rm {
+            self.output_device_popover_anim_t = if want_out_pop { 1.0 } else { 0.0 };
+        } else if want_out_pop {
+            if self.output_device_popover_open_spring.value >= 0.998
+                && self.output_device_popover_open_spring.velocity.abs() < 0.001
+                && self.output_device_popover_anim_t == 0.0
+            {
+                self.output_device_popover_anim_t = 1.0;
+            } else {
+                self.output_device_popover_anim_t =
+                    (self.output_device_popover_anim_t + anim_dt / 0.52).min(1.0);
+            }
+        } else {
+            self.output_device_popover_anim_t =
+                (self.output_device_popover_anim_t - anim_dt / 0.28).max(0.0);
         }
         let _ = Self::step_overlay_spring(
             &mut self.output_device_popover_open_spring,
-            self.show_output_device_popover
-                && (self.route == PageRoute::Settings || self.show_settings_overlay),
-            280.0,
-            23.0,
+            want_out_pop,
+            220.0,
+            26.0,
             420.0,
-            40.0,
-            dt,
+            41.0,
+            anim_dt,
             rm,
         );
         let sb_visible = !self.settings.sidebar_collapsed || self.narrow_sidebar_overlay_open;
@@ -617,7 +649,7 @@ impl AppUi {
             self.sidebar_footer_popover_morph
                 .collapse_into(sb_pop_anchor, sb_pop_anchor_r, rm);
         }
-        let _ = self.sidebar_footer_popover_morph.step(dt);
+        let _ = self.sidebar_footer_popover_morph.step(anim_dt);
         if let Some(ActiveDrag::CompactTabBar { press_at, .. }) = self.active_drag {
             if !self.compact_tab_drag_active
                 && press_at.elapsed() >= std::time::Duration::from_millis(120)
@@ -639,15 +671,15 @@ impl AppUi {
                     crate::popover_morph::LrSpring::new(0.28, 0.22),
                 );
             }
-            let _ = self.compact_tab_drag_lift.step(dt);
+            let _ = self.compact_tab_drag_lift.step(anim_dt);
         }
         if self.compact_tab_init {
             if rm {
                 self.compact_tab_x.snap(self.compact_tab_x.target);
                 self.compact_tab_w.snap(self.compact_tab_w.target);
             } else {
-                let _ = self.compact_tab_x.step(dt);
-                let _ = self.compact_tab_w.step(dt);
+                let _ = self.compact_tab_x.step(anim_dt);
+                let _ = self.compact_tab_w.step(anim_dt);
             }
         }
         if self.theme_crossfade_pending_capture {
@@ -659,7 +691,7 @@ impl AppUi {
             self.theme_crossfade_t = if rm {
                 0.0
             } else {
-                (self.theme_crossfade_t - dt / 0.30).max(0.0)
+                (self.theme_crossfade_t - anim_dt / 0.30).max(0.0)
             };
             if self.theme_crossfade_t <= 0.004 {
                 self.theme_crossfade_t = 0.0;
@@ -673,7 +705,7 @@ impl AppUi {
             26.0,
             380.0,
             39.0,
-            dt,
+            anim_dt,
             rm,
         );
         if self.transfer_modal.is_some() {
@@ -686,7 +718,7 @@ impl AppUi {
             26.0,
             380.0,
             39.0,
-            dt,
+            anim_dt,
             rm,
         ) {
             self.closing_transfer_modal = None;
@@ -701,7 +733,7 @@ impl AppUi {
             26.0,
             380.0,
             39.0,
-            dt,
+            anim_dt,
             rm,
         ) {
             self.closing_update_modal = None;
@@ -716,7 +748,7 @@ impl AppUi {
             26.0,
             380.0,
             39.0,
-            dt,
+            anim_dt,
             rm,
         ) {
             self.closing_whats_new_modal = None;
@@ -731,7 +763,7 @@ impl AppUi {
             26.0,
             380.0,
             39.0,
-            dt,
+            anim_dt,
             rm,
         ) {
             self.closing_artist_picker_modal = None;
@@ -746,7 +778,7 @@ impl AppUi {
             26.0,
             380.0,
             39.0,
-            dt,
+            anim_dt,
             rm,
         ) {
             self.closing_local_playlist_dialog = None;
@@ -758,7 +790,7 @@ impl AppUi {
             26.0,
             380.0,
             39.0,
-            dt,
+            anim_dt,
             rm,
         );
         if let Some((ref msg, is_err, _)) = self.banner_text {
@@ -1062,7 +1094,7 @@ impl AppUi {
             );
         }
         self.step_popover_and_modal_scrolls(dt);
-        self.step_local_ui_animations(dt);
+        self.step_local_ui_animations(anim_dt);
         {
             let sb_drag = matches!(self.active_drag, Some(ActiveDrag::PageScrollbar { .. }));
             let sb_hov = !self.show_lyrics_overlay
@@ -2595,7 +2627,10 @@ impl AppUi {
             self.draw_sidebar_footer_popover(r, win_rect);
         }
 
-        if self.show_queue_popover || self.queue_popover_open_spring.value > 0.012 {
+        if self.show_queue_popover
+            || self.queue_popover_open_spring.value > 0.012
+            || self.queue_popover_anim_t > 0.008
+        {
             self.draw_queue_popover(r, content_area);
         }
         self.draw_plugin_status_pills(r, content_area);
@@ -2622,7 +2657,9 @@ impl AppUi {
             }
         }
 
-        if (self.show_output_device_popover || self.output_device_popover_open_spring.value > 0.012)
+        if (self.show_output_device_popover
+            || self.output_device_popover_open_spring.value > 0.012
+            || self.output_device_popover_anim_t > 0.008)
             && (self.route == PageRoute::Settings || self.show_settings_overlay)
         {
             self.draw_output_device_popover(r, win_rect);

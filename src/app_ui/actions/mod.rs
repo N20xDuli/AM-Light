@@ -625,6 +625,7 @@ impl AppUi {
                 self.show_more_popover = false;
                 self.show_sidebar_footer_popover = false;
                 if self.show_queue_popover {
+                    self.queue_popover_anim_t = if self.settings.reduce_motion { 1.0 } else { 0.0 };
                     Self::trigger_open_spring(
                         &mut self.queue_popover_open_spring,
                         self.settings.reduce_motion,
@@ -2746,6 +2747,7 @@ impl AppUi {
                     self.output_device_scroll_y = 0.0;
                     self.output_device_scroll_target_y = 0.0;
                     self.output_device_scroll_vel_y = 0.0;
+                    self.output_device_popover_anim_t = if self.settings.reduce_motion { 1.0 } else { 0.0 };
                     Self::trigger_open_spring(
                         &mut self.output_device_popover_open_spring,
                         self.settings.reduce_motion,
@@ -2903,6 +2905,21 @@ impl AppUi {
                 if self.wake_hwnd != 0 {
                     self.save_settings();
                 }
+            }
+            UiAction::SetAnimationSpeed(v) => {
+                self.settings.animation_speed = (clamp_animation_speed(v) * 10.0).round() / 10.0;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+                self.sync_desktop_lyrics();
+            }
+            UiAction::ScrubAnimationSpeed(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.animation_speed = (((0.5 + t * 1.5) * 10.0).round() / 10.0).clamp(0.5, 2.0);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+                self.sync_desktop_lyrics();
             }
             UiAction::ToggleLiquidGlass => {
                 let next = match self.surface_style() {
@@ -4102,6 +4119,14 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            UiAction::ToggleSidebarFooterCapsuleButton => {
+                self.settings.sidebar_footer_capsule_button =
+                    !self.settings.sidebar_footer_capsule_button;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
             UiAction::ToggleLyricsAntialiasing => {
                 self.settings.lyrics_antialiasing_enabled =
                     !self.settings.lyrics_antialiasing_enabled;
@@ -4489,6 +4514,15 @@ impl AppUi {
             UiAction::OpenPlaylistTransferModal => {
                 self.context_menu = None;
                 self.show_more_popover = false;
+                if let Some(bg) = self.bg_playlist_transfer.take() {
+                    self.closing_transfer_modal = None;
+                    self.transfer_modal = Some(bg);
+                    Self::trigger_open_spring(
+                        &mut self.transfer_modal_open_spring,
+                        self.settings.reduce_motion,
+                    );
+                    return;
+                }
                 let hybrid_tracks = self.detail_tracks_with_hybrid();
                 let snap = self
                     .detail_data
@@ -4512,25 +4546,65 @@ impl AppUi {
                         source_tracks,
                         target_backend: default_target,
                         fallback_download_to_am_library: self.settings.transfer_fallback_am_upload,
+                        fallback_download_to_netease_cloud: self
+                            .settings
+                            .transfer_fallback_netease_cloud,
                         running: false,
                         done: false,
                         completed: 0,
                         matched: 0,
                         fallback_imported: 0,
                         fallback_failed: 0,
+                        fallback_cloud_uploaded: 0,
+                        used_fallback_sync: false,
                         total,
+                        phase_label: String::new(),
                         current_track_name: String::new(),
                         result_msg: None,
                         error_msg: None,
                         created_playlist_id: None,
                         matched_tracks: Vec::new(),
+                        unmatched_tracks: Vec::new(),
+                        unmatched_scroll_y: 0.0,
+                        unmatched_max_scroll_y: 0.0,
                     });
                 }
             }
-            UiAction::ClosePlaylistTransferModal => {
+            UiAction::MinimizePlaylistTransferModal => {
+                if let Some(tm) = self.transfer_modal.take() {
+                    if tm.running {
+                        self.bg_playlist_transfer = Some(tm.clone());
+                    }
+                    self.closing_transfer_modal = Some(tm);
+                }
+            }
+            UiAction::ReopenPlaylistTransferModal => {
+                if let Some(tm) = self.bg_playlist_transfer.take() {
+                    self.closing_transfer_modal = None;
+                    self.transfer_modal = Some(tm);
+                    Self::trigger_open_spring(
+                        &mut self.transfer_modal_open_spring,
+                        self.settings.reduce_motion,
+                    );
+                }
+            }
+            UiAction::CancelPlaylistTransfer => {
                 self.cancel_playlist_transfer();
                 if let Some(tm) = self.transfer_modal.take() {
                     self.closing_transfer_modal = Some(tm);
+                }
+            }
+            UiAction::ClosePlaylistTransferModal => {
+                if self.transfer_modal.as_ref().is_some_and(|tm| tm.running) {
+                    if let Some(tm) = self.transfer_modal.take() {
+                        self.bg_playlist_transfer = Some(tm.clone());
+                        self.closing_transfer_modal = Some(tm);
+                    }
+                } else {
+                    self.bg_playlist_transfer = None;
+                    if let Some(tm) = self.transfer_modal.take() {
+                        self.closing_transfer_modal = Some(tm);
+                    }
                 }
             }
             UiAction::SelectTransferTarget(be) => {
@@ -4539,10 +4613,18 @@ impl AppUi {
                         tm.target_backend = be;
                         tm.done = false;
                         tm.completed = 0;
+                        tm.matched = 0;
                         tm.fallback_imported = 0;
                         tm.fallback_failed = 0;
+                        tm.fallback_cloud_uploaded = 0;
+                        tm.used_fallback_sync = false;
+                        tm.phase_label.clear();
                         tm.result_msg = None;
                         tm.error_msg = None;
+                        tm.matched_tracks.clear();
+                        tm.unmatched_tracks.clear();
+                        tm.unmatched_scroll_y = 0.0;
+                        tm.unmatched_max_scroll_y = 0.0;
                     }
                 }
             }
@@ -4557,6 +4639,22 @@ impl AppUi {
                         }
                     }
                 }
+            }
+            UiAction::ToggleTransferNetEaseCloudUpload => {
+                if let Some(ref mut tm) = self.transfer_modal {
+                    if !tm.running {
+                        tm.fallback_download_to_netease_cloud =
+                            !tm.fallback_download_to_netease_cloud;
+                        self.settings.transfer_fallback_netease_cloud =
+                            tm.fallback_download_to_netease_cloud;
+                        if self.wake_hwnd != 0 {
+                            self.save_settings();
+                        }
+                    }
+                }
+            }
+            UiAction::StartTransferFallbackForUnmatched => {
+                self.handle_action_start_transfer_fallback_for_unmatched();
             }
             UiAction::OpenAmAutoAddFolder => {
                 let hint = self.audio_prefs.library_location_url.clone();

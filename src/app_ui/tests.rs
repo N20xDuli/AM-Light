@@ -21050,18 +21050,25 @@ fn dec19_four_bugs_hover_toggle_overlay_mask_search_focus_and_tray_close_proofs(
         source_tracks: Vec::new(),
         target_backend: PlaybackBackend::QQMusic,
         fallback_download_to_am_library: false,
+        fallback_download_to_netease_cloud: false,
         running: false,
         done: false,
         completed: 0,
         matched: 0,
         fallback_imported: 0,
+        fallback_cloud_uploaded: 0,
         fallback_failed: 0,
         total: 0,
         current_track_name: String::new(),
+        phase_label: String::new(),
         result_msg: None,
         error_msg: None,
         created_playlist_id: None,
         matched_tracks: Vec::new(),
+        unmatched_tracks: Vec::new(),
+        used_fallback_sync: false,
+        unmatched_scroll_y: 0.0,
+        unmatched_max_scroll_y: 0.0,
     });
     ui.transfer_modal_open_spring.snap(1.0);
     ui.on_mouse_move(close_rect.center_x(), close_rect.center_y());
@@ -23463,6 +23470,396 @@ fn quality_pickers_vip_and_dev_version_proof() {
         }
         ui.settings_overlay_surface = Some(s);
     }
+
+    assert_eq!(r.total_d2d_end_draw_errors(), err_before);
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn whats_new_and_transfer_modals_redesign_proof() {
+    use windows::core::w;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("modals-transfer-changelog");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+    Theme::set_light_mode(false);
+
+    let proof_dir =
+        std::env::temp_dir().join("am-light-verify-proof/round-modals-transfer-changelog");
+    let _ = std::fs::create_dir_all(&proof_dir);
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightModalsRedesignProof"));
+    r.resize(1280, 820, 1.0);
+    let mut ui = AppUi::new(hwnd.0 as usize);
+    ui.settings.reduce_motion = true;
+    ui.settings.ui_surface_style = UiSurfaceStyle::LiquidGlass;
+    ui.settings.liquid_glass_enabled = true;
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    ui.settings.sync_theme_globals();
+    ui.sidebar_open_spring.snap(1.0);
+    let err_before = r.total_d2d_end_draw_errors();
+
+    // 1. What's New modal (Dark & Light, matches Settings panel size, scrollable, category icons, contributor pills)
+    let win_rect = RectF::new(0.0, 0.0, 1280.0, 820.0);
+    let expected_panel = AppUi::settings_overlay_panel_rect(win_rect);
+    ui.open_whats_new_modal(PostUpdateSummary {
+        version: "0.4.1".to_string(),
+        notes: String::new(),
+        installed_at: String::new(),
+    });
+    ui.whats_new_modal_open_spring.snap(1.0);
+    {
+        let wn = ui.whats_new_modal.as_ref().expect("whats_new_modal open");
+        assert!(
+            wn.sections.len() >= 3,
+            "expected categorized sections, got {}",
+            wn.sections.len()
+        );
+        let all_contribs: Vec<&str> = wn
+            .sections
+            .iter()
+            .flat_map(|s| s.entries.iter().filter_map(|e| e.contributor.as_deref()))
+            .collect();
+        assert!(
+            all_contribs.contains(&"@ShiomiMio"),
+            "missing @ShiomiMio in {all_contribs:?}"
+        );
+        assert!(
+            all_contribs.contains(&"@JayJiang511"),
+            "missing @JayJiang511 in {all_contribs:?}"
+        );
+        assert!(!all_contribs.iter().any(|h| h.eq_ignore_ascii_case("@N20xDuli")));
+    }
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    // Verify SwallowClick modal panel hit rect matches Settings overlay panel rect
+    let wn_panel_hit = ui
+        .hit_regions
+        .iter()
+        .rfind(|h| matches!(h.action, UiAction::SwallowClick))
+        .expect("whats_new SwallowClick hit region")
+        .rect;
+    assert!(
+        (wn_panel_hit.w - expected_panel.w).abs() < 0.5
+            && (wn_panel_hit.h - expected_panel.h).abs() < 0.5,
+        "whats_new panel {:?} must match settings panel {:?}",
+        wn_panel_hit,
+        expected_panel
+    );
+    r.save_backbuffer_to_png(&proof_dir.join("whats_new_dark.png"))
+        .expect("save whats_new_dark.png");
+    let wn_max_scroll = ui.whats_new_modal.as_ref().unwrap().max_scroll_y;
+    assert!(
+        wn_max_scroll > 0.0,
+        "whats_new modal should be scrollable for v0.4.1 notes"
+    );
+    ui.on_wheel(-1.0);
+    assert!(
+        ui.whats_new_modal.as_ref().unwrap().scroll_y > 0.0,
+        "mouse wheel down must advance whats_new scroll_y"
+    );
+    ui.whats_new_modal.as_mut().unwrap().scroll_y = 0.0;
+
+    Theme::set_light_mode(true);
+    ui.settings.theme_mode = AppThemeMode::Light;
+    ui.settings.sync_theme_globals();
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    r.save_backbuffer_to_png(&proof_dir.join("whats_new_light.png"))
+        .expect("save whats_new_light.png");
+    ui.execute_action(UiAction::DismissWhatsNewModal);
+    ui.closing_whats_new_modal = None;
+
+    // 2. Cross-Platform Transfer modal (Dark & Light + Background Ring)
+    Theme::set_light_mode(false);
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    ui.settings.sync_theme_globals();
+    let mock_tracks: Vec<AgentTrackInput> = (1..=15)
+        .map(|i| AgentTrackInput {
+            id: format!("mock:{i}"),
+            name: format!("示例歌曲 {i} - Night Drive"),
+            artist_name: format!("测试艺人 {i}"),
+            album_name: "测试专辑".to_string(),
+            duration_sec: 205.0,
+            ..Default::default()
+        })
+        .collect();
+
+    // 2a. Config view (NetEase target, Dark)
+    ui.transfer_modal = Some(PlaylistTransferState {
+        source_title: "深夜循环歌单".to_string(),
+        source_kind: "am-playlist".to_string(),
+        source_tracks: mock_tracks.clone(),
+        target_backend: PlaybackBackend::NetEase,
+        fallback_download_to_am_library: false,
+        fallback_download_to_netease_cloud: false,
+        running: false,
+        done: false,
+        completed: 0,
+        matched: 0,
+        fallback_imported: 0,
+        fallback_failed: 0,
+        fallback_cloud_uploaded: 0,
+        used_fallback_sync: false,
+        total: mock_tracks.len(),
+        phase_label: String::new(),
+        current_track_name: String::new(),
+        result_msg: None,
+        error_msg: None,
+        created_playlist_id: None,
+        matched_tracks: Vec::new(),
+        unmatched_tracks: Vec::new(),
+        unmatched_scroll_y: 0.0,
+        unmatched_max_scroll_y: 0.0,
+    });
+    ui.transfer_modal_open_spring.snap(1.0);
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|h| matches!(h.action, UiAction::ToggleTransferNetEaseCloudUpload)),
+        "expected ToggleTransferNetEaseCloudUpload hit region"
+    );
+    ui.execute_action(UiAction::ToggleTransferNetEaseCloudUpload);
+    assert!(
+        ui.transfer_modal
+            .as_ref()
+            .unwrap()
+            .fallback_download_to_netease_cloud
+            && ui.settings.transfer_fallback_netease_cloud
+    );
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    r.save_backbuffer_to_png(&proof_dir.join("transfer_config_netease_dark.png"))
+        .expect("save transfer_config_netease_dark.png");
+
+    // 2b. Running -> minimize to background -> sidebar progress ring left of Light/Dark toggle -> reopen
+    {
+        let tm = ui.transfer_modal.as_mut().unwrap();
+        tm.running = true;
+        tm.completed = 5;
+        tm.total = 15;
+        tm.matched = 4;
+        tm.phase_label = "正在匹配歌曲".to_string();
+        tm.current_track_name = "示例歌曲 5 - Night Drive".to_string();
+    }
+    ui.execute_action(UiAction::MinimizePlaylistTransferModal);
+    assert!(ui.transfer_modal.is_none() && ui.bg_playlist_transfer.is_some());
+    ui.closing_transfer_modal = None;
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    let ring_hit = ui
+        .hit_regions
+        .iter()
+        .find(|h| matches!(h.action, UiAction::ReopenPlaylistTransferModal))
+        .expect("sidebar ReopenPlaylistTransferModal ring hit region")
+        .rect;
+    let theme_hit = ui
+        .hit_regions
+        .iter()
+        .find(|h| matches!(h.action, UiAction::SetThemeMode(_)))
+        .expect("sidebar SetThemeMode hit region")
+        .rect;
+    assert!(
+        ring_hit.right() <= theme_hit.x + 0.5
+            && (ring_hit.center_y() - theme_hit.center_y()).abs() < 4.0,
+        "transfer progress ring {:?} must sit strictly to the left of theme toggle {:?}",
+        ring_hit,
+        theme_hit
+    );
+    r.save_backbuffer_to_png(&proof_dir.join("transfer_running_bg_ring_dark.png"))
+        .expect("save transfer_running_bg_ring_dark.png");
+
+    ui.execute_action(UiAction::ReopenPlaylistTransferModal);
+    assert!(ui.transfer_modal.is_some() && ui.bg_playlist_transfer.is_none());
+    ui.transfer_modal_open_spring.snap(1.0);
+
+    // 2c. Done confirmation — unmatched Apple Music without fallback (Dark & Light)
+    {
+        let tm = ui.transfer_modal.as_mut().unwrap();
+        tm.running = false;
+        tm.done = true;
+        tm.target_backend = PlaybackBackend::AppleMusicNative;
+        tm.used_fallback_sync = false;
+        tm.fallback_imported = 0;
+        tm.fallback_cloud_uploaded = 0;
+        tm.completed = 15;
+        tm.matched = 5;
+        tm.matched_tracks = mock_tracks[..5].to_vec();
+        tm.unmatched_tracks = mock_tracks[5..].to_vec();
+        tm.unmatched_scroll_y = 0.0;
+        tm.unmatched_max_scroll_y = 0.0;
+        tm.result_msg = Some("已复制到“深夜循环歌单”：5/15 首".to_string());
+    }
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|h| matches!(h.action, UiAction::StartTransferFallbackForUnmatched)),
+        "expected StartTransferFallbackForUnmatched hit region"
+    );
+    assert!(
+        ui.transfer_modal.as_ref().unwrap().unmatched_max_scroll_y > 0.0,
+        "unmatched list should scroll when height exceeds viewport"
+    );
+    r.save_backbuffer_to_png(&proof_dir.join("transfer_done_unmatched_am_dark.png"))
+        .expect("save transfer_done_unmatched_am_dark.png");
+    ui.on_wheel(-1.0);
+    assert!(
+        ui.transfer_modal.as_ref().unwrap().unmatched_scroll_y > 0.0,
+        "mouse wheel down must scroll unmatched list"
+    );
+    ui.transfer_modal.as_mut().unwrap().unmatched_scroll_y = 0.0;
+
+    Theme::set_light_mode(true);
+    ui.settings.theme_mode = AppThemeMode::Light;
+    ui.settings.sync_theme_globals();
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    r.save_backbuffer_to_png(&proof_dir.join("transfer_done_unmatched_am_light.png"))
+        .expect("save transfer_done_unmatched_am_light.png");
+
+    // 2d. Done confirmation — synced Apple Music with fallback (Dark)
+    Theme::set_light_mode(false);
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    ui.settings.sync_theme_globals();
+    {
+        let tm = ui.transfer_modal.as_mut().unwrap();
+        tm.used_fallback_sync = true;
+        tm.fallback_imported = 5;
+        tm.unmatched_tracks = mock_tracks[13..].to_vec();
+        tm.unmatched_scroll_y = 0.0;
+        tm.created_playlist_id = Some("pl-demo-1".to_string());
+    }
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|h| matches!(h.action, UiAction::SyncAmLibraryAndVerify { .. })),
+        "expected SyncAmLibraryAndVerify hit region"
+    );
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|h| matches!(h.action, UiAction::OpenAmAutoAddFolder)),
+        "expected OpenAmAutoAddFolder hit region"
+    );
+    r.save_backbuffer_to_png(&proof_dir.join("transfer_done_synced_am_dark.png"))
+        .expect("save transfer_done_synced_am_dark.png");
+    ui.execute_action(UiAction::ClosePlaylistTransferModal);
+    ui.closing_transfer_modal = None;
+
+    // 3. Sidebar capsule toggle + transparent KuGou/NetEase platform logos (Dark & Light)
+    ui.settings.sidebar_footer_show_user_profile = false;
+    ui.settings.sidebar_footer_capsule_button = true;
+    ui.settings.playback_backend = PlaybackBackend::KuGou;
+    for (fname, is_light) in [
+        ("sidebar_capsule_icons_dark.png", false),
+        ("sidebar_capsule_icons_light.png", true),
+    ] {
+        Theme::set_light_mode(is_light);
+        ui.settings.theme_mode = if is_light { AppThemeMode::Light } else { AppThemeMode::Dark };
+        ui.settings.sync_theme_globals();
+        for _ in 0..2 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        r.save_backbuffer_to_png(&proof_dir.join(fname))
+            .expect("save sidebar capsule proof PNG");
+    }
+
+    // 3b. NetEase transparent icon (Dark)
+    Theme::set_light_mode(false);
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.settings.sync_theme_globals();
+    for _ in 0..2 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    r.save_backbuffer_to_png(&proof_dir.join("sidebar_capsule_netease_dark.png"))
+        .expect("save sidebar_capsule_netease_dark.png");
+
+    // 4. Appearance settings subpage showing new capsule toggle + animation speed slider (Dark & Light)
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.settings.animation_speed = 1.0;
+    for (fname, is_light) in [
+        ("settings_appearance_dark.png", false),
+        ("settings_appearance_light.png", true),
+    ] {
+        Theme::set_light_mode(is_light);
+        ui.settings.theme_mode = if is_light { AppThemeMode::Light } else { AppThemeMode::Dark };
+        ui.settings.sync_theme_globals();
+        ui.close_settings_overlay();
+        ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::Appearance));
+        ui.settings_overlay_open_t = 1.0;
+        let mut s = ui.settings_overlay_surface.take().expect("overlay surface");
+        s.select_detail_for_test(&mut ui, settings_nav::SettingsDetailPage::Material);
+        ui.scroll_y = 480.0;
+        s.draw(&mut ui, &mut r);
+        assert!(
+            s.hits
+                .iter()
+                .any(|h| matches!(h.action, UiAction::ToggleSidebarFooterCapsuleButton)),
+            "{fname}: missing ToggleSidebarFooterCapsuleButton hit"
+        );
+        assert!(
+            s.hits
+                .iter()
+                .any(|h| matches!(h.action, UiAction::ScrubAnimationSpeed(_))),
+            "{fname}: missing ScrubAnimationSpeed hit"
+        );
+        r.save_backbuffer_to_png(&proof_dir.join(fname))
+            .expect("save settings appearance proof PNG");
+        ui.settings_overlay_surface = Some(s);
+    }
+    ui.close_settings_overlay();
+    ui.scroll_y = 0.0;
+
+    // 5. Verify unified floating popover animation cadence (queue == more) & animation_speed scaling
+    ui.settings.reduce_motion = false;
+    ui.settings.animation_speed = 1.0;
+    ui.show_queue_popover = true;
+    ui.queue_popover_anim_t = 0.0;
+    ui.queue_popover_open_spring.snap(0.0);
+    ui.queue_popover_open_spring.target = 1.0;
+    ui.step_and_render_ex(&mut r, 0.05, false);
+    let q_t_1x = ui.queue_popover_anim_t;
+
+    ui.show_queue_popover = false;
+    ui.show_more_popover = true;
+    ui.more_popover_anim_t = 0.0;
+    ui.more_popover_open_spring.snap(0.0);
+    ui.more_popover_open_spring.target = 1.0;
+    ui.step_and_render_ex(&mut r, 0.05, false);
+    let m_t_1x = ui.more_popover_anim_t;
+    assert!(
+        (q_t_1x - m_t_1x).abs() < 0.005,
+        "queue_popover ({q_t_1x}) and more_popover ({m_t_1x}) must open at identical speed"
+    );
+
+    ui.settings.animation_speed = 2.0;
+    ui.more_popover_anim_t = 0.0;
+    ui.more_popover_open_spring.snap(0.0);
+    ui.step_and_render_ex(&mut r, 0.05, false);
+    let m_t_2x = ui.more_popover_anim_t;
+    assert!(
+        (m_t_2x - m_t_1x * 2.0).abs() < 0.01,
+        "animation_speed=2.0 must double popover animation progress ({m_t_1x} -> {m_t_2x})"
+    );
+    ui.show_more_popover = false;
 
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);

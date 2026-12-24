@@ -1960,6 +1960,26 @@ pub async fn download_convert_and_import_track_to_am_library(
         });
     }
 
+    if let Some(raw_local) = track.id.strip_prefix("local:") {
+        let local_path_str = raw_local
+            .split_once("#cue:")
+            .map(|(p, _)| p)
+            .unwrap_or(raw_local)
+            .trim()
+            .to_string();
+        if !local_path_str.is_empty() {
+            let lib_hint = cfg.library_location_hint.clone();
+            return tokio::task::spawn_blocking(move || {
+                import_local_audio_file_to_am_library(Path::new(&local_path_str), lib_hint.as_deref())
+            })
+            .await
+            .map_err(|e| AmImportError {
+                kind: AmImportFailureKind::DownloadOrConvertError,
+                message: format!("后台导入任务异常: {e}"),
+            })?;
+        }
+    }
+
     let ne_cookie = cfg.netease_cookie.as_deref().filter(|s| !s.trim().is_empty());
     let qq_cookie = cfg.qq_cookie.as_deref().filter(|s| !s.trim().is_empty());
 
@@ -2292,6 +2312,272 @@ pub async fn download_convert_and_import_track_to_am_library(
     .map_err(|e| AmImportError {
         kind: AmImportFailureKind::DownloadOrConvertError,
         message: format!("后台转码任务异常: {e}"),
+    })?
+}
+
+/// Decoded/tagged audio payload ready to upload to NetEase Music Cloud Disk (`音乐云盘`).
+pub struct PreparedCloudAudio {
+    pub bytes: Vec<u8>,
+    pub file_ext: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub bitrate_kbps: u32,
+    pub source_platform: &'static str,
+}
+
+fn estimate_bitrate_kbps(byte_len: usize, duration_sec: f64, fmt: DetectedAudioFormat) -> u32 {
+    if duration_sec > 1.0 && byte_len > 0 {
+        let kbps = ((byte_len as f64 * 8.0) / duration_sec / 1000.0).round() as u32;
+        if kbps >= 64 {
+            return kbps.clamp(128, 999);
+        }
+    }
+    match fmt {
+        DetectedAudioFormat::Flac | DetectedAudioFormat::Wav => 999,
+        _ => 320,
+    }
+}
+
+/// Downloads (or reads from disk for `local:` tracks) a full non-trial audio payload suitable
+/// for uploading to NetEase Music Cloud Disk (keeps FLAC natively without transcoding).
+pub async fn download_track_audio_for_netease_cloud(
+    track: &AgentTrackInput,
+    cfg: &AmImportConfig,
+    cancel: Arc<AtomicBool>,
+) -> Result<PreparedCloudAudio, AmImportError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(AmImportError {
+            kind: AmImportFailureKind::Cancelled,
+            message: "已取消".to_string(),
+        });
+    }
+
+    if let Some(raw_local) = track.id.strip_prefix("local:") {
+        let local_path_str = raw_local
+            .split_once("#cue:")
+            .map(|(p, _)| p)
+            .unwrap_or(raw_local)
+            .trim()
+            .to_string();
+        let track_owned = track.clone();
+        return tokio::task::spawn_blocking(move || {
+            let p = Path::new(&local_path_str);
+            if !p.is_file() {
+                return Err(AmImportError {
+                    kind: AmImportFailureKind::DownloadOrConvertError,
+                    message: format!("找不到本地文件：{}", p.display()),
+                });
+            }
+            let raw = fs::read(p).map_err(|e| AmImportError {
+                kind: AmImportFailureKind::DownloadOrConvertError,
+                message: format!("读取本地音频失败: {e}"),
+            })?;
+            let ext_hint = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let mut fmt = detect_audio_format(&raw, &ext_hint);
+            let mut bytes = raw;
+            let mut title = track_owned.name.clone();
+            let mut artist = track_owned.artist_name.clone();
+            let mut album = track_owned.album_name.clone();
+            if fmt == DetectedAudioFormat::Ncm {
+                let dec = decrypt_ncm_bytes(&bytes).map_err(|m| AmImportError {
+                    kind: AmImportFailureKind::DownloadOrConvertError,
+                    message: format!("网易云 NCM 解密失败: {m}"),
+                })?;
+                bytes = dec.audio_bytes;
+                fmt = dec.format;
+                if title.trim().is_empty() {
+                    title = dec.title.unwrap_or_default();
+                }
+                if artist.trim().is_empty() {
+                    artist = dec.artist.unwrap_or_default();
+                }
+                if album.trim().is_empty() {
+                    album = dec.album.unwrap_or_default();
+                }
+            }
+            let br = estimate_bitrate_kbps(bytes.len(), track_owned.duration_sec, fmt);
+            Ok(PreparedCloudAudio {
+                bytes,
+                file_ext: fmt.ext().to_string(),
+                title,
+                artist,
+                album,
+                bitrate_kbps: br,
+                source_platform: "本地音乐",
+            })
+        })
+        .await
+        .map_err(|e| AmImportError {
+            kind: AmImportFailureKind::DownloadOrConvertError,
+            message: format!("读取本地音频任务异常: {e}"),
+        })?;
+    }
+
+    let qq_cookie = cfg.qq_cookie.as_deref().filter(|s| !s.trim().is_empty());
+    let ne_cookie = cfg.netease_cookie.as_deref().filter(|s| !s.trim().is_empty());
+    let mut chosen: Option<(&'static str, ResolvedAudioStream, Option<String>)> = None;
+    let mut primary_fail: Option<(AmImportFailureKind, String)> = None;
+
+    // 1. Prefer QQ Music full stream first (since track was unmatched on NetEase)
+    let qq_import_quality = match cfg.qq_quality {
+        QQQuality::Master | QQQuality::Atmos51 | QQQuality::Atmos2 | QQQuality::HiRes => {
+            cfg.qq_quality
+        }
+        QQQuality::M4a | QQQuality::Mp3_128 | QQQuality::Mp3_320 | QQQuality::Flac => {
+            QQQuality::Flac
+        }
+    };
+    let qq_cand: Option<(String, Option<String>, Option<String>)> = if track.id.starts_with("qq:") {
+        Some((
+            track.id.clone(),
+            track
+                .catalog_id
+                .clone()
+                .filter(|s| !s.trim().is_empty() && !s.starts_with("qq:")),
+            track.artwork_url.clone(),
+        ))
+    } else {
+        qq_api::search_best_song_match(
+            &track.name,
+            &track.artist_name,
+            track.duration_sec,
+            qq_cookie,
+        )
+        .await
+        .map(|m| {
+            (
+                m.id,
+                m.catalog_id
+                    .filter(|s| !s.trim().is_empty() && !s.starts_with("qq:")),
+                m.artwork_url,
+            )
+        })
+    };
+    if let Some((qq_id, media_mid, qq_art)) = qq_cand {
+        match qq_api::resolve_song_stream(&qq_id, media_mid.as_deref(), qq_import_quality, qq_cookie)
+            .await
+        {
+            Ok(st) if !st.is_trial => {
+                chosen = Some((
+                    "QQ 音乐",
+                    st,
+                    qq_art.or_else(|| track.artwork_url.clone()),
+                ));
+            }
+            Ok(_) => {
+                primary_fail = Some((
+                    AmImportFailureKind::VipTrialOnly,
+                    "需要 QQ 音乐绿钻 VIP 账号".to_string(),
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+
+    // 2. Fall back to NetEase stream if the source track itself was a playable NetEase ID
+    if chosen.is_none() && track.id.starts_with("ne:") {
+        match resolve_best_netease_full_stream(&track.id, cfg.netease_quality, ne_cookie).await {
+            Ok(st) => {
+                chosen = Some(("网易云音乐", st, track.artwork_url.clone()));
+            }
+            Err(fail) => {
+                if primary_fail.is_none() {
+                    primary_fail = Some(fail);
+                }
+            }
+        }
+    }
+
+    let Some((source_platform, stream, best_art_url)) = chosen else {
+        let (kind, msg) = primary_fail.unwrap_or((
+            AmImportFailureKind::NoCopyright,
+            "未找到可下载上传至网易云云盘的完整音频".to_string(),
+        ));
+        return Err(AmImportError { kind, message: msg });
+    };
+
+    let (raw_bytes_res, fetched_cover) = tokio::join!(
+        download_stream_bytes(&stream, &cancel),
+        fetch_cover_bytes(best_art_url.as_deref()),
+    );
+    let raw_bytes = raw_bytes_res?;
+    let ext_hint = stream.file_ext.clone();
+    let track_owned = track.clone();
+    let cancel_blk = Arc::clone(&cancel);
+
+    tokio::task::spawn_blocking(move || {
+        if cancel_blk.load(Ordering::Acquire) {
+            return Err(AmImportError {
+                kind: AmImportFailureKind::Cancelled,
+                message: "已取消".to_string(),
+            });
+        }
+        let mut bytes = raw_bytes;
+        let mut fmt = detect_audio_format(&bytes, &ext_hint);
+        let mut title = track_owned.name.clone();
+        let mut artist = track_owned.artist_name.clone();
+        let mut album = track_owned.album_name.clone();
+        if fmt == DetectedAudioFormat::Ncm {
+            let dec = decrypt_ncm_bytes(&bytes).map_err(|m| AmImportError {
+                kind: AmImportFailureKind::DownloadOrConvertError,
+                message: format!("网易云 NCM 解密失败: {m}"),
+            })?;
+            bytes = dec.audio_bytes;
+            fmt = dec.format;
+            if title.trim().is_empty() {
+                title = dec.title.unwrap_or_default();
+            }
+            if artist.trim().is_empty() {
+                artist = dec.artist.unwrap_or_default();
+            }
+            if album.trim().is_empty() {
+                album = dec.album.unwrap_or_default();
+            }
+        }
+        if matches!(fmt, DetectedAudioFormat::Mp3 | DetectedAudioFormat::M4a) {
+            if let Ok(work_dir) = make_work_temp_dir() {
+                let tmp = work_dir.join(format!("cloud_tag.{}", fmt.ext()));
+                if fs::write(&tmp, &bytes).is_ok() {
+                    let meta = AudioTagMetadata {
+                        title: title.clone(),
+                        artist: artist.clone(),
+                        album: album.clone(),
+                        cover_bytes: fetched_cover,
+                    };
+                    let _ = match fmt {
+                        DetectedAudioFormat::Mp3 => embed_mp3_tags(&tmp, &meta),
+                        DetectedAudioFormat::M4a => embed_m4a_tags(&tmp, &meta),
+                        _ => Ok(()),
+                    };
+                    if let Ok(tagged) = fs::read(&tmp) {
+                        if tagged.len() >= 128 {
+                            bytes = tagged;
+                        }
+                    }
+                }
+                let _ = fs::remove_dir_all(&work_dir);
+            }
+        }
+        let br = estimate_bitrate_kbps(bytes.len(), track_owned.duration_sec, fmt);
+        Ok(PreparedCloudAudio {
+            bytes,
+            file_ext: fmt.ext().to_string(),
+            title,
+            artist,
+            album,
+            bitrate_kbps: br,
+            source_platform,
+        })
+    })
+    .await
+    .map_err(|e| AmImportError {
+        kind: AmImportFailureKind::DownloadOrConvertError,
+        message: format!("准备云盘音频任务异常: {e}"),
     })?
 }
 

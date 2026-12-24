@@ -110,7 +110,7 @@ impl AppUi {
         let open_t = if self.settings.reduce_motion {
             if is_closing { 0.0 } else { 1.0 }
         } else {
-            self.queue_popover_open_spring.value
+            self.queue_popover_anim_t.clamp(0.0, 1.0)
         };
         if open_t <= 0.012 {
             return;
@@ -1037,7 +1037,7 @@ impl AppUi {
         let open_t = if self.settings.reduce_motion {
             if is_closing { 0.0 } else { 1.0 }
         } else {
-            self.output_device_popover_open_spring.value
+            self.output_device_popover_anim_t.clamp(0.0, 1.0)
         };
         if open_t <= 0.012 {
             return;
@@ -1116,7 +1116,7 @@ impl AppUi {
         } else {
             RectF::new(pop.right() - 44.0, morph_y - 16.0, 36.0, 32.0)
         };
-        let pose = compute_liquid_glass_more_pose(pop, eff_anchor, 24.0, open_t, is_closing);
+        let pose = compute_liquid_glass_more_pose(pop, eff_anchor, 26.0, open_t, is_closing);
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,

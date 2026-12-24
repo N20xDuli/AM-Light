@@ -1048,7 +1048,7 @@ impl SettingsSurface {
         let bg = Theme::settings_canvas_bg().with_alpha(1.);
         let (open_alpha, open_dy) = if !ui.settings.reduce_motion {
             if let Some(since) = self.open_fade_since {
-                let raw = (since.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
+                let raw = (since.elapsed().as_secs_f32() * clamp_animation_speed(ui.settings.animation_speed) / 0.18).clamp(0.0, 1.0);
                 if raw >= 1.0 {
                     self.open_fade_since = None;
                     (1.0f32, 0.0f32)
@@ -1199,7 +1199,7 @@ impl SettingsSurface {
         }
         let (section_alpha, section_dy) = if !searching && !ui.settings.reduce_motion {
             if let Some(since) = self.section_fade_since {
-                let raw = (since.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+                let raw = (since.elapsed().as_secs_f32() * clamp_animation_speed(ui.settings.animation_speed) / 0.16).clamp(0.0, 1.0);
                 if raw >= 1.0 {
                     self.section_fade_since = None;
                     (1.0f32, 0.0f32)

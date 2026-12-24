@@ -1478,23 +1478,16 @@ impl AppUi {
             sb.w - SIDEBAR_FOOTER_MARGIN * 2.0,
             SIDEBAR_FOOTER_H,
         );
-        let settings_gap = 8.0f32;
-        let settings_sz = SIDEBAR_FOOTER_H;
-        let settings_btn = RectF::new(
-            foot_full.right() - settings_sz,
-            foot_full.y,
-            settings_sz,
-            settings_sz,
-        );
-        let foot = RectF::new(
-            foot_full.x,
-            foot_full.y,
-            (foot_full.w - settings_sz - settings_gap).max(96.0),
-            SIDEBAR_FOOTER_H,
-        );
+        let (foot, transfer_ring_btn, settings_btn) =
+            self.sidebar_footer_layout_rects(foot_full);
+        let settings_sz = settings_btn.h;
         self.sidebar_footer_popover_anchor = foot;
         let base_radii = self.sidebar_footer_corner_radii(is_floating);
-        let foot_radii = [base_radii[0], base_radii[1], base_radii[1], base_radii[3]];
+        let foot_radii = if self.settings.sidebar_footer_capsule_button {
+            [SIDEBAR_FOOTER_H * 0.5; 4]
+        } else {
+            [base_radii[0], base_radii[1], base_radii[1], base_radii[3]]
+        };
         self.sidebar_footer_popover_anchor_radius = foot_radii[0];
         let is_popover_open = self.show_sidebar_footer_popover;
         let is_settings_open = self.route == PageRoute::Settings || self.show_settings_overlay;
@@ -1556,6 +1549,10 @@ impl AppUi {
             rect: foot,
             action: UiAction::ToggleSidebarFooterPopover,
         });
+
+        if let Some(ring_btn) = transfer_ring_btn {
+            self.draw_sidebar_footer_transfer_progress_ring(r, ring_btn);
+        }
 
         let _ = is_settings_open;
         let theme_hov = settings_btn.contains(self.mouse_pos.0, self.mouse_pos.1);

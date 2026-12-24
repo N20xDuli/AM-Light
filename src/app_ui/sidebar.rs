@@ -1396,23 +1396,16 @@ impl AppUi {
             sb.w - SIDEBAR_FOOTER_MARGIN * 2.0,
             SIDEBAR_FOOTER_H,
         );
-        let settings_gap = 8.0f32;
-        let settings_sz = SIDEBAR_FOOTER_H;
-        let settings_btn = RectF::new(
-            foot_full.right() - settings_sz,
-            foot_full.y,
-            settings_sz,
-            settings_sz,
-        );
-        let foot = RectF::new(
-            foot_full.x,
-            foot_full.y,
-            (foot_full.w - settings_sz - settings_gap).max(96.0),
-            SIDEBAR_FOOTER_H,
-        );
+        let (foot, transfer_ring_btn, settings_btn) =
+            self.sidebar_footer_layout_rects(foot_full);
+        let settings_sz = settings_btn.h;
         self.sidebar_footer_popover_anchor = foot;
         let base_radii = self.sidebar_footer_corner_radii(is_floating);
-        let foot_radii = [base_radii[0], base_radii[1], base_radii[1], base_radii[3]];
+        let foot_radii = if self.settings.sidebar_footer_capsule_button {
+            [SIDEBAR_FOOTER_H * 0.5; 4]
+        } else {
+            [base_radii[0], base_radii[1], base_radii[1], base_radii[3]]
+        };
         self.sidebar_footer_popover_anchor_radius = foot_radii[0];
         let is_popover_open = self.show_sidebar_footer_popover;
         let is_settings_open = self.route == PageRoute::Settings || self.show_settings_overlay;
@@ -1473,6 +1466,10 @@ impl AppUi {
             action: UiAction::ToggleSidebarFooterPopover,
         });
 
+        if let Some(ring_btn) = transfer_ring_btn {
+            self.draw_sidebar_footer_transfer_progress_ring(r, ring_btn);
+        }
+
         // Right Circular Light/Dark Theme Toggle Button (transparent contrast disc)
         let _ = is_settings_open;
         let theme_hov = settings_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
@@ -1507,6 +1504,114 @@ impl AppUi {
         self.hit_regions.push(HitRegion {
             rect: settings_btn,
             action: UiAction::SetThemeMode(next_mode),
+        });
+    }
+
+    pub(in crate::app_ui) fn sidebar_footer_layout_rects(
+        &self,
+        foot_full: RectF,
+    ) -> (RectF, Option<RectF>, RectF) {
+        let settings_gap = 8.0f32;
+        let settings_sz = SIDEBAR_FOOTER_H;
+        let theme_btn = RectF::new(
+            foot_full.right() - settings_sz,
+            foot_full.y,
+            settings_sz,
+            settings_sz,
+        );
+        if self.active_playlist_transfer_progress().is_some() {
+            let ring_sz = 34.0f32;
+            let ring_gap = 6.0f32;
+            let ring_btn = RectF::new(
+                theme_btn.x - ring_gap - ring_sz,
+                foot_full.center_y() - ring_sz * 0.5,
+                ring_sz,
+                ring_sz,
+            );
+            let foot = RectF::new(
+                foot_full.x,
+                foot_full.y,
+                (ring_btn.x - ring_gap - foot_full.x).max(76.0),
+                SIDEBAR_FOOTER_H,
+            );
+            (foot, Some(ring_btn), theme_btn)
+        } else {
+            let foot = RectF::new(
+                foot_full.x,
+                foot_full.y,
+                (foot_full.w - settings_sz - settings_gap).max(96.0),
+                SIDEBAR_FOOTER_H,
+            );
+            (foot, None, theme_btn)
+        }
+    }
+
+    pub(in crate::app_ui) fn draw_sidebar_footer_transfer_progress_ring(
+        &mut self,
+        r: &mut D2DRenderer,
+        ring_btn: RectF,
+    ) {
+        let Some((progress, accent)) = self.active_playlist_transfer_progress() else {
+            return;
+        };
+        let hov = ring_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let hov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_foot", "transfer_ring"), hov);
+        let rad = ring_btn.h * 0.5;
+        if self.settings.sidebar_buttons_recessed {
+            r.draw_recessed_well(
+                ring_btn,
+                rad,
+                hov,
+                self.mouse_down && hov,
+                Some(accent),
+                !self.glass_off(),
+                self.glass_off(),
+            );
+        } else if hov_t > 0.004 {
+            let rh = Theme::row_hover();
+            r.fill_rounded_rect(ring_btn, rad, rh.with_alpha(rh.a * hov_t));
+        }
+        let cx = ring_btn.center_x();
+        let cy = ring_btn.center_y();
+        let ring_r = 11.5;
+        let track = Theme::ink(0.16);
+        if progress <= 0.02 {
+            static RING_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let phase = RING_EPOCH.get_or_init(Instant::now).elapsed().as_secs_f32() * 0.9;
+            r.draw_circular_loading_ring(
+                cx,
+                cy,
+                ring_r,
+                2.2,
+                phase,
+                self.settings.reduce_motion,
+                track,
+                accent,
+            );
+        } else {
+            r.draw_circular_progress_ring(cx, cy, ring_r, 2.2, progress, track, accent);
+        }
+        if progress >= 0.05 {
+            let pct_txt = format!("{}", (progress * 100.0).round().min(99.0) as u32);
+            r.draw_mono_text(
+                &pct_txt,
+                ring_btn,
+                8.2,
+                600,
+                Theme::text_primary(),
+                TextAlign::Center,
+                true,
+            );
+        } else {
+            r.draw_icon(
+                SfIcon::UploadCloud,
+                RectF::new(cx - 5.5, cy - 5.5, 11.0, 11.0),
+                accent,
+            );
+        }
+        self.hit_regions.push(HitRegion {
+            rect: ring_btn,
+            action: UiAction::ReopenPlaylistTransferModal,
         });
     }
 

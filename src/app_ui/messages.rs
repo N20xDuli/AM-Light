@@ -2519,16 +2519,24 @@ impl AppUi {
                     matched,
                     fallback_imported,
                     fallback_failed,
+                    fallback_cloud_uploaded,
                     total,
+                    phase_label,
                     current_name,
                 } => {
                     if gen == self.playlist_transfer_gen {
-                        if let Some(ref mut tm) = self.transfer_modal {
+                        let slot = self
+                            .transfer_modal
+                            .as_mut()
+                            .or(self.bg_playlist_transfer.as_mut());
+                        if let Some(tm) = slot {
                             tm.completed = completed;
                             tm.matched = matched;
                             tm.fallback_imported = fallback_imported;
                             tm.fallback_failed = fallback_failed;
+                            tm.fallback_cloud_uploaded = fallback_cloud_uploaded;
                             tm.total = total;
+                            tm.phase_label = phase_label;
                             tm.current_track_name = current_name;
                         }
                     }
@@ -2540,22 +2548,44 @@ impl AppUi {
                     target_backend,
                     created_playlist_id,
                     matched_tracks,
+                    unmatched_tracks,
                     fallback_imported,
                     fallback_failed,
+                    fallback_cloud_uploaded,
+                    used_fallback_sync,
                 } => {
                     if gen != self.playlist_transfer_gen {
                         continue;
                     }
                     self.playlist_transfer_abort = None;
                     self.playlist_transfer_cancel = None;
+                    if self.transfer_modal.is_none() {
+                        if let Some(bg) = self.bg_playlist_transfer.take() {
+                            self.closing_transfer_modal = None;
+                            self.transfer_modal = Some(bg);
+                            Self::trigger_open_spring(
+                                &mut self.transfer_modal_open_spring,
+                                self.settings.reduce_motion,
+                            );
+                        }
+                    } else {
+                        self.bg_playlist_transfer = None;
+                    }
                     if let Some(ref mut tm) = self.transfer_modal {
                         tm.running = false;
                         tm.done = true;
                         tm.completed = tm.total;
+                        tm.matched = matched_tracks.len();
                         tm.fallback_imported = fallback_imported;
                         tm.fallback_failed = fallback_failed;
+                        tm.fallback_cloud_uploaded = fallback_cloud_uploaded;
+                        tm.used_fallback_sync = used_fallback_sync;
+                        tm.phase_label.clear();
                         tm.created_playlist_id = created_playlist_id;
                         tm.matched_tracks = matched_tracks;
+                        tm.unmatched_tracks = unmatched_tracks;
+                        tm.unmatched_scroll_y = 0.0;
+                        tm.unmatched_max_scroll_y = 0.0;
                         if ok {
                             tm.result_msg = Some(message.clone());
                             tm.error_msg = None;

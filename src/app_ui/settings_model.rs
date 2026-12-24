@@ -212,6 +212,18 @@ pub(in crate::app_ui) fn default_liquid_glass_tint_alpha() -> f32 {
     GlassUserTint::DEFAULT_ALPHA
 }
 
+pub(in crate::app_ui) fn default_animation_speed() -> f32 {
+    1.0
+}
+
+pub(in crate::app_ui) fn clamp_animation_speed(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.5, 2.0)
+    } else {
+        1.0
+    }
+}
+
 pub(in crate::app_ui) fn default_frosted_glass_opacity() -> f32 {
     d2d_renderer::DEFAULT_FROSTED_GLASS_OPACITY
 }
@@ -862,6 +874,8 @@ pub struct AppSettings {
     pub viz_default_style: VizStyle,
     pub sidebar_collapsed: bool,
     pub window_corner_radius: f32,
+    #[serde(default = "default_animation_speed")]
+    pub animation_speed: f32,
     #[serde(default = "default_true")]
     pub liquid_glass_enabled: bool,
     /// Unified 3-way visual surface material (`LiquidGlass` / `FrostedGlass` / `Solid`).
@@ -1019,6 +1033,10 @@ pub struct AppSettings {
     /// from NetEase / QQ streams, decrypt `.ncm`, convert FLAC -> ALAC, and stage into AM Library.
     #[serde(default)]
     pub transfer_fallback_am_upload: bool,
+    /// When copying a playlist into NetEase Music, automatically download unmatched tracks
+    /// and upload them into the user's NetEase Music Cloud Disk.
+    #[serde(default)]
+    pub transfer_fallback_netease_cloud: bool,
     /// Action on clicking window `×` / `WM_CLOSE` (`Ask` opens first-run prompt modal).
     #[serde(default)]
     pub close_window_action: CloseWindowAction,
@@ -1161,6 +1179,9 @@ pub struct AppSettings {
     /// Show user avatar and personal name in the bottom-left sidebar footer (`false` = platform logo + name only).
     #[serde(default = "default_true")]
     pub sidebar_footer_show_user_profile: bool,
+    /// Render the bottom-left sidebar account/popover trigger as a full capsule.
+    #[serde(default)]
+    pub sidebar_footer_capsule_button: bool,
     /// Independently enable Liquid Glass / Frosted Glass surface on the sidebar/search bar.
     #[serde(default)]
     pub search_bar_glass_enabled: bool,
@@ -1319,6 +1340,7 @@ impl Default for AppSettings {
             viz_default_style: VizStyle::AudioInspector,
             sidebar_collapsed: false,
             window_corner_radius: 12.0,
+            animation_speed: default_animation_speed(),
             liquid_glass_enabled: true,
             ui_surface_style: UiSurfaceStyle::LiquidGlass,
             frosted_glass_opacity: default_frosted_glass_opacity(),
@@ -1398,6 +1420,7 @@ impl Default for AppSettings {
             skipped_update_version: String::new(),
             last_seen_version: String::new(),
             transfer_fallback_am_upload: false,
+            transfer_fallback_netease_cloud: false,
             close_window_action: CloseWindowAction::Ask,
             follow_system_default_output: true,
             preferred_output_device_id: String::new(),
@@ -1447,6 +1470,7 @@ impl Default for AppSettings {
 
             sidebar_buttons_recessed: false,
             sidebar_footer_show_user_profile: true,
+            sidebar_footer_capsule_button: false,
             search_bar_glass_enabled: false,
             search_bar_recessed: false,
             download_dir: String::new(),
@@ -1947,6 +1971,7 @@ impl AppSettings {
     pub fn load_fast() -> Self {
         let mut s = Self::load_from_paths_raw(&Self::config_paths()).unwrap_or_default();
         s.window_corner_radius = s.window_corner_radius.clamp(0.0, 28.0);
+        s.animation_speed = clamp_animation_speed(s.animation_speed);
         s.liquid_glass_refraction = if s.liquid_glass_refraction.is_finite() {
             s.liquid_glass_refraction.clamp(0.0, 1.8)
         } else {
@@ -2009,6 +2034,7 @@ impl AppSettings {
     pub fn load_with_official() -> (Self, am_api::OfficialClientAccountInfo) {
         let mut s = Self::load_from_paths_raw(&Self::config_paths()).unwrap_or_default();
         s.window_corner_radius = s.window_corner_radius.clamp(0.0, 28.0);
+        s.animation_speed = clamp_animation_speed(s.animation_speed);
         s.liquid_glass_refraction = if s.liquid_glass_refraction.is_finite() {
             s.liquid_glass_refraction.clamp(0.0, 1.8)
         } else {

@@ -235,10 +235,8 @@ impl D2DRenderer {
                 0.0
             };
             let sh_s = self.effective_glass_shadow_scale(self.glass_shadow_scale);
-            let (sh_close, sh_far, sh_dy) = if sh_s <= 0.01 {
+            let (sh_close, sh_far, sh_dy) = if sh_s <= 0.01 || self.light_mode {
                 (0.0, 0.0, 0.0)
-            } else if self.light_mode {
-                (0.018 * sh_s, 0.026 * sh_s, 1.5 * sh_s)
             } else {
                 (0.10 * sh_s, 0.05 * sh_s, 1.4 * sh_s)
             };
@@ -416,10 +414,8 @@ impl D2DRenderer {
                 0.0
             };
             let sh_s = self.effective_glass_shadow_scale(self.glass_shadow_scale);
-            let (sh_close, sh_far, sh_dy) = if sh_s <= 0.01 {
+            let (sh_close, sh_far, sh_dy) = if sh_s <= 0.01 || self.light_mode {
                 (0.0, 0.0, 0.0)
-            } else if self.light_mode {
-                (0.018 * sh_s, 0.026 * sh_s, 1.5 * sh_s)
             } else {
                 (0.10 * sh_s, 0.05 * sh_s, 1.4 * sh_s)
             };
@@ -758,26 +754,16 @@ impl D2DRenderer {
             } else {
                 fill
             };
-            if draw_shadow && !is_frosted {
+            if draw_shadow && !is_frosted && !self.light_mode {
                 let eff_sh = self.effective_glass_shadow_scale(self.glass_shadow_scale) * op;
                 if eff_sh > 0.01 {
-                    if self.light_mode {
-                        self.draw_light_ambient_shadow(
-                            r,
-                            rad,
-                            hover_t * 0.5,
-                            press_t,
-                            eff_sh * 0.55,
-                        );
-                    } else {
-                        self.draw_exterior_glass_shadow(
-                            r,
-                            rad,
-                            (0.07 + hover_t * 0.03) * eff_sh,
-                            (0.03 + hover_t * 0.018) * eff_sh,
-                            1.1 + hover_t * 0.35,
-                        );
-                    }
+                    self.draw_exterior_glass_shadow(
+                        r,
+                        rad,
+                        (0.07 + hover_t * 0.03) * eff_sh,
+                        (0.03 + hover_t * 0.018) * eff_sh,
+                        1.1 + hover_t * 0.35,
+                    );
                 }
             }
             self.fill_rounded_rect(r, rad, fill.with_alpha(fill.a * op));
@@ -807,18 +793,14 @@ impl D2DRenderer {
                 self.draw_hover_border_gradient_highlight(r, rad, hover_t * op, press_t * op, caustic_pt);
             }
         } else {
-            // 1. Softened exterior-only contact + ambient shadow (respects `glass_shadow_enabled`)
-            if draw_shadow {
+            // 1. Softened exterior-only contact + ambient shadow (dark mode only; light mode stays flat)
+            if draw_shadow && !self.light_mode {
                 let eff_sh = self.effective_glass_shadow_scale(self.glass_shadow_scale) * op;
                 if eff_sh > 0.01 {
-                    if self.light_mode {
-                        self.draw_light_ambient_shadow(r, rad, hover_t, press_t, eff_sh * 0.85);
-                    } else {
-                        let sh_close = (0.075 + hover_t * 0.04 - press_t * 0.025).clamp(0.03, 0.13) * eff_sh;
-                        let sh_far = (0.032 + hover_t * 0.02 - press_t * 0.012).clamp(0.012, 0.065) * eff_sh;
-                        let sh_dy = (1.1 + hover_t * 0.55 - press_t * 0.35) * (0.45 + 0.55 * eff_sh);
-                        self.draw_exterior_glass_shadow(r, rad, sh_close, sh_far, sh_dy);
-                    }
+                    let sh_close = (0.075 + hover_t * 0.04 - press_t * 0.025).clamp(0.03, 0.13) * eff_sh;
+                    let sh_far = (0.032 + hover_t * 0.02 - press_t * 0.012).clamp(0.012, 0.065) * eff_sh;
+                    let sh_dy = (1.1 + hover_t * 0.55 - press_t * 0.35) * (0.45 + 0.55 * eff_sh);
+                    self.draw_exterior_glass_shadow(r, rad, sh_close, sh_far, sh_dy);
                 }
             }
 
@@ -1184,16 +1166,10 @@ impl D2DRenderer {
                     0.0
                 };
 
-                // Softened Liquid Glass edge shadows (disabled completely when `glass_shadow_enabled == false`).
+                // Softened Liquid Glass edge shadows (disabled completely in light mode or when `glass_shadow_enabled == false`).
                 let sh_s = self.effective_glass_shadow_scale(self.glass_shadow_scale);
-                let (sh_close, sh_far, sh_dy) = if sh_s <= 0.01 {
+                let (sh_close, sh_far, sh_dy) = if sh_s <= 0.01 || self.light_mode {
                     (0.0, 0.0, 0.0)
-                } else if self.light_mode {
-                    (
-                        (0.016 + hover_t * 0.006 - press_t * 0.006).clamp(0.008, 0.024) * sh_s,
-                        (0.024 + hover_t * 0.006 - press_t * 0.006).clamp(0.012, 0.032) * sh_s,
-                        (1.5 + hover_t * 0.45 - press_t * 0.45) * (0.45 + 0.55 * sh_s),
-                    )
                 } else {
                     (
                         (0.105 + hover_t * 0.04 - press_t * 0.03).clamp(0.05, 0.16) * sh_s,
@@ -1244,11 +1220,9 @@ impl D2DRenderer {
 
             used_live_backdrop = self.draw_liquid_glass_backdrop_only(r, rad, 14.0, 1.0, false);
             if used_live_backdrop {
-                let sh_s = self.effective_glass_shadow_scale(self.glass_shadow_scale);
-                if sh_s > 0.01 {
-                    if self.light_mode {
-                        self.draw_light_ambient_shadow(r, rad, hover_t, press_t, sh_s * 0.85);
-                    } else {
+                if !self.light_mode {
+                    let sh_s = self.effective_glass_shadow_scale(self.glass_shadow_scale);
+                    if sh_s > 0.01 {
                         let sc = (0.095 + hover_t * 0.04 - press_t * 0.03).clamp(0.045, 0.15) * sh_s;
                         let sf = (0.048 + hover_t * 0.02 - press_t * 0.015).clamp(0.022, 0.075) * sh_s;
                         let sh_dy = (1.2 + hover_t * 0.55 - press_t * 0.35) * (0.45 + 0.55 * sh_s);

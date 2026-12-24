@@ -1,9 +1,202 @@
 use super::*;
 
 impl AppUi {
+    /// Opens a Settings-style floating modal shell: backdrop blur + scrim, cubic ease-out lift,
+    /// solid `Theme::settings_canvas_bg()` fill (no outer Liquid Glass), rounded 18 DIP clip.
+    /// Returns `Some((panel_rect, ease, pushed_fade, pushed_clip))` when content should render.
+    fn begin_settings_style_modal_shell(
+        &mut self,
+        r: &mut D2DRenderer,
+        win_rect: RectF,
+        base_panel: RectF,
+        open_t: f32,
+        is_closing: bool,
+        backdrop_action: UiAction,
+    ) -> Option<(RectF, f32, bool, bool)> {
+        let raw_t = open_t.clamp(0.0, 1.0);
+        if raw_t <= 0.012 {
+            return None;
+        }
+        let ease = if self.settings.reduce_motion {
+            if is_closing { 0.0 } else { 1.0 }
+        } else {
+            1.0 - (1.0 - raw_t).powi(3)
+        };
+        if ease <= 0.005 {
+            return None;
+        }
+
+        if !self.settings.reduce_transparency {
+            let blurred = r.draw_window_backdrop_blur(win_rect, 11.0 * ease, ease);
+            let scrim_a = if blurred { 0.24 } else { 0.36 };
+            r.fill_rect(win_rect, Theme::scrim(scrim_a * ease));
+        } else {
+            r.fill_rect(win_rect, Theme::scrim(0.36 * ease));
+        }
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: win_rect,
+                action: backdrop_action,
+            });
+        }
+
+        let lift_y = (1.0 - ease) * 12.0;
+        let panel = RectF::new(base_panel.x, base_panel.y + lift_y, base_panel.w, base_panel.h);
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: panel,
+                action: UiAction::SwallowClick,
+            });
+        }
+
+        let pushed_fade = ease < 0.995 && r.push_opacity_layer(panel.inset(-2.0, -2.0), ease);
+        let pushed_clip = r.push_rounded_clip(panel, 18.0);
+        let sheet_bg = if Theme::is_light() {
+            Color::rgb(255, 255, 255)
+        } else {
+            Theme::settings_canvas_bg().with_alpha(1.0)
+        };
+        r.fill_rect(panel, sheet_bg);
+        Some((panel, ease, pushed_fade, pushed_clip))
+    }
+
+    fn finish_settings_style_modal_shell(
+        r: &D2DRenderer,
+        panel: RectF,
+        ease: f32,
+        pushed_fade: bool,
+        pushed_clip: bool,
+    ) {
+        if pushed_clip {
+            r.pop_layer();
+        }
+        if !Theme::is_light() {
+            r.stroke_rounded_rect(
+                panel.inset(0.5, 0.5),
+                17.5,
+                Color::rgba(255, 255, 255, 0.12 * ease),
+                1.0,
+            );
+        }
+        if pushed_fade {
+            r.pop_layer();
+        }
+    }
+
+    #[inline]
+    fn modal_tinted_fg(tint: Color) -> Color {
+        let eff = if Theme::is_light() {
+            tint.lerp(Color::rgb(255, 255, 255), 0.14)
+        } else {
+            Theme::settings_canvas_bg().lerp(tint, 0.58)
+        };
+        Theme::on_accent(eff)
+    }
+
+    fn draw_modal_capsule_button(
+        &mut self,
+        r: &mut D2DRenderer,
+        rect: RectF,
+        variant: GlassBtnVariant,
+        label: &str,
+        font_size: f32,
+        weight: u16,
+        text_color: Color,
+        action: Option<UiAction>,
+    ) {
+        let enabled = action.is_some();
+        let hov = enabled && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let is_light = Theme::is_light();
+        if is_light && matches!(variant, GlassBtnVariant::Regular | GlassBtnVariant::Subtle) {
+            let down = enabled && self.mouse_down && hov;
+            let fill = Color::rgba(
+                15,
+                23,
+                42,
+                if down {
+                    0.12
+                } else if hov {
+                    0.095
+                } else if matches!(variant, GlassBtnVariant::Subtle) {
+                    0.04
+                } else {
+                    0.06
+                },
+            );
+            r.fill_rounded_rect(rect, rect.h * 0.5, fill);
+        } else {
+            r.draw_liquid_glass_button(
+                rect,
+                rect.h * 0.5,
+                variant,
+                hov,
+                enabled && self.mouse_down,
+                self.mouse_pos,
+                self.glass_off(),
+            );
+        }
+        r.draw_text(
+            label,
+            rect.inset(8.0, 0.0),
+            font_size,
+            weight,
+            text_color,
+            TextAlign::Center,
+            true,
+            false,
+        );
+        if let Some(act) = action {
+            self.hit_regions.push(HitRegion { rect, action: act });
+        }
+    }
+
+    fn draw_modal_close_capsule(
+        &mut self,
+        r: &mut D2DRenderer,
+        btn: RectF,
+        action: UiAction,
+    ) {
+        let hov = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        if Theme::is_light() {
+            let fill = Color::rgba(
+                15,
+                23,
+                42,
+                if self.mouse_down && hov {
+                    0.12
+                } else if hov {
+                    0.095
+                } else {
+                    0.055
+                },
+            );
+            r.fill_rounded_rect(btn, btn.h * 0.5, fill);
+        } else {
+            r.draw_liquid_glass_button(
+                btn,
+                btn.h * 0.5,
+                GlassBtnVariant::Regular,
+                hov,
+                self.mouse_down,
+                self.mouse_pos,
+                self.glass_off(),
+            );
+        }
+        r.draw_icon(
+            SfIcon::WinClose,
+            btn.inset(10.0, 10.0),
+            if hov {
+                Theme::text_primary()
+            } else {
+                Theme::text_secondary()
+            },
+        );
+        self.hit_regions.push(HitRegion { rect: btn, action });
+    }
+
     pub(in crate::app_ui) fn draw_playlist_transfer_modal(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
         let is_closing = self.transfer_modal.is_none();
-        let Some(tm) = (if is_closing {
+        let Some(mut tm) = (if is_closing {
             self.closing_transfer_modal.take()
         } else {
             self.transfer_modal.take()
@@ -21,55 +214,47 @@ impl AppUi {
             }
             return;
         }
-        let scrim_a = open_t.clamp(0.0, 1.0);
-        let hit_mark = self.hit_regions.len();
+
         let is_light = Theme::is_light();
-
-        // Backdrop dimming scrim
-        r.fill_rect(win_rect, Theme::scrim(0.56 * scrim_a));
-        if !is_closing {
-            self.hit_regions.push(HitRegion {
-                rect: win_rect,
-                action: if tm.running {
-                    UiAction::SwallowClick
-                } else {
-                    UiAction::ClosePlaylistTransferModal
-                },
-            });
-        }
-
+        let hit_mark = self.hit_regions.len();
         let is_am_target = tm.target_backend.is_apple_music();
-        let mw = 560.0f32.min(win_rect.w - 40.0);
-        let mh = if is_am_target { 392.0f32 } else { 314.0f32 };
-        let modal = RectF::new(
+        let is_ne_target = tm.target_backend == PlaybackBackend::NetEase;
+        let has_toggle = !tm.running && !tm.done && (is_am_target || is_ne_target);
+        let has_unmatched = tm.done && !tm.unmatched_tracks.is_empty();
+        let mw = 640.0f32.min((win_rect.w - 40.0).max(320.0));
+        let mh = if has_unmatched {
+            (288.0 + tm.unmatched_tracks.len() as f32 * 30.0 + 42.0)
+                .clamp(386.0, 560.0)
+                .min((win_rect.h - 48.0).max(340.0))
+        } else if tm.running {
+            346.0f32
+        } else if tm.done {
+            364.0f32
+        } else if has_toggle {
+            426.0f32
+        } else {
+            356.0f32
+        }
+        .min((win_rect.h - 40.0).max(280.0));
+        let base_panel = RectF::new(
             win_rect.center_x() - mw * 0.5,
             win_rect.center_y() - mh * 0.5,
             mw,
             mh,
         );
-        if !is_closing {
-            self.hit_regions.push(HitRegion {
-                rect: modal,
-                action: UiAction::SwallowClick,
-            });
-        }
-        let morph = compute_popover_morph(modal, RectF::default(), 20.0, open_t, is_closing, true);
-        r.draw_liquid_glass_ex(
-            morph.rect,
-            morph.radius,
-            22.0,
-            if is_light {
-                Color::rgba(252, 252, 255, 0.80)
-            } else {
-                Color::rgba(24, 26, 34, 0.28)
-            },
-            Theme::glass_rim_light(),
-            morph.glass_alpha,
-            morph.shadow_scale,
-            morph.blur_boost,
-            self.glass_off(),
-        );
-        if morph.content_alpha <= 0.015 {
+        let backdrop_act = if tm.running {
+            UiAction::MinimizePlaylistTransferModal
+        } else {
+            UiAction::ClosePlaylistTransferModal
+        };
+        let Some((modal, ease, pushed_fade, pushed_clip)) = self.begin_settings_style_modal_shell(
+            r,
+            win_rect,
+            base_panel,
+            open_t,
+            is_closing,
+            backdrop_act.clone(),
+        ) else {
             if is_closing {
                 self.hit_regions.truncate(hit_mark);
                 self.closing_transfer_modal = Some(tm);
@@ -77,257 +262,322 @@ impl AppUi {
                 self.transfer_modal = Some(tm);
             }
             return;
-        }
-        let morph_guard = self.begin_popover_morph_content(r, modal, &morph);
+        };
 
-        let px = modal.x + 24.0;
-        let pw = modal.w - 48.0;
+        let px = modal.x + 26.0;
+        let pw = modal.w - 52.0;
+
+        // Header + circular close/minimize Liquid Glass capsule
         r.draw_text(
             "跨平台歌单复制",
-            RectF::new(px, modal.y + 20.0, pw, 26.0),
-            19.0,
+            RectF::new(px, modal.y + 20.0, pw - 44.0, 28.0),
+            20.0,
             700,
             Theme::text_primary(),
             TextAlign::Left,
             true,
             false,
         );
-        r.draw_text(
-            &format!("源歌单：「{}」 · 共 {} 首歌曲", tm.source_title, tm.total),
-            RectF::new(px, modal.y + 50.0, pw, 20.0),
-            13.0,
+        let src_sub = i18n::translate_ui_text(&format!("源歌单：「{}」 · 共 {} 首歌曲", tm.source_title, tm.total)).into_owned();
+        r.draw_text_raw(
+            &src_sub,
+            RectF::new(px, modal.y + 50.0, pw - 44.0, 20.0),
+            12.8,
             400,
             Theme::text_secondary(),
             TextAlign::Left,
             true,
             false,
         );
+        let close_x_btn = RectF::new(modal.right() - 22.0 - 32.0, modal.y + 20.0, 32.0, 32.0);
+        self.draw_modal_close_capsule(r, close_x_btn, backdrop_act);
 
-        r.draw_text(
-            "选择目标平台：",
-            RectF::new(px, modal.y + 84.0, pw, 18.0),
-            12.2,
-            600,
-            Theme::text_muted(),
-            TextAlign::Left,
-            true,
-            false,
-        );
+        let mut cursor_y = modal.y + 82.0;
+        r.draw_line(px, cursor_y - 6.0, px + pw, cursor_y - 6.0, Theme::separator(), 1.0);
 
-        let targets = [
-            (PlaybackBackend::AppleMusicNative, "Apple Music 云端歌单"),
-            (PlaybackBackend::NetEase, "网易云云端歌单"),
-            (PlaybackBackend::QQMusic, "QQ 音乐匹配队列"),
-            (PlaybackBackend::Spotify, "Spotify 歌单"),
-        ];
-        let gap = 8.0;
-        let bw = (pw - gap * 3.0) / 4.0;
-        let mut bx = px;
-        for (be, lbl) in targets {
-            let br = RectF::new(bx, modal.y + 108.0, bw, 34.0);
-            let sel = tm.target_backend == be;
-            let hov = !tm.running && br.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.draw_liquid_glass_button(
-                br,
-                10.0,
-                if sel {
-                    GlassBtnVariant::Tinted(be.accent_color())
-                } else {
-                    GlassBtnVariant::Regular
-                },
-                hov,
-                self.mouse_down,
-                self.mouse_pos,
-                self.glass_off(),
-            );
+        if !tm.running && !tm.done {
+            // Target platform selector (4 Liquid Glass capsule buttons)
             r.draw_text(
-                lbl,
-                br.inset(4.0, 0.0),
-                11.0,
-                if sel || hov { 600 } else { 500 },
-                if sel {
-                    Theme::on_accent(be.accent_color())
-                } else {
-                    Theme::text_primary()
-                },
-                TextAlign::Center,
-                true,
-                false,
-            );
-            if !tm.running {
-                self.hit_regions.push(HitRegion {
-                    rect: br,
-                    action: UiAction::SelectTransferTarget(be),
-                });
-            }
-            bx += bw + gap;
-        }
-
-        let mut status_y = modal.y + 158.0;
-        if is_am_target {
-            let opt_r = RectF::new(px, status_y, pw, 58.0);
-            let opt_hov = !tm.running && opt_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let is_on = tm.fallback_download_to_am_library;
-            r.fill_rounded_rect(
-                opt_r,
-                12.0,
-                Theme::ink(if opt_hov { 0.09 } else { 0.055 }),
-            );
-            r.stroke_rounded_rect_inset(
-                opt_r,
-                12.0,
-                if is_on {
-                    Theme::accent().with_alpha(0.42)
-                } else {
-                    Theme::ink(0.09)
-                },
-                1.0,
-            );
-            r.draw_text(
-                "多源上传资料库 (实验性)",
-                RectF::new(opt_r.x + 14.0, opt_r.y + 9.0, opt_r.w - 72.0, 19.0),
-                12.8,
+                "选择目标平台",
+                RectF::new(px, cursor_y + 4.0, pw, 18.0),
+                12.4,
                 600,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            r.draw_text(
-                "未命中自动下载 · NCM解密 · FLAC转ALAC · 写入资料库目录（测试阶段）",
-                RectF::new(opt_r.x + 14.0, opt_r.y + 30.0, opt_r.w - 72.0, 18.0),
-                11.0,
-                400,
                 Theme::text_secondary(),
                 TextAlign::Left,
                 true,
                 false,
             );
-            // Crisp iPadOS pill toggle switch
-            let sw = RectF::new(opt_r.right() - 52.0, opt_r.center_y() - 11.0, 38.0, 22.0);
-            r.fill_rounded_rect(
-                sw,
-                11.0,
-                if is_on {
-                    Color::rgba(52, 199, 89, 0.96)
-                } else {
-                    Theme::ink(0.18)
-                },
-            );
-            let knob_x = if is_on { sw.right() - 11.0 } else { sw.x + 11.0 };
-            if is_light && r.surface_style() != UiSurfaceStyle::FrostedGlass {
-                r.fill_circle(knob_x, sw.center_y() + 0.8, 8.7, Color::rgba(0, 0, 0, 0.07));
+            cursor_y += 28.0;
+            let targets = [
+                (PlaybackBackend::AppleMusicNative, "Apple Music"),
+                (PlaybackBackend::NetEase, "网易云音乐"),
+                (PlaybackBackend::QQMusic, "QQ 音乐"),
+                (PlaybackBackend::Spotify, "Spotify"),
+            ];
+            let gap = 10.0;
+            let bw = (pw - gap * 3.0) / 4.0;
+            let mut bx = px;
+            for (be, lbl) in targets {
+                let br = RectF::new(bx, cursor_y, bw, 36.0);
+                let sel = tm.target_backend == be;
+                let acc = be.accent_color();
+                self.draw_modal_capsule_button(
+                    r,
+                    br,
+                    if sel {
+                        GlassBtnVariant::Tinted(acc)
+                    } else {
+                        GlassBtnVariant::Regular
+                    },
+                    lbl,
+                    12.2,
+                    if sel { 600 } else { 500 },
+                    if sel {
+                        Self::modal_tinted_fg(acc)
+                    } else {
+                        Theme::text_primary()
+                    },
+                    Some(UiAction::SelectTransferTarget(be)),
+                );
+                bx += bw + gap;
             }
-            r.fill_circle(knob_x, sw.center_y(), 8.4, Color::rgb(255, 255, 255));
-            if !tm.running {
-                self.hit_regions.push(HitRegion {
-                    rect: opt_r,
-                    action: UiAction::ToggleTransferFallbackUpload,
-                });
-            }
-            status_y += 70.0;
-        }
+            cursor_y += 50.0;
 
-        // Auth readiness / progress / result status box
-        let status_r = RectF::new(px, status_y, pw, 78.0);
-        r.fill_rounded_rect(status_r, 12.0, Theme::ink(0.055));
-        if tm.running {
-            let progress_num = tm.completed.max(tm.matched);
+            // Optional fallback download row directly on sheet canvas (no inner card box)
+            if is_am_target || is_ne_target {
+                r.draw_line(px, cursor_y, px + pw, cursor_y, Theme::separator(), 1.0);
+                cursor_y += 8.0;
+                let opt_r = RectF::new(px - 8.0, cursor_y, pw + 16.0, 56.0);
+                let opt_hov = opt_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let is_on = if is_am_target {
+                    tm.fallback_download_to_am_library
+                } else {
+                    tm.fallback_download_to_netease_cloud
+                };
+                if opt_hov {
+                    r.fill_rounded_rect(opt_r, 12.0, Theme::row_hover());
+                }
+                let (title, desc, act) = if is_am_target {
+                    (
+                        "多源上传资料库 (实验性)",
+                        "未命中自动下载 · NCM解密 · FLAC转ALAC · 暂存待同步至 Apple Music",
+                        UiAction::ToggleTransferFallbackUpload,
+                    )
+                } else {
+                    (
+                        "未命中歌曲上传至网易云云盘",
+                        "未命中自动下载完整音频并上传至网易云音乐云盘，随后加入目标歌单",
+                        UiAction::ToggleTransferNetEaseCloudUpload,
+                    )
+                };
+                r.draw_text(
+                    title,
+                    RectF::new(px, opt_r.y + 8.0, pw - 56.0, 20.0),
+                    13.0,
+                    600,
+                    Theme::text_primary(),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_text(
+                    desc,
+                    RectF::new(px, opt_r.y + 30.0, pw - 56.0, 18.0),
+                    11.2,
+                    400,
+                    Theme::text_secondary(),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                let sw = RectF::new(px + pw - 38.0, opt_r.center_y() - 11.0, 38.0, 22.0);
+                r.fill_rounded_rect(
+                    sw,
+                    11.0,
+                    if is_on {
+                        Color::rgba(52, 199, 89, 0.96)
+                    } else {
+                        Theme::ink(0.18)
+                    },
+                );
+                let knob_x = if is_on { sw.right() - 11.0 } else { sw.x + 11.0 };
+                r.fill_circle(knob_x, sw.center_y(), 8.4, Color::rgb(255, 255, 255));
+                self.hit_regions.push(HitRegion { rect: opt_r, action: act });
+                cursor_y += 64.0;
+            }
+
+            // Readiness hint / error directly on sheet canvas below a hairline separator
+            r.draw_line(px, cursor_y, px + pw, cursor_y, Theme::separator(), 1.0);
+            cursor_y += 12.0;
+            let status_h = (modal.bottom() - 68.0 - cursor_y).max(40.0);
+            let status_r = RectF::new(px, cursor_y, pw, status_h);
+            if let Some(ref err) = tm.error_msg {
+                r.draw_text(
+                    err,
+                    status_r,
+                    12.4,
+                    500,
+                    Theme::accent(),
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+            } else {
+                let ready_hint = match tm.target_backend {
+                    PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
+                        if self.settings.user_token.trim().is_empty()
+                            && !tm.fallback_download_to_am_library
+                        {
+                            "提示：尚未绑定 Apple Music Media-User-Token，请先前往「设置」绑定后再复制。"
+                        } else if tm.fallback_download_to_am_library {
+                            "已开启未命中自动补录：曲库命中的歌曲直接写入云端歌单，未命中歌曲自动下载并转为 ALAC/MP3 导入 Apple Music 资料库。"
+                        } else {
+                            "已连接 Apple Music 账号：将自动逐首匹配曲库歌曲并新建 Apple Music 云端歌单。"
+                        }
+                    }
+                    PlaybackBackend::NetEase => {
+                        if self.settings.netease_cookie.trim().is_empty() {
+                            "提示：尚未登录网易云音乐账号，请先前往「设置」扫码或粘贴 Cookie 登录。"
+                        } else if tm.fallback_download_to_netease_cloud {
+                            "已开启网易云云盘补录：未命中歌曲将自动下载并上传至网易云音乐云盘后加入歌单。"
+                        } else {
+                            "已连接网易云音乐账号：将自动逐首匹配网易云曲库并新建云端歌单。"
+                        }
+                    }
+                    PlaybackBackend::Spotify => {
+                        if self.settings.spotify_token.trim().is_empty()
+                            && !spotify_api::has_saved_session()
+                        {
+                            "提示：尚未登录 Spotify 账号，将先在 Spotify 曲库逐首匹配（登录后可自动写入云端歌单）。"
+                        } else {
+                            "已连接 Spotify 账号：将自动逐首匹配 Spotify 曲库并新建云端歌单。"
+                        }
+                    }
+                    _ => "将在 QQ 音乐全库逐首匹配并生成可一键切换直出播放的跨平台队列。",
+                };
+                r.draw_text(
+                    ready_hint,
+                    status_r,
+                    12.2,
+                    400,
+                    Theme::text_secondary(),
+                    TextAlign::Left,
+                    false,
+                    true,
+                );
+            }
+
+            // Bottom capsule buttons
+            let btn_y = modal.bottom() - 56.0;
+            let cancel_btn = RectF::new(px, btn_y, 102.0, 36.0);
+            self.draw_modal_capsule_button(
+                r,
+                cancel_btn,
+                GlassBtnVariant::Regular,
+                "取消",
+                12.8,
+                500,
+                Theme::text_primary(),
+                Some(UiAction::ClosePlaylistTransferModal),
+            );
+            let go_btn = RectF::new(px + pw - 168.0, btn_y, 168.0, 36.0);
+            let target_acc = tm.target_backend.accent_color();
+            self.draw_modal_capsule_button(
+                r,
+                go_btn,
+                GlassBtnVariant::Tinted(target_acc),
+                "开始跨平台复制",
+                13.0,
+                600,
+                Self::modal_tinted_fg(target_acc),
+                Some(UiAction::StartPlaylistTransfer),
+            );
+        } else if tm.running {
+            // Running state directly on sheet canvas (no nested box)
+            let card_r = RectF::new(px, cursor_y + 12.0, pw, 108.0);
             let pct = if tm.total > 0 {
-                ((progress_num as f32) / (tm.total as f32)).clamp(0.0, 1.0)
+                (tm.completed.min(tm.total) as f32 / tm.total as f32).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let run_hdr = if tm.fallback_imported > 0 || tm.fallback_failed > 0 {
+            let phase_hdr = if !tm.phase_label.is_empty() {
+                tm.phase_label.clone()
+            } else if tm.fallback_cloud_uploaded > 0 {
+                "正在上传至网易云云盘".to_string()
+            } else if tm.fallback_imported > 0 || tm.fallback_failed > 0 {
+                "正在下载并导入资料库".to_string()
+            } else {
+                "正在匹配歌曲".to_string()
+            };
+            r.draw_text(
+                &phase_hdr,
+                RectF::new(card_r.x, card_r.y + 4.0, card_r.w - 96.0, 22.0),
+                14.5,
+                600,
+                Theme::text_primary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            let pct_lbl = format!("{}%", (pct * 100.0).round() as u32);
+            r.draw_mono_text(
+                &pct_lbl,
+                RectF::new(card_r.right() - 80.0, card_r.y + 4.0, 80.0, 22.0),
+                14.0,
+                600,
+                tm.target_backend.accent_color(),
+                TextAlign::Right,
+                true,
+            );
+            let stat_line = if tm.fallback_cloud_uploaded > 0 {
                 format!(
-                    "正在补录未命中歌曲... 曲库命中 {}/{} · 转码导入 {} 首",
-                    tm.matched, tm.total, tm.fallback_imported
+                    "已命中 {} 首 · 云盘上传 {} 首 · 进度 {}/{}",
+                    tm.matched, tm.fallback_cloud_uploaded, tm.completed, tm.total
+                )
+            } else if tm.fallback_imported > 0 || tm.fallback_failed > 0 {
+                format!(
+                    "已命中 {} 首 · 暂存导入 {} 首 · 进度 {}/{}",
+                    tm.matched, tm.fallback_imported, tm.completed, tm.total
                 )
             } else {
-                format!("正在匹配歌曲... 已命中 {}/{}", tm.matched, tm.total)
+                format!(
+                    "已命中 {} 首 · 进度 {}/{}",
+                    tm.matched, tm.completed, tm.total
+                )
             };
             r.draw_text(
-                &run_hdr,
-                RectF::new(status_r.x + 14.0, status_r.y + 10.0, status_r.w - 28.0, 18.0),
-                12.5,
-                600,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            r.draw_text(
-                &tm.current_track_name,
-                RectF::new(status_r.x + 14.0, status_r.y + 32.0, status_r.w - 28.0, 16.0),
-                11.5,
-                400,
+                &stat_line,
+                RectF::new(card_r.x, card_r.y + 32.0, card_r.w, 18.0),
+                12.2,
+                500,
                 Theme::text_secondary(),
                 TextAlign::Left,
                 true,
                 false,
             );
-            let bar = RectF::new(status_r.x + 14.0, status_r.y + 58.0, status_r.w - 28.0, 6.0);
-            r.fill_rounded_rect(bar, 3.0, Theme::ink(0.14));
-            let sweep_w = (bar.w * pct.max(0.06)).min(bar.w);
+            r.draw_text_raw(
+                &tm.current_track_name,
+                RectF::new(card_r.x, card_r.y + 56.0, card_r.w, 18.0),
+                11.8,
+                400,
+                Theme::text_muted(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            let bar = RectF::new(card_r.x, card_r.y + 88.0, card_r.w, 7.0);
+            r.fill_rounded_rect(bar, 3.5, Theme::ink(0.14));
+            let sweep_w = (bar.w * pct.max(0.05)).min(bar.w);
             r.fill_rounded_rect(
                 RectF::new(bar.x, bar.y, sweep_w, bar.h),
-                3.0,
+                3.5,
                 tm.target_backend.accent_color(),
             );
-        } else if let Some(ref err) = tm.error_msg {
+
+            let hint_y = card_r.bottom() + 18.0;
             r.draw_text(
-                err,
-                status_r.inset(14.0, 10.0),
-                12.2,
-                500,
-                Theme::accent(),
-                TextAlign::Left,
-                false,
-                true,
-            );
-        } else if let Some(ref ok_msg) = tm.result_msg {
-            r.draw_text(
-                ok_msg,
-                status_r.inset(14.0, 10.0),
-                12.2,
-                600,
-                Theme::signal_green(),
-                TextAlign::Left,
-                false,
-                true,
-            );
-        } else {
-            let ready_hint = match tm.target_backend {
-                PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
-                    if self.settings.user_token.trim().is_empty() && !tm.fallback_download_to_am_library {
-                        "提示：尚未绑定 Apple Music Media-User-Token，请先前往「设置」绑定后再复制。"
-                    } else if tm.fallback_download_to_am_library {
-                        "已开启未命中自动补录：曲库命中的歌曲直接写入云端歌单，未命中歌曲自动下载并转为 ALAC/MP3 导入 Apple Music 资料库。"
-                    } else {
-                        "已连接 Apple Music 账号：将自动逐首匹配曲库歌曲并新建 Apple Music 云端歌单。"
-                    }
-                }
-                PlaybackBackend::NetEase => {
-                    if self.settings.netease_cookie.trim().is_empty() {
-                        "提示：尚未登录网易云音乐账号，请先前往「设置」扫码或粘贴 Cookie 登录。"
-                    } else {
-                        "已连接网易云音乐账号：将自动逐首匹配网易云曲库并新建云端歌单。"
-                    }
-                }
-                PlaybackBackend::Spotify => {
-                    if self.settings.spotify_token.trim().is_empty()
-                        && !spotify_api::has_saved_session()
-                    {
-                        "提示：尚未登录 Spotify 账号，将先在 Spotify 曲库逐首匹配（登录后可自动写入云端歌单）。"
-                    } else {
-                        "已连接 Spotify 账号：将自动逐首匹配 Spotify 曲库并新建云端歌单。"
-                    }
-                }
-                _ => "将在 QQ 音乐全库逐首匹配并生成可一键切换直出播放的跨平台队列。",
-            };
-            r.draw_text(
-                ready_hint,
-                status_r.inset(14.0, 12.0),
+                "可点击「后台运行」或空白处收起窗口，复制将在左下角进度环中继续进行。",
+                RectF::new(px, hint_y, pw, 36.0),
                 12.0,
                 400,
                 Theme::text_secondary(),
@@ -335,164 +585,318 @@ impl AppUi {
                 false,
                 true,
             );
-        }
 
-        // Bottom Action Buttons (Cancel remains interactive while running to immediately abort workers!)
-        // Layout uses `compute_transfer_modal_bottom_buttons` so 「同步至 Apple Music」 ALWAYS renders with zero overlap!
-        let has_fallback = tm.done && tm.fallback_imported > 0;
-        let has_matched = tm.done && !tm.matched_tracks.is_empty();
-        let btns = compute_transfer_modal_bottom_buttons(modal, has_fallback, has_matched, tm.running);
-        let close_btn = btns.close_btn;
-        let close_hov = close_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.draw_liquid_glass_button(
-            close_btn,
-            10.0,
-            if tm.running {
-                GlassBtnVariant::Tinted(Theme::accent())
-            } else {
-                GlassBtnVariant::Regular
-            },
-            close_hov,
-            self.mouse_down,
-            self.mouse_pos,
-            self.glass_off(),
-        );
-        r.draw_text(
-            if tm.done {
-                "完成"
-            } else if tm.running {
-                "停止并关闭"
-            } else {
-                "取消"
-            },
-            close_btn,
-            12.8,
-            500,
-            if tm.running {
-                Color::rgb(255, 255, 255)
-            } else {
-                Theme::text_primary()
-            },
-            TextAlign::Center,
-            true,
-            false,
-        );
-        self.hit_regions.push(HitRegion {
-            rect: close_btn,
-            action: UiAction::ClosePlaylistTransferModal,
-        });
-
-        if let Some(dir_btn) = btns.dir_btn {
-            let dir_hov = dir_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.draw_liquid_glass_button(
-                dir_btn,
-                10.0,
+            let btn_y = modal.bottom() - 56.0;
+            let stop_btn = RectF::new(px, btn_y, 118.0, 36.0);
+            self.draw_modal_capsule_button(
+                r,
+                stop_btn,
                 GlassBtnVariant::Regular,
-                dir_hov,
-                self.mouse_down,
-                self.mouse_pos,
-                self.glass_off(),
+                "停止复制",
+                12.6,
+                500,
+                if is_light {
+                    Color::rgb(215, 0, 21)
+                } else {
+                    Color::rgb(255, 105, 97)
+                },
+                Some(UiAction::CancelPlaylistTransfer),
             );
-            r.draw_text(
-                "打开导入目录",
-                dir_btn,
-                12.0,
+            let bg_btn = RectF::new(px + pw - 138.0, btn_y, 138.0, 36.0);
+            let target_acc = tm.target_backend.accent_color();
+            self.draw_modal_capsule_button(
+                r,
+                bg_btn,
+                GlassBtnVariant::Tinted(target_acc),
+                "后台运行",
+                12.8,
+                600,
+                Self::modal_tinted_fg(target_acc),
+                Some(UiAction::MinimizePlaylistTransferModal),
+            );
+        } else {
+            // Completed confirmation state: stats pills + contextual prompt + scrollable unmatched list
+            let matched_n = tm.matched_tracks.len();
+            let unmatched_n = tm.unmatched_tracks.len();
+            let pill_h = 30.0;
+            let mut sx = px;
+            let green = Theme::signal_green();
+            let amber = if is_light {
+                Color::rgb(194, 104, 0)
+            } else {
+                Color::rgb(255, 189, 76)
+            };
+            let hit_lbl = i18n::translate_ui_text(&format!("命中 {matched_n} 首")).into_owned();
+            let hit_w = (r.measure_single_line_text_width(&hit_lbl, 12.2, 600) + 28.0).max(88.0);
+            let hit_pill = RectF::new(sx, cursor_y + 4.0, hit_w, pill_h);
+            r.fill_rounded_rect(hit_pill, pill_h * 0.5, green.with_alpha(if is_light { 0.14 } else { 0.22 }));
+            r.draw_text_raw(&hit_lbl, hit_pill, 12.2, 600, green, TextAlign::Center, true, false);
+            sx = hit_pill.right() + 8.0;
+
+            let miss_col = if unmatched_n > 0 { amber } else { Theme::text_secondary() };
+            let miss_lbl = i18n::translate_ui_text(&format!("未命中 {unmatched_n} 首")).into_owned();
+            let miss_w = (r.measure_single_line_text_width(&miss_lbl, 12.2, 600) + 28.0).max(96.0);
+            let miss_pill = RectF::new(sx, cursor_y + 4.0, miss_w, pill_h);
+            r.fill_rounded_rect(miss_pill, pill_h * 0.5, miss_col.with_alpha(if is_light { 0.14 } else { 0.20 }));
+            r.draw_text_raw(&miss_lbl, miss_pill, 12.2, 600, miss_col, TextAlign::Center, true, false);
+            sx = miss_pill.right() + 8.0;
+
+            if tm.fallback_imported > 0 {
+                let imp_lbl = i18n::translate_ui_text(&format!("已导入 {} 首", tm.fallback_imported)).into_owned();
+                let imp_w = (r.measure_single_line_text_width(&imp_lbl, 12.2, 600) + 28.0).max(92.0);
+                let imp_pill = RectF::new(sx, cursor_y + 4.0, imp_w, pill_h);
+                r.fill_rounded_rect(imp_pill, pill_h * 0.5, Theme::accent().with_alpha(0.16));
+                r.draw_text_raw(&imp_lbl, imp_pill, 12.2, 600, Theme::accent(), TextAlign::Center, true, false);
+            } else if tm.fallback_cloud_uploaded > 0 {
+                let up_lbl = i18n::translate_ui_text(&format!("云盘上传 {} 首", tm.fallback_cloud_uploaded)).into_owned();
+                let up_w = (r.measure_single_line_text_width(&up_lbl, 12.2, 600) + 28.0).max(106.0);
+                let up_pill = RectF::new(sx, cursor_y + 4.0, up_w, pill_h);
+                r.fill_rounded_rect(up_pill, pill_h * 0.5, tm.target_backend.accent_color().with_alpha(0.16));
+                r.draw_text_raw(&up_lbl, up_pill, 12.2, 600, tm.target_backend.accent_color(), TextAlign::Center, true, false);
+            }
+            cursor_y += 44.0;
+
+            // Contextual confirmation / next-step prompt card
+            let offer_am_stage2 = is_am_target && !tm.used_fallback_sync && unmatched_n > 0;
+            let offer_ne_stage2 = is_ne_target && !tm.used_fallback_sync && unmatched_n > 0;
+            let (prompt_txt, prompt_col) = if is_am_target && tm.used_fallback_sync && tm.fallback_imported > 0 {
+                (
+                    i18n::translate_ui_text("未命中歌曲已转为本地音频并暂存，请打开 Apple Music 官方客户端完成资料库同步。").into_owned(),
+                    Theme::text_primary(),
+                )
+            } else if offer_am_stage2 {
+                (
+                    i18n::translate_ui_text(&format!(
+                        "有 {unmatched_n} 首歌曲未命中。是否下载这些未命中歌曲，之后再上传同步到 Apple Music 资料库？"
+                    )).into_owned(),
+                    Theme::text_primary(),
+                )
+            } else if offer_ne_stage2 {
+                (
+                    i18n::translate_ui_text(&format!(
+                        "有 {unmatched_n} 首歌曲未在网易云命中。是否下载这些歌曲并上传至网易云音乐云盘？"
+                    )).into_owned(),
+                    Theme::text_primary(),
+                )
+            } else if is_ne_target && tm.used_fallback_sync && tm.fallback_cloud_uploaded > 0 {
+                (
+                    i18n::translate_ui_text(&format!(
+                        "已将 {} 首未命中歌曲上传至网易云音乐云盘并加入歌单。",
+                        tm.fallback_cloud_uploaded
+                    )).into_owned(),
+                    green,
+                )
+            } else if let Some(ref err) = tm.error_msg {
+                (i18n::translate_ui_text(err).into_owned(), Theme::accent())
+            } else if let Some(ref ok_msg) = tm.result_msg {
+                (i18n::translate_ui_text(ok_msg).into_owned(), green)
+            } else {
+                (i18n::translate_ui_text("复制完成").into_owned(), green)
+            };
+            let prompt_inner_w = pw.max(120.0);
+            let prompt_txt_h = r
+                .measure_wrapped_text_height_raw(&prompt_txt, prompt_inner_w, 12.6, 400)
+                .max(18.0);
+            let prompt_h = prompt_txt_h + 6.0;
+            r.draw_text_raw(
+                &prompt_txt,
+                RectF::new(px, cursor_y + 2.0, prompt_inner_w, prompt_txt_h + 2.0),
+                12.6,
+                400,
+                prompt_col,
+                TextAlign::Left,
+                false,
+                true,
+            );
+            cursor_y += prompt_h + 12.0;
+
+            // Borderless scrollable unmatched song list directly on sheet canvas
+            let footer_top = modal.bottom() - 66.0;
+            if unmatched_n > 0 && footer_top - cursor_y > 68.0 {
+                r.draw_line(px, cursor_y, px + pw, cursor_y, Theme::separator(), 1.0);
+                cursor_y += 10.0;
+                r.draw_text_raw(
+                    &i18n::translate_ui_text(&format!("未命中歌曲（{unmatched_n} 首）")),
+                    RectF::new(px, cursor_y, pw, 20.0),
+                    12.2,
+                    600,
+                    Theme::text_secondary(),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                let row_h = 30.0f32;
+                let inner_y = cursor_y + 26.0;
+                let avail_h = (footer_top - inner_y - 4.0).max(24.0);
+                let total_h = unmatched_n as f32 * row_h;
+                let inner_r = RectF::new(px, inner_y, pw, total_h.min(avail_h));
+                tm.unmatched_max_scroll_y = (total_h - inner_r.h).max(0.0);
+                tm.unmatched_scroll_y = tm.unmatched_scroll_y.clamp(0.0, tm.unmatched_max_scroll_y);
+                let right_pad = if tm.unmatched_max_scroll_y > 1.0 { 10.0 } else { 0.0 };
+
+                r.push_clip(inner_r);
+                for (i, tr) in tm.unmatched_tracks.iter().enumerate() {
+                    let y = inner_r.y + i as f32 * row_h - tm.unmatched_scroll_y;
+                    if y + row_h < inner_r.y || y > inner_r.bottom() {
+                        continue;
+                    }
+                    if i > 0 {
+                        r.draw_line(
+                            inner_r.x + 8.0,
+                            y,
+                            inner_r.right() - right_pad - 8.0,
+                            y,
+                            Theme::separator(),
+                            1.0,
+                        );
+                    }
+                    let idx_txt = format!("{}", i + 1);
+                    r.draw_mono_text(
+                        &idx_txt,
+                        RectF::new(inner_r.x + 6.0, y, 24.0, row_h),
+                        11.0,
+                        500,
+                        Theme::text_muted(),
+                        TextAlign::Right,
+                        true,
+                    );
+                    let line_txt = if tr.artist_name.trim().is_empty() {
+                        tr.name.clone()
+                    } else {
+                        format!("{} — {}", tr.name, tr.artist_name)
+                    };
+                    r.draw_text_raw(
+                        &line_txt,
+                        RectF::new(
+                            inner_r.x + 38.0,
+                            y,
+                            (inner_r.w - 46.0 - right_pad).max(60.0),
+                            row_h,
+                        ),
+                        12.2,
+                        400,
+                        Theme::text_primary(),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                }
+                r.pop_clip();
+                if tm.unmatched_max_scroll_y > 1.0 {
+                    let track_h = (inner_r.h - 4.0).max(16.0);
+                    let thumb_h = ((inner_r.h / total_h.max(1.0)) * track_h)
+                        .clamp(20.0f32.min(track_h), track_h);
+                    let frac = (tm.unmatched_scroll_y / tm.unmatched_max_scroll_y).clamp(0.0, 1.0);
+                    let thumb_y = inner_r.y + 2.0 + frac * (track_h - thumb_h);
+                    r.fill_rounded_rect(
+                        RectF::new(inner_r.right() - 4.0, inner_r.y + 2.0, 3.5, track_h),
+                        2.0,
+                        Theme::ink(0.08),
+                    );
+                    r.fill_rounded_rect(
+                        RectF::new(inner_r.right() - 4.0, thumb_y, 3.5, thumb_h),
+                        2.0,
+                        Theme::ink(0.32),
+                    );
+                }
+            } else {
+                tm.unmatched_max_scroll_y = 0.0;
+                tm.unmatched_scroll_y = 0.0;
+            }
+
+            // Bottom capsule buttons row (zero overlap, responsive width scaling)
+            let btn_y = modal.bottom() - 54.0;
+            let btn_h = 36.0;
+            let mut right_specs: Vec<(String, GlassBtnVariant, Color, UiAction)> = Vec::new();
+            let target_acc = tm.target_backend.accent_color();
+            if is_am_target && tm.fallback_imported > 0 {
+                right_specs.push((
+                    i18n::translate_ui_text("打开导入目录").into_owned(),
+                    GlassBtnVariant::Regular,
+                    Theme::text_primary(),
+                    UiAction::OpenAmAutoAddFolder,
+                ));
+                right_specs.push((
+                    i18n::translate_ui_text("打开并同步 Apple Music").into_owned(),
+                    GlassBtnVariant::Tinted(Theme::accent()),
+                    Color::rgb(255, 255, 255),
+                    UiAction::SyncAmLibraryAndVerify {
+                        playlist_id: tm.created_playlist_id.clone(),
+                    },
+                ));
+            } else if offer_am_stage2 {
+                right_specs.push((
+                    i18n::translate_ui_text("下载并同步未命中歌曲").into_owned(),
+                    GlassBtnVariant::Tinted(Theme::accent()),
+                    Color::rgb(255, 255, 255),
+                    UiAction::StartTransferFallbackForUnmatched,
+                ));
+            } else if offer_ne_stage2 {
+                right_specs.push((
+                    i18n::translate_ui_text("下载并上传至云盘").into_owned(),
+                    GlassBtnVariant::Tinted(target_acc),
+                    Self::modal_tinted_fg(target_acc),
+                    UiAction::StartTransferFallbackForUnmatched,
+                ));
+            }
+            if !tm.matched_tracks.is_empty() {
+                right_specs.push((
+                    i18n::translate_ui_text("切换平台并播放").into_owned(),
+                    if right_specs.is_empty() {
+                        GlassBtnVariant::Tinted(target_acc)
+                    } else {
+                        GlassBtnVariant::Regular
+                    },
+                    if right_specs.is_empty() {
+                        Self::modal_tinted_fg(target_acc)
+                    } else {
+                        Theme::text_primary()
+                    },
+                    UiAction::PlayTransferMatchedTracks,
+                ));
+            }
+
+            let done_w = 78.0f32;
+            let done_btn = RectF::new(px, btn_y, done_w, btn_h);
+            self.draw_modal_capsule_button(
+                r,
+                done_btn,
+                GlassBtnVariant::Regular,
+                "完成",
+                12.6,
                 500,
                 Theme::text_primary(),
-                TextAlign::Center,
-                true,
-                false,
+                Some(UiAction::ClosePlaylistTransferModal),
             );
-            self.hit_regions.push(HitRegion {
-                rect: dir_btn,
-                action: UiAction::OpenAmAutoAddFolder,
-            });
+
+            if !right_specs.is_empty() {
+                let gap = 8.0f32;
+                let avail = (pw - done_w - 10.0).max(120.0);
+                let mut widths: Vec<f32> = right_specs
+                    .iter()
+                    .map(|(lbl, _, _, _)| {
+                        (r.measure_single_line_text_width(lbl, 12.0, 600) + 28.0).clamp(84.0, 210.0)
+                    })
+                    .collect();
+                let sum_w: f32 = widths.iter().sum::<f32>() + gap * (widths.len() as f32 - 1.0);
+                if sum_w > avail {
+                    let s = ((avail - gap * (widths.len() as f32 - 1.0))
+                        / widths.iter().sum::<f32>().max(1.0))
+                    .clamp(0.60, 1.0);
+                    for w in &mut widths {
+                        *w = (*w * s).floor().max(64.0);
+                    }
+                }
+                let mut rx = px + pw;
+                for ((lbl, var, col, act), bw) in right_specs.into_iter().rev().zip(widths.into_iter().rev()) {
+                    let br = RectF::new(rx - bw, btn_y, bw, btn_h);
+                    self.draw_modal_capsule_button(r, br, var, &lbl, 12.0, 600, col, Some(act));
+                    rx = br.x - gap;
+                }
+            }
         }
 
-        if let Some(sync_btn) = btns.sync_btn {
-            let sync_hov = sync_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.draw_liquid_glass_button(
-                sync_btn,
-                10.0,
-                GlassBtnVariant::Tinted(Theme::accent()),
-                sync_hov,
-                self.mouse_down,
-                self.mouse_pos,
-                self.glass_off(),
-            );
-            r.draw_text(
-                "同步至 Apple Music",
-                sync_btn,
-                12.0,
-                600,
-                Color::rgb(255, 255, 255),
-                TextAlign::Center,
-                true,
-                false,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: sync_btn,
-                action: UiAction::SyncAmLibraryAndVerify {
-                    playlist_id: tm.created_playlist_id.clone(),
-                },
-            });
-        }
-
-        if let Some(play_btn) = btns.play_btn {
-            let play_hov = play_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let target_acc = tm.target_backend.accent_color();
-            r.draw_liquid_glass_button(
-                play_btn,
-                10.0,
-                GlassBtnVariant::Tinted(target_acc),
-                play_hov,
-                self.mouse_down,
-                self.mouse_pos,
-                self.glass_off(),
-            );
-            r.draw_text(
-                "切换平台并播放",
-                play_btn,
-                12.4,
-                600,
-                Theme::on_accent(target_acc),
-                TextAlign::Center,
-                true,
-                false,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: play_btn,
-                action: UiAction::PlayTransferMatchedTracks,
-            });
-        } else if !tm.running && !tm.done {
-            let go_btn = RectF::new(modal.right() - 24.0 - 156.0, modal.bottom() - 52.0, 156.0, 34.0);
-            let go_hov = go_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let target_acc = tm.target_backend.accent_color();
-            r.draw_liquid_glass_button(
-                go_btn,
-                10.0,
-                GlassBtnVariant::Tinted(target_acc),
-                go_hov,
-                self.mouse_down,
-                self.mouse_pos,
-                self.glass_off(),
-            );
-            r.draw_text(
-                "开始跨平台复制",
-                go_btn,
-                13.0,
-                600,
-                Theme::on_accent(target_acc),
-                TextAlign::Center,
-                true,
-                false,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: go_btn,
-                action: UiAction::StartPlaylistTransfer,
-            });
-        }
-        Self::end_popover_morph_content(r, morph_guard);
+        Self::finish_settings_style_modal_shell(r, modal, ease, pushed_fade, pushed_clip);
         if is_closing {
             self.hit_regions.truncate(hit_mark);
             self.closing_transfer_modal = Some(tm);
@@ -524,54 +928,30 @@ impl AppUi {
             }
             return;
         }
-        let scrim_a = open_t.clamp(0.0, 1.0);
         let hit_mark = self.hit_regions.len();
         let is_light = Theme::is_light();
 
-        // Backdrop dimming scrim
-        r.fill_rect(win_rect, Theme::scrim(0.58 * scrim_a));
-        if !is_closing {
-            self.hit_regions.push(HitRegion {
-                rect: win_rect,
-                action: if modal_st.downloading {
-                    UiAction::SwallowClick
-                } else {
-                    UiAction::CloseUpdateModal
-                },
-            });
-        }
-
         let mw = 516.0f32.min(win_rect.w - 40.0);
         let mh = 376.0f32.min(win_rect.h - 48.0).max(310.0);
-        let modal = RectF::new(
+        let base_panel = RectF::new(
             win_rect.center_x() - mw * 0.5,
             win_rect.center_y() - mh * 0.5,
             mw,
             mh,
         );
-        if !is_closing {
-            self.hit_regions.push(HitRegion {
-                rect: modal,
-                action: UiAction::SwallowClick,
-            });
-        }
-        let morph = compute_popover_morph(modal, RectF::default(), 20.0, open_t, is_closing, true);
-        r.draw_liquid_glass_ex(
-            morph.rect,
-            morph.radius,
-            22.0,
-            if is_light {
-                Color::rgba(252, 252, 255, 0.80)
-            } else {
-                Color::rgba(24, 26, 34, 0.28)
-            },
-            Theme::glass_rim_light(),
-            morph.glass_alpha,
-            morph.shadow_scale,
-            morph.blur_boost,
-            self.glass_off(),
-        );
-        if morph.content_alpha <= 0.015 {
+        let backdrop_act = if modal_st.downloading {
+            UiAction::SwallowClick
+        } else {
+            UiAction::CloseUpdateModal
+        };
+        let Some((modal, ease, pushed_fade, pushed_clip)) = self.begin_settings_style_modal_shell(
+            r,
+            win_rect,
+            base_panel,
+            open_t,
+            is_closing,
+            backdrop_act,
+        ) else {
             if is_closing {
                 self.hit_regions.truncate(hit_mark);
                 self.closing_update_modal = Some(modal_st);
@@ -579,8 +959,7 @@ impl AppUi {
                 self.update_modal = Some(modal_st);
             }
             return;
-        }
-        let morph_guard = self.begin_popover_morph_content(r, modal, &morph);
+        };
 
         let ios_blue = if is_light {
             Color::rgb(0, 113, 227)
@@ -635,20 +1014,20 @@ impl AppUi {
             false,
         );
 
-        // Release notes preview card
+        // Release notes preview directly on sheet canvas (no nested box)
         let notes_y = modal.y + 82.0;
-        let status_h = 54.0;
-        let notes_h = (modal.bottom() - 68.0 - status_h - 10.0 - notes_y).max(96.0);
-        let notes_box = RectF::new(px, notes_y, pw, notes_h);
-        r.fill_rounded_rect(notes_box, 12.0, Theme::ink(0.055));
-        let mut ly = notes_box.y + 12.0;
+        let status_h = 50.0;
+        let notes_h = (modal.bottom() - 68.0 - status_h - 16.0 - notes_y).max(96.0);
+        r.draw_line(px, notes_y - 4.0, px + pw, notes_y - 4.0, Theme::separator(), 1.0);
+        let notes_bottom = notes_y + notes_h;
+        let mut ly = notes_y + 10.0;
         for line in &modal_st.notes_lines {
-            if ly + 22.0 > notes_box.bottom() - 8.0 {
+            if ly + 22.0 > notes_bottom - 4.0 {
                 break;
             }
             r.draw_text(
                 line,
-                RectF::new(notes_box.x + 14.0, ly, notes_box.w - 28.0, 20.0),
+                RectF::new(px, ly, pw, 20.0),
                 12.6,
                 400,
                 Theme::ink(0.88),
@@ -659,9 +1038,9 @@ impl AppUi {
             ly += 23.0;
         }
 
-        // Download progress / ready / error status strip
-        let st_box = RectF::new(px, notes_box.bottom() + 10.0, pw, status_h);
-        r.fill_rounded_rect(st_box, 10.0, Theme::ink(0.05));
+        // Download progress / ready / error status strip separated by hairline
+        r.draw_line(px, notes_bottom + 4.0, px + pw, notes_bottom + 4.0, Theme::separator(), 1.0);
+        let st_box = RectF::new(px, notes_bottom + 10.0, pw, status_h);
         if modal_st.downloading {
             let pct_i = (modal_st.download_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
             let dl_mb = (modal_st.downloaded_bytes as f64) / (1024.0 * 1024.0);
@@ -674,7 +1053,7 @@ impl AppUi {
             };
             r.draw_text(
                 &lbl,
-                RectF::new(st_box.x + 14.0, st_box.y + 9.0, st_box.w - 28.0, 18.0),
+                RectF::new(st_box.x, st_box.y + 6.0, st_box.w, 18.0),
                 12.2,
                 500,
                 Theme::text_primary(),
@@ -682,14 +1061,14 @@ impl AppUi {
                 true,
                 false,
             );
-            let bar = RectF::new(st_box.x + 14.0, st_box.y + 34.0, st_box.w - 28.0, 6.0);
+            let bar = RectF::new(st_box.x, st_box.y + 30.0, st_box.w, 6.0);
             r.fill_rounded_rect(bar, 3.0, Theme::ink(0.14));
             let fill_w = (bar.w * modal_st.download_progress.clamp(0.06, 1.0)).min(bar.w);
             r.fill_rounded_rect(RectF::new(bar.x, bar.y, fill_w, bar.h), 3.0, ios_blue);
         } else if let Some(ref err) = modal_st.error_msg {
             r.draw_text(
                 err,
-                st_box.inset(12.0, 8.0),
+                st_box.inset(0.0, 6.0),
                 12.2,
                 500,
                 Theme::accent(),
@@ -700,7 +1079,7 @@ impl AppUi {
         } else if let Some(ref st_txt) = modal_st.status_text {
             r.draw_text(
                 st_txt,
-                st_box.inset(14.0, 0.0),
+                st_box,
                 12.5,
                 500,
                 Theme::signal_green(),
@@ -711,7 +1090,7 @@ impl AppUi {
         } else {
             r.draw_text(
                 "点击「自动更新」下载并静默安装最新安装包，更新完成后自动重启。",
-                st_box.inset(14.0, 8.0),
+                st_box.inset(0.0, 6.0),
                 12.0,
                 400,
                 Theme::text_secondary(),
@@ -721,100 +1100,54 @@ impl AppUi {
             );
         }
 
-        // Bottom 3-button row: [不再提示]  [跳过本次更新]  [自动更新]
+        // Bottom 3-button row: capsule controls matching Settings/macOS sheet
         let btn_y = modal.bottom() - 52.0;
         let btn_h = 34.0;
         let gap = 10.0;
-        let remind_w = 104.0;
-        let skip_w = 128.0;
+        let remind_w = 112.0;
+        let skip_w = 132.0;
         let auto_w = (pw - remind_w - skip_w - gap * 2.0).max(120.0);
 
         let remind_btn = RectF::new(px, btn_y, remind_w, btn_h);
         let skip_btn = RectF::new(remind_btn.right() + gap, btn_y, skip_w, btn_h);
         let auto_btn = RectF::new(skip_btn.right() + gap, btn_y, auto_w, btn_h);
 
-        let remind_hov = remind_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.draw_liquid_glass_button(
+        self.draw_modal_capsule_button(
+            r,
             remind_btn,
-            10.0,
             GlassBtnVariant::Subtle,
-            remind_hov,
-            self.mouse_down,
-            self.mouse_pos,
-            self.glass_off(),
-        );
-        r.draw_text(
             "关闭自动检查",
-            remind_btn,
-            12.8,
+            12.4,
             500,
             Theme::text_secondary(),
-            TextAlign::Center,
-            true,
-            false,
+            Some(UiAction::DisableAutoCheckUpdates),
         );
-        self.hit_regions.push(HitRegion {
-            rect: remind_btn,
-            action: UiAction::DisableAutoCheckUpdates,
-        });
-
-        let skip_hov = skip_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.draw_liquid_glass_button(
+        self.draw_modal_capsule_button(
+            r,
             skip_btn,
-            10.0,
             GlassBtnVariant::Regular,
-            skip_hov,
-            self.mouse_down,
-            self.mouse_pos,
-            self.glass_off(),
-        );
-        r.draw_text(
             "跳过本次更新",
-            skip_btn,
-            12.8,
+            12.6,
             500,
             Theme::text_primary(),
-            TextAlign::Center,
-            true,
-            false,
+            Some(UiAction::SkipThisUpdateVersion),
         );
-        self.hit_regions.push(HitRegion {
-            rect: skip_btn,
-            action: UiAction::SkipThisUpdateVersion,
-        });
-
-        let auto_hov = !modal_st.downloading && auto_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.draw_liquid_glass_button(
+        self.draw_modal_capsule_button(
+            r,
             auto_btn,
-            10.0,
             GlassBtnVariant::Tinted(ios_blue),
-            auto_hov,
-            self.mouse_down,
-            self.mouse_pos,
-            self.glass_off(),
-        );
-        r.draw_text(
             if modal_st.downloading {
                 "下载中..."
             } else {
                 "自动更新"
             },
-            auto_btn,
-            13.2,
+            13.0,
             600,
-            Color::rgb(255, 255, 255),
-            TextAlign::Center,
-            true,
-            false,
+            Self::modal_tinted_fg(ios_blue),
+            (!modal_st.downloading).then_some(UiAction::StartAutoUpdateNow),
         );
-        if !modal_st.downloading {
-            self.hit_regions.push(HitRegion {
-                rect: auto_btn,
-                action: UiAction::StartAutoUpdateNow,
-            });
-        }
 
-        Self::end_popover_morph_content(r, morph_guard);
+        Self::finish_settings_style_modal_shell(r, modal, ease, pushed_fade, pushed_clip);
         if is_closing {
             self.hit_regions.truncate(hit_mark);
             self.closing_update_modal = Some(modal_st);
@@ -825,7 +1158,7 @@ impl AppUi {
 
     pub(in crate::app_ui) fn draw_whats_new_modal(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
         let is_closing = self.whats_new_modal.is_none();
-        let Some(wn) = (if is_closing {
+        let Some(mut wn) = (if is_closing {
             self.closing_whats_new_modal.take()
         } else {
             self.whats_new_modal.take()
@@ -843,51 +1176,18 @@ impl AppUi {
             }
             return;
         }
-        let scrim_a = open_t.clamp(0.0, 1.0);
         let hit_mark = self.hit_regions.len();
         let is_light = Theme::is_light();
 
-        // Backdrop dimming scrim (clicking outside dismisses cleanly)
-        r.fill_rect(win_rect, Theme::scrim(0.58 * scrim_a));
-        if !is_closing {
-            self.hit_regions.push(HitRegion {
-                rect: win_rect,
-                action: UiAction::DismissWhatsNewModal,
-            });
-        }
-
-        let line_n = wn.summary_lines.len().clamp(1, 8) as f32;
-        let mw = 488.0f32.min(win_rect.w - 40.0);
-        let mh = (182.0 + line_n * 24.0).clamp(256.0, 412.0).min(win_rect.h - 48.0);
-        let modal = RectF::new(
-            win_rect.center_x() - mw * 0.5,
-            win_rect.center_y() - mh * 0.5,
-            mw,
-            mh,
-        );
-        if !is_closing {
-            self.hit_regions.push(HitRegion {
-                rect: modal,
-                action: UiAction::SwallowClick,
-            });
-        }
-        let morph = compute_popover_morph(modal, RectF::default(), 20.0, open_t, is_closing, true);
-        r.draw_liquid_glass_ex(
-            morph.rect,
-            morph.radius,
-            22.0,
-            if is_light {
-                Color::rgba(252, 252, 255, 0.80)
-            } else {
-                Color::rgba(24, 26, 34, 0.28)
-            },
-            Theme::glass_rim_light(),
-            morph.glass_alpha,
-            morph.shadow_scale,
-            morph.blur_boost,
-            self.glass_off(),
-        );
-        if morph.content_alpha <= 0.015 {
+        let base_panel = Self::settings_overlay_panel_rect(win_rect);
+        let Some((modal, ease, pushed_fade, pushed_clip)) = self.begin_settings_style_modal_shell(
+            r,
+            win_rect,
+            base_panel,
+            open_t,
+            is_closing,
+            UiAction::DismissWhatsNewModal,
+        ) else {
             if is_closing {
                 self.hit_regions.truncate(hit_mark);
                 self.closing_whats_new_modal = Some(wn);
@@ -895,32 +1195,47 @@ impl AppUi {
                 self.whats_new_modal = Some(wn);
             }
             return;
+        };
+
+        if wn.sections.is_empty() && !wn.summary_lines.is_empty() {
+            wn.sections = updater::parse_structured_changelog(&wn.summary_lines.join("\n"));
         }
-        let morph_guard = self.begin_popover_morph_content(r, modal, &morph);
 
         let ios_blue = if is_light {
             Color::rgb(0, 113, 227)
         } else {
             Color::rgb(10, 132, 255)
         };
-        let px = modal.x + 24.0;
-        let pw = modal.w - 48.0;
+        let px = modal.x + 28.0;
+        let pw = modal.w - 56.0;
         let ver_tag = format!("v{}", updater::normalize_version(&wn.version));
 
+        // Header (matching Settings overlay typography and clean close capsule)
         r.draw_text(
-            "更新概要",
-            RectF::new(px, modal.y + 20.0, pw - 92.0, 28.0),
-            20.0,
+            "更新日志",
+            RectF::new(px, modal.y + 18.0, pw - 160.0, 30.0),
+            23.0,
             700,
             Theme::text_primary(),
             TextAlign::Left,
             true,
             false,
         );
-        let ver_pill = RectF::new(modal.right() - 24.0 - 82.0, modal.y + 22.0, 82.0, 24.0);
+        r.draw_text_raw(
+            &i18n::translate_ui_text(&format!("已更新至 {ver_tag}")),
+            RectF::new(px, modal.y + 50.0, pw - 160.0, 18.0),
+            12.8,
+            400,
+            Theme::text_secondary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        let close_btn = RectF::new(modal.right() - 24.0 - 32.0, modal.y + 22.0, 32.0, 32.0);
+        let ver_pill = RectF::new(close_btn.x - 10.0 - 84.0, modal.y + 25.0, 84.0, 26.0);
         r.fill_rounded_rect(
             ver_pill,
-            12.0,
+            13.0,
             Theme::signal_green().with_alpha(if is_light { 0.14 } else { 0.22 }),
         );
         r.draw_mono_text(
@@ -932,67 +1247,208 @@ impl AppUi {
             TextAlign::Center,
             true,
         );
-        r.draw_text(
-            &format!("已更新至 {ver_tag}"),
-            RectF::new(px, modal.y + 52.0, pw, 20.0),
-            12.8,
-            400,
-            Theme::text_secondary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
+        self.draw_modal_close_capsule(r, close_btn, UiAction::DismissWhatsNewModal);
 
-        let box_y = modal.y + 82.0;
-        let box_h = (modal.bottom() - 68.0 - box_y).max(88.0);
-        let summary_box = RectF::new(px, box_y, pw, box_h);
-        r.fill_rounded_rect(summary_box, 12.0, Theme::ink(0.055));
-        let mut sy = summary_box.y + 12.0;
-        for line in &wn.summary_lines {
-            if sy + 22.0 > summary_box.bottom() - 8.0 {
-                break;
+        let header_bottom = modal.y + 78.0;
+        let footer_top = modal.bottom() - 66.0;
+        r.draw_line(px, header_bottom, px + pw, header_bottom, Theme::separator(), 1.0);
+        r.draw_line(px, footer_top, px + pw, footer_top, Theme::separator(), 1.0);
+
+        // Scrollable categorized cards body
+        let body_r = RectF::new(px, header_bottom + 1.0, pw, (footer_top - header_bottom - 2.0).max(80.0));
+        let card_pad_x = 0.0;
+        let card_w = (body_r.w - 14.0).max(200.0);
+        let text_x_off = 18.0;
+        let text_w = (card_w - text_x_off - 8.0).max(120.0);
+        let section_gap = 20.0;
+        let top_pad = 16.0;
+        let bottom_pad = 16.0;
+
+        let mut card_layouts: Vec<(usize, f32, Vec<f32>)> = Vec::with_capacity(wn.sections.len());
+        let mut total_h = top_pad;
+        for (si, sec) in wn.sections.iter().enumerate() {
+            let mut row_heights = Vec::with_capacity(sec.entries.len());
+            let mut entries_h = 0.0f32;
+            for entry in &sec.entries {
+                let txt_h = r
+                    .measure_wrapped_text_height_raw(&entry.text, text_w, 13.4, 400)
+                    .max(19.0);
+                let extra_contrib = if entry.contributor.is_some() { 26.0 } else { 0.0 };
+                let rh = (txt_h + extra_contrib + 16.0).max(36.0);
+                row_heights.push(rh);
+                entries_h += rh;
             }
-            r.draw_text(
-                line,
-                RectF::new(summary_box.x + 14.0, sy, summary_box.w - 28.0, 21.0),
-                12.8,
-                400,
-                Theme::ink(0.90),
-                TextAlign::Left,
-                true,
-                false,
+            let card_h = 46.0 + entries_h + 6.0;
+            card_layouts.push((si, card_h, row_heights));
+            total_h += card_h + section_gap;
+        }
+        total_h = (total_h - section_gap + bottom_pad).max(0.0);
+        wn.max_scroll_y = (total_h - body_r.h).max(0.0);
+        wn.scroll_y = wn.scroll_y.clamp(0.0, wn.max_scroll_y);
+
+        let indigo = if is_light {
+            Color::rgb(88, 86, 214)
+        } else {
+            Color::rgb(125, 122, 255)
+        };
+        let amber = if is_light {
+            Color::rgb(194, 104, 0)
+        } else {
+            Color::rgb(255, 189, 76)
+        };
+
+        r.push_clip(body_r);
+        let mut cy = body_r.y + top_pad - wn.scroll_y;
+        for (si, card_h, row_heights) in &card_layouts {
+            let sec = &wn.sections[*si];
+            if cy + card_h >= body_r.y && cy <= body_r.bottom() {
+                let card = RectF::new(body_r.x, cy, card_w, *card_h);
+                let (cat_icon, cat_col) = match sec.category {
+                    updater::ChangelogCategory::NewFeatures => (SfIcon::SparklesOutline, ios_blue),
+                    updater::ChangelogCategory::BugFixes => (SfIcon::Check, Theme::signal_green()),
+                    updater::ChangelogCategory::OtherChanges => (SfIcon::Layers, indigo),
+                    updater::ChangelogCategory::Experimental => (SfIcon::Bell, amber),
+                };
+                let badge = RectF::new(card.x + card_pad_x, card.y + 11.0, 26.0, 26.0);
+                r.fill_rounded_rect(
+                    badge,
+                    8.0,
+                    cat_col.with_alpha(if is_light { 0.14 } else { 0.22 }),
+                );
+                r.draw_icon(cat_icon, badge.inset(5.5, 5.5), cat_col);
+                r.draw_text(
+                    sec.category.title(),
+                    RectF::new(badge.right() + 10.0, card.y + 11.0, card_w - 130.0, 26.0),
+                    14.5,
+                    600,
+                    Theme::text_primary(),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                let cnt_lbl = i18n::translate_ui_text(&format!("{} 项", sec.entries.len())).into_owned();
+                let cnt_w = (r.measure_single_line_text_width(&cnt_lbl, 11.2, 600) + 18.0).max(46.0);
+                let cnt_pill = RectF::new(card.right() - card_pad_x - cnt_w, card.y + 13.0, cnt_w, 22.0);
+                r.fill_rounded_rect(cnt_pill, 11.0, Theme::ink(0.07));
+                r.draw_text_raw(
+                    &cnt_lbl,
+                    cnt_pill,
+                    11.2,
+                    600,
+                    Theme::text_secondary(),
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+                r.draw_line(
+                    card.x + card_pad_x,
+                    card.y + 45.0,
+                    card.right() - card_pad_x,
+                    card.y + 45.0,
+                    Theme::separator(),
+                    1.0,
+                );
+
+                let mut ey = card.y + 46.0;
+                for (ei, entry) in sec.entries.iter().enumerate() {
+                    let rh = row_heights[ei];
+                    if ei > 0 {
+                        r.draw_line(
+                            card.x + card_pad_x + 16.0,
+                            ey,
+                            card.right() - card_pad_x,
+                            ey,
+                            Theme::separator(),
+                            1.0,
+                        );
+                    }
+                    if ey + rh >= body_r.y && ey <= body_r.bottom() {
+                        r.fill_circle(card.x + card_pad_x + 6.0, ey + 17.5, 2.8, cat_col);
+                        let txt_h = r
+                            .measure_wrapped_text_height_raw(&entry.text, text_w, 13.4, 400)
+                            .max(19.0);
+                        r.draw_text_raw(
+                            &entry.text,
+                            RectF::new(card.x + text_x_off + 2.0, ey + 8.0, text_w, txt_h + 2.0),
+                            13.4,
+                            400,
+                            Theme::text_primary(),
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        if let Some(ref handle) = entry.contributor {
+                            let contrib_txt = i18n::translate_ui_text(&format!("贡献者 · {handle}")).into_owned();
+                            let cw = (r.measure_single_line_text_width(&contrib_txt, 11.0, 600) + 34.0)
+                                .clamp(88.0, text_w);
+                            let c_pill = RectF::new(
+                                card.x + text_x_off + 2.0,
+                                ey + 8.0 + txt_h + 5.0,
+                                cw,
+                                20.0,
+                            );
+                            r.fill_rounded_rect(
+                                c_pill,
+                                10.0,
+                                indigo.with_alpha(if is_light { 0.12 } else { 0.22 }),
+                            );
+                            r.draw_icon(
+                                SfIcon::PersonSquare,
+                                RectF::new(c_pill.x + 7.0, c_pill.center_y() - 5.5, 11.0, 11.0),
+                                indigo,
+                            );
+                            r.draw_text_raw(
+                                &contrib_txt,
+                                RectF::new(c_pill.x + 22.0, c_pill.y, c_pill.w - 28.0, c_pill.h),
+                                11.0,
+                                600,
+                                indigo,
+                                TextAlign::Left,
+                                true,
+                                false,
+                            );
+                        }
+                    }
+                    ey += rh;
+                }
+            }
+            cy += card_h + section_gap;
+        }
+        r.pop_clip();
+
+        if wn.max_scroll_y > 1.0 {
+            let track_h = (body_r.h - 16.0).max(24.0);
+            let thumb_h = ((body_r.h / total_h.max(1.0)) * track_h)
+                .clamp(28.0f32.min(track_h), track_h);
+            let frac = (wn.scroll_y / wn.max_scroll_y).clamp(0.0, 1.0);
+            let thumb_y = body_r.y + 8.0 + frac * (track_h - thumb_h);
+            r.fill_rounded_rect(
+                RectF::new(body_r.right() - 5.0, body_r.y + 8.0, 4.0, track_h),
+                2.0,
+                Theme::ink(0.08),
             );
-            sy += 24.0;
+            r.fill_rounded_rect(
+                RectF::new(body_r.right() - 5.0, thumb_y, 4.0, thumb_h),
+                2.0,
+                Theme::ink(0.32),
+            );
         }
 
-        let btn_w = 136.0;
-        let ok_btn = RectF::new(modal.center_x() - btn_w * 0.5, modal.bottom() - 52.0, btn_w, 34.0);
-        let ok_hov = ok_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.draw_liquid_glass_button(
+        // Bottom Liquid Glass capsule CTA
+        let ok_w = 148.0;
+        let ok_btn = RectF::new(modal.right() - 28.0 - ok_w, modal.bottom() - 51.0, ok_w, 36.0);
+        self.draw_modal_capsule_button(
+            r,
             ok_btn,
-            10.0,
             GlassBtnVariant::Tinted(ios_blue),
-            ok_hov,
-            self.mouse_down,
-            self.mouse_pos,
-            self.glass_off(),
-        );
-        r.draw_text(
             "知道了",
-            ok_btn,
             13.2,
             600,
             Color::rgb(255, 255, 255),
-            TextAlign::Center,
-            true,
-            false,
+            Some(UiAction::DismissWhatsNewModal),
         );
-        self.hit_regions.push(HitRegion {
-            rect: ok_btn,
-            action: UiAction::DismissWhatsNewModal,
-        });
 
-        Self::end_popover_morph_content(r, morph_guard);
+        Self::finish_settings_style_modal_shell(r, modal, ease, pushed_fade, pushed_clip);
         if is_closing {
             self.hit_regions.truncate(hit_mark);
             self.closing_whats_new_modal = Some(wn);
