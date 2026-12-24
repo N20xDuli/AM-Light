@@ -699,6 +699,8 @@ pub struct AppUi {
     has_settling_hover: bool,
     drawing_sidebar: bool,
     pub narrow_sidebar_overlay_open: bool,
+    /// The overlay sidebar was opened by the user, not left over from narrowing the window.
+    sidebar_drawer_used: bool,
     pub compact_tab_x: crate::popover_morph::LrAnimated,
     pub compact_tab_w: crate::popover_morph::LrAnimated,
     pub compact_tab_init: bool,

@@ -2942,6 +2942,7 @@ impl AppUi {
             || self.bili_video_stage.open
             || (!self.show_lyrics_overlay
                 && (self.context_menu.is_some()
+                    || self.narrow_sidebar_overlay_open
                     || self.local_more_menu_open
                     || self.local_batch.playlist_menu_open
                     || self.show_sidebar_footer_popover

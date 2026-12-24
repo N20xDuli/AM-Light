@@ -203,11 +203,39 @@ impl AppUi {
         concentric_top_bar_metrics(self.effective_window_corner_radius(), Theme::TOP_BAR_H)
     }
 
+    /// Header metrics of the sidebar: level with the top bar when docked, measured from the
+    /// panel's own corner when it floats.
+    #[inline]
+    pub(in crate::app_ui) fn sidebar_header_metrics(
+        &self,
+        sb: RectF,
+        is_floating: bool,
+    ) -> (f32, f32, f32) {
+        if is_floating {
+            let (inset, top, h) =
+                concentric_top_bar_metrics(SIDEBAR_DRAWER_RADIUS, Theme::TOP_BAR_H);
+            (inset, sb.y + top, h)
+        } else {
+            self.concentric_top_bar_metrics()
+        }
+    }
+
+    /// The overlay sidebar of narrow windows: a floating panel inset from the window edges.
+    pub(in crate::app_ui) fn sidebar_drawer_rect(win: RectF, open_t: f32) -> RectF {
+        let gone = Theme::SIDEBAR_WIDTH + SIDEBAR_DRAWER_INSET * 2.0;
+        RectF::new(
+            win.x + SIDEBAR_DRAWER_INSET - (1.0 - open_t) * gone,
+            win.y + SIDEBAR_DRAWER_INSET,
+            Theme::SIDEBAR_WIDTH,
+            win.h - SIDEBAR_DRAWER_INSET * 2.0,
+        )
+    }
+
     /// Asymmetric corner radii `[tl, tr, br, bl]` for the sidebar bottom-left button.
     #[inline]
     pub fn sidebar_footer_corner_radii(&self, is_floating_drawer: bool) -> [f32; 4] {
         let outer_r = if is_floating_drawer {
-            16.0
+            SIDEBAR_DRAWER_RADIUS
         } else {
             self.effective_window_corner_radius()
         };
@@ -572,16 +600,17 @@ impl AppUi {
         let is_light = Theme::is_light();
         let live_backdrop = self.surface_style().uses_live_backdrop();
         let skip_backdrop = matches!(backdrop_mode, SidebarBackdropMode::SkipBackdrop);
-        if live_backdrop && allow_live_glass && is_floating {
-            // Narrow-window floating sidebar drawer uses LiquidGlass or rebuilt FrostedGlass!
+        if is_floating {
+            // Narrow-window floating sidebar drawer: one panel in whichever surface style is set.
             let sb_t = self.sidebar_open_spring.value.clamp(0.0, 1.0);
             let sb_alpha = smoothstep(0.0, 0.25, sb_t);
             let sb_blur_boost = (1.0 - sb_t).powf(1.5) * 6.0;
             r.draw_liquid_glass_ex(
                 sb,
-                16.0,
+                SIDEBAR_DRAWER_RADIUS,
                 24.0,
-                Theme::glass_regular_fill(),
+                // Rows of text lie on it, so it lets less of the page through than a button does.
+                self.sidebar_frosted_base_tint().with_alpha(0.80),
                 Theme::glass_rim_light(),
                 sb_alpha,
                 sb_alpha,
@@ -690,7 +719,7 @@ impl AppUi {
             return;
         }
         let x0 = sb.x;
-        let (tb_inset, top_y, btn_h) = self.concentric_top_bar_metrics();
+        let (tb_inset, top_y, btn_h) = self.sidebar_header_metrics(sb, is_floating);
         let pad_x = tb_inset;
         let btn_r = btn_h * 0.5;
         let edit_t = self.sidebar_edit_spring.value.clamp(0.0, 1.0);

@@ -587,6 +587,7 @@ impl AppUi {
             has_settling_hover: false,
             drawing_sidebar: false,
             narrow_sidebar_overlay_open: false,
+            sidebar_drawer_used: false,
             last_win_w: 1280.0,
             last_win_h: 820.0,
             last_sb_right_x: Theme::SIDEBAR_WIDTH,

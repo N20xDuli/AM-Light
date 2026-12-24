@@ -295,6 +295,9 @@ impl AppUi {
             }
             return;
         }
+        if self.narrow_sidebar_overlay_open {
+            return;
+        }
         if self.route == PageRoute::LocalMusic
             && self.local_master_rect.w > 0.0
             && self
@@ -2685,6 +2688,14 @@ impl AppUi {
         }
         if self.network_proxy_editor.is_some() {
             self.network_proxy_editor = None;
+            return true;
+        }
+        if self.narrow_sidebar_overlay_open && !self.show_lyrics_overlay {
+            self.execute_action(UiAction::CloseNarrowSidebarOverlay);
+            return true;
+        }
+        if self.sidebar_edit_mode && !self.show_lyrics_overlay && !self.minimal_mode {
+            self.execute_action(UiAction::ToggleSidebarEdit);
             return true;
         }
         if self.search_focused {

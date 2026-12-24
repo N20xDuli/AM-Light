@@ -337,6 +337,11 @@ impl AppUi {
         let is_narrow = win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH;
         if !is_narrow {
             self.narrow_sidebar_overlay_open = false;
+            self.sidebar_drawer_used = false;
+        } else if self.narrow_sidebar_overlay_open {
+            self.sidebar_drawer_used = true;
+        } else if self.sidebar_open_spring.value <= 0.003 {
+            self.sidebar_drawer_used = false;
         }
         let want_sb = if is_narrow {
             if self.narrow_sidebar_overlay_open {
@@ -2632,13 +2637,15 @@ impl AppUi {
         }
         // Narrow-window floating sidebar drawer + click-to-dismiss scrim
         if is_narrow && !viz_fullscreen && sb_open_t > 0.003 {
-            r.fill_rect(win_rect, Theme::scrim(0.45 * sb_open_t));
-            self.hit_regions.push(HitRegion {
-                rect: win_rect,
-                action: UiAction::CloseNarrowSidebarOverlay,
-            });
-            let sb_x = -(1.0 - sb_open_t) * Theme::SIDEBAR_WIDTH;
-            let sb_rect = RectF::new(sb_x, 0.0, Theme::SIDEBAR_WIDTH, win_h);
+            // Narrowing the window only slides the docked sidebar away; it never dims the page.
+            if self.sidebar_drawer_used {
+                r.fill_rect(win_rect, Theme::scrim(0.45 * sb_open_t));
+                self.hit_regions.push(HitRegion {
+                    rect: win_rect,
+                    action: UiAction::CloseNarrowSidebarOverlay,
+                });
+            }
+            let sb_rect = Self::sidebar_drawer_rect(win_rect, sb_open_t);
             self.drawing_sidebar = true;
             if self.show_sidebar_footer_popover {
                 self.mouse_pos = (-9999.0, -9999.0);
