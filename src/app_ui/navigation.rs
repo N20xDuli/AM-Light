@@ -2743,6 +2743,7 @@ impl AppUi {
             self.scroll_y = 0.0;
             self.scroll_target_y = 0.0;
             self.scroll_vel_y = 0.0;
+            self.shelves.forget(&next);
         }
         self.scroll_restore = None;
         self.begin_route_transition(1.0);

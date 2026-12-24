@@ -302,6 +302,7 @@ impl AppUi {
             home_sections: Vec::new(),
             browse_sections: Vec::new(),
             expanded_shelf_ids: HashSet::new(),
+            shelves: shelf::Shelves::default(),
             expanded_shelves_rev: 0,
             recent_history_bundle: PlayHistoryBundle::default(),
             active_history_tab: PlayHistoryTab::RecentTracks,
@@ -1752,6 +1753,7 @@ impl AppUi {
         self.active_drag.is_some()
             || self.page_scroll_is_moving()
             || self.side_scrolls_are_moving()
+            || self.shelves.is_animating()
             || self.has_active_queue_popover_scroll()
             || self.has_active_listen_together_scroll()
             || self.bili_video_stage.has_active_scroll()
@@ -3237,6 +3239,7 @@ impl AppUi {
         }
         Self::hash_shelves_o1(&self.home_shelves, self.home_shelves_rev, &mut h);
         self.expanded_shelves_rev.hash(&mut h);
+        self.shelves.fingerprint().hash(&mut h);
         self.home_sections.len().hash(&mut h);
         let sp_guest_cta_fp = self.settings.playback_backend == PlaybackBackend::Spotify
             && !self.spotify_account.as_ref().is_some_and(|a| a.logged_in)
@@ -3269,6 +3272,7 @@ impl AppUi {
             || !self.pending_art_bytes.is_empty()
             || self.art_fading_until.is_some_and(|t| Instant::now() < t)
             || (!self.settings.reduce_motion && self.is_showing_loading_skeleton())
+            || self.shelves.is_revealing()
             || self.playlist_diff_anim.is_some()
             || self.cover_launch_anim.is_some()
             || self.cover_return_anim.is_some()
@@ -3800,6 +3804,7 @@ impl AppUi {
             }
             PageRoute::Visualizer => {}
         }
+        self.shelves.fingerprint().hash(&mut ch);
         self.custom_bg_config().fingerprint().hash(&mut ch);
         if let Some(ref ab) = self.album_bg_expand {
             ab.target_id.hash(&mut ch);
@@ -4006,30 +4011,22 @@ impl AppUi {
         };
 
         // Only dirty the specific top/bottom glass strip that the visible playing track row overlaps!
-        let (eq_top_hash, eq_bottom_hash) = if let Some(eq_row) = self.last_visible_playing_row_rect
-        {
-            if self.eq_bars_smooth.iter().any(|&v| v > 0.02) {
-                let touches_top = eq_row.y < top_overlap_y && eq_row.bottom() > 0.0;
-                let touches_bot = eq_row.bottom() > bot_overlap_y && eq_row.y < win_h;
-                if touches_top || touches_bot {
-                    let mut eh = DefaultHasher::new();
-                    for b in self.eq_bars_smooth {
-                        ((b.clamp(0.0, 1.0) * 255.0).round() as u8).hash(&mut eh);
-                    }
-                    let h = eh.finish();
-                    (
-                        if touches_top { h } else { 0 },
-                        if touches_bot { h } else { 0 },
-                    )
-                } else {
-                    (0, 0)
-                }
-            } else {
-                (0, 0)
+        let (mut eq_top_hash, mut eq_bottom_hash) = (0u64, 0u64);
+        if self.eq_bars_smooth.iter().any(|&v| v > 0.02) {
+            let mut eh = DefaultHasher::new();
+            for b in self.eq_bars_smooth {
+                ((b.clamp(0.0, 1.0) * 255.0).round() as u8).hash(&mut eh);
             }
-        } else {
-            (0, 0)
-        };
+            let h = eh.finish();
+            for row in self.last_visible_playing_row_rect.iter().chain(&self.shelves.bars) {
+                if row.y < top_overlap_y && row.bottom() > 0.0 {
+                    eq_top_hash = h;
+                }
+                if row.bottom() > bot_overlap_y && row.y < win_h {
+                    eq_bottom_hash = h;
+                }
+            }
+        }
 
         let next = BackdropFingerprint {
             valid: true,
@@ -5444,6 +5441,9 @@ impl AppUi {
         {
             return true;
         }
+        if self.shelves.is_animating() {
+            return true;
+        }
         if (self.compact_tab_init
             && (!self.compact_tab_x.is_at_rest() || !self.compact_tab_w.is_at_rest()))
             || !self.compact_tab_drag_lift.is_at_rest()
@@ -5590,10 +5590,9 @@ impl AppUi {
                 return (0, hz, Some(cad_ms * 1_000_000));
             }
             if self.smtc.status == "Playing" {
-                if self.settings.live_eq_icon_spectrum
-                    && !self.settings.reduce_motion
-                    && self.last_sidebar_eq_rect.is_some()
-                {
+                let sidebar_eq =
+                    self.settings.live_eq_icon_spectrum && self.last_sidebar_eq_rect.is_some();
+                if (sidebar_eq || !self.shelves.bars.is_empty()) && !self.settings.reduce_motion {
                     let cad_ms = self.motion_art.active_cadence_ms().clamp(33, 60);
                     let hz = ((1000.0 / (cad_ms as f32)).round() as u32).clamp(15, 60);
                     return (0, hz, Some(cad_ms * 1_000_000));
@@ -5755,6 +5754,9 @@ impl AppUi {
         {
             return true;
         }
+        if self.shelves.is_animating() {
+            return true;
+        }
         if (self.compact_tab_init
             && (!self.compact_tab_x.is_at_rest() || !self.compact_tab_w.is_at_rest()))
             || !self.compact_tab_drag_lift.is_at_rest()
@@ -5826,6 +5828,7 @@ impl AppUi {
         }
         if !self.show_lyrics_overlay
             && (self.sidebar_playlists_refreshing
+                || self.is_showing_loading_skeleton()
                 || (self.route == PageRoute::Search && self.search_loading)
                 || (self.route == PageRoute::LocalMusic
                     && (self.local_scanning || self.local_cover_match_running)))

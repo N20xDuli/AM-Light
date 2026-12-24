@@ -2037,6 +2037,7 @@ impl AppUi {
             return match &hr.action {
                 // Buttons that sit on a row or card: use the item beneath them.
                 UiAction::PlayContainer { .. }
+                | UiAction::TogglePlayPause
                 | UiAction::GoToArtistByName(_)
                 | UiAction::GoToArtistExact(_)
                 | UiAction::GoToAlbumByName { .. }

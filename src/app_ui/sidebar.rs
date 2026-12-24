@@ -514,6 +514,7 @@ impl AppUi {
         ((sb.w * 2.0).round() as i32).hash(&mut h);
         ((sb.h * 2.0).round() as i32).hash(&mut h);
         ((self.scroll_y * 2.0).round() as i32).hash(&mut h);
+        self.shelves.fingerprint().hash(&mut h);
         ((self.last_win_w * 2.0).round() as i32).hash(&mut h);
         r.width_px.hash(&mut h);
         r.height_px.hash(&mut h);

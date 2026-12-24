@@ -2298,11 +2298,14 @@ impl AppUi {
                 self.save_settings();
             }
             UiAction::ToggleHomeShelfExpand(shelf_id) => {
-                if !self.expanded_shelf_ids.remove(&shelf_id) {
+                let open = !self.expanded_shelf_ids.remove(&shelf_id);
+                self.shelves.fold(&shelf_id, open);
+                if open {
                     self.expanded_shelf_ids.insert(shelf_id);
                 }
                 self.expanded_shelves_rev = self.expanded_shelves_rev.wrapping_add(1);
             }
+            UiAction::PageShelf { key, forward } => self.shelves.page_by(key, forward),
             UiAction::OpenShelfMore(target) => match target {
                 ShelfMoreTarget::None => {}
                 ShelfMoreTarget::ExpandInline => {}
@@ -2344,6 +2347,7 @@ impl AppUi {
             UiAction::SetPlayHistoryTab(tab) => {
                 if self.active_history_tab != tab {
                     self.active_history_tab = tab;
+                    self.shelves.reveal(self.settings.reduce_motion);
                     self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
                     self.scroll_y = 0.0;
                     self.scroll_target_y = 0.0;
@@ -4184,7 +4188,10 @@ impl AppUi {
                 }
             }
             UiAction::SetBrowseCategoryFilter(filter) => {
-                self.browse_category_filter = filter.min(4);
+                if self.browse_category_filter != filter.min(4) {
+                    self.browse_category_filter = filter.min(4);
+                    self.shelves.reveal(self.settings.reduce_motion);
+                }
                 self.scroll_y = 0.0;
                 self.scroll_target_y = 0.0;
                 self.scroll_vel_y = 0.0;

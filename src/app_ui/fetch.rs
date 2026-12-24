@@ -1189,6 +1189,7 @@ impl AppUi {
         self.home_sections.clear();
         self.browse_sections.clear();
         self.expanded_shelf_ids.clear();
+        self.shelves.clear();
         self.expanded_shelves_rev = self.expanded_shelves_rev.wrapping_add(1);
         self.recent_history_bundle = PlayHistoryBundle::default();
         self.active_history_tab = if next.is_apple_music() {

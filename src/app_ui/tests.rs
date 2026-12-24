@@ -22593,6 +22593,7 @@ mod local_library;
 mod look;
 mod perf_pages;
 mod ui_gallery;
+mod shelves;
 
 #[test]
 fn cached_default_text_settings_draw_the_same_text_as_none() {

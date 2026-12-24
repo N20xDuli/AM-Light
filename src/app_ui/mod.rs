@@ -249,6 +249,7 @@ mod settings_model;
 pub mod settings_nav;
 mod settings_widgets;
 mod settings_window;
+mod shelf;
 pub(crate) use settings_window::{SettingsSurface, SettingsWindowCmd, SETTINGS_TITLEBAR_H};
 mod sidebar;
 mod sidebar_nav;
@@ -394,6 +395,7 @@ pub struct AppUi {
     pub browse_sections: Vec<HomeSection>,
     pub expanded_shelf_ids: HashSet<String>,
     pub expanded_shelves_rev: u64,
+    shelves: shelf::Shelves,
     pub recent_history_bundle: PlayHistoryBundle,
     pub active_history_tab: PlayHistoryTab,
     pub recent_history_rev: u64,

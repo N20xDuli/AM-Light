@@ -1760,6 +1760,8 @@ pub enum UiAction {
     OpenWebKuGou,
     // Unified HomeSection & Listening History actions
     ToggleHomeShelfExpand(String),
+    /// Scrolls a shelf by one page of cards.
+    PageShelf { key: u64, forward: bool },
     OpenShelfMore(ShelfMoreTarget),
     PlayShelfTrack {
         from_browse: bool,
