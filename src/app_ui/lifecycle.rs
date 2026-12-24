@@ -5607,6 +5607,15 @@ impl AppUi {
                 || self.immersive_viz_hud_alpha > 0.02)
     }
 
+    /// The pointer hides together with the controls of the full-screen visualizer.
+    pub fn should_hide_viz_cursor(&self) -> bool {
+        self.route == PageRoute::Visualizer
+            && !self.show_lyrics_overlay
+            && self.is_window_fullscreen
+            && self.immersive_viz_hud_alpha <= 0.02
+            && self.mouse_pos.0 >= 0.0
+    }
+
     pub fn needs_continuous_animation(&self) -> bool {
         self.moves_besides_playback()
             || (!self.is_window_minimized

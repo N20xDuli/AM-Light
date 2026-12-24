@@ -76,6 +76,8 @@ pub mod spotify_api;
 pub mod supporters;
 #[cfg(feature = "full-app")]
 pub mod sync_guard;
+#[cfg(all(feature = "full-app", target_os = "windows"))]
+pub mod taskbar_buttons;
 pub mod theme;
 #[cfg(feature = "full-app")]
 pub mod updater;
@@ -462,6 +464,28 @@ pub fn encode_tray_tip_utf16(text: &str) -> [u16; 128] {
     encode_utf16_fixed::<128>(text)
 }
 
+/// "Title - Artist" for the first row of the tray menu, or `None` when nothing is playing.
+/// `&` is doubled because a menu would take it for an access-key mark.
+#[cfg(feature = "full-app")]
+pub fn tray_song_label(title: &str, artist: &str) -> Option<String> {
+    const MAX_CHARS: usize = 42;
+    let (title, artist) = (title.trim(), artist.trim());
+    if title.is_empty() {
+        return None;
+    }
+    let full = if artist.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} - {artist}")
+    };
+    let mut label: String = full.chars().take(MAX_CHARS).collect();
+    if label.len() < full.len() {
+        label.truncate(label.trim_end().len());
+        label.push('…');
+    }
+    Some(label.replace('&', "&&"))
+}
+
 /// Encodes a tray balloon title into `NOTIFYICONDATAW.szInfoTitle` (`[u16; 64]`), safely truncated
 /// to at most 63 UTF-16 code units without splitting surrogate pairs, and always NUL-terminated.
 #[cfg(feature = "full-app")]
@@ -698,19 +722,20 @@ mod win_app {
         GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic,
         IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW,
         MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-        RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, WindowFromPoint, GWL_EXSTYLE,
+        RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetMenuDefaultItem, SetTimer,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+        WindowFromPoint, GWL_EXSTYLE,
         GWL_STYLE, HICON,
         HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
         HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION,
-        MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
+        MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
         NCCALCSIZE_PARAMS, PM_REMOVE, QS_INPUT, QS_POSTMESSAGE, SIZE_MINIMIZED, SM_CXSCREEN,
         SM_CYSCREEN,
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
         SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT,
         WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-        WM_DESTROY,
+        WM_COMMAND, WM_DESTROY,
         WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
         WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_IME_STARTCOMPOSITION,
         WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
@@ -729,7 +754,7 @@ mod win_app {
     const IDM_TRAY_NEXT: usize = 40004;
     const IDM_TRAY_EXIT: usize = 40005;
     const IDM_TRAY_DESKTOP_LYRICS: usize = 40006;
-    const IDM_TRAY_DESKTOP_LYRICS_UNLOCK: usize = 40007;
+    const IDM_TRAY_DESKTOP_LYRICS_LOCK: usize = 40007;
     const IDM_TRAY_DESKTOP_LYRICS_ABOVE_TASKBAR: usize = 40008;
 
     const SIZEMOVE_TIMER_ID: usize = 0xA117;
@@ -1646,7 +1671,7 @@ mod win_app {
         let Ok(hmenu) = CreatePopupMenu() else {
             return;
         };
-        let (dl_enabled, dl_locked, dl_above_taskbar) = WIN_CTX.with(|cell| {
+        let (dl_enabled, dl_locked, dl_above_taskbar, playing, song) = WIN_CTX.with(|cell| {
             cell.try_borrow()
                 .ok()
                 .and_then(|b| {
@@ -1655,21 +1680,30 @@ mod win_app {
                             ctx.ui.settings.desktop_lyrics_enabled,
                             ctx.ui.settings.desktop_lyrics_locked,
                             ctx.ui.settings.desktop_lyrics_above_taskbar,
+                            ctx.ui.smtc.status == "Playing",
+                            crate::tray_song_label(&ctx.ui.smtc.title, &ctx.ui.smtc.artist),
                         )
                     })
                 })
-                .unwrap_or((false, false, false))
+                .unwrap_or((false, false, false, false, None))
         });
         let lbl_show = encode_wide_nul(&crate::i18n::translate_ui_text("显示主窗口"));
-        let lbl_play = encode_wide_nul(&crate::i18n::translate_ui_text("播放 / 暂停"));
+        let lbl_play =
+            encode_wide_nul(&crate::i18n::translate_ui_text(if playing { "暂停" } else { "播放" }));
         let lbl_prev = encode_wide_nul(&crate::i18n::translate_ui_text("上一首"));
         let lbl_next = encode_wide_nul(&crate::i18n::translate_ui_text("下一首"));
         let lbl_dl = encode_wide_nul(&crate::i18n::translate_ui_text("桌面悬浮歌词"));
-        let lbl_dl_unlock = encode_wide_nul(&crate::i18n::translate_ui_text("解锁桌面歌词"));
+        let lbl_dl_lock = encode_wide_nul(&crate::i18n::translate_ui_text("锁定桌面歌词"));
         let lbl_dl_above = encode_wide_nul(&crate::i18n::translate_ui_text("置于任务栏上方"));
         let lbl_exit = encode_wide_nul(&crate::i18n::translate_ui_text("退出 AM Light"));
 
+        if let Some(song) = &song {
+            let lbl_song = encode_wide_nul(song);
+            let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(lbl_song.as_ptr()));
+        }
         let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_SHOW, PCWSTR(lbl_show.as_ptr()));
+        // Bold, because clicking the tray icon does the same.
+        let _ = SetMenuDefaultItem(hmenu, IDM_TRAY_SHOW as u32, 0);
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_PLAY_PAUSE, PCWSTR(lbl_play.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_PREV, PCWSTR(lbl_prev.as_ptr()));
@@ -1683,6 +1717,13 @@ mod win_app {
             PCWSTR(lbl_dl.as_ptr()),
         );
         if dl_enabled {
+            let lock_flags = MF_STRING | if dl_locked { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(
+                hmenu,
+                lock_flags,
+                IDM_TRAY_DESKTOP_LYRICS_LOCK,
+                PCWSTR(lbl_dl_lock.as_ptr()),
+            );
             let above_flags = MF_STRING | if dl_above_taskbar { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(
                 hmenu,
@@ -1691,20 +1732,13 @@ mod win_app {
                 PCWSTR(lbl_dl_above.as_ptr()),
             );
         }
-        if dl_enabled && dl_locked {
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                IDM_TRAY_DESKTOP_LYRICS_UNLOCK,
-                PCWSTR(lbl_dl_unlock.as_ptr()),
-            );
-        }
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_EXIT, PCWSTR(lbl_exit.as_ptr()));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
+        win_compat::set_native_menu_theme(Some(!crate::theme::Theme::is_light()));
         let chosen = {
             let _modal = watchdog::enter_modal_pause();
             TrackPopupMenu(
@@ -1718,6 +1752,7 @@ mod win_app {
             )
             .0 as usize
         };
+        win_compat::set_native_menu_theme(None);
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(hmenu);
 
@@ -1763,11 +1798,11 @@ mod win_app {
                     }
                 });
             }
-            IDM_TRAY_DESKTOP_LYRICS_UNLOCK => {
+            IDM_TRAY_DESKTOP_LYRICS_LOCK => {
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
-                            ctx.ui.execute_action(UiAction::SetDesktopLyricsLocked(false));
+                            ctx.ui.execute_action(UiAction::SetDesktopLyricsLocked(!dl_locked));
                             ctx.dirty = true;
                         }
                     }
@@ -2098,7 +2133,8 @@ mod win_app {
                     WIN_CTX.with(|cell| {
                         if let Ok(borrow) = cell.try_borrow() {
                             if let Some(ctx) = borrow.as_ref() {
-                                hide_cursor = ctx.ui.should_hide_video_cursor();
+                                hide_cursor = ctx.ui.should_hide_video_cursor()
+                                    || ctx.ui.should_hide_viz_cursor();
                                 if !hide_cursor {
                                     let (lx, ly) = ctx.ui.mouse_pos;
                                     over_text = ctx.ui.is_text_cursor_at(lx, ly);
@@ -3522,6 +3558,27 @@ mod win_app {
                 LRESULT(0)
             }
 
+            WM_COMMAND => {
+                use crate::taskbar_buttons::TaskbarButton;
+                let Some(button) = TaskbarButton::from_command(wparam.0) else {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                };
+                let action = match button {
+                    TaskbarButton::Prev => UiAction::PrevTrack,
+                    TaskbarButton::PlayPause => UiAction::TogglePlayPause,
+                    TaskbarButton::Next => UiAction::NextTrack,
+                };
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.execute_action(action);
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+
             WM_APP_TRAY_UPDATE_TOOLTIP => {
                 apply_tray_tooltip_update(hwnd);
                 LRESULT(0)
@@ -3630,6 +3687,10 @@ mod win_app {
             }
 
             _ => {
+                if crate::taskbar_buttons::is_created_message(msg) {
+                    crate::taskbar_buttons::on_created();
+                    return LRESULT(0);
+                }
                 let is_taskbar_created = WIN_CTX.with(|cell| {
                     cell.try_borrow()
                         .ok()
@@ -4096,6 +4157,7 @@ mod win_app {
             while running {
                 let is_minimized = IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool();
                 let mut animating = false;
+                let mut playback = None;
 
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
@@ -4128,6 +4190,8 @@ mod win_app {
                                 ctx.dirty = true;
                             }
                             animating = !is_minimized && ctx.ui.needs_continuous_animation();
+                            let smtc = &ctx.ui.smtc;
+                            playback = Some((smtc.status == "Playing", !smtc.title.is_empty()));
                         }
                     } else {
                         crate::logger::warn("ui", "Skipped re-entrant WIN_CTX borrow in main loop tick");
@@ -4136,6 +4200,9 @@ mod win_app {
 
                 // Only transition EcoQoS / timer-resolution guard on visible-animating <-> idle/minimized changes!
                 eco_qos_guard.apply(is_minimized, animating);
+                if let Some((playing, has_song)) = playback {
+                    crate::taskbar_buttons::sync(hwnd, playing, has_song);
+                }
 
                 if animating {
                     let frame_start = Instant::now();
@@ -4186,10 +4253,10 @@ mod win_app {
                                 watchdog::mark_ui_first_frame_ready();
                                 ctx.dirty = false;
                                 pacing = ctx.ui.effective_frame_pacing();
-                                if ctx.ui.bili_video_stage.open && ctx.ui.is_window_fullscreen {
-                                    if ctx.ui.should_hide_video_cursor() {
-                                        let _ = SetCursor(None);
-                                    }
+                                if ctx.ui.should_hide_video_cursor()
+                                    || ctx.ui.should_hide_viz_cursor()
+                                {
+                                    let _ = SetCursor(None);
                                 }
                             }
                         } else {
@@ -4432,6 +4499,19 @@ mod tray_tests {
         encode_tray_info_body_utf16, encode_tray_info_title_utf16, encode_tray_tip_utf16,
         format_tray_tooltip,
     };
+
+    #[test]
+    fn tray_song_label_is_short_and_safe_in_a_menu() {
+        assert_eq!(super::tray_song_label("  ", "Artist"), None);
+        assert_eq!(super::tray_song_label("Song", ""), Some("Song".to_string()));
+        assert_eq!(
+            super::tray_song_label("Rock & Roll", "A&B"),
+            Some("Rock && Roll - A&&B".to_string())
+        );
+        let long = super::tray_song_label(&"长".repeat(60), "某人").unwrap();
+        assert_eq!(long.chars().count(), 43);
+        assert!(long.ends_with('…'));
+    }
 
     #[test]
     fn tray_tooltip_formatting_and_utf16_truncation_safety() {

@@ -567,7 +567,7 @@ mod win32_impl {
     use windows::Win32::System::LibraryLoader::{
         GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW,
     };
-    use windows::Win32::System::SystemInformation::GetTickCount64;
+    use windows::Win32::System::SystemInformation::{GetTickCount64, OSVERSIONINFOW};
     use windows::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
@@ -622,6 +622,50 @@ mod win32_impl {
             }
         }
         LoadLibraryW(name).ok().filter(|m| !m.is_invalid())
+    }
+
+    /// Draws native pop-up menus (the tray menu) dark or light; `None` returns to the default.
+    /// uxtheme exports these functions by number only, with this meaning since Windows 10 1903.
+    /// Older versions keep their light menu.
+    pub fn set_native_menu_theme(dark: Option<bool>) {
+        type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
+        type FlushMenuThemesFn = unsafe extern "system" fn();
+        static PROCS: OnceLock<Option<(SetPreferredAppModeFn, FlushMenuThemesFn)>> = OnceLock::new();
+        let procs = *PROCS.get_or_init(|| unsafe {
+            if windows_build_number()? < 18_362 {
+                return None;
+            }
+            let m = loaded_or_load_module(w!("uxtheme.dll"))?;
+            Some((
+                load_proc(m, PCSTR(135usize as *const u8))?,
+                load_proc(m, PCSTR(136usize as *const u8))?,
+            ))
+        });
+        if let Some((set_mode, flush)) = procs {
+            const DEFAULT: i32 = 0;
+            const FORCE_DARK: i32 = 2;
+            const FORCE_LIGHT: i32 = 3;
+            let mode = match dark {
+                None => DEFAULT,
+                Some(true) => FORCE_DARK,
+                Some(false) => FORCE_LIGHT,
+            };
+            unsafe {
+                set_mode(mode);
+                flush();
+            }
+        }
+    }
+
+    unsafe fn windows_build_number() -> Option<u32> {
+        type RtlGetVersionFn = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32;
+        let get_version: RtlGetVersionFn =
+            load_proc(loaded_or_load_module(w!("ntdll.dll"))?, s!("RtlGetVersion"))?;
+        let mut info = OSVERSIONINFOW {
+            dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        (get_version(&mut info) == 0).then_some(info.dwBuildNumber)
     }
 
     // ---- Dynamic DPI APIs (Win10 1607+ -> Win8.1 shcore -> Win7 GDI fallback) ----

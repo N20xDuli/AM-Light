@@ -464,8 +464,6 @@ impl LyricsViewState {
         };
         let artist = if connecting {
             "正在加载…"
-        } else if smtc.artist.is_empty() {
-            "未在播放"
         } else {
             &smtc.artist
         };
@@ -806,8 +804,6 @@ impl LyricsViewState {
         };
         let artist = if connecting {
             "正在加载…"
-        } else if smtc.artist.is_empty() {
-            "未在播放"
         } else {
             &smtc.artist
         };
@@ -986,6 +982,10 @@ impl LyricsViewState {
                 LyricsHitAction::WinToggleMaximize,
             ),
             (SfIcon::WinMinimize, LyricsHitAction::WinMinimize),
+            (
+                if self.is_fullscreen { SfIcon::FullscreenExit } else { SfIcon::FullscreenEnter },
+                LyricsHitAction::ToggleFullscreen,
+            ),
         ]
         .into_iter()
         .enumerate()
