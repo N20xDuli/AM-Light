@@ -407,6 +407,8 @@ impl Stage {
         // Fades of new covers use the clock, not the frame time.
         std::thread::sleep(std::time::Duration::from_millis(200));
         for _ in 0..34 {
+            // Hold the song in place, so two runs give the same picture.
+            self.ui.playhead_anchor_inst = Instant::now();
             self.ui.step_and_render_ex(&mut self.r, 0.08, true);
         }
     }
@@ -1066,6 +1068,8 @@ fn new_ui(lang: AppLanguage, light: bool, style: UiSurfaceStyle, paused: bool) -
     ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
     ui.settings.user_token = "gallery".into();
     ui.settings.lyrics_free_blur = false;
+    // Software drawing is slow; without this the glass falls back to a plain tint.
+    ui.settings.perf_policy.mode = PerfPolicyMode::MaxVisuals;
     ui.lyrics_view.music_free_blur = false;
     ui.playing_backend = Some(PlaybackBackend::AppleMusicNative);
     ui.is_window_focused = true;
