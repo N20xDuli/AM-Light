@@ -2163,7 +2163,7 @@ impl AppUi {
         self.update_album_bg_expand_palette(r);
 
         if !on_visualizer_page || self.show_lyrics_overlay {
-            self.viz_state.close_menu();
+            self.viz_state.drop_menu();
         }
         let immersive_viz_active = on_visualizer_page
             && !self.show_lyrics_overlay
