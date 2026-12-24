@@ -81,7 +81,7 @@ impl SettingsSectionId {
             Self::Appearance => SfIcon::SparklesOutline,
             Self::Lyrics => SfIcon::LyricsBubble,
             Self::Advanced => SfIcon::Layers,
-            Self::About => SfIcon::Gear,
+            Self::About => SfIcon::Info,
         }
     }
 

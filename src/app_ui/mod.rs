@@ -774,6 +774,7 @@ pub struct AppUi {
     /// True while the detached Settings window is using the shared settings renderer.
     pub(crate) settings_window_view: bool,
     settings_locating: bool,
+    settings_controls: settings_widgets::SettingsControls,
     pub(crate) settings_hwnd: usize,
     pub(crate) pending_settings_section: Option<settings_nav::SettingsSectionId>,
     pub(crate) pending_settings_detail: Option<settings_nav::SettingsDetailPage>,

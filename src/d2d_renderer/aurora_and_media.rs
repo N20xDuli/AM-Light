@@ -3859,6 +3859,11 @@ impl D2DRenderer {
                 self.draw_line(cx - s * 0.40, cy + s * 0.04, cx - s * 0.20, cy + s * 0.18, color, sw_tv);
                 self.draw_line(cx + s * 0.40, cy + s * 0.04, cx + s * 0.20, cy + s * 0.18, color, sw_tv);
             }
+            SfIcon::Info => {
+                self.stroke_circle(cx, cy, s * 0.76, color, sw);
+                self.fill_circle(cx, cy - s * 0.34, (sw * 0.68).max(0.9), color);
+                self.draw_line(cx, cy - s * 0.04, cx, cy + s * 0.38, color, sw * 1.1);
+            }
         }
         let _ = D2D_SIZE_F::default();
     }

@@ -433,7 +433,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("流光", ["流光", "Aurora", "オーロラ", "오로라"]),
         ("柔焦", ["柔焦", "Soft", "ソフト", "소프트"]),
         ("沉浸", ["沉浸", "Focus", "没入", "몰입"]),
-        ("导入", ["匯入", "Import", "読込", "불러오기"]),
+        ("导入", ["匯入", "Import", "読み込む", "가져오기"]),
         ("AMLL 词库", ["AMLL 詞庫", "AMLL DB", "AMLL", "AMLL"]),
         ("Apple Music 同步歌词", ["Apple Music 同步歌詞", "Apple Music Lyrics", "Apple Music 歌詞", "Apple Music 가사"]),
         ("Apple Music 逐词歌词", ["Apple Music 逐詞歌詞", "Apple Music Syllable Lyrics", "Apple Music タイム歌詞", "Apple Music 음절 가사"]),
@@ -448,8 +448,8 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("网页版 Apple Music 播放引擎 (Edge MusicKit JS)", ["網頁版 Apple Music 播放引擎 (Edge MusicKit JS)", "Apple Music Web Engine (Edge MusicKit JS)", "Apple Music Web エンジン (Edge MusicKit JS)", "Apple Music 웹 엔진 (Edge MusicKit JS)"]),
         ("网页版 Apple Music 播放引擎 (后台零渲染引擎)", ["網頁版 Apple Music 播放引擎 (背景零渲染引擎)", "Apple Music Web Engine (Silent Background Audio Engine)", "Apple Music Web エンジン (バックグラウンド音声エンジン)", "Apple Music 웹 엔진 (백그라운드 제로 렌더 오디오 엔진)"]),
         ("启动 / 网页登录", ["啟動 / 網頁登入", "Launch / Sign In", "起動 / ログイン", "실행 / 로그인"]),
-        ("显示网页窗口", ["顯示網頁視窗", "Show Web Window", "ウィンドウ表示", "웹 창 표시"]),
-        ("隐藏网页窗口", ["隱藏網頁視窗", "Hide Web Window", "ウィンドウ非表示", "웹 창 숨기기"]),
+        ("显示网页窗口", ["顯示網頁視窗", "Show Web Window", "ウィンドウを表示", "웹 창 표시"]),
+        ("隐藏网页窗口", ["隱藏網頁視窗", "Hide Web Window", "ウィンドウを隠す", "웹 창 숨기기"]),
         ("切回后台无窗", ["切回背景無窗", "Background Mode", "バックグラウンドへ", "백그라운드 전환"]),
         ("使用本机 Edge 独立配置文件运行 MusicKit JS（支持 Widevine 完整曲库与电台，登录后自动同步个人资料库 Token）", [
             "使用本機 Edge 獨立設定檔執行 MusicKit JS（支援 Widevine 完整曲庫與電台，登入後自動同步個人資料庫 Token）",
@@ -471,11 +471,11 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ]),
         ("网易云账号", ["網易雲帳號", "NetEase Account", "NetEase アカウント", "넷이즈 계정"]),
         ("网易云音质", ["網易雲音質", "NetEase Quality", "NetEase 音質", "넷이즈 음질"]),
-        ("扫码登录", ["掃碼登入", "QR Login", "QRログイン", "QR 로그인"]),
-        ("粘贴 Cookie", ["貼上 Cookie", "Paste Cookie", "Cookie貼付", "쿠키 붙여넣기"]),
+        ("扫码登录", ["掃碼登入", "QR Sign In", "QR コードでログイン", "QR 코드 로그인"]),
+        ("粘贴 Cookie", ["貼上 Cookie", "Paste Cookie", "Cookie を貼り付け", "쿠키 붙여넣기"]),
         ("网页端", ["網頁端", "Web", "Web", "웹"]),
         ("退出", ["登出", "Sign Out", "ログアウト", "로그아웃"]),
-        ("刷新二维码", ["重新整理二維碼", "Refresh QR", "QR更新", "QR 새로고침"]),
+        ("刷新二维码", ["重新整理 QR Code", "Refresh QR Code", "QR コードを更新", "QR 코드 새로고침"]),
         ("QQ 音乐账号", ["QQ 音樂帳號", "QQ Music Account", "QQ Music アカウント", "QQ 뮤직 계정"]),
         ("QQ 音乐音质", ["QQ 音樂音質", "QQ Music Quality", "QQ Music 音質", "QQ 뮤직 음질"]),
         ("清除", ["清除", "Clear", "クリア", "지우기"]),
@@ -498,8 +498,8 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("播放故障诊断与 DRM 修复", ["播放故障診斷與 DRM 修復", "Playback Diagnostics & DRM Repair", "再生トラブル診断・DRM修復", "재생 진단 및 DRM 복구"]),
         ("重新检测", ["重新檢測", "Re-check", "再診断", "다시 검사"]),
         ("一键修复", ["一鍵修復", "1-Click Repair", "ワンクリック修復", "원클릭 복구"]),
-        ("修复中...", ["修復中...", "Repairing...", "修復中...", "복구 중..."]),
-        ("项目主页", ["專案首頁", "Repair Repo", "詳細ページ", "복구 저장소"]),
+        ("修复中…", ["修復中…", "Repairing…", "修復中…", "복구 중…"]),
+        ("项目主页", ["專案首頁", "Project Page", "プロジェクトページ", "프로젝트 페이지"]),
 
         // --- Settings: Audio, Lyrics, Visualizer, Appearance, About ---
         ("音频与播放", ["音訊與播放", "Audio & Playback", "オーディオと再生", "오디오 및 재생"]),
@@ -623,7 +623,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("外观、性能与内存", ["外觀、效能與記憶體", "Appearance, Performance & Memory", "外観・パフォーマンス・メモリ", "외관, 성능 및 메모리"]),
         ("沉浸式窗口边框圆角", ["沉浸式視窗邊框圓角", "Window Corner Radius", "ウィンドウ角丸半径", "창 모서리 둥글기"]),
         ("液态玻璃材质", ["液態玻璃材質", "Liquid Glass Material", "リキッドガラス質感", "리퀴드 글래스 재질"]),
-        ("液态玻璃风格", ["液態玻璃風格", "Liquid Glass Style", "リキッドガラススタイル", "리퀴드 글래스 스타일"]),
+        ("液态玻璃风格", ["液態玻璃風格", "Liquid Glass Style", "Liquid Glass のスタイル", "리퀴드 글래스 스타일"]),
         ("自适应", ["自適應", "Adaptive", "自動", "자동"]),
         ("清澈通透", ["清澈通透", "Clear", "クリア", "투명"]),
         ("柔和磨砂", ["柔和磨砂", "Frosted", "フロスト", "반투명"]),
@@ -635,7 +635,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "既定オフ。オンでサイドバーとボタンにリアルタイム屈折ガラスを適用",
             "기본 꺼짐. 켜면 사이드바와 컨트롤에 실시간 굴절 유리 효과를 적용합니다"
         ]),
-        ("减弱动态效果", ["減弱動態效果", "Reduce Motion", "視差・アニメ軽減", "동작 줄이기"]),
+        ("减弱动态效果", ["減弱動態效果", "Reduce Motion", "視差効果を減らす", "동작 줄이기"]),
         ("收敛弹簧、封面展开与粒子运动（不影响歌词页流光背景）", [
             "收斂彈簧、封面展開與粒子運動（不影響歌詞頁流光背景）",
             "Dampens springs, cover transitions & particle motion (preserves lyrics aurora background)",
@@ -649,7 +649,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "サイドバーやポップオーバーを不透明表示に変更（歌詞オーロラ背景は維持）",
             "사이드바와 팝오버를 불투명 표면으로 전환합니다 (가사 오로라 배경 유지)"
         ]),
-        ("增强内存释放", ["增強記憶體釋放", "Aggressive Memory Trim", "メモリ解放強化", "메모리 해제 강화"]),
+        ("增强内存释放", ["增強記憶體釋放", "Reduce Memory Use", "メモリ使用量を減らす", "메모리 사용량 줄이기"]),
         ("高频回收封面/缓存并压缩工作集（推荐与减弱动态效果一并开启）", [
             "高頻回收封面/快取並壓縮工作集（推薦與減弱動態效果一併開啟）",
             "Frequently trims artwork/GPU caches & working set to minimize RAM usage",
@@ -662,7 +662,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("杜比全景声", ["杜比全景聲", "Dolby Atmos", "Dolby Atmos", "Dolby Atmos"]),
         ("自动", ["自動", "Auto", "自動", "자동"]),
         ("始终开启", ["始終開啟", "Always On", "常にオン", "항상 켜기"]),
-        ("关闭", ["關閉", "Off", "オフ", "끄기"]),
+        ("关闭", ["關閉", "Off", "オフ", "끔"]),
         ("对立体声信号进行外化头影与早期反射渲染（需两路可用输出端点）", [
             "對立體聲訊號進行外化頭影與早期反射算繪（需兩路可用輸出端點）",
             "Externalizes stereo audio with HRTF head-shadow & early reflections (requires 2 endpoints)",
@@ -689,7 +689,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("赞助者", ["贊助者", "Supporter", "サポーター", "후원자"]),
         ("通过爱发电支持项目", ["透過愛發電支持專案", "Support on Afdian", "Afdian で支援する", "Afdian에서 후원하기"]),
         ("检查更新", ["檢查更新", "Check Updates", "更新確認", "업데이트 확인"]),
-        ("正在检查...", ["正在檢查...", "Checking...", "確認中...", "확인 중..."]),
+        ("正在检查…", ["正在檢查…", "Checking…", "確認中…", "확인 중…"]),
         ("GitHub 仓库", ["GitHub 儲存庫", "GitHub Repo", "GitHub リポジトリ", "GitHub 저장소"]),
         ("切换平台", ["切換平台", "Switch Platform", "プラットフォーム切替", "플랫폼 전환"]),
         ("AM 网页", ["AM 網頁", "AM Web", "AM Web", "AM 웹"]),
@@ -997,13 +997,13 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("全部语种", ["全部語言", "All languages", "すべての言語", "모든 언어"]),
         ("常用语种", ["常用語言", "Common", "よく使う言語", "주요 언어"]),
         ("没有匹配的语种", ["找不到相符的語言", "No matching languages", "一致する言語がありません", "일치하는 언어 없음"]),
-        ("自定义字体", ["自訂字體", "Custom Font", "カスタムフォント", "사용자 지정 글꼴"]),
-        ("导入字体...", ["匯入字體...", "Import Font...", "フォントを読み込む...", "글꼴 가져오기..."]),
-        ("恢复默认", ["恢復預設", "Reset Default", "既定に戻す", "기본값 복원"]),
+        ("自定义字体", ["自訂字型", "Custom Font", "カスタムフォント", "사용자 지정 글꼴"]),
+        ("导入字体…", ["匯入字型…", "Import Font…", "フォントを読み込む…", "글꼴 가져오기…"]),
+        ("恢复默认", ["還原預設", "Restore Defaults", "デフォルトに戻す", "기본값 복원"]),
         ("细体", ["細體", "Light", "細字", "가늘게"]),
         ("常规", ["一般", "General", "一般", "일반"]),
         ("中等", ["中等", "Medium", "中字", "중간"]),
-        ("半粗", ["半粗", "SemiBold", "準太字", "세미볼드"]),
+        ("半粗", ["半粗", "Semibold", "準太字", "세미볼드"]),
         ("粗体", ["粗體", "Bold", "太字", "굵게"]),
         ("特粗", ["特粗", "ExtraBold", "特太字", "아주 굵게"]),
 
@@ -1038,7 +1038,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("下载", ["下載", "Downloads", "ダウンロード", "다운로드"]),
         ("正在扫描...", ["正在掃描...", "Scanning...", "スキャン中...", "스캔 중..."]),
         ("正在准备可视化…", ["正在準備視覺化…", "Preparing visualizer…", "ビジュアライザーを準備中…", "비주얼라이저 준비 중…"]),
-        ("全局媒体快捷键", ["全域媒體快捷鍵", "Global Media Hotkeys", "グローバルメディアショートカット", "전역 미디어 단축키"]),
+        ("全局媒体快捷键", ["全域媒體快速鍵", "Global Media Shortcuts", "グローバルメディアショートカット", "전역 미디어 단축키"]),
         ("独立于 Windows 媒体键，后台或托盘时直接控制播放", [
             "獨立於 Windows 媒體鍵，於背景或系統匣直接控制播放",
             "Independent of Windows media keys; controls playback from background or tray",
@@ -1046,7 +1046,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "Windows 미디어 키와 독립적으로 백그라운드나 트레이에서 재생을 제어합니다"
         ]),
         ("未设置", ["未設定", "Not Set", "未設定", "설정 안 됨"]),
-        ("已被占用", ["已被佔用", "In Use", "使用中", "충돌"]),
+        ("已被占用", ["已被佔用", "In Use", "使用中", "사용 중"]),
         ("兼容模式已生效", [
             "相容模式已生效",
             "Compat Mode Active",
@@ -1217,7 +1217,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("外观与显示", ["外觀與顯示", "Appearance & Display", "外観と表示", "화면 및 표시"]),
         ("外观模式", ["外觀模式", "Appearance", "外観モード", "화면 모드"]),
         ("全局主题色", ["全域主題色", "Theme Accent", "テーマカラー", "테마 강조색"]),
-        ("液态玻璃底色", ["液態玻璃底色", "Liquid Glass Tint", "リキッドガラス色調", "리퀴드 글래스 색조"]),
+        ("液态玻璃底色", ["液態玻璃底色", "Liquid Glass Tint", "Liquid Glass の色合い", "리퀴드 글래스 색조"]),
         ("底色浓度", ["底色濃度", "Tint Intensity", "色調の濃さ", "색조 농도"]),
         ("重置", ["重設", "Reset", "リセット", "초기화"]),
         ("深色", ["深色", "Dark", "ダーク", "다크"]),
@@ -1281,9 +1281,9 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("运行与崩溃日志", ["執行與當機日誌", "Runtime & Crash Logs", "実行・クラッシュログ", "실행 및 충돌 로그"]),
         ("系统媒体控制发布 (SMTC)", [
             "系統媒體控制發佈 (SMTC)",
-            "System Media Controls (SMTC) Publishing",
-            "システムメディア制御 (SMTC) 公開",
-            "시스템 미디어 제어 (SMTC) 게시"
+            "Show in System Media Controls (SMTC)",
+            "システムメディアコントロール (SMTC) に表示",
+            "시스템 미디어 컨트롤(SMTC)에 표시"
         ]),
         ("更改音频质量后将在下一首播放或重新缓冲时生效。", [
             "更改音訊品質後將在下一首播放或重新緩衝時生效。",
@@ -1292,7 +1292,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "오디오 음질 변경은 다음 곡 재생 또는 재버퍼링 시 적용됩니다."
         ]),
         ("应用背景", ["應用程式背景", "App Background", "アプリ背景", "앱 배경"]),
-        ("默认深黑", ["預設深黑", "Obsidian", "標準ダーク", "기본 다크"]),
+        ("默认深黑", ["預設深黑", "Default Dark", "デフォルトダーク", "기본 다크"]),
         ("纯色背景", ["純色背景", "Solid Color", "単色", "단색"]),
         ("图片 / 矢量", ["圖片 / 向量", "Image / SVG", "画像 / SVG", "이미지 / SVG"]),
         ("背景文件", ["背景檔案", "Background File", "背景ファイル", "배경 파일"]),
@@ -1329,12 +1329,11 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "시작 시 자동으로 업데이트 확인"
         ]),
         ("界面槽位布局", ["介面槽位佈局", "Interface layout", "インターフェイスの配置", "화면 레이아웃"]),
-        ("关闭主窗口", ["關閉主視窗", "Close Main Window", "メイン画面を閉じる", "기본 창 닫기"]),
+        ("关闭主窗口", ["關閉主視窗", "When Closing the Window", "ウィンドウを閉じるとき", "창을 닫을 때"]),
         ("音源与账号", ["音源與帳號", "Sources & Accounts", "音源とアカウント", "음원 및 계정"]),
         ("播放与音频", ["播放與音訊", "Playback & Audio", "再生とオーディオ", "재생 및 오디오"]),
         ("外观与主题", ["外觀與主題", "Appearance & Themes", "外観とテーマ", "모양 및 테마"]),
         ("搜索设置", ["搜尋設定", "Search settings", "設定を検索", "설정 검색"]),
-        ("未找到匹配的设置", ["找不到符合的設定", "No matching settings", "一致する設定がありません", "일치하는 설정이 없습니다"]),
         ("搜索结果", ["搜尋結果", "Search results", "検索結果", "검색 결과"]),
         ("快捷键", ["快速鍵", "Keyboard shortcuts", "キーボードショートカット", "단축키"]),
         ("网络代理", ["網路代理", "Network Proxy", "ネットワークプロキシ", "네트워크 프록시"]),
@@ -1525,9 +1524,9 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ]),
         ("性能策略", [
             "效能策略",
-            "Performance Policy",
-            "パフォーマンスポリシー",
-            "성능 정책"
+            "Performance Mode",
+            "パフォーマンスモード",
+            "성능 모드"
         ]),
         ("自动均衡", [
             "自動均衡",
@@ -1554,11 +1553,11 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "再生エラー · クリックして確認",
             "재생 오류 · 클릭하여 확인"
         ]),
-        ("检测中...", [
-            "檢測中...",
-            "Checking...",
-            "検証中...",
-            "검사 중..."
+        ("检测中…", [
+            "檢測中…",
+            "Checking…",
+            "検証中…",
+            "검사 중…"
         ]),
         ("安装 Apple Music", [
             "安裝 Apple Music",
@@ -1683,7 +1682,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "추가된 음악 소스가 없습니다 (아래에서 로컬 폴더 또는 NAS를 추가하세요)"
         ]),
         ("添加本地文件夹", ["新增本地資料夾", "Add Local Folder", "ローカルフォルダを追加", "로컬 폴더 추가"]),
-        ("打开音频文件", ["開啟音訊檔案", "Open Audio Files", "音声ファイルを開く", "오디오 파일 열기"]),
+        ("打开音频文件", ["開啟音訊檔案", "Open Audio Files", "オーディオファイルを開く", "오디오 파일 열기"]),
         ("添加网络源", ["新增網路來源", "Add Network Source", "ネットワーク音源を追加", "네트워크 소스 추가"]),
         ("重新扫描曲库", ["重新掃描曲庫", "Rescan Library", "ライブラリを再スキャン", "보관함 다시 스캔"]),
         ("本地文件夹", ["本地資料夾", "Local Folder", "ローカルフォルダ", "로컬 폴더"]),
@@ -1707,8 +1706,8 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "Subsonic / Navidrome URL（例: http://192.168.1.10:4533）",
             "Subsonic / Navidrome 주소 (예: http://192.168.1.10:4533)"
         ]),
-        ("测试连接", ["測試連線", "Test Connection", "接続テスト", "연결 테스트"]),
-        ("测试中...", ["測試中...", "Testing...", "テスト中...", "테스트 중..."]),
+        ("测试连接", ["測試連線", "Test Connection", "接続をテスト", "연결 테스트"]),
+        ("测试中…", ["測試中…", "Testing…", "テスト中…", "테스트 중…"]),
         ("保存并扫描", ["儲存並掃描", "Save & Scan", "保存してスキャン", "저장 및 스캔"]),
         ("删除", ["刪除", "Remove", "削除", "삭제"]),
         ("支持本机硬盘、SMB/UNC 共享、WebDAV 与 Subsonic/Navidrome，原生直出解码并自动读取内嵌封面与同目录 .lrc/.ttml 歌词。", [
@@ -1765,10 +1764,10 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "내 선택 기억 (설정에서 변경 가능)"
         ]),
         ("最小化到托盘", ["最小化到系統匣", "Minimize to Tray", "トレイに最小化", "트레이로 최소화"]),
-        ("直接退出", ["直接結束", "Quit App", "今すぐ終了", "바로 종료"]),
+        ("直接退出", ["直接結束", "Quit", "終了", "종료"]),
         ("关闭窗口时", ["關閉視窗時", "When Closing Window", "ウィンドウを閉じるとき", "창을 닫을 때"]),
         ("每次询问", ["每次詢問", "Always Ask", "毎回確認", "매번 묻기"]),
-        ("视觉渲染档位", ["視覺渲染檔位", "Visual Render Tier", "ビジュアル描画レベル", "시각 렌더링 등급"]),
+        ("视觉渲染档位", ["視覺渲染檔位", "Visual Quality", "描画品質", "렌더링 품질"]),
         ("无损画质", ["無損畫質", "Lossless", "ロスレス画質", "무손실 화질"]),
         ("均衡优化", ["均衡最佳化", "Balanced", "バランス", "균형 최적화"]),
         ("极致省电", ["極致省電", "Power Saver", "最大省電力", "최대 절전"]),
@@ -1930,7 +1929,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
 
         // --- Output Device Popover & Follow System Default ---
         ("跟随系统默认", ["跟隨系統預設", "Follow System Default", "システム既定に従う", "시스템 기본값 따르기"]),
-        ("系统默认", ["系統預設", "Default", "既定", "기본값"]),
+        ("系统默认", ["系統預設", "Default", "デフォルト", "기본값"]),
         ("音频输出设备切换失败，请检查输出设备设置", [
             "音訊輸出裝置切換失敗，請檢查輸出裝置設定",
             "Failed to switch audio output device. Please check your output device settings.",
@@ -2468,13 +2467,13 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("QQ 扫码登录", [
             "QQ 掃碼登入",
             "QQ QR Sign In",
-            "QQ QRログイン",
+            "QQ でログイン",
             "QQ QR 로그인"
         ]),
         ("微信扫码登录", [
             "微信掃碼登入",
             "WeChat QR Sign In",
-            "WeChat QRログイン",
+            "WeChat でログイン",
             "WeChat QR 로그인"
         ]),
         ("本地音乐", [
@@ -2588,7 +2587,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("默认位置", [
             "預設位置",
             "Default",
-            "既定の位置",
+            "デフォルトの位置",
             "기본 위치"
         ]),
         ("已锁定（鼠标穿透）", [
@@ -2622,7 +2621,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "AM Light 데스크톱 가사"
         ]),
         // Surface style (3-way), 4-slot custom theme & solid/gradient background
-        ("表面材质", ["表面材質", "Surface Style", "サーフェス質感", "표면 스타일"]),
+        ("表面材质", ["表面材質", "Surface Style", "サーフェスの質感", "표면 스타일"]),
         ("毛玻璃", ["毛玻璃", "Frosted Glass", "すりガラス", "프로스트 글래스"]),
         ("毛玻璃不透明度", [
             "毛玻璃不透明度",
@@ -2648,7 +2647,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("极夜黑", ["極夜黑", "Midnight", "極夜", "미드나이트"]),
         ("自定义配色", ["自訂配色", "Custom Palette", "カスタム配色", "사용자 색상"]),
         ("强调色", ["強調色", "Accent", "アクセント", "강조색"]),
-        ("背景", ["背景", "Canvas", "背景", "배경"]),
+        ("背景", ["背景", "Background", "背景", "배경"]),
         ("表面", ["表面", "Surface", "サーフェス", "표면"]),
         ("文字", ["文字", "Text", "テキスト", "텍스트"]),
         ("纯色 / 渐变", ["純色 / 漸層", "Solid / Gradient", "単色 / グラデーション", "단색 / 그라데이션"]),
@@ -2656,8 +2655,8 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("起点色", ["起點色", "Start", "開始色", "시작 색"]),
         ("中间色", ["中間色", "Middle", "中間色", "중간 색"]),
         ("终点色", ["終點色", "End", "終了色", "끝 색"]),
-        ("+ 中间色", ["+ 中間色", "+ Mid Stop", "+ 中間色", "+ 중간 색"]),
-        ("移除中间色", ["移除中間色", "Remove Mid", "中間色を削除", "중간 색 제거"]),
+        ("+ 中间色", ["+ 中間色", "+ Middle", "+ 中間色", "+ 중간 색"]),
+        ("移除中间色", ["移除中間色", "Remove Middle", "中間色を削除", "중간 색 제거"]),
         ("渐变角度", ["漸層角度", "Gradient Angle", "グラデーション角度", "그라데이션 각도"]),
         ("表面材质已切换为液态玻璃", [
             "表面材質已切換為液態玻璃",
@@ -2685,9 +2684,9 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ]),
         ("逐字上浮", [
             "逐字上浮",
-            "Word Float Lift",
-            "単語フローティング浮上",
-            "단어 부유 리프트"
+            "Word Lift",
+            "単語ごとの浮き上がり",
+            "단어별 떠오름"
         ]),
         ("逐字光学发光", [
             "逐字光學發光",
@@ -2698,8 +2697,8 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("发光强度", [
             "發光強度",
             "Glow Intensity",
-            "グローの強さ",
-            "글로우 강도"
+            "発光の強さ",
+            "발광 강도"
         ]),
         ("多声部与和声显示", [
             "多聲部與和聲顯示",
@@ -2763,15 +2762,15 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ]),
         ("已唱歌词颜色", [
             "已唱歌詞顏色",
-            "Sung Highlight Color",
+            "Sung Lyrics Color",
             "再生済み歌詞の色",
             "재생된 가사 색상"
         ]),
         ("未唱歌词颜色", [
             "未唱歌詞顏色",
-            "Unsung Text Color",
-            "未再生歌詞の色",
-            "미재생 가사 색상"
+            "Upcoming Lyrics Color",
+            "これからの歌詞の色",
+            "부르지 않은 가사 색상"
         ]),
         // Two-level Settings Home, Pill Segmented Controls & Unified Login Onboarding
         ("音源与账号登录", [
@@ -2915,8 +2914,8 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("清除歌单缓存", [
             "清除歌單快取",
             "Clear Playlist Cache",
-            "プレイリストキャッシュ消去",
-            "재생목록 캐시 지우기"
+            "プレイリストのキャッシュを消去",
+            "플레이리스트 캐시 지우기"
         ]),
         ("正在刷新歌单，请稍候…", [
             "正在重新整理歌單，請稍候…",
@@ -4095,7 +4094,7 @@ mod tests {
     fn compat_and_mismatch_ui_strings_translate_in_all_five_locales() {
         let exact_keys = [
             "出现播放错误 · 点击查看",
-            "检测中...",
+            "检测中…",
             "安装 Apple Music",
             "未检测到微软商店版 Apple Music 客户端",
             "打开日志目录",
@@ -5047,7 +5046,7 @@ mod tests {
             "没有匹配的语种",
             "已恢复默认字体",
             "自定义字体",
-            "导入字体...",
+            "导入字体…",
             "恢复默认",
             "全局媒体快捷键",
             "独立于 Windows 媒体键，后台或托盘时直接控制播放",

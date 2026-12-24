@@ -89,6 +89,165 @@ pub(in crate::app_ui) const SETTINGS_ROW_H: f32 = 50.0;
 pub(in crate::app_ui) const SETTINGS_NOTE_ROW_H: f32 = 58.0;
 pub(in crate::app_ui) const SETTINGS_DEPENDENT_ROW_H: f32 = 44.0;
 const DEPENDENT_INDENT: f32 = 24.0;
+const SWITCH_W: f32 = 48.0;
+const SWITCH_H: f32 = 28.0;
+const SWITCH_KNOB: f32 = 23.0;
+/// How far the knob of a switch travels between off and on.
+pub(in crate::app_ui) const SWITCH_TRAVEL: f32 = SWITCH_W - SWITCH_H;
+/// Marks the keys of press animations, which share a map with the switches.
+const PRESS_KEY: u64 = 1 << 63;
+
+/// A control the pointer or the keyboard handles in its own way, as it was drawn last.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::app_ui) enum DrawnControl {
+    Switch { track: RectF, id: u64, on: bool },
+    Segments { rect: RectF, selected: Option<usize>, count: usize },
+    Slider { hit: RectF, bar: RectF, norm: f32, default: Option<f32> },
+}
+
+/// A switch whose knob is under the pointer.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::app_ui) struct SwitchDrag {
+    pub id: u64,
+    pub on: bool,
+    pub press_x: f32,
+    pub pos: f32,
+    pub moved: bool,
+}
+
+/// What the controls of the settings pages remember from one frame to the next.
+#[derive(Default)]
+pub(in crate::app_ui) struct SettingsControls {
+    pub drawn: Vec<DrawnControl>,
+    /// Where the button went down, while it is held.
+    pub press_at: Option<(f32, f32)>,
+    pub switch_drag: Option<SwitchDrag>,
+}
+
+/// Whether something `h` high at `y` is close enough to the visible part of a page to be drawn.
+/// `f32::MAX` asks for the whole page, with what is scrolled out above.
+pub(in crate::app_ui) fn near_view(y: f32, h: f32, view_h: f32) -> bool {
+    view_h == f32::MAX || (y + h >= -60.0 && y <= view_h + 60.0)
+}
+
+const SEGMENT_PAD: f32 = 3.0;
+
+/// Segment `i` of `n` in a segmented control.
+pub(in crate::app_ui) fn segment_rect(rect: RectF, n: usize, i: usize) -> RectF {
+    let w = ((rect.w - SEGMENT_PAD * 2.0) / n.max(1) as f32).max(12.0);
+    RectF::new(
+        rect.x + SEGMENT_PAD + i as f32 * w,
+        rect.y + SEGMENT_PAD,
+        w,
+        (rect.h - SEGMENT_PAD * 2.0).max(16.0),
+    )
+}
+
+/// The segment of `n` under `x`, the nearest one beside the ends.
+pub(in crate::app_ui) fn segment_at(rect: RectF, n: usize, x: f32) -> usize {
+    let w = segment_rect(rect, n, 0).w;
+    (((x - rect.x - SEGMENT_PAD) / w).floor().max(0.0) as usize).min(n.saturating_sub(1))
+}
+
+/// Where on its track a slider has its default value, if it has one.
+fn slider_default(action: &UiAction) -> Option<f32> {
+    thread_local! {
+        static DEFAULTS: AppSettings = AppSettings::default();
+    }
+    let span = |v: f32, lo: f32, hi: f32| ((v - lo) / (hi - lo).max(0.01)).clamp(0.0, 1.0);
+    DEFAULTS.with(|d| {
+        Some(match action {
+            UiAction::ScrubWindowCornerRadius(_) => span(d.window_corner_radius, 0.0, 28.0),
+            UiAction::ScrubAnimationSpeed(_) => span(d.animation_speed, 0.5, 2.0),
+            UiAction::ScrubLiquidGlassRefraction(_) => span(d.liquid_glass_refraction, 0.0, 1.8),
+            UiAction::ScrubLiquidGlassDispersion(_) => span(d.liquid_glass_dispersion, 0.0, 2.0),
+            UiAction::ScrubFrostedGlassOpacity(_) => span(
+                d.frosted_glass_opacity,
+                d2d_renderer::MIN_FROSTED_GLASS_OPACITY,
+                d2d_renderer::MAX_FROSTED_GLASS_OPACITY,
+            ),
+            UiAction::ScrubFrostedGlassResolution(_) => span(
+                d.frosted_glass_resolution,
+                d2d_renderer::MIN_FROSTED_GLASS_RESOLUTION,
+                d2d_renderer::MAX_FROSTED_GLASS_RESOLUTION,
+            ),
+            UiAction::ScrubCustomBgDim(_) => span(d.custom_bg_dim, 0.0, 0.85),
+            UiAction::ScrubCustomBgBlur(_) => span(d.custom_bg_blur, 0.0, 24.0),
+            UiAction::ScrubDesktopLyricsOpacity(_) => span(
+                d.desktop_lyrics_opacity,
+                crate::desktop_lyrics::OPACITY_MIN,
+                crate::desktop_lyrics::OPACITY_MAX,
+            ),
+            UiAction::ScrubDesktopLyricsGlowIntensity(_) => {
+                span(d.desktop_lyrics_glow_intensity, 0.0, 1.0)
+            }
+            UiAction::ScrubLyricsFontScale(_) => span(
+                d.lyrics_font_style.lyrics_font_scale,
+                d2d_renderer::LYRICS_FONT_SCALE_MIN,
+                d2d_renderer::LYRICS_FONT_SCALE_MAX,
+            ),
+            _ => return None,
+        })
+    })
+}
+
+/// The same slider on every draw, wherever its page is scrolled to.
+fn slider_key(action: &UiAction) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(action).hash(&mut h);
+    match action {
+        UiAction::ScrubThemeColorChannel(target, channel, _) => {
+            std::mem::discriminant(target).hash(&mut h);
+            std::mem::discriminant(channel).hash(&mut h);
+        }
+        UiAction::PluginScrubSlider { id, key, .. } => (id, key).hash(&mut h),
+        _ => {}
+    }
+    h.finish()
+}
+
+/// The white knob of a switch or a slider.
+fn paint_knob(r: &mut D2DRenderer, knob: RectF, alpha: f32) {
+    let light = Theme::is_light();
+    if r.surface_style() != UiSurfaceStyle::FrostedGlass {
+        for (dy, grow, ink) in [(0.6, 0.8, 0.9), (1.6, 0.4, 1.0)] {
+            r.fill_rounded_rect(
+                RectF::new(knob.x - grow, knob.y - grow + dy, knob.w + grow * 2.0, knob.h + grow * 2.0),
+                knob.h * 0.5 + grow,
+                Color::rgba(0, 0, 0, if light { 0.07 } else { 0.18 } * ink * alpha),
+            );
+        }
+    }
+    r.fill_rounded_rect(knob, knob.h * 0.5, Color::rgba(255, 255, 255, alpha));
+    if light {
+        r.stroke_rounded_rect_inset(knob, knob.h * 0.5, Color::rgba(0, 0, 0, 0.07 * alpha), 0.8);
+    }
+}
+
+/// A switch at `pos` between off (0) and on (1). Held, its knob is longer.
+pub(in crate::app_ui) fn paint_switch(
+    r: &mut D2DRenderer,
+    track: RectF,
+    pos: f32,
+    held: f32,
+    hover: f32,
+    enabled: bool,
+) {
+    let off = if Theme::is_light() {
+        Color::rgba(120, 120, 128, 0.22 + 0.08 * hover)
+    } else {
+        Color::rgba(124, 124, 134, 0.36 + 0.08 * hover)
+    };
+    let alpha = if enabled { 1.0 } else { 0.44 };
+    let col = off.lerp(Color::rgb(52, 199, 89), pos);
+    r.fill_rounded_rect(track, track.h * 0.5, col.with_alpha(col.a * alpha));
+    let inset = (track.h - SWITCH_KNOB) * 0.5;
+    let w = SWITCH_KNOB + 5.0 * held;
+    let x = track.x + inset + pos * (track.w - inset * 2.0 - w);
+    let knob = RectF::new(x, track.y + inset, w, SWITCH_KNOB);
+    paint_knob(r, knob, if enabled { 1.0 } else { 0.72 });
+}
 
 #[cfg(test)]
 thread_local! {
@@ -140,18 +299,34 @@ impl AppUi {
         if kind != RowKind::First {
             Self::draw_ipad_divider(r, row.x + indent, row.w - indent, row.y);
         }
-        let x = row.x + 18.0 + indent;
+        Self::draw_settings_row_labels(r, row, dependent, title, note, right)
+    }
+
+    /// Label of a row and its explanation, which takes two lines where one is not enough.
+    fn draw_settings_row_labels(
+        r: &mut D2DRenderer,
+        row: RectF,
+        dependent: bool,
+        title: &str,
+        note: &str,
+        right: f32,
+    ) -> f32 {
+        let x = row.x + 18.0 + if dependent { DEPENDENT_INDENT } else { 0.0 };
         let w = (right - x).max(60.0);
-        let (title_r, note_r) = if note.is_empty() {
-            (RectF::new(x, row.y, w, row.h), RectF::default())
-        } else {
-            let top = row.center_y() - 20.0;
-            (RectF::new(x, top, w, 20.0), RectF::new(x, top + 21.0, w, 18.0))
-        };
         let (title, note) = (i18n::ui_label(title), i18n::ui_label(note));
+        let two_lines = row.h >= 54.0 && Self::fitting_size(r, &note, 11.6, 400, w, 10.8) <= 10.8;
+        let note_h = match (note.is_empty(), two_lines) {
+            (true, _) => 0.0,
+            (false, false) => 18.0,
+            (false, true) => 31.0,
+        };
+        let title_r = if note.is_empty() {
+            RectF::new(x, row.y, w, row.h)
+        } else {
+            RectF::new(x, row.center_y() - (21.0 + note_h) * 0.5, w, 20.0)
+        };
         let size = if dependent { 13.0 } else { 14.5 };
         let title_size = Self::fitting_size(r, &title, size, 400, w, 11.5);
-        let note_size = Self::fitting_size(r, &note, 11.6, 400, w, 10.0);
         r.draw_text(
             &title,
             title_r,
@@ -166,17 +341,115 @@ impl AppUi {
             true,
             false,
         );
-        r.draw_text(
-            &note,
-            note_r,
-            note_size,
-            400,
-            Self::settings_note_color(),
-            TextAlign::Left,
-            true,
-            false,
-        );
+        if !note.is_empty() {
+            let note_size = if two_lines {
+                11.4
+            } else {
+                Self::fitting_size(r, &note, 11.6, 400, w, 10.0)
+            };
+            r.draw_text(
+                &note,
+                RectF::new(x, title_r.bottom() + 1.0, w, note_h),
+                note_size,
+                400,
+                Self::settings_note_color(),
+                TextAlign::Left,
+                true,
+                two_lines,
+            );
+        }
         x
+    }
+
+    /// Whether the pointer is over a control, and whether the button went down on it and is held.
+    pub(in crate::app_ui) fn settings_pointer(&self, rect: RectF) -> (bool, bool) {
+        let (x, y) = self.mouse_pos;
+        let over =
+            y >= self.settings_top_guard_y() && rect.contains(x, y) && self.active_drag.is_none();
+        let held = over
+            && self.mouse_down
+            && self.settings_controls.press_at.is_none_or(|(x, y)| rect.contains(x, y));
+        (over, held)
+    }
+
+    /// 0 to 1 while a control is held down, and back once it is let go.
+    pub(in crate::app_ui) fn settings_press_amount(&mut self, key: u64, held: bool) -> f32 {
+        let key = key | PRESS_KEY;
+        let target = if held { 1.0f32 } else { 0.0 };
+        let cur = self.toggle_slide_anims.get(&key).copied().unwrap_or(0.0);
+        let rate = if held { 30.0 } else { 16.0 };
+        let next = if self.settings.reduce_motion {
+            target
+        } else {
+            cur + (target - cur) * (1.0 - (-rate * self.frame_dt).exp()).clamp(0.08, 1.0)
+        };
+        if (next - target).abs() < 0.01 {
+            if held {
+                self.toggle_slide_anims.insert(key, target);
+            } else {
+                self.toggle_slide_anims.remove(&key);
+            }
+            return target;
+        }
+        self.has_settling_toggle = true;
+        self.toggle_slide_anims.insert(key, next);
+        next
+    }
+
+    /// Drops the presses of controls that went away while they were held.
+    pub(in crate::app_ui) fn forget_settings_presses(&mut self) {
+        self.toggle_slide_anims.retain(|key, _| key & PRESS_KEY == 0);
+    }
+
+    /// Identifies a control on a scrolled page for its hover and press animations.
+    pub(in crate::app_ui) fn settings_place_key(&self, ns: &str, id: &str, rect: RectF) -> u64 {
+        fnv1a_hover_key(ns, id)
+            ^ (((rect.x.round() as i32 as u64) & 0xFFFF) << 16)
+            ^ (((rect.y + self.scroll_y).round() as i32 as u64) & 0xFFFF)
+    }
+
+    /// Highlight of a row that is one large control. Returns how far it is lit by the pointer.
+    pub(in crate::app_ui) fn draw_settings_row_highlight(
+        &mut self,
+        r: &mut D2DRenderer,
+        row: RectF,
+    ) -> f32 {
+        let (over, held) = self.settings_pointer(row);
+        let key = self.settings_place_key("settings_row", "", row);
+        let hover = self.eval_hover_alpha(key, over);
+        let held = self.settings_press_amount(key, held);
+        let fill = Theme::row_hover();
+        let alpha = fill.a * (hover + 0.9 * held);
+        if alpha > 0.002 {
+            r.fill_rounded_rect(row.inset(4.0, 4.0), 12.0, fill.with_alpha(alpha));
+        }
+        hover
+    }
+
+    /// The box of a text field: lit under the pointer, ringed in the accent colour while in use.
+    pub(in crate::app_ui) fn draw_settings_field_box(
+        &mut self,
+        r: &mut D2DRenderer,
+        rect: RectF,
+        focused: bool,
+    ) {
+        let over = !focused && self.settings_pointer(rect).0;
+        let key = self.settings_place_key("settings_field", "", rect);
+        let hover = self.eval_hover_alpha(key, over);
+        let radius = 9.0f32.min(rect.h * 0.5);
+        let fill = if Theme::is_light() {
+            Color::rgba(118, 118, 128, 0.10 + 0.05 * hover)
+        } else {
+            Color::rgba(255, 255, 255, 0.065 + 0.035 * hover)
+        };
+        r.fill_rounded_rect(rect, radius, fill);
+        if focused {
+            let accent = Theme::accent();
+            r.stroke_rounded_rect(rect.inset(-1.0, -1.0), radius + 1.0, accent.with_alpha(0.24), 3.0);
+            r.stroke_rounded_rect_inset(rect, radius, accent.with_alpha(0.90), 1.4);
+        } else {
+            r.stroke_rounded_rect_inset(rect, radius, Theme::ink(0.09 + 0.07 * hover), 1.0);
+        }
     }
 
     /// The font size at which `text` fits into `max_w`, not below `min`.
@@ -222,18 +495,11 @@ impl AppUi {
         is_on: bool,
         action: UiAction,
     ) {
-        if kind != RowKind::Dependent {
-            Self::draw_settings_row(r, row, kind, "");
-            self.draw_ipad_toggle_row(r, row, toggle_id, title, note, is_on, action);
-            return;
-        }
-        let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
-            && row.contains(self.mouse_pos.0, self.mouse_pos.1);
-        if hov {
-            r.fill_rounded_rect(row.inset(4.0, 4.0), 12.0, Theme::row_hover());
-        }
-        Self::draw_settings_row_text(r, row, kind, title, note, row.right() - 74.0);
-        self.draw_ipad_switch(r, row, toggle_id, is_on, hov);
+        Self::draw_settings_row(r, row, kind, "");
+        let hover = self.draw_settings_row_highlight(r, row);
+        let dependent = kind == RowKind::Dependent;
+        Self::draw_settings_row_labels(r, row, dependent, title, note, row.right() - 78.0);
+        self.draw_ipad_switch(r, row, toggle_id, is_on, hover);
         self.hit_regions.push(HitRegion { rect: row, action });
     }
 
@@ -304,10 +570,10 @@ impl AppUi {
         let mut right = row.right() - 18.0;
         if let Some((down, up)) = steps {
             let mid = row.center_y();
-            let inc = RectF::new(right - 26.0, mid - 12.0, 26.0, 24.0);
+            let inc = RectF::new(right - 26.0, mid - 13.0, 26.0, 26.0);
             let val = RectF::new(inc.x - 52.0, row.y, 50.0, row.h);
-            let dec = RectF::new(val.x - 28.0, mid - 12.0, 26.0, 24.0);
-            self.draw_ipad_pill_btn(r, dec, "-", None, false, Some(down));
+            let dec = RectF::new(val.x - 28.0, mid - 13.0, 26.0, 26.0);
+            self.draw_ipad_pill_btn(r, dec, "\u{2212}", None, false, Some(down));
             self.draw_ipad_pill_btn(r, inc, "+", None, false, Some(up));
             r.draw_mono_text(value, val, 12.6, 500, Theme::text_secondary(), TextAlign::Center, true);
             right = dec.x;
@@ -478,70 +744,46 @@ impl AppUi {
         destructive: bool,
         action: Option<UiAction>,
     ) {
-        let hov = action.is_some()
-            && self.mouse_pos.1 >= self.settings_top_guard_y()
-            && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let pill_key = fnv1a_hover_key("ipad_pill", label)
-            ^ (((rect.x.round() as i32 as u64) & 0xFFFF) << 16)
-            ^ (((rect.y + self.scroll_y).round() as i32 as u64) & 0xFFFF);
-        let hov_t = self.eval_hover_alpha(pill_key, hov);
-        let pressed = hov && self.mouse_down;
+        let enabled = action.is_some();
+        // A small button still answers to clicks right beside it.
+        let grow = ((28.0 - rect.w.min(rect.h)) * 0.5).clamp(0.0, 3.0);
+        let hit = rect.inset(-grow, -grow);
+        let (over, held) = if enabled { self.settings_pointer(hit) } else { (false, false) };
+        let key = self.settings_place_key("ipad_pill", label, rect);
+        let hover = self.eval_hover_alpha(key, over);
+        let held = self.settings_press_amount(key, held);
+        let level = |rest: f32, over: f32, down: f32| {
+            let v = rest + (over - rest) * hover;
+            v + (down - v) * held
+        };
         let (bg, fg, weight) = if let Some(acc) = accent_opt {
-            let a = if pressed {
-                0.76
-            } else {
-                0.86 + 0.12 * hov_t
-            };
             // WCAG 2.1 AA luminance-aware foreground (>= 4.5:1 on bright accents like Teal #14B8A6 / Green #1ED760)
-            let fg_col = if acc.relative_luminance() > 0.34 {
+            let fg = if acc.relative_luminance() > 0.34 {
                 Theme::HERO_PLAY_FG
             } else {
                 Color::rgb(255, 255, 255)
             };
-            (acc.with_alpha(a), fg_col, 600)
+            (acc.with_alpha(level(0.88, 0.98, 0.74)), fg, 600)
         } else if destructive {
-            let a = if pressed {
-                0.26
-            } else {
-                0.12 + 0.08 * hov_t
-            };
+            let a = level(0.12, 0.20, 0.28);
             if Theme::is_light() {
                 (Color::rgba(255, 59, 48, a), Color::rgb(215, 0, 21), 500)
             } else {
                 (Color::rgba(255, 69, 58, a + 0.01), Color::rgb(255, 92, 82), 500)
             }
+        } else if Theme::is_light() {
+            (Color::rgba(118, 118, 128, level(0.14, 0.20, 0.30)), Theme::text_primary(), 500)
         } else {
-            let bg_col = if Theme::is_light() {
-                if pressed {
-                    Color::rgba(118, 118, 128, 0.24)
-                } else {
-                    Theme::control_fill().lerp(Theme::control_fill_hover(), hov_t)
-                }
-            } else {
-                let a = if pressed {
-                    0.20
-                } else {
-                    0.09 + 0.06 * hov_t
-                };
-                Color::rgba(255, 255, 255, a)
-            };
-            (
-                bg_col,
-                if action.is_some() {
-                    Theme::text_primary()
-                } else {
-                    Theme::text_muted()
-                },
-                if hov_t > 0.5 { 600 } else { 500 },
-            )
+            (Color::rgba(255, 255, 255, level(0.09, 0.15, 0.22)), Theme::text_primary(), 500)
+        };
+        let (bg, fg) = if enabled {
+            (bg, fg)
+        } else {
+            (bg.with_alpha(bg.a * 0.6), Theme::text_muted())
         };
         // Fast borderless native pill inside Settings (zero scroll-key `glass_anim_states` thrash
         // and zero spurious Light Mode dark outlines).
-        let pill_r = if self.settings_window_view {
-            rect.h.min(24.0) * 0.5
-        } else {
-            8.5
-        };
+        let pill_r = if self.settings_window_view { rect.h.min(34.0) * 0.5 } else { 8.5 };
         r.fill_rounded_rect(rect, pill_r, bg);
         let label = i18n::ui_label(label);
         let size = Self::fitting_size(r, &label, 12.0, 600, rect.w - 10.0, 9.5);
@@ -555,8 +797,8 @@ impl AppUi {
             true,
             false,
         );
-        if let Some(act) = action {
-            self.hit_regions.push(HitRegion { rect, action: act });
+        if let Some(action) = action {
+            self.hit_regions.push(HitRegion { rect: hit, action });
         }
     }
 
@@ -604,9 +846,7 @@ impl AppUi {
             return;
         }
 
-        let pad = 3.0f32;
-        let seg_w = ((rect.w - pad * 2.0) / (N as f32)).max(12.0);
-        let seg_h = (rect.h - pad * 2.0).max(16.0);
+        let RectF { w: seg_w, h: seg_h, .. } = segment_rect(rect, N, 0);
         let font_size = items.iter().fold(font_size, |size, (_, lbl, ..)| {
             Self::fitting_size(r, &i18n::ui_label(lbl), size, 600, seg_w - 6.0, 8.8)
         });
@@ -624,28 +864,40 @@ impl AppUi {
             }
         }
         let seg_ctrl_key = ctrl_hasher.finish();
+        if self.settings_window_view {
+            self.settings_controls.drawn.push(DrawnControl::Segments {
+                rect,
+                selected: sel_idx,
+                count: N,
+            });
+        }
+        // Held on the thumb, it goes along with the pointer from segment to segment.
+        let (_, held) = self.settings_pointer(rect);
+        let press_idx = self
+            .settings_controls
+            .press_at
+            .filter(|_| held)
+            .map(|(x, _)| segment_at(rect, N, x));
+        let thumb_held = press_idx.is_some() && press_idx == sel_idx;
+        if thumb_held {
+            sel_idx = Some(segment_at(rect, N, self.mouse_pos.0));
+        }
 
         // Pass 1: Evaluate hover state & paint soft pill hover tint on inactive segments
         let mut hov_alphas = [0.0f32; N];
-        let top_guard = self.settings_top_guard_y();
-        for i in 0..N {
-            let sr = RectF::new(
-                rect.x + pad + (i as f32) * seg_w,
-                rect.y + pad,
-                seg_w,
-                seg_h,
-            );
+        for (i, alpha) in hov_alphas.iter_mut().enumerate() {
+            let sr = segment_rect(rect, N, i);
             let sel = sel_idx == Some(i);
-            let hov = self.mouse_pos.1 >= top_guard
-                && sr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let (hov, held) = self.settings_pointer(sr);
             let seg_key = seg_ctrl_key.rotate_left((i as u32) * 5 + 3) ^ ((i as u64) + 1);
-            let hov_t = self.eval_hover_alpha(seg_key, !sel && hov);
-            hov_alphas[i] = hov_t;
-            if !sel && hov_t > 0.005 {
+            *alpha = self.eval_hover_alpha(seg_key, !sel && hov);
+            let held = self.settings_press_amount(seg_key, !sel && held);
+            let ink = *alpha + 0.8 * held;
+            if !sel && ink > 0.005 {
                 let hover_fill = if is_light {
-                    Color::rgba(15, 23, 42, 0.055 * hov_t)
+                    Color::rgba(15, 23, 42, 0.055 * ink)
                 } else {
-                    Color::rgba(255, 255, 255, 0.065 * hov_t)
+                    Color::rgba(255, 255, 255, 0.065 * ink)
                 };
                 r.fill_rounded_rect(sr, pill_rad, hover_fill);
             }
@@ -672,12 +924,14 @@ impl AppUi {
                 *entry
             };
             let clamped_pos = anim_pos.clamp(0.0, (N.saturating_sub(1)) as f32);
+            let held = self.settings_press_amount(seg_ctrl_key, thumb_held);
             let thumb = RectF::new(
-                rect.x + pad + clamped_pos * seg_w,
-                rect.y + pad,
+                rect.x + SEGMENT_PAD + clamped_pos * seg_w,
+                rect.y + SEGMENT_PAD,
                 seg_w,
                 seg_h,
-            );
+            )
+            .inset(1.6 * held, 1.2 * held);
             if is_light {
                 if self.surface_style() != UiSurfaceStyle::FrostedGlass {
                     r.fill_rounded_rect(
@@ -712,15 +966,11 @@ impl AppUi {
             Color::rgba(255, 255, 255, 0.68)
         };
 
-        for (i, (icon_opt, lbl, sel, act)) in items.into_iter().enumerate() {
+        for (i, (icon_opt, lbl, _, act)) in items.into_iter().enumerate() {
             let lbl_tr = i18n::ui_label(lbl);
             let lbl: &str = &lbl_tr;
-            let sr = RectF::new(
-                rect.x + pad + (i as f32) * seg_w,
-                rect.y + pad,
-                seg_w,
-                seg_h,
-            );
+            let sr = segment_rect(rect, N, i);
+            let sel = sel_idx == Some(i);
             let hov_t = hov_alphas[i];
             let fg = if sel {
                 active_fg
@@ -848,13 +1098,20 @@ impl AppUi {
         action: UiAction,
     ) {
         let n = norm.clamp(0.0, 1.0);
-        let hov = is_dragging
-            || (self.mouse_pos.1 >= self.settings_top_guard_y()
-                && hit.contains(self.mouse_pos.0, self.mouse_pos.1));
-        let sld_key = fnv1a_hover_key("ipad_sld", "knob")
-            ^ (((bar.x.round() as i32 as u64) & 0xFFFF) << 16)
-            ^ (((bar.y + self.scroll_y).round() as i32 as u64) & 0xFFFF);
-        let hov_t = self.eval_hover_alpha(sld_key, hov);
+        let default = slider_default(&action);
+        let over = is_dragging || self.settings_pointer(hit).0;
+        let key = self.settings_place_key("ipad_sld", "knob", bar);
+        let hover = self.eval_hover_alpha(key, over);
+        let held = self.settings_press_amount(key, is_dragging);
+        // Under the pointer the knob is exact; set in another way, it glides to its new place.
+        let shown = self.seg_slide_anims.entry(slider_key(&action)).or_insert(n);
+        if is_dragging || self.settings.reduce_motion || (*shown - n).abs() < 0.003 {
+            *shown = n;
+        } else {
+            *shown += (n - *shown) * (1.0 - (-24.0 * self.frame_dt).exp()).clamp(0.08, 1.0);
+            self.has_settling_toggle = true;
+        }
+        let n = *shown;
         let is_light = Theme::is_light();
         r.fill_rounded_rect(
             bar,
@@ -865,6 +1122,10 @@ impl AppUi {
                 Color::rgba(255, 255, 255, 0.16)
             },
         );
+        if let Some(d) = default {
+            // The mark for the default is hidden by the knob while the value is there.
+            r.fill_circle(bar.x + bar.w * d, bar.bottom() + 4.2, 1.3, Theme::ink(0.30));
+        }
         if n > 0.004 {
             r.fill_rounded_rect(
                 RectF::new(bar.x, bar.y, (bar.w * n).max(bar.h), bar.h),
@@ -872,160 +1133,60 @@ impl AppUi {
                 fill_color,
             );
         }
-        let cx = bar.x + bar.w * n;
-        let cy = bar.center_y();
-        let rad = 8.0 + 1.2 * hov_t;
-        if r.surface_style() != UiSurfaceStyle::FrostedGlass {
-            r.fill_circle(
-                cx,
-                cy + 1.2,
-                rad + 0.8,
-                Color::rgba(0, 0, 0, if is_light { 0.08 } else { 0.34 }),
-            );
+        let rad = 8.0 + hover + 0.8 * held;
+        let (x, y) = (bar.x + bar.w * n, bar.center_y());
+        paint_knob(r, RectF::new(x - rad, y - rad, rad * 2.0, rad * 2.0), 1.0);
+        if self.settings_window_view {
+            let norm = norm.clamp(0.0, 1.0);
+            self.settings_controls.drawn.push(DrawnControl::Slider { hit, bar, norm, default });
         }
-        r.fill_circle(cx, cy, rad, Color::rgb(255, 255, 255));
         self.hit_regions.push(HitRegion { rect: hit, action });
-    }
-
-
-    pub(in crate::app_ui) fn draw_ipad_toggle_row(
-        &mut self,
-        r: &mut D2DRenderer,
-        rect: RectF,
-        toggle_id: SettingsToggleId,
-        title: &str,
-        subtitle: &str,
-        is_on: bool,
-        action: UiAction,
-    ) {
-        let is_light = Theme::is_light();
-        let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
-            && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
-        if hov {
-            r.fill_rounded_rect(
-                rect.inset(4.0, 4.0),
-                12.0,
-                Theme::row_hover(),
-            );
-        }
-
-        let text_x = rect.x + 18.0;
-        let text_w = (rect.w - 92.0).max(80.0);
-        if subtitle.is_empty() {
-            r.draw_text(
-                &i18n::ui_label(title),
-                RectF::new(text_x, rect.y, text_w, rect.h),
-                14.5,
-                400,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-        } else {
-            // A 54 DIP row still holds two subtitle lines once title and subtitle move closer.
-            let wrap = rect.h >= 54.0
-                && r.measure_single_line_text_width(
-                    &i18n::ui_label(subtitle),
-                    11.6,
-                    400,
-                ) > text_w;
-            let (title_y, sub_y, sub_h) = if wrap { (2.0, 21.0, 31.0) } else { (7.0, 27.0, 18.0) };
-            r.draw_text(
-                &i18n::ui_label(title),
-                RectF::new(text_x, rect.y + title_y, text_w, 20.0),
-                14.2,
-                500,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            r.draw_text(
-                &i18n::ui_label(subtitle),
-                RectF::new(text_x, rect.y + sub_y, text_w, sub_h),
-                11.6,
-                400,
-                if is_light {
-                    Theme::text_secondary()
-                } else {
-                    Color::rgba(255, 255, 255, 0.46)
-                },
-                TextAlign::Left,
-                true,
-                wrap,
-            );
-        }
-
-        self.draw_ipad_switch(r, rect, toggle_id, is_on, hov);
-
-        self.hit_regions.push(HitRegion { rect, action });
     }
 
     fn draw_ipad_switch(
         &mut self,
         r: &mut D2DRenderer,
-        rect: RectF,
+        row: RectF,
         toggle_id: SettingsToggleId,
         is_on: bool,
-        hov: bool,
+        hover: f32,
     ) {
-        let anim_key = toggle_id as u64;
+        let id = toggle_id as u64;
         #[cfg(test)]
         assert!(
-            self.seen_toggle_ids_this_frame.insert(anim_key),
-            "Duplicate SettingsToggleId::{toggle_id:?} (key={anim_key}) drawn twice in one frame! \
+            self.seen_toggle_ids_this_frame.insert(id),
+            "Duplicate SettingsToggleId::{toggle_id:?} (key={id}) drawn twice in one frame! \
              Sharing a toggle anim key causes switches to fight/oscillate and burn CPU."
         );
-        let is_light = Theme::is_light();
-        // Smooth animated iOS 48x28 green pill switch (`#34C759`), 0 idle CPU once settled!
-        let tgt = if is_on { 1.0f32 } else { 0.0f32 };
-        let entry = self.toggle_slide_anims.entry(anim_key).or_insert(tgt);
-        let pos = if self.settings.reduce_motion {
-            *entry = tgt;
-            tgt
-        } else if (*entry - tgt).abs() < 0.004 {
-            *entry = tgt;
-            tgt
+        let drag = self.settings_controls.switch_drag.filter(|d| d.id == id && d.moved);
+        let target = if is_on { 1.0f32 } else { 0.0 };
+        let entry = self.toggle_slide_anims.entry(id).or_insert(target);
+        if let Some(drag) = drag {
+            *entry = drag.pos;
+        } else if self.settings.reduce_motion || (*entry - target).abs() < 0.004 {
+            *entry = target;
         } else {
             let k = (1.0 - (-22.0 * self.frame_dt).exp()).clamp(0.08, 1.0);
-            *entry += (tgt - *entry) * k;
-            if (*entry - tgt).abs() < 0.004 {
-                *entry = tgt;
+            *entry += (target - *entry) * k;
+            if (*entry - target).abs() < 0.004 {
+                *entry = target;
             } else {
                 self.has_settling_toggle = true;
             }
-            *entry
-        };
-
-        let sw = RectF::new(rect.right() - 18.0 - 48.0, rect.center_y() - 14.0, 48.0, 28.0);
-        let off_col = if is_light {
-            if hov {
-                Color::rgba(120, 120, 128, 0.32)
-            } else {
-                Color::rgba(120, 120, 128, 0.22)
-            }
-        } else if hov {
-            Color::rgba(134, 134, 142, 0.44)
-        } else {
-            Color::rgba(120, 120, 128, 0.36)
-        };
-        let on_col = Color::rgb(52, 199, 89);
-        let track_col = off_col.lerp(on_col, pos);
-        r.fill_rounded_rect(sw, 14.0, track_col);
-
-        let knob_x = sw.x + 14.0 + pos * (sw.w - 28.0);
-        let knob_y = sw.center_y();
-        if r.surface_style() != UiSurfaceStyle::FrostedGlass {
-            r.fill_circle(
-                knob_x,
-                knob_y + 1.0,
-                11.8,
-                Color::rgba(0, 0, 0, if is_light { 0.07 } else { 0.24 }),
-            );
         }
-        r.fill_circle(knob_x, knob_y, 11.5, Color::rgb(255, 255, 255));
-
+        let pos = *entry;
+        let held = drag.is_some() || self.settings_pointer(row).1;
+        let held = self.settings_press_amount(id, held);
+        let track = RectF::new(
+            row.right() - 18.0 - SWITCH_W,
+            row.center_y() - SWITCH_H * 0.5,
+            SWITCH_W,
+            SWITCH_H,
+        );
+        paint_switch(r, track, pos, held, hover, true);
+        if self.settings_window_view {
+            self.settings_controls.drawn.push(DrawnControl::Switch { track, id, on: is_on });
+        }
     }
 
     pub(in crate::app_ui) fn draw_ipad_action_link_row(
@@ -1039,16 +1200,11 @@ impl AppUi {
         action: Option<UiAction>,
     ) {
         let is_light = Theme::is_light();
-        let hov = action.is_some()
-            && self.mouse_pos.1 >= self.settings_top_guard_y()
-            && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
-        if hov {
-            r.fill_rounded_rect(
-                rect.inset(4.0, 4.0),
-                12.0,
-                Theme::row_hover(),
-            );
-        }
+        let hover = if action.is_some() {
+            self.draw_settings_row_highlight(r, rect)
+        } else {
+            0.0
+        };
         let right_pad = if show_chevron { 38.0 } else { 18.0 };
         let title = i18n::ui_label(title);
         let detail_w = if right_detail.is_empty() {
@@ -1103,7 +1259,7 @@ impl AppUi {
             r.draw_icon(
                 SfIcon::ChevronRight,
                 RectF::new(rect.right() - 28.0, rect.center_y() - 6.5, 13.0, 13.0),
-                Theme::ink(0.34),
+                Theme::ink(0.34 + 0.31 * hover),
             );
         }
         if let Some(act) = action {
@@ -1121,16 +1277,11 @@ impl AppUi {
         action: Option<UiAction>,
     ) {
         let is_light = Theme::is_light();
-        let hov = action.is_some()
-            && self.mouse_pos.1 >= self.settings_top_guard_y()
-            && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
-        if hov {
-            r.fill_rounded_rect(
-                rect.inset(4.0, 4.0),
-                12.0,
-                Theme::row_hover(),
-            );
-        }
+        let hover = if action.is_some() {
+            self.draw_settings_row_highlight(r, rect)
+        } else {
+            0.0
+        };
         let has_chev = chevron.is_some();
         let right_edge = rect.right() - if has_chev { 36.0 } else { 18.0 };
         let title = i18n::ui_label(title);
@@ -1173,11 +1324,7 @@ impl AppUi {
             r.draw_icon(
                 ic,
                 RectF::new(rect.right() - 28.0, rect.center_y() - 6.5, 13.0, 13.0),
-                if hov {
-                    Theme::ink(0.65)
-                } else {
-                    Theme::ink(0.34)
-                },
+                Theme::ink(0.34 + 0.31 * hover),
             );
         }
         if let Some(act) = action {

@@ -321,14 +321,8 @@ impl AppUi {
                 Some(UiAction::ToggleAllLyricsLanguages),
             );
             let field = RectF::new(left, y + 4.0, inner - 108.0, 34.0);
-            r.fill_rounded_rect(field, 10.0, Theme::control_fill());
             let focused = self.settings_nav.lyrics_font_language_search_focused;
-            let border = if focused {
-                Theme::accent()
-            } else {
-                Theme::control_border()
-            };
-            r.stroke_rounded_rect_inset(field, 10.0, border, 1.2);
+            self.draw_settings_field_box(r, field, focused);
             r.draw_icon(
                 SfIcon::Search,
                 RectF::new(left + 10.0, y + 13.0, 16.0, 16.0),
@@ -406,7 +400,7 @@ impl AppUi {
         }
         let profile = self.settings.lyrics_font_style.language_font(language.tag);
         let reset_w = Self::settings_button_width(r, "恢复默认");
-        let import_w = Self::settings_button_width(r, "导入字体...");
+        let import_w = Self::settings_button_width(r, "导入字体…");
         let import_x = if profile.is_some() {
             right - reset_w - 8.0 - import_w
         } else {
@@ -464,7 +458,7 @@ impl AppUi {
         self.draw_ipad_pill_btn(
             r,
             RectF::new(import_x, y + 10.0, import_w, 28.0),
-            "导入字体...",
+            "导入字体…",
             None,
             false,
             Some(UiAction::ImportLyricsLanguageCustomFont(
