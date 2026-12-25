@@ -665,6 +665,7 @@ impl Theme {
     /// Crystal-clear iPadOS 26 translucent optical glaze — lets vibrant refracted covers shine right
     /// through while optical icon/text shadows preserve crisp legibility over bright album art!
     pub const GLASS_REGULAR_FILL: Color = Color::rgba(16, 18, 24, 0.20);
+    pub const LIGHT_GLASS_BAR_FILL: Color = Color::rgba(255, 255, 255, 0.34);
     pub const GLASS_OPAQUE_FALLBACK: Color = Color::rgb(34, 34, 40);
     /// Specular 1px top/bottom vertical glass highlight rim
     pub const GLASS_RIM_LIGHT: Color = Color::rgba(255, 255, 255, 0.44);
@@ -1261,6 +1262,17 @@ impl Theme {
     pub fn glass_regular_fill() -> Color {
         if Self::is_light() {
             Color::rgba(255, 255, 255, 0.66)
+        } else {
+            Self::GLASS_REGULAR_FILL
+        }
+    }
+
+    /// Fill of the floating bars. Thin in both appearances, so that the automatic glass style gives
+    /// them the clear optics; [`Self::glass_regular_fill`] is too thick for that in light mode.
+    #[inline]
+    pub fn glass_bar_fill() -> Color {
+        if Self::is_light() {
+            Self::LIGHT_GLASS_BAR_FILL
         } else {
             Self::GLASS_REGULAR_FILL
         }

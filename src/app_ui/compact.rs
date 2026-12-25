@@ -948,7 +948,7 @@ impl AppUi {
                 rect,
                 rect.h * 0.5,
                 20.0,
-                Theme::glass_regular_fill(),
+                Theme::glass_bar_fill(),
                 Theme::glass_rim_light(),
                 self.glass_off(),
             );

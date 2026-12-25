@@ -1107,7 +1107,9 @@ float4 main(PSIn i) : SV_Target {
     // - Dark Mode: dim bright scrolling media behind glass (Apple HIG 35% dimming rule)
     // - Light Mode: gently lift very dark scrolling covers so dark ink stays razor-sharp legible
     float brightDim = smoothstep(0.55, 0.88, luminance(transmitted)) * 0.24 * (1.0 - uExtra.y) * (1.0 - lightMode);
-    float darkLift = smoothstep(0.45, 0.08, luminance(transmitted)) * 0.26 * (1.0 - uExtra.y) * lightMode;
+    // A thin light fill needs more of it to keep the text readable over black covers.
+    float liftMax = uTint.a < 0.36 ? 0.44 : 0.26;
+    float darkLift = smoothstep(0.45, 0.08, luminance(transmitted)) * liftMax * (1.0 - uExtra.y) * lightMode;
 
     // 3. Coherent component-level tint glaze (honors Regular/Clear/Tinted/ProminentLight variants)
     float tintAmt = clamp(uTint.a + (brightDim + darkLift) * (1.0 - uTint.a), 0.0, 0.96);
@@ -4091,6 +4093,15 @@ mod tests {
             pill_opt.frost < 0.10,
             "Auto style MiniPlayer pill must use Clear low frost, got {}",
             pill_opt.frost
+        );
+        let light_pill = resolve_glass_optics(&GlassSurfaceParams {
+            tint: crate::theme::Theme::LIGHT_GLASS_BAR_FILL,
+            light_mode: true,
+            ..pill
+        });
+        assert_eq!(
+            light_pill.refraction_px, pill_opt.refraction_px,
+            "the player bar bends what is behind it as much in light mode as in dark mode"
         );
 
         let popover = GlassSurfaceParams {
