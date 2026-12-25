@@ -40,6 +40,8 @@ const DETAIL_MAX_TRACKS: usize = 4000;
 const SAVED_MAX_TRACKS: usize = 2000;
 const LIBRARY_MAX_ITEMS: usize = 2000;
 const PAGE_CONCURRENCY: usize = 3;
+/// Pause before a failed page is asked for again.
+const PAGE_RETRY_WAIT: Duration = Duration::from_millis(800);
 /// Longest `Retry-After` worth waiting for while a page is loading.
 const MAX_RATE_LIMIT_WAIT_SECS: u64 = 5;
 const HASH_REFRESH_COOLDOWN_SECS: u64 = 600;
@@ -47,15 +49,16 @@ const HASH_REFRESH_FAILURE_BACKOFF_SECS: u64 = 15;
 const MAX_WEBPACK_CHUNK_FETCHES: usize = 48;
 
 /// Reads the pages after the first `first_len` items of a list of `total`, a few at a time, and
-/// hands them to `on_page` in order. A failed or empty page ends the list there, so what was
-/// already read stays usable.
+/// hands them to `on_page` in order. An empty page ends the list. A page that fails twice fails the
+/// whole list: a shortened one would look complete and replace the saved copy.
 async fn read_remaining_pages<F, Fut>(
     first_len: usize,
     total: usize,
     page_size: usize,
     fetch: F,
     mut on_page: impl FnMut(&Value) -> usize,
-) where
+) -> Result<(), String>
+where
     F: Fn(usize) -> Fut,
     Fut: std::future::Future<Output = Result<Value, String>>,
 {
@@ -67,21 +70,29 @@ async fn read_remaining_pages<F, Fut>(
             .take_while(|&o| o < total);
         let pages =
             crate::http_client::join_ordered(offsets.map(|o| {
-                let page = fetch(o);
-                async move { (o, page.await) }
+                let (page, again) = (fetch(o), fetch(o));
+                async move {
+                    let mut res = page.await;
+                    if res.is_err() {
+                        tokio::time::sleep(PAGE_RETRY_WAIT).await;
+                        res = again.await;
+                    }
+                    (o, res)
+                }
             }))
             .await;
         for (at, page) in pages {
             if at != offset {
                 break;
             }
-            let count = page.map_or(0, |data| on_page(&data));
+            let count = on_page(&page?);
             if count == 0 {
-                return;
+                return Ok(());
             }
             offset += count;
         }
     }
+    Ok(())
 }
 
 const RFC3986_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -1841,7 +1852,7 @@ pub async fn fetch_user_library_full(cred: &str) -> Result<SpotifyLibrarySnapsho
     read_remaining_pages(first_len, total.min(LIBRARY_MAX_ITEMS), 50, fetch, |data| {
         collect_library_page(data, &my_username, &mut snap)
     })
-    .await;
+    .await?;
     Ok(snap)
 }
 
@@ -1951,6 +1962,10 @@ fn extract_home_saved_tracks(saved_data: &Value) -> (Vec<AgentTrackInput>, Optio
 }
 
 pub async fn fetch_user_saved_tracks(cred: &str) -> Result<Vec<AgentTrackInput>, String> {
+    fetch_saved_tracks_up_to(cred, SAVED_MAX_TRACKS).await
+}
+
+async fn fetch_saved_tracks_up_to(cred: &str, max: usize) -> Result<Vec<AgentTrackInput>, String> {
     let explicit_opt = (!cred.trim().is_empty()).then_some(cred.trim());
     let fetch = |offset: usize| {
         pathfinder_query(
@@ -1964,7 +1979,7 @@ pub async fn fetch_user_saved_tracks(cred: &str) -> Result<Vec<AgentTrackInput>,
     let total = first
         .pointer("/me/library/tracks/totalCount")
         .and_then(Value::as_u64)
-        .map_or(SAVED_MAX_TRACKS, |n| (n as usize).min(SAVED_MAX_TRACKS));
+        .map_or(max, |n| (n as usize).min(max));
     let mut tracks = Vec::new();
     let mut on_page = |data: &Value| {
         let items = data
@@ -1975,7 +1990,7 @@ pub async fn fetch_user_saved_tracks(cred: &str) -> Result<Vec<AgentTrackInput>,
         items.len()
     };
     let first_len = on_page(&first);
-    read_remaining_pages(first_len, total, 50, fetch, on_page).await;
+    read_remaining_pages(first_len, total, 50, fetch, on_page).await?;
     Ok(tracks)
 }
 
@@ -2662,7 +2677,8 @@ pub async fn fetch_radio_tracks(cred: &str) -> Result<Vec<AgentTrackInput>, Stri
     let is_logged_in = !trimmed.is_empty() || auth::has_user_session();
 
     if is_logged_in {
-        if let Ok(saved) = fetch_user_saved_tracks(trimmed).await {
+        // The first page is enough: a seed, or at most 40 songs to shuffle.
+        if let Ok(saved) = fetch_saved_tracks_up_to(trimmed, 50).await {
             if let Some(first) = saved.first() {
                 let seed = format!("spotify:track:{}", strip_sp_prefix(&first.id));
                 if let Ok(mut radio) = fetch_radio_tracks_for_seed(&seed, trimmed).await {
@@ -3044,7 +3060,7 @@ pub async fn fetch_detail(kind: &str, id: &str, cred: &str) -> Result<SpotifyDet
                 fetch,
                 on_page,
             )
-            .await;
+            .await?;
 
             let count = total_reported.max(tracks.len());
             Ok(SpotifyDetail {
@@ -3137,7 +3153,7 @@ pub async fn fetch_detail(kind: &str, id: &str, cred: &str) -> Result<SpotifyDet
                 fetch,
                 on_page,
             )
-            .await;
+            .await?;
 
             let count = total_reported.max(tracks.len());
             let subtitle = match (!artists.is_empty(), !year.is_empty()) {
@@ -4184,7 +4200,7 @@ mod tests {
         let fetch = |o: usize| async move {
             Ok(page(o, if o == 100 { 30 } else { (460 - o).min(50) }))
         };
-        read_remaining_pages(50, 460, 50, fetch, &mut keep).await;
+        read_remaining_pages(50, 460, 50, fetch, &mut keep).await.unwrap();
         assert_eq!(got, (50..460).collect::<Vec<u64>>());
 
         got.clear();
@@ -4193,11 +4209,21 @@ mod tests {
             got.extend(items.iter().filter_map(Value::as_u64));
             items.len()
         };
+        // One lost connection is made good, a page that stays away fails the list.
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let tries = &tries;
+        let fetch = |o: usize| async move {
+            let lost = o == 100 && tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+            if lost { Err("reset".to_string()) } else { Ok(page(o, 50)) }
+        };
+        read_remaining_pages(50, 500, 50, fetch, &mut keep).await.unwrap();
+        assert_eq!(got, (50..500).collect::<Vec<u64>>());
+
         let fetch = |o: usize| async move {
             if o == 100 { Err("reset".to_string()) } else { Ok(page(o, 50)) }
         };
-        read_remaining_pages(50, 500, 50, fetch, &mut keep).await;
-        assert_eq!(got, (50..100).collect::<Vec<u64>>());
+        let res = read_remaining_pages(50, 500, 50, fetch, |d| d.as_array().unwrap().len()).await;
+        assert_eq!(res, Err("reset".to_string()));
     }
 
     #[test]

@@ -2310,3 +2310,62 @@ fn playlist_paths_through_a_parent_folder_lead_to_the_scanned_song() {
     assert!(extra.is_empty());
     assert_eq!(lists[0].tracks[0].id, records[0].track.id);
 }
+
+#[test]
+fn western_apostrophes_are_not_read_as_kanji() {
+    for (raw, want) in [
+        (&b"Don\x92t Think Twice, It\x92s All Right"[..], "Don’t Think Twice, It’s All Right"),
+        (b"\x91Cause I\x92m a Man", "‘Cause I’m a Man"),
+        (b"Rock \x91n\x92 Roll Ain\x92t Noise", "Rock ‘n’ Roll Ain’t Noise"),
+        (b"Wait\x85what\x85now", "Wait…what…now"),
+    ] {
+        assert_eq!(decode_id3_latin1_or_gbk(raw), want);
+    }
+    // "天地", "本田" and "DJ 地地" in Shift-JIS consist of the same first bytes.
+    assert_eq!(decode_id3_latin1_or_gbk(b"\x93\x56\x92\x6E"), "天地");
+    assert_eq!(decode_id3_latin1_or_gbk(b"\x96\x7B\x93\x63"), "本田");
+    assert_eq!(decode_id3_latin1_or_gbk(b"DJ \x92\x6E\x92\x6E"), "DJ 地地");
+}
+
+#[test]
+fn a_compilation_stays_one_album_whatever_its_album_artists_say() {
+    let artists = ["周杰伦", "蔡依林", "林俊杰", "王力宏"];
+    let albums = |owners: [Option<&str>; 4], flagged: [bool; 4], numbers: [u32; 4]| {
+        let songs = (0..4).map(|i| {
+            let mut song = album_song("OST", "电影原声带", artists[i], numbers[i]);
+            song.album_artist = owners[i].map(str::to_string);
+            song.compilation = flagged[i];
+            song
+        });
+        let snap = snapshot_of(songs.collect());
+        let mut cards: Vec<String> =
+            snap.bundle.albums.iter().map(|c| c.subtitle.clone()).collect();
+        cards.sort();
+        cards
+    };
+    let own = artists.map(Some);
+    let one = albums([None; 4], [false; 4], [1, 2, 3, 4]);
+    assert_eq!(one.len(), 1);
+    assert_eq!(albums(own, [false; 4], [1, 2, 3, 4]), one, "each song names its own artist");
+    assert_eq!(albums(own, [false, true, false, true], [1, 2, 3, 4]), one);
+    let mixed = [Some("Various Artists"), Some("群星"), None, None];
+    assert_eq!(albums(mixed, [false, false, true, true], [1, 2, 3, 4]).len(), 1);
+    // Two artists with a first song each: albums that only share a name and a folder.
+    assert_eq!(albums(own, [false; 4], [1, 1, 2, 2]).len(), 4);
+}
+
+#[test]
+fn a_song_by_two_artists_is_listed_under_both() {
+    let snap = snapshot_of(vec![
+        album_song("X", "One", "周杰伦", 1),
+        album_song("X", "One", "周杰伦 / 费玉清", 2),
+        album_song("Y", "Two", "AC/DC", 1),
+        album_song("Z", "Three", "A / A", 1),
+    ]);
+    let mut artists: Vec<(String, usize)> = (snap.bundle.artists.iter())
+        .map(|c| (c.title.clone(), snap.artist_tracks[&c.id].1.len()))
+        .collect();
+    artists.sort();
+    let want = [("A", 1), ("AC/DC", 1), ("周杰伦", 2), ("费玉清", 1)];
+    assert_eq!(artists, want.map(|(name, n)| (name.to_string(), n)));
+}

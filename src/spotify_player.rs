@@ -2453,6 +2453,8 @@ struct SpotifyRuntime {
     load_seq: u64,
     /// The last load that started or failed; differs from `load_seq` while one is under way.
     settled_load_seq: u64,
+    /// The load that was under way when the user paused: it has to come up paused.
+    paused_load_seq: u64,
     active_reaper_gen: u64,
     queue: Vec<AgentTrackInput>,
     original_queue: Vec<AgentTrackInput>,
@@ -2472,6 +2474,31 @@ struct SpotifyRuntime {
 }
 
 impl SpotifyRuntime {
+    /// Play or pause while a song loads is meant for that song.
+    fn note_play_or_pause(&mut self, play: bool) {
+        let loading = self.load_seq != self.settled_load_seq;
+        self.paused_load_seq = if loading && !play { self.load_seq } else { 0 };
+    }
+
+    /// A load that failed or was given up is no longer waited for.
+    fn settle_load(&mut self, seq: u64) {
+        if self.load_seq == seq && self.settled_load_seq != seq {
+            self.settled_load_seq = seq;
+            if !self.is_playing_live && self.idle_since.is_none() {
+                self.idle_since = Some(Instant::now());
+            }
+        }
+    }
+
+    /// How far the chosen song has played. The previous one is still heard while it loads, and its
+    /// position must not make Previous restart a song that has just been chosen.
+    fn position_for_skip(&self) -> f64 {
+        if self.load_seq != self.settled_load_seq {
+            return 0.0;
+        }
+        self.raw_pos_sec + self.raw_pos_at.map_or(0.0, |at| at.elapsed().as_secs_f64())
+    }
+
     #[inline]
     fn apply_pause_latch(&mut self) {
         self.pause_latch.apply(&mut self.last_state);
@@ -2493,6 +2520,7 @@ impl Default for SpotifyRuntime {
             active_gen: 0,
             load_seq: 0,
             settled_load_seq: 0,
+            paused_load_seq: 0,
             active_reaper_gen: 0,
             queue: Vec::new(),
             original_queue: Vec::new(),
@@ -4609,6 +4637,17 @@ fn spawn_idle_reaper(expected_gen: u64, reaper_gen: u64, target_weak: Weak<Micro
 // Playback & Queue Control
 // ============================================================================
 
+/// Settles a load however it ends, also when its future is dropped.
+struct LoadUnderWay(u64);
+
+impl Drop for LoadUnderWay {
+    fn drop(&mut self) {
+        if let Ok(mut g) = RUNTIME.lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::settle_load") {
+            g.settle_load(self.0);
+        }
+    }
+}
+
 async fn load_and_play_single_track(
     track: AgentTrackInput,
     start_pos_sec: f64,
@@ -4665,29 +4704,14 @@ async fn load_and_play_single_track(
         g.idle_since = None;
         g.load_seq
     };
+    let _under_way = LoadUnderWay(my_load_seq);
 
     let quality = get_quality();
     let joined = tokio::try_join!(
         ensure_micro_host_started(),
         resolve_track_media(&clean_id, quality, explicit_cred)
     );
-    let (host, media) = match joined {
-        Ok(pair) => pair,
-        Err(err) => {
-            if let Ok(mut g) = RUNTIME.lock_timeout(
-                RUNTIME_LOCK_TIMEOUT,
-                "spotify_player::load_and_play_single_track.err_idle",
-            ) {
-                if g.load_seq == my_load_seq {
-                    g.settled_load_seq = my_load_seq;
-                    if !g.is_playing_live && g.idle_since.is_none() {
-                        g.idle_since = Some(Instant::now());
-                    }
-                }
-            }
-            return Err(err);
-        }
-    };
+    let (host, media) = joined?;
 
     let kbps = (media.bitrate_bps / 1000).max(96);
     let dur = if media.duration_sec > 0.0 {
@@ -4725,6 +4749,7 @@ async fn load_and_play_single_track(
         {
             CommitDecision::Cancelled("Spotify 已重启，请重试")
         } else {
+            let want_play = want_play && g.paused_load_seq != my_load_seq;
             g.settled_load_seq = my_load_seq;
             g.active_gen = g.active_gen.wrapping_add(1).max(1);
             let next_gen = g.active_gen;
@@ -5097,8 +5122,7 @@ pub async fn control(
                 if g.queue.is_empty() {
                     return Err("Spotify 播放队列为空".to_string());
                 }
-                let live_pos = g.raw_pos_sec
-                    + g.raw_pos_at.map_or(0.0, |at| at.elapsed().as_secs_f64());
+                let live_pos = g.position_for_skip();
                 match manual_skip_target(
                     act == "next",
                     g.queue.len(),
@@ -5124,6 +5148,11 @@ pub async fn control(
         }
         "play" | "toggle" => {
             let want_play = if act == "play" { true } else { !was_playing };
+            if let Ok(mut g) =
+                RUNTIME.lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::control.while_loading")
+            {
+                g.note_play_or_pause(want_play);
+            }
             if let Some(host) = host_opt {
                 if want_play {
                     let rate_limited = host.gens.lock().ok()
@@ -5227,6 +5256,7 @@ pub async fn control(
                         g.load_seq = g.load_seq.wrapping_add(1).max(1);
                         g.settled_load_seq = g.load_seq;
                     }
+                    g.note_play_or_pause(false);
                     if g.is_playing_live {
                         if let Some(at) = g.raw_pos_at {
                             g.raw_pos_sec += at.elapsed().as_secs_f64();
@@ -6836,6 +6866,37 @@ https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1
         assert_eq!(manual_skip_target(false, 3, 0, 1.0, off), Stay);
         assert_eq!(manual_skip_target(false, 3, 0, 1.0, all), To(2));
         assert_eq!(manual_skip_target(true, 0, 0, 0.0, all), Stay);
+    }
+
+    #[test]
+    fn previous_while_the_next_song_loads_goes_back() {
+        let mut g = SpotifyRuntime { raw_pos_sec: 90.0, load_seq: 3, settled_load_seq: 3, ..Default::default() };
+        assert_eq!(g.position_for_skip(), 90.0);
+        g.load_seq = 4;
+        let back = manual_skip_target(false, 3, 1, g.position_for_skip(), RepeatMode::Off);
+        assert_eq!(back, ManualSkip::To(0));
+    }
+
+    #[test]
+    fn a_pause_while_a_song_loads_is_for_that_song() {
+        let mut g = SpotifyRuntime { load_seq: 4, settled_load_seq: 3, ..Default::default() };
+        g.note_play_or_pause(false);
+        assert_eq!(g.paused_load_seq, 4);
+        g.note_play_or_pause(true);
+        assert_eq!(g.paused_load_seq, 0, "played again before it was there");
+        g.settled_load_seq = 4;
+        g.note_play_or_pause(false);
+        assert_eq!(g.paused_load_seq, 0, "nothing loads");
+    }
+
+    #[test]
+    fn a_load_that_was_given_up_is_no_longer_waited_for() {
+        let mut g = SpotifyRuntime { load_seq: 4, settled_load_seq: 3, ..Default::default() };
+        g.settle_load(3);
+        assert_eq!(g.settled_load_seq, 3, "a newer one is under way");
+        g.settle_load(4);
+        assert_eq!(g.settled_load_seq, 4);
+        assert!(g.idle_since.is_some());
     }
 
     #[test]

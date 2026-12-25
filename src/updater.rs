@@ -827,6 +827,7 @@ where
         let _ = fs::remove_file(part_path);
     }
     let mut idle_tries = 0;
+    let mut started_over = false;
     loop {
         let had = part_len();
         let actual = match append_to_part(client, url, part_path, progress_cb, cancel_flag).await {
@@ -862,9 +863,10 @@ where
         };
         let _ = fs::remove_file(part_path);
         // The earlier part may have been damaged or belong to a replaced release file.
-        if had == 0 {
+        if had == 0 || started_over {
             return Err(problem);
         }
+        started_over = true;
     }
 }
 
@@ -2062,6 +2064,24 @@ mod tests {
         assert_eq!(run_fetch(&url, &part, Some(&sha)), Ok(sha));
         assert_eq!(server.join().unwrap(), [500, 0]);
         assert_eq!(fs::read(&part).unwrap(), body);
+    }
+
+    #[test]
+    fn a_file_that_never_fits_its_checksum_ends_the_download() {
+        let dir = crate::paths::ScopedTestDataDir::temp_unique("update_wrong_sum");
+        let part = dir.root().join("setup.exe.part");
+        let body = installer_bytes();
+        let wrong = sha256_hex(b"another file");
+        let answer = |sent: usize| -> Box<dyn Fn(usize) -> Vec<u8> + Send> {
+            let body = body.clone();
+            Box::new(move |o| partial(&body, o, sent))
+        };
+        // The line breaks every time, so no try starts at the beginning and ends at the end.
+        let all = usize::MAX >> 1;
+        let (url, server) = serve(vec![answer(10_000), answer(all), answer(10_000), answer(all)]);
+        assert!(run_fetch(&url, &part, Some(&wrong)).is_err());
+        assert_eq!(server.join().unwrap(), [0, 10_000, 0, 10_000]);
+        assert!(!part.exists());
     }
 
     #[test]

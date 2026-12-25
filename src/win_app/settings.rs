@@ -612,6 +612,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_CHAR => {
+            let repeated = lp.0 & (1 << 30) != 0;
             access(|win, ui| {
                 let unit = wp.0 as u16;
                 if (0xd800..=0xdbff).contains(&unit) {
@@ -626,6 +627,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     1
                 };
                 for ch in char::decode_utf16(units[..len].iter().copied()).flatten() {
+                    if repeated && !crate::repeat_may_type(ch, win.surface.typing(ui)) {
+                        continue;
+                    }
                     if !ch.is_control() || matches!(ch, '\r' | '\u{8}') {
                         win.surface.text(ui, ch);
                     }

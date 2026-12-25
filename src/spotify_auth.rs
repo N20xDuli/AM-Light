@@ -1242,6 +1242,8 @@ struct RenewOutcome {
     error: Option<String>,
 }
 
+const LATE_REFUSALS: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl RenewOutcome {
     fn new<T>(epoch: u64, result: &Result<T, String>) -> Self {
         Self {
@@ -1252,7 +1254,9 @@ impl RenewOutcome {
     }
 
     fn answers(&self, asked_at: std::time::Instant, epoch: u64) -> bool {
-        self.finished_at >= asked_at && self.epoch == epoch
+        // Refusals of the old token still come in after a renewal that worked.
+        let late = if self.error.is_none() { LATE_REFUSALS } else { std::time::Duration::ZERO };
+        self.finished_at + late >= asked_at && self.epoch == epoch
     }
 }
 
@@ -1820,7 +1824,10 @@ mod tests {
         assert!(failed.answers(waiting_since, 7));
         assert!(!failed.answers(waiting_since, 8), "signed out in between");
         assert!(!failed.answers(failed.finished_at + Duration::from_millis(1), 7));
-        assert!(RenewOutcome::new(7, &Ok(())).error.is_none());
+        let worked = RenewOutcome::new(7, &Ok(()));
+        assert!(worked.error.is_none());
+        assert!(worked.answers(worked.finished_at + Duration::from_secs(1), 7));
+        assert!(!worked.answers(worked.finished_at + Duration::from_secs(11), 7));
     }
 
     #[test]

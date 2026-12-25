@@ -63,7 +63,7 @@ const QQ_PAGE_READ_AHEAD: usize = 4;
 /// order, so its termination rules do not change. Without a known total it reads one at a time.
 struct QqPageReadAhead<F> {
     fetcher: F,
-    /// Raw length of page 1, i.e. the offset step the server actually uses.
+    /// Raw length of the last page, i.e. the offset step the server actually uses.
     step: usize,
     ready: HashMap<usize, Result<QqPlaylistPage, String>>,
 }
@@ -194,6 +194,7 @@ where
             break;
         }
         song_begin = song_begin.saturating_add(raw_len);
+        pages.step = raw_len;
         if total_hint.is_some_and(|t| song_begin >= t) {
             break;
         }
@@ -291,10 +292,9 @@ where
     }
 
     let mut pages_fetched = 1usize;
-    let step = first_raw_len;
     let mut pages = QqPageReadAhead {
         fetcher,
-        step,
+        step: first_raw_len,
         ready: HashMap::new(),
     };
     while out.len() < max_tracks && pages_fetched < max_pages {
@@ -304,7 +304,7 @@ where
         pages_fetched += 1;
         let end = total_hint.map(|t| {
             t.min(max_tracks)
-                .min(offset.saturating_add((max_pages - pages_fetched + 1).saturating_mul(step)))
+                .min(offset.saturating_add((max_pages - pages_fetched + 1).saturating_mul(pages.step)))
         });
         let page = match pages.page_at(offset, end).await {
             Ok(p) => p,
@@ -333,6 +333,7 @@ where
             }
         }
         offset = offset.saturating_add(raw_len);
+        pages.step = raw_len;
         if total_hint.is_some_and(|t| offset >= t) {
             break;
         }

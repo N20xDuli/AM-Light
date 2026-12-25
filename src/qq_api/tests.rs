@@ -1583,3 +1583,27 @@ fn test_qq_playlist_write_response_parsers_json_jsonp_duplicate_and_auth_expired
         QQWriteOutcome::Rejected { code: -1, .. }
     ));
 }
+
+#[test]
+fn reading_ahead_follows_the_page_size_of_the_server() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let page = |begin: usize, len: usize| QqPlaylistPage {
+        tracks: (begin..begin + len)
+            .map(|i| AgentTrackInput { id: format!("qq:{i}"), ..Default::default() })
+            .collect(),
+        raw_count: len,
+        total_song_num: Some(1099),
+        ..Default::default()
+    };
+    let asked = AtomicUsize::new(0);
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    // One song of the first page is hidden, so it is shorter than the ones after it.
+    let songs = rt.block_on(paginate_qq_playlist_pages_with_fetcher(page(0, 99), 100, 5000, |begin, _| {
+        asked.fetch_add(1, Ordering::Relaxed);
+        let answer = page(begin, 100.min(1099 - begin));
+        async move { Ok(answer) }
+    }));
+    assert_eq!(songs.len(), 1099);
+    let asked = asked.into_inner();
+    assert!(asked <= 14, "{asked} requests for 10 pages");
+}

@@ -1330,6 +1330,43 @@ fn localize_amp_url(url: String, locale: &str) -> String {
     }
 }
 
+/// Title and artist by song ID as Apple's catalog has them in Chinese, for a search on a Chinese
+/// service. Empty when the app shows these names anyway; songs of other services are left out.
+pub async fn chinese_song_names(
+    tracks: &[crate::am_agent::AgentTrackInput],
+    storefront: &str,
+    user_token: Option<String>,
+) -> HashMap<String, (String, String)> {
+    const IDS_PER_REQUEST: usize = 100;
+    let mut names = HashMap::new();
+    if crate::i18n::am_api_locale() == "zh-Hans-CN" {
+        return names;
+    }
+    let sf = if storefront.trim().is_empty() { "cn" } else { storefront.trim() };
+    let ids: Vec<&str> = (tracks.iter())
+        .map(|t| t.effective_adam_id_str())
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .collect();
+    for ids in ids.chunks(IDS_PER_REQUEST) {
+        let url = format!("{AMP_API_BASE}v1/catalog/{sf}/songs?ids={}&l=zh-Hans-CN", ids.join(","));
+        if let Ok(json) = fetch_amp_url(url, user_token.clone(), None, Some(sf.to_string())).await {
+            names.extend(song_names_by_id(&json));
+        }
+    }
+    names
+}
+
+fn song_names_by_id(json: &Value) -> Vec<(String, (String, String))> {
+    let text = |song: &Value, at: &str| song.pointer(at).and_then(Value::as_str).map(str::to_string);
+    let songs = json.get("data").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    (songs.iter())
+        .filter_map(|s| {
+            let names = (text(s, "/attributes/name")?, text(s, "/attributes/artistName")?);
+            Some((text(s, "/id")?, names))
+        })
+        .collect()
+}
+
 pub async fn fetch_am_api(
     path: String,
     user_token: Option<String>,
@@ -3644,7 +3681,8 @@ pub async fn fetch_station_next_tracks(
         .unwrap_or_default();
     let lim = clamp_station_next_tracks_limit(limit);
     let url = format!(
-        "{AMP_API_BASE}v1/me/stations/next-tracks/{clean_id}?limit={lim}&extend=audioTraits&l=zh-Hans-CN"
+        "{AMP_API_BASE}v1/me/stations/next-tracks/{clean_id}?limit={lim}&extend=audioTraits&l={}",
+        crate::i18n::am_api_locale()
     );
 
     let dev = get_public_dev_token(storefront_hint.as_deref()).await?;
@@ -5293,7 +5331,10 @@ pub async fn fetch_apple_music_discover_shelves(
             let Some(name) = entry.pointer("/attributes/name").and_then(Value::as_str) else {
                 continue;
             };
-            if !is_replay_playlist_name(name) {
+            // The name follows the language of the app, the ID does not.
+            let id = entry.pointer("/attributes/playParams/globalId").and_then(Value::as_str);
+            let is_replay = is_replay_playlist_name(name) || id.is_some_and(|id| id.starts_with("pl.rp-"));
+            if !is_replay {
                 continue;
             }
             if let Some(mut it) = parse_amp_resource_to_editorial_item(entry, &sf_low, 600) {
@@ -6421,6 +6462,17 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn names_for_a_chinese_service_are_found_by_song_id() {
+        let json = serde_json::json!({ "data": [
+            { "id": "1", "attributes": { "name": "千里之外", "artistName": "周杰伦" } },
+            { "id": "2", "attributes": { "name": "no artist" } },
+        ]});
+        let names = song_names_by_id(&json);
+        assert_eq!(names, [("1".to_string(), ("千里之外".to_string(), "周杰伦".to_string()))]);
+        assert!(song_names_by_id(&serde_json::json!({})).is_empty());
+    }
 
     #[test]
     fn test_local_art_cache_isolated_from_http_lru_with_legacy_fallback_and_snapshot() {

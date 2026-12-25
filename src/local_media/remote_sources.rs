@@ -1010,6 +1010,15 @@ fn disc_and_track(rec: &TrackRecord) -> (u32, u32) {
     (rec.disc_number.unwrap_or(1), rec.track_number.unwrap_or(u32::MAX))
 }
 
+/// The artists a song is listed under. Tags with several artist values are joined by " / ", see
+/// `audio_tags`; names such as "AC/DC" are written without the spaces.
+fn artist_names(artist: &str) -> impl Iterator<Item = &str> {
+    let whole = artist.trim();
+    let parts = whole.split(" / ").map(str::trim).filter(|p| !p.is_empty());
+    let several = parts.clone().nth(1).is_some();
+    parts.filter(move |_| several).chain((!several).then_some(whole))
+}
+
 /// Order of the songs of one album.
 fn album_order_cmp(a: &TrackRecord, b: &TrackRecord) -> std::cmp::Ordering {
     disc_and_track(a)
@@ -1024,13 +1033,24 @@ fn main_artist_key(artist: &str) -> String {
     split_artist_parts(artist).into_iter().next().unwrap_or_default()
 }
 
+/// Owner of albums by several artists.
+const VARIOUS_KEY: &str = "various";
+
+fn album_artist_key(name: &str) -> String {
+    if is_unknown_artist_name(name) {
+        // "Various Artists", "群星" and the like.
+        return VARIOUS_KEY.to_string();
+    }
+    main_artist_key(name)
+}
+
 /// Who an album belongs to, for each of the songs in `idxs`, which share an album name. Without an
 /// album artist tag it is the artist all songs in the album's folder have in common, or the folder.
+/// The folder also owns a compilation whose songs each name their own artist as the album artist.
 fn album_owners(records: &[TrackRecord], idxs: &[usize]) -> Vec<String> {
-    const VARIOUS: &str = "various";
     let tagged = |rec: &TrackRecord| match &rec.album_artist {
-        Some(name) => Some(main_artist_key(name)),
-        None => rec.compilation.then(|| VARIOUS.to_string()),
+        Some(name) => Some(album_artist_key(name)),
+        None => rec.compilation.then(|| VARIOUS_KEY.to_string()),
     };
     let folder = |rec: &TrackRecord| {
         let dir = rec.local_path.as_deref().and_then(Path::parent);
@@ -1043,25 +1063,39 @@ fn album_owners(records: &[TrackRecord], idxs: &[usize]) -> Vec<String> {
     struct Folder {
         tagged: HashSet<String>,
         artists: HashSet<String>,
+        /// Some album artist is not just the artist of the song that names it.
+        has_real_owner: bool,
+        positions: HashMap<(u32, u32), String>,
+        /// Two owners have a song at the same position, so these are several albums.
+        clash: bool,
     }
     let mut folders: HashMap<String, Folder> = HashMap::new();
     for &i in idxs {
-        let f = folders.entry(folder(&records[i])).or_default();
-        match tagged(&records[i]) {
-            Some(owner) => f.tagged.insert(owner),
-            None => f.artists.insert(main_artist_key(&records[i].track.artist_name)),
+        let rec = &records[i];
+        let f = folders.entry(folder(rec)).or_default();
+        let artist = main_artist_key(&rec.track.artist_name);
+        let Some(owner) = tagged(rec) else {
+            f.artists.insert(artist);
+            continue;
         };
+        f.has_real_owner |= rec.album_artist.is_some() && owner != artist;
+        if rec.track_number.is_some() {
+            let first = f.positions.entry(disc_and_track(rec)).or_insert_with(|| owner.clone());
+            f.clash |= *first != owner;
+        }
+        f.tagged.insert(owner);
     }
     let single = |set: &HashSet<String>| set.iter().next().filter(|_| set.len() == 1).cloned();
     idxs.iter()
         .map(|&i| {
-            tagged(&records[i]).unwrap_or_else(|| {
-                let key = folder(&records[i]);
-                let f = &folders[&key];
-                single(&f.tagged)
-                    .or_else(|| single(&f.artists))
-                    .unwrap_or_else(|| format!("folder {key}"))
-            })
+            let key = folder(&records[i]);
+            let f = &folders[&key];
+            let compilation = f.tagged.len() > 1 && !f.has_real_owner && !f.clash;
+            tagged(&records[i])
+                .filter(|_| !compilation)
+                .or_else(|| single(&f.tagged))
+                .or_else(|| single(&f.artists).filter(|_| !compilation))
+                .unwrap_or_else(|| format!("folder {key}"))
         })
         .collect()
 }
@@ -1110,8 +1144,12 @@ fn group_by_album(records: &[TrackRecord]) -> HashMap<String, Vec<usize>> {
 /// The artist shown on an album card.
 fn album_display_artist(records: &[TrackRecord], songs: &[usize]) -> String {
     const VARIOUS: &str = "群星";
-    if let Some(name) = songs.iter().find_map(|&i| records[i].album_artist.clone()) {
-        return name;
+    let mut tagged = songs.iter().filter_map(|&i| records[i].album_artist.as_deref());
+    if let Some(name) = tagged.next() {
+        let owner = album_artist_key(name);
+        if tagged.all(|other| album_artist_key(other) == owner) {
+            return name.to_string();
+        }
     }
     let artists: HashSet<&str> = songs.iter().map(|&i| records[i].track.artist_name.as_str()).collect();
     let main: HashSet<String> = artists.iter().map(|a| main_artist_key(a)).collect();
@@ -1192,8 +1230,12 @@ pub(super) fn build_snapshot(
     let mut folder_groups: HashMap<String, Vec<usize>> = HashMap::new();
 
     for (idx, rec) in records.iter().enumerate() {
-        let art_key = rec.track.artist_name.trim().to_ascii_lowercase();
-        artist_groups.entry(art_key).or_default().push(idx);
+        for name in artist_names(&rec.track.artist_name) {
+            let songs = artist_groups.entry(name.to_ascii_lowercase()).or_default();
+            if songs.last() != Some(&idx) {
+                songs.push(idx);
+            }
+        }
 
         folder_groups
             .entry(rec.folder_id.clone())
@@ -1278,7 +1320,11 @@ pub(super) fn build_snapshot(
         });
         let first_rec = grp.first().map(|&i| &records[i]);
         let artist_name = first_rec
-            .map(|r| r.track.artist_name.clone())
+            .and_then(|r| {
+                artist_names(&r.track.artist_name)
+                    .find(|name| name.to_ascii_lowercase() == art_key)
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| "未知艺人".to_string());
         let art = grp
             .iter()

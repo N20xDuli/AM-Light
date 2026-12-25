@@ -445,6 +445,7 @@ fn append_line(level: &str, tag: &str, msg: &str, force_flush: bool, sync_disk: 
 }
 
 fn write_crash_report_to_dir(dir: &Path, report: &str, update_cache: bool) {
+    let report = &*without_url_secrets(report);
     let crash_p = dir.join("crash_latest.log");
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
@@ -488,6 +489,7 @@ fn write_crash_report(report: &str) {
 /// Lock-free / `try_lock`-only hang report writer targeting `dir/hang_latest.log` (with `sync_all()`)
 /// and best-effort appending to `dir/amlight.log`. NEVER blocks on `LOG_SINK`.
 pub fn write_hang_report_to_dir(dir: &Path, report: &str) -> Option<PathBuf> {
+    let report = &*without_url_secrets(report);
     let _ = fs::create_dir_all(dir);
     let hang_p = dir.join("hang_latest.log");
     let mut wrote_hang = false;

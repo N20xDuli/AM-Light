@@ -5297,3 +5297,25 @@ fn lost_connection_stops_and_keeps_the_playhead_for_resume() {
     assert_eq!(snap.title, "Song");
     assert_eq!(snap.queue_tracks.len(), 1);
 }
+
+/// Songs opened from an album page carry its disc and track number beside Apple's own qualities.
+#[test]
+fn marks_of_the_app_do_not_keep_a_song_from_being_asked_for_in_lossless() {
+    let sent = |traits: &[&str]| {
+        let mut t = sample_track("1", Some("1"), "Song", "Artist");
+        t.audio_traits = traits.iter().map(|s| s.to_string()).collect();
+        let PlistValue::Dict(mut item) = build_store_item_plist(&t) else { panic!() };
+        let Some(PlistValue::Dict(mut attrs)) = item.remove("attributes") else { panic!() };
+        let Some(PlistValue::Array(list)) = attrs.remove("audioTraits") else { panic!() };
+        list.into_iter()
+            .map(|v| match v {
+                PlistValue::String(s) => s,
+                _ => panic!(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let unknown = sent(&[]);
+    assert!(unknown.iter().any(|s| s == "hi-res-lossless"));
+    assert_eq!(sent(&["explicit", "disc:1", "track-no:4"]), unknown);
+    assert_eq!(sent(&["disc:1", "lossless", "track-no:4"]), ["lossless", "lossy-stereo"]);
+}

@@ -299,6 +299,29 @@ fn looks_like_shift_jis(slice: &[u8]) -> bool {
     all_double_byte(slice, |b| (0x81..=0x98).contains(&b))
 }
 
+/// Western text whose only high bytes are Windows-1252 apostrophes, dashes and dots inside words,
+/// as in `Don\x92t`. With the letter after it, each of them is a valid Shift-JIS kanji too.
+fn looks_like_western_punctuation(slice: &[u8]) -> bool {
+    let letter = |at: Option<usize>| {
+        at.and_then(|i| slice.get(i)).is_some_and(|b| b.is_ascii_alphanumeric())
+    };
+    let mut marks = 0;
+    for (i, &b) in slice.iter().enumerate().filter(|(_, b)| !b.is_ascii()) {
+        let inside_word = letter(i.checked_sub(1)) && letter(Some(i + 1));
+        let opens_word = !letter(i.checked_sub(1)) && letter(Some(i + 1));
+        let fits = match b {
+            0x85 | 0x92 | 0x96 | 0x97 => inside_word,
+            0x91 => opens_word,
+            _ => false,
+        };
+        if !fits {
+            return false;
+        }
+        marks += 1;
+    }
+    slice.iter().filter(|b| b.is_ascii_alphabetic()).count() > 2 * marks
+}
+
 /// Tags without an encoding are in the code page of the computer that wrote them, which for Big5
 /// and Korean text is only a safe guess when it is also this computer's.
 fn looks_like_local_ansi(slice: &[u8]) -> bool {
@@ -323,7 +346,7 @@ fn is_mostly_kana(text: &str) -> bool {
 ///    pairs match genuine GB2312/GBK distribution and decode to CJK/Kana/CJK punctuation so
 ///    Western Latin-1 (`Café`, `Björk`, `Motörhead`) stays intact! Shift-JIS is tried before it
 ///    when the text is mostly kana and after it otherwise; Big5 and Korean only on such systems.
-/// 4. ISO-8859-1 fallback.
+/// 4. Windows-1252 fallback, which is ISO-8859-1 plus typographic quotes and dashes.
 pub(super) fn decode_id3_latin1_or_gbk(bytes: &[u8]) -> String {
     let slice = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
     if slice.is_empty() {
@@ -335,7 +358,8 @@ pub(super) fn decode_id3_latin1_or_gbk(bytes: &[u8]) -> String {
     if let Ok(utf8) = std::str::from_utf8(slice) {
         return utf8.to_string();
     }
-    let sjis = decode_ansi(932, slice).filter(|_| looks_like_shift_jis(slice));
+    let sjis = decode_ansi(932, slice)
+        .filter(|_| looks_like_shift_jis(slice) && !looks_like_western_punctuation(slice));
     if let Some(text) = sjis.as_ref().filter(|t| is_mostly_kana(t)) {
         return text.clone();
     }
@@ -354,7 +378,7 @@ pub(super) fn decode_id3_latin1_or_gbk(bytes: &[u8]) -> String {
     if let Some(text) = sjis {
         return text;
     }
-    slice.iter().map(|&b| b as char).collect()
+    decode_ansi(1252, slice).unwrap_or_else(|| slice.iter().map(|&b| b as char).collect())
 }
 
 // --- ID3v2.3 / v2.4 + MP3 Duration ---
