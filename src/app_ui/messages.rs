@@ -110,9 +110,10 @@ impl AppUi {
         if cur_agent_seq != self.last_agent_seq {
             self.last_agent_seq = cur_agent_seq;
             if playing_be == PlaybackBackend::AppleMusicNative {
+                let shown = self.steady_playback();
                 let st = am_agent::get_playback_state();
                 self.on_playback_state_changed(st);
-                changed = true;
+                changed |= shown.is_none() || shown != self.steady_playback();
             }
         }
         if playing_be == PlaybackBackend::AppleMusicNative {
@@ -164,9 +165,10 @@ impl AppUi {
         if cur_spotify_seq != self.last_spotify_seq {
             self.last_spotify_seq = cur_spotify_seq;
             if playing_be == PlaybackBackend::Spotify && spotify_player::is_active() {
+                let shown = self.steady_playback();
                 let st = spotify_player::get_playback_state();
                 self.on_playback_state_changed(st);
-                changed = true;
+                changed |= shown.is_none() || shown != self.steady_playback();
             }
         }
 
@@ -2056,7 +2058,6 @@ impl AppUi {
                                 use base64::{engine::general_purpose, Engine as _};
                                 if let Ok(raw) = general_purpose::STANDARD.decode(b64) {
                                     renderer.insert_artwork_bytes(smtc_key.clone(), &raw, true);
-                                    renderer.insert_artwork_bytes(smtc_key.clone(), &raw, false);
                                 }
                             }
                             if renderer.has_artwork(&smtc_key, true) {
@@ -3807,8 +3808,18 @@ impl AppUi {
             else {
                 break;
             };
-            if !hero && req_epoch != cur_art_epoch {
-                continue;
+            if req_epoch != cur_art_epoch {
+                let is_pinned_hero = hero && {
+                    let stem = am_api::artwork_canonical_stem_ref(&url);
+                    self.smtc.artwork_url.as_deref().is_some_and(|u| {
+                        !u.is_empty() && am_api::artwork_canonical_stem_ref(u) == stem
+                    }) || self.pending_detail_artwork.as_deref().is_some_and(|u| {
+                        !u.is_empty() && am_api::artwork_canonical_stem_ref(u) == stem
+                    })
+                };
+                if !is_pinned_hero {
+                    continue;
+                }
             }
             uploads_this_frame += 1;
             changed = true;

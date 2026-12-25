@@ -1415,9 +1415,10 @@ impl AppUi {
             true,
             false,
         );
+        let allow_hdr_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
         if is_am_browse {
             let up_btn = RectF::new(x0 + w - up_w, y + 4.0, up_w, 30.0);
-            let up_hov = up_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let up_hov = allow_hdr_hov && up_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
             r.draw_liquid_glass_button(
                 up_btn,
                 15.0,
@@ -1460,7 +1461,8 @@ impl AppUi {
             if self.am_sync_running && w >= 480.0 {
                 let cancel_w = Self::fitted_w(r, "取消同步", 12.1, 600, 28.0, 84.0);
                 let cancel_btn = RectF::new(left_x - cancel_w - 8.0, y + 4.0, cancel_w, 30.0);
-                let cancel_hov = cancel_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let cancel_hov =
+                    allow_hdr_hov && cancel_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
                 r.draw_liquid_glass_button(
                     cancel_btn,
                     15.0,
@@ -1495,7 +1497,8 @@ impl AppUi {
                 };
                 let sync_w = Self::fitted_w(r, &sync_lbl, 12.2, 600, 28.0, min_w);
                 let sync_btn = RectF::new(left_x - sync_w - 8.0, y + 4.0, sync_w, 30.0);
-                let sync_hov = sync_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let sync_hov =
+                    allow_hdr_hov && sync_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
                 r.draw_liquid_glass_button(
                     sync_btn,
                     15.0,
@@ -1585,6 +1588,39 @@ impl AppUi {
         self.local_master_rect = RectF::default();
         self.local_more_btn_rect = RectF::default();
         self.local_batch.playlist_btn_rect = RectF::default();
+
+        // Reset scroll cleanly whenever the local filter query changes so filtered lists never
+        // stay stranded below the new content height or inflate the scrollbar.
+        {
+            thread_local! {
+                static LAST_LOCAL_FILTER: std::cell::RefCell<(usize, String)> =
+                    const { std::cell::RefCell::new((0, String::new())) };
+            }
+            let self_key = self as *const Self as usize;
+            let filter_changed = LAST_LOCAL_FILTER.with(|cell| {
+                let mut prev = cell.borrow_mut();
+                if prev.0 != self_key {
+                    prev.0 = self_key;
+                    prev.1.clear();
+                    prev.1.push_str(&self.local_filter_query);
+                    false
+                } else if prev.1 != self.local_filter_query {
+                    prev.1.clear();
+                    prev.1.push_str(&self.local_filter_query);
+                    true
+                } else {
+                    false
+                }
+            });
+            if filter_changed {
+                self.scroll_y = 0.0;
+                self.scroll_target_y = 0.0;
+                self.scroll_vel_y = 0.0;
+                self.local_master_scroll_y = 0.0;
+                self.local_master_scroll_target_y = 0.0;
+                self.local_master_scroll_vel_y = 0.0;
+            }
+        }
 
         let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
             && self.local_folder_modal.is_none()
@@ -2711,6 +2747,9 @@ impl AppUi {
         w: f32,
         msg: &str,
     ) -> f32 {
+        self.scroll_y = 0.0;
+        self.scroll_target_y = 0.0;
+        self.scroll_vel_y = 0.0;
         r.draw_text(
             msg,
             RectF::new(x0, y0 + 24.0, w, 26.0),
@@ -2748,9 +2787,9 @@ impl AppUi {
                 rect: clr_r,
                 action: UiAction::ClearLocalFilter,
             });
-            return y0 + 106.0;
+            return y0 + 106.0 - self.scroll_y;
         }
-        y0 + 80.0
+        y0 + 80.0 - self.scroll_y
     }
 
     /// Helper: renders a crisp rounded checkbox (unchecked, checked, or indeterminate partial dash).
@@ -2998,19 +3037,17 @@ impl AppUi {
         let in_rows_clip = rows_clip.contains(self.mouse_pos.0, self.mouse_pos.1);
 
         r.push_clip(rows_clip);
+        // Pass 1 (Visible-First Scheduling): render & enqueue visible viewport rows FIRST.
         for idx in start_idx..end_idx {
             let tr = &tracks[idx];
             let ry = rows_start_y + (idx as f32) * row_h;
 
-            if ry + row_h >= pre_top && ry <= pre_bot {
-                if let Some(ref u) = tr.artwork_url {
-                    self.request_artwork_sized(r, u, false, 160);
-                }
-            }
             if ry + row_h < rows_clip_top || ry > view_bottom {
                 continue;
             }
-            if tr.artwork_url.is_none() {
+            if let Some(ref u) = tr.artwork_url {
+                self.request_artwork_sized_ex(r, u, false, 160, true);
+            } else {
                 self.enqueue_viewport_coverless_local_track(tr);
             }
 
@@ -3311,6 +3348,20 @@ impl AppUi {
             }
         }
         r.pop_clip();
+
+        // Pass 2 (Directional Offscreen Lookahead): schedule offscreen row thumbnails AFTER all
+        // visible rows have been enqueued with `visible_priority = true`.
+        for idx in start_idx..end_idx {
+            let ry = rows_start_y + (idx as f32) * row_h;
+            if ry + row_h >= rows_clip_top && ry <= view_bottom {
+                continue;
+            }
+            if ry + row_h >= pre_top && ry <= pre_bot {
+                if let Some(ref u) = tracks[idx].artwork_url {
+                    self.request_artwork_sized_ex(r, u, false, 160, false);
+                }
+            }
+        }
 
         rows_start_y + (total as f32) * row_h
     }
@@ -3849,8 +3900,9 @@ impl AppUi {
             true,
             false,
         );
+        let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
         let paste_btn = RectF::new(card.x + 22.0, card.bottom() - 44.0, 146.0, 32.0);
-        let phov = paste_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let phov = allow_hov && paste_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
         r.draw_liquid_glass_button(
             paste_btn,
             16.0,
@@ -3876,7 +3928,7 @@ impl AppUi {
         });
 
         let btn = RectF::new(paste_btn.right() + 10.0, card.bottom() - 44.0, 128.0, 32.0);
-        let bhov = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let bhov = allow_hov && btn.contains(self.mouse_pos.0, self.mouse_pos.1);
         r.draw_liquid_glass_button(
             btn,
             16.0,
@@ -4509,6 +4561,7 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn draw_downloads_page(&mut self, r: &mut D2DRenderer, x0: f32, mut y: f32, w: f32) -> f32 {
+        let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
         let pending_cnt = self.pending_am_sync_count();
         let title_w = Self::fitted_w(r, "已下载", 28.0, 700, 4.0, 160.0);
         r.draw_text(
@@ -4524,7 +4577,7 @@ impl AppUi {
 
         let open_w = Self::fitted_w(r, "打开文件夹", 12.4, 500, 28.0, 114.0);
         let open_btn = RectF::new(x0 + w - open_w, y + 4.0, open_w, 30.0);
-        let open_hov = open_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let open_hov = allow_hov && open_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
         r.draw_liquid_glass_button(
             open_btn,
             15.0,
@@ -4554,7 +4607,7 @@ impl AppUi {
         if self.am_sync_running {
             let cancel_w = Self::fitted_w(r, "取消同步", 12.1, 600, 28.0, 84.0);
             let cancel_btn = RectF::new(left_cursor - cancel_w - 8.0, y + 4.0, cancel_w, 30.0);
-            let cancel_hov = cancel_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let cancel_hov = allow_hov && cancel_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
             r.draw_liquid_glass_button(
                 cancel_btn,
                 15.0,
@@ -4569,7 +4622,7 @@ impl AppUi {
                 cancel_btn,
                 12.1,
                 600,
-                Theme::text_primary(),
+                Theme::on_accent(Theme::accent()),
                 TextAlign::Center,
                 true,
                 false,
@@ -4591,7 +4644,7 @@ impl AppUi {
         };
         let sync_w = Self::fitted_w(r, &sync_lbl, 12.3, 600, 42.0, min_w);
         let sync_btn = RectF::new(left_cursor - sync_w - 8.0, y + 4.0, sync_w, 30.0);
-        let sync_hov = sync_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let sync_hov = allow_hov && sync_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
         r.draw_liquid_glass_button(
             sync_btn,
             15.0,
@@ -4647,7 +4700,7 @@ impl AppUi {
         let pause_w = Self::fitted_w(r, pause_lbl, 12.2, 500, 28.0, 100.0);
         if left_cursor - x0 >= title_w + pause_w {
             let pause_btn = RectF::new(left_cursor - pause_w - 8.0, y + 4.0, pause_w, 30.0);
-            let pause_hov = pause_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let pause_hov = allow_hov && pause_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
             r.draw_liquid_glass_button(
                 pause_btn,
                 15.0,
@@ -4690,7 +4743,7 @@ impl AppUi {
         let up_w = Self::fitted_w(r, up_lbl, 11.8, 500, 42.0, 152.0);
         if left_cursor - x0 >= title_w + up_w + 16.0 {
             let up_btn = RectF::new(left_cursor - up_w - 8.0, y + 4.0, up_w, 30.0);
-            let up_hov = up_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let up_hov = allow_hov && up_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
             r.draw_liquid_glass_button(
                 up_btn,
                 15.0,
@@ -4807,7 +4860,7 @@ impl AppUi {
                 false,
             );
             let dir_btn = RectF::new(card.right() - 122.0, cy, 108.0, 24.0);
-            let dir_hov = dir_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let dir_hov = allow_hov && dir_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
             r.draw_liquid_glass_button(
                 dir_btn,
                 12.0,
@@ -4879,7 +4932,7 @@ impl AppUi {
                         continue;
                     }
                     let prow = RectF::new(card.x + 12.0, cy, card.w - 24.0, 46.0);
-                    let phov = prow.contains(self.mouse_pos.0, self.mouse_pos.1);
+                    let phov = allow_hov && prow.contains(self.mouse_pos.0, self.mouse_pos.1);
                     r.fill_rounded_rect(
                         prow,
                         9.0,
@@ -4964,7 +5017,7 @@ impl AppUi {
                     let mut action_right = prow.right() - 10.0;
                     if show_row_actions {
                         let del_r = RectF::new(action_right - 26.0, prow.y + 11.0, 26.0, 24.0);
-                        let del_hov = del_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        let del_hov = allow_hov && del_r.contains(self.mouse_pos.0, self.mouse_pos.1);
                         r.fill_rounded_rect(
                             del_r,
                             7.0,
@@ -4991,7 +5044,8 @@ impl AppUi {
                         action_right = del_r.x - 6.0;
 
                         let retry_r = RectF::new(action_right - 46.0, prow.y + 11.0, 46.0, 24.0);
-                        let retry_hov = retry_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        let retry_hov =
+                            allow_hov && retry_r.contains(self.mouse_pos.0, self.mouse_pos.1);
                         r.fill_rounded_rect(
                             retry_r,
                             7.0,
@@ -5107,8 +5161,8 @@ impl AppUi {
 
             let rev_btn = RectF::new(row.right() - 106.0, row.y + 13.0, 44.0, 28.0);
             let del_btn = RectF::new(row.right() - 54.0, row.y + 13.0, 40.0, 28.0);
-            let rev_hov = rev_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let del_hov = del_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let rev_hov = allow_hov && rev_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let del_hov = allow_hov && del_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
             r.draw_liquid_glass_button(
                 rev_btn,
                 7.0,

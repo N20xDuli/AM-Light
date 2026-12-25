@@ -549,7 +549,8 @@ impl AppUi {
         action: UiAction,
     ) {
         let is_light = Theme::is_light();
-        let hov = rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let hov =
+            self.mouse_pos.1 >= TOP_BAR_GUARD_H && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
         let hov_t = self.eval_hover_alpha(fnv1a_hover_key(hover_ns, hover_id), hov);
         let radius = (rect.h * 0.5).min(8.0);
         let bg = if active {
@@ -652,7 +653,8 @@ impl AppUi {
         );
         r.pop_clip();
         let btn = RectF::new(card.center_x() - 48.0, card.y + 100.0, 96.0, 32.0);
-        let hov = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let hov =
+            self.mouse_pos.1 >= TOP_BAR_GUARD_H && btn.contains(self.mouse_pos.0, self.mouse_pos.1);
         let hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_err", "retry"), hov);
         r.fill_rounded_rect(
             btn,
@@ -1593,7 +1595,11 @@ impl AppUi {
     fn draw_bili_home_header(&mut self, r: &mut D2DRenderer, x0: f32, y: f32, w: f32) -> f32 {
         let is_light = Theme::is_light();
         let h = 46.0;
+        let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
         let bar = RectF::new(x0, y, w, h);
+        if bar.bottom() < -16.0 || bar.y > r.logical_height() + 32.0 {
+            return y + h + 16.0;
+        }
         r.fill_rounded_rect(bar, 10.0, bili_surface(is_light));
         r.stroke_rounded_rect(bar, 10.0, bili_border(is_light), 1.0);
 
@@ -1636,7 +1642,7 @@ impl AppUi {
                 (BiliHomeTab::Popular, BiliHomeTab::Popular | BiliHomeTab::Ranking(_)) => true,
                 _ => tab == active_tab,
             };
-            let hov = nr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov = allow_hov && nr.contains(self.mouse_pos.0, self.mouse_pos.1);
             let hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_hdr_nav", label), hov);
             let col = if is_act {
                 bili_pink_text(is_light)
@@ -1674,7 +1680,7 @@ impl AppUi {
             let sw = mid_avail.clamp(96.0, 400.0);
             let sx = mid_l + (mid_avail - sw) * 0.5;
             let sr = RectF::new(sx, bar.center_y() - 16.0, sw, 32.0);
-            let s_hov = sr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let s_hov = allow_hov && sr.contains(self.mouse_pos.0, self.mouse_pos.1);
             let s_hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_hdr", "search"), s_hov);
             r.fill_rounded_rect(
                 sr,
@@ -1728,7 +1734,7 @@ impl AppUi {
         let mut qx = right_x;
         for (label, icon, badge, route) in quick_items {
             let qr = RectF::new(qx, bar.y + 4.0, q_btn_w, bar.h - 8.0);
-            let q_hov = qr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let q_hov = allow_hov && qr.contains(self.mouse_pos.0, self.mouse_pos.1);
             let q_hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_hdr_q", label), q_hov);
             if q_hov_t > 0.01 {
                 r.fill_rounded_rect(qr, 7.0, Theme::ink(0.05 * q_hov_t));
@@ -1834,12 +1840,16 @@ impl AppUi {
                 UiAction::SelectBiliHomeTab(BiliHomeTab::Ranking(0)),
             ),
         ];
+        let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
+        if y + strip_h < -16.0 || y > r.logical_height() + 32.0 {
+            return y + strip_h + 18.0;
+        }
         let entry_w = 46.0;
         let entry_gap = 12.0;
         let mut ex = x0;
         for (label, bg, icon, action) in quick_entries {
             let er = RectF::new(ex, y + 1.0, entry_w, strip_h - 2.0);
-            let hov = er.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov = allow_hov && er.contains(self.mouse_pos.0, self.mouse_pos.1);
             let hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_ch_q", label), hov);
             let cr = RectF::new(er.center_x() - 20.0, er.y, 40.0, 40.0);
             r.fill_circle(
@@ -1886,7 +1896,7 @@ impl AppUi {
         let sub_y = y + 36.0;
         let toview_w = if show_hires { 76.0 } else { util_w };
         let toview_r = RectF::new(util_x, sub_y - 1.0, toview_w, 26.0);
-        let tv_hov = toview_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let tv_hov = allow_hov && toview_r.contains(self.mouse_pos.0, self.mouse_pos.1);
         let tv_hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_ch_u", "toview"), tv_hov);
         let tv_bg = bili_pill_bg(is_light).lerp(BILI_PINK.with_alpha(0.14), tv_hov_t);
         let tv_bd = bili_border(is_light).lerp(BILI_PINK.with_alpha(0.45), tv_hov_t);
@@ -1966,7 +1976,7 @@ impl AppUi {
                     pill_h,
                 );
                 let is_act = matches!(active_tab, BiliHomeTab::Partition { rid, .. } if rid == ch.rid);
-                let hov = pr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let hov = allow_hov && pr.contains(self.mouse_pos.0, self.mouse_pos.1);
                 let hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_ch", ch.label), hov);
                 let bg = if is_act {
                     BILI_PINK.with_alpha(if is_light { 0.13 } else { 0.22 })
@@ -2091,9 +2101,14 @@ impl AppUi {
         if slides.is_empty() {
             return;
         }
+        if hero.bottom() < -40.0 || hero.y > r.logical_height() + 60.0 {
+            self.bili_home.carousel_hovered = false;
+            return;
+        }
+        let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
         let is_light = Theme::is_light();
         let slide_count = slides.len();
-        let hov = hero.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let hov = allow_hov && hero.contains(self.mouse_pos.0, self.mouse_pos.1);
         self.bili_home.carousel_hovered = hov;
         if slide_count > 1
             && !self.settings.reduce_motion
@@ -2219,7 +2234,7 @@ impl AppUi {
                 (prev_r, SfIcon::ChevronLeft, "prev", -1i32),
                 (next_r, SfIcon::ChevronRight, "next", 1i32),
             ] {
-                let bh = br.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let bh = allow_hov && br.contains(self.mouse_pos.0, self.mouse_pos.1);
                 let bt = self.eval_hover_alpha(fnv1a_hover_key("bili_car", key), bh);
                 r.fill_rounded_rect(br, 8.0, Color::rgba(255, 255, 255, 0.14 + 0.16 * bt));
                 r.draw_icon(icon, br.inset(7.0, 7.0), Color::rgb(255, 255, 255));
@@ -2336,7 +2351,9 @@ impl AppUi {
             let btn_w = 180.0;
             let btn_h = 38.0;
             let btn = RectF::new(x0 + (w - btn_w) * 0.5, y, btn_w, btn_h);
-            let hov = !loading && btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov = !loading
+                && self.mouse_pos.1 >= TOP_BAR_GUARD_H
+                && btn.contains(self.mouse_pos.0, self.mouse_pos.1);
             let hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_home", "load_more"), hov);
             r.fill_rounded_rect(
                 btn,
@@ -2446,8 +2463,9 @@ impl AppUi {
         } else {
             item.bvid.as_str()
         };
-        let card_hov = card_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let cover_hov = cover.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
+        let card_hov = allow_hov && card_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let cover_hov = allow_hov && cover.contains(self.mouse_pos.0, self.mouse_pos.1);
         let cov_t = self.eval_hover_alpha(fnv1a_hover_key(key_prefix, key_id), cover_hov);
         let ttl_t = self.eval_hover_alpha(fnv1a_hover_key("bv_ttl", key_id), card_hov);
 
@@ -2583,7 +2601,7 @@ impl AppUi {
             } else {
                 add_r
             };
-            let a_hov = audio_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let a_hov = allow_hov && audio_r.contains(self.mouse_pos.0, self.mouse_pos.1);
             r.fill_rounded_rect(
                 audio_r,
                 6.0,
@@ -2604,7 +2622,7 @@ impl AppUi {
                 });
             }
             if has_bvid {
-                let p_hov = add_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let p_hov = allow_hov && add_r.contains(self.mouse_pos.0, self.mouse_pos.1);
                 r.fill_rounded_rect(
                     add_r,
                     6.0,
@@ -2714,7 +2732,8 @@ impl AppUi {
         r.pop_clip();
     }
 
-    /// Renders a responsive 16:9 grid of Bilibili track/video items, queuing the full slice on click.
+    /// Renders a responsive 16:9 grid of Bilibili track/video items, reusing a cached `Arc` queue
+    /// instead of cloning the full track slice on every frame.
     pub(in crate::app_ui) fn draw_bili_video_track_grid(
         &mut self,
         r: &mut D2DRenderer,
@@ -2733,22 +2752,62 @@ impl AppUi {
         let col_w = ((w - gap_x * (cols - 1) as f32) / cols as f32).max(140.0);
         let cover_h = (col_w * 9.0 / 16.0).round();
         let card_h = cover_h + 68.0;
+        let total_rows = tracks.len().div_ceil(cols);
+        let total_h = total_rows as f32 * (card_h + gap_y);
         let win_h = r.logical_height();
+        if y + total_h < -80.0 || y > win_h + 120.0 {
+            return y + total_h;
+        }
+        let queue = cached_bili_track_queue_arc(tracks);
+        self.draw_bili_video_track_grid_arc(r, x0, y, w, &queue, key_prefix)
+    }
+
+    /// Renders a responsive 16:9 grid of Bilibili track/video items backed by a pre-shared `Arc`.
+    pub(in crate::app_ui) fn draw_bili_video_track_grid_arc(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        y: f32,
+        w: f32,
+        queue: &std::sync::Arc<Vec<AgentTrackInput>>,
+        key_prefix: &str,
+    ) -> f32 {
+        let tracks = queue.as_slice();
+        if tracks.is_empty() {
+            return y;
+        }
+        let cols = bili_grid_columns(w);
+        let gap_x = 16.0;
+        let gap_y = 20.0;
+        let col_w = ((w - gap_x * (cols - 1) as f32) / cols as f32).max(140.0);
+        let cover_h = (col_w * 9.0 / 16.0).round();
+        let card_h = cover_h + 68.0;
+        let stride_y = card_h + gap_y;
+        let total_rows = tracks.len().div_ceil(cols);
+        let total_h = total_rows as f32 * stride_y;
+        let win_h = r.logical_height();
+        if y + total_h < -80.0 || y > win_h + 120.0 {
+            return y + total_h;
+        }
+        let first_row = (((-80.0 - y) / stride_y).floor() as isize).clamp(0, total_rows as isize) as usize;
+        let end_row = ((((win_h + 120.0 - y) / stride_y).ceil() as isize) + 1)
+            .clamp(first_row as isize, total_rows as isize) as usize;
+        let start_i = (first_row * cols).min(tracks.len());
+        let end_i = (end_row * cols).min(tracks.len());
         let cur_aid = self.smtc.adam_id.clone().unwrap_or_default();
 
-        let queue = std::sync::Arc::new(tracks.to_vec());
-        for (i, track) in tracks.iter().enumerate() {
+        for (i, track) in tracks.iter().enumerate().take(end_i).skip(start_i) {
             let row = i / cols;
             let col = i % cols;
             let cx = x0 + col as f32 * (col_w + gap_x);
-            let cy = y + row as f32 * (card_h + gap_y);
+            let cy = y + row as f32 * stride_y;
             if cy + card_h < -80.0 || cy > win_h + 120.0 {
                 continue;
             }
             let item = bili_item_from_track(track);
             let card_r = RectF::new(cx, cy, col_w, card_h);
             let act = UiAction::PlayBiliVideoQueue {
-                tracks: std::sync::Arc::clone(&queue),
+                tracks: std::sync::Arc::clone(queue),
                 index: i,
             };
             self.draw_bili_video_card_with_action(r, card_r, &item, None, key_prefix, Some(act));
@@ -2758,7 +2817,7 @@ impl AppUi {
                 r.stroke_rounded_rect(RectF::new(cx, cy, col_w, cover_h), 8.0, BILI_PINK, 2.0);
             }
         }
-        y + tracks.len().div_ceil(cols) as f32 * (card_h + gap_y)
+        y + total_h
     }
 
     /// Renders `MediaCardItem` collections/playlists/videos as 16:9 cover cards in Bilibili Video Mode,
@@ -2940,6 +2999,70 @@ impl AppUi {
         }
         y + items.len().div_ceil(cols) as f32 * (card_h + gap_y)
     }
+}
+
+fn bili_track_slice_sig(tracks: &[AgentTrackInput]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (tracks.len() as u64);
+    for t in tracks {
+        for &b in t.id.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= t.duration_sec.to_bits();
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        if let Some(ref u) = t.artwork_url {
+            h ^= u.len() as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+pub(in crate::app_ui) fn cached_bili_track_queue_arc(
+    tracks: &[AgentTrackInput],
+) -> std::sync::Arc<Vec<AgentTrackInput>> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<(u64, std::sync::Arc<Vec<AgentTrackInput>>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let sig = bili_track_slice_sig(tracks);
+    CACHE.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if let Some(pos) = list.iter().position(|(k, v)| {
+            *k == sig
+                && v.len() == tracks.len()
+                && v.iter().zip(tracks.iter()).all(|(a, b)| {
+                    a.id == b.id
+                        && a.name == b.name
+                        && a.artist_name == b.artist_name
+                        && a.artwork_url == b.artwork_url
+                        && a.duration_sec.to_bits() == b.duration_sec.to_bits()
+                })
+        }) {
+            if pos > 0 {
+                let entry = list.remove(pos);
+                list.insert(0, entry);
+            }
+            return std::sync::Arc::clone(&list[0].1);
+        }
+        let arc = std::sync::Arc::new(tracks.to_vec());
+        list.insert(0, (sig, std::sync::Arc::clone(&arc)));
+        list.truncate(4);
+        arc
+    })
+}
+
+pub(in crate::app_ui) fn bili_video_grid_height(w: f32, count: usize, meta_h: f32) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    let cols = bili_grid_columns(w);
+    let gap_x = 16.0;
+    let gap_y = 20.0;
+    let col_w = ((w - gap_x * (cols - 1) as f32) / cols as f32).max(140.0);
+    let cover_h = (col_w * 9.0 / 16.0).round();
+    let card_h = cover_h + meta_h;
+    count.div_ceil(cols) as f32 * (card_h + gap_y)
 }
 
 #[cfg(test)]

@@ -151,39 +151,26 @@ pub fn eval_indeterminate_arc_geometry(
 }
 
 impl D2DRenderer {
-    #[allow(clippy::too_many_arguments)]
-    fn draw_circular_arc_segment(
-        &self,
-        start: (f32, f32),
-        end: (f32, f32),
-        radius: f32,
-        is_large_arc: bool,
-        stroke_w: f32,
-        color: Color,
-    ) {
-        if !radius.is_finite() || radius <= 0.5 || !stroke_w.is_finite() || stroke_w <= 0.05 {
-            return;
+    fn get_or_create_unit_arc_geom(&self, sweep_q: u16) -> Option<ID2D1PathGeometry> {
+        if let Some(cached) = self.arc_geom_cache.borrow_mut().get_touch(&sweep_q).cloned() {
+            return Some(cached);
         }
-        if color.a <= 0.002 {
-            return;
-        }
+        let q_rad = (sweep_q as f32) * (2.0 * PI / 720.0);
+        let end_pt = pt2(q_rad.cos(), q_rad.sin());
+        let is_large = sweep_q > 360;
         unsafe {
-            let Ok(geom) = self.d2d_factory.CreatePathGeometry() else {
-                return;
-            };
-            let Ok(sink) = geom.Open() else {
-                return;
-            };
-            sink.BeginFigure(pt2(start.0, start.1), D2D1_FIGURE_BEGIN_HOLLOW);
+            let geom: ID2D1PathGeometry = self.d2d_factory.CreatePathGeometry().ok()?.into();
+            let sink = geom.Open().ok()?;
+            sink.BeginFigure(pt2(1.0, 0.0), D2D1_FIGURE_BEGIN_HOLLOW);
             let arc = D2D1_ARC_SEGMENT {
-                point: pt2(end.0, end.1),
+                point: end_pt,
                 size: D2D_SIZE_F {
-                    width: radius,
-                    height: radius,
+                    width: 1.0,
+                    height: 1.0,
                 },
                 rotationAngle: 0.0,
                 sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                arcSize: if is_large_arc {
+                arcSize: if is_large {
                     D2D1_ARC_SIZE_LARGE
                 } else {
                     D2D1_ARC_SIZE_SMALL
@@ -191,10 +178,60 @@ impl D2DRenderer {
             };
             sink.AddArc(&arc);
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            if sink.Close().is_ok() {
-                self.dc
-                    .DrawGeometry(&geom, self.brush(color), stroke_w, &self.round_stroke);
-            }
+            sink.Close().ok()?;
+            self.arc_geom_cache
+                .borrow_mut()
+                .insert(sweep_q, geom.clone(), ARC_GEOM_CACHE_CAP);
+            Some(geom)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_circular_arc_segment(
+        &self,
+        cx: f32,
+        cy: f32,
+        start: (f32, f32),
+        sweep_rad: f32,
+        radius: f32,
+        stroke_w: f32,
+        color: Color,
+    ) {
+        if !radius.is_finite()
+            || radius <= 0.5
+            || !stroke_w.is_finite()
+            || stroke_w <= 0.05
+            || !sweep_rad.is_finite()
+            || sweep_rad <= 0.001
+        {
+            return;
+        }
+        if color.a <= 0.002 {
+            return;
+        }
+        let sweep_q = ((sweep_rad / (2.0 * PI)) * 720.0).round().clamp(1.0, 719.0) as u16;
+        let Some(geom) = self.get_or_create_unit_arc_geom(sweep_q) else {
+            return;
+        };
+        let start_angle = (start.1 - cy).atan2(start.0 - cx);
+        let (sin_a, cos_a) = start_angle.sin_cos();
+        let local_xf = Matrix3x2 {
+            M11: radius * cos_a,
+            M12: radius * sin_a,
+            M21: -radius * sin_a,
+            M22: radius * cos_a,
+            M31: cx,
+            M32: cy,
+        };
+        let unit_w = stroke_w / radius.max(0.5);
+        unsafe {
+            let mut saved_xf = Matrix3x2::identity();
+            self.dc.GetTransform(&mut saved_xf);
+            let combined = mat3x2_mul(&local_xf, &saved_xf);
+            self.dc.SetTransform(&combined);
+            self.dc
+                .DrawGeometry(&geom, self.brush(color), unit_w, &self.round_stroke);
+            self.dc.SetTransform(&saved_xf);
         }
     }
 
@@ -234,11 +271,10 @@ impl D2DRenderer {
             }
             ProgressArcKind::Arc {
                 start,
-                end,
-                is_large_arc,
+                sweep_rad,
                 ..
             } => {
-                self.draw_circular_arc_segment(start, end, radius, is_large_arc, stroke_w, active_color);
+                self.draw_circular_arc_segment(cx, cy, start, sweep_rad, radius, stroke_w, active_color);
             }
         }
     }
@@ -274,12 +310,11 @@ impl D2DRenderer {
         let geom = eval_indeterminate_arc_geometry(cx, cy, radius, phase, reduce_motion);
         if let ProgressArcKind::Arc {
             start,
-            end,
-            is_large_arc,
+            sweep_rad,
             ..
         } = geom.kind
         {
-            self.draw_circular_arc_segment(start, end, radius, is_large_arc, stroke_w, active_color);
+            self.draw_circular_arc_segment(cx, cy, start, sweep_rad, radius, stroke_w, active_color);
         }
     }
 }

@@ -2400,85 +2400,106 @@ impl AppUi {
         cw: f32,
         view_h: f32,
     ) -> f32 {
-        let (folders, network): (Vec<_>, Vec<_>) = self
-            .settings
-            .local_sources
-            .iter()
-            .cloned()
-            .partition(|s| s.kind == LocalSourceKind::LocalFolder);
+        let total_sources = self.settings.local_sources.len();
         let editor_open = self.nas_editor.open;
         let editor_h = match (editor_open, self.nas_editor.test_result.is_some()) {
             (false, _) => 0.0,
             (true, false) => 220.0,
             (true, true) => 242.0,
         };
-        let status = if self.local_scanning {
-            "正在扫描…".to_string()
-        } else {
-            self.local_home_summary.clone()
-        };
         let header = "音乐";
         let h = ROW_H * 2.0
-            + NOTE_H * (folders.len() + network.len()) as f32
+            + NOTE_H * total_sources as f32
             + editor_h
             + NOTE_H;
         if on_screen(y, group_height(header, h, 0.0), view_h) {
+            let status = if self.local_scanning {
+                "正在扫描…".to_string()
+            } else {
+                self.local_home_summary.clone()
+            };
+            let sources = std::mem::take(&mut self.settings.local_sources);
             let mut next = row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, header, h), cw);
-            self.draw_settings_button_row(
-                r,
-                next(ROW_H),
-                RowKind::First,
-                "音乐文件夹",
-                "",
-                [
-                    ("打开音频文件", Some(UiAction::PickLocalAudioFiles)),
-                    ("添加音乐文件夹", Some(UiAction::PickLocalFolder)),
-                ],
-            );
-            for source in folders {
-                self.draw_library_location_row(
+            let r0 = next(ROW_H);
+            if r0.bottom() >= -40.0 && r0.y <= view_h + 40.0 {
+                self.draw_settings_button_row(
                     r,
-                    next(NOTE_H),
-                    &source.name,
-                    &source.path_or_url,
-                    UiAction::RemoveLocalSource(source.id),
+                    r0,
+                    RowKind::First,
+                    "音乐文件夹",
+                    "",
+                    [
+                        ("打开音频文件", Some(UiAction::PickLocalAudioFiles)),
+                        ("添加音乐文件夹", Some(UiAction::PickLocalFolder)),
+                    ],
                 );
             }
-            self.draw_settings_button_row(
-                r,
-                next(ROW_H),
-                RowKind::Next,
-                "网络位置",
-                "",
-                [("添加网络位置", Some(UiAction::ToggleNasEditor))],
-            );
+            for source in sources
+                .iter()
+                .filter(|s| s.kind == LocalSourceKind::LocalFolder)
+            {
+                let rr = next(NOTE_H);
+                if rr.bottom() < -40.0 || rr.y > view_h + 40.0 {
+                    continue;
+                }
+                self.draw_library_location_row(
+                    r,
+                    rr,
+                    &source.name,
+                    &source.path_or_url,
+                    UiAction::RemoveLocalSource(source.id.clone()),
+                );
+            }
+            let r_net = next(ROW_H);
+            if r_net.bottom() >= -40.0 && r_net.y <= view_h + 40.0 {
+                self.draw_settings_button_row(
+                    r,
+                    r_net,
+                    RowKind::Next,
+                    "网络位置",
+                    "",
+                    [("添加网络位置", Some(UiAction::ToggleNasEditor))],
+                );
+            }
             if editor_open {
                 self.draw_nas_editor(r, next(editor_h));
             }
-            for source in network {
+            for source in sources
+                .iter()
+                .filter(|s| s.kind != LocalSourceKind::LocalFolder)
+            {
+                let rr = next(NOTE_H);
+                if rr.bottom() < -40.0 || rr.y > view_h + 40.0 {
+                    continue;
+                }
                 self.draw_library_location_row(
                     r,
-                    next(NOTE_H),
+                    rr,
                     &format!("{} · {}", source.kind.label(), source.name),
                     &source.path_or_url,
-                    UiAction::RemoveLocalSource(source.id),
+                    UiAction::RemoveLocalSource(source.id.clone()),
                 );
             }
-            self.draw_settings_button_row(
-                r,
-                next(NOTE_H),
-                RowKind::Next,
-                "重新扫描",
-                &status,
-                [("扫描", Some(UiAction::RescanLocalLibrary))],
-            );
+            let r_scan = next(NOTE_H);
+            if r_scan.bottom() >= -40.0 && r_scan.y <= view_h + 40.0 {
+                self.draw_settings_button_row(
+                    r,
+                    r_scan,
+                    RowKind::Next,
+                    "重新扫描",
+                    &status,
+                    [("扫描", Some(UiAction::RescanLocalLibrary))],
+                );
+            }
+            self.settings.local_sources = sources;
         }
         y += group_height(header, h, 0.0);
 
-        let dirs = self.settings.lyrics_library_dirs.clone();
+        let dirs_len = self.settings.lyrics_library_dirs.len();
         let header = "歌词";
-        let h = NOTE_H + NOTE_H * dirs.len() as f32;
+        let h = NOTE_H + NOTE_H * dirs_len as f32;
         if on_screen(y, group_height(header, h, 0.0), view_h) {
+            let dirs = std::mem::take(&mut self.settings.lyrics_library_dirs);
             let mut next = row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, header, h), cw);
             self.draw_settings_button_row(
                 r,
@@ -2488,21 +2509,25 @@ impl AppUi {
                 &format!("{} 份歌词", self.local_lyrics_indexed_count),
                 [("添加歌词文件夹", Some(UiAction::PickLyricsLibraryDir))],
             );
-            for dir in dirs {
-                let leaf = std::path::Path::new(&dir)
+            for dir in &dirs {
+                let rr = next(NOTE_H);
+                if rr.bottom() < -40.0 || rr.y > view_h + 40.0 {
+                    continue;
+                }
+                let leaf = std::path::Path::new(dir)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&dir)
-                    .to_string();
+                    .unwrap_or(dir);
                 self.draw_library_location_row(
                     r,
-                    next(NOTE_H),
-                    &leaf,
-                    &dir,
+                    rr,
+                    leaf,
+                    dir,
                     UiAction::RemoveLyricsLibraryDir(dir.clone()),
                 );
             }
+            self.settings.lyrics_library_dirs = dirs;
         }
         y += group_height(header, h, 0.0);
 
@@ -4617,10 +4642,12 @@ impl AppUi {
                         cx + cw - 18.0 - st_total_w - 8.0,
                     );
                         let mut sx = cx + cw - 18.0 - st_total_w;
+                        let guard_y = self.settings_top_guard_y();
                         for style in d2d_renderer::QualityIconStyle::ALL {
                             let selected = current_style == style;
                             let pr = RectF::new(sx, ry + 10.0, st_pill_w, 28.0);
-                            let hov = pr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                            let hov = self.mouse_pos.1 >= guard_y
+                                && pr.contains(self.mouse_pos.0, self.mouse_pos.1);
                             let bg = if selected {
                                 q_accent.with_alpha(if is_light { 0.16 } else { 0.28 })
                             } else if hov {
@@ -4742,10 +4769,12 @@ impl AppUi {
                 cx + cw - 18.0 - col_total - 8.0,
             );
             let mut cpx = cx + cw - 18.0 - col_total;
+            let guard_y = self.settings_top_guard_y();
             for fcol in d2d_renderer::QualityBadgeFillColor::ALL {
                 let selected = qcfg.fill_color == fcol;
                 let pr = RectF::new(cpx, ry + 11.0, col_w, 26.0);
-                let hov = pr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let hov = self.mouse_pos.1 >= guard_y
+                    && pr.contains(self.mouse_pos.0, self.mouse_pos.1);
                 let bg = if selected {
                     q_accent.with_alpha(if is_light { 0.16 } else { 0.28 })
                 } else if hov {
@@ -5195,86 +5224,92 @@ impl AppUi {
         view_h: f32,
     ) -> f32 {
         let muted_56 = Self::settings_note_color();
-        let entries = self.cache_overview.entries.clone();
         let scanning = self.cache_overview.scanning;
-        let h = NOTE_H + entries.len() as f32 * 54.0;
-        let cy = Self::draw_settings_card(r, cx, y, cw, "", h);
-        let total = cache_stats::format_cache_bytes(self.cache_overview.total_bytes);
-        self.draw_settings_button_row(
-            r,
-            RectF::new(cx, cy, cw, NOTE_H),
-            RowKind::First,
-            &format!("总计 {total}"),
-            &if scanning {
-                "正在统计…".to_string()
-            } else {
-                format!("{} 个文件", self.cache_overview.total_files)
-            },
-            [
-                ("刷新", (!scanning).then_some(UiAction::RefreshCacheStats)),
-                (
-                    "清空全部",
-                    (!scanning).then(|| {
-                        UiAction::AskBefore(Box::new(UiAction::ClearPlatformCache("all")))
-                    }),
-                ),
-            ],
-        );
-        let mut py = cy + NOTE_H;
-        for ent in &entries {
-            Self::draw_ipad_divider(r, cx, cw, py);
-            let clear_btn_r = RectF::new(cx + cw - 18.0 - 52.0, py + 14.0, 52.0, 26.0);
-            let size_r = RectF::new(clear_btn_r.x - 86.0, py, 78.0, 54.0);
-            let lbl_w = (size_r.x - (cx + 18.0) - 8.0).max(110.0);
-            r.draw_text(
-                &i18n::ui_label(ent.label),
-                RectF::new(cx + 18.0, py + 7.0, lbl_w, 20.0),
-                13.8,
-                500,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            r.draw_text(
-                &ent.status_detail,
-                RectF::new(cx + 18.0, py + 29.0, lbl_w, 16.0),
-                11.2,
-                400,
-                muted_56,
-                TextAlign::Left,
-                true,
-                false,
-            );
-            r.draw_mono_text(
-                &cache_stats::format_cache_bytes(ent.bytes),
-                size_r,
-                12.4,
-                600,
-                if ent.bytes > 0 { Theme::text_primary() } else { muted_56 },
-                TextAlign::Right,
-                true,
-            );
-            self.draw_ipad_pill_btn(
+        let h = NOTE_H + self.cache_overview.entries.len() as f32 * 54.0;
+        let total_gh = group_height("", h, 20.0);
+        if on_screen(y, total_gh, view_h) {
+            let entries = std::mem::take(&mut self.cache_overview.entries);
+            let cy = Self::draw_settings_card(r, cx, y, cw, "", h);
+            let total = cache_stats::format_cache_bytes(self.cache_overview.total_bytes);
+            self.draw_settings_button_row(
                 r,
-                clear_btn_r,
-                "清理",
-                None,
-                false,
-                (ent.clearable && !self.cache_overview.scanning)
-                    .then_some(UiAction::ClearPlatformCache(ent.id)),
+                RectF::new(cx, cy, cw, NOTE_H),
+                RowKind::First,
+                &format!("总计 {total}"),
+                &if scanning {
+                    "正在统计…".to_string()
+                } else {
+                    format!("{} 个文件", self.cache_overview.total_files)
+                },
+                [
+                    ("刷新", (!scanning).then_some(UiAction::RefreshCacheStats)),
+                    (
+                        "清空全部",
+                        (!scanning).then(|| {
+                            UiAction::AskBefore(Box::new(UiAction::ClearPlatformCache("all")))
+                        }),
+                    ),
+                ],
             );
-            py += 54.0;
+            let mut py = cy + NOTE_H;
+            for ent in &entries {
+                if py + 54.0 >= -40.0 && py <= view_h + 40.0 {
+                    Self::draw_ipad_divider(r, cx, cw, py);
+                    let clear_btn_r = RectF::new(cx + cw - 18.0 - 52.0, py + 14.0, 52.0, 26.0);
+                    let size_r = RectF::new(clear_btn_r.x - 86.0, py, 78.0, 54.0);
+                    let lbl_w = (size_r.x - (cx + 18.0) - 8.0).max(110.0);
+                    r.draw_text(
+                        &i18n::ui_label(ent.label),
+                        RectF::new(cx + 18.0, py + 7.0, lbl_w, 20.0),
+                        13.8,
+                        500,
+                        Theme::text_primary(),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    r.draw_text(
+                        &ent.status_detail,
+                        RectF::new(cx + 18.0, py + 29.0, lbl_w, 16.0),
+                        11.2,
+                        400,
+                        muted_56,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    r.draw_mono_text(
+                        &cache_stats::format_cache_bytes(ent.bytes),
+                        size_r,
+                        12.4,
+                        600,
+                        if ent.bytes > 0 { Theme::text_primary() } else { muted_56 },
+                        TextAlign::Right,
+                        true,
+                    );
+                    self.draw_ipad_pill_btn(
+                        r,
+                        clear_btn_r,
+                        "清理",
+                        None,
+                        false,
+                        (ent.clearable && !self.cache_overview.scanning)
+                            .then_some(UiAction::ClearPlatformCache(ent.id)),
+                    );
+                }
+                py += 54.0;
+            }
+            Self::draw_ipad_section_footer(
+                r,
+                cx,
+                cy + h,
+                cw,
+                "不会删除登录信息和已下载的歌曲。",
+                20.0,
+            );
+            self.cache_overview.entries = entries;
         }
-        Self::draw_ipad_section_footer(
-            r,
-            cx,
-            cy + h,
-            cw,
-            "不会删除登录信息和已下载的歌曲。",
-            20.0,
-        );
-        y += group_height("", h, 20.0);
+        y += total_gh;
 
         if on_screen(y, ROW_H, view_h) {
             let top = Self::draw_settings_card(r, cx, y, cw, "", ROW_H);
@@ -5572,9 +5607,8 @@ impl AppUi {
     ) -> f32 {
         let is_light = Theme::is_light();
         let ios_blue = link_color();
-        let sup_items = self.supporters.items.clone();
+        let sup_items = std::mem::take(&mut self.supporters.items);
         let sup_loading = self.supporters.loading;
-        let sup_err = self.supporters.error.clone();
         let guard_y = self.settings_top_guard_y();
         // An empty list has its own button.
         if !sup_items.is_empty() {
@@ -5612,12 +5646,12 @@ impl AppUi {
                 Self::draw_ipad_card_box(r, card, false);
 
                 if sup_items.is_empty() {
-                    let msg = if sup_loading {
-                        i18n::translate_ui_text("正在获取支持者列表...").into_owned()
-                    } else if let Some(ref err) = sup_err {
-                        err.clone()
+                    let msg: std::borrow::Cow<'_, str> = if sup_loading {
+                        i18n::translate_ui_text("正在获取支持者列表...")
+                    } else if let Some(ref err) = self.supporters.error {
+                        std::borrow::Cow::Borrowed(err.as_str())
                     } else {
-                        i18n::translate_ui_text("暂无支持者数据").into_owned()
+                        i18n::translate_ui_text("暂无支持者数据")
                     };
                     let btn_w = if !sup_loading { 64.0f32 } else { 0.0f32 };
                     let text_w =
@@ -5656,6 +5690,10 @@ impl AppUi {
                     let cell_w =
                         ((cw - grid_pad * 2.0 - cell_gap_x * ((cols - 1) as f32)) / (cols as f32))
                             .max(120.0);
+                    const MAX_AVATAR_OPS_PER_FRAME: usize = 4;
+                    let mut decodes_this_frame = 0usize;
+                    let mut fetches_this_frame = 0usize;
+                    let mut more_avatars_pending = false;
                     for (idx, entry) in sup_items.iter().enumerate() {
                         let row_i = idx / cols;
                         let col_i = idx % cols;
@@ -5665,6 +5703,9 @@ impl AppUi {
                             cell_w,
                             cell_h,
                         );
+                        if cell_r.bottom() < -40.0 || cell_r.y > view_h + 40.0 {
+                            continue;
+                        }
                         let clickable = entry.profile_url.is_some();
                         let hov = clickable
                             && self.mouse_pos.1 >= guard_y
@@ -5681,18 +5722,41 @@ impl AppUi {
                         );
                         let av_key = format!("supporter-avatar://{}", entry.id);
                         if !r.has_artwork(&av_key, false) {
-                            if let Some(cached_bytes) =
-                                self.supporters.avatar_bytes.get(&av_key).cloned()
+                            let decoded = if let Some(cached_bytes) =
+                                self.supporters.avatar_bytes.get(&av_key)
                             {
-                                if r.insert_artwork_bytes(av_key.clone(), &cached_bytes, false)
-                                    && r.has_fading_artwork()
-                                {
+                                if decodes_this_frame < MAX_AVATAR_OPS_PER_FRAME {
+                                    decodes_this_frame += 1;
+                                    Some(r.insert_artwork_bytes(
+                                        av_key.clone(),
+                                        cached_bytes,
+                                        false,
+                                    ))
+                                } else {
+                                    more_avatars_pending = true;
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(ok) = decoded {
+                                if ok && r.has_fading_artwork() {
                                     self.art_fading_until = Some(
                                         Instant::now() + std::time::Duration::from_millis(210),
                                     );
                                 }
-                            } else if let Some(ref url) = entry.avatar_url {
-                                self.request_supporter_avatar(r, &av_key, url);
+                            } else if !self.supporters.avatar_bytes.contains_key(&av_key) {
+                                if let Some(ref url) = entry.avatar_url {
+                                    if fetches_this_frame < MAX_AVATAR_OPS_PER_FRAME {
+                                        if self.request_supporter_avatar(r, &av_key, url) {
+                                            fetches_this_frame += 1;
+                                        }
+                                    } else if !url.is_empty()
+                                        && !self.supporters.requested_avatars.contains(&av_key)
+                                    {
+                                        more_avatars_pending = true;
+                                    }
+                                }
                             }
                         }
                         let drew_av = r.draw_rounded_artwork(&av_key, false, av_r, 18.0, 1.0);
@@ -5736,13 +5800,12 @@ impl AppUi {
                             true,
                             false,
                         );
-                        let desc_txt = if entry.description == "贡献者"
-                            || entry.description == "赞助者"
-                        {
-                            i18n::translate_ui_text(&entry.description).into_owned()
-                        } else {
-                            entry.description.clone()
-                        };
+                        let desc_txt: std::borrow::Cow<'_, str> =
+                            if entry.description == "贡献者" || entry.description == "赞助者" {
+                                i18n::translate_ui_text(&entry.description)
+                            } else {
+                                std::borrow::Cow::Borrowed(entry.description.as_str())
+                            };
                         r.draw_text_raw(
                             &desc_txt,
                             RectF::new(tx, cell_r.y + 30.0, tw, 17.0),
@@ -5760,10 +5823,18 @@ impl AppUi {
                             });
                         }
                     }
+                    if more_avatars_pending {
+                        let next_wake = Instant::now() + std::time::Duration::from_millis(64);
+                        self.art_fading_until = Some(
+                            self.art_fading_until
+                                .map_or(next_wake, |prev| prev.max(next_wake)),
+                        );
+                    }
                 }
             }
             y += sup_sec_h;
         }
+        self.supporters.items = sup_items;
 
         // Support the Project Card
         {

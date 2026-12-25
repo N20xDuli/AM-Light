@@ -871,6 +871,47 @@ struct PendingSeamlessSwitch {
     cid: u64,
 }
 
+struct VideoAtomicSignals {
+    is_active: AtomicBool,
+    /// Packed `(width as u64) << 32 | (height as u64)`.
+    video_dims: AtomicU64,
+    switch_seq: AtomicU64,
+}
+
+impl Default for VideoAtomicSignals {
+    fn default() -> Self {
+        Self {
+            is_active: AtomicBool::new(false),
+            video_dims: AtomicU64::new(0),
+            switch_seq: AtomicU64::new(0),
+        }
+    }
+}
+
+impl VideoAtomicSignals {
+    #[inline]
+    fn set_active(&self, active: bool) {
+        self.is_active.store(active, Ordering::Release);
+    }
+
+    #[inline]
+    fn set_dims(&self, w: u32, h: u32) {
+        let packed = ((w as u64) << 32) | (h as u64);
+        self.video_dims.store(packed, Ordering::Release);
+    }
+
+    #[inline]
+    fn load_dims(&self) -> (u32, u32) {
+        let packed = self.video_dims.load(Ordering::Acquire);
+        ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)
+    }
+
+    #[inline]
+    fn set_switch_seq(&self, seq: u64) {
+        self.switch_seq.store(seq, Ordering::Release);
+    }
+}
+
 struct SharedVideoState {
     clock: ClockState,
     session: Option<StreamSession>,
@@ -892,6 +933,25 @@ struct SharedVideoState {
     codec_pref: BiliVideoCodecPref,
     max_height: u32,
     cached_caps: Option<VideoCodecCapabilities>,
+    signals: Arc<VideoAtomicSignals>,
+}
+
+impl SharedVideoState {
+    #[inline]
+    fn sync_signals(&self) {
+        self.signals.set_active(self.clock.active);
+        let (w, h) = match self.status.as_ref() {
+            Some(BiliVideoStatus::Playing { width, height, .. }) if *width > 0 && *height > 0 => {
+                (*width, *height)
+            }
+            _ => match self.latest_frame.as_ref() {
+                Some(f) if f.width > 0 && f.height > 0 => (f.width, f.height),
+                _ => (self.clock.stream_width, self.clock.stream_height),
+            },
+        };
+        self.signals.set_dims(w, h);
+        self.signals.set_switch_seq(self.switch_completed_seq);
+    }
 }
 
 impl Default for SharedVideoState {
@@ -917,6 +977,7 @@ impl Default for SharedVideoState {
             codec_pref: BiliVideoCodecPref::Auto,
             max_height: DEFAULT_MAX_VIDEO_HEIGHT,
             cached_caps: None,
+            signals: Arc::new(VideoAtomicSignals::default()),
         }
     }
 }
@@ -924,6 +985,7 @@ impl Default for SharedVideoState {
 /// Manages background Bilibili DASH video buffering and multi-backend audio-clock-synced decoding.
 pub struct BiliVideoEngine {
     shared: Arc<(Mutex<SharedVideoState>, Condvar)>,
+    signals: Arc<VideoAtomicSignals>,
     wake_hwnd: Arc<AtomicUsize>,
     worker_started: AtomicBool,
     session_counter: AtomicU64,
@@ -941,8 +1003,11 @@ impl Default for BiliVideoEngine {
 
 impl BiliVideoEngine {
     pub fn new() -> Self {
+        let state = SharedVideoState::default();
+        let signals = Arc::clone(&state.signals);
         Self {
-            shared: Arc::new((Mutex::new(SharedVideoState::default()), Condvar::new())),
+            shared: Arc::new((Mutex::new(state), Condvar::new())),
+            signals,
             wake_hwnd: Arc::new(AtomicUsize::new(0)),
             worker_started: AtomicBool::new(false),
             session_counter: AtomicU64::new(0),
@@ -1080,6 +1145,8 @@ impl BiliVideoEngine {
             st.clock.source = None;
             st.clock.stream_idx = 0;
             st.clock.codecs.clear();
+            st.clock.stream_width = 0;
+            st.clock.stream_height = 0;
             st.session = None;
             st.switching_label = None;
             st.completed_seek_epoch = 0;
@@ -1094,6 +1161,7 @@ impl BiliVideoEngine {
             let old = st.latest_frame.take();
             let old_proxy = st.proxy.take();
             let old_pending = st.pending_switch.take();
+            st.sync_signals();
             self.shared.1.notify_all();
             (old, old_proxy, old_pending)
         } else {
@@ -1244,6 +1312,7 @@ impl BiliVideoEngine {
                     init_label
                 },
             });
+            st.sync_signals();
             self.shared.1.notify_all();
         }
         wake_ui(self.wake_hwnd.load(Ordering::Acquire));
@@ -1438,6 +1507,7 @@ impl BiliVideoEngine {
         if let Ok(mut st) = self.shared.0.lock() {
             st.clock.active = true;
             st.status = Some(BiliVideoStatus::Resolving);
+            st.sync_signals();
         }
     }
 
@@ -1446,11 +1516,15 @@ impl BiliVideoEngine {
         self.stop();
         if let Ok(mut st) = self.shared.0.lock() {
             st.status = Some(BiliVideoStatus::Unavailable(reason));
+            st.sync_signals();
         }
     }
 
     /// Updates the decoder's audio synchronization clock from the UI / `native_player` state.
     pub fn sync_audio_clock(&self, position_sec: f64, is_playing: bool, seeked: bool) {
+        if !self.is_active() {
+            return;
+        }
         if let Ok(mut st) = self.shared.0.lock() {
             if !st.clock.active {
                 return;
@@ -1492,13 +1566,47 @@ impl BiliVideoEngine {
             .unwrap_or(BiliVideoStatus::Idle)
     }
 
-    /// Returns `true` when video playback or buffering is currently active.
+    /// Returns `true` when video playback or buffering is currently active (lock-free).
     pub fn is_active(&self) -> bool {
-        self.shared
-            .0
-            .lock()
-            .map(|st| st.clock.active)
-            .unwrap_or(false)
+        self.signals.is_active.load(Ordering::Acquire)
+    }
+
+    /// Returns current `(width, height)` video dimensions without locking or string allocation.
+    pub fn video_dims(&self) -> (u32, u32) {
+        self.signals.load_dims()
+    }
+
+    /// Single-lock snapshot for the UI render thread returning
+    /// `(status, latest_frame, switching_label, has_frame, is_loading_or_seeking)`.
+    pub fn ui_frame_snapshot(
+        &self,
+    ) -> (
+        BiliVideoStatus,
+        Option<DecodedVideoFrame>,
+        Option<String>,
+        bool,
+        bool,
+    ) {
+        let Ok(st) = self.shared.0.lock() else {
+            return (BiliVideoStatus::Idle, None, None, false, false);
+        };
+        let status = st.status.clone().unwrap_or(BiliVideoStatus::Idle);
+        let latest_frame = st.latest_frame.clone();
+        let has_frame = latest_frame.is_some();
+        let settled = st.clock.active
+            && matches!(status, BiliVideoStatus::Playing { .. })
+            && has_frame
+            && st.clock.seek_epoch == st.completed_seek_epoch;
+        let is_loading_or_seeking = st.clock.active
+            && !settled
+            && !matches!(status, BiliVideoStatus::Unavailable(_));
+        (
+            status,
+            latest_frame,
+            st.switching_label.clone(),
+            has_frame,
+            is_loading_or_seeking,
+        )
     }
 
     /// Returns `true` when at least one decoded video frame is ready to keep displaying.
@@ -1537,6 +1645,7 @@ impl BiliVideoEngine {
                 backend: BiliDecodeBackend::MediaFoundationHardware,
                 fallback_note: None,
             });
+            st.sync_signals();
         }
     }
 
@@ -1591,6 +1700,7 @@ impl BiliVideoEngine {
             }
             st.proxy_paused
                 .store(!st.clock.is_playing && seek_settled && with_frame, Ordering::Release);
+            st.sync_signals();
         }
     }
 
@@ -1608,13 +1718,9 @@ impl BiliVideoEngine {
         self.shared.0.lock().ok()?.switching_label.clone()
     }
 
-    /// Monotonic sequence incremented each time a seamless stream switch swaps in a new frame.
+    /// Monotonic sequence incremented each time a seamless stream switch swaps in a new frame (lock-free).
     pub fn switch_completed_seq(&self) -> u64 {
-        self.shared
-            .0
-            .lock()
-            .map(|st| st.switch_completed_seq)
-            .unwrap_or(0)
+        self.signals.switch_seq.load(Ordering::Acquire)
     }
 
     /// Snapshot of live video decoding, sync, and streaming telemetry for "视频统计信息".
@@ -1714,7 +1820,9 @@ impl BiliVideoEngine {
                 backend: frame.backend,
                 fallback_note,
             });
-            st.latest_frame.replace(frame)
+            let prev = st.latest_frame.replace(frame);
+            st.sync_signals();
+            prev
         } else {
             Some(frame)
         };
@@ -1735,6 +1843,7 @@ impl Drop for BiliVideoEngine {
             let frame = st.latest_frame.take();
             let dxva = st.dxva.take();
             let proxy = st.proxy.take();
+            st.sync_signals();
             self.shared.1.notify_all();
             (frame, dxva, proxy)
         } else {
@@ -1807,7 +1916,9 @@ fn publish_frame(
             if sync_ms.is_finite() {
                 st.av_sync_ms = sync_ms.clamp(-99_999.0, 99_999.0) as i32;
             }
-            st.latest_frame.replace(frame)
+            let prev = st.latest_frame.replace(frame);
+            st.sync_signals();
+            prev
         } else {
             Some(frame)
         }
@@ -2847,6 +2958,7 @@ fn spawn_stream_start(
                                             stream.codec.short_label()
                                         ),
                                     });
+                                    st.sync_signals();
                                     shared.1.notify_all();
                                 }
                             }
@@ -2875,6 +2987,7 @@ fn spawn_stream_start(
                                     st.status = Some(BiliVideoStatus::Unavailable(err));
                                     st.clock.active = false;
                                     dropped_frame = st.latest_frame.take();
+                                    st.sync_signals();
                                     shared.1.notify_all();
                                     should_stop = true;
                                 }
@@ -2922,6 +3035,7 @@ fn spawn_stream_start(
                                         )
                                     },
                                 });
+                                st.sync_signals();
                             } else {
                                 let msg = build_unavailable_message(
                                     &sess.tried_codecs,
@@ -2931,6 +3045,7 @@ fn spawn_stream_start(
                                 st.status = Some(BiliVideoStatus::Unavailable(msg));
                                 st.clock.active = false;
                                 dropped_frame = st.latest_frame.take();
+                                st.sync_signals();
                                 shared.1.notify_all();
                                 should_stop = true;
                             }
@@ -2939,6 +3054,7 @@ fn spawn_stream_start(
                             st.status = Some(BiliVideoStatus::Unavailable(err));
                             st.clock.active = false;
                             dropped_frame = st.latest_frame.take();
+                            st.sync_signals();
                             shared.1.notify_all();
                             should_stop = true;
                         }
@@ -4564,7 +4680,7 @@ fn acquire_pooled_bgra_arc(pool: &mut Vec<Arc<Vec<u8>>>, w: u32, h: u32) -> Arc<
 }
 
 fn recycle_pooled_bgra(pool: &mut Vec<Arc<Vec<u8>>>, arc: &Arc<Vec<u8>>) {
-    if pool.len() < 3 {
+    if pool.len() < 4 {
         pool.push(Arc::clone(arc));
     }
 }
@@ -4623,7 +4739,7 @@ impl MfStreamReader {
             nominal_range: 0,
             last_pts_sec: None,
             eof: false,
-            frame_pool: Vec::with_capacity(3),
+            frame_pool: Vec::with_capacity(4),
             empty_bgra: Arc::new(Vec::new()),
         };
         s.refresh_geometry()?;
@@ -4654,7 +4770,7 @@ impl MfStreamReader {
             nominal_range: 0,
             last_pts_sec: None,
             eof: false,
-            frame_pool: Vec::with_capacity(3),
+            frame_pool: Vec::with_capacity(4),
             empty_bgra: Arc::new(Vec::new()),
         };
         s.refresh_geometry()?;
@@ -5388,7 +5504,7 @@ impl FfmpegStreamReader {
             last_pts_sec: None,
             eof: false,
             ever_produced_frame: false,
-            frame_pool: Vec::with_capacity(3),
+            frame_pool: Vec::with_capacity(4),
         };
         reader.spawn_at(0.0)?;
         Ok(reader)
@@ -5936,6 +6052,7 @@ fn update_playing_status(
                 backend,
                 fallback_note: note,
             });
+            st.sync_signals();
             updated = true;
         }
     }
@@ -6024,6 +6141,7 @@ fn failover_to_next_stream_or_unavailable(
                         sess.referer.clone(),
                         sess.ordered_streams.clone(),
                     ));
+                    st.sync_signals();
                 } else {
                     let msg = build_unavailable_message(
                         &sess.tried_codecs,
@@ -6032,6 +6150,7 @@ fn failover_to_next_stream_or_unavailable(
                     st.status = Some(BiliVideoStatus::Unavailable(msg));
                     st.clock.active = false;
                     dropped_frame = st.latest_frame.take();
+                    st.sync_signals();
                     shared.1.notify_all();
                 }
             }
@@ -6040,6 +6159,7 @@ fn failover_to_next_stream_or_unavailable(
             st.status = Some(BiliVideoStatus::Unavailable(msg));
             st.clock.active = false;
             dropped_frame = st.latest_frame.take();
+            st.sync_signals();
             shared.1.notify_all();
         }
     }
@@ -6220,6 +6340,7 @@ fn video_decoder_worker_loop(
                                         .and_then(|s| s.rt_handle.clone()),
                                 });
                                 old_proxy = st.proxy.replace(sw.proxy);
+                                st.sync_signals();
                                 swapped = true;
                             }
                         }
@@ -7140,6 +7261,7 @@ mod tests {
             st.clock.source = Some(VideoMediaSource::LocalFile(path));
             st.clock.stream_width = 1280;
             st.clock.stream_height = 720;
+            st.sync_signals();
         }
         eng.ensure_worker_started();
         let wait_for = |what: &str, ok: &dyn Fn(f64) -> bool| -> f64 {

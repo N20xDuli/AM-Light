@@ -242,6 +242,9 @@ pub(in crate::app_ui) struct FieldEdit {
     scroll_x: f32,
     /// `(byte index, x)` for every char boundary, measured when the field was last drawn.
     char_xs: Vec<(usize, f32)>,
+    /// Cache key for `char_xs`: non-secret text (empty for secret), secret char count, style bits.
+    char_xs_text: String,
+    char_xs_key: (usize, u32, u16, bool, bool),
     text_rect: RectF,
     /// Bottom-left of the caret on this surface; the IME composition window goes here.
     caret_pos: Option<(f32, f32)>,
@@ -370,13 +373,33 @@ impl FieldEdit {
         self.attach(id, text);
         self.cursor = clamp_idx(text, self.cursor);
         self.text_rect = rect;
-        let shown = if id.is_secret() {
-            "•".repeat(text.chars().count())
+        let is_secret = id.is_secret();
+        let char_count = if is_secret { text.chars().count() } else { text.len() };
+        let shown: std::borrow::Cow<'_, str> = if is_secret {
+            std::borrow::Cow::Owned("•".repeat(char_count))
         } else {
-            text.to_string()
+            std::borrow::Cow::Borrowed(text)
         };
-        self.char_xs = r.compute_single_line_char_xs_ex(&shown, style.size, style.weight, style.mono);
-        if id.is_secret() {
+        let style_key = (
+            char_count,
+            style.size.to_bits(),
+            style.weight,
+            style.mono,
+            is_secret,
+        );
+        let cache_hit = !self.char_xs.is_empty()
+            && self.char_xs_key == style_key
+            && (is_secret || self.char_xs_text == text);
+        if !cache_hit {
+            self.char_xs =
+                r.compute_single_line_char_xs_ex(&shown, style.size, style.weight, style.mono);
+            self.char_xs_key = style_key;
+            self.char_xs_text.clear();
+            if !is_secret {
+                self.char_xs_text.push_str(text);
+            }
+        }
+        if is_secret {
             let real = text.char_indices().map(|(i, _)| i).chain([text.len()]);
             for (slot, idx) in self.char_xs.iter_mut().zip(real) {
                 slot.0 = idx;

@@ -51,7 +51,12 @@ fn open_stage(ui: &mut AppUi, cid: u64) {
     assert_eq!(ui.bili_video_stage.active_cid, cid);
 }
 
-fn with_renderer(f: impl FnOnce(&mut D2DRenderer)) {
+fn with_renderer_sized(
+    phys_w: u32,
+    phys_h: u32,
+    dpi_scale: f32,
+    f: impl FnOnce(&mut D2DRenderer),
+) {
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(
             None,
@@ -66,8 +71,8 @@ fn with_renderer(f: impl FnOnce(&mut D2DRenderer)) {
             WS_POPUP,
             0,
             0,
-            1280,
-            820,
+            phys_w as i32,
+            phys_h as i32,
             None,
             None,
             None,
@@ -75,12 +80,16 @@ fn with_renderer(f: impl FnOnce(&mut D2DRenderer)) {
         )
         .expect("create offscreen test hwnd")
     };
-    let mut renderer = D2DRenderer::new(hwnd, 1280, 820, 1.0).expect("D2DRenderer::new");
+    let mut renderer = D2DRenderer::new(hwnd, phys_w, phys_h, dpi_scale).expect("D2DRenderer::new");
     f(&mut renderer);
     drop(renderer);
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
+}
+
+fn with_renderer(f: impl FnOnce(&mut D2DRenderer)) {
+    with_renderer_sized(1280, 820, 1.0, f);
 }
 
 fn large_collection(n: usize) -> BiliVideoPageInfo {
@@ -876,6 +885,129 @@ fn bili_av_startup_sync_gate_and_up_page_close() {
     assert!(ui.bili_video_stage.pending_release_tex, "GPU video texture must be released");
 }
 
+fn sample_dense_danmaku_48(base_sec: f64) -> Vec<crate::bili_danmaku::DanmakuItem> {
+    use crate::bili_danmaku::{DanmakuItem, DanmakuMode};
+    let phrases = [
+        "前方高能预警！！原声母带太顶了",
+        "这波转调直接鸡皮疙瘩起立",
+        "2333333 低不透明度也干干净净",
+        "声场开阔到离谱，耳机党狂喜",
+        "这一段吉他扫弦泛音太干净了",
+        "经典永不过时，每天打卡一遍",
+        "百万调音师甘拜下风哈哈哈",
+        "无损音轨配深色模式氛围拉满",
+    ];
+    let colors = [0xFFFFFFu32, 0xFF6B9D, 0x70D6FF, 0xFFE66D, 0xA8FF78, 0xFFFFFF];
+    (0..48)
+        .map(|i| {
+            let mode = if i % 11 == 0 {
+                DanmakuMode::Top
+            } else if i % 13 == 0 {
+                DanmakuMode::Bottom
+            } else {
+                DanmakuMode::Scroll
+            };
+            DanmakuItem {
+                time_sec: base_sec - 3.6 + (i as f64) * 0.085,
+                mode,
+                font_size: if i % 5 == 0 { 25.0 } else { 22.0 },
+                color_rgb: colors[i % colors.len()],
+                timestamp: 1_764_411_420 + i as u64,
+                text: format!("{} #{}", phrases[i % phrases.len()], i + 1),
+                advanced: None,
+            }
+        })
+        .collect()
+}
+
+fn sample_rich_comments_20() -> Vec<crate::comments::SongCommentItem> {
+    let base = sample_rich_bili_comments();
+    let mut out = Vec::with_capacity(20);
+    for i in 0..20 {
+        let mut c = base[i % base.len()].clone();
+        c.id = format!("bench-rc-{}", i + 1);
+        c.user_name = format!("{}·{}", c.user_name, i + 1);
+        c.liked_count += (i as u64) * 17;
+        out.push(c);
+    }
+    out
+}
+
+fn synthetic_checkerboard_bmp(w: u32, h: u32, cell: u32) -> Vec<u8> {
+    let row_bytes = (w as usize) * 4;
+    let img_bytes = row_bytes * (h as usize);
+    let file_size = 54 + img_bytes;
+    let mut bmp = Vec::with_capacity(file_size);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&(w as i32).to_le_bytes());
+    bmp.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&32u16.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&(img_bytes as u32).to_le_bytes());
+    bmp.extend_from_slice(&2835u32.to_le_bytes());
+    bmp.extend_from_slice(&2835u32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    for y in 0..h {
+        for x in 0..w {
+            let hi = ((x / cell) + (y / cell)) % 2 == 0;
+            if hi {
+                bmp.extend_from_slice(&[250, 240, 255, 255]);
+            } else {
+                bmp.extend_from_slice(&[20, 18, 22, 255]);
+            }
+        }
+    }
+    bmp
+}
+
+fn synthetic_bright_video_frame_bgra(w: u32, h: u32) -> Vec<u8> {
+    let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+    for y in 0..h {
+        let fy = y as f32 / h.max(1) as f32;
+        for x in 0..w {
+            let fx = x as f32 / w.max(1) as f32;
+            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            let r = (185.0 + 55.0 * fx) as u8;
+            let g = (195.0 + 45.0 * (1.0 - fy)) as u8;
+            let b = (210.0 + 35.0 * fy) as u8;
+            buf[idx] = b;
+            buf[idx + 1] = g;
+            buf[idx + 2] = r;
+            buf[idx + 3] = 255;
+        }
+    }
+    buf
+}
+
+fn region_edge_energy(bgra: &[u8], w: u32, h: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> f64 {
+    let x1 = x1.min(w.saturating_sub(1));
+    let y1 = y1.min(h.saturating_sub(1));
+    let mut sum = 0.0f64;
+    let mut count = 0u64;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            let ir = ((y as usize) * (w as usize) + ((x + 1) as usize)) * 4;
+            let ib = (((y + 1) as usize) * (w as usize) + (x as usize)) * 4;
+            let dx = (bgra[i] as i32 - bgra[ir] as i32).abs()
+                + (bgra[i + 1] as i32 - bgra[ir + 1] as i32).abs()
+                + (bgra[i + 2] as i32 - bgra[ir + 2] as i32).abs();
+            let dy = (bgra[i] as i32 - bgra[ib] as i32).abs()
+                + (bgra[i + 1] as i32 - bgra[ib + 1] as i32).abs()
+                + (bgra[i + 2] as i32 - bgra[ib + 2] as i32).abs();
+            sum += (dx + dy) as f64;
+            count += 1;
+        }
+    }
+    if count == 0 { 0.0 } else { sum / count as f64 }
+}
+
 #[test]
 fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
     use super::page_bili_video::{
@@ -891,19 +1023,49 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
     assert_eq!(classify_bili_video_aspect(1080, 1920), BiliVideoAspectClass::Portrait);
     assert_eq!(classify_bili_video_aspect(900, 1200), BiliVideoAspectClass::Portrait);
 
-    // 2. Pure layout invariants for 16:9, 4:3, 1:1, and 9:16
+    // 2. Pure layout invariants for 16:9, 4:3, 1:1 (exact ratio + Floating PiP clear of right column) & 9:16
     let win = RectF::new(0.0, 0.0, 1280.0, 820.0);
     let lay_16x9_full = compute_bili_video_layout_for_aspect(win, 44.0, BiliVideoAspectClass::Widescreen, 1920, 1080, 0.0);
-    let lay_16x9_half = compute_bili_video_layout_for_aspect(win, 44.0, BiliVideoAspectClass::Widescreen, 1920, 1080, 1.0);
+    let lay_16x9_pip = compute_bili_video_layout_for_aspect(win, 44.0, BiliVideoAspectClass::Widescreen, 1920, 1080, 1.0);
+    let right_16x9 = lay_16x9_pip.right_scroll_rect.expect("16:9 right column");
     assert!(
-        (lay_16x9_half.player_rect.h - lay_16x9_full.player_rect.h * 0.5).abs() <= 2.0,
-        "16:9 comment scroll must shrink player to 50%: full={}, half={}",
+        lay_16x9_pip.player_rect.h <= lay_16x9_full.player_rect.h * 0.56 + 1.0,
+        "16:9 Floating PiP must shrink cleanly: full={}, pip={}",
         lay_16x9_full.player_rect.h,
-        lay_16x9_half.player_rect.h
+        lay_16x9_pip.player_rect.h
+    );
+    assert!(
+        ((lay_16x9_pip.player_rect.w / lay_16x9_pip.player_rect.h) - (16.0 / 9.0)).abs() <= 0.06,
+        "16:9 Floating PiP must preserve exact aspect ratio (zero black bars): {:?}",
+        lay_16x9_pip.player_rect
+    );
+    assert!(
+        lay_16x9_pip.player_rect.x > lay_16x9_full.player_rect.x + 120.0
+            && right_16x9.x - lay_16x9_pip.player_rect.right() >= 20.0,
+        "16:9 Floating PiP must sit at top-right of left column without touching right column: pip={:?}, right={:?}",
+        lay_16x9_pip.player_rect,
+        right_16x9
+    );
+
+    let lay_1x1_full = compute_bili_video_layout_for_aspect(win, 44.0, BiliVideoAspectClass::SquareOr4x3, 1080, 1080, 0.0);
+    let lay_1x1_pip = compute_bili_video_layout_for_aspect(win, 44.0, BiliVideoAspectClass::SquareOr4x3, 1080, 1080, 1.0);
+    let right_1x1 = lay_1x1_pip.right_scroll_rect.expect("1:1 right column");
+    assert!(
+        ((lay_1x1_full.player_rect.w / lay_1x1_full.player_rect.h) - 1.0).abs() <= 0.03,
+        "1:1 docked player_rect must match exact 1:1 ratio (zero black bars): {:?}",
+        lay_1x1_full.player_rect
+    );
+    assert!(
+        ((lay_1x1_pip.player_rect.w / lay_1x1_pip.player_rect.h) - 1.0).abs() <= 0.03
+            && right_1x1.x - lay_1x1_pip.player_rect.right() >= 20.0,
+        "1:1 Floating PiP must preserve 1:1 ratio and stay clear of right column: pip={:?}, right={:?}",
+        lay_1x1_pip.player_rect,
+        right_1x1
     );
 
     let lay_4x3_full = compute_bili_video_layout_for_aspect(win, 44.0, BiliVideoAspectClass::SquareOr4x3, 1440, 1080, 0.0);
-    let lay_4x3_half = compute_bili_video_layout_for_aspect(win, 44.0, BiliVideoAspectClass::SquareOr4x3, 1440, 1080, 1.0);
+    let lay_4x3_pip = compute_bili_video_layout_for_aspect(win, 44.0, BiliVideoAspectClass::SquareOr4x3, 1440, 1080, 1.0);
+    let right_4x3 = lay_4x3_pip.right_scroll_rect.expect("4:3 right column");
     assert!(
         lay_4x3_full.player_rect.h > lay_16x9_full.player_rect.h + 40.0,
         "4:3 immersive left video must be taller than 16:9: 4x3={}, 16x9={}",
@@ -911,17 +1073,45 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
         lay_16x9_full.player_rect.h
     );
     assert!(
-        (lay_4x3_half.player_rect.h - lay_4x3_full.player_rect.h * 0.5).abs() <= 2.0,
-        "4:3 comment scroll must shrink player to 50% identically to 16:9"
+        ((lay_4x3_pip.player_rect.w / lay_4x3_pip.player_rect.h) - (4.0 / 3.0)).abs() <= 0.06
+            && right_4x3.x - lay_4x3_pip.player_rect.right() >= 20.0,
+        "4:3 Floating PiP must preserve 4:3 ratio and stay clear of right column: pip={:?}, right={:?}",
+        lay_4x3_pip.player_rect,
+        right_4x3
     );
 
     let lay_port = compute_bili_video_layout_for_aspect(win, 44.0, BiliVideoAspectClass::Portrait, 1080, 1920, 0.0);
     assert!(lay_port.portrait_three_col);
     let right_col = lay_port.right_scroll_rect.expect("portrait 3-column right column");
+    let dock_rect = lay_port.portrait_action_dock_rect.expect("desktop portrait exterior action dock");
     assert!(
         lay_port.left_scroll_rect.right() <= lay_port.player_rect.x + 1.0
-            && lay_port.player_rect.right() <= right_col.x + 1.0,
-        "portrait 3-column must order [left comments | center video | right playlist+related]"
+            && lay_port.player_rect.right() <= dock_rect.x + 1.0
+            && dock_rect.right() <= right_col.x + 1.0,
+        "portrait 3-column must order [left comments | center video | exterior dock | right playlist+related]"
+    );
+
+    // Maximized 1920x1040 desktop portrait must use maximum allowed window height (uncapped)
+    let win_max = RectF::new(0.0, 0.0, 1920.0, 1040.0);
+    let lay_port_max = compute_bili_video_layout_for_aspect(
+        win_max,
+        44.0,
+        BiliVideoAspectClass::Portrait,
+        1080,
+        1920,
+        0.0,
+    );
+    assert!(
+        lay_port_max.player_rect.h >= 940.0 && lay_port_max.player_rect.w >= 520.0,
+        "maximized 1920x1040 portrait must use max allowed window height: {:?}",
+        lay_port_max.player_rect
+    );
+    let dock_max = lay_port_max.portrait_action_dock_rect.expect("maximized portrait dock");
+    let right_max = lay_port_max.right_scroll_rect.expect("maximized portrait right col");
+    assert!(
+        lay_port_max.player_rect.right() <= dock_max.x + 1.0
+            && dock_max.right() <= right_max.x + 1.0,
+        "maximized portrait dock must sit cleanly between video and right column"
     );
 
     // 3. Full offscreen Direct2D render + interactive behavior + visual proof PNG capture
@@ -969,7 +1159,7 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
             ui.step_and_render_ex(r, 0.016, false);
         }
         let h_full = ui.bili_video_stage.player_rect.h;
-        assert!(ui.bili_video_stage.comment_scroll_shrink_t < 0.01);
+        assert!(!ui.bili_video_stage.pip_active);
         assert!(
             ui.hit_regions
                 .iter()
@@ -978,16 +1168,49 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
         );
         save(r, "01_bili_16x9_ambient_and_rich_comments.png");
 
-        // Scroll comments down to trigger 50% player height shrink while keeping comments #1..#6 visible!
-        ui.bili_video_stage.left_scroll_target_y = 220.0;
-        ui.bili_video_stage.left_scroll_y = 220.0;
+        // Proof 6: Low-opacity danmaku (35% opacity) over bright video frame (zero gray outline smudge!)
+        ui.bili_video_engine
+            .inject_test_frame(640, 360, synthetic_bright_video_frame_bgra(640, 360));
+        ui.bili_video_stage.danmaku_enabled = true;
+        ui.settings.bili_danmaku_opacity = 0.35;
+        ui.bili_video_stage.danmaku_config.enabled = true;
+        ui.bili_video_stage.danmaku_config.opacity = 0.35;
+        ui.bili_video_stage.danmaku_items = sample_dense_danmaku_48(88.0);
+        ui.bili_video_stage.danmaku_rev = ui.bili_video_stage.danmaku_rev.wrapping_add(1);
         for _ in 0..3 {
             ui.step_and_render_ex(r, 0.016, false);
         }
-        let h_shrunk = ui.bili_video_stage.player_rect.h;
+        save(r, "06_bili_low_opacity_danmaku_35pct.png");
+        ui.bili_video_stage.danmaku_items.clear();
+        ui.bili_video_stage.danmaku_rev = ui.bili_video_stage.danmaku_rev.wrapping_add(1);
+        ui.settings.bili_danmaku_opacity = 0.92;
+        ui.bili_video_stage.danmaku_config.opacity = 0.92;
+        ui.bili_video_engine
+            .inject_test_frame(640, 360, synthetic_video_frame_bgra(640, 360, 0));
+
+        // Proof 2: Scroll comments down to trigger proportional Floating PiP at top-right of left column!
+        ui.bili_video_stage.left_scroll_target_y = 470.0;
+        ui.bili_video_stage.left_scroll_y = 470.0;
+        for _ in 0..4 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        let pip_r = ui.bili_video_stage.player_rect;
+        let right_r = ui.bili_video_stage.right_scroll_rect;
+        assert!(ui.bili_video_stage.pip_active, "scrolling past metadata must activate Floating PiP");
         assert!(
-            (h_shrunk - h_full * 0.5).abs() <= 2.5,
-            "16:9 comment scroll must shrink player to half height: full={h_full}, shrunk={h_shrunk}"
+            pip_r.h <= h_full * 0.56 + 1.0
+                && ((pip_r.w / pip_r.h) - (16.0 / 9.0)).abs() <= 0.06,
+            "16:9 Floating PiP must preserve aspect ratio (zero black bars): full_h={h_full}, pip={pip_r:?}"
+        );
+        assert!(
+            right_r.x - pip_r.right() >= 20.0,
+            "Floating PiP must not touch right recommendation column: pip={pip_r:?}, right={right_r:?}"
+        );
+        assert!(
+            ui.hit_regions
+                .iter()
+                .any(|hr| matches!(hr.action, UiAction::ExpandBiliPiP)),
+            "Floating PiP must expose ExpandBiliPiP restore button"
         );
         assert!(
             ui.hit_regions
@@ -1001,39 +1224,78 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
                 .any(|hr| matches!(hr.action, UiAction::OpenCommentLink(CommentLinkTarget::Url(_)))),
             "URL / jump_url comment link must be clickable"
         );
-        // Proof 2: 16:9 after scrolling down into comments -> half-height video + rich comments visible!
-        save(r, "02_bili_16x9_comment_scroll_half.png");
+        save(r, "02_bili_16x9_comment_scroll_pip.png");
+
+        // Clicking ExpandBiliPiP restores docked player
+        ui.execute_action(UiAction::ExpandBiliPiP);
+        for _ in 0..3 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        assert!(!ui.bili_video_stage.pip_active);
 
         // Verify clicking timestamp link jumps playhead
         ui.execute_action(UiAction::OpenCommentLink(CommentLinkTarget::Timestamp(88.0)));
         assert!((ui.smtc.position_sec - 88.0).abs() < 1.0);
         ui.bili_video_stage.shortcut_osd = None;
 
-        // Proof 3: 4:3 Immersive left video + right playlist/related + ambient glow (and 50% scroll shrink!)
+        // Proof 3: 1:1 Square video fills edge-to-edge with ZERO black bars!
         ui.bili_video_stage.left_scroll_target_y = 0.0;
         ui.bili_video_stage.left_scroll_y = 0.0;
         ui.bili_video_engine
-            .inject_test_frame(480, 360, synthetic_video_frame_bgra(480, 360, 1));
-        ui.bili_video_stage.video_aspect_override_for_test = Some((1440, 1080));
-        for _ in 0..3 {
+            .inject_test_frame(480, 480, synthetic_bright_video_frame_bgra(480, 480));
+        ui.bili_video_stage.video_aspect_override_for_test = Some((1080, 1080));
+        ui.bili_video_stage.page_info = Some(sample_rich_page_info(1080, 1080));
+        for _ in 0..4 {
             ui.step_and_render_ex(r, 0.016, false);
         }
-        let h_4x3_full = ui.bili_video_stage.player_rect.h;
-        assert!(h_4x3_full > h_full + 40.0);
-        save(r, "03_bili_4x3_immersive_and_ambient.png");
-
-        ui.bili_video_stage.left_scroll_target_y = 260.0;
-        ui.bili_video_stage.left_scroll_y = 260.0;
-        for _ in 0..3 {
-            ui.step_and_render_ex(r, 0.016, false);
-        }
-        let h_4x3_shrunk = ui.bili_video_stage.player_rect.h;
+        let sq_r = ui.bili_video_stage.player_rect;
         assert!(
-            (h_4x3_shrunk - h_4x3_full * 0.5).abs() <= 2.5,
-            "4:3 comment scroll must shrink to half height identically to 16:9"
+            ((sq_r.w / sq_r.h) - 1.0).abs() <= 0.03,
+            "1:1 player rect must match exact 1:1 ratio: {sq_r:?}"
         );
+        // Sample inner left/right/top/bottom edges of 1:1 player backbuffer to prove zero black bars!
+        let (bw, bh, bgra) = r.readback_backbuffer_bgra().expect("readback 1:1 proof");
+        for (px, py) in [
+            ((sq_r.x + 14.0) as u32, (sq_r.center_y()) as u32),
+            ((sq_r.right() - 14.0) as u32, (sq_r.center_y()) as u32),
+            ((sq_r.center_x()) as u32, (sq_r.y + 14.0) as u32),
+            ((sq_r.center_x()) as u32, (sq_r.bottom() - 62.0) as u32),
+        ] {
+            if px < bw && py < bh {
+                let idx = ((py as usize) * (bw as usize) + (px as usize)) * 4;
+                let lum = bgra[idx] as u32 + bgra[idx + 1] as u32 + bgra[idx + 2] as u32;
+                assert!(
+                    lum > 220,
+                    "1:1 edge pixel ({px},{py}) must contain bright video content with zero black bars, got rgb=({},{},{})",
+                    bgra[idx + 2], bgra[idx + 1], bgra[idx]
+                );
+            }
+        }
+        save(r, "03_bili_1x1_edge_to_edge.png");
 
-        // Proof 4: 9:16 Portrait 3-column layout [Left: Comments | Center: TikTok Video | Right: Playlist + Related]
+        // Verify smooth critically-damped player rect transition when switching 1:1 -> 16:9 (reduce_motion = false)
+        ui.settings.reduce_motion = false;
+        ui.bili_video_engine
+            .inject_test_frame(640, 360, synthetic_video_frame_bgra(640, 360, 0));
+        ui.bili_video_stage.video_aspect_override_for_test = Some((1920, 1080));
+        ui.step_and_render_ex(r, 0.016, false);
+        let mid_r = ui.bili_video_stage.anim_player_rect;
+        let tgt_r = ui.bili_video_stage.target_player_rect;
+        assert!(
+            (mid_r.w - sq_r.w).abs() > 1.0 && (mid_r.w - tgt_r.w).abs() > 1.0,
+            "switching aspect ratios must animate smoothly instead of snapping: prev={sq_r:?}, mid={mid_r:?}, tgt={tgt_r:?}"
+        );
+        for _ in 0..80 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        assert!(
+            (ui.bili_video_stage.anim_player_rect.w - tgt_r.w).abs() <= 1.0
+                && (ui.bili_video_stage.anim_player_rect.h - tgt_r.h).abs() <= 1.0,
+            "aspect ratio spring transition must settle cleanly to target"
+        );
+        ui.settings.reduce_motion = true;
+
+        // Verify Portrait TikTok mouse-drag swipe & scroll-mode toggle at 1280x820
         ui.bili_video_stage.left_scroll_target_y = 0.0;
         ui.bili_video_stage.left_scroll_y = 0.0;
         ui.bili_video_engine
@@ -1044,9 +1306,7 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
             ui.step_and_render_ex(r, 0.016, false);
         }
         assert_eq!(ui.bili_video_stage.active_aspect_class, BiliVideoAspectClass::Portrait);
-        save(r, "04_bili_portrait_3col_tiktok.png");
 
-        // Verify Portrait TikTok mouse-drag swipe up switches to next video, and swipe down goes back!
         let pr = ui.bili_video_stage.player_rect;
         let orig_id = ui.smtc.adam_id.clone();
         ui.on_mouse_down(pr.center_x(), pr.center_y() + 60.0);
@@ -1056,13 +1316,11 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
         assert_ne!(ui.smtc.adam_id, orig_id, "upward portrait swipe must switch to next video");
         assert_eq!(ui.bili_video_stage.portrait_history_stack.len(), 1);
 
-        // Swipe down restores previous video from portrait history
         ui.on_mouse_down(pr.center_x(), pr.center_y() - 50.0);
         ui.on_mouse_move(pr.center_x(), pr.center_y() + 50.0);
         ui.on_mouse_up(pr.center_x(), pr.center_y() + 50.0);
         assert_eq!(ui.smtc.adam_id, orig_id, "downward portrait swipe must restore previous video");
 
-        // Verify Portrait scroll-mode toggle: default wheel switches video; toggled wheel adjusts volume
         ui.bili_video_stage.page_info = Some(sample_rich_page_info(1080, 1920));
         ui.bili_video_stage.portrait_last_wheel_switch_at = None;
         ui.mouse_pos = (pr.center_x(), pr.center_y());
@@ -1093,6 +1351,277 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
         }
         save(r, "05_bili_speed_boost_2x_osd.png");
         ui.release_bili_speed_boost();
-        assert_eq!(r.total_d2d_end_draw_errors(), 0, "zero D2D EndDraw errors across all 5 proofs");
+        assert_eq!(r.total_d2d_end_draw_errors(), 0, "zero D2D EndDraw errors across 1280x820 proofs");
+    });
+
+    // Proof 4: Maximized 1920x1040 Portrait 3-column with uncapped video height, exterior 50px action dock,
+    // AND visible vertical Volume capsule popover!
+    with_renderer_sized(1920, 1040, 1.0, |r| {
+        let proof_dir = std::env::var_os("AMLIGHT_BILI_VIDEO_PROOF_DIR").map(PathBuf::from);
+        let mut ui = AppUi::new(0);
+        ui.settings.theme_mode = AppThemeMode::Dark;
+        Theme::set_light_mode(false);
+        r.set_light_mode(false);
+        open_stage(&mut ui, 1000);
+        ui.smtc.duration_sec = 248.0;
+        ui.smtc.position_sec = 42.0;
+        ui.playhead_anchor_sec = 42.0;
+        ui.playhead_anchor_inst = Instant::now();
+        ui.settings.playback_volume = 0.68;
+        ui.smtc.volume = Some(0.68);
+        ui.bili_video_stage.liked = true;
+        ui.bili_video_stage.is_favored = true;
+        ui.bili_video_stage.page_info = Some(sample_rich_page_info(1080, 1920));
+        ui.bili_video_stage.comments = sample_rich_bili_comments();
+        ui.bili_video_stage.comments_total = Some(1840);
+        ui.bili_video_engine
+            .inject_test_frame(540, 960, synthetic_video_frame_bgra(540, 960, 2));
+        ui.bili_video_stage.video_aspect_override_for_test = Some((1080, 1920));
+        // Hover inside player so embedded HUD + volume button are active, then open vertical Volume popover!
+        ui.mouse_pos = (960.0, 520.0);
+        for _ in 0..3 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        assert!(
+            ui.bili_video_stage.volume_btn_rect.w > 10.0,
+            "portrait embedded bar must expose volume button"
+        );
+        let vol_anchor = ui.bili_video_stage.volume_btn_rect;
+        ui.on_mouse_move(vol_anchor.center_x(), vol_anchor.center_y());
+        ui.on_mouse_down(vol_anchor.center_x(), vol_anchor.center_y());
+        ui.on_mouse_up(vol_anchor.center_x(), vol_anchor.center_y());
+        for _ in 0..3 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        assert_eq!(ui.bili_video_stage.active_popover, Some(BiliVideoPopover::Volume));
+        assert!(ui.bili_video_stage.player_rect.h >= 940.0);
+        if let Some(ref d) = proof_dir {
+            let _ = std::fs::create_dir_all(d);
+            r.save_backbuffer_to_png(&d.join("04_bili_portrait_1920_maximized_volume.png"))
+                .expect("save portrait maximized proof");
+        }
+        assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    });
+}
+
+#[test]
+fn hidpi_175_settings_backdrop_blur_full_viewport_proof() {
+    // Reproduces Screenshot 1: start on 100% DPI monitor, switch to 175% DPI (2000x1184 physical),
+    // render high-contrast Bili Home thumbnails across the viewport, then open Settings overlay and
+    // verify the bottom-right region past x=1/1.75 (57.1%) and y=1/1.75 (57.1%) is fully blurred.
+    with_renderer_sized(1280, 820, 1.0, |r| {
+        let mut ui = AppUi::new(0);
+        ui.settings.language = AppLanguage::ZhCn;
+        i18n::set_active_language(AppLanguage::ZhCn);
+        ui.settings.reduce_motion = true;
+        ui.settings.theme_mode = AppThemeMode::Dark;
+        Theme::set_light_mode(false);
+        r.set_light_mode(false);
+        ui.settings.playback_backend = PlaybackBackend::Bilibili;
+        ui.playing_backend = Some(PlaybackBackend::Bilibili);
+        ui.route = PageRoute::Home;
+
+        // Seed vibrant high-contrast checkerboard thumbnails across Bilibili Home feed cards
+        let checker = synthetic_checkerboard_bmp(320, 180, 8);
+        let mut items = Vec::new();
+        for i in 0..16 {
+            let url = format!("https://test.local/checker_card_{i}.bmp");
+            assert!(r.insert_artwork_bytes(url.clone(), &checker, false));
+            items.push(BiliFeedVideoItem {
+                bvid: format!("BV1hiDPI{i:04}"),
+                cid: Some(1000 + i as u64),
+                title: format!("高对比度测试视频卡片 #{i} HiDPI 175% 模糊校验"),
+                author: format!("测试UP主{i}"),
+                cover_url: Some(url),
+                play_count: 120_000 + i as u64 * 1000,
+                danmaku_count: 800,
+                duration_sec: 215.0,
+                track_input: track(&format!("bili:BV1hiDPI{i:04}:{}", 1000 + i), "HiDPI Test"),
+                ..Default::default()
+            });
+        }
+        ui.bili_home.feed_items = items;
+
+        // Render one frame at 1.0x DPI, then simulate switching to a 175% DPI monitor (2000x1184 physical)
+        ui.step_and_render_ex(r, 0.016, false);
+        r.resize(2000, 1184, 1.75);
+        for _ in 0..3 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+
+        let (bw, bh, before_bgra) = r.readback_backbuffer_bgra().expect("readback before settings");
+        assert_eq!((bw, bh), (2000, 1184));
+        // Right-hand strip strictly outside Settings modal AND past 1/1.75 = 57.1% crop line!
+        let strip_x0 = (bw as f32 * 0.85) as u32;
+        let strip_x1 = (bw as f32 * 0.98) as u32;
+        let strip_y0 = (bh as f32 * 0.25) as u32;
+        let strip_y1 = (bh as f32 * 0.85) as u32;
+        let sharp_energy = region_edge_energy(&before_bgra, bw, bh, strip_x0, strip_y0, strip_x1, strip_y1);
+        assert!(
+            sharp_energy > 25.0,
+            "baseline unblurred right-side cards must contain sharp edges, got {sharp_energy:.2}"
+        );
+
+        // Open Settings overlay -> backdrop blur must cover the full 2000x1184 physical viewport!
+        ui.open_settings_overlay(None);
+        for _ in 0..3 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        let (aw, ah, after_bgra) = r.readback_backbuffer_bgra().expect("readback after settings");
+        assert_eq!((aw, ah), (2000, 1184));
+        let blurred_energy = region_edge_energy(&after_bgra, aw, ah, strip_x0, strip_y0, strip_x1, strip_y1);
+        let mut bottom_hdiff_sum = 0.0f64;
+        let mut bottom_hdiff_cnt = 0u64;
+        for py in (ah.saturating_sub(6))..ah {
+            for px in ((aw as f32 * 0.28) as u32)..((aw as f32 * 0.96) as u32) {
+                let i = ((py as usize) * (aw as usize) + (px as usize)) * 4;
+                let ir = ((py as usize) * (aw as usize) + ((px + 1) as usize)) * 4;
+                bottom_hdiff_sum += ((after_bgra[i] as i32 - after_bgra[ir] as i32).abs()
+                    + (after_bgra[i + 1] as i32 - after_bgra[ir + 1] as i32).abs()
+                    + (after_bgra[i + 2] as i32 - after_bgra[ir + 2] as i32).abs()) as f64;
+                bottom_hdiff_cnt += 1;
+            }
+        }
+        let bottom_edge_hdiff = bottom_hdiff_sum / bottom_hdiff_cnt.max(1) as f64;
+        let reduction = 1.0 - (blurred_energy / sharp_energy);
+        eprintln!(
+            "HIDPI_175_SETTINGS_BLUR sharp_energy={sharp_energy:.2} blurred_energy={blurred_energy:.2} reduction={:.1}% bottom_edge_hdiff={bottom_edge_hdiff:.2}",
+            reduction * 100.0
+        );
+        if let Some(d) = std::env::var_os("AMLIGHT_BILI_VIDEO_PROOF_DIR").map(PathBuf::from) {
+            let _ = std::fs::create_dir_all(&d);
+            r.save_backbuffer_to_png(&d.join("07_hidpi_175_settings_backdrop_blur.png"))
+                .expect("save hidpi 175 settings blur proof");
+        }
+        assert!(
+            reduction >= 0.55,
+            "175% DPI Settings backdrop blur must blur right/bottom strip past 1/1.75! sharp={sharp_energy:.2}, blurred={blurred_energy:.2}"
+        );
+        assert!(
+            bottom_edge_hdiff < 2.0,
+            "175% DPI Settings backdrop blur must have zero unblurred bottom-edge bleed (BORDER_MODE_HARD), got bottom_edge_hdiff={bottom_edge_hdiff:.2}"
+        );
+        assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    });
+}
+
+/// Deterministic release-mode benchmark for scrolling Bilibili comments with 48 simultaneous
+/// outlined danmaku + 20 rich comments (inline emotes, timestamps, BV links, URLs) + live video.
+#[test]
+fn bili_comments_scroll_perf_benchmark_48dm_20rich() {
+    with_renderer(|r| {
+        let mut ui = AppUi::new(0);
+        ui.settings.theme_mode = AppThemeMode::Dark;
+        Theme::set_light_mode(false);
+        r.set_light_mode(false);
+        open_stage(&mut ui, 1000);
+        ui.settings.reduce_motion = false;
+        ui.smtc.duration_sec = 248.0;
+        ui.smtc.position_sec = 88.0;
+        ui.playhead_anchor_sec = 88.0;
+        ui.playhead_anchor_inst = Instant::now();
+        ui.bili_video_stage.page_info = Some(sample_rich_page_info(1920, 1080));
+        ui.bili_video_stage.comments = sample_rich_comments_20();
+        ui.bili_video_stage.comments_total = Some(1840);
+        ui.bili_video_stage.danmaku_enabled = true;
+        ui.settings.bili_danmaku_opacity = 0.65;
+        ui.bili_video_stage.danmaku_config.enabled = true;
+        ui.bili_video_stage.danmaku_config.opacity = 0.65;
+        ui.bili_video_stage.danmaku_items = sample_dense_danmaku_48(88.0);
+        ui.bili_video_stage.danmaku_rev = ui.bili_video_stage.danmaku_rev.wrapping_add(1);
+        assert!(r.insert_artwork_bytes(
+            TEST_EMOTE_DOGE_URL.to_string(),
+            &synthetic_emote_bmp(false),
+            false
+        ));
+        assert!(r.insert_artwork_bytes(
+            TEST_EMOTE_ZAN_URL.to_string(),
+            &synthetic_emote_bmp(true),
+            false
+        ));
+        let frame_a = synthetic_video_frame_bgra(640, 360, 0);
+        let frame_b = synthetic_video_frame_bgra(640, 360, 1);
+        ui.bili_video_engine.inject_test_frame(640, 360, frame_a.clone());
+        ui.bili_video_stage.video_aspect_override_for_test = Some((1920, 1080));
+
+        // Initial layout frame to populate left_max_scroll_y before scrolling into Floating PiP
+        for _ in 0..2 {
+            ui.step_and_render_ex(r, 0.016, true);
+        }
+        // Scroll past PiP entry and warm up caches (danmaku sprites + rich comment layout cache + PiP spring)
+        ui.bili_video_stage.left_scroll_target_y = 320.0;
+        ui.bili_video_stage.left_scroll_y = 320.0;
+        for f in 0..75 {
+            ui.smtc.position_sec = 88.0 + (f as f64) * 0.016;
+            ui.playhead_anchor_sec = ui.smtc.position_sec;
+            ui.playhead_anchor_inst = Instant::now();
+            ui.step_and_render_ex(r, 0.016, true);
+        }
+        assert!(ui.bili_video_stage.pip_active, "warmup must enter Floating PiP");
+        assert!(
+            !ui.bili_video_stage.has_active_player_layout_anim(),
+            "warmup must fully settle Floating PiP spring before benchmark measurement"
+        );
+
+        let dm_rebuilds_before = ui.bili_video_stage.danmaku_cache.rebuild_count();
+        let comment_builds_before = ui.bili_video_stage.rich_comment_layout_builds;
+
+        let runs = 7usize;
+        let frames_per_run = 60usize;
+        let mut wall_us_runs = Vec::with_capacity(runs);
+        let mut cpu_us_runs = Vec::with_capacity(runs);
+        for run in 0..runs {
+            let wall0 = Instant::now();
+            let cpu0 = thread_cpu_ms();
+            for f in 0..frames_per_run {
+                let phase = ((run * frames_per_run + f) % 120) as f32;
+                let scroll_y = 320.0 + (phase * 7.5).min(600.0);
+                ui.bili_video_stage.left_scroll_target_y = scroll_y;
+                ui.bili_video_stage.left_scroll_y = scroll_y;
+                ui.smtc.position_sec = 88.8 + (f as f64) * 0.016;
+                ui.playhead_anchor_sec = ui.smtc.position_sec;
+                ui.playhead_anchor_inst = Instant::now();
+                if f % 2 == 0 {
+                    ui.bili_video_engine.inject_test_frame(
+                        640,
+                        360,
+                        if (f / 2) % 2 == 0 { frame_a.clone() } else { frame_b.clone() },
+                    );
+                }
+                ui.step_and_render_ex(r, 0.016, true);
+            }
+            let wall_us = wall0.elapsed().as_secs_f64() * 1_000_000.0 / frames_per_run as f64;
+            let cpu_us = (thread_cpu_ms() - cpu0) * 1_000.0 / frames_per_run as f64;
+            wall_us_runs.push(wall_us);
+            cpu_us_runs.push(cpu_us);
+        }
+
+        let dm_rebuilds_during = ui.bili_video_stage.danmaku_cache.rebuild_count() - dm_rebuilds_before;
+        let comment_builds_during = ui.bili_video_stage.rich_comment_layout_builds - comment_builds_before;
+
+        wall_us_runs.sort_by(|a, b| a.total_cmp(b));
+        cpu_us_runs.sort_by(|a, b| a.total_cmp(b));
+        let med_wall = wall_us_runs[runs / 2];
+        let med_cpu = cpu_us_runs[runs / 2];
+        let p95_wall = wall_us_runs[runs - 1];
+        let p95_cpu = cpu_us_runs[runs - 1];
+        eprintln!(
+            "BILI_SCROLL_BENCH_48DM_20RICH runs={runs} frames_per_run={frames_per_run} \
+             wall_us_per_frame=[min={:.0}, med={:.0}, max={:.0}] \
+             cpu_us_per_frame=[min={:.0}, med={:.0}, max={:.0}] \
+             dm_rebuilds={dm_rebuilds_during} comment_layout_builds={comment_builds_during} \
+             d2d_errors={}",
+            wall_us_runs[0],
+            med_wall,
+            p95_wall,
+            cpu_us_runs[0],
+            med_cpu,
+            p95_cpu,
+            r.total_d2d_end_draw_errors()
+        );
+
+        assert_eq!(dm_rebuilds_during, 0, "steady-state comment scroll must trigger 0 danmaku timeline rebuilds");
+        assert_eq!(comment_builds_during, 0, "steady-state comment scroll must trigger 0 rich comment layout rebuilds");
+        assert_eq!(r.total_d2d_end_draw_errors(), 0, "zero D2D EndDraw errors during scroll benchmark");
     });
 }

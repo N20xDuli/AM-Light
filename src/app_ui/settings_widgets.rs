@@ -300,8 +300,11 @@ impl AppUi {
         steps: Option<(UiAction, UiAction)>,
         action: fn(RectF) -> UiAction,
     ) {
-        Self::draw_settings_row(r, row, kind, title);
         let mut right = row.right() - 18.0;
+        let val_w_est = if steps.is_some() { 106.0 } else { 54.0 };
+        let slider_right = right - val_w_est;
+        let left = (row.x + row.w * 0.42).min(slider_right - 94.0);
+        Self::draw_settings_row_text(r, row, kind, title, "", left - 12.0);
         if let Some((down, up)) = steps {
             let mid = row.center_y();
             let inc = RectF::new(right - 26.0, mid - 12.0, 26.0, 24.0);
@@ -316,7 +319,6 @@ impl AppUi {
             r.draw_mono_text(value, val, 12.6, 500, Theme::text_secondary(), TextAlign::Right, true);
             right = val.x;
         }
-        let left = (row.x + row.w * 0.42).min(right - 94.0);
         let bar = RectF::new(left, row.center_y() - 2.0, right - 14.0 - left, 4.0);
         let hit = RectF::new(bar.x - 8.0, row.y + 6.0, bar.w + 16.0, row.h - 12.0);
         self.draw_ipad_slider(r, bar, hit, norm, dragging, action(bar));
@@ -462,7 +464,13 @@ impl AppUi {
 
     #[inline]
     pub(in crate::app_ui) fn settings_top_guard_y(&self) -> f32 {
-        if self.route == PageRoute::Settings {
+        if self.settings_window_view {
+            if self.settings_nav.active_detail == Some(settings_nav::SettingsDetailPage::Plugins) {
+                94.0
+            } else {
+                64.0
+            }
+        } else if self.route == PageRoute::Settings {
             self.settings_nav.top_guard_bottom()
         } else {
             TOP_BAR_GUARD_H

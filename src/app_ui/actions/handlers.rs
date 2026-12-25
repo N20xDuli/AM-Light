@@ -2837,6 +2837,10 @@ impl AppUi {
     /// Pushes a deduplicated snapshot to the independent floating desktop lyrics overlay thread.
     /// Zero work when disabled or unchanged.
     pub fn sync_desktop_lyrics(&mut self) -> bool {
+        if !self.settings.desktop_lyrics_enabled {
+            self.desktop_lyrics.disable();
+            return false;
+        }
         use crate::desktop_lyrics::{
             clamp_font_size, clamp_font_weight, clamp_glow_intensity, clamp_opacity,
             DesktopLyricsInputs, DesktopLyricsStyle, DEFAULT_UNSUNG_RGB,

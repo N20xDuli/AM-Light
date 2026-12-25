@@ -565,16 +565,27 @@ pub fn compute_alpha_strip_rects(content_area: RectF) -> Option<(RectF, RectF)> 
     Some((strip_rect, hit_rect))
 }
 
+/// Maps a vertical pointer coordinate `mouse_y` along `strip_rect` directly onto the rendered
+/// `slots` array (honoring compact `•` bullet layouts as well as full 27-letter layouts).
+#[inline]
+fn alpha_bucket_from_slots(slots: &[AlphaStripSlot], strip_rect: RectF, mouse_y: f32) -> usize {
+    if strip_rect.h <= 1.0 || slots.is_empty() {
+        return 0;
+    }
+    let slot_h = strip_rect.h / (slots.len() as f32);
+    let slot_idx = (((mouse_y - strip_rect.y) / slot_h).floor() as isize)
+        .clamp(0, (slots.len() - 1) as isize) as usize;
+    slots[slot_idx].bucket
+}
+
 /// Maps a vertical pointer coordinate `mouse_y` along `strip_rect` smoothly into a bucket `0..=26`.
 #[inline]
 pub fn alpha_bucket_from_strip_y(strip_rect: RectF, mouse_y: f32) -> usize {
     if strip_rect.h <= 1.0 {
         return 0;
     }
-    let t = ((mouse_y - strip_rect.y) / strip_rect.h).clamp(0.0, 1.0);
-    (t * ((ALPHA_BUCKET_COUNT - 1) as f32))
-        .round()
-        .clamp(0.0, (ALPHA_BUCKET_COUNT - 1) as f32) as usize
+    let slots = build_alpha_strip_slots(strip_rect.h);
+    alpha_bucket_from_slots(&slots, strip_rect, mouse_y)
 }
 
 /// Resolves the scroll target for `requested_bucket` against `section_offsets`.
@@ -1017,15 +1028,12 @@ impl AppUi {
                     let tr = &songs[orig_idx];
                     let ry = rows_y + (local_i as f32) * row_h;
 
-                    if ry + row_h >= pre_top && ry <= pre_bot {
-                        if let Some(ref u) = tr.artwork_url {
-                            self.request_artwork_sized(r, u, false, 160);
-                        }
-                    }
                     if ry + row_h < 0.0 || ry > win_h {
                         continue;
                     }
-                    if tr.artwork_url.is_none() {
+                    if let Some(ref u) = tr.artwork_url {
+                        self.request_artwork_sized_ex(r, u, false, 160, true);
+                    } else {
                         self.enqueue_viewport_coverless_local_track(tr);
                     }
 
@@ -1140,6 +1148,38 @@ impl AppUi {
             visual_seq += idxs.len();
             y += section_h;
         }
+
+        // Pass 2 (Directional Offscreen Lookahead): schedule offscreen row thumbnails AFTER all
+        // visible rows across all sections have been enqueued with `visible_priority = true`.
+        let mut pre_y = body_start_y;
+        for idxs in &grouped.buckets {
+            if idxs.is_empty() {
+                continue;
+            }
+            let section_h = ALPHA_SONG_SECTION_HDR_H
+                + (idxs.len() as f32) * row_h
+                + ALPHA_SONG_SECTION_GAP_H;
+            if pre_y + section_h >= pre_top && pre_y <= pre_bot {
+                let rows_y = pre_y + ALPHA_SONG_SECTION_HDR_H;
+                let start_local = (((pre_top - rows_y) / row_h).floor() as isize)
+                    .clamp(0, idxs.len() as isize) as usize;
+                let end_local = ((((pre_bot - rows_y) / row_h).ceil() as isize) + 1)
+                    .clamp(start_local as isize, idxs.len() as isize) as usize;
+                for local_i in start_local..end_local {
+                    let ry = rows_y + (local_i as f32) * row_h;
+                    if ry + row_h >= 0.0 && ry <= win_h {
+                        continue;
+                    }
+                    if ry + row_h >= pre_top && ry <= pre_bot {
+                        let orig_idx = idxs[local_i];
+                        if let Some(ref u) = songs[orig_idx].artwork_url {
+                            self.request_artwork_sized_ex(r, u, false, 160, false);
+                        }
+                    }
+                }
+            }
+            pre_y += section_h;
+        }
         y
     }
 
@@ -1193,10 +1233,11 @@ impl AppUi {
         self.alpha_index.strip_rect = strip_rect;
         self.alpha_index.hit_rect = hit_rect;
 
+        let slots = build_alpha_strip_slots(strip_rect.h);
         let is_dragging = matches!(self.active_drag, Some(ActiveDrag::AlphaIndexScrub(_)));
         let is_hov = hit_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
         self.alpha_index.hover_bucket = if is_hov && !is_dragging {
-            Some(alpha_bucket_from_strip_y(strip_rect, self.mouse_pos.1))
+            Some(alpha_bucket_from_slots(&slots, strip_rect, self.mouse_pos.1))
         } else {
             None
         };
@@ -1213,7 +1254,6 @@ impl AppUi {
             r.fill_rounded_rect(cap, cap.w * 0.5, Theme::ink(bg_a));
         }
 
-        let slots = build_alpha_strip_slots(strip_rect.h);
         let n = slots.len().max(1);
         let slot_h = strip_rect.h / (n as f32);
         let accent = Theme::accent();

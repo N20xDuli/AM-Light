@@ -488,21 +488,22 @@ impl AppUi {
         // 2. Imported Sources List Card
         // --------------------------------------------------------------------
         {
-            let sources = self.custom_source_ui.registry.sources.clone();
-            let active_id = self
-                .custom_source_ui
-                .registry
-                .active_source()
-                .map(|s| s.id.clone());
+            let sources_len = self.custom_source_ui.registry.sources.len();
             let row_h = 66.0f32;
-            let card_h = if sources.is_empty() {
+            let card_h = if sources_len == 0 {
                 68.0f32
             } else {
-                (sources.len() as f32) * row_h
+                (sources_len as f32) * row_h
             };
-            let hdr_title = format!("音源（{}）", sources.len());
             let sec_h = 25.0 + card_h + 12.0;
             if y + sec_h >= -80.0 && y <= view_h + 80.0 {
+                let active_id = self
+                    .custom_source_ui
+                    .registry
+                    .active_source()
+                    .map(|s| s.id.clone());
+                let sources = std::mem::take(&mut self.custom_source_ui.registry.sources);
+                let hdr_title = format!("音源（{}）", sources.len());
                 let cy = Self::draw_ipad_section_header(r, cx, y, cw, &hdr_title);
                 let card = RectF::new(cx, cy, cw, card_h);
                 Self::draw_ipad_card_box(r, card, sources.len() <= 1);
@@ -521,11 +522,11 @@ impl AppUi {
                 } else {
                     for (idx, src) in sources.iter().enumerate() {
                         let ry = cy + (idx as f32) * row_h;
-                        if idx > 0 {
-                            Self::draw_ipad_divider(r, cx, cw, ry);
-                        }
                         if ry + row_h < -40.0 || ry > view_h + 40.0 {
                             continue;
+                        }
+                        if idx > 0 {
+                            Self::draw_ipad_divider(r, cx, cw, ry);
                         }
 
                         let is_active = active_id.as_deref() == Some(src.id.as_str());
@@ -635,7 +636,7 @@ impl AppUi {
                         );
 
                         let text_left = badge_r.right() + 10.0;
-                        let text_w = (rx - 12.0 - text_left).max(120.0);
+                        let text_w = (rx - 12.0 - text_left).max(40.0);
 
                         // Line 1: Name + version + author
                         let mut title_line = src.meta.name.clone();
@@ -679,7 +680,7 @@ impl AppUi {
                         let sub_line = format!("{}{plats}{quals}", i18n::ui_label(origin));
                         r.draw_text(
                             &sub_line,
-                            RectF::new(cx + 38.0, ry + 36.0, (rx - 12.0 - (cx + 38.0)).max(120.0), 20.0),
+                            RectF::new(cx + 38.0, ry + 36.0, (rx - 12.0 - (cx + 38.0)).max(40.0), 20.0),
                             11.5,
                             400,
                             Theme::text_secondary(),
@@ -689,6 +690,7 @@ impl AppUi {
                         );
                     }
                 }
+                self.custom_source_ui.registry.sources = sources;
             }
             y += sec_h;
         }
@@ -709,21 +711,22 @@ impl AppUi {
         let accent = PlaybackBackend::CustomSource.accent_color();
         self.sync_custom_download_tasks();
         {
-            let tasks = self.custom_source_ui.download_tasks.clone();
-            let active_cnt = tasks.iter().filter(|t| t.status.is_active()).count();
-            let done_cnt = tasks.len().saturating_sub(active_cnt);
+            let task_len = self.custom_source_ui.download_tasks.len();
             let dir_row_h = SETTINGS_NOTE_ROW_H;
             let task_row_h = 60.0f32;
-            let body_h = (tasks.len() as f32) * task_row_h;
+            let body_h = (task_len as f32) * task_row_h;
             let card_h = dir_row_h + body_h;
-            let hdr_title = if active_cnt > 0 {
-                format!("下载 · {active_cnt}")
-            } else {
-                "下载".to_string()
-            };
             let sec_h = 27.0 + card_h + 24.0;
 
             if y + sec_h >= -80.0 && y <= view_h + 80.0 {
+                let tasks = std::mem::take(&mut self.custom_source_ui.download_tasks);
+                let active_cnt = tasks.iter().filter(|t| t.status.is_active()).count();
+                let done_cnt = tasks.len().saturating_sub(active_cnt);
+                let hdr_title = if active_cnt > 0 {
+                    format!("下载 · {active_cnt}")
+                } else {
+                    "下载".to_string()
+                };
                 let cy = Self::draw_ipad_section_header(r, cx, y, cw, &hdr_title);
                 let card = RectF::new(cx, cy, cw, card_h);
                 Self::draw_ipad_card_box(r, card, false);
@@ -757,10 +760,10 @@ impl AppUi {
 
                 for (idx, task) in tasks.iter().enumerate() {
                     let ty = cy + dir_row_h + (idx as f32) * task_row_h;
-                    Self::draw_ipad_divider(r, cx, cw, ty);
                     if ty + task_row_h < -40.0 || ty > view_h + 40.0 {
                         continue;
                     }
+                    Self::draw_ipad_divider(r, cx, cw, ty);
 
                     // Action pill on right
                     let act_w = Self::settings_button_width(
@@ -896,6 +899,7 @@ impl AppUi {
                         );
                     }
                 }
+                self.custom_source_ui.download_tasks = tasks;
             }
             y += sec_h;
         }

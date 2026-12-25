@@ -42,6 +42,7 @@ struct CommentsLayoutCacheKey {
     item_count: usize,
     content_sig: u64,
     body_w_q: u32,
+    lang: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -49,6 +50,7 @@ struct CachedCommentCard {
     y_offset: f32,
     height: f32,
     body_h: f32,
+    lines: Option<Vec<page_bili_video::RichLayoutLine>>,
     like_txt: String,
     like_w: f32,
     sub_txt: String,
@@ -948,6 +950,7 @@ impl AppUi {
             item_count: cur.items.len(),
             content_sig: hash_comments_page_sig(cur),
             body_w_q: (body_w * 2.0).round().max(2.0) as u32,
+            lang: crate::i18n::active_language().resolve() as u8,
         };
         if self.comments_modal.layout_cache_key != cache_key {
             let mut cards = std::mem::take(&mut self.comments_modal.cached_cards);
@@ -955,12 +958,25 @@ impl AppUi {
             cards.reserve(cur.items.len());
             let mut y_off = 0.0f32;
             for it in &cur.items {
-                let body_h = page_bili_video::measure_rich_comment_height(
-                    r,
-                    it,
-                    body_w,
-                    CARD_BODY_SIZE,
-                );
+                let (lines, body_h) = if page_bili_video::has_rich_comment_tokens(it) {
+                    let built = page_bili_video::layout_rich_comment_lines(
+                        r,
+                        it,
+                        body_w,
+                        CARD_BODY_SIZE,
+                    );
+                    let h = built
+                        .iter()
+                        .map(|l| l.height)
+                        .sum::<f32>()
+                        .max((CARD_BODY_SIZE * 1.48).round());
+                    (Some(built), h)
+                } else {
+                    (
+                        None,
+                        r.measure_wrapped_text_height_raw(&it.content, body_w, CARD_BODY_SIZE, 400),
+                    )
+                };
                 let height = comment_card_height_from_body(body_h);
                 let like_txt = format_like_count(it.liked_count);
                 let like_w = r.measure_single_line_text_width(&like_txt, 12.5, 450).ceil();
@@ -973,6 +989,7 @@ impl AppUi {
                     y_offset: y_off,
                     height,
                     body_h,
+                    lines,
                     like_txt,
                     like_w,
                     sub_txt,
@@ -1117,16 +1134,30 @@ impl AppUi {
             true,
             false,
         );
-        self.draw_rich_comment_body(
-            r,
-            item,
-            RectF::new(tx, card.y + CARD_HEADER_H, body_w, cached.body_h + 4.0),
-            clip_r,
-            CARD_BODY_SIZE,
-            pal.text_primary,
-            page_bili_home::bili_blue_text(self.comments_modal.light),
-            self.comments_modal.light,
-        );
+        let body_rect = RectF::new(tx, card.y + CARD_HEADER_H, body_w, cached.body_h + 4.0);
+        if let Some(ref lines) = cached.lines {
+            self.draw_rich_comment_lines(
+                r,
+                lines,
+                body_rect,
+                clip_r,
+                CARD_BODY_SIZE,
+                pal.text_primary,
+                page_bili_home::bili_blue_text(self.comments_modal.light),
+                self.comments_modal.light,
+            );
+        } else {
+            r.draw_text_raw(
+                &item.content,
+                body_rect,
+                CARD_BODY_SIZE,
+                400,
+                pal.text_primary,
+                TextAlign::Left,
+                false,
+                true,
+            );
+        }
     }
 
     fn draw_comments_status(

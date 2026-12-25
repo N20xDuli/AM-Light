@@ -44,7 +44,7 @@ use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, ID2D1CommandList, ID2D1Effect, ID2D1Image,
     D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
     D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_UINT32,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_ENUM,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -1350,13 +1350,13 @@ fn end_blur_layer(
                         let opt = D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32;
                         let _ = effect.SetValue(
                             D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                            D2D1_PROPERTY_TYPE_UINT32,
+                            D2D1_PROPERTY_TYPE_ENUM,
                             &opt.to_le_bytes(),
                         );
                         let border = D2D1_BORDER_MODE_SOFT.0 as u32;
                         let _ = effect.SetValue(
                             D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                            D2D1_PROPERTY_TYPE_UINT32,
+                            D2D1_PROPERTY_TYPE_ENUM,
                             &border.to_le_bytes(),
                         );
                         if let Ok(out_img) = effect.GetOutput() {

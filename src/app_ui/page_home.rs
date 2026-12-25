@@ -169,93 +169,98 @@ impl AppUi {
             };
 
             if !sec.title.is_empty() {
-                let has_more_action = !matches!(sec.more, ShelfMoreTarget::None);
-                let title_str = if has_more_action
-                    || matches!(
-                        sec.layout,
-                        HomeSectionLayout::SquareShelf
-                            | HomeSectionLayout::TrackGrid
-                            | HomeSectionLayout::CircularArtists
-                            | HomeSectionLayout::RankedTracks
-                    )
-                {
-                    format!("{} ›", sec.title)
-                } else {
-                    sec.title.clone()
-                };
-                let right_ctrl_w = if matches!(sec.more, ShelfMoreTarget::ExpandInline) {
-                    124.0f32
-                } else if has_more_action {
-                    92.0f32
-                } else {
-                    0.0f32
-                };
-                let hdr_rect = RectF::new(x0, y, (w - right_ctrl_w - 8.0).max(160.0), 28.0);
-                let hdr_hov = has_more_action
-                    && allow_hov
-                    && hdr_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
-                r.draw_text(
-                    &title_str,
-                    hdr_rect,
-                    20.0,
-                    700,
-                    if hdr_hov { accent } else { Theme::text_primary() },
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                if has_more_action {
-                    let act = match &sec.more {
-                        ShelfMoreTarget::ExpandInline => {
-                            UiAction::ToggleHomeShelfExpand(sec_key.to_string())
-                        }
-                        other => UiAction::OpenShelfMore(other.clone()),
+                let hdr_visible = y + 28.0 >= 0.0 && y <= win_h;
+                if hdr_visible {
+                    let has_more_action = !matches!(sec.more, ShelfMoreTarget::None);
+                    let title_str = if has_more_action
+                        || matches!(
+                            sec.layout,
+                            HomeSectionLayout::SquareShelf
+                                | HomeSectionLayout::TrackGrid
+                                | HomeSectionLayout::CircularArtists
+                                | HomeSectionLayout::RankedTracks
+                        )
+                    {
+                        format!("{} ›", sec.title)
+                    } else {
+                        sec.title.clone()
                     };
-                    self.hit_regions.push(HitRegion {
-                        rect: hdr_rect,
-                        action: act.clone(),
-                    });
-                    if right_ctrl_w > 0.0 {
-                        let more_lbl = match &sec.more {
-                            ShelfMoreTarget::ExpandInline => {
-                                if is_expanded {
-                                    "收起 ▴".to_string()
-                                } else {
-                                    format!("查看全部 ({total_count}) ›")
-                                }
-                            }
-                            _ => "查看全部 ›".to_string(),
-                        };
-                        let more_r = RectF::new(x0 + w - right_ctrl_w, y + 3.0, right_ctrl_w, 22.0);
-                        let m_hov = allow_hov && more_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-                        r.draw_text(
-                            &more_lbl,
-                            more_r,
-                            12.4,
-                            500,
-                            if m_hov { Theme::text_primary() } else { accent },
-                            TextAlign::Right,
-                            true,
-                            false,
-                        );
-                        self.hit_regions.push(HitRegion {
-                            rect: more_r,
-                            action: act,
-                        });
-                    }
-                }
-                y += 28.0;
-                if !sec.subtitle.is_empty() && !self.settings.playback_backend.is_apple_music() {
+                    let right_ctrl_w = if matches!(sec.more, ShelfMoreTarget::ExpandInline) {
+                        124.0f32
+                    } else if has_more_action {
+                        92.0f32
+                    } else {
+                        0.0f32
+                    };
+                    let hdr_rect = RectF::new(x0, y, (w - right_ctrl_w - 8.0).max(160.0), 28.0);
+                    let hdr_hov = has_more_action
+                        && allow_hov
+                        && hdr_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
                     r.draw_text(
-                        &sec.subtitle,
-                        RectF::new(x0, y, w, 18.0),
-                        12.2,
-                        400,
-                        Theme::text_secondary(),
+                        &title_str,
+                        hdr_rect,
+                        20.0,
+                        700,
+                        if hdr_hov { accent } else { Theme::text_primary() },
                         TextAlign::Left,
                         true,
                         false,
                     );
+                    if has_more_action {
+                        let act = match &sec.more {
+                            ShelfMoreTarget::ExpandInline => {
+                                UiAction::ToggleHomeShelfExpand(sec_key.to_string())
+                            }
+                            other => UiAction::OpenShelfMore(other.clone()),
+                        };
+                        self.hit_regions.push(HitRegion {
+                            rect: hdr_rect,
+                            action: act.clone(),
+                        });
+                        if right_ctrl_w > 0.0 {
+                            let more_lbl = match &sec.more {
+                                ShelfMoreTarget::ExpandInline => {
+                                    if is_expanded {
+                                        "收起 ▴".to_string()
+                                    } else {
+                                        format!("查看全部 ({total_count}) ›")
+                                    }
+                                }
+                                _ => "查看全部 ›".to_string(),
+                            };
+                            let more_r = RectF::new(x0 + w - right_ctrl_w, y + 3.0, right_ctrl_w, 22.0);
+                            let m_hov = allow_hov && more_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                            r.draw_text(
+                                &more_lbl,
+                                more_r,
+                                12.4,
+                                500,
+                                if m_hov { Theme::text_primary() } else { accent },
+                                TextAlign::Right,
+                                true,
+                                false,
+                            );
+                            self.hit_regions.push(HitRegion {
+                                rect: more_r,
+                                action: act,
+                            });
+                        }
+                    }
+                }
+                y += 28.0;
+                if !sec.subtitle.is_empty() && !self.settings.playback_backend.is_apple_music() {
+                    if y + 18.0 >= 0.0 && y <= win_h {
+                        r.draw_text(
+                            &sec.subtitle,
+                            RectF::new(x0, y, w, 18.0),
+                            12.2,
+                            400,
+                            Theme::text_secondary(),
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                    }
                     y += 22.0;
                 } else {
                     y += 6.0;
@@ -279,16 +284,26 @@ impl AppUi {
                     };
                     let slice = &sec.items[..lim];
                     if slice.iter().all(|it| it.track_input.is_some()) {
-                        let tracks: Vec<AgentTrackInput> =
-                            slice.iter().filter_map(|it| it.track_input.clone()).collect();
-                        y = self.draw_bili_video_track_grid(r, x0, y, w, &tracks, "bsec") + 12.0;
+                        let grid_h = page_bili_home::bili_video_grid_height(w, slice.len(), 68.0);
+                        if y + grid_h < -80.0 || y > win_h + 120.0 {
+                            y += grid_h + 12.0;
+                        } else {
+                            let tracks: Vec<AgentTrackInput> =
+                                slice.iter().filter_map(|it| it.track_input.clone()).collect();
+                            y = self.draw_bili_video_track_grid(r, x0, y, w, &tracks, "bsec") + 12.0;
+                        }
                     } else {
-                        let cards: Vec<MediaCardItem> = slice
-                            .iter()
-                            .cloned()
-                            .map(platform_card_to_media_card)
-                            .collect();
-                        y = self.draw_bili_media_card_grid_16x9(r, x0, y, w, &cards) + 12.0;
+                        let grid_h = page_bili_home::bili_video_grid_height(w, slice.len(), 54.0);
+                        if y + grid_h < -80.0 || y > win_h + 120.0 {
+                            y += grid_h + 12.0;
+                        } else {
+                            let cards: Vec<MediaCardItem> = slice
+                                .iter()
+                                .cloned()
+                                .map(platform_card_to_media_card)
+                                .collect();
+                            y = self.draw_bili_media_card_grid_16x9(r, x0, y, w, &cards) + 12.0;
+                        }
                     }
                 }
                 continue;
@@ -313,6 +328,12 @@ impl AppUi {
                     } else {
                         sec.items.len().min(cols)
                     };
+                    let rows = (show_n + cols - 1) / cols;
+                    let shelf_h = (rows as f32) * (card_h + 16.0);
+                    if y + shelf_h < pre_top.min(-420.0) || y > pre_bot.max(win_h + 720.0) {
+                        y += shelf_h + 12.0;
+                        continue;
+                    }
                     let row_in_prefetch = y + card_h >= pre_top && y <= pre_bot;
                     for (idx, it) in sec.items.iter().take(show_n).enumerate() {
                         let col = idx % cols;
@@ -546,6 +567,12 @@ impl AppUi {
                     } else {
                         sec.items.len().min(cols * 2)
                     };
+                    let rows = (show_n + cols - 1) / cols;
+                    let shelf_h = (rows as f32) * (card_h + 18.0);
+                    if y + shelf_h < -420.0 || y > win_h + 720.0 {
+                        y += shelf_h + 14.0;
+                        continue;
+                    }
                     for (idx, it) in sec.items.iter().take(show_n).enumerate() {
                         let col = idx % cols;
                         let row = idx / cols;
@@ -708,6 +735,12 @@ impl AppUi {
                     } else {
                         sec.items.len().min(6)
                     };
+                    let rows = (show_n + cols - 1) / cols;
+                    let shelf_h = (rows as f32) * (card_h + 16.0);
+                    if y + shelf_h < pre_top.min(-420.0) || y > pre_bot.max(win_h + 720.0) {
+                        y += shelf_h + 12.0;
+                        continue;
+                    }
                     for (idx, it) in sec.items.iter().take(show_n).enumerate() {
                         let col = idx % cols;
                         let row = idx / cols;
@@ -921,6 +954,12 @@ impl AppUi {
                     } else {
                         total_n.min(cols * 4)
                     };
+                    let rows = (show_n + cols - 1) / cols;
+                    let shelf_h = (rows as f32) * (row_h + 4.0);
+                    if y + shelf_h < -320.0 || y > win_h + 520.0 {
+                        y += shelf_h + 22.0;
+                        continue;
+                    }
                     let mut track_ord = 0usize;
                     for idx in 0..show_n {
                         let col = idx % cols;
@@ -1076,6 +1115,11 @@ impl AppUi {
                     } else {
                         total_n.min(10)
                     };
+                    let shelf_h = (show_n as f32) * row_h;
+                    if y + shelf_h < -320.0 || y > win_h + 520.0 {
+                        y += shelf_h + 22.0;
+                        continue;
+                    }
                     let mut item_iter = if has_explicit_tracks {
                         None
                     } else {
@@ -1267,6 +1311,12 @@ impl AppUi {
                     } else {
                         sec.items.len().min(cols * 2)
                     };
+                    let rows = (show_n + cols - 1) / cols;
+                    let shelf_h = (rows as f32) * (card_h + 12.0);
+                    if y + shelf_h < -280.0 || y > win_h + 420.0 {
+                        y += shelf_h + 18.0;
+                        continue;
+                    }
                     for (idx, it) in sec.items.iter().take(show_n).enumerate() {
                         let col = idx % cols;
                         let row = idx / cols;
@@ -1391,6 +1441,12 @@ impl AppUi {
                     } else {
                         sec.items.len().min(cols)
                     };
+                    let rows = (show_n + cols - 1) / cols;
+                    let shelf_h = (rows as f32) * (card_h + 14.0);
+                    if y + shelf_h < -320.0 || y > win_h + 520.0 {
+                        y += shelf_h + 22.0;
+                        continue;
+                    }
                     for (idx, it) in sec.items.iter().take(show_n).enumerate() {
                         let col = idx % cols;
                         let row = idx / cols;
@@ -1494,6 +1550,12 @@ impl AppUi {
                     } else {
                         sec.items.len().min(cols * max_rows)
                     };
+                    let rows = (show_n + cols - 1) / cols;
+                    let shelf_h = (rows as f32) * (card_h + 14.0);
+                    if y + shelf_h < pre_top.min(-360.0) || y > pre_bot.max(win_h + 560.0) {
+                        y += shelf_h + 22.0;
+                        continue;
+                    }
                     for (idx, it) in sec.items.iter().take(show_n).enumerate() {
                         let col = idx % cols;
                         let row = idx / cols;
@@ -2016,8 +2078,36 @@ impl AppUi {
         let cur_aid = self.smtc.adam_id.clone();
 
         if self.is_bili_video_mode() {
-            let tracks: Vec<AgentTrackInput> = entries.iter().map(|e| e.track.clone()).collect();
-            let out_y = self.draw_bili_video_track_grid(r, x0, y + 4.0, w, &tracks, "bhist");
+            thread_local! {
+                static HIST_QUEUE_CACHE: std::cell::RefCell<Option<(u64, usize, std::sync::Arc<Vec<AgentTrackInput>>)>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            let mut sig: u64 = 0xcbf2_9ce4_8422_2325 ^ (entries.len() as u64);
+            for e in &entries {
+                for &b in e.track.id.as_bytes() {
+                    sig ^= b as u64;
+                    sig = sig.wrapping_mul(0x0100_0000_01b3);
+                }
+                sig ^= e.played_at_unix.unwrap_or(0);
+                sig = sig.wrapping_mul(0x0100_0000_01b3);
+            }
+            let queue = HIST_QUEUE_CACHE.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if let Some((csig, clen, ref arc)) = *slot {
+                    if csig == sig
+                        && clen == entries.len()
+                        && arc.iter().zip(entries.iter()).all(|(a, b)| a.id == b.track.id)
+                    {
+                        return std::sync::Arc::clone(arc);
+                    }
+                }
+                let built = std::sync::Arc::new(
+                    entries.iter().map(|e| e.track.clone()).collect::<Vec<_>>(),
+                );
+                *slot = Some((sig, entries.len(), std::sync::Arc::clone(&built)));
+                built
+            });
+            let out_y = self.draw_bili_video_track_grid_arc(r, x0, y + 4.0, w, &queue, "bhist");
             match active_tab {
                 PlayHistoryTab::RecentTracks => self.cached_merged_recent_tracks = entries,
                 PlayHistoryTab::TopWeek => self.recent_history_bundle.top_week = entries,
@@ -2332,32 +2422,40 @@ impl AppUi {
                 continue;
             }
             if !shelf.title.is_empty() {
-                let heading_txt = if matches!(
-                    shelf.kind,
-                    EditorialShelfKind::SquareShelf | EditorialShelfKind::TrackGrid
-                ) {
-                    format!("{} ›", shelf.title)
-                } else {
-                    shelf.title.clone()
-                };
-                r.draw_text(
-                    &heading_txt,
-                    RectF::new(x0, y, w, 28.0),
-                    20.0,
-                    700,
-                    Theme::text_primary(),
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
+                if y + 28.0 >= 0.0 && y <= win_h {
+                    let heading_txt = if matches!(
+                        shelf.kind,
+                        EditorialShelfKind::SquareShelf | EditorialShelfKind::TrackGrid
+                    ) {
+                        format!("{} ›", shelf.title)
+                    } else {
+                        shelf.title.clone()
+                    };
+                    r.draw_text(
+                        &heading_txt,
+                        RectF::new(x0, y, w, 28.0),
+                        20.0,
+                        700,
+                        Theme::text_primary(),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                }
                 y += 34.0;
             }
 
             if self.is_bili_video_mode() {
+                let lim = shelf.items.len().min(12);
+                let grid_h = page_bili_home::bili_video_grid_height(w, lim, 54.0);
+                if y + grid_h < -80.0 || y > win_h + 120.0 {
+                    y += grid_h + 12.0;
+                    continue;
+                }
                 let cards: Vec<MediaCardItem> = shelf
                     .items
                     .iter()
-                    .take(12)
+                    .take(lim)
                     .map(|it| MediaCardItem {
                         id: it.id.clone(),
                         kind: it.kind.clone(),
@@ -2388,6 +2486,10 @@ impl AppUi {
                     let card_h = (card_w * 1.28).clamp(245.0, 415.0);
                     let target_px = (card_w.max(card_h) * dpi_scale).round().clamp(128.0, 1024.0) as u32;
                     let show_n = shelf.items.len().min(cols);
+                    if y + card_h < pre_top.min(-420.0) || y > pre_bot.max(win_h + 720.0) {
+                        y += card_h + 26.0;
+                        continue;
+                    }
                     let row_in_prefetch = y + card_h >= pre_top && y <= pre_bot;
                     for (idx, it) in shelf.items.iter().take(show_n).enumerate() {
                         let cx = x0 + (idx as f32) * (card_w + gap);
@@ -2607,6 +2709,12 @@ impl AppUi {
                     let art_h = (card_w * 0.56).clamp(165.0, 290.0);
                     let card_h = header_h + art_h;
                     let show_n = shelf.items.len().min(cols * 2);
+                    let rows = (show_n + cols - 1) / cols;
+                    let shelf_h = (rows as f32) * (card_h + 18.0);
+                    if y + shelf_h < -420.0 || y > win_h + 720.0 {
+                        y += shelf_h + 14.0;
+                        continue;
+                    }
                     for (idx, it) in shelf.items.iter().take(show_n).enumerate() {
                         let col = idx % cols;
                         let row = idx / cols;
@@ -2754,6 +2862,12 @@ impl AppUi {
                     let card_h = (card_w * 0.62).clamp(180.0, 290.0);
                     let target_px = (card_w.max(card_h) * dpi_scale).round().clamp(128.0, 1024.0) as u32;
                     let show_n = shelf.items.len().min(6);
+                    let rows = (show_n + cols - 1) / cols;
+                    let shelf_h = (rows as f32) * (card_h + 16.0);
+                    if y + shelf_h < pre_top.min(-420.0) || y > pre_bot.max(win_h + 720.0) {
+                        y += shelf_h + 12.0;
+                        continue;
+                    }
                     for (idx, it) in shelf.items.iter().take(show_n).enumerate() {
                         let col = idx % cols;
                         let row = idx / cols;
@@ -2955,6 +3069,12 @@ impl AppUi {
                     let col_w = (w - gap * ((cols - 1) as f32)) / (cols as f32);
                     let row_h = 58.0;
                     let show_n = shelf.items.len().min(cols * 4);
+                    let rows = (show_n + cols - 1) / cols;
+                    let shelf_h = (rows as f32) * (row_h + 4.0);
+                    if y + shelf_h < -300.0 || y > win_h + 480.0 {
+                        y += shelf_h + 22.0;
+                        continue;
+                    }
                     for (idx, it) in shelf.items.iter().take(show_n).enumerate() {
                         let col = idx % cols;
                         let row = idx / cols;
@@ -3067,6 +3187,12 @@ impl AppUi {
                     // On rich multi-shelf pages (Home/New), display crisp 1-row editorial strips matching official Apple Music!
                     let max_rows = if shelves.len() >= 4 { 1 } else { 2 };
                     let show_n = shelf.items.len().min(cols * max_rows);
+                    let rows = (show_n + cols - 1) / cols;
+                    let shelf_h = (rows as f32) * (card_h + 14.0);
+                    if y + shelf_h < pre_top.min(-360.0) || y > pre_bot.max(win_h + 560.0) {
+                        y += shelf_h + 22.0;
+                        continue;
+                    }
                     for (idx, it) in shelf.items.iter().take(show_n).enumerate() {
                         let col = idx % cols;
                         let row = idx / cols;
@@ -3660,7 +3786,8 @@ impl AppUi {
                 let cy = y + (row as f32) * (card_h + 14.0);
                 let cr = RectF::new(cx, cy, card_w, card_h);
                 if cr.bottom() >= -280.0 && cr.y <= win_h + 420.0 && !sp.artwork_url.is_empty() {
-                    self.request_artwork_sized(r, &sp.artwork_url, true, 720);
+                    let is_vis = cr.bottom() >= 0.0 && cr.y <= win_h;
+                    self.request_artwork_sized_ex(r, &sp.artwork_url, true, 720, is_vis);
                 }
                 if cr.bottom() >= 0.0 && cr.y <= win_h {
                     let is_hov = allow_hov && cr.contains(self.mouse_pos.0, self.mouse_pos.1);
@@ -3772,53 +3899,55 @@ impl AppUi {
             let is_expanded = self.expanded_shelf_ids.contains(&shelf_key);
 
             if !shelf.title.is_empty() {
-                let heading_txt = if matches!(
-                    shelf.kind,
-                    EditorialShelfKind::SquareShelf | EditorialShelfKind::TrackGrid
-                ) {
-                    format!("{} ›", shelf.title)
-                } else {
-                    shelf.title.clone()
-                };
-                r.draw_text(
-                    &heading_txt,
-                    RectF::new(x0, y, (w - 92.0).max(120.0), 28.0),
-                    20.0,
-                    700,
-                    Theme::text_primary(),
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                if matches!(
-                    shelf.kind,
-                    EditorialShelfKind::SquareShelf
-                        | EditorialShelfKind::RadioStationRow
-                        | EditorialShelfKind::TrackGrid
-                ) && shelf.items.len() > 6
-                {
-                    let exp_lbl = if is_expanded { "收起" } else { "展开全部 ›" };
-                    let ew = r.measure_single_line_text_width(exp_lbl, 12.2, 600) + 16.0;
-                    let er = RectF::new(x0 + w - ew, y + 3.0, ew, 22.0);
-                    let ehov = allow_hov && er.contains(self.mouse_pos.0, self.mouse_pos.1);
+                if y + 28.0 >= 0.0 && y <= win_h {
+                    let heading_txt = if matches!(
+                        shelf.kind,
+                        EditorialShelfKind::SquareShelf | EditorialShelfKind::TrackGrid
+                    ) {
+                        format!("{} ›", shelf.title)
+                    } else {
+                        shelf.title.clone()
+                    };
                     r.draw_text(
-                        exp_lbl,
-                        er,
-                        12.2,
-                        600,
-                        if ehov {
-                            Theme::accent()
-                        } else {
-                            Theme::text_secondary()
-                        },
-                        TextAlign::Right,
+                        &heading_txt,
+                        RectF::new(x0, y, (w - 92.0).max(120.0), 28.0),
+                        20.0,
+                        700,
+                        Theme::text_primary(),
+                        TextAlign::Left,
                         true,
                         false,
                     );
-                    self.hit_regions.push(HitRegion {
-                        rect: er,
-                        action: UiAction::ToggleHomeShelfExpand(shelf_key.clone()),
-                    });
+                    if matches!(
+                        shelf.kind,
+                        EditorialShelfKind::SquareShelf
+                            | EditorialShelfKind::RadioStationRow
+                            | EditorialShelfKind::TrackGrid
+                    ) && shelf.items.len() > 6
+                    {
+                        let exp_lbl = if is_expanded { "收起" } else { "展开全部 ›" };
+                        let ew = r.measure_single_line_text_width(exp_lbl, 12.2, 600) + 16.0;
+                        let er = RectF::new(x0 + w - ew, y + 3.0, ew, 22.0);
+                        let ehov = allow_hov && er.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        r.draw_text(
+                            exp_lbl,
+                            er,
+                            12.2,
+                            600,
+                            if ehov {
+                                Theme::accent()
+                            } else {
+                                Theme::text_secondary()
+                            },
+                            TextAlign::Right,
+                            true,
+                            false,
+                        );
+                        self.hit_regions.push(HitRegion {
+                            rect: er,
+                            action: UiAction::ToggleHomeShelfExpand(shelf_key.clone()),
+                        });
+                    }
                 }
                 y += 34.0;
             }
@@ -3838,16 +3967,25 @@ impl AppUi {
                     let art_h = (card_w * 0.5625).clamp(165.0, 300.0);
                     let card_h = header_h + art_h;
                     let show_n = shelf.items.len().min(cols * 2);
+                    let rows = (show_n + cols - 1) / cols;
+                    let shelf_h = (rows as f32) * (card_h + 18.0);
+                    if y + shelf_h < -420.0 || y > win_h + 720.0 {
+                        y += shelf_h + 18.0;
+                        continue;
+                    }
                     for (idx, it) in shelf.items.iter().take(show_n).enumerate() {
                         let col = idx % cols;
                         let row = idx / cols;
                         let cx = x0 + (col as f32) * (card_w + gap);
                         let cy = y + (row as f32) * (card_h + 18.0);
-                        if cy + card_h >= -420.0 && cy <= win_h + 720.0 && !it.artwork_url.is_empty() {
-                            self.request_artwork_sized(r, &it.artwork_url, true, 720);
-                        }
                         if cy + card_h < 0.0 || cy > win_h {
+                            if cy + card_h >= -420.0 && cy <= win_h + 720.0 && !it.artwork_url.is_empty() {
+                                self.request_artwork_sized_ex(r, &it.artwork_url, false, 384, false);
+                            }
                             continue;
+                        }
+                        if !it.artwork_url.is_empty() {
+                            self.request_artwork_sized_ex(r, &it.artwork_url, true, 720, true);
                         }
                         let full_r = RectF::new(cx, cy, card_w, card_h);
                         let art_r = RectF::new(cx, cy + header_h, card_w, art_h);
@@ -3949,16 +4087,22 @@ impl AppUi {
                     } else {
                         shelf.items.len().min(cols * 4)
                     };
+                    let rows = (show_n + cols - 1) / cols;
+                    let shelf_h = (rows as f32) * (row_h + 4.0);
+                    if y + shelf_h < -300.0 || y > win_h + 480.0 {
+                        y += shelf_h + 22.0;
+                        continue;
+                    }
                     for (idx, it) in shelf.items.iter().take(show_n).enumerate() {
                         let col = idx % cols;
                         let row = idx / cols;
                         let cx = x0 + (col as f32) * (col_w + gap);
                         let cy = y + (row as f32) * (row_h + 4.0);
-                        if cy + row_h >= -300.0 && cy <= win_h + 480.0 && !it.artwork_url.is_empty() {
-                            self.request_artwork_sized(r, &it.artwork_url, false, 256);
-                        }
                         if cy + row_h < 0.0 || cy > win_h {
                             continue;
+                        }
+                        if !it.artwork_url.is_empty() {
+                            self.request_artwork_sized_ex(r, &it.artwork_url, false, 256, true);
                         }
                         let row_r = RectF::new(cx, cy, col_w, row_h);
                         let is_hov = allow_hov && row_r.contains(self.mouse_pos.0, self.mouse_pos.1);
@@ -4031,11 +4175,22 @@ impl AppUi {
                             });
                         }
                     }
+                    for (idx, it) in shelf.items.iter().take(show_n).enumerate() {
+                        let row = idx / cols;
+                        let cy = y + (row as f32) * (row_h + 4.0);
+                        if cy + row_h >= 0.0 && cy <= win_h {
+                            continue;
+                        }
+                        if cy + row_h >= -300.0 && cy <= win_h + 480.0 && !it.artwork_url.is_empty() {
+                            self.request_artwork_sized_ex(r, &it.artwork_url, false, 256, false);
+                        }
+                    }
                     let rows = (show_n + cols - 1) / cols;
                     y += (rows as f32) * (row_h + 4.0) + 22.0;
                 }
                 _ => {
-                    // High-res Square / Top 100 / Year-End / Christmas / Radio shelves (`hero=true`, `600px`)
+                    // Square / Top 100 / Year-End / Christmas / Radio shelves (`hero = false` via
+                    // thumb_cache so 24-slot `hero_cache` never thrashes or starves Now Playing/Lyrics!)
                     let gap = 18.0;
                     let cols = ((w + gap) / 188.0).floor().clamp(2.0, 6.0) as usize;
                     let card_w = (w - gap * ((cols - 1) as f32)) / (cols as f32);
@@ -4048,16 +4203,23 @@ impl AppUi {
                         1
                     };
                     let show_n = shelf.items.len().min(cols.saturating_mul(max_rows));
+                    let rows = (show_n + cols - 1) / cols;
+                    let shelf_h = (rows as f32) * (card_h + 14.0);
+                    if y + shelf_h < -360.0 || y > win_h + 560.0 {
+                        y += shelf_h + 22.0;
+                        continue;
+                    }
+                    // Pass 1 (Visible-First Scheduling): render & enqueue visible square cards FIRST.
                     for (idx, it) in shelf.items.iter().take(show_n).enumerate() {
                         let col = idx % cols;
                         let row = idx / cols;
                         let cx = x0 + (col as f32) * (card_w + gap);
                         let cy = y + (row as f32) * (card_h + 14.0);
-                        if cy + card_h >= -360.0 && cy <= win_h + 560.0 && !it.artwork_url.is_empty() {
-                            self.request_artwork_sized(r, &it.artwork_url, true, 600);
-                        }
                         if cy + card_h <= 0.0 || cy >= win_h {
                             continue;
+                        }
+                        if !it.artwork_url.is_empty() {
+                            self.request_artwork_with_priority(r, &it.artwork_url, false, true);
                         }
                         let art_r = RectF::new(cx, cy, card_w, card_w);
                         let full_r = RectF::new(cx, cy, card_w, card_h);
@@ -4077,8 +4239,7 @@ impl AppUi {
                             is_artist_media_kind(&it.play_kind) || is_artist_media_kind(&it.kind);
                         let art_rad = if is_artist { card_w * 0.5 } else { 12.0 };
                         let drew = !it.artwork_url.is_empty()
-                            && (r.draw_rounded_artwork(&it.artwork_url, true, art_r, art_rad, 1.0)
-                                || r.draw_rounded_artwork(&it.artwork_url, false, art_r, art_rad, 1.0));
+                            && r.draw_rounded_artwork(&it.artwork_url, false, art_r, art_rad, 1.0);
                         if !drew {
                             r.fill_rounded_rect(art_r, art_rad, Theme::bg_elevated());
                             r.draw_icon(
@@ -4163,6 +4324,17 @@ impl AppUi {
                                     },
                                 });
                             }
+                        }
+                    }
+                    // Pass 2 (Directional Offscreen Lookahead): schedule offscreen square cards AFTER visible cards.
+                    for (idx, it) in shelf.items.iter().take(show_n).enumerate() {
+                        let row = idx / cols;
+                        let cy = y + (row as f32) * (card_h + 14.0);
+                        if cy + card_h > 0.0 && cy < win_h {
+                            continue;
+                        }
+                        if cy + card_h >= -360.0 && cy <= win_h + 560.0 && !it.artwork_url.is_empty() {
+                            self.request_artwork_with_priority(r, &it.artwork_url, false, false);
                         }
                     }
                     let rows = (show_n + cols - 1) / cols;

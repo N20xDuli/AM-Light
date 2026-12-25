@@ -152,7 +152,7 @@ impl D2DRenderer {
                     );
                     self.resume_dirty_clip();
                 }
-                self.custom_bg_engine.draw_media(
+                let drew = self.custom_bg_engine.draw_media(
                     area,
                     &clean,
                     time_sec,
@@ -164,7 +164,32 @@ impl D2DRenderer {
                     &self.dc,
                     &self.solid_brush,
                     &self.round_stroke,
-                )
+                );
+                if drew && !self.custom_bg_engine.has_active_animation(&clean, reduce_motion) {
+                    let mut fp = clean.fingerprint();
+                    let mix = |acc: &mut u64, v: u64| {
+                        *acc ^= v;
+                        *acc = acc.wrapping_mul(0x0100_0000_01b3);
+                    };
+                    mix(&mut fp, self.custom_bg_engine.media_kind() as u64);
+                    mix(
+                        &mut fp,
+                        (area.x.to_bits() as u64) | ((area.y.to_bits() as u64) << 32),
+                    );
+                    mix(
+                        &mut fp,
+                        (area.w.to_bits() as u64) | ((area.h.to_bits() as u64) << 32),
+                    );
+                    mix(
+                        &mut fp,
+                        ((self.width_px as u64) << 32) | (self.height_px as u64),
+                    );
+                    mix(&mut fp, self.dpi_scale.to_bits() as u64);
+                    self.custom_bg_static_frame_fp.set(Some(fp));
+                } else {
+                    self.custom_bg_static_frame_fp.set(None);
+                }
+                drew
             }
         }
     }
@@ -191,6 +216,8 @@ impl D2DRenderer {
     #[cfg(feature = "full-app")]
     pub fn release_custom_bg_resources(&mut self) {
         self.custom_bg_engine.release_all();
+        self.custom_bg_static_frame_fp.set(None);
+        self.sidebar_reflect_baked_key = None;
     }
 
     // ========================================================================
@@ -912,6 +939,409 @@ impl D2DRenderer {
         text_w
     }
 
+    /// Finds the longest UTF-8 byte prefix of single-line `s` that fits within `max_w` DIPs
+    /// using a single DirectWrite `IDWriteTextLayout::HitTestPoint` call (zero binary search,
+    /// zero `text_width_cache` pollution). Always advances by at least 1 Unicode scalar value
+    /// when `s` is non-empty, returning `(byte_len, exact_prefix_width_dip)`.
+    pub fn fit_single_line_prefix_bytes(
+        &mut self,
+        s: &str,
+        max_w: f32,
+        font_size: f32,
+        weight: u16,
+    ) -> (usize, f32) {
+        if s.is_empty() {
+            return (0, 0.0);
+        }
+        let first_char = s.chars().next().unwrap();
+        let first_b = first_char.len_utf8();
+        let Some((fmt, _)) =
+            self.get_or_create_format(font_size, weight, TextAlign::Left, true, false, false)
+        else {
+            return (first_b, font_size.max(1.0));
+        };
+        let utf16: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) = self
+                .dwrite
+                .CreateTextLayout(&utf16, &fmt, 16_384.0, (font_size + 12.0).max(20.0))
+            else {
+                return (first_b, font_size.max(1.0));
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            let full_w = if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics
+                    .widthIncludingTrailingWhitespace
+                    .max(metrics.width)
+                    .max(0.0)
+            } else {
+                0.0
+            };
+            if max_w.is_finite() && full_w <= max_w {
+                return (s.len(), full_w);
+            }
+            if !max_w.is_finite() || max_w <= 0.0 {
+                let u16_len = first_char.len_utf16() as u32;
+                let w = if first_b >= s.len() {
+                    full_w
+                } else {
+                    let mut px = 0.0f32;
+                    let mut py = 0.0f32;
+                    let mut htm = DWRITE_HIT_TEST_METRICS::default();
+                    if layout
+                        .HitTestTextPosition(u16_len, false, &mut px, &mut py, &mut htm)
+                        .is_ok()
+                    {
+                        px.max(0.0)
+                    } else {
+                        full_w
+                    }
+                };
+                return (first_b, w);
+            }
+
+            let mut is_trailing = windows::core::BOOL(0);
+            let mut is_inside = windows::core::BOOL(0);
+            let mut htm = DWRITE_HIT_TEST_METRICS::default();
+            if layout
+                .HitTestPoint(max_w, 0.0, &mut is_trailing, &mut is_inside, &mut htm)
+                .is_err()
+            {
+                return (first_b, full_w.min(max_w.max(font_size)));
+            }
+
+            let cut_u16 = if htm.left + htm.width <= max_w + 0.01 {
+                htm.textPosition.saturating_add(htm.length)
+            } else {
+                htm.textPosition
+            };
+
+            let mut byte_end = 0usize;
+            let mut u16_acc = 0u32;
+            let mut snapped_u16 = 0u32;
+            let mut prev_byte_end = 0usize;
+            let mut prev_u16 = 0u32;
+            for (b_idx, ch) in s.char_indices() {
+                let cu = ch.len_utf16() as u32;
+                if u16_acc + cu > cut_u16 {
+                    break;
+                }
+                prev_byte_end = byte_end;
+                prev_u16 = snapped_u16;
+                u16_acc += cu;
+                snapped_u16 = u16_acc;
+                byte_end = b_idx + ch.len_utf8();
+            }
+
+            if byte_end == 0 {
+                byte_end = first_b;
+                snapped_u16 = first_char.len_utf16() as u32;
+            }
+
+            let measure_prefix = |b_end: usize, u16_end: u32| -> f32 {
+                if b_end >= s.len() || (u16_end as usize) >= utf16.len() {
+                    return full_w;
+                }
+                let mut px = 0.0f32;
+                let mut py = 0.0f32;
+                let mut p_htm = DWRITE_HIT_TEST_METRICS::default();
+                if layout
+                    .HitTestTextPosition(u16_end, false, &mut px, &mut py, &mut p_htm)
+                    .is_ok()
+                    && px > 0.0
+                {
+                    px
+                } else {
+                    let est = htm.left
+                        + if u16_end > htm.textPosition {
+                            htm.width
+                        } else {
+                            0.0
+                        };
+                    est.max(0.0)
+                }
+            };
+
+            let mut prefix_w = measure_prefix(byte_end, snapped_u16);
+            if prefix_w > max_w + 0.05 && prev_byte_end > 0 {
+                byte_end = prev_byte_end;
+                prefix_w = measure_prefix(prev_byte_end, prev_u16);
+            }
+            (byte_end, prefix_w)
+        }
+    }
+
+    #[cfg(feature = "full-app")]
+    pub fn release_danmaku_sprite_cache(&mut self) {
+        if !self.danmaku_sprite_cache.is_empty() {
+            self.danmaku_sprite_cache.clear();
+            self.gpu_staging_dirty = true;
+        }
+    }
+
+    #[cfg(feature = "full-app")]
+    fn danmaku_sprite_key(
+        dm: &crate::bili_danmaku::PlacedDanmaku,
+        dpi_scale: f32,
+    ) -> DanmakuSpriteKey {
+        let mut h64: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in dm.text.as_bytes() {
+            h64 ^= b as u64;
+            h64 = h64.wrapping_mul(0x0100_0000_01b3);
+        }
+        h64 ^= dm.text.len() as u64;
+        h64 = h64.wrapping_mul(0x0100_0000_01b3);
+        DanmakuSpriteKey {
+            text_hash: h64,
+            font_size_q: (dm.font_size.clamp(6.0, 120.0) * 10.0).round() as u16,
+            color_rgb: dm.color_rgb & 0x00FF_FFFF,
+            outline: dm.outline,
+            dpi_q: (dpi_scale.max(1.0) * 100.0).round().clamp(100.0, 800.0) as u16,
+        }
+    }
+
+    #[cfg(feature = "full-app")]
+    fn ensure_danmaku_sprite_dc(
+        &mut self,
+    ) -> Option<(ID2D1DeviceContext, ID2D1SolidColorBrush)> {
+        unsafe {
+            if self.danmaku_sprite_dc.is_none() {
+                let off_dc = self
+                    .d2d_device
+                    .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                    .ok()?;
+                off_dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                off_dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                self.danmaku_sprite_dc = Some(off_dc);
+                self.danmaku_sprite_brush = None;
+            }
+            let off_dc = self.danmaku_sprite_dc.clone()?;
+            if self.danmaku_sprite_brush.is_none() {
+                let brush = off_dc
+                    .CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
+                        },
+                        None,
+                    )
+                    .ok()?;
+                self.danmaku_sprite_brush = Some(brush);
+            }
+            let off_brush = self.danmaku_sprite_brush.clone()?;
+            Some((off_dc, off_brush))
+        }
+    }
+
+    /// Renders a batch of Bilibili danmaku items using a bounded 96-entry premultiplied GPU sprite
+    /// cache. Missing sprites are baked once at `opacity = 1.0` (4 diagonal outlines + full-alpha
+    /// interior fill so Porter-Duff `SOURCE_OVER` cleanly overwrites interior stroke bleed) onto a
+    /// dedicated offscreen `ID2D1DeviceContext` BEFORE pushing `clip_rect`, then every visible
+    /// danmaku blits in 1 `DrawBitmap` at `dm.opacity` (crisp at 20%..100% opacity, 0 `i18n`,
+    /// 0 `DrawTextLayout` in steady state).
+    #[cfg(feature = "full-app")]
+    pub fn draw_danmaku_batch(
+        &mut self,
+        clip_rect: RectF,
+        placed: &[crate::bili_danmaku::PlacedDanmaku],
+    ) {
+        if placed.is_empty() || clip_rect.w <= 1.0 || clip_rect.h <= 1.0 {
+            return;
+        }
+        let scale = self.dpi_scale.max(1.0);
+        let dpi = 96.0 * scale;
+        let working_cap = DANMAKU_SPRITE_CACHE_CAP.max(placed.len().min(192));
+
+        // Pass 1: Bake all missing sprites BEFORE pushing `clip_rect` (uses an isolated offscreen
+        // `ID2D1DeviceContext` so main `self.dc`'s target/clip/layer stack is never disturbed).
+        let mut need_dc: Option<(ID2D1DeviceContext, ID2D1SolidColorBrush)> = None;
+        for dm in placed {
+            if dm.text.is_empty() || dm.opacity <= 0.004 || !dm.font_size.is_finite() {
+                continue;
+            }
+            let key = Self::danmaku_sprite_key(dm, scale);
+            let cache_hit = self
+                .danmaku_sprite_cache
+                .get_touch(&key)
+                .is_some_and(|e| e.text == dm.text);
+            if cache_hit {
+                continue;
+            }
+            let Some((fmt, _)) =
+                self.get_or_create_format(dm.font_size, 700, TextAlign::Left, true, false, false)
+            else {
+                continue;
+            };
+            if need_dc.is_none() {
+                need_dc = self.ensure_danmaku_sprite_dc();
+            }
+            let Some((ref off_dc, ref off_brush)) = need_dc else {
+                break;
+            };
+            let utf16: Vec<u16> = dm.text.encode_utf16().collect();
+            if utf16.is_empty() {
+                continue;
+            }
+            unsafe {
+                let box_h = dm.height.max(dm.font_size * 1.35).clamp(12.0, 180.0);
+                let Ok(layout) = self.dwrite.CreateTextLayout(&utf16, &fmt, 4096.0, box_h) else {
+                    continue;
+                };
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                let measured_w = if layout.GetMetrics(&mut metrics).is_ok() {
+                    metrics
+                        .widthIncludingTrailingWhitespace
+                        .max(metrics.width)
+                        .max(0.0)
+                } else {
+                    dm.width
+                };
+                let text_w = measured_w.max(dm.width).max(4.0);
+                let off = if dm.outline {
+                    (dm.font_size * 0.042).clamp(0.65, 1.05)
+                } else {
+                    0.0
+                };
+                let pad_x = (off + 2.0).ceil();
+                let pad_y = (off + 2.0).ceil();
+                let req_dip_w = (text_w + pad_x * 2.0 + 2.0).clamp(8.0, 2048.0);
+                let req_dip_h = (box_h + pad_y * 2.0).clamp(8.0, 256.0);
+                let px_w = ((req_dip_w * scale).ceil() as u32).clamp(8, 4096);
+                let px_h = ((req_dip_h * scale).ceil() as u32).clamp(8, 512);
+                let dip_w = (px_w as f32) / scale;
+                let dip_h = (px_h as f32) / scale;
+
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: dpi,
+                    dpiY: dpi,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                let Ok(bmp) = off_dc.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: px_w,
+                        height: px_h,
+                    },
+                    None,
+                    0,
+                    &props,
+                ) else {
+                    continue;
+                };
+
+                let r_u8 = ((dm.color_rgb >> 16) & 0xFF) as u8;
+                let g_u8 = ((dm.color_rgb >> 8) & 0xFF) as u8;
+                let b_u8 = (dm.color_rgb & 0xFF) as u8;
+                let fill_col = Color::rgb(r_u8, g_u8, b_u8);
+                let luma = 0.2126 * fill_col.r + 0.7152 * fill_col.g + 0.0722 * fill_col.b;
+                let stroke_col = if luma < 0.12 {
+                    Color::rgba(255, 255, 255, 0.72)
+                } else {
+                    Color::rgba(0, 0, 0, 0.72)
+                };
+
+                off_dc.SetTarget(&bmp);
+                off_dc.SetDpi(dpi, dpi);
+                off_dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                off_dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                if let Some(ref params) = self.default_text_params {
+                    off_dc.SetTextRenderingParams(params);
+                }
+                off_dc.BeginDraw();
+                off_dc.SetTransform(&Matrix3x2::identity());
+                off_dc.Clear(Some(&D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }));
+                let draw_opts = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+                if dm.outline {
+                    off_brush.SetColor(&to_d2d_color(stroke_col));
+                    for (ox, oy) in [(-off, -off), (off, -off), (-off, off), (off, off)] {
+                        off_dc.DrawTextLayout(
+                            pt2(pad_x + ox, pad_y + oy),
+                            &layout,
+                            off_brush,
+                            draw_opts,
+                        );
+                    }
+                }
+                off_brush.SetColor(&to_d2d_color(fill_col));
+                off_dc.DrawTextLayout(pt2(pad_x, pad_y), &layout, off_brush, draw_opts);
+                let end_ok = off_dc.EndDraw(None, None).is_ok();
+                off_dc.SetTarget(None::<&ID2D1Image>);
+                if end_ok {
+                    self.danmaku_sprite_cache.insert(
+                        key,
+                        CachedDanmakuSprite {
+                            bitmap: bmp,
+                            text: dm.text.clone(),
+                            dip_w,
+                            dip_h,
+                            box_h,
+                            pad_x,
+                            pad_y,
+                        },
+                        working_cap,
+                    );
+                    self.gpu_staging_dirty = true;
+                }
+            }
+        }
+
+        // Pass 2: Push `clip_rect` once and blit every visible cached sprite with a single DrawBitmap.
+        self.push_clip(clip_rect);
+        unsafe {
+            for dm in placed {
+                let a = dm.opacity.clamp(0.0, 1.0);
+                if a <= 0.004 || dm.text.is_empty() || !dm.font_size.is_finite() {
+                    continue;
+                }
+                let key = Self::danmaku_sprite_key(dm, scale);
+                let Some(sprite) = self
+                    .danmaku_sprite_cache
+                    .get_peek(&key)
+                    .filter(|e| e.text == dm.text)
+                else {
+                    continue;
+                };
+                let dst = RectF::new(
+                    dm.x - sprite.pad_x,
+                    dm.y - sprite.pad_y + (dm.height - sprite.box_h) * 0.5,
+                    sprite.dip_w,
+                    sprite.dip_h,
+                );
+                if dst.right() < clip_rect.x
+                    || dst.x > clip_rect.right()
+                    || dst.bottom() < clip_rect.y
+                    || dst.y > clip_rect.bottom()
+                {
+                    continue;
+                }
+                self.dc.DrawBitmap(
+                    &sprite.bitmap,
+                    Some(&to_d2d_rect(dst)),
+                    a,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+        }
+        self.pop_clip();
+
+        if self.danmaku_sprite_cache.len() > DANMAKU_SPRITE_CACHE_CAP {
+            self.danmaku_sprite_cache.trim_to(DANMAKU_SPRITE_CACHE_CAP);
+        }
+    }
+
     /// Measures the exact DirectWrite height (in DIPs) of `text` word-wrapped to `max_w`, using the
     /// same text format `draw_text(.., vcenter = false, wrap = true)` lays out with, so a draw rect
     /// of this height never clips or overlaps the following content.
@@ -1393,7 +1823,7 @@ impl D2DRenderer {
             self.language_fonts.apply(&layout, text, None, &[]);
             let brush = self.brush(color);
             self.dc.DrawTextLayout(pt2(rect.x, rect.y), &layout, brush, opts);
-            let max_layouts = if self.aggressive_memory_release { 160 } else { 512 };
+            let max_layouts = if self.aggressive_memory_release { 320 } else { 1024 };
             self.text_layout_cache.insert(h64, layout, max_layouts);
         }
     }
@@ -2533,6 +2963,7 @@ impl D2DRenderer {
         self.linear_grad_cache.borrow_mut().trim_to(16);
         self.radial_glow_cache.borrow_mut().trim_to(16);
         self.squircle_geom_cache.borrow_mut().trim_to(64);
+        self.arc_geom_cache.borrow_mut().trim_to(32);
     }
 
     /// Heavy GPU/DXGI memory trim (reserved ONLY for window minimize, route switch, or sustained
@@ -2540,6 +2971,11 @@ impl D2DRenderer {
     /// intermediate resources, and invokes `IDXGIDevice3::Trim()`.
     pub fn trim_gpu_memory(&mut self) {
         self.trim_gpu_caches_lightweight();
+        self.modal_blur_cap_bmp = None;
+        self.modal_blur_half_bmp = None;
+        self.modal_blur_cap_size = (0, 0);
+        #[cfg(feature = "full-app")]
+        self.release_danmaku_sprite_cache();
         if let Some(ref mut gpu) = self.viz_shaders_gpu {
             gpu.release_surfaces();
         }
@@ -2578,6 +3014,7 @@ impl D2DRenderer {
                 &self.mesh_upscale_effect,
                 &self.mesh_dither_border_effect,
                 &self.mesh_dither_composite_effect,
+                &self.video_ambient_blur_effect,
             ] {
                 if let Some(ref e) = eff {
                     e.SetInput(0, None::<&ID2D1Image>, true);
@@ -2675,9 +3112,23 @@ impl D2DRenderer {
         bg_layout: Option<(&IDWriteTextLayout, f32)>,
         trans_layout: Option<(&IDWriteTextLayout, f32)>,
     ) {
-        let scale = self.effective_lyrics_blur_scale();
+        const MAX_LYRICS_BMP_PX_W: u32 = 2400;
+        const MAX_LYRICS_BMP_PX_H: u32 = 720;
+
+        let pad_dip = 24.0f32;
+        let dip_w = (vocal_max_w + pad_dip * 2.0).clamp(64.0, MAX_LYRICS_BMP_PX_W as f32);
+        let dip_h = (total_h + pad_dip * 2.0).clamp(32.0, MAX_LYRICS_BMP_PX_H as f32);
+        let raw_scale = self.effective_lyrics_blur_scale();
+        let eff_scale = raw_scale
+            .min((MAX_LYRICS_BMP_PX_W as f32) / dip_w)
+            .min((MAX_LYRICS_BMP_PX_H as f32) / dip_h)
+            .max(0.25);
+
         if let Some(existing) = self.lyrics_bmp_cache.get_touch(&key) {
-            if (existing.scale - scale).abs() < 0.01 {
+            if (existing.scale - eff_scale).abs() < 0.01
+                && (existing.dip_w - dip_w).abs() < 0.5
+                && (existing.dip_h - dip_h).abs() < 0.5
+            {
                 return;
             }
             self.lyrics_bmp_cache.remove(&key);
@@ -2686,16 +3137,8 @@ impl D2DRenderer {
             return;
         }
 
-        let pad_dip = 24.0f32;
-        let dip_w = (vocal_max_w + pad_dip * 2.0).clamp(64.0, 2400.0);
-        let dip_h = (total_h + pad_dip * 2.0).clamp(32.0, 820.0);
-        let max_px_w = if self.lyrics_aa_enabled && self.lyrics_aa_mode == LyricsAntialiasingMode::High {
-            2800
-        } else {
-            2400
-        };
-        let px_w = ((dip_w * scale).ceil() as u32).clamp(32, max_px_w);
-        let px_h = ((dip_h * scale).ceil() as u32).clamp(24, 960);
+        let px_w = ((dip_w * eff_scale).ceil() as u32).clamp(32, MAX_LYRICS_BMP_PX_W);
+        let px_h = ((dip_h * eff_scale).ceil() as u32).clamp(24, MAX_LYRICS_BMP_PX_H);
 
         unsafe {
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -2721,10 +3164,10 @@ impl D2DRenderer {
             };
 
             let scale_xf = Matrix3x2 {
-                M11: scale,
+                M11: eff_scale,
                 M12: 0.0,
                 M21: 0.0,
-                M22: scale,
+                M22: eff_scale,
                 M31: 0.0,
                 M32: 0.0,
             };
@@ -2757,12 +3200,12 @@ impl D2DRenderer {
                 };
                 let bg_piv_y = pad_dip + bg_dy;
                 let bg_xf = Matrix3x2 {
-                    M11: bg_scale * scale,
+                    M11: bg_scale * eff_scale,
                     M12: 0.0,
                     M21: 0.0,
-                    M22: bg_scale * scale,
-                    M31: bg_piv_x * (1.0 - bg_scale) * scale,
-                    M32: bg_piv_y * (1.0 - bg_scale) * scale,
+                    M22: bg_scale * eff_scale,
+                    M31: bg_piv_x * (1.0 - bg_scale) * eff_scale,
+                    M32: bg_piv_y * (1.0 - bg_scale) * eff_scale,
                 };
                 self.dc.SetTransform(&bg_xf);
                 self.draw_text_layout_subpixel(
@@ -2802,7 +3245,7 @@ impl D2DRenderer {
                     dip_w,
                     dip_h,
                     pad_dip,
-                    scale,
+                    scale: eff_scale,
                     written_at_flush_seq: self.dc_flush_seq.get(),
                 },
                 max_lines,
@@ -2915,13 +3358,13 @@ impl D2DRenderer {
             let opt = D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32;
             let _ = blur.SetValue(
                 D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                D2D1_PROPERTY_TYPE_UINT32,
+                D2D1_PROPERTY_TYPE_ENUM,
                 &opt.to_le_bytes(),
             );
             let border = D2D1_BORDER_MODE_SOFT.0 as u32;
             let _ = blur.SetValue(
                 D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                D2D1_PROPERTY_TYPE_UINT32,
+                D2D1_PROPERTY_TYPE_ENUM,
                 &border.to_le_bytes(),
             );
 
@@ -3225,12 +3668,12 @@ impl D2DRenderer {
                 outer_blur.SetInput(0, src_bmp, true);
                 let _ = outer_blur.SetValue(
                     D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                    D2D1_PROPERTY_TYPE_UINT32,
+                    D2D1_PROPERTY_TYPE_ENUM,
                     &opt.to_le_bytes(),
                 );
                 let _ = outer_blur.SetValue(
                     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                    D2D1_PROPERTY_TYPE_UINT32,
+                    D2D1_PROPERTY_TYPE_ENUM,
                     &border.to_le_bytes(),
                 );
                 let _ = outer_blur.SetValue(
@@ -3286,12 +3729,12 @@ impl D2DRenderer {
                 inner_blur.SetInput(0, src_bmp, true);
                 let _ = inner_blur.SetValue(
                     D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                    D2D1_PROPERTY_TYPE_UINT32,
+                    D2D1_PROPERTY_TYPE_ENUM,
                     &opt.to_le_bytes(),
                 );
                 let _ = inner_blur.SetValue(
                     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                    D2D1_PROPERTY_TYPE_UINT32,
+                    D2D1_PROPERTY_TYPE_ENUM,
                     &border.to_le_bytes(),
                 );
                 let _ = inner_blur.SetValue(
@@ -3614,13 +4057,13 @@ impl D2DRenderer {
             let opt = D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32;
             let _ = blur.SetValue(
                 D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                D2D1_PROPERTY_TYPE_UINT32,
+                D2D1_PROPERTY_TYPE_ENUM,
                 &opt.to_le_bytes(),
             );
             let border = D2D1_BORDER_MODE_HARD.0 as u32;
             let _ = blur.SetValue(
                 D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                D2D1_PROPERTY_TYPE_UINT32,
+                D2D1_PROPERTY_TYPE_ENUM,
                 &border.to_le_bytes(),
             );
             if let Ok(out_img) = blur.GetOutput() {
@@ -3834,13 +4277,13 @@ impl D2DRenderer {
                     let opt = D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32;
                     let _ = blur.SetValue(
                         D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                        D2D1_PROPERTY_TYPE_UINT32,
+                        D2D1_PROPERTY_TYPE_ENUM,
                         &opt.to_le_bytes(),
                     );
                     let border = D2D1_BORDER_MODE_HARD.0 as u32;
                     let _ = blur.SetValue(
                         D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                        D2D1_PROPERTY_TYPE_UINT32,
+                        D2D1_PROPERTY_TYPE_ENUM,
                         &border.to_le_bytes(),
                     );
                     if let Ok(out_img) = blur.GetOutput() {
@@ -3944,6 +4387,7 @@ impl D2DRenderer {
             self.row_fx_slots[slot].used_dip_w = total_dip_w;
             self.row_fx_slots[slot].used_dip_h = total_dip_h;
             self.row_fx_slots[slot].pad_dip = pad_dip;
+            self.row_fx_slots[slot].written_at_flush_seq = self.dc_flush_seq.get();
 
             if self.row_fx_slots[slot].bitmap.is_none() {
                 return None;
@@ -4005,6 +4449,9 @@ impl D2DRenderer {
             let Some(ref blur) = self.blur_effect else {
                 return;
             };
+            if s.written_at_flush_seq == self.dc_flush_seq.get() {
+                self.flush_dc();
+            }
             blur.SetInput(0, bmp, true);
             let sig = sigma.clamp(0.25, 24.0);
             let _ = blur.SetValue(
@@ -4015,13 +4462,13 @@ impl D2DRenderer {
             let opt = D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32;
             let _ = blur.SetValue(
                 D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                D2D1_PROPERTY_TYPE_UINT32,
+                D2D1_PROPERTY_TYPE_ENUM,
                 &opt.to_le_bytes(),
             );
             let border = D2D1_BORDER_MODE_SOFT.0 as u32;
             let _ = blur.SetValue(
                 D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                D2D1_PROPERTY_TYPE_UINT32,
+                D2D1_PROPERTY_TYPE_ENUM,
                 &border.to_le_bytes(),
             );
             if let Ok(out_img) = blur.GetOutput() {
@@ -4060,6 +4507,8 @@ impl D2DRenderer {
                     );
                 }
             }
+            self.flush_dc();
+            blur.SetInput(0, None::<&ID2D1Image>, true);
         }
     }
 

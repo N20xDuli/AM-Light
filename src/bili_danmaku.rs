@@ -806,6 +806,7 @@ struct DanmakuCacheKey {
     items_sig: u64,
     vp_w_px: i32,
     vp_h_px: i32,
+    font_boost_q: i32,
     font_scale_q: i32,
     area_frac_q: i32,
     speed_scale_q: i32,
@@ -890,6 +891,9 @@ pub struct DanmakuTimelineCache {
     width_cache_boost_q: i32,
     width_cache: Vec<f32>,
     entries: Vec<CachedDanmakuEntry>,
+    scratch_placed: Vec<PlacedDanmaku>,
+    rebuild_count: u64,
+    width_measure_count: u64,
     max_dur: f64,
     base_opacity: f32,
     max_visible: usize,
@@ -901,7 +905,16 @@ impl DanmakuTimelineCache {
         self.key = None;
         self.width_cache.clear();
         self.entries.clear();
+        self.scratch_placed.clear();
         self.max_dur = 0.0;
+    }
+
+    pub fn rebuild_count(&self) -> u64 {
+        self.rebuild_count
+    }
+
+    pub fn width_measure_count(&self) -> u64 {
+        self.width_measure_count
     }
 
     pub fn layout_frame_cached<F>(
@@ -912,8 +925,44 @@ impl DanmakuTimelineCache {
         position_sec: f64,
         viewport: RectF,
         reduce_motion: bool,
-        mut measure_width: F,
+        measure_width: F,
     ) -> Vec<PlacedDanmaku>
+    where
+        F: FnMut(&str, f32) -> f32,
+    {
+        self.layout_frame_into_scratch(
+            items,
+            rev,
+            config,
+            position_sec,
+            viewport,
+            viewport,
+            viewport.h,
+            false,
+            reduce_motion,
+            measure_width,
+        )
+        .to_vec()
+    }
+
+    /// Zero-allocation steady-state frame scheduler that reuses an internal `PlacedDanmaku`
+    /// scratch buffer, separates the stable font-boost height (`stable_font_h`) and target layout
+    /// rect (`layout_viewport`) from transient animated player rects, and skips lane rebuilds
+    /// while `defer_rebuild` is active (clipping lanes to `viewport`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_frame_into_scratch<F>(
+        &mut self,
+        items: &[DanmakuItem],
+        rev: u64,
+        config: DanmakuConfig,
+        position_sec: f64,
+        viewport: RectF,
+        layout_viewport: RectF,
+        stable_font_h: f32,
+        defer_rebuild: bool,
+        reduce_motion: bool,
+        mut measure_width: F,
+    ) -> &[PlacedDanmaku]
     where
         F: FnMut(&str, f32) -> f32,
     {
@@ -923,9 +972,19 @@ impl DanmakuTimelineCache {
             || viewport.w < 80.0
             || viewport.h < 60.0
         {
-            return Vec::new();
+            return &[];
         }
 
+        let eff_layout_vp = if layout_viewport.w >= 80.0 && layout_viewport.h >= 60.0 {
+            layout_viewport
+        } else {
+            viewport
+        };
+        let eff_font_h = if stable_font_h >= 60.0 {
+            stable_font_h
+        } else {
+            eff_layout_vp.h
+        };
         let font_scale = config.font_scale.clamp(0.65, 1.65);
         let base_opacity = config.opacity.clamp(0.15, 1.0);
         let area_frac = config.area_fraction.clamp(0.25, 0.95);
@@ -933,13 +992,16 @@ impl DanmakuTimelineCache {
         let max_visible = config.max_visible.clamp(1, 96);
         let filter_bits = config_filter_bits(config);
         let items_sig = danmaku_items_fingerprint(items);
+        let vp_fs_boost = (eff_font_h / 540.0).clamp(1.0, 1.32);
+        let font_boost_q = (vp_fs_boost * 100.0).round() as i32;
 
         let key = DanmakuCacheKey {
             rev,
             items_len: items.len(),
             items_sig,
-            vp_w_px: (viewport.w / 8.0).round() as i32 * 8,
-            vp_h_px: (viewport.h / 8.0).round() as i32 * 8,
+            vp_w_px: (eff_layout_vp.w / 8.0).round() as i32 * 8,
+            vp_h_px: (eff_layout_vp.h / 8.0).round() as i32 * 8,
+            font_boost_q,
             font_scale_q: (font_scale * 100.0).round() as i32,
             area_frac_q: (area_frac * 100.0).round() as i32,
             speed_scale_q: (speed_scale * 100.0).round() as i32,
@@ -948,12 +1010,25 @@ impl DanmakuTimelineCache {
             reduce_motion,
         };
 
-        if self.key != Some(key) {
+        let must_rebuild = self.key.map_or(true, |prev| {
+            prev.rev != key.rev
+                || prev.items_len != key.items_len
+                || prev.items_sig != key.items_sig
+                || prev.font_scale_q != key.font_scale_q
+                || prev.area_frac_q != key.area_frac_q
+                || prev.speed_scale_q != key.speed_scale_q
+                || prev.filter_bits != key.filter_bits
+                || prev.max_visible != key.max_visible
+                || prev.reduce_motion != key.reduce_motion
+        });
+
+        if self.key != Some(key) && (!defer_rebuild || must_rebuild) {
             self.rebuild(
                 items,
                 rev,
                 key,
-                viewport,
+                eff_layout_vp,
+                vp_fs_boost,
                 config,
                 font_scale,
                 area_frac,
@@ -974,7 +1049,7 @@ impl DanmakuTimelineCache {
         } else {
             18.0
         };
-        let mut out = Vec::with_capacity(max_visible.min(32));
+        let mut used = 0usize;
 
         for e in &self.entries[start_idx..] {
             if e.time_sec > position_sec {
@@ -1036,21 +1111,41 @@ impl DanmakuTimelineCache {
                     (px, py, alpha.clamp(0.0, 1.0))
                 }
             };
-            out.push(PlacedDanmaku {
-                text: e.text.clone(),
-                x,
-                y,
-                width: e.width,
-                height: e.height,
-                font_size: e.font_size,
-                color_rgb: e.color_rgb,
-                opacity: (self.base_opacity * alpha_mul).clamp(0.0, 1.0),
-                mode: e.mode,
-                lane: e.lane,
-                outline: e.outline,
-            });
+            if defer_rebuild && y >= viewport.bottom() + 2.0 {
+                continue;
+            }
+            let opacity = (self.base_opacity * alpha_mul).clamp(0.0, 1.0);
+            if let Some(slot) = self.scratch_placed.get_mut(used) {
+                slot.text.clear();
+                slot.text.push_str(&e.text);
+                slot.x = x;
+                slot.y = y;
+                slot.width = e.width;
+                slot.height = e.height;
+                slot.font_size = e.font_size;
+                slot.color_rgb = e.color_rgb;
+                slot.opacity = opacity;
+                slot.mode = e.mode;
+                slot.lane = e.lane;
+                slot.outline = e.outline;
+            } else {
+                self.scratch_placed.push(PlacedDanmaku {
+                    text: e.text.clone(),
+                    x,
+                    y,
+                    width: e.width,
+                    height: e.height,
+                    font_size: e.font_size,
+                    color_rgb: e.color_rgb,
+                    opacity,
+                    mode: e.mode,
+                    lane: e.lane,
+                    outline: e.outline,
+                });
+            }
+            used += 1;
         }
-        out
+        &self.scratch_placed[..used]
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1060,6 +1155,7 @@ impl DanmakuTimelineCache {
         rev: u64,
         key: DanmakuCacheKey,
         viewport: RectF,
+        vp_fs_boost: f32,
         config: DanmakuConfig,
         font_scale: f32,
         area_frac: f32,
@@ -1070,10 +1166,10 @@ impl DanmakuTimelineCache {
     ) where
         F: FnMut(&str, f32) -> f32,
     {
+        self.rebuild_count = self.rebuild_count.wrapping_add(1);
         let vp_w = (key.vp_w_px as f32).max(80.0);
         let vp_h = (key.vp_h_px as f32).max(60.0);
-        let vp_fs_boost = (vp_h / 540.0).clamp(1.0, 1.32);
-        let boost_q = (vp_fs_boost * 100.0).round() as i32;
+        let boost_q = key.font_boost_q;
         let scroll_dur =
             (((vp_w / 145.0).clamp(7.5, 13.5)) as f64 / (speed_scale as f64)).clamp(4.5, 18.0);
         let fixed_dur = (4.2f64 / (speed_scale.sqrt() as f64)).clamp(2.8, 6.0);
@@ -1106,6 +1202,7 @@ impl DanmakuTimelineCache {
                 let fs = (item.font_size * 0.84 * font_scale * vp_fs_boost).clamp(14.0, 38.0);
                 self.width_cache.push(measure_width(&item.text, fs).max(24.0));
             }
+            self.width_measure_count = self.width_measure_count.wrapping_add(items.len() as u64);
             self.width_cache_rev = rev;
             self.width_cache_sig = key.items_sig;
             self.width_cache_font_q = key.font_scale_q;

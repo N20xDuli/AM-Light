@@ -735,7 +735,13 @@ impl AppUi {
                 let right_pad = if tm.unmatched_max_scroll_y > 1.0 { 10.0 } else { 0.0 };
 
                 r.push_clip(inner_r);
-                for (i, tr) in tm.unmatched_tracks.iter().enumerate() {
+                let first_vis =
+                    ((tm.unmatched_scroll_y / row_h).floor().max(0.0) as usize).min(unmatched_n);
+                let last_vis =
+                    (((tm.unmatched_scroll_y + inner_r.h) / row_h).ceil().max(0.0) as usize + 1)
+                        .min(unmatched_n);
+                for (offset, tr) in tm.unmatched_tracks[first_vis..last_vis].iter().enumerate() {
+                    let i = first_vis + offset;
                     let y = inner_r.y + i as f32 * row_h - tm.unmatched_scroll_y;
                     if y + row_h < inner_r.y || y > inner_r.bottom() {
                         continue;
@@ -880,11 +886,12 @@ impl AppUi {
                     .collect();
                 let sum_w: f32 = widths.iter().sum::<f32>() + gap * (widths.len() as f32 - 1.0);
                 if sum_w > avail {
-                    let s = ((avail - gap * (widths.len() as f32 - 1.0))
-                        / widths.iter().sum::<f32>().max(1.0))
-                    .clamp(0.60, 1.0);
+                    let gaps_total = gap * (widths.len() as f32 - 1.0);
+                    let avail_buttons = (avail - gaps_total).max(widths.len() as f32 * 36.0);
+                    let s = (avail_buttons / widths.iter().sum::<f32>().max(1.0)).clamp(0.35, 1.0);
+                    let min_bw = (avail_buttons / widths.len() as f32).clamp(36.0, 64.0);
                     for w in &mut widths {
-                        *w = (*w * s).floor().max(64.0);
+                        *w = (*w * s).floor().max(min_bw);
                     }
                 }
                 let mut rx = px + pw;
@@ -1264,7 +1271,8 @@ impl AppUi {
         let top_pad = 16.0;
         let bottom_pad = 16.0;
 
-        let mut card_layouts: Vec<(usize, f32, Vec<f32>)> = Vec::with_capacity(wn.sections.len());
+        let mut card_layouts: Vec<(usize, f32, Vec<(f32, f32)>)> =
+            Vec::with_capacity(wn.sections.len());
         let mut total_h = top_pad;
         for (si, sec) in wn.sections.iter().enumerate() {
             let mut row_heights = Vec::with_capacity(sec.entries.len());
@@ -1275,7 +1283,7 @@ impl AppUi {
                     .max(19.0);
                 let extra_contrib = if entry.contributor.is_some() { 26.0 } else { 0.0 };
                 let rh = (txt_h + extra_contrib + 16.0).max(36.0);
-                row_heights.push(rh);
+                row_heights.push((rh, txt_h));
                 entries_h += rh;
             }
             let card_h = 46.0 + entries_h + 6.0;
@@ -1351,22 +1359,19 @@ impl AppUi {
 
                 let mut ey = card.y + 46.0;
                 for (ei, entry) in sec.entries.iter().enumerate() {
-                    let rh = row_heights[ei];
-                    if ei > 0 {
-                        r.draw_line(
-                            card.x + card_pad_x + 16.0,
-                            ey,
-                            card.right() - card_pad_x,
-                            ey,
-                            Theme::separator(),
-                            1.0,
-                        );
-                    }
+                    let (rh, txt_h) = row_heights[ei];
                     if ey + rh >= body_r.y && ey <= body_r.bottom() {
+                        if ei > 0 {
+                            r.draw_line(
+                                card.x + card_pad_x + 16.0,
+                                ey,
+                                card.right() - card_pad_x,
+                                ey,
+                                Theme::separator(),
+                                1.0,
+                            );
+                        }
                         r.fill_circle(card.x + card_pad_x + 6.0, ey + 17.5, 2.8, cat_col);
-                        let txt_h = r
-                            .measure_wrapped_text_height_raw(&entry.text, text_w, 13.4, 400)
-                            .max(19.0);
                         r.draw_text_raw(
                             &entry.text,
                             RectF::new(card.x + text_x_off + 2.0, ey + 8.0, text_w, txt_h + 2.0),
@@ -2847,7 +2852,7 @@ impl AppUi {
             return;
         }
 
-        let lt = self.listen_together.clone();
+        let mut lt = std::mem::take(&mut self.listen_together);
         if !lt.status_text.is_empty() {
             r.draw_text(
                 &lt.status_text,
@@ -2957,10 +2962,7 @@ impl AppUi {
 
         // Clipped scrollable body viewport
         let body_rect = RectF::new(px - 2.0, cy, pw + 4.0, (modal.bottom() - 16.0 - cy).max(120.0));
-        let scroll_y = self
-            .listen_together
-            .modal_scroll_y
-            .clamp(0.0, self.listen_together.modal_max_scroll_y);
+        let scroll_y = lt.modal_scroll_y.clamp(0.0, lt.modal_max_scroll_y);
         let content_start_y = body_rect.y - scroll_y;
         let mut y = content_start_y;
         let inner_w = pw - 8.0;
@@ -3036,9 +3038,14 @@ impl AppUi {
                         r.fill_rounded_rect(row, 11.0, Theme::ink(0.05));
                         r.stroke_rounded_rect(row, 11.0, Theme::separator(), 1.0);
                         let av_r = RectF::new(row.x + 10.0, row.y + 9.0, 36.0, 36.0);
+                        let mut drew_av = false;
                         if let Some(ref av) = inv.inviter_avatar {
-                            r.draw_rounded_artwork(av, false, av_r, 18.0, 1.0);
-                        } else {
+                            if !av.is_empty() {
+                                self.request_artwork_sized(r, av, false, 160);
+                                drew_av = r.draw_rounded_artwork(av, false, av_r, 18.0, 1.0);
+                            }
+                        }
+                        if !drew_av {
                             r.fill_rounded_rect(av_r, 18.0, accent.with_alpha(0.35));
                         }
                         r.draw_text(
@@ -3214,9 +3221,14 @@ impl AppUi {
                         r.fill_rounded_rect(row, 10.0, Theme::ink(0.045));
                         r.stroke_rounded_rect(row, 10.0, Theme::separator(), 1.0);
                         let av_r = RectF::new(row.x + 10.0, row.y + 8.0, 32.0, 32.0);
+                        let mut drew_av = false;
                         if let Some(ref av) = fr.avatar_url {
-                            r.draw_rounded_artwork(av, false, av_r, 16.0, 1.0);
-                        } else {
+                            if !av.is_empty() {
+                                self.request_artwork_sized(r, av, false, 160);
+                                drew_av = r.draw_rounded_artwork(av, false, av_r, 16.0, 1.0);
+                            }
+                        }
+                        if !drew_av {
                             r.fill_rounded_rect(av_r, 16.0, accent.with_alpha(0.35));
                         }
                         let tag = match (fr.mutual, fr.is_vip) {
@@ -3353,9 +3365,14 @@ impl AppUi {
                     let chip = RectF::new(ux, uy, chip_w, 40.0);
                     r.fill_rounded_rect(chip, 18.0, Theme::ink(0.06));
                     let av_r = RectF::new(chip.x + 5.0, chip.y + 6.0, 28.0, 28.0);
+                    let mut drew_av = false;
                     if let Some(ref av) = u.avatar_url {
-                        r.draw_rounded_artwork(av, false, av_r, 14.0, 1.0);
-                    } else {
+                        if !av.is_empty() {
+                            self.request_artwork_sized(r, av, false, 160);
+                            drew_av = r.draw_rounded_artwork(av, false, av_r, 14.0, 1.0);
+                        }
+                    }
+                    if !drew_av {
                         r.fill_rounded_rect(av_r, 14.0, accent.with_alpha(0.42));
                     }
                     let nm = if u.is_host {
@@ -3558,9 +3575,14 @@ impl AppUi {
                 if row.bottom() >= body_rect.y && row.y <= body_rect.bottom() {
                     r.fill_rounded_rect(row, 9.0, Theme::ink(0.045));
                     let av_r = RectF::new(row.x + 8.0, row.y + 7.0, 30.0, 30.0);
+                    let mut drew_av = false;
                     if let Some(ref av) = fr.avatar_url {
-                        r.draw_rounded_artwork(av, false, av_r, 15.0, 1.0);
-                    } else {
+                        if !av.is_empty() {
+                            self.request_artwork_sized(r, av, false, 160);
+                            drew_av = r.draw_rounded_artwork(av, false, av_r, 15.0, 1.0);
+                        }
+                    }
+                    if !drew_av {
                         r.fill_rounded_rect(av_r, 15.0, accent.with_alpha(0.35));
                     }
                     r.draw_text(
@@ -3633,24 +3655,16 @@ impl AppUi {
         r.pop_clip();
 
         let total_content_h = (y - content_start_y).max(0.0);
-        self.listen_together.modal_max_scroll_y = (total_content_h - body_rect.h).max(0.0);
-        self.listen_together.modal_scroll_target_y = self
-            .listen_together
-            .modal_scroll_target_y
-            .clamp(0.0, self.listen_together.modal_max_scroll_y);
-        self.listen_together.modal_scroll_y = self
-            .listen_together
-            .modal_scroll_y
-            .clamp(0.0, self.listen_together.modal_max_scroll_y);
+        lt.modal_max_scroll_y = (total_content_h - body_rect.h).max(0.0);
+        lt.modal_scroll_target_y = lt.modal_scroll_target_y.clamp(0.0, lt.modal_max_scroll_y);
+        lt.modal_scroll_y = lt.modal_scroll_y.clamp(0.0, lt.modal_max_scroll_y);
 
         // Draw subtle right-edge scrollbar when modal body scrolls
-        if self.listen_together.modal_max_scroll_y > 1.0 {
+        if lt.modal_max_scroll_y > 1.0 {
             let track_h = (body_rect.h - 6.0).max(20.0);
             let thumb_h =
                 ((body_rect.h / total_content_h.max(1.0)) * track_h).clamp(24.0, track_h);
-            let frac =
-                (self.listen_together.modal_scroll_y / self.listen_together.modal_max_scroll_y)
-                    .clamp(0.0, 1.0);
+            let frac = (lt.modal_scroll_y / lt.modal_max_scroll_y).clamp(0.0, 1.0);
             let thumb_y = body_rect.y + 3.0 + frac * (track_h - thumb_h);
             r.fill_rounded_rect(
                 RectF::new(modal.right() - 14.0, body_rect.y + 3.0, 3.5, track_h),
@@ -3663,6 +3677,7 @@ impl AppUi {
                 Theme::ink(0.32),
             );
         }
+        self.listen_together = lt;
         Self::end_popover_morph_content(r, morph_guard);
         if is_closing {
             self.hit_regions.truncate(hit_mark);
@@ -3692,7 +3707,7 @@ impl AppUi {
         } else {
             (area.w - 60.0).min(560.0).max(220.0)
         };
-        let base_w = banner_toast_width_for_area(area.w, msg).min(compact_cap);
+        let base_w = banner_toast_width_for_area(area.w, tr).min(compact_cap);
         let exp_max_w = (area.w - if area.w < 360.0 { 16.0 } else { 40.0 }).max(base_w);
         let exp_w = (single_w + 36.0).clamp(base_w, exp_max_w);
         let wrap_w = (exp_w - 32.0).max(40.0);

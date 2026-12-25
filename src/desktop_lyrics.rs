@@ -1645,13 +1645,77 @@ pub struct DesktopLyricsBridge {
     pos_epoch: u64,
 }
 
+fn title_artist_matches(existing: &str, title: &str, artist: &str) -> bool {
+    let (t, a) = (title.trim(), artist.trim());
+    match (t.is_empty(), a.is_empty()) {
+        (true, _) => existing == crate::i18n::translate_ui_text("AM Light 桌面歌词").as_ref(),
+        (false, true) => existing == t,
+        (false, false) => {
+            existing.len() == t.len() + 3 + a.len()
+                && existing.starts_with(t)
+                && existing.as_bytes().get(t.len()..t.len() + 3) == Some(b" - ")
+                && existing.ends_with(a)
+        }
+    }
+}
+
 impl DesktopLyricsBridge {
+    /// Tears down the overlay bridge immediately with zero snapshot allocations.
+    pub fn disable(&mut self) {
+        self.handle = None;
+        self.last_pushed = None;
+        self.track_cache = None;
+    }
+
     pub fn sync(&mut self, inp: DesktopLyricsInputs<'_>) -> bool {
         if !inp.enabled {
-            self.handle = None;
-            self.last_pushed = None;
-            self.track_cache = None;
+            self.disable();
             return false;
+        }
+        let style = DesktopLyricsStyle {
+            font_size: clamp_font_size(inp.style.font_size),
+            font_weight: clamp_font_weight(inp.style.font_weight),
+            opacity: clamp_opacity(inp.style.opacity),
+            glow_intensity: clamp_glow_intensity(inp.style.glow_intensity),
+            animation_speed: if inp.style.animation_speed.is_finite() {
+                inp.style.animation_speed.clamp(0.5, 2.0)
+            } else {
+                1.0
+            },
+            ..inp.style
+        };
+        let vol = inp.volume.clamp(0.0, 1.0);
+        if let Some(prev) = self.last_pushed.as_ref() {
+            let track_cached_same = self
+                .track_cache
+                .as_ref()
+                .is_some_and(|(k, tr)| {
+                    *k == inp.lyrics_key
+                        && match (&prev.track, tr) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                            _ => false,
+                        }
+                });
+            if track_cached_same
+                && title_artist_matches(&prev.title_artist, inp.title, inp.artist)
+                && prev.playing == inp.playing
+                && (prev.volume - vol).abs() <= 0.004
+                && prev.style == style
+                && prev.fonts == inp.fonts
+                && prev.pos == inp.pos
+                && prev.pos_epoch == self.pos_epoch
+            {
+                let at = prev.anchor_at.max(inp.anchor_at);
+                let next_pos = if inp.playing {
+                    inp.anchor_sec + at.saturating_duration_since(inp.anchor_at).as_secs_f64()
+                } else {
+                    inp.anchor_sec
+                };
+                if (prev.position_at(at) - next_pos).abs() <= CLOCK_RESYNC_TOLERANCE_SEC {
+                    return false;
+                }
+            }
         }
         let track = match &self.track_cache {
             Some((key, track)) if *key == inp.lyrics_key => track.clone(),
@@ -1666,7 +1730,7 @@ impl DesktopLyricsBridge {
             }
         };
         let title_artist = match &self.last_pushed {
-            Some(p) if p.title_artist == title_artist_line(inp.title, inp.artist) => {
+            Some(p) if title_artist_matches(&p.title_artist, inp.title, inp.artist) => {
                 p.title_artist.clone()
             }
             _ => title_artist_line(inp.title, inp.artist),
@@ -1675,22 +1739,11 @@ impl DesktopLyricsBridge {
             track,
             title_artist,
             playing: inp.playing,
-            volume: inp.volume.clamp(0.0, 1.0),
+            volume: vol,
             anchor_sec: inp.anchor_sec,
             anchor_at: inp.anchor_at,
-            style: DesktopLyricsStyle {
-                font_size: clamp_font_size(inp.style.font_size),
-                font_weight: clamp_font_weight(inp.style.font_weight),
-                opacity: clamp_opacity(inp.style.opacity),
-                glow_intensity: clamp_glow_intensity(inp.style.glow_intensity),
-                animation_speed: if inp.style.animation_speed.is_finite() {
-                    inp.style.animation_speed.clamp(0.5, 2.0)
-                } else {
-                    1.0
-                },
-                ..inp.style
-            },
-            fonts: inp.fonts.clone(),
+            style,
+            fonts: inp.fonts,
             pos: inp.pos,
             pos_epoch: self.pos_epoch,
         };
@@ -2036,8 +2089,6 @@ struct CachedLayout {
     align: DesktopLyricsAlign,
     layout: IDWriteTextLayout,
     shaped: Option<Arc<ShapedLyricLine>>,
-    word_spans: Vec<(f32, f32)>,
-    words_sig: u64,
 }
 
 struct CachedFormats {
@@ -2048,6 +2099,9 @@ struct CachedFormats {
     romaji: IDWriteTextFormat,
     duet_secondary: IDWriteTextFormat,
     control: IDWriteTextFormat,
+    label_yi: Option<IDWriteTextLayout>,
+    label_dan: Option<IDWriteTextLayout>,
+    label_shuang: Option<IDWriteTextLayout>,
 }
 
 struct LoadedOverlayFonts {
@@ -2183,6 +2237,7 @@ pub struct OverlayRenderer {
     outgoing_secondary_layout: Option<CachedLayout>,
     outgoing_romaji_layout: Option<CachedLayout>,
     loaded_fonts: Option<LoadedOverlayFonts>,
+    rect_geom_cache: std::cell::RefCell<Vec<((i32, i32, i32, i32, i32), ID2D1PathGeometry)>>,
     end_draw_errors: u64,
 }
 
@@ -2287,93 +2342,6 @@ pub fn resolve_line_align(
     }
 }
 
-fn words_signature(words: &[DesktopLyricWord]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    fnv_mix(&mut h, &(words.len() as u64).to_le_bytes());
-    for w in words {
-        fnv_mix(&mut h, &w.utf16_start.to_le_bytes());
-        fnv_mix(&mut h, &w.utf16_len.to_le_bytes());
-    }
-    h
-}
-
-fn measure_word_spans(layout: &IDWriteTextLayout, words: &[DesktopLyricWord]) -> Vec<(f32, f32)> {
-    let mut out = Vec::with_capacity(words.len());
-    let mut buf = [DWRITE_HIT_TEST_METRICS::default(); 8];
-    for w in words {
-        if w.utf16_len == 0 {
-            out.push((0.0, 0.0));
-            continue;
-        }
-        let mut actual = 0u32;
-        let hr = unsafe {
-            layout.HitTestTextRange(
-                w.utf16_start,
-                w.utf16_len,
-                0.0,
-                0.0,
-                Some(&mut buf),
-                &mut actual,
-            )
-        };
-        let mut lo = f32::INFINITY;
-        let mut hi = f32::NEG_INFINITY;
-        if hr.is_ok() {
-            for m in &buf[..(actual as usize).min(buf.len())] {
-                lo = lo.min(m.left);
-                hi = hi.max(m.left + m.width);
-            }
-        } else if actual > 8 && actual <= 64 {
-            let mut dyn_buf = vec![DWRITE_HIT_TEST_METRICS::default(); actual as usize];
-            if unsafe {
-                layout.HitTestTextRange(
-                    w.utf16_start,
-                    w.utf16_len,
-                    0.0,
-                    0.0,
-                    Some(&mut dyn_buf),
-                    &mut actual,
-                )
-            }
-            .is_ok()
-            {
-                for m in &dyn_buf[..(actual as usize).min(dyn_buf.len())] {
-                    lo = lo.min(m.left);
-                    hi = hi.max(m.left + m.width);
-                }
-            }
-        }
-        if !lo.is_finite() || !hi.is_finite() {
-            let (mut x0, mut y0) = (0.0f32, 0.0f32);
-            let (mut x1, mut y1) = (0.0f32, 0.0f32);
-            let mut m = DWRITE_HIT_TEST_METRICS::default();
-            let ok0 = unsafe {
-                layout.HitTestTextPosition(w.utf16_start, false, &mut x0, &mut y0, &mut m)
-            }
-            .is_ok();
-            let ok1 = unsafe {
-                layout.HitTestTextPosition(
-                    w.utf16_start + w.utf16_len.saturating_sub(1),
-                    true,
-                    &mut x1,
-                    &mut y1,
-                    &mut m,
-                )
-            }
-            .is_ok();
-            if ok0 && ok1 {
-                lo = x0.min(x1);
-                hi = x0.max(x1);
-            } else {
-                lo = 0.0;
-                hi = 0.0;
-            }
-        }
-        out.push((lo, hi));
-    }
-    out
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpanFill {
     Unsung,
@@ -2438,7 +2406,6 @@ struct VocalDrawParams<'a> {
     layout: &'a IDWriteTextLayout,
     shaped: Option<&'a ShapedLyricLine>,
     line_text: &'a str,
-    word_spans: &'a [(f32, f32)],
     words: &'a [DesktopLyricWord],
     units: &'a [LyricCharUnit],
     live_lifts: &'a [f32],
@@ -2506,6 +2473,7 @@ impl OverlayRenderer {
                 outgoing_primary_layout: None,
                 outgoing_secondary_layout: None,
                 outgoing_romaji_layout: None,
+                rect_geom_cache: std::cell::RefCell::new(Vec::new()),
                 end_draw_errors: 0,
             })
         }
@@ -2658,6 +2626,9 @@ impl OverlayRenderer {
             self.primary_layout = None;
             self.secondary_layout = None;
             self.romaji_layout = None;
+            self.outgoing_primary_layout = None;
+            self.outgoing_secondary_layout = None;
+            self.outgoing_romaji_layout = None;
             self.loaded_fonts = Some(load_overlay_fonts(&self.dwrite, fonts));
         }
         let loaded = self.loaded_fonts.as_ref().ok_or("fonts missing")?;
@@ -2672,6 +2643,20 @@ impl OverlayRenderer {
             let _ = control.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = control.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
+        let make_ctrl_label = |txt: &str| -> Option<IDWriteTextLayout> {
+            let wide: Vec<u16> = txt.encode_utf16().collect();
+            unsafe {
+                let lay = self
+                    .dwrite
+                    .CreateTextLayout(&wide, &control, BUTTON_SIZE, BUTTON_SIZE)
+                    .ok()?;
+                let _ = lay.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                Some(lay)
+            }
+        };
+        let label_yi = make_ctrl_label("译");
+        let label_dan = make_ctrl_label("单");
+        let label_shuang = make_ctrl_label("双");
         self.formats = Some(CachedFormats {
             font_size,
             font_weight: weight,
@@ -2680,10 +2665,16 @@ impl OverlayRenderer {
             romaji,
             duet_secondary,
             control,
+            label_yi,
+            label_dan,
+            label_shuang,
         });
         self.primary_layout = None;
         self.secondary_layout = None;
         self.romaji_layout = None;
+        self.outgoing_primary_layout = None;
+        self.outgoing_secondary_layout = None;
+        self.outgoing_romaji_layout = None;
         Ok(())
     }
 
@@ -2747,6 +2738,7 @@ impl OverlayRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cached_layout(
         &mut self,
         slot_kind: LayoutSlot,
@@ -2754,10 +2746,9 @@ impl OverlayRenderer {
         max_w: f32,
         max_h: f32,
         align: DesktopLyricsAlign,
-        words: &[DesktopLyricWord],
         language: Option<&str>,
         spans: &[(u32, u32, String)],
-    ) -> Result<(IDWriteTextLayout, Vec<(f32, f32)>, Option<Arc<ShapedLyricLine>>), String> {
+    ) -> Result<(IDWriteTextLayout, Option<Arc<ShapedLyricLine>>), String> {
         let (font_size, font_weight, format) = {
             let f = self.formats.as_ref().ok_or("formats missing")?;
             match slot_kind {
@@ -2781,7 +2772,6 @@ impl OverlayRenderer {
                 ),
             }
         };
-        let w_sig = words_signature(words);
         let slot = match slot_kind {
             LayoutSlot::Primary => &self.primary_layout,
             LayoutSlot::Romaji => &self.romaji_layout,
@@ -2798,9 +2788,8 @@ impl OverlayRenderer {
                 && c.font_weight == font_weight
                 && c.max_w == max_w
                 && c.align == align
-                && c.words_sig == w_sig
             {
-                return Ok((c.layout.clone(), c.word_spans.clone(), c.shaped.clone()));
+                return Ok((c.layout.clone(), c.shaped.clone()));
             }
         }
         let layout = {
@@ -2808,11 +2797,6 @@ impl OverlayRenderer {
             self.build_layout(text, &format, font_size, max_w, max_h, align, loaded, language, spans)?
         };
         let shaped = shape_text_layout(&layout, Some(&self.dwrite)).map(Arc::new);
-        let word_spans = if words.is_empty() {
-            Vec::new()
-        } else {
-            measure_word_spans(&layout, words)
-        };
         let entry = CachedLayout {
             text: text.to_string(),
             language: language.map(str::to_owned),
@@ -2823,8 +2807,6 @@ impl OverlayRenderer {
             align,
             layout: layout.clone(),
             shaped: shaped.clone(),
-            word_spans: word_spans.clone(),
-            words_sig: w_sig,
         };
         match slot_kind {
             LayoutSlot::Primary => self.primary_layout = Some(entry),
@@ -2834,7 +2816,7 @@ impl OverlayRenderer {
             LayoutSlot::OutgoingSecondary => self.outgoing_secondary_layout = Some(entry),
             LayoutSlot::OutgoingRomaji => self.outgoing_romaji_layout = Some(entry),
         }
-        Ok((layout, word_spans, shaped))
+        Ok((layout, shaped))
     }
 
     pub fn render(&mut self, inp: &OverlayRenderInput<'_>) -> Result<(), String> {
@@ -2906,13 +2888,12 @@ impl OverlayRenderer {
         let primary_units = primary_line.map_or(&[][..], |l| l.units_for_mode(by_word));
         let primary_language = primary_line.and_then(|l| l.language.as_deref());
         let primary_spans = primary_line.map_or(&[][..], |l| l.language_spans.as_slice());
-        let (primary, primary_spans, primary_shaped) = self.cached_layout(
+        let (primary, primary_shaped) = self.cached_layout(
             LayoutSlot::Primary,
             inp.frame.primary,
             text_w,
             line1_h,
             primary_align,
-            primary_words,
             primary_language,
             primary_spans,
         )?;
@@ -2984,7 +2965,6 @@ impl OverlayRenderer {
                     text_w,
                     rom_h,
                     primary_align,
-                    &[],
                     None,
                     &[],
                 )?
@@ -3002,7 +2982,6 @@ impl OverlayRenderer {
                     text_w,
                     line2_h,
                     secondary_align,
-                    secondary_words,
                     secondary_language,
                     secondary_spans,
                 )?),
@@ -3050,12 +3029,11 @@ impl OverlayRenderer {
                     text_w,
                     line1_h,
                     out_p_align,
-                    &[],
                     None,
                     &[],
                 )
                 .ok()
-                .map(|(l, _, _)| l)
+                .map(|(l, _)| l)
             } else {
                 None
             };
@@ -3070,12 +3048,11 @@ impl OverlayRenderer {
                             text_w,
                             rom_h,
                             out_p_align,
-                            &[],
                             None,
                             &[],
                         )
                         .ok()
-                        .map(|(l, _, _)| l)
+                        .map(|(l, _)| l)
                     })
             } else {
                 None
@@ -3097,12 +3074,11 @@ impl OverlayRenderer {
                             text_w,
                             line2_h,
                             s_align,
-                            &[],
                             None,
                             &[],
                         )
                         .ok()
-                        .map(|(l, _, _)| l)
+                        .map(|(l, _)| l)
                     })
             } else {
                 None
@@ -3112,7 +3088,7 @@ impl OverlayRenderer {
             None
         };
 
-        let control_format = self.formats.as_ref().map(|f| f.control.clone()).ok_or("formats")?;
+        let formats = self.formats.as_ref().ok_or("formats")?;
         let surface = self.surface.as_ref().ok_or("surface missing")?;
         let rt = &surface.rt;
         let brush = &surface.brush;
@@ -3286,7 +3262,6 @@ impl OverlayRenderer {
                         layout: &primary,
                         shaped: primary_shaped.as_deref(),
                         line_text: inp.frame.primary,
-                        word_spans: &primary_spans,
                         words: primary_words,
                         units: primary_units,
                         live_lifts: primary_live_lifts,
@@ -3344,7 +3319,7 @@ impl OverlayRenderer {
                     );
                 }
 
-                if let Some((sec_layout, sec_spans, sec_shaped)) = secondary.as_ref() {
+                if let Some((sec_layout, sec_shaped)) = secondary.as_ref() {
                     let origin2 = v2(PAD_X, line2_y + kin.sec_in_dy);
                     let sec_txt = inp.frame.secondary.unwrap_or("");
                     let cjk_sec = crate::lyrics::cjk_glow_density_scale(sec_txt).clamp(0.68, 1.0);
@@ -3364,7 +3339,6 @@ impl OverlayRenderer {
                                     layout: sec_layout,
                                     shaped: sec_shaped.as_deref(),
                                     line_text: sec_txt,
-                                    word_spans: sec_spans,
                                     words: secondary_words,
                                     units: secondary_units,
                                     live_lifts: secondary_live_lifts,
@@ -3404,7 +3378,6 @@ impl OverlayRenderer {
                                     layout: sec_layout,
                                     shaped: sec_shaped.as_deref(),
                                     line_text: sec_txt,
-                                    word_spans: sec_spans,
                                     words: secondary_words,
                                     units: secondary_units,
                                     live_lifts: secondary_live_lifts,
@@ -3478,7 +3451,7 @@ impl OverlayRenderer {
                     inp.unlock_hover_t.clamp(0.0, 1.0),
                 );
             } else if hover_t > 0.004 {
-                self.draw_controls(rt, brush, &control_format, inp, w_dip, hover_t);
+                self.draw_controls(rt, brush, formats, inp, w_dip, hover_t);
             }
 
             if let Err(e) = rt.EndDraw(None, None) {
@@ -3523,7 +3496,7 @@ impl OverlayRenderer {
         p: &VocalDrawParams<'_>,
         sweep_region: Option<SweepRegion>,
     ) -> Vec<GlyphSpanSlice> {
-        let _ = (p.word_spans, p.h_dip);
+        let _ = p.h_dip;
         let float_on = p.float_enabled && !p.reduce_motion;
         let lift_scale = p.motion.lift_distance.scale();
         let size_scale = (clamp_font_size(p.font_size) / FONT_SIZE_DEFAULT).clamp(0.75, 1.45);
@@ -4121,6 +4094,29 @@ impl OverlayRenderer {
                     p.sung_rgb[2] + (1.0 - p.sung_rgb[2]) * 0.14,
                 ];
                 let clear_glow = color(glow_rgb[0], glow_rgb[1], glow_rgb[2], 0.0);
+                // Hoist a single unit-alpha frontier gradient outside `for sl in &slices` and vary
+                // ring alpha via `SetOpacity(alpha)` instead of allocating 2 gradients per slice.
+                let hoisted_glow_grad = if has_frontier {
+                    if let SweepRegion::Frontier {
+                        frontier_x,
+                        feather_half,
+                        is_rtl,
+                    } = sr
+                    {
+                        Self::make_sweep_gradient(
+                            rt,
+                            frontier_x,
+                            feather_half,
+                            is_rtl,
+                            color(glow_rgb[0], glow_rgb[1], glow_rgb[2], 1.0),
+                            clear_glow,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 for sl in &slices {
                     if sl.fill == SpanFill::Unsung {
                         continue;
@@ -4154,39 +4150,26 @@ impl OverlayRenderer {
                         (&OUTER_DIRS[..], r_out, a_out),
                         (&INNER_DIRS[..], r_in, a_in),
                     ] {
-                        let ring_col = color(glow_rgb[0], glow_rgb[1], glow_rgb[2], alpha);
                         if sl.fill == SpanFill::SweepFrontier && sl.color_cluster_idx.is_none() {
-                            if let SweepRegion::Frontier {
-                                frontier_x,
-                                feather_half,
-                                is_rtl,
-                            } = sr
-                            {
-                                if let Some((grad, gx0, gx1)) = Self::make_sweep_gradient(
-                                    rt,
-                                    frontier_x,
-                                    feather_half,
-                                    is_rtl,
-                                    ring_col,
-                                    clear_glow,
-                                ) {
-                                    let gb: &ID2D1Brush = &grad;
-                                    for &(ux, uy) in dirs {
-                                        let dx = ux * radius;
-                                        let dy = uy * radius;
-                                        grad.SetStartPoint(v2(gx0 + dx, 0.0));
-                                        grad.SetEndPoint(v2(gx1 + dx, 0.0));
-                                        draw_glyph_span(
-                                            rt,
-                                            run,
-                                            sl.glyph_range.clone(),
-                                            (p.origin.X + dx, base_y + dy),
-                                            gb,
-                                        );
-                                    }
+                            if let Some((ref grad, gx0, gx1)) = hoisted_glow_grad {
+                                grad.SetOpacity(alpha);
+                                let gb: &ID2D1Brush = grad;
+                                for &(ux, uy) in dirs {
+                                    let dx = ux * radius;
+                                    let dy = uy * radius;
+                                    grad.SetStartPoint(v2(gx0 + dx, 0.0));
+                                    grad.SetEndPoint(v2(gx1 + dx, 0.0));
+                                    draw_glyph_span(
+                                        rt,
+                                        run,
+                                        sl.glyph_range.clone(),
+                                        (p.origin.X + dx, base_y + dy),
+                                        gb,
+                                    );
                                 }
                             }
                         } else {
+                            let ring_col = color(glow_rgb[0], glow_rgb[1], glow_rgb[2], alpha);
                             brush.SetColor(&ring_col);
                             for &(ux, uy) in dirs {
                                 let ox = p.origin.X + ux * radius;
@@ -4519,6 +4502,29 @@ impl OverlayRenderer {
         Some(geo)
     }
 
+    fn cached_continuous_rect_geom(&self, r: DipRect, radius: f32) -> Option<ID2D1PathGeometry> {
+        let key = (
+            (r.x * 4.0).round() as i32,
+            (r.y * 4.0).round() as i32,
+            (r.w * 4.0).round() as i32,
+            (r.h * 4.0).round() as i32,
+            (radius * 4.0).round() as i32,
+        );
+        {
+            let cache = self.rect_geom_cache.borrow();
+            if let Some((_, geo)) = cache.iter().find(|(k, _)| *k == key) {
+                return Some(geo.clone());
+            }
+        }
+        let geo = self.build_continuous_rect_geom(r, radius)?;
+        let mut cache = self.rect_geom_cache.borrow_mut();
+        if cache.len() >= 32 {
+            cache.remove(0);
+        }
+        cache.push((key, geo.clone()));
+        Some(geo)
+    }
+
     unsafe fn fill_continuous_rect(
         &self,
         rt: &ID2D1RenderTarget,
@@ -4529,7 +4535,7 @@ impl OverlayRenderer {
         if r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
-        if let Some(geo) = self.build_continuous_rect_geom(r, radius) {
+        if let Some(geo) = self.cached_continuous_rect_geom(r, radius) {
             rt.FillGeometry(&geo, brush, None);
         }
     }
@@ -4545,7 +4551,7 @@ impl OverlayRenderer {
         if r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
-        if let Some(geo) = self.build_continuous_rect_geom(r, radius) {
+        if let Some(geo) = self.cached_continuous_rect_geom(r, radius) {
             rt.DrawGeometry(&geo, brush, width, None);
         }
     }
@@ -4554,7 +4560,7 @@ impl OverlayRenderer {
         &self,
         rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
-        control_format: &IDWriteTextFormat,
+        formats: &CachedFormats,
         inp: &OverlayRenderInput<'_>,
         w_dip: f32,
         hover_t: f32,
@@ -4637,33 +4643,43 @@ impl OverlayRenderer {
                     }
                 }
                 OverlayButton::ToggleTranslation | OverlayButton::ToggleSingleLine => {
-                    let label: &str = if btn == OverlayButton::ToggleTranslation {
-                        "译"
-                    } else if inp.style.single_line {
-                        "单"
-                    } else {
-                        "双"
-                    };
-                    let utf16: Vec<u16> = label.encode_utf16().collect();
+                    let (label, cached_lay): (&str, Option<&IDWriteTextLayout>) =
+                        if btn == OverlayButton::ToggleTranslation {
+                            ("译", formats.label_yi.as_ref())
+                        } else if inp.style.single_line {
+                            ("单", formats.label_dan.as_ref())
+                        } else {
+                            ("双", formats.label_shuang.as_ref())
+                        };
                     let col = if active_toggle {
                         color(1.0, 1.0, 1.0, a)
                     } else {
                         color(1.0, 1.0, 1.0, 0.72 * hover_t)
                     };
                     brush.SetColor(&col);
-                    rt.DrawText(
-                        &utf16,
-                        control_format,
-                        &D2D_RECT_F {
-                            left: r.x,
-                            top: r.y,
-                            right: r.x + r.w,
-                            bottom: r.y + r.h,
-                        },
-                        brush,
-                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
+                    if let Some(lay) = cached_lay {
+                        rt.DrawTextLayout(
+                            v2(r.x, r.y),
+                            lay,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                        );
+                    } else {
+                        let utf16: Vec<u16> = label.encode_utf16().collect();
+                        rt.DrawText(
+                            &utf16,
+                            &formats.control,
+                            &D2D_RECT_F {
+                                left: r.x,
+                                top: r.y,
+                                right: r.x + r.w,
+                                bottom: r.y + r.h,
+                            },
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
                 }
                 OverlayButton::Settings => {
                     self.draw_gear_outline(rt, brush, cx, cy, a);
@@ -5448,10 +5464,22 @@ impl OverlayState {
         }
     }
 
+    fn apply_overlay_target_size(&mut self, new_size: (i32, i32)) {
+        let anchored = resize_anchor_pos(self.pos, self.size, new_size);
+        self.size = new_size;
+        self.pos = resolve_screen_pos(Some(anchored), new_size, self.snap.style.above_taskbar);
+        self.surface = None;
+        self.post_main(DesktopLyricsCommand::Moved, pack_screen_pos(self.pos));
+    }
+
     fn apply_snapshot(&mut self, snap: DesktopLyricsSnapshot) {
         let reposition = snap.pos_epoch != self.snap.pos_epoch;
-        let resized = snap.style.font_size != self.snap.style.font_size
-            || snap.style.single_line != self.snap.style.single_line;
+        let target_size = overlay_size_px_for(
+            snap.style.font_size,
+            snap.style.single_line,
+            self.scale,
+        );
+        let resized = target_size != self.size;
         let above_changed = snap.style.above_taskbar != self.snap.style.above_taskbar;
         let locked = snap.style.locked;
         if resized || snap.style.reduce_motion || snap.style.line_transition == DesktopLyricsLineTransition::Off {
@@ -5471,16 +5499,7 @@ impl OverlayState {
         self.snap = snap;
         self.set_locked_style(locked);
         if resized {
-            let new_size = overlay_size_px_for(
-                self.snap.style.font_size,
-                self.snap.style.single_line,
-                self.scale,
-            );
-            let anchored = resize_anchor_pos(self.pos, self.size, new_size);
-            self.size = new_size;
-            self.pos = resolve_screen_pos(Some(anchored), new_size, self.snap.style.above_taskbar);
-            self.surface = None;
-            self.post_main(DesktopLyricsCommand::Moved, pack_screen_pos(self.pos));
+            self.apply_overlay_target_size(target_size);
         }
         if reposition {
             self.pos = resolve_screen_pos(self.snap.pos, self.size, self.snap.style.above_taskbar);
@@ -5515,12 +5534,16 @@ impl OverlayState {
         let scale = window_scale(self.hwnd);
         if (scale - self.scale).abs() > 0.001 {
             self.scale = scale;
+            let old_size = self.size;
             let new_size = overlay_size_px_for(
                 self.snap.style.font_size,
                 self.snap.style.single_line,
                 scale,
             );
-            self.pos = resize_anchor_pos(self.pos, self.size, new_size);
+            self.pos = resize_anchor_pos(self.pos, old_size, new_size);
+            if let Some(drag) = self.drag.as_mut() {
+                drag.origin = resize_anchor_pos(drag.origin, old_size, new_size);
+            }
             self.size = new_size;
             self.surface = None;
             self.needs_reclamp = true;
@@ -5698,24 +5721,42 @@ impl OverlayState {
                 }
             }
         }
-        self.last_rendered_line = Some(RenderedLineSnapshot {
-            track_ptr: cur_track_ptr,
-            line_idx: frame.line_idx,
-            secondary_line_idx: if frame.secondary_kind == SecondaryKind::NextLine {
-                frame.line_idx.map(|i| i + 1)
-            } else {
-                frame.secondary_line_idx
-            },
-            primary: frame.primary.to_string(),
-            secondary: frame.secondary.map(str::to_owned),
-            romaji: frame.romaji.map(str::to_owned),
-            secondary_is_translation: frame.secondary_is_translation,
-            primary_is_duet_secondary: frame.primary_is_duet_secondary,
-            primary_is_rtl: frame.primary_is_rtl,
-            secondary_is_duet_secondary: frame.secondary_is_duet_secondary,
-            secondary_is_rtl: frame.secondary_is_rtl,
-            was_sung: !matches!(frame.sweep, Sweep::None),
+        let next_sec_idx = if frame.secondary_kind == SecondaryKind::NextLine {
+            frame.line_idx.map(|i| i + 1)
+        } else {
+            frame.secondary_line_idx
+        };
+        let next_was_sung = !matches!(frame.sweep, Sweep::None);
+        let need_snapshot_update = self.last_rendered_line.as_ref().is_none_or(|prev| {
+            prev.track_ptr != cur_track_ptr
+                || prev.line_idx != frame.line_idx
+                || prev.secondary_line_idx != next_sec_idx
+                || prev.primary != frame.primary
+                || prev.secondary.as_deref() != frame.secondary
+                || prev.romaji.as_deref() != frame.romaji
+                || prev.secondary_is_translation != frame.secondary_is_translation
+                || prev.primary_is_duet_secondary != frame.primary_is_duet_secondary
+                || prev.primary_is_rtl != frame.primary_is_rtl
+                || prev.secondary_is_duet_secondary != frame.secondary_is_duet_secondary
+                || prev.secondary_is_rtl != frame.secondary_is_rtl
+                || prev.was_sung != next_was_sung
         });
+        if need_snapshot_update {
+            self.last_rendered_line = Some(RenderedLineSnapshot {
+                track_ptr: cur_track_ptr,
+                line_idx: frame.line_idx,
+                secondary_line_idx: next_sec_idx,
+                primary: frame.primary.to_string(),
+                secondary: frame.secondary.map(str::to_owned),
+                romaji: frame.romaji.map(str::to_owned),
+                secondary_is_translation: frame.secondary_is_translation,
+                primary_is_duet_secondary: frame.primary_is_duet_secondary,
+                primary_is_rtl: frame.primary_is_rtl,
+                secondary_is_duet_secondary: frame.secondary_is_duet_secondary,
+                secondary_is_rtl: frame.secondary_is_rtl,
+                was_sung: next_was_sung,
+            });
+        }
 
         self.spring_engine
             .step_line_springs(anim_dt, self.snap.style.reduce_motion);
@@ -5780,12 +5821,49 @@ impl OverlayState {
             anim_dt,
         );
 
+        let primary_words: &[DesktopLyricWord] = track
+            .as_deref()
+            .zip(frame.line_idx)
+            .and_then(|(tr, i)| tr.lines.get(i))
+            .map(|l| l.words.as_slice())
+            .unwrap_or(&[]);
+        let secondary_words: &[DesktopLyricWord] = match frame.secondary_kind {
+            SecondaryKind::BackgroundVocal => track
+                .as_deref()
+                .zip(frame.secondary_line_idx)
+                .and_then(|(tr, i)| tr.lines.get(i))
+                .map(|l| l.bg_words.as_slice())
+                .unwrap_or(&[]),
+            SecondaryKind::DuetVocal => track
+                .as_deref()
+                .zip(frame.secondary_line_idx)
+                .and_then(|(tr, i)| tr.lines.get(i))
+                .map(|l| l.words.as_slice())
+                .unwrap_or(&[]),
+            SecondaryKind::Translation | SecondaryKind::NextLine => &[],
+        };
+        let words_animating = |units: &[LyricCharUnit], words: &[DesktopLyricWord], wt: f64| {
+            if let (Some(first), Some(last)) = (units.first(), units.last()) {
+                wt >= first.start_sec - 0.05 && wt <= last.end_sec + FLOAT_RETURN_SEC + 0.05
+            } else if let (Some(first), Some(last)) = (words.first(), words.last()) {
+                wt >= first.start_sec - 0.05 && wt <= last.end_sec + FLOAT_RETURN_SEC + 0.05
+            } else {
+                false
+            }
+        };
+        let has_spring_motion = self.spring_engine.has_active_motion();
+        let primary_word_anim = matches!(frame.sweep, Sweep::Words { .. })
+            && (has_spring_motion || words_animating(primary_units, primary_words, primary_word_t));
+        let secondary_word_anim = matches!(frame.secondary_sweep, Sweep::Words { .. })
+            && (has_spring_motion
+                || words_animating(secondary_units, secondary_words, secondary_word_t));
+
         let key = self.visual_key(
             &frame,
             track.as_deref(),
             Some(spring_kin),
-            primary_word_t,
-            secondary_word_t,
+            primary_word_anim.then_some(primary_word_t),
+            secondary_word_anim.then_some(secondary_word_t),
         );
         if !self.dirty && self.last_visual_key == Some(key) {
             return;
@@ -5848,8 +5926,8 @@ impl OverlayState {
         frame: &DisplayFrame<'_>,
         track: Option<&DesktopLyricsTrack>,
         spring_kin: Option<LineTransitionKinematics>,
-        primary_word_t: f64,
-        secondary_word_t: f64,
+        primary_word_t: Option<f64>,
+        secondary_word_t: Option<f64>,
     ) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         fnv_mix(&mut h, frame.primary.as_bytes());
@@ -5890,11 +5968,11 @@ impl OverlayState {
         };
         mix_sweep(&mut h, frame.sweep);
         mix_sweep(&mut h, frame.secondary_sweep);
-        if matches!(frame.sweep, Sweep::Words { .. }) {
-            fnv_mix(&mut h, &((primary_word_t * 240.0).round() as i64).to_le_bytes());
+        if let Some(pwt) = primary_word_t {
+            fnv_mix(&mut h, &((pwt * 240.0).round() as i64).to_le_bytes());
         }
-        if matches!(frame.secondary_sweep, Sweep::Words { .. }) {
-            fnv_mix(&mut h, &((secondary_word_t * 240.0).round() as i64).to_le_bytes());
+        if let Some(swt) = secondary_word_t {
+            fnv_mix(&mut h, &((swt * 240.0).round() as i64).to_le_bytes());
         }
         fnv_mix(
             &mut h,
@@ -6067,6 +6145,19 @@ impl OverlayState {
         self.size.0 as f32 / self.scale
     }
 
+    fn start_hover_tracking(&mut self) {
+        self.hover = true;
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: self.hwnd,
+            dwHoverTime: 0,
+        };
+        unsafe {
+            let _ = TrackMouseEvent(&mut tme);
+        }
+    }
+
     fn on_mouse_move(&mut self, lparam: LPARAM) {
         if self.snap.style.locked {
             let (x, y) = self.local_dip(lparam);
@@ -6086,16 +6177,7 @@ impl OverlayState {
             return;
         }
         if !self.hover {
-            self.hover = true;
-            let mut tme = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: self.hwnd,
-                dwHoverTime: 0,
-            };
-            unsafe {
-                let _ = TrackMouseEvent(&mut tme);
-            }
+            self.start_hover_tracking();
         }
         if let Some(drag) = self.drag.as_mut() {
             let cur = cursor_screen_pos();
@@ -6232,7 +6314,7 @@ impl OverlayState {
             if hit {
                 self.snap.style.locked = false;
                 self.set_locked_style(false);
-                self.hover = true;
+                self.start_hover_tracking();
                 self.unlock_hover_t = 0.0;
                 self.unlock_hovered = false;
                 self.dirty = true;
@@ -6286,6 +6368,16 @@ impl OverlayState {
             }
             OverlayButton::ToggleSingleLine => {
                 self.snap.style.single_line = !self.snap.style.single_line;
+                let target_size = overlay_size_px_for(
+                    self.snap.style.font_size,
+                    self.snap.style.single_line,
+                    self.scale,
+                );
+                if target_size != self.size {
+                    self.active_transition = None;
+                    self.spring_engine.snap_settled();
+                    self.apply_overlay_target_size(target_size);
+                }
                 self.dirty = true;
             }
             _ => {}
@@ -6324,7 +6416,12 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            with_state(|st| st.finish_drag());
+            with_state(|st| {
+                st.finish_drag();
+                st.volume_dragging = false;
+                st.unlock_pressed = false;
+                st.dirty = true;
+            });
             LRESULT(0)
         }
         WM_MOUSELEAVE_MSG => {
