@@ -1249,10 +1249,19 @@ fn bili_long_comment_opens_and_folds() {
         ui.bili_video_stage.comments = items;
         ui.step_and_render_ex(r, 0.016, false);
         let folded = ui.bili_video_stage.left_max_scroll_y;
-        let more = ui.hit_regions.iter().find_map(|h| match &h.action {
-            UiAction::ToggleBiliCommentExpand(id) => Some(id.clone()),
-            _ => None,
-        });
+        ui.bili_video_stage.left_scroll_y = folded;
+        ui.bili_video_stage.left_scroll_target_y = folded;
+        let mut more = None;
+        while more.is_none() && ui.bili_video_stage.left_scroll_y > 0.0 {
+            ui.step_and_render_ex(r, 0.016, false);
+            more = ui.hit_regions.iter().find_map(|h| match &h.action {
+                UiAction::ToggleBiliCommentExpand(id) => Some(id.clone()),
+                _ => None,
+            });
+            let up = (ui.bili_video_stage.left_scroll_y - 80.0).max(0.0);
+            ui.bili_video_stage.left_scroll_y = up;
+            ui.bili_video_stage.left_scroll_target_y = up;
+        }
         assert_eq!(more.as_deref(), Some("rc-1"));
         ui.execute_action(UiAction::ToggleBiliCommentExpand("rc-1".to_string()));
         ui.step_and_render_ex(r, 0.016, false);

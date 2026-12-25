@@ -642,7 +642,8 @@ mod tests {
                 }
                 pos
             };
-            for sec in [0.05, 0.1, 0.25] {
+            // Whole frames at every rate.
+            for sec in [1.0 / 12.0, 0.25, 0.5] {
                 let reference = at(240.0, sec);
                 for hz in RATES {
                     assert!((at(hz, sec) - reference).abs() < 0.3, "{hz} Hz after {sec} s");
