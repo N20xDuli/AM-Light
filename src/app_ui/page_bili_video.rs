@@ -3251,7 +3251,7 @@ impl AppUi {
         let btn = |x: f32| RectF::new(x, cy - 11.0, 22.0, 22.0);
         let play_r = btn(bar_r.x + 8.0);
         let play_icon = if is_playing { SfIcon::Pause } else { SfIcon::Play };
-        self.draw_bili_hud_button(r, play_r, "pip_play", play_icon, 5.0, false, UiAction::TogglePlayPause);
+        self.draw_bili_hud_button(r, play_r, "pip_play", play_icon, 5.0, None, UiAction::TogglePlayPause);
         r.draw_mono_text(
             &format_bili_duration(self.smtc.position_sec),
             RectF::new(play_r.right() + 5.0, cy - 7.0, 52.0, 14.0),
@@ -3264,7 +3264,7 @@ impl AppUi {
 
         let fs_r = btn(bar_r.right() - 30.0);
         let fs_icon = SfIcon::FullscreenEnter;
-        self.draw_bili_hud_button(r, fs_r, "pip_fullscreen", fs_icon, 5.0, false, UiAction::ToggleFullscreen);
+        self.draw_bili_hud_button(r, fs_r, "pip_fullscreen", fs_icon, 5.0, None, UiAction::ToggleFullscreen);
         self.draw_bili_volume_menu_button(r, btn(fs_r.x - 26.0), "pip_volume", 5.0);
         if pushed {
             r.pop_layer();
@@ -3439,7 +3439,7 @@ impl AppUi {
         let vol_mode = self.settings.bili_portrait_scroll_volume;
         let mode_lbl = if vol_mode { "滚轮调音量" } else { "滑动切视频" };
         let pill_w =
-            (r.measure_single_line_text_width(mode_lbl, 11.4, 600) + 26.0).clamp(90.0, 134.0);
+            (r.measure_single_line_text_width(&ui_label(mode_lbl), 11.4, 600) + 26.0).clamp(90.0, 170.0);
         let pill_r = RectF::new(player_r.right() - pill_w - 12.0, player_r.y + 12.0, pill_w, 26.0);
         if player_bar_a > 0.02 {
             let pill_hov = player_bar_a > 0.25 && pill_r.contains(mx, my);
@@ -3493,8 +3493,8 @@ impl AppUi {
                     } else {
                         "松开切换下一个"
                     };
-                    let hw = (r.measure_single_line_text_width(hint, 12.0, 600) + 28.0)
-                        .clamp(112.0, 180.0);
+                    let hw = (r.measure_single_line_text_width(&ui_label(hint), 12.0, 600) + 28.0)
+                        .clamp(112.0, 220.0);
                     let hy = if dy > 0.0 {
                         player_r.y + 48.0
                     } else {
@@ -3601,7 +3601,7 @@ impl AppUi {
                 fr,
                 Some(fr.inset(-2.0, -3.0)),
                 10.8,
-                Color::rgba(255, 255, 255, 0.20),
+                (Color::rgba(255, 255, 255, 0.20), Color::rgba(255, 255, 255, 0.78)),
             );
         }
 
@@ -3884,7 +3884,7 @@ impl AppUi {
         rect: RectF,
         hit: Option<RectF>,
         size: f32,
-        followed_bg: Color,
+        (followed_bg, followed_fg): (Color, Color),
     ) {
         let on = self.bili_video_stage.followed_up;
         let on_t = self.eval_bili_slide(
@@ -3902,7 +3902,7 @@ impl AppUi {
             rect.inset(3.0, 0.0),
             size,
             600,
-            white.with_alpha(1.0 - 0.22 * on_t),
+            white.lerp(followed_fg, on_t),
             TextAlign::Center,
             true,
             false,
@@ -4169,9 +4169,10 @@ impl AppUi {
             min_x = left + w + 20.0;
         }
 
-        let mut round = |ui: &mut Self, r: &mut D2DRenderer, key: &str, icon, open, action| {
+        let mut round = |ui: &mut Self, r: &mut D2DRenderer, key: &str, icon, open: bool, action| {
             let rect = RectF::new(rx - m.btn, cy - m.btn * 0.5, m.btn, m.btn);
-            ui.draw_bili_hud_button(r, rect, key, icon, m.icon_inset, open, action);
+            let tint = open.then_some(BILI_BLUE);
+            ui.draw_bili_hud_button(r, rect, key, icon, m.icon_inset, tint, action);
             rx = rect.x - m.gap;
             rect
         };
@@ -4307,7 +4308,8 @@ impl AppUi {
         open: bool,
         action: UiAction,
     ) {
-        self.draw_bili_hud_button(r, rect, key, SfIcon::Speaker, icon_inset, open, action);
+        let tint = open.then_some(BILI_PINK);
+        self.draw_bili_hud_button(r, rect, key, SfIcon::Speaker, icon_inset, tint, action);
         let muted = self.bili_player_volume() <= 0.005;
         let t = self.eval_bili_slide(
             fnv1a_hover_key("bv_mute_line", key),
@@ -5001,7 +5003,8 @@ impl AppUi {
             }
 
             let follow_hit = intersect_rect(follow_r, clip_r).filter(|_| up_mid > 0);
-            self.draw_bili_follow_button(r, follow_r, follow_hit, 12.2, bili_pill_bg(is_light));
+            let followed = (bili_pill_bg(is_light), bili_text_secondary(is_light));
+            self.draw_bili_follow_button(r, follow_r, follow_hit, 12.2, followed);
 
             let dm_bar_r = if inline_dm {
                 RectF::new(x0 + w - dm_bar_w, y + 3.0, dm_bar_w, 32.0)

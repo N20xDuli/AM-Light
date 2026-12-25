@@ -89,7 +89,7 @@ impl AppUi {
         self.eval_bili_slide(key, 1.0, 0.01)
     }
 
-    /// Round icon button on the video.
+    /// Round icon button on the video; `open` is the colour while its menu is open.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::app_ui) fn draw_bili_hud_button(
         &mut self,
@@ -98,17 +98,16 @@ impl AppUi {
         key: &str,
         icon: SfIcon,
         icon_inset: f32,
-        open: bool,
+        open: Option<Color>,
         action: UiAction,
     ) {
         let hit = rect.inset(-2.0, -2.0);
         let hov = hit.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let t = self.eval_hover_alpha(fnv1a_hover_key("bv_hud", key), hov || open);
+        let t = self.eval_hover_alpha(fnv1a_hover_key("bv_hud", key), hov || open.is_some());
         if t > 0.005 {
-            let bg = if open {
-                BILI_BLUE.with_alpha(0.36 * t)
-            } else {
-                Color::rgba(255, 255, 255, 0.16 * t)
+            let bg = match open {
+                Some(tint) => tint.with_alpha(0.36 * t),
+                None => Color::rgba(255, 255, 255, 0.16 * t),
             };
             r.fill_circle(rect.center_x(), rect.center_y(), rect.w * 0.5, bg);
         }
@@ -131,8 +130,8 @@ impl AppUi {
         let prev_r = RectF::new(x, cy - side * 0.5, side, side);
         let play_r = RectF::new(prev_r.right() + 6.0, cy - play * 0.5, play, play);
         let next_r = RectF::new(play_r.right() + 6.0, cy - side * 0.5, side, side);
-        self.draw_bili_hud_button(r, prev_r, "prev", SfIcon::Prev, icon_inset, false, UiAction::PrevTrack);
-        self.draw_bili_hud_button(r, next_r, "next", SfIcon::Next, icon_inset, false, UiAction::NextTrack);
+        self.draw_bili_hud_button(r, prev_r, "prev", SfIcon::Prev, icon_inset, None, UiAction::PrevTrack);
+        self.draw_bili_hud_button(r, next_r, "next", SfIcon::Next, icon_inset, None, UiAction::NextTrack);
 
         // The two glyphs change places by fading and growing.
         let hit = play_r.inset(-2.0, -2.0);
