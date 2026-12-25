@@ -5075,7 +5075,12 @@ impl D2DRenderer {
         pressed: bool,
         mouse_pos: (f32, f32),
     ) -> (f32, f32, f32, (f32, f32)) {
-        self.sample_glass_anim_ex(rect, hovered, pressed, mouse_pos, true)
+        self.sample_glass_anim_ex(rect, hovered, pressed, mouse_pos, self.buttons_swell())
+    }
+
+    /// Only glass swells under the pointer and gives way when pressed.
+    pub fn buttons_swell(&self) -> bool {
+        self.surface_style == UiSurfaceStyle::LiquidGlass
     }
 
     pub(in crate::d2d_renderer) fn sample_glass_anim_ex(

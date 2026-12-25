@@ -3859,7 +3859,7 @@ impl AppUi {
         let pill_hov = bar.contains(self.mouse_pos.0, self.mouse_pos.1);
         r.draw_surface_hover_border_highlight(bar, bar_rad, pill_hov, false, self.mouse_pos);
 
-        if style != UiSurfaceStyle::Solid {
+        if style == UiSurfaceStyle::LiquidGlass {
             // Subtle cylindrical top inner specular highlight + crisp 1px outer optical rim.
             let inner = bar.inset(1.0, 1.0);
             if inner.w > 4.0 && inner.h > 4.0 {
@@ -3879,7 +3879,7 @@ impl AppUi {
                     Color::rgba(255, 255, 255, 0.0),
                 );
             }
-            if style == UiSurfaceStyle::LiquidGlass && !is_light {
+            if !is_light {
                 r.stroke_rounded_rect_inset(bar, bar_rad, Color::rgba(255, 255, 255, 0.28), 1.0);
             }
         }

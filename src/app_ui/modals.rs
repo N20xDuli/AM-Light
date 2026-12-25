@@ -1554,7 +1554,7 @@ impl AppUi {
             });
         }
 
-        let morph = compute_popover_morph(modal, RectF::default(), 20.0, open_t, is_closing, true);
+        let morph = self.dialog_frame(modal, RectF::default(), 20.0, open_t, is_closing);
         r.draw_liquid_glass_ex(
             morph.rect,
             morph.radius,
@@ -1898,7 +1898,7 @@ impl AppUi {
             });
         }
 
-        let morph = compute_popover_morph(modal, RectF::default(), 20.0, open_t, is_closing, true);
+        let morph = self.dialog_frame(modal, RectF::default(), 20.0, open_t, is_closing);
         r.draw_liquid_glass_ex(
             morph.rect,
             morph.radius,
@@ -2656,14 +2656,7 @@ impl AppUi {
             });
         }
 
-        let morph = compute_popover_morph(
-            modal,
-            self.lt_btn_anchor,
-            20.0,
-            open_t,
-            is_closing,
-            true,
-        );
+        let morph = self.dialog_frame(modal, self.lt_btn_anchor, 20.0, open_t, is_closing);
         r.draw_liquid_glass_ex(
             morph.rect,
             morph.radius,

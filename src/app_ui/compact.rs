@@ -1067,8 +1067,12 @@ impl AppUi {
         } else {
             tabs.x + 6.0 + active_idx as f32 * col
         };
+        // Without glass the highlight only slides: it neither bounces nor lifts nor grows.
+        let plain = self.glass_off();
         let lens_spring = if drag_active {
             crate::popover_morph::LrSpring::new(0.10, 0.0)
+        } else if plain {
+            crate::popover_morph::LrSpring::new(0.30, 0.0)
         } else {
             crate::popover_morph::LrSpring::new(0.38, 0.18)
         };
@@ -1082,7 +1086,11 @@ impl AppUi {
             self.compact_tab_x.animate_to(target_x, lens_spring);
             self.compact_tab_w.animate_to(col, lens_spring);
         }
-        let lift = self.compact_tab_drag_lift.value.clamp(0.0, 1.0);
+        let lift = if plain {
+            0.0
+        } else {
+            self.compact_tab_drag_lift.value.clamp(0.0, 1.0)
+        };
         let raw_lens = RectF::new(
             self.compact_tab_x.value,
             tabs.y + 4.0,
@@ -1091,7 +1099,7 @@ impl AppUi {
         );
         let lens_hov = drag_active || raw_lens.contains(self.mouse_pos.0, self.mouse_pos.1);
         let lens_pressed = drag_active || (lens_hov && self.mouse_down);
-        let lens_dy = if drag_active {
+        let lens_dy = if drag_active || plain {
             0.0
         } else if lens_pressed {
             -1.5

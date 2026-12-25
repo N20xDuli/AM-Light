@@ -4463,6 +4463,32 @@ impl AppUi {
             || self.tooltip.is_visible()
     }
 
+    /// How a dialog looks at `t` while it opens or closes. Only glass forms out of a drop and
+    /// swings past its size; without it the dialog fades in and grows a little.
+    pub(in crate::app_ui) fn dialog_frame(
+        &self,
+        target: RectF,
+        anchor: RectF,
+        radius: f32,
+        t: f32,
+        is_closing: bool,
+    ) -> PopoverMorphFrame {
+        let settled = !is_closing && (t - 1.0).abs() < 0.002;
+        if !self.glass_off() || settled {
+            return compute_popover_morph(target, anchor, radius, t, is_closing, true);
+        }
+        let motion::MenuShape { scale, alpha, .. } = plain_menu_shape(t, is_closing);
+        PopoverMorphFrame {
+            rect: target.inset(target.w * (1.0 - scale) * 0.5, target.h * (1.0 - scale) * 0.5),
+            radius,
+            glass_alpha: alpha,
+            content_alpha: alpha,
+            blur_boost: 0.0,
+            shadow_scale: alpha,
+            is_settled: false,
+        }
+    }
+
     /// Pushes a single rounded-rectangle geometric clip + opacity layer matching `morph.radius`
     /// plus an organic scale transform mapping `target -> morph.rect` while a popover/modal
     /// is actively morphing (opening, overshooting, or closing) so ZERO text can spill outside
