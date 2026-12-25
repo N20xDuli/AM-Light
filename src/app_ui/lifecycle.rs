@@ -77,7 +77,7 @@ impl AppUi {
         let (lib_open, pls_open, seasons_open) =
             (sec_open("library"), sec_open("playlists"), sec_open("bili_seasons"));
         let sec_spring =
-            |open: bool| lyrics::Spring1D::new(if open { 1.0 } else { 0.0 }, 1.0, 380.0, 39.0);
+            |open: bool| lyrics::Spring1D::paced(if open { 1.0 } else { 0.0 }, pace::PANEL);
         let now = Instant::now();
         let playlist_cache = if wake_hwnd != 0 {
             PlaylistDiskCache::load()
@@ -223,7 +223,7 @@ impl AppUi {
             page_fade_pending: false,
             page_stretch: PageStretch::default(),
             scroll_restore: None,
-            lyrics_open_spring: lyrics::Spring1D::new(0.0, 1.0, 168.0, 26.2),
+            lyrics_open_spring: lyrics::Spring1D::paced(0.0, pace::SHEET_IN),
             scroll_y: 0.0,
             scroll_target_y: 0.0,
             scroll_vel_y: 0.0,
@@ -243,13 +243,13 @@ impl AppUi {
             sec_library_open: lib_open,
             sec_playlists_open: pls_open,
             sec_bili_seasons_open: seasons_open,
-            sidebar_open_spring: lyrics::Spring1D::new(init_sb, 1.0, 380.0, 39.0),
+            sidebar_open_spring: lyrics::Spring1D::paced(init_sb, pace::PANEL),
             sec_library_spring: sec_spring(lib_open),
             sec_playlists_spring: sec_spring(pls_open),
             sec_bili_seasons_spring: sec_spring(seasons_open),
-            sidebar_edit_spring: lyrics::Spring1D::new(0.0, 1.0, 380.0, 39.0),
-            sidebar_sel_y_spring: lyrics::Spring1D::new(0.0, 1.0, 420.0, 41.0),
-            sidebar_sel_alpha_spring: lyrics::Spring1D::new(1.0, 1.0, 380.0, 39.0),
+            sidebar_edit_spring: lyrics::Spring1D::paced(0.0, pace::PANEL),
+            sidebar_sel_y_spring: lyrics::Spring1D::paced(0.0, pace::CONTROL),
+            sidebar_sel_alpha_spring: lyrics::Spring1D::paced(1.0, pace::CONTROL),
             sidebar_sel_initialized: false,
             sidebar_sel_key: 0,
             last_hovered_interactive: false,
@@ -261,10 +261,10 @@ impl AppUi {
             minimal_sec_library_open: false,
             minimal_sec_playlists_open: true,
             minimal_sec_bili_seasons_open: true,
-            minimal_sec_discover_spring: lyrics::Spring1D::new(0.0, 1.0, 380.0, 39.0),
-            minimal_sec_library_spring: lyrics::Spring1D::new(0.0, 1.0, 380.0, 39.0),
-            minimal_sec_playlists_spring: lyrics::Spring1D::new(1.0, 1.0, 380.0, 39.0),
-            minimal_sec_bili_seasons_spring: lyrics::Spring1D::new(1.0, 1.0, 380.0, 39.0),
+            minimal_sec_discover_spring: lyrics::Spring1D::paced(0.0, pace::PANEL),
+            minimal_sec_library_spring: lyrics::Spring1D::paced(0.0, pace::PANEL),
+            minimal_sec_playlists_spring: lyrics::Spring1D::paced(1.0, pace::PANEL),
+            minimal_sec_bili_seasons_spring: lyrics::Spring1D::paced(1.0, pace::PANEL),
             minimal_scroll_y: 0.0,
             minimal_scroll_target_y: 0.0,
             minimal_scroll_vel_y: 0.0,
@@ -414,6 +414,7 @@ impl AppUi {
             show_sidebar_footer_popover: false,
             show_settings_overlay: false,
             settings_overlay_open_t: 0.0,
+            settings_overlay_vel: 0.0,
             settings_overlay_rect: RectF::default(),
             settings_overlay_surface: Some(Box::new(SettingsSurface::default())),
             cache_overview: CacheOverviewSnapshot::default(),
@@ -577,6 +578,7 @@ impl AppUi {
             mouse_pos: (-100.0, -100.0),
             mouse_down: false,
             press_target: None,
+            menu_press: false,
             wheel_h_left: 0.0,
             key_focus: key_focus::KeyFocus::default(),
             active_drag: None,
@@ -696,9 +698,11 @@ impl AppUi {
             detail_desc_rect: RectF::default(),
             albums_cover_flow: false,
             cover_flow_index: 0.0,
+            cover_flow_vel: 0.0,
             cover_flow_target: 0,
             playlists_cover_flow: false,
             playlists_cover_flow_index: 0.0,
+            playlists_cover_flow_vel: 0.0,
             playlists_cover_flow_target: 0,
             cover_launch_anim: None,
             cover_return_anim: None,
@@ -761,6 +765,8 @@ impl AppUi {
             last_custom_bg_active: false,
             toggle_slide_anims: HashMap::with_capacity(24),
             seg_slide_anims: HashMap::with_capacity(24),
+            toggle_speeds: Default::default(),
+            seg_speeds: Default::default(),
             has_settling_toggle: false,
             #[cfg(test)]
             seen_toggle_ids_this_frame: std::collections::HashSet::new(),
@@ -770,7 +776,7 @@ impl AppUi {
             show_volume_popover: false,
             volume_popover_anchor: RectF::default(),
             volume_popover_rect: RectF::default(),
-            volume_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 220.0, 26.0),
+            volume_popover_open_spring: lyrics::Spring1D::paced(0.0, pace::MENU_IN),
             volume_popover_anim_t: 0.0,
             volume_popover_leave_sec: 0.0,
             more_popover_rect: RectF::default(),
@@ -784,53 +790,53 @@ impl AppUi {
             more_popover_submenu_scroll_y: 0.0,
             more_popover_submenu_max_scroll_y: 0.0,
             lt_btn_anchor: RectF::default(),
-            context_menu_open_spring: lyrics::Spring1D::new(0.0, 1.0, 220.0, 26.0),
-            context_submenu_open_spring: lyrics::Spring1D::new(0.0, 1.0, 380.0, 29.0),
-            queue_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 220.0, 26.0),
-            more_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 220.0, 26.0),
+            context_menu_open_spring: lyrics::Spring1D::paced(0.0, pace::MENU_IN),
+            context_submenu_open_spring: lyrics::Spring1D::paced(0.0, pace::MENU_IN),
+            queue_popover_open_spring: lyrics::Spring1D::paced(0.0, pace::MENU_IN),
+            more_popover_open_spring: lyrics::Spring1D::paced(0.0, pace::MENU_IN),
             sidebar_footer_popover_t: 0.0,
             compact_tab_x: crate::popover_morph::LrAnimated::new(
                 0.0,
-                crate::popover_morph::LrSpring::new(0.38, 0.18),
+                pace::LENS,
             ),
             compact_tab_w: crate::popover_morph::LrAnimated::new(
                 0.0,
-                crate::popover_morph::LrSpring::new(0.38, 0.18),
+                pace::LENS,
             ),
             compact_tab_init: false,
             compact_tab_drag_lift: crate::popover_morph::LrAnimated::new(
                 0.0,
-                crate::popover_morph::LrSpring::new(0.28, 0.22),
+                pace::LENS,
             ),
             compact_tab_drag_active: false,
             compact_tab_drag_x: None,
             last_sidebar_footer_click_at: None,
             theme_crossfade_t: 0.0,
             theme_crossfade_pending_capture: false,
-            more_popover_submenu_open_spring: lyrics::Spring1D::new(0.0, 1.0, 380.0, 29.0),
+            more_popover_submenu_open_spring: lyrics::Spring1D::paced(0.0, pace::MENU_IN),
             more_popover_anim_t: 0.0,
             queue_popover_anim_t: 0.0,
             output_device_popover_anim_t: 0.0,
             context_menu_anim_t: 0.0,
             menu_turns: MenuTurns::default(),
-            lt_modal_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
-            transfer_modal_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
-            update_modal_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
-            whats_new_modal_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
-            artist_picker_modal_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
-            close_prompt_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
-            banner_toast_spring: lyrics::Spring1D::new(0.0, 1.0, 320.0, 25.0),
-            banner_expand_spring: lyrics::Spring1D::new(0.0, 1.0, 340.0, 28.0),
+            lt_modal_open_spring: lyrics::Spring1D::paced(0.0, pace::DIALOG_IN),
+            transfer_modal_open_spring: lyrics::Spring1D::paced(0.0, pace::DIALOG_IN),
+            update_modal_open_spring: lyrics::Spring1D::paced(0.0, pace::DIALOG_IN),
+            whats_new_modal_open_spring: lyrics::Spring1D::paced(0.0, pace::DIALOG_IN),
+            artist_picker_modal_open_spring: lyrics::Spring1D::paced(0.0, pace::DIALOG_IN),
+            close_prompt_open_spring: lyrics::Spring1D::paced(0.0, pace::DIALOG_IN),
+            banner_toast_spring: lyrics::Spring1D::paced(0.0, pace::DIALOG_IN),
+            banner_expand_spring: lyrics::Spring1D::paced(0.0, pace::PANEL),
             closing_context_menu: None,
             closing_local_folder_modal: None,
-            local_folder_open_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
+            local_folder_open_spring: lyrics::Spring1D::paced(0.0, pace::DIALOG_IN),
             closing_transfer_modal: None,
             closing_update_modal: None,
             closing_whats_new_modal: None,
             closing_artist_picker_modal: None,
             closing_banner_toast: None,
             album_bg_expand: None,
-            album_bg_expand_spring: lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0),
+            album_bg_expand_spring: lyrics::Spring1D::paced(0.0, pace::PANEL),
             backdrop_fp: BackdropFingerprint::default(),
             am_native_guide_expanded: false,
             perf_policy_engine: PerfPolicyEngine::new(),
@@ -847,7 +853,7 @@ impl AppUi {
             close_prompt_open: false,
             local_playlist_dialog: None,
             closing_local_playlist_dialog: None,
-            local_playlist_dialog_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 26.0),
+            local_playlist_dialog_spring: lyrics::Spring1D::paced(0.0, pace::DIALOG_IN),
             confirm_prompt: None,
             close_prompt_remember: true,
             last_tray_tooltip_title: String::new(),
@@ -858,7 +864,7 @@ impl AppUi {
             output_device_scroll_target_y: 0.0,
             output_device_scroll_vel_y: 0.0,
             output_device_max_scroll_y: 0.0,
-            output_device_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 220.0, 26.0),
+            output_device_popover_open_spring: lyrics::Spring1D::paced(0.0, pace::MENU_IN),
             last_devices_refreshed_at: None,
             recording_global_hotkey: None,
             global_hotkey_conflicts: [false; 3],
@@ -2234,7 +2240,7 @@ impl AppUi {
                     let el = anim.check_elapsed;
                     if el < 0.16 {
                         let t = (el / 0.16).clamp(0.0, 1.0);
-                        let ease = 1.0 - (1.0 - t).powi(3);
+                        let ease = pace::settle(t);
                         let scale = 0.76 + 0.24 * ease;
                         let alpha = (t / 0.65).clamp(0.0, 1.0);
                         r.draw_icon_transformed(
@@ -4118,26 +4124,32 @@ impl AppUi {
         }
     }
 
-    /// [`Self::step_overlay_spring`] of a dialog, or of a menu that opens on a spring.
+    /// [`Self::step_overlay_spring`] of a menu that opens on a spring.
+    pub(in crate::app_ui) fn step_menu_spring(
+        spring: &mut lyrics::Spring1D,
+        open: bool,
+        dt: f32,
+        reduce_motion: bool,
+    ) -> bool {
+        Self::step_overlay_spring(spring, open, pace::MENU_IN, pace::MENU_OUT, dt, reduce_motion)
+    }
+
+    /// [`Self::step_overlay_spring`] of a dialog.
     pub(in crate::app_ui) fn step_dialog_spring(
         spring: &mut lyrics::Spring1D,
         open: bool,
         dt: f32,
         reduce_motion: bool,
     ) -> bool {
-        let (open_k, open_c) = motion::GLASS_MENU_OPENS.constants();
-        let (shut_k, shut_c) = motion::GLASS_MENU_SHUTS.constants();
-        Self::step_overlay_spring(spring, open, open_k, open_c, shut_k, shut_c, dt, reduce_motion)
+        Self::step_overlay_spring(spring, open, pace::DIALOG_IN, pace::DIALOG_OUT, dt, reduce_motion)
     }
 
     #[inline]
     pub(in crate::app_ui) fn step_overlay_spring(
         spring: &mut lyrics::Spring1D,
         want_open: bool,
-        open_k: f32,
-        open_c: f32,
-        close_k: f32,
-        close_c: f32,
+        opens: LrSpring,
+        shuts: LrSpring,
         dt: f32,
         reduce_motion: bool,
     ) -> bool {
@@ -4146,10 +4158,7 @@ impl AppUi {
             return want_open;
         }
         if want_open {
-            spring.mass = 1.0;
-            spring.stiffness = open_k;
-            spring.damping = open_c;
-            spring.target = 1.0;
+            spring.aim(1.0, opens);
             if !spring.is_settled_norm() {
                 spring.step(dt);
                 if spring.is_settled_norm() {
@@ -4158,10 +4167,7 @@ impl AppUi {
             }
             true
         } else if spring.value > 0.012 || spring.velocity.abs() > 0.015 {
-            spring.mass = 1.0;
-            spring.stiffness = close_k;
-            spring.damping = close_c;
-            spring.target = 0.0;
+            spring.aim(0.0, shuts);
             spring.step(dt);
             if spring.value <= 0.012 && spring.velocity <= 0.02 {
                 spring.snap(0.0);
@@ -4215,52 +4221,24 @@ impl AppUi {
         if !rm && self.menu_turns.is_blending() {
             return true;
         }
-        let ctx_linear_active = !rm
-            && if self.context_menu.is_some() {
-                self.context_menu_anim_t < 0.996
-            } else {
-                self.closing_context_menu.is_some() && self.context_menu_anim_t > 0.004
-            };
-        let more_linear_active = !rm
-            && if self.show_more_popover {
-                self.more_popover_anim_t < 0.996
-            } else {
-                self.more_popover_anim_t > 0.004
-            };
-        let queue_linear_active = !rm
-            && if self.show_queue_popover {
-                self.queue_popover_anim_t < 0.996
-            } else {
-                self.queue_popover_anim_t > 0.004
-            };
         let want_out_pop = self.output_device_popover_visible_in_main();
-        let output_linear_active = !rm
-            && if want_out_pop {
-                self.output_device_popover_anim_t < 0.996
-            } else {
-                self.output_device_popover_anim_t > 0.004
-            };
-        let volume_linear_active = !rm
-            && (self.volume_popover_leave_sec > 0.0
-                || if self.show_volume_popover {
-                    self.volume_popover_anim_t < 0.996
-                } else {
-                    self.volume_popover_anim_t > 0.004
-                });
-        let footer_linear_active = !rm
-            && if self.show_sidebar_footer_popover {
-                self.sidebar_footer_popover_t < 0.996
-            } else {
-                self.sidebar_footer_popover_t > 0.004
-            };
-        ctx_linear_active
+        // A menu rests at exactly 0 or 1.
+        let menu_moves = !rm
+            && [
+                (self.context_menu_anim_t, self.context_menu.is_some()),
+                (self.more_popover_anim_t, self.show_more_popover),
+                (self.queue_popover_anim_t, self.show_queue_popover),
+                (self.output_device_popover_anim_t, want_out_pop),
+                (self.volume_popover_anim_t, self.show_volume_popover),
+                (self.sidebar_footer_popover_t, self.show_sidebar_footer_popover),
+            ]
+            .iter()
+            .any(|&(t, open)| t != f32::from(open));
+        menu_moves
+            || (!rm && self.volume_popover_leave_sec > 0.0)
             || self.tooltip.needs_frame()
             || self.menu_nav.is_aiming()
             || self.banner_swap_t < 1.0
-            || more_linear_active
-            || queue_linear_active
-            || output_linear_active
-            || volume_linear_active
             || Self::overlay_spring_is_animating(
                 &self.context_menu_open_spring,
                 self.context_menu.is_some(),
@@ -4302,7 +4280,7 @@ impl AppUi {
             self.show_volume_popover,
             true,
             rm,
-        ) || footer_linear_active || Self::overlay_spring_is_animating(
+        ) || Self::overlay_spring_is_animating(
             &self.lt_modal_open_spring,
             self.listen_together.modal_open,
             true,
@@ -4474,8 +4452,7 @@ impl AppUi {
         t: f32,
         is_closing: bool,
     ) -> LiquidGlassMorePose {
-        let settled = !is_closing && t >= motion::MENU_OPEN;
-        if settled || (!self.glass_off() && anchor.w > 4.0) {
+        if (!is_closing && t == 1.0) || (!self.glass_off() && anchor.w > 4.0) {
             return glass_menu_pose(target, anchor, radius, t, is_closing, f32::from(is_closing));
         }
         let shape = plain_menu_shape(t, is_closing);

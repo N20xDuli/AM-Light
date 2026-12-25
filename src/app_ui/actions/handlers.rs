@@ -76,10 +76,7 @@ impl AppUi {
                         ab.origin_from_card = return_target_meta.is_some();
                         ab.underlay_palette = None;
                         ab.palette_transitioning = false;
-                        self.album_bg_expand_spring.mass = 1.0;
-                        self.album_bg_expand_spring.stiffness = 380.0;
-                        self.album_bg_expand_spring.damping = 39.0;
-                        self.album_bg_expand_spring.target = 0.0;
+                        self.album_bg_expand_spring.aim(0.0, pace::PANEL);
                         linked_retract = true;
                     } else {
                         self.album_bg_expand = None;
@@ -131,7 +128,7 @@ impl AppUi {
                                     let rt = (la.started_at.elapsed().as_secs_f32()
                                         / la.duration_sec)
                                         .clamp(0.0, 1.0);
-                                    1.0 - (1.0 - rt).powi(4)
+                                    pace::settle(rt)
                                 };
                                 let mid_r = RectF::new(
                                     la.from_rect.x + (hero_rect.x - la.from_rect.x) * ease,

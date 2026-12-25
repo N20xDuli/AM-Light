@@ -104,6 +104,8 @@ pub struct CommentsModalState {
     pub scroll_target_y: f32,
     pub max_scroll_y: f32,
     pub open_t: f32,
+    open_vel: f32,
+    scroll_vel: f32,
     pub modal_rect: RectF,
     pub list_rect: RectF,
     /// Effective Light/Dark appearance for this frame (the Lyrics page itself is always dark).
@@ -136,6 +138,8 @@ impl Default for CommentsModalState {
             scroll_target_y: 0.0,
             max_scroll_y: 0.0,
             open_t: 0.0,
+            open_vel: 0.0,
+            scroll_vel: 0.0,
             modal_rect: RectF::default(),
             list_rect: RectF::default(),
             light: false,
@@ -298,14 +302,19 @@ impl CommentsModalState {
             return self.open_t > 0.0;
         }
         self.loading
-            || self.open_t < 0.999
-            || (self.scroll_y - self.scroll_target_y).abs() > 0.25
+            || self.open_t != 1.0
+            || self.scroll_y != self.scroll_target_y
     }
 
     /// Fades a closed modal out. Opening is timed while it is drawn.
     pub fn step_closing(&mut self, dt: f32, reduce_motion: bool) {
-        if !self.open && self.open_t > 0.0 {
-            self.open_t = if reduce_motion { 0.0 } else { (self.open_t - dt / 0.14).max(0.0) };
+        if self.open || self.open_t <= 0.0 {
+            return;
+        }
+        if reduce_motion {
+            (self.open_t, self.open_vel) = (0.0, 0.0);
+        } else {
+            pace::glide(&mut self.open_t, &mut self.open_vel, 0.0, dt, pace::DIALOG_OUT, 0.004);
         }
     }
 
@@ -631,15 +640,17 @@ impl AppUi {
         {
             let st = &mut self.comments_modal;
             if reduce_motion {
-                st.open_t = 1.0;
+                (st.open_t, st.open_vel) = (1.0, 0.0);
                 st.scroll_y = st.scroll_target_y;
             } else {
-                st.open_t = (st.open_t + dt / 0.22).min(1.0);
-                let k = 1.0 - (-18.0 * dt).exp();
-                st.scroll_y += (st.scroll_target_y - st.scroll_y) * k;
-                if (st.scroll_y - st.scroll_target_y).abs() < 0.25 {
-                    st.scroll_y = st.scroll_target_y;
-                }
+                pace::glide(&mut st.open_t, &mut st.open_vel, 1.0, dt, pace::DIALOG_IN, 0.002);
+                step_scroll(
+                    &mut st.scroll_y,
+                    &mut st.scroll_vel,
+                    st.scroll_target_y,
+                    dt,
+                    SCROLL_OMEGA,
+                );
             }
         }
 
@@ -656,7 +667,7 @@ impl AppUi {
         let dropdown_platforms = dropdown_open.then(comments::available_platforms);
         let lay = compute_comments_modal_layout(win_rect, dropdown_platforms.as_deref());
         let t = self.comments_modal.open_t.clamp(0.0, 1.0);
-        let ease = 1.0 - (1.0 - t).powi(3);
+        let ease = smoothstep(0.0, 0.7, t);
         let (mx, my) = self.mouse_pos;
         let mouse_down = self.mouse_down;
         self.comments_modal.modal_rect = lay.modal;
@@ -668,7 +679,7 @@ impl AppUi {
             action: UiAction::Comments(CommentsModalAction::Close),
         });
 
-        let lift = (1.0 - ease) * 14.0;
+        let lift = (1.0 - t) * 14.0;
         let modal = RectF::new(lay.modal.x, lay.modal.y + lift, lay.modal.w, lay.modal.h);
         let dy = modal.y - lay.modal.y;
         let shift = |rc: RectF| RectF::new(rc.x, rc.y + dy, rc.w, rc.h);

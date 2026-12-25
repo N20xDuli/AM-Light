@@ -213,24 +213,32 @@ impl AppUi {
             let tgt = self.cover_flow_target as f32;
             if self.settings.reduce_motion {
                 self.cover_flow_index = tgt;
+                self.cover_flow_vel = 0.0;
             } else {
-                let k = 1.0 - (-14.0 * dt).exp();
-                self.cover_flow_index += (tgt - self.cover_flow_index) * k;
-                if (self.cover_flow_index - tgt).abs() < 0.003 {
-                    self.cover_flow_index = tgt;
-                }
+                pace::glide(
+                    &mut self.cover_flow_index,
+                    &mut self.cover_flow_vel,
+                    tgt,
+                    dt,
+                    pace::PANEL,
+                    0.003,
+                );
             }
         }
         if self.route == PageRoute::LibPlaylists && self.playlists_cover_flow {
             let tgt = self.playlists_cover_flow_target as f32;
             if self.settings.reduce_motion {
                 self.playlists_cover_flow_index = tgt;
+                self.playlists_cover_flow_vel = 0.0;
             } else {
-                let k = 1.0 - (-14.0 * dt).exp();
-                self.playlists_cover_flow_index += (tgt - self.playlists_cover_flow_index) * k;
-                if (self.playlists_cover_flow_index - tgt).abs() < 0.003 {
-                    self.playlists_cover_flow_index = tgt;
-                }
+                pace::glide(
+                    &mut self.playlists_cover_flow_index,
+                    &mut self.playlists_cover_flow_vel,
+                    tgt,
+                    dt,
+                    pace::PANEL,
+                    0.003,
+                );
             }
         }
 
@@ -400,14 +408,12 @@ impl AppUi {
             if defer_lyrics_paint_for_minimal_restore {
                 self.lyrics_open_spring.snap(0.0);
             } else {
-                let (target, stiffness, damping) = if self.show_lyrics_overlay {
-                    (1.0, 168.0, 26.2)
+                let (target, pace) = if self.show_lyrics_overlay {
+                    (1.0, pace::SHEET_IN)
                 } else {
-                    (0.0, 260.0, 32.4)
+                    (0.0, pace::SHEET_OUT)
                 };
-                self.lyrics_open_spring.target = target;
-                self.lyrics_open_spring.stiffness = stiffness;
-                self.lyrics_open_spring.damping = damping;
+                self.lyrics_open_spring.aim(target, pace);
                 self.lyrics_open_spring.step(anim_dt);
                 if self.lyrics_open_spring.is_settled_norm() {
                     self.lyrics_open_spring.snap(self.lyrics_open_spring.target);
@@ -479,27 +485,15 @@ impl AppUi {
             self.closing_context_menu = Some(cm.clone());
         }
         let ctx_open = self.context_menu.is_some();
-        let ctx_on_clock = self
-            .closing_context_menu
-            .as_ref()
-            .is_some_and(ContextMenuState::opens_on_clock);
-        if !ctx_on_clock {
-            self.menu_turns.context.follow_spring(
-                &mut self.context_menu_open_spring,
-                !ctx_open,
-                anim_dt,
-            );
-        }
-        let mut unused = self.menu_turns.context;
         Self::step_menu_clock(
-            if ctx_on_clock { &mut self.menu_turns.context } else { &mut unused },
+            &mut self.menu_turns.context,
             &mut self.context_menu_anim_t,
             &self.context_menu_open_spring,
             ctx_open,
             anim_dt,
             rm,
         );
-        let ctx_spring_alive = Self::step_dialog_spring(
+        let ctx_spring_alive = Self::step_menu_spring(
             &mut self.context_menu_open_spring,
             ctx_open,
             anim_dt,
@@ -521,7 +515,7 @@ impl AppUi {
             !want_ctx_sub,
             anim_dt,
         );
-        if !Self::step_dialog_spring(
+        if !Self::step_menu_spring(
             &mut self.context_submenu_open_spring,
             want_ctx_sub,
             anim_dt,
@@ -540,13 +534,9 @@ impl AppUi {
             anim_dt,
             rm,
         );
-        let _ = Self::step_overlay_spring(
+        let _ = Self::step_menu_spring(
             &mut self.queue_popover_open_spring,
             self.show_queue_popover,
-            220.0,
-            26.0,
-            420.0,
-            41.0,
             anim_dt,
             rm,
         );
@@ -561,13 +551,9 @@ impl AppUi {
             anim_dt,
             rm,
         );
-        let _ = Self::step_overlay_spring(
+        let _ = Self::step_menu_spring(
             &mut self.more_popover_open_spring,
             self.show_more_popover,
-            220.0,
-            26.0,
-            420.0,
-            41.0,
             anim_dt,
             rm,
         );
@@ -576,7 +562,7 @@ impl AppUi {
             !(self.show_more_popover && self.more_popover_artist_submenu_open),
             anim_dt,
         );
-        if !Self::step_dialog_spring(
+        if !Self::step_menu_spring(
             &mut self.more_popover_submenu_open_spring,
             self.show_more_popover && self.more_popover_artist_submenu_open,
             anim_dt,
@@ -591,12 +577,22 @@ impl AppUi {
         {
             self.show_output_device_popover = false;
         }
-        if rm {
-            self.settings_overlay_open_t = if self.show_settings_overlay { 1.0 } else { 0.0 };
-        } else if self.show_settings_overlay {
-            self.settings_overlay_open_t = (self.settings_overlay_open_t + anim_dt / 0.17).min(1.0);
+        let (to, pace) = if self.show_settings_overlay {
+            (1.0, pace::DIALOG_IN)
         } else {
-            self.settings_overlay_open_t = (self.settings_overlay_open_t - anim_dt / 0.12).max(0.0);
+            (0.0, pace::DIALOG_OUT)
+        };
+        if rm {
+            (self.settings_overlay_open_t, self.settings_overlay_vel) = (to, 0.0);
+        } else {
+            pace::glide(
+                &mut self.settings_overlay_open_t,
+                &mut self.settings_overlay_vel,
+                to,
+                anim_dt,
+                pace,
+                0.002,
+            );
         }
         let want_out_pop = self.output_device_popover_visible_in_main();
         Self::step_menu_clock(
@@ -607,13 +603,9 @@ impl AppUi {
             anim_dt,
             rm,
         );
-        let _ = Self::step_overlay_spring(
+        let _ = Self::step_menu_spring(
             &mut self.output_device_popover_open_spring,
             want_out_pop,
-            220.0,
-            26.0,
-            420.0,
-            41.0,
             anim_dt,
             rm,
         );
@@ -628,13 +620,9 @@ impl AppUi {
             anim_dt,
             rm,
         );
-        let _ = Self::step_overlay_spring(
+        let _ = Self::step_menu_spring(
             &mut self.volume_popover_open_spring,
             self.show_volume_popover,
-            220.0,
-            26.0,
-            420.0,
-            41.0,
             anim_dt,
             rm,
         );
@@ -796,10 +784,8 @@ impl AppUi {
         let banner_visible = Self::step_overlay_spring(
             &mut self.banner_toast_spring,
             self.banner_text.is_some(),
-            320.0,
-            25.0,
-            400.0,
-            39.0,
+            pace::DIALOG_IN,
+            pace::DIALOG_OUT,
             dt,
             rm,
         );
@@ -824,25 +810,21 @@ impl AppUi {
             let _ = Self::step_overlay_spring(
                 &mut self.banner_expand_spring,
                 want_expand,
-                340.0,
-                28.0,
-                380.0,
-                32.0,
+                pace::PANEL,
+                pace::PANEL,
                 dt,
                 rm,
             );
         }
-        // Step Album Click -> Expanding Album-Color Background spring (320/34 open, 380/39 close)
+        // Step Album Click -> Expanding Album-Color Background spring
         if let Some(ref ab) = self.album_bg_expand {
             let want_ab = !ab.is_closing;
             let ab_id = ab.target_id.clone();
             let keep = Self::step_overlay_spring(
                 &mut self.album_bg_expand_spring,
                 want_ab,
-                320.0,
-                34.0,
-                380.0,
-                39.0,
+                pace::PANEL,
+                pace::PANEL,
                 dt,
                 rm,
             );
@@ -893,6 +875,17 @@ impl AppUi {
         let lyr_open_t = self.lyrics_open_spring.value.clamp(0.0, 1.0);
         self.player_fx.bar_slot = None;
         self.player_fx.cover_slot = None;
+        self.player_fx.grown = if self.settings.reduce_motion {
+            0.0
+        } else {
+            ((lyr_open_t - 0.004) / 0.992).clamp(0.0, 1.0)
+        };
+        let window_radius = if self.is_window_maximized || self.is_window_fullscreen {
+            0.0
+        } else {
+            self.settings.window_corner_radius
+        };
+        self.player_fx.window = (win_rect, window_radius);
         if !self.has_active_overlay_motion() {
             r.release_soft_content();
         }
@@ -2682,12 +2675,13 @@ impl AppUi {
         // Decay any hover entries whose items scrolled offscreen so `hover_alphas` reaches empty!
         self.decay_unvisited_hover_alphas(dt);
 
-        // As on the iPhone, the player bar grows into the lyrics page: the page rises with it, and
-        // the cover of the bar grows into the one of the page. Without a bar the page fades in over
-        // the blurred window.
+        // As on the iPhone, the player bar grows into the lyrics page: its glass takes on the
+        // background of the page while its outline grows, the cover of the bar grows into the one of
+        // the page, and the rest of the page comes last. Closing takes the same way back. Without a
+        // bar the page fades in over the blurred window.
         if lyr_open_t > 0.004 {
             let bar = self.player_fx.bar_slot.filter(|_| !self.settings.reduce_motion);
-            let grown = ((lyr_open_t - 0.004) / 0.992).clamp(0.0, 1.0);
+            let grown = self.player_fx.grown;
             let ease_t = lyr_open_t.clamp(0.0, 1.0);
             let ease_alpha = ease_t * ease_t * (3.0 - 2.0 * ease_t);
             let bg_blur_sigma = if self.settings.reduce_motion || bar.is_some() {
@@ -2740,12 +2734,15 @@ impl AppUi {
                         lyrics_motion_frame.as_ref(),
                     );
                     if let Some(bar) = bar {
-                        let window_radius =
-                            if flush_window_edges { 0.0 } else { self.settings.window_corner_radius };
-                        let (card, radius) =
-                            player_fx::grown_bar(bar, (win_rect, window_radius), grown);
+                        self.lyrics_view.fade_content(
+                            r,
+                            win_rect,
+                            art_key.as_deref(),
+                            self.player_fx.page_content(),
+                        );
+                        let (card, radius) = player_fx::grown_bar(bar, self.player_fx.window, grown);
                         let shift = (card.center_x() - win_rect.center_x(), card.y);
-                        r.end_lyrics_sheet_in_card(card, radius, smoothstep(0.0, 0.16, grown), shift);
+                        r.end_lyrics_sheet_in_card(card, radius, self.player_fx.page_cover(), shift);
                     } else {
                         r.end_and_composite_lyrics_transition_sheet(
                             ease_alpha,

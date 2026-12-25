@@ -349,7 +349,7 @@ impl AppUi {
         } else {
             let raw_t = (anim.started_at.elapsed().as_secs_f32() / anim.duration_sec.max(0.05))
                 .clamp(0.0, 1.0);
-            (raw_t >= 0.996, 1.0 - (1.0 - raw_t).powi(4))
+            (raw_t >= 0.996, pace::settle(raw_t))
         };
         if done {
             self.cover_return_anim = None;
@@ -2459,7 +2459,7 @@ impl AppUi {
         let slide = if self.settings.reduce_motion {
             1.0
         } else {
-            1.0 - (1.0 - self.route_trans.clamp(0.0, 1.0)).powi(4)
+            pace::settle(self.route_trans)
         };
         let slide_dx = (1.0 - slide) * 40.0 * self.route_trans_dir;
 
@@ -5273,7 +5273,7 @@ impl AppUi {
         let pill_x = area.center_x() - pill_w * 0.5;
         let pill_y = area.bottom() - pill_h - Theme::MINI_PLAYER_BOTTOM_MARGIN;
         let pill = RectF::new(pill_x, pill_y, pill_w, pill_h);
-        self.player_fx.bar_slot = Some((pill, 31.0));
+        let outline = self.player_fx.place_bar(pill, 31.0);
 
         // Swallow clicks on empty glass inside the floating MiniPlayer so they never click underlying track rows!
         self.hit_regions.push(HitRegion {
@@ -5284,14 +5284,18 @@ impl AppUi {
         // True GPU Liquid Glass / rebuilt FrostedGlass / opaque Solid MiniPlayer capsule!
         // Exterior elevation shadow is rendered strictly outside the pill by `draw_liquid_glass_ex`
         // so FrostedGlass keeps a pure blurred backdrop without dark bleed-through.
-        r.draw_liquid_glass(
-            pill,
-            31.0,
-            20.0,
-            Theme::glass_bar_fill(),
-            Theme::glass_rim_light(),
-            self.glass_off(),
-        );
+        if let Some((glass, radius)) = outline {
+            r.draw_liquid_glass(
+                glass,
+                radius,
+                20.0,
+                Theme::glass_bar_fill(),
+                Theme::glass_rim_light(),
+                self.glass_off(),
+            );
+        }
+        let content = self.player_fx.bar_content();
+        let fades = content < 1.0 && r.push_opacity_layer(pill, content);
         let pill_hov = pill.contains(self.mouse_pos.0, self.mouse_pos.1);
         r.draw_surface_hover_border_highlight(pill, 31.0, pill_hov, false, self.mouse_pos);
 
@@ -5503,7 +5507,8 @@ impl AppUi {
                         "lyrics" => (
                             "lyr",
                             Some(SfIcon::LyricsBubble),
-                            self.show_lyrics_overlay,
+                            // The page covers the button, which would only flash on the way.
+                            false,
                             UiAction::ToggleLyricsOverlay,
                         ),
                         "queue" => (
@@ -5861,6 +5866,9 @@ impl AppUi {
         }
         if let Some((time, x, bottom, alpha)) = seek_note {
             Self::draw_value_bubble(r, &time, x, bottom, (art_x, right_cluster_start), alpha);
+        }
+        if fades {
+            r.pop_layer();
         }
     }
 }

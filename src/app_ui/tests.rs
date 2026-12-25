@@ -4007,7 +4007,10 @@ fn glass_turns_the_button_into_the_menu_and_back() {
         assert!(now.rect.w >= last.rect.w && now.rect.h >= last.rect.h);
         assert!(now.rect.w <= target.w && now.rect.h <= target.h, "never larger than the menu");
         assert!(now.radius <= now.rect.w.min(now.rect.h) * 0.5 + 1e-3);
-        assert!(now.content_alpha < 0.01 || now.content_scale > 0.4, "text is never tiny");
+        assert!(
+            now.content_alpha < 0.01 || now.content_scale > 0.4 || now.content_blur > 2.0,
+            "tiny text is out of focus"
+        );
         assert!(now.content_alpha >= last.content_alpha && now.shadow_scale >= last.shadow_scale);
         assert!(now.content_blur <= last.content_blur, "comes into focus");
         assert!((now.rect.x - last.rect.x).abs() < 5.0 && (now.rect.y - last.rect.y).abs() < 6.0);
@@ -4027,12 +4030,12 @@ fn glass_turns_the_button_into_the_menu_and_back() {
     assert!(last.is_settled);
     assert_eq!((last.rect, last.radius), (target, 28.0));
 
-    // As measured in Apple's recording: at 38 % of its size the glass is empty, at 56 % the content
-    // is still out of focus, at 90 % it is sharp. Closing, it is gone at 70 %.
-    assert_eq!(at(0.38).content_alpha, 0.0);
-    assert!((0.1..0.4).contains(&at(0.56).content_alpha) && at(0.56).content_blur > 3.0);
-    assert!(at(0.91).content_alpha > 0.99 && at(0.91).content_blur < 0.1);
-    let closing = glass_menu_pose(target, button, 28.0, 0.69, true, 1.0);
+    // As in Apple's recording, the content comes into focus while the glass grows, and closing it
+    // goes first. It comes earlier here, so that the menu is never an empty plate.
+    assert_eq!(at(0.12).content_alpha, 0.0);
+    assert!((0.3..0.6).contains(&at(0.4).content_alpha) && at(0.4).content_blur > 2.0);
+    assert!(at(0.74).content_alpha > 0.99 && at(0.74).content_blur < 0.1);
+    let closing = glass_menu_pose(target, button, 28.0, 0.5, true, 1.0);
     assert!(closing.content_alpha < 0.01 && closing.alpha == 1.0);
 
     // A click with the right button, and a row that is wider than the menu.
@@ -22102,9 +22105,9 @@ fn sidebar_footer_popover_d2d_visual_proof() {
     assert!(!ui.show_settings_overlay);
     assert_eq!(ui.route, PageRoute::Home);
 
-    // 120 ms later the menu is still growing out of the footer
+    // 60 ms later the menu is still growing out of the footer
     ui.backdrop_fp.valid = false;
-    for _ in 0..12 {
+    for _ in 0..6 {
         ui.step_and_render_ex(&mut r, 0.01, false);
     }
     assert!((0.3..0.8).contains(&ui.sidebar_footer_popover_t), "{}", ui.sidebar_footer_popover_t);

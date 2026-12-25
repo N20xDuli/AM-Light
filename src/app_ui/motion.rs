@@ -72,39 +72,6 @@ fn step_spring(pos: &mut f32, vel: &mut f32, target: f32, dt_sec: f32, omega: f3
     *vel = (*vel - omega * pull * dt) * decay;
 }
 
-/// A spring as Apple describes it, by the seconds it seems to take and its bounce (0 to 1).
-#[derive(Clone, Copy, Debug)]
-pub(in crate::app_ui) struct Bouncy {
-    pub sec: f32,
-    pub bounce: f32,
-}
-
-impl Bouncy {
-    /// Stiffness and damping for a mass of 1.
-    pub fn constants(self) -> (f32, f32) {
-        let omega = std::f32::consts::TAU / self.sec;
-        (omega * omega, 2.0 * (1.0 - self.bounce) * omega)
-    }
-
-    /// Like [`step_spring`], but it may swing past its end.
-    fn step(self, pos: &mut f32, vel: &mut f32, target: f32, dt_sec: f32) {
-        let omega = std::f32::consts::TAU / self.sec;
-        let zeta = 1.0 - self.bounce;
-        if zeta >= 0.999 {
-            return step_spring(pos, vel, target, dt_sec, omega);
-        }
-        let dt = dt_sec.clamp(0.0, 0.1);
-        let swing = omega * (1.0 - zeta * zeta).sqrt();
-        let from = *pos - target;
-        let push = (*vel + zeta * omega * from) / swing;
-        let (sin, cos) = (swing * dt).sin_cos();
-        let decay = (-zeta * omega * dt).exp();
-        let left = (from * cos + push * sin) * decay;
-        *pos = target + left;
-        *vel = (push * cos - from * sin) * swing * decay - zeta * omega * left;
-    }
-}
-
 /// [`step_spring`] that comes to rest within a fraction of a pixel.
 pub(in crate::app_ui) fn step_scroll(
     pos: &mut f32,
@@ -533,15 +500,13 @@ impl AppUi {
     }
 }
 
-/// How Liquid Glass opens and closes a menu or dialog, measured frame by frame in Apple's own
-/// recording (WWDC25, session 284, 13:46 to 13:49).
-pub(in crate::app_ui) const GLASS_MENU_OPENS: Bouncy = Bouncy { sec: 0.40, bounce: 0.18 };
-pub(in crate::app_ui) const GLASS_MENU_SHUTS: Bouncy = Bouncy { sec: 0.30, bounce: 0.20 };
-/// Seconds a menu without Liquid Glass takes to fade in and out, as in macOS 15.
-pub(in crate::app_ui) const PLAIN_MENU_SECS: (f32, f32) = (0.2, 0.16);
-/// Up to here a menu counts as shut, and from here as open.
+/// Seconds a menu without Liquid Glass takes to fade in and out. In macOS 15 menus are there at
+/// once; these only take the edge off.
+pub(in crate::app_ui) const PLAIN_MENU_SECS: (f32, f32) = (0.15, 0.13);
+/// Up to here a menu counts as shut. It is open at exactly 1, and glass may swing a little past it.
 pub(in crate::app_ui) const MENU_SHUT: f32 = 0.012;
-pub(in crate::app_ui) const MENU_OPEN: f32 = 0.996;
+/// A menu this close to its place, and this slow, has arrived: less than a pixel.
+const MENU_NEAR: f32 = 0.0015;
 
 /// How a menu without Liquid Glass looks while it opens or closes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -603,7 +568,7 @@ impl MenuTurn {
             self.left = (self.left - dt / Self::FADE_SEC).max(0.0);
             return;
         }
-        let half_way = self.plain && *t > MENU_SHUT && *t < MENU_OPEN;
+        let half_way = self.plain && *t > MENU_SHUT && *t < 1.0;
         let before = self.shape(*t);
         self.closing = closing;
         self.left = 0.0;
@@ -640,11 +605,9 @@ impl MenuTurn {
             };
             return;
         }
-        let spring = if open { GLASS_MENU_OPENS } else { GLASS_MENU_SHUTS };
-        spring.step(t, &mut self.velocity, f32::from(open), dt);
-        if open && *t >= MENU_OPEN {
-            self.jump(t, true);
-        } else if *t <= MENU_SHUT && (!open || *t < 0.0) {
+        let pace = if open { pace::MENU_IN } else { pace::MENU_OUT };
+        pace::glide(t, &mut self.velocity, f32::from(open), dt, pace, MENU_NEAR);
+        if *t <= MENU_SHUT && (!open || *t < 0.0) {
             self.jump(t, false);
         }
     }
@@ -920,17 +883,19 @@ mod tests {
             turn.tick(&mut t, true, 1.0 / 60.0);
             n += 1;
         }
-        assert!((12..=13).contains(&n), "{n} frames");
+        assert!((9..=10).contains(&n), "{n} frames");
     }
 
     #[test]
-    fn glass_opens_quickly_without_a_swing_at_every_refresh_rate() {
+    fn glass_opens_quickly_and_lands_softly_at_every_refresh_rate() {
         let at = |hz: f32, sec: f32| {
             let (mut turn, mut t) = (MenuTurn::default(), 0.0);
             for _ in 0..(sec * hz).round() as usize {
                 let before = t;
                 turn.tick(&mut t, true, 1.0 / hz);
-                assert!(t >= before && t <= 1.0, "{hz} Hz: {before} -> {t}");
+                assert!(t >= before || before > 1.0, "{hz} Hz: {before} -> {t}");
+                assert!(t <= 1.015, "{hz} Hz: runs past its size to {t}");
+                assert!(t != 1.0 || (before - t).abs() < 0.004, "{hz} Hz: stops hard at {before}");
             }
             t
         };
@@ -940,14 +905,11 @@ mod tests {
                 assert!((at(hz, sec) - at(240.0, sec)).abs() < 0.01, "{hz} Hz after {sec} s");
             }
         }
-        assert!(at(60.0, 0.25) > 0.9, "feels done after a quarter of a second");
+        // The same kind of spring as in Apple's recording of an iPhone, but shorter: a pointer
+        // waits for a menu of the desktop, while a finger hides the one of a phone.
+        assert!(at(60.0, 0.1) > 0.7, "most of it is there after a tenth of a second");
+        assert!(at(60.0, 0.2) > 0.98, "done after a fifth");
         assert_eq!(at(60.0, 0.6), 1.0);
-        // Share of the size in the frames of Apple's recording, which has 30 a second and began
-        // about 20 ms before the first of them.
-        for (frame, size) in [0.024, 0.186, 0.377, 0.564, 0.743, 0.879, 0.936, 0.982].into_iter().enumerate() {
-            let sec = (frame + 1) as f32 / 30.0 - 0.02;
-            assert!((at(480.0, sec) - size).abs() < 0.03, "{sec} s: {} for {size}", at(480.0, sec));
-        }
     }
 
     #[test]

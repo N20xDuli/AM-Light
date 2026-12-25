@@ -2631,10 +2631,7 @@ impl AppUi {
                     ab.origin_from_card = false;
                     ab.underlay_palette = None;
                     ab.palette_transitioning = false;
-                    self.album_bg_expand_spring.mass = 1.0;
-                    self.album_bg_expand_spring.stiffness = 380.0;
-                    self.album_bg_expand_spring.damping = 39.0;
-                    self.album_bg_expand_spring.target = 0.0;
+                    self.album_bg_expand_spring.aim(0.0, pace::PANEL);
                 } else {
                     self.album_bg_expand = None;
                     self.album_bg_expand_spring.snap(0.0);

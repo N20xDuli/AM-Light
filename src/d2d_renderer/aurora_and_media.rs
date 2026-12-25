@@ -373,7 +373,7 @@ impl D2DRenderer {
                 || self.mesh_last_art_stem != stem
                 || self.mesh_last_free_blur != free_blur
                 || self.mesh_last_pipeline != self.lyrics_aurora_pipeline
-                || timer_due;
+                || (timer_due && !self.hold_lyrics_backdrop);
 
             let (Some(src_bmp), Some(out_bmp), Some(blur)) = (
                 self.lyrics_mesh_bmp.clone(),
@@ -845,10 +845,10 @@ impl D2DRenderer {
                         || !self.mesh_last_art_stem.is_empty()
                         || self.mesh_last_free_blur != free_blur
                         || self.mesh_last_pipeline != self.lyrics_aurora_pipeline
-                        || self
-                            .mesh_last_fallback_bake_at
-                            .map(|t| t.elapsed() >= std::time::Duration::from_millis(33))
-                            .unwrap_or(true);
+                        || self.mesh_last_fallback_bake_at.is_none_or(|t| {
+                            !self.hold_lyrics_backdrop
+                                && t.elapsed() >= std::time::Duration::from_millis(33)
+                        });
                     if let Some(out_bmp) = self.lyrics_mesh_out_bmp.clone() {
                         let out_bmp = &out_bmp;
                         if need_fb_bake {

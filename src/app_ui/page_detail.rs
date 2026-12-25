@@ -336,14 +336,13 @@ impl AppUi {
             && !matches!(self.route, PageRoute::ContainerDetail { .. });
         self.shelves.begin_frame(&self.route, area, loading);
         let cover_flow_active = self.is_any_cover_flow_active();
-        // Nonlinear quintic ease-out page transition (`1 - (1 - t)^4`) across ALL routes!
+        // One curve for the page transition across ALL routes!
         // Keep `art_rect` / destination cards rock-steady during Hero Cover Launch or Cover Return flights!
         let has_hero_launch = self.cover_launch_anim.is_some()
             && matches!(self.route, PageRoute::ContainerDetail { .. });
         let has_hero_return = self.cover_return_anim.is_some()
             || self.cover_colour_retracts();
-        let trans_t = self.route_trans.clamp(0.0, 1.0);
-        let ease = 1.0 - (1.0 - trans_t).powi(4);
+        let ease = pace::settle(self.route_trans);
         let trans_dy = self.page_shift_y();
         // The new page is solid while the old one fades out above it.
         let trans_alpha = if has_hero_launch || has_hero_return || self.page_fade_t > 0.0 {
@@ -1321,7 +1320,7 @@ impl AppUi {
                 } else {
                     let raw_t = (anim.started_at.elapsed().as_secs_f32() / anim.duration_sec)
                         .clamp(0.0, 1.0);
-                    (raw_t >= 0.998, 1.0 - (1.0 - raw_t).powi(4))
+                    (raw_t >= 0.998, pace::settle(raw_t))
                 };
                 if done {
                     self.cover_launch_anim = None;

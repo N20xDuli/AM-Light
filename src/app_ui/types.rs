@@ -148,14 +148,6 @@ impl ContextMenuState {
         }
     }
 
-    /// The menus of the player open on the clock, all others on a spring.
-    pub(in crate::app_ui) fn opens_on_clock(&self) -> bool {
-        matches!(
-            self.target,
-            ContextMenuTarget::NowPlaying | ContextMenuTarget::LyricsTranslate
-        )
-    }
-
     #[inline]
     pub fn has_floating_submenu(&self) -> bool {
         self.floating_submenu() != 0
@@ -2517,6 +2509,7 @@ pub struct LocalUiAnimState {
     /// Search page results fading in (`0.0..=1.0`), and the query they were last shown for
     pub results_reveal_t: f32,
     pub results_shown_for: String,
+    pub(in crate::app_ui) speeds: pace::Speeds<&'static str>,
 }
 
 impl Default for LocalUiAnimState {
@@ -2539,6 +2532,7 @@ impl Default for LocalUiAnimState {
             search_w_init: false,
             results_reveal_t: 1.0,
             results_shown_for: String::new(),
+            speeds: Default::default(),
         }
     }
 }
@@ -3020,8 +3014,9 @@ fn glass_source(target: RectF, anchor: RectF) -> RectF {
 /// piece of glass changes its outline from that of the button to that of the menu. Apple's menu
 /// covers its button and runs ahead of its size. Ours stands beside it, where that would push the
 /// near edge past its place and back again: all edges arrive together. The content is as wide as
-/// the glass, and comes into focus once the glass is almost half its size. Closing takes the same way back, but the content goes first:
-/// `letting_go` is 0 while the menu opens and 1 while it closes.
+/// the glass and comes into focus while it grows, so the glass is never seen empty. Closing takes
+/// the same way back, but the content goes first: `letting_go` is 0 while the menu opens and 1
+/// while it closes.
 pub fn glass_menu_pose(
     target: RectF,
     anchor: RectF,
@@ -3030,10 +3025,10 @@ pub fn glass_menu_pose(
     is_closing: bool,
     letting_go: f32,
 ) -> LiquidGlassMorePose {
-    if !is_closing && open_t >= motion::MENU_OPEN {
+    if !is_closing && open_t == 1.0 {
         return LiquidGlassMorePose::settled(target, target_radius);
     }
-    let p = ((open_t - motion::MENU_SHUT) / (motion::MENU_OPEN - motion::MENU_SHUT)).clamp(0.0, 1.0);
+    let p = ((open_t - motion::MENU_SHUT) / (1.0 - motion::MENU_SHUT)).clamp(0.0, 1.05);
     let from = glass_source(target, anchor);
     let mix = |a: f32, b: f32, k: f32| a + (b - a) * k;
     let (w, h) = (mix(from.w, target.w, p), mix(from.h, target.h, p));
@@ -3044,8 +3039,8 @@ pub fn glass_menu_pose(
         h,
     );
     let alpha = smoothstep(0.0, 0.1, p);
-    let coming = ((p - 0.42) / 0.48).clamp(0.0, 1.0);
-    let going = ((p - 0.7) / 0.3).clamp(0.0, 1.0);
+    let coming = ((p - 0.12) / 0.6).clamp(0.0, 1.0);
+    let going = ((p - 0.5) / 0.5).clamp(0.0, 1.0);
     let focus = mix(coming, going, letting_go);
     let content_scale = rect.w / target.w.max(1.0);
     LiquidGlassMorePose {
@@ -3080,7 +3075,7 @@ pub(in crate::app_ui) fn compute_turned_menu_pose(
     }
     let shape = if turn.is_blending() {
         turn.shape(open_t)
-    } else if !is_closing && open_t >= motion::MENU_OPEN {
+    } else if !is_closing && open_t == 1.0 {
         return LiquidGlassMorePose::settled(target, target_radius);
     } else {
         plain_menu_shape(open_t, is_closing)

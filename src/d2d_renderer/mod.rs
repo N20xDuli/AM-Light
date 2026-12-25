@@ -627,6 +627,8 @@ pub struct D2DRenderer {
     lyrics_mesh_out_bmp: Option<ID2D1Bitmap1>,
     mesh_last_bake_at: Option<std::time::Instant>,
     mesh_last_fallback_bake_at: Option<std::time::Instant>,
+    /// Keeps the lyrics background as it was painted last: inside a layer the target must not change.
+    pub hold_lyrics_backdrop: bool,
     mesh_last_art_stem: String,
     mesh_cover_fade: aurora_and_media::MeshCoverFade,
     mesh_last_free_blur: bool,

@@ -214,8 +214,8 @@ impl AppUi {
                     if self.settings.reduce_motion {
                         self.album_bg_expand_spring.snap(1.0);
                     } else {
-                        self.album_bg_expand_spring = lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0);
-                        self.album_bg_expand_spring.target = 1.0;
+                        self.album_bg_expand_spring.snap(0.0);
+                        self.album_bg_expand_spring.aim(1.0, pace::PANEL);
                     }
                 }
                 self.navigate_to(PageRoute::ContainerDetail {
@@ -4961,7 +4961,7 @@ impl AppUi {
                         0.0
                     };
                     self.bili_video_stage.popover_open_t =
-                        if self.settings.reduce_motion { 1.0 } else { from.max(0.18) };
+                        if self.settings.reduce_motion { 1.0 } else { from };
                     self.bili_video_stage.danmaku_focused = false;
                     if pop != BiliVideoPopover::DanmakuSettings {
                         self.bili_video_stage.dm_block_focused = false;

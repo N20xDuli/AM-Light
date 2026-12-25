@@ -30,6 +30,12 @@ impl LrSpring {
         TAU / self.duration.max(1e-3)
     }
 
+    /// Stiffness and damping for a mass of 1, for a spring without negative bounce.
+    pub const fn constants(self) -> (f32, f32) {
+        let omega = TAU / self.duration;
+        (omega * omega, 2.0 * (1.0 - self.bounce) * omega)
+    }
+
     fn damping_ratio(self) -> f32 {
         let bounce = self.bounce.clamp(-0.95, 0.95);
         if bounce >= 0.0 {

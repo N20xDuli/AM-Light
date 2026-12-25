@@ -60,13 +60,13 @@ pub mod motion_art;
 pub mod netease_api;
 #[cfg(feature = "full-app")]
 pub mod ogg_decoder;
+pub mod pace;
 pub mod paths;
 #[cfg(feature = "full-app")]
 pub mod perf_policy;
 #[cfg(feature = "full-app")]
 pub mod playlist_export;
 pub mod plugins;
-#[cfg(feature = "full-app")]
 pub mod popover_morph;
 #[cfg(feature = "full-app")]
 pub mod qq_api;
@@ -847,7 +847,7 @@ mod win_app {
         WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
         WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
         WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NULL, WM_PAINT,
-        WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_SIZING, WM_SYSCHAR,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_SIZING, WM_SYSCHAR,
         WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WNDCLASSEXW,
         WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
         WS_SYSMENU, WS_THICKFRAME,
@@ -3002,7 +3002,9 @@ mod win_app {
                 LRESULT(0)
             }
 
-            WM_RBUTTONUP => {
+            // As on the Mac, the menu does not wait until the button is let go.
+            WM_RBUTTONUP => LRESULT(0),
+            WM_RBUTTONDOWN => {
                 let px = (lparam.0 as i16) as f32;
                 let py = ((lparam.0 >> 16) as i16) as f32;
                 let scale = dpi_scale_for_hwnd(hwnd);

@@ -1,3 +1,4 @@
+use crate::popover_morph::LrSpring;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -749,6 +750,19 @@ impl Spring1D {
             stiffness,
             damping,
         }
+    }
+
+    /// A spring of [`crate::pace`].
+    pub const fn paced(initial: f32, pace: LrSpring) -> Self {
+        let (stiffness, damping) = pace.constants();
+        Self::new(initial, 1.0, stiffness, damping)
+    }
+
+    /// Moves towards `target` from now on, and keeps its speed.
+    pub fn aim(&mut self, target: f32, pace: LrSpring) {
+        self.target = target;
+        self.mass = 1.0;
+        (self.stiffness, self.damping) = pace.constants();
     }
 
     /// Maximum physics substep (<= 1/250s) for unconditional stability across 4..240+ Hz.

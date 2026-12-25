@@ -232,7 +232,7 @@ impl AppUi {
         let ease = if self.settings.reduce_motion {
             if self.show_settings_overlay { 1.0 } else { 0.0 }
         } else {
-            1.0 - (1.0 - raw_t).powi(3)
+            raw_t
         };
         if ease <= 0.005 {
             self.settings_overlay_rect = RectF::default();
@@ -249,6 +249,7 @@ impl AppUi {
         self.settings_overlay_rect = panel;
 
         // Soft modal backdrop blur + scrim
+        let ease = smoothstep(0.0, 0.7, ease);
         if !self.settings.reduce_transparency {
             let blurred = r.draw_window_backdrop_blur(win_rect, 11.0 * ease, ease);
             let scrim_a = if blurred { 0.24 } else { 0.36 };
@@ -493,7 +494,7 @@ impl AppUi {
 
     pub(crate) fn settings_overlay_is_animating(&self) -> bool {
         let target = if self.show_settings_overlay { 1.0 } else { 0.0 };
-        if (self.settings_overlay_open_t - target).abs() > 0.004 {
+        if self.settings_overlay_open_t != target {
             return true;
         }
         self.show_settings_overlay
@@ -1353,7 +1354,7 @@ impl SettingsSurface {
                     self.open_fade_since = None;
                     (1.0f32, 0.0f32)
                 } else {
-                    let eased = 1.0 - (1.0 - raw).powi(3);
+                    let eased = pace::settle(raw);
                     (0.08 + 0.92 * eased, (1.0 - eased) * 6.0)
                 }
             } else {
@@ -1863,7 +1864,7 @@ impl SettingsSurface {
             return (1., 0., 0.);
         }
         self.animating = true;
-        let left = (1. - raw.max(0.)).powi(3);
+        let left = 1. - pace::settle(raw);
         let (dx, dy) = match self.page_move {
             PageMove::Switch => (0., left * 8.),
             PageMove::Push => (left * 36., 0.),

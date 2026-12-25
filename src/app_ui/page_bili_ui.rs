@@ -10,8 +10,6 @@ use crate::bili_sponsorblock::SponsorSegment;
 use crate::i18n::ui_label;
 use std::borrow::Cow;
 
-/// Speed of the exponential ease, per second. Lands in about a quarter of a second.
-const SLIDE_RATE: f32 = 17.0;
 /// Text and icons on the video.
 pub(in crate::app_ui) const HUD_FG: Color = Color::rgb(245, 246, 250);
 
@@ -140,11 +138,11 @@ impl AppUi {
         if *value == target {
             return target;
         }
-        if reduce_motion || (*value - target).abs() <= land_at {
+        if reduce_motion {
             *value = target;
-        } else {
-            *value += (target - *value) * (1.0 - (-SLIDE_RATE * dt).exp());
+            self.seg_speeds.stop(&key);
         }
+        self.seg_speeds.glide(&key, value, target, dt, pace::CONTROL, land_at);
         let now = *value;
         // Also asked for on the landing frame: glass over the page still shows the one before.
         if !reduce_motion {
@@ -158,6 +156,7 @@ impl AppUi {
     pub(in crate::app_ui) fn eval_bili_reveal(&mut self, key: u64, shown: bool) -> f32 {
         if !shown {
             self.seg_slide_anims.insert(key, 0.0);
+            self.seg_speeds.stop(&key);
             return 0.0;
         }
         self.eval_bili_slide(key, 1.0, 0.01)

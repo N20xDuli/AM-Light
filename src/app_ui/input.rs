@@ -998,7 +998,7 @@ impl AppUi {
                     self.bili_video_stage.volume_popover_opened_by_hover = true;
                     self.bili_video_stage.popover_anchor = vol_btn;
                     self.bili_video_stage.popover_open_t =
-                        if self.settings.reduce_motion { 1.0 } else { 0.18 };
+                        if self.settings.reduce_motion { 1.0 } else { 0.0 };
                     vol_pop_changed = true;
                 } else if self.bili_video_stage.active_popover == Some(BiliVideoPopover::Volume)
                     && self.bili_video_stage.volume_popover_opened_by_hover
@@ -1242,6 +1242,14 @@ impl AppUi {
                 self.show_volume_popover = false;
                 self.volume_popover_leave_sec = 0.0;
             }
+        }
+
+        self.menu_press = false;
+        if self.is_menu_button_at(x, y) {
+            self.on_mouse_up(x, y);
+            self.mouse_down = true;
+            self.menu_press = true;
+            return true;
         }
 
         if self.center_prompt_open()
@@ -1620,6 +1628,9 @@ impl AppUi {
         self.note_user_interaction();
         self.mouse_down = false;
         let pressed = self.press_target.take();
+        if std::mem::take(&mut self.menu_press) {
+            return true;
+        }
 
         if let Some(drag) = self.active_drag {
             self.apply_drag_at_xy(x, y, true);
@@ -1928,6 +1939,48 @@ impl AppUi {
         false
     }
 
+    /// Whether a click at this point does nothing but open or close a menu. As on the Mac, a menu
+    /// does not wait until the button is let go.
+    fn is_menu_button_at(&self, x: f32, y: f32) -> bool {
+        if self.settings_window_view
+            || self.show_settings_overlay
+            || self.bili_video_stage.open
+            || self.has_blocking_modal()
+        {
+            return false;
+        }
+        if self.show_lyrics_overlay && self.context_menu.is_none() {
+            let video_button = self.hit_regions.iter().any(|h| {
+                matches!(h.action, UiAction::ToggleBiliVideoStage) && h.rect.contains(x, y)
+            });
+            let top = self.lyrics_view.hit_zones.iter().rev().find(|z| z.rect.contains(x, y));
+            return !video_button
+                && top.is_some_and(|z| {
+                    matches!(
+                        z.action,
+                        LyricsHitAction::OpenMoreMenu(_) | LyricsHitAction::OpenTranslationMenu(_)
+                    )
+                });
+        }
+        let top = self.hit_regions.iter().rev().find(|h| h.rect.contains(x, y));
+        top.is_some_and(|h| {
+            matches!(
+                h.action,
+                UiAction::ToggleMorePopover
+                    | UiAction::ToggleOutputDevicePopover
+                    | UiAction::OpenTrackContextMenu { .. }
+                    | UiAction::OpenLocalVisibleTrackContextMenu { .. }
+                    | UiAction::OpenDetailContextMenu { .. }
+                    | UiAction::OpenPlaylistCardContextMenu { .. }
+                    | UiAction::CloseContextMenu
+                    | UiAction::ToggleLocalMoreMenu
+                    | UiAction::CloseLocalMoreMenu
+                    | UiAction::LocalBatchTogglePlaylistMenu
+                    | UiAction::LocalBatchClosePlaylistMenu
+            )
+        })
+    }
+
     /// Identifies what a click at this point would act on; 0 for nothing.
     fn pointer_target(&self, x: f32, y: f32) -> u64 {
         // The settings surface compares its own presses.
@@ -1976,6 +2029,7 @@ impl AppUi {
         }
         self.mouse_down = false;
         self.press_target = None;
+        self.menu_press = false;
         self.active_drag = None;
         self.plugins_ui.active_slider_drag = None;
         self.compact_tab_drag_x = None;

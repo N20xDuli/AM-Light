@@ -52,7 +52,7 @@ impl AppUi {
         let ease = if self.settings.reduce_motion {
             1.0
         } else {
-            1.0 - (1.0 - self.route_trans.clamp(0.0, 1.0)).powi(4)
+            pace::settle(self.route_trans)
         };
         let pushed_trans = ease < 0.996 && r.push_opacity_layer(win, 0.20 + 0.80 * ease);
         // Scrolled content dissolves on its way below the top controls instead of colliding with them.
@@ -942,18 +942,22 @@ impl AppUi {
             self.draw_music_search_box(r, RectF::new(16.0, 60.0, win.w - 32.0, 36.0));
         }
         let now = RectF::new(14.0, win.bottom() - DOCK_HEIGHT + 5.0, win.w - 28.0, 56.0);
-        let tabs = RectF::new(14.0, now.bottom() + 7.0, now.w, 56.0);
-        self.player_fx.bar_slot = Some((now, now.h * 0.5));
-        for rect in [now, tabs] {
+        let outline = self.player_fx.place_bar(now, now.h * 0.5);
+        // The growing player pushes the tabs out of the window.
+        let pushed = outline.map_or(DOCK_HEIGHT, |(glass, _)| glass.bottom() - now.bottom());
+        let tabs = RectF::new(14.0, now.bottom() + 7.0 + pushed, now.w, 56.0);
+        for (rect, radius) in outline.into_iter().chain([(tabs, tabs.h * 0.5)]) {
             r.draw_liquid_glass(
                 rect,
-                rect.h * 0.5,
+                radius,
                 20.0,
                 Theme::glass_bar_fill(),
                 Theme::glass_rim_light(),
                 self.glass_off(),
             );
         }
+        let content = self.player_fx.bar_content();
+        let fades = content < 1.0 && r.push_opacity_layer(now, content);
         self.hit_regions.push(HitRegion {
             rect: now,
             action: UiAction::ToggleLyricsOverlay,
@@ -1039,6 +1043,9 @@ impl AppUi {
             let frac = (self.smtc.position_sec / self.smtc.duration_sec).clamp(0.0, 1.0) as f32;
             crate::lyrics_view::draw_smooth_progress_fill(r, line, frac, Theme::ink(0.72));
         }
+        if fades {
+            r.pop_layer();
+        }
         self.hit_regions.push(HitRegion {
             rect: tabs,
             action: UiAction::SwallowClick,
@@ -1071,11 +1078,11 @@ impl AppUi {
         // Without glass the highlight only slides: it neither bounces nor lifts nor grows.
         let plain = self.glass_off();
         let lens_spring = if drag_active {
-            crate::popover_morph::LrSpring::new(0.10, 0.0)
+            pace::FOLLOW
         } else if plain {
-            crate::popover_morph::LrSpring::new(0.30, 0.0)
+            pace::CONTROL
         } else {
-            crate::popover_morph::LrSpring::new(0.38, 0.18)
+            pace::LENS
         };
         if !self.compact_tab_init || self.settings.reduce_motion {
             self.compact_tab_x.snap(target_x);

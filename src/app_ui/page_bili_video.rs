@@ -276,6 +276,7 @@ pub struct BiliVideoStageState {
     pub popover_anchor: RectF,
     pub popover_rect: RectF,
     pub popover_open_t: f32,
+    popover_vel: f32,
     /// Menu being drawn. Outlives `active_popover` while it fades out.
     pub popover_shown: Option<BiliVideoPopover>,
     /// Question being drawn. Outlives `confirm` while it fades out.
@@ -425,6 +426,7 @@ impl Default for BiliVideoStageState {
             popover_anchor: RectF::default(),
             popover_rect: RectF::default(),
             popover_open_t: 0.0,
+            popover_vel: 0.0,
             popover_shown: None,
             confirm_shown: None,
             hud_target: 1.0,
@@ -541,9 +543,7 @@ impl BiliVideoStageState {
             if self.switch_transition_t > 0.01 {
                 return true;
             }
-            if (self.active_popover.is_some() && self.popover_open_t < 0.995)
-                || (self.active_popover.is_none() && self.popover_open_t > 0.01)
-            {
+            if self.popover_open_t != if self.active_popover.is_some() { 1.0 } else { 0.0 } {
                 return true;
             }
             // Otherwise a bar that starts to fade in as playback is paused stays half visible.
@@ -2407,6 +2407,7 @@ impl AppUi {
             self.bili_video_stage.open_t = 1.0;
             self.bili_video_stage.hud_alpha = hud_target;
             self.bili_video_stage.popover_open_t = pop_target;
+            self.bili_video_stage.popover_vel = 0.0;
             if !dragging_portrait {
                 self.bili_video_stage.portrait_swipe_offset_y = 0.0;
                 self.bili_video_stage.portrait_swipe_vel_y = 0.0;
@@ -2422,12 +2423,14 @@ impl AppUi {
             if (self.bili_video_stage.hud_alpha - hud_target).abs() < 0.01 {
                 self.bili_video_stage.hud_alpha = hud_target;
             }
-            let kp = 1.0 - (-20.0 * dt).exp();
-            self.bili_video_stage.popover_open_t +=
-                (pop_target - self.bili_video_stage.popover_open_t) * kp;
-            if (self.bili_video_stage.popover_open_t - pop_target).abs() < 0.01 {
-                self.bili_video_stage.popover_open_t = pop_target;
-            }
+            pace::glide(
+                &mut self.bili_video_stage.popover_open_t,
+                &mut self.bili_video_stage.popover_vel,
+                pop_target,
+                dt,
+                if pop_target > 0.0 { pace::MENU_IN } else { pace::MENU_OUT },
+                0.004,
+            );
             if !dragging_portrait {
                 step_scroll(
                     &mut self.bili_video_stage.portrait_swipe_offset_y,
@@ -2671,7 +2674,7 @@ impl AppUi {
                     self.bili_video_stage.launch_started_at = None;
                     None
                 } else {
-                    let ease = 1.0 - (1.0 - raw_t).powi(4);
+                    let ease = pace::settle(raw_t);
                     // The cover gives way to the player instead of vanishing at the end.
                     Some((from_r, ease, 1.0 - smoothstep(0.72, 1.0, raw_t)))
                 }

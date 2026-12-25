@@ -377,14 +377,13 @@ impl AppUi {
     pub(in crate::app_ui) fn settings_press_amount(&mut self, key: u64, held: bool) -> f32 {
         let key = key | PRESS_KEY;
         let target = if held { 1.0f32 } else { 0.0 };
-        let cur = self.toggle_slide_anims.get(&key).copied().unwrap_or(0.0);
-        let rate = if held { 30.0 } else { 16.0 };
-        let next = if self.settings.reduce_motion {
-            target
-        } else {
-            cur + (target - cur) * (1.0 - (-rate * self.frame_dt).exp()).clamp(0.08, 1.0)
-        };
-        if (next - target).abs() < 0.01 {
+        let mut next = self.toggle_slide_anims.get(&key).copied().unwrap_or(0.0);
+        let pace = if held { pace::PRESS } else { pace::CONTROL };
+        if self.settings.reduce_motion {
+            self.toggle_speeds.stop(&key);
+            next = target;
+        }
+        if !self.toggle_speeds.glide(&key, &mut next, target, self.frame_dt, pace, 0.01) {
             if held {
                 self.toggle_slide_anims.insert(key, target);
             } else {
@@ -912,26 +911,23 @@ impl AppUi {
             }
         }
 
-        // Pass 2: Sliding full-capsule active thumb (exponential spring, instant under reduce_motion)
+        // Pass 2: Sliding full-capsule active thumb (instant under reduce_motion)
         if let Some(idx) = sel_idx {
             let target = idx as f32;
             let entry = self.seg_slide_anims.entry(seg_ctrl_key).or_insert(target);
-            let anim_pos = if self.settings.reduce_motion {
+            if self.settings.reduce_motion {
                 *entry = target;
-                target
-            } else if (*entry - target).abs() < 0.004 {
-                *entry = target;
-                target
-            } else {
-                let k = (1.0 - (-22.0 * self.frame_dt).exp()).clamp(0.08, 1.0);
-                *entry += (target - *entry) * k;
-                if (*entry - target).abs() < 0.004 {
-                    *entry = target;
-                } else {
-                    self.has_settling_toggle = true;
-                }
-                *entry
-            };
+                self.seg_speeds.stop(&seg_ctrl_key);
+            }
+            self.has_settling_toggle |= self.seg_speeds.glide(
+                &seg_ctrl_key,
+                entry,
+                target,
+                self.frame_dt,
+                pace::CONTROL,
+                0.004,
+            );
+            let anim_pos = *entry;
             let clamped_pos = anim_pos.clamp(0.0, (N.saturating_sub(1)) as f32);
             let held = self.settings_press_amount(seg_ctrl_key, thumb_held);
             let thumb = RectF::new(
@@ -1113,13 +1109,14 @@ impl AppUi {
         let hover = self.eval_hover_alpha(key, over);
         let held = self.settings_press_amount(key, is_dragging);
         // Under the pointer the knob is exact; set in another way, it glides to its new place.
-        let shown = self.seg_slide_anims.entry(slider_key(&action)).or_insert(n);
-        if is_dragging || self.settings.reduce_motion || (*shown - n).abs() < 0.003 {
+        let place = slider_key(&action);
+        let shown = self.seg_slide_anims.entry(place).or_insert(n);
+        if is_dragging || self.settings.reduce_motion {
             *shown = n;
-        } else {
-            *shown += (n - *shown) * (1.0 - (-24.0 * self.frame_dt).exp()).clamp(0.08, 1.0);
-            self.has_settling_toggle = true;
+            self.seg_speeds.stop(&place);
         }
+        self.has_settling_toggle |=
+            self.seg_speeds.glide(&place, shown, n, self.frame_dt, pace::CONTROL, 0.003);
         let n = *shown;
         let is_light = Theme::is_light();
         r.fill_rounded_rect(
@@ -1170,18 +1167,13 @@ impl AppUi {
         let drag = self.settings_controls.switch_drag.filter(|d| d.id == id && d.moved);
         let target = if is_on { 1.0f32 } else { 0.0 };
         let entry = self.toggle_slide_anims.entry(id).or_insert(target);
-        if let Some(drag) = drag {
-            *entry = drag.pos;
-        } else if self.settings.reduce_motion || (*entry - target).abs() < 0.004 {
-            *entry = target;
-        } else {
-            let k = (1.0 - (-22.0 * self.frame_dt).exp()).clamp(0.08, 1.0);
-            *entry += (target - *entry) * k;
-            if (*entry - target).abs() < 0.004 {
-                *entry = target;
-            } else {
-                self.has_settling_toggle = true;
-            }
+        if drag.is_some() || self.settings.reduce_motion {
+            *entry = drag.map_or(target, |d| d.pos);
+            self.toggle_speeds.stop(&id);
+        }
+        if drag.is_none() {
+            self.has_settling_toggle |=
+                self.toggle_speeds.glide(&id, entry, target, self.frame_dt, pace::CONTROL, 0.004);
         }
         let pos = *entry;
         let held = drag.is_some() || self.settings_pointer(row).1;

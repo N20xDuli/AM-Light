@@ -14,6 +14,7 @@ use crate::lyrics::{
 };
 pub use crate::lyrics::LyricsEmphasisEffectConfig;
 use crate::motion_art::MotionFrameSnapshot;
+use crate::pace;
 use crate::smtc::SmtcState;
 use crate::theme::{Color, RectF, Theme};
 use windows_numerics::Matrix3x2;
@@ -1744,12 +1745,12 @@ impl Default for LyricsViewState {
             ],
             cover_scale: 0.86,
             cover_vel: 0.0,
-            center_layout_spring: Spring1D::new(0.0, 1.0, 92.0, 19.8),
-            queue_panel_spring: Spring1D::new(0.0, 1.0, 210.0, 28.0),
-            portrait_mode_spring: Spring1D::new(0.0, 1.0, 220.0, 28.5),
+            center_layout_spring: Spring1D::paced(0.0, pace::SHEET_IN),
+            queue_panel_spring: Spring1D::paced(0.0, pace::SHEET_IN),
+            portrait_mode_spring: Spring1D::paced(0.0, pace::SHEET_IN),
             portrait_mode_initialized: false,
-            compact_detail_spring: Spring1D::new(0.0, 1.0, 215.0, 26.5),
-            compact_lyrics_spring: Spring1D::new(0.0, 1.0, 200.0, 26.0),
+            compact_detail_spring: Spring1D::paced(0.0, pace::SHEET_IN),
+            compact_lyrics_spring: Spring1D::paced(0.0, pace::SHEET_IN),
             compact_was_lyrics_visible: false,
             loading_hold_sec: 0.0,
             hit_zones: Vec::with_capacity(64),
@@ -3033,6 +3034,42 @@ impl LyricsViewState {
         }
     }
 
+    /// The album's colours that flow behind the page. Returns whether they come from the cover.
+    fn draw_backdrop(
+        &self,
+        r: &mut D2DRenderer,
+        win_rect: RectF,
+        artwork_key: Option<&str>,
+        bass_energy: f32,
+    ) -> bool {
+        let (phase, palette, free) = (self.mesh_phase, &self.smooth_palette, self.music_free_blur);
+        let drew_mesh = r.draw_lyrics_artwork_mesh_bg(win_rect, artwork_key, phase, bass_energy, palette, free);
+        if !drew_mesh {
+            r.draw_lyrics_fallback_aurora_bg(win_rect, phase, bass_energy, palette, free);
+        }
+        drew_mesh
+    }
+
+    /// Leaves `shown` of the page drawn last, over its background.
+    pub fn fade_content(
+        &self,
+        r: &mut D2DRenderer,
+        win_rect: RectF,
+        artwork_key: Option<&str>,
+        shown: f32,
+    ) {
+        if shown >= 1.0 {
+            return;
+        }
+        r.hold_lyrics_backdrop = true;
+        let layer = shown > 0.0 && r.push_opacity_layer(win_rect, 1.0 - shown);
+        self.draw_backdrop(r, win_rect, artwork_key, 0.0);
+        r.hold_lyrics_backdrop = false;
+        if layer {
+            r.pop_layer();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
@@ -3132,14 +3169,8 @@ impl LyricsViewState {
         // 1. True GPU Rotating Album-Artwork Mesh Background (1:1 with LyricsBlossom & MusicFreeBlur!)
         // Always preserved even when「降低透明度」is enabled so UI opacity never disables Lyrics aurora!
         let prev_aurora_seq = r.lyrics_aurora_bake_seq();
-        let drew_mesh = r.draw_lyrics_artwork_mesh_bg(
-            win_rect,
-            artwork_key,
-            self.mesh_phase,
-            bass_energy,
-            &self.smooth_palette,
-            self.music_free_blur,
-        );
+        // Without a cover its colours are painted instead, with the same dark veil.
+        let drew_mesh = self.draw_backdrop(r, win_rect, artwork_key, bass_energy);
         let new_aurora_seq = r.lyrics_aurora_bake_seq();
         self.aurora_fading = drew_mesh && r.lyrics_aurora_is_fading();
         self.last_frame_aurora_rebaked =
@@ -3153,18 +3184,6 @@ impl LyricsViewState {
             (self.immersive_corner_alphas[i] - self.immersive_corner_targets[i]).abs() > 0.008
         }) || pill_moving;
         self.last_draw_bottom_pill_alpha = self.bottom_pill_alpha;
-
-        if !drew_mesh {
-            // Fallback aurora orbs + dark contrast veil routed through the FP16 + TPDF dither
-            // pipeline (artwork mesh already folds the dark contrast veil into FP16 ColorMatrix).
-            r.draw_lyrics_fallback_aurora_bg(
-                win_rect,
-                self.mesh_phase,
-                bass_energy,
-                &self.smooth_palette,
-                self.music_free_blur,
-            );
-        }
 
         self.sync_control_targets(shuffle_on, repeat_on, smtc.status == "Playing");
         self.controls.prime();

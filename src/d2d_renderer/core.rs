@@ -1433,6 +1433,7 @@ impl D2DRenderer {
                 lyrics_mesh_out_bmp: None,
                 mesh_last_bake_at: None,
                 mesh_last_fallback_bake_at: None,
+                hold_lyrics_backdrop: false,
                 mesh_last_art_stem: String::new(),
                 mesh_cover_fade: Default::default(),
                 mesh_last_free_blur: false,

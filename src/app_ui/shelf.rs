@@ -347,7 +347,7 @@ impl ShelfMotion {
         Self {
             page,
             pitch,
-            spring: lyrics::Spring1D::new(0.0, 1.0, 1.0, 1.0),
+            spring: lyrics::Spring1D::paced(0.0, pace::CARDS),
             free: false,
             snap_in: None,
         }
@@ -355,11 +355,8 @@ impl ShelfMotion {
 
     /// Both springs are critically damped and keep the current speed.
     fn aim(&mut self, target: f32, free: bool) {
-        self.spring.target = target;
+        self.spring.aim(target, if free { pace::PRESS } else { pace::CARDS });
         self.free = free;
-        let omega: f32 = if free { 32.0 } else { 14.5 };
-        self.spring.stiffness = omega * omega;
-        self.spring.damping = 2.0 * omega;
         self.snap_in = free.then_some(SNAP_AFTER_SEC);
     }
 
@@ -578,7 +575,7 @@ impl Shelves {
         let s = self
             .folds
             .entry(fnv1a_hover_key("fold", id))
-            .or_insert(lyrics::Spring1D::new(from, 1.0, 260.0, 32.3));
+            .or_insert(lyrics::Spring1D::paced(from, pace::PANEL));
         s.target = 1.0 - from;
     }
 

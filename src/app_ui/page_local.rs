@@ -1042,12 +1042,6 @@ impl AppUi {
             return;
         }
         let dt_c = dt.clamp(0.001, 0.05);
-        let k_batch = 1.0 - (-15.0 * dt_c).exp();
-        self.local_anim.batch_t += (batch_target - self.local_anim.batch_t) * k_batch;
-        if (batch_target - self.local_anim.batch_t).abs() < 0.004 {
-            self.local_anim.batch_t = batch_target;
-        }
-
         let plain = self.glass_off();
         let anim = &mut self.local_anim;
         for (turn, t, open) in [
@@ -1058,40 +1052,19 @@ impl AppUi {
             turn.tick(t, open, dt_c);
         }
 
-        for t in [&mut self.local_anim.sort_reveal_t, &mut self.local_anim.results_reveal_t] {
-            if *t < 1.0 {
-                *t += (1.0 - *t) * (1.0 - (-14.0 * dt_c).exp());
-                if 1.0 - *t < 0.004 {
-                    *t = 1.0;
-                }
-            }
-        }
-
-        let k_search = 1.0 - (-18.0 * dt_c).exp();
-        self.local_anim.search_focus_t +=
-            (search_focus_target - self.local_anim.search_focus_t) * k_search;
-        if (search_focus_target - self.local_anim.search_focus_t).abs() < 0.004 {
-            self.local_anim.search_focus_t = search_focus_target;
-        }
-        if self.local_anim.search_w_init {
-            self.local_anim.search_w +=
-                (self.local_anim.search_w_target - self.local_anim.search_w) * k_search;
-            if (self.local_anim.search_w_target - self.local_anim.search_w).abs() < 0.35 {
-                self.local_anim.search_w = self.local_anim.search_w_target;
-            }
-        }
-
-        if self.local_anim.tab_pill_init {
-            let k_tab = 1.0 - (-18.0 * dt_c).exp();
-            self.local_anim.tab_pill_x +=
-                (self.local_anim.tab_pill_target_x - self.local_anim.tab_pill_x) * k_tab;
-            self.local_anim.tab_pill_w +=
-                (self.local_anim.tab_pill_target_w - self.local_anim.tab_pill_w) * k_tab;
-            if (self.local_anim.tab_pill_target_x - self.local_anim.tab_pill_x).abs() < 0.35 {
-                self.local_anim.tab_pill_x = self.local_anim.tab_pill_target_x;
-            }
-            if (self.local_anim.tab_pill_target_w - self.local_anim.tab_pill_w).abs() < 0.35 {
-                self.local_anim.tab_pill_w = self.local_anim.tab_pill_target_w;
+        let (search_w, tab_x, tab_w) =
+            (anim.search_w_target, anim.tab_pill_target_x, anim.tab_pill_target_w);
+        for (key, value, target, near, placed) in [
+            ("batch", &mut anim.batch_t, batch_target, 0.004, true),
+            ("sort", &mut anim.sort_reveal_t, 1.0, 0.004, true),
+            ("results", &mut anim.results_reveal_t, 1.0, 0.004, true),
+            ("focus", &mut anim.search_focus_t, search_focus_target, 0.004, true),
+            ("search", &mut anim.search_w, search_w, 0.35, anim.search_w_init),
+            ("tab x", &mut anim.tab_pill_x, tab_x, 0.35, anim.tab_pill_init),
+            ("tab w", &mut anim.tab_pill_w, tab_w, 0.35, anim.tab_pill_init),
+        ] {
+            if placed {
+                anim.speeds.glide(&key, value, target, dt_c, pace::CONTROL, near);
             }
         }
     }
@@ -1117,10 +1090,10 @@ impl AppUi {
         let playlist_target = if self.local_batch.playlist_menu_open { 1.0f32 } else { 0.0f32 };
         let search_focus_target = if self.local_filter_focused { 1.0f32 } else { 0.0f32 };
         (self.local_anim.batch_t - batch_target).abs() > 0.004
-            || (self.local_anim.more_popover_t - more_target).abs() > 0.004
+            || self.local_anim.more_popover_t != more_target
             || self.local_anim.more_turn.is_blending()
             || self.local_anim.playlist_turn.is_blending()
-            || (self.local_anim.playlist_popover_t - playlist_target).abs() > 0.004
+            || self.local_anim.playlist_popover_t != playlist_target
             || self.local_anim.sort_reveal_t < 0.996
             || (self.local_anim.search_focus_t - search_focus_target).abs() > 0.004
             || (self.local_anim.search_w_init
@@ -2984,8 +2957,7 @@ impl AppUi {
 
         // Subtle sort-change reorder settle offset (instant when `reduce_motion` is true)
         let sort_t = self.local_anim.sort_reveal_t.clamp(0.0, 1.0);
-        let sort_ease = 1.0 - (1.0 - sort_t).powi(3);
-        let sort_dy = (1.0 - sort_ease) * 6.5;
+        let sort_dy = (1.0 - sort_t) * 6.5;
         self.local_batch.rows_rect = rows_clip;
 
         let rows_start_y = rows_clip_top + 4.0 + sort_dy - self.scroll_y;
@@ -3010,7 +2982,7 @@ impl AppUi {
         let in_rows_clip = rows_clip.contains(self.mouse_pos.0, self.mouse_pos.1);
 
         r.push_clip(rows_clip);
-        let fading = sort_t < 1.0 && r.push_opacity_layer(rows_clip, 0.2 + 0.8 * sort_ease);
+        let fading = sort_t < 1.0 && r.push_opacity_layer(rows_clip, 0.2 + 0.8 * sort_t);
         // Pass 1 (Visible-First Scheduling): render & enqueue visible viewport rows FIRST.
         for idx in start_idx..end_idx {
             let tr = &tracks[idx];
@@ -3353,7 +3325,7 @@ impl AppUi {
         let open_t = if self.settings.reduce_motion {
             if is_closing { 0.0 } else { 1.0 }
         } else {
-            self.local_anim.more_popover_t.clamp(0.0, 1.0)
+            self.local_anim.more_popover_t
         };
         if open_t <= 0.012 || self.route != PageRoute::LocalMusic {
             self.local_more_menu_rect = RectF::default();
@@ -3576,7 +3548,7 @@ impl AppUi {
         win_rect: RectF,
     ) {
         let is_closing = !self.local_batch.playlist_menu_open;
-        let open_t = self.local_anim.playlist_popover_t.clamp(0.0, 1.0);
+        let open_t = self.local_anim.playlist_popover_t;
         if open_t <= 0.012 || self.route != PageRoute::LocalMusic {
             self.local_batch.playlist_menu_rect = RectF::default();
             return;

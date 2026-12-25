@@ -39,12 +39,14 @@ use crate::motion_art::{self, MotionArtManager, MotionTelemetry, MAX_VIEWPORT_SL
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager;
 use crate::native_player;
+use crate::pace;
 use crate::netease_api;
 use crate::perf_policy::{
     self, EffectivePerfDirectives, PerfPolicyConfig, PerfPolicyEngine, PerfPolicyMode,
     PerfTelemetryMonitor, PerfTelemetrySnapshot,
 };
 use crate::playlist_export;
+use crate::popover_morph::LrSpring;
 use crate::qq_api;
 use crate::smtc::{self, SmtcSessionFilter, SmtcState};
 use crate::spotify_api;
@@ -551,6 +553,7 @@ pub struct AppUi {
     pub show_sidebar_footer_popover: bool,
     pub show_settings_overlay: bool,
     pub settings_overlay_open_t: f32,
+    settings_overlay_vel: f32,
     pub settings_overlay_rect: RectF,
     pub(crate) settings_overlay_surface: Option<Box<SettingsSurface>>,
     pub cache_overview: CacheOverviewSnapshot,
@@ -747,6 +750,8 @@ pub struct AppUi {
     pub mouse_down: bool,
     /// What the button went down on. A click counts only if it comes up on the same thing.
     press_target: Option<u64>,
+    /// The press that is held opened or closed a menu, so letting go does nothing.
+    menu_press: bool,
     /// Rest of a horizontal wheel movement too small to turn a cover.
     wheel_h_left: f32,
     pub(in crate::app_ui) key_focus: key_focus::KeyFocus,
@@ -878,9 +883,11 @@ pub struct AppUi {
     pub detail_desc_rect: RectF,
     pub albums_cover_flow: bool,
     pub cover_flow_index: f32,
+    cover_flow_vel: f32,
     pub cover_flow_target: i32,
     pub playlists_cover_flow: bool,
     pub playlists_cover_flow_index: f32,
+    playlists_cover_flow_vel: f32,
     pub playlists_cover_flow_target: i32,
     pub cover_launch_anim: Option<CoverLaunchAnimState>,
     pub cover_return_anim: Option<CoverReturnAnimState>,
@@ -943,6 +950,9 @@ pub struct AppUi {
     last_custom_bg_active: bool,
     toggle_slide_anims: HashMap<u64, f32>,
     seg_slide_anims: HashMap<u64, f32>,
+    /// How fast the values of the two maps above move.
+    toggle_speeds: pace::Speeds,
+    seg_speeds: pace::Speeds,
     has_settling_toggle: bool,
     #[cfg(test)]
     seen_toggle_ids_this_frame: std::collections::HashSet<u64>,

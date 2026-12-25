@@ -3,6 +3,7 @@ use super::types::UiAction;
 use crate::backends::PlaybackBackend;
 use crate::d2d_renderer::SfIcon;
 use crate::lyrics;
+use crate::pace;
 use crate::theme::{Color, RectF};
 
 pub const SETTINGS_HOME_CARD_RADIUS: f32 = 16.0;
@@ -299,7 +300,7 @@ impl Default for SettingsNavState {
 
 impl SettingsNavState {
     pub fn new() -> Self {
-        let mut spring = lyrics::Spring1D::new(1.0, 1.0, 360.0, 36.0);
+        let mut spring = lyrics::Spring1D::paced(1.0, pace::PANEL);
         spring.snap(1.0);
         Self {
             active_subpage: None,
@@ -442,7 +443,7 @@ impl SettingsNavState {
             self.subpage_trans_spring.snap(1.0);
         } else {
             self.subpage_trans_dir = 1.0;
-            self.subpage_trans_spring = lyrics::Spring1D::new(0.0, 1.0, 360.0, 36.0);
+            self.subpage_trans_spring = lyrics::Spring1D::paced(0.0, pace::PANEL);
             self.subpage_trans_spring.target = 1.0;
         }
     }
@@ -476,7 +477,7 @@ impl SettingsNavState {
             self.subpage_trans_spring.snap(1.0);
         } else {
             self.subpage_trans_dir = -1.0;
-            self.subpage_trans_spring = lyrics::Spring1D::new(0.0, 1.0, 360.0, 36.0);
+            self.subpage_trans_spring = lyrics::Spring1D::paced(0.0, pace::PANEL);
             self.subpage_trans_spring.target = 1.0;
         }
         true

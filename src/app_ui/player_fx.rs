@@ -80,6 +80,10 @@ pub(in crate::app_ui) struct PlayerFx {
     pub cover_slot: Option<(RectF, f32)>,
     /// Where the cover is on its way between the bar and the lyrics page.
     pub cover_away: Option<RectF>,
+    /// How far the bar has grown into the lyrics page, 0 to 1. Stays 0 where the page only fades.
+    pub grown: f32,
+    /// What it grows into: the window and the radius of its corners.
+    pub window: (RectF, f32),
 }
 
 /// Outline and radius of the player bar on its way (`t` is 0) to filling the window (`t` is 1).
@@ -93,7 +97,7 @@ pub(in crate::app_ui) fn grown_bar(bar: (RectF, f32), window: (RectF, f32), t: f
 impl Default for PlayerFx {
     fn default() -> Self {
         Self {
-            springs: [Spring1D::new(0.0, 1.0, 520.0, 40.0); FX_COUNT],
+            springs: [Spring1D::paced(0.0, pace::CONTROL); FX_COUNT],
             skip: [1.0; 2],
             loading_sec: 0.0,
             song_dir: 1.0,
@@ -110,12 +114,10 @@ impl Default for PlayerFx {
             bar_slot: None,
             cover_slot: None,
             cover_away: None,
+            grown: 0.0,
+            window: Default::default(),
         }
     }
-}
-
-fn ease_out(t: f32) -> f32 {
-    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
 impl PlayerFx {
@@ -123,19 +125,42 @@ impl PlayerFx {
         self.springs[fx as usize].value
     }
 
-    fn aim(&mut self, fx: Fx, target: f32, stiffness: f32, damping: f32) {
-        let s = &mut self.springs[fx as usize];
-        s.target = target;
-        s.stiffness = stiffness;
-        s.damping = damping;
+    fn aim(&mut self, fx: Fx, target: f32, pace: LrSpring) {
+        self.springs[fx as usize].aim(target, pace);
+    }
+
+    /// Opacity of the lyrics page's background over the glass of the growing bar.
+    pub fn page_cover(&self) -> f32 {
+        smoothstep(0.03, 0.34, self.grown)
+    }
+
+    /// Opacity of what stands on the lyrics page. It is gone before the page is small enough to cut
+    /// it off.
+    pub fn page_content(&self) -> f32 {
+        smoothstep(0.6, 1.0, self.grown)
+    }
+
+    /// Opacity of the buttons and texts of the bar, which come once the cover is back among them.
+    pub fn bar_content(&self) -> f32 {
+        1.0 - smoothstep(0.01, 0.15, self.grown)
+    }
+
+    /// Registers the bar for this frame and returns the outline of its glass: on the way to the
+    /// lyrics page it grows, and there is none once the page covers it.
+    pub fn place_bar(&mut self, rect: RectF, radius: f32) -> Option<(RectF, f32)> {
+        self.bar_slot = Some((rect, radius));
+        if self.grown <= 0.0 {
+            return Some((rect, radius));
+        }
+        (self.page_cover() < 1.0).then(|| grown_bar((rect, radius), self.window, self.grown))
     }
 
     /// Glyph size of a button: gives way under the pointer and springs back on release.
     pub fn press_scale(&mut self, fx: Fx, pressed: bool) -> f32 {
         if pressed {
-            self.aim(fx, 1.0, 900.0, 54.0);
+            self.aim(fx, 1.0, pace::PRESS);
         } else {
-            self.aim(fx, 0.0, 420.0, 23.0);
+            self.aim(fx, 0.0, pace::RELEASE);
         }
         1.0 - 0.16 * self.get(fx)
     }
@@ -147,7 +172,7 @@ impl PlayerFx {
 
     /// Run of the previous / next arrows for `draw_skip_icon`.
     pub fn skip_t(&self, forward: bool) -> f32 {
-        ease_out(self.skip[usize::from(forward)])
+        pace::settle(self.skip[usize::from(forward)])
     }
 
     /// Shows the volume in numbers for a moment.
@@ -190,9 +215,9 @@ impl PlayerFx {
             (Fx::ExclusiveSwitch, on(to.exclusive_output)),
             (Fx::DesktopLyricsSwitch, on(to.desktop_lyrics)),
         ] {
-            self.aim(fx, target, 520.0, 40.0);
+            self.aim(fx, target, pace::CONTROL);
         }
-        self.aim(Fx::Volume, to.volume, 520.0, 46.0);
+        self.aim(Fx::Volume, to.volume, pace::CONTROL);
         if to.volume_dragged {
             self.springs[Fx::Volume as usize].snap(to.volume);
         }
@@ -326,11 +351,18 @@ impl AppUi {
             self.request_artwork_sized(r, &u, false, 160);
         }
         self.player_fx.cover_slot = Some((rect, radius));
-        if self.player_fx.cover_away.is_some() {
+        // The lyrics page takes the cover along from its first frame on.
+        let taken = self.player_fx.grown > 0.0
+            && self
+                .smtc
+                .artwork_url
+                .as_deref()
+                .is_some_and(|k| r.has_artwork(k, true) || r.has_artwork(k, false));
+        if taken || self.player_fx.cover_away.is_some() {
             return;
         }
         let fx = &self.player_fx;
-        let t = ease_out(fx.cover_t);
+        let t = pace::settle(fx.cover_t);
         let paint = |r: &D2DRenderer, url: Option<&str>, alpha: f32| {
             if alpha > 0.004
                 && !url.is_some_and(|u| r.draw_rounded_artwork(u, false, rect, radius, alpha))
@@ -368,7 +400,7 @@ impl AppUi {
         if fx.song_t >= 1.0 {
             return (0.0, 1.0);
         }
-        let e = ease_out(fx.song_t);
+        let e = pace::settle(fx.song_t);
         let gone = (fx.song_t / 0.32).min(1.0);
         if gone < 1.0 {
             let dx = -fx.song_dir * SONG_SLIDE_DIP * e;
@@ -498,6 +530,29 @@ mod tests {
             assert_eq!((fx.skip_t(true), fx.song_t, fx.cover_t), (1.0, 1.0, 1.0));
             assert!(fx.cover_leaving.is_none());
         }
+    }
+
+    #[test]
+    fn page_and_bar_never_show_their_texts_over_each_other() {
+        let mut fx = PlayerFx::default();
+        for i in 0..=100 {
+            fx.grown = i as f32 / 100.0;
+            assert!(fx.bar_content() == 0.0 || fx.page_cover() < 1.0, "at {i} %");
+            assert!(fx.page_content() == 0.0 || (fx.bar_content(), fx.page_cover()) == (0.0, 1.0));
+        }
+        assert_eq!(fx.page_content(), 1.0);
+        fx.grown = 0.0;
+        assert_eq!((fx.bar_content(), fx.page_cover(), fx.page_content()), (1.0, 0.0, 0.0));
+
+        // One outline of glass: the bar's own, then the growing one, then the page covers it.
+        let bar = (RectF::new(300.0, 740.0, 700.0, 56.0), 28.0);
+        fx.window = (RectF::new(0.0, 0.0, 1280.0, 820.0), 12.0);
+        assert_eq!(fx.place_bar(bar.0, bar.1), Some(bar));
+        fx.grown = 0.1;
+        assert!(fx.place_bar(bar.0, bar.1).is_some_and(|(r, _)| r.w > bar.0.w && r.h > bar.0.h));
+        fx.grown = 0.5;
+        assert_eq!(fx.place_bar(bar.0, bar.1), None);
+        assert_eq!(fx.bar_slot, Some(bar), "the way back is known");
     }
 
     #[test]

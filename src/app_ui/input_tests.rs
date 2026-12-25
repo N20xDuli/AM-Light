@@ -656,6 +656,58 @@ fn a_click_counts_only_where_it_began() {
 }
 
 #[test]
+fn a_menu_opens_and_closes_when_the_button_goes_down() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("menu_press");
+    let mut ui = local_ui();
+    ui.hit_regions = vec![
+        button(300.0, UiAction::ToggleMorePopover),
+        button(400.0, UiAction::ToggleQueuePopover),
+        button(500.0, UiAction::RunSearchQuery("a".into())),
+    ];
+    for open in [true, false] {
+        ui.on_mouse_down(310.0, 110.0);
+        assert_eq!(ui.show_more_popover, open, "the press counts");
+        // The menu may have come under the pointer by now.
+        ui.on_mouse_up(if open { 510.0 } else { 310.0 }, 110.0);
+        assert_eq!(ui.show_more_popover, open, "letting go does nothing more");
+        assert!(ui.search_query.is_empty() && !ui.mouse_down);
+    }
+    ui.on_mouse_down(410.0, 110.0);
+    assert!(!ui.show_queue_popover, "other buttons wait for the whole click");
+    ui.on_mouse_up(410.0, 110.0);
+    assert!(ui.show_queue_popover);
+    ui.show_queue_popover = false;
+
+    // A press that is taken away does not swallow the next click.
+    ui.on_mouse_down(310.0, 110.0);
+    assert!(ui.cancel_pointer_drag());
+    ui.show_more_popover = false;
+    ui.on_mouse_down(510.0, 110.0);
+    ui.on_mouse_up(510.0, 110.0);
+    assert_eq!(ui.search_query, "a");
+
+    // Nothing opens beneath a question.
+    ui.close_prompt_open = true;
+    ui.on_mouse_down(310.0, 110.0);
+    ui.on_mouse_up(310.0, 110.0);
+    assert!(!ui.show_more_popover);
+    ui.close_prompt_open = false;
+
+    // On the lyrics page.
+    ui.show_lyrics_overlay = true;
+    let dots = RectF::new(300.0, 100.0, 40.0, 40.0);
+    ui.lyrics_view.hit_zones = vec![crate::lyrics_view::LyricsHitZone {
+        rect: dots,
+        action: LyricsHitAction::OpenMoreMenu(dots),
+        line_idx: None,
+    }];
+    ui.on_mouse_down(310.0, 110.0);
+    assert!(ui.context_menu.is_some());
+    ui.on_mouse_up(310.0, 110.0);
+    assert!(ui.context_menu.is_some());
+}
+
+#[test]
 fn app_shortcuts_lead_around_the_app() {
     let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("app_shortcuts");
     let mut ui = local_ui();

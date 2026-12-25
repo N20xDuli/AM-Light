@@ -127,7 +127,7 @@ impl Default for DetailPageUi {
             page: String::new(),
             left: Vec::new(),
             desc_open: false,
-            desc_spring: lyrics::Spring1D::new(0.0, 1.0, 300.0, 34.0),
+            desc_spring: lyrics::Spring1D::paced(0.0, pace::PANEL),
             all_top_songs: false,
         }
     }

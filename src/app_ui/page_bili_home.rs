@@ -286,7 +286,7 @@ impl Default for BiliHomeUiState {
             carousel_idx: 0,
             carousel_last_advance: Instant::now(),
             carousel_hovered: false,
-            carousel_pos: lyrics::Spring1D::new(0.0, 1.0, 190.0, 27.6),
+            carousel_pos: lyrics::Spring1D::paced(0.0, pace::CARDS),
             carousel_deck: 0,
             carousel_rect: RectF::default(),
             carousel_waiting: false,

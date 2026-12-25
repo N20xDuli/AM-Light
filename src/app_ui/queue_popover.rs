@@ -18,11 +18,12 @@ const MAX_SHOWN_ROWS: usize = 14;
 /// Rows on their way to their places.
 #[derive(Default)]
 pub(in crate::app_ui) struct QueueFx {
-    /// How far a row is drawn below its place.
-    shifts: HashMap<usize, f32>,
+    /// How far a row is drawn below its place, and its speed.
+    shifts: HashMap<usize, (f32, f32)>,
     /// Row that is being dragged or was dropped last; it is drawn above the others.
     top_row: Option<usize>,
     lift: f32,
+    lift_vel: f32,
     /// Current row as drawn last; the list follows it unless the user scrolled away.
     current: Option<usize>,
     pub moving: bool,
@@ -30,20 +31,18 @@ pub(in crate::app_ui) struct QueueFx {
 
 impl QueueFx {
     /// Brings the row closer to `target` and returns where it is now.
-    fn ease(&mut self, row: usize, target: f32, k: f32) -> f32 {
-        let cur = self.shifts.get(&row).copied().unwrap_or(0.0);
-        let next = cur + (target - cur) * k;
-        if (next - target).abs() < 0.3 {
-            if target == 0.0 {
-                self.shifts.remove(&row);
-            } else {
-                self.shifts.insert(row, target);
-            }
-            return target;
+    fn ease(&mut self, row: usize, target: f32, dt: f32, snap: bool) -> f32 {
+        let (mut at, mut speed) = self.shifts.get(&row).copied().unwrap_or_default();
+        if snap {
+            (at, speed) = (target, 0.0);
         }
-        self.shifts.insert(row, next);
-        self.moving = true;
-        next
+        self.moving |= pace::glide(&mut at, &mut speed, target, dt, pace::CONTROL, 0.3);
+        if (at, speed) == (0.0, 0.0) {
+            self.shifts.remove(&row);
+        } else {
+            self.shifts.insert(row, (at, speed));
+        }
+        at
     }
 
     /// The list now has row `from` at `to`; every row stays where it is on screen.
@@ -61,7 +60,7 @@ impl QueueFx {
         };
         self.shifts = std::mem::take(&mut self.shifts)
             .into_iter()
-            .map(|(i, s)| (place(i), s + (i as f32 - place(i) as f32) * ROW_STRIDE))
+            .map(|(i, (at, v))| (place(i), (at + (i as f32 - place(i) as f32) * ROW_STRIDE, v)))
             .collect();
         self.top_row = Some(to);
     }
@@ -72,9 +71,10 @@ impl QueueFx {
         let from = row.saturating_sub(MAX_SHOWN_ROWS);
         for i in from..row + MAX_SHOWN_ROWS {
             let (was, gap) = if i < row { (i, 0.0) } else { (i + 1, ROW_STRIDE) };
-            let shift = old.get(&was).copied().unwrap_or(0.0) + gap - scrolled;
+            let (at, speed) = old.get(&was).copied().unwrap_or_default();
+            let shift = at + gap - scrolled;
             if shift != 0.0 {
-                self.shifts.insert(i, shift);
+                self.shifts.insert(i, (shift, speed));
             }
         }
         self.top_row = None;
@@ -153,7 +153,7 @@ impl AppUi {
         let open_t = if self.settings.reduce_motion {
             if is_closing { 0.0 } else { 1.0 }
         } else {
-            self.queue_popover_anim_t.clamp(0.0, 1.0)
+            self.queue_popover_anim_t
         };
         if open_t <= 0.012 {
             return;
@@ -339,14 +339,14 @@ impl AppUi {
             _ => None,
         };
         let snap = self.settings.reduce_motion;
-        let k = if snap { 1.0 } else { 1.0 - (-self.frame_dt / 0.055).exp() };
+        let dt = self.frame_dt;
         let lift_to = if drag.is_some() { 1.0 } else { 0.0 };
-        self.queue_fx.lift += (lift_to - self.queue_fx.lift) * k;
-        if (self.queue_fx.lift - lift_to).abs() < 0.01 {
-            self.queue_fx.lift = lift_to;
-        } else {
-            self.queue_fx.moving = true;
+        let fx = &mut self.queue_fx;
+        if snap {
+            (fx.lift, fx.lift_vel) = (lift_to, 0.0);
         }
+        fx.moving |=
+            pace::glide(&mut fx.lift, &mut fx.lift_vel, lift_to, dt, pace::CONTROL, 0.01);
         if let Some((from, _)) = drag {
             self.queue_fx.top_row = Some(from);
         } else if self.queue_fx.lift == 0.0 {
@@ -377,7 +377,7 @@ impl AppUi {
             let held = drag.is_some_and(|(from, _)| from == idx);
             let y = if held {
                 let y = (my - ROW_H * 0.5).clamp(list.y, (list.bottom() - ROW_H).max(list.y));
-                self.queue_fx.shifts.insert(idx, y - place);
+                self.queue_fx.shifts.insert(idx, (y - place, 0.0));
                 y
             } else {
                 let make_room = match drag {
@@ -385,7 +385,7 @@ impl AppUi {
                     Some((from, to)) if to <= idx && idx < from => ROW_STRIDE,
                     _ => 0.0,
                 };
-                place + self.queue_fx.ease(idx, make_room, k)
+                place + self.queue_fx.ease(idx, make_room, dt, snap)
             };
             if y + ROW_H > list.y && y < list.bottom() {
                 let row = RectF::new(list.x, y, list.w - 4.0, ROW_H);
@@ -579,9 +579,9 @@ mod tests {
     fn rows_stay_where_they_are_on_screen_when_the_list_changes() {
         // Row 2 held one and a half rows further down; rows 3 and 4 made room.
         let mut fx = QueueFx::default();
-        fx.shifts.extend([(2, 75.0), (3, -ROW_STRIDE), (4, -30.0)]);
+        fx.shifts.extend([(2, (75.0, 0.0)), (3, (-ROW_STRIDE, 0.0)), (4, (-30.0, 0.0))]);
         let on_screen = |fx: &QueueFx, i: usize| {
-            i as f32 * ROW_STRIDE + fx.shifts.get(&i).copied().unwrap_or(0.0)
+            i as f32 * ROW_STRIDE + fx.shifts.get(&i).map_or(0.0, |s| s.0)
         };
         let before = [on_screen(&fx, 2), on_screen(&fx, 3), on_screen(&fx, 4)];
         fx.row_moved(2, 4);
@@ -598,11 +598,11 @@ mod tests {
     #[test]
     fn a_shifted_row_settles_and_then_asks_for_no_frames() {
         let mut fx = QueueFx::default();
-        fx.shifts.insert(1, 50.0);
+        fx.shifts.insert(1, (50.0, 0.0));
         let mut frames = 0;
         loop {
             fx.moving = false;
-            let at = fx.ease(1, 0.0, 0.25);
+            let at = fx.ease(1, 0.0, 1.0 / 60.0, false);
             if !fx.moving {
                 assert_eq!(at, 0.0);
                 break;

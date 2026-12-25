@@ -86,6 +86,7 @@ pub struct PluginsUiState {
     pub seg_anims: HashMap<String, f32>,
     /// Monotonic exponential targets paired with [`Self::seg_anims`].
     pub seg_targets: HashMap<String, f32>,
+    speeds: pace::Speeds<String>,
     /// Pending declarative `Action` button invocations for downstream runtime hooks.
     pub pending_actions: Vec<PluginPendingAction>,
     pub next_action_seq: u64,
@@ -148,8 +149,8 @@ impl PluginsUiState {
     }
 
     /// Steps all dynamic plugin toggle and segmented-control animations with clamped `dt`.
-    /// Uses strictly monotonic exponential ease-out (instant when `reduce_motion`) and snaps
-    /// once within `0.001` of target so zero oscillation or idle redraws can occur.
+    /// Uses a spring without a bounce (instant when `reduce_motion`) that rests once it is within
+    /// `0.001` of its target, so zero oscillation or idle redraws can occur.
     /// Returns `true` while any animation is still moving.
     pub fn step_animations(&mut self, dt_sec: f32, reduce_motion: bool) -> bool {
         let dt = if dt_sec.is_finite() {
@@ -157,35 +158,26 @@ impl PluginsUiState {
         } else {
             1.0 / 60.0
         };
-        let k = (1.0 - (-22.0 * dt).exp()).clamp(0.10, 1.0);
         let mut any_moving = false;
 
         for (key, &target) in &self.toggle_targets {
             let cur = self.toggle_anims.entry(key.clone()).or_insert(target);
-            if reduce_motion || (*cur - target).abs() <= TOGGLE_SETTLE_EPS {
+            if reduce_motion {
                 *cur = target;
-            } else {
-                *cur = (*cur + (target - *cur) * k).clamp(0.0, 1.0);
-                if (*cur - target).abs() <= TOGGLE_SETTLE_EPS {
-                    *cur = target;
-                } else {
-                    any_moving = true;
-                }
+                self.speeds.stop(key);
             }
+            any_moving |=
+                self.speeds.glide(key, cur, target, dt, pace::CONTROL, TOGGLE_SETTLE_EPS);
         }
 
         for (key, &target) in &self.seg_targets {
             let cur = self.seg_anims.entry(key.clone()).or_insert(target);
-            if reduce_motion || (*cur - target).abs() <= TOGGLE_SETTLE_EPS {
+            if reduce_motion {
                 *cur = target;
-            } else {
-                *cur += (target - *cur) * k;
-                if (*cur - target).abs() <= TOGGLE_SETTLE_EPS {
-                    *cur = target;
-                } else {
-                    any_moving = true;
-                }
+                self.speeds.stop(key);
             }
+            any_moving |=
+                self.speeds.glide(key, cur, target, dt, pace::CONTROL, TOGGLE_SETTLE_EPS);
         }
 
         any_moving

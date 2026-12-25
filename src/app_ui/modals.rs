@@ -8,7 +8,7 @@ enum BannerIcon {
 
 impl AppUi {
     /// Opens a Settings-style floating modal shell: optional backdrop blur + dimming scrim,
-    /// cubic ease-out lift, solid `Theme::settings_canvas_bg()` fill (no outer Liquid Glass),
+    /// a lift that goes with `open_t`, solid `Theme::settings_canvas_bg()` fill (no outer Liquid Glass),
     /// and rounded `corner_radius` DIP clip.
     /// Returns `Some((panel_rect, ease, pushed_fade, pushed_clip))` when content should render.
     #[allow(clippy::too_many_arguments)]
@@ -30,7 +30,7 @@ impl AppUi {
         let ease = if self.settings.reduce_motion {
             if is_closing { 0.0 } else { 1.0 }
         } else {
-            1.0 - (1.0 - raw_t).powi(3)
+            smoothstep(0.0, 0.7, raw_t)
         };
         if ease <= 0.005 {
             return None;
@@ -50,7 +50,7 @@ impl AppUi {
             });
         }
 
-        let lift_y = (1.0 - ease) * 12.0;
+        let lift_y = if self.settings.reduce_motion { 0.0 } else { (1.0 - raw_t) * 12.0 };
         let panel = RectF::new(base_panel.x, base_panel.y + lift_y, base_panel.w, base_panel.h);
         if !is_closing {
             self.hit_regions.push(HitRegion {

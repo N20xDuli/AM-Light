@@ -143,7 +143,7 @@ impl AppUi {
         let open_t = if self.settings.reduce_motion {
             if is_closing { 0.0 } else { 1.0 }
         } else {
-            self.more_popover_anim_t.clamp(0.0, 1.0)
+            self.more_popover_anim_t
         };
         if open_t <= 0.008 {
             return;
@@ -924,7 +924,7 @@ impl AppUi {
         let open_t = if self.settings.reduce_motion {
             if is_closing { 0.0 } else { 1.0 }
         } else {
-            self.volume_popover_anim_t.clamp(0.0, 1.0)
+            self.volume_popover_anim_t
         };
         if open_t <= 0.012 {
             return;
@@ -1096,7 +1096,7 @@ impl AppUi {
         let open_t = if self.settings.reduce_motion {
             if is_closing { 0.0 } else { 1.0 }
         } else {
-            self.output_device_popover_anim_t.clamp(0.0, 1.0)
+            self.output_device_popover_anim_t
         };
         if open_t <= 0.012 {
             return;
@@ -1729,10 +1729,8 @@ impl AppUi {
         };
         let open_t = if self.settings.reduce_motion {
             if is_closing { 0.0 } else { 1.0 }
-        } else if cm.opens_on_clock() {
-            self.context_menu_anim_t.clamp(0.0, 1.0)
         } else {
-            self.context_menu_open_spring.value
+            self.context_menu_anim_t
         };
         if open_t <= 0.008 {
             if !is_closing {

@@ -63,12 +63,7 @@ impl LyricsControl {
 
 /// Critically damped: plates and colours must not overshoot.
 const fn fade_spring() -> Spring1D {
-    Spring1D::new(0.0, 1.0, 300.0, 34.6)
-}
-
-/// Lightly underdamped, so a glyph springs back when it is let go.
-const fn press_spring() -> Spring1D {
-    Spring1D::new(0.0, 1.0, 430.0, 25.0)
+    Spring1D::paced(0.0, pace::CONTROL)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -91,12 +86,12 @@ impl Default for LyricsControlFx {
     fn default() -> Self {
         let rest = ControlState {
             hover: fade_spring(),
-            press: press_spring(),
+            press: fade_spring(),
             on: fade_spring(),
         };
         Self {
             states: [rest; LyricsControl::COUNT],
-            playing: Spring1D::new(0.0, 1.0, 340.0, 30.0),
+            playing: fade_spring(),
             held: None,
             was_down: false,
             primed: false,
@@ -149,7 +144,12 @@ impl LyricsControlFx {
             let is_lit = lit.is_some_and(|c| c as usize == i && (c.is_slider() || over == lit));
             let is_held = self.held.is_some_and(|c| c as usize == i) && is_lit;
             st.hover.target = if is_lit { 1.0 } else { 0.0 };
-            st.press.target = if is_held { 1.0 } else { 0.0 };
+            // A glyph springs back when it is let go.
+            if is_held {
+                st.press.aim(1.0, pace::PRESS);
+            } else {
+                st.press.aim(0.0, pace::RELEASE);
+            }
         }
         let snap = reduce_motion || !self.primed;
         self.primed = true;
