@@ -1246,6 +1246,11 @@ impl AppUi {
 
         self.menu_press = false;
         if self.is_menu_button_at(x, y) {
+            if !self.show_lyrics_overlay {
+                // No field is meant, even if one lies beneath an open menu's surroundings.
+                self.focus_field_at(f32::MIN, f32::MIN);
+                self.search_sel_anchor = None;
+            }
             self.on_mouse_up(x, y);
             self.mouse_down = true;
             self.menu_press = true;
@@ -1548,6 +1553,42 @@ impl AppUi {
             });
         }
 
+        let focus_changed = self.focus_field_at(x, y);
+        let in_search = self.search_focused;
+        let in_search_clear = in_search
+            && !self.search_query.is_empty()
+            && x >= self.search_box_rect.right() - sidebar::SEARCH_CLEAR_W;
+
+        if in_search && !in_search_clear {
+            let now = Instant::now();
+            let is_dbl = self
+                .search_last_click_at
+                .is_some_and(|t| now.duration_since(t) <= std::time::Duration::from_millis(400));
+            if is_dbl && !self.search_query.is_empty() {
+                self.search_select_all();
+                self.search_last_click_at = None;
+            } else {
+                let idx = self.search_hit_test_x(x);
+                self.search_cursor = idx;
+                self.search_sel_anchor = Some(idx);
+                self.active_drag = Some(ActiveDrag::SearchTextSelect);
+                self.search_last_click_at = Some(now);
+            }
+            return true;
+        } else if !in_search {
+            self.search_sel_anchor = None;
+        }
+        if let Some(id) = self.focused_text_field() {
+            if self.field_edit.begin_select(id, x, y) {
+                self.active_drag = Some(ActiveDrag::FieldTextSelect);
+                return true;
+            }
+        }
+        focus_changed
+    }
+
+    /// Gives the keyboard to the text field at this point and takes it from every other one.
+    fn focus_field_at(&mut self, x: f32, y: f32) -> bool {
         let was_search = self.search_focused;
         let was_tok = self.token_box_focused;
         let was_nas = self.nas_editor.focused_field;
@@ -1556,9 +1597,6 @@ impl AppUi {
         let was_dm = self.bili_video_stage.danmaku_focused;
         let was_dm_block = self.bili_video_stage.dm_block_focused;
         let in_search = !self.bili_video_stage.open && self.search_box_rect.contains(x, y);
-        let in_search_clear = in_search
-            && !self.search_query.is_empty()
-            && x >= self.search_box_rect.right() - sidebar::SEARCH_CLEAR_W;
         self.search_focused = in_search;
         self.token_box_focused =
             self.route == PageRoute::Settings && self.token_box_rect.contains(x, y);
@@ -1586,32 +1624,6 @@ impl AppUi {
                 .map(|i| i as u8);
         } else {
             self.nas_editor.focused_field = None;
-        }
-
-        if in_search && !in_search_clear {
-            let now = Instant::now();
-            let is_dbl = self
-                .search_last_click_at
-                .is_some_and(|t| now.duration_since(t) <= std::time::Duration::from_millis(400));
-            if is_dbl && !self.search_query.is_empty() {
-                self.search_select_all();
-                self.search_last_click_at = None;
-            } else {
-                let idx = self.search_hit_test_x(x);
-                self.search_cursor = idx;
-                self.search_sel_anchor = Some(idx);
-                self.active_drag = Some(ActiveDrag::SearchTextSelect);
-                self.search_last_click_at = Some(now);
-            }
-            return true;
-        } else if !in_search {
-            self.search_sel_anchor = None;
-        }
-        if let Some(id) = self.focused_text_field() {
-            if self.field_edit.begin_select(id, x, y) {
-                self.active_drag = Some(ActiveDrag::FieldTextSelect);
-                return true;
-            }
         }
         was_search != self.search_focused
             || was_tok != self.token_box_focused

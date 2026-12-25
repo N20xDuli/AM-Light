@@ -701,6 +701,14 @@ fn a_menu_opens_and_closes_when_the_button_goes_down() {
     assert!(ui.show_queue_popover);
     ui.show_queue_popover = false;
 
+    // Like any press beside a text field, it ends the typing there.
+    ui.search_focused = true;
+    ui.local_filter_focused = true;
+    ui.on_mouse_down(310.0, 110.0);
+    assert!(!ui.text_input_active() && ui.show_more_popover);
+    ui.on_mouse_up(310.0, 110.0);
+    ui.show_more_popover = false;
+
     // A press that is taken away does not swallow the next click.
     ui.on_mouse_down(310.0, 110.0);
     assert!(ui.cancel_pointer_drag());
