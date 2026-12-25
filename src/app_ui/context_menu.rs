@@ -1053,6 +1053,147 @@ impl AppUi {
         }
     }
 
+    /// Computes the `(eff_anchor, target_pop)` geometry for the compact independent floating
+    /// vertical volume popover strictly above the MiniPlayer capsule with a clean air gap.
+    pub(in crate::app_ui) fn compute_volume_popover_geometry(
+        &self,
+        area: RectF,
+    ) -> Option<(RectF, RectF)> {
+        let anchor = self.volume_popover_anchor;
+        if anchor.w <= 4.0 && self.volume_popover_rect.w <= 4.0 {
+            return None;
+        }
+        let pop_w = 38.0f32;
+        let pop_h = 132.0f32;
+        let min_x = area.x + 12.0;
+        let max_x = (area.right() - pop_w - 12.0).max(min_x);
+        let anchor_cx = if anchor.w > 4.0 {
+            anchor.center_x()
+        } else {
+            self.volume_popover_rect.center_x()
+        };
+        let pop_x = (anchor_cx - pop_w * 0.5).clamp(min_x, max_x);
+        let min_y = area.y + TOP_BAR_GUARD_H + 8.0;
+        let pill_top = area.bottom() - Theme::MINI_PLAYER_HEIGHT - Theme::MINI_PLAYER_BOTTOM_MARGIN;
+        let pop_y = if anchor.h > 4.0 {
+            (pill_top - pop_h - 8.0)
+                .min(anchor.y - pop_h - 12.0)
+                .max(min_y)
+        } else {
+            (pill_top - pop_h - 8.0).max(min_y)
+        };
+        let computed = RectF::new(pop_x, pop_y, pop_w, pop_h);
+        let eff_anchor = if anchor.w > 4.0 && anchor.h > 4.0 {
+            anchor
+        } else {
+            RectF::new(
+                computed.center_x() - 16.0,
+                pill_top + (Theme::MINI_PLAYER_HEIGHT - 32.0) * 0.5,
+                32.0,
+                32.0,
+            )
+        };
+        Some((eff_anchor, computed))
+    }
+
+    fn collapse_volume_popover_morph_at_anchor(&mut self) {
+        let rm = self.settings.reduce_motion;
+        if !self.volume_popover_morph.is_open && !(rm && self.volume_popover_morph.active) {
+            return;
+        }
+        let eff_anchor = if self.volume_popover_anchor.w > 4.0 && self.volume_popover_anchor.h > 4.0
+        {
+            self.volume_popover_anchor
+        } else {
+            self.volume_popover_morph.from_rect
+        };
+        let source_r = (eff_anchor.w.min(eff_anchor.h) * 0.5).max(0.0);
+        self.volume_popover_morph
+            .collapse_into(eff_anchor, source_r, rm);
+        if !rm && self.volume_popover_morph.active {
+            let close_spring = crate::popover_morph::LrSpring::new(0.32, 0.0);
+            self.volume_popover_morph.x.spring = close_spring;
+            self.volume_popover_morph.y.spring = close_spring;
+            self.volume_popover_morph.w.spring = close_spring;
+            self.volume_popover_morph.h.spring = close_spring;
+            self.volume_popover_morph.radius.spring = close_spring;
+        }
+    }
+
+    /// Synchronizes `volume_popover_morph` with `show_volume_popover`, preserving velocity on
+    /// mid-flight open/close reversals and retargeting cleanly on window resize.
+    pub(in crate::app_ui) fn sync_volume_popover_morph(&mut self, area: RectF) {
+        if self.settings.player_bar_volume_expanded {
+            self.show_volume_popover = false;
+            self.volume_popover_leave_sec = 0.0;
+            self.volume_popover_morph.is_open = false;
+            self.volume_popover_morph.active = false;
+            self.volume_popover_morph.presence.snap(0.0);
+            return;
+        }
+        let Some((eff_anchor, computed)) = self.compute_volume_popover_geometry(area) else {
+            if !self.show_volume_popover && self.volume_popover_morph.active {
+                self.volume_popover_morph.is_open = false;
+                self.volume_popover_morph.active = false;
+                self.volume_popover_morph.presence.snap(0.0);
+            }
+            return;
+        };
+        let source_r = (eff_anchor.w.min(eff_anchor.h) * 0.5).max(0.0);
+        let corner_r = computed.w * 0.5;
+        let rm = self.settings.reduce_motion;
+        if self.show_volume_popover {
+            self.volume_popover_rect = computed;
+            if !self.volume_popover_morph.is_open {
+                self.volume_popover_morph.expand_from(
+                    eff_anchor,
+                    source_r,
+                    computed,
+                    corner_r,
+                    rm,
+                );
+                if !rm {
+                    let open_spring = crate::popover_morph::LrSpring::new(0.46, 0.14);
+                    self.volume_popover_morph.x.spring = open_spring;
+                    self.volume_popover_morph.y.spring = open_spring;
+                    self.volume_popover_morph.w.spring = open_spring;
+                    self.volume_popover_morph.h.spring = open_spring;
+                    self.volume_popover_morph.radius.spring = open_spring;
+                }
+            } else if rm && !self.volume_popover_morph.all_at_rest() {
+                self.volume_popover_morph.expand_from(
+                    eff_anchor,
+                    source_r,
+                    computed,
+                    corner_r,
+                    true,
+                );
+            } else if self.volume_popover_morph.target_rect != computed {
+                self.volume_popover_morph
+                    .retarget_layout(computed, corner_r);
+                if !rm && !self.volume_popover_morph.all_at_rest() {
+                    let open_spring = crate::popover_morph::LrSpring::new(0.46, 0.14);
+                    self.volume_popover_morph.x.spring = open_spring;
+                    self.volume_popover_morph.y.spring = open_spring;
+                    self.volume_popover_morph.w.spring = open_spring;
+                    self.volume_popover_morph.h.spring = open_spring;
+                    self.volume_popover_morph.radius.spring = open_spring;
+                }
+            }
+        } else if self.volume_popover_morph.is_open || (rm && self.volume_popover_morph.active) {
+            self.volume_popover_morph
+                .collapse_into(eff_anchor, source_r, rm);
+            if !rm && self.volume_popover_morph.active {
+                let close_spring = crate::popover_morph::LrSpring::new(0.32, 0.0);
+                self.volume_popover_morph.x.spring = close_spring;
+                self.volume_popover_morph.y.spring = close_spring;
+                self.volume_popover_morph.w.spring = close_spring;
+                self.volume_popover_morph.h.spring = close_spring;
+                self.volume_popover_morph.radius.spring = close_spring;
+            }
+        }
+    }
+
     /// Evaluates hover proximity, corridor retention, and brief leave grace for the collapsed
     /// player-bar vertical volume popover.
     pub(in crate::app_ui) fn update_volume_popover_hover(&mut self, mouse: (f32, f32), dt: f32) {
@@ -1067,26 +1208,44 @@ impl AppUi {
             && self.context_menu.is_none()
             && !self.has_blocking_secondary_overlay();
         if !can_show {
+            let was_open = self.show_volume_popover;
             self.show_volume_popover = false;
             self.volume_popover_leave_sec = 0.0;
+            if was_open || self.volume_popover_morph.is_open {
+                self.collapse_volume_popover_morph_at_anchor();
+            }
             return;
         }
         let dragging = matches!(self.active_drag, Some(ActiveDrag::VerticalVolume(_)));
         let (mx, my) = mouse;
         let anchor = self.volume_popover_anchor;
-        let near_anchor = anchor.inset(-6.0, -8.0).contains(mx, my);
-        let in_open_corridor = if self.show_volume_popover && self.volume_popover_rect.w > 4.0 {
+        let near_anchor = RectF::new(
+            anchor.x - 3.0,
+            anchor.y - 8.0,
+            anchor.w + 9.0,
+            anchor.h + 14.0,
+        )
+        .contains(mx, my);
+        let (in_pop, in_gap_bridge) = if self.show_volume_popover && self.volume_popover_rect.w > 4.0
+        {
             let pop = self.volume_popover_rect;
-            let corr_x = pop.x.min(anchor.x) - 6.0;
-            let corr_r = pop.right().max(anchor.right()) + 6.0;
-            let corr_y = pop.y - 6.0;
-            let corr_b = pop.bottom().max(anchor.bottom()) + 8.0;
-            RectF::new(corr_x, corr_y, (corr_r - corr_x).max(0.0), (corr_b - corr_y).max(0.0))
-                .contains(mx, my)
+            let in_pop = pop.inset(-6.0, -6.0).contains(mx, my);
+            let bridge_x = pop.x.min(anchor.x) - 4.0;
+            let bridge_r = pop.right().max(anchor.right()) + 4.0;
+            let bridge_y = pop.bottom() - 2.0;
+            let bridge_b = anchor.y + 2.0;
+            let in_gap_bridge = RectF::new(
+                bridge_x,
+                bridge_y,
+                (bridge_r - bridge_x).max(0.0),
+                (bridge_b - bridge_y).max(0.0),
+            )
+            .contains(mx, my);
+            (in_pop, in_gap_bridge)
         } else {
-            false
+            (false, false)
         };
-        if dragging || near_anchor || in_open_corridor {
+        if dragging || near_anchor || in_pop || in_gap_bridge {
             if !self.show_volume_popover {
                 self.show_volume_popover = true;
                 if self.settings.reduce_motion {
@@ -1104,44 +1263,46 @@ impl AppUi {
             if self.settings.reduce_motion || mx < -9000.0 || my < -9000.0 {
                 self.show_volume_popover = false;
                 self.volume_popover_leave_sec = 0.0;
+                self.collapse_volume_popover_morph_at_anchor();
             } else {
                 self.volume_popover_leave_sec += dt.clamp(0.0, 0.1);
-                if self.volume_popover_leave_sec >= 0.16 {
+                if self.volume_popover_leave_sec >= 0.20 {
                     self.show_volume_popover = false;
                     self.volume_popover_leave_sec = 0.0;
+                    self.collapse_volume_popover_morph_at_anchor();
                 }
             }
         }
     }
 
-    /// Vertical top-to-bottom Liquid Glass volume popover anchored above the collapsed speaker
-    /// icon in the bottom playback control bar.
+    /// Compact, independent vertical Liquid Glass volume popover floating cleanly above the
+    /// MiniPlayer capsule so the original bar speaker icon stays visible and clickable.
     pub(in crate::app_ui) fn draw_volume_popover(&mut self, r: &mut D2DRenderer, area: RectF) {
         if self.settings.player_bar_volume_expanded {
             return;
         }
-        let is_closing = !self.show_volume_popover;
-        let open_t = if self.settings.reduce_motion {
-            if is_closing { 0.0 } else { 1.0 }
-        } else {
-            self.volume_popover_anim_t.clamp(0.0, 1.0)
+        let Some((eff_anchor, computed)) = self.compute_volume_popover_geometry(area) else {
+            return;
         };
-        if open_t <= 0.012 {
-            return;
+        let was_open = self.volume_popover_morph.is_open;
+        self.sync_volume_popover_morph(area);
+        if self.show_volume_popover
+            && !was_open
+            && !self.settings.reduce_motion
+            && !self.volume_popover_morph.is_visible()
+        {
+            let step_dt = if self.frame_dt.is_finite() && self.frame_dt > 0.0 {
+                (self.frame_dt * clamp_animation_speed(self.settings.animation_speed)).min(0.16)
+            } else {
+                1.0 / 60.0
+            };
+            let _ = self.volume_popover_morph.step(step_dt);
         }
-        let anchor = self.volume_popover_anchor;
-        if anchor.w <= 4.0 && self.volume_popover_rect.w <= 4.0 {
+        let Some(pose) = self.volume_popover_morph.pose() else {
             return;
-        }
-        let pop_w = 44.0f32;
-        let pop_h = 192.0f32;
-        let min_x = area.x + 12.0;
-        let max_x = (area.right() - pop_w - 12.0).max(min_x);
-        let pop_x = (anchor.center_x() - pop_w * 0.5).clamp(min_x, max_x);
-        let bottom_pad = ((pop_w - anchor.h.max(32.0)) * 0.5).max(4.0);
-        let min_y = area.y + TOP_BAR_GUARD_H + 8.0;
-        let pop_y = (anchor.bottom() + bottom_pad - pop_h).max(min_y);
-        let computed = RectF::new(pop_x, pop_y, pop_w, pop_h);
+        };
+
+        let is_closing = !self.show_volume_popover;
         let pop = if is_closing
             && self.volume_popover_rect.w > 10.0
             && self.volume_popover_rect.h > 10.0
@@ -1152,26 +1313,32 @@ impl AppUi {
             computed
         };
 
-        let hit_mark = self.hit_regions.len();
+        let track_w = 5.0f32;
+        let track_h = 88.0f32;
+        let track = RectF::new(
+            pop.center_x() - track_w * 0.5,
+            pop.y + 30.0,
+            track_w,
+            track_h,
+        );
+        let track_hit_y = track.y - 8.0;
+        let track_hit = RectF::new(
+            pop.x,
+            track_hit_y,
+            pop.w,
+            (track.h + 16.0).min((pop.bottom() - track_hit_y).max(0.0)),
+        );
         if !is_closing {
             self.hit_regions.push(HitRegion {
                 rect: pop,
                 action: UiAction::SwallowClick,
             });
+            self.hit_regions.push(HitRegion {
+                rect: track_hit,
+                action: UiAction::ScrubVerticalVolume(track),
+            });
         }
 
-        let eff_anchor = if anchor.w > 4.0 && anchor.h > 4.0 {
-            anchor
-        } else {
-            RectF::new(
-                pop.center_x() - 16.0,
-                pop.bottom() - bottom_pad - 32.0,
-                32.0,
-                32.0,
-            )
-        };
-        let corner_r = pop_w * 0.5;
-        let pose = compute_liquid_glass_more_pose(pop, eff_anchor, corner_r, open_t, is_closing);
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,
@@ -1180,13 +1347,32 @@ impl AppUi {
             pose.blur_boost,
             self.glass_off(),
         );
-        if pose.alpha <= 0.015 {
-            if is_closing {
-                self.hit_regions.truncate(hit_mark);
-            }
+        if pose.alpha <= 0.015 || pose.content_alpha <= 0.01 {
             return;
         }
-        let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
+        let morph_guard = if pose.is_settled {
+            (false, false)
+        } else {
+            let pushed_layer = r.push_rounded_opacity_layer(
+                pose.rect,
+                pose.radius,
+                pose.content_alpha.clamp(0.0, 1.0),
+            );
+            let prog =
+                ((pose.rect.h - eff_anchor.h) / (pop.h - eff_anchor.h).max(1.0)).clamp(0.0, 1.06);
+            let s = 0.90 + 0.10 * prog;
+            let tx = pose.rect.center_x() - s * pop.center_x();
+            let ty = pose.rect.center_y() - s * pop.center_y();
+            r.set_transform(&windows_numerics::Matrix3x2 {
+                M11: s,
+                M12: 0.0,
+                M21: 0.0,
+                M22: s,
+                M31: tx,
+                M32: ty,
+            });
+            (pushed_layer, true)
+        };
 
         let vol = self
             .smtc
@@ -1201,8 +1387,8 @@ impl AppUi {
         };
         r.draw_mono_text(
             &pct_label,
-            RectF::new(pop.x + 2.0, pop.y + 8.0, pop.w - 4.0, 15.0),
-            10.5,
+            RectF::new(pop.x + 2.0, pop.y + 9.0, pop.w - 4.0, 14.0),
+            10.0,
             600,
             if dragging {
                 Theme::text_primary()
@@ -1213,14 +1399,6 @@ impl AppUi {
             true,
         );
 
-        let track_w = 6.0f32;
-        let track_h = 114.0f32;
-        let track = RectF::new(
-            pop.center_x() - track_w * 0.5,
-            pop.y + 32.0,
-            track_w,
-            track_h,
-        );
         r.fill_rounded_rect(track, track_w * 0.5, Theme::ink(0.16));
         if vol > 0.005 {
             let fill_h = (track.h * vol).max(track_w);
@@ -1254,42 +1432,8 @@ impl AppUi {
                 1.0,
             );
         }
-        self.hit_regions.push(HitRegion {
-            rect: RectF::new(pop.x, track.y - 8.0, pop.w, track.h + 16.0),
-            action: UiAction::ScrubVerticalVolume(track),
-        });
-
-        let mute_r = RectF::new(
-            pop.center_x() - 16.0,
-            pop.bottom() - bottom_pad - 32.0,
-            32.0,
-            32.0,
-        );
-        let mhov = mute_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let mhov_t = self.eval_hover_alpha(fnv1a_hover_key("vol_pop", "mute"), mhov);
-        if mhov_t > 0.005 {
-            r.fill_rounded_rect(mute_r, 16.0, Theme::control_fill_hover().with_alpha(0.75 * mhov_t));
-        }
-        r.draw_icon(SfIcon::Speaker, mute_r.inset(7.0, 7.0), Theme::text_primary());
-        if vol <= 0.005 {
-            r.draw_line(
-                mute_r.x + 8.0,
-                mute_r.y + 8.0,
-                mute_r.right() - 8.0,
-                mute_r.bottom() - 8.0,
-                Theme::text_primary(),
-                1.6,
-            );
-        }
-        self.hit_regions.push(HitRegion {
-            rect: mute_r,
-            action: UiAction::ToggleBiliMute,
-        });
 
         Self::end_popover_morph_content(r, morph_guard);
-        if is_closing {
-            self.hit_regions.truncate(hit_mark);
-        }
     }
 
     pub(in crate::app_ui) fn draw_output_device_popover(&mut self, r: &mut D2DRenderer, win_rect: RectF) {

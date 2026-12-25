@@ -1006,6 +1006,34 @@ pub(in crate::app_ui) async fn resolve_and_start_native_track(
 
     if backend_tag == "bilibili" || track.id.starts_with("bili:") {
         let (ck, q, cdn_pref, prefer_dolby) = runtime_ctx::bili_stream_creds();
+        if let Some(eg) = expected_gen {
+            if native_player::current_session_gen() != eg {
+                return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+            }
+        }
+        let preload_key = native_player::PreloadedBiliAudioKey {
+            track_id: track.id.trim().to_string(),
+            quality: q,
+            cdn_pref,
+            prefer_dolby,
+            cookie_fp: bilibili_api::cookie_fingerprint(ck.as_deref()),
+        };
+        if let Some((preloaded_stream, audio_seed)) =
+            native_player::take_preloaded_bili_audio(&preload_key)
+        {
+            return tokio::task::spawn_blocking(move || {
+                native_player::start_playback_range_stream_seeded_for_gen(
+                    "bilibili",
+                    queue_replace,
+                    jump_index,
+                    preloaded_stream,
+                    audio_seed,
+                    expected_gen,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        }
         let opts = bilibili_api::BiliStreamResolveOpts {
             quality: q,
             cdn_pref,

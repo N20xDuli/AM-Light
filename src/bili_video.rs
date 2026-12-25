@@ -14,7 +14,7 @@
 
 use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::io::{ErrorKind, Read};
@@ -69,7 +69,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::bilibili_api::{
     video_short_side, BiliDashVideoStream, BiliVideoAndDanmakuMeta, BiliVideoCodec,
-    BiliVideoCodecPref,
+    BiliVideoCodecPref, BilibiliCdnPref, BilibiliQuality,
 };
 
 /// Maximum decoded output width on zero-copy hardware DXVA (`3840` = 4K).
@@ -114,6 +114,20 @@ const MAX_CACHED_VPIVS: usize = 32;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Target output frame rate for the optional `ffmpeg.exe` software fallback pipe.
 const FFMPEG_FALLBACK_FPS: f64 = 24.0;
+/// Maximum lead (seconds) before a staged non-initial frame may be published (`<= target + 8ms`).
+const PENDING_FRAME_PUBLISH_LEAD_SEC: f64 = 0.008;
+/// Maximum cached entries held by [`BiliPortraitPreloader`] (`<= 2` slots, `<= 4 MiB` total RAM).
+const PORTRAIT_PRELOAD_MAX_SLOTS: usize = 2;
+/// Time-to-live for cached portrait vertical swipe preload entries (`45 s`).
+const PORTRAIT_PRELOAD_TTL: Duration = Duration::from_secs(45);
+/// Debounce delay before firing network I/O for a scheduled portrait preload (`250 ms`).
+const PORTRAIT_PRELOAD_DEBOUNCE: Duration = Duration::from_millis(250);
+/// Hard network timeout covering resolve + parallel video/audio block prefetch (`10 s`).
+const PORTRAIT_PRELOAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum video prefix prefetched per portrait preload slot (`2 × 512 KiB = 1.0 MiB`).
+const PORTRAIT_PRELOAD_VIDEO_MAX_BYTES: u64 = VIDEO_PROXY_BLOCK_BYTES * 2;
+/// Minimum remaining signed URL lifetime before a cached preload entry is discarded (`120 s`).
+const PORTRAIT_PRELOAD_URL_EXPIRY_MARGIN_SECS: u64 = 120;
 
 // ============================================================================
 // Public Domain Types
@@ -987,6 +1001,8 @@ pub struct BiliVideoEngine {
     shared: Arc<(Mutex<SharedVideoState>, Condvar)>,
     signals: Arc<VideoAtomicSignals>,
     wake_hwnd: Arc<AtomicUsize>,
+    startup_hold: Arc<AtomicBool>,
+    preloader: Arc<BiliPortraitPreloader>,
     worker_started: AtomicBool,
     session_counter: AtomicU64,
     switch_counter: AtomicU64,
@@ -1009,6 +1025,8 @@ impl BiliVideoEngine {
             shared: Arc::new((Mutex::new(state), Condvar::new())),
             signals,
             wake_hwnd: Arc::new(AtomicUsize::new(0)),
+            startup_hold: Arc::new(AtomicBool::new(false)),
+            preloader: Arc::new(BiliPortraitPreloader::new()),
             worker_started: AtomicBool::new(false),
             session_counter: AtomicU64::new(0),
             switch_counter: AtomicU64::new(0),
@@ -1020,6 +1038,303 @@ impl BiliVideoEngine {
 
     pub fn set_wake_hwnd(&self, hwnd: usize) {
         self.wake_hwnd.store(hwnd, Ordering::Release);
+    }
+
+    /// Arms or releases the startup hold gate. While held (`true`), the decoder still downloads
+    /// and decodes frame 0 at full speed (`proxy_paused = false`) and publishes frame 0, then
+    /// parks cleanly on frame 0 with 0 frame advance until released (`false`).
+    pub fn set_startup_hold(&self, hold: bool) {
+        let prev = self.startup_hold.swap(hold, Ordering::AcqRel);
+        if prev != hold {
+            if let Ok(st) = self.shared.0.lock() {
+                if hold && st.clock.active && st.latest_frame.is_none() {
+                    st.proxy_paused.store(false, Ordering::Release);
+                }
+                self.shared.1.notify_all();
+            }
+        }
+    }
+
+    /// Cancels any in-flight portrait vertical-swipe preload task, bumps the preload generation,
+    /// and when `clear_cache == true` immediately frees both video and `native_player` audio
+    /// preload RAM slots.
+    pub fn cancel_portrait_preload(&self, clear_cache: bool) {
+        self.preloader.cancel(clear_cache);
+    }
+
+    /// Returns the number of live (non-expired) video entries currently in the portrait preload cache.
+    pub fn preload_cache_len(&self) -> usize {
+        self.preloader.cache_len()
+    }
+
+    /// Schedules bounded background preloading of the adjacent portrait video (1 in-flight task,
+    /// 250ms debounce, 10s hard timeout, 2-slot LRU, 45s TTL, <= 1.0 MiB video + <= 1.0 MiB audio).
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_portrait_preload(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        track_id: String,
+        bvid: String,
+        cid: Option<u64>,
+        cookie: String,
+        max_height: u32,
+        codec_pref: BiliVideoCodecPref,
+        cdn_pref: BilibiliCdnPref,
+        audio_quality: BilibiliQuality,
+        prefer_dolby: bool,
+        hw_accel: bool,
+    ) {
+        let track_id_clean = track_id.trim().to_string();
+        let bvid_clean = bvid.trim().to_string();
+        if track_id_clean.is_empty() && bvid_clean.is_empty() {
+            return;
+        }
+        let resolve_target = if !bvid_clean.is_empty() {
+            bvid_clean
+        } else {
+            track_id_clean.clone()
+        };
+        let cookie_fp = crate::bilibili_api::cookie_fingerprint(
+            (!cookie.trim().is_empty()).then_some(cookie.as_str()),
+        );
+        let key = PortraitPreloadKey {
+            track_id: track_id_clean,
+            max_height,
+            codec_pref,
+            cdn_pref,
+            cookie_fp,
+        };
+        if self.preloader.touch_if_fresh(&key) {
+            return;
+        }
+
+        let my_gen = self.preloader.begin_new_generation();
+        let caps = self.capabilities();
+        let preloader = Arc::clone(&self.preloader);
+        let handle = rt.handle().spawn(async move {
+            tokio::time::sleep(PORTRAIT_PRELOAD_DEBOUNCE).await;
+            if preloader.gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            let _ = tokio::time::timeout(PORTRAIT_PRELOAD_TIMEOUT, async {
+                let Ok((meta, audio_stream)) = crate::bilibili_api::resolve_bili_preload_bundle(
+                    &resolve_target,
+                    cid,
+                    &cookie,
+                    cdn_pref,
+                    max_height,
+                    codec_pref,
+                    audio_quality,
+                    prefer_dolby,
+                )
+                .await
+                else {
+                    return;
+                };
+                if preloader.gen.load(Ordering::Acquire) != my_gen {
+                    return;
+                }
+                let candidates = collect_video_stream_candidates(&meta);
+                if candidates.is_empty() {
+                    return;
+                }
+                let order =
+                    plan_stream_order(&candidates, codec_pref, max_height, caps, hw_accel);
+                let ordered_streams: Vec<BiliDashVideoStream> =
+                    order.into_iter().map(|i| candidates[i].clone()).collect();
+                if ordered_streams.is_empty() {
+                    return;
+                }
+
+                let (video_res, audio_res) = tokio::join!(
+                    prefetch_portrait_video_blocks(
+                        &meta.referer,
+                        &ordered_streams,
+                        &preloader.gen,
+                        my_gen,
+                    ),
+                    crate::native_player::prefetch_bili_audio_block0(&audio_stream),
+                );
+                if preloader.gen.load(Ordering::Acquire) != my_gen {
+                    return;
+                }
+
+                if let Ok(audio_seed) = audio_res {
+                    crate::native_player::store_preloaded_bili_audio(
+                        crate::native_player::PreloadedBiliAudio {
+                            key: crate::native_player::PreloadedBiliAudioKey {
+                                track_id: key.track_id.clone(),
+                                quality: audio_quality,
+                                cdn_pref,
+                                prefer_dolby,
+                                cookie_fp,
+                            },
+                            stream: audio_stream,
+                            seed: audio_seed,
+                            stored_at: Instant::now(),
+                        },
+                    );
+                }
+
+                if let Ok((selected_stream_idx, seeded_video)) = video_res {
+                    preloader.insert(PreloadedPortraitEntry {
+                        key,
+                        meta,
+                        ordered_streams,
+                        selected_stream_idx,
+                        seeded_video,
+                        stored_at: Instant::now(),
+                    });
+                }
+            })
+            .await;
+        });
+
+        self.preloader.store_inflight(my_gen, handle.abort_handle());
+    }
+
+    /// Consumes a fresh preloaded portrait entry matching `(track_id, max_height, codec_pref,
+    /// cdn_pref, cookie)` and immediately starts playback directly from its RAM video seed
+    /// (0 WAN RTT for blocks 0..2), returning `Some(meta)` on hit or `None` on miss.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_start_preloaded_stream(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        track_id: &str,
+        max_height: u32,
+        codec_pref: BiliVideoCodecPref,
+        cdn_pref: BilibiliCdnPref,
+        cookie: &str,
+        start_pos_sec: f64,
+        is_playing: bool,
+    ) -> Option<BiliVideoAndDanmakuMeta> {
+        let cookie_fp = crate::bilibili_api::cookie_fingerprint(
+            (!cookie.trim().is_empty()).then_some(cookie),
+        );
+        let key = PortraitPreloadKey {
+            track_id: track_id.trim().to_string(),
+            max_height,
+            codec_pref,
+            cdn_pref,
+            cookie_fp,
+        };
+        let entry = self.preloader.take(&key)?;
+        let meta_ret = entry.meta.clone();
+        if self.start_stream_with_seed(
+            rt,
+            entry.meta,
+            entry.ordered_streams,
+            entry.selected_stream_idx,
+            entry.seeded_video,
+            codec_pref,
+            start_pos_sec,
+            is_playing,
+        ) {
+            Some(meta_ret)
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_stream_with_seed(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        meta: BiliVideoAndDanmakuMeta,
+        ordered_streams: Vec<BiliDashVideoStream>,
+        selected_stream_idx: usize,
+        seeded_video: SeededVideoStream,
+        codec_pref: BiliVideoCodecPref,
+        initial_pos_sec: f64,
+        is_playing: bool,
+    ) -> bool {
+        let Some(selected) = ordered_streams.get(selected_stream_idx).cloned() else {
+            return false;
+        };
+        self.stop();
+
+        let requested_codec = match codec_pref {
+            BiliVideoCodecPref::Auto => selected.codec,
+            BiliVideoCodecPref::Av1 => BiliVideoCodec::Av1,
+            BiliVideoCodecPref::Hevc => BiliVideoCodec::Hevc,
+            BiliVideoCodecPref::Avc => BiliVideoCodec::Avc,
+        };
+        let cdn_host = seeded_video
+            .urls
+            .get(seeded_video.active_idx)
+            .or_else(|| seeded_video.urls.first())
+            .map(|u| extract_url_host(u))
+            .unwrap_or_default();
+
+        let paused_flag = match self.shared.0.lock() {
+            Ok(st) => {
+                st.proxy_paused.store(false, Ordering::Release);
+                Arc::clone(&st.proxy_paused)
+            }
+            Err(_) => return false,
+        };
+        let rt_handle = rt.handle().clone();
+        let Ok(proxy) = VideoRangeProxy::start(&rt_handle, seeded_video, paused_flag) else {
+            return false;
+        };
+        let local_url = proxy.local_url().to_string();
+
+        self.ensure_worker_started();
+        let sess_id = self.session_counter.fetch_add(1, Ordering::AcqRel) + 1;
+
+        let old_proxy = if let Ok(mut st) = self.shared.0.lock() {
+            st.clock.active = true;
+            st.clock.session_id = sess_id;
+            st.clock.position_sec = if initial_pos_sec.is_finite() {
+                initial_pos_sec.max(0.0)
+            } else {
+                0.0
+            };
+            st.clock.is_playing = is_playing;
+            st.proxy_paused.store(false, Ordering::Release);
+            st.clock.seek_epoch = st.clock.seek_epoch.wrapping_add(1);
+            st.completed_seek_epoch = 0;
+            st.clock.source = Some(VideoMediaSource::HttpStream(local_url));
+            st.clock.stream_idx = selected_stream_idx;
+            st.clock.codecs = selected.codecs.clone();
+            st.clock.codec = selected.codec;
+            st.clock.stream_width = selected.width;
+            st.clock.stream_height = selected.height;
+            st.clock.requested_codec = requested_codec;
+            st.bandwidth_bps = selected.bandwidth;
+            st.stream_fps = selected.frame_rate.clone();
+            st.cdn_host = cdn_host;
+            st.decoded_frames = 0;
+            st.dropped_frames = 0;
+            st.av_sync_ms = 0;
+            st.switching_label = None;
+            st.pending_switch = None;
+            let prev = st.proxy.replace(proxy);
+            st.session = Some(StreamSession {
+                session_id: sess_id,
+                bvid: meta.bvid,
+                cid: meta.cid,
+                referer: meta.referer,
+                ordered_streams,
+                current_stream_idx: selected_stream_idx,
+                tried_codecs: Vec::new(),
+                last_error: None,
+                rt_handle: Some(rt_handle),
+            });
+            st.status = Some(BiliVideoStatus::Buffering {
+                progress: Some(0.92),
+                label: format!("正在初始化 {} 流式解码器…", selected.codec.short_label()),
+            });
+            st.sync_signals();
+            self.shared.1.notify_all();
+            prev
+        } else {
+            drop(proxy);
+            return false;
+        };
+        drop(old_proxy);
+        wake_ui(self.wake_hwnd.load(Ordering::Acquire));
+        true
     }
 
     /// Attaches optional DXGI / D3D11 handles for hardware DXVA decoding (`IMFDXGIDeviceManager`
@@ -1123,11 +1438,14 @@ impl BiliVideoEngine {
         }
         let shared = Arc::clone(&self.shared);
         let wake_hwnd = Arc::clone(&self.wake_hwnd);
+        let startup_hold = Arc::clone(&self.startup_hold);
         let frame_seq = Arc::clone(&self.frame_seq_counter);
         let inflight = Arc::clone(&self.inflight_download);
         let spawn_res = std::thread::Builder::new()
             .name("am-bili-video".to_string())
-            .spawn(move || video_decoder_worker_loop(shared, wake_hwnd, frame_seq, inflight));
+            .spawn(move || {
+                video_decoder_worker_loop(shared, wake_hwnd, startup_hold, frame_seq, inflight)
+            });
         if spawn_res.is_err() {
             self.worker_started.store(false, Ordering::Release);
         }
@@ -1542,8 +1860,13 @@ impl BiliVideoEngine {
             if jumped {
                 st.clock.seek_epoch = st.clock.seek_epoch.wrapping_add(1);
             }
-            let seek_pending =
-                st.clock.seek_epoch != st.completed_seek_epoch || st.latest_frame.is_none();
+            let cold_start_need_blocks = st
+                .proxy
+                .as_ref()
+                .is_some_and(|p| !p.has_cold_start_buffer());
+            let seek_pending = st.clock.seek_epoch != st.completed_seek_epoch
+                || st.latest_frame.is_none()
+                || cold_start_need_blocks;
             st.proxy_paused
                 .store(!is_playing && !seek_pending, Ordering::Release);
             if jumped || state_changed {
@@ -1833,6 +2156,7 @@ impl BiliVideoEngine {
 
 impl Drop for BiliVideoEngine {
     fn drop(&mut self) {
+        self.cancel_portrait_preload(true);
         abort_inflight_download(&self.inflight_download);
         abort_inflight_download(&self.inflight_switch);
         let (old_frame, old_dxva, old_proxy) = if let Ok(mut st) = self.shared.0.lock() {
@@ -1908,12 +2232,23 @@ fn publish_frame(
     sess_id: u64,
     frame: DecodedVideoFrame,
 ) {
+    publish_frame_with_sync_delta(shared, wake_hwnd, sess_id, frame, None);
+}
+
+fn publish_frame_with_sync_delta(
+    shared: &Arc<(Mutex<SharedVideoState>, Condvar)>,
+    wake_hwnd: &Arc<AtomicUsize>,
+    sess_id: u64,
+    frame: DecodedVideoFrame,
+    sync_delta_sec: Option<f64>,
+) {
     let mut published = false;
     let dropped = if let Ok(mut st) = shared.0.lock() {
         if st.clock.active && st.clock.session_id == sess_id {
             published = true;
             st.decoded_frames = st.decoded_frames.saturating_add(1);
-            let sync_ms = ((frame.pts_sec - st.clock.position_sec) * 1000.0).round();
+            let delta = sync_delta_sec.unwrap_or(frame.pts_sec - st.clock.position_sec);
+            let sync_ms = (delta * 1000.0).round();
             if sync_ms.is_finite() {
                 st.av_sync_ms = sync_ms.clamp(-99_999.0, 99_999.0) as i32;
             }
@@ -1992,6 +2327,7 @@ struct VideoProxyStats {
     upstream_block_hits: AtomicUsize,
     mirror_failures: AtomicUsize,
     total_bytes: AtomicU64,
+    cached_blocks: AtomicUsize,
 }
 
 struct SeededVideoStream {
@@ -2001,6 +2337,347 @@ struct SeededVideoStream {
     total_len: Option<u64>,
     accepts_ranges: bool,
     initial_blocks: Vec<(u64, Arc<Vec<u8>>)>,
+}
+
+// ============================================================================
+// Bounded 2-Slot Portrait Vertical Swipe Preloader (`<= 4 MiB` total RAM, 0 VRAM/disk)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PortraitPreloadKey {
+    track_id: String,
+    max_height: u32,
+    codec_pref: BiliVideoCodecPref,
+    cdn_pref: BilibiliCdnPref,
+    cookie_fp: u64,
+}
+
+struct PreloadedPortraitEntry {
+    key: PortraitPreloadKey,
+    meta: BiliVideoAndDanmakuMeta,
+    ordered_streams: Vec<BiliDashVideoStream>,
+    selected_stream_idx: usize,
+    seeded_video: SeededVideoStream,
+    stored_at: Instant,
+}
+
+struct PortraitPreloadCache {
+    slots: VecDeque<PreloadedPortraitEntry>,
+}
+
+impl PortraitPreloadCache {
+    fn new() -> Self {
+        Self {
+            slots: VecDeque::with_capacity(PORTRAIT_PRELOAD_MAX_SLOTS),
+        }
+    }
+
+    fn is_entry_expired(entry: &PreloadedPortraitEntry, now: Instant) -> bool {
+        if now.saturating_duration_since(entry.stored_at) >= PORTRAIT_PRELOAD_TTL {
+            return true;
+        }
+        entry
+            .seeded_video
+            .urls
+            .get(entry.seeded_video.active_idx)
+            .or_else(|| entry.seeded_video.urls.first())
+            .is_some_and(|u| {
+                crate::bilibili_api::is_stream_url_expiring(
+                    u,
+                    PORTRAIT_PRELOAD_URL_EXPIRY_MARGIN_SECS,
+                )
+            })
+    }
+
+    fn purge_expired(&mut self, now: Instant) {
+        self.slots.retain(|e| !Self::is_entry_expired(e, now));
+    }
+
+    fn touch_if_fresh(&mut self, key: &PortraitPreloadKey, now: Instant) -> bool {
+        self.purge_expired(now);
+        let Some(pos) = self.slots.iter().position(|e| &e.key == key) else {
+            return false;
+        };
+        if let Some(entry) = self.slots.remove(pos) {
+            self.slots.push_back(entry);
+        }
+        true
+    }
+
+    fn insert(&mut self, entry: PreloadedPortraitEntry, now: Instant) {
+        self.purge_expired(now);
+        if Self::is_entry_expired(&entry, now) {
+            return;
+        }
+        self.slots.retain(|e| e.key != entry.key);
+        while self.slots.len() >= PORTRAIT_PRELOAD_MAX_SLOTS {
+            self.slots.pop_front();
+        }
+        self.slots.push_back(entry);
+    }
+
+    fn take(&mut self, key: &PortraitPreloadKey, now: Instant) -> Option<PreloadedPortraitEntry> {
+        self.purge_expired(now);
+        let pos = self.slots.iter().position(|e| &e.key == key)?;
+        self.slots.remove(pos)
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    fn len(&mut self, now: Instant) -> usize {
+        self.purge_expired(now);
+        self.slots.len()
+    }
+}
+
+struct BiliPortraitPreloader {
+    gen: AtomicU64,
+    inflight: Mutex<Option<tokio::task::AbortHandle>>,
+    cache: Mutex<PortraitPreloadCache>,
+}
+
+impl BiliPortraitPreloader {
+    fn new() -> Self {
+        Self {
+            gen: AtomicU64::new(0),
+            inflight: Mutex::new(None),
+            cache: Mutex::new(PortraitPreloadCache::new()),
+        }
+    }
+
+    fn begin_new_generation(&self) -> u64 {
+        let next = self.gen.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut slot) = self.inflight.lock() {
+            if let Some(prev) = slot.take() {
+                prev.abort();
+            }
+        }
+        next
+    }
+
+    fn store_inflight(&self, expected_gen: u64, abort: tokio::task::AbortHandle) {
+        if let Ok(mut slot) = self.inflight.lock() {
+            if self.gen.load(Ordering::Acquire) == expected_gen {
+                if let Some(prev) = slot.replace(abort) {
+                    prev.abort();
+                }
+            } else {
+                abort.abort();
+            }
+        } else {
+            abort.abort();
+        }
+    }
+
+    fn touch_if_fresh(&self, key: &PortraitPreloadKey) -> bool {
+        self.cache
+            .lock()
+            .map(|mut c| c.touch_if_fresh(key, Instant::now()))
+            .unwrap_or(false)
+    }
+
+    fn insert(&self, entry: PreloadedPortraitEntry) {
+        if let Ok(mut c) = self.cache.lock() {
+            c.insert(entry, Instant::now());
+        }
+    }
+
+    fn take(&self, key: &PortraitPreloadKey) -> Option<PreloadedPortraitEntry> {
+        let mut c = self.cache.lock().ok()?;
+        c.take(key, Instant::now())
+    }
+
+    fn cancel(&self, clear_cache: bool) {
+        self.gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut slot) = self.inflight.lock() {
+            if let Some(prev) = slot.take() {
+                prev.abort();
+            }
+        }
+        if clear_cache {
+            if let Ok(mut c) = self.cache.lock() {
+                c.clear();
+            }
+            crate::native_player::clear_preloaded_bili_audio();
+        }
+    }
+
+    fn cache_len(&self) -> usize {
+        self.cache
+            .lock()
+            .map(|mut c| c.len(Instant::now()))
+            .unwrap_or(0)
+    }
+}
+
+fn collect_video_stream_candidates(meta: &BiliVideoAndDanmakuMeta) -> Vec<BiliDashVideoStream> {
+    let mut candidates: Vec<BiliDashVideoStream> = meta
+        .stream_candidates
+        .iter()
+        .filter(|s| !s.urls.is_empty())
+        .cloned()
+        .collect();
+    if candidates.is_empty() && !meta.video_urls.is_empty() {
+        let quality_label = if meta.height > 0 {
+            format!("{}P", video_short_side(meta.width, meta.height))
+        } else {
+            format!("{}", meta.qn)
+        };
+        candidates.push(BiliDashVideoStream {
+            qn: meta.qn,
+            quality_label,
+            width: meta.width,
+            height: meta.height,
+            frame_rate: String::new(),
+            bandwidth: 0,
+            codec: meta.codec,
+            codec_id: meta.codec.codecid(),
+            codecs: meta.codecs.clone(),
+            urls: meta.video_urls.clone(),
+        });
+    }
+    candidates
+}
+
+async fn prefetch_portrait_video_blocks(
+    referer: &str,
+    ordered_streams: &[BiliDashVideoStream],
+    gen_atomic: &AtomicU64,
+    my_gen: u64,
+) -> Result<(usize, SeededVideoStream), String> {
+    let seed_range = format!("bytes=0-{}", PORTRAIT_PRELOAD_VIDEO_MAX_BYTES - 1);
+    let mut last_err = "所有 B 站视频 CDN 节点均不可用".to_string();
+
+    for (stream_idx, stream) in ordered_streams.iter().enumerate() {
+        for (url_idx, url) in stream.urls.iter().enumerate() {
+            if gen_atomic.load(Ordering::Acquire) != my_gen {
+                return Err("已取消预加载".to_string());
+            }
+            let req = crate::http_client::browser_api()
+                .get(url)
+                .header("Referer", referer)
+                .header("Origin", "https://www.bilibili.com")
+                .header("Range", &seed_range)
+                .timeout(Duration::from_secs(8));
+            let mut resp = match tokio::time::timeout(Duration::from_secs(6), req.send()).await {
+                Ok(Ok(r)) if r.status().is_success() => r,
+                Ok(Ok(r)) => {
+                    last_err = format!("预加载视频流返回 HTTP {}", r.status().as_u16());
+                    continue;
+                }
+                Ok(Err(e)) => {
+                    last_err = format!("预加载视频流失败: {e}");
+                    continue;
+                }
+                Err(_) => {
+                    last_err = "预加载视频流连接超时".to_string();
+                    continue;
+                }
+            };
+
+            let status = resp.status().as_u16();
+            let accepts_ranges = status == 206;
+            let header_total = if accepts_ranges {
+                resp.headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_total)
+            } else {
+                resp.content_length().filter(|&n| n > 0)
+            };
+
+            if !accepts_ranges
+                && header_total.is_some_and(|t| t > PORTRAIT_PRELOAD_VIDEO_MAX_BYTES)
+            {
+                last_err = "预加载视频节点不支持 Range 请求".to_string();
+                continue;
+            }
+
+            let max_read = PORTRAIT_PRELOAD_VIDEO_MAX_BYTES as usize;
+            let mut buf = Vec::with_capacity(max_read.min(VIDEO_PROXY_BLOCK_BYTES as usize * 2));
+            let mut failed = false;
+            while buf.len() < max_read {
+                if gen_atomic.load(Ordering::Acquire) != my_gen {
+                    return Err("已取消预加载".to_string());
+                }
+                match tokio::time::timeout(Duration::from_secs(6), resp.chunk()).await {
+                    Ok(Ok(Some(chunk))) => {
+                        let remaining = max_read - buf.len();
+                        let take = chunk.len().min(remaining);
+                        buf.extend_from_slice(&chunk[..take]);
+                        if !accepts_ranges
+                            && buf.len() >= max_read
+                            && header_total.is_none_or(|t| t > PORTRAIT_PRELOAD_VIDEO_MAX_BYTES)
+                        {
+                            failed = true;
+                            last_err = "预加载视频节点不支持 Range 请求".to_string();
+                            break;
+                        }
+                    }
+                    Ok(Ok(None)) => break,
+                    Ok(Err(e)) => {
+                        last_err = format!("读取预加载视频分片中断: {e}");
+                        failed = true;
+                        break;
+                    }
+                    Err(_) => {
+                        last_err = "读取预加载视频分片超时".to_string();
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+
+            let min_seed = if header_total.is_some_and(|t| t >= 256 && (buf.len() as u64) >= t) {
+                256
+            } else {
+                4096
+            };
+            if failed || buf.len() < min_seed {
+                continue;
+            }
+
+            let final_total = if accepts_ranges {
+                header_total.or(if (buf.len() as u64) < PORTRAIT_PRELOAD_VIDEO_MAX_BYTES {
+                    Some(buf.len() as u64)
+                } else {
+                    None
+                })
+            } else {
+                Some(buf.len() as u64)
+            };
+
+            let mut initial_blocks = Vec::new();
+            for (blk_i, chunk) in buf.chunks(VIDEO_PROXY_BLOCK_BYTES as usize).enumerate() {
+                let blk_start = (blk_i as u64).saturating_mul(VIDEO_PROXY_BLOCK_BYTES);
+                let is_full_block = chunk.len() == VIDEO_PROXY_BLOCK_BYTES as usize;
+                let is_exact_eof_block = final_total
+                    .is_some_and(|t| blk_start.saturating_add(chunk.len() as u64) >= t);
+                if blk_i == 0 || is_full_block || is_exact_eof_block {
+                    initial_blocks.push((blk_i as u64, Arc::new(chunk.to_vec())));
+                }
+            }
+            if initial_blocks.is_empty() {
+                continue;
+            }
+
+            return Ok((
+                stream_idx,
+                SeededVideoStream {
+                    urls: stream.urls.clone(),
+                    active_idx: url_idx,
+                    referer: referer.to_string(),
+                    total_len: final_total,
+                    accepts_ranges,
+                    initial_blocks,
+                },
+            ));
+        }
+    }
+
+    Err(last_err)
 }
 
 struct BlockCache {
@@ -2060,7 +2737,7 @@ struct ProxyUpstreamState {
     accepts_ranges: bool,
     cache: BlockCache,
     inflight: HashMap<u64, Arc<tokio::sync::Notify>>,
-    prefetching: Option<u64>,
+    prefetching: HashSet<u64>,
 }
 
 struct InflightGuard {
@@ -2135,16 +2812,19 @@ impl VideoRangeProxy {
         for (idx, bytes) in seeded.initial_blocks {
             cache.insert(idx, bytes);
         }
+        let initial_cached_blocks = cache.map.len();
+        let seed_accepts_ranges = seeded.accepts_ranges;
+        let seed_total_len = seeded.total_len;
 
         let state = Arc::new(tokio::sync::Mutex::new(ProxyUpstreamState {
             urls: seeded.urls,
             active_url_idx: seeded.active_idx,
             referer: seeded.referer,
-            total_len: seeded.total_len,
-            accepts_ranges: seeded.accepts_ranges,
+            total_len: seed_total_len,
+            accepts_ranges: seed_accepts_ranges,
             cache,
             inflight: HashMap::new(),
-            prefetching: None,
+            prefetching: HashSet::new(),
         }));
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -2152,7 +2832,27 @@ impl VideoRangeProxy {
         let stats = Arc::new(VideoProxyStats::default());
         stats
             .total_bytes
-            .store(seeded.total_len.unwrap_or(0), Ordering::Relaxed);
+            .store(seed_total_len.unwrap_or(0), Ordering::Relaxed);
+        stats
+            .cached_blocks
+            .store(initial_cached_blocks, Ordering::Release);
+
+        // Kick off block-1 prefetch immediately on cold start when only block 0 was seeded
+        // so TCP slow-start never stalls `ReadSample` during the first 1-3 seconds.
+        if seed_accepts_ranges
+            && initial_cached_blocks < 2
+            && seed_total_len.is_none_or(|t| VIDEO_PROXY_BLOCK_BYTES < t)
+        {
+            maybe_spawn_next_block_prefetch(
+                rt,
+                &state,
+                1,
+                &paused,
+                &stop,
+                &notify,
+                &stats,
+            );
+        }
 
         let stop_accept = Arc::clone(&stop);
         let notify_accept = Arc::clone(&notify);
@@ -2203,6 +2903,16 @@ impl VideoRangeProxy {
 
     fn local_url(&self) -> &str {
         &self.local_url
+    }
+
+    fn has_cold_start_buffer(&self) -> bool {
+        let total = self.stats.total_bytes.load(Ordering::Acquire);
+        let cached = self.stats.cached_blocks.load(Ordering::Acquire);
+        if total > 0 && total <= VIDEO_PROXY_BLOCK_BYTES {
+            cached >= 1
+        } else {
+            cached >= 2
+        }
     }
 }
 
@@ -2545,7 +3255,11 @@ async fn get_or_fetch_proxy_block(
             guard.total_len = discovered_total;
         }
         let stored = if !data.is_empty() {
-            guard.cache.insert(block_idx, Arc::clone(&data))
+            let s = guard.cache.insert(block_idx, Arc::clone(&data));
+            stats
+                .cached_blocks
+                .store(guard.cache.map.len(), Ordering::Release);
+            s
         } else {
             data
         };
@@ -2581,13 +3295,14 @@ fn maybe_spawn_next_block_prefetch(
                 }
             }
             if !guard.accepts_ranges
-                || guard.prefetching.is_some()
+                || guard.prefetching.len() >= 2
+                || guard.prefetching.contains(&next_block)
                 || guard.cache.map.contains_key(&next_block)
                 || guard.inflight.contains_key(&next_block)
             {
                 false
             } else {
-                guard.prefetching = Some(next_block);
+                guard.prefetching.insert(next_block);
                 true
             }
         };
@@ -2603,9 +3318,7 @@ fn maybe_spawn_next_block_prefetch(
         )
         .await;
         let mut guard = state_clone.lock().await;
-        if guard.prefetching == Some(next_block) {
-            guard.prefetching = None;
-        }
+        guard.prefetching.remove(&next_block);
     });
 }
 
@@ -2745,16 +3458,21 @@ async fn serve_proxy_connection(
             }
             pos = pos.saturating_add(to_send as u64);
 
-            if known_total.is_none_or(|t| (block_idx + 1).saturating_mul(VIDEO_PROXY_BLOCK_BYTES) < t) {
-                maybe_spawn_next_block_prefetch(
-                    &rt,
-                    &state,
-                    block_idx + 1,
-                    &paused,
-                    &stop,
-                    &notify,
-                    &stats,
-                );
+            for ahead in 1..=2u64 {
+                let prefetch_blk = block_idx + ahead;
+                if known_total
+                    .is_none_or(|t| prefetch_blk.saturating_mul(VIDEO_PROXY_BLOCK_BYTES) < t)
+                {
+                    maybe_spawn_next_block_prefetch(
+                        &rt,
+                        &state,
+                        prefetch_blk,
+                        &paused,
+                        &stop,
+                        &notify,
+                        &stats,
+                    );
+                }
             }
         }
 
@@ -3132,6 +3850,212 @@ pub fn evaluate_video_sync_action(
         VideoSyncAction::Wait(Duration::from_secs_f64(delta.min(0.25)))
     } else {
         VideoSyncAction::PresentNow
+    }
+}
+
+/// Outcome of comparing a staged `pending_frame` PTS against the audio master clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PendingFrameDecision {
+    PublishNow,
+    Wait(Duration),
+    DropBehind,
+    SeekTo(f64),
+}
+
+/// Computes the DASH `elst`/`tfdt` PTS bias converting raw video PTS into audio-elapsed seconds
+/// (`audio_pos_sec` starting at 0.0 from audio sample 0). When `|first_video - first_audio| > 2.0s`
+/// (e.g. non-zero segment `tfdt`), falls back to normalizing against `first_video_pts_sec`.
+#[inline]
+fn video_pts_offset_bias(first_video_pts_sec: f64, first_audio_pts_sec: f64) -> f64 {
+    let fv = if first_video_pts_sec.is_finite() {
+        first_video_pts_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let fa = if first_audio_pts_sec.is_finite() {
+        first_audio_pts_sec.max(0.0)
+    } else {
+        0.0
+    };
+    if (fv - fa).abs() > 2.0 {
+        fv
+    } else {
+        fa
+    }
+}
+
+/// Aligns a raw video frame presentation timestamp onto the audio master clock timeline.
+#[inline]
+fn align_video_pts_to_audio_timeline(
+    frame_pts_sec: f64,
+    first_video_pts_sec: f64,
+    first_audio_pts_sec: f64,
+) -> f64 {
+    let bias = video_pts_offset_bias(first_video_pts_sec, first_audio_pts_sec);
+    (frame_pts_sec - bias).max(0.0)
+}
+
+/// Evaluates whether a newly decoded staged frame (`pending_frame`) should publish now
+/// (`aligned_pts <= target_pos + 0.008`), wait for its presentation time, drop behind, or seek.
+fn evaluate_pending_frame(
+    aligned_pts_sec: f64,
+    target_pos_sec: f64,
+    playback_rate: f64,
+) -> PendingFrameDecision {
+    let target = if target_pos_sec.is_finite() {
+        target_pos_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let rate = if playback_rate.is_finite() && playback_rate >= 0.5 {
+        playback_rate
+    } else {
+        1.0
+    };
+    let delta = aligned_pts_sec - target;
+    if delta.abs() > SEEK_RESYNC_THRESHOLD_SEC {
+        PendingFrameDecision::SeekTo(target)
+    } else if delta < -CATCHUP_DROP_THRESHOLD_SEC {
+        PendingFrameDecision::DropBehind
+    } else if delta <= PENDING_FRAME_PUBLISH_LEAD_SEC {
+        PendingFrameDecision::PublishNow
+    } else {
+        let wait_sec = ((delta - PENDING_FRAME_PUBLISH_LEAD_SEC * 0.5) / rate).clamp(0.001, 0.25);
+        PendingFrameDecision::Wait(Duration::from_secs_f64(wait_sec))
+    }
+}
+
+/// Resolved audio master clock snapshot consumed by [`video_decoder_worker_loop`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ResolvedVideoClock {
+    effective_playing: bool,
+    target_pos_sec: f64,
+    first_audio_pts_sec: f64,
+    playback_rate: f64,
+    awaiting_audio_calibration: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_video_master_clock(
+    startup_hold: bool,
+    ui_pos_sec: f64,
+    ui_is_playing: bool,
+    ui_seek_epoch: u64,
+    live: crate::native_player::LiveAudioClock,
+    now: Instant,
+    was_playing: &mut bool,
+    last_clock_pos: &mut f64,
+    last_clock_snapshot_at: &mut Instant,
+    last_ui_seek_epoch: u64,
+) -> ResolvedVideoClock {
+    let safe_ui_pos = if ui_pos_sec.is_finite() {
+        ui_pos_sec.max(0.0)
+    } else {
+        0.0
+    };
+    if startup_hold {
+        *was_playing = false;
+        *last_clock_pos = safe_ui_pos;
+        *last_clock_snapshot_at = now;
+        return ResolvedVideoClock {
+            effective_playing: false,
+            target_pos_sec: safe_ui_pos,
+            first_audio_pts_sec: if live.active && live.first_audio_pts_sec.is_finite() {
+                live.first_audio_pts_sec.max(0.0)
+            } else {
+                0.0
+            },
+            playback_rate: 1.0,
+            awaiting_audio_calibration: false,
+        };
+    }
+
+    // Consume `native_player::live_audio_clock()` directly whenever native audio is active and
+    // playback is not explicitly paused via the UI clock.
+    if live.active && ui_is_playing {
+        let rate = if live.playback_rate.is_finite() && (0.5..=3.0).contains(&live.playback_rate) {
+            live.playback_rate
+        } else {
+            1.0
+        };
+        let latency = if live.output_latency_sec.is_finite() && live.output_latency_sec >= 0.0 {
+            live.output_latency_sec
+        } else {
+            0.0
+        };
+        let base_pos = if live.position_sec.is_finite() {
+            live.position_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let first_audio_pts = if live.first_audio_pts_sec.is_finite() {
+            live.first_audio_pts_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let effective_playing = live.is_playing;
+        if !*was_playing && effective_playing {
+            *last_clock_snapshot_at = now;
+            *last_clock_pos = base_pos;
+        }
+        *was_playing = effective_playing;
+        if effective_playing && live.calibrated {
+            let elapsed = live
+                .anchor_instant
+                .map(|t0| now.saturating_duration_since(t0).as_secs_f64().min(0.25))
+                .unwrap_or(0.0);
+            let target_pos = (base_pos + elapsed * rate - latency).max(0.0);
+            *last_clock_pos = target_pos;
+            *last_clock_snapshot_at = now;
+            return ResolvedVideoClock {
+                effective_playing: true,
+                target_pos_sec: target_pos,
+                first_audio_pts_sec: first_audio_pts,
+                playback_rate: rate,
+                awaiting_audio_calibration: false,
+            };
+        }
+        // Hold cleanly at `live.position_sec` without free-running wall clock while
+        // `live.is_playing && !live.calibrated` (or while paused).
+        *last_clock_pos = base_pos;
+        *last_clock_snapshot_at = now;
+        return ResolvedVideoClock {
+            effective_playing,
+            target_pos_sec: base_pos,
+            first_audio_pts_sec: first_audio_pts,
+            playback_rate: rate,
+            awaiting_audio_calibration: effective_playing && !live.calibrated,
+        };
+    }
+
+    // Fallback to UI `sync_audio_clock` snapshot (unit tests, non-native backends, or UI-paused).
+    let effective_playing = ui_is_playing;
+    if !*was_playing && effective_playing {
+        // Reset snapshot anchor on unpause so a parked frame-0 never jumps +250ms and drops frames.
+        *last_clock_pos = safe_ui_pos;
+        *last_clock_snapshot_at = now;
+    } else if (safe_ui_pos - *last_clock_pos).abs() > 0.001 || ui_seek_epoch != last_ui_seek_epoch {
+        *last_clock_pos = safe_ui_pos;
+        *last_clock_snapshot_at = now;
+    }
+    *was_playing = effective_playing;
+    let rate = crate::native_player::get_playback_rate();
+    let target_pos = if effective_playing {
+        *last_clock_pos
+            + now
+                .saturating_duration_since(*last_clock_snapshot_at)
+                .as_secs_f64()
+                .min(0.25)
+                * rate
+    } else {
+        safe_ui_pos
+    };
+    ResolvedVideoClock {
+        effective_playing,
+        target_pos_sec: target_pos.max(0.0),
+        first_audio_pts_sec: 0.0,
+        playback_rate: rate,
+        awaiting_audio_calibration: false,
     }
 }
 
@@ -5990,6 +6914,10 @@ struct ActiveSlot {
     catch_up: Option<SeekCatchUp>,
     /// The video ended before the audio and one seek has already failed to find more of it.
     end_confirmed: bool,
+    /// Presentation timestamp of frame 0 (when opened near start of stream) for DASH `elst`/`tfdt` alignment.
+    first_video_pts_sec: f64,
+    /// Next decoded frame staged until `aligned_pts <= target_pos + 0.008` (eliminates `+1 frame` early bias).
+    pending_frame: Option<DecodedVideoFrame>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6187,6 +7115,7 @@ fn failover_to_next_stream_or_unavailable(
 fn video_decoder_worker_loop(
     shared: Arc<(Mutex<SharedVideoState>, Condvar)>,
     wake_hwnd: Arc<AtomicUsize>,
+    startup_hold: Arc<AtomicBool>,
     frame_seq: Arc<AtomicU64>,
     inflight_download: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
 ) {
@@ -6196,6 +7125,7 @@ fn video_decoder_worker_loop(
     let mut last_seek_epoch = 0u64;
     let mut last_clock_snapshot_at = Instant::now();
     let mut last_clock_pos = 0.0f64;
+    let mut was_playing = false;
 
     loop {
         let mut drop_slot_outside_lock = false;
@@ -6216,6 +7146,7 @@ fn video_decoder_worker_loop(
                 }
                 let ready = guard.clock.active && guard.clock.source.is_some();
                 if !ready {
+                    was_playing = false;
                     if active_slot.is_some() {
                         // Drop DXVA/COM/ffmpeg handles OUTSIDE `shared.0` mutex!
                         drop_slot_outside_lock = true;
@@ -6230,25 +7161,45 @@ fn video_decoder_worker_loop(
                     };
                     continue;
                 }
+                let held_startup = startup_hold.load(Ordering::Acquire);
+                let live_now = crate::native_player::live_audio_clock();
+                let effective_playing_now = if held_startup {
+                    false
+                } else if live_now.active {
+                    live_now.is_playing && guard.clock.is_playing
+                } else {
+                    guard.clock.is_playing
+                };
                 let config_changed = active_slot.as_ref().is_some_and(|slot| {
                     slot.session_id != guard.clock.session_id
                         || slot.stream_idx != guard.clock.stream_idx
                         || slot.dxva_generation != guard.clock.dxva_generation
                         || slot.hw_requested != guard.clock.hw_accel_enabled
                 });
-                let paused_with_frame = !guard.clock.is_playing
+                let paused_with_frame = !effective_playing_now
                     && guard.latest_frame.is_some()
                     && guard.clock.seek_epoch == last_seek_epoch
                     && active_slot.as_ref().is_some_and(|slot| slot.catch_up.is_none())
                     && !config_changed;
                 if paused_with_frame {
-                    guard = match shared.1.wait(guard) {
-                        Ok(g) => g,
-                        Err(e) => {
-                            drop(e);
-                            break None;
-                        }
+                    was_playing = false;
+                    let next_guard = if !held_startup
+                        && live_now.active
+                        && guard.clock.is_playing
+                        && !live_now.is_playing
+                    {
+                        shared
+                            .1
+                            .wait_timeout(guard, Duration::from_millis(10))
+                            .ok()
+                            .map(|(g, _)| g)
+                    } else {
+                        shared.1.wait(guard).ok()
                     };
+                    let Some(g) = next_guard else {
+                        break None;
+                    };
+                    guard = g;
                     continue;
                 }
                 let dxva_clone = guard.dxva.clone();
@@ -6262,6 +7213,7 @@ fn video_decoder_worker_loop(
         };
         if drop_slot_outside_lock {
             active_slot = None;
+            was_playing = false;
             continue;
         }
         if let Some(sw) = pending_switch_opt {
@@ -6346,6 +7298,15 @@ fn video_decoder_worker_loop(
                             }
                         }
                         if swapped {
+                            let prev_first_pts =
+                                active_slot.as_ref().map_or(0.0, |s| s.first_video_pts_sec);
+                            let first_video_pts_sec = if live_seek <= 0.5
+                                && first_frame.pts_sec.is_finite()
+                            {
+                                first_frame.pts_sec.max(0.0)
+                            } else {
+                                prev_first_pts
+                            };
                             let catch_up = SeekCatchUp::after_open(
                                 &mut decoder,
                                 first_frame.pts_sec,
@@ -6370,6 +7331,8 @@ fn video_decoder_worker_loop(
                                 errors: sw_errors,
                                 catch_up,
                                 end_confirmed: false,
+                                first_video_pts_sec,
+                                pending_frame: None,
                             });
                             last_clock_pos = live_seek;
                             last_clock_snapshot_at = Instant::now();
@@ -6419,6 +7382,7 @@ fn video_decoder_worker_loop(
         }
         let Some(ref target_source) = clock.source else {
             active_slot = None;
+            was_playing = false;
             continue;
         };
 
@@ -6439,6 +7403,7 @@ fn video_decoder_worker_loop(
                 s.session_id == clock.session_id && s.source == *target_source && s.ever_decoded
             });
             active_slot = None;
+            was_playing = false;
 
             let has_dxgi = dxva_bundle.is_some();
             let caps = match cached_caps {
@@ -6481,6 +7446,12 @@ fn video_decoder_worker_loop(
                 Some((attempt_idx, mut decoder, first_frame)) => {
                     let (src_w, src_h) = decoder.src_size();
                     let actual_backend = first_frame.backend;
+                    let first_video_pts_sec =
+                        if initial_seek <= 0.5 && first_frame.pts_sec.is_finite() {
+                            first_frame.pts_sec.max(0.0)
+                        } else {
+                            0.0
+                        };
                     last_clock_pos = initial_seek;
                     last_clock_snapshot_at = Instant::now();
                     last_seek_epoch = clock.seek_epoch;
@@ -6521,6 +7492,8 @@ fn video_decoder_worker_loop(
                         errors,
                         catch_up,
                         end_confirmed: false,
+                        first_video_pts_sec,
+                        pending_frame: None,
                     });
                 }
                 None => {
@@ -6548,19 +7521,24 @@ fn video_decoder_worker_loop(
             continue;
         }
 
-        // Extrapolate smooth master audio clock between UI updates while playing.
-        if (clock.position_sec - last_clock_pos).abs() > 0.001
-            || clock.seek_epoch != last_seek_epoch
-        {
-            last_clock_pos = clock.position_sec;
-            last_clock_snapshot_at = Instant::now();
-        }
-        let playback_rate = crate::native_player::get_playback_rate();
-        let target_pos = if clock.is_playing {
-            last_clock_pos + last_clock_snapshot_at.elapsed().as_secs_f64().min(0.25) * playback_rate
-        } else {
-            clock.position_sec
-        };
+        // Resolve direct hardware audio master clock (or fall back seamlessly to UI clock snapshot).
+        let held_startup = startup_hold.load(Ordering::Acquire);
+        let live_clock = crate::native_player::live_audio_clock();
+        let resolved = resolve_video_master_clock(
+            held_startup,
+            clock.position_sec,
+            clock.is_playing,
+            clock.seek_epoch,
+            live_clock,
+            Instant::now(),
+            &mut was_playing,
+            &mut last_clock_pos,
+            &mut last_clock_snapshot_at,
+            last_seek_epoch,
+        );
+        let target_pos = resolved.target_pos_sec;
+        let playback_rate = resolved.playback_rate;
+        let effective_playing = resolved.effective_playing;
 
         let seek_req = clock.seek_epoch != last_seek_epoch;
         if seek_req {
@@ -6569,118 +7547,228 @@ fn video_decoder_worker_loop(
 
         let mut decode_err: Option<String> = None;
         let mut frame_to_publish: Option<DecodedVideoFrame> = None;
+        let mut sync_delta_to_publish: Option<f64> = None;
         let mut wait_dur_opt: Option<Duration> = None;
         let mut backend_changed_info: Option<(u32, u32, BiliDecodeBackend)> = None;
 
         let mut seek_completed_epoch_opt: Option<u64> = None;
         if let Some(ref mut slot) = active_slot {
+            let pts_bias =
+                video_pts_offset_bias(slot.first_video_pts_sec, resolved.first_audio_pts_sec);
+            let video_target = target_pos + pts_bias;
             if seek_req {
                 slot.end_confirmed = false;
+                slot.pending_frame = None;
             }
             let seek_now = seek_req
-                || slot.catch_up.as_ref().is_some_and(|c| c.needs_new_seek(target_pos));
+                || slot
+                    .catch_up
+                    .as_ref()
+                    .is_some_and(|c| c.needs_new_seek(video_target));
             let past_end = slot.decoder.eof()
-                && slot.decoder.last_pts_sec().is_some_and(|p| target_pos >= p);
-            let action = if slot.catch_up.is_some() && !seek_now {
-                None
-            } else {
-                Some(evaluate_video_sync_action(
-                    slot.decoder.last_pts_sec(),
-                    target_pos,
-                    seek_now,
-                ))
-            };
-            match action {
-                None => {}
-                Some(VideoSyncAction::SeekTo(_)) if past_end && !seek_now && slot.end_confirmed => {
-                    wait_dur_opt = Some(Duration::from_millis(80));
-                }
-                Some(VideoSyncAction::DropBehind) if slot.decoder.eof() => {
-                    wait_dur_opt = Some(Duration::from_millis(80));
-                }
-                Some(VideoSyncAction::SeekTo(pos)) => {
-                    slot.end_confirmed = past_end && !seek_now;
-                    slot.decoder.seek_to(pos);
-                    slot.catch_up = Some(SeekCatchUp::new(pos));
-                }
-                Some(VideoSyncAction::DropBehind) => {
-                    let mut newest: Option<DecodedVideoFrame> = None;
-                    let mut skipped = 0u64;
-                    let max_steps = if playback_rate > 1.25 { 12usize } else { 6usize };
-                    for step in 0..max_steps {
-                        let seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                        let want_pixels = step + 1 == max_steps;
-                        match slot.decoder.read_frame(want_pixels, seq) {
-                            Ok(Some(f)) => {
-                                newest = Some(f);
-                                break;
+                && slot
+                    .decoder
+                    .last_pts_sec()
+                    .is_some_and(|p| video_target >= p);
+
+            if slot.catch_up.is_none() && !seek_now && resolved.awaiting_audio_calibration {
+                // Audio is starting (`live.is_playing && !live.calibrated`): hold cleanly at
+                // `live.position_sec` without free-running wall clock until WASAPI calibrates.
+                wait_dur_opt = Some(Duration::from_millis(8));
+            } else if slot.catch_up.is_none() && !seek_now {
+                let mut run_drop_behind = false;
+                let mut run_seek_to: Option<f64> = None;
+                let mut handled_pending = false;
+
+                if let Some(ref pf) = slot.pending_frame {
+                    handled_pending = true;
+                    let aligned_pts = align_video_pts_to_audio_timeline(
+                        pf.pts_sec,
+                        slot.first_video_pts_sec,
+                        resolved.first_audio_pts_sec,
+                    );
+                    match evaluate_pending_frame(aligned_pts, target_pos, playback_rate) {
+                        PendingFrameDecision::PublishNow => {
+                            sync_delta_to_publish = Some(aligned_pts - target_pos);
+                            frame_to_publish = slot.pending_frame.take();
+                        }
+                        PendingFrameDecision::Wait(wait_dur) => {
+                            wait_dur_opt = Some(wait_dur);
+                        }
+                        PendingFrameDecision::DropBehind => {
+                            slot.pending_frame = None;
+                            if let Ok(mut st) = shared.0.lock() {
+                                st.dropped_frames = st.dropped_frames.saturating_add(1);
                             }
-                            Ok(None) => {
-                                skipped += 1;
-                                if slot.decoder.eof() {
-                                    break;
-                                }
-                                if slot
-                                    .decoder
-                                    .last_pts_sec()
-                                    .is_some_and(|p| p >= target_pos - 0.04)
-                                {
-                                    let next_seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                                    match slot.decoder.read_frame(true, next_seq) {
-                                        Ok(Some(f)) => newest = Some(f),
-                                        Ok(None) => {}
-                                        Err(err) => decode_err = Some(err),
+                            run_drop_behind = true;
+                        }
+                        PendingFrameDecision::SeekTo(pos) => {
+                            slot.pending_frame = None;
+                            run_seek_to = Some(pos);
+                        }
+                    }
+                }
+
+                if !handled_pending {
+                    let aligned_last_pts = slot
+                        .decoder
+                        .last_pts_sec()
+                        .map(|p| (p - pts_bias).max(0.0));
+                    match evaluate_video_sync_action(aligned_last_pts, target_pos, false) {
+                        VideoSyncAction::SeekTo(_) if past_end && slot.end_confirmed => {
+                            wait_dur_opt = Some(Duration::from_millis(80));
+                        }
+                        VideoSyncAction::SeekTo(pos) => {
+                            run_seek_to = Some(pos);
+                        }
+                        VideoSyncAction::DropBehind => {
+                            run_drop_behind = true;
+                        }
+                        VideoSyncAction::Wait(wait_dur) => {
+                            let scaled = (wait_dur.as_secs_f64() / playback_rate.max(0.5))
+                                .clamp(0.001, 0.25);
+                            wait_dur_opt = Some(Duration::from_secs_f64(scaled));
+                        }
+                        VideoSyncAction::PresentNow => {
+                            if slot.decoder.eof() {
+                                wait_dur_opt = Some(Duration::from_millis(80));
+                            } else {
+                                let seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                                match slot.decoder.read_frame(true, seq) {
+                                    Ok(Some(frame)) => {
+                                        slot.end_confirmed = false;
+                                        let aligned_pts = align_video_pts_to_audio_timeline(
+                                            frame.pts_sec,
+                                            slot.first_video_pts_sec,
+                                            resolved.first_audio_pts_sec,
+                                        );
+                                        match evaluate_pending_frame(
+                                            aligned_pts,
+                                            target_pos,
+                                            playback_rate,
+                                        ) {
+                                            PendingFrameDecision::Wait(wait_dur) => {
+                                                slot.pending_frame = Some(frame);
+                                                wait_dur_opt = Some(wait_dur);
+                                            }
+                                            _ => {
+                                                sync_delta_to_publish =
+                                                    Some(aligned_pts - target_pos);
+                                                frame_to_publish = Some(frame);
+                                            }
+                                        }
                                     }
-                                    break;
+                                    Ok(None) => {
+                                        wait_dur_opt = Some(Duration::from_millis(20));
+                                    }
+                                    Err(err) => {
+                                        decode_err = Some(err);
+                                    }
                                 }
                             }
-                            Err(err) => {
-                                decode_err = Some(err);
-                                break;
-                            }
-                        }
-                    }
-                    frame_to_publish = newest;
-                    if skipped > 0 {
-                        if let Ok(mut st) = shared.0.lock() {
-                            st.dropped_frames = st.dropped_frames.saturating_add(skipped);
                         }
                     }
                 }
-                Some(VideoSyncAction::Wait(wait_dur)) => {
-                    wait_dur_opt = Some(wait_dur);
-                }
-                Some(VideoSyncAction::PresentNow) => {
+
+                if let Some(pos) = run_seek_to {
+                    if past_end && slot.end_confirmed {
+                        wait_dur_opt = Some(Duration::from_millis(80));
+                    } else {
+                        let seek_video_pos = pos + pts_bias;
+                        slot.end_confirmed = past_end;
+                        slot.pending_frame = None;
+                        slot.decoder.seek_to(seek_video_pos);
+                        slot.catch_up = Some(SeekCatchUp::new(seek_video_pos));
+                    }
+                } else if run_drop_behind {
                     if slot.decoder.eof() {
                         wait_dur_opt = Some(Duration::from_millis(80));
                     } else {
-                        let seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                        match slot.decoder.read_frame(true, seq) {
-                            Ok(Some(frame)) => {
-                                slot.end_confirmed = false;
-                                frame_to_publish = Some(frame);
+                        let mut newest: Option<DecodedVideoFrame> = None;
+                        let mut skipped = 0u64;
+                        let max_steps = if playback_rate > 1.25 { 12usize } else { 6usize };
+                        for step in 0..max_steps {
+                            let seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                            let want_pixels = step + 1 == max_steps;
+                            match slot.decoder.read_frame(want_pixels, seq) {
+                                Ok(Some(f)) => {
+                                    newest = Some(f);
+                                    break;
+                                }
+                                Ok(None) => {
+                                    skipped += 1;
+                                    if slot.decoder.eof() {
+                                        break;
+                                    }
+                                    if slot
+                                        .decoder
+                                        .last_pts_sec()
+                                        .is_some_and(|p| (p - pts_bias) >= target_pos - 0.04)
+                                    {
+                                        let next_seq = frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                                        match slot.decoder.read_frame(true, next_seq) {
+                                            Ok(Some(f)) => newest = Some(f),
+                                            Ok(None) => {}
+                                            Err(err) => decode_err = Some(err),
+                                        }
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    decode_err = Some(err);
+                                    break;
+                                }
                             }
-                            Ok(None) => {
-                                wait_dur_opt = Some(Duration::from_millis(20));
+                        }
+                        if let Some(f) = newest {
+                            let aligned_f = align_video_pts_to_audio_timeline(
+                                f.pts_sec,
+                                slot.first_video_pts_sec,
+                                resolved.first_audio_pts_sec,
+                            );
+                            match evaluate_pending_frame(aligned_f, target_pos, playback_rate) {
+                                PendingFrameDecision::Wait(wait_dur) => {
+                                    slot.pending_frame = Some(f);
+                                    wait_dur_opt = Some(wait_dur);
+                                }
+                                _ => {
+                                    sync_delta_to_publish = Some(aligned_f - target_pos);
+                                    frame_to_publish = Some(f);
+                                }
                             }
-                            Err(err) => {
-                                decode_err = Some(err);
+                        }
+                        if skipped > 0 {
+                            if let Ok(mut st) = shared.0.lock() {
+                                st.dropped_frames = st.dropped_frames.saturating_add(skipped);
                             }
                         }
                     }
                 }
+            } else if seek_now {
+                slot.pending_frame = None;
+                slot.end_confirmed = past_end && !seek_req;
+                slot.decoder.seek_to(video_target);
+                slot.catch_up = Some(SeekCatchUp::new(video_target));
             }
 
             if let Some(ref mut catch_up) = slot.catch_up {
                 match catch_up.step(
                     &mut slot.decoder,
-                    target_pos,
-                    clock.is_playing,
+                    video_target,
+                    effective_playing,
                     Duration::from_millis(12),
                     &frame_seq,
                 ) {
-                    Ok(CatchUpStep::Pending(frame)) => frame_to_publish = frame,
+                    Ok(CatchUpStep::Pending(frame)) => {
+                        if let Some(ref f) = frame {
+                            sync_delta_to_publish = Some((f.pts_sec - pts_bias).max(0.0) - target_pos);
+                        }
+                        frame_to_publish = frame;
+                    }
                     Ok(CatchUpStep::Done(frame)) => {
+                        if let Some(ref f) = frame {
+                            sync_delta_to_publish = Some((f.pts_sec - pts_bias).max(0.0) - target_pos);
+                        }
                         frame_to_publish = frame;
                         slot.catch_up = None;
                         seek_completed_epoch_opt = Some(clock.seek_epoch);
@@ -6689,7 +7777,7 @@ fn video_decoder_worker_loop(
                 }
             }
 
-            if let Some(ref f) = frame_to_publish {
+            if let Some(f) = frame_to_publish.as_ref().or(slot.pending_frame.as_ref()) {
                 slot.ever_decoded = true;
                 if f.backend != slot.reported_backend {
                     slot.reported_backend = f.backend;
@@ -6717,15 +7805,26 @@ fn video_decoder_worker_loop(
         }
 
         if let Some(frame) = frame_to_publish {
-            publish_frame(&shared, &wake_hwnd, clock.session_id, frame);
+            publish_frame_with_sync_delta(
+                &shared,
+                &wake_hwnd,
+                clock.session_id,
+                frame,
+                sync_delta_to_publish,
+            );
         }
         if let Some(done_epoch) = seek_completed_epoch_opt {
             let mut should_wake = false;
             if let Ok(mut st) = shared.0.lock() {
                 if st.clock.active && st.clock.session_id == clock.session_id {
                     st.completed_seek_epoch = st.completed_seek_epoch.max(done_epoch);
-                    let seek_pending =
-                        st.clock.seek_epoch != st.completed_seek_epoch || st.latest_frame.is_none();
+                    let cold_start_need_blocks = st
+                        .proxy
+                        .as_ref()
+                        .is_some_and(|p| !p.has_cold_start_buffer());
+                    let seek_pending = st.clock.seek_epoch != st.completed_seek_epoch
+                        || st.latest_frame.is_none()
+                        || cold_start_need_blocks;
                     st.proxy_paused
                         .store(!st.clock.is_playing && !seek_pending, Ordering::Release);
                     should_wake = true;
@@ -6755,6 +7854,8 @@ fn video_decoder_worker_loop(
                     mut errors,
                     catch_up: _,
                     end_confirmed: _,
+                    first_video_pts_sec,
+                    pending_frame: _,
                 } = failed;
                 drop(decoder);
                 errors.push(format!("{}: {err}", reported_backend.badge_label()));
@@ -6813,6 +7914,8 @@ fn video_decoder_worker_loop(
                         errors,
                         catch_up,
                         end_confirmed: false,
+                        first_video_pts_sec,
+                        pending_frame: None,
                     });
                 } else if is_session_active(&shared, session_id) {
                     let combined = errors.join("；");
@@ -7806,5 +8909,223 @@ mod tests {
             drop(proxy);
             origin_abort.abort();
         }
+    }
+
+    #[test]
+    fn unpause_does_not_jump_250ms_and_direct_live_clock_holds_until_calibrated() {
+        let stale = Instant::now();
+        let now = stale + Duration::from_secs(3);
+        let mut was_playing = false;
+        let mut last_pos = 0.0f64;
+        let mut last_snap = stale;
+
+        // 1. UI fallback unpause from parked frame-0 must reset snapshot anchor (no +0.25s jump).
+        let inactive_live = crate::native_player::LiveAudioClock::default();
+        let res = resolve_video_master_clock(
+            false,
+            0.0,
+            true,
+            1,
+            inactive_live,
+            now,
+            &mut was_playing,
+            &mut last_pos,
+            &mut last_snap,
+            1,
+        );
+        assert!(res.effective_playing);
+        assert!(
+            res.target_pos_sec.abs() < 1e-6,
+            "unpause must not jump +250ms; got {}",
+            res.target_pos_sec
+        );
+        assert_eq!(last_snap, now);
+
+        // 2. Direct LiveAudioClock while playing & uncalibrated holds cleanly at live.position_sec.
+        let mut live = crate::native_player::LiveAudioClock {
+            session_gen: 7,
+            active: true,
+            is_playing: true,
+            calibrated: false,
+            position_sec: 0.0,
+            first_audio_pts_sec: 0.021,
+            anchor_instant: Some(stale),
+            playback_rate: 1.0,
+            output_latency_sec: 0.034,
+            timeline_epoch: 1,
+        };
+        let res_uncal = resolve_video_master_clock(
+            false,
+            0.0,
+            true,
+            1,
+            live,
+            now,
+            &mut was_playing,
+            &mut last_pos,
+            &mut last_snap,
+            1,
+        );
+        assert!(res_uncal.awaiting_audio_calibration);
+        assert_eq!(res_uncal.target_pos_sec, 0.0);
+        assert_eq!(res_uncal.first_audio_pts_sec, 0.021);
+
+        // 3. Once calibrated, derives target_pos directly from anchor + rate - output_latency.
+        live.calibrated = true;
+        live.position_sec = 1.0;
+        live.anchor_instant = Some(now - Duration::from_millis(50));
+        let res_cal = resolve_video_master_clock(
+            false,
+            0.8,
+            true,
+            1,
+            live,
+            now,
+            &mut was_playing,
+            &mut last_pos,
+            &mut last_snap,
+            1,
+        );
+        assert!(!res_cal.awaiting_audio_calibration);
+        assert!(
+            (res_cal.target_pos_sec - (1.0 + 0.050 - 0.034)).abs() < 0.002,
+            "expected ~1.016s, got {}",
+            res_cal.target_pos_sec
+        );
+
+        // 4. Startup hold parks playback cleanly even when audio clock is active.
+        let res_held = resolve_video_master_clock(
+            true,
+            0.0,
+            true,
+            1,
+            live,
+            now,
+            &mut was_playing,
+            &mut last_pos,
+            &mut last_snap,
+            1,
+        );
+        assert!(!res_held.effective_playing);
+        assert_eq!(res_held.target_pos_sec, 0.0);
+    }
+
+    #[test]
+    fn pending_frame_holds_until_within_8ms_and_elst_pts_alignment() {
+        // Frame 1 at 33.3ms must wait while target_pos is 0.0s (eliminates +1 frame early bias).
+        assert!(matches!(
+            evaluate_pending_frame(0.0333, 0.0, 1.0),
+            PendingFrameDecision::Wait(d) if d >= Duration::from_millis(20)
+        ));
+        // Still waits at +10ms ahead (> 8ms threshold).
+        assert!(matches!(
+            evaluate_pending_frame(0.0333, 0.023, 1.0),
+            PendingFrameDecision::Wait(_)
+        ));
+        // Publishes once aligned PTS <= target_pos + 0.008.
+        assert_eq!(
+            evaluate_pending_frame(0.0333, 0.026, 1.0),
+            PendingFrameDecision::PublishNow
+        );
+        assert_eq!(
+            evaluate_pending_frame(0.0333, 0.0333, 1.0),
+            PendingFrameDecision::PublishNow
+        );
+        // Drops when behind beyond catch-up threshold, seeks on large drift.
+        assert_eq!(
+            evaluate_pending_frame(0.0333, 0.25, 1.0),
+            PendingFrameDecision::DropBehind
+        );
+        assert_eq!(
+            evaluate_pending_frame(0.0333, 5.0, 1.0),
+            PendingFrameDecision::SeekTo(5.0)
+        );
+
+        // DASH elst/tfdt alignment: small offset uses first_audio_pts_sec; > 2.0s diverges to first_video_pts_sec.
+        assert!((align_video_pts_to_audio_timeline(0.080, 0.000, 0.080) - 0.0).abs() < 1e-6);
+        assert!((align_video_pts_to_audio_timeline(0.113, 0.000, 0.080) - 0.033).abs() < 1e-6);
+        assert!((align_video_pts_to_audio_timeline(120.033, 120.0, 0.0) - 0.033).abs() < 1e-6);
+    }
+
+    #[test]
+    fn portrait_preloader_lru_ttl_cancel_and_clear() {
+        let mk_key = |id: &str| PortraitPreloadKey {
+            track_id: id.to_string(),
+            max_height: 1080,
+            codec_pref: BiliVideoCodecPref::Auto,
+            cdn_pref: BilibiliCdnPref::Auto,
+            cookie_fp: 99,
+        };
+        let mk_entry = |id: &str, url: &str, stored_at: Instant| PreloadedPortraitEntry {
+            key: mk_key(id),
+            meta: BiliVideoAndDanmakuMeta {
+                bvid: id.to_string(),
+                cid: 1,
+                width: 1080,
+                height: 1920,
+                ..Default::default()
+            },
+            ordered_streams: vec![make_stream(80, 1080, BiliVideoCodec::Avc, 2_000_000)],
+            selected_stream_idx: 0,
+            seeded_video: SeededVideoStream {
+                urls: vec![url.to_string()],
+                active_idx: 0,
+                referer: "https://www.bilibili.com".to_string(),
+                total_len: Some(2_000_000),
+                accepts_ranges: true,
+                initial_blocks: vec![(0, Arc::new(vec![0u8; 4096]))],
+            },
+            stored_at,
+        };
+
+        let mut cache = PortraitPreloadCache::new();
+        let t0 = Instant::now();
+        cache.insert(mk_entry("bili:BV1a:1", "https://example.invalid/a.m4s", t0), t0);
+        cache.insert(mk_entry("bili:BV1b:2", "https://example.invalid/b.m4s", t0), t0);
+        assert_eq!(cache.len(t0), 2);
+        // Touching `BV1a` promotes it to MRU so inserting `BV1c` evicts `BV1b`.
+        assert!(cache.touch_if_fresh(&mk_key("bili:BV1a:1"), t0));
+        cache.insert(mk_entry("bili:BV1c:3", "https://example.invalid/c.m4s", t0), t0);
+        assert_eq!(cache.len(t0), 2);
+        assert!(cache.take(&mk_key("bili:BV1b:2"), t0).is_none());
+        assert!(cache.take(&mk_key("bili:BV1a:1"), t0).is_some());
+        assert_eq!(cache.len(t0), 1);
+
+        // TTL expiration (> 45s) automatically purges remaining slot.
+        let t_exp = t0 + Duration::from_secs(46);
+        assert_eq!(cache.len(t_exp), 0);
+        assert!(cache.take(&mk_key("bili:BV1c:3"), t_exp).is_none());
+
+        // Expiring signed deadline URL is rejected immediately.
+        cache.insert(
+            mk_entry(
+                "bili:BV1dead:4",
+                "https://example.invalid/d.m4s?deadline=1000000001",
+                t0,
+            ),
+            t0,
+        );
+        assert_eq!(cache.len(t0), 0);
+
+        // Engine cancel_portrait_preload(true) clears both video AND native_player audio caches.
+        let _audio_lock = crate::native_player::lock_bili_audio_preload_test();
+        crate::native_player::clear_preloaded_bili_audio();
+        let eng = BiliVideoEngine::new();
+        eng.preloader.insert(mk_entry(
+            "bili:BV1eng:5",
+            "https://example.invalid/e.m4s",
+            Instant::now(),
+        ));
+        crate::native_player::store_test_preloaded_bili_audio(
+            "bili:BV1eng:5",
+            "https://example.invalid/e_audio.m4s",
+        );
+        assert_eq!(eng.preload_cache_len(), 1);
+        assert_eq!(crate::native_player::preloaded_bili_audio_len(), 1);
+        eng.cancel_portrait_preload(false);
+        assert_eq!(eng.preload_cache_len(), 1);
+        eng.cancel_portrait_preload(true);
+        assert_eq!(eng.preload_cache_len(), 0);
+        assert_eq!(crate::native_player::preloaded_bili_audio_len(), 0);
     }
 }

@@ -1307,6 +1307,9 @@ impl AppUi {
                 }
             }
             UiAction::SetPlaybackBackend(next) => {
+                if next != PlaybackBackend::Bilibili {
+                    self.bili_video_engine.cancel_portrait_preload(true);
+                }
                 self.switch_playback_backend(next);
             }
             UiAction::StartWebAmLogin => {
@@ -5012,6 +5015,9 @@ impl AppUi {
             UiAction::ExpandBiliPiP => {
                 self.bili_video_stage.left_scroll_target_y = 0.0;
                 self.bili_video_stage.pip_active = false;
+                self.bili_video_stage.pip_info_scroll_y = 0.0;
+                self.bili_video_stage.pip_info_scroll_target_y = 0.0;
+                self.bili_video_stage.pip_info_scroll_vel_y = 0.0;
                 if self.settings.reduce_motion {
                     self.bili_video_stage.left_scroll_y = 0.0;
                     self.bili_video_stage.left_scroll_vel_y = 0.0;
@@ -5412,7 +5418,7 @@ impl AppUi {
                         crate::native_player::set_bili_video_startup_hold(true);
                     }
                     self.play_tracks_async(tracks.to_vec(), clamped_idx);
-                    if self.is_bili_video_mode() {
+                    if self.is_bili_video_mode() || self.bili_video_stage.open {
                         self.open_bili_video_stage_from(origin, art);
                     }
                 }
@@ -5428,6 +5434,7 @@ impl AppUi {
                     .map(|e| e.track_input.clone())
                     .collect();
                 if index < tracks.len() {
+                    self.last_clicked_hit_rect = None;
                     self.execute_action(UiAction::PlayBiliVideoQueue {
                         tracks: std::sync::Arc::new(tracks),
                         index,
@@ -5444,6 +5451,7 @@ impl AppUi {
                 self.scroll_target_y = 0.0;
                 self.scroll_vel_y = 0.0;
                 if next_mode == BiliUiMode::Music {
+                    self.bili_video_engine.cancel_portrait_preload(true);
                     if self.bili_video_stage.open {
                         self.close_bili_video_stage();
                     }

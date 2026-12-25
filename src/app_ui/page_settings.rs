@@ -6029,22 +6029,56 @@ impl AppUi {
                             true,
                             false,
                         );
-                        let desc_txt: std::borrow::Cow<'_, str> =
-                            if entry.description == "贡献者" || entry.description == "赞助者" {
-                                i18n::translate_ui_text(&entry.description)
-                            } else {
-                                std::borrow::Cow::Borrowed(entry.description.as_str())
-                            };
-                        r.draw_text_raw(
-                            &desc_txt,
-                            RectF::new(tx, cell_r.y + 30.0, tw, 17.0),
-                            11.4,
-                            400,
-                            Theme::text_secondary(),
-                            TextAlign::Left,
-                            true,
-                            false,
-                        );
+                        let desc_txt: std::borrow::Cow<'_, str> = if entry.description.trim().is_empty()
+                            && entry.kind == crate::supporters::SupporterKind::Donor
+                        {
+                            i18n::translate_ui_text("捐献者")
+                        } else if entry.description == "贡献者"
+                            || entry.description == "赞助者"
+                            || entry.description == "捐献者"
+                            || entry.description.starts_with("贡献者 · ")
+                        {
+                            i18n::translate_ui_text(&entry.description)
+                        } else {
+                            std::borrow::Cow::Borrowed(entry.description.as_str())
+                        };
+                        if entry.kind == crate::supporters::SupporterKind::Donor {
+                            let bw = r.measure_single_line_text_width(&desc_txt, 10.6, 600);
+                            let pill_w = (bw + 14.0).min(tw).max(38.0_f32.min(tw));
+                            let pill_r = RectF::new(tx, cell_r.y + 31.0, pill_w, 18.0);
+                            let accent = Theme::accent();
+                            r.fill_rounded_rect(
+                                pill_r,
+                                9.0,
+                                accent.with_alpha(if is_light { 0.12 } else { 0.20 }),
+                            );
+                            r.draw_text_raw(
+                                &desc_txt,
+                                RectF::new(
+                                    pill_r.x + 6.0,
+                                    pill_r.y,
+                                    (pill_r.w - 12.0).max(8.0),
+                                    pill_r.h,
+                                ),
+                                10.6,
+                                600,
+                                accent,
+                                TextAlign::Center,
+                                true,
+                                false,
+                            );
+                        } else {
+                            r.draw_text_raw(
+                                &desc_txt,
+                                RectF::new(tx, cell_r.y + 30.0, tw, 17.0),
+                                11.4,
+                                400,
+                                Theme::text_secondary(),
+                                TextAlign::Left,
+                                true,
+                                false,
+                            );
+                        }
                         if let Some(ref url) = entry.profile_url {
                             self.hit_regions.push(HitRegion {
                                 rect: cell_r,

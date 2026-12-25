@@ -400,7 +400,10 @@ impl AppUi {
             settings_overlay_surface: Some(Box::new(SettingsSurface::default())),
             cache_overview: CacheOverviewSnapshot::default(),
             cache_scan_in_flight: false,
-            supporters: SupportersState::default(),
+            supporters: SupportersState {
+                items: crate::supporters::builtin_donors(),
+                ..Default::default()
+            },
             accent_rgb_expanded: false,
             glass_tint_rgb_expanded: false,
             active_theme_role: ThemeColorRole::Accent,
@@ -740,6 +743,7 @@ impl AppUi {
             volume_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 220.0, 26.0),
             volume_popover_anim_t: 0.0,
             volume_popover_leave_sec: 0.0,
+            volume_popover_morph: crate::popover_morph::LrPopoverMorph::new(),
             more_popover_rect: RectF::default(),
             sidebar_footer_popover_anchor: RectF::default(),
             sidebar_footer_popover_anchor_radius: 10.0,
@@ -4176,7 +4180,8 @@ impl AppUi {
             self.show_volume_popover,
             true,
             rm,
-        ) || self.sidebar_footer_popover_morph.is_animating(rm) || Self::overlay_spring_is_animating(
+        ) || self.volume_popover_morph.is_animating(rm)
+            || self.sidebar_footer_popover_morph.is_animating(rm) || Self::overlay_spring_is_animating(
             &self.lt_modal_open_spring,
             self.listen_together.modal_open,
             true,
@@ -4306,6 +4311,7 @@ impl AppUi {
             || self.output_device_popover_open_spring.value > 0.012
             || self.output_device_popover_anim_t > 0.008
             || self.show_volume_popover
+            || self.volume_popover_morph.is_visible()
             || self.volume_popover_open_spring.value > 0.012
             || self.volume_popover_anim_t > 0.008
             || self.show_sidebar_footer_popover
@@ -5882,6 +5888,9 @@ impl AppUi {
                 });
         }
         if self.bili_video_stage.open {
+            if self.bili_video_stage.player_rect.contains(lx, ly) {
+                return true;
+            }
             return self
                 .hit_regions
                 .iter()

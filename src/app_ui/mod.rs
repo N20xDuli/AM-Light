@@ -889,6 +889,7 @@ pub struct AppUi {
     pub volume_popover_open_spring: lyrics::Spring1D,
     pub volume_popover_anim_t: f32,
     pub volume_popover_leave_sec: f32,
+    pub(in crate::app_ui) volume_popover_morph: crate::popover_morph::LrPopoverMorph,
     pub more_popover_rect: RectF,
     pub sidebar_footer_popover_anchor: RectF,
     pub sidebar_footer_popover_anchor_radius: f32,

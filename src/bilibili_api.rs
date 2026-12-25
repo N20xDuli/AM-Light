@@ -1,7 +1,8 @@
 use crate::am_agent::AgentTrackInput;
 use crate::am_api::EditorialShelf;
+pub use crate::backends::{BilibiliCdnPref, BilibiliQuality};
 use crate::backends::{
-    BilibiliCdnPref, BilibiliQuality, HomePageData, HomeSection, HomeSectionLayout, LibraryTabKind,
+    HomePageData, HomeSection, HomeSectionLayout, LibraryTabKind,
     NetEaseQrState, PlatformCard, PlatformDetail, PlatformReleaseSection, PlayHistoryBundle,
     PlayHistoryEntry, ResolvedAudioStream, ShelfMoreTarget,
 };
@@ -10322,6 +10323,12 @@ async fn resolve_bvid_and_cid(
     Ok((bvid, cid))
 }
 
+/// Returns a stable hash fingerprint for a Bilibili session cookie (`0` for guest/empty),
+/// normalizing whitespace and attributes so preload caches never leak across accounts.
+pub fn cookie_fingerprint(cookie: Option<&str>) -> u64 {
+    playurl_cookie_session_hash(cookie)
+}
+
 fn playurl_cookie_session_hash(cookie: Option<&str>) -> u64 {
     use std::hash::{Hash, Hasher};
     let Some(raw) = cookie else {
@@ -10902,6 +10909,104 @@ pub async fn resolve_video_and_danmaku_meta_with_opts(
         referer: BILI_REFERER.to_string(),
         duration_sec,
     })
+}
+
+/// Resolves both DASH video metadata and the preferred DASH audio stream from a single cached
+/// `playurl` request (`fnval=4048`, `fourk=1`) for bounded Portrait vertical swipe preloading.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_bili_preload_bundle(
+    bvid: &str,
+    cid_hint: Option<u64>,
+    cookie: &str,
+    cdn_pref: BilibiliCdnPref,
+    max_height: u32,
+    codec_pref: BiliVideoCodecPref,
+    audio_quality: BilibiliQuality,
+    prefer_dolby: bool,
+) -> Result<(BiliVideoAndDanmakuMeta, ResolvedAudioStream), String> {
+    let ck_opt = (!cookie.trim().is_empty()).then_some(cookie);
+    let (raw_vid, parsed_cid) = parse_track_id_bvid_cid(bvid)?;
+    let (resolved_bvid, cid) =
+        resolve_bvid_and_cid(&raw_vid, cid_hint.or(parsed_cid), ck_opt).await?;
+    let aid = bv2av(&resolved_bvid).unwrap_or(0);
+    let eff_max_height = if max_height == 0 { 1080 } else { max_height };
+    let req_qn: u32 = if eff_max_height >= 2160 {
+        120
+    } else if eff_max_height >= 1080 {
+        80
+    } else if eff_max_height >= 720 {
+        64
+    } else if eff_max_height >= 480 {
+        32
+    } else {
+        16
+    };
+    let qlt = audio_quality.preferred_dash_id().to_string();
+
+    let playurl_json =
+        fetch_playurl_dash_json_cached(&resolved_bvid, cid, req_qn, Some(&qlt), ck_opt, true)
+            .await?;
+
+    let video_candidates = extract_dash_video_candidates(&playurl_json);
+    let stream_candidates = build_dash_video_streams(&video_candidates, cdn_pref);
+    let Some(best_video) =
+        select_initial_dash_stream(&stream_candidates, eff_max_height, codec_pref)
+    else {
+        return Err(format!("稿件 {resolved_bvid} 未返回可用的视频流"));
+    };
+
+    let audio_candidates = extract_dash_audio_candidates(&playurl_json);
+    let Some(best_audio) =
+        select_best_dash_audio_with_dolby(&audio_candidates, audio_quality, prefer_dolby)
+    else {
+        let api_msg = playurl_json
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("无可用纯音频 DASH 流");
+        return Err(format!("稿件 {resolved_bvid} 未返回纯音频流（{api_msg}）"));
+    };
+
+    let (loudness_lufs, gain_db) = extract_playurl_loudness(&playurl_json);
+    let audio_stream =
+        dash_candidate_to_stream_ex(best_audio, None, cdn_pref, loudness_lufs, gain_db);
+
+    let mut available_heights: Vec<u32> = stream_candidates
+        .iter()
+        .map(|s| s.short_side())
+        .filter(|&h| h > 0)
+        .collect();
+    available_heights.sort_unstable_by(|a, b| b.cmp(a));
+    available_heights.dedup();
+    available_heights.truncate(8);
+
+    let duration_sec = playurl_json
+        .pointer("/data/dash/duration")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            playurl_json
+                .pointer("/data/timelength")
+                .and_then(Value::as_f64)
+                .map(|ms| ms / 1000.0)
+        })
+        .unwrap_or(0.0);
+
+    let meta = BiliVideoAndDanmakuMeta {
+        bvid: resolved_bvid,
+        aid,
+        cid,
+        width: best_video.width,
+        height: best_video.height,
+        codecs: best_video.codecs.clone(),
+        codec: best_video.codec,
+        qn: best_video.qn,
+        video_urls: best_video.urls.clone(),
+        stream_candidates,
+        available_heights,
+        referer: BILI_REFERER.to_string(),
+        duration_sec,
+    };
+
+    Ok((meta, audio_stream))
 }
 
 /// Resolves DASH video mirror URLs, `cid` (for danmaku XML), and `aid` (for comments)

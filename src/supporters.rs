@@ -155,17 +155,46 @@ pub fn parse_remote_supporters_json(val: &Value) -> Vec<SupporterEntry> {
     out
 }
 
-/// Merges donors ahead of GitHub contributors, deduplicating case-insensitively by name or
-/// profile URL while attaching commit counts and avatar fallbacks when a donor also contributed.
+/// Built-in donors shown immediately on About -> Supporters and merged ahead of GitHub
+/// contributors. Remote `supporters.json` entries with matching `id` override these cleanly.
+pub fn builtin_donors() -> Vec<SupporterEntry> {
+    vec![SupporterEntry {
+        id: "qq:3879939296".to_string(),
+        name: "QQ 3879939296".to_string(),
+        description: "捐献者".to_string(),
+        avatar_url: Some("https://q1.qlogo.cn/g?b=qq&nk=3879939296&s=640".to_string()),
+        profile_url: None,
+        kind: SupporterKind::Donor,
+        contributions: None,
+    }]
+}
+
+/// Merges donors ahead of GitHub contributors, deduplicating case-insensitively by id, name, or
+/// profile URL while attaching commit counts and avatar fallbacks when entries match.
 pub fn merge_supporters(
     donors: Vec<SupporterEntry>,
     contributors: Vec<SupporterEntry>,
 ) -> Vec<SupporterEntry> {
     let mut merged: Vec<SupporterEntry> = Vec::with_capacity(donors.len() + contributors.len());
+    let mut seen_ids: HashSet<String> = HashSet::new();
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut seen_urls: HashSet<String> = HashSet::new();
 
     for d in donors {
+        let ik = d.id.trim().to_ascii_lowercase();
+        if !ik.is_empty() && seen_ids.contains(&ik) {
+            if d.avatar_url.is_some() {
+                if let Some(existing) = merged
+                    .iter_mut()
+                    .find(|e| e.id.trim().to_ascii_lowercase() == ik)
+                {
+                    if existing.avatar_url.is_none() {
+                        existing.avatar_url = d.avatar_url;
+                    }
+                }
+            }
+            continue;
+        }
         let nk = d.name.trim().to_ascii_lowercase();
         if seen_names.contains(&nk) {
             continue;
@@ -177,18 +206,23 @@ pub fn merge_supporters(
             }
             seen_urls.insert(uk);
         }
+        if !ik.is_empty() {
+            seen_ids.insert(ik);
+        }
         seen_names.insert(nk);
         merged.push(d);
     }
 
     for c in contributors {
+        let ik = c.id.trim().to_ascii_lowercase();
         let nk = c.name.trim().to_ascii_lowercase();
         let uk = c
             .profile_url
             .as_deref()
             .map(|u| u.trim().trim_end_matches('/').to_ascii_lowercase());
         if let Some(existing) = merged.iter_mut().find(|e| {
-            e.name.trim().to_ascii_lowercase() == nk
+            (!ik.is_empty() && e.id.trim().to_ascii_lowercase() == ik)
+                || e.name.trim().to_ascii_lowercase() == nk
                 || (uk.is_some()
                     && e.profile_url
                         .as_deref()
@@ -202,6 +236,9 @@ pub fn merge_supporters(
                 existing.contributions = c.contributions;
             }
             continue;
+        }
+        if !ik.is_empty() {
+            seen_ids.insert(ik);
         }
         if let Some(u) = uk {
             seen_urls.insert(u);
@@ -253,7 +290,7 @@ async fn fetch_remote_donors_inner(client: &reqwest::Client) -> Vec<SupporterEnt
 /// Retries via the playback proxy-aware browser pool if the updater pool cannot reach GitHub.
 pub async fn fetch_supporters_live() -> Result<Vec<SupporterEntry>, String> {
     let client = crate::http_client::updater_client()?;
-    let (donors, mut contrib_res) = tokio::join!(
+    let (remote_donors, mut contrib_res) = tokio::join!(
         fetch_remote_donors_inner(&client),
         fetch_contributors_inner(&client)
     );
@@ -263,11 +300,14 @@ pub async fn fetch_supporters_live() -> Result<Vec<SupporterEntry>, String> {
             contrib_res = Ok(items);
         }
     }
+    let mut combined_donors = remote_donors;
+    combined_donors.extend(builtin_donors());
     match contrib_res {
-        Ok(contributors) => Ok(merge_supporters(donors, contributors)),
+        Ok(contributors) => Ok(merge_supporters(combined_donors, contributors)),
         Err(err) => {
-            if !donors.is_empty() {
-                Ok(donors)
+            let all_donors = merge_supporters(combined_donors, Vec::new());
+            if !all_donors.is_empty() {
+                Ok(all_donors)
             } else {
                 Err(err)
             }
@@ -414,5 +454,61 @@ mod tests {
         assert_eq!(merged[1].contributions, Some(3));
         assert!(merged[1].avatar_url.is_some());
         assert_eq!(merged[2].name, "JayJiang511");
+    }
+
+    #[test]
+    fn builtin_donors_contains_qq_donator_with_qlogo_avatar() {
+        let donors = builtin_donors();
+        assert_eq!(donors.len(), 1);
+        let qq = &donors[0];
+        assert_eq!(qq.id, "qq:3879939296");
+        assert_eq!(qq.name, "QQ 3879939296");
+        assert_eq!(qq.description, "捐献者");
+        assert_eq!(
+            qq.avatar_url.as_deref(),
+            Some("https://q1.qlogo.cn/g?b=qq&nk=3879939296&s=640")
+        );
+        assert_eq!(qq.profile_url, None);
+        assert_eq!(qq.kind, SupporterKind::Donor);
+        assert_eq!(qq.contributions, None);
+    }
+
+    #[test]
+    fn merge_supporters_dedups_by_id_and_places_donors_before_contributors() {
+        let remote_override = parse_remote_supporters_json(&json!([
+            {
+                "id": "QQ:3879939296",
+                "name": "CustomNickname",
+                "description": "捐献者",
+                "kind": "donor"
+            }
+        ]));
+        let mut combined_donors = remote_override;
+        combined_donors.extend(builtin_donors());
+
+        let contributors = vec![SupporterEntry {
+            id: "gh:n20xduli".to_string(),
+            name: "N20xDuli".to_string(),
+            description: "贡献者 · 188 次提交".to_string(),
+            avatar_url: Some(
+                "https://avatars.githubusercontent.com/u/116714338?v=4&s=96".to_string(),
+            ),
+            profile_url: Some("https://github.com/N20xDuli".to_string()),
+            kind: SupporterKind::Contributor,
+            contributions: Some(188),
+        }];
+
+        let merged = merge_supporters(combined_donors, contributors);
+        assert_eq!(merged.len(), 2, "remote id override must deduplicate builtin donor");
+        assert_eq!(merged[0].id, "QQ:3879939296");
+        assert_eq!(merged[0].name, "CustomNickname");
+        assert_eq!(merged[0].kind, SupporterKind::Donor);
+        assert_eq!(
+            merged[0].avatar_url.as_deref(),
+            Some("https://q1.qlogo.cn/g?b=qq&nk=3879939296&s=640"),
+            "override without avatar_url must inherit builtin q1.qlogo.cn avatar"
+        );
+        assert_eq!(merged[1].name, "N20xDuli");
+        assert_eq!(merged[1].kind, SupporterKind::Contributor);
     }
 }

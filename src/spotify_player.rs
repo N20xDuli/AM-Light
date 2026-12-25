@@ -5146,7 +5146,7 @@ async fn load_and_play_single_track(
         return Err(err_msg);
     }
 
-    // Guard auth BEFORE spawning headless Edge in `ensure_micro_host_started()` so signed-out
+    // Guard auth BEFORE spawning background Edge in `ensure_micro_host_started()` so signed-out
     // playback attempts never leave an idle Edge process running.
     let has_explicit_cred = explicit_cred
         .map(str::trim)

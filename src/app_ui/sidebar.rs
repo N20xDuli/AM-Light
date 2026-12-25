@@ -5027,48 +5027,34 @@ impl AppUi {
         let btn = RectF::new(slot.x, slot.y, 32.0, 32.0);
         self.volume_popover_anchor = btn;
         let hov = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let pop_anim_t = if self.settings.reduce_motion {
-            if self.show_volume_popover { 1.0 } else { 0.0 }
-        } else {
-            self.volume_popover_anim_t.clamp(0.0, 1.0)
-        };
-        let active_pop = !expanded && (self.show_volume_popover || pop_anim_t > 0.012);
+        let active_pop = !expanded && self.show_volume_popover;
         let hov_t = self.eval_hover_alpha(
             fnv1a_hover_key("mini_btn", "volume"),
-            hov && !active_pop,
+            hov || active_pop,
         );
-        let bg_a = if active_pop { 0.0 } else { hov_t };
-        if bg_a > 0.005 {
+        if hov_t > 0.005 {
             r.draw_liquid_glass_button_alpha(
                 btn,
                 16.0,
                 GlassBtnVariant::Regular,
-                hov,
+                hov || active_pop,
                 self.mouse_down && hov,
                 self.mouse_pos,
                 self.glass_off(),
-                bg_a,
+                hov_t,
             );
         }
-        let icon_a = if !expanded {
-            (1.0 - pop_anim_t * 1.4).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        if icon_a > 0.01 {
-            let icon_col = Theme::text_primary();
-            let icon_col = icon_col.with_alpha(icon_col.a * icon_a);
-            r.draw_icon(SfIcon::Speaker, btn.inset(7.0, 7.0), icon_col);
-            if vol <= 0.005 {
-                r.draw_line(
-                    btn.x + 8.0,
-                    btn.y + 8.0,
-                    btn.right() - 8.0,
-                    btn.bottom() - 8.0,
-                    icon_col,
-                    1.6,
-                );
-            }
+        let icon_col = Theme::text_primary();
+        r.draw_icon(SfIcon::Speaker, btn.inset(7.0, 7.0), icon_col);
+        if vol <= 0.005 {
+            r.draw_line(
+                btn.x + 8.0,
+                btn.y + 8.0,
+                btn.right() - 8.0,
+                btn.bottom() - 8.0,
+                icon_col,
+                1.6,
+            );
         }
         self.hit_regions.push(HitRegion {
             rect: btn,

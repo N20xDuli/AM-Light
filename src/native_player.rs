@@ -75,6 +75,111 @@ static MIN_VALID_DOWNLOAD_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 static BILI_VIDEO_STAGE_OPEN: AtomicBool = AtomicBool::new(false);
 /// Holds incoming Bilibili audio streams silently parked in `Paused` at 0:00 until video frame 0 settles.
 static BILI_VIDEO_HOLD_AUDIO: AtomicBool = AtomicBool::new(false);
+/// Set once the active native audio worker has completed initial PCM pre-roll (or exited/failed
+/// so callers waiting on startup sync never deadlock).
+static AUDIO_PREROLL_READY: AtomicBool = AtomicBool::new(false);
+static AUDIO_PREROLL_READY_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Direct hardware-synced audio master clock snapshot consumed by the Bilibili video decoder
+/// worker without waiting on UI message polls or 16ms frame cadence.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LiveAudioClock {
+    pub session_gen: u64,
+    pub active: bool,
+    pub is_playing: bool,
+    pub calibrated: bool,
+    pub position_sec: f64,
+    pub first_audio_pts_sec: f64,
+    pub anchor_instant: Option<std::time::Instant>,
+    pub playback_rate: f64,
+    pub output_latency_sec: f64,
+    pub timeline_epoch: u64,
+}
+
+static LIVE_AUDIO_CLOCK: Lazy<Mutex<LiveAudioClock>> =
+    Lazy::new(|| Mutex::new(LiveAudioClock::default()));
+
+/// Returns a lightweight, non-blocking snapshot of the active hardware audio master clock.
+pub fn live_audio_clock() -> LiveAudioClock {
+    *LIVE_AUDIO_CLOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Returns `true` once the active audio session has decoded its initial PCM pre-roll
+/// (or exited without pre-roll so startup synchronization callers never deadlock).
+#[inline]
+pub fn is_audio_preroll_ready() -> bool {
+    if !AUDIO_PREROLL_READY.load(Ordering::Acquire) {
+        return false;
+    }
+    let cur = PLAY_SESSION_GEN.load(Ordering::Acquire);
+    let ready_gen = AUDIO_PREROLL_READY_GEN.load(Ordering::Acquire);
+    cur == 0 || ready_gen == cur
+}
+
+#[inline]
+fn clear_audio_preroll_ready() {
+    AUDIO_PREROLL_READY.store(false, Ordering::Release);
+    AUDIO_PREROLL_READY_GEN.store(0, Ordering::Release);
+}
+
+#[inline]
+fn mark_audio_preroll_ready_for_gen(gen: u64) {
+    if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
+        AUDIO_PREROLL_READY_GEN.store(gen, Ordering::Release);
+        AUDIO_PREROLL_READY.store(true, Ordering::Release);
+    }
+}
+
+fn publish_live_audio_clock(
+    session_gen: u64,
+    active: bool,
+    is_playing: bool,
+    calibrated: bool,
+    position_sec: f64,
+    anchor_instant: Option<Instant>,
+    timeline_epoch: u64,
+) {
+    let rate = get_playback_rate();
+    let latency = crate::binaural_dsp::fast_binaural_latency_sec();
+    let mut c = LIVE_AUDIO_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let first_pts = if active && session_gen != 0 && c.session_gen == session_gen {
+        c.first_audio_pts_sec
+    } else {
+        0.0
+    };
+    *c = LiveAudioClock {
+        session_gen,
+        active,
+        is_playing,
+        calibrated,
+        position_sec: if position_sec.is_finite() {
+            position_sec.max(0.0)
+        } else {
+            0.0
+        },
+        first_audio_pts_sec: first_pts,
+        anchor_instant,
+        playback_rate: rate,
+        output_latency_sec: if latency.is_finite() && latency >= 0.0 {
+            latency
+        } else {
+            0.0
+        },
+        timeline_epoch,
+    };
+}
+
+fn record_first_audio_pts(gen: u64, pts_sec: f64) {
+    let clean = if pts_sec.is_finite() && pts_sec >= 0.0 {
+        pts_sec
+    } else {
+        0.0
+    };
+    let mut c = LIVE_AUDIO_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if c.session_gen == gen {
+        c.first_audio_pts_sec = clean;
+    }
+}
 
 /// Updates whether the Bilibili Video Stage is open; closing immediately disarms startup audio hold.
 pub fn set_bili_video_stage_open(open: bool) {
@@ -96,16 +201,94 @@ pub fn set_bili_video_startup_hold(hold: bool) {
     BILI_VIDEO_HOLD_AUDIO.store(hold, Ordering::Release);
 }
 
+/// Returns whether the Bilibili startup audio hold gate is currently armed.
+pub fn is_bili_video_hold_audio() -> bool {
+    BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire)
+}
+
+/// Atomically releases the Bilibili startup audio hold, optionally rewinding an active stream
+/// back to `0.0s` when `rewind_to_zero && position_sec > 0.02`, flips status to playing, and
+/// wakes `PLAYER_WAKE` synchronously in a single step (eliminating dual async `seek(0)` + `play`
+/// races and UI seek-antibounce locks). Returns `true` when an active live session was released.
+pub fn release_bili_startup_hold_and_play(rewind_to_zero: bool) -> bool {
+    PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
+    BILI_VIDEO_HOLD_AUDIO.store(false, Ordering::Release);
+    let release_info = {
+        let Ok(mut g) = PLAYER.lock_timeout(
+            PLAYER_QUICK_LOCK_TIMEOUT,
+            "native_player::release_bili_startup_hold_and_play",
+        ) else {
+            return false;
+        };
+        if !g.active
+            || g.queue.is_empty()
+            || g.switching_track
+            || !g.worker_alive
+            || is_waiting_to_start_locked(&g)
+        {
+            return false;
+        }
+        let was_paused = g.paused;
+        let did_rewind = rewind_to_zero && g.position_sec > 0.02;
+        if did_rewind {
+            g.position_sec = 0.0;
+            set_pending_seek_locked(&mut g, Some(0.0));
+            g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
+        }
+        if was_paused || did_rewind {
+            set_paused_locked(&mut g, false);
+            g.resuming_audio_clock = true;
+            g.anchor_instant = None;
+            g.last_updated = Instant::now();
+        }
+        let gen = PLAY_SESSION_GEN.load(Ordering::Acquire);
+        let calibrated = !(was_paused || did_rewind)
+            && !g.resuming_audio_clock
+            && g.anchor_instant.is_some();
+        let anchor = if calibrated { g.anchor_instant } else { None };
+        let pos = g.position_sec;
+        let epoch = g.timeline_epoch.max(0) as u64;
+        let rev = next_snapshot_rev();
+        let snap = snapshot_locked(&g);
+        (gen, calibrated, anchor, pos, epoch, rev, snap)
+    };
+    let (gen, calibrated, anchor, pos, epoch, rev, snap) = release_info;
+    publish_live_audio_clock(gen, true, true, calibrated, pos, anchor, epoch);
+    publish_ui_snapshot(rev, &snap);
+    notify_player_worker();
+    wake_ui();
+    true
+}
+
 /// Immediately silences WASAPI output synchronously on the calling thread without waiting
 /// for an async `tokio::spawn_blocking` hop.
 pub fn pause_immediate_sync() {
     NATIVE_PAUSED.store(true, Ordering::Release);
-    if let Ok(Some(mut g)) = PLAYER.try_lock_tracked("native_player::pause_immediate_sync") {
+    let clock_update = if let Ok(Some(mut g)) =
+        PLAYER.try_lock_tracked("native_player::pause_immediate_sync")
+    {
         if g.active && !g.paused {
             freeze_playhead_on_pause_locked(&mut g);
         } else {
             set_paused_locked(&mut g, true);
         }
+        Some((
+            PLAY_SESSION_GEN.load(Ordering::Acquire),
+            g.active,
+            !g.awaiting_pause_settle,
+            g.position_sec,
+            g.timeline_epoch.max(0) as u64,
+        ))
+    } else {
+        None
+    };
+    if let Some((gen, active, calibrated, pos, epoch)) = clock_update {
+        publish_live_audio_clock(gen, active, false, calibrated, pos, None, epoch);
+    } else {
+        let mut c = LIVE_AUDIO_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+        c.is_playing = false;
+        c.calibrated = false;
+        c.anchor_instant = None;
     }
     notify_player_worker();
 }
@@ -386,6 +569,10 @@ pub fn set_playback_rate(rate: f64) {
         clamped
     };
     let prev = f64::from_bits(PLAYBACK_RATE_BITS.swap(clean.to_bits(), Ordering::AcqRel));
+    {
+        let mut c = LIVE_AUDIO_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+        c.playback_rate = clean;
+    }
     if (prev - clean).abs() > 1e-4 {
         notify_player_worker();
     }
@@ -460,8 +647,12 @@ fn snapshot_locked(g: &PlayerShared) -> SmtcState {
     } else {
         live_pos.max(0.0)
     };
+    let bili_preroll_unready = g.backend_tag == "bilibili"
+        && BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire)
+        && !is_audio_preroll_ready();
     let clock_calibrated = !g.switching_track
         && !g.resuming_audio_clock
+        && !bili_preroll_unready
         && !(g.paused && g.awaiting_pause_settle)
         && (g.paused || g.anchor_instant.is_some());
     SmtcState {
@@ -1184,11 +1375,15 @@ pub fn mark_transition_failed(gen: u64) {
             set_paused_locked(&mut g, true);
             g.position_sec = take_resume_at_locked(&mut g, gen);
             g.last_updated = Instant::now();
-            Some((next_snapshot_rev(), snapshot_locked(&g)))
+            mark_audio_preroll_ready_for_gen(gen);
+            let pos = g.position_sec;
+            let epoch = g.timeline_epoch.max(0) as u64;
+            Some((next_snapshot_rev(), snapshot_locked(&g), pos, epoch))
         }
         _ => None,
     };
-    if let Some((rev, st)) = update {
+    if let Some((rev, st, pos, epoch)) = update {
+        publish_live_audio_clock(gen, st.active, false, true, pos, None, epoch);
         publish_ui_snapshot(rev, &st);
         wake_ui();
     }
@@ -1464,9 +1659,10 @@ pub fn restore_queue(state: QueueState) -> bool {
 /// `PLAY_SESSION_GEN` immediately stops any outgoing worker even if `PLAYER` is momentarily busy).
 pub fn begin_track_transition_gen() -> u64 {
     let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    clear_audio_preroll_ready();
     PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
     cancel_downloads_older_than_inner(next_gen);
-    let (prev_join, proxy_join, snap_update) =
+    let (prev_join, proxy_join, snap_update, timeline_epoch) =
         if let Ok(Some(mut g)) = PLAYER.try_lock_tracked("native_player::begin_track_transition_gen")
         {
             if let Some(flag) = g.worker_stop.take() {
@@ -1484,13 +1680,15 @@ pub fn begin_track_transition_gen() -> u64 {
             set_pending_seek_locked(&mut g, None);
             g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
             g.last_updated = Instant::now();
+            let epoch = g.timeline_epoch.max(0) as u64;
             let rev = next_snapshot_rev();
             let st = snapshot_locked(&g);
-            (wj, pj, Some((rev, st)))
+            (wj, pj, Some((rev, st)), epoch)
         } else {
             NATIVE_PAUSED.store(true, Ordering::Release);
-            (None, None, None)
+            (None, None, None, 0)
         };
+    publish_live_audio_clock(next_gen, false, false, false, 0.0, None, timeline_epoch);
     if let Some((rev, st)) = snap_update {
         publish_ui_snapshot(rev, &st);
     } else {
@@ -1595,6 +1793,7 @@ fn record_playback_worker_error(gen: u64, err: impl Into<WorkerError>) {
         "native_player::record_playback_worker_error",
     ) {
         if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
+            mark_audio_preroll_ready_for_gen(gen);
             g.awaiting_pause_settle = false;
             set_paused_locked(&mut g, true);
             g.worker_alive = false;
@@ -1607,14 +1806,17 @@ fn record_playback_worker_error(gen: u64, err: impl Into<WorkerError>) {
                 gen,
                 was_heard: g.position_sec > 1.0,
             });
-            Some((next_snapshot_rev(), snapshot_locked(&g)))
+            let pos = g.position_sec;
+            let epoch = g.timeline_epoch.max(0) as u64;
+            Some((next_snapshot_rev(), snapshot_locked(&g), pos, epoch))
         } else {
             None
         }
     } else {
         None
     };
-    if let Some((rev, st)) = snap_update {
+    if let Some((rev, st, pos, epoch)) = snap_update {
+        publish_live_audio_clock(gen, st.active, false, false, pos, None, epoch);
         publish_ui_snapshot(rev, &st);
         wake_ui();
     }
@@ -3764,6 +3966,19 @@ pub struct ProgressiveSeed {
     upstream_ignores_range: bool,
 }
 
+#[cfg(test)]
+impl ProgressiveSeed {
+    fn for_test(data: Vec<u8>, total: Option<u64>) -> Self {
+        Self {
+            data,
+            total,
+            content_type: Some("audio/mp4".to_string()),
+            url_idx: 0,
+            upstream_ignores_range: false,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ProxyCtx {
     cfg: Arc<RangeProxyConfig>,
@@ -4984,6 +5199,252 @@ pub async fn probe_progressive_stream(
     res
 }
 
+// ============================================================================
+// Bounded 2-Slot Bilibili Portrait Preloaded Audio Cache (`<= 2 MiB` RAM)
+// ============================================================================
+
+const MAX_BILI_PRELOAD_AUDIO_SLOTS: usize = 2;
+const BILI_PRELOAD_AUDIO_TTL: Duration = Duration::from_secs(45);
+const BILI_PRELOAD_AUDIO_URL_EXPIRY_MARGIN_SECS: u64 = 120;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreloadedBiliAudioKey {
+    pub track_id: String,
+    pub quality: crate::backends::BilibiliQuality,
+    pub cdn_pref: crate::backends::BilibiliCdnPref,
+    pub prefer_dolby: bool,
+    pub cookie_fp: u64,
+}
+
+pub struct PreloadedBiliAudio {
+    pub key: PreloadedBiliAudioKey,
+    pub stream: ResolvedAudioStream,
+    pub seed: ProgressiveSeed,
+    pub stored_at: Instant,
+}
+
+struct BiliAudioPreloadCache {
+    slots: VecDeque<PreloadedBiliAudio>,
+}
+
+impl BiliAudioPreloadCache {
+    fn new() -> Self {
+        Self {
+            slots: VecDeque::with_capacity(MAX_BILI_PRELOAD_AUDIO_SLOTS),
+        }
+    }
+
+    fn purge_expired(&mut self, now: Instant) {
+        self.slots.retain(|entry| {
+            now.saturating_duration_since(entry.stored_at) < BILI_PRELOAD_AUDIO_TTL
+                && !crate::bilibili_api::is_stream_url_expiring(
+                    &entry.stream.url,
+                    BILI_PRELOAD_AUDIO_URL_EXPIRY_MARGIN_SECS,
+                )
+        });
+    }
+
+    fn store(&mut self, entry: PreloadedBiliAudio, now: Instant) {
+        self.purge_expired(now);
+        if crate::bilibili_api::is_stream_url_expiring(
+            &entry.stream.url,
+            BILI_PRELOAD_AUDIO_URL_EXPIRY_MARGIN_SECS,
+        ) {
+            return;
+        }
+        self.slots.retain(|e| e.key != entry.key);
+        while self.slots.len() >= MAX_BILI_PRELOAD_AUDIO_SLOTS {
+            self.slots.pop_front();
+        }
+        self.slots.push_back(entry);
+    }
+
+    fn take(&mut self, key: &PreloadedBiliAudioKey, now: Instant) -> Option<PreloadedBiliAudio> {
+        self.purge_expired(now);
+        let pos = self.slots.iter().position(|e| &e.key == key)?;
+        self.slots.remove(pos)
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    fn len(&mut self, now: Instant) -> usize {
+        self.purge_expired(now);
+        self.slots.len()
+    }
+}
+
+static BILI_PRELOADED_AUDIO: Lazy<Mutex<BiliAudioPreloadCache>> =
+    Lazy::new(|| Mutex::new(BiliAudioPreloadCache::new()));
+
+/// Stores a pre-fetched Bilibili DASH audio block-0 seed into the bounded 2-slot LRU cache.
+pub fn store_preloaded_bili_audio(entry: PreloadedBiliAudio) {
+    let mut cache = BILI_PRELOADED_AUDIO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.store(entry, Instant::now());
+}
+
+/// Pops a matching, non-expired pre-fetched Bilibili audio stream & block-0 seed if present.
+pub fn take_preloaded_bili_audio(
+    key: &PreloadedBiliAudioKey,
+) -> Option<(ResolvedAudioStream, ProgressiveSeed)> {
+    let mut cache = BILI_PRELOADED_AUDIO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache
+        .take(key, Instant::now())
+        .map(|entry| (entry.stream, entry.seed))
+}
+
+/// Immediately clears all cached Bilibili audio preload entries and frees their RAM buffers.
+pub fn clear_preloaded_bili_audio() {
+    let mut cache = BILI_PRELOADED_AUDIO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.clear();
+}
+
+/// Returns the number of live (non-expired) preloaded Bilibili audio entries in the cache.
+pub fn preloaded_bili_audio_len() -> usize {
+    let mut cache = BILI_PRELOADED_AUDIO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.len(Instant::now())
+}
+
+#[cfg(test)]
+pub(crate) fn lock_bili_audio_preload_test() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn store_test_preloaded_bili_audio(track_id: &str, url: &str) {
+    store_preloaded_bili_audio(PreloadedBiliAudio {
+        key: PreloadedBiliAudioKey {
+            track_id: track_id.to_string(),
+            quality: crate::backends::BilibiliQuality::High192k,
+            cdn_pref: crate::backends::BilibiliCdnPref::Auto,
+            prefer_dolby: false,
+            cookie_fp: 0,
+        },
+        stream: ResolvedAudioStream {
+            url: url.to_string(),
+            file_ext: "m4a".to_string(),
+            ..Default::default()
+        },
+        seed: ProgressiveSeed::for_test(vec![0u8; 128], Some(128)),
+        stored_at: Instant::now(),
+    });
+}
+
+/// Pre-fetches and validates block 0 (`<= 1.0 MiB`) of a Bilibili DASH audio stream via
+/// `cdn_media()` with `Referer`/`Origin` headers and mirror failover without disturbing
+/// active playback downloads (`ACTIVE_DOWNLOAD_ABORT`).
+pub async fn prefetch_bili_audio_block0(
+    stream: &ResolvedAudioStream,
+) -> Result<ProgressiveSeed, String> {
+    let candidate_urls = build_candidate_urls(stream);
+    if candidate_urls.is_empty() {
+        return Err("音频流地址为空".to_string());
+    }
+    let default_ct = range_proxy_ext_and_mime(stream).1;
+    let mut last_err = "音频流地址为空".to_string();
+
+    for (idx, url) in candidate_urls.iter().enumerate() {
+        let req = apply_stream_headers(
+            stream_http_client().get(url),
+            &stream.referer,
+            stream.cookie.as_deref(),
+            &stream.extra_headers,
+        )
+        .header("Range", format!("bytes=0-{}", RANGE_PROXY_BLOCK_BYTES - 1));
+
+        let attempt = async {
+            let mut resp = req
+                .send()
+                .await
+                .map_err(|e| (true, format!("预加载音频流失败: {e}")))?;
+            let code = resp.status().as_u16();
+            if code != 200 && code != 206 {
+                return Err((
+                    is_failover_http_status(code),
+                    format!("预加载音频流返回 HTTP {code}"),
+                ));
+            }
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            let (bounds, cr_total) = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(parse_content_range_bounds)
+                .unwrap_or((None, None));
+            let ignores_range = code == 200;
+            let total = if ignores_range {
+                resp.content_length().filter(|&n| n > 0)
+            } else {
+                cr_total
+            };
+            if total.is_some_and(|t| t < 4096) {
+                return Err((false, "音频流内容过小或已失效".to_string()));
+            }
+            let want = if ignores_range {
+                4096usize
+            } else {
+                match (bounds, total) {
+                    (Some((0, e)), Some(t)) if (e + 1) == RANGE_PROXY_BLOCK_BYTES.min(t) => {
+                        (e + 1) as usize
+                    }
+                    _ => return Err((false, "上游 Range 响应不规范".to_string())),
+                }
+            };
+            let mut data: Vec<u8> = Vec::with_capacity(want);
+            while data.len() < want {
+                match resp.chunk().await {
+                    Ok(Some(c)) => data.extend_from_slice(&c),
+                    Ok(None) => break,
+                    Err(e) => return Err((true, format!("读取预加载音频首块失败: {e}"))),
+                }
+            }
+            drop(resp);
+            if !ignores_range && data.len() < want {
+                return Err((true, "预加载音频首块不完整".to_string()));
+            }
+            data.truncate(want);
+            if data.len() < 64 || detect_audio_magic_ext(&data[..64]).is_none() {
+                return Err((false, "预加载音频魔数校验失败".to_string()));
+            }
+            let content_type = ct.map(|c| pick_proxy_content_type(Some(&c), default_ct));
+            Ok(ProgressiveSeed {
+                data,
+                total,
+                content_type,
+                url_idx: idx,
+                upstream_ignores_range: ignores_range,
+            })
+        };
+
+        match tokio::time::timeout(Duration::from_secs(8), attempt).await {
+            Ok(Ok(seed)) => return Ok(seed),
+            Ok(Err((retryable, e))) => {
+                last_err = e;
+                if !retryable {
+                    return Err(last_err);
+                }
+            }
+            Err(_) => last_err = "预加载音频首块超时".to_string(),
+        }
+    }
+
+    Err(last_err)
+}
+
 struct ProxyExitGuard(Option<(Arc<AtomicBool>, tokio::sync::watch::Sender<bool>)>);
 impl Drop for ProxyExitGuard {
     fn drop(&mut self) {
@@ -5050,9 +5511,11 @@ fn clear_player_fields_locked(
 pub fn stop_and_clear_timed(timeout: Duration) -> Result<(), LockFault> {
     set_playback_rate(1.0);
     let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    clear_audio_preroll_ready();
     cancel_downloads_older_than_inner(next_gen);
     NATIVE_ACTIVE.store(false, Ordering::Release);
     NATIVE_PAUSED.store(false, Ordering::Release);
+    publish_live_audio_clock(next_gen, false, false, false, 0.0, None, 0);
     let (join_handle, proxy_join, snap_rev, q_rev, fault_res) =
         match PLAYER.recover_poisoned_timeout(timeout, "native_player::stop_and_clear") {
             Ok(mut g) => {
@@ -5146,7 +5609,7 @@ pub fn start_playback_file_for_gen(
     };
     let tag_owned = backend_tag.to_string();
 
-    let (gen, prev_join, prev_proxy, snap_rev, snap, q_rev, q_snap, start_at) = {
+    let (gen, prev_join, prev_proxy, snap_rev, snap, q_rev, q_snap, start_at, start_paused_out, timeline_epoch) = {
         let mut g = PLAYER
             .lock_timeout(
                 PLAYER_LOCK_TIMEOUT,
@@ -5169,6 +5632,7 @@ pub fn start_playback_file_for_gen(
         let prev_j = g.worker_join.take();
         let prev_p = stop_range_proxy_locked(&mut g);
         let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        clear_audio_preroll_ready();
         cancel_downloads_older_than_inner(gen);
 
         if expected_gen.is_some_and(is_auto_start) {
@@ -5210,11 +5674,13 @@ pub fn start_playback_file_for_gen(
         let st = snapshot_locked(&g);
         let qr = next_queue_rev();
         let qs = snapshot_queue_locked(&g);
+        let epoch = g.timeline_epoch.max(0) as u64;
         *PLAYING_FILE.write().unwrap_or_else(|e| e.into_inner()) =
             Some(PathBuf::from(&source_str));
-        (gen, prev_j, prev_p, sr, st, qr, qs, start_at)
+        (gen, prev_j, prev_p, sr, st, qr, qs, start_at, start_paused, epoch)
     };
 
+    publish_live_audio_clock(gen, true, !start_paused_out, false, start_at, None, timeline_epoch);
     publish_ui_snapshot(snap_rev, &snap);
     publish_ui_queue(q_rev, q_snap.0, q_snap.1, q_snap.2);
     notify_player_worker();
@@ -5290,6 +5756,27 @@ pub fn start_playback_range_stream_for_gen(
     expected_gen: Option<u64>,
 ) -> Result<SmtcState, String> {
     start_playback_range_stream_inner(backend_tag, tracks, jump_index, stream, None, None, expected_gen)
+}
+
+/// Starts HTTP Range streaming playback seeded with a pre-fetched block-0 [`ProgressiveSeed`]
+/// (e.g. from the bounded Bilibili portrait preloader) for zero-WAN-RTT startup.
+pub fn start_playback_range_stream_seeded_for_gen(
+    backend_tag: &str,
+    tracks: Option<(Vec<AgentTrackInput>, usize)>,
+    jump_index: Option<usize>,
+    stream: ResolvedAudioStream,
+    seed: ProgressiveSeed,
+    expected_gen: Option<u64>,
+) -> Result<SmtcState, String> {
+    start_playback_range_stream_inner(
+        backend_tag,
+        tracks,
+        jump_index,
+        stream,
+        None,
+        Some(seed),
+        expected_gen,
+    )
 }
 
 /// Progressive playback for direct HTTP(S) streams (NetEase / QQ): plays through the keep-alive
@@ -5390,6 +5877,8 @@ fn start_playback_range_stream_inner(
         q_rev,
         q_snap,
         start_at,
+        start_paused_out,
+        timeline_epoch,
     ) = {
         let mut g = PLAYER
             .lock_timeout(
@@ -5413,6 +5902,7 @@ fn start_playback_range_stream_inner(
         let prev_j = g.worker_join.take();
         let prev_p = stop_range_proxy_locked(&mut g);
         let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        clear_audio_preroll_ready();
         cancel_downloads_older_than_inner(gen);
         proxy.bind_session_gen(gen);
         let (local_url, observed, proxy_stop_flag, proxy_shutdown_tx, proxy_join) =
@@ -5461,9 +5951,25 @@ fn start_playback_range_stream_inner(
         let st = snapshot_locked(&g);
         let qr = next_queue_rev();
         let qs = snapshot_queue_locked(&g);
-        (gen, prev_j, prev_p, local_url, observed, proxy_exit_guard, sr, st, qr, qs, start_at)
+        let epoch = g.timeline_epoch.max(0) as u64;
+        (
+            gen,
+            prev_j,
+            prev_p,
+            local_url,
+            observed,
+            proxy_exit_guard,
+            sr,
+            st,
+            qr,
+            qs,
+            start_at,
+            start_paused,
+            epoch,
+        )
     };
 
+    publish_live_audio_clock(gen, true, !start_paused_out, false, start_at, None, timeline_epoch);
     publish_ui_snapshot(snap_rev, &snap);
     publish_ui_queue(q_rev, q_snap.0, q_snap.1, q_snap.2);
     notify_player_worker();
@@ -5571,6 +6077,8 @@ fn respawn_worker_from_spec(
         proxy_exit_guard_opt,
         snap_rev,
         snap,
+        clamped_pos_out,
+        timeline_epoch,
     ) = {
         let mut g = PLAYER
             .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::respawn_worker")
@@ -5595,6 +6103,8 @@ fn respawn_worker_from_spec(
                 None,
                 sr,
                 st,
+                0.0,
+                0u64,
             )
         } else {
             if let Some(flag) = g.worker_stop.take() {
@@ -5603,6 +6113,7 @@ fn respawn_worker_from_spec(
             let prev_j = g.worker_join.take();
             let prev_p = stop_range_proxy_locked(&mut g);
             let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+            clear_audio_preroll_ready();
             cancel_downloads_older_than_inner(gen);
 
             let (source_str, stream_clone, cached_header, observed_opt, proxy_exit_guard_opt) =
@@ -5658,6 +6169,7 @@ fn respawn_worker_from_spec(
             *LAST_ERROR.write().unwrap_or_else(|e| e.into_inner()) = None;
             let sr = next_snapshot_rev();
             let st = snapshot_locked(&g);
+            let epoch = g.timeline_epoch.max(0) as u64;
             (
                 true,
                 gen,
@@ -5670,6 +6182,8 @@ fn respawn_worker_from_spec(
                 proxy_exit_guard_opt,
                 sr,
                 st,
+                clamped_pos,
+                epoch,
             )
         }
     };
@@ -5678,6 +6192,7 @@ fn respawn_worker_from_spec(
     if !proceed {
         return Ok(snap);
     }
+    publish_live_audio_clock(gen, true, !start_paused, false, clamped_pos_out, None, timeline_epoch);
     notify_player_worker();
     retire_worker_join_async(prev_join);
     retire_worker_join_async(prev_proxy);
@@ -5777,6 +6292,7 @@ fn start_queue_index(index: usize, start_at_sec: f64, auto: bool) -> Result<Smtc
         }
         let next_idx = index.min(g.queue.len() - 1);
         let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        clear_audio_preroll_ready();
         cancel_downloads_older_than_inner(next_gen);
         if let Some(flag) = g.worker_stop.take() {
             flag.store(true, Ordering::Release);
@@ -5807,6 +6323,7 @@ fn start_queue_index(index: usize, start_at_sec: f64, auto: bool) -> Result<Smtc
         let st = snapshot_locked(&g);
         let qr = next_queue_rev();
         let qs = snapshot_queue_locked(&g);
+        publish_live_audio_clock(next_gen, false, false, false, 0.0, None, g.timeline_epoch.max(0) as u64);
         (req, wj, pj, sr, st, qr, qs)
     };
     publish_ui_snapshot(snap_rev, &snap);
@@ -5855,15 +6372,22 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 drop(g);
                 return start_queue_index(idx, at, false);
             }
+            let was_paused = g.paused;
             if g.paused {
                 set_paused_locked(&mut g, false);
                 g.resuming_audio_clock = true;
                 g.anchor_instant = None;
                 g.last_updated = Instant::now();
             }
+            let gen = PLAY_SESSION_GEN.load(Ordering::Acquire);
+            let calibrated = !was_paused && !g.resuming_audio_clock && g.anchor_instant.is_some();
+            let anchor = if calibrated { g.anchor_instant } else { None };
+            let pos = g.position_sec;
+            let epoch = g.timeline_epoch.max(0) as u64;
             let rev = next_snapshot_rev();
             let snap = snapshot_locked(&g);
             drop(g);
+            publish_live_audio_clock(gen, true, true, calibrated, pos, anchor, epoch);
             publish_ui_snapshot(rev, &snap);
             notify_player_worker();
             wake_ui();
@@ -5887,9 +6411,14 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 return Ok(SmtcState::default());
             }
             freeze_playhead_on_pause_locked(&mut g);
+            let gen = PLAY_SESSION_GEN.load(Ordering::Acquire);
+            let calibrated = !g.awaiting_pause_settle;
+            let pos = g.position_sec;
+            let epoch = g.timeline_epoch.max(0) as u64;
             let rev = next_snapshot_rev();
             let snap = snapshot_locked(&g);
             drop(g);
+            publish_live_audio_clock(gen, true, false, calibrated, pos, None, epoch);
             publish_ui_snapshot(rev, &snap);
             notify_player_worker();
             wake_ui();
@@ -5903,7 +6432,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 drop(g);
                 return Ok(SmtcState::default());
             }
-            if g.paused {
+            let now_playing = if g.paused {
                 BILI_VIDEO_HOLD_AUDIO.store(false, Ordering::Release);
                 if should_resurrect_dead_worker(
                     g.active,
@@ -5931,12 +6460,19 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 g.resuming_audio_clock = true;
                 g.anchor_instant = None;
                 g.last_updated = Instant::now();
+                true
             } else {
                 freeze_playhead_on_pause_locked(&mut g);
-            }
+                false
+            };
+            let gen = PLAY_SESSION_GEN.load(Ordering::Acquire);
+            let calibrated = !now_playing && !g.awaiting_pause_settle;
+            let pos = g.position_sec;
+            let epoch = g.timeline_epoch.max(0) as u64;
             let rev = next_snapshot_rev();
             let snap = snapshot_locked(&g);
             drop(g);
+            publish_live_audio_clock(gen, true, now_playing, calibrated, pos, None, epoch);
             publish_ui_snapshot(rev, &snap);
             notify_player_worker();
             wake_ui();
@@ -6001,9 +6537,23 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 g.last_updated = Instant::now();
                 did_seek = true;
             }
+            let seek_clock_update = if did_seek {
+                Some((
+                    PLAY_SESSION_GEN.load(Ordering::Acquire),
+                    !g.paused,
+                    g.paused && !g.switching_track,
+                    g.position_sec,
+                    g.timeline_epoch.max(0) as u64,
+                ))
+            } else {
+                None
+            };
             let rev = next_snapshot_rev();
             let snap = snapshot_locked(&g);
             drop(g);
+            if let Some((gen, is_playing, calibrated, pos, epoch)) = seek_clock_update {
+                publish_live_audio_clock(gen, true, is_playing, calibrated, pos, None, epoch);
+            }
             publish_ui_snapshot(rev, &snap);
             if did_seek {
                 notify_player_worker();
@@ -6033,10 +6583,12 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
         }
         "stop" => {
             let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+            clear_audio_preroll_ready();
             cancel_downloads_older_than_inner(next_gen);
             BILI_VIDEO_HOLD_AUDIO.store(false, Ordering::Release);
             NATIVE_ACTIVE.store(false, Ordering::Release);
             NATIVE_PAUSED.store(false, Ordering::Release);
+            publish_live_audio_clock(next_gen, false, false, false, 0.0, None, 0);
             match PLAYER.lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::control(stop)") {
                 Ok(mut g) => {
                     let (wj, pj, sr, qr) = clear_player_fields_locked(&mut g);
@@ -6113,9 +6665,13 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                         g.resuming_audio_clock = true;
                     }
                     g.last_updated = Instant::now();
+                    let gen = PLAY_SESSION_GEN.load(Ordering::Acquire);
+                    let is_playing = !g.paused;
+                    let epoch = g.timeline_epoch.max(0) as u64;
                     let sr = next_snapshot_rev();
                     let st = snapshot_locked(&g);
                     drop(g);
+                    publish_live_audio_clock(gen, true, is_playing, !is_playing, 0.0, None, epoch);
                     publish_ui_snapshot(sr, &st);
                     notify_player_worker();
                     wake_ui();
@@ -6129,6 +6685,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 // older in-flight stream download INSIDE `PLAYER` lock right when incrementing
                 // `PLAY_SESSION_GEN`, so an older thread can NEVER cancel a newer generation!
                 let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+                clear_audio_preroll_ready();
                 cancel_downloads_older_than_inner(next_gen);
                 if let Some(flag) = g.worker_stop.take() {
                     flag.store(true, Ordering::Release);
@@ -6156,6 +6713,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 let st = snapshot_locked(&g);
                 let qr = next_queue_rev();
                 let qs = snapshot_queue_locked(&g);
+                publish_live_audio_clock(next_gen, false, false, false, 0.0, None, g.timeline_epoch.max(0) as u64);
                 (req, wj, pj, sr, st, qr, qs)
             };
             publish_ui_snapshot(snap_rev, &snap);
@@ -6220,6 +6778,7 @@ fn resolve_natural_eof_locked(g: &mut PlayerShared) -> Option<AutoAdvanceDispatc
         None
     } else if repeat_mode == RepeatMode::One || (repeat_mode == RepeatMode::All && g.queue.len() == 1) {
         let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        clear_audio_preroll_ready();
         cancel_downloads_older_than_inner(next_gen);
         g.position_sec = 0.0;
         g.switching_track = true;
@@ -6234,6 +6793,7 @@ fn resolve_natural_eof_locked(g: &mut PlayerShared) -> Option<AutoAdvanceDispatc
         build_auto_advance_dispatch_locked(g, tag, idx, tr, next_gen)
     } else if g.queue_index + 1 < g.queue.len() {
         let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        clear_audio_preroll_ready();
         cancel_downloads_older_than_inner(next_gen);
         g.queue_index += 1;
         let tr = g.queue[g.queue_index].clone();
@@ -6253,6 +6813,7 @@ fn resolve_natural_eof_locked(g: &mut PlayerShared) -> Option<AutoAdvanceDispatc
         build_auto_advance_dispatch_locked(g, tag, idx, tr, next_gen)
     } else if repeat_mode == RepeatMode::All {
         let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        clear_audio_preroll_ready();
         cancel_downloads_older_than_inner(next_gen);
         g.queue_index = 0;
         let tr = g.queue[0].clone();
@@ -6577,7 +7138,7 @@ unsafe fn pause_if_chosen_output_lost(
 
 /// Pauses session `gen` at `pos_sec`; resuming decodes again from exactly there.
 fn pause_at(gen: u64, pos_sec: f64) -> bool {
-    let (rev, st) = {
+    let (rev, st, resume_at, epoch) = {
         let Ok(mut g) = PLAYER.lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::pause_at") else {
             return false;
         };
@@ -6594,8 +7155,14 @@ fn pause_at(gen: u64, pos_sec: f64) -> bool {
         let resume_at = g.position_sec;
         set_pending_seek_locked(&mut g, Some(resume_at));
         g.last_updated = Instant::now();
-        (next_snapshot_rev(), snapshot_locked(&g))
+        (
+            next_snapshot_rev(),
+            snapshot_locked(&g),
+            resume_at,
+            g.timeline_epoch.max(0) as u64,
+        )
     };
+    publish_live_audio_clock(gen, st.active, false, true, resume_at, None, epoch);
     publish_ui_snapshot(rev, &st);
     wake_ui();
     true
@@ -7031,6 +7598,19 @@ fn sync_audible_clock_to_player_ex(
         // Return epoch via side-channel helper when needed; see `sync_audible_clock_with_seek_settle`.
         let _ = settled_epoch;
     }
+    publish_live_audio_clock(
+        gen,
+        st.active,
+        st.active && !expect_paused,
+        st.active && (expect_paused || arm_extrapolation),
+        clamped_pos,
+        if st.active && !expect_paused && arm_extrapolation {
+            Some(now)
+        } else {
+            None
+        },
+        settled_epoch.max(0) as u64,
+    );
     publish_ui_snapshot(rev, &st);
     crate::plugins::clock_shm::publish_live_anchor(st.active, st.active && !expect_paused && arm_extrapolation, st.active && expect_paused, clamped_pos, st.duration_sec, crate::binaural_dsp::fast_binaural_latency_sec(), settled_epoch.max(0) as u64);
     crate::plugins::companion_gateway::publish_playback_if_running(&st.title, &st.artist, &st.album, st.active && !expect_paused && arm_extrapolation, st.active && expect_paused, clamped_pos, st.duration_sec, &st.backend_mode);
@@ -7164,6 +7744,16 @@ fn render_audio_source_loop(
     gen: u64,
     stop: &AtomicBool,
 ) -> Result<(), WorkerError> {
+    // Guarantee `AUDIO_PREROLL_READY` releases on error or early exit so startup waiters never deadlock.
+    struct PrerollExitGuard {
+        gen: u64,
+    }
+    impl Drop for PrerollExitGuard {
+        fn drop(&mut self) {
+            mark_audio_preroll_ready_for_gen(self.gen);
+        }
+    }
+    let _preroll_exit_guard = PrerollExitGuard { gen };
     // Kept alive across passes: the Range proxy must outlive every pass over this track.
     let _proxy_guard = proxy_exit_guard;
     let mut seek_sec = initial_seek_sec;
@@ -7215,6 +7805,7 @@ fn render_audio_source_pass(
         };
         match probe {
             bitperfect::Probe::Lossless(source) => {
+                mark_audio_preroll_ready_for_gen(gen);
                 match bitperfect::render_bitperfect_loop(
                     source,
                     source_url_or_path,
@@ -7374,6 +7965,9 @@ fn render_audio_source_pass(
         let mut played_src_frames: f64 = 0.0;
         let mut last_state_sync = Instant::now();
         let mut natural_finished = false;
+        let mut first_audio_pts_captured = initial_seek_sec > 0.05;
+        let mut need_initial_paused_preroll = initial_paused;
+        let mut preroll_marked = false;
 
         while !stop.load(Ordering::Acquire) && PLAY_SESSION_GEN.load(Ordering::Acquire) == gen {
             // 1. Check pause, volume, and pending seek (lock-free fast path at 50-100 Hz;
@@ -7560,9 +8154,12 @@ fn render_audio_source_pass(
             }
 
             // Zero-wakeup pause: stop IAudioClient, sync exact audible hardware position, and park on Condvar.
+            // When `need_initial_paused_preroll` is true (e.g. Bilibili video startup hold), perform one
+            // Step 2 PCM refill (`0.50s` or EOF) and capture `first_audio_pts_sec` BEFORE parking on
+            // `PLAYER_WAKE`, then mark `AUDIO_PREROLL_READY = true` so unpause starts with 0ms decode lag!
             // Never nest `PLAYER` inside `PLAYER_WAKE`: read wake seq first, check `PLAYER` unlocked from `PLAYER_WAKE`,
             // then wait on `PLAYER_WAKE` only if wake seq did not advance (zero missed wakeups, leaf `PLAYER_WAKE`).
-            if paused {
+            if paused && !need_initial_paused_preroll {
                 note_output_playing(None);
                 if client_running {
                     let mut exact_pause_pos: Option<f64> = None;
@@ -7793,7 +8390,7 @@ fn render_audio_source_pass(
                 if stop.load(Ordering::Acquire) || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen {
                     break;
                 }
-                if NATIVE_PAUSED.load(Ordering::Acquire)
+                if (!need_initial_paused_preroll && NATIVE_PAUSED.load(Ordering::Acquire))
                     || PENDING_SEEK_ARMED.load(Ordering::Acquire)
                 {
                     aborted_for_transport = true;
@@ -7897,6 +8494,10 @@ fn render_audio_source_pass(
                                 empty_reads = 0;
                                 consecutive_stream_ticks = 0;
                                 continue;
+                            }
+                            if !first_audio_pts_captured && frames > start_frame {
+                                record_first_audio_pts(gen, sample_start_sec.max(0.0));
+                                first_audio_pts_captured = true;
                             }
                             if downmix.channels != src_ch {
                                 downmix = StereoDownmix::new(src_ch, &ogg.src_ch_positions);
@@ -8289,6 +8890,15 @@ fn render_audio_source_pass(
                     }
 
                     if !discarded_preroll {
+                        if !first_audio_pts_captured && frames > start_frame {
+                            let first_pts = if sample_ts_100ns >= 0 {
+                                (sample_ts_100ns as f64) / TICKS_PER_SEC
+                            } else {
+                                0.0
+                            };
+                            record_first_audio_pts(gen, first_pts);
+                            first_audio_pts_captured = true;
+                        }
                         if downmix.channels != src_ch {
                             downmix = StereoDownmix::new(src_ch, &[]);
                         }
@@ -8318,6 +8928,27 @@ fn render_audio_source_pass(
                     if empty_reads >= MAX_CONSECUTIVE_EMPTY_READS {
                         return Err("音频流解码无进展，已中止当前解码以避免卡死".to_string().into());
                     }
+                }
+            }
+
+            if !preroll_marked && (!pcm_stereo.is_empty() || eof) {
+                preroll_marked = true;
+                mark_audio_preroll_ready_for_gen(gen);
+            }
+            if need_initial_paused_preroll && !force_rebind {
+                need_initial_paused_preroll = false;
+                if !preroll_marked {
+                    preroll_marked = true;
+                    mark_audio_preroll_ready_for_gen(gen);
+                }
+                if !aborted_for_transport
+                    && NATIVE_PAUSED.load(Ordering::Acquire)
+                    && !PENDING_SEEK_ARMED.load(Ordering::Acquire)
+                    && !stop.load(Ordering::Acquire)
+                    && PLAY_SESSION_GEN.load(Ordering::Acquire) == gen
+                {
+                    let _ = sync_audible_clock_to_player(gen, seek_base_sec, true, true, true);
+                    continue;
                 }
             }
 
@@ -8785,6 +9416,17 @@ fn dispatch_natural_eof(gen: u64, stop: &AtomicBool) {
                 let st = snapshot_locked(&g);
                 let qr = next_queue_rev();
                 let qs = snapshot_queue_locked(&g);
+                let cur_gen = PLAY_SESSION_GEN.load(Ordering::Acquire);
+                let clock_active = g.active && !g.switching_track;
+                publish_live_audio_clock(
+                    cur_gen,
+                    clock_active,
+                    false,
+                    clock_active,
+                    g.position_sec,
+                    None,
+                    g.timeline_epoch.max(0) as u64,
+                );
                 (
                     true,
                     req,
@@ -11868,5 +12510,154 @@ mod tests {
         assert!(BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire));
         set_bili_video_stage_open(false);
         assert!(!BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn live_audio_clock_preroll_ready_and_atomic_startup_release() {
+        let _guard = PlaybackTestGuard;
+        let _ = stop_and_clear_timed(Duration::from_millis(500));
+        set_bili_video_stage_open(true);
+        let tracks = vec![mk_play_test_track("bili:BV1sync:101")];
+        let (tgen, _) = begin_track_transition_with_queue("bilibili", &tracks, 0);
+        assert!(!is_audio_preroll_ready(), "transition must clear preroll readiness");
+        assert!(!live_audio_clock().active, "transition must mark live clock inactive");
+
+        // Simulate a Bilibili audio stream starting held paused before PCM preroll finishes.
+        let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        clear_audio_preroll_ready();
+        {
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::bili_hold_cal")
+                .unwrap();
+            g.backend_tag = "bilibili".to_string();
+            g.active = true;
+            g.queue = tracks.clone();
+            g.queue_index = 0;
+            g.switching_track = false;
+            g.worker_alive = true;
+            g.resuming_audio_clock = false;
+            g.awaiting_pause_settle = false;
+            set_paused_locked(&mut g, true);
+            g.position_sec = 0.25;
+            let st_before = snapshot_locked(&g);
+            assert!(
+                !st_before.position_is_calibrated,
+                "BILI_VIDEO_HOLD_AUDIO before preroll must not falsely report calibrated"
+            );
+        }
+        publish_live_audio_clock(gen, true, false, false, 0.25, None, 2);
+        record_first_audio_pts(gen, 0.042);
+        assert_eq!(live_audio_clock().first_audio_pts_sec, 0.042);
+
+        // Stale gen cannot mark newer gen ready.
+        mark_audio_preroll_ready_for_gen(tgen);
+        assert!(!is_audio_preroll_ready());
+
+        // Matching gen marks preroll ready and snapshot now calibrates.
+        mark_audio_preroll_ready_for_gen(gen);
+        assert!(is_audio_preroll_ready());
+        {
+            let g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::bili_hold_cal_after")
+                .unwrap();
+            assert!(snapshot_locked(&g).position_is_calibrated);
+        }
+
+        // Atomic release rewinds active pos > 0.02s to 0.0s, unpauses, and clears hold.
+        assert!(release_bili_startup_hold_and_play(true));
+        assert!(!BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire));
+        let clk = live_audio_clock();
+        assert!(clk.active && clk.is_playing && !clk.calibrated);
+        assert_eq!(clk.position_sec, 0.0);
+        assert_eq!(clk.first_audio_pts_sec, 0.042);
+        {
+            let g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::bili_release_check")
+                .unwrap();
+            assert!(!g.paused);
+            assert_eq!(g.position_sec, 0.0);
+            assert_eq!(g.pending_seek_sec, Some(0.0));
+        }
+
+        // Hardware onset sync marks live clock calibrated with valid anchor.
+        {
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::bili_clear_seek")
+                .unwrap();
+            set_pending_seek_locked(&mut g, None);
+        }
+        assert!(sync_audible_clock_to_player(gen, 0.018, false, true, true));
+        let clk2 = live_audio_clock();
+        assert!(clk2.active && clk2.is_playing && clk2.calibrated);
+        assert!(clk2.anchor_instant.is_some());
+        assert!((clk2.position_sec - 0.018).abs() < 1e-6);
+        assert_eq!(clk2.first_audio_pts_sec, 0.042);
+
+        set_bili_video_stage_open(false);
+        let _ = stop_and_clear_timed(Duration::from_millis(500));
+        assert!(!is_audio_preroll_ready());
+        assert!(!live_audio_clock().active);
+    }
+
+    #[test]
+    fn bili_audio_preload_cache_lru_ttl_and_clear() {
+        let mk_key = |id: &str| PreloadedBiliAudioKey {
+            track_id: id.to_string(),
+            quality: crate::backends::BilibiliQuality::High192k,
+            cdn_pref: crate::backends::BilibiliCdnPref::Auto,
+            prefer_dolby: false,
+            cookie_fp: 42,
+        };
+        let mk_entry = |id: &str, url: &str, stored_at: Instant| PreloadedBiliAudio {
+            key: mk_key(id),
+            stream: ResolvedAudioStream {
+                url: url.to_string(),
+                file_ext: "m4a".to_string(),
+                ..Default::default()
+            },
+            seed: ProgressiveSeed::for_test(vec![0u8; 128], Some(128)),
+            stored_at,
+        };
+
+        let mut cache = BiliAudioPreloadCache::new();
+        let t0 = Instant::now();
+        cache.store(mk_entry("bili:BV1a:1", "https://example.invalid/a.m4s", t0), t0);
+        cache.store(mk_entry("bili:BV1b:2", "https://example.invalid/b.m4s", t0), t0);
+        assert_eq!(cache.len(t0), 2);
+        // Inserting a 3rd evicts LRU (`BV1a`), keeping max 2 slots.
+        cache.store(mk_entry("bili:BV1c:3", "https://example.invalid/c.m4s", t0), t0);
+        assert_eq!(cache.len(t0), 2);
+        assert!(cache.take(&mk_key("bili:BV1a:1"), t0).is_none());
+        assert!(cache.take(&mk_key("bili:BV1b:2"), t0).is_some());
+        assert_eq!(cache.len(t0), 1);
+
+        // TTL expiration (> 45s) drops stale slot automatically.
+        let t_expired = t0 + Duration::from_secs(46);
+        assert_eq!(cache.len(t_expired), 0);
+        assert!(cache.take(&mk_key("bili:BV1c:3"), t_expired).is_none());
+
+        // Expiring signed deadline URL is rejected immediately.
+        cache.store(
+            mk_entry(
+                "bili:BV1exp:4",
+                "https://example.invalid/d.m4s?deadline=1000000001",
+                t0,
+            ),
+            t0,
+        );
+        assert_eq!(cache.len(t0), 0);
+        assert!(cache.take(&mk_key("bili:BV1exp:4"), t0).is_none());
+
+        // Global clear API drops all entries cleanly.
+        let _preload_lock = lock_bili_audio_preload_test();
+        clear_preloaded_bili_audio();
+        store_preloaded_bili_audio(mk_entry(
+            "bili:BV1glob:5",
+            "https://example.invalid/g.m4s",
+            Instant::now(),
+        ));
+        assert_eq!(preloaded_bili_audio_len(), 1);
+        clear_preloaded_bili_audio();
+        assert_eq!(preloaded_bili_audio_len(), 0);
     }
 }

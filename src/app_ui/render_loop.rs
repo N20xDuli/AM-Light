@@ -642,10 +642,10 @@ impl AppUi {
             {
                 self.volume_popover_anim_t = 1.0;
             } else {
-                self.volume_popover_anim_t = (self.volume_popover_anim_t + anim_dt / 0.16).min(1.0);
+                self.volume_popover_anim_t = (self.volume_popover_anim_t + anim_dt / 0.52).min(1.0);
             }
         } else {
-            self.volume_popover_anim_t = (self.volume_popover_anim_t - anim_dt / 0.12).max(0.0);
+            self.volume_popover_anim_t = (self.volume_popover_anim_t - anim_dt / 0.28).max(0.0);
         }
         let _ = Self::step_overlay_spring(
             &mut self.volume_popover_open_spring,
@@ -657,6 +657,18 @@ impl AppUi {
             anim_dt,
             rm,
         );
+        let vol_sb_w = if is_narrow
+            || (self.route == PageRoute::Visualizer
+                && !self.show_lyrics_overlay
+                && self.is_window_fullscreen)
+        {
+            0.0
+        } else {
+            Theme::SIDEBAR_WIDTH * self.sidebar_open_spring.value.clamp(0.0, 1.0)
+        };
+        let vol_area = RectF::new(vol_sb_w, 0.0, (win_w - vol_sb_w).max(200.0), win_h);
+        self.sync_volume_popover_morph(vol_area);
+        let _ = self.volume_popover_morph.step(anim_dt);
         let sb_visible = !self.settings.sidebar_collapsed || self.narrow_sidebar_overlay_open;
         if !sb_visible || self.show_lyrics_overlay || self.minimal_mode {
             self.show_sidebar_footer_popover = false;
@@ -2196,6 +2208,7 @@ impl AppUi {
                 || self.context_menu.is_some()
                 || self.show_queue_popover
                 || self.show_more_popover
+                || self.show_volume_popover
                 || self.output_device_popover_visible_in_main()
                 || self.show_sidebar_footer_popover;
             let target_a = eval_visualizer_hud_target(
@@ -2680,19 +2693,30 @@ impl AppUi {
         if !self.bar_volume_visible {
             self.show_volume_popover = false;
             self.volume_popover_leave_sec = 0.0;
+            self.sync_volume_popover_morph(content_area);
         }
-        if !self.show_volume_popover && !self.settings.player_bar_volume_expanded && self.bar_volume_visible {
+        if !self.show_volume_popover
+            && !self.settings.player_bar_volume_expanded
+            && self.bar_volume_visible
+        {
             // If `volume_popover_anchor` was just populated on this frame and pointer is already hovering it, open immediately.
             self.update_volume_popover_hover(bg_real_mouse.0, 0.0);
-            if self.show_volume_popover && self.volume_popover_anim_t == 0.0 {
-                self.volume_popover_anim_t = if self.settings.reduce_motion {
-                    1.0
-                } else {
-                    (anim_dt / 0.16).min(1.0)
-                };
+            if self.show_volume_popover {
+                if self.volume_popover_anim_t == 0.0 {
+                    self.volume_popover_anim_t = if self.settings.reduce_motion {
+                        1.0
+                    } else {
+                        (anim_dt / 0.52).min(1.0)
+                    };
+                }
+                self.sync_volume_popover_morph(content_area);
+                if !self.settings.reduce_motion {
+                    let _ = self.volume_popover_morph.step(anim_dt);
+                }
             }
         }
         if self.show_volume_popover
+            || self.volume_popover_morph.is_visible()
             || self.volume_popover_open_spring.value > 0.012
             || self.volume_popover_anim_t > 0.008
         {
