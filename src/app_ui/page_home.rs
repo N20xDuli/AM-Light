@@ -221,7 +221,7 @@ impl AppUi {
             r.draw_text(title, rect, 20.0, 700, Theme::text_primary(), TextAlign::Left, true, false);
             return;
         };
-        let accent = self.settings.playback_backend.accent_color();
+        let accent = Theme::accent();
         let label_w = r
             .measure_single_line_text_width(&i18n::translate_ui_text(&label), 12.4, 500)
             .ceil()
@@ -774,7 +774,7 @@ impl AppUi {
         rect: RectF,
         hov: CardHover,
     ) {
-        let accent = self.settings.playback_backend.accent_color();
+        let accent = Theme::accent();
         let tile = pressed_rect(rect, hov.press);
         r.fill_rounded_rect(
             tile,
@@ -849,7 +849,7 @@ impl AppUi {
         let tx = art.right() + 12.0;
         // The menu button keeps its place, so names do not reflow under the pointer.
         let tw = (rect.right() - tx - 40.0).max(40.0);
-        let accent = self.settings.playback_backend.accent_color();
+        let accent = Theme::accent();
         r.draw_text_raw(
             title,
             RectF::new(tx, rect.y + 9.0, tw, 20.0),
@@ -1282,7 +1282,7 @@ impl AppUi {
         expanded: bool,
     ) -> f32 {
         const ROW_H: f32 = 54.0;
-        let accent = self.settings.playback_backend.accent_color();
+        let accent = Theme::accent();
         let (x0, w) = (page.x0, page.w);
         let from_tracks = !sec.tracks.is_empty();
         let count = if from_tracks {
@@ -1435,7 +1435,7 @@ impl AppUi {
     ) -> f32 {
         let be = self.settings.playback_backend;
         let caps = be.capabilities();
-        let accent = be.accent_color();
+        let accent = Theme::accent();
         let heading = if be.is_apple_music() {
             "最近添加与播放"
         } else if be == PlaybackBackend::Bilibili {
@@ -1586,7 +1586,7 @@ impl AppUi {
 
     fn draw_recent_history_tab(&mut self, r: &mut D2DRenderer, x0: f32, y: f32, w: f32) -> f32 {
         let be = self.settings.playback_backend;
-        let accent = be.accent_color();
+        let accent = Theme::accent();
         let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
         let active_tab = self.active_history_tab;
         if active_tab == PlayHistoryTab::RecentContainers {
@@ -2456,7 +2456,7 @@ impl AppUi {
         if let Some((label, action)) = button {
             let bw = r.measure_single_line_text_width(&i18n::ui_label(label), 12.0, 600) + 44.0;
             let bw = bw.ceil().max(112.0);
-            let accent = self.settings.playback_backend.accent_color();
+            let accent = Theme::accent();
             let rect = RectF::new(cx - bw * 0.5, cy + 20.0, bw, 34.0);
             self.draw_ipad_pill_btn(r, rect, label, Some(accent), false, Some(action));
             cy += button_h;

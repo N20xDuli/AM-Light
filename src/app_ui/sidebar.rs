@@ -5681,7 +5681,7 @@ impl AppUi {
             );
             let shov = sr.contains(self.mouse_pos.0, self.mouse_pos.1);
             let shov_t = self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "sleep"), shov);
-            let acc = self.settings.playback_backend.accent_color();
+            let acc = Theme::accent();
             r.fill_rounded_rect(
                 sr,
                 12.0,

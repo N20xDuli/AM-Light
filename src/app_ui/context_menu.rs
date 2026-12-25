@@ -390,7 +390,7 @@ impl AppUi {
 
         // 5 (top): Sleep Timer (`定时关闭`)
         r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
-        let sleep_accent = self.settings.playback_backend.accent_color();
+        let sleep_accent = Theme::accent();
         r.draw_icon(
             SfIcon::Clock,
             RectF::new(pop.x + 18.0, iy + 5.0, 14.0, 14.0),
