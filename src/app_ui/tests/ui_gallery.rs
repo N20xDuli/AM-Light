@@ -3,7 +3,7 @@
 //!
 //! `AM_LIGHT_GALLERY_DIR` output folder, `_SCENES` names separated by commas (`lyrics*` works, empty
 //! means all, `list` prints them), `_SIZE=1280x820`, `_DPI=1.0`, `_THEME=dark|light`,
-//! `_LANG=zh|tw|en|ja|ko`, `_STYLE=liquid|frosted|solid`, `_PAUSED=1`, `_FRAMES=12` (motion strips).
+//! `_COVER=blue` (`lyrics_menu_bright`), `_LANG=zh|tw|en|ja|ko`, `_STYLE=liquid|frosted|solid`, `_PAUSED=1`, `_FRAMES=12` (motion strips).
 use super::*;
 use super::settings_nav::{SettingsDetailPage, SettingsSectionId};
 use crate::bili_sponsorblock::SponsorBlockCategory;
@@ -216,6 +216,17 @@ const SCENES: &[(&str, SceneFn)] = &[
         s.act(UiAction::ToggleContextSortSubmenu);
     }),
     ("lyrics_menu", |s| s.lyrics_menu(ContextMenuTarget::NowPlaying)),
+    ("lyrics_menu_bright", |s| {
+        s.lyrics(word_lyrics());
+        s.ui.smtc.artwork_url = Some(art(if env("COVER").is_empty() { 6 } else { 2 }));
+        s.frames(40);
+        let more = s.ui.lyrics_view.hit_zones.iter().find_map(|z| match z.action {
+            LyricsHitAction::OpenMoreMenu(button) => Some(button),
+            _ => None,
+        });
+        let button = more.expect("the lyrics page has a menu button");
+        s.ui.context_menu = Some(ContextMenuState::new(button, ContextMenuTarget::NowPlaying, true));
+    }),
     ("lyrics_menu_display", |s| {
         s.lyrics_menu(ContextMenuTarget::NowPlaying);
         s.act(UiAction::ToggleContextDisplaySubmenu);

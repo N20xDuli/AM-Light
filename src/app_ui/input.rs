@@ -1926,13 +1926,7 @@ impl AppUi {
             || self.local_batch.playlist_menu_open
         {
             self.show_queue_popover = false;
-            self.show_more_popover = false;
-            self.more_popover_artist_submenu_open = false;
-            self.show_output_device_popover = false;
-            self.show_sidebar_footer_popover = false;
-            self.context_menu = None;
-            self.local_more_menu_open = false;
-            self.local_batch.playlist_menu_open = false;
+            self.close_menus();
             return true;
         }
 
@@ -2224,6 +2218,19 @@ impl AppUi {
     /// Cleans up held shortcut state (such as Right-Arrow 2.0x speed hold) when the window loses focus.
     pub fn on_window_focus_lost(&mut self) {
         self.release_bili_speed_boost();
+        self.close_menus();
+    }
+
+    /// Closes every open menu, as happens once one of its commands is chosen or another window
+    /// takes over. The queue is no menu and stays.
+    pub(in crate::app_ui) fn close_menus(&mut self) {
+        self.show_more_popover = false;
+        self.more_popover_artist_submenu_open = false;
+        self.show_output_device_popover = false;
+        self.show_sidebar_footer_popover = false;
+        self.context_menu = None;
+        self.local_more_menu_open = false;
+        self.local_batch.playlist_menu_open = false;
     }
 
     /// Playback shortcuts of Apple Music for Windows. Returns whether the key was used.

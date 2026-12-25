@@ -197,6 +197,7 @@ impl AppUi {
         }
         if self.is_lyrics_page_active_for_settings() {
             // Opened from Lyrics page: use the standalone detached window for side-by-side preview.
+            self.close_menus();
             self.show_settings_overlay = false;
             self.settings_overlay_open_t = 0.0;
             if section.is_some() {

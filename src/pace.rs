@@ -13,9 +13,11 @@ pub const MENU_OUT: LrSpring = LrSpring::new(0.20, 0.0);
 /// Dialogs and notices.
 pub const DIALOG_IN: LrSpring = LrSpring::new(0.34, 0.12);
 pub const DIALOG_OUT: LrSpring = LrSpring::new(0.22, 0.0);
-/// The lyrics page rises over the window, and goes back into the player bar.
-pub const SHEET_IN: LrSpring = LrSpring::new(0.46, 0.0);
-pub const SHEET_OUT: LrSpring = LrSpring::new(0.34, 0.0);
+/// The lyrics page rises over the window, and goes back into the player bar. Apple gives no
+/// numbers. Two projects that rebuild its player, LNPopupController and Apple-Music-UI-Demo, both
+/// take 0.5 s without a bounce until all is at rest, which is a spring of 0.34 s. Back is quicker.
+pub const SHEET_IN: LrSpring = LrSpring::new(0.34, 0.0);
+pub const SHEET_OUT: LrSpring = LrSpring::new(0.30, 0.0);
 /// Parts of a page: the sidebar and its sections, sub-pages, rows that make room.
 pub const PANEL: LrSpring = LrSpring::new(0.34, 0.0);
 /// A row of cards moves on by a page.

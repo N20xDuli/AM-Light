@@ -3103,6 +3103,13 @@ impl AppUi {
                         );
                     }
 
+                    // Glass does not lie on glass: the menu is the glass, its controls are fills.
+                    let pressed = self.mouse_down;
+                    let step_fill = |over: bool| match (over, pressed) {
+                        (true, true) => Theme::control_fill_hover().lerp(Theme::text_primary(), 0.12),
+                        (true, false) => Theme::control_fill_hover(),
+                        (false, _) => Theme::control_fill(),
+                    };
                     let btn_h = 26.0f32;
                     let btn_y = row_r.center_y() - btn_h * 0.5;
                     let plus_r = RectF::new(row_r.right() - 6.0 - 28.0, btn_y, 28.0, btn_h);
@@ -3112,15 +3119,7 @@ impl AppUi {
                     let minus_hit = clip_hit(minus_r);
                     let minus_hov = minus_hit
                         .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
-                    r.draw_liquid_glass_button(
-                        minus_r,
-                        7.5,
-                        GlassBtnVariant::Regular,
-                        minus_hov,
-                        self.mouse_down,
-                        self.mouse_pos,
-                        self.glass_off(),
-                    );
+                    r.fill_rounded_rect(minus_r, 7.5, step_fill(minus_hov));
                     r.draw_text(
                         "-",
                         minus_r,
@@ -3182,15 +3181,7 @@ impl AppUi {
                     let plus_hit = clip_hit(plus_r);
                     let plus_hov = plus_hit
                         .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
-                    r.draw_liquid_glass_button(
-                        plus_r,
-                        7.5,
-                        GlassBtnVariant::Regular,
-                        plus_hov,
-                        self.mouse_down,
-                        self.mouse_pos,
-                        self.glass_off(),
-                    );
+                    r.fill_rounded_rect(plus_r, 7.5, step_fill(plus_hov));
                     r.draw_text(
                         "+",
                         plus_r,

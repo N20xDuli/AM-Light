@@ -274,6 +274,7 @@ impl D2DRenderer {
                 },
                 light_mode: self.light_mode,
                 frosted_only: false,
+                menu: false,
             };
             if self.try_draw_gpu_liquid_glass_surface_ex(params, 1.0, false) {
                 if !is_prominent {
@@ -453,6 +454,7 @@ impl D2DRenderer {
                 },
                 light_mode: self.light_mode,
                 frosted_only: false,
+                menu: false,
             };
             if self.try_draw_gpu_liquid_glass_surface_ex(params, op, false) {
                 if !is_prominent {
@@ -571,6 +573,7 @@ impl D2DRenderer {
                 },
                 light_mode: self.light_mode,
                 frosted_only: false,
+                menu: false,
             };
             if self.try_draw_gpu_liquid_glass_surface_ex(params, 1.0, false) {
                 self.record_live_glass_rect(rect);
@@ -1061,6 +1064,7 @@ impl D2DRenderer {
                     },
                     light_mode: self.light_mode,
                     frosted_only: true,
+                    menu: false,
                 };
                 if self.try_draw_gpu_liquid_glass_surface(params, 1.0) {
                     return;
@@ -1213,6 +1217,7 @@ impl D2DRenderer {
                     },
                     light_mode: self.light_mode,
                     frosted_only: false,
+                    menu: false,
                 };
                 if self.try_draw_gpu_liquid_glass_surface(params, 1.0) {
                     if !is_prominent {
@@ -4465,6 +4470,7 @@ impl D2DRenderer {
                     tuning: self.glass_tuning,
                     light_mode: self.light_mode,
                     frosted_only: true,
+                    menu,
                 };
                 if self.try_draw_gpu_liquid_glass_surface(params, fade_op) {
                     return;
@@ -4549,6 +4555,7 @@ impl D2DRenderer {
                 tuning: self.glass_tuning,
                 light_mode: self.light_mode,
                 frosted_only: false,
+                menu,
             };
             if self.try_draw_gpu_liquid_glass_surface(params, fade_op) {
                 self.draw_lgd_directional_bezel(rect, rad, fade_op, false);

@@ -227,6 +227,9 @@ pub struct GlassSurfaceParams {
     /// Gaussian-blurred backdrop from the shared mip pyramid, translucent frost glaze, crisp dark
     /// outer rim, and cursor-tracking hover border gradient highlight (zero refraction/dispersion).
     pub frosted_only: bool,
+    /// A menu. On the dark one, what is bright behind it is dimmed until white text can be read
+    /// on it, and keeps its colour.
+    pub menu: bool,
 }
 
 /// Which cached zero-banding GPU dithered ambient surface slot to render into.
@@ -542,7 +545,7 @@ cbuffer GlassCB : register(b0) {
     float4 uLightCaustic;  // xy = lightDir (strictly vertical (0, -1)), zw = causticCenter in backdrop px
     float4 uShadow;        // x = closeA, y = farA, z = offsetY px, w = spread px
     float4 uSolidBg;       // rgb = solid fallback bg, a = solidMode (>0.5 skips backdrop fetch)
-    float4 uExtra;         // x = causticStrength, y = prominentLight (>0.5), z = dualRimArc, w = padLimitPx
+    float4 uExtra;         // x = causticStrength, y = prominentLight (>0.5), z = menu (>0.5), w = padLimitPx
     float4 uBackdropBounds; // xy = valid backdrop UV max (used / backing), z = qualityTier (0 Lossless, 1 Balanced, 2 Eco), w = lightMode (>0.5)
 };
 
@@ -1102,6 +1105,13 @@ float4 main(PSIn i) : SV_Target {
     float opticalPath = 0.26 + sqrt(depth) * 0.74;
     float absScale = lerp(1.0, 0.30, lightMode);
     transmitted *= exp(-float3(0.018, 0.011, 0.004) * opticalPath * 2.4 * uOptics1.w * absScale);
+
+    // A dark menu lets bright covers through dimmed. Covering them with more of the grey tint
+    // instead would leave neither their colour nor enough contrast for the white text.
+    float darkMenu = uExtra.z * (1.0 - lightMode);
+    float menuLum = luminance(transmitted);
+    transmitted = saturate(lerp(float3(menuLum, menuLum, menuLum), transmitted, 1.0 + 0.45 * darkMenu));
+    transmitted *= lerp(1.0, 0.60, smoothstep(0.20, 0.85, menuLum) * darkMenu);
 
     // Adaptive contrast balance:
     // - Dark Mode: dim bright scrolling media behind glass (Apple HIG 35% dimming rule)
@@ -1874,7 +1884,6 @@ pub struct ResolvedGlassOptics {
     pub vibrancy_sat: f32,
     pub tint_rgb: [f32; 3],
     pub tint_opacity: f32,
-    pub dual_rim_arc: f32,
 }
 
 /// Resolves Apple HIG Clear vs Regular optical parameters calibrated to surface size, DPI,
@@ -1965,6 +1974,8 @@ pub fn resolve_glass_optics(p: &GlassSurfaceParams) -> ResolvedGlassOptics {
             // A list below is dark text on white: less blur leaves it as grey smudges in the glass.
             backdrop_blur_px = backdrop_blur_px.max((if p.is_button { 3.2 } else { 12.0 }) * dpr);
         }
+    } else if p.menu && tuning.style != LiquidGlassStyle::Clear {
+        backdrop_blur_px = backdrop_blur_px.max(12.0 * dpr);
     }
 
     // Coherent tint opacity honors caller intent (`0.16..0.24` clear pills, `0.42..0.88` menus/modals)
@@ -2008,7 +2019,6 @@ pub fn resolve_glass_optics(p: &GlassSurfaceParams) -> ResolvedGlassOptics {
         vibrancy_sat: if is_regular_surface { 1.18 } else { 1.26 },
         tint_rgb,
         tint_opacity,
-        dual_rim_arc: 1.0,
     }
 }
 
@@ -3662,7 +3672,7 @@ impl LiquidGlassGpu {
             extra: [
                 params.caustic_strength.clamp(0.0, 0.45),
                 if params.is_prominent_light { 1.0 } else { 0.0 },
-                opt.dual_rim_arc,
+                if params.menu { 1.0 } else { 0.0 },
                 pad_xy as f32,
             ],
             backdrop_bounds: [
@@ -4077,6 +4087,7 @@ mod tests {
             tuning: LiquidGlassTuning::default(),
             light_mode: false,
             frosted_only: false,
+            menu: false,
         };
         let btn_opt = resolve_glass_optics(&base);
         assert_eq!(btn_opt.shape_kind, 2, "34x34 r=17 must resolve to Circle");
@@ -4122,6 +4133,8 @@ mod tests {
             pop_auto.backdrop_blur_px > pill_opt.backdrop_blur_px * 2.5,
             "Auto style text-heavy popover must use Regular higher pre-blur than Clear pill"
         );
+        let menu = resolve_glass_optics(&GlassSurfaceParams { menu: true, ..popover });
+        assert!(menu.backdrop_blur_px >= 11.9, "a cover below a dark menu dissolves");
 
         let mut frosted = pill;
         frosted.tuning.style = LiquidGlassStyle::Frosted;
@@ -4400,6 +4413,7 @@ mod tests {
             tuning: LiquidGlassTuning::default(),
             light_mode: false,
             frosted_only: false,
+            menu: false,
         }
     }
 

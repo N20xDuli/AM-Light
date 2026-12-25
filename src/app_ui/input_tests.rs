@@ -656,6 +656,29 @@ fn a_click_counts_only_where_it_began() {
 }
 
 #[test]
+fn menus_do_not_stay_behind_another_window() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("menu_window");
+    let mut ui = local_ui();
+    ui.wake_hwnd = 1;
+    ui.show_lyrics_overlay = true;
+    ui.lyrics_open_spring.snap(1.0);
+    let menu = || {
+        let button = RectF::new(300.0, 100.0, 40.0, 40.0);
+        Some(ContextMenuState::new(button, ContextMenuTarget::NowPlaying, true))
+    };
+    ui.context_menu = menu();
+    ui.navigate_to(PageRoute::Settings);
+    assert!(ui.context_menu.is_none() && ui.show_lyrics_overlay, "the settings have their own window");
+
+    ui.context_menu = menu();
+    ui.show_more_popover = true;
+    ui.show_queue_popover = true;
+    ui.on_window_focus_lost();
+    assert!(ui.context_menu.is_none() && !ui.show_more_popover);
+    assert!(ui.show_queue_popover, "the queue is no menu");
+}
+
+#[test]
 fn a_menu_opens_and_closes_when_the_button_goes_down() {
     let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("menu_press");
     let mut ui = local_ui();
