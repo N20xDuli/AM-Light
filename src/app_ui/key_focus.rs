@@ -1146,9 +1146,9 @@ impl AppUi {
         }
     }
 
-    /// An open context menu highlights its rows itself, see `menu_nav`.
+    /// An open menu highlights its rows itself, see `menu_nav`.
     fn menu_owns_the_keyboard(&self) -> bool {
-        self.context_menu.is_some() && !self.has_blocking_modal()
+        self.menu_has_keys()
     }
 
     /// The settings have a keyboard focus of their own, except below a dialog.

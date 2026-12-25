@@ -457,6 +457,12 @@ impl AppUi {
         }
     }
 
+    /// Whether loading this picture was given up, in any of its sizes.
+    pub(in crate::app_ui) fn artwork_failed(&self, url: &str) -> bool {
+        let stem = am_api::artwork_canonical_stem_ref(url);
+        self.failed_art.iter().any(|key| key.ends_with(stem))
+    }
+
     pub fn should_disable_lyrics_cover_compression(
         mode: LyricsCoverClarityMode,
         phys_size: (u32, u32),

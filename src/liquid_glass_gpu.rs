@@ -3446,7 +3446,7 @@ impl LiquidGlassGpu {
             } else {
                 18.0
             };
-            ((pad_dip * dpr).ceil() as u32).clamp(10, 54)
+            ((pad_dip * dpr).ceil() as u32).clamp(10, 96)
         } else {
             ((3.0 * dpr).ceil() as u32).clamp(3, 8)
         };

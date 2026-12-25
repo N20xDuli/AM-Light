@@ -19,7 +19,10 @@ impl AppUi {
             self.glide_wheel(GlideList::LocalFolders, px);
             return;
         }
-        if self.local_more_menu_open || self.local_batch.playlist_menu_open {
+        if self.local_more_menu_open
+            || self.local_batch.playlist_menu_open
+            || self.show_sidebar_footer_popover
+        {
             return;
         }
         if self.artist_picker_modal.is_some() {

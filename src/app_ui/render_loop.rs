@@ -535,7 +535,10 @@ impl AppUi {
         );
         if !ctx_spring_alive && self.context_menu_anim_t <= 0.006 {
             self.closing_context_menu = None;
-            self.menu_nav.hot = None;
+            // The menu of the sources uses the same highlight.
+            if !self.show_sidebar_footer_popover {
+                self.menu_nav.hot = None;
+            }
         }
         let want_ctx_sub = self
             .context_menu
@@ -671,7 +674,10 @@ impl AppUi {
             anim_dt,
             rm,
         );
-        let sb_visible = !self.settings.sidebar_collapsed || self.narrow_sidebar_overlay_open;
+        // A narrow window hides the sidebar by itself.
+        let sb_docked = !self.settings.sidebar_collapsed
+            && self.last_win_w >= Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH;
+        let sb_visible = sb_docked || self.narrow_sidebar_overlay_open;
         if !sb_visible || self.show_lyrics_overlay || self.minimal_mode {
             self.show_sidebar_footer_popover = false;
         }
@@ -3111,8 +3117,10 @@ impl AppUi {
                 });
             let mut still_transitioning = false;
             // Loaded, and there is no cover to take a colour from.
-            let colourless = candidate_url.as_deref().unwrap_or("").is_empty()
-                && self.detail_data.as_ref().is_some_and(|d| d.id == ab.target_id);
+            let colourless = self.detail_data.as_ref().is_some_and(|d| d.id == ab.target_id)
+                && candidate_url.as_deref().is_none_or(|u| {
+                    u.is_empty() || (r.get_artwork_palette(u).is_none() && self.artwork_failed(u))
+                });
             if let Some(ref u) = candidate_url {
                 if !u.is_empty() {
                     if !r.has_artwork(u, true) && !r.has_artwork(u, false) {
@@ -3143,6 +3151,16 @@ impl AppUi {
                         }
                     }
                 }
+            }
+            if !ab.palette_resolved && colourless {
+                // The colour of the page before leaves as well.
+                if let Some(below) = ab.underlay_derived.take() {
+                    ab.derived = below;
+                    ab.palette = ab.underlay_palette.take().unwrap_or(ab.palette);
+                    ab.derived_palette_tag = ab.palette;
+                    ab.strength = 1.0;
+                }
+                ab.palette_resolved = true;
             }
             if !ab.palette_resolved {
                 ab.strength = 0.0;

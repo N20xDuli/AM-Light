@@ -137,9 +137,15 @@ fn the_source_menu_is_one_column_and_answers_to_the_keyboard() {
         }
         assert!(rows.last().unwrap().rect.bottom() <= pop.bottom());
 
-        for _ in 0..2 {
+        for row in 0..2 {
             assert!(ui.on_menu_key_down(DOWN));
+            frames(&mut ui, &mut r, 3);
+            assert_eq!(ui.menu_nav.hot, Some((false, row)), "the row stays lit");
         }
+        let under = ui.sidebar_scroll_target_y;
+        ui.mouse_pos = (60.0, 300.0);
+        ui.on_wheel(-3.0);
+        assert_eq!(ui.sidebar_scroll_target_y, under, "nothing moves below the menu");
         let UiAction::SetPlaybackBackend(second) = ui.menu_nav.rows[1].action else {
             panic!("a source")
         };
@@ -147,6 +153,13 @@ fn the_source_menu_is_one_column_and_answers_to_the_keyboard() {
         assert_eq!(ui.settings.playback_backend, second);
         assert!(!ui.show_sidebar_footer_popover, "a choice closes the menu");
         assert!(!ui.on_menu_key_down(DOWN), "the page gets the keys back");
+
+        ui.execute_action(UiAction::ToggleSidebarFooterPopover);
+        frames(&mut ui, &mut r, 3);
+        assert!(ui.show_sidebar_footer_popover);
+        r.resize(800, h, 1.0);
+        frames(&mut ui, &mut r, 3);
+        assert!(!ui.show_sidebar_footer_popover, "it leaves with the sidebar");
         assert_eq!(r.total_d2d_end_draw_errors(), 0);
     }
     drop(r);

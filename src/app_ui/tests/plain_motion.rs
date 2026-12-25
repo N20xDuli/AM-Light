@@ -61,3 +61,65 @@ fn buttons_and_tabs_neither_swell_nor_bounce_without_glass() {
     drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn a_page_without_a_cover_lets_the_colour_before_it_go() {
+    let _data = crate::paths::ScopedTestDataDir::temp_unique("no-cover");
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(windows::core::w!("AMLightNoCover"));
+    r.resize(1200, 760, 1.0);
+    let red = [Color::rgb(200, 30, 40); 4];
+    for (url, failed) in [(None, false), (Some("https://example.invalid/none.jpg"), true)] {
+        let mut ui = AppUi::new(0);
+        ui.route = PageRoute::ContainerDetail {
+            kind: "albums".into(),
+            id: "b".into(),
+            title_hint: "B".into(),
+        };
+        ui.detail_data = Some(ContainerDetailData {
+            id: "b".into(),
+            kind: "albums".into(),
+            title: "B".into(),
+            subtitle: String::new(),
+            description: String::new(),
+            artwork_url: url.map(str::to_string),
+            motion_video_url: None,
+            tracks: Vec::new(),
+            related_albums: Vec::new(),
+            release_sections: Vec::new(),
+        });
+        if failed {
+            let stem = am_api::artwork_canonical_stem_ref(url.unwrap());
+            for size in ["true:1200", "false:480", "true:640", "true:800"] {
+                ui.failed_art.insert(format!("{size}:{stem}"));
+            }
+        }
+        let derived = d2d_renderer::DerivedAlbumBackdrop::from_palette(&red);
+        ui.album_bg_expand = Some(AlbumBgExpandState {
+            target_id: "b".into(),
+            artwork_url: None,
+            origin_rect: RectF::new(400.0, 300.0, 180.0, 180.0),
+            origin_radius: 10.0,
+            origin_from_card: true,
+            palette: red,
+            derived,
+            derived_palette_tag: red,
+            palette_resolved: false,
+            strength: 0.0,
+            underlay_palette: Some(red),
+            underlay_derived: Some(derived),
+            palette_transitioning: false,
+            is_closing: false,
+        });
+        ui.frame_dt = 1.0 / 60.0;
+        ui.update_album_bg_expand_palette(&mut r);
+        let ab = ui.album_bg_expand.as_ref().unwrap();
+        assert!(ab.underlay_derived.is_none() && ab.strength > 0.5, "it fades, it does not jump");
+        for _ in 0..90 {
+            ui.update_album_bg_expand_palette(&mut r);
+        }
+        let ab = ui.album_bg_expand.as_ref().unwrap();
+        assert!(ab.strength <= 0.0 && !ab.palette_transitioning, "{url:?}: {}", ab.strength);
+    }
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
