@@ -2384,7 +2384,7 @@ impl AppUi {
                 br,
                 btn_sz * 0.5,
                 if is_close && hov {
-                    GlassBtnVariant::Tinted(Theme::signal_red())
+                    GlassBtnVariant::Tinted(Theme::CLOSE_HOVER)
                 } else {
                     GlassBtnVariant::Regular
                 },
@@ -4559,7 +4559,7 @@ impl AppUi {
             r.draw_liquid_glass_button_alpha(
                 rect,
                 radius,
-                GlassBtnVariant::Tinted(Theme::signal_red()),
+                GlassBtnVariant::Tinted(Theme::CLOSE_HOVER),
                 raw_hov,
                 self.mouse_down,
                 self.mouse_pos,
