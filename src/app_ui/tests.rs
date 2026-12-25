@@ -4011,6 +4011,8 @@ fn glass_turns_the_button_into_the_menu_and_back() {
         assert!(now.content_alpha >= last.content_alpha && now.shadow_scale >= last.shadow_scale);
         assert!(now.content_blur <= last.content_blur, "comes into focus");
         assert!((now.rect.x - last.rect.x).abs() < 5.0 && (now.rect.y - last.rect.y).abs() < 6.0);
+        assert!(now.rect.bottom() <= last.rect.bottom() + 1e-3, "no edge comes back");
+        assert!(now.rect.right() >= last.rect.right() - 1e-3 && now.rect.x <= last.rect.x + 1e-3);
         // The content is as wide as the glass.
         let left = target.x * now.content_scale + now.content_offset.0;
         let right = target.right() * now.content_scale + now.content_offset.0;
@@ -4025,10 +4027,8 @@ fn glass_turns_the_button_into_the_menu_and_back() {
     assert!(last.is_settled);
     assert_eq!((last.rect, last.radius), (target, 28.0));
 
-    // As measured in Apple's recording: at 38 % of its size the glass is empty and 55 % of the way,
-    // at 56 % the content is still out of focus, at 90 % it is sharp. Closing, it is gone at 70 %.
-    let way = |t: f32| (at(t).rect.center_y() - button.center_y()) / (target.center_y() - button.center_y());
-    assert!((way(0.38) - 0.555).abs() < 0.04 && (way(0.56) - 0.75).abs() < 0.04);
+    // As measured in Apple's recording: at 38 % of its size the glass is empty, at 56 % the content
+    // is still out of focus, at 90 % it is sharp. Closing, it is gone at 70 %.
     assert_eq!(at(0.38).content_alpha, 0.0);
     assert!((0.1..0.4).contains(&at(0.56).content_alpha) && at(0.56).content_blur > 3.0);
     assert!(at(0.91).content_alpha > 0.99 && at(0.91).content_blur < 0.1);

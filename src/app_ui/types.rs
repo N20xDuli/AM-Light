@@ -3017,9 +3017,10 @@ fn glass_source(target: RectF, anchor: RectF) -> RectF {
 }
 
 /// Liquid Glass turns its button into the menu, as in Apple's recording (WWDC25, session 284): one
-/// piece of glass changes its outline from that of the button to that of the menu. It is on its
-/// way before it has its size. The content is as wide as the glass, and comes into focus once the
-/// glass is almost half its size. Closing takes the same way back, but the content goes first:
+/// piece of glass changes its outline from that of the button to that of the menu. Apple's menu
+/// covers its button and runs ahead of its size. Ours stands beside it, where that would push the
+/// near edge past its place and back again: all edges arrive together. The content is as wide as
+/// the glass, and comes into focus once the glass is almost half its size. Closing takes the same way back, but the content goes first:
 /// `letting_go` is 0 while the menu opens and 1 while it closes.
 pub fn glass_menu_pose(
     target: RectF,
@@ -3035,11 +3036,10 @@ pub fn glass_menu_pose(
     let p = ((open_t - motion::MENU_SHUT) / (motion::MENU_OPEN - motion::MENU_SHUT)).clamp(0.0, 1.0);
     let from = glass_source(target, anchor);
     let mix = |a: f32, b: f32, k: f32| a + (b - a) * k;
-    let there = 1.0 - (1.0 - p).powf(1.8);
     let (w, h) = (mix(from.w, target.w, p), mix(from.h, target.h, p));
     let rect = RectF::new(
-        mix(from.center_x(), target.center_x(), there) - w * 0.5,
-        mix(from.center_y(), target.center_y(), there) - h * 0.5,
+        mix(from.x, target.x, p),
+        mix(from.y, target.y, p),
         w,
         h,
     );

@@ -4448,6 +4448,31 @@ impl D2DRenderer {
         }
     }
 
+    /// Shows the captured Lyrics sheet through `card`, moved by `shift`.
+    pub fn end_lyrics_sheet_in_card(&mut self, card: RectF, radius: f32, alpha: f32, shift: (f32, f32)) {
+        self.in_lyrics_transition_sheet = false;
+        let (Some(window), Some(sheet)) = (&self.target_bitmap, &self.lyrics_trans_fg_bmp) else {
+            return;
+        };
+        let dpi = 96.0 * self.dpi_scale;
+        unsafe {
+            self.dc.SetTarget(window);
+            self.dc.SetDpi(dpi, dpi);
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.resume_dirty_clip();
+            if self.push_rounded_opacity_layer(card, radius, alpha) {
+                let place = D2D_RECT_F {
+                    left: shift.0,
+                    top: shift.1,
+                    right: shift.0 + self.width_px as f32 / self.dpi_scale,
+                    bottom: shift.1 + self.height_px as f32 / self.dpi_scale,
+                };
+                self.dc.DrawBitmap(sheet, Some(&place), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                self.pop_layer();
+            }
+        }
+    }
+
     pub fn release_row_fx_surfaces(&mut self) {
         self.release_soft_content();
         if self.row_fx_slots.iter().all(|s| s.bitmap.is_none()) {

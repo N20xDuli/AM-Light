@@ -5273,6 +5273,7 @@ impl AppUi {
         let pill_x = area.center_x() - pill_w * 0.5;
         let pill_y = area.bottom() - pill_h - Theme::MINI_PLAYER_BOTTOM_MARGIN;
         let pill = RectF::new(pill_x, pill_y, pill_w, pill_h);
+        self.player_fx.bar_slot = Some((pill, 31.0));
 
         // Swallow clicks on empty glass inside the floating MiniPlayer so they never click underlying track rows!
         self.hit_regions.push(HitRegion {

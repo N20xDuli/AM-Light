@@ -943,6 +943,7 @@ impl AppUi {
         }
         let now = RectF::new(14.0, win.bottom() - DOCK_HEIGHT + 5.0, win.w - 28.0, 56.0);
         let tabs = RectF::new(14.0, now.bottom() + 7.0, now.w, 56.0);
+        self.player_fx.bar_slot = Some((now, now.h * 0.5));
         for rect in [now, tabs] {
             r.draw_liquid_glass(
                 rect,

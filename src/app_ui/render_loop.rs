@@ -891,6 +891,7 @@ impl AppUi {
             }
         }
         let lyr_open_t = self.lyrics_open_spring.value.clamp(0.0, 1.0);
+        self.player_fx.bar_slot = None;
         self.player_fx.cover_slot = None;
         if !self.has_active_overlay_motion() {
             r.release_soft_content();
@@ -2681,12 +2682,15 @@ impl AppUi {
         // Decay any hover entries whose items scrolled offscreen so `hover_alphas` reaches empty!
         self.decay_unvisited_hover_alphas(dt);
 
-        // Smooth dual-blur + unified opacity fade Lyrics sheet expand / collapse (`0.004 < lyr_open_t < 0.996`)!
-        // Background UI smoothly blurs into frosted bokeh while the entire Lyrics sheet fades & de-blurs as one surface!
+        // As on the iPhone, the player bar grows into the lyrics page: the page rises with it, and
+        // the cover of the bar grows into the one of the page. Without a bar the page fades in over
+        // the blurred window.
         if lyr_open_t > 0.004 {
+            let bar = self.player_fx.bar_slot.filter(|_| !self.settings.reduce_motion);
+            let grown = ((lyr_open_t - 0.004) / 0.992).clamp(0.0, 1.0);
             let ease_t = lyr_open_t.clamp(0.0, 1.0);
             let ease_alpha = ease_t * ease_t * (3.0 - 2.0 * ease_t);
-            let bg_blur_sigma = if self.settings.reduce_motion {
+            let bg_blur_sigma = if self.settings.reduce_motion || bar.is_some() {
                 0.0
             } else {
                 ease_alpha * 18.0
@@ -2717,9 +2721,8 @@ impl AppUi {
                 let _lyr_trans_dark = ScopedDarkTheme::enter();
                 let prev_r_light = r.is_light_mode();
                 r.set_light_mode(false);
-                // As on the iPhone, the cover of the player bar grows into the one of the page.
                 let bar_cover = self.player_fx.cover_slot.filter(|_| {
-                    !self.settings.reduce_motion
+                    bar.is_some()
                         && (lyrics_motion_frame.is_some()
                             || art_key
                                 .as_deref()
@@ -2736,14 +2739,23 @@ impl AppUi {
                         1.0,
                         lyrics_motion_frame.as_ref(),
                     );
-                    r.end_and_composite_lyrics_transition_sheet(
-                        ease_alpha,
-                        fg_blur_sigma,
-                        slide_y,
-                        trans_scale,
-                        self.settings.window_corner_radius,
-                        flush_window_edges,
-                    );
+                    if let Some(bar) = bar {
+                        let window_radius =
+                            if flush_window_edges { 0.0 } else { self.settings.window_corner_radius };
+                        let (card, radius) =
+                            player_fx::grown_bar(bar, (win_rect, window_radius), grown);
+                        let shift = (card.center_x() - win_rect.center_x(), card.y);
+                        r.end_lyrics_sheet_in_card(card, radius, smoothstep(0.0, 0.16, grown), shift);
+                    } else {
+                        r.end_and_composite_lyrics_transition_sheet(
+                            ease_alpha,
+                            fg_blur_sigma,
+                            slide_y,
+                            trans_scale,
+                            self.settings.window_corner_radius,
+                            flush_window_edges,
+                        );
+                    }
                 } else {
                     let lyr_rect = RectF::new(0.0, slide_y, win_w, win_h);
                     self.draw_lyrics_overlay_surface(
@@ -2757,8 +2769,7 @@ impl AppUi {
                     );
                 }
                 self.player_fx.cover_away = bar_cover.and_then(|bar| {
-                    let t = ((lyr_open_t - 0.004) / 0.992).clamp(0.0, 1.0);
-                    self.lyrics_view.draw_flying_cover(r, lyrics_motion_frame.as_ref(), bar, t)
+                    self.lyrics_view.draw_flying_cover(r, lyrics_motion_frame.as_ref(), bar, grown)
                 });
                 self.lyrics_view.hold_cover(false);
                 r.set_light_mode(prev_r_light);

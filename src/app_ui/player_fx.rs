@@ -74,10 +74,20 @@ pub(in crate::app_ui) struct PlayerFx {
     volume_note: f32,
     /// The inline volume control as drawn last (wheel target).
     pub volume_slot: RectF,
+    /// Outline of the bar, if this frame has one, and its radius.
+    pub bar_slot: Option<(RectF, f32)>,
     /// Place and radius of the cover in the bar, if this frame has one.
     pub cover_slot: Option<(RectF, f32)>,
     /// Where the cover is on its way between the bar and the lyrics page.
     pub cover_away: Option<RectF>,
+}
+
+/// Outline and radius of the player bar on its way (`t` is 0) to filling the window (`t` is 1).
+pub(in crate::app_ui) fn grown_bar(bar: (RectF, f32), window: (RectF, f32), t: f32) -> (RectF, f32) {
+    let mix = |a: f32, b: f32| a + (b - a) * t;
+    let ((from, from_radius), (to, to_radius)) = (bar, window);
+    let card = RectF::new(mix(from.x, to.x), mix(from.y, to.y), mix(from.w, to.w), mix(from.h, to.h));
+    (card, mix(from_radius, to_radius))
 }
 
 impl Default for PlayerFx {
@@ -97,6 +107,7 @@ impl Default for PlayerFx {
             cover_wait: 0.0,
             volume_note: 0.0,
             volume_slot: RectF::default(),
+            bar_slot: None,
             cover_slot: None,
             cover_away: None,
         }
