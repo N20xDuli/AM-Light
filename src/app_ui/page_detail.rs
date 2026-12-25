@@ -429,6 +429,11 @@ impl AppUi {
         } else {
             0.0
         };
+        let edge = !cover_flow_active;
+        // Over a picture the page itself fades out, so that the picture stays as it is.
+        let pushed_edge = edge
+            && drew_custom_bg
+            && r.push_scroll_box_fade_layer(area, self.scroll_y.clamp(0.0, SCROLL_EDGE_H).round(), 0.0);
         let start_y = MAIN_CONTENT_TOP_Y - self.scroll_y + trans_dy;
         let avail_w = (area.w - pad_x * 2.0 - extra_right_pad).max(200.0);
         let inner_w = avail_w.min(1440.0);
@@ -707,9 +712,12 @@ impl AppUi {
             PageRoute::Visualizer => start_y,
         };
 
+        if pushed_edge {
+            r.pop_layer();
+        }
         r.pop_clip();
-        if matches!(self.route, PageRoute::ContainerDetail { .. }) {
-            self.draw_detail_scroll_edge(r, area, drew_custom_bg);
+        if edge && !drew_custom_bg {
+            self.draw_scroll_edge(r, area);
         }
         if pushed_trans {
             r.pop_layer();

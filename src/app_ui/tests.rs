@@ -2065,8 +2065,6 @@ fn edit_pill_hover_gating_glass_motion_detection_and_steady_queue_version_stabil
 
     // 2. `has_active_ui_motion_excluding_motion_fade()` stays active during maximize, hero launch & glass fade
     ui.lyrics_open_spring.value = 0.0;
-    ui.top_bar_guard_spring.value = ui.top_bar_guard_spring.target;
-    ui.top_bar_guard_spring.velocity = 0.0;
     ui.sidebar_open_spring.value = ui.sidebar_open_spring.target;
     ui.sidebar_open_spring.velocity = 0.0;
     ui.sec_library_spring.value = ui.sec_library_spring.target;
@@ -6504,7 +6502,6 @@ fn offscreen_d2d_window_transitions_visual_proof() {
     ui.route = PageRoute::Home;
     ui.route_trans = 1.0;
     ui.sidebar_open_spring.snap(1.0);
-    ui.top_bar_guard_spring.snap(0.0);
     ui.home_shelves = vec![
         EditorialShelf {
             title: "为你精选".to_string(),
@@ -21195,18 +21192,13 @@ fn dec19_four_bugs_hover_toggle_overlay_mask_search_focus_and_tray_close_proofs(
     assert!(ui.settings.liquid_glass_button_hover_enabled);
 
     // 2. Open Settings floating overlay and hover directly over background Close button & Sidebar:
-    //    background hover alphas and top_bar_guard_spring must settle to 0.0!
+    //    background hover alphas must settle to 0.0!
     ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::General));
     ui.settings_overlay_open_t = 1.0;
     ui.on_mouse_move(close_rect.center_x(), close_rect.center_y());
     for _ in 0..16 {
         ui.step_and_render_ex(&mut r, 0.032, false);
     }
-    assert!(
-        ui.top_bar_guard_spring.value < 0.02,
-        "Settings overlay must suppress background top_bar_guard_spring (got {})",
-        ui.top_bar_guard_spring.value
-    );
     assert!(
         ui.hover_alphas.get(&fnv1a_hover_key("tb_win", "cls")).copied().unwrap_or(0.0) < 0.02,
         "Settings overlay must suppress background top-right Close button hover alpha"

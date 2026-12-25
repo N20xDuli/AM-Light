@@ -1558,7 +1558,6 @@ fn test_m1_liquid_glass_pipeline_optimization() {
     ui.show_lyrics_overlay = false;
     ui.route_trans = 1.0;
     ui.sidebar_open_spring.snap(1.0);
-    ui.top_bar_guard_spring.snap(0.0);
     ui.mouse_pos = (-100.0, -100.0);
     ui.smtc = SmtcState {
         title: "Liquid Glass M1".to_string(),
@@ -1670,23 +1669,31 @@ fn test_m1_liquid_glass_pipeline_optimization() {
         "settled scrolled Home must reuse cached top & bottom strips"
     );
 
-    // 3. Top-Bar Scrim (tb_guard_a > 0.5 at scroll_y = 0.0)
+    // 3. The pointer over the top bar changes nothing behind it
     ui.scroll_y = 0.0;
     ui.scroll_target_y = 0.0;
-    ui.mouse_pos = (700.0, 20.0);
-    ui.top_bar_guard_spring.snap(1.0);
-    ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
-    ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
-    let st_scrim = renderer.frame_stats();
-    assert_eq!(st_scrim.glass_push_layers, 0);
-    assert!(
-        st_scrim.glass_solid_fastpath_draws >= 6,
-        "scrim top bar at scroll_y=0 must still use solid fastpath (>=6), got {}",
-        st_scrim.glass_solid_fastpath_draws
-    );
-    assert_eq!(st_scrim.glass_snapshot_blurs, 0, "scrim top bar settled frame must have 0 blurs");
     ui.mouse_pos = (-100.0, -100.0);
-    ui.top_bar_guard_spring.snap(0.0);
+    ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+    let (_, _, away) = renderer.readback_backbuffer_bgra().expect("pointer away");
+    ui.mouse_pos = (700.0, 20.0);
+    for _ in 0..30 {
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+    }
+    let st_over = renderer.frame_stats();
+    assert_eq!(st_over.glass_push_layers, 0);
+    assert!(
+        st_over.glass_solid_fastpath_draws >= 6,
+        "the top bar over a page that is not scrolled must use the solid fastpath (>=6), got {}",
+        st_over.glass_solid_fastpath_draws
+    );
+    assert_eq!(st_over.glass_snapshot_blurs, 0, "settled frame must have 0 blurs");
+    let (gw, _, over) = renderer.readback_backbuffer_bgra().expect("pointer over the top bar");
+    let at = |x: usize, y: usize| (y * gw as usize + x) * 4;
+    for y in [8usize, 28, 30, 57] {
+        let i = at(700, y);
+        assert_eq!(away[i..i + 3], over[i..i + 3], "no strip and no grip at y {y}");
+    }
+    ui.mouse_pos = (-100.0, -100.0);
 
     // 4. !use_batch_snapshot fallback parity (More popover rendered after end_glass_backdrop_snapshot)
     ui.show_more_popover = true;
@@ -1802,7 +1809,6 @@ fn test_m1_liquid_glass_pipeline_optimization() {
         ui.show_lyrics_overlay = false;
         ui.lyrics_open_spring.snap(0.0);
         ui.mouse_pos = (-100.0, -100.0);
-        ui.top_bar_guard_spring.snap(0.0);
         ui.sidebar_open_spring.snap(1.0);
         ui.settings.sidebar_collapsed = false;
         ui.settings.reduce_motion = false;
@@ -2020,49 +2026,18 @@ fn test_m1_liquid_glass_pipeline_optimization() {
         ui.is_window_focused = true;
         ui.settings.playback_backend = PlaybackBackend::NetEase;
 
-        //    8f. top_bar_solid_bg grip occlusion at win_w = 880, tb_guard_a = 1.0, in_room = true
-        ui.scroll_y = 0.0;
-        ui.scroll_target_y = 0.0;
-        ui.top_bar_guard_spring.snap(1.0);
+        //    8f. The wide window uses the solid fastpath while the page is not scrolled
         ui.listen_together.in_room = true;
         ui.listen_together.room_id = "room1".to_string();
-        ui.step_and_render_ex(&mut renderer, 0.0, false);
-        assert_eq!(
-            renderer.frame_stats().glass_solid_fastpath_draws, 0,
-            "win_w=880 with tb_guard_a=1.0 and overlapping Listen Together must disable top_bar_solid_bg"
-        );
-        let (gw, gh, grip_at_0) = renderer.readback_backbuffer_bgra().expect("grip scroll=0");
-        ui.scroll_y = 2.5;
-        ui.scroll_target_y = 2.5;
-        ui.step_and_render_ex(&mut renderer, 0.0, false);
-        let (_, _, grip_at_25) = renderer.readback_backbuffer_bgra().expect("grip scroll=2.5");
-        let grip_max_diff = (24..34.min(gh as usize))
-            .flat_map(|py| (564..604.min(gw as usize)).map(move |px| (py, px)))
-            .map(|(py, px)| {
-                let i = (py * gw as usize + px) * 4;
-                grip_at_0[i]
-                    .abs_diff(grip_at_25[i])
-                    .max(grip_at_0[i + 1].abs_diff(grip_at_25[i + 1]))
-                    .max(grip_at_0[i + 2].abs_diff(grip_at_25[i + 2]))
-            })
-            .max()
-            .unwrap_or(0);
-        assert!(
-            grip_max_diff <= 4,
-            "lt_r over grip at win_w=880 must match GPU blur within <= 4 (got {grip_max_diff})"
-        );
-
-        // Confirm wide win_w=1400 still uses fastpath when grip does NOT overlap lt_r
         renderer.resize(1400, 880, 1.0);
         ui.scroll_y = 0.0;
         ui.scroll_target_y = 0.0;
         ui.step_and_render_ex(&mut renderer, 0.0, false);
         assert!(
             renderer.frame_stats().glass_solid_fastpath_draws >= 6,
-            "win_w=1400 non-overlapping grip must keep top_bar_solid_bg fastpath"
+            "win_w=1400 must keep top_bar_solid_bg fastpath"
         );
         ui.listen_together.in_room = false;
-        ui.top_bar_guard_spring.snap(0.0);
     }
 
     unsafe {
@@ -2197,7 +2172,6 @@ fn test_r1_home_motion_expanded_slots_prefetch_warm_lru_crossfade_and_sizing() {
     ui.show_lyrics_overlay = false;
     ui.route_trans = 1.0;
     ui.sidebar_open_spring.snap(1.0);
-    ui.top_bar_guard_spring.snap(0.0);
     ui.mouse_pos = (-100.0, -100.0);
     ui.smtc = SmtcState {
         title: "R1 Home Motion".to_string(),
@@ -2615,7 +2589,6 @@ fn test_r4_cadence_alignment_dirty_rect_ring_and_r2_glass_synergy() {
     ui.show_lyrics_overlay = false;
     ui.route_trans = 1.0;
     ui.sidebar_open_spring.snap(1.0);
-    ui.top_bar_guard_spring.snap(0.0);
     ui.mouse_pos = (-100.0, -100.0);
     let mk_smtc = |pos: f64| SmtcState {
         active: true,
@@ -4424,7 +4397,6 @@ fn test_continuous_squircle_corners_offscreen_proof() {
     ui.show_lyrics_overlay = false;
     ui.route_trans = 1.0;
     ui.sidebar_open_spring.snap(1.0);
-    ui.top_bar_guard_spring.snap(0.0);
     ui.mouse_pos = (-100.0, -100.0);
     ui.devices = vec![AudioOutputDevice {
         id: "studio-dac".to_string(),

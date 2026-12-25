@@ -2766,7 +2766,6 @@ pub(in crate::app_ui) struct BackdropFingerprint {
     pub(in crate::app_ui) scroll_y_bits: u32,
     pub(in crate::app_ui) sb_layout_w_bits: u32,
     pub(in crate::app_ui) trans_dy_bits: u32,
-    pub(in crate::app_ui) tb_guard_bits: u32,
     pub(in crate::app_ui) content_hash: u64,
     pub(in crate::app_ui) hover_top_hash: u64,
     pub(in crate::app_ui) hover_bottom_hash: u64,

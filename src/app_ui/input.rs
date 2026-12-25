@@ -1173,7 +1173,6 @@ impl AppUi {
             || now_in_az
             || near_glass_overlay
             || (moved && !self.hover_alphas.is_empty())
-            || !self.top_bar_guard_spring.is_settled_norm()
             || self.has_settling_hover
             || self.has_settling_toggle
             || self.has_active_glass_motion
@@ -1190,8 +1189,7 @@ impl AppUi {
             || self.last_hovered_interactive
             || self.banner_hovered
             || self.show_volume_popover
-            || self.volume_popover_anim_t > 0.004
-            || self.top_bar_guard_spring.value > 0.004;
+            || self.volume_popover_anim_t > 0.004;
         self.mouse_pos = (-9999.0, -9999.0);
         self.last_hovered_interactive = false;
         self.last_comments_hover_hit = None;

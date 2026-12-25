@@ -672,7 +672,6 @@ impl AppUi {
             frame_dt: 1.0 / 60.0,
             playlist_cache,
             playlist_diff_anim: None,
-            top_bar_guard_spring: lyrics::Spring1D::new(0.0, 1.0, 210.0, 29.0),
             playlist_sync_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             drm_diag: DrmDiagReport::default(),
             drm_repair_running: false,
@@ -3148,7 +3147,6 @@ impl AppUi {
         &self,
         r: &D2DRenderer,
         sb_layout_w: f32,
-        tb_guard_a: f32,
     ) -> u64 {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
@@ -3166,7 +3164,6 @@ impl AppUi {
         ((self.sidebar_scrollbar.activity_t.clamp(0.0, 1.0) * 255.0).round() as u32).hash(&mut h);
         ((self.page_scrollbar.hover_t.clamp(0.0, 1.0) * 255.0).round() as u32).hash(&mut h);
         sb_layout_w.to_bits().hash(&mut h);
-        ((tb_guard_a.clamp(0.0, 1.0) * 255.0).round() as u32).hash(&mut h);
         self.mouse_pos.0.to_bits().hash(&mut h);
         self.mouse_pos.1.to_bits().hash(&mut h);
         self.mouse_down.hash(&mut h);
@@ -3275,7 +3272,6 @@ impl AppUi {
         &mut self,
         r: &D2DRenderer,
         sb_layout_w: f32,
-        tb_guard_a: f32,
         trans_dy: f32,
         max_trans_active: bool,
         lyr_open_t: f32,
@@ -4069,11 +4065,6 @@ impl AppUi {
             } else {
                 trans_dy.to_bits()
             },
-            tb_guard_bits: if tb_guard_a <= 0.006 {
-                0
-            } else {
-                (tb_guard_a * 255.0).round() as u32
-            },
             content_hash,
             hover_top_hash,
             hover_bottom_hash,
@@ -4099,8 +4090,7 @@ impl AppUi {
             return BACKDROP_DIRTY_ALL;
         }
         let mut mask = 0u32;
-        if prev.tb_guard_bits != next.tb_guard_bits
-            || prev.hover_top_hash != next.hover_top_hash
+        if prev.hover_top_hash != next.hover_top_hash
             || prev.motion_top_hash != next.motion_top_hash
             || prev.eq_top_hash != next.eq_top_hash
         {
@@ -5477,7 +5467,7 @@ impl AppUi {
         {
             return true;
         }
-        if !self.top_bar_guard_spring.is_settled_norm() || self.player_ui_moves() {
+        if self.player_ui_moves() {
             return true;
         }
         if self.route == PageRoute::Settings
@@ -5807,7 +5797,7 @@ impl AppUi {
         {
             return true;
         }
-        if !self.top_bar_guard_spring.is_settled_norm() || self.player_ui_moves() {
+        if self.player_ui_moves() {
             return true;
         }
         if self.route == PageRoute::Settings

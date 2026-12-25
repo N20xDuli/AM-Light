@@ -367,22 +367,6 @@ impl AppUi {
         let want_min_pls = if self.minimal_sec_playlists_open { 1.0f32 } else { 0.0f32 };
         let want_min_bili_seasons = if self.minimal_sec_bili_seasons_open { 1.0f32 } else { 0.0f32 };
         let want_edit = if self.sidebar_edit_mode { 1.0f32 } else { 0.0f32 };
-        let cur_sb_w = if is_narrow {
-            0.0
-        } else {
-            Theme::SIDEBAR_WIDTH * self.sidebar_open_spring.value.clamp(0.0, 1.0)
-        };
-        let want_tb_guard = if !self.show_lyrics_overlay
-            && !self.has_blocking_secondary_overlay()
-            && self.route != PageRoute::Visualizer
-            && self.mouse_pos.1 >= 0.0
-            && self.mouse_pos.1 < TOP_BAR_GUARD_H
-            && self.mouse_pos.0 >= cur_sb_w
-        {
-            1.0f32
-        } else {
-            0.0f32
-        };
 
         // Advance nonlinear page transition, Lyrics expand/collapse spring & full Sidebar springs!
         if self.settings.reduce_motion {
@@ -406,7 +390,6 @@ impl AppUi {
             self.minimal_sec_playlists_spring.snap(want_min_pls);
             self.minimal_sec_bili_seasons_spring.snap(want_min_bili_seasons);
             self.sidebar_edit_spring.snap(want_edit);
-            self.top_bar_guard_spring.snap(want_tb_guard);
             self.sidebar_sel_y_spring.snap(self.sidebar_sel_y_spring.target);
             self.sidebar_sel_alpha_spring
                 .snap(self.sidebar_sel_alpha_spring.target);
@@ -479,11 +462,6 @@ impl AppUi {
             self.sidebar_edit_spring.step(anim_dt);
             if self.sidebar_edit_spring.is_settled_norm() {
                 self.sidebar_edit_spring.snap(self.sidebar_edit_spring.target);
-            }
-            self.top_bar_guard_spring.target = want_tb_guard;
-            self.top_bar_guard_spring.step(anim_dt);
-            if self.top_bar_guard_spring.is_settled_norm() {
-                self.top_bar_guard_spring.snap(self.top_bar_guard_spring.target);
             }
             self.sidebar_sel_y_spring.step(anim_dt);
             if self.sidebar_sel_y_spring.is_settled() {
@@ -1443,11 +1421,6 @@ impl AppUi {
         if self.route == PageRoute::Settings {
             self.settings_nav.step(dt, self.settings.reduce_motion);
         }
-        let tb_guard_a = if self.route == PageRoute::Visualizer {
-            0.0
-        } else {
-            self.top_bar_guard_spring.value.clamp(0.0, 1.0)
-        };
         let pill_w = (content_area.w - 48.0).clamp(380.0, Theme::MINI_PLAYER_MAX_WIDTH);
         let pill_h = Theme::MINI_PLAYER_HEIGHT;
         let pill_x = content_area.center_x() - pill_w * 0.5;
@@ -1476,7 +1449,7 @@ impl AppUi {
             && (self.motion_art.has_active_playing_slots()
                 || !self.rendered_home_motion_cards.is_empty());
         let pre_home_scene_fp = if self.route == PageRoute::Home && lyr_open_t <= 0.004 {
-            self.compute_home_settled_scene_fp(r, sb_layout_w, tb_guard_a)
+            self.compute_home_settled_scene_fp(r, sb_layout_w)
         } else {
             0
         };
@@ -2420,37 +2393,6 @@ impl AppUi {
             }
         }
 
-        // Top-Bar Placeholder Scrim (fades in smoothly when cursor hovers into top bar while browsing!)
-        if tb_guard_a > 0.006 {
-            let guard_rect = RectF::new(content_area.x, 0.0, content_area.w, TOP_BAR_GUARD_H);
-            let bg_a = if self.glass_off() { 0.90 } else { 0.72 };
-            let guard_base = if Theme::is_light() {
-                Color::rgb(255, 255, 255)
-            } else {
-                Color::rgb(16, 16, 21)
-            };
-            r.fill_rect(guard_rect, guard_base.with_alpha(bg_a * tb_guard_a));
-            let sep = Theme::separator();
-            r.draw_line(
-                content_area.x,
-                TOP_BAR_GUARD_H - 0.5,
-                content_area.right(),
-                TOP_BAR_GUARD_H - 0.5,
-                sep.with_alpha(sep.a * tb_guard_a),
-                1.0,
-            );
-            let (_, tb_top_y, tb_btn_h) = self.concentric_top_bar_metrics();
-            let grip = RectF::new(
-                content_area.center_x() - 28.0,
-                tb_top_y + (tb_btn_h - 4.0) * 0.5,
-                56.0,
-                4.0,
-            );
-            // The collapsed page title takes the grip's place.
-            let grip_a = 0.28 * tb_guard_a * (1.0 - self.detail_title_collapse_t());
-            r.fill_rounded_rect(grip, 2.0, Theme::ink(grip_a));
-        }
-
         // 2. LAYER 2: Docked Sidebar (wide windows), Reverse Flying Cover, Unified Top Bar, Floating MiniPlayer
         if docked_sb_visible {
             if immersive_viz_active {
@@ -2526,46 +2468,8 @@ impl AppUi {
             if need_live_backdrop {
                 let trans_dy = self.page_shift_y();
                 let (tb_inset, tb_top_y, tb_btn_h) = self.concentric_top_bar_metrics();
-                let grip_overlaps_btn = if tb_guard_a > 0.006 {
-                    let reopen_t = if is_narrow {
-                        1.0
-                    } else {
-                        (1.0 - sb_open_t).clamp(0.0, 1.0)
-                    };
-                    let back_btn_right = content_area.x
-                        + tb_inset
-                        + tb_btn_h
-                        + if reopen_t > 0.01 {
-                            (tb_btn_h + 8.0) * reopen_t
-                        } else {
-                            0.0
-                        };
-                    let more_x = content_area.right()
-                        - tb_inset
-                        - tb_btn_h
-                        - (8.0 + tb_btn_h) * 2.0
-                        - (14.0 + tb_btn_h);
-                    let min_mode_x = more_x - 8.0 - tb_btn_h;
-                    let after_fs_x = if self.route == PageRoute::Visualizer {
-                        min_mode_x - 8.0 - tb_btn_h
-                    } else {
-                        min_mode_x
-                    };
-                    let leftmost_right_x = if self.build_listen_together_pill_info().is_some() {
-                        after_fs_x - (8.0 + tb_btn_h) * 2.0
-                    } else {
-                        after_fs_x
-                    };
-                    let grip_x0 = content_area.center_x() - 28.0;
-                    let grip_x1 = content_area.center_x() + 28.0;
-                    let blur_pad = 20.0;
-                    back_btn_right + blur_pad >= grip_x0 || leftmost_right_x - blur_pad <= grip_x1
-                } else {
-                    false
-                };
                 let top_bar_solid_bg = if !self.show_lyrics_overlay
                     && !is_narrow
-                    && !grip_overlaps_btn
                     && !custom_bg_active_now
                     && self.album_bg_expand.is_none()
                     && self.route != PageRoute::Visualizer
@@ -2577,26 +2481,13 @@ impl AppUi {
                     && self.cover_return_anim.is_none()
                     && self.sidebar_open_spring.is_settled_norm()
                 {
-                    if tb_guard_a > 0.006 {
-                        let guard_rgb = if Theme::is_light() {
-                            Color::rgb(255, 255, 255)
-                        } else {
-                            Color::rgb(16, 16, 21)
-                        };
-                        Some(Theme::bg_primary().lerp(
-                            guard_rgb,
-                            (0.72 * tb_guard_a).clamp(0.0, 1.0),
-                        ))
-                    } else {
-                        Some(Theme::bg_primary())
-                    }
+                    Some(Theme::bg_primary())
                 } else {
                     None
                 };
                 let dirty_mask = self.compute_backdrop_dirty_mask(
                     r,
                     sb_layout_w,
-                    tb_guard_a,
                     trans_dy,
                     false,
                     lyr_open_t,
@@ -2980,7 +2871,7 @@ impl AppUi {
             } else if is_playing_now && was_settled_home_candidate {
                 self.cadence_stats.home_non_video_playing_redraws += 1;
             }
-            self.last_home_scene_fp = self.compute_home_settled_scene_fp(r, sb_layout_w, tb_guard_a);
+            self.last_home_scene_fp = self.compute_home_settled_scene_fp(r, sb_layout_w);
             self.settled_home_baseline_valid = !self.has_active_ui_motion_excluding_motion_fade()
                 && !r.has_active_artwork_fade()
                 && !self.window_transition.is_active()

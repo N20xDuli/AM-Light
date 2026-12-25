@@ -353,13 +353,9 @@ impl AppUi {
         }
     }
 
-    /// Rows fade out below the floating buttons instead of running through them.
-    pub(in crate::app_ui) fn draw_detail_scroll_edge(
-        &self,
-        r: &mut D2DRenderer,
-        area: RectF,
-        over_picture: bool,
-    ) {
+    /// Content that has scrolled below the floating buttons fades out instead of running through
+    /// them. At the top of a page there is nothing to separate, and nothing is drawn.
+    pub(in crate::app_ui) fn draw_scroll_edge(&self, r: &mut D2DRenderer, area: RectF) {
         let t = smoothstep(2.0, 40.0, self.scroll_y);
         if t <= 0.004 {
             return;
@@ -374,11 +370,12 @@ impl AppUi {
                 };
                 Theme::bg_primary().lerp(tinted, smoothstep(0.0, 1.0, ab.strength))
             }
+            None if self.route == PageRoute::Settings => Theme::settings_canvas_bg(),
             None => Theme::bg_primary(),
         };
-        let a = if over_picture { 0.78 } else { 0.94 } * t;
+        let a = 0.94 * t;
         let solid = RectF::new(area.x, 0.0, area.w, 26.0);
-        let fade = RectF::new(area.x, solid.bottom(), area.w, 56.0);
+        let fade = RectF::new(area.x, solid.bottom(), area.w, SCROLL_EDGE_H - solid.h);
         r.fill_rect(solid, base.with_alpha(a));
         r.fill_linear_gradient_rect(
             fade,

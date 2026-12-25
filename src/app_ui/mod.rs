@@ -853,7 +853,6 @@ pub struct AppUi {
     frame_dt: f32,
     pub playlist_cache: PlaylistDiskCache,
     pub playlist_diff_anim: Option<PlaylistDiffAnimState>,
-    pub top_bar_guard_spring: lyrics::Spring1D,
     playlist_sync_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub drm_diag: DrmDiagReport,
     pub drm_repair_running: bool,

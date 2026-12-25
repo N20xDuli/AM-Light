@@ -1027,7 +1027,6 @@ fn test_performance_investigation_optimizations() {
     ui.albums_cover_flow = false;
     ui.route = PageRoute::Home;
     ui.settings.liquid_glass_enabled = true;
-    ui.top_bar_guard_spring.snap(0.0);
     ui.hit_regions.clear();
     let _ = ui.on_mouse_move(400.0, 400.0); // prime cursor outside top bar
     assert!(
@@ -1036,7 +1035,7 @@ fn test_performance_investigation_optimizations() {
     );
     assert!(
         ui.on_mouse_move(420.0, 20.0),
-        "Moving pointer into top bar must wake top-bar guard & glass specular cleanly"
+        "Moving pointer into top bar must wake glass specular cleanly"
     );
 
     ui.route = PageRoute::Visualizer;
@@ -1532,7 +1531,6 @@ fn test_phase2_perf_ui_revisions_zero_clone_idle_cadence_and_search() {
     ui.show_lyrics_overlay = false;
     ui.route_trans = 1.0;
     ui.sidebar_open_spring.snap(1.0);
-    ui.top_bar_guard_spring.snap(0.0);
     ui.on_playback_state_changed(SmtcState {
         active: true,
         title: "Idle Settings Track".to_string(),
