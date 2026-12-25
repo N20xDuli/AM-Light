@@ -3,12 +3,10 @@ use crate::d2d_renderer::{AudioQualityBadgeConfig, AudioQualityTier, QualityIcon
 
 /// Layout shared by the animator's viewport and DirectWrite hit testing.
 pub(crate) fn compact_lyrics_column(win: RectF) -> RectF {
-    RectF::new(
-        win.x + 12.0,
-        win.y + 128.0,
-        win.w - 24.0,
-        (win.h - 322.0).max(120.0),
-    )
+    let progress_y = win.bottom() - 178.0;
+    let y = win.y + 128.0;
+    let max_h = (progress_y - 16.0 - y).max(0.0);
+    RectF::new(win.x + 12.0, y, (win.w - 24.0).max(0.0), max_h)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -393,6 +391,7 @@ impl LyricsViewState {
         sa: f32,
     ) {
         let white = Color::rgb(255, 255, 255);
+        self.marquee_overflow_dims = None;
         let lyrics_visible = self.show_lyrics && !self.show_queue && (loading || lyrics.is_some());
         let detailed_t = if reduce_motion {
             if lyrics_visible || self.show_queue {
@@ -432,7 +431,6 @@ impl LyricsViewState {
             RectF::default()
         };
         self.bottom_pill_hotzone = RectF::default();
-        self.last_glass_bg_sig.valid = false;
         r.fill_rect(win, Color::rgba(0, 0, 0, 0.16 * sa));
 
         let cover = layout.cover;
@@ -464,9 +462,10 @@ impl LyricsViewState {
         // Animated Lyrics panel (GPU Gaussian blur-fade-in via `lyrics_reveal_progress` + smooth slide)
         self.draw_outgoing_lines(r, (1.0 - q_t) * sa);
         let lyr_alpha = (lyr_spring_t * (1.0 - q_t * 0.85) * sa).clamp(0.0, 1.0);
-        if lyr_alpha > 0.01 && (loading || lyrics.is_some()) {
+        if panel.h > 1.0 && lyr_alpha > 0.01 && (loading || lyrics.is_some()) {
             let lyr_dy = (1.0 - lyr_spring_t) * 24.0;
             let animated_panel = RectF::new(panel.x, panel.y + lyr_dy, panel.w, panel.h);
+            r.push_clip(panel);
             if let Some(song) = lyrics {
                 self.draw_synced_lyrics_column(
                     r,
@@ -488,13 +487,15 @@ impl LyricsViewState {
             } else {
                 self.draw_loading_dots(r, animated_panel, 1.0, 1.0, lyr_alpha, reduce_motion);
             }
+            r.pop_clip();
         }
 
         // Animated Queue/Playlist panel (smooth fade-in + upward glide)
         let queue_alpha = (q_t * sa).clamp(0.0, 1.0);
-        if queue_alpha > 0.01 {
+        if panel.h > 1.0 && queue_alpha > 0.01 {
             let q_dy = (1.0 - q_t) * 28.0;
             let animated_queue = RectF::new(panel.x, panel.y + q_dy, panel.w, panel.h);
+            r.push_clip(panel);
             self.draw_queue_column(
                 r,
                 animated_queue,
@@ -504,6 +505,7 @@ impl LyricsViewState {
                 1.0,
                 queue_alpha,
             );
+            r.pop_clip();
         }
 
         self.was_showing_queue = self.show_queue;
@@ -701,6 +703,7 @@ impl LyricsViewState {
     ) {
         let pt = smoothstep01(portrait_raw);
         let white = Color::rgb(255, 255, 255);
+        self.marquee_overflow_dims = None;
         let center_t = self.center_layout_spring.value.clamp(0.0, 1.0);
         let wide = compute_lyrics_stage_layout(
             win,
@@ -770,9 +773,9 @@ impl LyricsViewState {
         // Interpolated Lyrics / Queue panel (clipped strictly above progress bar during narrow transition)
         let mut morphed_panel = lerp_rect(wide.right_col, portrait.panel, pt);
         if pt > 0.15 {
-            let max_bot = (prog.y - 16.0).max(morphed_panel.y + 80.0);
+            let max_bot = (prog.y - 16.0).max(morphed_panel.y);
             if morphed_panel.bottom() > max_bot {
-                morphed_panel.h = (max_bot - morphed_panel.y).max(80.0);
+                morphed_panel.h = (max_bot - morphed_panel.y).max(0.0);
             }
         }
         let q_t = smoothstep01(self.queue_panel_spring.value);
@@ -783,14 +786,39 @@ impl LyricsViewState {
             pt,
         ) * sa;
         let q_a = lerp_f32(wide_right_a * q_t, q_t, pt) * sa;
-        if (lyr_a > 0.01 && (loading || lyrics.is_some())) || q_a > 0.01 {
+        self.lyrics_column_rect = if lyrics_visible && morphed_panel.h > 1.0 {
+            morphed_panel
+        } else {
+            RectF::default()
+        };
+        self.queue_column_rect = if self.show_queue && morphed_panel.h > 1.0 {
+            morphed_panel
+        } else {
+            RectF::default()
+        };
+        self.last_draw_right_col_rect = if morphed_panel.h > 1.0 && (lyr_a > 0.01 || q_a > 0.01) {
+            morphed_panel
+        } else {
+            RectF::default()
+        };
+        self.was_showing_queue = self.show_queue;
+        // Lay out synced lyrics at snapped destination dimensions clipped to `morphed_panel` so
+        // DirectWrite line layouts don't cache-miss and rebuild all N lines every morph frame!
+        let snapped_dest = if pt < 0.5 { wide.right_col } else { portrait.panel };
+        let snapped_lyr_col = RectF::new(
+            morphed_panel.x,
+            morphed_panel.y,
+            snapped_dest.w,
+            snapped_dest.h.max(120.0),
+        );
+        if morphed_panel.h > 1.0 && ((lyr_a > 0.01 && (loading || lyrics.is_some())) || q_a > 0.01) {
             r.push_clip(morphed_panel);
             if lyr_a > 0.01 && (loading || lyrics.is_some()) {
                 if let Some(song) = lyrics {
                     self.draw_synced_lyrics_column(
                         r,
                         win,
-                        morphed_panel,
+                        snapped_lyr_col,
                         song,
                         key,
                         self.synced_playhead_sec,
@@ -818,6 +846,11 @@ impl LyricsViewState {
         if smtc.duration_sec > 0.5 && !connecting {
             let fraction = (smtc.position_sec / smtc.duration_sec).clamp(0.0, 1.0) as f32;
             draw_smooth_progress_fill(r, prog, fraction, white.with_alpha(0.94 * sa));
+            self.hit_zones.push(LyricsHitZone {
+                rect: prog.inset(0.0, -9.0),
+                action: LyricsHitAction::ScrubProgressBar(prog),
+                line_idx: None,
+            });
         }
         let (elapsed, remaining, _) =
             compute_conserved_progress_secs(smtc.position_sec, smtc.duration_sec);
@@ -865,13 +898,18 @@ impl LyricsViewState {
         }
 
         // Interpolated 5 Transport Buttons
-        let repeat_icon = eval_lyrics_repeat_visual(self.repeat_mode, repeat, false, false).icon;
+        let repeat_vis = eval_lyrics_repeat_visual(self.repeat_mode, repeat, false, false);
         let specs = [
             (SfIcon::Shuffle, LyricsHitAction::ToggleShuffle, shuffle, lerp_f32(wide.sz_sm * 0.58, 19.0, pt)),
             (SfIcon::Prev, LyricsHitAction::PrevTrack, false, lerp_f32(wide.sz_md * 0.56, 30.0, pt)),
             (SfIcon::Play, LyricsHitAction::TogglePlayPause, false, lerp_f32(wide.sz_lg * 0.56, 40.0, pt)),
             (SfIcon::Next, LyricsHitAction::NextTrack, false, lerp_f32(wide.sz_md * 0.56, 30.0, pt)),
-            (repeat_icon, LyricsHitAction::ToggleRepeat, repeat, lerp_f32(wide.sz_sm * 0.58, 19.0, pt)),
+            (
+                repeat_vis.icon,
+                LyricsHitAction::ToggleRepeat,
+                repeat_vis.active_dot_color.is_some(),
+                lerp_f32(wide.sz_sm * 0.58, 19.0, pt),
+            ),
         ];
         for (i, (ic, act, selected, sz)) in specs.into_iter().enumerate() {
             let rect = lerp_rect(wide.transport_rects[i], portrait.transport_rects[i], pt);

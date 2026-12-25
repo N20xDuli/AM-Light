@@ -1326,6 +1326,9 @@ impl D2DRenderer {
                 )),
                 squircle_geom_builds: Cell::new(0),
                 icon_geom_cache: std::cell::RefCell::new(HashMap::with_capacity(24)),
+                arc_geom_cache: std::cell::RefCell::new(IndexLru::with_capacity(
+                    ARC_GEOM_CACHE_CAP,
+                )),
                 corner_cutout_key: (0, 0, 0),
                 corner_cutout_geom: None,
                 glass_capture_bmp: None,
@@ -1458,13 +1461,23 @@ impl D2DRenderer {
                 sidebar_reflect_baked_alloc_gen: 0,
                 sidebar_reflect_baked_gen: 0,
                 sidebar_reflect_baked_key: None,
+                custom_bg_static_frame_fp: Cell::new(None),
                 motion_textures: HashMap::new(),
                 motion_lru_clock: 0,
                 video_ambient_bmp: None,
+                video_ambient_baked_bmp: None,
+                video_ambient_mask_brush: None,
                 video_ambient_blur_effect: None,
                 video_ambient_last_seq: 0,
                 video_ambient_last_bake: None,
+                video_ambient_last_art_stem: String::new(),
                 video_ambient_seeded: false,
+                #[cfg(feature = "full-app")]
+                danmaku_sprite_cache: IndexLru::with_capacity(DANMAKU_SPRITE_CACHE_CAP),
+                #[cfg(feature = "full-app")]
+                danmaku_sprite_dc: None,
+                #[cfg(feature = "full-app")]
+                danmaku_sprite_brush: None,
                 waterfall_bmp: None,
                 waterfall_pixels: Vec::new(),
                 waterfall_col_buf: Vec::new(),
@@ -1815,8 +1828,8 @@ impl D2DRenderer {
         let Some(k) = artwork_key else {
             return true;
         };
-        let stem = crate::viz_support::artwork_canonical_stem(k);
-        if !self.hero_cache.contains_key(&stem) && !self.thumb_cache.contains_key(&stem) {
+        let stem = crate::viz_support::artwork_canonical_stem_ref(k);
+        if !self.hero_cache.contains_key(stem) && !self.thumb_cache.contains_key(stem) {
             return true;
         }
         if self.lyrics_mesh_bmp.is_none() || self.lyrics_mesh_out_bmp.is_none() {
@@ -2576,14 +2589,51 @@ impl D2DRenderer {
             self.sidebar_reflect_baked_w = 0;
             self.sidebar_reflect_baked_h = 0;
             self.sidebar_reflect_baked_key = None;
+            self.glass_frame_snapshot = None;
+            self.glass_snap_w = 0;
+            self.glass_snap_h = 0;
+            self.glass_blurred_snapshot = None;
+            self.glass_half_w = 0;
+            self.glass_half_h = 0;
+            self.glass_top_snap = None;
+            self.glass_top_snap_w = 0;
+            self.glass_top_snap_h = 0;
+            self.glass_top_blurred = None;
+            self.glass_top_half_w = 0;
+            self.glass_top_half_h = 0;
+            self.glass_bot_snap = None;
+            self.glass_bot_snap_w = 0;
+            self.glass_bot_snap_h = 0;
+            self.glass_bot_blurred = None;
+            self.glass_bot_half_w = 0;
+            self.glass_bot_half_h = 0;
+            self.glass_snapshot_active = false;
+            self.glass_snapshot_strip_mode = false;
+            self.unbind_glass_effect_inputs();
             if let Some(ref mut gpu) = self.liquid_glass_gpu {
-                gpu.release_sidebar_composite_surfaces();
+                gpu.release_surfaces(false);
+            }
+            if let Some(ref mut gpu) = self.viz_shaders_gpu {
+                gpu.release_surfaces();
+            }
+            if let Some(ref mut gpu) = self.audiolink_gpu {
+                gpu.release_surfaces();
             }
             self.glass_disp_maps.clear();
             self.lyrics_ssaa_bmp = None;
             self.lyrics_ssaa_size = (0, 0);
             self.lyrics_ssaa_active = false;
             self.release_lyrics_transition_surfaces();
+            self.release_row_fx_surfaces();
+            #[cfg(feature = "full-app")]
+            self.release_danmaku_sprite_cache();
+            self.video_ambient_bmp = None;
+            self.video_ambient_baked_bmp = None;
+            self.video_ambient_mask_brush = None;
+            self.video_ambient_last_seq = 0;
+            self.video_ambient_last_bake = None;
+            self.video_ambient_last_art_stem.clear();
+            self.video_ambient_seeded = false;
             for slot in &mut self.active_glow_slots {
                 slot.bitmap = None;
                 slot.baked_bitmap = None;
@@ -2902,6 +2952,7 @@ impl D2DRenderer {
         self.line_blur_slot_cursor.set(0);
         self.glass_local_fallback_pending_flush.set(false);
         self.backbuffer_rotated_after_present.set(false);
+        self.custom_bg_static_frame_fp.set(None);
         self.last_glass_surface_rects.borrow_mut().clear();
         {
             let mut ds = self.dirty_state.borrow_mut();
@@ -2955,6 +3006,7 @@ impl D2DRenderer {
         self.line_blur_slot_cursor.set(0);
         self.glass_local_fallback_pending_flush.set(false);
         self.backbuffer_rotated_after_present.set(false);
+        self.custom_bg_static_frame_fp.set(None);
         self.last_glass_surface_rects.borrow_mut().clear();
 
         let dirty_clip_opt: Option<DirtyRectPx> = {
@@ -3482,6 +3534,7 @@ impl D2DRenderer {
             self.dc.GetTransform(&mut saved_xf);
             self.suspend_dirty_clip();
 
+            blur.SetInput(0, None::<&ID2D1Image>, true);
             self.dc.SetTarget(&half_bmp);
             self.dc.SetDpi(96.0, 96.0);
             self.dc.SetTransform(&Matrix3x2::identity());
@@ -3499,24 +3552,19 @@ impl D2DRenderer {
                 None,
                 None,
             );
+            self.flush_dc();
 
             self.dc.SetTarget(&active_tgt);
-            let dpi = 96.0 * self.dpi_scale.max(1.0);
-            self.dc.SetDpi(dpi, dpi);
-            self.dc.SetTransform(&saved_xf);
-            self.resume_dirty_clip();
+            self.dc.SetDpi(96.0, 96.0);
+            self.dc.SetTransform(&Matrix3x2::identity());
 
-            let sigma_half = (sigma_dip * self.dpi_scale.max(1.0) * 0.5).clamp(0.5, 24.0);
+            let s = self.dpi_scale.max(1.0);
+            let dpi = 96.0 * s;
+            let sigma_half = (sigma_dip * s * 0.5).clamp(0.5, 24.0);
             let opt = D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32;
             // Windows refuses this property as a plain number, and the picture then fades out along
-            // the window's edges. The glass draws with the same effect, so it is put back below.
-            let set_border = |mode: u32| {
-                let _ = blur.SetValue(
-                    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                    D2D1_PROPERTY_TYPE_ENUM,
-                    &mode.to_le_bytes(),
-                );
-            };
+            // the window's edges.
+            let border_mode = D2D1_BORDER_MODE_HARD.0 as u32;
             blur.SetInput(0, &half_bmp, true);
             let _ = blur.SetValue(
                 D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
@@ -3525,15 +3573,20 @@ impl D2DRenderer {
             );
             let _ = blur.SetValue(
                 D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                D2D1_PROPERTY_TYPE_UINT32,
+                D2D1_PROPERTY_TYPE_ENUM,
                 &opt.to_le_bytes(),
             );
-            set_border(D2D1_BORDER_MODE_HARD.0 as u32);
+            let _ = blur.SetValue(
+                D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                D2D1_PROPERTY_TYPE_ENUM,
+                &border_mode.to_le_bytes(),
+            );
 
-            let pushed_fade = a < 0.995 && self.push_opacity_layer(rect, a);
-            self.push_clip(rect);
-            // An effect works in pixels: at any other DPI its picture would not fill the window.
-            // Its outermost pixels are blended with nothing, so they are kept outside.
+            let rect_px = RectF::new(rect.x * s, rect.y * s, rect.w * s, rect.h * s);
+            let pushed_fade = a < 0.995 && self.push_opacity_layer(rect_px, a);
+            self.dc
+                .PushAxisAlignedClip(&to_d2d_rect(rect_px), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            // Scaling blends the outermost pixels with nothing, so they are kept outside the window.
             const OUTSIDE: f32 = 2.0;
             let scale_xf = Matrix3x2 {
                 M11: (w as f32 + 2.0 * OUTSIDE) / half_w as f32,
@@ -3543,25 +3596,32 @@ impl D2DRenderer {
                 M31: -OUTSIDE,
                 M32: -OUTSIDE,
             };
-            self.dc.SetDpi(96.0, 96.0);
             self.dc.SetTransform(&scale_xf);
             if let Ok(out_img) = blur.GetOutput() {
+                let comp_mode = if a >= 0.995 {
+                    windows::Win32::Graphics::Direct2D::Common::D2D1_COMPOSITE_MODE_SOURCE_COPY
+                } else {
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER
+                };
                 self.dc.DrawImage(
                     &out_img,
                     Some(&pt2(0.0, 0.0)),
-                    None,
+                    Some(&half_dst),
                     D2D1_INTERPOLATION_MODE_LINEAR,
-                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                    comp_mode,
                 );
             }
-            self.dc.SetDpi(dpi, dpi);
-            self.dc.SetTransform(&saved_xf);
-            self.pop_clip();
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.PopAxisAlignedClip();
             if pushed_fade {
                 self.pop_layer();
             }
-            set_border(D2D1_BORDER_MODE_SOFT.0 as u32);
+            self.flush_dc();
             blur.SetInput(0, None::<&ID2D1Image>, true);
+
+            self.dc.SetDpi(dpi, dpi);
+            self.dc.SetTransform(&saved_xf);
+            self.resume_dirty_clip();
             true
         }
     }
@@ -4398,6 +4458,10 @@ impl D2DRenderer {
         if pts.len() < 2 || color.a <= 0.001 {
             return;
         }
+        if pts.len() == 2 && !closed {
+            self.draw_line(pts[0].0, pts[0].1, pts[1].0, pts[1].1, color, width);
+            return;
+        }
         unsafe {
             let Ok(geom) = self.d2d_factory.CreatePathGeometry() else {
                 return;
@@ -4452,6 +4516,12 @@ impl D2DRenderer {
         c0: Color,
         c1: Color,
     ) -> Option<ID2D1LinearGradientBrush> {
+        let scale = c0.a.max(c1.a).clamp(0.0, 1.0);
+        let (a0_n, a1_n) = if scale > 1e-5 {
+            ((c0.a / scale).clamp(0.0, 1.0), (c1.a / scale).clamp(0.0, 1.0))
+        } else {
+            (0.0, 0.0)
+        };
         let q_ch = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
         let key = (
             0u8,
@@ -4459,27 +4529,28 @@ impl D2DRenderer {
                 q_ch(c0.r),
                 q_ch(c0.g),
                 q_ch(c0.b),
-                q_ch(c0.a),
+                q_ch(a0_n),
                 q_ch(c1.r),
                 q_ch(c1.g),
                 q_ch(c1.b),
-                q_ch(c1.a),
+                q_ch(a1_n),
             ]),
         );
         unsafe {
             if let Some(brush) = self.linear_grad_cache.borrow_mut().get_touch(&key).cloned() {
                 brush.SetStartPoint(pt2(x0, y0));
                 brush.SetEndPoint(pt2(x1, y1));
+                brush.SetOpacity(scale);
                 return Some(brush);
             }
             let stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: to_d2d_color(c0),
+                    color: to_d2d_color(c0.with_alpha(a0_n)),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
-                    color: to_d2d_color(c1),
+                    color: to_d2d_color(c1.with_alpha(a1_n)),
                 },
             ];
             let coll = ID2D1RenderTarget::CreateGradientStopCollection(
@@ -4494,6 +4565,7 @@ impl D2DRenderer {
                 endPoint: pt2(x1, y1),
             };
             let grad = self.dc.CreateLinearGradientBrush(&props, None, &coll).ok()?;
+            grad.SetOpacity(scale);
             self.linear_grad_cache
                 .borrow_mut()
                 .insert(key, grad.clone(), LINEAR_GRAD_CACHE_CAP);
@@ -4596,22 +4668,40 @@ impl D2DRenderer {
             return;
         }
         let q_ch = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
+        let outer_aq = q_ch(outer.a);
+        let outer_zero = outer_aq == 0;
+        let brush_opacity = if outer_zero {
+            inner.a.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let key = u64::from_le_bytes([
             q_ch(inner.r),
             q_ch(inner.g),
             q_ch(inner.b),
-            q_ch(inner.a),
+            if outer_zero { 255u8 } else { q_ch(inner.a) },
             q_ch(outer.r),
             q_ch(outer.g),
             q_ch(outer.b),
-            q_ch(outer.a),
+            outer_aq,
         ]);
+        let stop_inner = if outer_zero {
+            inner.with_alpha(1.0)
+        } else {
+            inner
+        };
+        let stop_outer = if outer_zero {
+            outer.with_alpha(0.0)
+        } else {
+            outer
+        };
         unsafe {
             let cached_opt = self.radial_glow_cache.borrow_mut().get_touch(&key).cloned();
             let rad = if let Some(cached) = cached_opt {
                 cached.SetCenter(pt2(cx, cy));
                 cached.SetRadiusX(rx);
                 cached.SetRadiusY(ry);
+                cached.SetOpacity(brush_opacity);
                 cached
             } else {
                 // Smooth 5-stop Gaussian falloff eliminates Mach-band concentric rings on dark surfaces.
@@ -4625,10 +4715,10 @@ impl D2DRenderer {
                 let stops: [D2D1_GRADIENT_STOP; 5] = std::array::from_fn(|i| {
                     let (pos, w) = GAUSSIAN_FALLOFF[i];
                     let c = Color {
-                        r: outer.r + (inner.r - outer.r) * w,
-                        g: outer.g + (inner.g - outer.g) * w,
-                        b: outer.b + (inner.b - outer.b) * w,
-                        a: outer.a + (inner.a - outer.a) * w,
+                        r: stop_outer.r + (stop_inner.r - stop_outer.r) * w,
+                        g: stop_outer.g + (stop_inner.g - stop_outer.g) * w,
+                        b: stop_outer.b + (stop_inner.b - stop_outer.b) * w,
+                        a: stop_outer.a + (stop_inner.a - stop_outer.a) * w,
                     };
                     D2D1_GRADIENT_STOP {
                         position: pos,
@@ -4669,6 +4759,7 @@ impl D2DRenderer {
                 let Some(created) = created_opt else {
                     return;
                 };
+                created.SetOpacity(brush_opacity);
                 self.radial_glow_cache.borrow_mut().insert(
                     key,
                     created.clone(),

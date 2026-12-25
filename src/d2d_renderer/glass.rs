@@ -2213,12 +2213,12 @@ impl D2DRenderer {
                             );
                             let _ = blur.SetValue(
                                 D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                                D2D1_PROPERTY_TYPE_UINT32,
+                                D2D1_PROPERTY_TYPE_ENUM,
                                 &opt.to_le_bytes(),
                             );
                             let _ = blur.SetValue(
                                 D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                                D2D1_PROPERTY_TYPE_UINT32,
+                                D2D1_PROPERTY_TYPE_ENUM,
                                 &border_mode.to_le_bytes(),
                             );
                             let final_top = if let (Some(ref vib), Ok(b_out)) =
@@ -2319,12 +2319,12 @@ impl D2DRenderer {
                             );
                             let _ = blur.SetValue(
                                 D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                                D2D1_PROPERTY_TYPE_UINT32,
+                                D2D1_PROPERTY_TYPE_ENUM,
                                 &opt.to_le_bytes(),
                             );
                             let _ = blur.SetValue(
                                 D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                                D2D1_PROPERTY_TYPE_UINT32,
+                                D2D1_PROPERTY_TYPE_ENUM,
                                 &border_mode.to_le_bytes(),
                             );
                             let final_bot = if let (Some(vib), Ok(b_out)) =
@@ -2441,12 +2441,12 @@ impl D2DRenderer {
                     );
                     let _ = blur.SetValue(
                         D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                        D2D1_PROPERTY_TYPE_UINT32,
+                        D2D1_PROPERTY_TYPE_ENUM,
                         &opt.to_le_bytes(),
                     );
                     let _ = blur.SetValue(
                         D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                        D2D1_PROPERTY_TYPE_UINT32,
+                        D2D1_PROPERTY_TYPE_ENUM,
                         &border_mode.to_le_bytes(),
                     );
                     let final_blur = if let (Some(ref vib), Ok(b_out)) =
@@ -3110,12 +3110,12 @@ impl D2DRenderer {
                     );
                     let _ = blur.SetValue(
                         D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                        D2D1_PROPERTY_TYPE_UINT32,
+                        D2D1_PROPERTY_TYPE_ENUM,
                         &opt.to_le_bytes(),
                     );
                     let _ = blur.SetValue(
                         D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                        D2D1_PROPERTY_TYPE_UINT32,
+                        D2D1_PROPERTY_TYPE_ENUM,
                         &border_mode.to_le_bytes(),
                     );
                     self.bump_stat(|st| st.glass_snapshot_blurs += 1);
@@ -3534,12 +3534,12 @@ impl D2DRenderer {
                         );
                         let _ = blur.SetValue(
                             D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                            D2D1_PROPERTY_TYPE_UINT32,
+                            D2D1_PROPERTY_TYPE_ENUM,
                             &opt.to_le_bytes(),
                         );
                         let _ = blur.SetValue(
                             D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                            D2D1_PROPERTY_TYPE_UINT32,
+                            D2D1_PROPERTY_TYPE_ENUM,
                             &border_mode.to_le_bytes(),
                         );
                         self.bump_stat(|st| st.glass_snapshot_blurs += 1);
@@ -3614,12 +3614,12 @@ impl D2DRenderer {
                     );
                     let _ = blur.SetValue(
                         D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                        D2D1_PROPERTY_TYPE_UINT32,
+                        D2D1_PROPERTY_TYPE_ENUM,
                         &opt.to_le_bytes(),
                     );
                     let _ = blur.SetValue(
                         D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                        D2D1_PROPERTY_TYPE_UINT32,
+                        D2D1_PROPERTY_TYPE_ENUM,
                         &border_mode.to_le_bytes(),
                     );
                     self.bump_stat(|st| st.glass_snapshot_blurs += 1);
@@ -5502,6 +5502,7 @@ impl D2DRenderer {
             !reduce_transparency && self.surface_style == UiSurfaceStyle::FrostedGlass;
         let peak_alpha = if is_light { 0.30f32 } else { 0.44f32 };
         let desired_cache_key = right_content_fp.map(|fp| SidebarReflectBakedKey {
+            mode: 0,
             fp,
             src_x_px,
             src_y_px,
@@ -5646,12 +5647,12 @@ impl D2DRenderer {
                                     );
                                     let _ = blur.SetValue(
                                         D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                                        D2D1_PROPERTY_TYPE_UINT32,
+                                        D2D1_PROPERTY_TYPE_ENUM,
                                         &blur_opt.to_le_bytes(),
                                     );
                                     let _ = blur.SetValue(
                                         D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                                        D2D1_PROPERTY_TYPE_UINT32,
+                                        D2D1_PROPERTY_TYPE_ENUM,
                                         &border_mode.to_le_bytes(),
                                     );
                                     let reflect_img: Option<ID2D1Image> =
@@ -6009,42 +6010,72 @@ impl D2DRenderer {
             let cap_w = src_r_px.saturating_sub(src_x_px);
             let cap_h = src_b_px.saturating_sub(src_y_px);
             if cap_w >= 4 && cap_h >= 4 {
-                if let Some(active_tgt) = self.active_draw_target().cloned() {
-                    let (raw_down_div, raw_sigma_down, _) =
-                        self.sidebar_blur_params(render_tier, s);
-                    let (max_down_w, max_down_h) =
-                        if self.surface_style == UiSurfaceStyle::FrostedGlass {
-                            (512.0, 1024.0)
-                        } else {
-                            (256.0, 512.0)
-                        };
-                    let (down_w, down_h, sigma_down) = Self::resolve_sidebar_downscale(
+                let (raw_down_div, raw_sigma_down, _) = self.sidebar_blur_params(render_tier, s);
+                let (max_down_w, max_down_h) = if self.surface_style == UiSurfaceStyle::FrostedGlass
+                {
+                    (512.0, 1024.0)
+                } else {
+                    (256.0, 512.0)
+                };
+                let (down_w, down_h, sigma_down) = Self::resolve_sidebar_downscale(
+                    cap_w,
+                    cap_h,
+                    raw_down_div,
+                    raw_sigma_down,
+                    max_down_w,
+                    max_down_h,
+                );
+                let desired_cache_key = self.custom_bg_static_frame_fp.get().map(|fp| {
+                    let mut fp_full = fp;
+                    fp_full ^=
+                        (self.surface_style.as_u8() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    fp_full ^= ((self.frosted_glass_resolution * 100.0).round() as u64)
+                        .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    SidebarReflectBakedKey {
+                        mode: 1,
+                        fp: fp_full,
+                        src_x_px,
+                        src_y_px,
                         cap_w,
                         cap_h,
-                        raw_down_div,
-                        raw_sigma_down,
-                        max_down_w,
-                        max_down_h,
-                    );
+                        down_w,
+                        down_h,
+                        is_light,
+                        render_tier: render_tier.as_u8(),
+                    }
+                });
+                let baked_cache_hit = desired_cache_key.is_some()
+                    && self.sidebar_reflect_baked_key == desired_cache_key
+                    && self.sidebar_reflect_baked_bmp.is_some()
+                    && self.sidebar_reflect_baked_w == down_w
+                    && self.sidebar_reflect_baked_h == down_h;
+
+                if baked_cache_hit {
+                    self.bump_stat(|st| st.sidebar_reflect_cache_hits += 1);
+                    drew_live_blur = true;
+                } else if let Some(active_tgt) = self.active_draw_target().cloned() {
                     let blur_opt = D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32;
+                    let use_single_pass_downscale = self.sidebar_reflect_crop_effect.is_some()
+                        && self.sidebar_reflect_down_effect.is_some();
                     self.ensure_sidebar_cap_bmp(cap_w, cap_h);
-                    self.ensure_sidebar_down_bmp(down_w, down_h);
+                    if !use_single_pass_downscale {
+                        self.ensure_sidebar_down_bmp(down_w, down_h);
+                    }
                     self.ensure_sidebar_baked_bmp(down_w, down_h);
 
                     unsafe {
-                        if let (
-                            Some(cap_bmp),
-                            Some(down_bmp),
-                            Some(baked_bmp),
-                            Some(blur),
-                        ) = (
+                        if let (Some(cap_bmp), Some(baked_bmp), Some(blur)) = (
                             self.sidebar_reflect_cap_bmp.clone(),
-                            self.sidebar_reflect_down_bmp.clone(),
                             self.sidebar_reflect_baked_bmp.clone(),
                             self.sidebar_reflect_blur_effect.clone(),
                         ) {
+                            let down_bmp_opt = self.sidebar_reflect_down_bmp.clone();
+                            let crop_opt = self.sidebar_reflect_crop_effect.clone();
+                            let down_eff_opt = self.sidebar_reflect_down_effect.clone();
                             if cap_w <= self.sidebar_reflect_cap_w
                                 && cap_h <= self.sidebar_reflect_cap_h
+                                && ((crop_opt.is_some() && down_eff_opt.is_some())
+                                    || down_bmp_opt.is_some())
                             {
                                 self.flush_dc();
                                 let src_u = D2D_RECT_U {
@@ -6066,32 +6097,69 @@ impl D2DRenderer {
                                     self.dc.GetTransform(&mut saved_xf);
                                     self.suspend_dirty_clip();
 
-                                    self.dc.SetTarget(&down_bmp);
-                                    self.dc.SetDpi(96.0, 96.0);
-                                    self.dc.SetTransform(&Matrix3x2::identity());
                                     let down_rc = D2D_RECT_F {
                                         left: 0.0,
                                         top: 0.0,
                                         right: down_w as f32,
                                         bottom: down_h as f32,
                                     };
-                                    let cap_src_rc = D2D_RECT_F {
-                                        left: 0.0,
-                                        top: 0.0,
-                                        right: cap_w as f32,
-                                        bottom: cap_h as f32,
-                                    };
-                                    self.dc.DrawBitmap(
-                                        &cap_bmp,
-                                        Some(&down_rc),
-                                        1.0,
-                                        D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR,
-                                        Some(&cap_src_rc),
-                                        None,
-                                    );
-                                    self.flush_dc();
+                                    // Single-pass FP16 GPU effect chain `cap_bmp -> Crop ->
+                                    // 2DAffineTransform(downscale) -> GaussianBlur -> ColorMatrix -> baked_bmp`
+                                    if let (Some(ref crop), Some(ref down_eff)) =
+                                        (&crop_opt, &down_eff_opt)
+                                    {
+                                        crop.SetInput(0, &cap_bmp, true);
+                                        let cb = vec4_bytes([0.0, 0.0, cap_w as f32, cap_h as f32]);
+                                        let _ = crop.SetValue(
+                                            D2D1_CROP_PROP_RECT.0 as u32,
+                                            D2D1_PROPERTY_TYPE_VECTOR4,
+                                            &cb,
+                                        );
+                                        let down_xf = mat3x2_bytes(Matrix3x2 {
+                                            M11: (down_w as f32) / (cap_w.max(1) as f32),
+                                            M12: 0.0,
+                                            M21: 0.0,
+                                            M22: (down_h as f32) / (cap_h.max(1) as f32),
+                                            M31: 0.0,
+                                            M32: 0.0,
+                                        });
+                                        if let Ok(cropped) = crop.GetOutput() {
+                                            down_eff.SetInput(0, &cropped, true);
+                                        } else {
+                                            down_eff.SetInput(0, &cap_bmp, true);
+                                        }
+                                        let _ = down_eff.SetValue(
+                                            D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0 as u32,
+                                            D2D1_PROPERTY_TYPE_MATRIX_3X2,
+                                            &down_xf,
+                                        );
+                                        if let Ok(down_out) = down_eff.GetOutput() {
+                                            blur.SetInput(0, &down_out, true);
+                                        } else if let Some(ref dbmp) = down_bmp_opt {
+                                            blur.SetInput(0, dbmp, true);
+                                        }
+                                    } else if let Some(ref down_bmp) = down_bmp_opt {
+                                        self.dc.SetTarget(down_bmp);
+                                        self.dc.SetDpi(96.0, 96.0);
+                                        self.dc.SetTransform(&Matrix3x2::identity());
+                                        let cap_src_rc = D2D_RECT_F {
+                                            left: 0.0,
+                                            top: 0.0,
+                                            right: cap_w as f32,
+                                            bottom: cap_h as f32,
+                                        };
+                                        self.dc.DrawBitmap(
+                                            &cap_bmp,
+                                            Some(&down_rc),
+                                            1.0,
+                                            D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR,
+                                            Some(&cap_src_rc),
+                                            None,
+                                        );
+                                        self.flush_dc();
+                                        blur.SetInput(0, down_bmp, true);
+                                    }
 
-                                    blur.SetInput(0, &down_bmp, true);
                                     let frost_sigma = (sigma_down * 0.72).clamp(2.5, 28.0);
                                     let border_mode = D2D1_BORDER_MODE_HARD.0 as u32;
                                     let _ = blur.SetValue(
@@ -6101,12 +6169,12 @@ impl D2DRenderer {
                                     );
                                     let _ = blur.SetValue(
                                         D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                                        D2D1_PROPERTY_TYPE_UINT32,
+                                        D2D1_PROPERTY_TYPE_ENUM,
                                         &blur_opt.to_le_bytes(),
                                     );
                                     let _ = blur.SetValue(
                                         D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                                        D2D1_PROPERTY_TYPE_UINT32,
+                                        D2D1_PROPERTY_TYPE_ENUM,
                                         &border_mode.to_le_bytes(),
                                     );
                                     let frost_img: Option<ID2D1Image> =
@@ -6159,8 +6227,20 @@ impl D2DRenderer {
                                         self.flush_dc();
                                         self.sidebar_reflect_baked_gen =
                                             self.sidebar_reflect_baked_gen.wrapping_add(1).max(1);
-                                        self.sidebar_reflect_baked_key = None;
+                                        self.sidebar_reflect_baked_key = desired_cache_key;
+                                        self.bump_stat(|st| st.sidebar_reflect_captures += 1);
                                         drew_live_blur = true;
+                                    }
+
+                                    blur.SetInput(0, None::<&ID2D1Image>, true);
+                                    if let Some(ref vib) = self.sidebar_reflect_vibrancy_effect {
+                                        vib.SetInput(0, None::<&ID2D1Image>, true);
+                                    }
+                                    if let Some(ref crop) = crop_opt {
+                                        crop.SetInput(0, None::<&ID2D1Image>, true);
+                                    }
+                                    if let Some(ref down_eff) = down_eff_opt {
+                                        down_eff.SetInput(0, None::<&ID2D1Image>, true);
                                     }
 
                                     self.dc.SetTarget(&active_tgt);
@@ -6539,10 +6619,6 @@ impl D2DRenderer {
         let rad = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
         let style = self.resolve_surface_style(reduce_transparency);
         let glass_active = use_glass && style != UiSurfaceStyle::Solid;
-
-        if glass_active {
-            let _ = self.draw_liquid_glass_backdrop_only(rect, rad, 14.0, 1.0, false);
-        }
 
         // Recessed interior fill (slightly darker / deeper than the elevated host surface)
         let base_fill = if let Some(tint) = active_tint {

@@ -1988,7 +1988,7 @@ impl AppUi {
 
     #[inline]
     pub fn has_active_output_device_popover_scroll(&self) -> bool {
-        self.show_output_device_popover
+        self.output_device_popover_visible_in_main()
             && scroll_is_moving(
                 self.output_device_scroll_y,
                 self.output_device_scroll_vel_y,
@@ -4220,8 +4220,9 @@ impl AppUi {
             } else {
                 self.queue_popover_anim_t > 0.004
             };
+        let want_out_pop = self.output_device_popover_visible_in_main();
         let output_linear_active = !rm
-            && if self.show_output_device_popover {
+            && if want_out_pop {
                 self.output_device_popover_anim_t < 0.996
             } else {
                 self.output_device_popover_anim_t > 0.004
@@ -4274,7 +4275,7 @@ impl AppUi {
             rm,
         ) || Self::overlay_spring_is_animating(
             &self.output_device_popover_open_spring,
-            self.show_output_device_popover,
+            want_out_pop,
             true,
             rm,
         ) || Self::overlay_spring_is_animating(
@@ -4294,7 +4295,7 @@ impl AppUi {
             rm,
         ) || Self::overlay_spring_is_animating(
             &self.update_modal_open_spring,
-            self.update_modal.is_some(),
+            self.update_modal.is_some() && self.whats_new_modal.is_none(),
             self.closing_update_modal.is_some(),
             rm,
         ) || Self::overlay_spring_is_animating(
@@ -4360,6 +4361,12 @@ impl AppUi {
             || self.settings.liquid_glass_button_hover_enabled
     }
 
+    #[inline]
+    pub(in crate::app_ui) fn output_device_popover_visible_in_main(&self) -> bool {
+        self.show_output_device_popover
+            && (self.route == PageRoute::Settings || self.show_settings_overlay)
+    }
+
     /// Returns `true` when any secondary floating overlay, modal dialog, or popover sits above
     /// the primary window content and must block background hover highlights & caustics.
     #[inline]
@@ -4377,7 +4384,7 @@ impl AppUi {
             || self.whats_new_modal.is_some()
             || self.show_more_popover
             || self.show_queue_popover
-            || self.show_output_device_popover
+            || self.output_device_popover_visible_in_main()
             || self.show_sidebar_footer_popover
             || self.context_menu.is_some()
             || self.local_more_menu_open
@@ -4407,7 +4414,7 @@ impl AppUi {
             || self.show_more_popover
             || self.more_popover_open_spring.value > 0.012
             || self.more_popover_anim_t > 0.008
-            || self.show_output_device_popover
+            || self.output_device_popover_visible_in_main()
             || self.output_device_popover_open_spring.value > 0.012
             || self.output_device_popover_anim_t > 0.008
             || self.show_volume_popover
@@ -6041,7 +6048,7 @@ impl AppUi {
                     crate::plugins::lyrics_canvas::LyricsViewEngine::Canvas { .. }
                 ) && self.lyrics_canvas_host.is_interactive_at(lx, ly));
         }
-        if self.show_output_device_popover
+        if self.output_device_popover_visible_in_main()
             || self.show_settings_overlay
             || self.transfer_modal.is_some()
             || self.local_folder_modal.is_some()
@@ -6079,9 +6086,11 @@ impl AppUi {
                 return true;
             }
         }
-        self.hit_regions.iter().any(|hr| {
-            !matches!(hr.action, UiAction::SwallowClick) && hr.rect.contains(lx, ly)
-        })
+        self.hit_regions
+            .iter()
+            .rev()
+            .find(|hr| hr.rect.contains(lx, ly))
+            .is_some_and(|hr| !matches!(hr.action, UiAction::SwallowClick))
     }
 
     /// Whether a click at `(lx, ly)` does something, for the hand cursor. Unlike
@@ -6150,7 +6159,7 @@ impl AppUi {
         if self.show_lyrics_overlay
             || self.center_prompt_open()
             || self.artist_picker_modal.is_some()
-            || self.show_output_device_popover
+            || self.output_device_popover_visible_in_main()
         {
             return false;
         }

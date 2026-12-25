@@ -103,7 +103,7 @@ impl AppUi {
         renderer: &D2DRenderer,
         key: &str,
         url: &str,
-    ) {
+    ) -> bool {
         if url.is_empty()
             || self.wake_hwnd == 0
             || std::env::var_os("AM_LIGHT_TEST_SANDBOX").is_some()
@@ -111,7 +111,7 @@ impl AppUi {
             || self.supporters.avatar_bytes.contains_key(key)
             || !self.supporters.requested_avatars.insert(key.to_string())
         {
-            return;
+            return false;
         }
         let key_owned = key.to_string();
         let url_owned = url.to_string();
@@ -135,6 +135,7 @@ impl AppUi {
             }
             Self::post_ui_wake(wake);
         });
+        true
     }
 
     pub(crate) fn open_settings_overlay(&mut self, section: Option<Section>) {
@@ -177,6 +178,7 @@ impl AppUi {
             return;
         }
         self.show_settings_overlay = false;
+        self.show_output_device_popover = false;
         SettingsSurface::reset_focus(self);
         if let Some(mut s) = self.settings_overlay_surface.take() {
             s.cancel_drag(self);
@@ -268,6 +270,8 @@ impl AppUi {
         }
         let pushed_fade = ease < 0.995 && r.push_opacity_layer(panel.inset(-2.0, -2.0), ease);
         let pushed_clip = r.push_rounded_clip(panel, 18.0);
+        let prev_output_anchor = self.output_device_popover_anchor;
+        self.output_device_popover_anchor = RectF::default();
         r.set_transform(&windows_numerics::Matrix3x2 {
             M11: scale,
             M22: scale,
@@ -277,6 +281,12 @@ impl AppUi {
         });
         surface.draw_embedded(self, r, base_panel.w, base_panel.h, dt);
         r.reset_transform();
+        if self.output_device_popover_anchor.w > 0.0 {
+            self.output_device_popover_anchor.x += panel.x;
+            self.output_device_popover_anchor.y += panel.y;
+        } else if self.show_output_device_popover && prev_output_anchor.w > 0.0 {
+            self.output_device_popover_anchor = prev_output_anchor;
+        }
         if mask_surface_hover {
             surface.pointer = saved_surface_ptr;
             surface.pressed = saved_surface_pressed;
@@ -442,9 +452,12 @@ impl AppUi {
     }
 
     pub(crate) fn settings_overlay_text_field_focused(&self) -> bool {
-        self.settings_overlay_surface
-            .as_ref()
-            .is_some_and(|s| s.text_field_focused())
+        (self.settings_nav.lyrics_font_language_picker_open
+            && self.settings_nav.lyrics_font_language_search_focused)
+            || self
+                .settings_overlay_surface
+                .as_ref()
+                .is_some_and(|s| s.text_field_focused())
     }
 
     pub(crate) fn settings_overlay_paste(&mut self, txt: &str) -> bool {
@@ -575,6 +588,7 @@ pub(crate) struct SettingsSurface {
     drag: Option<ActiveDrag>,
     pub(in crate::app_ui) hits: Vec<HitRegion>,
     links: Vec<(RectF, Link)>,
+    search_cache: Option<(String, i18n::AppLanguage, Vec<&'static Setting>)>,
     target: Option<&'static Setting>,
     highlight: Option<(&'static Setting, Instant)>,
     section_fade_since: Option<Instant>,
@@ -895,6 +909,22 @@ impl SettingsSurface {
         };
         self.field_edit.caret_pos(id)
     }
+    fn search_results(&mut self) -> &[&'static Setting] {
+        let lang = i18n::active_language();
+        let hit = self
+            .search_cache
+            .as_ref()
+            .is_some_and(|(q, l, _)| *l == lang && q == &self.query);
+        if !hit {
+            let found = index::results(&self.query);
+            self.search_cache = Some((self.query.clone(), lang, found));
+        }
+        self.search_cache
+            .as_ref()
+            .map(|(_, _, v)| v.as_slice())
+            .unwrap_or(&[])
+    }
+
     pub(crate) fn text(&mut self, ui: &mut AppUi, ch: char) {
         // Tab has already moved the focus when its key went down.
         if ch == '\t' && !self.prompt_open {
@@ -908,13 +938,25 @@ impl SettingsSurface {
             return;
         }
         if !self.focused || self.prompt_open {
-            self.scoped(ui, |_, ui| ui.on_char_input(ch));
+            // Forward only to active inline Settings inputs/prompts so global `Space`/`L`
+            // shortcuts never leak out of `token_focus` or an idle Settings window.
+            let has_inline_target = self.prompt_open
+                || ui.close_prompt_open
+                || (ui.settings_nav.lyrics_font_language_picker_open
+                    && ui.settings_nav.lyrics_font_language_search_focused)
+                || self.plugin_focus.is_some()
+                || self.proxy_editor.is_some()
+                || self.source_focus
+                || (ui.nas_editor.open && self.nas_focus.is_some());
+            if has_inline_target {
+                self.scoped(ui, |_, ui| ui.on_char_input(ch));
+            }
             return;
         }
         match ch {
             '\r' => {
                 if !self.query.trim().is_empty() {
-                    let results = index::results(&self.query);
+                    let results = self.search_results().to_vec();
                     let chosen = results.get(self.chosen_result(ui, &results));
                     if let Some(item) = chosen.filter(|item| item.unavailable(ui).is_none()) {
                         self.activate(ui, Link::Target(item));
@@ -1392,6 +1434,9 @@ impl SettingsSurface {
         let section = ui.settings_nav.active_subpage.unwrap_or(Section::General);
         let searching = !self.query.trim().is_empty();
         let detail = ui.settings_nav.active_detail.filter(|_| !searching);
+        if !embedded_overlay && detail == Some(Detail::Plugins) {
+            ui.plugins_ui.step_animations(dt, ui.settings.reduce_motion);
+        }
         let top = if detail == Some(Detail::Plugins) {
             94.
         } else {
@@ -1406,13 +1451,14 @@ impl SettingsSurface {
         self.body_h = body.h;
         ui.hit_regions.clear();
         ui.settings_controls.drawn.clear();
-        if self.detached {
-            ui.visited_hover_keys.clear();
-            ui.has_settling_hover = false;
-        }
         self.animating = false;
         let old_settling = ui.has_settling_toggle;
         ui.has_settling_toggle = false;
+        let saved_hover_state = (!embedded_overlay).then(|| {
+            let prev_settling = std::mem::replace(&mut ui.has_settling_hover, false);
+            let prev_visited = std::mem::take(&mut ui.visited_hover_keys);
+            (prev_settling, prev_visited)
+        });
         ui.settings_nav.subpage_trans_spring.snap(1.);
         #[cfg(test)]
         ui.seen_toggle_ids_this_frame.clear();
@@ -1470,7 +1516,7 @@ impl SettingsSurface {
         let mut y = top + 6. + section_dy + open_dy - ui.scroll_y;
         let mut reveal = None;
         if searching {
-            let matches = index::results(&self.query);
+            let matches = self.search_results().to_vec();
             if std::mem::take(&mut self.reveal_result) {
                 let row = y + self.chosen_result(ui, &matches) as f32 * RESULT_H;
                 if row < top + 8. {
@@ -1535,6 +1581,28 @@ impl SettingsSurface {
                 bg.with_alpha(0.),
             );
         }
+        fn clip_rect_below_top(rect: &mut RectF, top: f32) {
+            if rect.w <= 0.0 || rect.h <= 0.0 {
+                return;
+            }
+            let end = rect.bottom();
+            if end <= top {
+                *rect = RectF::default();
+            } else if rect.y < top {
+                rect.y = top;
+                rect.h = end - top;
+            }
+        }
+        clip_rect_below_top(&mut ui.plugins_ui.url_box_rect, top);
+        ui.plugins_ui.field_input_rects.retain_mut(|(_, rect)| {
+            clip_rect_below_top(rect, top);
+            rect.w > 0.0 && rect.h > 0.0
+        });
+        clip_rect_below_top(&mut ui.custom_source_ui.url_box_rect, top);
+        clip_rect_below_top(&mut ui.token_box_rect, top);
+        for rect in &mut ui.nas_editor.field_rects {
+            clip_rect_below_top(rect, top);
+        }
         if let Some(back) = &back {
             let right =
                 ui.draw_settings_back_pill(r, x, 32., back, UiAction::CloseSettingsDetail);
@@ -1556,6 +1624,7 @@ impl SettingsSurface {
                 if self.scroll_vel > 0. {
                     self.scroll_vel = 0.;
                 }
+                self.animating = true;
             }
             if jumped || (self.scroll_target - ui.scroll_y).abs() > 0.12 || self.scroll_vel.abs() > 0.8 {
                 self.animating = true;
@@ -1672,6 +1741,7 @@ impl SettingsSurface {
             ui.hit_regions.clear();
             ui.settings_controls.drawn.clear();
             if ui.show_output_device_popover {
+                ui.output_device_popover_anim_t = 1.0;
                 ui.output_device_popover_open_spring.snap(1.);
                 ui.draw_output_device_popover(r, frame);
             }
@@ -1754,12 +1824,19 @@ impl SettingsSurface {
             self.links.push((rect, Link::WindowControl(*cmd)));
         }
         let scrubbing = matches!(ui.active_drag, Some(ActiveDrag::PageScrollbar { .. }));
-        ui.decay_unvisited_hover_alphas(dt);
+        if !embedded_overlay {
+            ui.decay_unvisited_hover_alphas(dt);
+        }
         self.animating |= ui.has_settling_toggle
             || ui.has_settling_hover
             || self.scrollbar.is_animating(scrubbing)
             || (!embedded_overlay && r.has_active_glass_motion())
-            || (detail == Some(Detail::Plugins) && ui.plugins_ui.has_settling_anims());
+            || (detail == Some(Detail::Plugins) && ui.plugins_ui.has_settling_anims())
+            || ui.art_fading_until.is_some_and(|t| t > Instant::now());
+        if let Some((prev_settling, prev_visited)) = saved_hover_state {
+            ui.has_settling_hover = prev_settling;
+            ui.visited_hover_keys = prev_visited;
+        }
         ui.has_settling_toggle = old_settling;
         ui.frame_dt = saved_frame_dt;
     }

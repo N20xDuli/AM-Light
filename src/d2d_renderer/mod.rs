@@ -66,7 +66,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
     D2D1_PROPERTY_PRECISION, D2D1_PROPERTY_TYPE_BLOB, D2D1_PROPERTY_TYPE_BOOL,
     D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_MATRIX_3X2,
-    D2D1_PROPERTY_TYPE_UINT32, D2D1_PROPERTY_TYPE_VECTOR4, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_PROPERTY_TYPE_VECTOR4, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_ALIASED,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
@@ -183,6 +183,7 @@ impl DerivedAlbumBackdrop {
 /// transitions during playlist switches reuse the blurred bitmap without GPU blur stalls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SidebarReflectBakedKey {
+    mode: u8,
     fp: u64,
     src_x_px: u32,
     src_y_px: u32,
@@ -509,6 +510,7 @@ pub struct D2DRenderer {
         std::cell::RefCell<IndexLru<(u16, u16, u16, u16, u16, u16), ID2D1PathGeometry>>,
     squircle_geom_builds: std::cell::Cell<u64>,
     icon_geom_cache: std::cell::RefCell<HashMap<IconGeomKind, ID2D1PathGeometry>>,
+    arc_geom_cache: std::cell::RefCell<IndexLru<u16, ID2D1PathGeometry>>,
 
     // Cached exterior corner mask geometry for custom rounded window silhouette
     corner_cutout_key: (u32, u32, u16),
@@ -654,11 +656,17 @@ pub struct D2DRenderer {
     sidebar_reflect_baked_alloc_gen: u64,
     sidebar_reflect_baked_gen: u64,
     sidebar_reflect_baked_key: Option<SidebarReflectBakedKey>,
+    #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
+    custom_bg_static_frame_fp: Cell<Option<u64>>,
     motion_textures: HashMap<String, MotionTextureEntry>,
     motion_lru_clock: u64,
     // Reusable GPU resources for YouTube-style video bottom ambient glow (zero CPU readback!)
     #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
     video_ambient_bmp: Option<ID2D1Bitmap1>,
+    #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
+    video_ambient_baked_bmp: Option<ID2D1Bitmap1>,
+    #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
+    video_ambient_mask_brush: Option<ID2D1RadialGradientBrush>,
     #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
     video_ambient_blur_effect: Option<ID2D1Effect>,
     #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
@@ -666,7 +674,15 @@ pub struct D2DRenderer {
     #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
     video_ambient_last_bake: Option<std::time::Instant>,
     #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
+    video_ambient_last_art_stem: String,
+    #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
     video_ambient_seeded: bool,
+    #[cfg(feature = "full-app")]
+    danmaku_sprite_cache: IndexLru<DanmakuSpriteKey, CachedDanmakuSprite>,
+    #[cfg(feature = "full-app")]
+    danmaku_sprite_dc: Option<ID2D1DeviceContext>,
+    #[cfg(feature = "full-app")]
+    danmaku_sprite_brush: Option<ID2D1SolidColorBrush>,
 
     // Reusable bitmap + ring-buffer cursor for Spek waterfall (O(1) single-column GPU uploads!)
     pub waterfall_bmp: Option<ID2D1Bitmap1>,
@@ -985,6 +1001,22 @@ impl Drop for D2DRenderer {
         self.squircle_geom_cache.borrow_mut().clear();
         self.asymmetric_squircle_geom_cache.borrow_mut().clear();
         self.icon_geom_cache.borrow_mut().clear();
+        self.arc_geom_cache.borrow_mut().clear();
+        self.video_ambient_baked_bmp = None;
+        self.video_ambient_mask_brush = None;
+        self.video_ambient_bmp = None;
+        if let Some(ref e) = self.video_ambient_blur_effect {
+            unsafe {
+                e.SetInput(0, None::<&ID2D1Image>, true);
+            }
+        }
+        self.video_ambient_blur_effect = None;
+        #[cfg(feature = "full-app")]
+        {
+            self.danmaku_sprite_cache.clear();
+            self.danmaku_sprite_brush = None;
+            self.danmaku_sprite_dc = None;
+        }
         #[cfg(feature = "full-app")]
         self.custom_bg_engine.release_all();
         self.glass_image_brush = None;

@@ -647,6 +647,13 @@ impl AppUi {
         ) {
             self.more_popover_submenu_rect = RectF::default();
         }
+        if !self.show_settings_overlay
+            && self.settings_overlay_open_t > 0.0
+            && self.route != PageRoute::Settings
+            && self.show_output_device_popover
+        {
+            self.show_output_device_popover = false;
+        }
         if rm {
             self.settings_overlay_open_t = if self.show_settings_overlay { 1.0 } else { 0.0 };
         } else if self.show_settings_overlay {
@@ -654,8 +661,7 @@ impl AppUi {
         } else {
             self.settings_overlay_open_t = (self.settings_overlay_open_t - anim_dt / 0.12).max(0.0);
         }
-        let want_out_pop = self.show_output_device_popover
-            && (self.route == PageRoute::Settings || self.show_settings_overlay);
+        let want_out_pop = self.output_device_popover_visible_in_main();
         self.menu_turns.output.follow(
             &mut self.output_device_popover_anim_t,
             !want_out_pop,
@@ -1983,14 +1989,25 @@ impl AppUi {
             } else {
                 self.effective_frame_pacing().0
             };
-            r.end_window_draw_and_present(
-                self.settings.window_corner_radius,
-                flush_window_edges,
-                sync_int,
-            );
-            let render_ms = perf_frame_start.elapsed().as_secs_f32() * 1000.0;
-            self.last_perf_frame_ms = render_ms;
-            perf_policy::report_frame_render_ratio(render_ms, budget_ms);
+            if sync_int == 0 {
+                r.end_window_draw_and_present(
+                    self.settings.window_corner_radius,
+                    flush_window_edges,
+                    0,
+                );
+                let render_ms = perf_frame_start.elapsed().as_secs_f32() * 1000.0;
+                self.last_perf_frame_ms = render_ms;
+                perf_policy::report_frame_render_ratio(render_ms, budget_ms);
+            } else {
+                let render_ms = perf_frame_start.elapsed().as_secs_f32() * 1000.0;
+                self.last_perf_frame_ms = render_ms;
+                perf_policy::report_frame_render_ratio(render_ms, budget_ms);
+                r.end_window_draw_and_present(
+                    self.settings.window_corner_radius,
+                    flush_window_edges,
+                    sync_int,
+                );
+            }
             return;
         }
 
@@ -2300,7 +2317,7 @@ impl AppUi {
                 || self.context_menu.is_some()
                 || self.show_queue_popover
                 || self.show_more_popover
-                || self.show_output_device_popover
+                || self.output_device_popover_visible_in_main()
                 || self.show_sidebar_footer_popover;
             let target_a = eval_visualizer_hud_target(
                 win_h,
@@ -3413,7 +3430,7 @@ impl AppUi {
                                     || self.update_modal.is_some()
                                     || self.show_queue_popover
                                     || self.show_more_popover
-                                    || self.show_output_device_popover
+                                    || self.output_device_popover_visible_in_main()
                                     || self.show_sidebar_footer_popover
                                     || self.lyrics_open_spring.value < 0.96
                                     || sheet_alpha < 0.95

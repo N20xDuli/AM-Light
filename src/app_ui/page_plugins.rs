@@ -99,6 +99,8 @@ pub struct PluginsUiState {
     pub companion_token_masked: Option<String>,
     /// Last companion gateway startup/DPAPI error message, if any.
     pub companion_error: Option<String>,
+    /// Cached per-card `(header_h, schema_h)` heights keyed by `(sig, cw_q, lang)`.
+    card_layout_cache: Option<(u64, i32, i18n::AppLanguage, Vec<(f32, f32)>)>,
     #[cfg(test)]
     pub(crate) seen_toggle_keys_this_frame: HashSet<String>,
 }
@@ -1273,10 +1275,14 @@ impl AppUi {
         let Some(target) = self.plugins_ui.focused_input.take() else {
             return false;
         };
-        if let PluginFocusedInput::TextField { plugin_id, key }
-        | PluginFocusedInput::SecretField { plugin_id, key } = target
-        {
-            self.plugins_ui.text_drafts.remove(&(plugin_id, key));
+        match target {
+            PluginFocusedInput::TextField { plugin_id, key } => {
+                self.plugins_ui.text_drafts.remove(&(plugin_id, key));
+            }
+            PluginFocusedInput::SecretField { plugin_id, key } => {
+                self.plugins_ui.secret_drafts.remove(&(plugin_id, key));
+            }
+            PluginFocusedInput::Url => {}
         }
         self.plugins_ui.bump_rev();
         true
@@ -1415,7 +1421,7 @@ impl AppUi {
         let on_plugins = self.route == PageRoute::Settings
             && self.settings_nav.active_detail == Some(SettingsDetailPage::Plugins);
         let prev = self.plugins_ui.focused_input.clone();
-        let next = if on_plugins {
+        let next = if on_plugins && y >= self.settings_top_guard_y() {
             self.plugins_ui.hit_test_input(x, y)
         } else {
             None
@@ -3572,7 +3578,7 @@ impl AppUi {
         // --------------------------------------------------------------------
         // 3. Installed Plugins List & Cards
         // --------------------------------------------------------------------
-        let plugins = self.plugins_ui.plugins.clone();
+        let plugins = std::mem::take(&mut self.plugins_ui.plugins);
         let hdr_title = if plugins.is_empty() {
             "已安装插件".to_string()
         } else {
@@ -3623,8 +3629,41 @@ impl AppUi {
         } else {
             Color::rgb(253, 224, 71)
         };
+        let cw_q = (cw * 2.0).round() as i32;
+        let lang = i18n::active_language();
+        let layout_sig = {
+            let mut h = DefaultHasher::new();
+            self.plugins_ui.revision.hash(&mut h);
+            plugins.len().hash(&mut h);
+            for p in &plugins {
+                p.id.hash(&mut h);
+                self.plugins_ui.expanded_ids.contains(&p.id).hash(&mut h);
+                p.requires_trust.hash(&mut h);
+                p.trusted.hash(&mut h);
+                std::mem::discriminant(&p.status).hash(&mut h);
+            }
+            h.finish()
+        };
+        let mut cached_heights = match self.plugins_ui.card_layout_cache.take() {
+            Some((s, q, l, v)) if s == layout_sig && q == cw_q && l == lang && v.len() == plugins.len() => {
+                v
+            }
+            _ => Vec::new(),
+        };
+        let had_cache = !cached_heights.is_empty();
+        if !had_cache {
+            cached_heights.reserve(plugins.len());
+        }
 
-        for summary in &plugins {
+        for (p_idx, summary) in plugins.iter().enumerate() {
+            if had_cache {
+                let (header_h, schema_h) = cached_heights[p_idx];
+                let card_h = header_h + schema_h;
+                if y + card_h < -60.0 || y > view_h + 60.0 {
+                    y += card_h + 12.0;
+                    continue;
+                }
+            }
             let is_invalid = matches!(summary.status, PluginRuntimeStatus::InvalidManifest { .. });
             let is_bypassed = matches!(summary.status, PluginRuntimeStatus::BypassedSafeMode);
             let is_tripped = matches!(summary.status, PluginRuntimeStatus::Tripped { .. });
@@ -3749,7 +3788,9 @@ impl AppUi {
             }
             header_h += 8.0 + actions_h + 12.0; // gap + actions row(s) + bottom pad
 
-            let schema_h = if expanded {
+            let schema_h = if had_cache {
+                cached_heights[p_idx].1
+            } else if expanded {
                 if let Some(schema) = schema_opt {
                     measure_schema_height(r, schema, cw)
                 } else if let Some(ref info) = detail_info {
@@ -3760,6 +3801,9 @@ impl AppUi {
             } else {
                 0.0
             };
+            if !had_cache {
+                cached_heights.push((header_h, schema_h));
+            }
             let card_h = header_h + schema_h;
 
             if settings_widgets::near_view(y, card_h, view_h) {
@@ -3998,8 +4042,10 @@ impl AppUi {
 
             y += card_h + 12.0;
         }
+        self.plugins_ui.card_layout_cache = Some((layout_sig, cw_q, lang, cached_heights));
         y += 8.0;
         }
+        self.plugins_ui.plugins = plugins;
 
         let y = self.draw_ui_layout_card(r, cx, y, cw, view_h);
         self.draw_companion_gateway_card(r, cx, y, cw, view_h)

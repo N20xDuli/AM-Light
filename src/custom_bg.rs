@@ -3376,7 +3376,7 @@ pub mod win_engine {
         D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
         D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
         D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-        D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_UINT32,
+        D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_ENUM,
         D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -5319,13 +5319,13 @@ pub mod win_engine {
                 };
                 let _ = blur_fx.SetValue(
                     D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                    D2D1_PROPERTY_TYPE_UINT32,
+                    D2D1_PROPERTY_TYPE_ENUM,
                     &opt.to_le_bytes(),
                 );
                 let border = D2D1_BORDER_MODE_HARD.0 as u32;
                 let _ = blur_fx.SetValue(
                     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                    D2D1_PROPERTY_TYPE_UINT32,
+                    D2D1_PROPERTY_TYPE_ENUM,
                     &border.to_le_bytes(),
                 );
                 let src_rc = D2D_RECT_F {

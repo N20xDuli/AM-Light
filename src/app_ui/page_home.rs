@@ -19,8 +19,8 @@ struct ShelfPage {
     /// The pointer may highlight cards (it is not on the top bar).
     hover: bool,
     motion: bool,
-    /// Ask for larger covers.
-    hi_res: bool,
+    /// The New page: one kind of large card, and large covers only for the cards in view.
+    discover: bool,
 }
 
 impl ShelfPage {
@@ -537,7 +537,7 @@ impl AppUi {
         let cover = RectF::new(rect.x, rect.y, rect.w, rect.w);
         let art = pressed_rect(cover, hov.press);
         let radius = if card.artist { art.w * 0.5 } else { COVER_RADIUS };
-        self.draw_shelf_cover(r, page, card, art, radius, page.hi_res, card.motion);
+        self.draw_shelf_cover(r, page, card, art, radius, false, card.motion);
         if hov.t > 0.005 {
             r.fill_rounded_rect(art, radius, Color::rgba(0, 0, 0, 0.18 * hov.t + 0.10 * hov.press));
         }
@@ -981,6 +981,10 @@ impl AppUi {
         if band.bottom() < -0.75 * page.win_h || band.y > 2.5 * page.win_h {
             return height;
         }
+        let covers_near = band.bottom() >= -420.0 && band.y <= page.win_h + 720.0;
+        if !covers_near && !page.motion {
+            return height;
+        }
         let (mx, my) = self.mouse_pos;
         let in_band = page.hover && band.contains(mx, my);
 
@@ -1006,14 +1010,14 @@ impl AppUi {
         let hover_cards = in_band && !on_arrow && self.shelves.speed(key) < 90.0;
 
         let look_ahead = grid.pitch() * if in_band || offset > 0.0 { grid.cols as f32 } else { 1.0 };
-        let covers_near = band.bottom() >= -420.0 && band.y <= page.win_h + 720.0;
-        let hero = match shelf.layout {
+        // Square covers stay in the thumbnail cache: the few hero slots belong to the large cards
+        // and the player.
+        let hero = matches!(
+            shelf.layout,
             HomeSectionLayout::HomeTopPicks
-            | HomeSectionLayout::NewFeatureHero
-            | HomeSectionLayout::HeroFlowcase => true,
-            HomeSectionLayout::SquareShelf | HomeSectionLayout::RadioStationRow => page.hi_res,
-            _ => false,
-        };
+                | HomeSectionLayout::NewFeatureHero
+                | HomeSectionLayout::HeroFlowcase
+        );
         let mut song_index = 0usize;
         for i in 0..shelf.items.len() {
             let card = shelf.items.get(i);
@@ -1024,9 +1028,8 @@ impl AppUi {
             let rect = RectF::new(page.x0 + at.x - offset, y + at.y, at.w, at.h);
             let in_x = rect.right() > page.area.x && rect.x < page.area.right();
             let in_view = in_x && rect.bottom() > 0.0 && rect.y < page.win_h;
-            let near_x = rect.right() > page.area.x - grid.pitch() && rect.x < page.area.right() + look_ahead;
-            if covers_near && near_x && !card.art.is_empty() {
-                self.request_artwork_with_priority(r, card.art, hero, in_view);
+            if in_view && !card.art.is_empty() {
+                self.request_artwork_with_priority(r, card.art, hero, true);
             }
             let motion = match shelf.layout {
                 HomeSectionLayout::HomeTopPicks => card.motion_tall.or(card.motion),
@@ -1076,6 +1079,23 @@ impl AppUi {
                 }
                 HomeSectionLayout::SquareShelf | HomeSectionLayout::RadioStationRow => {
                     self.draw_square_card(r, page, &card, rect, hov)
+                }
+            }
+        }
+        // Covers out of view are requested after all those in view.
+        if covers_near {
+            for i in 0..shelf.items.len() {
+                let card = shelf.items.get(i);
+                let at = grid.rect(i);
+                let (left, top) = (page.x0 + at.x - offset, y + at.y);
+                let (right, bottom) = (left + at.w, top + at.h);
+                let in_view = right > page.area.x
+                    && left < page.area.right()
+                    && bottom > 0.0
+                    && top < page.win_h;
+                let near = right > page.area.x - grid.pitch() && left < page.area.right() + look_ahead;
+                if near && !in_view && !card.art.is_empty() {
+                    self.request_artwork_with_priority(r, card.art, hero && !page.discover, false);
                 }
             }
         }
@@ -1149,7 +1169,7 @@ impl AppUi {
         }
     }
 
-    fn shelf_page(&self, r: &D2DRenderer, x0: f32, w: f32, allow_motion: bool, hi_res: bool) -> ShelfPage {
+    fn shelf_page(&self, r: &D2DRenderer, x0: f32, w: f32, allow_motion: bool, discover: bool) -> ShelfPage {
         ShelfPage {
             x0,
             w,
@@ -1158,7 +1178,7 @@ impl AppUi {
             dpi_scale: r.dpi_scale.max(1.0),
             hover: self.mouse_pos.1 >= TOP_BAR_GUARD_H,
             motion: allow_motion && self.effective_home_motion_enabled(),
-            hi_res,
+            discover,
         }
     }
 
@@ -1215,16 +1235,18 @@ impl AppUi {
                 }
                 y += 28.0;
                 if subtitles && !sec.subtitle.is_empty() {
-                    r.draw_text(
-                        &sec.subtitle,
-                        RectF::new(x0, y, w, 18.0),
-                        12.2,
-                        400,
-                        Theme::text_secondary(),
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
+                    if page.shows(y, 18.0) {
+                        r.draw_text(
+                            &sec.subtitle,
+                            RectF::new(x0, y, w, 18.0),
+                            12.2,
+                            400,
+                            Theme::text_secondary(),
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                    }
                     y += 26.0;
                 } else {
                     y += 8.0;
@@ -1238,7 +1260,15 @@ impl AppUi {
                     y = self.draw_bili_video_track_grid(r, x0, y, w, tracks, "bsec") + 12.0;
                 } else {
                     let shown = &sec.items[..limit(sec.items.len())];
-                    y = if shown.iter().all(|it| it.track_input.is_some()) {
+                    let songs = shown.iter().all(|it| it.track_input.is_some());
+                    let grid_h = page_bili_home::bili_video_grid_height(
+                        w,
+                        shown.len(),
+                        if songs { 68.0 } else { 54.0 },
+                    );
+                    y = if y + grid_h < -80.0 || y > page.win_h + 120.0 {
+                        y + grid_h
+                    } else if songs {
                         let tracks: Vec<AgentTrackInput> =
                             shown.iter().filter_map(|it| it.track_input.clone()).collect();
                         self.draw_bili_video_track_grid(r, x0, y, w, &tracks, "bsec")
@@ -1326,10 +1356,11 @@ impl AppUi {
         };
         for (i, (card, badge)) in songs.iter().take(shown).enumerate() {
             let ry = y + i as f32 * ROW_H;
+            let in_view = ry + ROW_H >= 0.0 && ry <= page.win_h;
             if ry + ROW_H >= -280.0 && ry <= page.win_h + 420.0 && !card.art.is_empty() {
-                self.request_artwork(r, card.art, false);
+                self.request_artwork_with_priority(r, card.art, false, in_view);
             }
-            if ry + ROW_H < 0.0 || ry > page.win_h {
+            if !in_view {
                 continue;
             }
             let row = RectF::new(x0, ry, w, ROW_H);
@@ -1681,8 +1712,36 @@ impl AppUi {
         let now_unix = current_unix_sec();
 
         if self.is_bili_video_mode() {
-            let tracks: Vec<AgentTrackInput> = entries.iter().map(|e| e.track.clone()).collect();
-            let out_y = self.draw_bili_video_track_grid(r, x0, y + 4.0, w, &tracks, "bhist");
+            thread_local! {
+                static HIST_QUEUE_CACHE: std::cell::RefCell<Option<(u64, usize, std::sync::Arc<Vec<AgentTrackInput>>)>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            let mut sig: u64 = 0xcbf2_9ce4_8422_2325 ^ (entries.len() as u64);
+            for e in &entries {
+                for &b in e.track.id.as_bytes() {
+                    sig ^= b as u64;
+                    sig = sig.wrapping_mul(0x0100_0000_01b3);
+                }
+                sig ^= e.played_at_unix.unwrap_or(0);
+                sig = sig.wrapping_mul(0x0100_0000_01b3);
+            }
+            let queue = HIST_QUEUE_CACHE.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if let Some((csig, clen, ref arc)) = *slot {
+                    if csig == sig
+                        && clen == entries.len()
+                        && arc.iter().zip(entries.iter()).all(|(a, b)| a.id == b.track.id)
+                    {
+                        return std::sync::Arc::clone(arc);
+                    }
+                }
+                let built = std::sync::Arc::new(
+                    entries.iter().map(|e| e.track.clone()).collect::<Vec<_>>(),
+                );
+                *slot = Some((sig, entries.len(), std::sync::Arc::clone(&built)));
+                built
+            });
+            let out_y = self.draw_bili_video_track_grid_arc(r, x0, y + 4.0, w, &queue, "bhist");
             match active_tab {
                 PlayHistoryTab::RecentTracks => self.cached_merged_recent_tracks = entries,
                 PlayHistoryTab::TopWeek => self.recent_history_bundle.top_week = entries,
@@ -1931,8 +1990,7 @@ impl AppUi {
             return y;
         }
         let layout = match HomeSectionLayout::from(shelf.kind) {
-            // The New page has one kind of large card.
-            HomeSectionLayout::HeroFlowcase if page.hi_res => HomeSectionLayout::NewFeatureHero,
+            HomeSectionLayout::HeroFlowcase if page.discover => HomeSectionLayout::NewFeatureHero,
             other => other,
         };
         let (n, rows) = (shelf.items.len(), Self::shelf_rows(layout, shelves_on_page));
@@ -1947,10 +2005,15 @@ impl AppUi {
             y += 36.0;
         }
         if self.is_bili_video_mode() {
+            let lim = n.min(12);
+            let grid_h = page_bili_home::bili_video_grid_height(page.w, lim, 54.0);
+            if y + grid_h < -80.0 || y > page.win_h + 120.0 {
+                return y + grid_h + 12.0;
+            }
             let cards: Vec<MediaCardItem> = shelf
                 .items
                 .iter()
-                .take(12)
+                .take(lim)
                 .map(|it| MediaCardItem {
                     id: it.id.clone(),
                     kind: it.kind.clone(),
@@ -2222,6 +2285,7 @@ impl AppUi {
                 card_w,
                 card_h,
             );
+            let in_view = rect.bottom() >= 0.0 && rect.y <= page.win_h;
             let art_url = sp
                 .item
                 .or(year_end)
@@ -2229,10 +2293,10 @@ impl AppUi {
                 .filter(|u| !u.is_empty());
             if let Some(url) = art_url {
                 if rect.bottom() >= -280.0 && rect.y <= page.win_h + 420.0 {
-                    self.request_artwork_sized(r, url, true, 720);
+                    self.request_artwork_sized_ex(r, url, true, 720, in_view);
                 }
             }
-            if rect.bottom() < 0.0 || rect.y > page.win_h {
+            if !in_view {
                 continue;
             }
             let over = page.hover && rect.contains(self.mouse_pos.0, self.mouse_pos.1);

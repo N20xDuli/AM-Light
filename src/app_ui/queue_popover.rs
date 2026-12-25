@@ -160,18 +160,10 @@ impl AppUi {
         }
         let q = self.active_queue_tracks_cached();
         let pop_w = 344.0f32.min(area.w - 24.0);
-        let pop_h = (area.h - 148.0).clamp(220.0, 460.0);
-        let computed_pop = RectF::new(
-            (area.center_x() + Theme::MINI_PLAYER_MAX_WIDTH * 0.5 - pop_w)
-                .min(area.right() - pop_w - 18.0),
-            area.bottom()
-                - Theme::MINI_PLAYER_HEIGHT
-                - Theme::MINI_PLAYER_BOTTOM_MARGIN
-                - pop_h
-                - 10.0,
-            pop_w,
-            pop_h,
-        );
+        let pop_h = (area.h - 148.0).clamp(220.0, 460.0).min((area.h - 100.0).max(160.0));
+        let pop_x = (area.center_x() + Theme::MINI_PLAYER_MAX_WIDTH * 0.5 - pop_w)
+            .min(area.right() - pop_w - 18.0);
+        let computed_pop = popover_above_bar(area, pop_x, pop_w, pop_h);
         let pop = if is_closing && self.queue_popover_rect.w > 10.0 && self.queue_popover_rect.h > 10.0
         {
             self.queue_popover_rect

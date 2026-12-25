@@ -5193,6 +5193,21 @@ pub fn parse_serialized_server_data_shelves(html: &str, storefront: &str) -> Vec
     shelves
 }
 
+fn accept_language_for_storefront(sf: &str) -> &'static str {
+    match sf.trim().to_ascii_lowercase().as_str() {
+        "cn" => "zh-CN,zh;q=0.9,en;q=0.8",
+        "tw" => "zh-TW,zh-Hant;q=0.9,zh;q=0.8,en;q=0.7",
+        "hk" | "mo" => "zh-HK,zh-Hant;q=0.9,zh;q=0.8,en;q=0.7",
+        "jp" => "ja-JP,ja;q=0.9,en;q=0.8",
+        "kr" => "ko-KR,ko;q=0.9,en;q=0.8",
+        "de" | "at" | "ch" => "de-DE,de;q=0.9,en;q=0.8",
+        "fr" | "be" => "fr-FR,fr;q=0.9,en;q=0.8",
+        "es" | "mx" | "ar" | "cl" | "co" => "es-ES,es;q=0.9,en;q=0.8",
+        "gb" | "uk" | "au" | "nz" | "ie" => "en-GB,en;q=0.9",
+        _ => "en-US,en;q=0.9",
+    }
+}
+
 pub async fn fetch_apple_music_web_path_shelves(
     storefront: &str,
     relative_path: &str,
@@ -5202,26 +5217,38 @@ pub async fn fetch_apple_music_web_path_shelves(
     } else {
         storefront.trim()
     };
+    let sf_low = sf.to_ascii_lowercase();
     let clean = relative_path.trim().trim_start_matches('/');
     if clean.is_empty() {
         return Err("Apple Music 网页路径为空".to_string());
     }
-    let url = format!("{WEB_ORIGIN}/{sf}/{clean}");
+    let url = format!("{WEB_ORIGIN}/{sf_low}/{clean}");
     let resp = HTTP_CLIENT
         .get(&url)
         .timeout(std::time::Duration::from_secs(8))
-        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+        .header("Accept-Language", accept_language_for_storefront(&sf_low))
         .send()
         .await
         .map_err(|e| format!("拉取 Apple Music 官方网页失败: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("Apple Music 官方网页 HTTP {}", resp.status()));
     }
+    let final_path = resp.url().path().to_ascii_lowercase();
+    let final_sf = final_path
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or("");
+    if final_sf != sf_low {
+        return Err(format!(
+            "Apple Music web storefront GeoIP-redirected from /{sf_low} to /{final_sf}"
+        ));
+    }
     let html = resp
         .text()
         .await
         .map_err(|e| format!("读取官方网页内容失败: {e}"))?;
-    let mut shelves = parse_serialized_server_data_shelves(&html, sf);
+    let mut shelves = parse_serialized_server_data_shelves(&html, &sf_low);
     for sh in &mut shelves {
         for it in &mut sh.items {
             it.motion_video_url = None;
@@ -5292,6 +5319,10 @@ pub async fn fetch_apple_music_discover_shelves(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let tok_fallback = tok_owned
+        .as_deref()
+        .map(normalize_user_token)
+        .filter(|s| !s.is_empty());
 
     let new_fut = fetch_apple_music_web_shelves(sf, "new");
     let best_2026_fut = fetch_apple_music_web_path_shelves(sf, "multi-room/6820621614");
@@ -5313,10 +5344,11 @@ pub async fn fetch_apple_music_discover_shelves(
         let Some(tok) = tok_owned else {
             return None;
         };
+        let loc = crate::i18n::am_api_locale();
         let res = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             fetch_am_api(
-                "v1/me/library/playlists?limit=100&l=zh-Hans-CN".to_string(),
+                format!("v1/me/library/playlists?limit=100&l={loc}"),
                 Some(tok),
                 None,
                 Some(sf_low.clone()),
@@ -5363,7 +5395,35 @@ pub async fn fetch_apple_music_discover_shelves(
 
     let (new_res, best_res, xmas_res, replay_opt) =
         tokio::join!(new_fut, best_2026_fut, xmas_fut, replay_fut);
-    let mut base = new_res?;
+    let mut base = match new_res {
+        Ok(v) if !v.is_empty() => v,
+        web_res => {
+            let web_err = web_res
+                .err()
+                .unwrap_or_else(|| "Apple Music web discover returned empty shelves".to_string());
+            let loc = crate::i18n::am_api_locale();
+            let charts_path = format!(
+                "v1/catalog/{sf_low}/charts?types=albums,playlists,songs&extend=editorialArtwork,editorialNotes,audioTraits&limit=20&l={loc}"
+            );
+            let cj = fetch_am_api(charts_path, tok_fallback, None, Some(sf_low.clone()))
+                .await
+                .map_err(|_| web_err)?;
+            let mut fb = build_fallback_chart_home_shelves(&cj, &sf_low);
+            for sh in &mut fb {
+                if sh.kind == EditorialShelfKind::HomeTopPicks {
+                    sh.kind = EditorialShelfKind::NewFeatureHero;
+                }
+                for it in &mut sh.items {
+                    it.motion_video_url = None;
+                    it.motion_tall_video_url = None;
+                }
+            }
+            if fb.is_empty() {
+                return Err("Apple Music charts fallback returned empty shelves".to_string());
+            }
+            fb
+        }
+    };
     let mut out: Vec<EditorialShelf> = Vec::new();
     let mut seen_titles = std::collections::HashSet::new();
 

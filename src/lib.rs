@@ -829,7 +829,7 @@ mod win_app {
         RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetMenuDefaultItem, SetTimer,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
         WindowFromPoint, GWL_EXSTYLE,
-        GWL_STYLE, HICON,
+        GWL_STYLE, HCURSOR, HICON,
         HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT,
         HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION,
         MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG,
@@ -887,10 +887,14 @@ mod win_app {
         /// Height of the panning finger on the last step, in DIP.
         pan_y: Option<f32>,
         cached_hmon: isize,
-        last_mon_poll: Instant,
         monitor_hz: u32,
         monitor_phys_size: (u32, u32),
         force_mon_refresh: bool,
+        mouse_leave_tracked: bool,
+        nc_mouse_leave_tracked: bool,
+        cursor_arrow: HCURSOR,
+        cursor_hand: HCURSOR,
+        cursor_ibeam: HCURSOR,
         /// Saved normal desktop window rect `(left, top, width, height, was_maximized)` before entering Minimal Mode.
         saved_normal_window: Option<(i32, i32, i32, i32, bool)>,
         /// Saved pre-fullscreen window style & desktop placement before entering borderless fullscreen.
@@ -2027,18 +2031,16 @@ mod win_app {
     unsafe fn query_window_monitor_hz(
         hwnd: HWND,
         cached_mon: &mut isize,
-        last_query: &mut Instant,
         cur_hz: &mut u32,
         cur_phys_size: &mut (u32, u32),
         force: bool,
     ) {
         let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let hmon_val = hmon.0 as isize;
-        if !force && hmon_val == *cached_mon && last_query.elapsed() < Duration::from_secs(2) {
+        if !force && hmon_val == *cached_mon {
             return;
         }
         *cached_mon = hmon_val;
-        *last_query = Instant::now();
         let mut mi_ex = MONITORINFOEXW::default();
         mi_ex.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
         if GetMonitorInfoW(hmon, &mut mi_ex as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
@@ -2066,7 +2068,6 @@ mod win_app {
         query_window_monitor_hz(
             hwnd,
             &mut ctx.cached_hmon,
-            &mut ctx.last_mon_poll,
             &mut ctx.monitor_hz,
             &mut ctx.monitor_phys_size,
             force,
@@ -2269,13 +2270,6 @@ mod win_app {
             }
 
             WM_NCMOUSEMOVE => {
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE | TME_NONCLIENT,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                let _ = TrackMouseEvent(&mut tme);
                 let sx = (lparam.0 as i16) as i32;
                 let sy = ((lparam.0 >> 16) as i16) as i32;
                 let mut pt = POINT { x: sx, y: sy };
@@ -2283,9 +2277,14 @@ mod win_app {
                 let scale = dpi_scale_for_hwnd(hwnd);
                 let lx = (pt.x as f32) / scale;
                 let ly = (pt.y as f32) / scale;
+                let mut arm_nc_leave = false;
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
+                            if !ctx.nc_mouse_leave_tracked {
+                                ctx.nc_mouse_leave_tracked = true;
+                                arm_nc_leave = true;
+                            }
                             if ((ctx.ui.mouse_pos.0 - lx).abs() > 0.5
                                 || (ctx.ui.mouse_pos.1 - ly).abs() > 0.5)
                                 && ctx.ui.on_mouse_move(lx, ly)
@@ -2295,6 +2294,15 @@ mod win_app {
                         }
                     }
                 });
+                if arm_nc_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE | TME_NONCLIENT,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
@@ -2312,17 +2320,20 @@ mod win_app {
                             && client_pt.y >= rc.top
                             && client_pt.y < rc.bottom
                     };
-                if !still_inside {
-                    WIN_CTX.with(|cell| {
-                        if let Ok(mut borrow) = cell.try_borrow_mut() {
-                            if let Some(ctx) = borrow.as_mut() {
-                                if ctx.ui.on_mouse_leave() {
-                                    ctx.dirty = true;
-                                }
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            if msg == WM_MOUSELEAVE_MSG {
+                                ctx.mouse_leave_tracked = false;
+                            } else {
+                                ctx.nc_mouse_leave_tracked = false;
+                            }
+                            if !still_inside && ctx.ui.on_mouse_leave() {
+                                ctx.dirty = true;
                             }
                         }
-                    });
-                }
+                    }
+                });
                 LRESULT(0)
             }
 
@@ -2330,16 +2341,25 @@ mod win_app {
                 let hit = (lparam.0 & 0xFFFF) as u32;
                 if hit == HTCLIENT {
                     let mut hide_cursor = false;
-                    let mut over_text = false;
-                    let mut over_btn = false;
+                    let mut chosen_cursor: Option<HCURSOR> = None;
                     WIN_CTX.with(|cell| {
                         if let Ok(borrow) = cell.try_borrow() {
                             if let Some(ctx) = borrow.as_ref() {
                                 hide_cursor = ctx.ui.should_hide_idle_cursor();
                                 if !hide_cursor {
                                     let (lx, ly) = ctx.ui.mouse_pos;
-                                    over_text = ctx.ui.is_text_cursor_at(lx, ly);
-                                    over_btn = !over_text && ctx.ui.wants_hand_cursor_at(lx, ly);
+                                    let over_text = ctx.ui.is_text_cursor_at(lx, ly);
+                                    let over_btn = !over_text && ctx.ui.wants_hand_cursor_at(lx, ly);
+                                    let cur = if over_text {
+                                        ctx.cursor_ibeam
+                                    } else if over_btn {
+                                        ctx.cursor_hand
+                                    } else {
+                                        ctx.cursor_arrow
+                                    };
+                                    if !cur.is_invalid() {
+                                        chosen_cursor = Some(cur);
+                                    }
                                 }
                             }
                         }
@@ -2348,14 +2368,7 @@ mod win_app {
                         let _ = SetCursor(None);
                         return LRESULT(1);
                     }
-                    let cur_id = if over_text {
-                        IDC_IBEAM
-                    } else if over_btn {
-                        IDC_HAND
-                    } else {
-                        IDC_ARROW
-                    };
-                    if let Ok(cur) = LoadCursorW(None, cur_id) {
+                    if let Some(cur) = chosen_cursor {
                         let _ = SetCursor(Some(cur));
                         return LRESULT(1);
                     }
@@ -2725,7 +2738,6 @@ mod win_app {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
-                                ctx.force_mon_refresh = true;
                                 if sync_window_geometry_if_needed(hwnd, ctx, false) {
                                     ctx.dirty = true;
                                 }
@@ -2909,21 +2921,19 @@ mod win_app {
             }
 
             WM_MOUSEMOVE => {
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                let _ = TrackMouseEvent(&mut tme);
                 let px = (lparam.0 as i16) as f32;
                 let py = ((lparam.0 >> 16) as i16) as f32;
                 let scale = dpi_scale_for_hwnd(hwnd);
                 let lx = px / scale;
                 let ly = py / scale;
+                let mut arm_leave = false;
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
+                            if !ctx.mouse_leave_tracked {
+                                ctx.mouse_leave_tracked = true;
+                                arm_leave = true;
+                            }
                             if (ctx.ui.mouse_pos.0 - lx).abs() > 0.5
                                 || (ctx.ui.mouse_pos.1 - ly).abs() > 0.5
                             {
@@ -2934,6 +2944,15 @@ mod win_app {
                         }
                     }
                 });
+                if arm_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                }
                 LRESULT(0)
             }
 
@@ -4215,6 +4234,8 @@ mod win_app {
                 .or_else(|| LoadIconW(None, IDI_APPLICATION).ok().filter(|h| !h.is_invalid()))
                 .unwrap_or_default();
             let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+            let cursor_hand = LoadCursorW(None, IDC_HAND).unwrap_or(cursor);
+            let cursor_ibeam = LoadCursorW(None, IDC_IBEAM).unwrap_or(cursor);
 
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -4364,11 +4385,9 @@ mod win_app {
             let mut init_mon_hz = 60u32;
             let mut init_mon_phys = (1920u32, 1080u32);
             let mut init_hmon = 0isize;
-            let mut init_mon_poll = Instant::now();
             query_window_monitor_hz(
                 hwnd,
                 &mut init_hmon,
-                &mut init_mon_poll,
                 &mut init_mon_hz,
                 &mut init_mon_phys,
                 true,
@@ -4422,10 +4441,14 @@ mod win_app {
                     ime_attached: true,
                     pan_y: None,
                     cached_hmon: init_hmon,
-                    last_mon_poll: init_mon_poll,
                     monitor_hz: init_mon_hz,
                     monitor_phys_size: init_mon_phys,
                     force_mon_refresh: false,
+                    mouse_leave_tracked: false,
+                    nc_mouse_leave_tracked: false,
+                    cursor_arrow: cursor,
+                    cursor_hand,
+                    cursor_ibeam,
                     saved_normal_window: None,
                     saved_fullscreen_window: None,
                     last_window_rect_dip: query_window_rect_dip(hwnd, scale),
@@ -4470,6 +4493,7 @@ mod win_app {
 
             let mut last_frame = Instant::now();
             let mut next_sw_deadline: Option<Instant> = None;
+            let mut fast_vsync_streak: u32 = 0;
             let mut eco_qos_guard = crate::EcoQosGuard::new();
             let mut msg = MSG::default();
             let mut running = true;
@@ -4543,7 +4567,9 @@ mod win_app {
 
                 if animating {
                     let frame_start = Instant::now();
+                    let mut dispatched_any_msg = false;
                     while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        dispatched_any_msg = true;
                         if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
                             running = false;
                             break;
@@ -4559,6 +4585,7 @@ mod win_app {
                     }
                     if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
                         next_sw_deadline = None;
+                        fast_vsync_streak = 0;
                         continue;
                     }
 
@@ -4570,13 +4597,8 @@ mod win_app {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
-                                if !IsIconic(hwnd).as_bool() {
-                                    let _ = sync_window_geometry_if_needed(hwnd, ctx, false);
-                                }
-                                ctx.ui.current_monitor_hz = ctx.monitor_hz;
-                                ctx.ui.current_monitor_phys_size = ctx.monitor_phys_size;
-                                ctx.ui.is_window_focused = GetForegroundWindow() == hwnd;
-                                {
+                                if dispatched_any_msg {
+                                    ctx.ui.is_window_focused = GetForegroundWindow() == hwnd;
                                     let _busy = watchdog::begin_ui_busy(UiStage::Drain, 0);
                                     if ctx.ui.drain_messages(&mut ctx.renderer) {
                                         settings::refresh();
@@ -4607,19 +4629,31 @@ mod win_app {
                     // opacity-0.0 frame presented, skipping frame wait so idle sleep engages immediately!
                     if flush_pending_os_minimize_if_needed(hwnd) {
                         next_sw_deadline = None;
+                        fast_vsync_streak = 0;
                         continue;
                     }
 
                     // Single-source pacing:
-                    // - Focused hardware VSync (`sync_interval > 0`): `Present` blocks only once two frames are
-                    //   queued; otherwise the frame waits for the compositor's next vblank here.
+                    // - Focused hardware VSync (`sync_interval > 0`): driven by DXGI VBlank, as `Present` blocks
+                    //   once two frames are queued. Only after 3+ consecutive sub-45% early returns (genuine
+                    //   DXGI occlusion / disabled-VSync spin) the frame waits here, never after a single fast
+                    //   flip-queue present or mid-VBlank wake from `GetMessageW`. That wait ends on the
+                    //   compositor's next vblank: sleeping `1 / Hz` would drift past one about once a second.
                     // - Unfocused visible Lyrics & software-paced paths (`sync_interval == 0`): driven SOLELY by the
                     //   monotonic high-res waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) with zero beat-frequency jitter!
                     let (sync_interval, resolved_hz, sw_target_ns) = pacing;
                     let wait_ns = if sync_interval > 0 {
                         next_sw_deadline = None;
                         let elapsed = frame_start.elapsed();
-                        if elapsed < Duration::from_secs(1) / resolved_hz.max(30) {
+                        let elapsed_ns = elapsed.as_nanos() as u64;
+                        let min_ns = 1_000_000_000u64 / (resolved_hz.max(30) as u64);
+                        let fast_threshold_ns = (min_ns * 45) / 100;
+                        if elapsed_ns < fast_threshold_ns {
+                            fast_vsync_streak = fast_vsync_streak.saturating_add(1);
+                        } else {
+                            fast_vsync_streak = 0;
+                        }
+                        if fast_vsync_streak >= 3 {
                             crate::vsync_wait_ns(
                                 win_compat::compositor_vblank_clock(),
                                 crate::plugins::clock_shm::query_qpc(),
@@ -4631,6 +4665,7 @@ mod win_app {
                             0
                         }
                     } else if let Some(target_ns) = sw_target_ns {
+                        fast_vsync_streak = 0;
                         crate::compute_monotonic_sw_wait_ns(
                             Instant::now(),
                             frame_start,
@@ -4639,6 +4674,7 @@ mod win_app {
                         )
                     } else {
                         next_sw_deadline = None;
+                        fast_vsync_streak = 0;
                         0
                     };
 
@@ -4646,34 +4682,49 @@ mod win_app {
                         if let Some(th) = hr_timer {
                             let due_100ns = -((wait_ns / 100) as i64);
                             if SetWaitableTimer(th, &due_100ns, 0, None, None, false).is_ok() {
-                                if resolved_hz <= 35 {
-                                    // Wake immediately (<0.1ms) on mouse/wheel/key input or WM_APP_AUDIO_WAKE (new motion frame),
-                                    // and on global hotkeys and sent messages (activation, snapping) that would
-                                    // otherwise sit out a 125-250 ms tick.
-                                    let handles = [th];
-                                    let wait_ms = ((wait_ns / 1_000_000) as u32)
-                                        .saturating_add(12)
-                                        .clamp(40, 500);
-                                    let _ = MsgWaitForMultipleObjectsEx(
-                                        Some(&handles),
-                                        wait_ms,
-                                        QS_ALLINPUT,
-                                        MWMO_INPUTAVAILABLE,
-                                    );
-                                    let rest_ns =
-                                        crate::min_frame_wait_ns(frame_start.elapsed(), monitor_hz);
-                                    let due_100ns = -((rest_ns / 100) as i64);
-                                    if rest_ns >= 250_000
-                                        && SetWaitableTimer(th, &due_100ns, 0, None, None, false)
-                                            .is_ok()
-                                    {
-                                        let _ = WaitForSingleObject(th, 50);
+                                // Mouse, keyboard, hotkeys and sent messages are handled at once (<0.1ms), so
+                                // Win32 input never stalls. What they changed is drawn on the next regular
+                                // frame; a slow playback tick (125-250 ms) is instead cut short to one
+                                // monitor refresh. A frame per mouse report would be up to 8000 a second.
+                                let handles = [th];
+                                let input_came = windows::Win32::Foundation::WAIT_EVENT(1);
+                                let wait_ms = ((wait_ns / 1_000_000) as u32)
+                                    .saturating_add(16)
+                                    .clamp(20, 500);
+                                while MsgWaitForMultipleObjectsEx(
+                                    Some(&handles),
+                                    wait_ms,
+                                    QS_ALLINPUT,
+                                    MWMO_INPUTAVAILABLE,
+                                ) == input_came
+                                {
+                                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                                        if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                                            running = false;
+                                            break;
+                                        }
+                                        let _ = TranslateMessage(&msg);
+                                        {
+                                            let _busy =
+                                                watchdog::begin_ui_busy(UiStage::WndProc, msg.message);
+                                            DispatchMessageW(&msg);
+                                        }
                                     }
-                                } else {
-                                    let wait_ms = ((wait_ns / 1_000_000) as u32)
-                                        .saturating_add(16)
-                                        .clamp(20, 200);
-                                    let _ = WaitForSingleObject(th, wait_ms);
+                                    if !running {
+                                        break;
+                                    }
+                                    if resolved_hz <= 35 {
+                                        let rest_ns =
+                                            crate::min_frame_wait_ns(frame_start.elapsed(), monitor_hz);
+                                        let due_100ns = -((rest_ns / 100) as i64);
+                                        if rest_ns >= 250_000
+                                            && SetWaitableTimer(th, &due_100ns, 0, None, None, false)
+                                                .is_ok()
+                                        {
+                                            let _ = WaitForSingleObject(th, 50);
+                                        }
+                                        break;
+                                    }
                                 }
                             }
                         } else {
@@ -4682,6 +4733,7 @@ mod win_app {
                     }
                 } else {
                     next_sw_deadline = None;
+                    fast_vsync_streak = 0;
                     // === IDLE / SILENT STATE: Monitor-paced non-blocking present if dirty (prevents 300-1000Hz
                     //     paused mouse-move Present(0, 0) GPU storms!), then block in kernel `GetMessageW` (0.00% CPU/GPU!) ===
                     let (should_draw, idle_mon_hz) = if is_minimized {

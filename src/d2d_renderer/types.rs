@@ -1775,7 +1775,33 @@ pub struct RowFxSlot {
     pub used_dip_w: f32,
     pub used_dip_h: f32,
     pub pad_dip: f32,
+    pub written_at_flush_seq: u64,
 }
+
+#[cfg(feature = "full-app")]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(in crate::d2d_renderer) struct DanmakuSpriteKey {
+    pub(in crate::d2d_renderer) text_hash: u64,
+    pub(in crate::d2d_renderer) font_size_q: u16,
+    pub(in crate::d2d_renderer) color_rgb: u32,
+    pub(in crate::d2d_renderer) outline: bool,
+    pub(in crate::d2d_renderer) dpi_q: u16,
+}
+
+#[cfg(feature = "full-app")]
+pub(in crate::d2d_renderer) struct CachedDanmakuSprite {
+    pub(in crate::d2d_renderer) bitmap: ID2D1Bitmap1,
+    pub(in crate::d2d_renderer) text: String,
+    pub(in crate::d2d_renderer) dip_w: f32,
+    pub(in crate::d2d_renderer) dip_h: f32,
+    pub(in crate::d2d_renderer) box_h: f32,
+    pub(in crate::d2d_renderer) pad_x: f32,
+    pub(in crate::d2d_renderer) pad_y: f32,
+}
+
+#[cfg(feature = "full-app")]
+pub(in crate::d2d_renderer) const DANMAKU_SPRITE_CACHE_CAP: usize = 96;
+pub(in crate::d2d_renderer) const ARC_GEOM_CACHE_CAP: usize = 128;
 
 pub struct ActiveGlowSlot {
     pub bitmap: Option<ID2D1Bitmap1>,
@@ -2146,6 +2172,8 @@ pub(in crate::d2d_renderer) struct MotionTextureEntry {
     pub(in crate::d2d_renderer) cached_seq: u64,
     pub(in crate::d2d_renderer) last_used_frame: u64,
     pub(in crate::d2d_renderer) last_bgra_arc: Option<std::sync::Arc<Vec<u8>>>,
+    pub(in crate::d2d_renderer) last_bgra_ptr: usize,
+    pub(in crate::d2d_renderer) last_bgra_sample: u64,
 }
 
 pub(in crate::d2d_renderer) struct DirtyPresentationState {

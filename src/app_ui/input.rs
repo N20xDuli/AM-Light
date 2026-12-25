@@ -97,20 +97,44 @@ impl AppUi {
             }
             let (mx, my) = self.mouse_pos;
             if self.bili_video_stage.active_popover.is_some() {
+                if self.bili_video_stage.active_popover == Some(BiliVideoPopover::Volume)
+                    && ((self.bili_video_stage.popover_rect.w > 0.0
+                        && self.bili_video_stage.popover_rect.contains(mx, my))
+                        || (self.bili_video_stage.volume_btn_rect.w > 0.0
+                            && self.bili_video_stage.volume_btn_rect.contains(mx, my)))
+                {
+                    let delta = (delta_notches * 0.05).clamp(-0.20, 0.20) as f64;
+                    let cur = self
+                        .smtc
+                        .volume
+                        .unwrap_or(self.settings.playback_volume)
+                        .clamp(0.0, 1.0);
+                    let next = (cur + delta).clamp(0.0, 1.0);
+                    self.execute_action(UiAction::SetVolumeRatio(next));
+                    self.show_bili_shortcut_osd(format!("音量 {:.0}%", next * 100.0));
+                    return;
+                }
                 if self.bili_video_stage.popover_rect.w > 0.0
                     && self.bili_video_stage.popover_rect.contains(mx, my)
                 {
                     return;
                 }
                 self.bili_video_stage.active_popover = None;
+                self.bili_video_stage.volume_popover_opened_by_hover = false;
                 return;
             }
-            let in_vol = self.bili_video_stage.volume_bar_rect.w > 0.0
+            let in_vol = (self.bili_video_stage.volume_bar_rect.w > 0.0
                 && self
                     .bili_video_stage
                     .volume_bar_rect
                     .inset(-10.0, -10.0)
-                    .contains(mx, my);
+                    .contains(mx, my))
+                || (self.bili_video_stage.volume_btn_rect.w > 0.0
+                    && self
+                        .bili_video_stage
+                        .volume_btn_rect
+                        .inset(-8.0, -8.0)
+                        .contains(mx, my));
             let in_player = self.is_window_fullscreen
                 || (self.bili_video_stage.player_rect.w > 0.0
                     && self.bili_video_stage.player_rect.contains(mx, my));
@@ -920,26 +944,105 @@ impl AppUi {
         }
         if self.bili_video_stage.open {
             let now = Instant::now();
-            self.last_mouse_move_at = now;
             let active_area = if self.is_window_fullscreen {
                 self.bili_video_stage.stage_rect
             } else {
                 self.bili_video_stage.player_rect
             };
+            let was_in_player = self.bili_video_stage.pointer_in_player;
             let in_player = x >= 0.0 && y >= 0.0 && active_area.w > 1.0 && active_area.contains(x, y);
+            let hud_woke = in_player && moved && self.bili_video_stage.hud_alpha < 0.99;
             if in_player {
                 self.bili_video_stage.pointer_in_player = true;
                 self.bili_video_stage.pointer_left_player_at = None;
                 if moved {
                     self.bili_video_stage.last_player_activity_at = now;
                 }
-            } else if self.bili_video_stage.pointer_in_player {
+            } else if was_in_player {
                 self.bili_video_stage.pointer_in_player = false;
                 self.bili_video_stage.pointer_left_player_at = Some(now);
             }
-            let over = x >= 0.0 && y >= 0.0 && self.is_interactive_at(x, y);
+
+            let mut vol_pop_changed = false;
+            let vol_btn = self.bili_video_stage.volume_btn_rect;
+            if vol_btn.w > 1.0 && x >= 0.0 && y >= 0.0 {
+                if vol_btn.contains(x, y) && self.bili_video_stage.active_popover.is_none() {
+                    self.bili_video_stage.active_popover = Some(BiliVideoPopover::Volume);
+                    self.bili_video_stage.volume_popover_opened_by_hover = true;
+                    self.bili_video_stage.popover_anchor = vol_btn;
+                    self.bili_video_stage.popover_open_t =
+                        if self.settings.reduce_motion { 1.0 } else { 0.18 };
+                    vol_pop_changed = true;
+                } else if self.bili_video_stage.active_popover == Some(BiliVideoPopover::Volume)
+                    && self.bili_video_stage.volume_popover_opened_by_hover
+                    && !self.mouse_down
+                {
+                    let pop = self.bili_video_stage.popover_rect;
+                    let in_btn = vol_btn.inset(-8.0, -8.0).contains(x, y);
+                    let in_pop = pop.w > 1.0 && pop.inset(-10.0, -10.0).contains(x, y);
+                    let in_bridge = if pop.w > 1.0 {
+                        let bx0 = vol_btn.x.min(pop.x) - 8.0;
+                        let bx1 = vol_btn.right().max(pop.right()) + 8.0;
+                        let by0 = vol_btn.y.min(pop.y);
+                        let by1 = vol_btn.bottom().max(pop.bottom());
+                        RectF::new(bx0, by0, (bx1 - bx0).max(1.0), (by1 - by0).max(1.0))
+                            .contains(x, y)
+                    } else {
+                        false
+                    };
+                    if pop.w > 1.0 && !in_btn && !in_pop && !in_bridge {
+                        self.bili_video_stage.active_popover = None;
+                        self.bili_video_stage.volume_popover_opened_by_hover = false;
+                        vol_pop_changed = true;
+                    }
+                }
+            }
+
+            let hit_idx = if x >= 0.0 && y >= 0.0 {
+                self.hit_regions
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, hr)| hr.rect.contains(x, y))
+                    .and_then(|(idx, hr)| (!matches!(hr.action, UiAction::SwallowClick)).then_some(idx))
+            } else {
+                None
+            };
+            let hit_changed = hit_idx != self.bili_video_stage.last_hover_hit_idx;
+            self.bili_video_stage.last_hover_hit_idx = hit_idx;
+            let over = hit_idx.is_some();
+            let over_changed = over != self.last_hovered_interactive;
             self.last_hovered_interactive = over;
-            return true;
+
+            let was_in_left = prev.0 >= 0.0
+                && prev.1 >= 0.0
+                && self.bili_video_stage.left_scroll_rect.w > 0.0
+                && self.bili_video_stage.left_scroll_rect.contains(prev.0, prev.1);
+            let now_in_left = x >= 0.0
+                && y >= 0.0
+                && self.bili_video_stage.left_scroll_rect.w > 0.0
+                && self.bili_video_stage.left_scroll_rect.contains(x, y);
+            let was_in_right = prev.0 >= 0.0
+                && prev.1 >= 0.0
+                && self.bili_video_stage.right_scroll_rect.w > 0.0
+                && self.bili_video_stage.right_scroll_rect.contains(prev.0, prev.1);
+            let now_in_right = x >= 0.0
+                && y >= 0.0
+                && self.bili_video_stage.right_scroll_rect.w > 0.0
+                && self.bili_video_stage.right_scroll_rect.contains(x, y);
+            let scroll_zone_changed = (was_in_left != now_in_left) || (was_in_right != now_in_right);
+            let is_playing = self.smtc.status == "Playing" && !self.playback_loading;
+
+            return is_playing
+                || was_in_player != in_player
+                || hit_changed
+                || over_changed
+                || hud_woke
+                || vol_pop_changed
+                || scroll_zone_changed
+                || banner_hover_changed
+                || self.bili_video_stage.has_active_player_layout_anim()
+                || self.bili_video_stage.has_active_scroll();
         }
         if self.show_lyrics_overlay {
             if moved
@@ -983,7 +1086,19 @@ impl AppUi {
             return true;
         }
         let tb_changed = was_in_tb != now_in_tb;
-        let over_now = x >= 0.0 && y >= 0.0 && self.is_interactive_at(x, y);
+        let main_hit_idx = if x >= 0.0 && y >= 0.0 {
+            self.hit_regions
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, hr)| hr.rect.contains(x, y))
+                .and_then(|(idx, hr)| (!matches!(hr.action, UiAction::SwallowClick)).then_some(idx))
+        } else {
+            None
+        };
+        let main_hit_changed = main_hit_idx != self.bili_video_stage.last_main_hover_hit_idx;
+        self.bili_video_stage.last_main_hover_hit_idx = main_hit_idx;
+        let over_now = main_hit_idx.is_some();
         let changed_over = over_now != self.last_hovered_interactive;
         self.last_hovered_interactive = over_now;
         // Only wake idle/paused renders when pointer actually hits/leaves an interactive control,
@@ -1022,7 +1137,7 @@ impl AppUi {
             && y >= 0.0
             && self.alpha_index.hit_rect.w > 0.0
             && self.alpha_index.hit_rect.contains(x, y);
-        over_now
+        main_hit_changed
             || changed_over
             || tb_changed
             || banner_hover_changed
@@ -1053,11 +1168,19 @@ impl AppUi {
         self.mouse_pos = (-9999.0, -9999.0);
         self.last_hovered_interactive = false;
         self.last_comments_hover_hit = None;
+        self.bili_video_stage.last_hover_hit_idx = None;
+        self.bili_video_stage.last_main_hover_hit_idx = None;
         self.banner_hovered = false;
         self.banner_hover_last_at = None;
         if !matches!(self.active_drag, Some(ActiveDrag::VerticalVolume(_))) {
             self.show_volume_popover = false;
             self.volume_popover_leave_sec = 0.0;
+            if self.bili_video_stage.active_popover == Some(BiliVideoPopover::Volume)
+                && self.bili_video_stage.volume_popover_opened_by_hover
+            {
+                self.bili_video_stage.active_popover = None;
+                self.bili_video_stage.volume_popover_opened_by_hover = false;
+            }
         }
         if self.bili_video_stage.open {
             self.bili_video_stage.pointer_in_player = false;
@@ -1600,14 +1723,19 @@ impl AppUi {
                             | UiAction::ToggleBiliPortraitScrollMode
                             | UiAction::ToggleBiliVideoStats
                             | UiAction::ToggleBiliLoopSingle
+                            | UiAction::ScrubVerticalVolume(_)
+                            | UiAction::ToggleBiliMute
+                            | UiAction::SetVolumeRatio(_)
                     );
                     if is_pop_action {
                         self.execute_action(act);
                     } else if !in_pop {
                         self.bili_video_stage.active_popover = None;
+                        self.bili_video_stage.volume_popover_opened_by_hover = false;
                     }
                 } else if !in_pop {
                     self.bili_video_stage.active_popover = None;
+                    self.bili_video_stage.volume_popover_opened_by_hover = false;
                 }
                 return true;
             }

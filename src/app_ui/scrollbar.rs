@@ -128,7 +128,7 @@ impl PageScrollbarState {
 
         if scrolling_now || dragging {
             self.hold_remaining_sec = SCROLLBAR_ACTIVE_HOLD_SEC;
-        } else if !hovered && self.hold_remaining_sec > 0.0 {
+        } else if self.hold_remaining_sec > 0.0 {
             self.hold_remaining_sec = (self.hold_remaining_sec - dt).max(0.0);
         }
 

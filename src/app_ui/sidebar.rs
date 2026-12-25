@@ -100,19 +100,15 @@ pub(crate) fn resolve_minimal_pill_subtitle(
             };
             let t = position_sec + off;
             if t.is_finite() {
-                let mut best: Option<(f64, usize)> = None;
-                for (idx, line) in parsed.lines.iter().enumerate() {
-                    if line.start_sec.is_finite() && line.start_sec <= t {
-                        match best {
-                            None => best = Some((line.start_sec, idx)),
-                            Some((best_s, _)) if line.start_sec >= best_s => {
-                                best = Some((line.start_sec, idx));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if let Some((_, active_idx)) = best {
+                let pos = parsed
+                    .lines
+                    .partition_point(|line| line.start_sec.is_finite() && line.start_sec <= t);
+                let active_idx = if pos > 0 {
+                    Some(pos - 1)
+                } else {
+                    None
+                };
+                if let Some(active_idx) = active_idx {
                     let raw = parsed.lines[active_idx].text.trim();
                     if !raw.is_empty() {
                         let normalized = if raw.contains('\n') || raw.contains('\r') {
@@ -564,10 +560,13 @@ impl AppUi {
         self.custom_bg_config().fingerprint().hash(&mut h);
         r.artwork_upload_gen().hash(&mut h);
         self.lib_cards_rev.hash(&mut h);
+        self.lib_songs_rev.hash(&mut h);
         self.local_lib_rev.hash(&mut h);
         self.downloads_rev.hash(&mut h);
         self.recent_history_rev.hash(&mut h);
         self.detail_req_seq.hash(&mut h);
+        self.detail_data_rev.hash(&mut h);
+        self.detail_sort_mode.hash(&mut h);
         self.home_sections.len().hash(&mut h);
         self.home_shelves.len().hash(&mut h);
         self.browse_shelves.len().hash(&mut h);
@@ -600,6 +599,7 @@ impl AppUi {
             }
             PageRoute::Search => {
                 self.search_query.hash(&mut h);
+                self.search_filter.hash(&mut h);
                 self.search_songs.len().hash(&mut h);
                 self.search_albums.len().hash(&mut h);
                 self.search_artists.len().hash(&mut h);
@@ -3173,7 +3173,7 @@ impl AppUi {
         r: &mut D2DRenderer,
         clip: RectF,
         y: f32,
-        row_key: &str,
+        row_key_hash: u64,
         title: &str,
         subtitle: &str,
         artwork_url: Option<&str>,
@@ -3185,10 +3185,13 @@ impl AppUi {
         let row = RectF::new(8.0, y, clip.w - 16.0, row_h);
         if row.bottom() >= clip.y && row.y <= clip.bottom() {
             let over_pill = self.minimal_pill_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let in_compact_chrome = !self.minimal_mode
+                && (self.mouse_pos.1 < TOP_BAR_GUARD_H || self.mouse_pos.1 > clip.bottom() - 136.0);
             let hov = !over_pill
+                && !in_compact_chrome
                 && clip.contains(self.mouse_pos.0, self.mouse_pos.1)
                 && row.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let ht = self.eval_hover_alpha(fnv1a_hover_key("min_item", row_key), hov);
+            let ht = self.eval_hover_alpha(row_key_hash, hov);
             if is_active {
                 r.fill_rounded_rect(row, 8.0, Theme::row_active());
             } else if ht > 0.008 {
@@ -3291,6 +3294,13 @@ impl AppUi {
                 continue;
             }
             drew_any = true;
+            let hdr_h = if !shelf.title.is_empty() { 24.0 } else { 0.0 };
+            let items_h = shelf.items.len() as f32 * MINIMAL_ROW_STRIDE;
+            let shelf_h = hdr_h + items_h + 6.0;
+            if y + shelf_h < clip.y || y > clip.bottom() {
+                y += shelf_h;
+                continue;
+            }
             if !shelf.title.is_empty() {
                 let hdr = RectF::new(14.0, y, clip.w - 28.0, 22.0);
                 if hdr.bottom() >= clip.y && hdr.y <= clip.bottom() {
@@ -3307,12 +3317,12 @@ impl AppUi {
                 }
                 y += 24.0;
             }
-            for (i_idx, item) in shelf.items.iter().enumerate() {
-                // Off-screen rows: advance layout only (no key/action string allocations).
-                if y + MINIMAL_ROW_H < clip.y || y > clip.bottom() {
-                    y += MINIMAL_ROW_STRIDE;
-                    continue;
-                }
+            let first = ((clip.y - y) / MINIMAL_ROW_STRIDE).floor().max(0.0) as usize;
+            let end = ((clip.bottom() - y) / MINIMAL_ROW_STRIDE).ceil().max(0.0) as usize;
+            let count = shelf.items.len();
+            for i_idx in first.min(count)..end.min(count) {
+                let item = &shelf.items[i_idx];
+                let ry = y + i_idx as f32 * MINIMAL_ROW_STRIDE;
                 let is_direct = matches!(
                     item.kind.as_str(),
                     "songs" | "song" | "stations" | "station" | "ne-song" | "qq-song" | "kg-song" | "kg-fm"
@@ -3334,13 +3344,15 @@ impl AppUi {
                         title_hint: item.title.clone(),
                     })
                 };
-                let rk = format!("ed_{s_idx}_{i_idx}_{}", item.id);
+                let rk = fnv1a_hover_key("min_ed", &item.id)
+                    ^ ((s_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                    ^ ((i_idx as u64) << 32);
                 let art = (!item.artwork_url.is_empty()).then_some(item.artwork_url.as_str());
-                y = self.draw_minimal_media_row(
+                let _ = self.draw_minimal_media_row(
                     r,
                     clip,
-                    y,
-                    &rk,
+                    ry,
+                    rk,
                     &item.title,
                     &item.subtitle,
                     art,
@@ -3349,16 +3361,17 @@ impl AppUi {
                     act,
                 );
             }
-            y += 6.0;
+            y += items_h + 6.0;
         }
 
         if !drew_any && !fallback_cards.is_empty() {
             drew_any = true;
-            for (idx, c) in fallback_cards.iter().enumerate() {
-                if y + MINIMAL_ROW_H < clip.y || y > clip.bottom() {
-                    y += MINIMAL_ROW_STRIDE;
-                    continue;
-                }
+            let first = ((clip.y - y) / MINIMAL_ROW_STRIDE).floor().max(0.0) as usize;
+            let end = ((clip.bottom() - y) / MINIMAL_ROW_STRIDE).ceil().max(0.0) as usize;
+            let count = fallback_cards.len();
+            for idx in first.min(count)..end.min(count) {
+                let c = &fallback_cards[idx];
+                let ry = y + idx as f32 * MINIMAL_ROW_STRIDE;
                 let is_direct = matches!(
                     c.kind.as_str(),
                     "songs" | "song" | "stations" | "station" | "ne-song" | "qq-song" | "kg-song" | "kg-fm"
@@ -3378,12 +3391,12 @@ impl AppUi {
                         title_hint: c.title.clone(),
                     })
                 };
-                let rk = format!("fb_{idx}_{}", c.id);
-                y = self.draw_minimal_media_row(
+                let rk = fnv1a_hover_key("min_fb", &c.id) ^ ((idx as u64) << 32);
+                let _ = self.draw_minimal_media_row(
                     r,
                     clip,
-                    y,
-                    &rk,
+                    ry,
+                    rk,
                     &c.title,
                     &c.subtitle,
                     c.artwork_url.as_deref(),
@@ -3392,9 +3405,13 @@ impl AppUi {
                     act,
                 );
             }
+            y += count as f32 * MINIMAL_ROW_STRIDE;
         }
 
         if !drew_any {
+            if !self.minimal_mode {
+                return 0.0;
+            }
             r.draw_text(
                 if is_loading { "加载中…" } else { "暂无内容" },
                 RectF::new(14.0, clip.y + 24.0, clip.w - 28.0, 26.0),
@@ -3553,12 +3570,12 @@ impl AppUi {
                         || cur_aid
                             .as_deref()
                             .is_some_and(|a| !a.is_empty() && tr.effective_adam_id_str() == a);
-                    let rk = format!("dt_{idx}_{}", tr.name);
+                    let rk = fnv1a_hover_key("min_dt", &tr.name) ^ ((idx as u64) << 32);
                     let _ = self.draw_minimal_media_row(
                         r,
                         clip,
                         ry,
-                        &rk,
+                        rk,
                         &tr.name,
                         &tr.artist_name,
                         tr.artwork_url.as_deref(),
@@ -3582,6 +3599,9 @@ impl AppUi {
                 let songs = self.lib_songs_with_hybrid_arc();
                 let total = songs.len();
                 if total == 0 {
+                    if !self.minimal_mode {
+                        return 0.0;
+                    }
                     let loading = self
                         .lib_in_flight
                         .get("songs")
@@ -3606,12 +3626,12 @@ impl AppUi {
                     let tr = &songs[idx];
                     let ry = y0 + (idx as f32) * row_stride;
                     let is_act = !cur_title.is_empty() && tr.name == cur_title;
-                    let rk = format!("ls_{idx}_{}", tr.name);
+                    let rk = fnv1a_hover_key("min_ls", &tr.name) ^ ((idx as u64) << 32);
                     let _ = self.draw_minimal_media_row(
                         r,
                         clip,
                         ry,
-                        &rk,
+                        rk,
                         &tr.name,
                         &tr.artist_name,
                         tr.artwork_url.as_deref(),
@@ -3631,6 +3651,9 @@ impl AppUi {
                 let row_stride = 40.0f32;
                 let total = self.downloads_info.items.len();
                 if total == 0 {
+                    if !self.minimal_mode {
+                        return 0.0;
+                    }
                     r.draw_text(
                         "暂无内容",
                         RectF::new(14.0, clip.y + 24.0, clip.w - 28.0, 26.0),
@@ -3650,12 +3673,12 @@ impl AppUi {
                 for idx in first_vis..last_vis {
                     let dl = &items[idx];
                     let ry = y0 + (idx as f32) * row_stride;
-                    let rk = format!("dl_{idx}_{}", dl.path);
+                    let rk = fnv1a_hover_key("min_dl", &dl.path) ^ ((idx as u64) << 32);
                     let _ = self.draw_minimal_media_row(
                         r,
                         clip,
                         ry,
-                        &rk,
+                        rk,
                         &dl.title,
                         &dl.artist,
                         None,
@@ -3674,6 +3697,9 @@ impl AppUi {
                 let row_stride = 40.0f32;
                 let total = songs.len();
                 if total == 0 {
+                    if !self.minimal_mode {
+                        return 0.0;
+                    }
                     let empty_lbl = if self.local_scanning {
                         "正在扫描本地音乐..."
                     } else {
@@ -3699,12 +3725,12 @@ impl AppUi {
                     let tr = &songs[idx];
                     let ry = y0 + (idx as f32) * row_stride;
                     let is_act = !cur_title.is_empty() && tr.name == cur_title;
-                    let rk = format!("lm_{idx}_{}", tr.id);
+                    let rk = fnv1a_hover_key("min_lm", &tr.id) ^ ((idx as u64) << 32);
                     let _ = self.draw_minimal_media_row(
                         r,
                         clip,
                         ry,
-                        &rk,
+                        rk,
                         &tr.name,
                         &tr.artist_name,
                         tr.artwork_url.as_deref(),
@@ -3737,6 +3763,9 @@ impl AppUi {
                 let row_stride = 40.0f32;
                 let total = cards_total;
                 if total == 0 {
+                    if !self.minimal_mode {
+                        return 0.0;
+                    }
                     r.draw_text(
                         if loading { "加载中…" } else { "暂无内容" },
                         RectF::new(14.0, clip.y + 24.0, clip.w - 28.0, 26.0),
@@ -3752,15 +3781,14 @@ impl AppUi {
                 let first_vis = (((clip.y - y0) / row_stride).floor().max(0.0) as usize).min(total);
                 let last_vis =
                     ((((clip.bottom() - y0) / row_stride).ceil().max(0.0) as usize) + 1).min(total);
-                // Clone only the ~10 visible cards (not the whole library list) per frame.
-                let vis_cards: Vec<MediaCardItem> = self
+                let cards = self
                     .lib_cards
-                    .get(key)
-                    .and_then(|v| v.get(first_vis..last_vis.min(v.len())))
-                    .map(|s| s.to_vec())
+                    .get_mut(key)
+                    .map(std::mem::take)
                     .unwrap_or_default();
-                for (vi, c) in vis_cards.iter().enumerate() {
-                    let idx = first_vis + vi;
+                let key_tag = fnv1a_hover_key("min_lc", key);
+                for idx in first_vis..last_vis.min(cards.len()) {
+                    let c = &cards[idx];
                     let ry = y0 + (idx as f32) * row_stride;
                     let is_direct = c.track_input.is_some()
                         || matches!(c.kind.as_str(), "songs" | "song" | "stations" | "station");
@@ -3779,12 +3807,12 @@ impl AppUi {
                             title_hint: c.title.clone(),
                         })
                     };
-                    let rk = format!("lc_{key}_{idx}_{}", c.id);
+                    let rk = key_tag ^ fnv1a_hover_key("c", &c.id) ^ ((idx as u64) << 32);
                     let _ = self.draw_minimal_media_row(
                         r,
                         clip,
                         ry,
-                        &rk,
+                        rk,
                         &c.title,
                         &c.subtitle,
                         c.artwork_url.as_deref(),
@@ -3792,6 +3820,9 @@ impl AppUi {
                         !is_direct,
                         act,
                     );
+                }
+                if let Some(slot) = self.lib_cards.get_mut(key) {
+                    *slot = cards;
                 }
                 (total as f32) * row_stride + 12.0
             }
@@ -4182,13 +4213,40 @@ impl AppUi {
     }
 
     fn current_track_plugin_payload_json(&self) -> String {
-        serde_json::json!({
-            "id": "",
-            "title": self.smtc.title,
-            "artist": self.smtc.artist,
-            "album": self.smtc.album,
+        use std::cell::RefCell;
+        thread_local! {
+            static PAYLOAD_CACHE: RefCell<(String, String, String, String, String)> =
+                const { RefCell::new((String::new(), String::new(), String::new(), String::new(), String::new())) };
+        }
+        let id = self.smtc.adam_id.as_deref().unwrap_or("");
+        PAYLOAD_CACHE.with(|cell| {
+            let mut c = cell.borrow_mut();
+            if !c.4.is_empty()
+                && c.0 == id
+                && c.1 == self.smtc.title
+                && c.2 == self.smtc.artist
+                && c.3 == self.smtc.album
+            {
+                return c.4.clone();
+            }
+            let json = serde_json::json!({
+                "id": id,
+                "title": self.smtc.title,
+                "artist": self.smtc.artist,
+                "album": self.smtc.album,
+            })
+            .to_string();
+            c.0.clear();
+            c.0.push_str(id);
+            c.1.clear();
+            c.1.push_str(&self.smtc.title);
+            c.2.clear();
+            c.2.push_str(&self.smtc.artist);
+            c.3.clear();
+            c.3.push_str(&self.smtc.album);
+            c.4 = json.clone();
+            json
         })
-        .to_string()
     }
 
     fn plugin_slot_action(

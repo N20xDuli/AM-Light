@@ -12,6 +12,10 @@ struct Preferences {
     surface: SettingsSurface,
     language: crate::i18n::AppLanguage,
     light: bool,
+    mouse_leave_tracked: bool,
+    nc_leave_tracked: bool,
+    cursor_hand: HCURSOR,
+    cursor_ibeam: HCURSOR,
 }
 thread_local! {
     static WINDOW: RefCell<Option<Preferences>> = const { RefCell::new(None) };
@@ -161,6 +165,10 @@ unsafe fn create(main: HWND) -> Result<Preferences, String> {
         surface: SettingsSurface::detached(),
         language: crate::i18n::active_language(),
         light: Theme::is_light(),
+        mouse_leave_tracked: false,
+        nc_leave_tracked: false,
+        cursor_hand: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+        cursor_ibeam: LoadCursorW(None, IDC_IBEAM).unwrap_or_default(),
     })
 }
 
@@ -169,6 +177,8 @@ unsafe fn hide(hwnd: HWND) {
     let _ = KillTimer(Some(hwnd), 1);
     let _ = ShowWindow(hwnd, SW_HIDE);
     access(|win, ui| {
+        win.mouse_leave_tracked = false;
+        win.nc_leave_tracked = false;
         win.surface.cancel_drag(ui);
         win.surface.dismiss_prompt();
         SettingsSurface::reset_focus(ui);
@@ -361,7 +371,24 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return LRESULT(0);
         }
         WM_DPICHANGED => {
-            let rect = &*(lp.0 as *const RECT);
+            let rect = if IsZoomed(hwnd).as_bool() {
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(
+                    MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                    &mut mi,
+                )
+                .as_bool()
+                {
+                    mi.rcWork
+                } else {
+                    *(lp.0 as *const RECT)
+                }
+            } else {
+                *(lp.0 as *const RECT)
+            };
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -433,7 +460,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 prefs.surface.draw_ex(ui, r, IsZoomed(hwnd).as_bool());
                 if prefs.surface.animating {
-                    Some(16)
+                    Some(8)
                 } else if ui.banner_text.as_ref().is_some_and(|(_, _, time)| {
                     time.elapsed().as_millis() < ui.banner_duration_ms as u128
                 }) {
@@ -452,30 +479,82 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
             let _ = ScreenToClient(hwnd, &mut p);
-            let (px, py) = (p.x as f32 / scale, p.y as f32 / scale);
-            let shape = access(|win, _| {
-                if win.surface.is_text_field_at(px, py) {
-                    Some(IDC_IBEAM)
+            let lx = p.x as f32 / scale;
+            let ly = p.y as f32 / scale;
+            let cursor = access(|win, _| {
+                if win.surface.is_text_field_at(lx, ly) {
+                    Some(win.cursor_ibeam)
+                } else if win.surface.interactive(lx, ly) {
+                    Some(win.cursor_hand)
                 } else {
-                    win.surface.interactive(px, py).then_some(IDC_HAND)
+                    None
                 }
-            });
-            if let Some(Some(shape)) = shape {
-                if let Ok(cur) = LoadCursorW(None, shape) {
+            })
+            .flatten();
+            if let Some(cur) = cursor {
+                if !cur.is_invalid() {
                     SetCursor(Some(cur));
                     return LRESULT(1);
                 }
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
+        WM_NCMOUSEMOVE => {
+            let need_track = access(|win, _| {
+                if !win.nc_leave_tracked {
+                    win.nc_leave_tracked = true;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if need_track {
+                let mut tracking = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE | TME_NONCLIENT,
+                    hwndTrack: hwnd,
+                    ..Default::default()
+                };
+                let _ = TrackMouseEvent(&mut tracking);
+            }
+            let need_paint = access(|win, ui| {
+                let had_hover = win.surface.last_hover_interactive
+                    || win.surface.last_hover_link_idx.is_some()
+                    || win.surface.last_hover_hit_idx.is_some();
+                if had_hover {
+                    win.surface.motion(ui, -1000., -1000.);
+                    win.surface.last_hover_interactive = false;
+                    win.surface.last_hover_link_idx = None;
+                    win.surface.last_hover_hit_idx = None;
+                }
+                had_hover
+            })
+            .unwrap_or(false);
+            if need_paint {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         WM_MOUSEMOVE => {
-            let mut tracking = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: hwnd,
-                ..Default::default()
-            };
-            let _ = TrackMouseEvent(&mut tracking);
+            let need_track = access(|win, _| {
+                if !win.mouse_leave_tracked {
+                    win.mouse_leave_tracked = true;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if need_track {
+                let mut tracking = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    ..Default::default()
+                };
+                let _ = TrackMouseEvent(&mut tracking);
+            }
             let need_paint = access(|win, ui| {
                 let was_int = win.surface.last_hover_interactive;
                 let was_link = win.surface.last_hover_link_idx;
@@ -493,8 +572,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 return LRESULT(0);
             }
         }
-        WM_MOUSELEAVE_MSG => {
+        WM_MOUSELEAVE_MSG | WM_NCMOUSELEAVE => {
             access(|win, ui| {
+                if msg == WM_NCMOUSELEAVE {
+                    win.nc_leave_tracked = false;
+                } else {
+                    win.mouse_leave_tracked = false;
+                }
                 win.surface.motion(ui, -1000., -1000.);
                 win.surface.last_hover_interactive = false;
                 win.surface.last_hover_link_idx = None;

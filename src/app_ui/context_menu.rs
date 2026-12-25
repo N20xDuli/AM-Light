@@ -152,25 +152,52 @@ impl AppUi {
         self.more_popover_artist_row_rect = RectF::default();
         self.more_popover_devices_row_rect = RectF::default();
         let has_album = !self.smtc.album.trim().is_empty();
-        let mut extra_rows = 0usize;
         let mut content_w = 224.0f32;
+        let mut extra_items: Vec<(SfIcon, String, UiAction, bool)> = Vec::with_capacity(3);
         if parsed_artists.len() == 1 {
-            extra_rows += 1;
-            let lbl = format!("前往艺人 · {}", parsed_artists[0]);
+            let a = parsed_artists[0].clone();
+            let lbl = format!("前往艺人 · {a}");
             content_w = content_w.max(r.measure_single_line_text_width(&lbl, 13.0, 600).ceil() + 74.0);
+            extra_items.push((
+                SfIcon::PersonSquare,
+                lbl,
+                UiAction::GoToArtistExact(a),
+                false,
+            ));
         } else if parsed_artists.len() >= 2 {
-            extra_rows += 1;
             let lbl = format!("前往艺人 ({} 位)", parsed_artists.len());
             content_w = content_w.max(r.measure_single_line_text_width(&lbl, 13.0, 600).ceil() + 88.0);
+            extra_items.push((
+                SfIcon::PersonSquare,
+                lbl,
+                UiAction::ToggleMorePopoverArtistSubmenu,
+                true,
+            ));
         }
         if has_album {
-            extra_rows += 1;
             let lbl = format!("前往专辑 · {}", self.smtc.album);
             content_w = content_w.max(r.measure_single_line_text_width(&lbl, 13.0, 600).ceil() + 74.0);
+            extra_items.push((
+                SfIcon::Albums,
+                lbl,
+                UiAction::GoToAlbumByName {
+                    album_name: self.smtc.album.clone(),
+                    artist_name: self.smtc.artist.clone(),
+                },
+                false,
+            ));
         }
-        if has_track && self.smtc.adam_id.as_deref().is_some_and(|a| !a.is_empty()) {
-            extra_rows += 1;
+        if has_track {
+            if let Some(aid) = self.smtc.adam_id.clone().filter(|s| !s.is_empty()) {
+                extra_items.push((
+                    SfIcon::Plus,
+                    "添加到资料库".to_string(),
+                    UiAction::AddSongToLibrary(aid),
+                    false,
+                ));
+            }
         }
+        let extra_rows = extra_items.len();
         let show_am_exclusive = self.is_am_exclusive_ui_eligible();
         let show_local_bitperfect = !show_am_exclusive && self.is_local_bitperfect_ui_eligible();
         // Only titles may widen the popover past its compact 256; longer status text wraps.
@@ -214,7 +241,7 @@ impl AppUi {
         let pop_w = content_w
             .clamp(224.0, 254.0)
             .max(status_w.min(312.0))
-            .min((area.w - 28.0).max(200.0));
+            .min((area.w - 24.0).max(200.0));
         let exclusive_sub_h = exclusive_row.as_ref().map_or(0.0, |(_, sub, ..)| {
             r.measure_wrapped_text_height(sub, pop_w - 108.0, 10.8, 500).ceil().max(16.0)
         });
@@ -223,10 +250,13 @@ impl AppUi {
         } else {
             0.0
         };
-        let dl_sub_h = r
-            .measure_wrapped_text_height(DL_LOCKED_HINT, pop_w - 24.0 - dl_right_reserve, 10.8, 500)
-            .ceil()
-            .max(16.0);
+        let dl_sub_h = if dl_show_unlock {
+            r.measure_wrapped_text_height(DL_LOCKED_HINT, pop_w - 24.0 - dl_right_reserve, 10.8, 500)
+                .ceil()
+                .max(16.0)
+        } else {
+            0.0
+        };
         let desktop_lyrics_sec_h = if dl_show_unlock { 36.0 + dl_sub_h } else { 44.0 };
         let sleep_sec_h = 102.0;
         let extra_row_h = 38.0;
@@ -237,21 +267,18 @@ impl AppUi {
         };
         // The volume row stays here only while the player bar has no room for its own slider.
         let show_volume_row = !self.bar_volume_visible;
-        let base_h = if show_volume_row { 128.0 } else { 62.0 }
+        let raw_pop_h = if show_volume_row { 128.0 } else { 62.0 }
             + sleep_sec_h
             + extra_sec_h
             + exclusive_sec_h
             + desktop_lyrics_sec_h;
         // In a very low window the device row is the one to do without.
-        let devices_h = if base_h + 46.0 <= area.h - 98.0 { 46.0 } else { 0.0 };
-        let pop_h = base_h + devices_h;
-        let computed_pop = RectF::new(
-            (area.center_x() + Theme::MINI_PLAYER_MAX_WIDTH * 0.5 - pop_w - 40.0)
-                .min(area.right() - pop_w - 24.0),
-            area.bottom() - Theme::MINI_PLAYER_HEIGHT - Theme::MINI_PLAYER_BOTTOM_MARGIN - pop_h - 10.0,
-            pop_w,
-            pop_h,
-        );
+        let devices_h = if raw_pop_h + 46.0 <= area.h - 100.0 { 46.0 } else { 0.0 };
+        let raw_pop_h = raw_pop_h + devices_h;
+        let pop_h = raw_pop_h.min((area.h - 100.0).max(160.0));
+        let pop_x = (area.center_x() + Theme::MINI_PLAYER_MAX_WIDTH * 0.5 - pop_w - 40.0)
+            .min(area.right() - pop_w - 24.0);
+        let computed_pop = popover_above_bar(area, pop_x, pop_w, pop_h);
         let pop = if is_closing && self.more_popover_rect.w > 10.0 && self.more_popover_rect.h > 10.0
         {
             self.more_popover_rect
@@ -294,6 +321,12 @@ impl AppUi {
             return;
         }
         let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
+        let more_clip = pop.inset(0.0, 6.0);
+        let more_clipped = raw_pop_h > pop_h + 0.5;
+        let more_hits_begin = self.hit_regions.len();
+        if more_clipped {
+            r.push_clip(more_clip);
+        }
         let lgd_hover_pill = |t: f32| {
             if Theme::is_light() {
                 Color::rgba(0, 0, 0, 0.065 * t)
@@ -505,49 +538,10 @@ impl AppUi {
         iy += sleep_sec_h;
 
         // 4: Artist / Album / Library
-        if extra_rows > 0 {
+        if !extra_items.is_empty() {
             r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
             iy += 4.0;
-            let mut items: Vec<(SfIcon, String, UiAction, bool)> = Vec::new();
-            if parsed_artists.len() == 1 {
-                let a = parsed_artists[0].clone();
-                items.push((
-                    SfIcon::PersonSquare,
-                    format!("前往艺人 · {a}"),
-                    UiAction::GoToArtistExact(a),
-                    false,
-                ));
-            } else if parsed_artists.len() >= 2 {
-                let count = parsed_artists.len();
-                items.push((
-                    SfIcon::PersonSquare,
-                    format!("前往艺人 ({count} 位)"),
-                    UiAction::ToggleMorePopoverArtistSubmenu,
-                    true,
-                ));
-            }
-            if has_album {
-                items.push((
-                    SfIcon::Albums,
-                    format!("前往专辑 · {}", self.smtc.album),
-                    UiAction::GoToAlbumByName {
-                        album_name: self.smtc.album.clone(),
-                        artist_name: self.smtc.artist.clone(),
-                    },
-                    false,
-                ));
-            }
-            if has_track {
-                if let Some(aid) = self.smtc.adam_id.clone().filter(|s| !s.is_empty()) {
-                    items.push((
-                        SfIcon::Plus,
-                        "添加到资料库".to_string(),
-                        UiAction::AddSongToLibrary(aid),
-                        false,
-                    ));
-                }
-            }
-            for (icon, lbl, act, has_sub) in items {
+            for (icon, lbl, act, has_sub) in extra_items {
                 let row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, 36.0);
                 if has_sub {
                     self.more_popover_artist_row_rect = row;
@@ -767,6 +761,18 @@ impl AppUi {
                 rect: RectF::new(vbar.x, iy + 26.0, vbar.w, 26.0),
                 action: UiAction::ScrubPopoverVolume(vbar),
             });
+        }
+        if more_clipped {
+            r.pop_clip();
+            let mut next = more_hits_begin;
+            for i in more_hits_begin..self.hit_regions.len() {
+                if let Some(rc) = intersect_rect(more_clip, self.hit_regions[i].rect) {
+                    self.hit_regions[i].rect = rc;
+                    self.hit_regions.swap(next, i);
+                    next += 1;
+                }
+            }
+            self.hit_regions.truncate(next);
         }
         Self::end_popover_morph_content(r, morph_guard);
         let sub_devices = self.more_popover_submenu_devices;
@@ -1436,6 +1442,12 @@ impl AppUi {
         &self,
         win_rect: RectF,
     ) -> (RectF, RectF, f32) {
+        if !self.show_sidebar_footer_popover
+            && !self.sidebar_footer_popover_morph.is_open
+            && !self.sidebar_footer_popover_morph.is_visible()
+        {
+            return (RectF::default(), RectF::default(), 0.0);
+        }
         let plugin_count = crate::plugins::bridge::list_active_plugin_backends().len();
         let total = PlaybackBackend::ALL.len() + plugin_count;
         let pop_w = (Theme::SIDEBAR_WIDTH - sidebar::SIDEBAR_FOOTER_MARGIN * 2.0)
@@ -1480,6 +1492,9 @@ impl AppUi {
         r: &mut D2DRenderer,
         win_rect: RectF,
     ) {
+        if !self.show_sidebar_footer_popover && !self.sidebar_footer_popover_morph.is_visible() {
+            return;
+        }
         let is_closing = !self.show_sidebar_footer_popover;
         let (anchor, computed_pop, anchor_r) =
             self.compute_sidebar_footer_popover_geometry(win_rect);
@@ -3111,40 +3126,45 @@ impl AppUi {
         for item in items {
             match item {
                 CtxMenuItem::StatusInfo { label, color } => {
-                    r.draw_text(
-                        &label,
-                        RectF::new(menu_r.x + 20.0, cy, menu_r.w - 40.0, info_h),
-                        11.5,
-                        600,
-                        color,
-                        TextAlign::Left,
-                        true,
-                        false,
-                    );
+                    if !clipped || (cy + info_h >= clip_r.y && cy <= clip_r.bottom()) {
+                        r.draw_text(
+                            &label,
+                            RectF::new(menu_r.x + 20.0, cy, menu_r.w - 40.0, info_h),
+                            11.5,
+                            600,
+                            color,
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+                    }
                     cy += info_h;
                 }
                 CtxMenuItem::Divider => {
-                    let inset_x = if is_now_playing { 20.0 } else { 14.0 };
-                    let div_col = if is_now_playing {
-                        if Theme::is_light() {
-                            Color::rgba(0, 0, 0, 0.07)
+                    if !clipped || (cy + div_h >= clip_r.y && cy <= clip_r.bottom()) {
+                        let inset_x = if is_now_playing { 20.0 } else { 14.0 };
+                        let div_col = if is_now_playing {
+                            if Theme::is_light() {
+                                Color::rgba(0, 0, 0, 0.07)
+                            } else {
+                                Color::rgba(255, 255, 255, 0.08)
+                            }
                         } else {
-                            Color::rgba(255, 255, 255, 0.08)
-                        }
-                    } else {
-                        Theme::separator()
-                    };
-                    r.draw_line(
-                        menu_r.x + inset_x,
-                        cy + div_h * 0.5,
-                        menu_r.right() - inset_x,
-                        cy + div_h * 0.5,
-                        div_col,
-                        1.0,
-                    );
+                            Theme::separator()
+                        };
+                        r.draw_line(
+                            menu_r.x + inset_x,
+                            cy + div_h * 0.5,
+                            menu_r.right() - inset_x,
+                            cy + div_h * 0.5,
+                            div_col,
+                            1.0,
+                        );
+                    }
                     cy += div_h;
                 }
                 CtxMenuItem::LyricsOffsetStepper => {
+                    if !clipped || (cy + step_h >= clip_r.y && cy <= clip_r.bottom()) {
                     let row_r = RectF::new(
                         menu_r.x + left_pad,
                         cy,
@@ -3283,6 +3303,7 @@ impl AppUi {
                             rect: hr,
                             action: UiAction::NudgeLyricsOffset(0.1),
                         });
+                    }
                     }
 
                     cy += step_h;
@@ -3860,14 +3881,16 @@ impl AppUi {
                     }
                 }
                 CascadingSubmenuItem::Divider => {
-                    r.draw_line(
-                        sub_r.x + 18.0,
-                        cy + div_h * 0.5,
-                        sub_r.right() - 18.0,
-                        cy + div_h * 0.5,
-                        sub_div_col,
-                        1.0,
-                    );
+                    if !clipped || (cy + div_h >= clip_r.y && cy <= clip_r.bottom()) {
+                        r.draw_line(
+                            sub_r.x + 18.0,
+                            cy + div_h * 0.5,
+                            sub_r.right() - 18.0,
+                            cy + div_h * 0.5,
+                            sub_div_col,
+                            1.0,
+                        );
+                    }
                     cy += div_h;
                 }
                 CascadingSubmenuItem::IconOption {
@@ -3877,6 +3900,7 @@ impl AppUi {
                     selected,
                     toggle_state,
                 } => {
+                    if !clipped || (cy + row_h >= clip_r.y && cy <= clip_r.bottom()) {
                     let rr = RectF::new(
                         sub_r.x + 8.0,
                         cy,
@@ -3959,6 +3983,7 @@ impl AppUi {
                             });
                         }
                     }
+                    }
                     cy += row_h;
                 }
                 CascadingSubmenuItem::Option {
@@ -3966,6 +3991,7 @@ impl AppUi {
                     action,
                     selected,
                 } => {
+                    if !clipped || (cy + row_h >= clip_r.y && cy <= clip_r.bottom()) {
                     let rr = RectF::new(
                         sub_r.x + 6.0,
                         cy,
@@ -4028,6 +4054,7 @@ impl AppUi {
                                 action: action.clone(),
                             });
                         }
+                    }
                     }
                     cy += row_h;
                 }
@@ -4152,9 +4179,23 @@ impl AppUi {
         }
         let pill_h = 24.0f32;
         let gap = 6.0f32;
-        let y = area.bottom() - Theme::MINI_PLAYER_BOTTOM_MARGIN - pill_h - 4.0;
-        let min_x = area.x + 16.0;
-        let mut right_x = area.right() - 18.0;
+        let mp_w = (area.w - 48.0).clamp(380.0, Theme::MINI_PLAYER_MAX_WIDTH);
+        let mp_right = area.center_x() + mp_w * 0.5;
+        let mp_top = area.bottom() - Theme::MINI_PLAYER_HEIGHT - Theme::MINI_PLAYER_BOTTOM_MARGIN;
+        let right_gutter = (area.right() - 18.0) - (mp_right + 12.0);
+        let (y, min_x, mut right_x) = if right_gutter >= 64.0 {
+            (
+                area.bottom() - Theme::MINI_PLAYER_BOTTOM_MARGIN - pill_h - 4.0,
+                mp_right + 12.0,
+                area.right() - 18.0,
+            )
+        } else {
+            (
+                (mp_top - pill_h - 8.0).max(area.y + TOP_BAR_GUARD_H + 6.0),
+                area.x + 16.0,
+                mp_right.min(area.right() - 18.0),
+            )
+        };
         let (mx, my) = self.mouse_pos;
         for pill in pills.into_iter().take(3) {
             let tw = r.measure_single_line_text_width(&pill.label, 11.2, 500).ceil();

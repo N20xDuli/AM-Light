@@ -764,7 +764,8 @@ impl AppUi {
         );
         r.pop_clip();
         let btn = RectF::new(card.center_x() - 48.0, card.y + 100.0, 96.0, 32.0);
-        let hov = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let hov =
+            self.mouse_pos.1 >= TOP_BAR_GUARD_H && btn.contains(self.mouse_pos.0, self.mouse_pos.1);
         let hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_err", "retry"), hov);
         r.fill_rounded_rect(
             btn,
@@ -1705,6 +1706,9 @@ impl AppUi {
         let is_light = Theme::is_light();
         let h = 46.0;
         let bar = RectF::new(x0, y, w, h);
+        if bar.bottom() < -16.0 || bar.y > r.logical_height() + 32.0 {
+            return y + h + 16.0;
+        }
         r.fill_rounded_rect(bar, 10.0, bili_surface(is_light));
         r.stroke_rounded_rect(bar, 10.0, bili_border(is_light), 1.0);
 
@@ -1993,6 +1997,9 @@ impl AppUi {
                 UiAction::SelectBiliHomeTab(BiliHomeTab::Ranking(0)),
             ),
         ];
+        if y + strip_h < -16.0 || y > r.logical_height() + 32.0 {
+            return y + strip_h + 18.0;
+        }
         let entry_w = quick_entries
             .iter()
             .map(|e| r.measure_single_line_text_width(&ui_label(e.0), 12.0, 500))
@@ -2258,6 +2265,14 @@ impl AppUi {
         slides: &[BiliFeedVideoItem],
     ) {
         if slides.is_empty() {
+            return;
+        }
+        if hero.bottom() < -40.0 || hero.y > r.logical_height() + 60.0 {
+            // Out of sight it does not turn; back in view it waits the full time again.
+            self.bili_home.carousel_hovered = false;
+            self.bili_home.carousel_waiting = false;
+            self.bili_home.carousel_rect = hero;
+            self.bili_home.carousel_last_advance = Instant::now();
             return;
         }
         let is_light = Theme::is_light();
@@ -2865,7 +2880,7 @@ impl AppUi {
             } else {
                 add_r
             };
-            let a_hov = audio_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let a_hov = self.bili_page_hover(audio_r);
             r.fill_rounded_rect(
                 audio_r,
                 6.0,
@@ -2886,7 +2901,7 @@ impl AppUi {
                 });
             }
             if has_bvid {
-                let p_hov = add_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let p_hov = self.bili_page_hover(add_r);
                 r.fill_rounded_rect(
                     add_r,
                     6.0,
@@ -2998,7 +3013,8 @@ impl AppUi {
         cur_bvid == bvid && (item.cid.is_none() || cur_cid.is_none() || item.cid == cur_cid)
     }
 
-    /// Renders a responsive 16:9 grid of Bilibili track/video items, queuing the full slice on click.
+    /// Renders a responsive 16:9 grid of Bilibili track/video items, reusing a cached `Arc` queue
+    /// instead of cloning the full track slice on every frame.
     pub(in crate::app_ui) fn draw_bili_video_track_grid(
         &mut self,
         r: &mut D2DRenderer,
@@ -3011,23 +3027,57 @@ impl AppUi {
         if tracks.is_empty() {
             return y;
         }
-        let grid = BiliGrid::new(w);
+        let total_h = BiliGrid::new(w).height(tracks.len());
         let win_h = r.logical_height();
+        if y + total_h < -80.0 || y > win_h + 120.0 {
+            return y + total_h;
+        }
+        let queue = cached_bili_track_queue_arc(tracks);
+        self.draw_bili_video_track_grid_arc(r, x0, y, w, &queue, key_prefix)
+    }
 
-        let queue = std::sync::Arc::new(tracks.to_vec());
-        for (i, track) in tracks.iter().enumerate() {
+    /// Renders a responsive 16:9 grid of Bilibili track/video items backed by a pre-shared `Arc`.
+    pub(in crate::app_ui) fn draw_bili_video_track_grid_arc(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        y: f32,
+        w: f32,
+        queue: &std::sync::Arc<Vec<AgentTrackInput>>,
+        key_prefix: &str,
+    ) -> f32 {
+        let tracks = queue.as_slice();
+        if tracks.is_empty() {
+            return y;
+        }
+        let grid = BiliGrid::new(w);
+        let cols = grid.cols;
+        let stride_y = grid.card_h + grid.gap_y;
+        let total_rows = tracks.len().div_ceil(cols);
+        let total_h = grid.height(tracks.len());
+        let win_h = r.logical_height();
+        if y + total_h < -80.0 || y > win_h + 120.0 {
+            return y + total_h;
+        }
+        let first_row = (((-80.0 - y) / stride_y).floor() as isize).clamp(0, total_rows as isize) as usize;
+        let end_row = ((((win_h + 120.0 - y) / stride_y).ceil() as isize) + 1)
+            .clamp(first_row as isize, total_rows as isize) as usize;
+        let start_i = (first_row * cols).min(tracks.len());
+        let end_i = (end_row * cols).min(tracks.len());
+
+        for (i, track) in tracks.iter().enumerate().take(end_i).skip(start_i) {
             let card_r = grid.card(x0, y, i);
             if card_r.bottom() < -80.0 || card_r.y > win_h + 120.0 {
                 continue;
             }
             let item = bili_item_from_track(track);
             let act = UiAction::PlayBiliVideoQueue {
-                tracks: std::sync::Arc::clone(&queue),
+                tracks: std::sync::Arc::clone(queue),
                 index: i,
             };
             self.draw_bili_video_card_with_action(r, card_r, &item, None, key_prefix, Some(act));
         }
-        y + grid.height(tracks.len())
+        y + total_h
     }
 
     /// Renders `MediaCardItem` collections/playlists/videos as 16:9 cover cards in Bilibili Video Mode,
@@ -3209,6 +3259,70 @@ impl AppUi {
         }
         y + items.len().div_ceil(cols) as f32 * (card_h + gap_y)
     }
+}
+
+fn bili_track_slice_sig(tracks: &[AgentTrackInput]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (tracks.len() as u64);
+    for t in tracks {
+        for &b in t.id.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= t.duration_sec.to_bits();
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        if let Some(ref u) = t.artwork_url {
+            h ^= u.len() as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+pub(in crate::app_ui) fn cached_bili_track_queue_arc(
+    tracks: &[AgentTrackInput],
+) -> std::sync::Arc<Vec<AgentTrackInput>> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<(u64, std::sync::Arc<Vec<AgentTrackInput>>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let sig = bili_track_slice_sig(tracks);
+    CACHE.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if let Some(pos) = list.iter().position(|(k, v)| {
+            *k == sig
+                && v.len() == tracks.len()
+                && v.iter().zip(tracks.iter()).all(|(a, b)| {
+                    a.id == b.id
+                        && a.name == b.name
+                        && a.artist_name == b.artist_name
+                        && a.artwork_url == b.artwork_url
+                        && a.duration_sec.to_bits() == b.duration_sec.to_bits()
+                })
+        }) {
+            if pos > 0 {
+                let entry = list.remove(pos);
+                list.insert(0, entry);
+            }
+            return std::sync::Arc::clone(&list[0].1);
+        }
+        let arc = std::sync::Arc::new(tracks.to_vec());
+        list.insert(0, (sig, std::sync::Arc::clone(&arc)));
+        list.truncate(4);
+        arc
+    })
+}
+
+pub(in crate::app_ui) fn bili_video_grid_height(w: f32, count: usize, meta_h: f32) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    let cols = bili_grid_columns(w);
+    let gap_x = 16.0;
+    let gap_y = 20.0;
+    let col_w = ((w - gap_x * (cols - 1) as f32) / cols as f32).max(140.0);
+    let cover_h = (col_w * 9.0 / 16.0).round();
+    let card_h = cover_h + meta_h;
+    count.div_ceil(cols) as f32 * (card_h + gap_y)
 }
 
 #[cfg(test)]

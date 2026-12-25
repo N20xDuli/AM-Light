@@ -1125,7 +1125,7 @@ float4 main(PSIn i) : SV_Target {
     float envChroma = 0.0;
     float sceneRichness = 0.0;
     [branch]
-    if (uSolidBg.a <= 0.5) {
+    if (uSolidBg.a <= 0.5 && -d < 16.5 * dpr) {
         float2 nearUv = clamp((pt + nrm * (7.5 * dpr)) / res, 0.0, 1.0);
         float2 farUv = clamp((pt + nrm * (18.5 * dpr)) / res, 0.0, 1.0);
         float2 ctrUv = clamp(pt / res, 0.0, 1.0);

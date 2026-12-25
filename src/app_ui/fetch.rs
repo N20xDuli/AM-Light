@@ -579,6 +579,16 @@ impl AppUi {
             }
         }
         let req_key = format!("{hero}:{max_dim}:{stem}");
+        let is_pinned_hero = hero
+            && (self
+                .smtc
+                .artwork_url
+                .as_deref()
+                .is_some_and(|u| !u.is_empty() && am_api::artwork_canonical_stem_ref(u) == stem)
+                || self.pending_detail_artwork.as_deref().is_some_and(|u| {
+                    !u.is_empty() && am_api::artwork_canonical_stem_ref(u) == stem
+                }));
+        let epoch_cancellable = !is_pinned_hero;
         if self.failed_art.contains(&req_key)
             || (!hero && self.pending_art.len() > 140)
             || !self.pending_art.insert(req_key.clone())
@@ -592,27 +602,32 @@ impl AppUi {
         let epoch_arc = std::sync::Arc::clone(&self.art_epoch);
         let req_epoch = epoch_arc.load(std::sync::atomic::Ordering::Acquire);
         self.rt.spawn(async move {
-            // Drop stale off-route thumbnail requests immediately before network/disk/WIC work!
-            if !hero && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch {
+            // Drop stale off-route artwork requests immediately before network/disk/WIC work!
+            if epoch_cancellable && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch
+            {
                 Self::report_artwork_cancelled(&tx, hwnd, req_key);
                 return;
             }
             match am_api::fetch_artwork_bytes_if_current(
                 &target_url,
                 hero,
-                (!hero).then_some((epoch_arc.as_ref(), req_epoch)),
+                epoch_cancellable.then_some((epoch_arc.as_ref(), req_epoch)),
             )
             .await
             {
                 Ok(bytes) => {
-                    if !hero && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch {
+                    if epoch_cancellable
+                        && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch
+                    {
                         Self::report_artwork_cancelled(&tx, hwnd, req_key);
                         return;
                     }
                     // Gate WIC image decodes with a bounded semaphore so bursty scrolling never
                     // starves playback-control `spawn_blocking` threads!
                     let _wic_permit = WIC_DECODE_SEM.acquire().await.ok();
-                    if !hero && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch {
+                    if epoch_cancellable
+                        && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch
+                    {
                         Self::report_artwork_cancelled(&tx, hwnd, req_key);
                         return;
                     }
@@ -624,7 +639,9 @@ impl AppUi {
                     .ok()
                     .flatten();
                     drop(_wic_permit);
-                    if !hero && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch {
+                    if epoch_cancellable
+                        && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch
+                    {
                         Self::report_artwork_cancelled(&tx, hwnd, req_key);
                         return;
                     }
@@ -1263,10 +1280,15 @@ impl AppUi {
         self.detail_loading = false;
         self.pending_detail_artwork = None;
         self.pending_detail_motion_url = None;
+        self.art_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.failed_art.clear();
         self.art_attempted_dims.clear();
         self.pending_art_uploads.clear();
         self.pending_art_bytes.clear();
+        if next != PlaybackBackend::Bilibili && self.bili_video_stage.open {
+            self.close_bili_video_stage_ex(false);
+        }
         self.smtc_catalog_cache.clear();
         self.enriched_adam_ids.clear();
         self.track_motion_urls.clear();
@@ -1307,10 +1329,14 @@ impl AppUi {
         {
             self.route = PageRoute::Home;
             self.sync_fullscreen_eligibility();
-            self.scroll_y = 0.0;
-            self.scroll_target_y = 0.0;
-            self.scroll_vel_y = 0.0;
         }
+        self.scroll_y = 0.0;
+        self.scroll_target_y = 0.0;
+        self.scroll_vel_y = 0.0;
+        self.cover_flow_index = 0.0;
+        self.cover_flow_target = 0;
+        self.playlists_cover_flow_index = 0.0;
+        self.playlists_cover_flow_target = 0;
         while self
             .nav_history
             .last()

@@ -316,18 +316,18 @@ impl D2DRenderer {
             return false;
         }
         let found = artwork_key.and_then(|k| {
-            let stem = crate::viz_support::artwork_canonical_stem(k);
+            let stem = crate::viz_support::artwork_canonical_stem_ref(k);
             let art = self
                 .hero_cache
-                .get(&stem)
-                .or_else(|| self.thumb_cache.get(&stem))?;
+                .get(stem)
+                .or_else(|| self.thumb_cache.get(stem))?;
             self.touch_art_entry(art);
             let cover = MeshCover {
                 bmp: art.bitmap.clone(),
                 w: art.width as f32,
                 h: art.height as f32,
             };
-            Some((stem, cover))
+            Some((std::borrow::Cow::Borrowed(stem), cover))
         });
         let (stem, cover) = if let Some(found) = found {
             self.mesh_cover_fade.missing_since = None;
@@ -345,7 +345,7 @@ impl D2DRenderer {
             let Some(cover) = fade.cur.clone().filter(|_| holds) else {
                 return false;
             };
-            (self.mesh_last_art_stem.clone(), cover)
+            (std::borrow::Cow::Owned(self.mesh_last_art_stem.clone()), cover)
         };
 
         let use_fp16 = self.use_fp16_aurora();
@@ -554,13 +554,13 @@ impl D2DRenderer {
                 let opt = D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32;
                 let _ = blur.SetValue(
                     D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                    D2D1_PROPERTY_TYPE_UINT32,
+                    D2D1_PROPERTY_TYPE_ENUM,
                     &opt.to_le_bytes(),
                 );
                 let border = D2D1_BORDER_MODE_HARD.0 as u32;
                 let _ = blur.SetValue(
                     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                    D2D1_PROPERTY_TYPE_UINT32,
+                    D2D1_PROPERTY_TYPE_ENUM,
                     &border.to_le_bytes(),
                 );
                 if let Ok(blurred_img) = blur.GetOutput() {
@@ -591,7 +591,10 @@ impl D2DRenderer {
                 self.dc.SetTransform(&Matrix3x2::identity());
                 self.resume_dirty_clip();
                 self.mesh_last_bake_at = Some(std::time::Instant::now());
-                self.mesh_last_art_stem = stem;
+                if self.mesh_last_art_stem != stem {
+                    self.mesh_last_art_stem.clear();
+                    self.mesh_last_art_stem.push_str(&stem);
+                }
                 self.mesh_last_free_blur = free_blur;
                 self.mesh_last_pipeline = self.lyrics_aurora_pipeline;
                 self.mesh_aurora_bake_seq = self.mesh_aurora_bake_seq.wrapping_add(1);
@@ -1098,11 +1101,11 @@ impl D2DRenderer {
     }
 
     pub fn has_artwork(&self, key: &str, hero_res: bool) -> bool {
-        let stem = crate::viz_support::artwork_canonical_stem(key);
+        let stem = crate::viz_support::artwork_canonical_stem_ref(key);
         if hero_res {
-            self.hero_cache.contains_key(&stem)
+            self.hero_cache.contains_key(stem)
         } else {
-            self.thumb_cache.contains_key(&stem) || self.hero_cache.contains_key(&stem)
+            self.thumb_cache.contains_key(stem) || self.hero_cache.contains_key(stem)
         }
     }
 
@@ -1121,13 +1124,13 @@ impl D2DRenderer {
     /// Returns the cached decoded `max(width, height)` pixel dimension for `key` (by canonical stem),
     /// or `None` if not present in the requested cache tier.
     pub fn cached_artwork_max_dim(&self, key: &str, hero_res: bool) -> Option<u32> {
-        let stem = crate::viz_support::artwork_canonical_stem(key);
+        let stem = crate::viz_support::artwork_canonical_stem_ref(key);
         let entry = if hero_res {
-            self.hero_cache.get(&stem)
+            self.hero_cache.get(stem)
         } else {
             self.hero_cache
-                .get(&stem)
-                .or_else(|| self.thumb_cache.get(&stem))
+                .get(stem)
+                .or_else(|| self.thumb_cache.get(stem))
         };
         entry.map(|c| c.decoded_max_dim)
     }
@@ -1163,10 +1166,10 @@ impl D2DRenderer {
     }
 
     pub fn get_artwork_palette(&self, key: &str) -> Option<[Color; 4]> {
-        let stem = crate::viz_support::artwork_canonical_stem(key);
+        let stem = crate::viz_support::artwork_canonical_stem_ref(key);
         self.hero_cache
-            .get(&stem)
-            .or_else(|| self.thumb_cache.get(&stem))
+            .get(stem)
+            .or_else(|| self.thumb_cache.get(stem))
             .map(|c| c.palette)
     }
 
@@ -1641,6 +1644,7 @@ impl D2DRenderer {
         reflection_alpha: f32,
         is_center: bool,
     ) {
+        self.custom_bg_static_frame_fp.set(None);
         self.draw_cover_flow_sleeve_reflection(
             art_url,
             rect,
@@ -1653,20 +1657,24 @@ impl D2DRenderer {
         self.draw_cover_flow_sleeve_body(art_url, rect, tilt_skew_y, scale_x, dim_alpha, is_center);
     }
 
-    pub(in crate::d2d_renderer) fn lookup_cached_artwork(&self, key: &str, hero_res: bool) -> Option<(String, &CachedArtwork)> {
+    pub(in crate::d2d_renderer) fn lookup_cached_artwork<'a, 'b>(
+        &'a self,
+        key: &'b str,
+        hero_res: bool,
+    ) -> Option<(&'b str, &'a CachedArtwork)> {
         let key = key.trim();
         if key.is_empty() {
             return None;
         }
-        let stem = crate::viz_support::artwork_canonical_stem(key);
+        let stem = crate::viz_support::artwork_canonical_stem_ref(key);
         let art = if hero_res {
             self.hero_cache
-                .get(&stem)
-                .or_else(|| self.thumb_cache.get(&stem))
+                .get(stem)
+                .or_else(|| self.thumb_cache.get(stem))
         } else {
             self.thumb_cache
-                .get(&stem)
-                .or_else(|| self.hero_cache.get(&stem))
+                .get(stem)
+                .or_else(|| self.hero_cache.get(stem))
         }?;
         Some((stem, art))
     }
@@ -2006,6 +2014,8 @@ impl D2DRenderer {
                         entry.cached_seq = frame.frame_seq;
                         entry.last_used_frame = touch_stamp;
                         entry.last_bgra_arc = None;
+                        entry.last_bgra_ptr = 0;
+                        entry.last_bgra_sample = 0;
                     } else {
                         self.evict_motion_textures_if_full(&frame.key);
                         self.motion_textures.insert(
@@ -2018,6 +2028,8 @@ impl D2DRenderer {
                                 cached_seq: frame.frame_seq,
                                 last_used_frame: touch_stamp,
                                 last_bgra_arc: None,
+                                last_bgra_ptr: 0,
+                                last_bgra_sample: 0,
                             },
                         );
                     }
@@ -2088,6 +2100,8 @@ impl D2DRenderer {
                             cached_seq: frame.frame_seq,
                             last_used_frame: touch_stamp,
                             last_bgra_arc: Some(std::sync::Arc::clone(&frame.bgra)),
+                            last_bgra_ptr: frame.bgra.as_ptr() as usize,
+                            last_bgra_sample: 0,
                         },
                     );
                     self.gpu_staging_dirty = true;
@@ -2183,6 +2197,36 @@ impl D2DRenderer {
         radius: f32,
         opacity: f32,
     ) -> Option<RectF> {
+        self.draw_dxgi_video_frame_ex(
+            cache_key,
+            width,
+            height,
+            frame_seq,
+            dxgi_tex,
+            rect,
+            radius,
+            opacity,
+            false,
+        )
+    }
+
+    /// Draws a zero-copy DXGI `ID3D11Texture2D` (BGRA8) video frame either aspect-fit (`cover = false`)
+    /// or aspect-fill center-cropped edge-to-edge (`cover = true`, zero black bars, continuous squircle
+    /// rounding with zero `PushLayer`).
+    #[cfg(feature = "full-app")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_dxgi_video_frame_ex(
+        &mut self,
+        cache_key: &str,
+        width: u32,
+        height: u32,
+        frame_seq: u64,
+        dxgi_tex: &ID3D11Texture2D,
+        rect: RectF,
+        radius: f32,
+        opacity: f32,
+        cover: bool,
+    ) -> Option<RectF> {
         let a = opacity.clamp(0.0, 1.0);
         if a <= 0.005 || rect.w <= 1.0 || rect.h <= 1.0 || width == 0 || height == 0 {
             return None;
@@ -2262,6 +2306,8 @@ impl D2DRenderer {
                 entry.cached_seq = frame_seq;
                 entry.last_used_frame = touch_stamp;
                 entry.last_bgra_arc = None;
+                entry.last_bgra_ptr = 0;
+                entry.last_bgra_sample = 0;
             } else {
                 self.evict_motion_textures_if_full(cache_key);
                 self.motion_textures.insert(
@@ -2274,6 +2320,8 @@ impl D2DRenderer {
                         cached_seq: frame_seq,
                         last_used_frame: touch_stamp,
                         last_bgra_arc: None,
+                        last_bgra_ptr: 0,
+                        last_bgra_sample: 0,
                     },
                 );
             }
@@ -2283,12 +2331,20 @@ impl D2DRenderer {
         let slot = entry.dxgi_slots[entry.active_dxgi_slot?].as_ref()?;
         let fw = (slot.width as f32).max(1.0);
         let fh = (slot.height as f32).max(1.0);
-        let scale = (rect.w / fw).min(rect.h / fh);
+        let scale = if cover {
+            (rect.w / fw).max(rect.h / fh)
+        } else {
+            (rect.w / fw).min(rect.h / fh)
+        };
         let draw_w = fw * scale;
         let draw_h = fh * scale;
         let tx = rect.x + (rect.w - draw_w) * 0.5;
         let ty = rect.y + (rect.h - draw_h) * 0.5;
-        let fit_rect = RectF::new(tx, ty, draw_w, draw_h);
+        let fill_rect = if cover {
+            rect
+        } else {
+            RectF::new(tx, ty, draw_w, draw_h)
+        };
         unsafe {
             slot.brush.SetOpacity(a);
             slot.brush.SetTransform(&Matrix3x2 {
@@ -2300,24 +2356,38 @@ impl D2DRenderer {
                 M32: ty,
             });
             if radius > 0.5 {
-                self.fill_continuous_rounded_rect_with_brush(fit_rect, radius, &slot.brush);
+                self.fill_continuous_rounded_rect_with_brush(fill_rect, radius, &slot.brush);
             } else {
                 let d2d_r = D2D_RECT_F {
-                    left: fit_rect.x,
-                    top: fit_rect.y,
-                    right: fit_rect.right(),
-                    bottom: fit_rect.bottom(),
+                    left: fill_rect.x,
+                    top: fill_rect.y,
+                    right: fill_rect.right(),
+                    bottom: fill_rect.bottom(),
                 };
                 self.dc.FillRectangle(&d2d_r, &slot.brush);
             }
         }
-        Some(fit_rect)
+        Some(fill_rect)
+    }
+
+    #[cfg(feature = "full-app")]
+    #[inline]
+    fn bgra_quick_sample(bgra: &[u8]) -> u64 {
+        let n = bgra.len();
+        if n < 8 {
+            return n as u64;
+        }
+        let a = u32::from_le_bytes([bgra[0], bgra[1], bgra[2], bgra[3]]) as u64;
+        let mid = (n / 2) & !3;
+        let b = u32::from_le_bytes([bgra[mid], bgra[mid + 1], bgra[mid + 2], bgra[mid + 3]]) as u64;
+        a | (b << 32)
     }
 
     /// Uploads (or updates in-place via `CopyFromMemory`) a decoded BGRA8 video frame and draws it
     /// aspect-fit (letterboxed) inside `rect` using continuous-curvature squircle rounding (or crisp
     /// edges when `radius <= 0.0`). Returns the exact fitted video rectangle on screen.
     #[cfg(feature = "full-app")]
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_bgra_video_frame(
         &mut self,
         cache_key: &str,
@@ -2328,6 +2398,36 @@ impl D2DRenderer {
         rect: RectF,
         radius: f32,
         opacity: f32,
+    ) -> Option<RectF> {
+        self.draw_bgra_video_frame_ex(
+            cache_key,
+            width,
+            height,
+            frame_seq,
+            bgra.as_slice(),
+            rect,
+            radius,
+            opacity,
+            false,
+        )
+    }
+
+    /// Uploads (or updates in-place via `CopyFromMemory`) a decoded BGRA8 video frame and draws it
+    /// either aspect-fit (`cover = false`) or aspect-fill center-cropped (`cover = true`, zero black
+    /// bars, continuous squircle rounding with zero `PushLayer`).
+    #[cfg(feature = "full-app")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_bgra_video_frame_ex(
+        &mut self,
+        cache_key: &str,
+        width: u32,
+        height: u32,
+        frame_seq: u64,
+        bgra: &[u8],
+        rect: RectF,
+        radius: f32,
+        opacity: f32,
+        cover: bool,
     ) -> Option<RectF> {
         let a = opacity.clamp(0.0, 1.0);
         if a <= 0.005 || rect.w <= 1.0 || rect.h <= 1.0 || width == 0 || height == 0 {
@@ -2342,6 +2442,8 @@ impl D2DRenderer {
 
         self.motion_lru_clock = self.motion_lru_clock.wrapping_add(1);
         let touch_stamp = self.motion_lru_clock;
+        let bgra_ptr = bgra.as_ptr() as usize;
+        let bgra_sample = Self::bgra_quick_sample(&bgra[..need_bytes]);
 
         let need_recreate = self
             .motion_textures
@@ -2390,16 +2492,18 @@ impl D2DRenderer {
                         cpu_surface: Some((bmp, bbrush, width, height)),
                         cached_seq: frame_seq,
                         last_used_frame: touch_stamp,
-                        last_bgra_arc: Some(std::sync::Arc::clone(bgra)),
+                        last_bgra_arc: None,
+                        last_bgra_ptr: bgra_ptr,
+                        last_bgra_sample: bgra_sample,
                     },
                 );
             }
         } else if let Some(entry) = self.motion_textures.get_mut(cache_key) {
             entry.last_used_frame = touch_stamp;
-            let bgra_changed = !entry
-                .last_bgra_arc
-                .as_ref()
-                .is_some_and(|prev| std::sync::Arc::ptr_eq(prev, bgra));
+            entry.dxgi_slots = [None, None];
+            entry.active_dxgi_slot = None;
+            let bgra_changed =
+                entry.last_bgra_ptr != bgra_ptr || entry.last_bgra_sample != bgra_sample;
             if entry.cached_seq != frame_seq || bgra_changed {
                 if let Some((ref bmp, _, _, _)) = entry.cpu_surface {
                     unsafe {
@@ -2417,7 +2521,9 @@ impl D2DRenderer {
                     }
                 }
                 entry.cached_seq = frame_seq;
-                entry.last_bgra_arc = Some(std::sync::Arc::clone(bgra));
+                entry.last_bgra_arc = None;
+                entry.last_bgra_ptr = bgra_ptr;
+                entry.last_bgra_sample = bgra_sample;
             }
         }
 
@@ -2429,12 +2535,20 @@ impl D2DRenderer {
         };
         let fw = (fw_u as f32).max(1.0);
         let fh = (fh_u as f32).max(1.0);
-        let scale = (rect.w / fw).min(rect.h / fh);
+        let scale = if cover {
+            (rect.w / fw).max(rect.h / fh)
+        } else {
+            (rect.w / fw).min(rect.h / fh)
+        };
         let draw_w = fw * scale;
         let draw_h = fh * scale;
         let tx = rect.x + (rect.w - draw_w) * 0.5;
         let ty = rect.y + (rect.h - draw_h) * 0.5;
-        let fit_rect = RectF::new(tx, ty, draw_w, draw_h);
+        let fill_rect = if cover {
+            rect
+        } else {
+            RectF::new(tx, ty, draw_w, draw_h)
+        };
 
         unsafe {
             brush.SetOpacity(a);
@@ -2447,18 +2561,18 @@ impl D2DRenderer {
                 M32: ty,
             });
             if radius > 0.5 {
-                self.fill_continuous_rounded_rect_with_brush(fit_rect, radius, brush);
+                self.fill_continuous_rounded_rect_with_brush(fill_rect, radius, brush);
             } else {
                 let d2d_r = D2D_RECT_F {
-                    left: fit_rect.x,
-                    top: fit_rect.y,
-                    right: fit_rect.right(),
-                    bottom: fit_rect.bottom(),
+                    left: fill_rect.x,
+                    top: fill_rect.y,
+                    right: fill_rect.right(),
+                    bottom: fill_rect.bottom(),
                 };
                 self.dc.FillRectangle(&d2d_r, brush);
             }
         }
-        Some(fit_rect)
+        Some(fill_rect)
     }
 
     /// Immediately releases a cached BGRA video frame GPU bitmap to reclaim VRAM on stage close.
@@ -2466,15 +2580,20 @@ impl D2DRenderer {
     pub fn release_video_frame_texture(&mut self, cache_key: &str) {
         self.invalidate_motion_texture(cache_key);
         self.video_ambient_bmp = None;
+        self.video_ambient_baked_bmp = None;
+        self.video_ambient_mask_brush = None;
         self.video_ambient_last_seq = 0;
         self.video_ambient_last_bake = None;
+        self.video_ambient_last_art_stem.clear();
         self.video_ambient_seeded = false;
+        self.release_danmaku_sprite_cache();
     }
 
     /// Renders a YouTube-Web-style bottom Ambient Mode glow behind `player_r`, dynamically sampling
-    /// the lower 45% of the active live video frame (both zero-copy DXGI and CPU BGRA) — or cover
-    /// art while buffering — into a tiny `64×36` smoothed GPU bitmap and blurring it softly into
-    /// the dark canvas with a 5-stop elliptical radial opacity mask (zero CPU readback, <0.05ms).
+    /// the lower 48% of the active live video frame (both zero-copy DXGI and CPU BGRA) — or cover
+    /// art while buffering — into a `64×36` smoothed GPU bitmap, pre-baking blur + radial mask at
+    /// 96 DPI into a `128×72` bitmap at <= 15 Hz, and compositing with a single `DrawBitmap` per frame
+    /// (0 COM allocs, 0 `PushLayer`, 0 per-frame blur, 100% HiDPI-invariant).
     #[cfg(feature = "full-app")]
     pub fn draw_video_bottom_ambient_glow(
         &mut self,
@@ -2488,8 +2607,8 @@ impl D2DRenderer {
         if strength <= 0.01 || player_r.w < 40.0 || player_r.h < 40.0 {
             return;
         }
-        // Resolve live video bitmap (DXGI or CPU) first, falling back to cover artwork.
-        let (src_bmp_opt, src_seq) = if let Some(entry) = self.motion_textures.get(cache_key) {
+        // Resolve live video bitmap (DXGI or CPU) first, falling back to cover artwork via canonical stem.
+        let (live_bmp_opt, src_seq) = if let Some(entry) = self.motion_textures.get(cache_key) {
             let bmp = entry
                 .active_dxgi_slot
                 .and_then(|idx| entry.dxgi_slots[idx].as_ref())
@@ -2499,14 +2618,21 @@ impl D2DRenderer {
         } else {
             (None, 0)
         };
-        let src_bmp_opt = src_bmp_opt.or_else(|| {
-            let k = artwork_key?.trim();
-            if k.is_empty() {
+        let is_live_video = live_bmp_opt.is_some();
+        let art_stem = if is_live_video {
+            ""
+        } else {
+            artwork_key
+                .map(crate::viz_support::artwork_canonical_stem_ref)
+                .unwrap_or("")
+        };
+        let src_bmp_opt = live_bmp_opt.or_else(|| {
+            if art_stem.is_empty() {
                 return None;
             }
             self.hero_cache
-                .get(k)
-                .or_else(|| self.thumb_cache.get(k))
+                .get(art_stem)
+                .or_else(|| self.thumb_cache.get(art_stem))
                 .map(|c| c.bitmap.clone())
         });
 
@@ -2543,6 +2669,8 @@ impl D2DRenderer {
 
         const AMB_W: u32 = 64;
         const AMB_H: u32 = 36;
+        const BAKED_W: u32 = 128;
+        const BAKED_H: u32 = 72;
         unsafe {
             if self.video_ambient_bmp.is_none() {
                 let props = D2D1_BITMAP_PROPERTIES1 {
@@ -2560,6 +2688,67 @@ impl D2DRenderer {
                     .CreateBitmap(D2D_SIZE_U { width: AMB_W, height: AMB_H }, None, 0, &props)
                     .ok();
                 self.video_ambient_seeded = false;
+            }
+            if self.video_ambient_baked_bmp.is_none() {
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                self.video_ambient_baked_bmp = self
+                    .dc
+                    .CreateBitmap(
+                        D2D_SIZE_U {
+                            width: BAKED_W,
+                            height: BAKED_H,
+                        },
+                        None,
+                        0,
+                        &props,
+                    )
+                    .ok();
+                self.video_ambient_seeded = false;
+            }
+            if self.video_ambient_mask_brush.is_none() {
+                const MASK_STOPS: [(f32, f32); 5] = [
+                    (0.00, 0.62),
+                    (0.28, 0.46),
+                    (0.56, 0.22),
+                    (0.80, 0.05),
+                    (1.00, 0.00),
+                ];
+                let stops: [D2D1_GRADIENT_STOP; 5] =
+                    std::array::from_fn(|i| D2D1_GRADIENT_STOP {
+                        position: MASK_STOPS[i].0,
+                        color: D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: MASK_STOPS[i].1,
+                        },
+                    });
+                self.video_ambient_mask_brush =
+                    ID2D1RenderTarget::CreateGradientStopCollection(
+                        &self.dc,
+                        &stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    )
+                    .ok()
+                    .and_then(|coll| {
+                        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                            center: pt2(64.0, 42.0),
+                            gradientOriginOffset: pt2(0.0, 0.0),
+                            radiusX: 66.0,
+                            radiusY: 36.0,
+                        };
+                        self.dc.CreateRadialGradientBrush(&props, None, &coll).ok()
+                    });
             }
             if self.video_ambient_blur_effect.is_none() {
                 self.video_ambient_blur_effect =
@@ -2580,15 +2769,24 @@ impl D2DRenderer {
                 }
             }
 
-            let Some(amb_bmp) = self.video_ambient_bmp.clone() else {
+            let (Some(amb_bmp), Some(baked_bmp), Some(mask_brush)) = (
+                self.video_ambient_bmp.clone(),
+                self.video_ambient_baked_bmp.clone(),
+                self.video_ambient_mask_brush.clone(),
+            ) else {
                 return;
             };
             let now = std::time::Instant::now();
             let cadence_due = self
                 .video_ambient_last_bake
                 .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(66));
+            let art_changed =
+                !is_live_video && art_stem != self.video_ambient_last_art_stem.as_str();
+            let live_changed = is_live_video
+                && (src_seq != self.video_ambient_last_seq
+                    || !self.video_ambient_last_art_stem.is_empty());
             let need_bake =
-                !self.video_ambient_seeded || (cadence_due && (src_seq != self.video_ambient_last_seq || src_seq == 0));
+                !self.video_ambient_seeded || art_changed || (cadence_due && live_changed);
 
             if need_bake {
                 let sz = src_bmp.GetSize();
@@ -2599,10 +2797,14 @@ impl D2DRenderer {
                     let mut orig_xform = Matrix3x2::identity();
                     self.dc.GetTransform(&mut orig_xform);
                     self.suspend_dirty_clip();
+
+                    if let Some(ref eff) = self.video_ambient_blur_effect {
+                        eff.SetInput(0, None::<&ID2D1Image>, true);
+                    }
                     self.dc.SetTarget(&amb_bmp);
                     self.dc.SetDpi(96.0, 96.0);
                     self.dc.SetTransform(&Matrix3x2::identity());
-                    let blend_a = if !self.video_ambient_seeded || reduce_motion {
+                    let blend_a = if !self.video_ambient_seeded || reduce_motion || art_changed {
                         self.dc.Clear(Some(&D2D1_COLOR_F {
                             r: 0.0,
                             g: 0.0,
@@ -2620,7 +2822,7 @@ impl D2DRenderer {
                         right: sz.width,
                         bottom: sz.height,
                     };
-                    let dst_rc = D2D_RECT_F {
+                    let amb_rc = D2D_RECT_F {
                         left: 0.0,
                         top: 0.0,
                         right: AMB_W as f32,
@@ -2628,12 +2830,85 @@ impl D2DRenderer {
                     };
                     self.dc.DrawBitmap(
                         &src_bmp,
-                        Some(&dst_rc),
+                        Some(&amb_rc),
                         blend_a,
                         D2D1_INTERPOLATION_MODE_LINEAR,
                         Some(&src_rc),
                         None,
                     );
+                    self.flush_dc();
+
+                    // Pre-bake blurred + radially masked 128×72 glow strictly at 96.0 DPI!
+                    self.dc.SetTarget(&baked_bmp);
+                    self.dc.SetDpi(96.0, 96.0);
+                    self.dc.SetTransform(&Matrix3x2::identity());
+                    self.dc.Clear(Some(&D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }));
+                    let baked_rc = D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: BAKED_W as f32,
+                        bottom: BAKED_H as f32,
+                    };
+                    let mask_brush_base: ID2D1Brush = mask_brush.into();
+                    let layer_params = D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: baked_rc,
+                        geometricMask: std::mem::ManuallyDrop::new(None),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: Matrix3x2::identity(),
+                        opacity: 1.0,
+                        opacityBrush: std::mem::ManuallyDrop::new(Some(mask_brush_base)),
+                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                    };
+                    self.dc.PushLayer(&layer_params, None);
+                    let scale_2x = Matrix3x2 {
+                        M11: (BAKED_W as f32) / (AMB_W as f32),
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: (BAKED_H as f32) / (AMB_H as f32),
+                        M31: 0.0,
+                        M32: 0.0,
+                    };
+                    self.dc.SetTransform(&scale_2x);
+                    if let Some(ref eff) = self.video_ambient_blur_effect {
+                        eff.SetInput(0, &amb_bmp, true);
+                        let sigma = 5.0f32.to_le_bytes();
+                        let _ = eff.SetValue(
+                            D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                            D2D1_PROPERTY_TYPE_FLOAT,
+                            &sigma,
+                        );
+                        if let Ok(blurred_img) = eff.GetOutput() {
+                            self.dc.DrawImage(
+                                &blurred_img,
+                                Some(&pt2(0.0, 0.0)),
+                                Some(&amb_rc),
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                            );
+                        }
+                    } else {
+                        self.dc.DrawBitmap(
+                            &amb_bmp,
+                            Some(&amb_rc),
+                            1.0,
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                            None,
+                            None,
+                        );
+                    }
+                    self.dc.SetTransform(&Matrix3x2::identity());
+                    self.dc.PopLayer();
+                    let _ = std::mem::ManuallyDrop::into_inner(layer_params.opacityBrush);
+                    self.flush_dc();
+                    if let Some(ref eff) = self.video_ambient_blur_effect {
+                        eff.SetInput(0, None::<&ID2D1Image>, true);
+                    }
+
                     if let Some(main_tgt) = self.active_draw_target() {
                         self.dc.SetTarget(main_tgt);
                     }
@@ -2642,8 +2917,16 @@ impl D2DRenderer {
                     self.resume_dirty_clip();
                     self.dc.SetDpi(dpi_x, dpi_y);
                     self.dc.SetTransform(&orig_xform);
+
                     self.video_ambient_seeded = true;
-                    self.video_ambient_last_seq = src_seq;
+                    if is_live_video {
+                        self.video_ambient_last_seq = src_seq;
+                        self.video_ambient_last_art_stem.clear();
+                    } else {
+                        self.video_ambient_last_seq = 0;
+                        self.video_ambient_last_art_stem.clear();
+                        self.video_ambient_last_art_stem.push_str(art_stem);
+                    }
                     self.video_ambient_last_bake = Some(now);
                 }
             }
@@ -2660,106 +2943,14 @@ impl D2DRenderer {
                 player_r.w + bleed_x * 2.0,
                 bleed_top + bleed_bot,
             );
-            let mask_cx = player_r.center_x();
-            let mask_cy = player_r.bottom() - 4.0;
-            let mask_rx = (glow_r.w * 0.52).max(32.0);
-            let mask_ry = (bleed_bot * 1.02).max(40.0);
-            const MASK_STOPS: [(f32, f32); 5] = [
-                (0.00, 0.58),
-                (0.28, 0.44),
-                (0.56, 0.22),
-                (0.80, 0.07),
-                (1.00, 0.00),
-            ];
-            let stops: [D2D1_GRADIENT_STOP; 5] = std::array::from_fn(|i| D2D1_GRADIENT_STOP {
-                position: MASK_STOPS[i].0,
-                color: D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: MASK_STOPS[i].1 * strength,
-                },
-            });
-            let mask_brush_opt = ID2D1RenderTarget::CreateGradientStopCollection(
-                &self.dc,
-                &stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            )
-            .ok()
-            .and_then(|coll| {
-                let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                    center: pt2(mask_cx, mask_cy),
-                    gradientOriginOffset: pt2(0.0, 0.0),
-                    radiusX: mask_rx,
-                    radiusY: mask_ry,
-                };
-                self.dc.CreateRadialGradientBrush(&props, None, &coll).ok()
-            });
-            let Some(mask_brush) = mask_brush_opt else {
-                return;
-            };
-            let mask_brush_base: ID2D1Brush = mask_brush.into();
-            let layer_params = D2D1_LAYER_PARAMETERS1 {
-                contentBounds: to_d2d_rect(glow_r),
-                geometricMask: std::mem::ManuallyDrop::new(None),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: 1.0,
-                opacityBrush: std::mem::ManuallyDrop::new(Some(mask_brush_base)),
-                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-            };
-            self.dc.PushLayer(&layer_params, None);
-            let mut orig_xform = Matrix3x2::identity();
-            self.dc.GetTransform(&mut orig_xform);
-            let sx = glow_r.w / (AMB_W as f32);
-            let sy = glow_r.h / (AMB_H as f32);
-            let local_xf = Matrix3x2 {
-                M11: sx,
-                M12: 0.0,
-                M21: 0.0,
-                M22: sy,
-                M31: glow_r.x,
-                M32: glow_r.y,
-            };
-            self.dc.SetTransform(&mat3x2_mul(&local_xf, &orig_xform));
-            if let Some(ref eff) = self.video_ambient_blur_effect {
-                eff.SetInput(0, &amb_bmp, true);
-                let sigma = 6.5f32.to_le_bytes();
-                let _ = eff.SetValue(
-                    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
-                    D2D1_PROPERTY_TYPE_FLOAT,
-                    &sigma,
-                );
-                if let Ok(blurred_img) = eff.GetOutput() {
-                    self.dc.DrawImage(
-                        &blurred_img,
-                        None,
-                        None,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
-                        D2D1_COMPOSITE_MODE_SOURCE_OVER,
-                    );
-                }
-                eff.SetInput(0, None, true);
-            } else {
-                let dst = D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: AMB_W as f32,
-                    bottom: AMB_H as f32,
-                };
-                self.dc.DrawBitmap(
-                    &amb_bmp,
-                    Some(&dst),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    None,
-                    None,
-                );
-            }
-            self.dc.SetTransform(&orig_xform);
-            self.dc.PopLayer();
-            let _ = std::mem::ManuallyDrop::into_inner(layer_params.opacityBrush);
+            self.dc.DrawBitmap(
+                &baked_bmp,
+                Some(&to_d2d_rect(glow_r)),
+                strength,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
         }
     }
 

@@ -1582,6 +1582,39 @@ impl AppUi {
         self.local_batch.playlist_btn_rect = RectF::default();
         self.local_batch.rows_rect = RectF::default();
 
+        // Reset scroll cleanly whenever the local filter query changes so filtered lists never
+        // stay stranded below the new content height or inflate the scrollbar.
+        {
+            thread_local! {
+                static LAST_LOCAL_FILTER: std::cell::RefCell<(usize, String)> =
+                    const { std::cell::RefCell::new((0, String::new())) };
+            }
+            let self_key = self as *const Self as usize;
+            let filter_changed = LAST_LOCAL_FILTER.with(|cell| {
+                let mut prev = cell.borrow_mut();
+                if prev.0 != self_key {
+                    prev.0 = self_key;
+                    prev.1.clear();
+                    prev.1.push_str(&self.local_filter_query);
+                    false
+                } else if prev.1 != self.local_filter_query {
+                    prev.1.clear();
+                    prev.1.push_str(&self.local_filter_query);
+                    true
+                } else {
+                    false
+                }
+            });
+            if filter_changed {
+                self.scroll_y = 0.0;
+                self.scroll_target_y = 0.0;
+                self.scroll_vel_y = 0.0;
+                self.local_master_scroll_y = 0.0;
+                self.local_master_scroll_target_y = 0.0;
+                self.local_master_scroll_vel_y = 0.0;
+            }
+        }
+
         let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H
             && self.local_folder_modal.is_none()
             && !self.local_more_menu_open
@@ -2980,19 +3013,17 @@ impl AppUi {
 
         r.push_clip(rows_clip);
         let fading = sort_t < 1.0 && r.push_opacity_layer(rows_clip, 0.2 + 0.8 * sort_ease);
+        // Pass 1 (Visible-First Scheduling): render & enqueue visible viewport rows FIRST.
         for idx in start_idx..end_idx {
             let tr = &tracks[idx];
             let ry = rows_start_y + (idx as f32) * row_h;
 
-            if ry + row_h >= pre_top && ry <= pre_bot {
-                if let Some(ref u) = tr.artwork_url {
-                    self.request_artwork_sized(r, u, false, 160);
-                }
-            }
             if ry + row_h < rows_clip_top || ry > view_bottom {
                 continue;
             }
-            if tr.artwork_url.is_none() {
+            if let Some(ref u) = tr.artwork_url {
+                self.request_artwork_sized_ex(r, u, false, 160, true);
+            } else {
                 self.enqueue_viewport_coverless_local_track(tr);
             }
 
@@ -3296,6 +3327,20 @@ impl AppUi {
             r.pop_layer();
         }
         r.pop_clip();
+
+        // Pass 2 (Directional Offscreen Lookahead): schedule offscreen row thumbnails AFTER all
+        // visible rows have been enqueued with `visible_priority = true`.
+        for idx in start_idx..end_idx {
+            let ry = rows_start_y + (idx as f32) * row_h;
+            if ry + row_h >= rows_clip_top && ry <= view_bottom {
+                continue;
+            }
+            if ry + row_h >= pre_top && ry <= pre_bot {
+                if let Some(ref u) = tracks[idx].artwork_url {
+                    self.request_artwork_sized_ex(r, u, false, 160, false);
+                }
+            }
+        }
 
         rows_start_y + (total as f32) * row_h
     }
@@ -3902,6 +3947,7 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn draw_downloads_page(&mut self, r: &mut D2DRenderer, x0: f32, mut y: f32, w: f32) -> f32 {
+        let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
         let pending_cnt = self.pending_am_sync_count();
         let mut buttons = vec![
             self.library_upload_button(),
@@ -4006,7 +4052,7 @@ impl AppUi {
                 false,
             );
             let dir_btn = RectF::new(card.right() - 14.0 - dir_w, cy - 2.0, dir_w, 28.0);
-            let dir_hov = dir_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let dir_hov = allow_hov && dir_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
             r.draw_liquid_glass_button(
                 dir_btn,
                 14.0,
@@ -4078,7 +4124,7 @@ impl AppUi {
                         continue;
                     }
                     let prow = RectF::new(card.x + 12.0, cy, card.w - 24.0, 46.0);
-                    let phov = prow.contains(self.mouse_pos.0, self.mouse_pos.1);
+                    let phov = allow_hov && prow.contains(self.mouse_pos.0, self.mouse_pos.1);
                     r.fill_rounded_rect(
                         prow,
                         9.0,
@@ -4163,7 +4209,7 @@ impl AppUi {
                     let mut action_right = prow.right() - 10.0;
                     if show_row_actions {
                         let del_r = RectF::new(action_right - 28.0, prow.y + 9.0, 28.0, 28.0);
-                        let del_hov = del_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        let del_hov = allow_hov && del_r.contains(self.mouse_pos.0, self.mouse_pos.1);
                         r.fill_rounded_rect(
                             del_r,
                             7.0,
@@ -4192,7 +4238,7 @@ impl AppUi {
                         let retry_w = Self::fitted_w(r, "重试", 11.2, 600, 18.0, 46.0).min(64.0);
                         let retry_r =
                             RectF::new(action_right - retry_w, prow.y + 9.0, retry_w, 28.0);
-                        let retry_hov = retry_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        let retry_hov = allow_hov && retry_r.contains(self.mouse_pos.0, self.mouse_pos.1);
                         r.fill_rounded_rect(
                             retry_r,
                             7.0,
@@ -4474,7 +4520,7 @@ impl AppUi {
                 self.mouse_pos,
                 glass_off,
             );
-            let fg = b.fill.map_or(Theme::text_primary(), |_| Color::rgb(255, 255, 255));
+            let fg = b.fill.map_or(Theme::text_primary(), Theme::on_accent);
             let mut label = rect.inset(8.0, 0.0);
             if let Some(icon) = b.icon {
                 let slot = RectF::new(rect.x + 11.0, rect.center_y() - 7.0, 14.0, 14.0);

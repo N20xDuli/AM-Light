@@ -1282,6 +1282,7 @@ pub enum BiliVideoPopover {
     Codec,
     DanmakuSettings,
     PlayerSettings,
+    Volume,
 }
 
 /// Question the video page asks before an action that cannot simply be clicked away.
@@ -2111,6 +2112,7 @@ pub enum UiAction {
     SetBiliVideoMaxHeight(u32),
     ToggleBiliVideoPopover(BiliVideoPopover),
     CloseBiliVideoPopover,
+    ExpandBiliPiP,
     ScrubBiliDanmakuOpacity(RectF),
     ScrubBiliDanmakuFontScale(RectF),
     SetBiliDanmakuOpacity(f32),

@@ -42,6 +42,17 @@ pub fn banner_toast_width_for_area(area_w: f32, content_w: f32) -> f32 {
     (content_w + 36.0).clamp(120.0, max_w)
 }
 
+/// Place of a popover of this size above the player bar, wholly inside the window.
+pub(in crate::app_ui) fn popover_above_bar(area: RectF, x: f32, w: f32, h: f32) -> RectF {
+    let y = area.bottom() - Theme::MINI_PLAYER_HEIGHT - Theme::MINI_PLAYER_BOTTOM_MARGIN - h - 10.0;
+    RectF::new(
+        x.min(area.right() - w - 12.0).max(area.x + 12.0),
+        y.min(area.bottom() - h - 12.0).max(area.y + 12.0),
+        w,
+        h,
+    )
+}
+
 #[inline]
 pub(in crate::app_ui) fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;

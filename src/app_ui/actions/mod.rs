@@ -4911,9 +4911,17 @@ impl AppUi {
             }
             UiAction::ToggleBiliVideoPopover(pop) => {
                 if self.bili_video_stage.active_popover == Some(pop) {
-                    self.bili_video_stage.active_popover = None;
+                    if pop == BiliVideoPopover::Volume
+                        && self.bili_video_stage.volume_popover_opened_by_hover
+                    {
+                        self.bili_video_stage.volume_popover_opened_by_hover = false;
+                    } else {
+                        self.bili_video_stage.active_popover = None;
+                        self.bili_video_stage.volume_popover_opened_by_hover = false;
+                    }
                 } else {
                     self.bili_video_stage.active_popover = Some(pop);
+                    self.bili_video_stage.volume_popover_opened_by_hover = false;
                     // The same menu reopened while it fades out turns round where it is.
                     let from = if self.bili_video_stage.popover_shown == Some(pop) {
                         self.bili_video_stage.popover_open_t
@@ -4927,6 +4935,17 @@ impl AppUi {
             }
             UiAction::CloseBiliVideoPopover => {
                 self.bili_video_stage.active_popover = None;
+                self.bili_video_stage.volume_popover_opened_by_hover = false;
+            }
+            UiAction::ExpandBiliPiP => {
+                self.bili_video_stage.left_scroll_target_y = 0.0;
+                self.bili_video_stage.pip_active = false;
+                if self.settings.reduce_motion {
+                    self.bili_video_stage.left_scroll_y = 0.0;
+                    self.bili_video_stage.left_scroll_vel_y = 0.0;
+                    self.bili_video_stage.pip_visual_t = 0.0;
+                    self.bili_video_stage.comment_scroll_shrink_t = 0.0;
+                }
             }
             UiAction::ScrubBiliDanmakuOpacity(bar) => {
                 let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);

@@ -261,11 +261,23 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn playlist_cover_flow_items(&self) -> Vec<MediaCardItem> {
+        let is_bili = self.settings.playback_backend == PlaybackBackend::Bilibili;
         let base: &[MediaCardItem] = match self.lib_cards.get("playlists") {
             Some(v) if !v.is_empty() => v.as_slice(),
             _ => self.sidebar_playlists.as_slice(),
         };
-        let mut out = base.to_vec();
+        let mut out: Vec<MediaCardItem> = if is_bili {
+            base.iter()
+                .filter(|c| {
+                    !bilibili_api::is_bili_collection_kind(&c.kind)
+                        && c.kind != "bili-history"
+                        && c.kind != "bili-dynamic"
+                })
+                .cloned()
+                .collect()
+        } else {
+            base.to_vec()
+        };
         out.extend(self.sidebar_virtual_playlist_extras(base));
         out
     }
@@ -488,7 +500,17 @@ impl AppUi {
                     self.prefetch_home_motion_targets.clear();
                     self.rendered_home_motion_urls.clear();
                     self.rendered_home_motion_cards.clear();
-                    if !self.browse_sections.is_empty() {
+                    let is_am_discover = matches!(
+                        self.settings.playback_backend,
+                        PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb
+                    );
+                    if is_am_discover && !self.browse_shelves.is_empty() {
+                        let shelves = std::mem::take(&mut self.browse_shelves);
+                        let out_y =
+                            self.draw_am_discover_page(r, x0, start_y, inner_w, heading, &shelves);
+                        self.browse_shelves = shelves;
+                        out_y
+                    } else if !self.browse_sections.is_empty() {
                         let sections = std::mem::take(&mut self.browse_sections);
                         let out_y = self.draw_home_sections_page(
                             r,
@@ -504,23 +526,15 @@ impl AppUi {
                         out_y
                     } else if !self.browse_shelves.is_empty() {
                         let shelves = std::mem::take(&mut self.browse_shelves);
-                        let is_am_discover = matches!(
-                            self.settings.playback_backend,
-                            PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb
+                        let out_y = self.draw_editorial_shelves_page(
+                            r,
+                            x0,
+                            start_y,
+                            inner_w,
+                            heading,
+                            &shelves,
+                            false,
                         );
-                        let out_y = if is_am_discover {
-                            self.draw_am_discover_page(r, x0, start_y, inner_w, heading, &shelves)
-                        } else {
-                            self.draw_editorial_shelves_page(
-                                r,
-                                x0,
-                                start_y,
-                                inner_w,
-                                heading,
-                                &shelves,
-                                false,
-                            )
-                        };
                         self.browse_shelves = shelves;
                         out_y
                     } else if !self.home_sections.is_empty() {
@@ -1527,6 +1541,346 @@ impl AppUi {
             None
         };
 
+        self.last_detail_play_pill_layout = None;
+        self.last_detail_hb_pill_layout = None;
+
+        let hybrid_arc_opt = if self.detail_sort_mode != DetailSortMode::default()
+            || (self.settings.playback_backend.is_apple_music()
+                && (am_import::is_virtual_playlist_id(&detail.id)
+                    || detail.kind == "am-virtual-playlist"
+                    || self.pending_sync_count_for_playlist(&detail.id) > 0))
+        {
+            Some(self.detail_tracks_sorted_arc_for(&detail))
+        } else {
+            None
+        };
+        let hybrid_tracks: &[AgentTrackInput] = hybrid_arc_opt
+            .as_deref()
+            .unwrap_or(detail.tracks.as_slice());
+
+        let is_album = detail.kind.contains("album") && !is_artist;
+        let allow_page_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
+
+        // Once the header has scrolled out of view, the page needs nothing of it but its height.
+        thread_local! {
+            static HERO_HEIGHT: std::cell::Cell<Option<(u64, f32)>> = const { std::cell::Cell::new(None) };
+        }
+        let hero_key = self.detail_hero_key(&detail, w, art_h);
+        let hidden_h = HERO_HEIGHT
+            .with(std::cell::Cell::get)
+            .filter(|&(key, h)| key == hero_key && y + h < 0.0 && !is_launching)
+            .map(|(_, h)| h);
+        if let Some(h) = hidden_h {
+            // The small cover in the top bar still shows the picture.
+            if let Some(ref u) = detail.artwork_url {
+                self.request_artwork_sized(r, u, true, detail_hero_art_dim(&detail));
+            }
+            y += h;
+        } else {
+            let top = y;
+            y = self.draw_detail_hero(
+                r,
+                &detail,
+                art_rect,
+                hero_rad,
+                hero_floor_y,
+                x0,
+                w,
+                fallback_pending_art.as_deref(),
+                is_launching,
+                !hybrid_tracks.is_empty(),
+            );
+            HERO_HEIGHT.with(|c| c.set(Some((hero_key, y - top))));
+        }
+
+        let row_style = TrackRowStyle {
+            numbered: is_album,
+            album_artist: if is_album { album_artist_of(&detail) } else { "" },
+            has_albums: lists_albums(hybrid_tracks),
+            album_sub: is_artist,
+            hide_hires: is_album && all_hires(&detail.tracks),
+        };
+        let mut tracks_top_y = y;
+        let mut out_y = if self.is_bili_video_mode() {
+            self.draw_bili_video_track_grid(r, x0, y + 6.0, w, hybrid_tracks, "bdet")
+        } else if hybrid_tracks.is_empty() {
+            // An artist without top songs still has albums below.
+            if is_artist {
+                y
+            } else {
+                Self::draw_empty_tracks(r, detail.kind.contains("playlist"), x0, y, w)
+            }
+        } else if is_artist {
+            self.draw_top_songs(r, hybrid_tracks, x0, y + 14.0, w, &row_style)
+        } else {
+            if !is_album && hybrid_tracks.len() > 1 {
+                let cols = row_style.columns(w, self.lists_quick_button(hybrid_tracks));
+                tracks_top_y = self.draw_sort_header(r, x0, y, w, &cols);
+            }
+            let source = TrackListSource::DetailTracks;
+            let bottom =
+                self.draw_styled_tracklist(r, x0, tracks_top_y, w, hybrid_tracks, source, &row_style);
+            // Bilibili folders load page by page, so their totals would be wrong.
+            if self.settings.playback_backend == PlaybackBackend::Bilibili {
+                bottom
+            } else {
+                self.draw_detail_footer(r, &detail, hybrid_tracks, x0, bottom, w)
+            }
+        };
+        out_y = self.draw_bili_fav_detail_more(r, x0, out_y, w, &detail);
+
+        if self.detail_load_fx.loader_exit_t < 0.999 && !self.settings.reduce_motion {
+            draw_detail_loading_dots(
+                r,
+                x0 + w * 0.5,
+                tracks_top_y + self.detail_load_fx.anchor_offset_y,
+                self.detail_load_fx.dots_phase,
+                self.detail_load_fx.loader_exit_t,
+                false,
+            );
+        }
+
+        if !detail.release_sections.is_empty() || !detail.related_albums.is_empty() {
+            let win_h = r.logical_height();
+            let is_bili_vid = self.is_bili_video_mode();
+            let far = |top: f32, h: f32| top + h < -420.0 || top > win_h + 720.0;
+            out_y += 28.0;
+            let rel_heading = if detail.kind == "bili-up" {
+                "投稿合集与系列"
+            } else if detail.kind == bilibili_api::BILI_HIRES_KIND {
+                "更多 Hi-Res 分类"
+            } else if is_artist {
+                "专辑与单曲"
+            } else {
+                "相关内容"
+            };
+            if out_y + 28.0 >= 0.0 && out_y <= win_h {
+                r.draw_text(
+                    rel_heading,
+                    RectF::new(x0, out_y, w, 28.0),
+                    20.0,
+                    700,
+                    Theme::text_primary(),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+            }
+            out_y += 38.0;
+
+            if !detail.release_sections.is_empty() {
+                let active_tab = self.artist_release_tab.min(detail.release_sections.len());
+                // Crisp iPadOS capsule category tabs (matching Search's flat pill system)
+                let mut fx = x0;
+                for tab_idx in 0..=detail.release_sections.len() {
+                    let sel = active_tab == tab_idx;
+                    let (tab_key, raw_txt) = if tab_idx == 0 {
+                        ("all", "全部".to_string())
+                    } else {
+                        let sec = &detail.release_sections[tab_idx - 1];
+                        (
+                            sec.key.as_str(),
+                            format!("{} ({})", sec.title, sec.items.len()),
+                        )
+                    };
+                    let weight = if sel { 600 } else { 500 };
+                    let display_txt = i18n::translate_ui_text(&raw_txt);
+                    let measured_w =
+                        r.measure_single_line_text_width(display_txt.as_ref(), 12.8, weight);
+                    let est_w = if measured_w > 1.0 {
+                        measured_w + 28.0
+                    } else {
+                        display_txt.chars().count() as f32 * 9.5 + 30.0
+                    };
+                    let pill_w = est_w.clamp(68.0, (w * 0.6).max(180.0));
+                    if fx + pill_w > x0 + w && fx > x0 {
+                        fx = x0;
+                        out_y += 38.0;
+                    }
+                    let pill = RectF::new(fx, out_y, pill_w, 30.0);
+                    if pill.bottom() >= 0.0 && pill.y <= win_h {
+                        let hov = allow_page_hov && pill.contains(self.mouse_pos.0, self.mouse_pos.1);
+                        let hov_t =
+                            self.eval_hover_alpha(fnv1a_hover_key("artist_rel_tab", tab_key), hov);
+                        let bg = if sel {
+                            Theme::accent()
+                        } else {
+                            Theme::control_fill().lerp(Theme::control_fill_hover(), hov_t)
+                        };
+                        r.fill_rounded_rect(pill, 15.0, bg);
+                        if !sel && !Theme::is_light() {
+                            r.stroke_rounded_rect_inset(
+                                pill,
+                                15.0,
+                                Theme::ink(0.08 + 0.08 * hov_t),
+                                0.9,
+                            );
+                        }
+                        r.draw_text(
+                            &raw_txt,
+                            pill,
+                            12.8,
+                            weight,
+                            if sel {
+                                Theme::on_accent(Theme::accent())
+                            } else {
+                                Theme::text_primary()
+                            },
+                            TextAlign::Center,
+                            true,
+                            false,
+                        );
+                        self.hit_regions.push(HitRegion {
+                            rect: pill,
+                            action: UiAction::SetArtistReleaseTab(tab_idx),
+                        });
+                    }
+                    fx += pill_w + 8.0;
+                }
+                out_y += 46.0;
+
+                if active_tab == 0 {
+                    // Tab 0 ("全部"): titled overview shelves per category so Live Albums / Compilations
+                    // stay immediately discoverable without scrolling past dozens of singles.
+                    let gap = 18.0;
+                    let cols = ((w + gap) / 184.0).floor().clamp(2.0, 7.0) as usize;
+                    for (sec_idx, sec) in detail.release_sections.iter().enumerate() {
+                        if sec.items.is_empty() {
+                            continue;
+                        }
+                        let total_n = sec.items.len();
+                        let overview_cap = if sec.key == "full-albums"
+                            || detail.release_sections.len() == 1
+                        {
+                            cols * 2
+                        } else {
+                            cols
+                        };
+                        let preview_len = total_n.min(overview_cap);
+                        let est_grid_h = estimate_media_card_grid_h(w, preview_len, is_bili_vid);
+                        if far(out_y, 32.0 + est_grid_h) {
+                            out_y += 32.0 + est_grid_h + 22.0;
+                            continue;
+                        }
+                        if out_y + 26.0 >= 0.0 && out_y <= win_h {
+                            let more_label = (total_n > overview_cap)
+                                .then(|| format!("查看全部 ({total_n}) ›"));
+                            let more_w = more_label.as_deref().map_or(0.0, |label| {
+                                self.draw_heading_link(
+                                    r,
+                                    label,
+                                    x0 + w,
+                                    out_y - 1.0,
+                                    (w * 0.42).max(130.0),
+                                    UiAction::SetArtistReleaseTab(sec_idx + 1),
+                                )
+                            });
+                            r.draw_text(
+                                &sec.title,
+                                RectF::new(x0, out_y, (w - more_w - 16.0).max(140.0), 26.0),
+                                17.5,
+                                700,
+                                Theme::text_primary(),
+                                TextAlign::Left,
+                                true,
+                                false,
+                            );
+                        }
+                        out_y += 32.0;
+                        let sorted_sec = cached_sorted_detail_cards(
+                            self.detail_data_rev,
+                            sec_idx + 1,
+                            self.detail_sort_mode,
+                            &sec.items,
+                        );
+                        out_y = self.draw_media_card_grid(r, x0, out_y, w, &sorted_sec[..preview_len]);
+                        out_y += 22.0;
+                    }
+                } else if let Some(sec) = detail.release_sections.get(active_tab - 1) {
+                    let est_grid_h = estimate_media_card_grid_h(w, sec.items.len(), is_bili_vid);
+                    if far(out_y, est_grid_h) {
+                        out_y += est_grid_h;
+                    } else {
+                        let sorted_sec = cached_sorted_detail_cards(
+                            self.detail_data_rev,
+                            active_tab,
+                            self.detail_sort_mode,
+                            &sec.items,
+                        );
+                        out_y = self.draw_media_card_grid(r, x0, out_y, w, &sorted_sec);
+                    }
+                }
+            } else {
+                let est_grid_h =
+                    estimate_media_card_grid_h(w, detail.related_albums.len(), is_bili_vid);
+                if far(out_y, est_grid_h) {
+                    out_y += est_grid_h;
+                } else {
+                    let sorted_rel = cached_sorted_detail_cards(
+                        self.detail_data_rev,
+                        0,
+                        self.detail_sort_mode,
+                        &detail.related_albums,
+                    );
+                    out_y = self.draw_media_card_grid(r, x0, out_y, w, &sorted_rel);
+                }
+            }
+        }
+
+        if pushed_behind {
+            r.pop_layer();
+        }
+        if let Some((cur_r, cur_rad, ref fly_art, _)) = launch_anim_frame {
+            draw_flying_cover(
+                self,
+                r,
+                cur_r,
+                cur_rad,
+                detail.artwork_url.as_deref(),
+                fly_art.as_deref().or(fallback_pending_art.as_deref()),
+            );
+        }
+        self.detail_data = Some(detail);
+        out_y
+    }
+
+    /// Everything the height of the header depends on.
+    fn detail_hero_key(&self, detail: &ContainerDetailData, w: f32, art_h: f32) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&detail.id, self.detail_data_rev, w.to_bits(), art_h.to_bits()).hash(&mut h);
+        i18n::active_resolved_language().hash(&mut h);
+        self.detail_extra_tags.hash(&mut h);
+        self.detail_ui.about.genre.hash(&mut h);
+        self.detail_ui.about.release_date.hash(&mut h);
+        self.detail_ui.desc_spring.value.to_bits().hash(&mut h);
+        (self.detail_initial_track_index, self.playback_loading, self.am_sync_running).hash(&mut h);
+        (self.settings.playback_backend.is_apple_music()
+            && self.pending_sync_count_for_playlist(&detail.id) > 0)
+            .hash(&mut h);
+        h.finish()
+    }
+
+    /// Cover, title, credits and buttons of the page. Returns where the list may start.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_detail_hero(
+        &mut self,
+        r: &mut D2DRenderer,
+        detail: &ContainerDetailData,
+        art_rect: RectF,
+        hero_rad: f32,
+        hero_floor_y: f32,
+        x0: f32,
+        w: f32,
+        fallback_art: Option<&str>,
+        is_launching: bool,
+        can_play: bool,
+    ) -> f32 {
+        let y = art_rect.y;
+        let is_artist = is_artist_media_kind(&detail.kind);
+        let is_album = detail.kind.contains("album") && !is_artist;
+        let motion_on = self.settings.motion_artwork_enabled && !self.settings.reduce_motion;
+
         // Hero Artwork Slot (supports animated editorialVideo motion covers on Albums & Playlists!)
         if !is_launching {
             r.draw_soft_cover_shadow(art_rect, hero_rad, 8.0, 12.0, 0.18);
@@ -1544,18 +1898,14 @@ impl AppUi {
                 _ => 0.0,
             };
             if let Some(ref u) = detail.artwork_url {
-                if detail.kind == "bili-up" {
-                    self.request_artwork_sized(r, u, true, 512);
-                } else {
-                    self.request_artwork(r, u, true);
-                }
-            } else if let Some(ref fb) = fallback_pending_art {
+                self.request_artwork_sized(r, u, true, detail_hero_art_dim(detail));
+            } else if let Some(fb) = fallback_art {
                 self.request_artwork(r, fb, false);
             }
             let mut drew_hero = if detail_fade_a < 0.995 {
                 r.draw_rounded_artwork_with_underlay(
                     detail.artwork_url.as_deref(),
-                    fallback_pending_art.as_deref(),
+                    fallback_art,
                     true,
                     art_rect,
                     hero_rad,
@@ -1571,7 +1921,7 @@ impl AppUi {
                     } else if !drew_hero {
                         drew_hero = r.draw_rounded_artwork_with_underlay(
                             detail.artwork_url.as_deref(),
-                            fallback_pending_art.as_deref(),
+                            fallback_art,
                             true,
                             art_rect,
                             hero_rad,
@@ -1584,7 +1934,7 @@ impl AppUi {
                 r.fill_rounded_rect(art_rect, hero_rad, Theme::bg_elevated());
                 r.draw_icon(
                     if is_artist { SfIcon::PersonSquare } else { SfIcon::Albums },
-                    art_rect.inset(art_sz * 0.32, art_sz * 0.32),
+                    art_rect.inset(art_rect.h * 0.32, art_rect.h * 0.32),
                     Theme::text_muted(),
                 );
             }
@@ -1601,21 +1951,6 @@ impl AppUi {
         let rx = art_rect.right() + 28.0;
         let rw = (x0 + w - rx).max(140.0);
 
-        let hybrid_arc_opt = if self.detail_sort_mode != DetailSortMode::default()
-            || (self.settings.playback_backend.is_apple_music()
-                && (am_import::is_virtual_playlist_id(&detail.id)
-                    || detail.kind == "am-virtual-playlist"
-                    || self.pending_sync_count_for_playlist(&detail.id) > 0))
-        {
-            Some(self.detail_tracks_sorted_arc_for(&detail))
-        } else {
-            None
-        };
-        let hybrid_tracks: &[AgentTrackInput] = hybrid_arc_opt
-            .as_deref()
-            .unwrap_or(detail.tracks.as_slice());
-
-        let is_album = detail.kind.contains("album") && !is_artist;
         // An album title is a name. Playlist titles can be ours ("每日推荐") and are translated.
         let title = if is_album {
             std::borrow::Cow::Borrowed(detail.title.as_str())
@@ -1623,9 +1958,9 @@ impl AppUi {
             i18n::translate_ui_text(&detail.title)
         };
         let title_bottom = draw_hero_title(r, &title, rx, y, rw);
-        self.draw_hero_credit(r, &detail, rx, title_bottom, rw);
+        self.draw_hero_credit(r, detail, rx, title_bottom, rw);
         let credit_bottom = title_bottom + 26.0;
-        let mut text_bottom = self.draw_hero_facts(r, &detail, rx, credit_bottom + 4.0, rw);
+        let mut text_bottom = self.draw_hero_facts(r, detail, rx, credit_bottom + 4.0, rw);
         if !detail.description.is_empty() {
             let desc_y = text_bottom + 6.0;
             text_bottom = self.draw_hero_description(
@@ -1641,8 +1976,6 @@ impl AppUi {
         // Hero Action Row: [Shuffle] [▶ 播放] [+ 资料库] [↻] [•••]
         // Wraps overflow buttons cleanly onto a second row at narrow widths (e.g. w = 532..700)
         // so neither pills nor `•••` ever clip off-screen or misalign HitRegions.
-        self.last_detail_play_pill_layout = None;
-        self.last_detail_hb_pill_layout = None;
         let allow_page_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
         let row_max_x = x0 + w;
         let mut next_bx = rx;
@@ -1658,7 +1991,6 @@ impl AppUi {
             rect
         };
         // Nothing to play: the buttons stay in place but are dimmed and don't react.
-        let can_play = !hybrid_tracks.is_empty();
         let dimmed = !can_play
             && r.push_opacity_layer(RectF::new(rx - 8.0, first_btn_y - 8.0, rw + 16.0, 110.0), 0.38);
         let shuf_btn = place_hero_btn(42.0, 12.0);
@@ -1966,219 +2298,9 @@ impl AppUi {
         });
 
         let action_bottom = btn_y + 42.0;
-        y = art_rect.bottom().max(action_bottom) + 26.0;
-        r.draw_line(x0, y, x0 + w, y, Theme::separator(), 1.0);
-        y += 2.0;
-
-        let row_style = TrackRowStyle {
-            numbered: is_album,
-            album_artist: if is_album { album_artist_of(&detail) } else { "" },
-            has_albums: lists_albums(hybrid_tracks),
-            album_sub: is_artist,
-            hide_hires: is_album && all_hires(&detail.tracks),
-        };
-        let mut tracks_top_y = y;
-        let mut out_y = if self.is_bili_video_mode() {
-            self.draw_bili_video_track_grid(r, x0, y + 6.0, w, hybrid_tracks, "bdet")
-        } else if hybrid_tracks.is_empty() {
-            // An artist without top songs still has albums below.
-            if is_artist {
-                y
-            } else {
-                Self::draw_empty_tracks(r, detail.kind.contains("playlist"), x0, y, w)
-            }
-        } else if is_artist {
-            self.draw_top_songs(r, hybrid_tracks, x0, y + 14.0, w, &row_style)
-        } else {
-            if !is_album && hybrid_tracks.len() > 1 {
-                let cols = row_style.columns(w, self.lists_quick_button(hybrid_tracks));
-                tracks_top_y = self.draw_sort_header(r, x0, y, w, &cols);
-            }
-            let source = TrackListSource::DetailTracks;
-            let bottom =
-                self.draw_styled_tracklist(r, x0, tracks_top_y, w, hybrid_tracks, source, &row_style);
-            // Bilibili folders load page by page, so their totals would be wrong.
-            if self.settings.playback_backend == PlaybackBackend::Bilibili {
-                bottom
-            } else {
-                self.draw_detail_footer(r, &detail, hybrid_tracks, x0, bottom, w)
-            }
-        };
-        out_y = self.draw_bili_fav_detail_more(r, x0, out_y, w, &detail);
-
-        if self.detail_load_fx.loader_exit_t < 0.999 && !self.settings.reduce_motion {
-            draw_detail_loading_dots(
-                r,
-                x0 + w * 0.5,
-                tracks_top_y + self.detail_load_fx.anchor_offset_y,
-                self.detail_load_fx.dots_phase,
-                self.detail_load_fx.loader_exit_t,
-                false,
-            );
-        }
-
-        if !detail.release_sections.is_empty() || !detail.related_albums.is_empty() {
-            out_y += 28.0;
-            let rel_heading = if detail.kind == "bili-up" {
-                "投稿合集与系列"
-            } else if detail.kind == bilibili_api::BILI_HIRES_KIND {
-                "更多 Hi-Res 分类"
-            } else if is_artist {
-                "专辑与单曲"
-            } else {
-                "相关内容"
-            };
-            r.draw_text(
-                rel_heading,
-                RectF::new(x0, out_y, w, 28.0),
-                20.0,
-                700,
-                Theme::text_primary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            out_y += 38.0;
-
-            if !detail.release_sections.is_empty() {
-                let active_tab = self.artist_release_tab.min(detail.release_sections.len());
-                // Crisp iPadOS capsule category tabs (matching Search's flat pill system)
-                let mut fx = x0;
-                for tab_idx in 0..=detail.release_sections.len() {
-                    let sel = active_tab == tab_idx;
-                    let (tab_key, raw_txt) = if tab_idx == 0 {
-                        ("all", "全部".to_string())
-                    } else {
-                        let sec = &detail.release_sections[tab_idx - 1];
-                        (
-                            sec.key.as_str(),
-                            format!("{} ({})", sec.title, sec.items.len()),
-                        )
-                    };
-                    let weight = if sel { 600 } else { 500 };
-                    let display_txt = i18n::translate_ui_text(&raw_txt);
-                    let measured_w =
-                        r.measure_single_line_text_width(display_txt.as_ref(), 12.8, weight);
-                    let est_w = if measured_w > 1.0 {
-                        measured_w + 28.0
-                    } else {
-                        display_txt.chars().count() as f32 * 9.5 + 30.0
-                    };
-                    let pill_w = est_w.clamp(68.0, (w * 0.6).max(180.0));
-                    if fx + pill_w > x0 + w && fx > x0 {
-                        fx = x0;
-                        out_y += 38.0;
-                    }
-                    let pill = RectF::new(fx, out_y, pill_w, 30.0);
-                    let hov = allow_page_hov && pill.contains(self.mouse_pos.0, self.mouse_pos.1);
-                    let hov_t =
-                        self.eval_hover_alpha(fnv1a_hover_key("artist_rel_tab", tab_key), hov);
-                    let bg = if sel {
-                        Theme::accent()
-                    } else {
-                        Theme::control_fill().lerp(Theme::control_fill_hover(), hov_t)
-                    };
-                    r.fill_rounded_rect(pill, 15.0, bg);
-                    if !sel && !Theme::is_light() {
-                        r.stroke_rounded_rect_inset(
-                            pill,
-                            15.0,
-                            Theme::ink(0.08 + 0.08 * hov_t),
-                            0.9,
-                        );
-                    }
-                    r.draw_text(
-                        &raw_txt,
-                        pill,
-                        12.8,
-                        weight,
-                        if sel {
-                            Theme::on_accent(Theme::accent())
-                        } else {
-                            Theme::text_primary()
-                        },
-                        TextAlign::Center,
-                        true,
-                        false,
-                    );
-                    self.hit_regions.push(HitRegion {
-                        rect: pill,
-                        action: UiAction::SetArtistReleaseTab(tab_idx),
-                    });
-                    fx += pill_w + 8.0;
-                }
-                out_y += 46.0;
-
-                if active_tab == 0 {
-                    // Tab 0 ("全部"): titled overview shelves per category so Live Albums / Compilations
-                    // stay immediately discoverable without scrolling past dozens of singles.
-                    let gap = 18.0;
-                    let cols = ((w + gap) / 184.0).floor().clamp(2.0, 7.0) as usize;
-                    for (sec_idx, sec) in detail.release_sections.iter().enumerate() {
-                        if sec.items.is_empty() {
-                            continue;
-                        }
-                        let total_n = sec.items.len();
-                        let overview_cap = if sec.key == "full-albums"
-                            || detail.release_sections.len() == 1
-                        {
-                            cols * 2
-                        } else {
-                            cols
-                        };
-                        let more_label = (total_n > overview_cap)
-                            .then(|| format!("查看全部 ({total_n}) ›"));
-                        let more_w = more_label.as_deref().map_or(0.0, |label| {
-                            self.draw_heading_link(
-                                r,
-                                label,
-                                x0 + w,
-                                out_y - 1.0,
-                                (w * 0.42).max(130.0),
-                                UiAction::SetArtistReleaseTab(sec_idx + 1),
-                            )
-                        });
-                        r.draw_text(
-                            &sec.title,
-                            RectF::new(x0, out_y, (w - more_w - 16.0).max(140.0), 26.0),
-                            17.5,
-                            700,
-                            Theme::text_primary(),
-                            TextAlign::Left,
-                            true,
-                            false,
-                        );
-                        out_y += 32.0;
-                        let preview_len = total_n.min(overview_cap);
-                        let sorted_sec = sort_media_cards(&sec.items, self.detail_sort_mode);
-                        out_y = self.draw_media_card_grid(r, x0, out_y, w, &sorted_sec[..preview_len]);
-                        out_y += 22.0;
-                    }
-                } else if let Some(sec) = detail.release_sections.get(active_tab - 1) {
-                    let sorted_sec = sort_media_cards(&sec.items, self.detail_sort_mode);
-                    out_y = self.draw_media_card_grid(r, x0, out_y, w, &sorted_sec);
-                }
-            } else {
-                let sorted_rel = sort_media_cards(&detail.related_albums, self.detail_sort_mode);
-                out_y = self.draw_media_card_grid(r, x0, out_y, w, &sorted_rel);
-            }
-        }
-
-        if pushed_behind {
-            r.pop_layer();
-        }
-        if let Some((cur_r, cur_rad, ref fly_art, _)) = launch_anim_frame {
-            draw_flying_cover(
-                self,
-                r,
-                cur_r,
-                cur_rad,
-                detail.artwork_url.as_deref(),
-                fly_art.as_deref().or(fallback_pending_art.as_deref()),
-            );
-        }
-        self.detail_data = Some(detail);
-        out_y
+        let sep_y = art_rect.bottom().max(action_bottom) + 26.0;
+        r.draw_line(x0, sep_y, x0 + w, sep_y, Theme::separator(), 1.0);
+        sep_y + 2.0
     }
 
     pub(in crate::app_ui) fn draw_tracklist_rows(
@@ -2243,23 +2365,23 @@ impl AppUi {
             && !self.settings.reduce_motion;
         let detail_reveal_t = self.detail_load_fx.tracks_reveal_t;
         let mut visible_slot = 0usize;
+        let row_y = |idx: usize| {
+            let disc_at = discs.iter().filter(|&&(at, _)| at <= idx).count();
+            y + (idx as f32) * row_h + disc_at as f32 * DISC_HEADER_H
+        };
 
         for idx in start_idx..end_idx {
             let tr = &tracks[idx];
-            let disc_at = discs.iter().filter(|&&(at, _)| at <= idx).count();
-            let ry = y + (idx as f32) * row_h + disc_at as f32 * DISC_HEADER_H;
-
-            // Fetch covers a little ahead of the scroll direction. Numbered rows show none.
-            if !style.numbered && ry + row_h >= pre_top && ry <= pre_bot {
-                if let Some(ref u) = tr.artwork_url {
-                    self.request_artwork_sized(r, u, false, 160);
-                }
-            }
+            let ry = row_y(idx);
 
             let disc = discs.iter().find(|&&(at, _)| at == idx).map(|&(_, n)| n);
             let top = if disc.is_some() { ry - DISC_HEADER_H } else { ry };
             if ry + row_h < 0.0 || top > win_h {
                 continue;
+            }
+            // Numbered rows show no covers.
+            if let Some(u) = tr.artwork_url.as_deref().filter(|_| !style.numbered) {
+                self.request_artwork_sized_ex(r, u, false, 160, true);
             }
             let (row_alpha, row_dy) = if detail_stagger_active {
                 let slot = visible_slot;
@@ -2293,6 +2415,20 @@ impl AppUi {
             self.draw_track_row(r, x0, draw_ry, w, tr, idx, source, style, show_source_badge, reserve_button);
             if pushed_row_layer {
                 r.pop_layer();
+            }
+        }
+
+        // Covers a little ahead of the scroll direction, after all rows in view have asked for theirs.
+        if !style.numbered {
+            for (idx, tr) in tracks.iter().enumerate().take(end_idx).skip(start_idx) {
+                let ry = row_y(idx);
+                let in_view = ry + row_h >= 0.0 && ry <= win_h;
+                if in_view || ry + row_h < pre_top || ry > pre_bot {
+                    continue;
+                }
+                if let Some(ref u) = tr.artwork_url {
+                    self.request_artwork_sized_ex(r, u, false, 160, false);
+                }
             }
         }
         y + (total_tracks as f32) * row_h + discs_h
@@ -2521,12 +2657,13 @@ impl AppUi {
             };
             let cur_idx_f = (old_idx as f32) + ((new_idx as f32) - (old_idx as f32)) * ease_move;
             let ry = y + cur_idx_f * row_h;
+            let in_view = ry + row_h >= 0.0 && ry <= win_h;
             if ry + row_h >= pre_top && ry <= pre_bot {
                 if let Some(ref u) = tr.artwork_url {
-                    self.request_artwork_sized(r, u, false, 160);
+                    self.request_artwork_sized_ex(r, u, false, 160, in_view);
                 }
             }
-            if ry + row_h < 0.0 || ry > win_h {
+            if !in_view {
                 continue;
             }
             self.draw_track_row(r, x0, ry, w, tr, new_idx, source, style, show_source_badge, reserve_button);
@@ -2567,4 +2704,86 @@ impl AppUi {
             format!("看到 {m:02}:{s:02}")
         }
     }
+}
+
+/// Size the cover of the header is requested in.
+fn detail_hero_art_dim(detail: &ContainerDetailData) -> u32 {
+    if detail.kind == "bili-up" {
+        512
+    } else {
+        720
+    }
+}
+
+fn estimate_media_card_grid_h(w: f32, count: usize, is_bili_video: bool) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    if is_bili_video {
+        return page_bili_home::bili_video_grid_height(w, count, 54.0);
+    }
+    let gap = 18.0;
+    let cols = ((w + gap) / 184.0).floor().clamp(2.0, 7.0) as usize;
+    let card_w = (w - gap * ((cols - 1) as f32)) / (cols as f32);
+    let card_h = card_w + 48.0;
+    let rows = (count + cols - 1) / cols;
+    (rows as f32) * (card_h + 14.0)
+}
+
+enum SortedCardsRef<'a> {
+    Borrowed(&'a [MediaCardItem]),
+    Cached(std::sync::Arc<[MediaCardItem]>),
+}
+
+impl std::ops::Deref for SortedCardsRef<'_> {
+    type Target = [MediaCardItem];
+    #[inline]
+    fn deref(&self) -> &[MediaCardItem] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Cached(a) => a.as_ref(),
+        }
+    }
+}
+
+fn cached_sorted_detail_cards<'a>(
+    rev: u64,
+    slot_id: usize,
+    mode: DetailSortMode,
+    items: &'a [MediaCardItem],
+) -> SortedCardsRef<'a> {
+    if items.len() <= 1
+        || matches!(mode.field, DetailSortField::Artist | DetailSortField::Duration)
+        || (mode.field == DetailSortField::Default && !mode.descending)
+    {
+        return SortedCardsRef::Borrowed(items);
+    }
+    let mut edge_sig = items.len() as u64;
+    if let Some(first) = items.first() {
+        edge_sig ^= fnv1a_hover_key("ds_f", &first.id);
+    }
+    if let Some(last) = items.last() {
+        edge_sig ^= fnv1a_hover_key("ds_l", &last.id).rotate_left(11);
+    }
+    type CacheKey = (u64, usize, DetailSortMode, usize, u64);
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<(CacheKey, std::sync::Arc<[MediaCardItem]>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let key: CacheKey = (rev, slot_id, mode, items.len(), edge_sig);
+    CACHE.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if let Some(pos) = list.iter().position(|(k, _)| *k == key) {
+            if pos > 0 {
+                let ent = list.remove(pos);
+                list.insert(0, ent);
+            }
+            return SortedCardsRef::Cached(std::sync::Arc::clone(&list[0].1));
+        }
+        let sorted: Vec<MediaCardItem> = sort_media_cards(items, mode).into_owned();
+        let arc: std::sync::Arc<[MediaCardItem]> = std::sync::Arc::from(sorted);
+        list.insert(0, (key, std::sync::Arc::clone(&arc)));
+        list.truncate(8);
+        SortedCardsRef::Cached(arc)
+    })
 }
