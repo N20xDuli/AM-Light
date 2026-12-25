@@ -3583,6 +3583,8 @@ pub const PLAY_HISTORY_SCHEMA_VERSION: u32 = 1;
 pub const PLAY_HISTORY_MAX_PER_BACKEND: usize = 300;
 /// Minimum active playback seconds before recording/scrobbling a track into listening history.
 pub const PLAY_HISTORY_REPORT_MIN_SEC: f64 = 15.0;
+/// A song skipped sooner than this was not listened to.
+pub const PLAY_REPORT_START_SEC: f64 = 5.0;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -3679,6 +3681,7 @@ pub(in crate::app_ui) struct ActivePlaySession {
     pub(in crate::app_ui) last_tick: Instant,
     pub(in crate::app_ui) reported_local: bool,
     pub(in crate::app_ui) reported_cloud: bool,
+    pub(in crate::app_ui) reported_start: bool,
     pub(in crate::app_ui) source_kind: Option<String>,
     pub(in crate::app_ui) source_id: Option<String>,
 }

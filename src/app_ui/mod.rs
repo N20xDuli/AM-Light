@@ -12,7 +12,7 @@ use crate::backends::{
     self, hot_disable_shuffle, hot_enable_shuffle, merge_play_history_entries, BilibiliCdnPref,
     BilibiliQuality, HomePageData, HomeSection, HomeSectionLayout, KuGouQuality, LibraryTabKind,
     LocalNasSource, LocalSourceKind, NetEaseQrState, NetEaseQuality, PlayHistoryBundle, PlayHistoryEntry,
-    PlayHistoryTab, PlayReportEvent, PlaybackBackend, PlatformCard, PlatformDetail,
+    PlayHistoryTab, PlayReportEvent, PlayReportStage, PlaybackBackend, PlatformCard, PlatformDetail,
     PlatformReleaseSection, QQQuality, RepeatMode, ShelfMoreTarget, SpotifyQuality, WebAmStatus,
 };
 use crate::bilibili_api;
