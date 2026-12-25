@@ -747,6 +747,30 @@ pub fn invalidate_client_token() {
     }
 }
 
+/// Clears cached `client-token` ONLY if the currently cached value matches `failed_token`,
+/// preventing a late 401 response from wiping a newly minted `client-token`.
+pub fn invalidate_client_token_if_matches(failed_token: &str) {
+    let target = failed_token.trim();
+    if target.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = CLIENT_TOKEN_MEM.write() {
+        let matches_mem = g.as_ref().is_some_and(|ct| ct.token == target);
+        if matches_mem {
+            *g = None;
+            let _ = std::fs::remove_file(client_token_cache_path_readonly());
+        } else if g.is_none() {
+            if let Ok(raw) = std::fs::read_to_string(client_token_cache_path_readonly()) {
+                if let Ok(parsed) = serde_json::from_str::<CachedClientToken>(&raw) {
+                    if parsed.token == target {
+                        let _ = std::fs::remove_file(client_token_cache_path_readonly());
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn store_client_token_for_epoch(
     token: &str,
     ttl_secs: u64,
@@ -780,7 +804,10 @@ pub fn store_client_token(token: &str, ttl_secs: u64, client_id: &str) {
     store_client_token_for_epoch(token, ttl_secs, client_id, None);
 }
 
-async fn request_client_token(client_id: &str) -> Result<(String, u64), String> {
+async fn request_client_token_for_epoch(
+    client_id: &str,
+    expected_epoch: Option<u64>,
+) -> Result<(String, u64), String> {
     if client_id.trim().is_empty() {
         return cached_client_token_with_ttl()
             .ok_or_else(|| "缺少 Spotify client_id，无法申请 client-token".to_string());
@@ -833,8 +860,12 @@ async fn request_client_token(client_id: &str) -> Result<(String, u64), String> 
         .and_then(Value::as_u64)
         .unwrap_or(CAPTURED_CLIENT_TOKEN_FALLBACK_TTL_SECS);
     let ttl = normalize_client_token_ttl_secs(raw_ttl);
-    store_client_token(tok, ttl, client_id);
+    store_client_token_for_epoch(tok, ttl, client_id, expected_epoch);
     Ok((tok.to_string(), ttl))
+}
+
+async fn request_client_token(client_id: &str) -> Result<(String, u64), String> {
+    request_client_token_for_epoch(client_id, None).await
 }
 
 // ============================================================================
@@ -1209,7 +1240,10 @@ static IDENTITY_STORE: Lazy<RwLock<IdentityStore>> =
 static USER_RENEW_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 static GUEST_RENEW_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 
-fn read_fresh_user_identity(force_refresh: bool) -> Option<SpotifyIdentity> {
+fn read_fresh_user_identity_inner(
+    force_refresh: bool,
+    require_client_token: bool,
+) -> Option<SpotifyIdentity> {
     if force_refresh {
         return None;
     }
@@ -1219,12 +1253,89 @@ fn read_fresh_user_identity(force_refresh: bool) -> Option<SpotifyIdentity> {
     if !id.is_valid_user() {
         return None;
     }
+    if require_client_token && id.client_token.is_empty() && !id.client_id.is_empty() {
+        return None;
+    }
     let rem = id.secs_remaining(now);
     let is_held = g.held_user_token.as_deref() == Some(id.access_token.as_str());
     if rem > RENEW_AHEAD_SECS || (is_held && rem > HELD_UNTIL_SECS) {
         return Some(id.clone());
     }
     None
+}
+
+fn read_fresh_user_identity(force_refresh: bool) -> Option<SpotifyIdentity> {
+    read_fresh_user_identity_inner(force_refresh, true)
+}
+
+fn read_fresh_user_identity_allow_missing_ct() -> Option<SpotifyIdentity> {
+    read_fresh_user_identity_inner(false, false)
+}
+
+fn should_reuse_cached_user_after_lock(
+    force_refresh: bool,
+    prev_access_token: Option<&str>,
+    cached: &SpotifyIdentity,
+) -> bool {
+    if !cached.is_valid_user() {
+        return false;
+    }
+    if !force_refresh {
+        return true;
+    }
+    let token_rotated = prev_access_token != Some(cached.access_token.as_str());
+    token_rotated && (!cached.client_token.is_empty() || cached.client_id.is_empty())
+}
+
+async fn ensure_client_token_for_user_locked(
+    mut id: SpotifyIdentity,
+    epoch: u64,
+) -> SpotifyIdentity {
+    if !id.client_token.is_empty() {
+        return id;
+    }
+    if let Some((ct, rem_ttl)) = cached_client_token_with_ttl() {
+        id.client_token = ct;
+        id.client_token_ttl_secs = Some(rem_ttl);
+    } else if !id.client_id.is_empty() {
+        for attempt in 0..2u8 {
+            match request_client_token_for_epoch(&id.client_id, Some(epoch)).await {
+                Ok((ct, ttl)) => {
+                    id.client_token = ct;
+                    id.client_token_ttl_secs = Some(ttl);
+                    break;
+                }
+                Err(e) => {
+                    if attempt == 1 {
+                        crate::logger::warn(
+                            "spotify",
+                            &format!("Failed to mint missing client-token for user session: {e}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if !id.client_token.is_empty() && COOKIE_EPOCH.load(Ordering::Acquire) == epoch {
+        let ttl = id
+            .client_token_ttl_secs
+            .filter(|&s| s > 0)
+            .unwrap_or(CAPTURED_CLIENT_TOKEN_FALLBACK_TTL_SECS)
+            .min(MAX_CLIENT_TOKEN_TTL_SECS);
+        id.client_token_ttl_secs = Some(ttl);
+        store_client_token_for_epoch(&id.client_token, ttl, &id.client_id, Some(epoch));
+        if let Ok(mut g) = IDENTITY_STORE.write() {
+            if COOKIE_EPOCH.load(Ordering::Acquire) == epoch {
+                if let Some(ref mut cur) = g.user {
+                    if cur.access_token == id.access_token {
+                        cur.client_token = id.client_token.clone();
+                        cur.client_token_ttl_secs = Some(ttl);
+                    }
+                }
+            }
+        }
+    }
+    id
 }
 
 fn read_fresh_guest_identity(force_refresh: bool) -> Option<SpotifyIdentity> {
@@ -1358,38 +1469,86 @@ pub fn current_user_access_token_snapshot() -> Option<String> {
 /// Obtains a fresh, valid signed-in user `SpotifyIdentity` (single-flight coalesced).
 ///
 /// Order of resolution:
-/// 1. Cached fresh in-memory user identity (unless `force_refresh`).
-/// 2. Explicit `sp_dc` cookie passed by caller (auto-sealed into DPAPI vault).
-/// 3. Silent pure-Rust TOTP renewal using DPAPI-sealed `sp_dc` cookies.
-/// 4. Registered zero-render Edge cookie-refresh fallback (if Spotify rotated TOTP).
-/// 5. Explicit legacy Bearer token (attached with cached `client-token`).
+/// 1. Cached fresh in-memory user identity with valid `client-token` (unless `force_refresh`).
+/// 2. Mint missing `client-token` for an already-fresh cached user identity (e.g. post-login).
+/// 3. Explicit `sp_dc` cookie passed by caller (auto-sealed into DPAPI vault).
+/// 4. Silent pure-Rust TOTP renewal using DPAPI-sealed `sp_dc` cookies.
+/// 5. Registered zero-render Edge cookie-refresh fallback (if Spotify rotated TOTP).
+/// 6. Explicit legacy Bearer token (attached with cached or freshly minted `client-token`).
 pub async fn get_user_identity(
     force_refresh: bool,
     explicit_cred: Option<&str>,
 ) -> Result<SpotifyIdentity, String> {
-    if let Some(cred) = explicit_cred.map(str::trim).filter(|s| !s.is_empty()) {
-        if let ParsedSpotifyCredential::Cookie(_) = parse_spotify_credential(cred) {
-            // Only re-import if forced or no fresh user identity yet.
-            if let Some(id) = read_fresh_user_identity(force_refresh) {
+    get_user_identity_inner(force_refresh, None, explicit_cred).await
+}
+
+/// Coalesced 401 refresh entry point: if another concurrent task already replaced
+/// `failed_access_token` with a newer valid identity (including `client-token`), reuses it
+/// immediately instead of hammering `/api/token` and `clienttoken`.
+pub async fn refresh_user_identity_if_stale(
+    failed_access_token: &str,
+    explicit_cred: Option<&str>,
+) -> Result<SpotifyIdentity, String> {
+    get_user_identity_inner(true, Some(failed_access_token), explicit_cred).await
+}
+
+async fn get_user_identity_inner(
+    force_refresh: bool,
+    failed_access_token: Option<&str>,
+    explicit_cred: Option<&str>,
+) -> Result<SpotifyIdentity, String> {
+    // Fast path: reuse a fresh complete identity without touching USER_RENEW_LOCK.
+    if let Some(failed) = failed_access_token {
+        if let Some(id) = read_fresh_user_identity(false) {
+            if should_reuse_cached_user_after_lock(true, Some(failed), &id) {
                 return Ok(id);
             }
-            let epoch = current_cookie_epoch();
-            return import_sp_dc_cookie_internal(cred, epoch, force_refresh).await;
         }
-    }
-
-    if let Some(id) = read_fresh_user_identity(force_refresh) {
+    } else if let Some(id) = read_fresh_user_identity(force_refresh) {
         return Ok(id);
     }
 
+    // Snapshot the current user access token BEFORE waiting on `USER_RENEW_LOCK` so N
+    // parallel 401 callers (`force_refresh = true`) coalesce into a single upstream refresh.
+    let prev_tok = failed_access_token
+        .map(str::to_string)
+        .or_else(current_user_access_token_snapshot);
+
     let _single_flight = USER_RENEW_LOCK.lock().await;
+    let epoch = current_cookie_epoch();
+
+    // Post-lock reuse: succeeds for both normal refreshes AND coalesced 401 herds once a
+    // peer has rotated the cached access token and populated its client-token.
     if let Some(id) = read_fresh_user_identity(false) {
-        if !force_refresh {
+        if should_reuse_cached_user_after_lock(force_refresh, prev_tok.as_deref(), &id) {
             return Ok(id);
         }
     }
 
-    let epoch = current_cookie_epoch();
+    // Heal a fresh cached user identity that was harvested with an empty `client-token`
+    // (e.g. interactive login completed before `clienttoken.spotify.com` returned) without
+    // re-calling `/api/token`.
+    if let Some(id) = read_fresh_user_identity_allow_missing_ct() {
+        let same_stale_token =
+            force_refresh && prev_tok.as_deref() == Some(id.access_token.as_str());
+        if !same_stale_token {
+            let completed = ensure_client_token_for_user_locked(id, epoch).await;
+            if COOKIE_EPOCH.load(Ordering::Acquire) != epoch {
+                return Err("Spotify 已退出登录".to_string());
+            }
+            if !force_refresh || !completed.client_token.is_empty() || completed.client_id.is_empty()
+            {
+                return Ok(completed);
+            }
+        }
+    }
+
+    if let Some(cred) = explicit_cred.map(str::trim).filter(|s| !s.is_empty()) {
+        if let ParsedSpotifyCredential::Cookie(_) = parse_spotify_credential(cred) {
+            return import_sp_dc_cookie_internal(cred, epoch, force_refresh).await;
+        }
+    }
+
     let sealed_cookies = load_sealed_cookies();
 
     if let Some(ref cookies) = sealed_cookies {
@@ -1420,15 +1579,21 @@ pub async fn get_user_identity(
                                 return Err("Spotify 已退出登录".to_string());
                             }
                             if fresh_id.is_valid_user() {
-                                install_captured_identity(fresh_id.clone(), fresh_cookies, epoch);
-                                return Ok(fresh_id);
+                                let completed =
+                                    ensure_client_token_for_user_locked(fresh_id, epoch).await;
+                                if COOKIE_EPOCH.load(Ordering::Acquire) != epoch {
+                                    return Err("Spotify 已退出登录".to_string());
+                                }
+                                install_captured_identity(completed.clone(), fresh_cookies, epoch);
+                                return Ok(completed);
                             }
                         }
                     }
                 }
                 // Fall through to check if an explicit legacy Bearer token was provided.
                 if let Some(legacy_id) = build_legacy_bearer_identity(explicit_cred) {
-                    return Ok(legacy_id);
+                    let completed = ensure_client_token_for_user_locked(legacy_id, epoch).await;
+                    return Ok(completed);
                 }
                 return Err(primary_err);
             }
@@ -1438,7 +1603,8 @@ pub async fn get_user_identity(
     // No DPAPI cookies: try explicit or stored legacy Bearer token if not forced-expired.
     if !force_refresh {
         if let Some(legacy_id) = build_legacy_bearer_identity(explicit_cred) {
-            return Ok(legacy_id);
+            let completed = ensure_client_token_for_user_locked(legacy_id, epoch).await;
+            return Ok(completed);
         }
     }
 
@@ -1462,12 +1628,35 @@ fn build_legacy_bearer_identity(explicit_cred: Option<&str>) -> Option<SpotifyId
     let (client_token, client_token_ttl_secs) = cached_client_token_with_ttl()
         .map(|(ct, ttl)| (ct, Some(ttl)))
         .unwrap_or_else(|| (String::new(), None));
+    let client_id = IDENTITY_STORE
+        .read()
+        .ok()
+        .and_then(|g| {
+            g.user
+                .as_ref()
+                .map(|u| u.client_id.clone())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    g.guest
+                        .as_ref()
+                        .map(|u| u.client_id.clone())
+                        .filter(|s| !s.is_empty())
+                })
+        })
+        .or_else(|| {
+            CLIENT_TOKEN_MEM
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| c.client_id.clone()))
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
     Some(SpotifyIdentity {
         access_token: tok,
         client_token,
         expires_at_unix: now_unix_secs().saturating_add(1800),
         is_anonymous: false,
-        client_id: String::new(),
+        client_id,
         client_token_ttl_secs,
     })
 }
@@ -1803,5 +1992,118 @@ mod tests {
         assert_eq!(v61.secret_bytes.as_slice(), b",7/*F(\"rLJ2oxaKL^f+E1xvP@N");
         let v60 = parsed.iter().find(|e| e.version == 60).expect("v60");
         assert_eq!(v60.secret_bytes.as_slice(), b"OmE{ZA.J^\":0FG\\Uz?[@WW");
+    }
+
+    #[test]
+    fn empty_client_token_guard_and_401_herd_coalescing() {
+        let now = now_unix_secs();
+        let prev_user = IDENTITY_STORE.read().ok().and_then(|g| g.user.clone());
+        let prev_held = IDENTITY_STORE
+            .read()
+            .ok()
+            .and_then(|g| g.held_user_token.clone());
+        let prev_ct_mem = CLIENT_TOKEN_MEM.read().ok().and_then(|g| g.clone());
+        let disk_path = client_token_cache_path_readonly();
+        let prev_disk = std::fs::read(&disk_path).ok();
+
+        // 1. Cached user identity with empty client_token + non-empty client_id MUST NOT
+        //    pass `read_fresh_user_identity(false)` (forces single-flight client-token mint).
+        let missing_ct = SpotifyIdentity {
+            access_token: "access_tok_missing_ct_1234567890abcdef".to_string(),
+            client_token: String::new(),
+            expires_at_unix: now + 3600,
+            is_anonymous: false,
+            client_id: "cid_interactive_login".to_string(),
+            client_token_ttl_secs: None,
+        };
+        if let Ok(mut g) = IDENTITY_STORE.write() {
+            g.user = Some(missing_ct.clone());
+            g.held_user_token = None;
+        }
+        assert!(
+            read_fresh_user_identity(false).is_none(),
+            "empty client_token with non-empty client_id must be rejected by fast path"
+        );
+        assert!(
+            read_fresh_user_identity_allow_missing_ct().is_some(),
+            "missing-ct helper must still expose valid token for in-place client_token minting"
+        );
+
+        // Once client_token is populated, fast path accepts it immediately.
+        let complete_id = SpotifyIdentity {
+            client_token: "fresh_client_token_value_1234567890".to_string(),
+            client_token_ttl_secs: Some(3600),
+            ..missing_ct.clone()
+        };
+        if let Ok(mut g) = IDENTITY_STORE.write() {
+            g.user = Some(complete_id.clone());
+        }
+        assert_eq!(
+            read_fresh_user_identity(false).map(|i| i.client_token),
+            Some("fresh_client_token_value_1234567890".to_string())
+        );
+
+        // 2. 401 herd coalescing (`should_reuse_cached_user_after_lock`):
+        //    - Unrotated token under force_refresh=true -> must NOT reuse (must refresh).
+        assert!(!should_reuse_cached_user_after_lock(
+            true,
+            Some(&complete_id.access_token),
+            &complete_id
+        ));
+        //    - Rotated token with valid client_token under force_refresh=true -> MUST reuse!
+        let rotated = SpotifyIdentity {
+            access_token: "access_tok_rotated_new_1234567890abcdef".to_string(),
+            client_token: "fresh_client_token_v2_1234567890".to_string(),
+            expires_at_unix: now + 3600,
+            is_anonymous: false,
+            client_id: "cid_interactive_login".to_string(),
+            client_token_ttl_secs: Some(3600),
+        };
+        assert!(should_reuse_cached_user_after_lock(
+            true,
+            Some(&complete_id.access_token),
+            &rotated
+        ));
+        //    - Rotated token with EMPTY client_token + non-empty client_id -> must NOT reuse.
+        let rotated_empty_ct = SpotifyIdentity {
+            client_token: String::new(),
+            ..rotated.clone()
+        };
+        assert!(!should_reuse_cached_user_after_lock(
+            true,
+            Some(&complete_id.access_token),
+            &rotated_empty_ct
+        ));
+
+        // 3. `invalidate_client_token_if_matches` must NOT wipe a newer client_token.
+        if let Ok(mut g) = CLIENT_TOKEN_MEM.write() {
+            *g = Some(CachedClientToken {
+                token: "newer_ct_token_999999999999999".to_string(),
+                expires_at_unix: now + 3600,
+                client_id: "cid_interactive_login".to_string(),
+            });
+        }
+        invalidate_client_token_if_matches("");
+        invalidate_client_token_if_matches("stale_ct_token_000000000000000");
+        assert_eq!(
+            cached_client_token().as_deref(),
+            Some("newer_ct_token_999999999999999")
+        );
+        invalidate_client_token_if_matches("newer_ct_token_999999999999999");
+        assert!(CLIENT_TOKEN_MEM.read().unwrap().is_none());
+
+        // Restore prior global state.
+        if let Ok(mut g) = IDENTITY_STORE.write() {
+            g.user = prev_user;
+            g.held_user_token = prev_held;
+        }
+        if let Ok(mut g) = CLIENT_TOKEN_MEM.write() {
+            *g = prev_ct_mem;
+        }
+        if let Some(bytes) = prev_disk {
+            let _ = write_file_atomic(&disk_path, &bytes);
+        } else {
+            let _ = std::fs::remove_file(&disk_path);
+        }
     }
 }

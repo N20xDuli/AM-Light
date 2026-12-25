@@ -564,8 +564,23 @@ impl AppUi {
         if self.bili_video_stage.open && self.bili_video_stage.confirm.is_some() {
             return true;
         }
+        if self.bili_video_stage.open
+            && self.bili_video_stage.active_popover == Some(BiliVideoPopover::DanmakuSettings)
+            && self.bili_video_stage.dm_block_focused
+        {
+            if ch == '\u{1b}' {
+                self.bili_video_stage.dm_block_focused = false;
+                return true;
+            }
+            if ch == '\r' || ch == '\n' {
+                self.add_bili_danmaku_block_rule_from_input();
+                return true;
+            }
+            return self.text_field_char(TextFieldId::DanmakuBlocklistInput, ch);
+        }
         if self.bili_video_stage.open && self.bili_video_stage.active_popover.is_some() {
             self.bili_video_stage.active_popover = None;
+            self.bili_video_stage.dm_block_focused = false;
             return true;
         }
         if self.bili_video_stage.open && self.bili_video_stage.danmaku_focused {
@@ -717,8 +732,16 @@ impl AppUi {
         if clean.is_empty() {
             return false;
         }
+        if self.bili_video_stage.open
+            && self.bili_video_stage.active_popover == Some(BiliVideoPopover::DanmakuSettings)
+            && self.bili_video_stage.dm_block_focused
+        {
+            self.text_field_paste(TextFieldId::DanmakuBlocklistInput, &clean);
+            return true;
+        }
         if self.bili_video_stage.open && self.bili_video_stage.active_popover.is_some() {
             self.bili_video_stage.active_popover = None;
+            self.bili_video_stage.dm_block_focused = false;
             return true;
         }
         if self.bili_video_stage.open && self.bili_video_stage.danmaku_focused {
@@ -802,7 +825,8 @@ impl AppUi {
 
     pub fn on_mouse_move(&mut self, x: f32, y: f32) -> bool {
         let prev = self.mouse_pos;
-        let moved = (x - prev.0).abs() > 0.5 || (y - prev.1).abs() > 0.5;
+        let move_eps = if self.active_drag.is_some() { 0.05 } else { 0.5 };
+        let moved = (x - prev.0).abs() > move_eps || (y - prev.1).abs() > move_eps;
         if moved {
             let now = Instant::now();
             self.last_mouse_move_at = now;
@@ -1443,6 +1467,7 @@ impl AppUi {
         let was_local_filter = self.local_filter_focused;
         let was_cs_url = self.custom_source_ui.url_focused;
         let was_dm = self.bili_video_stage.danmaku_focused;
+        let was_dm_block = self.bili_video_stage.dm_block_focused;
         let in_search = !self.bili_video_stage.open && self.search_box_rect.contains(x, y);
         let in_search_clear = in_search
             && !self.search_query.is_empty()
@@ -1460,6 +1485,11 @@ impl AppUi {
             && !self.is_window_fullscreen
             && self.bili_video_stage.danmaku_input_rect.w > 10.0
             && self.bili_video_stage.danmaku_input_rect.contains(x, y);
+        self.bili_video_stage.dm_block_focused = self.bili_video_stage.open
+            && self.bili_video_stage.active_popover == Some(BiliVideoPopover::DanmakuSettings)
+            && self.bili_video_stage.dm_settings_tab == 1
+            && self.bili_video_stage.dm_block_input_rect.w > 10.0
+            && self.bili_video_stage.dm_block_input_rect.contains(x, y);
         if self.route == PageRoute::Settings && self.nas_editor.open {
             self.nas_editor.focused_field = self
                 .nas_editor
@@ -1503,6 +1533,7 @@ impl AppUi {
             || was_cs_url != self.custom_source_ui.url_focused
             || plugin_focus_changed
             || was_dm != self.bili_video_stage.danmaku_focused
+            || was_dm_block != self.bili_video_stage.dm_block_focused
     }
 
     pub fn on_mouse_up(&mut self, x: f32, y: f32) -> bool {
@@ -1510,8 +1541,16 @@ impl AppUi {
         self.note_user_interaction();
         self.mouse_down = false;
 
-        if self.active_drag.is_some() {
+        if let Some(drag) = self.active_drag {
             self.apply_drag_at_xy(x, y, true);
+            if matches!(
+                drag,
+                ActiveDrag::LyricsVolume(_)
+                    | ActiveDrag::PopoverVolume(_)
+                    | ActiveDrag::VerticalVolume(_)
+            ) {
+                mark_volume_drag_guard(self.wake_hwnd);
+            }
             self.active_drag = None;
             self.plugins_ui.active_slider_drag = None;
             return true;
@@ -1634,6 +1673,15 @@ impl AppUi {
                             | UiAction::SetBiliDanmakuMaxVisible(_)
                             | UiAction::ToggleBiliDanmakuFilter(_)
                             | UiAction::ResetBiliDanmakuSettings
+                            | UiAction::ToggleBiliSponsorBlock
+                            | UiAction::ToggleBiliSponsorBlockAutoSkip
+                            | UiAction::ToggleBiliSponsorBlockCategory(_)
+                            | UiAction::ToggleBiliDanmakuBlocklist
+                            | UiAction::AddBiliDanmakuBlockRule
+                            | UiAction::RemoveBiliDanmakuBlockRule(_)
+                            | UiAction::SyncBiliDanmakuCloudFilters
+                            | UiAction::FocusBiliDanmakuBlockInput
+                            | UiAction::SetBiliDanmakuSettingsTab(_)
                             | UiAction::SetBiliVideoAspectMode(_)
                             | UiAction::ToggleBiliPortraitScrollMode
                             | UiAction::ToggleBiliVideoStats
@@ -1647,10 +1695,12 @@ impl AppUi {
                     } else if !in_pop {
                         self.bili_video_stage.active_popover = None;
                         self.bili_video_stage.volume_popover_opened_by_hover = false;
+                        self.bili_video_stage.dm_block_focused = false;
                     }
                 } else if !in_pop {
                     self.bili_video_stage.active_popover = None;
                     self.bili_video_stage.volume_popover_opened_by_hover = false;
+                    self.bili_video_stage.dm_block_focused = false;
                 }
                 return true;
             }
@@ -2282,27 +2332,11 @@ impl AppUi {
             }
             ActiveDrag::LyricsVolume(bar) | ActiveDrag::PopoverVolume(bar) => {
                 let ratio = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0) as f64;
-                self.settings.playback_volume = ratio;
-                self.smtc.volume = Some(ratio);
-                if send_now {
-                    self.last_drag_ipc = Instant::now();
-                    self.execute_action(UiAction::SetVolumeRatio(ratio));
-                }
-                if commit && self.wake_hwnd != 0 {
-                    self.save_settings();
-                }
+                self.apply_volume_drag_ratio(ratio, commit);
             }
             ActiveDrag::VerticalVolume(bar) => {
                 let ratio = ((bar.bottom() - y) / bar.h.max(1.0)).clamp(0.0, 1.0) as f64;
-                self.settings.playback_volume = ratio;
-                self.smtc.volume = Some(ratio);
-                if send_now {
-                    self.last_drag_ipc = Instant::now();
-                    self.execute_action(UiAction::SetVolumeRatio(ratio));
-                }
-                if commit && self.wake_hwnd != 0 {
-                    self.save_settings();
-                }
+                self.apply_volume_drag_ratio(ratio, commit);
             }
             ActiveDrag::BiliDanmakuOpacity(bar) => {
                 let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
@@ -2835,8 +2869,16 @@ impl AppUi {
             self.bili_video_stage.confirm = None;
             return true;
         }
+        if self.bili_video_stage.open
+            && self.bili_video_stage.active_popover == Some(BiliVideoPopover::DanmakuSettings)
+            && self.bili_video_stage.dm_block_focused
+        {
+            self.bili_video_stage.dm_block_focused = false;
+            return true;
+        }
         if self.bili_video_stage.open && self.bili_video_stage.active_popover.is_some() {
             self.bili_video_stage.active_popover = None;
+            self.bili_video_stage.dm_block_focused = false;
             return true;
         }
         if self.bili_video_stage.open && self.bili_video_stage.danmaku_focused {

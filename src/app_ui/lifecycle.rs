@@ -5604,6 +5604,7 @@ impl AppUi {
             return true;
         }
         if self.playback_loading
+            || self.active_drag.is_some()
             || self.playlist_diff_anim.is_some()
             || self.detail_load_fx.is_animating(
                 matches!(self.route, PageRoute::ContainerDetail { .. }),

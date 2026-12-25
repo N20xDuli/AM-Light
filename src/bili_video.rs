@@ -1271,7 +1271,8 @@ impl BiliVideoEngine {
                 0.0
             };
             st.clock.is_playing = is_playing;
-            st.proxy_paused.store(!is_playing, Ordering::Release);
+            // Never stall initial frame-0 download/prefetch while audio starts held paused for A/V lockstep.
+            st.proxy_paused.store(false, Ordering::Release);
             st.clock.seek_epoch = st.clock.seek_epoch.wrapping_add(1);
             st.completed_seek_epoch = 0;
             st.clock.source = cached_hit.then(|| VideoMediaSource::LocalFile(cached_first_path.clone()));

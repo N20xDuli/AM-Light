@@ -34,7 +34,9 @@ impl AppUi {
     pub(in crate::app_ui) fn play_next_changed(&mut self) {
         self.play_next_queue_ver = self.play_next_queue_ver.wrapping_add(1);
         if self.wake_hwnd != 0 {
-            native_player::set_external_next_pending(!self.play_next_queue.is_empty());
+            let pending = !self.play_next_queue.is_empty();
+            native_player::set_external_next_pending(pending);
+            spotify_player::set_external_next_pending(pending);
         }
     }
 
@@ -298,8 +300,9 @@ impl AppUi {
     /// Shows why a song did not play and, with `skip`, moves on to the next one.
     pub(in crate::app_ui) fn on_song_failed(&mut self, error: String, skip: bool) {
         self.clear_playback_loading();
+        let is_rate_limited = error.contains("请求过于频繁");
         self.set_banner(error, true);
-        if !skip || self.paused_by_user {
+        if is_rate_limited || !skip || self.paused_by_user {
             return;
         }
         self.consecutive_play_failures += 1;

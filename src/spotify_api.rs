@@ -113,6 +113,8 @@ pub struct SpotifyProfileExtra {
     pub avatar_url: Option<String>,
     pub email: Option<String>,
     pub is_premium: bool,
+    #[serde(default)]
+    pub plan_known: Option<bool>,
     pub country: String,
 }
 
@@ -177,6 +179,17 @@ pub struct SpotifyLibrarySnapshot {
 
 // Cached account profile for endpoints requiring username (e.g. recently-played, rootlist).
 static CACHED_PROFILE: Lazy<RwLock<Option<SpotifyProfileExtra>>> = Lazy::new(|| RwLock::new(None));
+/// Authoritative Spotify subscription plan from `/api/account-settings/v1/profile`:
+/// `0 = unknown (None)`, `1 = Free (Some(false))`, `2 = Premium (Some(true))`.
+static ACCOUNT_PLAN_KNOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn cached_account_plan_known() -> Option<bool> {
+    match ACCOUNT_PLAN_KNOWN.load(std::sync::atomic::Ordering::Acquire) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
 
 pub fn cached_account_profile() -> Option<SpotifyProfileExtra> {
     CACHED_PROFILE.read().ok().and_then(|g| g.clone())
@@ -445,10 +458,14 @@ pub fn extract_webpack_chunk_urls(main_js: &str, main_js_url: &str) -> Vec<Strin
     urls
 }
 
+fn should_apply_ops_cooldown(all_needed_populated: bool, aborted_early: bool) -> bool {
+    all_needed_populated || !aborted_early
+}
+
 async fn scrape_pathfinder_ops(
     needed: &HashSet<String>,
     priority_op: Option<&str>,
-) -> Option<HashMap<String, String>> {
+) -> Option<(HashMap<String, String>, bool)> {
     let page_resp = SP_HTTP.get(auth::SPOTIFY_WEB_ORIGIN).send().await.ok()?;
     if page_resp.status().as_u16() != 200 {
         return None;
@@ -484,6 +501,7 @@ async fn scrape_pathfinder_ops(
         needed.iter().all(|k| map.contains_key(k))
     };
 
+    let mut aborted_early = false;
     let still_missing = found
         .lock()
         .map(|f| !is_satisfied(&f))
@@ -508,6 +526,7 @@ async fn scrape_pathfinder_ops(
         let mut handles = Vec::new();
         for chunk_url in chunks.into_iter().take(MAX_WEBPACK_CHUNK_FETCHES) {
             if done.load(std::sync::atomic::Ordering::Acquire) {
+                aborted_early = true;
                 break;
             }
             let Ok(permit) = sem.clone().acquire_owned().await else {
@@ -515,6 +534,7 @@ async fn scrape_pathfinder_ops(
             };
             if done.load(std::sync::atomic::Ordering::Acquire) {
                 drop(permit);
+                aborted_early = true;
                 break;
             }
             let found_c = found.clone();
@@ -548,18 +568,26 @@ async fn scrape_pathfinder_ops(
         // Abort any trailing in-flight chunk fetches as soon as the priority op is satisfied!
         for h in handles {
             if done.load(std::sync::atomic::Ordering::Acquire) {
+                aborted_early = true;
                 h.abort();
             } else {
                 let _ = h.await;
             }
         }
+    } else if found
+        .lock()
+        .map(|f| !needed.iter().all(|k| f.contains_key(k)))
+        .unwrap_or(false)
+    {
+        // Priority op was in main_js so we skipped all webpack chunks while other ops stayed missing.
+        aborted_early = true;
     }
 
     let found_map = found.lock().ok()?.clone();
     if found_map.is_empty() {
         return None;
     }
-    Some(found_map)
+    Some((found_map, aborted_early))
 }
 
 async fn refresh_persisted_hashes(stale_op: &str, stale_hash: &str) -> bool {
@@ -583,7 +611,7 @@ async fn refresh_persisted_hashes(stale_op: &str, stale_hash: &str) -> bool {
     let mut updated = false;
     if let Ok(mut reg) = OPS_REGISTRY.write() {
         match scraped {
-            Some(found_map) => {
+            Some((found_map, aborted_early)) => {
                 for (op, h) in found_map.iter() {
                     if reg.hashes.contains_key(op) && HEX64_RE.is_match(h) {
                         let collides_other = reg
@@ -600,7 +628,10 @@ async fn refresh_persisted_hashes(stale_op: &str, stale_hash: &str) -> bool {
                         }
                     }
                 }
-                reg.record_refresh_outcome(Instant::now(), true);
+                let all_needed_populated = reg.hashes.values().all(|v| HEX64_RE.is_match(v));
+                if should_apply_ops_cooldown(all_needed_populated, aborted_early) {
+                    reg.record_refresh_outcome(Instant::now(), true);
+                }
                 let persistable: HashMap<&String, &String> = reg
                     .hashes
                     .iter()
@@ -889,18 +920,38 @@ async fn send_webplayer_request(
     require_user: bool,
     explicit_cred: Option<&str>,
 ) -> Result<Vec<u8>, TransportError> {
+    let mut failed_user_token: Option<String> = None;
     for attempt in 0..2u8 {
         let force_refresh = attempt > 0;
         let (identity, is_guest) = if require_user {
-            let id = auth::get_user_identity(force_refresh, explicit_cred)
-                .await
-                .map_err(TransportError::AuthRequired)?;
+            let id = if let Some(ref stale_tok) = failed_user_token {
+                auth::refresh_user_identity_if_stale(stale_tok, explicit_cred)
+                    .await
+                    .map_err(TransportError::AuthRequired)?
+            } else {
+                auth::get_user_identity(force_refresh, explicit_cred)
+                    .await
+                    .map_err(TransportError::AuthRequired)?
+            };
             (id, false)
+        } else if let Some(ref stale_tok) = failed_user_token {
+            if let Ok(user_id) =
+                auth::refresh_user_identity_if_stale(stale_tok, explicit_cred).await
+            {
+                (user_id, false)
+            } else {
+                let guest_id = auth::get_guest_identity(true)
+                    .await
+                    .map_err(TransportError::AuthRequired)?;
+                (guest_id, true)
+            }
         } else {
             auth::get_browse_identity(force_refresh, explicit_cred)
                 .await
                 .map_err(TransportError::AuthRequired)?
         };
+        let used_access_token = identity.access_token.clone();
+        let used_client_token = identity.client_token.clone();
 
         let mut req = SP_HTTP
             .request(method.clone(), url)
@@ -944,9 +995,11 @@ async fn send_webplayer_request(
         }
 
         if status == 401 && attempt == 0 {
-            auth::invalidate_client_token();
+            auth::invalidate_client_token_if_matches(&used_client_token);
             if is_guest {
                 auth::invalidate_guest_identity();
+            } else {
+                failed_user_token = Some(used_access_token);
             }
             continue;
         }
@@ -1125,13 +1178,29 @@ pub async fn spclient_get_raw(
         format!("{SPCLIENT_BASE}{path}")
     };
 
+    let mut failed_user_token: Option<String> = None;
     for attempt in 0..2u8 {
         let force_refresh = attempt > 0;
         let (identity, is_guest) = if require_user {
-            (auth::get_user_identity(force_refresh, explicit_cred).await?, false)
+            let id = if let Some(ref stale_tok) = failed_user_token {
+                auth::refresh_user_identity_if_stale(stale_tok, explicit_cred).await?
+            } else {
+                auth::get_user_identity(force_refresh, explicit_cred).await?
+            };
+            (id, false)
+        } else if let Some(ref stale_tok) = failed_user_token {
+            if let Ok(user_id) =
+                auth::refresh_user_identity_if_stale(stale_tok, explicit_cred).await
+            {
+                (user_id, false)
+            } else {
+                (auth::get_guest_identity(true).await?, true)
+            }
         } else {
             auth::get_browse_identity(force_refresh, explicit_cred).await?
         };
+        let used_access_token = identity.access_token.clone();
+        let used_client_token = identity.client_token.clone();
 
         let mut req = SP_HTTP
             .get(&url)
@@ -1162,9 +1231,11 @@ pub async fn spclient_get_raw(
             .to_vec();
 
         if status == 401 && attempt == 0 {
-            auth::invalidate_client_token();
+            auth::invalidate_client_token_if_matches(&used_client_token);
             if is_guest {
                 auth::invalidate_guest_identity();
+            } else {
+                failed_user_token = Some(used_access_token);
             }
             continue;
         }
@@ -1188,8 +1259,15 @@ pub async fn spclient_post_bytes(
         format!("{SPCLIENT_BASE}{path}")
     };
 
+    let mut failed_user_token: Option<String> = None;
     for attempt in 0..2u8 {
-        let identity = auth::get_user_identity(attempt > 0, explicit_cred).await?;
+        let identity = if let Some(ref stale_tok) = failed_user_token {
+            auth::refresh_user_identity_if_stale(stale_tok, explicit_cred).await?
+        } else {
+            auth::get_user_identity(attempt > 0, explicit_cred).await?
+        };
+        let used_access_token = identity.access_token.clone();
+        let used_client_token = identity.client_token.clone();
         let mut req = SP_HTTP
             .post(&url)
             .header("Authorization", format!("Bearer {}", identity.access_token))
@@ -1219,7 +1297,8 @@ pub async fn spclient_post_bytes(
             .to_vec();
 
         if status == 401 && attempt == 0 {
-            auth::invalidate_client_token();
+            auth::invalidate_client_token_if_matches(&used_client_token);
+            failed_user_token = Some(used_access_token);
             continue;
         }
         return Ok((status, bytes, retry_after));
@@ -1636,6 +1715,7 @@ pub async fn apply_user_cookie(raw_cookie: &str) -> Result<SpotifyAccountInfo, S
 /// Clears saved Spotify cookies, in-memory identities, and cached account profile.
 pub fn logout_account() {
     auth::sign_out();
+    ACCOUNT_PLAN_KNOWN.store(0, std::sync::atomic::Ordering::Release);
     if let Ok(mut g) = CACHED_PROFILE.write() {
         *g = None;
     }
@@ -1732,6 +1812,17 @@ pub async fn verify_account(cred: &str) -> Result<SpotifyAccountInfo, String> {
         "free".to_string()
     };
 
+    ACCOUNT_PLAN_KNOWN.store(
+        match plan_premium {
+            Some(false) => 1,
+            Some(true) => 2,
+            None => 0,
+        },
+        std::sync::atomic::Ordering::Release,
+    );
+    #[cfg(target_os = "windows")]
+    crate::spotify_player::sync_account_plan_known(plan_premium);
+
     if let Ok(mut g) = CACHED_PROFILE.write() {
         *g = Some(SpotifyProfileExtra {
             user_id: user_id.clone(),
@@ -1739,6 +1830,7 @@ pub async fn verify_account(cred: &str) -> Result<SpotifyAccountInfo, String> {
             avatar_url: avatar_url.clone(),
             email,
             is_premium,
+            plan_known: plan_premium,
             country: country.clone(),
         });
     }
@@ -4178,6 +4270,13 @@ mod tests {
         reg.record_refresh_outcome(t0, true);
         assert!(!reg.can_refresh_at(t0 + Duration::from_secs(HASH_REFRESH_COOLDOWN_SECS - 1)));
         assert!(reg.can_refresh_at(t0 + Duration::from_secs(HASH_REFRESH_COOLDOWN_SECS)));
+
+        // Early-aborted dynamic-op scrape with still-missing ops must NOT set 600s cooldown.
+        assert!(!should_apply_ops_cooldown(false, true));
+        // Full scan exhaustion OR all needed ops populated DOES apply 600s cooldown.
+        assert!(should_apply_ops_cooldown(true, true));
+        assert!(should_apply_ops_cooldown(false, false));
+        assert!(should_apply_ops_cooldown(true, false));
     }
 
     #[test]

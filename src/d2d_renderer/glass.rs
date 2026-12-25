@@ -1248,14 +1248,12 @@ impl D2DRenderer {
         );
     }
 
-    /// Apple / Liquid Glass 10-spoke progressive luminance spinner + subtle sweeping orbital arc
-    /// for track/album covers and bottom MiniPlayer buffering state!
+    /// Apple / Liquid Glass 10-spoke progressive luminance spinner for track/album covers
+    /// and bottom MiniPlayer buffering state.
     pub fn draw_loading_spinner(&self, cx: f32, cy: f32, radius: f32, phase: f32, tint: Color) {
         if radius <= 2.0 {
             return;
         }
-        // Subtle outer orbital ring + sweeping arc
-        self.stroke_circle(cx, cy, radius, tint.with_alpha(0.14), (radius * 0.14).clamp(1.1, 2.2));
 
         let spokes = 10usize;
         let r_in = radius * 0.44;
@@ -5399,6 +5397,40 @@ impl D2DRenderer {
         right_content_fp: Option<u64>,
         preserve_underlay: bool,
     ) {
+        self.draw_frosted_sidebar_with_right_reflection_alpha(
+            sb_rect,
+            sample_strip_w,
+            is_light,
+            frosted_tint,
+            reduce_transparency,
+            render_tier,
+            is_floating_card,
+            corner_radius,
+            right_content_fp,
+            preserve_underlay,
+            1.0,
+        );
+    }
+
+    /// Extended variant of [`Self::draw_frosted_sidebar_with_right_reflection_ex`] that smoothly
+    /// scales reflection, glaze, and hairline opacity by `overlay_alpha` when `preserve_underlay`
+    /// is active so sliding the docked sidebar open/closed over an album/playlist backdrop has
+    /// zero single-frame color flash or pop at `sb_open_t -> 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_frosted_sidebar_with_right_reflection_alpha(
+        &mut self,
+        sb_rect: RectF,
+        sample_strip_w: f32,
+        is_light: bool,
+        frosted_tint: Color,
+        reduce_transparency: bool,
+        render_tier: VisualRenderTier,
+        is_floating_card: bool,
+        corner_radius: f32,
+        right_content_fp: Option<u64>,
+        preserve_underlay: bool,
+        overlay_alpha: f32,
+    ) {
         if !sb_rect.w.is_finite()
             || !sb_rect.h.is_finite()
             || sb_rect.w <= 1.0
@@ -5433,10 +5465,15 @@ impl D2DRenderer {
         } else {
             0.0
         };
-        let hairline_col = if is_light {
-            Color::rgba(0, 0, 0, 0.09)
+        let overlay_a = if preserve_underlay {
+            overlay_alpha.clamp(0.0, 1.0)
         } else {
-            Color::rgba(255, 255, 255, 0.11)
+            1.0
+        };
+        let hairline_col = if is_light {
+            Color::rgba(0, 0, 0, 0.09 * overlay_a)
+        } else {
+            Color::rgba(255, 255, 255, 0.11 * overlay_a)
         };
 
         // Fast path when Reduce Transparency is active: clean opaque fill + hairline, 0 extra passes.
@@ -5500,7 +5537,7 @@ impl D2DRenderer {
             self.frosted_sidebar_base_colors(is_light, frosted_tint, reduce_transparency);
         let frosted_sb_active =
             !reduce_transparency && self.surface_style == UiSurfaceStyle::FrostedGlass;
-        let peak_alpha = if is_light { 0.30f32 } else { 0.44f32 };
+        let peak_alpha = (if is_light { 0.30f32 } else { 0.44f32 }) * overlay_a;
         let desired_cache_key = right_content_fp.map(|fp| SidebarReflectBakedKey {
             mode: 0,
             fp,
@@ -5730,15 +5767,17 @@ impl D2DRenderer {
             1.0
         };
         let glaze_col = if frosted_sb_active {
-            frosted_tint.with_alpha(if is_light {
-                (0.24 * sb_base_alpha).clamp(0.05, 0.30)
-            } else {
-                (0.30 * sb_base_alpha).clamp(0.06, 0.36)
-            })
+            frosted_tint.with_alpha(
+                if is_light {
+                    (0.24 * sb_base_alpha).clamp(0.05, 0.30)
+                } else {
+                    (0.30 * sb_base_alpha).clamp(0.06, 0.36)
+                } * overlay_a,
+            )
         } else if is_light {
-            frosted_tint.with_alpha(0.14)
+            frosted_tint.with_alpha(0.14 * overlay_a)
         } else {
-            frosted_tint.with_alpha(0.18)
+            frosted_tint.with_alpha(0.18 * overlay_a)
         };
 
         let dw_f = down_w.max(1) as f32;
@@ -5884,9 +5923,9 @@ impl D2DRenderer {
 
         if rad > 0.25 {
             let card_rim = if is_light {
-                Color::rgba(0, 0, 0, 0.10)
+                Color::rgba(0, 0, 0, 0.10 * overlay_a)
             } else {
-                Color::rgba(255, 255, 255, 0.16)
+                Color::rgba(255, 255, 255, 0.16 * overlay_a)
             };
             self.stroke_rounded_rect(sb_rect, rad, card_rim, 1.0);
         } else {
@@ -5897,7 +5936,7 @@ impl D2DRenderer {
                     sb_rect.y,
                     sb_rect.right() - 1.5,
                     sb_rect.bottom(),
-                    Color::rgba(255, 255, 255, 0.42),
+                    Color::rgba(255, 255, 255, 0.42 * overlay_a),
                     1.0,
                 );
             }
@@ -5932,6 +5971,33 @@ impl D2DRenderer {
         render_tier: VisualRenderTier,
         is_solid_custom_bg: bool,
         allow_live_blur: bool,
+    ) {
+        self.draw_frosted_custom_bg_sidebar_ex(
+            sb_rect,
+            is_light,
+            frosted_tint,
+            reduce_transparency,
+            render_tier,
+            is_solid_custom_bg,
+            allow_live_blur,
+            false,
+        );
+    }
+
+    /// Extended variant of [`Self::draw_frosted_custom_bg_sidebar`] that bypasses the static
+    /// custom-background sidebar cache while an album/playlist detail backdrop (`album_expand_active`)
+    /// is painted over the custom background, preventing stale uncolored Home caches from flashing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_frosted_custom_bg_sidebar_ex(
+        &mut self,
+        sb_rect: RectF,
+        is_light: bool,
+        frosted_tint: Color,
+        reduce_transparency: bool,
+        render_tier: VisualRenderTier,
+        is_solid_custom_bg: bool,
+        allow_live_blur: bool,
+        album_expand_active: bool,
     ) {
         if !sb_rect.w.is_finite()
             || !sb_rect.h.is_finite()
@@ -6025,25 +6091,29 @@ impl D2DRenderer {
                     max_down_w,
                     max_down_h,
                 );
-                let desired_cache_key = self.custom_bg_static_frame_fp.get().map(|fp| {
-                    let mut fp_full = fp;
-                    fp_full ^=
-                        (self.surface_style.as_u8() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                    fp_full ^= ((self.frosted_glass_resolution * 100.0).round() as u64)
-                        .wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                    SidebarReflectBakedKey {
-                        mode: 1,
-                        fp: fp_full,
-                        src_x_px,
-                        src_y_px,
-                        cap_w,
-                        cap_h,
-                        down_w,
-                        down_h,
-                        is_light,
-                        render_tier: render_tier.as_u8(),
-                    }
-                });
+                let desired_cache_key = if album_expand_active {
+                    None
+                } else {
+                    self.custom_bg_static_frame_fp.get().map(|fp| {
+                        let mut fp_full = fp;
+                        fp_full ^=
+                            (self.surface_style.as_u8() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                        fp_full ^= ((self.frosted_glass_resolution * 100.0).round() as u64)
+                            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        SidebarReflectBakedKey {
+                            mode: 1,
+                            fp: fp_full,
+                            src_x_px,
+                            src_y_px,
+                            cap_w,
+                            cap_h,
+                            down_w,
+                            down_h,
+                            is_light,
+                            render_tier: render_tier.as_u8(),
+                        }
+                    })
+                };
                 let baked_cache_hit = desired_cache_key.is_some()
                     && self.sidebar_reflect_baked_key == desired_cache_key
                     && self.sidebar_reflect_baked_bmp.is_some()

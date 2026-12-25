@@ -5815,6 +5815,69 @@ pub async fn post_bili_danmaku(
     Ok(())
 }
 
+/// Parses Bilibili `/x/dm/filter/user` cloud danmaku filter rules into local blocklist strings:
+/// - `type == 0` -> plain case-insensitive keyword
+/// - `type == 1` -> `/regex/` rule
+/// - `type == 2` (user CRC32 hash) -> ignored
+pub fn parse_bili_cloud_dm_filters(json: &serde_json::Value) -> Result<Vec<String>, String> {
+    let code = json.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if code != 0 {
+        let msg = json
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("未知错误");
+        return Err(format_bili_api_error("同步云端弹幕屏蔽词", code, msg));
+    }
+    let arr = json
+        .pointer("/data/rule")
+        .and_then(Value::as_array)
+        .or_else(|| json.pointer("/data/rules").and_then(Value::as_array));
+    let Some(list) = arr else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(list.len());
+    let mut seen = HashSet::with_capacity(list.len());
+    for entry in list {
+        let ty = entry.get("type").and_then(Value::as_i64).unwrap_or(-1);
+        let raw_filter = entry
+            .get("filter")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if raw_filter.is_empty() {
+            continue;
+        }
+        let rule = match ty {
+            0 => raw_filter.to_string(),
+            1 => {
+                if raw_filter.starts_with('/')
+                    && (raw_filter.ends_with('/') || raw_filter.ends_with("/i"))
+                {
+                    raw_filter.to_string()
+                } else {
+                    format!("/{raw_filter}/")
+                }
+            }
+            _ => continue,
+        };
+        if seen.insert(rule.clone()) {
+            out.push(rule);
+        }
+    }
+    Ok(out)
+}
+
+/// Fetches the signed-in user's Bilibili cloud danmaku filter list from
+/// `https://api.bilibili.com/x/dm/filter/user`.
+pub async fn fetch_bili_cloud_dm_filters(cookie: &str) -> Result<Vec<String>, String> {
+    let norm = normalize_bili_cookie(cookie);
+    if !has_sessdata_cookie(&norm) {
+        return Err("请先登录 B 站".to_string());
+    }
+    let json = bili_get_json("https://api.bilibili.com/x/dm/filter/user", Some(&norm)).await?;
+    parse_bili_cloud_dm_filters(&json)
+}
+
 pub async fn fetch_user_favorites(cookie: &str) -> Result<Vec<BiliCard>, String> {
     let norm = normalize_bili_cookie(cookie);
     if !has_sessdata_cookie(&norm) {
@@ -13448,5 +13511,32 @@ Set-Cookie: DedeUserID__ckMd5=deadbeef; Path=/";
         })).unwrap();
         assert_eq!(tv.tracks.len(), 1);
         assert_eq!(tv.related_cards.len(), 1);
+    }
+
+    #[test]
+    fn parse_bili_cloud_dm_filters_maps_keywords_regex_and_ignores_user_hash() {
+        let payload = json!({
+            "code": 0,
+            "data": {
+                "rule": [
+                    { "id": 1, "type": 0, "filter": "剧透" },
+                    { "id": 2, "type": 1, "filter": "^刷屏\\d+$" },
+                    { "id": 3, "type": 2, "filter": "a1b2c3d4" },
+                    { "id": 4, "type": 0, "filter": "剧透" },
+                    { "id": 5, "type": 1, "filter": "/already/i" },
+                    { "id": 6, "type": 0, "filter": "   " }
+                ]
+            }
+        });
+        let rules = parse_bili_cloud_dm_filters(&payload).unwrap();
+        assert_eq!(
+            rules,
+            vec![
+                "剧透".to_string(),
+                "/^刷屏\\d+$/".to_string(),
+                "/already/i".to_string()
+            ]
+        );
+        assert!(parse_bili_cloud_dm_filters(&json!({"code": -101, "message": "账号未登录"})).is_err());
     }
 }

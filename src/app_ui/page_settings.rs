@@ -1458,6 +1458,78 @@ impl AppUi {
         y + group_h
     }
 
+    /// Renders a Bilibili detail-page iOS toggle row using a dedicated non-overlapping `u64`
+    /// animation key (disjoint from `SettingsToggleId` `101..=901`).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bili_custom_toggle_row(
+        &mut self,
+        r: &mut D2DRenderer,
+        row: RectF,
+        kind: RowKind,
+        anim_key: u64,
+        title: &str,
+        note: &str,
+        is_on: bool,
+        action: UiAction,
+    ) {
+        let is_light = Theme::is_light();
+        let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
+            && row.contains(self.mouse_pos.0, self.mouse_pos.1);
+        if hov {
+            r.fill_rounded_rect(row.inset(4.0, 4.0), 12.0, Theme::row_hover());
+        }
+        Self::draw_settings_row_text(r, row, kind, title, note, row.right() - 74.0);
+
+        #[cfg(test)]
+        assert!(
+            self.seen_toggle_ids_this_frame.insert(anim_key),
+            "Duplicate bili settings toggle anim_key={anim_key} drawn twice in one frame!"
+        );
+        let tgt = if is_on { 1.0f32 } else { 0.0f32 };
+        let entry = self.toggle_slide_anims.entry(anim_key).or_insert(tgt);
+        let pos = if self.settings.reduce_motion || (*entry - tgt).abs() < 0.004 {
+            *entry = tgt;
+            tgt
+        } else {
+            let k = (1.0 - (-22.0 * self.frame_dt).exp()).clamp(0.08, 1.0);
+            *entry += (tgt - *entry) * k;
+            if (*entry - tgt).abs() < 0.004 {
+                *entry = tgt;
+            } else {
+                self.has_settling_toggle = true;
+            }
+            *entry
+        };
+
+        let sw = RectF::new(row.right() - 18.0 - 48.0, row.center_y() - 14.0, 48.0, 28.0);
+        let off_col = if is_light {
+            if hov {
+                Color::rgba(120, 120, 128, 0.32)
+            } else {
+                Color::rgba(120, 120, 128, 0.22)
+            }
+        } else if hov {
+            Color::rgba(134, 134, 142, 0.44)
+        } else {
+            Color::rgba(120, 120, 128, 0.36)
+        };
+        let track_col = off_col.lerp(Color::rgb(52, 199, 89), pos);
+        r.fill_rounded_rect(sw, 14.0, track_col);
+
+        let knob_x = sw.x + 14.0 + pos * (sw.w - 28.0);
+        let knob_y = sw.center_y();
+        if r.surface_style() != UiSurfaceStyle::FrostedGlass {
+            r.fill_circle(
+                knob_x,
+                knob_y + 1.0,
+                11.8,
+                Color::rgba(0, 0, 0, if is_light { 0.07 } else { 0.24 }),
+            );
+        }
+        r.fill_circle(knob_x, knob_y, 11.5, Color::rgb(255, 255, 255));
+        self.hit_regions.push(HitRegion { rect: row, action });
+    }
+
     fn draw_settings_bili_playback(
         &mut self,
         r: &mut D2DRenderer,
@@ -1466,6 +1538,10 @@ impl AppUi {
         cw: f32,
         _view_h: f32,
     ) -> f32 {
+        const TOGGLE_KEY_BILI_SPONSORBLOCK: u64 = 1805;
+        const TOGGLE_KEY_BILI_SPONSORBLOCK_AUTO_SKIP: u64 = 1806;
+        const TOGGLE_KEY_BILI_DANMAKU_BLOCKLIST: u64 = 1807;
+
         let h = 54.0 * 2.0 + ROW_H * 3.0;
         let mut next = row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, "", h), cw);
         let cdn = self.settings.bili_cdn_pref;
@@ -1517,7 +1593,153 @@ impl AppUi {
             "不支持硬件解码时自动使用软件解码。",
             20.0,
         );
-        y + group_height("", h, 20.0)
+        let mut y = y + group_height("", h, 20.0);
+
+        // Card 2: Bilibili SponsorBlock ("空降助手")
+        let is_light = Theme::is_light();
+        let sb_on = self.settings.bili_sponsorblock_enabled;
+        let chip_h = 26.0f32;
+        let chip_gap_x = 8.0f32;
+        let chip_gap_y = 8.0f32;
+        let chip_start_x = cx + 42.0;
+        let chip_max_x = (cx + cw - 18.0).max(chip_start_x + 120.0);
+        let mut chip_layouts: Vec<(crate::bili_sponsorblock::SponsorBlockCategory, String, f32, f32, f32)> =
+            Vec::with_capacity(crate::bili_sponsorblock::SponsorBlockCategory::ALL.len());
+        let mut chip_row_h = 0.0f32;
+        if sb_on {
+            let mut cur_x = chip_start_x;
+            let mut cur_y_rel = 10.0f32;
+            for cat in crate::bili_sponsorblock::SponsorBlockCategory::ALL {
+                let lbl = i18n::ui_label(cat.label()).into_owned();
+                let w = (r.measure_single_line_text_width(&lbl, 11.8, 500) + 30.0)
+                    .clamp(62.0, (chip_max_x - chip_start_x).max(62.0));
+                if cur_x > chip_start_x && cur_x + w > chip_max_x {
+                    cur_x = chip_start_x;
+                    cur_y_rel += chip_h + chip_gap_y;
+                }
+                chip_layouts.push((cat, lbl, cur_x, cur_y_rel, w));
+                cur_x += w + chip_gap_x;
+            }
+            chip_row_h = cur_y_rel + chip_h + 12.0;
+        }
+        let sb_card_h = NOTE_H + if sb_on { DEP_H + chip_row_h } else { 0.0 };
+        let mut sb_next = row_cursor(
+            cx,
+            Self::draw_settings_card(r, cx, y, cw, "", sb_card_h),
+            cw,
+        );
+        self.draw_bili_custom_toggle_row(
+            r,
+            sb_next(NOTE_H),
+            RowKind::First,
+            TOGGLE_KEY_BILI_SPONSORBLOCK,
+            "空降助手",
+            "自动跳过广告与片头",
+            sb_on,
+            UiAction::ToggleBiliSponsorBlock,
+        );
+        if sb_on {
+            self.draw_bili_custom_toggle_row(
+                r,
+                sb_next(DEP_H),
+                RowKind::Dependent,
+                TOGGLE_KEY_BILI_SPONSORBLOCK_AUTO_SKIP,
+                "自动跳过",
+                "",
+                self.settings.bili_sponsorblock_auto_skip,
+                UiAction::ToggleBiliSponsorBlockAutoSkip,
+            );
+            let chips_row = sb_next(chip_row_h);
+            Self::draw_ipad_divider(r, chips_row.x + 24.0, chips_row.w - 24.0, chips_row.y);
+            for (cat, lbl, x_pos, y_rel, w) in chip_layouts {
+                let chip_r = RectF::new(x_pos, chips_row.y + y_rel, w, chip_h);
+                let active = self.settings.bili_sponsorblock_category_enabled(cat);
+                let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
+                    && chip_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let col = cat.bar_color();
+                let bg = if active {
+                    col.with_alpha(if hov {
+                        if is_light { 0.22 } else { 0.30 }
+                    } else if is_light {
+                        0.14
+                    } else {
+                        0.22
+                    })
+                } else if hov {
+                    Theme::ink(if is_light { 0.09 } else { 0.12 })
+                } else {
+                    Theme::ink(if is_light { 0.05 } else { 0.07 })
+                };
+                let border = if active {
+                    col.with_alpha(if is_light { 0.55 } else { 0.60 })
+                } else {
+                    Theme::separator()
+                };
+                r.fill_rounded_rect(chip_r, chip_h * 0.5, bg);
+                r.stroke_rounded_rect(chip_r.inset(0.5, 0.5), chip_h * 0.5 - 0.5, border, 1.0);
+                r.fill_circle(
+                    chip_r.x + 11.0,
+                    chip_r.center_y(),
+                    3.2,
+                    if active { col } else { col.with_alpha(0.45) },
+                );
+                r.draw_text_raw(
+                    &lbl,
+                    RectF::new(chip_r.x + 18.0, chip_r.y, (chip_r.w - 24.0).max(24.0), chip_r.h),
+                    11.8,
+                    if active { 600 } else { 400 },
+                    if active {
+                        Theme::text_primary()
+                    } else {
+                        Theme::text_secondary()
+                    },
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: chip_r,
+                    action: UiAction::ToggleBiliSponsorBlockCategory(cat),
+                });
+            }
+        }
+        y += group_height("", sb_card_h, 0.0);
+
+        // Card 3: Danmaku Blocklist ("弹幕屏蔽词") + Cloud Sync ("同步云端")
+        let dm_card_h = NOTE_H + ROW_H;
+        let mut dm_next = row_cursor(
+            cx,
+            Self::draw_settings_card(r, cx, y, cw, "", dm_card_h),
+            cw,
+        );
+        let dm_count_sub = i18n::translate_ui_text(&format!(
+            "{} 条规则",
+            self.settings.bili_danmaku_blocklist.len()
+        ))
+        .into_owned();
+        self.draw_bili_custom_toggle_row(
+            r,
+            dm_next(NOTE_H),
+            RowKind::First,
+            TOGGLE_KEY_BILI_DANMAKU_BLOCKLIST,
+            "弹幕屏蔽词",
+            &dm_count_sub,
+            self.settings.bili_danmaku_blocklist_enabled,
+            UiAction::ToggleBiliDanmakuBlocklist,
+        );
+        let sync_row = dm_next(ROW_H);
+        Self::draw_ipad_divider(r, cx, cw, sync_row.y);
+        let busy = self.bili_video_stage.dm_cloud_sync_busy;
+        self.draw_ipad_action_link_row(
+            r,
+            sync_row,
+            if busy { "同步中…" } else { "同步云端" },
+            "",
+            link_color(),
+            false,
+            (!busy).then_some(UiAction::SyncBiliDanmakuCloudFilters),
+        );
+        y + group_height("", dm_card_h, 0.0)
     }
 
     /// Short state of the playback diagnosis and the colour of its dot, if it needs attention.
@@ -5523,7 +5745,7 @@ impl AppUi {
                 .clone()
                 .map(|url| ("前往下载", String::new(), UiAction::OpenUrl(url)))
         };
-        let h = ROW_H * (6.0 + if update.is_some() { 1.0 } else { 0.0 });
+        let h = ROW_H * (7.0 + if update.is_some() { 1.0 } else { 0.0 });
         if !on_screen(y, h, view_h) {
             return y + group_height("", h, 0.0);
         }
@@ -5552,6 +5774,13 @@ impl AppUi {
         if let Some((label, detail, action)) = update {
             links.push((label, detail, Theme::signal_green(), true, Some(action)));
         }
+        links.push((
+            "更新日志",
+            updater::current_display_version(),
+            blue,
+            true,
+            Some(UiAction::OpenWhatsNewModal),
+        ));
         links.push((
             "运行与崩溃日志",
             if has_crash { "存在崩溃记录" } else { "打开日志目录" }.to_string(),

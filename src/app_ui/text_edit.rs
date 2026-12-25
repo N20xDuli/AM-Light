@@ -197,6 +197,7 @@ pub(in crate::app_ui) enum TextFieldId {
     Nas(u8),
     CustomSourceUrl,
     Danmaku,
+    DanmakuBlocklistInput,
 }
 
 impl TextFieldId {
@@ -206,6 +207,7 @@ impl TextFieldId {
             Self::Proxy(_) => 512,
             Self::Nas(_) | Self::CustomSourceUrl => 1024,
             Self::Danmaku => bilibili_api::BILI_DANMAKU_MAX_CHARS,
+            Self::DanmakuBlocklistInput => 128,
         }
     }
 
@@ -483,6 +485,12 @@ impl AppUi {
         if self.route == PageRoute::LocalMusic && self.local_filter_focused {
             return Some(TextFieldId::LocalFilter);
         }
+        if self.bili_video_stage.open
+            && self.bili_video_stage.active_popover == Some(BiliVideoPopover::DanmakuSettings)
+            && self.bili_video_stage.dm_block_focused
+        {
+            return Some(TextFieldId::DanmakuBlocklistInput);
+        }
         (self.bili_video_stage.open
             && self.bili_video_stage.active_popover.is_none()
             && self.bili_video_stage.danmaku_focused)
@@ -513,6 +521,7 @@ impl AppUi {
             TextFieldId::Nas(2) => &mut self.nas_editor.password,
             TextFieldId::LocalFilter => &mut self.local_filter_query,
             TextFieldId::Danmaku => &mut self.bili_video_stage.danmaku_input,
+            TextFieldId::DanmakuBlocklistInput => &mut self.bili_video_stage.dm_block_input,
             TextFieldId::Nas(_) | TextFieldId::SettingsSearch => return None,
         };
         Some(run(&mut self.field_edit, text))

@@ -562,11 +562,23 @@ impl AppUi {
         allow_live_glass: bool,
         backdrop_mode: SidebarBackdropMode,
     ) {
+        self.draw_ipad_sidebar_ex(r, sb, allow_live_glass, backdrop_mode, 1.0);
+    }
+
+    pub(in crate::app_ui) fn draw_ipad_sidebar_ex(
+        &mut self,
+        r: &mut D2DRenderer,
+        sb: RectF,
+        allow_live_glass: bool,
+        backdrop_mode: SidebarBackdropMode,
+        content_alpha: f32,
+    ) {
         self.last_sidebar_eq_rect = None;
         let is_floating = self.last_win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH;
         let is_light = Theme::is_light();
         let live_backdrop = self.surface_style().uses_live_backdrop();
         let skip_backdrop = matches!(backdrop_mode, SidebarBackdropMode::SkipBackdrop);
+        let content_a = content_alpha.clamp(0.0, 1.0);
         if live_backdrop && allow_live_glass && is_floating {
             // Narrow-window floating sidebar drawer uses LiquidGlass or rebuilt FrostedGlass!
             let sb_t = self.sidebar_open_spring.value.clamp(0.0, 1.0);
@@ -585,7 +597,7 @@ impl AppUi {
             );
         } else if let SidebarBackdropMode::CustomBgOverlay { is_solid } = backdrop_mode {
             let sb_base = self.sidebar_frosted_base_tint();
-            r.draw_frosted_custom_bg_sidebar(
+            r.draw_frosted_custom_bg_sidebar_ex(
                 sb,
                 is_light,
                 sb_base,
@@ -593,10 +605,11 @@ impl AppUi {
                 self.settings.visual_render_tier,
                 is_solid,
                 allow_live_glass,
+                self.album_bg_expand.is_some(),
             );
         } else if !skip_backdrop && self.is_any_cover_flow_active() {
             let sb_base = self.sidebar_frosted_base_tint();
-            r.draw_frosted_custom_bg_sidebar(
+            r.draw_frosted_custom_bg_sidebar_ex(
                 sb,
                 is_light,
                 sb_base,
@@ -604,13 +617,14 @@ impl AppUi {
                 self.settings.visual_render_tier,
                 false,
                 allow_live_glass,
+                self.album_bg_expand.is_some(),
             );
         } else if live_backdrop {
             let preserve_underlay = matches!(backdrop_mode, SidebarBackdropMode::AlbumExpandOverlay);
             if !skip_backdrop && allow_live_glass {
                 let sb_base = self.sidebar_frosted_base_tint();
                 let reflect_fp = self.compute_sidebar_right_reflection_fp(r, sb, is_light);
-                r.draw_frosted_sidebar_with_right_reflection_ex(
+                r.draw_frosted_sidebar_with_right_reflection_alpha(
                     sb,
                     168.0,
                     is_light,
@@ -621,6 +635,7 @@ impl AppUi {
                     0.0,
                     reflect_fp,
                     preserve_underlay,
+                    content_a,
                 );
             } else {
                 if !skip_backdrop {
@@ -635,7 +650,7 @@ impl AppUi {
                         expand_t
                     };
                     if sheen_t > 0.01 {
-                        r.fill_rect(sb, Theme::ink(0.025 * sheen_t));
+                        r.fill_rect(sb, Theme::ink(0.025 * sheen_t * content_a));
                     }
                 }
                 r.draw_line(
@@ -644,9 +659,9 @@ impl AppUi {
                     sb.right() - 0.5,
                     sb.bottom(),
                     if is_light {
-                        Color::rgba(0, 0, 0, 0.08)
+                        Color::rgba(0, 0, 0, 0.08 * content_a)
                     } else {
-                        Color::rgba(255, 255, 255, 0.12)
+                        Color::rgba(255, 255, 255, 0.12 * content_a)
                     },
                     1.0,
                 );
@@ -664,7 +679,15 @@ impl AppUi {
                     0.0,
                 );
             } else {
-                r.draw_line(sb.right(), sb.y, sb.right(), sb.bottom(), Theme::separator(), 1.0);
+                let sep = Theme::separator();
+                r.draw_line(
+                    sb.right(),
+                    sb.y,
+                    sb.right(),
+                    sb.bottom(),
+                    sep.with_alpha(sep.a * content_a),
+                    1.0,
+                );
             }
         }
         // Elevate the docked sidebar one physical layer above the right content plane.
@@ -676,6 +699,24 @@ impl AppUi {
             rect: sb,
             action: UiAction::SwallowClick,
         });
+
+        let pushed_fg = !is_floating
+            && content_a < 0.995
+            && r.width_px < 1920
+            && sb.right() > 0.5
+            && r.push_opacity_layer(RectF::new(0.0, sb.y, sb.right() + 4.0, sb.h), content_a);
+        self.draw_ipad_sidebar_foreground(r, sb, is_floating);
+        if pushed_fg {
+            r.pop_layer();
+        }
+    }
+
+    fn draw_ipad_sidebar_foreground(
+        &mut self,
+        r: &mut D2DRenderer,
+        sb: RectF,
+        is_floating: bool,
+    ) {
 
         let layout = std::sync::Arc::clone(self.ui_layout.active(
             self.plugins_ui.effective_safe_mode().bypass_third_party_plugins,
@@ -4986,34 +5027,48 @@ impl AppUi {
         let btn = RectF::new(slot.x, slot.y, 32.0, 32.0);
         self.volume_popover_anchor = btn;
         let hov = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let active_pop = !expanded && self.show_volume_popover;
+        let pop_anim_t = if self.settings.reduce_motion {
+            if self.show_volume_popover { 1.0 } else { 0.0 }
+        } else {
+            self.volume_popover_anim_t.clamp(0.0, 1.0)
+        };
+        let active_pop = !expanded && (self.show_volume_popover || pop_anim_t > 0.012);
         let hov_t = self.eval_hover_alpha(
             fnv1a_hover_key("mini_btn", "volume"),
-            hov || active_pop,
+            hov && !active_pop,
         );
-        let bg_a = if active_pop { 1.0 } else { hov_t };
+        let bg_a = if active_pop { 0.0 } else { hov_t };
         if bg_a > 0.005 {
             r.draw_liquid_glass_button_alpha(
                 btn,
                 16.0,
                 GlassBtnVariant::Regular,
-                hov || active_pop,
+                hov,
                 self.mouse_down && hov,
                 self.mouse_pos,
                 self.glass_off(),
                 bg_a,
             );
         }
-        r.draw_icon(SfIcon::Speaker, btn.inset(7.0, 7.0), Theme::text_primary());
-        if vol <= 0.005 {
-            r.draw_line(
-                btn.x + 8.0,
-                btn.y + 8.0,
-                btn.right() - 8.0,
-                btn.bottom() - 8.0,
-                Theme::text_primary(),
-                1.6,
-            );
+        let icon_a = if !expanded {
+            (1.0 - pop_anim_t * 1.4).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if icon_a > 0.01 {
+            let icon_col = Theme::text_primary();
+            let icon_col = icon_col.with_alpha(icon_col.a * icon_a);
+            r.draw_icon(SfIcon::Speaker, btn.inset(7.0, 7.0), icon_col);
+            if vol <= 0.005 {
+                r.draw_line(
+                    btn.x + 8.0,
+                    btn.y + 8.0,
+                    btn.right() - 8.0,
+                    btn.bottom() - 8.0,
+                    icon_col,
+                    1.6,
+                );
+            }
         }
         self.hit_regions.push(HitRegion {
             rect: btn,
@@ -5158,7 +5213,7 @@ impl AppUi {
                     let play_hov = play_r.contains(self.mouse_pos.0, self.mouse_pos.1);
                     let play_hov_t =
                         self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "play"), play_hov);
-                    let play_bg_a = if self.playback_loading { 1.0 } else { play_hov_t };
+                    let play_bg_a = play_hov_t;
                     if play_bg_a > 0.005 {
                         r.draw_liquid_glass_button_alpha(
                             play_r,

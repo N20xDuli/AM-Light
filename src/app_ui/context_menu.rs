@@ -1080,7 +1080,7 @@ impl AppUi {
             let corr_x = pop.x.min(anchor.x) - 6.0;
             let corr_r = pop.right().max(anchor.right()) + 6.0;
             let corr_y = pop.y - 6.0;
-            let corr_b = anchor.bottom() + 8.0;
+            let corr_b = pop.bottom().max(anchor.bottom()) + 8.0;
             RectF::new(corr_x, corr_y, (corr_r - corr_x).max(0.0), (corr_b - corr_y).max(0.0))
                 .contains(mx, my)
         } else {
@@ -1133,13 +1133,14 @@ impl AppUi {
         if anchor.w <= 4.0 && self.volume_popover_rect.w <= 4.0 {
             return;
         }
-        let pop_w = 46.0f32;
-        let pop_h = 168.0f32;
+        let pop_w = 44.0f32;
+        let pop_h = 192.0f32;
         let min_x = area.x + 12.0;
         let max_x = (area.right() - pop_w - 12.0).max(min_x);
         let pop_x = (anchor.center_x() - pop_w * 0.5).clamp(min_x, max_x);
+        let bottom_pad = ((pop_w - anchor.h.max(32.0)) * 0.5).max(4.0);
         let min_y = area.y + TOP_BAR_GUARD_H + 8.0;
-        let pop_y = (anchor.y - 25.0 - pop_h).max(min_y);
+        let pop_y = (anchor.bottom() + bottom_pad - pop_h).max(min_y);
         let computed = RectF::new(pop_x, pop_y, pop_w, pop_h);
         let pop = if is_closing
             && self.volume_popover_rect.w > 10.0
@@ -1162,7 +1163,12 @@ impl AppUi {
         let eff_anchor = if anchor.w > 4.0 && anchor.h > 4.0 {
             anchor
         } else {
-            RectF::new(pop.center_x() - 16.0, pop.bottom() + 10.0, 32.0, 32.0)
+            RectF::new(
+                pop.center_x() - 16.0,
+                pop.bottom() - bottom_pad - 32.0,
+                32.0,
+                32.0,
+            )
         };
         let corner_r = pop_w * 0.5;
         let pose = compute_liquid_glass_more_pose(pop, eff_anchor, corner_r, open_t, is_closing);
@@ -1195,7 +1201,7 @@ impl AppUi {
         };
         r.draw_mono_text(
             &pct_label,
-            RectF::new(pop.x + 2.0, pop.y + 10.0, pop.w - 4.0, 16.0),
+            RectF::new(pop.x + 2.0, pop.y + 8.0, pop.w - 4.0, 15.0),
             10.5,
             600,
             if dragging {
@@ -1208,10 +1214,10 @@ impl AppUi {
         );
 
         let track_w = 6.0f32;
-        let track_h = 90.0f32;
+        let track_h = 114.0f32;
         let track = RectF::new(
             pop.center_x() - track_w * 0.5,
-            pop.y + 34.0,
+            pop.y + 32.0,
             track_w,
             track_h,
         );
@@ -1219,15 +1225,18 @@ impl AppUi {
         if vol > 0.005 {
             let fill_h = (track.h * vol).max(track_w);
             let fill_r = RectF::new(track.x, track.bottom() - fill_h, track.w, fill_h);
-            r.fill_rounded_rect(
-                fill_r,
-                track_w * 0.5,
+            let fill_col = if Theme::is_light() {
                 if dragging {
-                    Theme::accent()
-                } else {
                     Theme::text_primary()
-                },
-            );
+                } else {
+                    Theme::ink(0.76)
+                }
+            } else if dragging {
+                Color::rgb(255, 255, 255)
+            } else {
+                Color::rgba(255, 255, 255, 0.88)
+            };
+            r.fill_rounded_rect(fill_r, track_w * 0.5, fill_col);
         }
         let knob_cy = (track.bottom() - track.h * vol).clamp(track.y, track.bottom());
         let knob_r = if dragging { 6.5 } else { 5.5 };
@@ -1246,15 +1255,20 @@ impl AppUi {
             );
         }
         self.hit_regions.push(HitRegion {
-            rect: RectF::new(pop.x + 3.0, track.y - 6.0, pop.w - 6.0, track.h + 12.0),
+            rect: RectF::new(pop.x, track.y - 8.0, pop.w, track.h + 16.0),
             action: UiAction::ScrubVerticalVolume(track),
         });
 
-        let mute_r = RectF::new(pop.center_x() - 15.0, pop.bottom() - 36.0, 30.0, 30.0);
+        let mute_r = RectF::new(
+            pop.center_x() - 16.0,
+            pop.bottom() - bottom_pad - 32.0,
+            32.0,
+            32.0,
+        );
         let mhov = mute_r.contains(self.mouse_pos.0, self.mouse_pos.1);
         let mhov_t = self.eval_hover_alpha(fnv1a_hover_key("vol_pop", "mute"), mhov);
         if mhov_t > 0.005 {
-            r.fill_rounded_rect(mute_r, 15.0, Theme::control_fill_hover().with_alpha(0.75 * mhov_t));
+            r.fill_rounded_rect(mute_r, 16.0, Theme::control_fill_hover().with_alpha(0.75 * mhov_t));
         }
         r.draw_icon(SfIcon::Speaker, mute_r.inset(7.0, 7.0), Theme::text_primary());
         if vol <= 0.005 {
@@ -1264,7 +1278,7 @@ impl AppUi {
                 mute_r.right() - 8.0,
                 mute_r.bottom() - 8.0,
                 Theme::text_primary(),
-                1.5,
+                1.6,
             );
         }
         self.hit_regions.push(HitRegion {

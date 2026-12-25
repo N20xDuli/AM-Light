@@ -87,6 +87,34 @@ static VIRTUAL_PL_SAVE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 static VIRTUAL_PL_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static FILE_DIALOG_OPEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static VOLUME_MONO_EPOCH: once_cell::sync::Lazy<Instant> =
+    once_cell::sync::Lazy::new(Instant::now);
+static VOLUME_DRAG_GUARD_HWND: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+static VOLUME_DRAG_GUARD_UNTIL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static VOLUME_IPC_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Latest queued volume ratio (`f64::to_bits`), or `u64::MAX` when idle.
+static VOLUME_IPC_LATEST_BITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+static VOLUME_IPC_LATEST_BACKEND: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+static VOLUME_IPC_LATEST_ECHO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(in crate::app_ui) fn mark_volume_drag_guard(hwnd: usize) {
+    let until = VOLUME_MONO_EPOCH.elapsed().as_millis() as u64 + 450;
+    VOLUME_DRAG_GUARD_HWND.store(hwnd, std::sync::atomic::Ordering::Release);
+    VOLUME_DRAG_GUARD_UNTIL_MS.store(until, std::sync::atomic::Ordering::Release);
+}
+
+pub(in crate::app_ui) fn is_volume_drag_guarded(hwnd: usize) -> bool {
+    let until = VOLUME_DRAG_GUARD_UNTIL_MS.load(std::sync::atomic::Ordering::Acquire);
+    until != 0
+        && VOLUME_DRAG_GUARD_HWND.load(std::sync::atomic::Ordering::Acquire) == hwnd
+        && (VOLUME_MONO_EPOCH.elapsed().as_millis() as u64) < until
+}
 
 pub use runtime_ctx::{
     active_bili_cdn_pref, active_bili_cookie, active_bili_prefer_dolby, active_netease_cookie,
@@ -964,6 +992,145 @@ impl AppUi {
     pub fn is_bili_video_mode(&self) -> bool {
         self.settings.playback_backend == PlaybackBackend::Bilibili
             && self.settings.bili_ui_mode == BiliUiMode::Video
+    }
+
+    /// Applies an interactive volume drag sample immediately to UI state, refreshes the 450ms
+    /// post-drag snapback guard, and coalesces backend volume IPC through the single-flight worker.
+    pub(in crate::app_ui) fn apply_volume_drag_ratio(&mut self, ratio: f64, commit: bool) {
+        let v = if ratio.is_finite() {
+            ratio.clamp(0.0, 1.0)
+        } else {
+            self.settings.playback_volume.clamp(0.0, 1.0)
+        };
+        self.settings.playback_volume = v;
+        self.smtc.volume = Some(v);
+        if v > 0.01 {
+            self.bili_video_stage.last_nonzero_volume = v;
+        }
+        am_agent::set_saved_volume(v);
+        native_player::set_saved_volume(v);
+        web_am_player::set_saved_volume(v);
+        spotify_player::set_saved_volume(v);
+        mark_volume_drag_guard(self.wake_hwnd);
+        self.dispatch_volume_ipc(v, false);
+        if commit && self.wake_hwnd != 0 {
+            self.save_settings();
+        }
+    }
+
+    /// Single-flight latest-value dispatcher for backend volume IPC. At most one async worker runs
+    /// at a time; intermediate drag samples overwrite `VOLUME_IPC_LATEST_BITS` in place so the
+    /// worker always converges immediately to the final value without spawning unbounded tasks.
+    pub(in crate::app_ui) fn dispatch_volume_ipc(&self, vol: f64, echo_state: bool) {
+        if self.wake_hwnd == 0 {
+            return;
+        }
+        let backend = self.effective_playing_backend();
+        if backend == PlaybackBackend::ExternalSmtc {
+            return;
+        }
+        let v = vol.clamp(0.0, 1.0);
+        VOLUME_IPC_LATEST_BACKEND.store(backend.to_u8(), std::sync::atomic::Ordering::Release);
+        if echo_state {
+            VOLUME_IPC_LATEST_ECHO.store(true, std::sync::atomic::Ordering::Release);
+        }
+        VOLUME_IPC_LATEST_BITS.store(v.to_bits(), std::sync::atomic::Ordering::Release);
+        if VOLUME_IPC_IN_FLIGHT
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let sp_tok = non_empty_opt(&self.settings.spotify_token);
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            struct InFlightReset {
+                armed: bool,
+            }
+            impl Drop for InFlightReset {
+                fn drop(&mut self) {
+                    if self.armed {
+                        VOLUME_IPC_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+            let mut reset = InFlightReset { armed: true };
+            loop {
+                let bits =
+                    VOLUME_IPC_LATEST_BITS.swap(u64::MAX, std::sync::atomic::Ordering::AcqRel);
+                if bits == u64::MAX {
+                    reset.armed = false;
+                    VOLUME_IPC_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+                    if VOLUME_IPC_LATEST_BITS.load(std::sync::atomic::Ordering::Acquire)
+                        != u64::MAX
+                        && VOLUME_IPC_IN_FLIGHT
+                            .compare_exchange(
+                                false,
+                                true,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            )
+                            .is_ok()
+                    {
+                        reset.armed = true;
+                        continue;
+                    }
+                    break;
+                }
+                let target_v = f64::from_bits(bits).clamp(0.0, 1.0);
+                let be = PlaybackBackend::from_u8(
+                    VOLUME_IPC_LATEST_BACKEND.load(std::sync::atomic::Ordering::Acquire),
+                );
+                let should_echo =
+                    VOLUME_IPC_LATEST_ECHO.swap(false, std::sync::atomic::Ordering::AcqRel);
+                let res = match be {
+                    PlaybackBackend::NetEase
+                    | PlaybackBackend::QQMusic
+                    | PlaybackBackend::KuGou
+                    | PlaybackBackend::Local
+                    | PlaybackBackend::Bilibili
+                    | PlaybackBackend::CustomSource => {
+                        tokio::task::spawn_blocking(move || {
+                            native_player::control("volume", Some(target_v))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r)
+                    }
+                    PlaybackBackend::AppleMusicWeb => {
+                        web_am_player::control("volume", Some(target_v)).await
+                    }
+                    PlaybackBackend::Spotify => {
+                        spotify_player::control("volume", Some(target_v), sp_tok.as_deref()).await
+                    }
+                    PlaybackBackend::AppleMusicNative => {
+                        tokio::task::spawn_blocking(move || {
+                            am_agent::control("volume", Some(target_v))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r)
+                    }
+                    PlaybackBackend::ExternalSmtc => continue,
+                };
+                if should_echo
+                    && !is_volume_drag_guarded(hwnd)
+                    && VOLUME_IPC_LATEST_BITS.load(std::sync::atomic::Ordering::Acquire)
+                        == u64::MAX
+                {
+                    if let Ok(st) = res {
+                        let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                        Self::post_ui_wake(hwnd);
+                    }
+                }
+            }
+        });
     }
 }
 
