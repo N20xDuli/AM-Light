@@ -473,8 +473,6 @@ impl AppUi {
                     .snap(self.sidebar_sel_alpha_spring.target);
             }
         }
-        // Unified iPadOS 26 Open (+4.8% overshoot) & Close (225ms suck-back, 0 bounce) springs
-        // across ALL popovers, context menus, floating modals, banner toast, and album-color backdrop!
         let rm = self.settings.reduce_motion;
         self.menu_turns.set_plain(self.glass_off());
         if let Some(ref cm) = self.context_menu {
@@ -501,13 +499,9 @@ impl AppUi {
             anim_dt,
             rm,
         );
-        let ctx_spring_alive = Self::step_overlay_spring(
+        let ctx_spring_alive = Self::step_dialog_spring(
             &mut self.context_menu_open_spring,
             ctx_open,
-            220.0,
-            26.0,
-            420.0,
-            41.0,
             anim_dt,
             rm,
         );
@@ -527,13 +521,9 @@ impl AppUi {
             !want_ctx_sub,
             anim_dt,
         );
-        if !Self::step_overlay_spring(
+        if !Self::step_dialog_spring(
             &mut self.context_submenu_open_spring,
             want_ctx_sub,
-            380.0,
-            29.0,
-            460.0,
-            42.0,
             anim_dt,
             rm,
         ) {
@@ -586,13 +576,9 @@ impl AppUi {
             !(self.show_more_popover && self.more_popover_artist_submenu_open),
             anim_dt,
         );
-        if !Self::step_overlay_spring(
+        if !Self::step_dialog_spring(
             &mut self.more_popover_submenu_open_spring,
             self.show_more_popover && self.more_popover_artist_submenu_open,
-            380.0,
-            29.0,
-            460.0,
-            42.0,
             anim_dt,
             rm,
         ) {
@@ -660,7 +646,8 @@ impl AppUi {
             self.show_sidebar_footer_popover = false;
         }
         if rm {
-            self.sidebar_footer_popover_t = f32::from(self.show_sidebar_footer_popover);
+            let open = self.show_sidebar_footer_popover;
+            self.menu_turns.footer.jump(&mut self.sidebar_footer_popover_t, open);
             self.menu_turns.settle();
         } else {
             self.menu_turns.footer.tick(
@@ -717,26 +704,18 @@ impl AppUi {
             }
         }
         self.step_page_fade(r, anim_dt);
-        let _ = Self::step_overlay_spring(
+        let _ = Self::step_dialog_spring(
             &mut self.lt_modal_open_spring,
             self.listen_together.modal_open,
-            300.0,
-            26.0,
-            380.0,
-            39.0,
             anim_dt,
             rm,
         );
         if self.transfer_modal.is_some() {
             self.closing_transfer_modal = None;
         }
-        if !Self::step_overlay_spring(
+        if !Self::step_dialog_spring(
             &mut self.transfer_modal_open_spring,
             self.transfer_modal.is_some(),
-            300.0,
-            26.0,
-            380.0,
-            39.0,
             anim_dt,
             rm,
         ) {
@@ -745,13 +724,9 @@ impl AppUi {
         if self.update_modal.is_some() {
             self.closing_update_modal = None;
         }
-        if !Self::step_overlay_spring(
+        if !Self::step_dialog_spring(
             &mut self.update_modal_open_spring,
             self.update_modal.is_some() && self.whats_new_modal.is_none(),
-            300.0,
-            26.0,
-            380.0,
-            39.0,
             anim_dt,
             rm,
         ) {
@@ -760,13 +735,9 @@ impl AppUi {
         if self.whats_new_modal.is_some() {
             self.closing_whats_new_modal = None;
         }
-        if !Self::step_overlay_spring(
+        if !Self::step_dialog_spring(
             &mut self.whats_new_modal_open_spring,
             self.whats_new_modal.is_some(),
-            300.0,
-            26.0,
-            380.0,
-            39.0,
             anim_dt,
             rm,
         ) {
@@ -775,13 +746,9 @@ impl AppUi {
         if self.artist_picker_modal.is_some() {
             self.closing_artist_picker_modal = None;
         }
-        if !Self::step_overlay_spring(
+        if !Self::step_dialog_spring(
             &mut self.artist_picker_modal_open_spring,
             self.artist_picker_modal.is_some(),
-            300.0,
-            26.0,
-            380.0,
-            39.0,
             anim_dt,
             rm,
         ) {
@@ -791,13 +758,9 @@ impl AppUi {
         if let Some(modal) = &self.local_folder_modal {
             self.closing_local_folder_modal = Some(modal.clone());
         }
-        if !Self::step_overlay_spring(
+        if !Self::step_dialog_spring(
             &mut self.local_folder_open_spring,
             self.local_folder_modal.is_some(),
-            300.0,
-            26.0,
-            380.0,
-            39.0,
             anim_dt,
             rm,
         ) {
@@ -806,25 +769,17 @@ impl AppUi {
         if self.local_playlist_dialog.is_some() {
             self.closing_local_playlist_dialog = None;
         }
-        if !Self::step_overlay_spring(
+        if !Self::step_dialog_spring(
             &mut self.local_playlist_dialog_spring,
             self.local_playlist_dialog.is_some(),
-            300.0,
-            26.0,
-            380.0,
-            39.0,
             anim_dt,
             rm,
         ) {
             self.closing_local_playlist_dialog = None;
         }
-        let _ = Self::step_overlay_spring(
+        let _ = Self::step_dialog_spring(
             &mut self.close_prompt_open_spring,
             self.close_prompt_open,
-            300.0,
-            26.0,
-            380.0,
-            39.0,
             anim_dt,
             rm,
         );

@@ -417,6 +417,11 @@ const STRIPS: &[(&str, SceneFn, SceneFn)] = &[
     ("move_sidebar_footer", |s| s.home(), |s| s.act(UiAction::ToggleSidebarFooterPopover)),
     ("move_more", |s| s.home(), |s| s.act(UiAction::ToggleMorePopover)),
     ("move_context_menu", |s| s.route(PageRoute::LibSongs), |s| s.context_menu()),
+    ("move_more_close", |s| {
+        s.home();
+        s.act(UiAction::ToggleMorePopover);
+    }, |s| s.act(UiAction::ToggleMorePopover)),
+    ("move_dialog", |s| s.home(), |s| s.ui.close_prompt_open = true),
     ("move_card_hover", |s| s.home(), |s| {
         s.hover(|a| matches!(a, UiAction::OpenContainerFromCard { .. }));
     }),

@@ -2915,17 +2915,6 @@ impl AlbumBgExpandState {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct PopoverMorphFrame {
-    pub rect: RectF,
-    pub radius: f32,
-    pub glass_alpha: f32,
-    pub content_alpha: f32,
-    pub blur_boost: f32,
-    pub shadow_scale: f32,
-    pub is_settled: bool,
-}
-
 #[inline]
 pub(crate) fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     if (edge1 - edge0).abs() < 1e-6 {
@@ -2935,99 +2924,33 @@ pub(crate) fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Animated frame pose ported from `LiquidGlassDeliverable/demos/rust/src/anim.rs`:
-/// glass frame scales about the `•••` anchor with a 1.030 open overshoot (`440ms` open / `220ms` close)
-/// while menu content scales and shifts upward independently and gets clipped by the rounded glass boundary.
+/// One frame of a menu or dialog that opens or closes.
 #[derive(Clone, Copy, Debug)]
 pub struct LiquidGlassMorePose {
     pub rect: RectF,
     pub radius: f32,
     pub alpha: f32,
+    pub content_alpha: f32,
     pub content_scale: f32,
-    /// Point that stays in place while the content is scaled.
-    pub content_origin: (f32, f32),
-    pub content_ty: f32,
+    /// Moves the scaled content to its place.
+    pub content_offset: (f32, f32),
     pub blur_boost: f32,
     pub shadow_scale: f32,
     pub is_settled: bool,
 }
 
-const LGD_OPEN_SCALE_TABLE: [(f32, f32); 22] = [
-    (0.000, 0.190),
-    (0.038, 0.328),
-    (0.077, 0.430),
-    (0.115, 0.585),
-    (0.154, 0.713),
-    (0.192, 0.785),
-    (0.269, 0.870),
-    (0.308, 0.915),
-    (0.346, 0.964),
-    (0.385, 0.998),
-    (0.423, 1.013),
-    (0.462, 1.026),
-    (0.500, 1.030),
-    (0.538, 1.030),
-    (0.577, 1.028),
-    (0.654, 1.023),
-    (0.692, 1.019),
-    (0.769, 1.011),
-    (0.846, 1.009),
-    (0.923, 1.005),
-    (0.962, 1.003),
-    (1.000, 1.000),
-];
-
-const LGD_CLOSE_SCALE_TABLE: [(f32, f32); 13] = [
-    (0.000, 1.000),
-    (0.076, 0.972),
-    (0.152, 0.900),
-    (0.227, 0.836),
-    (0.303, 0.731),
-    (0.379, 0.655),
-    (0.455, 0.582),
-    (0.530, 0.482),
-    (0.606, 0.420),
-    (0.682, 0.339),
-    (0.758, 0.294),
-    (0.909, 0.235),
-    (1.000, 0.190),
-];
-
-#[inline]
-fn lgd_table_lookup(tab: &[(f32, f32)], u: f32) -> f32 {
-    if u <= tab[0].0 {
-        return tab[0].1;
-    }
-    for i in 1..tab.len() {
-        if u <= tab[i].0 {
-            let (ua, sa) = tab[i - 1];
-            let (ub, sb) = tab[i];
-            return sa + (sb - sa) * (u - ua) / (ub - ua);
-        }
-    }
-    tab[tab.len() - 1].1
-}
-
-/// Shape of a menu at progress `t` (`0.0` shut, `1.0` open) on its opening or closing curve.
-pub(in crate::app_ui) fn menu_shape(t: f32, closing: bool) -> motion::MenuShape {
-    let tc = t.clamp(0.0, 1.0);
-    if closing {
-        let v = 1.0 - tc;
-        motion::MenuShape {
-            scale: lgd_table_lookup(&LGD_CLOSE_SCALE_TABLE, v),
-            alpha: 1.0 - v,
-            content_scale: 1.0 + 1.41 * v.powf(1.41),
-            content_ty: -0.274 * v.powf(0.75),
-            radius_add: 1.5 * v.powf(4.0),
-        }
-    } else {
-        let u = tc;
-        motion::MenuShape {
-            scale: lgd_table_lookup(&LGD_OPEN_SCALE_TABLE, u),
-            alpha: smoothstep(0.0, 0.06, u),
-            content_scale: 1.0 + 1.41 * (1.0 - u).powf(6.7),
-            content_ty: -0.244 * (1.0 - u).powf(3.0),
-            radius_add: 1.5 * (1.0 - u).powf(4.0),
+impl LiquidGlassMorePose {
+    fn settled(rect: RectF, radius: f32) -> Self {
+        Self {
+            rect,
+            radius: radius.min(rect.w * 0.5).min(rect.h * 0.5),
+            alpha: 1.0,
+            content_alpha: 1.0,
+            content_scale: 1.0,
+            content_offset: (0.0, 0.0),
+            blur_boost: 0.0,
+            shadow_scale: 1.0,
+            is_settled: true,
         }
     }
 }
@@ -3041,13 +2964,7 @@ pub(in crate::app_ui) fn plain_menu_shape(t: f32, closing: bool) -> motion::Menu
     } else {
         (1.0 - 0.06 * (1.0 - t).powi(3), smoothstep(0.0, 0.6, t))
     };
-    motion::MenuShape {
-        scale,
-        alpha,
-        content_scale: scale,
-        content_ty: 0.0,
-        radius_add: 0.0,
-    }
+    motion::MenuShape { scale, alpha }
 }
 
 /// Progress at which [`plain_menu_shape`] is as visible as `alpha`.
@@ -3067,231 +2984,121 @@ pub(in crate::app_ui) fn plain_menu_progress_at_alpha(alpha: f32, closing: bool)
     hi
 }
 
-/// Progress at which the opening or closing curve first passes `scale`.
-pub(in crate::app_ui) fn menu_progress_at_scale(scale: f32, closing: bool) -> f32 {
-    let tab: &[(f32, f32)] = if closing {
-        &LGD_CLOSE_SCALE_TABLE
+/// The glass a menu grows out of: its button, or a drop where the pointer clicked.
+fn glass_source(target: RectF, anchor: RectF) -> RectF {
+    const DROP: f32 = 28.0;
+    let (anchor, w, h) = if anchor.w > 0.0 || anchor.x != 0.0 || anchor.y != 0.0 {
+        let w = anchor.w.clamp(DROP, target.w.max(DROP));
+        (anchor, w, anchor.h.clamp(DROP, (target.h * 0.5).max(DROP)))
     } else {
-        &LGD_OPEN_SCALE_TABLE
+        (RectF::new(target.right() - 24.0, target.bottom() + 14.0, 0.0, 0.0), DROP, DROP)
     };
-    // The closing table falls, the opening one rises until its overshoot.
-    let sign = if closing { -1.0 } else { 1.0 };
-    let mut at = if (scale - tab[0].1) * sign <= 0.0 { 0.0 } else { 1.0 };
-    for w in tab.windows(2) {
-        let ((ua, sa), (ub, sb)) = (w[0], w[1]);
-        if (scale - sa) * sign > 0.0 && (scale - sb) * sign <= 0.0 {
-            at = ua + (ub - ua) * (scale - sa) / (sb - sa);
-            break;
-        }
-    }
-    if closing {
-        1.0 - at
-    } else {
-        at
-    }
+    // Out of a wide row the menu grows where it is closest.
+    let near = |at: f32, from: f32, len: f32, size: f32| {
+        let (lo, hi) = (from + size * 0.5, from + len - size * 0.5);
+        if lo < hi { at.clamp(lo, hi) } else { from + len * 0.5 }
+    };
+    let cx = near(target.center_x(), anchor.x, anchor.w, w);
+    let cy = near(target.center_y(), anchor.y, anchor.h, h);
+    RectF::new(cx - w * 0.5, cy - h * 0.5, w, h)
 }
 
-/// Evaluates the LiquidGlassDeliverable open/close popover pose for normalized progress `open_t`.
-pub fn compute_liquid_glass_more_pose(
+/// Liquid Glass turns its button into the menu: one piece of glass changes its outline from that
+/// of the button to that of the menu, and the content appears in it. Closing takes the same way
+/// back, so a menu can be turned round at any moment.
+pub fn glass_menu_pose(
     target: RectF,
-    anchor_rect: RectF,
+    anchor: RectF,
     target_radius: f32,
     open_t: f32,
     is_closing: bool,
 ) -> LiquidGlassMorePose {
-    if !is_closing && (open_t - 1.0).abs() < 0.004 && open_t >= 0.996 {
-        return LiquidGlassMorePose {
-            rect: target,
-            radius: target_radius.min(target.w * 0.5).min(target.h * 0.5),
-            alpha: 1.0,
-            content_scale: 1.0,
-            content_origin: (target.center_x(), target.center_y()),
-            content_ty: 0.0,
-            blur_boost: 0.0,
-            shadow_scale: 1.0,
-            is_settled: true,
-        };
+    if !is_closing && open_t >= motion::MENU_OPEN {
+        return LiquidGlassMorePose::settled(target, target_radius);
     }
-    menu_pose(
-        target,
-        anchor_rect,
-        target_radius,
-        open_t,
-        menu_shape(open_t, is_closing),
-        false,
-    )
+    let p = ((open_t - motion::MENU_SHUT) / (motion::MENU_OPEN - motion::MENU_SHUT)).clamp(0.0, 1.0);
+    let from = glass_source(target, anchor);
+    let mix = |a: f32, b: f32| a + (b - a) * p;
+    let rect = RectF::new(
+        mix(from.x, target.x),
+        mix(from.y, target.y),
+        mix(from.w, target.w),
+        mix(from.h, target.h),
+    );
+    let half = rect.w.min(rect.h) * 0.5;
+    let alpha = smoothstep(0.0, 0.08, p);
+    let content_scale = 0.88 + 0.12 * p;
+    LiquidGlassMorePose {
+        rect,
+        // As round as a drop at first; the corners of the menu form as it grows.
+        radius: mix(half, target_radius).min(half),
+        alpha,
+        content_alpha: smoothstep(0.42, 0.94, p),
+        content_scale,
+        content_offset: (
+            rect.center_x() - target.center_x() * content_scale,
+            rect.center_y() - target.center_y() * content_scale,
+        ),
+        blur_boost: 0.0,
+        // The larger the glass, the higher it floats.
+        shadow_scale: (0.3 + 0.7 * p) * alpha,
+        is_settled: false,
+    }
 }
 
 /// Pose of a menu that may have been turned round half way.
 pub(in crate::app_ui) fn compute_turned_menu_pose(
     target: RectF,
-    anchor_rect: RectF,
+    anchor: RectF,
     target_radius: f32,
     open_t: f32,
     is_closing: bool,
     turn: &motion::MenuTurn,
 ) -> LiquidGlassMorePose {
-    let resting = !is_closing && open_t >= 0.996;
-    if turn.is_blending() {
-        menu_pose(target, anchor_rect, target_radius, open_t, turn.shape(open_t), turn.plain)
-    } else if turn.plain && !resting {
-        let shape = plain_menu_shape(open_t, is_closing);
-        menu_pose(target, anchor_rect, target_radius, open_t, shape, true)
-    } else {
-        let open_t = if turn.plain { 1.0 } else { open_t };
-        compute_liquid_glass_more_pose(target, anchor_rect, target_radius, open_t, is_closing)
+    if !turn.plain {
+        return glass_menu_pose(target, anchor, target_radius, open_t, is_closing);
     }
+    let shape = if turn.is_blending() {
+        turn.shape(open_t)
+    } else if !is_closing && open_t >= motion::MENU_OPEN {
+        return LiquidGlassMorePose::settled(target, target_radius);
+    } else {
+        plain_menu_shape(open_t, is_closing)
+    };
+    let about = if anchor.w > 4.0 && anchor.h > 4.0 {
+        (anchor.center_x(), anchor.center_y())
+    } else {
+        (target.right() - 24.0, target.bottom() + 14.0)
+    };
+    plain_menu_pose(target, about, target_radius, shape)
 }
 
-fn menu_pose(
+/// Without Liquid Glass a menu or dialog grows as a whole about the point `about`.
+pub(in crate::app_ui) fn plain_menu_pose(
     target: RectF,
-    anchor_rect: RectF,
+    about: (f32, f32),
     target_radius: f32,
-    open_t: f32,
     shape: motion::MenuShape,
-    plain: bool,
 ) -> LiquidGlassMorePose {
-    let tc = open_t.clamp(0.0, 1.0);
     let scale = shape.scale;
     let alpha = shape.alpha.clamp(0.0, 1.0);
-    let has_anchor = anchor_rect.w > 4.0 && anchor_rect.h > 4.0;
-    let ax = if has_anchor {
-        anchor_rect.center_x()
-    } else {
-        target.right() - 24.0
-    };
-    let ay = if has_anchor {
-        anchor_rect.center_y()
-    } else {
-        target.bottom() + 14.0
-    };
-
-    let x = ax + scale * (target.x - ax);
-    let y = ay + scale * (target.y - ay);
-    let w = (target.w * scale).max(16.0);
-    let h = (target.h * scale).max(16.0);
-    let rect = RectF::new(x, y, w, h);
-    let radius = (target_radius * (1.0 + shape.radius_add) * scale)
-        .min(w * 0.5)
-        .min(h * 0.5);
-    let blur_t = ((shape.content_scale - 1.0) / 0.35).clamp(0.0, 1.0);
-
+    let offset = (about.0 * (1.0 - scale), about.1 * (1.0 - scale));
+    let rect = RectF::new(
+        offset.0 + target.x * scale,
+        offset.1 + target.y * scale,
+        target.w * scale,
+        target.h * scale,
+    );
     LiquidGlassMorePose {
         rect,
-        radius,
+        radius: (target_radius * scale).min(rect.w * 0.5).min(rect.h * 0.5),
         alpha,
-        content_scale: shape.content_scale,
-        // Glass moves over its content, a plain menu grows as a whole.
-        content_origin: if plain { (ax, ay) } else { (target.center_x(), target.center_y()) },
-        content_ty: shape.content_ty * target.h,
-        blur_boost: blur_t * 1.45,
-        shadow_scale: (0.35 + 0.65 * tc) * alpha,
+        content_alpha: alpha,
+        content_scale: scale,
+        content_offset: offset,
+        blur_boost: 0.0,
+        shadow_scale: alpha,
         is_settled: false,
-    }
-}
-
-/// Computes the fluid iPadOS 26 trigger-origin droplet -> squircle morph geometry,
-/// uncapped spring overshoot (`+3..5%` width/height), separate glass vs content opacity
-/// (fast content fade-out during close suck-back), and dynamic blur boost.
-pub fn compute_popover_morph(
-    target: RectF,
-    anchor_rect: RectF,
-    target_radius: f32,
-    t: f32,
-    is_closing: bool,
-    is_modal: bool,
-) -> PopoverMorphFrame {
-    let tc = t.clamp(0.0, 1.0);
-    if !is_closing && (t - 1.0).abs() < 0.002 {
-        return PopoverMorphFrame {
-            rect: target,
-            radius: target_radius,
-            glass_alpha: 1.0,
-            content_alpha: 1.0,
-            blur_boost: 0.0,
-            shadow_scale: 1.0,
-            is_settled: true,
-        };
-    }
-    // Uncapped above 1.0 so spring overshoot expands width/height organically by +3..5%!
-    let u = t.max(0.0);
-    if is_modal {
-        let w = (target.w * (0.76 + 0.24 * u)).max(40.0);
-        let h = (target.h * (0.76 + 0.24 * u)).max(40.0);
-        let has_anchor = anchor_rect.w > 4.0 && anchor_rect.h > 4.0;
-        let travel = smoothstep(0.0, 0.85, tc);
-        let cx = if has_anchor {
-            anchor_rect.center_x() + (target.center_x() - anchor_rect.center_x()) * travel
-        } else {
-            target.center_x()
-        };
-        let cy = if has_anchor {
-            anchor_rect.center_y() + (target.center_y() - anchor_rect.center_y()) * travel
-        } else {
-            target.center_y() + (1.0 - u) * 18.0
-        };
-        let rect = RectF::new(cx - w * 0.5, cy - h * 0.5, w, h);
-        let start_r = (target_radius + 14.0).min(w.min(h) * 0.5);
-        let radius = start_r + (target_radius - start_r) * smoothstep(0.25, 0.90, tc);
-        let glass_alpha = smoothstep(0.0, 0.18, t);
-        let content_alpha = if is_closing {
-            smoothstep(0.50, 0.90, t)
-        } else {
-            smoothstep(0.16, 0.62, t)
-        };
-        let blur_boost = (1.0 - tc).powf(1.4) * 6.0;
-        let shadow_scale = (0.40 + 0.60 * tc) * glass_alpha;
-        PopoverMorphFrame {
-            rect,
-            radius,
-            glass_alpha,
-            content_alpha,
-            blur_boost,
-            shadow_scale,
-            is_settled: false,
-        }
-    } else {
-        let has_anchor = anchor_rect.w > 4.0 && anchor_rect.h > 4.0;
-        let (ax, ay, aw, ah) = if has_anchor {
-            (
-                anchor_rect.center_x(),
-                anchor_rect.center_y(),
-                anchor_rect.w,
-                anchor_rect.h,
-            )
-        } else {
-            (anchor_rect.x, anchor_rect.y, 34.0, 34.0)
-        };
-        let start_w = aw.clamp(28.0, (target.w * 0.34).max(28.0));
-        let start_h = ah.clamp(28.0, (target.h * 0.24).max(28.0));
-        let w = (start_w + (target.w - start_w) * u).max(16.0);
-        let h = (start_h + (target.h - start_h) * u).max(16.0);
-        let x0 = ax - start_w * 0.5;
-        let y0 = ay - start_h * 0.5;
-        let sign_y = if target.center_y() < ay { 1.0 } else { -1.0 };
-        let elastic_kick = (1.0 - tc) * (1.0 - tc) * sign_y * 6.0;
-        let x = x0 + (target.x - x0) * u;
-        let y = y0 + (target.y - y0) * u + elastic_kick;
-        let rect = RectF::new(x, y, w, h);
-        let pill_r = w.min(h) * 0.5;
-        let radius = pill_r + (target_radius - pill_r) * smoothstep(0.32, 0.90, tc);
-        let glass_alpha = smoothstep(0.0, 0.16, t);
-        let content_alpha = if is_closing {
-            smoothstep(0.58, 0.92, t)
-        } else {
-            smoothstep(0.32, 0.76, t)
-        };
-        let blur_boost = (1.0 - tc).powf(1.5) * 8.0;
-        let shadow_scale = (0.32 + 0.68 * tc) * glass_alpha;
-        PopoverMorphFrame {
-            rect,
-            radius,
-            glass_alpha,
-            content_alpha,
-            blur_boost,
-            shadow_scale,
-            is_settled: false,
-        }
     }
 }
 

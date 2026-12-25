@@ -3992,70 +3992,44 @@ fn wave2_offscreen_d2d_visual_verification_renders_cleanly() {
 }
 
 #[test]
-fn popover_morph_physics_overshoot_close_suckback_and_reduce_motion() {
+fn glass_turns_the_button_into_the_menu_and_back() {
     let target = RectF::new(500.0, 260.0, 336.0, 368.0);
-    let anchor = RectF::new(804.0, 646.0, 32.0, 32.0);
+    let button = RectF::new(804.0, 646.0, 32.0, 32.0);
+    let at = |t: f32| glass_menu_pose(target, button, 28.0, t, false);
 
-    // 1. Launch starts near trigger button as a circular/oval liquid droplet with boosted blur
-    let f_launch = compute_popover_morph(target, anchor, 18.0, 0.12, false, false);
-    assert!(!f_launch.is_settled);
-    assert!(f_launch.rect.w < target.w * 0.45);
-    assert!(f_launch.rect.h < target.h * 0.40);
-    assert!(f_launch.radius > 18.0, "early droplet radius must exceed target squircle");
-    assert!(f_launch.blur_boost > 5.0);
-    assert!(f_launch.glass_alpha > 0.5);
-    assert!(f_launch.content_alpha < 0.05);
-
-    // 2. Spring overshoot peak (+4.8%) expands width & height past target (NOT clamped to 1.0!)
-    let mut sp = lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0);
-    sp.target = 1.0;
-    let mut peak = 0.0f32;
-    for _ in 0..45 {
-        sp.step(1.0 / 60.0);
-        peak = peak.max(sp.value);
-    }
-    assert!(
-        peak >= 1.03 && peak <= 1.07,
-        "open spring 280/23 must peak at +3..7% overshoot, got {peak}"
-    );
-    let f_over = compute_popover_morph(target, anchor, 18.0, peak, false, false);
-    assert!(f_over.rect.w > target.w * 1.02);
-    assert!(f_over.rect.h > target.h * 1.02);
-    assert!((f_over.content_alpha - 1.0).abs() < 1e-4);
-
-    // 3. Settled frame locks exactly to target rect & radius
-    let f_done = compute_popover_morph(target, anchor, 18.0, 1.0, false, false);
-    assert!(f_done.is_settled);
-    assert_eq!(f_done.rect, target);
-    assert_eq!(f_done.radius, 18.0);
-    assert_eq!(f_done.blur_boost, 0.0);
-
-    // 4. Closing suck-back (420/40): fast content fade-out in first ~80ms, zero undershoot
-    let f_close_mid = compute_popover_morph(target, anchor, 18.0, 0.52, true, false);
-    assert!(
-        f_close_mid.content_alpha <= 0.001,
-        "content must already be gone by t=0.52 during close suck-back"
-    );
-    assert!(
-        f_close_mid.glass_alpha >= 0.99,
-        "empty liquid glass droplet must remain visible while retracting"
-    );
-    let mut sp_close = lyrics::Spring1D::new(1.0, 1.0, 420.0, 40.0);
-    sp_close.target = 0.0;
-    let mut min_val = 1.0f32;
-    let mut settled_frames = 0usize;
-    for frame in 1..=30 {
-        sp_close.step(1.0 / 60.0);
-        min_val = min_val.min(sp_close.value);
-        if sp_close.value <= 0.012 && settled_frames == 0 {
-            settled_frames = frame;
+    let shut = at(0.0);
+    assert_eq!((shut.rect, shut.radius), (button, 16.0), "the glass starts as the button");
+    assert_eq!(shut.content_alpha, 0.0);
+    let mut last = shut;
+    for i in 1..=100 {
+        let t = i as f32 / 100.0;
+        let now = at(t);
+        assert!(now.rect.w >= last.rect.w && now.rect.h >= last.rect.h);
+        assert!(now.rect.w <= target.w && now.rect.h <= target.h, "never larger than the menu");
+        assert!(now.radius <= now.rect.w.min(now.rect.h) * 0.5 + 1e-3);
+        assert!((0.85..=1.0).contains(&now.content_scale), "text stays readable");
+        assert!(now.content_alpha >= last.content_alpha && now.shadow_scale >= last.shadow_scale);
+        assert!((now.rect.x - last.rect.x).abs() < 5.0 && (now.rect.y - last.rect.y).abs() < 6.0);
+        if t < 0.98 {
+            let back = glass_menu_pose(target, button, 28.0, t, true);
+            assert_eq!((back.rect, back.content_alpha), (now.rect, now.content_alpha), "same way back");
         }
+        last = now;
     }
-    assert!(min_val >= -0.005, "close spring must have zero negative overshoot, got {min_val}");
-    assert!(
-        settled_frames > 0 && settled_frames <= 20,
-        "close spring should settle <= 0.012 within ~333ms (got {settled_frames} frames)"
-    );
+    assert!(last.is_settled);
+    assert_eq!((last.rect, last.radius), (target, 28.0));
+
+    // The content is gone before the glass is.
+    let closing = glass_menu_pose(target, button, 28.0, 0.35, true);
+    assert!(closing.content_alpha < 0.01 && closing.alpha == 1.0);
+
+    // A click with the right button, and a row that is wider than the menu.
+    let click = glass_menu_pose(target, RectF::new(500.0, 260.0, 1.0, 1.0), 24.0, 0.0, false);
+    assert_eq!((click.rect.w, click.rect.h, click.radius), (28.0, 28.0, 14.0));
+    assert!(click.rect.contains(500.0, 260.0));
+    let row = RectF::new(100.0, 640.0, 1000.0, 48.0);
+    let wide = glass_menu_pose(target, row, 24.0, 0.0, false).rect;
+    assert!((wide.center_x() - target.center_x()).abs() < 0.01 && row.contains(wide.x, wide.center_y()));
 }
 
 #[test]
@@ -4259,7 +4233,7 @@ fn context_menu_close_uses_live_absolute_anchor_when_trigger_moves() {
     let resolved = ui.resolve_live_context_menu_anchor(&cm_lyrics);
     assert_eq!(resolved, moved_dots, "closing Lyrics `···` menu must resolve moved absolute button rect");
 
-    let closed_morph = compute_popover_morph(open_menu_rect, resolved, 16.0, 0.0, true, false);
+    let closed_morph = glass_menu_pose(open_menu_rect, resolved, 16.0, 0.0, true);
     assert!(
         (closed_morph.rect.center_x() - moved_dots.center_x()).abs() < 2.0,
         "closing morph must converge to live moved button center_x (got {}, expected {})",
@@ -20435,22 +20409,6 @@ fn dec18_polish_settings_quality_compact_and_liquid_glass_more_proofs() {
     use crate::lyrics::{LyricLine, ParsedLyrics};
     use windows::core::w;
 
-    // 1. Verify LiquidGlassDeliverable open/close pose math
-    let target = RectF::new(423.0, 22.0, 227.0, 338.0);
-    let anchor = RectF::new(614.0, 325.5, 32.0, 32.0);
-    let p0 = compute_liquid_glass_more_pose(target, anchor, 28.0, 0.0, false);
-    let p_mid = compute_liquid_glass_more_pose(target, anchor, 28.0, 0.50, false);
-    let p_end = compute_liquid_glass_more_pose(target, anchor, 28.0, 1.0, false);
-    assert!(p0.rect.w < target.w * 0.30, "open starts small at anchor");
-    assert!(p0.content_scale > 2.0, "early open bulges content for glass edge clip");
-    assert!(p0.content_ty < -60.0, "early open shifts content upward");
-    assert!(p_mid.rect.w > target.w * 1.02, "mid open overshoots to ~1.030");
-    assert!(p_end.is_settled && (p_end.rect.w - target.w).abs() < 0.1);
-
-    let c_mid = compute_liquid_glass_more_pose(target, anchor, 28.0, 0.50, true);
-    assert!(c_mid.rect.w < target.w * 0.65, "close shrinks cleanly without overshoot");
-    assert!(c_mid.content_scale > 1.3, "close zooms content while shrinking");
-
     // 2. Verify AppSettings defaults & upgrade migration keep lyrics_audio_quality_badge OFF by default
     assert!(
         !AppSettings::default().lyrics_audio_quality_badge.enabled,
@@ -20716,10 +20674,10 @@ fn dec18_polish_settings_quality_compact_and_liquid_glass_more_proofs() {
     for _ in 0..6 {
         ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
     }
-    // Verify slower ~520ms linear open timeline (~100ms in -> anim_t ~ 0.19, not yet settled)
+    // 100 ms later the menu is still growing out of its button
     assert!(
-        ui.context_menu_anim_t > 0.10 && ui.context_menu_anim_t < 0.35,
-        "opening animation should advance smoothly over ~520ms (got {})",
+        ui.context_menu_anim_t > 0.30 && ui.context_menu_anim_t < 0.80,
+        "opening animation should advance smoothly (got {})",
         ui.context_menu_anim_t
     );
     if let Some(d) = &out_dir {
@@ -22137,7 +22095,7 @@ fn sidebar_footer_popover_d2d_visual_proof() {
     for _ in 0..12 {
         ui.step_and_render_ex(&mut r, 0.01, false);
     }
-    assert!((0.1..0.5).contains(&ui.sidebar_footer_popover_t), "{}", ui.sidebar_footer_popover_t);
+    assert!((0.3..0.8).contains(&ui.sidebar_footer_popover_t), "{}", ui.sidebar_footer_popover_t);
     if let Some(ref dir) = proof_dir {
         r.save_backbuffer_to_png(&dir.join("sidebar-footer-popover-opening-mid.png"))
             .expect("save mid-open popover screenshot");

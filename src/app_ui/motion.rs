@@ -63,6 +63,16 @@ pub(in crate::app_ui) fn scroll_is_moving(pos: f32, vel: f32, target: f32) -> bo
 
 /// Critically damped spring in closed form: the same path at every refresh rate, no overshoot
 /// from rest, and the speed is kept when the target moves.
+fn step_spring(pos: &mut f32, vel: &mut f32, target: f32, dt_sec: f32, omega: f32) {
+    let dt = dt_sec.clamp(0.0, 0.1);
+    let from = *pos - target;
+    let pull = *vel + omega * from;
+    let decay = (-omega * dt).exp();
+    *pos = target + (from + pull * dt) * decay;
+    *vel = (*vel - omega * pull * dt) * decay;
+}
+
+/// [`step_spring`] that comes to rest within a fraction of a pixel.
 pub(in crate::app_ui) fn step_scroll(
     pos: &mut f32,
     vel: &mut f32,
@@ -71,12 +81,7 @@ pub(in crate::app_ui) fn step_scroll(
     omega: f32,
 ) {
     if scroll_is_moving(*pos, *vel, target) {
-        let dt = dt_sec.clamp(0.0, 0.1);
-        let from = *pos - target;
-        let pull = *vel + omega * from;
-        let decay = (-omega * dt).exp();
-        *pos = target + (from + pull * dt) * decay;
-        *vel = (*vel - omega * pull * dt) * decay;
+        step_spring(pos, vel, target, dt_sec, omega);
     }
     if !scroll_is_moving(*pos, *vel, target) {
         *pos = target;
@@ -495,27 +500,21 @@ impl AppUi {
     }
 }
 
-/// Seconds a menu takes to open and to close. Only Liquid Glass grows out of its button and swings
-/// a little; the other materials fade like the menus of macOS 15.
-pub(in crate::app_ui) const GLASS_MENU_SECS: (f32, f32) = (0.52, 0.28);
+/// Speed at which Liquid Glass opens and closes a menu or dialog: critically damped springs of
+/// 0.35 s and 0.25 s. Without bounce, because Apple keeps glass calm below a pointer.
+pub(in crate::app_ui) const GLASS_MENU_OMEGA: (f32, f32) =
+    (std::f32::consts::TAU / 0.35, std::f32::consts::TAU / 0.25);
+/// Seconds a menu without Liquid Glass takes to fade in and out, as in macOS 15.
 pub(in crate::app_ui) const PLAIN_MENU_SECS: (f32, f32) = (0.2, 0.16);
+/// Up to here a menu counts as shut, and from here as open.
+pub(in crate::app_ui) const MENU_SHUT: f32 = 0.012;
+pub(in crate::app_ui) const MENU_OPEN: f32 = 0.996;
 
-pub(in crate::app_ui) fn menu_secs(plain: bool) -> (f32, f32) {
-    if plain {
-        PLAIN_MENU_SECS
-    } else {
-        GLASS_MENU_SECS
-    }
-}
-
-/// The parts of a menu's pose that change while it opens or closes.
+/// How a menu without Liquid Glass looks while it opens or closes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MenuShape {
     pub scale: f32,
     pub alpha: f32,
-    pub content_scale: f32,
-    pub content_ty: f32,
-    pub radius_add: f32,
 }
 
 impl MenuShape {
@@ -523,16 +522,13 @@ impl MenuShape {
         Self {
             scale: self.scale + other.scale * k,
             alpha: self.alpha + other.alpha * k,
-            content_scale: self.content_scale + other.content_scale * k,
-            content_ty: self.content_ty + other.content_ty * k,
-            radius_add: self.radius_add + other.radius_add * k,
         }
     }
 }
 
-/// Opening and closing run on different curves. When a menu is turned round half way, this finds
-/// the place on the other curve with the same size and lets the rest of the difference fade out,
-/// so nothing jumps.
+/// Moves a menu on, and turns it round half way without a jump. Liquid Glass runs on a spring that
+/// keeps its speed. The other materials open and close on different curves: this finds the place on
+/// the other curve with the same visibility and lets the rest of the difference fade out.
 #[derive(Clone, Copy, Debug)]
 pub struct MenuTurn {
     /// Opens and closes like a menu without Liquid Glass.
@@ -540,6 +536,8 @@ pub struct MenuTurn {
     closing: bool,
     rest: MenuShape,
     left: f32,
+    /// Speed of the glass, per second.
+    velocity: f32,
 }
 
 impl Default for MenuTurn {
@@ -549,6 +547,7 @@ impl Default for MenuTurn {
             closing: true,
             rest: MenuShape::default(),
             left: 0.0,
+            velocity: 0.0,
         }
     }
 }
@@ -562,43 +561,48 @@ impl MenuTurn {
             self.left = (self.left - dt / Self::FADE_SEC).max(0.0);
             return;
         }
-        let half_way = *t > 0.012 && *t < 0.996;
+        let half_way = self.plain && *t > MENU_SHUT && *t < MENU_OPEN;
         let before = self.shape(*t);
         self.closing = closing;
         self.left = 0.0;
         if half_way {
-            *t = if self.plain {
-                plain_menu_progress_at_alpha(before.alpha, closing)
-            } else {
-                menu_progress_at_scale(before.scale, closing)
-            };
-            self.rest = before.plus(self.curve(*t, closing), -1.0);
+            *t = plain_menu_progress_at_alpha(before.alpha, closing);
+            self.rest = before.plus(plain_menu_shape(*t, closing), -1.0);
             self.left = 1.0;
         }
     }
 
     pub fn shape(&self, t: f32) -> MenuShape {
         let k = self.left * self.left * (3.0 - 2.0 * self.left);
-        self.curve(t, self.closing).plus(self.rest, k)
-    }
-
-    pub(in crate::app_ui) fn curve(&self, t: f32, closing: bool) -> MenuShape {
-        if self.plain {
-            plain_menu_shape(t, closing)
-        } else {
-            menu_shape(t, closing)
-        }
+        plain_menu_shape(t, self.closing).plus(self.rest, k)
     }
 
     /// Moves the clock of a menu on by one frame.
     pub(in crate::app_ui) fn tick(&mut self, t: &mut f32, open: bool, dt: f32) {
         self.follow(t, !open, dt);
-        let (opening, closing) = menu_secs(self.plain);
-        *t = if open {
-            (*t + dt / opening).min(1.0)
-        } else {
-            (*t - dt / closing).max(0.0)
-        };
+        if self.plain {
+            self.velocity = 0.0;
+            *t = if open {
+                (*t + dt / PLAIN_MENU_SECS.0).min(1.0)
+            } else {
+                (*t - dt / PLAIN_MENU_SECS.1).max(0.0)
+            };
+            return;
+        }
+        let (end, omega) = if open { (1.0, GLASS_MENU_OMEGA.0) } else { (0.0, GLASS_MENU_OMEGA.1) };
+        step_spring(t, &mut self.velocity, end, dt, omega);
+        if open && *t >= MENU_OPEN {
+            self.jump(t, true);
+        } else if *t <= MENU_SHUT && (!open || *t < 0.0) {
+            self.jump(t, false);
+        }
+    }
+
+    /// Opens or shuts a menu at once.
+    pub(in crate::app_ui) fn jump(&mut self, t: &mut f32, open: bool) {
+        *t = f32::from(open);
+        self.velocity = 0.0;
+        self.left = 0.0;
     }
 
     pub fn is_blending(&self) -> bool {
@@ -820,16 +824,14 @@ mod tests {
 
     fn differ(a: MenuShape, b: MenuShape) -> f32 {
         let d = a.plus(b, -1.0);
-        [d.scale, d.alpha, d.content_scale, d.content_ty, d.radius_add]
-            .into_iter()
-            .fold(0.0, |m, v| m.max(v.abs()))
+        d.scale.abs().max(d.alpha.abs())
     }
 
     #[test]
     fn turning_a_menu_round_never_jumps() {
-        for (opening, plain) in [(true, false), (false, false), (true, true), (false, true)] {
+        for opening in [true, false] {
             for i in 2..99 {
-                let mut turn = MenuTurn { plain, ..Default::default() };
+                let mut turn = MenuTurn { plain: true, ..Default::default() };
                 let mut t = 0.0;
                 if !opening {
                     turn.follow(&mut t, false, 0.0);
@@ -842,7 +844,7 @@ mod tests {
                 while turn.is_blending() {
                     turn.follow(&mut t, !opening, 1.0 / 60.0);
                 }
-                assert_eq!(differ(turn.shape(t), turn.curve(t, !opening)), 0.0);
+                assert_eq!(differ(turn.shape(t), plain_menu_shape(t, !opening)), 0.0);
             }
         }
     }
@@ -859,37 +861,59 @@ mod tests {
         }
         assert_eq!((last.scale, last.alpha), (1.0, 1.0));
 
-        for (plain, frames) in [(true, 12), (false, 32)] {
-            let mut turn = MenuTurn { plain, ..Default::default() };
-            let (mut t, mut n) = (0.0, 0);
-            while t < 1.0 {
-                turn.tick(&mut t, true, 1.0 / 60.0);
-                n += 1;
-            }
-            assert!((frames..=frames + 1).contains(&n), "{n} frames");
+        let mut turn = MenuTurn { plain: true, ..Default::default() };
+        let (mut t, mut n) = (0.0, 0);
+        while t < 1.0 {
+            turn.tick(&mut t, true, 1.0 / 60.0);
+            n += 1;
         }
+        assert!((12..=13).contains(&n), "{n} frames");
     }
 
     #[test]
-    fn an_undisturbed_menu_keeps_its_curves() {
-        let mut turn = MenuTurn::default();
-        let mut t = 0.0;
-        turn.follow(&mut t, false, 1.0 / 60.0);
-        assert!(!turn.is_blending());
-        t = 1.0;
-        turn.follow(&mut t, true, 1.0 / 60.0);
-        assert_eq!(t, 1.0);
-        assert!(!turn.is_blending());
+    fn glass_opens_quickly_without_a_swing_at_every_refresh_rate() {
+        let at = |hz: f32, sec: f32| {
+            let (mut turn, mut t) = (MenuTurn::default(), 0.0);
+            for _ in 0..(sec * hz).round() as usize {
+                let before = t;
+                turn.tick(&mut t, true, 1.0 / hz);
+                assert!(t >= before && t <= 1.0);
+            }
+            t
+        };
+        // Whole frames at every rate.
+        for sec in [1.0 / 12.0, 0.25] {
+            for hz in RATES {
+                assert!((at(hz, sec) - at(240.0, sec)).abs() < 0.01, "{hz} Hz after {sec} s");
+            }
+        }
+        assert!(at(60.0, 0.25) > 0.9, "feels done after a quarter of a second");
+        assert_eq!(at(60.0, 0.6), 1.0);
     }
 
     #[test]
-    fn progress_at_scale_is_the_inverse_of_the_curves() {
-        for i in 0..=100 {
-            let t = i as f32 / 100.0;
-            let closing = menu_shape(t, true).scale;
-            assert!((menu_shape(menu_progress_at_scale(closing, true), true).scale - closing).abs() < 1e-3);
-            let opening = menu_shape(t * 0.5, false).scale;
-            assert!((menu_shape(menu_progress_at_scale(opening, false), false).scale - opening).abs() < 1e-3);
+    fn glass_keeps_its_speed_when_it_is_turned_round() {
+        let dt = 1.0 / 240.0;
+        for frames in [4, 20, 40, 60] {
+            let (mut turn, mut t) = (MenuTurn::default(), 0.0);
+            let mut step = 0.0;
+            for _ in 0..frames {
+                let before = t;
+                turn.tick(&mut t, true, dt);
+                step = t - before;
+            }
+            for open in [false, true, false] {
+                for _ in 0..12 {
+                    let before = t;
+                    turn.tick(&mut t, open, dt);
+                    assert!(((t - before) - step).abs() < 0.02, "a jolt after {frames} frames at {t}");
+                    step = t - before;
+                }
+            }
+            while t > 0.0 {
+                turn.tick(&mut t, false, dt);
+            }
+            assert_eq!(turn.velocity, 0.0);
         }
     }
 

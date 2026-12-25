@@ -4118,6 +4118,17 @@ impl AppUi {
         }
     }
 
+    /// [`Self::step_overlay_spring`] of a dialog, or of a menu that opens on a spring.
+    pub(in crate::app_ui) fn step_dialog_spring(
+        spring: &mut lyrics::Spring1D,
+        open: bool,
+        dt: f32,
+        reduce_motion: bool,
+    ) -> bool {
+        let (o, c) = motion::GLASS_MENU_OMEGA;
+        Self::step_overlay_spring(spring, open, o * o, 2.0 * o, c * c, 2.0 * c, dt, reduce_motion)
+    }
+
     #[inline]
     pub(in crate::app_ui) fn step_overlay_spring(
         spring: &mut lyrics::Spring1D,
@@ -4175,7 +4186,7 @@ impl AppUi {
         let at_end = open && spring.value >= 0.998 && spring.velocity.abs() < 0.001 && *t == 0.0;
         if reduce_motion || at_end {
             turn.follow(t, !open, dt);
-            *t = f32::from(open);
+            turn.jump(t, open);
         } else {
             turn.tick(t, open, dt);
         }
@@ -4452,8 +4463,8 @@ impl AppUi {
             || self.tooltip.is_visible()
     }
 
-    /// How a dialog looks at `t` while it opens or closes. Only glass forms out of a drop and
-    /// swings past its size; without it the dialog fades in and grows a little.
+    /// How a dialog looks at `t` while it opens or closes. Glass that belongs to a button grows out
+    /// of it; everything else fades in and grows a little.
     pub(in crate::app_ui) fn dialog_frame(
         &self,
         target: RectF,
@@ -4461,67 +4472,17 @@ impl AppUi {
         radius: f32,
         t: f32,
         is_closing: bool,
-    ) -> PopoverMorphFrame {
-        let settled = !is_closing && (t - 1.0).abs() < 0.002;
-        if !self.glass_off() || settled {
-            return compute_popover_morph(target, anchor, radius, t, is_closing, true);
+    ) -> LiquidGlassMorePose {
+        let settled = !is_closing && t >= motion::MENU_OPEN;
+        if settled || (!self.glass_off() && anchor.w > 4.0) {
+            return glass_menu_pose(target, anchor, radius, t, is_closing);
         }
-        let motion::MenuShape { scale, alpha, .. } = plain_menu_shape(t, is_closing);
-        PopoverMorphFrame {
-            rect: target.inset(target.w * (1.0 - scale) * 0.5, target.h * (1.0 - scale) * 0.5),
-            radius,
-            glass_alpha: alpha,
-            content_alpha: alpha,
-            blur_boost: 0.0,
-            shadow_scale: alpha,
-            is_settled: false,
-        }
+        let shape = plain_menu_shape(t, is_closing);
+        plain_menu_pose(target, (target.center_x(), target.center_y()), radius, shape)
     }
 
-    /// Pushes a single rounded-rectangle geometric clip + opacity layer matching `morph.radius`
-    /// plus an organic scale transform mapping `target -> morph.rect` while a popover/modal
-    /// is actively morphing (opening, overshooting, or closing) so ZERO text can spill outside
-    /// curved droplet corners! Returns `(pushed_rounded_layer, applied_transform)`.
-    pub(in crate::app_ui) fn begin_popover_morph_content(
-        &self,
-        r: &D2DRenderer,
-        target: RectF,
-        morph: &PopoverMorphFrame,
-    ) -> (bool, bool) {
-        if morph.is_settled {
-            return (false, false);
-        }
-        let pushed_layer = r.push_rounded_opacity_layer(
-            morph.rect,
-            morph.radius,
-            morph.content_alpha.clamp(0.0, 1.0),
-        );
-        let applied_xform = if target.w > 1.0 && target.h > 1.0 {
-            let sx = (morph.rect.w / target.w).clamp(0.25, 1.12);
-            let sy = (morph.rect.h / target.h).clamp(0.25, 1.12);
-            let su = (sx * 0.5 + sy * 0.5).clamp(0.30, 1.10);
-            let mx = sx * 0.35 + su * 0.65;
-            let my = sy * 0.35 + su * 0.65;
-            let tx = morph.rect.center_x() - target.center_x() * mx;
-            let ty = morph.rect.center_y() - target.center_y() * my;
-            r.set_transform(&windows_numerics::Matrix3x2 {
-                M11: mx,
-                M12: 0.0,
-                M21: 0.0,
-                M22: my,
-                M31: tx,
-                M32: ty,
-            });
-            true
-        } else {
-            false
-        };
-        (pushed_layer, applied_xform)
-    }
-
-    /// Clips menu content to the LiquidGlassDeliverable animated rounded frame while applying
-    /// the independent content zoom + vertical shift (`content_scale` + `content_ty`) so labels
-    /// gently bulge and clip at the curved glass edge during open/close transitions.
+    /// Clips the content of a menu or dialog to its outline and puts it in its place while it opens
+    /// or closes.
     pub(in crate::app_ui) fn begin_liquid_glass_more_content(
         &self,
         r: &D2DRenderer,
@@ -4534,19 +4495,17 @@ impl AppUi {
         let pushed_layer = r.push_rounded_opacity_layer(
             pose.rect,
             pose.radius,
-            pose.alpha.clamp(0.0, 1.0),
+            pose.content_alpha.clamp(0.0, 1.0),
         );
         let applied_xform = if target.w > 1.0 && target.h > 1.0 {
-            let s = pose.content_scale.clamp(0.5, 2.5);
-            let tx = pose.content_origin.0 * (1.0 - s);
-            let ty = pose.content_origin.1 * (1.0 - s) + pose.content_ty;
+            let s = pose.content_scale;
             r.set_transform(&windows_numerics::Matrix3x2 {
                 M11: s,
                 M12: 0.0,
                 M21: 0.0,
                 M22: s,
-                M31: tx,
-                M32: ty,
+                M31: pose.content_offset.0,
+                M32: pose.content_offset.1,
             });
             true
         } else {

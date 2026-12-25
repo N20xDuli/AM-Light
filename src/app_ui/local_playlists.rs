@@ -333,13 +333,13 @@ impl AppUi {
                 Color::rgba(24, 26, 34, 0.28)
             },
             Theme::glass_rim_light(),
-            morph.glass_alpha,
+            morph.alpha,
             morph.shadow_scale,
             morph.blur_boost,
             self.glass_off(),
         );
         if morph.content_alpha > 0.015 {
-            let morph_guard = self.begin_popover_morph_content(r, modal, &morph);
+            let morph_guard = self.begin_liquid_glass_more_content(r, modal, &morph);
             let px = modal.x + 24.0;
             let pw = modal.w - 48.0;
             r.draw_text(

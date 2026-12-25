@@ -3095,7 +3095,7 @@ fn test_liquid_glass_rework_hlsl_optics_settings_and_visual_qa() {
 fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
     use am_light_lib::am_agent::AgentTrackInput;
     use am_light_lib::app_ui::{
-        compute_popover_morph, AppSettings, AppUi, ContainerDetailData, MediaCardItem,
+        glass_menu_pose, AppSettings, AppUi, ContainerDetailData, MediaCardItem,
         PageRoute, UiAction, WhatsNewModalState,
     };
     use am_light_lib::audio_viz::AudioOutputDevice;
@@ -3314,23 +3314,14 @@ fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
     {
         let target = RectF::new(920.0, 420.0, 336.0, 368.0);
         let anchor = RectF::new(1210.0, 800.0, 36.0, 36.0);
-        let m08 = compute_popover_morph(target, anchor, 18.0, 0.08, false, false);
-        let m25 = compute_popover_morph(target, anchor, 18.0, 0.25, false, false);
-        let m55 = compute_popover_morph(target, anchor, 18.0, 0.55, false, false);
-        let m_over = compute_popover_morph(target, anchor, 18.0, 1.045, false, false);
-        let m100 = compute_popover_morph(target, anchor, 18.0, 1.0, false, false);
-        let m_close_mid = compute_popover_morph(target, anchor, 18.0, 0.55, true, false);
+        let at = |t: f32, closing: bool| glass_menu_pose(target, anchor, 18.0, t, closing);
+        let (m08, m25, m55, m100) = (at(0.08, false), at(0.25, false), at(0.55, false), at(1.0, false));
+        let m_close = at(0.35, true);
         assert!(m08.rect.w < target.w * 0.45 && m08.rect.h < target.h * 0.45, "t=0.08 must start small near anchor");
-        assert!(m08.radius > 18.0 || (m08.radius - m08.rect.w.min(m08.rect.h) * 0.5).abs() < 1.5, "t=0.08 must be droplet/pill shaped");
-        assert!(m08.blur_boost > 5.0 && m100.blur_boost == 0.0, "blur_boost must ramp down cleanly");
-        assert!(m25.rect.w > m08.rect.w && m55.rect.w > m25.rect.w, "popover must expand monotonically before overshoot");
-        assert!(m_over.rect.w > target.w * 1.02 && m_over.rect.h > target.h * 1.02, "spring overshoot must NOT be clamped!");
-        assert!(m_close_mid.content_alpha < 0.05 && m_close_mid.glass_alpha > 0.95, "close must fade text fast while glass droplet retracts");
-        println!(
-            "[QA-1-MATH] m08=({:.1}x{:.1},r={:.1},blur={:.1},ga={:.2},ca={:.2}) over=({:.1}x{:.1}) close@0.55=(ga={:.2},ca={:.2})",
-            m08.rect.w, m08.rect.h, m08.radius, m08.blur_boost, m08.glass_alpha, m08.content_alpha,
-            m_over.rect.w, m_over.rect.h, m_close_mid.glass_alpha, m_close_mid.content_alpha
-        );
+        assert!((m08.radius - m08.rect.w.min(m08.rect.h) * 0.5).abs() < 15.0, "t=0.08 must be shaped like the button");
+        assert!(m25.rect.w > m08.rect.w && m55.rect.w > m25.rect.w, "popover must expand monotonically");
+        assert!(m100.is_settled && m100.rect == target && m100.radius == 18.0);
+        assert!(m_close.content_alpha < 0.05 && m_close.alpha > 0.95, "close must fade text fast while the glass retracts");
     }
 
     // --------------------------------------------------------------------

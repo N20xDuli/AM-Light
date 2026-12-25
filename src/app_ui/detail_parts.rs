@@ -373,20 +373,18 @@ impl AppUi {
             None if self.route == PageRoute::Settings => Theme::settings_canvas_bg(),
             None => Theme::bg_primary(),
         };
+        // Eased at both ends, so that no edge shows. Steps of 12 DIP end on whole pixels.
+        const FADE: [f32; 6] = [1.0, 0.9, 0.65, 0.35, 0.1, 0.0];
+        const STEP: f32 = 12.0;
         let a = 0.94 * t;
-        let solid = RectF::new(area.x, 0.0, area.w, 26.0);
-        let fade = RectF::new(area.x, solid.bottom(), area.w, SCROLL_EDGE_H - solid.h);
-        r.fill_rect(solid, base.with_alpha(a));
-        r.fill_linear_gradient_rect(
-            fade,
-            0.0,
-            fade.x,
-            fade.y,
-            fade.x,
-            fade.bottom(),
-            base.with_alpha(a),
-            base.with_alpha(0.0),
-        );
+        let mut y = SCROLL_EDGE_H - STEP * (FADE.len() - 1) as f32;
+        r.fill_rect(RectF::new(area.x, 0.0, area.w, y), base.with_alpha(a));
+        for ends in FADE.windows(2) {
+            let part = RectF::new(area.x, y, area.w, STEP);
+            y += STEP;
+            let (from, to) = (base.with_alpha(a * ends[0]), base.with_alpha(a * ends[1]));
+            r.fill_linear_gradient_rect(part, 0.0, part.x, part.y, part.x, y, from, to);
+        }
     }
 
     /// Small cover and title in the top bar once the header has scrolled away. `first_hit` is where

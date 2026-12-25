@@ -976,8 +976,7 @@ pub struct AppUi {
     /// How far the panel that switches the source is open.
     pub sidebar_footer_popover_t: f32,
     pub more_popover_submenu_open_spring: lyrics::Spring1D,
-    /// Linear wall-clock animation progress (`0.0..=1.0`, ~520ms open / ~280ms close)
-    /// feeding `compute_liquid_glass_more_pose` without double-easing.
+    /// How far each of these menus is open; [`MenuTurns`] moves them on.
     pub more_popover_anim_t: f32,
     pub queue_popover_anim_t: f32,
     pub output_device_popover_anim_t: f32,
