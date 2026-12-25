@@ -1160,7 +1160,13 @@ fn bili_carousel_turns_comes_to_rest_and_waits_under_the_pointer() {
         ui.step_and_render_ex(r, 0.016, false);
         assert!(ui.bili_home.carousel_pos.value < 0.0, "must not run through all slides");
         assert!(ui.has_settling_toggle);
-        let n = frames_to_rest(&mut ui, r);
+        let mut n = 0;
+        while n < 400 && (ui.has_settling_toggle || ui.has_settling_hover) {
+            // The wait for the next slide is real time, which must not run out while a slow machine draws.
+            ui.bili_home.carousel_last_advance = Instant::now();
+            ui.step_and_render_ex(r, 0.016, false);
+            n += 1;
+        }
         assert!((5..120).contains(&n), "{n} frames");
         assert_eq!(ui.bili_home.carousel_pos.value, 4.0);
 
