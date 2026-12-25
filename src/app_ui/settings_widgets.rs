@@ -210,14 +210,12 @@ fn slider_key(action: &UiAction) -> u64 {
 /// The white knob of a switch or a slider.
 fn paint_knob(r: &mut D2DRenderer, knob: RectF, alpha: f32) {
     let light = Theme::is_light();
-    if r.surface_style() != UiSurfaceStyle::FrostedGlass {
-        for (dy, grow, ink) in [(0.6, 0.8, 0.9), (1.6, 0.4, 1.0)] {
-            r.fill_rounded_rect(
-                RectF::new(knob.x - grow, knob.y - grow + dy, knob.w + grow * 2.0, knob.h + grow * 2.0),
-                knob.h * 0.5 + grow,
-                Color::rgba(0, 0, 0, if light { 0.07 } else { 0.18 } * ink * alpha),
-            );
-        }
+    for (dy, grow, ink) in [(0.6, 0.8, 0.9), (1.6, 0.4, 1.0)] {
+        r.fill_rounded_rect(
+            RectF::new(knob.x - grow, knob.y - grow + dy, knob.w + grow * 2.0, knob.h + grow * 2.0),
+            knob.h * 0.5 + grow,
+            Color::rgba(0, 0, 0, if light { 0.07 } else { 0.18 } * ink * alpha),
+        );
     }
     r.fill_rounded_rect(knob, knob.h * 0.5, Color::rgba(255, 255, 255, alpha));
     if light {

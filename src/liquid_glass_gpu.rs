@@ -458,6 +458,10 @@ float3 sampleLin(float2 uv) {
     hlsl_down_13tap_body!("float4(saturate(linearToSrgb(a + b + c + d)), 1.0)")
 );
 
+/// Blur of `UiSurfaceStyle::FrostedGlass`. Apple's own style sheets describe the material as
+/// `saturate(180%) blur(20px)` below a translucent tint.
+pub const FROSTED_BLUR_DIP: f32 = 20.0;
+
 /// True 1D separable analytical Gaussian blur pass (Pass H & Pass V) for `UiSurfaceStyle::FrostedGlass`.
 /// Keeps perceptual world-space blur sigma invariant across `frosted_glass_resolution` (`0.25..=1.00`)
 /// while scaling internal render-target resolution (`fw x fh`), eliminating coarse mip blockiness.
@@ -494,7 +498,7 @@ float4 main(PSIn i) : SV_Target {
 
     float3 acc = sampleSrc(centerUv, mip);
     float wSum = 1.0;
-    int maxPairs = clamp((int)ceil(3.15 * sigma * 0.5), 1, 28);
+    int maxPairs = clamp((int)ceil(3.15 * sigma * 0.5), 1, 32);
 
     [loop]
     for (int k = 1; k <= maxPairs; ++k) {
@@ -543,6 +547,7 @@ cbuffer GlassCB : register(b0) {
 };
 
 static const float FROST_PREBLUR_SCALE = 0.05;
+static const float FROSTED_SATURATION = 1.8;
 static const float PRESS_SQUASH = 0.85;
 static const float CAPTURE_REACH_SCALE = 1.24;
 static const float SQUIRCLE_SHOULDER_MULT = 1.528665;
@@ -912,11 +917,6 @@ float4 main(PSIn i) : SV_Target {
     float lightMode = step(0.5, remFlags - 2.0 * frostedFlag);
     float3 shadowCol = lerp(float3(0.0, 0.0, 0.0), float3(0.059, 0.090, 0.165), lightMode);
 
-    // FrostedGlass suppresses ALL drop/exterior shadows strictly (zero darkening outside shape).
-    if (frostedFlag > 0.5) {
-        shadowA = 0.0;
-    }
-
     // Exterior shadow early-out BEFORE analytical normals, pow(), opticalNormal, lensShift & chroma!
     if (d > 2.2 * edgeAA) {
         float sa = (shadowA > 0.002) ? saturate(shadowA + dither * 0.65) : 0.0;
@@ -926,12 +926,14 @@ float4 main(PSIn i) : SV_Target {
     // Rebuilt FrostedGlass fast path: constant-radius separable Gaussian frosted texture sampled via
     // C2-continuous bicubic B-spline (fineness scales cleanly with `frosted_glass_resolution` without
     // changing blur radius or producing mip Mach-band jaggies!), analytical per-pixel SDF AA,
-    // single-layer border, zero drop shadows, and strictly uniform non-directional hover highlight.
+    // hairline border, and strictly uniform non-directional hover highlight. Only menus pass a shadow.
     [branch]
     if (frostedFlag > 0.5) {
         float cov = smoothstep(0.56, -0.56, d);
+        // What the edge does not cover belongs to the shadow, or a bright line would remain.
+        float under = shadowA * (1.0 - cov);
         if (cov <= 0.001) {
-            return float4(0.0, 0.0, 0.0, 0.0);
+            return float4(shadowCol * under, under);
         }
         float2 normUv = clamp(pt / res, 0.0, 1.0);
         float3 frostedBg;
@@ -940,8 +942,11 @@ float4 main(PSIn i) : SV_Target {
         } else if (uOptics1.z > 1.5 && uOptics1.w > 1.5) {
             frostedBg = sampleFrostedBicubic(normUv, uOptics1.xy, uOptics1.zw);
         } else {
-            frostedBg = softBackdrop(normUv, 16.0 * dpr);
+            frostedBg = softBackdrop(normUv, 20.0 * dpr);
         }
+        // The colours behind come through stronger, or blur and tint would turn them to grey.
+        float bgLum = dot(frostedBg, float3(0.213, 0.715, 0.072));
+        frostedBg = saturate(lerp(float3(bgLum, bgLum, bgLum), frostedBg, FROSTED_SATURATION));
         // Translucent frosted glaze tint
         float3 col = lerp(frostedBg, uTint.rgb, saturate(uTint.a));
 
@@ -964,7 +969,7 @@ float4 main(PSIn i) : SV_Target {
         float strokeW = 1.0 * dpr;
         float borderEdge = smoothstep(-strokeW - 0.55, -strokeW + 0.55, d);
         float3 darkStrokeCol = lerp(float3(0.0, 0.0, 0.0), float3(0.059, 0.090, 0.165), lightMode);
-        float darkStrokeA = lerp(0.34, 0.0, lightMode);
+        float darkStrokeA = lerp(0.42, 0.10, lightMode);
         float3 lightStrokeCol = float3(1.0, 1.0, 1.0);
         float lightStrokeA = lerp(0.22, 0.62, lightMode);
         float3 baseBorderCol = lerp(darkStrokeCol, lightStrokeCol, frostedBorderLight);
@@ -978,9 +983,12 @@ float4 main(PSIn i) : SV_Target {
         float3 borderCol = lerp(baseBorderCol, hovBorderCol, saturate(hStrength * 0.85));
         float borderA = saturate(lerp(baseBorderA, hovBorderA, hStrength));
         col = lerp(col, borderCol, borderEdge * borderA);
+        // Inside the dark line a faint light one, as on every dark material.
+        float innerEdge = smoothstep(-2.0 * strokeW - 0.55, -2.0 * strokeW + 0.55, d) * (1.0 - borderEdge);
+        col = lerp(col, float3(1.0, 1.0, 1.0), innerEdge * lerp(0.12, 0.0, max(lightMode, frostedBorderLight)));
 
         col = saturate(col + dither);
-        return float4(col * cov, cov);
+        return float4(col * cov + shadowCol * under, cov + under);
     }
 
     float2 center = uShapeGeom.xy;
@@ -3282,11 +3290,11 @@ impl LiquidGlassGpu {
             }
 
             // 2-pass separable analytical Gaussian blur at scaled resolution `(fw, fh)` with
-            // variance-matched constant world sigma (`16.0 DIP * dpr`).
+            // variance-matched constant world sigma.
             let mut frost_done = false;
             if fast_frosted {
                 if let Some((temp_rtv, temp_srv, out_rtv, f_cap_w, f_cap_h, fw, fh)) = frost_views {
-                    let world_sigma_px = 16.0 * dpr;
+                    let world_sigma_px = FROSTED_BLUR_DIP * dpr;
                     let pre_sigma_px = match frost_src_mip {
                         0 => 0.0,
                         1 => 1.15,
@@ -3298,9 +3306,9 @@ impl LiquidGlassGpu {
                             .sqrt();
                     let mip_pitch_px = (1u32 << frost_src_mip) as f32;
                     let sigma_h_src = (rem_sigma_px / mip_pitch_px).max(0.5);
-                    let step_h_scale = (sigma_h_src / 17.5).max(1.0);
+                    let step_h_scale = (sigma_h_src / 20.0).max(1.0);
                     let sigma_v_temp = (rem_sigma_px * (fh as f32 / h.max(1) as f32)).max(0.5);
-                    let step_v_scale = (sigma_v_temp / 17.5).max(1.0);
+                    let step_v_scale = (sigma_v_temp / 20.0).max(1.0);
 
                     let draw_fw = if fw < f_cap_w { (fw + 1).min(f_cap_w) } else { fw };
                     let draw_fh = if fh < f_cap_h { (fh + 1).min(f_cap_h) } else { fh };
@@ -3421,12 +3429,23 @@ impl LiquidGlassGpu {
         let dpr = params.dpr.max(1.0);
         let rw = params.rect_px.w.max(2.0);
         let rh = params.rect_px.h.max(2.0);
-        let has_shadow = !params.frosted_only
-            && (params.shadow_close_a > 0.005 || params.shadow_far_a > 0.005);
+        let has_shadow = params.shadow_close_a > 0.005 || params.shadow_far_a > 0.005;
+        // The softest and widest shadow is the one below a frosted menu.
+        let shadow_spread = match (params.frosted_only, params.light_mode) {
+            (true, _) => 10.0,
+            (false, true) => 9.0,
+            (false, false) => 5.5,
+        };
         let pad_xy = if has_shadow {
             // Light Mode uses a wider ambient spread (`9 DIP`), so its tile pad grows to keep the
             // Gaussian tail fully inside the window (`padLim = spread * 2.4`).
-            let pad_dip = if params.light_mode { 22.0 } else { 18.0 };
+            let pad_dip = if params.frosted_only {
+                24.0
+            } else if params.light_mode {
+                22.0
+            } else {
+                18.0
+            };
             ((pad_dip * dpr).ceil() as u32).clamp(10, 54)
         } else {
             ((3.0 * dpr).ceil() as u32).clamp(3, 8)
@@ -3630,16 +3649,12 @@ impl LiquidGlassGpu {
                     params.caustic_px.1 - bg_oy,
                 ]
             },
-            shadow: if params.frosted_only {
-                [0.0, 0.0, 0.0, 2.0]
-            } else {
-                [
-                    params.shadow_close_a.clamp(0.0, 0.8),
-                    params.shadow_far_a.clamp(0.0, 0.6),
-                    params.shadow_dy_dip.max(0.0) * dpr,
-                    (if params.light_mode { 9.0 } else { 5.5 } * dpr).max(2.0),
-                ]
-            },
+            shadow: [
+                params.shadow_close_a.clamp(0.0, 0.8),
+                params.shadow_far_a.clamp(0.0, 0.6),
+                params.shadow_dy_dip.max(0.0) * dpr,
+                (shadow_spread * dpr).max(2.0),
+            ],
             solid_bg: solid_vec,
             extra: [
                 params.caustic_strength.clamp(0.0, 0.45),

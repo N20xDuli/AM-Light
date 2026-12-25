@@ -1,5 +1,8 @@
 use super::*;
 
+/// How much thicker a frosted menu is than the bars.
+const FROSTED_MENU_THICKNESS: f32 = 1.3;
+
 impl D2DRenderer {
     /// Light Mode ambient elevation for buttons, pills, popovers and cards: slate-tinted,
     /// Gaussian-diffused (`Theme::LIGHT_SHADOW_*`), peak alpha clamped to `0.04..=0.09`.
@@ -63,8 +66,10 @@ impl D2DRenderer {
             } else {
                 Color::rgba(255, 255, 255, 0.22 * op)
             }
+        } else if self.light_mode {
+            Color::rgba(0, 0, 0, 0.10 * op)
         } else {
-            self.solid_outer_rim_color(op)
+            Color::rgba(0, 0, 0, 0.42 * op)
         }
     }
 
@@ -79,7 +84,7 @@ impl D2DRenderer {
     }
 
     /// Computes D2D Gaussian blur standard deviation in the resolution-scaled frosted target,
-    /// keeping perceptual world-space blur sigma invariant (`16.0 DIP * dpi_scale`) across all
+    /// keeping perceptual world-space blur sigma invariant (`FROSTED_BLUR_DIP * dpi_scale`) across all
     /// `frosted_glass_resolution` settings (`0.25..=1.00`) so fineness changes without altering blur radius.
     #[inline]
     pub(in crate::d2d_renderer) fn frosted_d2d_sigma_scaled(&self, dpi_scale: f32) -> f32 {
@@ -89,7 +94,7 @@ impl D2DRenderer {
             1.0
         };
         let res = self.frosted_glass_resolution_clamped();
-        let world_sigma = 16.0 * s;
+        let world_sigma = crate::liquid_glass_gpu::FROSTED_BLUR_DIP * s;
         (world_sigma * res).clamp(2.4, 48.0)
     }
 
@@ -4221,7 +4226,7 @@ impl D2DRenderer {
             Color::rgba(255, 255, 255, 0.22)
         };
         let style = self.resolve_surface_style(reduce_transparency);
-        self.draw_liquid_glass_ex(
+        self.draw_glass_panel(
             rect,
             rad,
             18.0,
@@ -4231,9 +4236,11 @@ impl D2DRenderer {
             shadow_scale,
             blur_boost,
             reduce_transparency,
+            true,
         );
-        // The bright rim belongs to glass. Other materials end in a hairline.
-        if style != UiSurfaceStyle::LiquidGlass {
+        // The bright rim belongs to glass. The other materials end in a hairline, which the
+        // frosted one brings along.
+        if style == UiSurfaceStyle::Solid {
             let (outer, inner) = if self.light_mode { (0.13, 0.0) } else { (0.42, 0.13) };
             self.stroke_rounded_rect_raw(rect, rad, Color::rgba(0, 0, 0, outer * op), 1.0);
             if inner > 0.0 {
@@ -4328,6 +4335,36 @@ impl D2DRenderer {
         blur_boost: f32,
         reduce_transparency: bool,
     ) {
+        self.draw_glass_panel(
+            rect,
+            radius,
+            sigma,
+            tint,
+            rim_color,
+            opacity,
+            shadow_scale,
+            blur_boost,
+            reduce_transparency,
+            false,
+        );
+    }
+
+    /// [`Self::draw_liquid_glass_ex`], or a `menu`. A frosted menu is a thicker material, because it
+    /// is all small text, and floats above the page on a soft shadow that bars and cards go without.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_glass_panel(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        sigma: f32,
+        tint: Color,
+        rim_color: Color,
+        opacity: f32,
+        shadow_scale: f32,
+        blur_boost: f32,
+        reduce_transparency: bool,
+        menu: bool,
+    ) {
         let fade_op = if opacity.is_finite() {
             opacity.clamp(0.0, 1.0)
         } else {
@@ -4388,14 +4425,20 @@ impl D2DRenderer {
         }
 
         if style == UiSurfaceStyle::FrostedGlass {
+            let thickness = if menu { FROSTED_MENU_THICKNESS } else { 1.0 };
             if self.liquid_glass_gpu.is_some() {
                 let s = self.dpi_scale.max(1.0);
                 let glaze_base = if self.light_mode {
-                    Theme::bg_elevated().with_alpha(self.frosted_fill_alpha(0.95, 0.0))
+                    Theme::bg_elevated().with_alpha(self.frosted_fill_alpha(0.95 * thickness, 0.0))
                 } else {
                     Theme::bg_elevated()
                         .lerp(Theme::bg_tertiary(), 0.25)
-                        .with_alpha(self.frosted_fill_alpha(0.92, 0.0))
+                        .with_alpha(self.frosted_fill_alpha(0.92 * thickness, 0.0))
+                };
+                let (shadow_close_a, shadow_far_a) = match (menu, self.light_mode) {
+                    (false, _) => (0.0, 0.0),
+                    (true, true) => (0.05 * sh_s, 0.11 * sh_s),
+                    (true, false) => (0.16 * sh_s, 0.26 * sh_s),
                 };
                 let params = GlassSurfaceParams {
                     rect_px: RectF::new(
@@ -4414,9 +4457,9 @@ impl D2DRenderer {
                     press_t: 0.0,
                     caustic_px: (rect.center_x() * s, rect.center_y() * s),
                     caustic_strength: 0.0,
-                    shadow_close_a: 0.0,
-                    shadow_far_a: 0.0,
-                    shadow_dy_dip: 0.0,
+                    shadow_close_a,
+                    shadow_far_a,
+                    shadow_dy_dip: if menu { 6.0 } else { 0.0 },
                     is_button: false,
                     is_prominent_light: false,
                     solid_bg: None,
@@ -4433,7 +4476,7 @@ impl D2DRenderer {
             let glaze_base = if self.light_mode {
                 let c = Theme::bg_elevated();
                 let a = if frosted_drawn {
-                    self.frosted_fill_alpha(1.0, 0.0)
+                    self.frosted_fill_alpha(thickness, 0.0)
                 } else {
                     self.frosted_fill_alpha(1.0, 0.24).clamp(0.40, 0.97)
                 };
@@ -4441,7 +4484,7 @@ impl D2DRenderer {
             } else {
                 let c = Theme::bg_elevated().lerp(Theme::bg_tertiary(), 0.25);
                 let a = if frosted_drawn {
-                    self.frosted_fill_alpha(0.95, 0.0)
+                    self.frosted_fill_alpha(0.95 * thickness, 0.0)
                 } else {
                     self.frosted_fill_alpha(0.95, 0.24).clamp(0.38, 0.97)
                 };
