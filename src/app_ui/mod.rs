@@ -655,6 +655,8 @@ pub struct AppUi {
     auto_starting: bool,
     consecutive_play_failures: u32,
     last_user_nav: Option<Instant>,
+    /// When a skip was last sent to Spotify or the web player, and the song shown at that moment.
+    skipped_from: Option<(Instant, Option<String>, String)>,
     /// The mixed queue's current song has not been handed to its engine yet; Play starts it here.
     pending_hybrid_start: Option<f64>,
     /// Position to seek to once the song being started plays.

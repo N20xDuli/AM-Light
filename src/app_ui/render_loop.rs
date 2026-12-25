@@ -1856,19 +1856,7 @@ impl AppUi {
             {
                 self.draw_context_menu(r, win_rect);
             }
-            if (self.update_modal.is_some()
-                || (self.closing_update_modal.is_some()
-                    && self.update_modal_open_spring.value > 0.012))
-                && self.whats_new_modal.is_none()
-            {
-                self.draw_update_available_modal(r, win_rect);
-            }
-            if self.whats_new_modal.is_some()
-                || (self.closing_whats_new_modal.is_some()
-                    && self.whats_new_modal_open_spring.value > 0.012)
-            {
-                self.draw_whats_new_modal(r, win_rect);
-            }
+            self.draw_version_dialogs(r, win_rect);
             if let Some((msg, is_err)) = self
                 .banner_text
                 .as_ref()
@@ -1964,6 +1952,7 @@ impl AppUi {
             self.live_ctx_anchor_this_frame = None;
             self.draw_bili_video_stage(r, win_rect);
             self.draw_comments_modal(r, win_rect);
+            self.draw_version_dialogs(r, win_rect);
             if let Some((msg, is_err)) = self
                 .banner_text
                 .as_ref()
@@ -2063,19 +2052,7 @@ impl AppUi {
                 self.draw_listen_together_modal(r, win_rect);
             }
             self.draw_comments_modal(r, win_rect);
-            if (self.update_modal.is_some()
-                || (self.closing_update_modal.is_some()
-                    && self.update_modal_open_spring.value > 0.012))
-                && self.whats_new_modal.is_none()
-            {
-                self.draw_update_available_modal(r, win_rect);
-            }
-            if self.whats_new_modal.is_some()
-                || (self.closing_whats_new_modal.is_some()
-                    && self.whats_new_modal_open_spring.value > 0.012)
-            {
-                self.draw_whats_new_modal(r, win_rect);
-            }
+            self.draw_version_dialogs(r, win_rect);
             if let Some((msg, is_err)) = self
                 .banner_text
                 .as_ref()
@@ -2374,9 +2351,6 @@ impl AppUi {
             0.0
         };
         let docked_sb_x = -(1.0 - sb_open_t) * Theme::SIDEBAR_WIDTH;
-        //
-        // The colour comes up everywhere at once and goes the same way, as in Apple Music: nothing
-        // coloured grows over the page or the sidebar.
         let docked_sb_rect = RectF::new(docked_sb_x, 0.0, Theme::SIDEBAR_WIDTH, win_h);
         let docked_sb_alpha = (sb_open_t * 1.28).clamp(0.0, 1.0);
         let docked_sb_backdrop_at_z0 = docked_sb_visible
@@ -2400,6 +2374,9 @@ impl AppUi {
         // `win_rect` 0..win_w): ALWAYS renders strictly at the bottom backdrop Z-layer BEFORE
         // `draw_main_content_layer`, BEFORE all artwork, cards, text, sidebar items, scrollbars,
         // top bar buttons, and the bottom floating mini player!
+        //
+        // The colour comes up everywhere at once and goes the same way, as in Apple Music: nothing
+        // coloured grows over the page or the sidebar.
         if let Some(ref ab) = self.album_bg_expand {
             let expand_t = self.album_bg_expand_spring.value.clamp(0.0, 1.0);
             let shown = expand_t * smoothstep(0.0, 1.0, ab.strength);
@@ -2883,18 +2860,7 @@ impl AppUi {
         if self.listen_together.modal_open || self.lt_modal_open_spring.value > 0.012 {
             self.draw_listen_together_modal(r, win_rect);
         }
-        if (self.update_modal.is_some()
-            || (self.closing_update_modal.is_some() && self.update_modal_open_spring.value > 0.012))
-            && self.whats_new_modal.is_none()
-        {
-            self.draw_update_available_modal(r, win_rect);
-        }
-        if self.whats_new_modal.is_some()
-            || (self.closing_whats_new_modal.is_some()
-                && self.whats_new_modal_open_spring.value > 0.012)
-        {
-            self.draw_whats_new_modal(r, win_rect);
-        }
+        self.draw_version_dialogs(r, win_rect);
         if let Some((msg, is_err)) = self
             .banner_text
             .as_ref()
@@ -3147,8 +3113,6 @@ impl AppUi {
                 if !demo.is_gpu_shader() && r.has_audiolink_gpu() {
                     r.release_audiolink_gpu_only();
                 }
-        // The colour comes and goes with the page.
-        let fade = if self.settings.reduce_motion { 1.0 } else { self.frame_dt / PAGE_FADE_SEC };
                 if demo != crate::viz_audiolink_gpu::AudioLinkDemo::SilkBackdrop
                     && r.has_viz_shaders_gpu()
                 {
@@ -3162,9 +3126,6 @@ impl AppUi {
                 if self.viz_state.has_allocated_wmp_alchemy() || r.has_audiolink_gpu() {
                     self.viz_state.release_audiolink_resources();
                     r.release_audiolink_gpu_resources();
-            // Loaded, and there is no cover to take a colour from.
-            let colourless = candidate_url.as_deref().unwrap_or("").is_empty()
-                && self.detail_data.as_ref().is_some_and(|d| d.id == ab.target_id);
                 } else {
                     self.viz_state.release_audiolink_resources();
                 }
@@ -3186,6 +3147,8 @@ impl AppUi {
             return;
         };
         ab.sync_derived_if_palette_mutated();
+        // The colour comes and goes with the page.
+        let fade = if self.settings.reduce_motion { 1.0 } else { self.frame_dt / PAGE_FADE_SEC };
         if !ab.is_closing && matches!(self.route, PageRoute::ContainerDetail { .. }) {
             let candidate_url = self
                 .detail_data
@@ -3196,23 +3159,12 @@ impl AppUi {
                 .or_else(|| {
                     (self.pending_detail_id == ab.target_id)
                         .then(|| self.pending_detail_artwork.clone())
-            if !ab.palette_resolved {
-                ab.strength = 0.0;
-            } else {
-                let want = if colourless { 0.0 } else { 1.0 };
-                ab.strength = step_towards(ab.strength, want, fade);
-                still_transitioning |= ab.strength != want;
-            }
                         .flatten()
                 });
             let mut still_transitioning = false;
-            if ab.is_closing && !ab.origin_from_card {
-                ab.strength = step_towards(ab.strength, 0.0, fade);
-                if ab.strength <= 0.0 {
-                    self.album_bg_expand_spring.snap(0.0);
-                    return;
-                }
-            }
+            // Loaded, and there is no cover to take a colour from.
+            let colourless = candidate_url.as_deref().unwrap_or("").is_empty()
+                && self.detail_data.as_ref().is_some_and(|d| d.id == ab.target_id);
             if let Some(ref u) = candidate_url {
                 if !u.is_empty() {
                     if !r.has_artwork(u, true) && !r.has_artwork(u, false) {
@@ -3244,9 +3196,23 @@ impl AppUi {
                     }
                 }
             }
+            if !ab.palette_resolved {
+                ab.strength = 0.0;
+            } else {
+                let want = if colourless { 0.0 } else { 1.0 };
+                ab.strength = step_towards(ab.strength, want, fade);
+                still_transitioning |= ab.strength != want;
+            }
             ab.palette_transitioning = still_transitioning;
         } else {
             ab.palette_transitioning = false;
+            if ab.is_closing && !ab.origin_from_card {
+                ab.strength = step_towards(ab.strength, 0.0, fade);
+                if ab.strength <= 0.0 {
+                    self.album_bg_expand_spring.snap(0.0);
+                    return;
+                }
+            }
         }
         self.album_bg_expand = Some(ab);
     }

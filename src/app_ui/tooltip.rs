@@ -373,10 +373,10 @@ impl AppUi {
             // Top bar and sidebar
             UiAction::NavigateBack => ("返回", "Alt+←"),
             UiAction::MinimalNavigateBack => ("返回", ""),
-            UiAction::ToggleSidebar if self.settings.sidebar_collapsed => ("显示边栏", ""),
-            UiAction::ToggleSidebar => ("隐藏边栏", ""),
+            UiAction::ToggleSidebar if self.settings.sidebar_collapsed => ("显示侧栏", ""),
+            UiAction::ToggleSidebar => ("隐藏侧栏", ""),
             UiAction::ToggleSidebarEdit if self.sidebar_edit_mode => ("完成", ""),
-            UiAction::ToggleSidebarEdit => ("编辑边栏", ""),
+            UiAction::ToggleSidebarEdit => ("编辑侧栏", ""),
             UiAction::RefreshPlaylistsManual => ("刷新播放列表", ""),
             UiAction::ReopenPlaylistTransferModal => ("查看复制进度", ""),
             UiAction::ClearSearch | UiAction::ClearLocalFilter => ("清除", ""),

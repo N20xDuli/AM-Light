@@ -844,6 +844,11 @@ impl SettingsSurface {
             || self.nas_focus.is_some()
             || self.token_focus
     }
+
+    pub(crate) fn typing(&self, ui: &AppUi) -> bool {
+        self.text_field_focused() || ui.settings_nav.lyrics_font_language_search_focused
+    }
+
     /// Editing keys for the focused field. Returns `(handled, text to copy)`.
     pub(crate) fn key_down(
         &mut self,
@@ -897,8 +902,7 @@ impl SettingsSurface {
         }
         if matches!(ch, ' ' | '\r')
             && !self.prompt_open
-            && !self.text_field_focused()
-            && !ui.settings_nav.lyrics_font_language_search_focused
+            && !self.typing(ui)
             && self.press_focused(ui)
         {
             return;
@@ -1846,7 +1850,7 @@ impl SettingsSurface {
                 false,
             );
             r.draw_text(
-                "请检查拼写，或换一个关键词。",
+                "请检查拼写，或换个关键词。",
                 RectF::new(area.x, area.y + 134., area.w, 22.),
                 13.,
                 400,

@@ -1189,6 +1189,19 @@ impl AppUi {
         }
     }
 
+    /// The dialogs about a new version, which open by themselves on any page.
+    pub(in crate::app_ui) fn draw_version_dialogs(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
+        let closing = self.closing_update_modal.is_some() && self.update_modal_open_spring.value > 0.012;
+        if (self.update_modal.is_some() || closing) && self.whats_new_modal.is_none() {
+            self.draw_update_available_modal(r, win_rect);
+        }
+        let closing =
+            self.closing_whats_new_modal.is_some() && self.whats_new_modal_open_spring.value > 0.012;
+        if self.whats_new_modal.is_some() || closing {
+            self.draw_whats_new_modal(r, win_rect);
+        }
+    }
+
     pub(in crate::app_ui) fn draw_whats_new_modal(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
         let is_closing = self.whats_new_modal.is_none();
         let Some(mut wn) = (if is_closing {

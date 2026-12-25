@@ -88,6 +88,14 @@ enum Scroller {
     Minimal,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SavedFocus {
+    place: u64,
+    in_overlay: bool,
+    key: u64,
+    rect: RectF,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(in crate::app_ui) struct KeyFocus {
     /// Whether the ring shows, which is only after keyboard use.
@@ -98,8 +106,10 @@ pub(in crate::app_ui) struct KeyFocus {
     rect: RectF,
     zone: Zone,
     place: u64,
+    /// `place` is a dialog, menu or panel.
+    in_overlay: bool,
     /// Focus left behind on other pages and below overlays.
-    saved: Vec<(u64, u64, RectF)>,
+    saved: Vec<SavedFocus>,
     /// A move that waits for the list to scroll.
     pending: Option<(FocusMove, Instant)>,
     /// Bring the focused region into view once its real position is known.
@@ -521,26 +531,50 @@ impl AppUi {
         items
     }
 
+    /// A new question starts at its own default button, also when it takes the place of another.
+    pub(in crate::app_ui) fn forget_prompt_focus(&mut self) {
+        let prompt = action_key(&UiAction::ClosePromptCancel);
+        let kf = &mut self.key_focus;
+        kf.saved.retain(|s| s.place != prompt);
+        if kf.place == prompt {
+            (kf.place, kf.key, kf.in_overlay) = (0, 0, false);
+        }
+    }
+
     /// Remembers the focus of the page or overlay being left and finds that of the new one.
     fn enter_focus_place(&mut self, scope: &FocusScope, items: &[FocusItem]) {
         let kf = &mut self.key_focus;
         if kf.place == scope.place {
             return;
         }
-        if kf.key != 0 && kf.place != 0 {
-            let old = (kf.place, kf.key, kf.rect);
-            kf.saved.retain(|s| s.0 != old.0);
+        let to_overlay = scope.kind == ScopeKind::Overlay;
+        let back = kf.saved.iter().position(|s| s.place == scope.place);
+        let back = back.map(|p| kf.saved.remove(p));
+        // An overlay that has closed starts afresh when it opens again: its default button may
+        // not be the one that was pressed last time.
+        let closed = kf.in_overlay && (back.is_some() || !to_overlay);
+        if kf.key != 0 && kf.place != 0 && !closed {
+            let old = SavedFocus {
+                place: kf.place,
+                in_overlay: kf.in_overlay,
+                key: kf.key,
+                rect: kf.rect,
+            };
+            kf.saved.retain(|s| s.place != old.place);
             kf.saved.push(old);
             if kf.saved.len() > 12 {
                 kf.saved.remove(0);
             }
         }
+        if !to_overlay {
+            kf.saved.retain(|s| !s.in_overlay);
+        }
         kf.place = scope.place;
+        kf.in_overlay = to_overlay;
         kf.pending = None;
-        let back = kf.saved.iter().position(|s| s.0 == scope.place);
-        if let Some((_, key, rect)) = back.map(|p| kf.saved.remove(p)) {
-            (kf.key, kf.rect, kf.reveal) = (key, rect, false);
-        } else if scope.kind == ScopeKind::Overlay {
+        if let Some(old) = back {
+            (kf.key, kf.rect, kf.reveal) = (old.key, old.rect, false);
+        } else if to_overlay {
             kf.key = 0;
             kf.rect = RectF::default();
             if let Some(i) = self.first_focus(scope, items, false) {
@@ -784,7 +818,7 @@ impl AppUi {
         if !self.key_focus.visible {
             return;
         }
-        if self.settings_own_the_keyboard() {
+        if self.settings_own_the_keyboard() || self.menu_owns_the_keyboard() {
             // Nothing here may keep asking for frames meanwhile.
             self.key_focus.pending = None;
             self.key_focus.reveal = false;
@@ -936,8 +970,9 @@ impl AppUi {
     pub(in crate::app_ui) fn activate_key_focus(&mut self, ch: char) -> bool {
         if !self.key_focus.visible
             || !matches!(ch, '\r' | ' ')
-            || self.text_input_active()
+            || self.text_field_owns_the_keyboard()
             || self.settings_own_the_keyboard()
+            || self.menu_owns_the_keyboard()
         {
             return false;
         }
@@ -1066,7 +1101,7 @@ impl AppUi {
         {
             return false;
         }
-        if self.text_input_active() {
+        if self.text_field_owns_the_keyboard() {
             return (vk == VK_TAB || (vk == VK_DOWN && self.search_focused))
                 && self.leave_text_field()
                 && self.move_key_focus(if shift { FocusMove::Prev } else { FocusMove::Next });
@@ -1101,6 +1136,19 @@ impl AppUi {
             return self.move_key_focus(mv);
         }
         self.scroll_by_key(vk)
+    }
+
+    /// The question whether to delete a playlist has only buttons, unlike the other playlist dialogs.
+    fn text_field_owns_the_keyboard(&self) -> bool {
+        match &self.local_playlist_dialog {
+            Some(dialog) => dialog.edits_name(),
+            None => self.text_input_active(),
+        }
+    }
+
+    /// An open context menu highlights its rows itself, see `menu_nav`.
+    fn menu_owns_the_keyboard(&self) -> bool {
+        self.context_menu.is_some() && !self.has_blocking_modal()
     }
 
     /// The settings have a keyboard focus of their own, except below a dialog.

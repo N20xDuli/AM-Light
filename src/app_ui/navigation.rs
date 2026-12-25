@@ -3049,6 +3049,7 @@ impl AppUi {
         let further = std::mem::take(&mut self.nav_forward);
         self.navigate_to(entry.route);
         self.nav_forward = further;
+        self.scroll_restore = ScrollRestore::to(entry.scroll_y);
         self.scroll_y = entry.scroll_y;
         self.scroll_target_y = entry.scroll_y;
         true

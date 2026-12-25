@@ -71,6 +71,14 @@ fn pressed_rect(rect: RectF, press: f32) -> RectF {
     rect.inset(rect.w * k, rect.h * k)
 }
 
+/// Whether two song IDs come from the same catalog, so that different ones mean different songs.
+/// The Apple Music library has IDs of its own for songs of the catalog.
+fn comparable_ids(a: &str, b: &str) -> bool {
+    let digits = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+    let service = |id: &str| id.split_once(':').map(|(service, _)| service.to_string());
+    (digits(a) && digits(b)) || service(a).is_some_and(|s| service(b) == Some(s))
+}
+
 impl AppUi {
     /// Renders a circular Liquid Glass card hover action button (`Play` or `•••`) driven
     /// continuously by `hov_t` (`opacity = hov_t`, `scale = 0.88 + 0.12 * ease_out(hov_t)`).
@@ -428,8 +436,10 @@ impl AppUi {
         let same = if card.kind.contains("album") {
             now.album == card.title && same_artist
         } else if is_direct_song_kind(card.kind) {
-            now.adam_id.as_deref().is_some_and(|a| !a.is_empty() && a == card.id)
-                || (now.title == card.title && same_artist)
+            match now.adam_id.as_deref().filter(|a| comparable_ids(a, card.id)) {
+                Some(playing) => playing == card.id,
+                None => now.title == card.title && same_artist,
+            }
         } else {
             false
         };
@@ -437,10 +447,12 @@ impl AppUi {
     }
 
     /// `Some(playing)` when `tr` is the song in the player.
-    fn current_track_state(&self, tr: &AgentTrackInput) -> Option<bool> {
+    pub(in crate::app_ui) fn current_track_state(&self, tr: &AgentTrackInput) -> Option<bool> {
         let now = &self.smtc;
         let same = match now.adam_id.as_deref().filter(|a| !a.is_empty()) {
             Some(a) if a == tr.id || a == tr.effective_adam_id_str() => true,
+            // Another version of the song, which a click has to play.
+            Some(a) if comparable_ids(a, tr.effective_adam_id_str()) => false,
             _ => {
                 !now.title.is_empty()
                     && now.title == tr.name

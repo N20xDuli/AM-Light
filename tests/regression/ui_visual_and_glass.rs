@@ -2327,6 +2327,8 @@ fn test_r1_home_motion_expanded_slots_prefetch_warm_lru_crossfade_and_sizing() {
     ui.scroll_y = 0.0;
     ui.scroll_target_y = 0.0;
     ui.scroll_vel_y = 0.0;
+    // Covers start moving 80 ms after the page has stopped scrolling.
+    std::thread::sleep(Duration::from_millis(100));
     ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
     assert!(
         ui.visible_home_motion_urls().len() >= 18

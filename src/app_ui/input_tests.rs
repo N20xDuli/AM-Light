@@ -911,3 +911,238 @@ fn the_keyboard_opens_an_album_and_comes_back_to_its_card() {
     drop(r);
     destroy_offscreen_test_window(hwnd, com);
 }
+
+fn ui_with_songs() -> AppUi {
+    let mut ui = local_ui();
+    ui.local_songs = (0..20)
+        .map(|i| test_track(&format!("local:{i}"), &format!("Song {i:02}"), "Artist"))
+        .collect();
+    ui.local_lib_rev = ui.local_lib_rev.wrapping_add(1);
+    ui.route = PageRoute::LocalMusic;
+    ui.smtc.title = "Song 00".to_string();
+    ui.smtc.artist = "Artist".to_string();
+    ui.smtc.duration_sec = 200.0;
+    ui
+}
+
+#[test]
+fn enter_chooses_the_highlighted_menu_row() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("menu_enter");
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(w!("AMLightMenuEnter"));
+    r.resize(1200, 800, 1.0);
+    let mut ui = ui_with_songs();
+    frames(&mut ui, &mut r);
+    let on_a_song = |ui: &AppUi| {
+        focused(ui).starts_with("PlayLocalVisibleTracks") && ui.key_focus.rect_for_test().w > 300.0
+    };
+    for _ in 0..90 {
+        if on_a_song(&ui) {
+            break;
+        }
+        press(&mut ui, TAB);
+        frames(&mut ui, &mut r);
+    }
+    assert!(on_a_song(&ui));
+    let row = focused(&ui);
+
+    const MENU_KEY: u16 = 0x5D;
+    assert!(press(&mut ui, MENU_KEY));
+    frames(&mut ui, &mut r);
+    assert_eq!(ui.menu_nav.hot, Some((false, 0)), "the keyboard starts on the first row");
+    let to = ui
+        .menu_nav
+        .rows
+        .iter()
+        .position(|m| matches!(m.action, UiAction::GoToArtistExact(_)))
+        .expect("a song's menu leads to its artist");
+    for _ in 0..to {
+        assert!(ui.on_menu_key_down(DOWN));
+        frames(&mut ui, &mut r);
+    }
+    assert_eq!(ui.menu_nav.hot, Some((false, to)));
+    assert_eq!(focused(&ui), row, "the song below keeps its place");
+    let seq = ui.play_start_seq;
+    assert!(ui.on_char_input('\r'));
+    assert!(ui.context_menu.is_none());
+    assert_eq!(ui.play_start_seq, seq, "nothing was played");
+    assert_eq!(ui.test_artist_lookup.as_deref(), Some("Artist"), "the artist opens");
+    drop(ui);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+#[test]
+fn every_destructive_question_starts_on_cancel() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("prompt_focus");
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(w!("AMLightPromptFocus"));
+    r.resize(1200, 800, 1.0);
+    let mut ui = ui_with_songs();
+    frames(&mut ui, &mut r);
+    press(&mut ui, TAB);
+    frames(&mut ui, &mut r);
+    let ask = |ui: &mut AppUi| {
+        ui.open_confirm_prompt(ConfirmPrompt {
+            title: "清空缓存",
+            subject: String::new(),
+            note: "",
+            confirm_label: "清空",
+            destructive: true,
+            action: ConfirmAction::Run(Box::new(UiAction::ToggleShuffleMode)),
+        });
+    };
+    for round in 0..3 {
+        // The last one takes the place of a question that is still open.
+        ask(&mut ui);
+        frames(&mut ui, &mut r);
+        assert_eq!(focused(&ui), "ClosePromptCancel", "question {round}");
+        press(&mut ui, TAB);
+        frames(&mut ui, &mut r);
+        assert_eq!(focused(&ui), "ConfirmPromptAccept");
+        if round == 1 {
+            continue;
+        }
+        let before = ui.shuffle_on;
+        assert!(ui.on_char_input('\r'));
+        assert!(!ui.close_prompt_open && ui.shuffle_on != before);
+        for _ in 0..10 {
+            frames(&mut ui, &mut r);
+        }
+    }
+    drop(ui);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+#[test]
+fn a_held_key_answers_no_question() {
+    use crate::repeat_may_type;
+    assert!(!repeat_may_type('\r', true), "not even in the dialog that names a playlist");
+    assert!(!repeat_may_type('\r', false));
+    assert!(!repeat_may_type(' ', false));
+    assert!(repeat_may_type(' ', true) && repeat_may_type('a', true));
+    assert!(repeat_may_type('\u{8}', true), "Backspace deletes as long as it is held");
+}
+
+#[test]
+fn enter_answers_the_marked_button_when_a_playlist_is_deleted() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("playlist_delete_keys");
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(w!("AMLightPlaylistDelete"));
+    r.resize(1200, 800, 1.0);
+    let mut ui = ui_with_songs();
+    let _ = local_media::update_user_library(|lib| lib.create_playlist("Mix", &[]));
+    let id = local_media::user_library().playlists[0].id.clone();
+    let playlists = || local_media::user_library().playlists.len();
+    frames(&mut ui, &mut r);
+    press(&mut ui, TAB);
+    frames(&mut ui, &mut r);
+    ui.handle_local_playlist_action(LocalPlaylistAction::Delete(id.clone()));
+    frames(&mut ui, &mut r);
+    assert!(focused(&ui).contains("Cancel"), "{}", focused(&ui));
+    assert!(ui.on_char_input('\r'));
+    assert!(ui.local_playlist_dialog.is_none());
+    assert_eq!(playlists(), 1, "Cancel was marked");
+
+    for _ in 0..10 {
+        frames(&mut ui, &mut r);
+    }
+    ui.handle_local_playlist_action(LocalPlaylistAction::Delete(id));
+    frames(&mut ui, &mut r);
+    assert!(press(&mut ui, TAB));
+    frames(&mut ui, &mut r);
+    assert!(focused(&ui).contains("Confirm"), "{}", focused(&ui));
+    assert!(ui.on_char_input('\r'));
+    assert_eq!(playlists(), 0);
+    drop(ui);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+#[test]
+fn settings_do_not_open_below_a_question() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("settings_below_question");
+    let mut ui = local_ui();
+    ui.route = PageRoute::LibAlbums;
+    ui.close_prompt_open = true;
+    ui.settings_from_shortcut();
+    assert!(ui.route == PageRoute::LibAlbums && !ui.show_settings_overlay);
+    ui.close_prompt_open = false;
+    ui.settings_from_shortcut();
+    assert!(ui.route == PageRoute::Settings || ui.show_settings_overlay);
+}
+
+#[test]
+fn forward_waits_for_the_page_before_it_scrolls() {
+    let mut ui = local_ui();
+    ui.navigate_to(PageRoute::LibAlbums);
+    ui.scroll_y = 900.0;
+    assert!(ui.trigger_back_navigation());
+    assert!(ui.trigger_forward_navigation());
+    assert_eq!((ui.route.clone(), ui.scroll_y), (PageRoute::LibAlbums, 900.0));
+    assert!(ui.scroll_restore.is_some(), "a page that is still loading is too short for it");
+}
+
+#[test]
+fn an_empty_bilibili_result_page_has_a_way_back() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("bili_empty_page");
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(w!("AMLightBiliEmptyPage"));
+    r.resize(1200, 800, 1.0);
+    let mut ui = local_ui();
+    ui.settings.playback_backend = PlaybackBackend::Bilibili;
+    ui.route = PageRoute::Search;
+    for field in [&mut ui.search_query, &mut ui.search_completed_query, &mut ui.last_dispatched_query] {
+        *field = "night".to_string();
+    }
+    (ui.search_page, ui.search_num_pages) = (3, 3);
+    frames(&mut ui, &mut r);
+    let actions: Vec<String> = ui.hit_regions.iter().map(|h| format!("{:?}", h.action)).collect();
+    assert!(actions.iter().any(|a| a == "SearchPrevPage"), "{actions:#?}");
+    drop(ui);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+#[test]
+fn the_cover_of_the_current_library_song_pauses_it() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("library_song_pause");
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(w!("AMLightLibrarySongPause"));
+    r.resize(1200, 800, 1.0);
+    let mut ui = ui_with_songs();
+    ui.lib_songs = ui.local_songs.clone();
+    ui.lib_songs_rev = ui.lib_songs_rev.wrapping_add(1);
+    ui.route = PageRoute::LibSongs;
+    ui.smtc.adam_id = Some("local:3".to_string());
+    ui.smtc.status = "Playing".to_string();
+    frames(&mut ui, &mut r);
+    let row = |index: usize| {
+        let is_row = |a: &UiAction| matches!(a, UiAction::PlayTrackList { index: i, .. } if *i == index);
+        ui.hit_regions.iter().find(|h| is_row(&h.action)).expect("row is drawn").rect
+    };
+    let hit = |x: f32, y: f32| {
+        let top = ui.hit_regions.iter().rev().find(|h| h.rect.contains(x, y)).unwrap();
+        matches!(top.action, UiAction::TogglePlayPause)
+    };
+    let (current, other) = (row(3), row(4));
+    assert!(hit(current.x + 25.0, current.center_y()), "the cover shows a pause sign");
+    assert!(!hit(current.x + 160.0, current.center_y()), "its title starts the song again");
+    assert!(!hit(other.x + 25.0, other.center_y()));
+    drop(ui);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+#[test]
+fn another_version_of_the_song_that_plays_is_not_the_current_one() {
+    let mut ui = local_ui();
+    ui.smtc.title = "Song".to_string();
+    ui.smtc.artist = "Artist".to_string();
+    ui.smtc.status = "Playing".to_string();
+    let mut state = |playing: &str, id: &str| {
+        ui.smtc.adam_id = Some(playing.to_string());
+        ui.current_track_state(&test_track(id, "Song", "Artist"))
+    };
+    assert_eq!(state("100", "100"), Some(true));
+    assert_eq!(state("100", "200"), None, "the live version");
+    assert_eq!(state("ne:1", "ne:2"), None);
+    assert_eq!(state("100", "i.abc"), Some(true), "the library names songs of the catalog anew");
+    assert_eq!(state("", "200"), Some(true));
+}

@@ -1909,6 +1909,12 @@ impl AppUi {
             let ne_ck_m = std::sync::Arc::clone(&ne_ck);
             let qq_ck_m = std::sync::Arc::clone(&qq_ck);
             let sp_tok_m = std::sync::Arc::clone(&sp_tok);
+            let chinese_names = std::sync::Arc::new(match target {
+                PlaybackBackend::NetEase | PlaybackBackend::QQMusic => {
+                    am_api::chinese_song_names(&tracks, &sf, (*utok).clone()).await
+                }
+                _ => Default::default(),
+            });
             let mut prog_throttle =
                 PlaylistProgressThrottle::new(PLAYLIST_TRANSFER_PROGRESS_THROTTLE_MS);
 
@@ -1922,7 +1928,11 @@ impl AppUi {
                     let ne_i = std::sync::Arc::clone(&ne_ck_m);
                     let qq_i = std::sync::Arc::clone(&qq_ck_m);
                     let sp_i = std::sync::Arc::clone(&sp_tok_m);
+                    let chinese_names = std::sync::Arc::clone(&chinese_names);
                     async move {
+                        let (name, artist) = chinese_names
+                            .get(src.effective_adam_id_str())
+                            .map_or((&src.name, &src.artist_name), |(name, artist)| (name, artist));
                         match target {
                             PlaybackBackend::AppleMusicNative
                             | PlaybackBackend::AppleMusicWeb => {
@@ -1937,8 +1947,8 @@ impl AppUi {
                             }
                             PlaybackBackend::NetEase => {
                                 netease_api::search_best_song_match(
-                                    &src.name,
-                                    &src.artist_name,
+                                    name,
+                                    artist,
                                     src.duration_sec,
                                     (!ne_i.is_empty()).then_some(ne_i.as_str()),
                                 )
@@ -1946,8 +1956,8 @@ impl AppUi {
                             }
                             PlaybackBackend::QQMusic => {
                                 qq_api::search_best_song_match(
-                                    &src.name,
-                                    &src.artist_name,
+                                    name,
+                                    artist,
                                     src.duration_sec,
                                     qq_i.as_deref(),
                                 )

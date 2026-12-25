@@ -3508,7 +3508,15 @@ impl D2DRenderer {
 
             let sigma_half = (sigma_dip * self.dpi_scale.max(1.0) * 0.5).clamp(0.5, 24.0);
             let opt = D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32;
-            let border_mode = D2D1_BORDER_MODE_HARD.0 as u32;
+            // Windows refuses this property as a plain number, and the picture then fades out along
+            // the window's edges. The glass draws with the same effect, so it is put back below.
+            let set_border = |mode: u32| {
+                let _ = blur.SetValue(
+                    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                    D2D1_PROPERTY_TYPE_ENUM,
+                    &mode.to_le_bytes(),
+                );
+            };
             blur.SetInput(0, &half_bmp, true);
             let _ = blur.SetValue(
                 D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
@@ -3520,24 +3528,22 @@ impl D2DRenderer {
                 D2D1_PROPERTY_TYPE_UINT32,
                 &opt.to_le_bytes(),
             );
-            let _ = blur.SetValue(
-                D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                D2D1_PROPERTY_TYPE_UINT32,
-                &border_mode.to_le_bytes(),
-            );
+            set_border(D2D1_BORDER_MODE_HARD.0 as u32);
 
             let pushed_fade = a < 0.995 && self.push_opacity_layer(rect, a);
             self.push_clip(rect);
-            let lw = self.logical_width().max(1.0);
-            let lh = self.logical_height().max(1.0);
+            // An effect works in pixels: at any other DPI its picture would not fill the window.
+            // Its outermost pixels are blended with nothing, so they are kept outside.
+            const OUTSIDE: f32 = 2.0;
             let scale_xf = Matrix3x2 {
-                M11: lw / (half_w as f32),
+                M11: (w as f32 + 2.0 * OUTSIDE) / half_w as f32,
                 M12: 0.0,
                 M21: 0.0,
-                M22: lh / (half_h as f32),
-                M31: 0.0,
-                M32: 0.0,
+                M22: (h as f32 + 2.0 * OUTSIDE) / half_h as f32,
+                M31: -OUTSIDE,
+                M32: -OUTSIDE,
             };
+            self.dc.SetDpi(96.0, 96.0);
             self.dc.SetTransform(&scale_xf);
             if let Ok(out_img) = blur.GetOutput() {
                 self.dc.DrawImage(
@@ -3548,11 +3554,13 @@ impl D2DRenderer {
                     D2D1_COMPOSITE_MODE_SOURCE_OVER,
                 );
             }
+            self.dc.SetDpi(dpi, dpi);
             self.dc.SetTransform(&saved_xf);
             self.pop_clip();
             if pushed_fade {
                 self.pop_layer();
             }
+            set_border(D2D1_BORDER_MODE_SOFT.0 as u32);
             blur.SetInput(0, None::<&ID2D1Image>, true);
             true
         }

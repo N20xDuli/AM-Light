@@ -58,6 +58,7 @@ struct Shown {
     has_song: bool,
     light: bool,
     lang: ResolvedLang,
+    outdated: bool,
 }
 
 struct Buttons {
@@ -104,6 +105,17 @@ pub fn on_created() {
     });
 }
 
+/// Called when a colour setting of Windows changed: the pictures have to suit the taskbar.
+pub fn on_colors_changed() {
+    BUTTONS.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            if let Some(shown) = slot.as_mut().and_then(|state| state.shown.as_mut()) {
+                shown.outdated = shown.light != taskbar_is_light();
+            }
+        }
+    });
+}
+
 /// Cheap when nothing changed, so it can run once per loop turn.
 pub fn sync(hwnd: HWND, playing: bool, has_song: bool) {
     BUTTONS.with(|cell| {
@@ -116,7 +128,7 @@ pub fn sync(hwnd: HWND, playing: bool, has_song: bool) {
         let lang = active_resolved_language();
         if state
             .shown
-            .is_some_and(|s| (s.playing, s.has_song, s.lang) == (playing, has_song, lang))
+            .is_some_and(|s| !s.outdated && (s.playing, s.has_song, s.lang) == (playing, has_song, lang))
         {
             return;
         }
@@ -125,6 +137,7 @@ pub fn sync(hwnd: HWND, playing: bool, has_song: bool) {
             has_song,
             light: taskbar_is_light(),
             lang,
+            outdated: false,
         };
         let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as usize;
         let mut icons = Vec::with_capacity(TaskbarButton::ALL.len());

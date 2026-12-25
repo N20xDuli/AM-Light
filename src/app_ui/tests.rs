@@ -21776,6 +21776,8 @@ fn four_items_d2d_visual_proof() {
     let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightFourItemsProof"));
     r.resize(1280, 820, 1.0);
     let mut ui = AppUi::new(hwnd.0 as usize);
+    // Home would draw its loading placeholder under the panel.
+    ui.route = PageRoute::LocalMusic;
     ui.settings.reduce_motion = true;
     ui.settings.liquid_glass_shadow_enabled = true;
     ui.settings.custom_bg_mode = CustomBgMode::SolidColor;
@@ -22906,6 +22908,57 @@ fn settings_overlay_backdrop_blur_proof() {
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn backdrop_blur_fills_its_area_at_every_display_scale() {
+    use windows::core::w;
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightBackdropBlurScale"));
+    let black = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+    let white = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+    for scale in [1.0f32, 1.25, 1.5, 2.0] {
+        for whole in [true, false] {
+            r.resize((900.0 * scale) as u32, (600.0 * scale) as u32, scale);
+            r.begin_draw(white);
+            r.fill_rect(RectF::new(0.0, 0.0, 300.0, 600.0), black);
+            r.fill_rect(RectF::new(850.0, 0.0, 50.0, 600.0), black);
+            r.fill_rect(RectF::new(500.0, 540.0, 200.0, 60.0), black);
+            // Stripes in the last corner: the blur has to reach the very edge.
+            for i in 0..10 {
+                r.fill_rect(RectF::new(700.0 + i as f32 * 10.0, 590.0, 5.0, 10.0), black);
+            }
+            let area = RectF::new(0.0, 0.0, if whole { 900.0 } else { 800.0 }, 600.0);
+            assert!(r.draw_window_backdrop_blur(area, 11.0, 1.0));
+            r.end_draw_and_present(false);
+            let (bw, _, buf) = r.readback_backbuffer_bgra().expect("readback");
+            let at = |x: f32, y: f32| {
+                let (px, py) = ((x * scale) as u32, (y * scale) as u32);
+                buf[((py * bw + px) * 4) as usize]
+            };
+            // Each edge is soft and still in its place, up to the far corner of the window.
+            for (name, dark, middle, light) in [
+                ("left", at(293.0, 200.0), at(300.0, 200.0), at(307.0, 200.0)),
+                ("bottom", at(600.0, 547.0), at(600.0, 540.0), at(600.0, 533.0)),
+            ] {
+                let seen = format!("{name} edge at {scale}: {dark} {middle} {light}");
+                assert!((40..100).contains(&dark), "{seen}");
+                assert!((110..146).contains(&middle), "{seen}");
+                assert!((155..215).contains(&light), "{seen}");
+            }
+            for y in [592.0, 596.0, 599.0, 599.9] {
+                let (stripe, gap) = (at(752.5, y), at(757.5, y));
+                assert!(stripe.abs_diff(gap) < 12, "row {y} at {scale}: {stripe} {gap}");
+            }
+            let right = (at(857.0, 200.0), at(843.0, 200.0));
+            if whole {
+                assert!((40..100).contains(&right.0) && (155..215).contains(&right.1), "{scale}: {right:?}");
+            } else {
+                assert_eq!(right, (0, 255), "outside the area at {scale}");
+            }
+        }
+    }
     drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
 }

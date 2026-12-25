@@ -1281,9 +1281,9 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("运行与崩溃日志", ["執行與當機日誌", "Runtime & Crash Logs", "実行・クラッシュログ", "실행 및 충돌 로그"]),
         ("系统媒体控制发布 (SMTC)", [
             "系統媒體控制發佈 (SMTC)",
-            "Show in System Media Controls (SMTC)",
-            "システムメディアコントロール (SMTC) に表示",
-            "시스템 미디어 컨트롤(SMTC)에 표시"
+            "System Media Controls (SMTC) Publishing",
+            "システムメディア制御 (SMTC) 公開",
+            "시스템 미디어 제어 (SMTC) 게시"
         ]),
         ("更改音频质量后将在下一首播放或重新缓冲时生效。", [
             "更改音訊品質後將在下一首播放或重新緩衝時生效。",

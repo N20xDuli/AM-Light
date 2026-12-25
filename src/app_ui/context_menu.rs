@@ -1834,6 +1834,8 @@ impl AppUi {
 
         if !is_closing && cm.menu_rect.w <= 0.0 {
             self.menu_nav.reset();
+            // Opened from the keyboard, it starts on its first row.
+            self.menu_nav.hot = self.key_focus.visible.then_some((false, 0));
         }
         self.menu_nav.rows.clear();
 
@@ -2033,10 +2035,12 @@ impl AppUi {
                     let is_local_track = tr.id.starts_with("local:")
                         || tr.id.starts_with("webdav:")
                         || tr.id.starts_with("subsonic:");
-                    items.push(CtxMenuItem::Action {
-                        label: "下一首播放".to_string(),
-                        action: UiAction::PlayNextTrack(tr.clone()),
-                    });
+                    if self.can_queue(tr) {
+                        items.push(CtxMenuItem::Action {
+                            label: "下一首播放".to_string(),
+                            action: UiAction::PlayNextTrack(tr.clone()),
+                        });
+                    }
                     if self.is_track_downloadable(tr) {
                         items.push(CtxMenuItem::Action {
                             label: "下载歌曲".to_string(),

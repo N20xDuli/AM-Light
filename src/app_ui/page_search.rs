@@ -216,6 +216,7 @@ impl AppUi {
             y = self.draw_search_library_tiles(r, x0, y, w, cap) + 22.0;
         }
 
+        let is_bili = self.settings.playback_backend == PlaybackBackend::Bilibili;
         let has_remote = !self.search_songs.is_empty()
             || !self.search_artists.is_empty()
             || !self.search_albums.is_empty()
@@ -245,7 +246,12 @@ impl AppUi {
             if filter == 0 && local_n > 0 {
                 return y;
             }
-            return self.draw_search_nothing(r, x0, y, w, &query);
+            y = self.draw_search_nothing(r, x0, y, w, &query);
+            if is_bili && self.search_page > 1 {
+                // The way back from a page without results.
+                y = self.draw_bili_search_pagination_bar(r, x0, y + 6.0, w);
+            }
+            return y;
         }
         let nothing_of_type = match filter {
             1 => self.search_songs.is_empty(),
@@ -255,11 +261,14 @@ impl AppUi {
             _ => false,
         };
         if nothing_of_type {
-            return if searching {
-                self.draw_skeleton_track_rows(r, x0, y, w, 6) + 24.0
-            } else {
-                self.draw_search_nothing(r, x0, y, w, &query)
-            };
+            if searching {
+                return self.draw_skeleton_track_rows(r, x0, y, w, 6) + 24.0;
+            }
+            y = self.draw_search_nothing(r, x0, y, w, &query);
+            if is_bili {
+                y = self.draw_bili_search_pagination_bar(r, x0, y + 6.0, w);
+            }
+            return y;
         }
 
         // The last answer stays, dimmed, until the one for the new text is here.

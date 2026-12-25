@@ -903,6 +903,8 @@ impl D2DRenderer {
         }
 
         // Legacy / non-FP16 direct backbuffer path (zero offscreen effect overhead)
+        // The old cover is no longer on the page, so the next one must not blend from it.
+        self.mesh_last_art_stem.clear();
         self.fill_rect(win_rect, base_bg);
         for (nx, ny, r_mul, col, alpha) in orbs {
             let ox = win_rect.x + w * nx;

@@ -245,6 +245,8 @@ pub struct SessionScreen {
 }
 
 impl SessionScreen {
+    const IN_SIGHT: Self = Self { locked: false, disconnected: false, display_off: false };
+
     /// `wParam` of `WM_WTSSESSION_CHANGE`.
     pub fn on_session_change(&mut self, event: usize) {
         match event {
@@ -252,9 +254,10 @@ impl SessionScreen {
             1 | 3 => self.disconnected = false,
             // WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT
             2 | 4 => self.disconnected = true,
-            // WTS_SESSION_LOCK, WTS_SESSION_UNLOCK
+            // WTS_SESSION_LOCK
             7 => self.locked = true,
-            8 => self.locked = false,
+            // WTS_SESSION_UNLOCK: someone is at the screen, whatever message was missed before.
+            8 => *self = Self::IN_SIGHT,
             _ => {}
         }
     }
@@ -627,6 +630,13 @@ pub fn is_typed_char(unit: u16, ctrl_down: bool, alt_down: bool) -> bool {
     !ctrl_down || unit == 13 || (alt_down && unit >= 0x20)
 }
 
+/// Whether a character sent again by a held key may act. Held Enter must not answer the question
+/// that its first press opened, and held Space must not flip between play and pause.
+#[cfg(feature = "full-app")]
+pub fn repeat_may_type(ch: char, in_text_field: bool) -> bool {
+    in_text_field && !matches!(ch, '\r' | '\n')
+}
+
 /// Returns `true` for the bare `Alt+Left` back-navigation shortcut (excluding `Ctrl`/`Shift` chords).
 #[cfg(feature = "full-app")]
 #[inline]
@@ -864,7 +874,6 @@ mod win_app {
         renderer: D2DRenderer,
         ui: AppUi,
         dirty: bool,
-        screen: crate::SessionScreen,
         /// On another virtual desktop.
         cloaked: bool,
         last_cloak_check: Instant,
@@ -910,6 +919,9 @@ mod win_app {
 
     thread_local! {
         static WIN_CTX: RefCell<Option<WindowContext>> = const { RefCell::new(None) };
+        /// Kept apart from `WIN_CTX`, which may be in use when one of these messages comes in.
+        static SCREEN: std::cell::Cell<crate::SessionScreen> =
+            const { std::cell::Cell::new(crate::SessionScreen::IN_SIGHT) };
     }
 
     fn is_ctx_fullscreen() -> bool {
@@ -1598,6 +1610,18 @@ mod win_app {
         }
     }
 
+    /// Notes what Windows says about the screen, and asks for a new picture once it can be seen again.
+    /// These messages are sent, not posted, so by themselves they do not wake the main loop.
+    pub(crate) unsafe fn update_screen(hwnd: HWND, change: impl FnOnce(&mut crate::SessionScreen)) {
+        let mut screen = SCREEN.get();
+        let was_hidden = screen.is_out_of_sight();
+        change(&mut screen);
+        SCREEN.set(screen);
+        if was_hidden && !screen.is_out_of_sight() {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
     /// Concealing pauses the page the way minimising does, but has no restore animation.
     fn was_minimized(ctx: &WindowContext) -> bool {
         ctx.ui.is_window_minimized && !ctx.concealed
@@ -1612,7 +1636,7 @@ mod win_app {
             ctx.last_cloak_check = Instant::now();
             ctx.cloaked = win_compat::is_window_cloaked(hwnd);
         }
-        let concealed = ctx.cloaked || ctx.screen.is_out_of_sight();
+        let concealed = ctx.cloaked || SCREEN.get().is_out_of_sight();
         if ctx.concealed && !concealed {
             ctx.dirty = true;
         }
@@ -2714,25 +2738,13 @@ mod win_app {
             }
 
             WM_WTSSESSION_CHANGE => {
-                WIN_CTX.with(|cell| {
-                    if let Ok(mut borrow) = cell.try_borrow_mut() {
-                        if let Some(ctx) = borrow.as_mut() {
-                            ctx.screen.on_session_change(wparam.0);
-                        }
-                    }
-                });
+                update_screen(hwnd, |screen| screen.on_session_change(wparam.0));
                 LRESULT(0)
             }
 
             WM_POWERBROADCAST => {
                 if let Some(status) = win_compat::session_display_status(wparam, lparam) {
-                    WIN_CTX.with(|cell| {
-                        if let Ok(mut borrow) = cell.try_borrow_mut() {
-                            if let Some(ctx) = borrow.as_mut() {
-                                ctx.screen.on_display_status(status);
-                            }
-                        }
-                    });
+                    update_screen(hwnd, |screen| screen.on_display_status(status));
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -2785,7 +2797,7 @@ mod win_app {
                             ctx.ui.is_window_focused = !deactivated;
                             if !deactivated {
                                 // Only a window in sight is activated, should the unlock message get lost.
-                                ctx.screen = crate::SessionScreen::default();
+                                update_screen(hwnd, |screen| *screen = crate::SessionScreen::default());
                                 // Cancel-on-activate safety: abort any in-flight deferred minimize
                                 // glide-out immediately so the window stays visible & responsive!
                                 let _ = cancel_pending_minimize_in_ctx(ctx);
@@ -3248,7 +3260,7 @@ mod win_app {
                                 ctx.ui.search_from_shortcut();
                                 handled = true;
                             } else if ctrl && vk == VK_OEM_COMMA.0 {
-                                ctx.ui.execute_action(UiAction::Navigate(PageRoute::Settings));
+                                ctx.ui.settings_from_shortcut();
                                 handled = true;
                             } else if ctrl && vk == b'V' as u16 {
                                 if let Some(txt) = read_clip_quick() {
@@ -3332,8 +3344,9 @@ mod win_app {
                                 char::from_u32(cu as u32)
                             };
                             if let Some(ch) = decoded_char {
-                                // Holding Space must not flip between play and pause.
-                                if is_repeat && !ctx.ui.text_input_active() {
+                                if is_repeat
+                                    && !crate::repeat_may_type(ch, ctx.ui.text_input_active())
+                                {
                                     return;
                                 }
                                 if ctx.ui.on_char_input(ch) {
@@ -3717,6 +3730,7 @@ mod win_app {
             }
 
             WM_SETTINGCHANGE => {
+                crate::taskbar_buttons::on_colors_changed();
                 let contrast_changed = WIN_CTX.with(|cell| {
                     let Ok(mut borrow) = cell.try_borrow_mut() else {
                         return false;
@@ -4399,7 +4413,6 @@ mod win_app {
                     renderer,
                     ui,
                     dirty: true,
-                    screen: crate::SessionScreen::default(),
                     cloaked: false,
                     last_cloak_check: Instant::now(),
                     concealed: false,
@@ -4587,6 +4600,8 @@ mod win_app {
                             crate::logger::warn("ui", "Skipped re-entrant WIN_CTX borrow in animating render");
                         }
                     });
+                    // Drawing can move the focus into a text box.
+                    sync_ime(hwnd);
 
                     // Commit deferred OS minimize outside WIN_CTX borrow right after the final
                     // opacity-0.0 frame presented, skipping frame wait so idle sleep engages immediately!
@@ -4735,6 +4750,7 @@ mod win_app {
                                 crate::logger::warn("ui", "Skipped re-entrant WIN_CTX borrow in idle draw");
                             }
                         });
+                        sync_ime(hwnd);
                         if flush_pending_os_minimize_if_needed(hwnd) {
                             continue;
                         }
@@ -5398,6 +5414,53 @@ mod frame_pacing_tests {
         s.on_display_status(1);
         s.on_session_change(5);
         assert_eq!(s, SessionScreen::default());
+        // Whoever unlocks sees the screen, even if the end of the other two was never reported.
+        for event in [2, 7, 8] {
+            s.on_display_status(0);
+            s.on_session_change(event);
+        }
+        assert!(!s.is_out_of_sight());
+    }
+
+    /// The messages are sent into a sleeping main loop, which only a posted one wakes.
+    #[test]
+    #[cfg(all(target_os = "windows", feature = "full-app"))]
+    fn a_window_that_comes_back_into_sight_asks_for_a_new_picture() {
+        use super::win_app::update_screen;
+        use windows::core::w;
+        use windows::Win32::Graphics::Gdi::{GetUpdateRect, ValidateRect};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        };
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                -4000,
+                -4000,
+                40,
+                40,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let _ = ValidateRect(Some(hwnd), None);
+            let asked = || GetUpdateRect(hwnd, None, false).as_bool();
+            update_screen(hwnd, |s| s.on_display_status(0));
+            update_screen(hwnd, |s| s.on_session_change(7));
+            update_screen(hwnd, |s| s.on_display_status(1));
+            assert!(!asked(), "still locked");
+            update_screen(hwnd, |s| s.on_session_change(8));
+            assert!(asked());
+            let _ = ValidateRect(Some(hwnd), None);
+            update_screen(hwnd, |s| s.on_display_status(2));
+            assert!(!asked(), "it was never gone");
+            let _ = DestroyWindow(hwnd);
+        }
     }
 
     #[test]

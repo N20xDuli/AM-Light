@@ -108,22 +108,25 @@ impl Page {
         }
     }
 
-    /// Frames until the paused page has nothing left to animate.
-    fn frames_to_rest(&mut self, at: f64) -> usize {
+    /// Whether the paused page has nothing left to animate within `limit`. The fades run on real
+    /// time, and frames are drawn faster than that here.
+    fn rests_within(&mut self, at: f64, limit: std::time::Duration) -> bool {
         self.set_playing(false);
         // Long past the pointer-idle timers of the corner controls.
         self.ui.last_mouse_move_at = Instant::now() - std::time::Duration::from_secs(9);
-        for n in 0..400 {
+        let start = Instant::now();
+        while start.elapsed() < limit {
             self.frame(at);
             let view = &self.ui.lyrics_view;
             if !view.has_active_animation(false, false)
                 && !view.animator.is_moving()
                 && (view.cover_scale - 0.83).abs() <= 0.005
             {
-                return n;
+                return true;
             }
+            std::thread::sleep(std::time::Duration::from_millis(4));
         }
-        400
+        false
     }
 }
 
@@ -191,8 +194,8 @@ fn lyrics_page_scenes_draw_cleanly_and_come_to_rest() {
     p.shot("08_interlude_swell");
     p.play(39.1, 48.5);
     p.shot("09_last_line_credits");
-    let n = p.frames_to_rest(48.5);
-    assert!(n < 400, "paused page keeps asking for frames");
+    let limit = std::time::Duration::from_secs(5);
+    assert!(p.rests_within(48.5, limit), "paused page keeps asking for frames");
     p.shot("10_paused");
 
     // Next song: cover, title, background and lines fade over
@@ -285,8 +288,8 @@ fn lyrics_page_scenes_draw_cleanly_and_come_to_rest() {
     p.hold(15.0, 2);
     p.shot("18_reduce_motion");
     assert!(p.ui.lyrics_view.animator.line_states.iter().all(|s| s.y_spring.is_settled()));
-    let n = p.frames_to_rest(15.0);
-    assert!(n < 60, "{n} frames to rest under reduce motion");
+    let limit = std::time::Duration::from_secs(1);
+    assert!(p.rests_within(15.0, limit), "keeps moving under reduce motion");
     p.ui.settings.reduce_motion = false;
     p.set_playing(true);
 

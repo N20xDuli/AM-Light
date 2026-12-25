@@ -2126,6 +2126,13 @@ impl AppUi {
         true
     }
 
+    /// Ctrl+, opens the settings, but not below a dialog.
+    pub fn settings_from_shortcut(&mut self) {
+        if !self.has_blocking_modal() {
+            self.execute_action(UiAction::Navigate(PageRoute::Settings));
+        }
+    }
+
     /// Puts the caret into the search box, which may first have to come on screen.
     pub fn search_from_shortcut(&mut self) {
         if self.has_blocking_modal() || self.minimal_mode {

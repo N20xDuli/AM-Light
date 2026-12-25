@@ -526,6 +526,7 @@ impl AppUi {
             auto_starting: false,
             consecutive_play_failures: 0,
             last_user_nav: None,
+            skipped_from: None,
             pending_hybrid_start: None,
             resume_seek_sec: None,
             restored_list_start: None,
@@ -3834,8 +3835,8 @@ impl AppUi {
         if let Some(ref ab) = self.album_bg_expand {
             ab.target_id.hash(&mut ch);
             ab.palette_resolved.hash(&mut ch);
-            ab.underlay_palette.is_some().hash(&mut ch);
             ab.strength.to_bits().hash(&mut ch);
+            ab.underlay_palette.is_some().hash(&mut ch);
             ab.palette_transitioning.hash(&mut ch);
             ab.is_closing.hash(&mut ch);
             for c in ab.palette {
@@ -5549,6 +5550,15 @@ impl AppUi {
     /// Returns `(dxgi_sync_interval, resolved_hz, software_interval_ns)` for the current active page,
     /// monitor refresh rate, window focus state, and independent Visualizer/Lyrics settings.
     pub fn effective_frame_pacing(&self) -> (u32, u32, Option<u64>) {
+        let pacing = self.page_frame_pacing();
+        if pacing.1 < 12 && self.tooltip.wake_ms().is_some() {
+            // The slowest rates would show the label of a button late.
+            return (0, 12, Some(83_000_000));
+        }
+        pacing
+    }
+
+    fn page_frame_pacing(&self) -> (u32, u32, Option<u64>) {
         let mon = self.current_monitor_hz.clamp(30, 500);
         if self.window_transition.is_active() {
             return resolve_cap_sync_and_hz(FpsCap::VSync, mon, 120);
@@ -5605,10 +5615,6 @@ impl AppUi {
         }
         if self.has_active_ui_motion() {
             return resolve_cap_sync_and_hz(FpsCap::VSync, mon, 120);
-        }
-        if self.tooltip.wake_ms().is_some() {
-            // The slower rates below would show the label of a button late.
-            return (0, 12, Some(83_000_000));
         }
         if self.has_active_custom_bg_animation {
             let adap_hz = resolve_adaptive_60_72_hz(mon);

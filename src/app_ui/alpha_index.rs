@@ -1145,6 +1145,13 @@ impl AppUi {
                             index: orig_idx,
                         },
                     });
+                    if is_cur && !is_row_loading {
+                        // The cover of the current song shows pause or play, so it must do that.
+                        self.hit_regions.push(HitRegion {
+                            rect: RectF::new(row.x, row.y, x0 + 42.0 - row.x, row.h),
+                            action: UiAction::TogglePlayPause,
+                        });
+                    }
                     if is_ne_inline {
                         self.hit_regions.push(HitRegion {
                             rect: up_btn,

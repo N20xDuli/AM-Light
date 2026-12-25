@@ -4403,6 +4403,10 @@ impl AppUi {
                 self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
                 let tname = track.name.clone();
                 let track_be = track_playback_backend(&track, self.settings.playback_backend);
+                if !self.can_queue(&track) {
+                    self.set_banner("外置 SMTC 模式下请在原播放器中选择歌曲".to_string(), false);
+                    return;
+                }
                 let playing_be = self.effective_playing_backend();
                 if self.smtc.title.is_empty() {
                     self.play_tracks_async(vec![track], 0);
