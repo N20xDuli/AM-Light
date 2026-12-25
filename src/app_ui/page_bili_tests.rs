@@ -1160,7 +1160,13 @@ fn bili_carousel_turns_comes_to_rest_and_waits_under_the_pointer() {
         ui.step_and_render_ex(r, 0.016, false);
         assert!(ui.bili_home.carousel_pos.value < 0.0, "must not run through all slides");
         assert!(ui.has_settling_toggle);
-        let n = frames_to_rest(&mut ui, r);
+        let mut n = 0;
+        while n < 400 && (ui.has_settling_toggle || ui.has_settling_hover) {
+            // The wait for the next slide is real time, which must not run out while a slow machine draws.
+            ui.bili_home.carousel_last_advance = Instant::now();
+            ui.step_and_render_ex(r, 0.016, false);
+            n += 1;
+        }
         assert!((5..120).contains(&n), "{n} frames");
         assert_eq!(ui.bili_home.carousel_pos.value, 4.0);
 
@@ -1249,10 +1255,19 @@ fn bili_long_comment_opens_and_folds() {
         ui.bili_video_stage.comments = items;
         ui.step_and_render_ex(r, 0.016, false);
         let folded = ui.bili_video_stage.left_max_scroll_y;
-        let more = ui.hit_regions.iter().find_map(|h| match &h.action {
-            UiAction::ToggleBiliCommentExpand(id) => Some(id.clone()),
-            _ => None,
-        });
+        ui.bili_video_stage.left_scroll_y = folded;
+        ui.bili_video_stage.left_scroll_target_y = folded;
+        let mut more = None;
+        while more.is_none() && ui.bili_video_stage.left_scroll_y > 0.0 {
+            ui.step_and_render_ex(r, 0.016, false);
+            more = ui.hit_regions.iter().find_map(|h| match &h.action {
+                UiAction::ToggleBiliCommentExpand(id) => Some(id.clone()),
+                _ => None,
+            });
+            let up = (ui.bili_video_stage.left_scroll_y - 80.0).max(0.0);
+            ui.bili_video_stage.left_scroll_y = up;
+            ui.bili_video_stage.left_scroll_target_y = up;
+        }
         assert_eq!(more.as_deref(), Some("rc-1"));
         ui.execute_action(UiAction::ToggleBiliCommentExpand("rc-1".to_string()));
         ui.step_and_render_ex(r, 0.016, false);

@@ -23,7 +23,8 @@ struct Page {
 
 impl Page {
     fn new(title: windows::core::PCWSTR) -> (Self, windows::Win32::Foundation::HWND, bool) {
-        let (hwnd, com, r) = create_offscreen_test_renderer(title);
+        let (hwnd, com, mut r) = create_offscreen_test_renderer(title);
+        r.resize(1280, 820, 1.0);
         let mut ui = AppUi::new(0);
         ui.settings.language = AppLanguage::ZhCn;
         i18n::set_active_language(AppLanguage::ZhCn);

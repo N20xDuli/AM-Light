@@ -2046,10 +2046,11 @@ fn continuous_squircle_lru_cache_reuse_and_non_identity_transform_accuracy() {
     }
     assert_eq!(
         renderer.squircle_geom_build_count(),
-        1,
-        "16 operations on identical (120x80, r=16) across 4 positions must build unit geometry exactly ONCE"
+        2,
+        "16 operations on identical (120x80, r=16) across 4 positions must build two geometries: the shape and \
+         its hairline border, which sits half a pixel inside"
     );
-    assert_eq!(renderer.squircle_geom_cache_len(), 1);
+    assert_eq!(renderer.squircle_geom_cache_len(), 2);
 
     // Steady-state second frame: 0 new geometry builds!
     renderer.reset_squircle_geom_build_count();
