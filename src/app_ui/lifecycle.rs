@@ -4125,8 +4125,9 @@ impl AppUi {
         dt: f32,
         reduce_motion: bool,
     ) -> bool {
-        let (o, c) = motion::GLASS_MENU_OMEGA;
-        Self::step_overlay_spring(spring, open, o * o, 2.0 * o, c * c, 2.0 * c, dt, reduce_motion)
+        let (open_k, open_c) = motion::GLASS_MENU_OPENS.constants();
+        let (shut_k, shut_c) = motion::GLASS_MENU_SHUTS.constants();
+        Self::step_overlay_spring(spring, open, open_k, open_c, shut_k, shut_c, dt, reduce_motion)
     }
 
     #[inline]
@@ -4475,52 +4476,63 @@ impl AppUi {
     ) -> LiquidGlassMorePose {
         let settled = !is_closing && t >= motion::MENU_OPEN;
         if settled || (!self.glass_off() && anchor.w > 4.0) {
-            return glass_menu_pose(target, anchor, radius, t, is_closing);
+            return glass_menu_pose(target, anchor, radius, t, is_closing, f32::from(is_closing));
         }
         let shape = plain_menu_shape(t, is_closing);
         plain_menu_pose(target, (target.center_x(), target.center_y()), radius, shape)
     }
 
-    /// Clips the content of a menu or dialog to its outline and puts it in its place while it opens
-    /// or closes.
+    /// Clips the content of a menu or dialog to its outline and puts it in its place, out of focus
+    /// if need be, while it opens or closes.
     pub(in crate::app_ui) fn begin_liquid_glass_more_content(
         &self,
-        r: &D2DRenderer,
+        r: &mut D2DRenderer,
         target: RectF,
         pose: &LiquidGlassMorePose,
-    ) -> (bool, bool) {
-        if pose.is_settled {
-            return (false, false);
+    ) -> MenuContent {
+        if pose.is_settled || target.w <= 1.0 || target.h <= 1.0 {
+            return MenuContent::Settled;
         }
-        let pushed_layer = r.push_rounded_opacity_layer(
+        let place = windows_numerics::Matrix3x2 {
+            M11: pose.content_scale,
+            M12: 0.0,
+            M21: 0.0,
+            M22: pose.content_scale,
+            M31: pose.content_offset.0,
+            M32: pose.content_offset.1,
+        };
+        if pose.content_blur > 0.25
+            && pose.content_alpha > 0.004
+            && r.begin_soft_content(pose.rect, target, &place)
+        {
+            return MenuContent::Soft {
+                rect: pose.rect,
+                radius: pose.radius,
+                blur: pose.content_blur,
+                alpha: pose.content_alpha,
+            };
+        }
+        let layer = r.push_rounded_opacity_layer(
             pose.rect,
             pose.radius,
             pose.content_alpha.clamp(0.0, 1.0),
         );
-        let applied_xform = if target.w > 1.0 && target.h > 1.0 {
-            let s = pose.content_scale;
-            r.set_transform(&windows_numerics::Matrix3x2 {
-                M11: s,
-                M12: 0.0,
-                M21: 0.0,
-                M22: s,
-                M31: pose.content_offset.0,
-                M32: pose.content_offset.1,
-            });
-            true
-        } else {
-            false
-        };
-        (pushed_layer, applied_xform)
+        r.set_transform(&place);
+        MenuContent::Moving { layer }
     }
 
-    pub(in crate::app_ui) fn end_popover_morph_content(r: &D2DRenderer, guard: (bool, bool)) {
-        let (pushed_layer, applied_xform) = guard;
-        if applied_xform {
-            r.reset_transform();
-        }
-        if pushed_layer {
-            r.pop_layer();
+    pub(in crate::app_ui) fn end_popover_morph_content(r: &mut D2DRenderer, content: MenuContent) {
+        match content {
+            MenuContent::Settled => {}
+            MenuContent::Moving { layer } => {
+                r.reset_transform();
+                if layer {
+                    r.pop_layer();
+                }
+            }
+            MenuContent::Soft { rect, radius, blur, alpha } => {
+                r.end_soft_content(rect, radius, blur, alpha);
+            }
         }
     }
 

@@ -3995,7 +3995,7 @@ fn wave2_offscreen_d2d_visual_verification_renders_cleanly() {
 fn glass_turns_the_button_into_the_menu_and_back() {
     let target = RectF::new(500.0, 260.0, 336.0, 368.0);
     let button = RectF::new(804.0, 646.0, 32.0, 32.0);
-    let at = |t: f32| glass_menu_pose(target, button, 28.0, t, false);
+    let at = |t: f32| glass_menu_pose(target, button, 28.0, t, false, 0.0);
 
     let shut = at(0.0);
     assert_eq!((shut.rect, shut.radius), (button, 16.0), "the glass starts as the button");
@@ -4007,28 +4007,40 @@ fn glass_turns_the_button_into_the_menu_and_back() {
         assert!(now.rect.w >= last.rect.w && now.rect.h >= last.rect.h);
         assert!(now.rect.w <= target.w && now.rect.h <= target.h, "never larger than the menu");
         assert!(now.radius <= now.rect.w.min(now.rect.h) * 0.5 + 1e-3);
-        assert!((0.85..=1.0).contains(&now.content_scale), "text stays readable");
+        assert!(now.content_alpha < 0.01 || now.content_scale > 0.4, "text is never tiny");
         assert!(now.content_alpha >= last.content_alpha && now.shadow_scale >= last.shadow_scale);
+        assert!(now.content_blur <= last.content_blur, "comes into focus");
         assert!((now.rect.x - last.rect.x).abs() < 5.0 && (now.rect.y - last.rect.y).abs() < 6.0);
+        // The content is as wide as the glass.
+        let left = target.x * now.content_scale + now.content_offset.0;
+        let right = target.right() * now.content_scale + now.content_offset.0;
+        assert!((left - now.rect.x).abs() < 0.1 && (right - now.rect.right()).abs() < 0.1);
         if t < 0.98 {
-            let back = glass_menu_pose(target, button, 28.0, t, true);
-            assert_eq!((back.rect, back.content_alpha), (now.rect, now.content_alpha), "same way back");
+            let back = glass_menu_pose(target, button, 28.0, t, true, 1.0);
+            assert_eq!((back.rect, back.radius), (now.rect, now.radius), "same way back");
+            assert!(back.content_alpha <= now.content_alpha, "but the content goes first");
         }
         last = now;
     }
     assert!(last.is_settled);
     assert_eq!((last.rect, last.radius), (target, 28.0));
 
-    // The content is gone before the glass is.
-    let closing = glass_menu_pose(target, button, 28.0, 0.35, true);
+    // As measured in Apple's recording: at 38 % of its size the glass is empty and 55 % of the way,
+    // at 56 % the content is still out of focus, at 90 % it is sharp. Closing, it is gone at 70 %.
+    let way = |t: f32| (at(t).rect.center_y() - button.center_y()) / (target.center_y() - button.center_y());
+    assert!((way(0.38) - 0.555).abs() < 0.04 && (way(0.56) - 0.75).abs() < 0.04);
+    assert_eq!(at(0.38).content_alpha, 0.0);
+    assert!((0.1..0.4).contains(&at(0.56).content_alpha) && at(0.56).content_blur > 3.0);
+    assert!(at(0.91).content_alpha > 0.99 && at(0.91).content_blur < 0.1);
+    let closing = glass_menu_pose(target, button, 28.0, 0.69, true, 1.0);
     assert!(closing.content_alpha < 0.01 && closing.alpha == 1.0);
 
     // A click with the right button, and a row that is wider than the menu.
-    let click = glass_menu_pose(target, RectF::new(500.0, 260.0, 1.0, 1.0), 24.0, 0.0, false);
+    let click = glass_menu_pose(target, RectF::new(500.0, 260.0, 1.0, 1.0), 24.0, 0.0, false, 0.0);
     assert_eq!((click.rect.w, click.rect.h, click.radius), (28.0, 28.0, 14.0));
     assert!(click.rect.contains(500.0, 260.0));
     let row = RectF::new(100.0, 640.0, 1000.0, 48.0);
-    let wide = glass_menu_pose(target, row, 24.0, 0.0, false).rect;
+    let wide = glass_menu_pose(target, row, 24.0, 0.0, false, 0.0).rect;
     assert!((wide.center_x() - target.center_x()).abs() < 0.01 && row.contains(wide.x, wide.center_y()));
 }
 
@@ -4233,7 +4245,7 @@ fn context_menu_close_uses_live_absolute_anchor_when_trigger_moves() {
     let resolved = ui.resolve_live_context_menu_anchor(&cm_lyrics);
     assert_eq!(resolved, moved_dots, "closing Lyrics `···` menu must resolve moved absolute button rect");
 
-    let closed_morph = glass_menu_pose(open_menu_rect, resolved, 16.0, 0.0, true);
+    let closed_morph = glass_menu_pose(open_menu_rect, resolved, 16.0, 0.0, true, 1.0);
     assert!(
         (closed_morph.rect.center_x() - moved_dots.center_x()).abs() < 2.0,
         "closing morph must converge to live moved button center_x (got {}, expected {})",
@@ -24033,14 +24045,17 @@ fn whats_new_and_transfer_modals_redesign_proof() {
         "queue_popover ({q_t_1x}) and more_popover ({m_t_1x}) must open at identical speed"
     );
 
+    ui.step_and_render_ex(&mut r, 0.05, false);
+    let m_t_1x_later = ui.more_popover_anim_t;
+
     ui.settings.animation_speed = 2.0;
     ui.more_popover_anim_t = 0.0;
     ui.more_popover_open_spring.snap(0.0);
     ui.step_and_render_ex(&mut r, 0.05, false);
     let m_t_2x = ui.more_popover_anim_t;
     assert!(
-        (m_t_2x - m_t_1x * 2.0).abs() < 0.01,
-        "animation_speed=2.0 must double popover animation progress ({m_t_1x} -> {m_t_2x})"
+        (m_t_2x - m_t_1x_later).abs() < 0.01,
+        "animation_speed=2.0 must get a popover as far in half the time ({m_t_1x_later} != {m_t_2x})"
     );
     ui.show_more_popover = false;
 

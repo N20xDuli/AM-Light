@@ -621,6 +621,8 @@ pub struct D2DRenderer {
     // Reusable 2-slot active-line glyph bloom bitmaps + 320x320 rotating album-art mesh bitmaps + playlist diff row pool
     pub active_glow_slots: [ActiveGlowSlot; 2],
     pub row_fx_slots: Vec<RowFxSlot>,
+    /// Content of a glass menu while it is out of focus.
+    soft_content_slot: RowFxSlot,
     lyrics_mesh_bmp: Option<ID2D1Bitmap1>,
     lyrics_mesh_out_bmp: Option<ID2D1Bitmap1>,
     mesh_last_bake_at: Option<std::time::Instant>,

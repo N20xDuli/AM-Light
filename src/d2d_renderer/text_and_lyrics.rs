@@ -4449,6 +4449,7 @@ impl D2DRenderer {
     }
 
     pub fn release_row_fx_surfaces(&mut self) {
+        self.release_soft_content();
         if self.row_fx_slots.iter().all(|s| s.bitmap.is_none()) {
             return;
         }
@@ -4471,22 +4472,27 @@ impl D2DRenderer {
         while self.row_fx_slots.len() <= slot {
             self.row_fx_slots.push(RowFxSlot::default());
         }
+        let mut s = std::mem::take(&mut self.row_fx_slots[slot]);
+        let begun = self.bake_into(&mut s, dip_w, dip_h.min(184.0), 512);
+        self.row_fx_slots[slot] = s;
+        begun
+    }
+
+    /// Clears the bitmap of `s`, large enough for `dip_w` x `dip_h` and a margin, and draws into it
+    /// from now on. Returns the margin.
+    fn bake_into(&mut self, s: &mut RowFxSlot, dip_w: f32, dip_h: f32, max_px_h: u32) -> Option<f32> {
         let pad_dip = 18.0f32;
         let total_dip_w = (dip_w + pad_dip * 2.0).clamp(64.0, 2600.0);
-        let total_dip_h = (dip_h + pad_dip * 2.0).clamp(32.0, 220.0);
+        let total_dip_h = (dip_h + pad_dip * 2.0).max(32.0);
         let scale = self.dpi_scale.max(1.0);
         let req_px_w = ((total_dip_w * scale).ceil() as u32).clamp(64, 4096);
-        let req_px_h = ((total_dip_h * scale).ceil() as u32).clamp(32, 512);
+        let req_px_h = ((total_dip_h * scale).ceil() as u32).clamp(32, max_px_h);
         let dpi = 96.0 * scale;
 
         unsafe {
-            let need_alloc = {
-                let s = &self.row_fx_slots[slot];
-                s.bitmap.is_none() || req_px_w > s.alloc_w || req_px_h > s.alloc_h
-            };
-            if need_alloc {
+            if s.bitmap.is_none() || req_px_w > s.alloc_w || req_px_h > s.alloc_h {
                 let alloc_w = ((req_px_w + 255) & !255).clamp(256, 4096);
-                let alloc_h = ((req_px_h + 63) & !63).clamp(64, 512);
+                let alloc_h = ((req_px_h + 63) & !63).clamp(64, max_px_h);
                 let props = D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: D2D1_PIXEL_FORMAT {
                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -4509,21 +4515,18 @@ impl D2DRenderer {
                         &props,
                     )
                     .ok()?;
-                self.row_fx_slots[slot].alloc_w = alloc_w;
-                self.row_fx_slots[slot].alloc_h = alloc_h;
-                self.row_fx_slots[slot].bitmap = Some(bmp);
+                s.alloc_w = alloc_w;
+                s.alloc_h = alloc_h;
+                s.bitmap = Some(bmp);
                 self.gpu_staging_dirty = true;
             }
-            self.row_fx_slots[slot].used_dip_w = total_dip_w;
-            self.row_fx_slots[slot].used_dip_h = total_dip_h;
-            self.row_fx_slots[slot].pad_dip = pad_dip;
-            self.row_fx_slots[slot].written_at_flush_seq = self.dc_flush_seq.get();
+            s.used_dip_w = total_dip_w;
+            s.used_dip_h = total_dip_h;
+            s.pad_dip = pad_dip;
+            s.written_at_flush_seq = self.dc_flush_seq.get();
 
-            if self.row_fx_slots[slot].bitmap.is_none() {
-                return None;
-            }
+            let bmp_ref = s.bitmap.as_ref()?;
             self.suspend_dirty_clip();
-            let bmp_ref = self.row_fx_slots[slot].bitmap.as_ref()?;
             self.dc.SetTarget(bmp_ref);
             self.dc.SetDpi(dpi, dpi);
             self.dc.SetTransform(&Matrix3x2::identity());
@@ -4541,12 +4544,58 @@ impl D2DRenderer {
         self.end_active_lyrics_glow_slot();
     }
 
+    /// Draws what follows into a picture of its own until [`Self::end_soft_content`] puts it into
+    /// the window at `rect`. `place` moves the content to its place in the window, and `full` is
+    /// the size it grows to. Call it outside of every clip and layer.
+    pub fn begin_soft_content(&mut self, rect: RectF, full: RectF, place: &Matrix3x2) -> bool {
+        if self.target_bitmap.is_none() || self.in_lyrics_transition_sheet || self.blur_effect.is_none() {
+            return false;
+        }
+        let mut s = std::mem::take(&mut self.soft_content_slot);
+        let begun = self.bake_into(&mut s, rect.w.max(full.w), rect.h.max(full.h), 4096);
+        self.soft_content_slot = s;
+        let Some(pad) = begun else {
+            return false;
+        };
+        self.set_transform(&Matrix3x2 {
+            M31: place.M31 + pad - rect.x,
+            M32: place.M32 + pad - rect.y,
+            ..*place
+        });
+        true
+    }
+
+    /// Shows the content since [`Self::begin_soft_content`], blurred and cut to its outline.
+    pub fn end_soft_content(&mut self, rect: RectF, radius: f32, blur: f32, alpha: f32) {
+        self.end_active_lyrics_glow_slot();
+        if self.push_rounded_opacity_layer(rect, radius, alpha) {
+            self.draw_fx_slot(&self.soft_content_slot, rect.x, rect.y, blur, 1.0);
+            self.pop_layer();
+        }
+    }
+
+    pub fn release_soft_content(&mut self) {
+        if self.soft_content_slot.bitmap.is_some() {
+            if let Some(ref blur) = self.blur_effect {
+                // The effect would keep the bitmap alive.
+                unsafe { blur.SetInput(0, None::<&ID2D1Image>, true) };
+            }
+            self.soft_content_slot = RowFxSlot::default();
+            self.gpu_staging_dirty = true;
+        }
+    }
+
     pub fn draw_row_fx_blurred(&self, slot: usize, row_x: f32, row_y: f32, sigma: f32, alpha: f32) {
+        if let Some(s) = self.row_fx_slots.get(slot) {
+            self.draw_fx_slot(s, row_x, row_y, sigma, alpha);
+        }
+    }
+
+    fn draw_fx_slot(&self, s: &RowFxSlot, row_x: f32, row_y: f32, sigma: f32, alpha: f32) {
         let a = alpha.clamp(0.0, 1.0);
-        if a <= 0.008 || slot >= self.row_fx_slots.len() {
+        if a <= 0.008 {
             return;
         }
-        let s = &self.row_fx_slots[slot];
         let Some(ref bmp) = s.bitmap else {
             return;
         };

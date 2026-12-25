@@ -1428,6 +1428,7 @@ impl D2DRenderer {
                 lyrics_bmp_cache: IndexLru::with_capacity(44),
                 active_glow_slots,
                 row_fx_slots: Vec::with_capacity(24),
+                soft_content_slot: RowFxSlot::default(),
                 lyrics_mesh_bmp: None,
                 lyrics_mesh_out_bmp: None,
                 mesh_last_bake_at: None,

@@ -2931,6 +2931,8 @@ pub struct LiquidGlassMorePose {
     pub radius: f32,
     pub alpha: f32,
     pub content_alpha: f32,
+    /// How far the content is out of focus.
+    pub content_blur: f32,
     pub content_scale: f32,
     /// Moves the scaled content to its place.
     pub content_offset: (f32, f32),
@@ -2946,6 +2948,7 @@ impl LiquidGlassMorePose {
             radius: radius.min(rect.w * 0.5).min(rect.h * 0.5),
             alpha: 1.0,
             content_alpha: 1.0,
+            content_blur: 0.0,
             content_scale: 1.0,
             content_offset: (0.0, 0.0),
             blur_boost: 0.0,
@@ -2984,6 +2987,16 @@ pub(in crate::app_ui) fn plain_menu_progress_at_alpha(alpha: f32, closing: bool)
     hi
 }
 
+/// How the content of a menu is being drawn, from `begin_liquid_glass_more_content` to
+/// `end_popover_morph_content`.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::app_ui) enum MenuContent {
+    Settled,
+    Moving { layer: bool },
+    /// Into a picture of its own that is then blurred.
+    Soft { rect: RectF, radius: f32, blur: f32, alpha: f32 },
+}
+
 /// The glass a menu grows out of: its button, or a drop where the pointer clicked.
 fn glass_source(target: RectF, anchor: RectF) -> RectF {
     const DROP: f32 = 28.0;
@@ -3003,41 +3016,48 @@ fn glass_source(target: RectF, anchor: RectF) -> RectF {
     RectF::new(cx - w * 0.5, cy - h * 0.5, w, h)
 }
 
-/// Liquid Glass turns its button into the menu: one piece of glass changes its outline from that
-/// of the button to that of the menu, and the content appears in it. Closing takes the same way
-/// back, so a menu can be turned round at any moment.
+/// Liquid Glass turns its button into the menu, as in Apple's recording (WWDC25, session 284): one
+/// piece of glass changes its outline from that of the button to that of the menu. It is on its
+/// way before it has its size. The content is as wide as the glass, and comes into focus once the
+/// glass is almost half its size. Closing takes the same way back, but the content goes first:
+/// `letting_go` is 0 while the menu opens and 1 while it closes.
 pub fn glass_menu_pose(
     target: RectF,
     anchor: RectF,
     target_radius: f32,
     open_t: f32,
     is_closing: bool,
+    letting_go: f32,
 ) -> LiquidGlassMorePose {
     if !is_closing && open_t >= motion::MENU_OPEN {
         return LiquidGlassMorePose::settled(target, target_radius);
     }
     let p = ((open_t - motion::MENU_SHUT) / (motion::MENU_OPEN - motion::MENU_SHUT)).clamp(0.0, 1.0);
     let from = glass_source(target, anchor);
-    let mix = |a: f32, b: f32| a + (b - a) * p;
+    let mix = |a: f32, b: f32, k: f32| a + (b - a) * k;
+    let there = 1.0 - (1.0 - p).powf(1.8);
+    let (w, h) = (mix(from.w, target.w, p), mix(from.h, target.h, p));
     let rect = RectF::new(
-        mix(from.x, target.x),
-        mix(from.y, target.y),
-        mix(from.w, target.w),
-        mix(from.h, target.h),
+        mix(from.center_x(), target.center_x(), there) - w * 0.5,
+        mix(from.center_y(), target.center_y(), there) - h * 0.5,
+        w,
+        h,
     );
-    let half = rect.w.min(rect.h) * 0.5;
-    let alpha = smoothstep(0.0, 0.08, p);
-    let content_scale = 0.88 + 0.12 * p;
+    let alpha = smoothstep(0.0, 0.1, p);
+    let coming = ((p - 0.42) / 0.48).clamp(0.0, 1.0);
+    let going = ((p - 0.7) / 0.3).clamp(0.0, 1.0);
+    let focus = mix(coming, going, letting_go);
+    let content_scale = rect.w / target.w.max(1.0);
     LiquidGlassMorePose {
         rect,
-        // As round as a drop at first; the corners of the menu form as it grows.
-        radius: mix(half, target_radius).min(half),
+        radius: mix(from.w.min(from.h) * 0.5, target_radius, p).min(w.min(h) * 0.5),
         alpha,
-        content_alpha: smoothstep(0.42, 0.94, p),
+        content_alpha: smoothstep(0.0, 1.0, focus),
+        content_blur: 5.0 * (1.0 - focus),
         content_scale,
         content_offset: (
-            rect.center_x() - target.center_x() * content_scale,
-            rect.center_y() - target.center_y() * content_scale,
+            rect.x - target.x * content_scale,
+            rect.y - target.y * content_scale,
         ),
         blur_boost: 0.0,
         // The larger the glass, the higher it floats.
@@ -3056,7 +3076,7 @@ pub(in crate::app_ui) fn compute_turned_menu_pose(
     turn: &motion::MenuTurn,
 ) -> LiquidGlassMorePose {
     if !turn.plain {
-        return glass_menu_pose(target, anchor, target_radius, open_t, is_closing);
+        return glass_menu_pose(target, anchor, target_radius, open_t, is_closing, turn.letting_go);
     }
     let shape = if turn.is_blending() {
         turn.shape(open_t)
@@ -3094,6 +3114,7 @@ pub(in crate::app_ui) fn plain_menu_pose(
         radius: (target_radius * scale).min(rect.w * 0.5).min(rect.h * 0.5),
         alpha,
         content_alpha: alpha,
+        content_blur: 0.0,
         content_scale: scale,
         content_offset: offset,
         blur_boost: 0.0,

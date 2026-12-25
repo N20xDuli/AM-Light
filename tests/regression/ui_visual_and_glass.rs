@@ -3314,7 +3314,7 @@ fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
     {
         let target = RectF::new(920.0, 420.0, 336.0, 368.0);
         let anchor = RectF::new(1210.0, 800.0, 36.0, 36.0);
-        let at = |t: f32, closing: bool| glass_menu_pose(target, anchor, 18.0, t, closing);
+        let at = |t: f32, closing: bool| glass_menu_pose(target, anchor, 18.0, t, closing, f32::from(closing));
         let (m08, m25, m55, m100) = (at(0.08, false), at(0.25, false), at(0.55, false), at(1.0, false));
         let m_close = at(0.35, true);
         assert!(m08.rect.w < target.w * 0.45 && m08.rect.h < target.h * 0.45, "t=0.08 must start small near anchor");

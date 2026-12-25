@@ -892,6 +892,9 @@ impl AppUi {
         }
         let lyr_open_t = self.lyrics_open_spring.value.clamp(0.0, 1.0);
         self.player_fx.cover_slot = None;
+        if !self.has_active_overlay_motion() {
+            r.release_soft_content();
+        }
         if lyr_open_t <= 0.004 || lyr_open_t >= 0.996 {
             self.player_fx.cover_away = None;
         }
