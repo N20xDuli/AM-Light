@@ -22532,6 +22532,7 @@ mod local_library;
 mod look;
 mod overlays;
 mod lyrics_page;
+mod lyrics_opening;
 mod plain_motion;
 mod perf_pages;
 mod ui_gallery;

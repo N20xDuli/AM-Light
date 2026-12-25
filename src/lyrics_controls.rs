@@ -1,6 +1,7 @@
 //! Eased states of the controls on the full lyrics page: hover, press, on/off and the play/pause
 //! change, plus the text swap of the title and artist lines.
 
+use super::portrait::{lerp_f32, lerp_rect};
 use super::*;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
 
@@ -405,7 +406,54 @@ fn draw_cover_layer(
     }
 }
 
+/// The album cover as the lyrics page shows it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StageCover {
+    pub rect: RectF,
+    pub radius: f32,
+    /// The note on the placeholder.
+    pub note: RectF,
+    pub rim: f32,
+    /// Offset, spread and strength of the shadow.
+    pub shadow: (f32, f32, f32),
+}
+
+impl StageCover {
+    /// On its way from the player bar (`t` is 0) to its place on the page (`t` is 1).
+    fn between(self, from: (RectF, f32), t: f32) -> Self {
+        let rect = lerp_rect(from.0, self.rect, t);
+        let (dy, spread, strength) = self.shadow;
+        Self {
+            rect,
+            radius: lerp_f32(from.1, self.radius, t),
+            note: rect.inset(rect.w * 0.29, rect.h * 0.29),
+            rim: self.rim * t,
+            shadow: (dy * t, spread * t, strength * t),
+        }
+    }
+}
+
 impl LyricsViewState {
+    /// While the page opens or closes, its cover stays out of the sheet: it flies.
+    pub(crate) fn hold_cover(&mut self, held: bool) {
+        self.cover_held = held;
+        self.held_cover = None;
+    }
+
+    /// Draws the cover that [`Self::hold_cover`] kept out of the sheet between the player bar and
+    /// the page, and says where. `None` if the page shows no cover.
+    pub(crate) fn draw_flying_cover(
+        &mut self,
+        r: &mut D2DRenderer,
+        motion: Option<&MotionFrameSnapshot>,
+        from: (RectF, f32),
+        t: f32,
+    ) -> Option<RectF> {
+        let cover = self.held_cover.take()?.between(from, t);
+        self.paint_cover(r, motion, cover, 1.0);
+        Some(cover.rect)
+    }
+
     /// Advances the eased controls and the cover, title and artist changes. Runs once per frame,
     /// before `draw`, against the hit zones of the frame on screen.
     #[allow(clippy::too_many_arguments)]
@@ -570,17 +618,13 @@ impl LyricsViewState {
             || self.outgoing_lines.is_some()
     }
 
-    /// Album cover with its rim. A new song's cover fades in over the old one.
-    #[allow(clippy::too_many_arguments)]
+    /// Album cover with its shadow and rim. A new song's cover fades in over the old one.
     pub(super) fn draw_stage_cover(
         &mut self,
         r: &mut D2DRenderer,
         artwork: Option<&str>,
         motion: Option<&MotionFrameSnapshot>,
-        rect: RectF,
-        radius: f32,
-        note: RectF,
-        rim_alpha: f32,
+        cover: StageCover,
         reduce_motion: bool,
         sa: f32,
     ) {
@@ -590,9 +634,25 @@ impl LyricsViewState {
             |key| r.has_artwork(key, false),
             same_cover_art,
         );
-        self.last_draw_cover_rect = rect;
+        self.last_draw_cover_rect = cover.rect;
+        if self.cover_held {
+            self.held_cover = Some(cover);
+            return;
+        }
+        self.paint_cover(r, motion.filter(|_| !reduce_motion), cover, sa);
+    }
+
+    fn paint_cover(
+        &mut self,
+        r: &mut D2DRenderer,
+        motion: Option<&MotionFrameSnapshot>,
+        cover: StageCover,
+        sa: f32,
+    ) {
+        let StageCover { rect, radius, note, rim, shadow } = cover;
+        r.draw_soft_cover_shadow(rect, radius, shadow.0, shadow.1, shadow.2 * sa);
         self.last_draw_had_motion_cover =
-            !reduce_motion && motion.is_some_and(|mf| r.draw_motion_artwork(mf, rect, radius, sa));
+            motion.is_some_and(|mf| r.draw_motion_artwork(mf, rect, radius, sa));
         if !self.last_draw_had_motion_cover {
             let swap = &self.cover_swap;
             let t = swap.progress();
@@ -606,12 +666,7 @@ impl LyricsViewState {
                 draw_cover_layer(r, &swap.cur, rect, radius, note, sa, false);
             }
         }
-        r.stroke_rounded_rect(
-            rect,
-            radius,
-            Color::rgba(255, 255, 255, rim_alpha * sa),
-            1.0,
-        );
+        r.stroke_rounded_rect(rect, radius, Color::rgba(255, 255, 255, rim * sa), 1.0);
     }
 
     /// Song title: scrolls when it is too long, and fades over when the song changes.

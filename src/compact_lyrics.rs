@@ -274,12 +274,12 @@ fn smoothstep01(t: f32) -> f32 {
 }
 
 #[inline]
-fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+pub(super) fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
 #[inline]
-fn lerp_rect(a: RectF, b: RectF, t: f32) -> RectF {
+pub(super) fn lerp_rect(a: RectF, b: RectF, t: f32) -> RectF {
     RectF::new(
         lerp_f32(a.x, b.x, t),
         lerp_f32(a.y, b.y, t),
@@ -435,15 +435,17 @@ impl LyricsViewState {
 
         let cover = layout.cover;
         let radius = layout.cover_radius;
-        r.draw_soft_cover_shadow(cover, radius, 8.0, 12.0, 0.18 * sa);
         self.draw_stage_cover(
             r,
             artwork,
             motion,
-            cover,
-            radius,
-            cover.inset(cover.w * 0.29, cover.h * 0.29),
-            0.15,
+            StageCover {
+                rect: cover,
+                radius,
+                note: cover.inset(cover.w * 0.29, cover.h * 0.29),
+                rim: 0.15,
+                shadow: (8.0, 12.0, 0.18),
+            },
             reduce_motion,
             sa,
         );
@@ -719,15 +721,17 @@ impl LyricsViewState {
         // Interpolated Album Cover + Radius
         let cover = lerp_rect(wide.cov_rect, portrait.cover, pt);
         let radius = lerp_f32(wide.cov_radius, portrait.cover_radius, pt);
-        r.draw_soft_cover_shadow(cover, radius, 8.0, 12.0, lerp_f32(0.14, 0.18, pt) * sa);
         self.draw_stage_cover(
             r,
             artwork,
             motion,
-            cover,
-            radius,
-            cover.inset(cover.w * 0.29, cover.h * 0.29),
-            0.15,
+            StageCover {
+                rect: cover,
+                radius,
+                note: cover.inset(cover.w * 0.29, cover.h * 0.29),
+                rim: 0.15,
+                shadow: (8.0, 12.0, lerp_f32(0.14, 0.18, pt)),
+            },
             reduce_motion,
             sa,
         );

@@ -5448,7 +5448,7 @@ impl AppUi {
             self.draw_player_cover(r, art_rect, 8.0);
             let hov = art_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
             let hov_t = self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "cover"), hov);
-            if hov_t > 0.005 {
+            if hov_t > 0.005 && self.player_fx.cover_away.is_none() {
                 r.fill_rounded_rect(art_rect, 8.0, Color::rgba(0, 0, 0, 0.46 * hov_t));
                 r.draw_icon_transformed(
                     SfIcon::FullscreenEnter,

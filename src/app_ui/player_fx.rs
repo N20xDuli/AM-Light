@@ -74,6 +74,10 @@ pub(in crate::app_ui) struct PlayerFx {
     volume_note: f32,
     /// The inline volume control as drawn last (wheel target).
     pub volume_slot: RectF,
+    /// Place and radius of the cover in the bar, if this frame has one.
+    pub cover_slot: Option<(RectF, f32)>,
+    /// Where the cover is on its way between the bar and the lyrics page.
+    pub cover_away: Option<RectF>,
 }
 
 impl Default for PlayerFx {
@@ -93,6 +97,8 @@ impl Default for PlayerFx {
             cover_wait: 0.0,
             volume_note: 0.0,
             volume_slot: RectF::default(),
+            cover_slot: None,
+            cover_away: None,
         }
     }
 }
@@ -307,6 +313,10 @@ impl AppUi {
     ) {
         if let Some(u) = self.smtc.artwork_url.clone() {
             self.request_artwork_sized(r, &u, false, 160);
+        }
+        self.player_fx.cover_slot = Some((rect, radius));
+        if self.player_fx.cover_away.is_some() {
+            return;
         }
         let fx = &self.player_fx;
         let t = ease_out(fx.cover_t);

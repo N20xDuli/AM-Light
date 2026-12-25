@@ -1662,6 +1662,8 @@ pub struct LyricsViewState {
     last_draw_right_col_rect: RectF,
     last_draw_had_motion_cover: bool,
     last_draw_corners_moving: bool,
+    cover_held: bool,
+    held_cover: Option<StageCover>,
     pub(crate) controls: LyricsControlFx,
     cover_swap: CoverSwap,
     title_swap: TextSwap,
@@ -1798,6 +1800,8 @@ impl Default for LyricsViewState {
             last_draw_right_col_rect: RectF::default(),
             last_draw_had_motion_cover: false,
             last_draw_corners_moving: false,
+            cover_held: false,
+            held_cover: None,
             controls: LyricsControlFx::default(),
             cover_swap: CoverSwap::default(),
             title_swap: TextSwap::default(),
@@ -3475,16 +3479,6 @@ impl LyricsViewState {
         let cov_radius = stage.cov_radius;
         let cov_rect = stage.cov_rect;
 
-        // Airy rounded-rectangle SDF elevation shadow beneath album cover (zero muddy black halo,
-        // zero 8-bit banding — calibrated to iPadOS 26 ~10% peak below bottom edge, 0% by 22 DIP)
-        r.draw_soft_cover_shadow(
-            cov_rect,
-            cov_radius,
-            (7.5 * ctrl_scale).clamp(5.0, 11.0),
-            (11.5 * ctrl_scale).clamp(8.5, 16.0),
-            0.14 * sa,
-        );
-
         self.last_draw_right_col_rect = if self.show_queue
             || self.queue_panel_spring.value > 0.01
             || (self.show_lyrics && center_t <= 0.85)
@@ -3497,10 +3491,20 @@ impl LyricsViewState {
             r,
             artwork_key,
             motion_frame,
-            cov_rect,
-            cov_radius,
-            stage.placeholder_note_rect,
-            0.16,
+            StageCover {
+                rect: cov_rect,
+                radius: cov_radius,
+                note: stage.placeholder_note_rect,
+                rim: 0.16,
+                // Airy rounded-rectangle SDF elevation shadow beneath album cover (zero muddy black
+                // halo, zero 8-bit banding — calibrated to iPadOS 26 ~10% peak below bottom edge, 0%
+                // by 22 DIP)
+                shadow: (
+                    (7.5 * ctrl_scale).clamp(5.0, 11.0),
+                    (11.5 * ctrl_scale).clamp(8.5, 16.0),
+                    0.14,
+                ),
+            },
             reduce_motion,
             sa,
         );
@@ -7439,7 +7443,8 @@ impl LyricsViewState {
 #[path = "lyrics_controls.rs"]
 mod controls;
 use controls::{
-    centered_square, min_target, CoverSwap, LyricsControl, LyricsControlFx, OutgoingLines, TextSwap,
+    centered_square, min_target, CoverSwap, LyricsControl, LyricsControlFx, OutgoingLines, StageCover,
+    TextSwap,
 };
 
 #[path = "compact_lyrics.rs"]

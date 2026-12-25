@@ -891,6 +891,10 @@ impl AppUi {
             }
         }
         let lyr_open_t = self.lyrics_open_spring.value.clamp(0.0, 1.0);
+        self.player_fx.cover_slot = None;
+        if lyr_open_t <= 0.004 || lyr_open_t >= 0.996 {
+            self.player_fx.cover_away = None;
+        }
 
         // Zero-drift monotonic wall-clock playhead sync (eliminates cumulative `f32 dt` drift!)
         // Respect unified 450ms async seek anti-bounce lock across ALL playback backends!
@@ -2710,6 +2714,15 @@ impl AppUi {
                 let _lyr_trans_dark = ScopedDarkTheme::enter();
                 let prev_r_light = r.is_light_mode();
                 r.set_light_mode(false);
+                // As on the iPhone, the cover of the player bar grows into the one of the page.
+                let bar_cover = self.player_fx.cover_slot.filter(|_| {
+                    !self.settings.reduce_motion
+                        && (lyrics_motion_frame.is_some()
+                            || art_key
+                                .as_deref()
+                                .is_some_and(|k| r.has_artwork(k, true) || r.has_artwork(k, false)))
+                });
+                self.lyrics_view.hold_cover(bar_cover.is_some());
                 if r.begin_lyrics_transition_sheet() {
                     self.draw_lyrics_overlay_surface(
                         r,
@@ -2740,6 +2753,11 @@ impl AppUi {
                         lyrics_motion_frame.as_ref(),
                     );
                 }
+                self.player_fx.cover_away = bar_cover.and_then(|bar| {
+                    let t = ((lyr_open_t - 0.004) / 0.992).clamp(0.0, 1.0);
+                    self.lyrics_view.draw_flying_cover(r, lyrics_motion_frame.as_ref(), bar, t)
+                });
+                self.lyrics_view.hold_cover(false);
                 r.set_light_mode(prev_r_light);
             }
         }

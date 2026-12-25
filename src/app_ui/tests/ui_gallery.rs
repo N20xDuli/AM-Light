@@ -409,6 +409,7 @@ const STRIPS: &[(&str, SceneFn, SceneFn)] = &[
     }),
     ("move_lyrics_open", |s| s.home(), |s| s.act(UiAction::ToggleLyricsOverlay)),
     ("move_lyrics_close", |s| s.lyrics(word_lyrics()), |s| s.act(UiAction::ToggleLyricsOverlay)),
+    ("move_lyrics_open_album", |s| s.album(), |s| s.act(UiAction::ToggleLyricsOverlay)),
     ("move_lyrics_lines", |s| s.lyrics(word_lyrics()), |s| s.play_from(63.8)),
     ("move_queue", |s| {
         s.home();
