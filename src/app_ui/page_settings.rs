@@ -71,6 +71,18 @@ enum QrImage {
     Artwork(Option<String>),
 }
 
+/// Colour sample in front of a name on a button: its radius, and where the name starts behind it.
+const SWATCH_R: f32 = 6.5;
+const SWATCH_LABEL_X: f32 = SWATCH_R * 2.0 + 6.0;
+
+/// Centres a colour sample and the name behind it on `button` as one group. Returns the middle of
+/// the sample and the place of the name.
+fn swatch_and_label(button: RectF, name_w: f32) -> (f32, RectF) {
+    let name_w = name_w.min(button.w - 12.0 - SWATCH_LABEL_X).max(1.0);
+    let x = button.x + (button.w - SWATCH_LABEL_X - name_w) * 0.5;
+    (x + SWATCH_R, RectF::new(x + SWATCH_LABEL_X, button.y, name_w + 1.0, button.h))
+}
+
 impl AppUi {
     pub(in crate::app_ui) fn draw_settings_page(
         &mut self,
@@ -2756,15 +2768,19 @@ impl AppUi {
                     }
                     let dot_rgb = pal_p.effective_rgb(ThemeColorRole::Accent, is_light);
                     let dot_bg = pal_p.effective_rgb(ThemeColorRole::Canvas, is_light);
-                    let dot_cx = pr.x + 12.5;
-                    let dot_cy = pr.center_y();
-                    r.fill_circle(dot_cx, dot_cy, 6.2, Color::rgb(dot_bg[0], dot_bg[1], dot_bg[2]));
-                    r.fill_circle(dot_cx + 3.2, dot_cy, 4.4, Color::rgb(dot_rgb[0], dot_rgb[1], dot_rgb[2]));
                     let name = i18n::translate_ui_text(preset.name);
-                    let size = Self::fitting_size(r, &name, 11.6, 600, (pr.w - 26.0).max(24.0), 9.0);
+                    let room = pr.w - 12.0 - SWATCH_LABEL_X;
+                    let size = Self::fitting_size(r, &name, 11.6, 600, room, 9.0);
+                    let name_w = r.measure_single_line_text_width(&name, size, 600).ceil();
+                    let (swatch_x, label) = swatch_and_label(pr, name_w);
+                    let cy = pr.center_y();
+                    // The accent on the background it comes with.
+                    r.fill_circle(swatch_x, cy, SWATCH_R, Color::rgb(dot_bg[0], dot_bg[1], dot_bg[2]));
+                    r.stroke_circle(swatch_x, cy, SWATCH_R - 0.5, Theme::ink(0.20), 1.0);
+                    r.fill_circle(swatch_x, cy, 3.6, Color::rgb(dot_rgb[0], dot_rgb[1], dot_rgb[2]));
                     r.draw_text(
                         &name,
-                        RectF::new(pr.x + 21.0, pr.y, (pr.w - 24.0).max(24.0), pr.h),
+                        label,
                         size,
                         if active { 600 } else { 500 },
                         if active {
@@ -2772,7 +2788,7 @@ impl AppUi {
                         } else {
                             Theme::text_primary()
                         },
-                        TextAlign::Center,
+                        TextAlign::Left,
                         true,
                         false,
                     );
@@ -6080,5 +6096,22 @@ pub(in crate::app_ui) const fn visual_render_tier_description(
         VisualRenderTier::Lossless => "完整的折射和色散效果。",
         VisualRenderTier::Balanced => "降低 GPU 占用。",
         VisualRenderTier::Eco => "最省电（默认）。",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_colour_sample_and_its_name_stand_in_the_middle_of_the_button() {
+        let button = RectF::new(40.0, 10.0, 100.0, 28.0);
+        for name_w in [23.0, 35.0, 500.0] {
+            let (sample, name) = swatch_and_label(button, name_w);
+            let left = sample - SWATCH_R - button.x;
+            let right = button.right() - (name.right() - 1.0);
+            assert!((left - right).abs() < 0.01 && left >= 5.9, "{name_w}: {left} and {right}");
+            assert!((name.x - (sample + SWATCH_R) - 6.0).abs() < 0.01);
+        }
     }
 }
