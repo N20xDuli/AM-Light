@@ -366,8 +366,14 @@ impl AppUi {
         }
         let white = Color::rgb(255, 255, 255);
         let base = match self.album_bg_expand.as_ref().filter(|ab| !ab.is_closing) {
-            Some(ab) if Theme::is_light() => white.lerp(ab.derived.pal0, 0.12),
-            Some(ab) => ab.derived.velvet_top.lerp(Color::rgb(0, 0, 0), 0.22),
+            Some(ab) => {
+                let tinted = if Theme::is_light() {
+                    white.lerp(ab.derived.pal0, 0.12)
+                } else {
+                    ab.derived.velvet_top.lerp(Color::rgb(0, 0, 0), 0.22)
+                };
+                Theme::bg_primary().lerp(tinted, smoothstep(0.0, 1.0, ab.strength))
+            }
             None => Theme::bg_primary(),
         };
         let a = if over_picture { 0.78 } else { 0.94 } * t;

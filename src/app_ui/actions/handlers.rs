@@ -72,6 +72,8 @@ impl AppUi {
                 if let Some(ref mut ab) = self.album_bg_expand {
                     if !self.settings.reduce_motion && start_expand_t > 0.02 {
                         ab.is_closing = true;
+                        // Without a card to fly back to, the colour fades with the page.
+                        ab.origin_from_card = return_target_meta.is_some();
                         ab.underlay_palette = None;
                         ab.palette_transitioning = false;
                         self.album_bg_expand_spring.mass = 1.0;
@@ -196,7 +198,7 @@ impl AppUi {
                 let prev_pal = self
                     .album_bg_expand
                     .as_ref()
-                    .filter(|a| !a.is_closing)
+                    .filter(|a| !a.is_closing && a.palette_resolved)
                     .map(|a| a.palette);
                 let prev_derived = self
                     .album_bg_expand
@@ -222,6 +224,7 @@ impl AppUi {
                     derived: init_derived,
                     derived_palette_tag: init_pal,
                     palette_resolved: prev_pal.is_some(),
+                    strength: prev_pal.and(self.album_bg_expand.as_ref()).map_or(0.0, |a| a.strength),
                     underlay_palette: None,
                     underlay_derived: None,
                     palette_transitioning: false,

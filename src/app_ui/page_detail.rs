@@ -329,7 +329,7 @@ impl AppUi {
         let has_hero_launch = self.cover_launch_anim.is_some()
             && matches!(self.route, PageRoute::ContainerDetail { .. });
         let has_hero_return = self.cover_return_anim.is_some()
-            || self.album_bg_expand.as_ref().is_some_and(|ab| ab.is_closing);
+            || self.cover_colour_retracts();
         let trans_t = self.route_trans.clamp(0.0, 1.0);
         let ease = 1.0 - (1.0 - trans_t).powi(4);
         let trans_dy = self.page_shift_y();

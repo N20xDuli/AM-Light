@@ -2857,6 +2857,8 @@ pub struct AlbumBgExpandState {
     /// `sync_derived_if_palette_mutated` recomputes `derived` automatically.
     pub derived_palette_tag: [Color; 4],
     pub palette_resolved: bool,
+    /// How much of the colour shows. It stays at 0 until the colours of the cover are known.
+    pub strength: f32,
     /// Outgoing detail backdrop palette retained beneath an in-page card-expand transition
     /// so Detail A -> Detail B card transitions never flash back to black.
     pub underlay_palette: Option<[Color; 4]>,

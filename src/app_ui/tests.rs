@@ -9928,7 +9928,7 @@ fn unit2_transitions_light_glass_idle_note_and_local_copy_proof() {
     );
 
     // 2. Item 3(b): Click in-page Album B (sapphire blue) card while on Crimson Artist detail!
-    //    MUST preserve Crimson Artist underlay_palette and expand sapphire sheet from card with ZERO black flash!
+    //    MUST preserve Crimson Artist underlay_palette and turn into sapphire with ZERO black flash!
     ui.execute_action(UiAction::OpenContainerFromCard {
         kind: "albums".to_string(),
         id: "album-sapphire".to_string(),
@@ -9962,7 +9962,7 @@ fn unit2_transitions_light_glass_idle_note_and_local_copy_proof() {
         .readback_backbuffer_bgra()
         .expect("readback mid-flight card expand");
     assert_eq!((bw, bh), (1280, 820));
-    // Sample outside expanding sheet at upper-right area `(1180, 90)`: MUST still carry warm crimson
+    // Sample the bare upper right at `(1180, 90)`: MUST still carry warm crimson
     // Artist A backdrop rather than flashing to pure black `(R <= 16, G <= 16, B <= 16)`!
     let idx_out = ((90usize * 1280usize) + 1180usize) * 4;
     let out_b = bgra[idx_out];
@@ -9971,15 +9971,6 @@ fn unit2_transitions_light_glass_idle_note_and_local_copy_proof() {
     assert!(
         out_r > 28 && out_r > out_b.saturating_add(8),
         "Outer canvas during Detail A -> Detail B card expand must retain warm Artist A crimson backdrop (not black!), got RGB=({out_r},{out_g},{out_b})"
-    );
-    // Sample inside expanding sheet at `(650, 530)` (center of clicked sapphire card): MUST carry sapphire blue!
-    let idx_in = ((530usize * 1280usize) + 650usize) * 4;
-    let in_b = bgra[idx_in];
-    let in_g = bgra[idx_in + 1];
-    let in_r = bgra[idx_in + 2];
-    assert!(
-        in_b > in_r.saturating_add(10),
-        "Expanding card backdrop inside sheet must carry incoming sapphire blue, got RGB=({in_r},{in_g},{in_b})"
     );
     if let Ok(dir) = std::env::var("AM_LIGHT_SAVE_UNIT2_PROOF_DIR") {
         let p = std::path::PathBuf::from(&dir);
@@ -9991,7 +9982,15 @@ fn unit2_transitions_light_glass_idle_note_and_local_copy_proof() {
 
     // Settle Album B to expand_t == 1.0 -> underlay_palette clears automatically
     ui.album_bg_expand_spring.snap(1.0);
-    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    for _ in 0..12 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    let (_, _, bgra) = renderer.readback_backbuffer_bgra().expect("readback settled card");
+    let (in_b, in_g, in_r) = (bgra[idx_out], bgra[idx_out + 1], bgra[idx_out + 2]);
+    assert!(
+        in_b > in_r.saturating_add(10),
+        "The whole canvas must carry incoming sapphire blue, got RGB=({in_r},{in_g},{in_b})"
+    );
     assert!(
         ui.album_bg_expand
             .as_ref()
@@ -16138,15 +16137,8 @@ fn album_open_and_close_backdrop_zorder_and_proof_shots() {
     assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
     let (_, _, open_mid_px) = renderer.readback_backbuffer_bgra().expect("readback open mid");
 
-    // 1) Verify hero title text region `(x = 528..740, y = 80..126)` (OUTSIDE partial expanding sheet!)
-    //    contains bright crisp white glyphs (NEVER clipped off by the partial expanding backdrop sheet!)
-    let (sheet_open, _) =
-        D2DRenderer::compute_album_expand_sheet_rect(RectF::new(0.0, 0.0, 1280.0, 820.0), origin_card, 0.45);
-    assert!(
-        sheet_open.y > 140.0,
-        "test geometry requires hero title row (y~98) above partial expanding sheet top ({})",
-        sheet_open.y
-    );
+    // 1) Verify hero title text region `(x = 528..740, y = 80..126)` contains bright crisp white
+    //    glyphs: the colour coming up lies below them.
     let mut hero_bright_px = 0u32;
     for y in 84..128usize {
         for x in 528..740usize {
@@ -16158,10 +16150,10 @@ fn album_open_and_close_backdrop_zorder_and_proof_shots() {
     }
     assert!(
         hero_bright_px >= 120,
-        "Hero title text outside partial expanding sheet MUST remain unclipped and crisp on top (got {hero_bright_px} bright glyph px)"
+        "Hero title text MUST remain unclipped and crisp on top (got {hero_bright_px} bright glyph px)"
     );
 
-    // 2) Verify flying cover center renders crisp emerald cover art strictly above the expanding backdrop
+    // 2) Verify flying cover center renders crisp emerald cover art strictly above the backdrop
     let art_target = RectF::new(272.0, 74.0, 228.0, 228.0);
     let fly_cx = (origin_card.x + (art_target.x - origin_card.x) * 0.45
         + (origin_card.w + (art_target.w - origin_card.w) * 0.45) * 0.5) as usize;
@@ -16181,13 +16173,16 @@ fn album_open_and_close_backdrop_zorder_and_proof_shots() {
     }
 
     // --- PART B: Album CLOSING mid-transition (`ab.is_closing = true`, `expand_t = 0.62`) ---
-    // Navigate back to Home while retracting crimson backdrop spans directly over bright gold card #0!
+    // Navigate back to Home while the leaving crimson still lies under the bright gold card #0!
     ui.album_bg_expand_spring.snap(1.0);
     ui.album_bg_expand_spring.target = 1.0;
     ui.navigate_to(PageRoute::Home);
+    // Without the pages fading into each other.
+    ui.page_fade_pending = false;
+    ui.route_trans = 1.0;
     if let Some(ref mut ab) = ui.album_bg_expand {
         ab.is_closing = true;
-        ab.origin_rect = RectF::new(500.0, 180.0, 180.0, 180.0);
+        ab.strength = 1.0;
         ab.palette = [
             Color::rgb(210, 28, 42),
             Color::rgb(160, 18, 56),
@@ -16201,30 +16196,20 @@ fn album_open_and_close_backdrop_zorder_and_proof_shots() {
     assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
     let (_, _, close_mid_px) = renderer.readback_backbuffer_bgra().expect("readback close mid");
 
-    // Verify bright gold card #0 artwork pixel `(gx, gy)` is INSIDE the retracting crimson sheet rect,
-    // AND yet retains its crisp untouched golden RGB (NOT covered by the retracting crimson backdrop!)
-    let (sheet_close, _) = D2DRenderer::compute_album_expand_sheet_rect(
-        RectF::new(0.0, 0.0, 1280.0, 820.0),
-        RectF::new(500.0, 180.0, 180.0, 180.0),
-        0.62,
-    );
-    assert!(
-        sheet_close.contains(gx as f32, gy as f32),
-        "gold card sample ({gx},{gy}) must lie inside retracting sheet {sheet_close:?}"
-    );
+    // The bright gold card #0 keeps its crisp untouched golden RGB: the crimson lies below it.
     let ci = (gy * 1280 + gx) * 4;
     let (cb, cg, cr) = (close_mid_px[ci], close_mid_px[ci + 1], close_mid_px[ci + 2]);
     let card_diff = cr.abs_diff(base_r).max(cg.abs_diff(base_g)).max(cb.abs_diff(base_b));
     assert!(
         card_diff <= 2,
-        "Closing retract backdrop MUST render strictly BELOW Home card artwork! Expected gold RGB=({base_r},{base_g},{base_b}), got RGB=({cr},{cg},{cb}) (diff={card_diff})"
+        "The leaving colour MUST render strictly BELOW Home card artwork! Expected gold RGB=({base_r},{base_g},{base_b}), got RGB=({cr},{cg},{cb}) (diff={card_diff})"
     );
-    // And verify empty canvas inside `sheet_close` (e.g. lower area `(640, 560)`) DOES show the warm crimson retracting backdrop!
+    // And the empty canvas around the cards, at `(640, 560)`, still shows it.
     let ei = (560usize * 1280 + 640usize) * 4;
     let (eb, eg, er) = (close_mid_px[ei], close_mid_px[ei + 1], close_mid_px[ei + 2]);
     assert!(
         er > 24 && er > eb.saturating_add(8),
-        "Retracting crimson backdrop must still be visible in empty canvas gap (640,560) behind cards, got RGB=({er},{eg},{eb})"
+        "The leaving crimson must still be visible in empty canvas gap (640,560) behind cards, got RGB=({er},{eg},{eb})"
     );
 
     if let Some(ref dir) = proof_dir {
@@ -18874,6 +18859,7 @@ fn sidebar_reflection_continuous_during_album_open_settled_and_close() {
                 ab.palette = pal;
             }
             ab.palette_resolved = true;
+            ab.strength = 1.0;
             ab.palette_transitioning = false;
             ab.underlay_palette = None;
         }

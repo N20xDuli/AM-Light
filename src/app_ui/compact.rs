@@ -55,7 +55,7 @@ impl AppUi {
         let pushed_trans = ease < 0.996 && r.push_opacity_layer(win, 0.20 + 0.80 * ease);
         // Scrolled content dissolves on its way below the top controls instead of colliding with them.
         let pushed_edge = r.push_scroll_box_fade_layer(win, self.scroll_y.clamp(0.0, top).round(), 0.0);
-        let origin = top - self.scroll_y + (1.0 - ease) * 18.0 * self.route_trans_dir;
+        let origin = top - self.scroll_y;
         let mut y = origin;
         let custom = matches!(route, PageRoute::Home | PageRoute::Browse)
             && self.settings.playback_backend == PlaybackBackend::CustomSource;

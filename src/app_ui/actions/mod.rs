@@ -154,7 +154,11 @@ impl AppUi {
                     if matches!(self.route, PageRoute::ContainerDetail { .. }) {
                         self.album_bg_expand
                             .as_ref()
-                            .filter(|ab| !ab.is_closing && self.album_bg_expand_spring.value > 0.05)
+                            .filter(|ab| {
+                                !ab.is_closing
+                                    && ab.palette_resolved
+                                    && self.album_bg_expand_spring.value > 0.05
+                            })
                             .map(|ab| ab.palette)
                     } else {
                         None
@@ -201,6 +205,7 @@ impl AppUi {
                         derived: initial_derived,
                         derived_palette_tag: initial_palette,
                         palette_resolved: false,
+                        strength: 0.0,
                         underlay_palette: prev_underlay_palette,
                         underlay_derived: prev_underlay_derived,
                         palette_transitioning: false,

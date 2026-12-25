@@ -582,6 +582,7 @@ impl AppUi {
             // animates the sidebar color tint at full refresh rate.
             let q = if ab.palette_transitioning { 12.0 } else { 48.0 };
             let st = ab.derived.sidebar_tint;
+            ((ab.strength * q).round() as u8).hash(&mut h);
             ((st.r * q).round() as u8).hash(&mut h);
             ((st.g * q).round() as u8).hash(&mut h);
             ((st.b * q).round() as u8).hash(&mut h);
@@ -704,7 +705,7 @@ impl AppUi {
                     let sheen_t = if ab.underlay_palette.is_some() {
                         1.0
                     } else {
-                        expand_t
+                        expand_t * ab.strength
                     };
                     if sheen_t > 0.01 {
                         r.fill_rect(sb, Theme::ink(0.025 * sheen_t));

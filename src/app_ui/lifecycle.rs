@@ -3835,6 +3835,7 @@ impl AppUi {
             ab.target_id.hash(&mut ch);
             ab.palette_resolved.hash(&mut ch);
             ab.underlay_palette.is_some().hash(&mut ch);
+            ab.strength.to_bits().hash(&mut ch);
             ab.palette_transitioning.hash(&mut ch);
             ab.is_closing.hash(&mut ch);
             for c in ab.palette {

@@ -1,5 +1,9 @@
 use super::*;
 
+fn step_towards(from: f32, to: f32, by: f32) -> f32 {
+    from + (to - from).clamp(-by, by)
+}
+
 impl AppUi {
     // ========================================================================
     // Master Frame Step & Direct2D Render Pass
@@ -975,7 +979,9 @@ impl AppUi {
                 }
             } else if want_ab && self.album_bg_expand_spring.value >= 0.992 {
                 if let Some(ref mut ab) = self.album_bg_expand {
-                    ab.underlay_palette = None;
+                    if ab.strength >= 1.0 {
+                        ab.underlay_palette = None;
+                    }
                 }
                 // Keep `cover_launch_anim` synchronized with `album_bg_expand_spring` settle!
                 if self
@@ -2368,6 +2374,9 @@ impl AppUi {
             0.0
         };
         let docked_sb_x = -(1.0 - sb_open_t) * Theme::SIDEBAR_WIDTH;
+        //
+        // The colour comes up everywhere at once and goes the same way, as in Apple Music: nothing
+        // coloured grows over the page or the sidebar.
         let docked_sb_rect = RectF::new(docked_sb_x, 0.0, Theme::SIDEBAR_WIDTH, win_h);
         let docked_sb_alpha = (sb_open_t * 1.28).clamp(0.0, 1.0);
         let docked_sb_backdrop_at_z0 = docked_sb_visible
@@ -2393,35 +2402,23 @@ impl AppUi {
         // top bar buttons, and the bottom floating mini player!
         if let Some(ref ab) = self.album_bg_expand {
             let expand_t = self.album_bg_expand_spring.value.clamp(0.0, 1.0);
-            if !ab.is_closing && matches!(self.route, PageRoute::ContainerDetail { .. }) {
-                let backdrop_alpha = if pre_drew_custom_bg { 0.88 } else { 1.0 };
-                if let Some(underlay_derived) = ab.underlay_derived.filter(|_| expand_t < 0.996) {
-                    r.draw_album_expand_derived_backdrop(
-                        win_rect,
-                        win_rect,
-                        1.0,
-                        underlay_derived,
-                        backdrop_alpha,
-                    );
+            let shown = expand_t * smoothstep(0.0, 1.0, ab.strength);
+            let full = if pre_drew_custom_bg { 0.88 } else { 1.0 };
+            let visible = if ab.is_closing {
+                !on_visualizer_page
+            } else {
+                matches!(self.route, PageRoute::ContainerDetail { .. })
+            };
+            if visible {
+                if let Some(below) = ab.underlay_derived.filter(|_| shown < 0.996) {
+                    r.draw_album_expand_derived_backdrop(win_rect, win_rect, 1.0, below, full);
                 }
-                if expand_t > 0.004 {
-                    r.draw_album_expand_derived_backdrop(
-                        win_rect,
-                        ab.origin_rect,
-                        expand_t,
-                        ab.derived,
-                        backdrop_alpha,
-                    );
-                }
-            } else if ab.is_closing && !on_visualizer_page && expand_t > 0.008 {
-                let base_retract_a = if pre_drew_custom_bg { 0.84 } else { 0.92 };
-                let retract_alpha = smoothstep(0.0, 0.35, expand_t) * base_retract_a;
                 r.draw_album_expand_derived_backdrop(
                     win_rect,
-                    ab.origin_rect,
-                    expand_t,
+                    win_rect,
+                    1.0,
                     ab.derived,
-                    retract_alpha,
+                    full * shown,
                 );
             }
         }
@@ -3150,6 +3147,8 @@ impl AppUi {
                 if !demo.is_gpu_shader() && r.has_audiolink_gpu() {
                     r.release_audiolink_gpu_only();
                 }
+        // The colour comes and goes with the page.
+        let fade = if self.settings.reduce_motion { 1.0 } else { self.frame_dt / PAGE_FADE_SEC };
                 if demo != crate::viz_audiolink_gpu::AudioLinkDemo::SilkBackdrop
                     && r.has_viz_shaders_gpu()
                 {
@@ -3163,6 +3162,9 @@ impl AppUi {
                 if self.viz_state.has_allocated_wmp_alchemy() || r.has_audiolink_gpu() {
                     self.viz_state.release_audiolink_resources();
                     r.release_audiolink_gpu_resources();
+            // Loaded, and there is no cover to take a colour from.
+            let colourless = candidate_url.as_deref().unwrap_or("").is_empty()
+                && self.detail_data.as_ref().is_some_and(|d| d.id == ab.target_id);
                 } else {
                     self.viz_state.release_audiolink_resources();
                 }
@@ -3194,9 +3196,23 @@ impl AppUi {
                 .or_else(|| {
                     (self.pending_detail_id == ab.target_id)
                         .then(|| self.pending_detail_artwork.clone())
+            if !ab.palette_resolved {
+                ab.strength = 0.0;
+            } else {
+                let want = if colourless { 0.0 } else { 1.0 };
+                ab.strength = step_towards(ab.strength, want, fade);
+                still_transitioning |= ab.strength != want;
+            }
                         .flatten()
                 });
             let mut still_transitioning = false;
+            if ab.is_closing && !ab.origin_from_card {
+                ab.strength = step_towards(ab.strength, 0.0, fade);
+                if ab.strength <= 0.0 {
+                    self.album_bg_expand_spring.snap(0.0);
+                    return;
+                }
+            }
             if let Some(ref u) = candidate_url {
                 if !u.is_empty() {
                     if !r.has_artwork(u, true) && !r.has_artwork(u, false) {

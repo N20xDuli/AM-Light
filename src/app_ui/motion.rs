@@ -314,7 +314,7 @@ impl ScrollRestore {
 }
 
 /// How long the old page takes to fade out over the new one.
-const PAGE_FADE_SEC: f32 = 0.20;
+pub(in crate::app_ui) const PAGE_FADE_SEC: f32 = 0.20;
 
 impl AppUi {
     /// Plays the change of page: `dir` is `1.0` forwards and `-1.0` back.
@@ -361,7 +361,7 @@ impl AppUi {
                 || self.lyrics_open_spring.value > 0.02
                 || self.cover_launch_anim.is_some()
                 || self.cover_return_anim.is_some()
-                || self.album_bg_expand.as_ref().is_some_and(|ab| ab.is_closing)
+                || self.cover_colour_retracts()
                 || (self.last_win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH
                     && self.sidebar_open_spring.value > 0.02);
             self.page_fade_t = if !has_own && r.capture_crossfade_snapshot() {
@@ -378,19 +378,18 @@ impl AppUi {
         }
     }
 
-    /// Vertical offset of the page: slide of a route change and overscroll.
+    /// The cover flies back to its card, and its colour leaves with it.
+    pub(in crate::app_ui) fn cover_colour_retracts(&self) -> bool {
+        self.album_bg_expand.as_ref().is_some_and(|ab| ab.is_closing && ab.origin_from_card)
+    }
+
+    /// Vertical offset of the page past its end. A change of page does not move it: people switch
+    /// all the time, and Apple Music swaps the page in place.
     pub(in crate::app_ui) fn page_shift_y(&self) -> f32 {
-        let hero = (self.cover_launch_anim.is_some()
-            && matches!(self.route, PageRoute::ContainerDetail { .. }))
-            || self.cover_return_anim.is_some()
-            || self.album_bg_expand.as_ref().is_some_and(|ab| ab.is_closing);
         if self.settings.reduce_motion {
             0.0
-        } else if hero {
-            self.page_stretch.y
         } else {
-            let left = 1.0 - self.route_trans.clamp(0.0, 1.0);
-            left.powi(4) * 18.0 * self.route_trans_dir + self.page_stretch.y
+            self.page_stretch.y
         }
     }
 
@@ -1070,6 +1069,124 @@ mod tests {
         }
         assert!((last.scale - 1.0).abs() < 0.01 && !ui.menu_turns.is_blending());
         assert_eq!(r.total_d2d_end_draw_errors(), 0);
+        // Both hold COM objects, which must be gone before COM is.
+        drop(ui);
+        drop(r);
+        destroy_offscreen_test_window(hwnd, com);
+    }
+
+    /// Opening a page tinted by its cover, from the sidebar or from a card, with the cover at hand
+    /// or late: the window never shows another colour first, and never changes it in one step.
+    #[test]
+    fn the_colour_of_a_cover_fades_in_and_out() {
+        use crate::app_ui::tests::{create_offscreen_test_renderer, destroy_offscreen_test_window};
+        use crate::d2d_renderer::DecodedArtworkCpu;
+        const DT: f32 = 1.0 / 60.0;
+        const LATE: usize = 25;
+        // Bare spots: the end of the sidebar, the top bar, and the page below its rows.
+        const SPOTS: [(u32, u32); 3] = [(150, 760), (700, 20), (1300, 700)];
+        let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("cover-colour");
+        let (hwnd, com, mut r) =
+            create_offscreen_test_renderer(windows::core::w!("AM Light cover colour test"));
+        r.resize(1366, 886, 1.0);
+        let look = |r: &mut D2DRenderer| {
+            let (w, _, px) = r.readback_backbuffer_bgra().unwrap();
+            SPOTS.map(|(x, y)| {
+                let p = ((y * w + x) * 4) as usize;
+                [px[p], px[p + 1], px[p + 2]]
+            })
+        };
+        let apart = |a: &[[u8; 3]; 3], b: &[[u8; 3]; 3]| {
+            let pairs = a.iter().flatten().zip(b.iter().flatten());
+            pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+        };
+        for (light, late, card) in [
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+            (false, false, true),
+            (false, true, false),
+        ] {
+            let case = format!("light {light}, late {late}, card {card}");
+            let url = format!("https://example.test/{light}{late}{card}.jpg");
+            let cover = || DecodedArtworkCpu {
+                pixels: [40, 200, 250, 255].repeat(64 * 64),
+                width: 64,
+                height: 64,
+                palette: [Color::rgb(250, 200, 40); 4],
+            };
+            let mut ui = page_ui();
+            ui.settings.playback_backend = PlaybackBackend::Local;
+            ui.settings.theme_mode = if light { AppThemeMode::Light } else { AppThemeMode::Dark };
+            ui.settings.ui_surface_style = UiSurfaceStyle::FrostedGlass;
+            ui.route = PageRoute::LibSongs;
+            ui.lib_songs = songs(4);
+            ui.mouse_pos = (-9999.0, -9999.0);
+            if !late {
+                assert!(r.upload_decoded_artwork(url.clone(), cover(), false));
+            }
+            for _ in 0..30 {
+                ui.step_and_render(&mut r, DT);
+            }
+            let plain = look(&mut r);
+
+            let (kind, id, title_hint) =
+                ("library-playlists".to_string(), "pl".to_string(), "Music".to_string());
+            ui.sidebar_playlists = vec![MediaCardItem {
+                id: id.clone(),
+                kind: kind.clone(),
+                title: title_hint.clone(),
+                subtitle: String::new(),
+                artwork_url: Some(url.clone()),
+                description: String::new(),
+                badge: None,
+                track_input: None,
+            }];
+            ui.execute_action(if card {
+                UiAction::OpenContainerFromCard {
+                    kind,
+                    id,
+                    title_hint,
+                    artwork_url: Some(url.clone()),
+                    motion_video_url: None,
+                    card_rect: RectF::new(720.0, 480.0, 190.0, 190.0),
+                    card_radius: 12.0,
+                }
+            } else {
+                UiAction::Navigate(PageRoute::ContainerDetail { kind, id, title_hint })
+            });
+            let mut last = plain;
+            let mut step = |ui: &mut AppUi, r: &mut D2DRenderer, frame: usize| {
+                ui.step_and_render(r, DT);
+                let now = look(r);
+                assert!(apart(&last, &now) <= 14, "{case}, frame {frame}: {last:?} to {now:?}");
+                last = now;
+                now
+            };
+            for i in 0..LATE {
+                let now = step(&mut ui, &mut r, i);
+                assert!(!late || apart(&plain, &now) <= 3, "{case}, frame {i}: {now:?}");
+            }
+            if late {
+                assert!(r.upload_decoded_artwork(url.clone(), cover(), false));
+                step(&mut ui, &mut r, LATE);
+                assert!(ui.has_active_album_bg_motion(), "{case}");
+            }
+            let mut tinted = plain;
+            for i in 0..30 {
+                tinted = step(&mut ui, &mut r, LATE + 1 + i);
+            }
+            assert!(apart(&plain, &tinted) > 14, "{case}: {tinted:?}");
+            assert!(!ui.has_active_album_bg_motion(), "{case}");
+
+            ui.execute_action(UiAction::NavigateBack);
+            for i in 0..40 {
+                step(&mut ui, &mut r, 100 + i);
+            }
+            assert!(apart(&plain, &look(&mut r)) <= 1 && ui.album_bg_expand.is_none(), "{case}");
+        }
+        assert_eq!(r.total_d2d_end_draw_errors(), 0);
+        drop(r);
         destroy_offscreen_test_window(hwnd, com);
     }
 }
