@@ -3,7 +3,7 @@ use crate::am_api::{EditorialItem, EditorialShelf, EditorialShelfKind};
 use crate::backends::{
     HomePageData, HomeSection, HomeSectionLayout, LibraryTabKind, NetEaseQrState, NetEaseQuality,
     PlatformCard, PlatformDetail, PlatformReleaseSection, PlayHistoryBundle, PlayHistoryEntry,
-    PlayRecordPeriod, PlayReportEvent, ResolvedAudioStream, ShelfMoreTarget,
+    PlayRecordPeriod, PlayReportEvent, PlayReportStage, ResolvedAudioStream, ShelfMoreTarget,
 };
 use crate::lyrics::{self, ParsedLyrics};
 use base64::{engine::general_purpose, Engine as _};
@@ -4111,11 +4111,35 @@ pub async fn fetch_play_history_bundle(
     })
 }
 
-/// Builds the `/api/feedback/weblog` JSON payload for a `PlayReportEvent` (validated numeric song ID).
-pub fn build_scrobble_weblog_payload(event: &PlayReportEvent) -> Option<Value> {
+/// Takes the logs of NetEase's own clients. The other hosts answer the same request with `200`
+/// and count nothing.
+const NE_CLIENTLOG: &str = "https://clientlog.music.163.com";
+/// The client whose logs this host counts, as header and as cookie.
+const NE_CLIENTLOG_IDENTITY: [(&str, &str); 3] =
+    [("os", "osx"), ("osver", "15.5"), ("appver", "3.1.10.5100")];
+const NE_CLIENTLOG_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+/// One log entry about a play: `startplay` puts the song into 最近播放, `play` counts it for
+/// 听歌排行 with the time that was really listened to. `None` without a numeric song ID.
+pub fn build_play_log(event: &PlayReportEvent, stage: PlayReportStage) -> Option<Value> {
     let sid = strip_ne_id(&event.track.id);
     let sid_num = sid.parse::<i64>().ok().filter(|&id| id > 0)?;
-    let played_secs = (event.played_sec.round() as i64).clamp(1, 86_400);
+    let source_id = event
+        .source_id
+        .as_deref()
+        .map(strip_ne_id)
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or_default();
+    let mut json = json!({
+        "id": sid_num,
+        "type": "song",
+        "mainsite": "1",
+        "mainsiteWeb": "1",
+        "content": format!("id={source_id}"),
+    });
+    if stage == PlayReportStage::Started {
+        return Some(json!({ "action": "startplay", "json": json }));
+    }
     let source = match event.source_kind.as_deref().unwrap_or("") {
         "ne-album" | "albums" => "album",
         "ne-artist" | "artists" => "artist",
@@ -4123,59 +4147,66 @@ pub fn build_scrobble_weblog_payload(event: &PlayReportEvent) -> Option<Value> {
         "ne-station" => "fm",
         _ => "list",
     };
-    let source_id = event
-        .source_id
-        .as_deref()
-        .map(strip_ne_id)
-        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
-        .unwrap_or_else(|| "0".to_string());
-    let end = if event.completed { "playend" } else { "ui" };
-
-    let logs = json!([{
-        "action": "play",
-        "json": {
-            "download": 0,
-            "end": end,
-            "id": sid_num,
-            "sourceId": source_id,
-            "time": played_secs,
-            "type": "song",
-            "wifi": 0,
-            "source": source,
-            "mainsite": 1,
-            "content": "",
-        }
-    }]);
-    Some(json!({ "logs": logs.to_string() }))
+    json["download"] = json!(0);
+    json["end"] = json!(if event.completed { "playend" } else { "ui" });
+    json["sourceId"] = json!(source_id);
+    json["time"] = json!((event.played_sec.round() as i64).clamp(1, 86_400));
+    json["wifi"] = json!(0);
+    json["source"] = json!(source);
+    Some(json!({ "action": "play", "json": json }))
 }
 
-/// Reports a completed or switched NetEase track play to `/api/feedback/weblog` via EAPI
-/// (with plain POST fallback). Designed to be called asynchronously off the UI thread.
-pub async fn report_play_scrobble(event: &PlayReportEvent, cookie: &str) -> Result<(), String> {
-    let norm = normalize_netease_cookie(cookie);
-    if !has_music_u_cookie(&norm) {
-        return Err("未登录网易云账号，跳过听歌打卡上报".to_string());
+/// Header object of a client log: the usual one with the identity that is counted.
+fn client_log_header(cookie: &str) -> Value {
+    let mut header = build_eapi_header_json(Some(cookie));
+    for (key, value) in NE_CLIENTLOG_IDENTITY {
+        header[key] = json!(value);
     }
-    let payload = build_scrobble_weblog_payload(event)
-        .ok_or_else(|| format!("无效的网易云上报歌曲 ID: {}", event.track.id))?;
-    let logs_str = payload
-        .get("logs")
-        .and_then(Value::as_str)
-        .unwrap_or("[]")
-        .to_string();
-    let json = ne_eapi_or_post_json(
-        "/api/feedback/weblog",
-        payload,
-        "https://music.163.com/api/feedback/weblog",
-        &[("logs", logs_str)],
-        Some(&norm),
-    )
-    .await?;
-    let code = json.get("code").and_then(Value::as_i64).unwrap_or(200);
-    if code == 200 {
-        Ok(())
-    } else {
-        Err(format!("网易云听歌记录上报失败 (code {code})"))
+    header
+}
+
+/// Sends one message about a play to the user's NetEase account.
+pub async fn report_play(
+    event: &PlayReportEvent,
+    stage: PlayReportStage,
+    cookie: &str,
+) -> Result<(), String> {
+    const PATH: &str = "/api/feedback/weblog";
+    let cookie = normalize_netease_cookie(cookie);
+    if !has_music_u_cookie(&cookie) {
+        return Err("未登录网易云账号".to_string());
+    }
+    let entry = build_play_log(event, stage)
+        .ok_or_else(|| format!("无效的歌曲 ID: {}", event.track.id))?;
+    let header = client_log_header(&cookie);
+    let cookie_header = header
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| v.as_str().filter(|v| !v.is_empty()).map(|v| format!("{k}={v}")))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let body = json!({
+        "logs": Value::Array(vec![entry]).to_string(),
+        "e_r": false,
+        "header": header,
+    });
+    let params = crate::listen_together::eapi_encrypt_params(PATH, &body.to_string());
+    let resp = NE_HTTP
+        .post(&format!("{NE_CLIENTLOG}/eapi/feedback/weblog"))
+        .header("Referer", NE_REFERER)
+        .header("User-Agent", NE_CLIENTLOG_UA)
+        .header("Cookie", cookie_header)
+        .form(&[("params", params.as_str())])
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    let status = resp.status().as_u16();
+    let answer = resp.json::<Value>().await.unwrap_or(Value::Null);
+    match answer.get("code").and_then(Value::as_i64) {
+        Some(200) => Ok(()),
+        Some(code) => Err(format!("code {code}")),
+        None => Err(format!("HTTP {status}")),
     }
 }
 
@@ -7873,7 +7904,7 @@ mod tests {
     }
 
     #[test]
-    fn build_scrobble_weblog_payload_maps_sources_and_rejects_invalid_ids() {
+    fn a_play_is_logged_as_started_and_as_finished() {
         let ev = PlayReportEvent {
             backend: crate::backends::PlaybackBackend::NetEase,
             track: AgentTrackInput {
@@ -7887,24 +7918,35 @@ mod tests {
             source_id: Some("18905".to_string()),
             completed: true,
         };
-        let payload = build_scrobble_weblog_payload(&ev).expect("valid weblog payload");
-        let logs_str = payload.get("logs").and_then(Value::as_str).unwrap();
-        let logs: Value = serde_json::from_str(logs_str).unwrap();
-        assert_eq!(logs[0]["action"], "play");
-        assert_eq!(logs[0]["json"]["id"], 186016);
-        assert_eq!(logs[0]["json"]["time"], 193);
-        assert_eq!(logs[0]["json"]["source"], "album");
-        assert_eq!(logs[0]["json"]["sourceId"], "18905");
-        assert_eq!(logs[0]["json"]["end"], "playend");
+        assert_eq!(
+            build_play_log(&ev, PlayReportStage::Started).unwrap(),
+            json!({ "action": "startplay", "json": {
+                "id": 186016, "type": "song", "mainsite": "1", "mainsiteWeb": "1",
+                "content": "id=18905",
+            }})
+        );
+        assert_eq!(
+            build_play_log(&ev, PlayReportStage::Finished).unwrap(),
+            json!({ "action": "play", "json": {
+                "id": 186016, "type": "song", "mainsite": "1", "mainsiteWeb": "1",
+                "content": "id=18905", "download": 0, "end": "playend", "sourceId": "18905",
+                "time": 193, "wifi": 0, "source": "album",
+            }})
+        );
+        let skipped = PlayReportEvent { completed: false, source_id: None, ..ev.clone() };
+        let log = build_play_log(&skipped, PlayReportStage::Finished).unwrap();
+        assert_eq!((&log["json"]["end"], &log["json"]["content"]), (&json!("ui"), &json!("id=")));
 
         let bad = PlayReportEvent {
-            track: AgentTrackInput {
-                id: "not-a-number".to_string(),
-                ..Default::default()
-            },
+            track: AgentTrackInput { id: "not-a-number".to_string(), ..Default::default() },
             ..ev
         };
-        assert!(build_scrobble_weblog_payload(&bad).is_none());
+        for stage in [PlayReportStage::Started, PlayReportStage::Finished] {
+            assert!(build_play_log(&bad, stage).is_none());
+        }
+        let header = client_log_header("MUSIC_U=0123456789abcdef; os=pc; __csrf=ab");
+        assert_eq!(header["os"], "osx");
+        assert_eq!(header["MUSIC_U"], "0123456789abcdef");
     }
 
     #[test]

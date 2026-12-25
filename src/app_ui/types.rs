@@ -2486,6 +2486,7 @@ pub struct LocalUiAnimState {
     pub(in crate::app_ui) more_turn: motion::MenuTurn,
     /// The same for the menu that adds selected songs to a playlist
     pub playlist_popover_t: f32,
+    pub(in crate::app_ui) playlist_turn: motion::MenuTurn,
     /// Search pill focus/blur blend (`0.0..=1.0`) and animated width (DIP)
     pub search_focus_t: f32,
     pub search_w: f32,
@@ -2509,6 +2510,7 @@ impl Default for LocalUiAnimState {
             more_popover_t: 0.0,
             more_turn: motion::MenuTurn::default(),
             playlist_popover_t: 0.0,
+            playlist_turn: motion::MenuTurn::default(),
             search_focus_t: 0.0,
             search_w: 138.0,
             search_w_target: 138.0,
@@ -2921,6 +2923,8 @@ pub struct LiquidGlassMorePose {
     pub radius: f32,
     pub alpha: f32,
     pub content_scale: f32,
+    /// Point that stays in place while the content is scaled.
+    pub content_origin: (f32, f32),
     pub content_ty: f32,
     pub blur_boost: f32,
     pub shadow_scale: f32,
@@ -3007,6 +3011,41 @@ pub(in crate::app_ui) fn menu_shape(t: f32, closing: bool) -> motion::MenuShape 
     }
 }
 
+/// Shape of a menu without Liquid Glass: it fades in while it grows a little from its button and
+/// fades out where it is.
+pub(in crate::app_ui) fn plain_menu_shape(t: f32, closing: bool) -> motion::MenuShape {
+    let t = t.clamp(0.0, 1.0);
+    let (scale, alpha) = if closing {
+        (1.0, t)
+    } else {
+        (1.0 - 0.06 * (1.0 - t).powi(3), smoothstep(0.0, 0.6, t))
+    };
+    motion::MenuShape {
+        scale,
+        alpha,
+        content_scale: scale,
+        content_ty: 0.0,
+        radius_add: 0.0,
+    }
+}
+
+/// Progress at which [`plain_menu_shape`] is as visible as `alpha`.
+pub(in crate::app_ui) fn plain_menu_progress_at_alpha(alpha: f32, closing: bool) -> f32 {
+    if closing {
+        return alpha.clamp(0.0, 1.0);
+    }
+    let (mut lo, mut hi) = (0.0f32, 0.6f32);
+    for _ in 0..16 {
+        let mid = (lo + hi) * 0.5;
+        if plain_menu_shape(mid, false).alpha < alpha {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi
+}
+
 /// Progress at which the opening or closing curve first passes `scale`.
 pub(in crate::app_ui) fn menu_progress_at_scale(scale: f32, closing: bool) -> f32 {
     let tab: &[(f32, f32)] = if closing {
@@ -3045,6 +3084,7 @@ pub fn compute_liquid_glass_more_pose(
             radius: target_radius.min(target.w * 0.5).min(target.h * 0.5),
             alpha: 1.0,
             content_scale: 1.0,
+            content_origin: (target.center_x(), target.center_y()),
             content_ty: 0.0,
             blur_boost: 0.0,
             shadow_scale: 1.0,
@@ -3057,6 +3097,7 @@ pub fn compute_liquid_glass_more_pose(
         target_radius,
         open_t,
         menu_shape(open_t, is_closing),
+        false,
     )
 }
 
@@ -3069,9 +3110,14 @@ pub(in crate::app_ui) fn compute_turned_menu_pose(
     is_closing: bool,
     turn: &motion::MenuTurn,
 ) -> LiquidGlassMorePose {
+    let resting = !is_closing && open_t >= 0.996;
     if turn.is_blending() {
-        menu_pose(target, anchor_rect, target_radius, open_t, turn.shape(open_t))
+        menu_pose(target, anchor_rect, target_radius, open_t, turn.shape(open_t), turn.plain)
+    } else if turn.plain && !resting {
+        let shape = plain_menu_shape(open_t, is_closing);
+        menu_pose(target, anchor_rect, target_radius, open_t, shape, true)
     } else {
+        let open_t = if turn.plain { 1.0 } else { open_t };
         compute_liquid_glass_more_pose(target, anchor_rect, target_radius, open_t, is_closing)
     }
 }
@@ -3082,6 +3128,7 @@ fn menu_pose(
     target_radius: f32,
     open_t: f32,
     shape: motion::MenuShape,
+    plain: bool,
 ) -> LiquidGlassMorePose {
     let tc = open_t.clamp(0.0, 1.0);
     let scale = shape.scale;
@@ -3113,6 +3160,8 @@ fn menu_pose(
         radius,
         alpha,
         content_scale: shape.content_scale,
+        // Glass moves over its content, a plain menu grows as a whole.
+        content_origin: if plain { (ax, ay) } else { (target.center_x(), target.center_y()) },
         content_ty: shape.content_ty * target.h,
         blur_boost: blur_t * 1.45,
         shadow_scale: (0.35 + 0.65 * tc) * alpha,
@@ -3585,6 +3634,8 @@ pub const PLAY_HISTORY_SCHEMA_VERSION: u32 = 1;
 pub const PLAY_HISTORY_MAX_PER_BACKEND: usize = 300;
 /// Minimum active playback seconds before recording/scrobbling a track into listening history.
 pub const PLAY_HISTORY_REPORT_MIN_SEC: f64 = 15.0;
+/// A song skipped sooner than this was not listened to.
+pub const PLAY_REPORT_START_SEC: f64 = 5.0;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -3681,8 +3732,24 @@ pub(in crate::app_ui) struct ActivePlaySession {
     pub(in crate::app_ui) last_tick: Instant,
     pub(in crate::app_ui) reported_local: bool,
     pub(in crate::app_ui) reported_cloud: bool,
+    pub(in crate::app_ui) reported_start: bool,
     pub(in crate::app_ui) source_kind: Option<String>,
     pub(in crate::app_ui) source_id: Option<String>,
+}
+
+impl ActivePlaySession {
+    /// What a service is told about this play.
+    pub(in crate::app_ui) fn report(&self, completed: bool) -> PlayReportEvent {
+        PlayReportEvent {
+            backend: self.backend,
+            track: self.track.clone(),
+            played_sec: self.accumulated_sec,
+            duration_sec: self.track.duration_sec,
+            source_kind: self.source_kind.clone(),
+            source_id: self.source_id.clone(),
+            completed,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

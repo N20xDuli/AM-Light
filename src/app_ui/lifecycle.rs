@@ -777,7 +777,6 @@ impl AppUi {
             volume_popover_leave_sec: 0.0,
             more_popover_rect: RectF::default(),
             sidebar_footer_popover_anchor: RectF::default(),
-            sidebar_footer_popover_anchor_radius: 10.0,
             sidebar_footer_popover_rect: RectF::default(),
             more_popover_artist_submenu_open: false,
             more_popover_artist_row_rect: RectF::default(),
@@ -791,7 +790,7 @@ impl AppUi {
             context_submenu_open_spring: lyrics::Spring1D::new(0.0, 1.0, 380.0, 29.0),
             queue_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 220.0, 26.0),
             more_popover_open_spring: lyrics::Spring1D::new(0.0, 1.0, 220.0, 26.0),
-            sidebar_footer_popover_morph: crate::popover_morph::LrPopoverMorph::new(),
+            sidebar_footer_popover_t: 0.0,
             compact_tab_x: crate::popover_morph::LrAnimated::new(
                 0.0,
                 crate::popover_morph::LrSpring::new(0.38, 0.18),
@@ -1178,20 +1177,15 @@ impl AppUi {
         )
     }
 
+    /// What there is to say about the direct output, empty while it is off or simply works.
     pub fn local_bitperfect_status_summary(&self) -> (String, Color) {
         if !self.settings.local_bitperfect_enabled {
-            return (
-                "无损音轨绕过系统混音直出硬件".to_string(),
-                Theme::text_muted(),
-            );
+            return (String::new(), Theme::text_muted());
         }
         let s = crate::native_player::bitperfect_status_text();
         let trimmed = s.trim();
         if trimmed.is_empty() {
-            return (
-                "已开启 · 等待播放无损音轨".to_string(),
-                Theme::signal_amber(),
-            );
+            return (String::new(), Theme::text_muted());
         }
         let is_err = trimmed.contains("失败")
             || trimmed.contains("无法")
@@ -4180,6 +4174,24 @@ impl AppUi {
         }
     }
 
+    /// Moves the clock of one menu on. A menu whose spring was put at its end opens at once.
+    pub(in crate::app_ui) fn step_menu_clock(
+        turn: &mut motion::MenuTurn,
+        t: &mut f32,
+        spring: &lyrics::Spring1D,
+        open: bool,
+        dt: f32,
+        reduce_motion: bool,
+    ) {
+        let at_end = open && spring.value >= 0.998 && spring.velocity.abs() < 0.001 && *t == 0.0;
+        if reduce_motion || at_end {
+            turn.follow(t, !open, dt);
+            *t = f32::from(open);
+        } else {
+            turn.tick(t, open, dt);
+        }
+    }
+
     #[inline]
     pub(in crate::app_ui) fn overlay_spring_is_animating(
         spring: &lyrics::Spring1D,
@@ -4234,6 +4246,12 @@ impl AppUi {
                 } else {
                     self.volume_popover_anim_t > 0.004
                 });
+        let footer_linear_active = !rm
+            && if self.show_sidebar_footer_popover {
+                self.sidebar_footer_popover_t < 0.996
+            } else {
+                self.sidebar_footer_popover_t > 0.004
+            };
         ctx_linear_active
             || self.tooltip.needs_frame()
             || self.menu_nav.is_aiming()
@@ -4283,7 +4301,7 @@ impl AppUi {
             self.show_volume_popover,
             true,
             rm,
-        ) || self.sidebar_footer_popover_morph.is_animating(rm) || Self::overlay_spring_is_animating(
+        ) || footer_linear_active || Self::overlay_spring_is_animating(
             &self.lt_modal_open_spring,
             self.listen_together.modal_open,
             true,
@@ -4421,7 +4439,7 @@ impl AppUi {
             || self.volume_popover_open_spring.value > 0.012
             || self.volume_popover_anim_t > 0.008
             || self.show_sidebar_footer_popover
-            || self.sidebar_footer_popover_morph.is_visible()
+            || self.sidebar_footer_popover_t > 0.008
             || self.center_prompt_open()
             || self.close_prompt_open_spring.value > 0.012
             || self.closing_local_playlist_dialog.is_some()
@@ -4505,8 +4523,8 @@ impl AppUi {
         );
         let applied_xform = if target.w > 1.0 && target.h > 1.0 {
             let s = pose.content_scale.clamp(0.5, 2.5);
-            let tx = target.center_x() * (1.0 - s);
-            let ty = target.center_y() * (1.0 - s) + pose.content_ty;
+            let tx = pose.content_origin.0 * (1.0 - s);
+            let ty = pose.content_origin.1 * (1.0 - s) + pose.content_ty;
             r.set_transform(&windows_numerics::Matrix3x2 {
                 M11: s,
                 M12: 0.0,

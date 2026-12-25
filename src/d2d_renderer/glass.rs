@@ -4232,10 +4232,42 @@ impl D2DRenderer {
             blur_boost,
             reduce_transparency,
         );
-        // When Solid/Frosted fallback was used, still keep the subtle directional bezel for popovers.
+        // The bright rim belongs to glass. Other materials end in a hairline.
         if style != UiSurfaceStyle::LiquidGlass {
-            self.draw_lgd_directional_bezel(rect, rad, op, false);
+            let (outer, inner) = if self.light_mode { (0.13, 0.0) } else { (0.42, 0.13) };
+            self.stroke_rounded_rect_raw(rect, rad, Color::rgba(0, 0, 0, outer * op), 1.0);
+            if inner > 0.0 {
+                let r = rect.inset(1.0, 1.0);
+                let line = Color::rgba(255, 255, 255, inner * op);
+                self.stroke_rounded_rect_raw(r, (rad - 1.0).max(0.0), line, 1.0);
+            }
         }
+    }
+
+    /// Corner radius of a menu: `glass` for Liquid Glass, small on the other materials.
+    pub fn menu_radius(&self, glass: f32) -> f32 {
+        if self.surface_style == UiSurfaceStyle::LiquidGlass {
+            glass
+        } else {
+            12.0
+        }
+    }
+
+    /// Background of the menu row under the pointer: a capsule on Liquid Glass, a rounded
+    /// rectangle on the other materials.
+    pub fn fill_menu_row(&mut self, row: RectF, color: Color) {
+        let radius = if self.surface_style == UiSurfaceStyle::LiquidGlass {
+            row.h * 0.5
+        } else {
+            6.0
+        };
+        self.fill_rounded_rect(row, radius, color);
+    }
+
+    /// Check mark at the leading edge of a menu row: this is on, or this is the one chosen.
+    pub fn draw_menu_mark(&mut self, row: RectF, color: Color) {
+        let mark = RectF::new(row.x + 9.0, row.center_y() - 6.0, 12.0, 12.0);
+        self.draw_icon(SfIcon::Check, mark, color);
     }
 
     pub fn draw_liquid_glass(

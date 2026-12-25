@@ -1048,17 +1048,14 @@ impl AppUi {
             self.local_anim.batch_t = batch_target;
         }
 
-        let k_more = dt_c;
-        self.local_anim.more_turn.follow(
-            &mut self.local_anim.more_popover_t,
-            more_target < 0.5,
-            k_more,
-        );
-        for (t, open) in [
-            (&mut self.local_anim.more_popover_t, more_target > 0.5),
-            (&mut self.local_anim.playlist_popover_t, playlist_target > 0.5),
+        let plain = self.glass_off();
+        let anim = &mut self.local_anim;
+        for (turn, t, open) in [
+            (&mut anim.more_turn, &mut anim.more_popover_t, more_target > 0.5),
+            (&mut anim.playlist_turn, &mut anim.playlist_popover_t, playlist_target > 0.5),
         ] {
-            *t = if open { (*t + dt_c / 0.52).min(1.0) } else { (*t - dt_c / 0.28).max(0.0) };
+            turn.plain = plain;
+            turn.tick(t, open, dt_c);
         }
 
         for t in [&mut self.local_anim.sort_reveal_t, &mut self.local_anim.results_reveal_t] {
@@ -1122,6 +1119,7 @@ impl AppUi {
         (self.local_anim.batch_t - batch_target).abs() > 0.004
             || (self.local_anim.more_popover_t - more_target).abs() > 0.004
             || self.local_anim.more_turn.is_blending()
+            || self.local_anim.playlist_turn.is_blending()
             || (self.local_anim.playlist_popover_t - playlist_target).abs() > 0.004
             || self.local_anim.sort_reveal_t < 0.996
             || (self.local_anim.search_focus_t - search_focus_target).abs() > 0.004
@@ -3466,7 +3464,7 @@ impl AppUi {
         let pose = compute_turned_menu_pose(
             menu_r,
             anchor,
-            22.0,
+            r.menu_radius(22.0),
             open_t,
             is_closing,
             &self.local_anim.more_turn,
@@ -3495,7 +3493,7 @@ impl AppUi {
                 } else {
                     Color::rgba(255, 255, 255, 0.095 * hov_t)
                 };
-                r.fill_rounded_rect(ir, ir.h * 0.5, pill_col);
+                r.fill_menu_row(ir, pill_col);
             }
             r.draw_icon(
                 icon,
@@ -3542,7 +3540,7 @@ impl AppUi {
                 } else {
                     Color::rgba(255, 255, 255, 0.095 * hov_t)
                 };
-                r.fill_rounded_rect(ir, ir.h * 0.5, pill_col);
+                r.fill_menu_row(ir, pill_col);
             }
             r.draw_icon(
                 icon,
@@ -3650,7 +3648,14 @@ impl AppUi {
             });
         }
 
-        let pose = compute_liquid_glass_more_pose(menu_r, anchor, 22.0, open_t, is_closing);
+        let pose = compute_turned_menu_pose(
+            menu_r,
+            anchor,
+            r.menu_radius(22.0),
+            open_t,
+            is_closing,
+            &self.local_anim.playlist_turn,
+        );
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,
@@ -3679,7 +3684,7 @@ impl AppUi {
                 } else {
                     Color::rgba(255, 255, 255, 0.095 * hov_t)
                 };
-                r.fill_rounded_rect(ir, ir.h * 0.5, pill_col);
+                r.fill_menu_row(ir, pill_col);
             }
             r.draw_icon(
                 icon,

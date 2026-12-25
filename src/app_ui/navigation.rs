@@ -992,17 +992,47 @@ impl AppUi {
         self.save_play_history_async();
     }
 
+    /// NetEase wants to know when a song starts and how long it was listened to in the end.
+    fn netease_play_report(
+        &self,
+        ev: PlayReportEvent,
+        stage: PlayReportStage,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        let cookie = self.settings.netease_cookie.trim().to_string();
+        let wanted = self.wake_hwnd != 0
+            && ev.backend == PlaybackBackend::NetEase
+            && self.settings.netease_scrobble
+            && !cookie.is_empty();
+        wanted.then(|| async move {
+            if let Err(e) = netease_api::report_play(&ev, stage, &cookie).await {
+                crate::logger::warn("netease", &format!("听歌记录上报失败（{stage:?}）：{e}"));
+            }
+        })
+    }
+
+    /// The song that is still playing when the program ends counts too.
+    pub fn report_last_play(&mut self) {
+        let Some(sess) = self.active_play_session.take() else {
+            return;
+        };
+        if sess.reported_cloud || sess.accumulated_sec < PLAY_HISTORY_REPORT_MIN_SEC {
+            return;
+        }
+        if let Some(report) = self.netease_play_report(sess.report(false), PlayReportStage::Finished) {
+            self.rt.block_on(async {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), report).await;
+            });
+        }
+    }
+
     pub(in crate::app_ui) fn dispatch_play_report(&self, ev: PlayReportEvent) {
         if self.wake_hwnd == 0 {
             return;
         }
         match ev.backend {
-            PlaybackBackend::NetEase if self.settings.netease_scrobble => {
-                let ck = self.settings.netease_cookie.trim().to_string();
-                if !ck.is_empty() {
-                    self.rt.spawn(async move {
-                        let _ = netease_api::report_play_scrobble(&ev, &ck).await;
-                    });
+            PlaybackBackend::NetEase => {
+                if let Some(report) = self.netease_play_report(ev, PlayReportStage::Finished) {
+                    self.rt.spawn(report);
                 }
             }
             PlaybackBackend::Bilibili if self.settings.bili_report_history => {
@@ -1078,15 +1108,7 @@ impl AppUi {
                             Some(prev.last_pos_sec),
                         );
                     }
-                    self.dispatch_play_report(PlayReportEvent {
-                        backend: prev.backend,
-                        track: prev.track,
-                        played_sec: prev.accumulated_sec,
-                        duration_sec: prev_dur,
-                        source_kind: prev.source_kind,
-                        source_id: prev.source_id,
-                        completed,
-                    });
+                    self.dispatch_play_report(prev.report(completed));
                 }
             }
             let track = AgentTrackInput {
@@ -1107,6 +1129,7 @@ impl AppUi {
                 accumulated_sec: 0.0,
                 last_pos_sec: pos_sec,
                 last_tick: now,
+                reported_start: false,
                 reported_local: false,
                 reported_cloud: false,
                 source_kind: None,
@@ -1117,6 +1140,7 @@ impl AppUi {
 
         let mut report_local_payload: Option<(PlaybackBackend, AgentTrackInput, f64)> = None;
         let mut report_cloud_payload: Option<PlayReportEvent> = None;
+        let mut started: Option<PlayReportEvent> = None;
 
         if let Some(ref mut sess) = self.active_play_session {
             if is_playing {
@@ -1138,19 +1162,27 @@ impl AppUi {
                 sess.reported_local = true;
                 report_local_payload = Some((sess.backend, sess.track.clone(), pos_sec));
             }
-            let near_eof = dur_sec > 4.0 && pos_sec >= dur_sec - 3.5;
-            if !sess.reported_cloud && (sess.accumulated_sec >= threshold_sec || near_eof) {
-                sess.reported_cloud = true;
-                report_cloud_payload = Some(PlayReportEvent {
-                    backend: sess.backend,
-                    track: sess.track.clone(),
-                    played_sec: sess.accumulated_sec,
-                    duration_sec: dur_sec,
-                    source_kind: sess.source_kind.clone(),
-                    source_id: sess.source_id.clone(),
-                    completed: near_eof,
-                });
+            if !sess.reported_start && sess.accumulated_sec >= PLAY_REPORT_START_SEC {
+                sess.reported_start = true;
+                started = Some(sess.report(false));
             }
+            let near_eof = dur_sec > 4.0 && pos_sec >= dur_sec - 3.5;
+            let long_enough = sess.accumulated_sec >= threshold_sec;
+            // NetEase counts the time listened to, which is known only at the end.
+            let due = if sess.backend == PlaybackBackend::NetEase {
+                long_enough && near_eof
+            } else {
+                long_enough || near_eof
+            };
+            if !sess.reported_cloud && due {
+                sess.reported_cloud = true;
+                report_cloud_payload = Some(sess.report(near_eof));
+            }
+        }
+        if let Some(report) =
+            started.and_then(|ev| self.netease_play_report(ev, PlayReportStage::Started))
+        {
+            self.rt.spawn(report);
         }
         if let Some((be, tr, pos)) = report_local_payload {
             self.record_local_play_event(be, tr, Some(pos));

@@ -4592,9 +4592,9 @@ impl VisualizerState {
         };
         let menu_w = col_w * cols + PAD * 2.0;
         let menu_x = (anchor.right() - menu_w).max(area.x + 8.0);
-        // Drops down out of its button while it fades in.
-        let menu = RectF::new(menu_x, top - (1.0 - reveal) * 8.0, menu_w, body_h + PAD * 2.0);
-        r.draw_liquid_glass_more_popover(menu, 16.0, reveal, reveal, reveal, reduce_transparency);
+        let menu = RectF::new(menu_x, top, menu_w, body_h + PAD * 2.0);
+        let radius = r.menu_radius(16.0);
+        r.draw_liquid_glass_more_popover(menu, radius, reveal, reveal, reveal, reduce_transparency);
         // Keeps clicks between the rows from closing the menu.
         if live {
             self.hit_zones
@@ -4616,14 +4616,10 @@ impl VisualizerState {
             let ir = RectF::new(menu.x + PAD + col * col_w, y, col_w, ROW_H);
             y += ROW_H;
             if live && ir.contains(hovered_pt.0, hovered_pt.1) {
-                r.fill_rounded_rect(ir, 10.0, Color::rgba(255, 255, 255, 0.14));
+                r.fill_menu_row(ir, Color::rgba(255, 255, 255, 0.14));
             }
             if row.checked {
-                r.draw_icon(
-                    SfIcon::Check,
-                    RectF::new(ir.x + 10.0, ir.center_y() - 6.0, 12.0, 12.0),
-                    Theme::TEXT_PRIMARY,
-                );
+                r.draw_menu_mark(ir, Theme::TEXT_PRIMARY);
             }
             let text_r = RectF::new(ir.x + 30.0, ir.y, ir.w - 42.0, ir.h);
             r.draw_text(

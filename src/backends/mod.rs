@@ -1522,6 +1522,13 @@ pub struct PlayHistoryBundle {
     pub note: Option<String>,
 }
 
+/// Which of its two messages about a play a service gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayReportStage {
+    Started,
+    Finished,
+}
+
 /// Event emitted asynchronously off the UI thread when a track crosses play-report threshold / EOF.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]

@@ -12,7 +12,7 @@ use crate::backends::{
     self, hot_disable_shuffle, hot_enable_shuffle, merge_play_history_entries, BilibiliCdnPref,
     BilibiliQuality, HomePageData, HomeSection, HomeSectionLayout, KuGouQuality, LibraryTabKind,
     LocalNasSource, LocalSourceKind, NetEaseQrState, NetEaseQuality, PlayHistoryBundle, PlayHistoryEntry,
-    PlayHistoryTab, PlayReportEvent, PlaybackBackend, PlatformCard, PlatformDetail,
+    PlayHistoryTab, PlayReportEvent, PlayReportStage, PlaybackBackend, PlatformCard, PlatformDetail,
     PlatformReleaseSection, QQQuality, RepeatMode, ShelfMoreTarget, SpotifyQuality, WebAmStatus,
 };
 use crate::bilibili_api;
@@ -933,7 +933,6 @@ pub struct AppUi {
     pub volume_popover_leave_sec: f32,
     pub more_popover_rect: RectF,
     pub sidebar_footer_popover_anchor: RectF,
-    pub sidebar_footer_popover_anchor_radius: f32,
     pub sidebar_footer_popover_rect: RectF,
     pub more_popover_artist_submenu_open: bool,
     pub more_popover_artist_row_rect: RectF,
@@ -948,7 +947,8 @@ pub struct AppUi {
     pub context_submenu_open_spring: lyrics::Spring1D,
     pub queue_popover_open_spring: lyrics::Spring1D,
     pub more_popover_open_spring: lyrics::Spring1D,
-    pub sidebar_footer_popover_morph: crate::popover_morph::LrPopoverMorph,
+    /// How far the panel that switches the source is open.
+    pub sidebar_footer_popover_t: f32,
     pub more_popover_submenu_open_spring: lyrics::Spring1D,
     /// Linear wall-clock animation progress (`0.0..=1.0`, ~520ms open / ~280ms close)
     /// feeding `compute_liquid_glass_more_pose` without double-easing.

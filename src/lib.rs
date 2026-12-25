@@ -4886,6 +4886,9 @@ mod win_app {
             crate::logger::info("exit", "Main loop exited; releasing UI and audio resources");
             WIN_CTX.with(|cell| {
                 if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(ctx) = borrow.as_mut() {
+                        ctx.ui.report_last_play();
+                    }
                     *borrow = None;
                 }
             });

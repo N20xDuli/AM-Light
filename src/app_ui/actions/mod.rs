@@ -632,7 +632,7 @@ impl AppUi {
                 if is_dbl_click {
                     self.last_sidebar_footer_click_at = None;
                     self.show_sidebar_footer_popover = false;
-                    self.sidebar_footer_popover_morph = crate::popover_morph::LrPopoverMorph::new();
+                    self.sidebar_footer_popover_t = 0.0;
                     self.execute_action(UiAction::Navigate(PageRoute::Settings));
                 } else {
                     self.show_sidebar_footer_popover = !self.show_sidebar_footer_popover;
@@ -642,6 +642,8 @@ impl AppUi {
                         None
                     };
                     if self.show_sidebar_footer_popover {
+                        self.menu_nav.reset();
+                        self.menu_nav.hot = self.key_focus.visible.then_some((false, 0));
                         self.show_queue_popover = false;
                         self.show_more_popover = false;
                         self.more_popover_artist_submenu_open = false;
@@ -3260,7 +3262,6 @@ impl AppUi {
             UiAction::ToggleLyricsShowRomaji => {
                 self.settings.lyrics_show_romaji = !self.settings.lyrics_show_romaji;
                 self.lyrics_view.show_romaji = self.settings.lyrics_show_romaji;
-                self.lyrics_view.invalidate_layout_cache();
                 self.settled_home_baseline_valid = false;
                 self.backdrop_fp.valid = false;
                 if self.wake_hwnd != 0 {

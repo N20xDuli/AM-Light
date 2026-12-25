@@ -688,6 +688,24 @@ fn a_repeated_song_is_played_again_in_the_history() {
 }
 
 #[test]
+fn netease_hears_of_a_play_when_it_starts_and_when_it_ends() {
+    let be = PlaybackBackend::NetEase;
+    let mut ui = ui_playing(be, &["ne:1", "ne:2"], "ne:1");
+    let at = |ui: &mut AppUi, heard: f64, pos: f64| {
+        ui.active_play_session.as_mut().unwrap().accumulated_sec = heard;
+        ui.smtc.position_sec = pos;
+        ui.update_active_play_session(be);
+        let s = ui.active_play_session.as_ref().unwrap();
+        (s.reported_start, s.reported_local, s.reported_cloud)
+    };
+    let end = ui.smtc.duration_sec - 2.0;
+    assert_eq!(at(&mut ui, 2.0, 2.0), (false, false, false));
+    assert_eq!(at(&mut ui, 6.0, 6.0), (true, false, false));
+    assert_eq!(at(&mut ui, 90.0, 90.0), (true, true, false), "the time is not known yet");
+    assert_eq!(at(&mut ui, 150.0, end), (true, true, true));
+}
+
+#[test]
 fn covers_already_shown_survive_a_refresh_without_them() {
     let mut ui = AppUi::new(0);
     ui.route = PageRoute::ContainerDetail {

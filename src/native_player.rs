@@ -3735,6 +3735,8 @@ struct RangeProxyShared {
     spool: Mutex<Option<Arc<ProxySpool>>>,
     passthrough_only: AtomicBool,
     reading_ahead: AtomicBool,
+    /// Block the player reads from.
+    playing_block: AtomicU64,
     write_through: Option<RangeProxyWriteThrough>,
     nonce: u64,
 }
@@ -3747,6 +3749,7 @@ impl RangeProxyShared {
             spool: Mutex::new(None),
             passthrough_only: AtomicBool::new(false),
             reading_ahead: AtomicBool::new(false),
+            playing_block: AtomicU64::new(0),
             write_through,
             nonce: RANGE_PROXY_NONCE.fetch_add(1, Ordering::Relaxed),
         }
@@ -3895,31 +3898,49 @@ impl ProxyCtx {
         }
     }
 
-    /// Fetches the blocks after `blk` in the background, so the decoder does not run dry at a
-    /// block boundary while a whole block downloads.
+    /// Keeps downloading after `blk` in the background, whatever the player does meanwhile, so a
+    /// network that stops for a while is not heard.
     fn read_ahead(&self, blk: u64, shutdown_rx: &tokio::sync::watch::Receiver<bool>) {
-        let Some(n_blocks) = self.known_total().map(|t| t.div_ceil(RANGE_PROXY_BLOCK_BYTES)) else {
-            return;
-        };
-        let wanted: Vec<u64> = match self.shared.blocks.lock() {
-            Ok(b) => (blk + 1..n_blocks.min(blk + 1 + RANGE_PROXY_READ_AHEAD_BLOCKS))
-                .filter(|n| !b.ram.contains_key(n) && !b.on_disk.contains(n))
-                .collect(),
-            Err(_) => return,
-        };
-        if wanted.is_empty() || self.shared.reading_ahead.swap(true, Ordering::AcqRel) {
+        self.shared.playing_block.store(blk, Ordering::Release);
+        if self.next_block_ahead().is_none()
+            || self.shared.reading_ahead.swap(true, Ordering::AcqRel)
+        {
             return;
         }
         let ctx = self.clone();
         let mut shutdown_rx = shutdown_rx.clone();
         tokio::spawn(async move {
-            for n in wanted {
-                if proxy_get_block(&ctx, n, &mut shutdown_rx).await.is_err() {
+            loop {
+                let mut failed = false;
+                while let Some(n) = ctx.next_block_ahead() {
+                    if proxy_get_block(&ctx, n, &mut shutdown_rx).await.is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+                ctx.shared.reading_ahead.store(false, Ordering::Release);
+                // The player may have moved on between the last look and the line above.
+                if failed
+                    || ctx.next_block_ahead().is_none()
+                    || ctx.shared.reading_ahead.swap(true, Ordering::AcqRel)
+                {
                     break;
                 }
             }
-            ctx.shared.reading_ahead.store(false, Ordering::Release);
         });
+    }
+
+    /// The first missing block after the one being played, within the distance worth keeping.
+    fn next_block_ahead(&self) -> Option<u64> {
+        let n_blocks = self.known_total()?.div_ceil(RANGE_PROXY_BLOCK_BYTES);
+        let from = self.shared.playing_block.load(Ordering::Acquire) + 1;
+        let b = self.shared.blocks.lock().ok()?;
+        let ahead = if b.disk.is_some() {
+            RANGE_PROXY_READ_AHEAD_BLOCKS
+        } else {
+            RANGE_PROXY_RAM_BLOCKS as u64 - 2
+        };
+        (from..n_blocks.min(from + ahead)).find(|n| !b.ram.contains_key(n) && !b.on_disk.contains(n))
     }
 
     fn lookup_block(&self, blk: u64) -> Option<Arc<Vec<u8>>> {
@@ -4271,8 +4292,9 @@ async fn proxy_get_block(
 const RANGE_PROXY_BODY_STALL: Duration = Duration::from_secs(8);
 /// How long a stream that already delivered data is retried before the listener sees an error.
 const RANGE_PROXY_RETRY_BUDGET: Duration = Duration::from_secs(12);
-/// Blocks fetched ahead of the one being played.
-const RANGE_PROXY_READ_AHEAD_BLOCKS: u64 = 2;
+/// Blocks fetched ahead of the one being played when they can be kept on disk: about 40 seconds
+/// of 24-bit/192 kHz FLAC, most of a song in CD quality.
+const RANGE_PROXY_READ_AHEAD_BLOCKS: u64 = 32;
 
 fn is_transient_upstream_status(code: u16) -> bool {
     matches!(code, 408 | 429 | 500 | 502 | 504)
@@ -9543,6 +9565,46 @@ mod tests {
             }
         });
         (url, asked)
+    }
+
+    #[test]
+    fn range_proxy_keeps_downloading_while_the_player_stays_at_the_start() {
+        const MB: usize = RANGE_PROXY_BLOCK_BYTES as usize;
+        let mut payload: Vec<u8> = (0..12 * MB).map(|i| (i * 31 % 251) as u8).collect();
+        payload[0..4].copy_from_slice(b"fLaC");
+        let dir = std::env::temp_dir().join(format!(
+            "amlight_ahead_{}_{}",
+            std::process::id(),
+            RANGE_PROXY_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("dir");
+        let on_disk = RangeProxyWriteThrough { dir: dir.clone(), key: 7, fallback_ext: "flac" };
+        // Without a file to keep it in, no more than the memory holds is fetched.
+        for (keep, blocks) in [(Some(on_disk), 12), (None, 1 + RANGE_PROXY_RAM_BLOCKS - 2)] {
+            let len = payload.len();
+            let (url, asked) = spawn_flaky_upstream(payload.clone(), move |_, _, _| (usize::MAX, len));
+            let stream = ResolvedAudioStream {
+                url,
+                file_ext: "flac".to_string(),
+                use_range_stream: true,
+                ..Default::default()
+            };
+            let mut proxy = RangeProxyServer::start_ex(stream, keep, None).expect("start proxy");
+            let mut src = crate::ogg_decoder::LoopbackHttpRangeMediaSource::open(&proxy.local_url)
+                .expect("open through the proxy");
+            let mut head = [0u8; 4096];
+            src.read_exact(&mut head).expect("first bytes");
+            let until = Instant::now() + Duration::from_secs(10);
+            while asked.lock().unwrap().len() < blocks && Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            thread::sleep(Duration::from_millis(120));
+            assert_eq!(asked.lock().unwrap().len(), blocks);
+            drop(src);
+            assert!(read_all_through_proxy(&proxy) == payload);
+            proxy.shutdown();
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn read_all_through_proxy(proxy: &RangeProxyServer) -> Vec<u8> {
