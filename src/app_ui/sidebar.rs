@@ -5197,25 +5197,18 @@ impl AppUi {
         let btn = RectF::new(slot.x, slot.y, 32.0, 32.0);
         self.volume_popover_anchor = btn;
         self.player_fx.volume_slot = slot;
-        // The volume menu grows over this button and shows the same icon in the same place.
-        let covered = match (expanded, self.settings.reduce_motion) {
-            (true, _) => 0.0,
-            (false, true) => f32::from(self.show_volume_popover),
-            (false, false) => self.volume_popover_anim_t.clamp(0.0, 1.0),
-        };
-        if covered <= 0.012 {
-            self.draw_bar_button_plate(r, btn, "volume", GlassBtnVariant::Regular, 0.0);
-        }
-        let icon_a = 1.0 - covered * 1.4;
-        if icon_a > 0.01 {
-            let col = Theme::text_primary();
-            r.draw_speaker_icon(
-                btn.inset(6.5, 6.5),
-                col.with_alpha(col.a * icon_a),
-                vol,
-                self.player_fx.get(Fx::Muted),
-            );
-        }
+        // The plate stays while the menu above the button is open.
+        let held = self.eval_hover_alpha(
+            fnv1a_hover_key("mini_btn", "volume_held"),
+            !expanded && self.show_volume_popover,
+        );
+        self.draw_bar_button_plate(r, btn, "volume", GlassBtnVariant::Regular, held);
+        r.draw_speaker_icon(
+            btn.inset(6.5, 6.5),
+            Theme::text_primary(),
+            vol,
+            self.player_fx.get(Fx::Muted),
+        );
         self.hit_regions.push(HitRegion {
             rect: btn,
             action: UiAction::ToggleBiliMute,

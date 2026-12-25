@@ -419,7 +419,10 @@ impl AppUi {
             settings_overlay_surface: Some(Box::new(SettingsSurface::default())),
             cache_overview: CacheOverviewSnapshot::default(),
             cache_scan_in_flight: false,
-            supporters: SupportersState::default(),
+            supporters: SupportersState {
+                items: crate::supporters::builtin_donors(),
+                ..Default::default()
+            },
             accent_rgb_expanded: false,
             glass_tint_rgb_expanded: false,
             active_theme_role: ThemeColorRole::Accent,
@@ -6002,6 +6005,9 @@ impl AppUi {
                 });
         }
         if self.bili_video_stage.open {
+            if self.bili_video_stage.player_rect.contains(lx, ly) {
+                return true;
+            }
             return self
                 .hit_regions
                 .iter()

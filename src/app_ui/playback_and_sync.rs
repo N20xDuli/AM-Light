@@ -291,6 +291,9 @@ impl AppUi {
             .to_string();
             let target_track = tracks[clamped_idx].clone();
             // Strict single-song mutual exclusion + bind playback controls/progress bar to `target_be`!
+            if target_be != PlaybackBackend::Bilibili {
+                self.bili_video_engine.cancel_portrait_preload(true);
+            }
             self.activate_playing_backend_ex(target_be, preserve_hybrid_queue);
             if is_ne && self.listen_together.in_room {
                 self.report_listen_together_local_play(&tracks, clamped_idx);
@@ -389,6 +392,7 @@ impl AppUi {
         if target_be == PlaybackBackend::AppleMusicWeb {
             let sf = self.settings.storefront.clone();
             let hide_w = self.settings.web_am_hide_window;
+            self.bili_video_engine.cancel_portrait_preload(true);
             self.activate_playing_backend_ex(PlaybackBackend::AppleMusicWeb, preserve_hybrid_queue);
             self.begin_optimistic_playback_loading(tracks.get(clamped_idx), container_id);
             let tx = self.tx.clone();
@@ -438,6 +442,7 @@ impl AppUi {
 
         if target_be == PlaybackBackend::Spotify {
             let tok = non_empty_opt(&self.settings.spotify_token);
+            self.bili_video_engine.cancel_portrait_preload(true);
             self.activate_playing_backend_ex(PlaybackBackend::Spotify, preserve_hybrid_queue);
             self.begin_optimistic_playback_loading(tracks.get(clamped_idx), container_id);
             let tx = self.tx.clone();
@@ -517,6 +522,7 @@ impl AppUi {
             });
             return;
         }
+        self.bili_video_engine.cancel_portrait_preload(true);
         self.activate_playing_backend_ex(PlaybackBackend::AppleMusicNative, preserve_hybrid_queue);
         self.begin_optimistic_playback_loading(tracks.get(clamped_idx), container_id);
         let tx = self.tx.clone();
@@ -797,12 +803,23 @@ impl AppUi {
                 || effective_act.eq_ignore_ascii_case("stop"))
         {
             self.clear_bili_video_seek_wait();
+            let launch_blocking = self.bili_video_stage.is_launch_anim_active();
             if (is_next || is_prev)
                 && self.bili_video_stage.open
                 && self.is_playing_bilibili_track()
             {
                 crate::native_player::set_bili_video_startup_hold(true);
+                self.bili_video_engine.set_startup_hold(true);
+            } else if launch_blocking && effective_act.eq_ignore_ascii_case("pause") {
+                // User manually paused during cover-zoom launch hold: keep hold armed and stay
+                // paused once zoom finishes.
+                self.bili_video_stage.startup_resume_playing = false;
+            } else if launch_blocking && effective_act.eq_ignore_ascii_case("play") {
+                // Never unpause mid-zoom; record desire to resume once cover zoom completes.
+                self.bili_video_stage.startup_resume_playing = true;
+                return;
             } else {
+                crate::native_player::set_bili_video_startup_hold(false);
                 self.clear_bili_video_startup_wait();
             }
         }

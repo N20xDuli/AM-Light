@@ -1161,6 +1161,11 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
         let h_full = ui.bili_video_stage.player_rect.h;
         assert!(!ui.bili_video_stage.pip_active);
         assert!(
+            ui.bili_video_stage.anim_player_rad.abs() < 0.01,
+            "video canvas must have zero corner radius, got {}",
+            ui.bili_video_stage.anim_player_rad
+        );
+        assert!(
             ui.hit_regions
                 .iter()
                 .any(|hr| matches!(hr.action, UiAction::OpenCommentLink(CommentLinkTarget::BiliVideo(_)))),
@@ -1196,6 +1201,7 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
         }
         let pip_r = ui.bili_video_stage.player_rect;
         let right_r = ui.bili_video_stage.right_scroll_rect;
+        let pip_info_r = ui.bili_video_stage.pip_info_rect;
         assert!(ui.bili_video_stage.pip_active, "scrolling past metadata must activate Floating PiP");
         assert!(
             pip_r.h <= h_full * 0.56 + 1.0
@@ -1205,6 +1211,20 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
         assert!(
             right_r.x - pip_r.right() >= 20.0,
             "Floating PiP must not touch right recommendation column: pip={pip_r:?}, right={right_r:?}"
+        );
+        assert!(
+            pip_info_r.w >= 240.0 && pip_info_r.y >= pip_r.bottom() + 4.0 && pip_info_r.h >= 200.0,
+            "video info/description/actions must move into right-side blank area under PiP: pip={pip_r:?}, pip_info={pip_info_r:?}"
+        );
+        assert!(
+            ui.hit_regions.iter().any(|hr| matches!(hr.action, UiAction::ToggleBiliVideoLike)
+                && pip_info_r.contains(hr.rect.center_x(), hr.rect.center_y())),
+            "Like action must sit inside right-side pip_info_rect during scroll-down PiP"
+        );
+        assert!(
+            ui.hit_regions.iter().any(|hr| matches!(hr.action, UiAction::ToggleBiliVideoDesc)
+                && pip_info_r.contains(hr.rect.center_x(), hr.rect.center_y())),
+            "Description toggle must sit inside right-side pip_info_rect during scroll-down PiP"
         );
         assert!(
             ui.hit_regions
@@ -1224,6 +1244,16 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
                 .any(|hr| matches!(hr.action, UiAction::OpenCommentLink(CommentLinkTarget::Url(_)))),
             "URL / jump_url comment link must be clickable"
         );
+        // Verify comment links are strictly compressed to the left of pip_info_rect (no overlap!)
+        for hr in &ui.hit_regions {
+            if matches!(hr.action, UiAction::OpenCommentLink(_)) {
+                assert!(
+                    hr.rect.right() <= pip_info_r.x + 2.0,
+                    "compressed comment lane must stay left of pip_info_rect: comment={:?}, pip_info={pip_info_r:?}",
+                    hr.rect
+                );
+            }
+        }
         save(r, "02_bili_16x9_comment_scroll_pip.png");
 
         // Clicking ExpandBiliPiP restores docked player
@@ -1394,11 +1424,61 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
             ui.step_and_render_ex(r, 0.016, false);
         }
         assert_eq!(ui.bili_video_stage.active_popover, Some(BiliVideoPopover::Volume));
-        assert!(ui.bili_video_stage.player_rect.h >= 940.0);
+        let full_pr = ui.bili_video_stage.player_rect;
+        assert!(
+            full_pr.y <= 0.5 && (full_pr.bottom() - 1040.0).abs() <= 1.0,
+            "wide-window Portrait video must cover top bar (y=0) and touch bottom edge (1040): {full_pr:?}"
+        );
+        assert!(
+            full_pr.x >= 200.0 && (1920.0 - full_pr.right()) >= 372.0,
+            "full-bleed Portrait video must keep side top-bar controls unobstructed: {full_pr:?}"
+        );
+        assert!(
+            ui.is_interactive_at(full_pr.center_x(), 12.0),
+            "top strip of full-bleed Portrait video must remain interactive (not HTCAPTION)"
+        );
         if let Some(ref d) = proof_dir {
             let _ = std::fs::create_dir_all(d);
             r.save_backbuffer_to_png(&d.join("04_bili_portrait_1920_maximized_volume.png"))
                 .expect("save portrait maximized proof");
+        }
+
+        // Verify left & right outer blank margin scrolling + visual margin indicator feedback on 1920x1040 16:9
+        ui.bili_video_stage.active_popover = None;
+        ui.bili_video_stage.page_info = Some(sample_rich_page_info(1920, 1080));
+        ui.bili_video_stage.comments = sample_rich_comments_20();
+        ui.bili_video_engine
+            .inject_test_frame(640, 360, synthetic_video_frame_bgra(640, 360, 0));
+        ui.bili_video_stage.video_aspect_override_for_test = Some((1920, 1080));
+        ui.bili_video_stage.left_scroll_y = 0.0;
+        ui.bili_video_stage.left_scroll_target_y = 0.0;
+        ui.bili_video_stage.right_scroll_y = 0.0;
+        ui.bili_video_stage.right_scroll_target_y = 0.0;
+        for _ in 0..3 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        assert!(
+            ui.bili_video_stage.left_scroll_rect.x >= 80.0,
+            "1920x1040 16:9 must have wide left outer blank margin: {:?}",
+            ui.bili_video_stage.left_scroll_rect
+        );
+        ui.mouse_pos = (16.0, 500.0);
+        ui.on_wheel(-1.0);
+        assert!(
+            ui.bili_video_stage.left_scroll_target_y > 0.0
+                && ui.bili_video_stage.left_margin_flash_t > 0.5,
+            "scrolling in left outer blank margin must scroll left column and trigger margin flash"
+        );
+        ui.mouse_pos = (1904.0, 500.0);
+        ui.on_wheel(-1.0);
+        assert!(
+            ui.bili_video_stage.right_margin_flash_t > 0.5,
+            "scrolling in right outer blank margin must trigger right margin visual feedback"
+        );
+        ui.step_and_render_ex(r, 0.016, false);
+        if let Some(ref d) = proof_dir {
+            r.save_backbuffer_to_png(&d.join("15_bili_margin_scroll_feedback.png"))
+                .expect("save margin scroll feedback proof");
         }
         assert_eq!(r.total_d2d_end_draw_errors(), 0);
     });
@@ -2047,11 +2127,29 @@ fn ui_polish_volume_modals_bili_piliplus_proof() {
             ui.step_and_render_ex(r, 0.016, false);
         }
         let pop = ui.volume_popover_rect;
-        assert!(pop.h > pop.w * 2.0, "volume popover must stay vertical: {pop:?}");
         assert!(
-            (pop.bottom() - (anchor.bottom() + 6.0)).abs() <= 4.0,
-            "volume popover must shift down directly over original speaker icon: pop={pop:?}, anchor={anchor:?}"
+            pop.h > pop.w * 2.0 && pop.w <= 40.0 && pop.h <= 145.0,
+            "volume popover must stay compact vertical pill: {pop:?}"
         );
+        assert!(
+            pop.bottom() < anchor.y,
+            "volume popover must float strictly above original bar speaker icon (non-overlapping): pop={pop:?}, anchor={anchor:?}"
+        );
+        assert!(
+            !ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::ToggleBiliMute)
+                && pop.contains(h.rect.center_x(), h.rect.center_y())),
+            "floating volume popover must not render a duplicate speaker/mute button"
+        );
+        assert!(
+            ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::ToggleBiliMute)
+                && anchor.contains(h.rect.center_x(), h.rect.center_y())),
+            "original bar speaker icon must remain visible and clickable"
+        );
+        // Hovering the air-gap corridor between bar icon and popover keeps popover open
+        let gap_mid_y = (pop.bottom() + anchor.y) * 0.5;
+        ui.on_mouse_move(anchor.center_x(), gap_mid_y);
+        ui.step_and_render_ex(r, 0.016, false);
+        assert!(ui.show_volume_popover, "crossing gap corridor must retain volume popover");
         let vbar = ui
             .hit_regions
             .iter()
@@ -2255,14 +2353,17 @@ fn ui_polish_volume_modals_bili_piliplus_proof() {
             "undone sponsor segment must not auto-skip a second time"
         );
 
-        // Verify Favorites / ContainerDetail cover zoom is NOT suppressed!
+        // Verify Favorites / ContainerDetail cover zoom: fade-in loader + STRICT playback hold until zoom completes!
         ui.close_bili_video_stage_ex(false);
         ui.settings.reduce_motion = false;
+        ui.smtc.status = "Paused".to_string();
         ui.route = PageRoute::ContainerDetail {
             kind: "bili-fav".to_string(),
             id: "12345".to_string(),
             title_hint: "默认收藏夹".to_string(),
         };
+        let fav_cover = synthetic_checkerboard_bmp(320, 180, 16);
+        assert!(r.insert_artwork_bytes("https://test.local/fav_cover.jpg".to_string(), &fav_cover, false));
         ui.open_bili_video_stage_from(
             Some(RectF::new(120.0, 260.0, 220.0, 124.0)),
             Some("https://test.local/fav_cover.jpg".to_string()),
@@ -2271,6 +2372,95 @@ fn ui_polish_volume_modals_bili_piliplus_proof() {
             ui.bili_video_stage.launch_from_rect.is_some(),
             "opening Bilibili video from Favorites ContainerDetail must keep cover zoom launch rect"
         );
+        // Simulate fast/preloaded video finishing mid-transition (frame 0 ready at t=140ms)
+        ui.bili_video_engine
+            .inject_test_frame(640, 360, synthetic_video_frame_bgra(640, 360, 0));
+        ui.bili_video_stage.launch_started_at =
+            Some(Instant::now() - std::time::Duration::from_millis(140));
+        ui.step_and_render_ex(r, 0.016, false);
+        assert!(
+            ui.bili_video_stage.is_launch_anim_active(),
+            "launch animation must still be active at 140ms"
+        );
+        assert!(
+            ui.bili_video_stage.awaiting_startup_video_ready,
+            "playback MUST stay held during cover zoom transition even when frame 0 is already decoded"
+        );
+        assert!(
+            crate::native_player::is_bili_video_hold_audio(),
+            "BILI_VIDEO_HOLD_AUDIO MUST stay armed until cover zoom completes"
+        );
+        save(r, "13_bili_cover_zoom_fade_in_loader.png");
+
+        // Advance past transition duration -> zoom expires and releases hold on exact completion frame
+        ui.bili_video_stage.launch_started_at =
+            Some(Instant::now() - std::time::Duration::from_millis(420));
+        ui.step_and_render_ex(r, 0.016, false);
+        assert!(
+            ui.bili_video_stage.launch_from_rect.is_none(),
+            "launch animation must clear cleanly after completion"
+        );
+        ui.close_bili_video_stage_ex(false);
+
+        // Verify Supporters QQ 3879939296 Donator entry & Settings > Supporters visual badge
+        assert!(
+            ui.supporters.items.iter().any(|s| s.id == "qq:3879939296"
+                && s.kind == crate::supporters::SupporterKind::Donor
+                && s.description == "捐献者"
+                && s.avatar_url.as_deref() == Some("https://q1.qlogo.cn/g?b=qq&nk=3879939296&s=640")),
+            "seeded supporters must include QQ 3879939296 as Donator with official QQ avatar URL"
+        );
+        let qq_av = synthetic_emote_bmp(true);
+        assert!(r.insert_artwork_bytes("supporter-avatar://qq:3879939296".to_string(), &qq_av, false));
+        ui.settings.reduce_motion = true;
+        ui.open_settings_overlay(Some(crate::app_ui::settings_nav::SettingsSectionId::About));
+        ui.settings_overlay_open_t = 1.0;
+        if let Some(mut s) = ui.settings_overlay_surface.take() {
+            s.select_detail_for_test(&mut ui, crate::app_ui::settings_nav::SettingsDetailPage::Supporters);
+            s.draw(&mut ui, r);
+            save(r, "14_supporters_qq_donator.png");
+            ui.settings_overlay_surface = Some(s);
+        }
+        ui.close_settings_overlay();
         assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    });
+}
+
+#[test]
+fn wrapped_title_shows_every_line_in_the_height_measured_for_it() {
+    with_renderer_sized(400, 120, 1.0, |r| {
+        let title = "【Hi-Res 现场】夕阳录音棚不插电特别篇 · 原声母带直出";
+        let mut draw = |size: f32, more: f32| {
+            let h = r.measure_wrapped_text_height_raw(title, 330.0, size, 700) + more;
+            r.begin_draw(Color::rgb(10, 10, 14));
+            let rect = RectF::new(8.0, 8.0, 330.0, h);
+            r.draw_text_wrapped_ellipsis(title, rect, size, 700, Color::rgb(255, 255, 255), TextAlign::Left);
+            r.end_draw_and_present(false);
+            r.readback_backbuffer_bgra().expect("readback").2
+        };
+        for tenths in (120..=180).step_by(4) {
+            let size = tenths as f32 * 0.1;
+            assert!(draw(size, 0.0) == draw(size, 6.0), "a line is missing at {size} px");
+        }
+    });
+}
+
+#[test]
+fn fullscreen_player_comes_to_rest_when_a_scroll_bar_was_fading() {
+    with_renderer_sized(1280, 820, 1.0, |r| {
+        let mut ui = AppUi::new(0);
+        open_stage(&mut ui, 1000);
+        ui.settings.reduce_motion = false;
+        ui.smtc.status = "Paused".into();
+        ui.bili_video_stage.page_info = Some(sample_rich_page_info(1920, 1080));
+        ui.bili_video_stage.comments = sample_rich_comments_20();
+        ui.mouse_pos = (60.0, 780.0);
+        for _ in 0..4 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        assert!(ui.bili_video_stage.has_active_scroll(), "the scroll bar fades in");
+        ui.is_window_fullscreen = true;
+        ui.step_and_render_ex(r, 0.016, false);
+        assert!(!ui.bili_video_stage.has_active_scroll(), "keeps drawing in fullscreen");
     });
 }

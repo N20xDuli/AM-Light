@@ -173,24 +173,66 @@ impl AppUi {
                 self.show_bili_shortcut_osd(format!("音量 {:.0}%", next * 100.0));
                 return;
             }
-            if !self.is_window_fullscreen {
-                if self.bili_video_stage.right_scroll_rect.w > 0.0
-                    && self.bili_video_stage.right_scroll_rect.contains(mx, my)
+            if !self.is_window_fullscreen && my >= 44.0 {
+                let pip_info = self.bili_video_stage.pip_info_rect;
+                if pip_info.w > 1.0
+                    && pip_info.h > 1.0
+                    && pip_info.contains(mx, my)
+                    && self.bili_video_stage.pip_info_max_scroll_y > 1.0
                 {
+                    let cur = self.bili_video_stage.pip_info_scroll_target_y;
+                    let max_s = self.bili_video_stage.pip_info_max_scroll_y;
+                    let next = (cur - px).clamp(0.0, max_s);
+                    if (next - cur).abs() > 0.01 {
+                        self.bili_video_stage.pip_info_scroll_target_y = next;
+                        if self.settings.reduce_motion {
+                            self.bili_video_stage.pip_info_scroll_y = next;
+                            self.bili_video_stage.pip_info_scroll_vel_y = 0.0;
+                        }
+                        return;
+                    }
+                }
+                let left_r = self.bili_video_stage.left_scroll_rect;
+                let right_r = self.bili_video_stage.right_scroll_rect;
+                let player_r = self.bili_video_stage.player_rect;
+                let is_portrait = self.bili_video_stage.active_aspect_class
+                    == page_bili_video::BiliVideoAspectClass::Portrait;
+                let scroll_right = if right_r.w > 0.0 {
+                    if is_portrait && player_r.w > 0.0 {
+                        mx >= player_r.right()
+                    } else {
+                        let split_x = (left_r.right() + right_r.x) * 0.5;
+                        mx >= split_x
+                    }
+                } else {
+                    false
+                };
+                if scroll_right {
+                    let in_outer_margin = mx > right_r.right();
                     self.bili_video_stage.right_scroll_target_y =
                         (self.bili_video_stage.right_scroll_target_y - px)
                             .clamp(0.0, self.bili_video_stage.right_max_scroll_y.max(0.0));
+                    self.bili_video_stage.right_scroll_hold_sec = 1.05;
+                    if in_outer_margin {
+                        self.bili_video_stage.right_margin_flash_t = 1.0;
+                    }
                     if self.settings.reduce_motion {
                         self.bili_video_stage.right_scroll_y =
                             self.bili_video_stage.right_scroll_target_y;
                         self.bili_video_stage.right_scroll_vel_y = 0.0;
                     }
-                } else if self.bili_video_stage.left_scroll_rect.w > 0.0
-                    && self.bili_video_stage.left_scroll_rect.contains(mx, my)
-                {
+                } else if left_r.w > 0.0 {
+                    let in_left_margin = mx < left_r.x;
+                    let in_single_right_margin = right_r.w <= 0.0 && mx > left_r.right();
                     self.bili_video_stage.left_scroll_target_y =
                         (self.bili_video_stage.left_scroll_target_y - px)
                             .clamp(0.0, self.bili_video_stage.left_max_scroll_y.max(0.0));
+                    self.bili_video_stage.left_scroll_hold_sec = 1.05;
+                    if in_left_margin {
+                        self.bili_video_stage.left_margin_flash_t = 1.0;
+                    } else if in_single_right_margin {
+                        self.bili_video_stage.right_margin_flash_t = 1.0;
+                    }
                     if self.settings.reduce_motion {
                         self.bili_video_stage.left_scroll_y =
                             self.bili_video_stage.left_scroll_target_y;
@@ -1041,23 +1083,37 @@ impl AppUi {
             let over_changed = over != self.last_hovered_interactive;
             self.last_hovered_interactive = over;
 
-            let was_in_left = prev.0 >= 0.0
-                && prev.1 >= 0.0
-                && self.bili_video_stage.left_scroll_rect.w > 0.0
-                && self.bili_video_stage.left_scroll_rect.contains(prev.0, prev.1);
-            let now_in_left = x >= 0.0
-                && y >= 0.0
-                && self.bili_video_stage.left_scroll_rect.w > 0.0
-                && self.bili_video_stage.left_scroll_rect.contains(x, y);
-            let was_in_right = prev.0 >= 0.0
-                && prev.1 >= 0.0
-                && self.bili_video_stage.right_scroll_rect.w > 0.0
-                && self.bili_video_stage.right_scroll_rect.contains(prev.0, prev.1);
-            let now_in_right = x >= 0.0
-                && y >= 0.0
-                && self.bili_video_stage.right_scroll_rect.w > 0.0
-                && self.bili_video_stage.right_scroll_rect.contains(x, y);
-            let scroll_zone_changed = (was_in_left != now_in_left) || (was_in_right != now_in_right);
+            let left_r = self.bili_video_stage.left_scroll_rect;
+            let right_r = self.bili_video_stage.right_scroll_rect;
+            let player_r = self.bili_video_stage.player_rect;
+            let pip_info_r = self.bili_video_stage.pip_info_rect;
+            let is_portrait = self.bili_video_stage.active_aspect_class
+                == page_bili_video::BiliVideoAspectClass::Portrait;
+            let is_fs = self.is_window_fullscreen;
+            let zone_of = |px: f32, py: f32| -> u8 {
+                if is_fs || px < 0.0 || py < 44.0 {
+                    return 0;
+                }
+                if player_r.w > 0.0 && player_r.contains(px, py) {
+                    return 0;
+                }
+                if pip_info_r.w > 1.0 && pip_info_r.h > 1.0 && pip_info_r.contains(px, py) {
+                    return 3;
+                }
+                if right_r.w > 0.0 {
+                    let is_right = if is_portrait && player_r.w > 0.0 {
+                        px >= player_r.right()
+                    } else {
+                        px >= (left_r.right() + right_r.x) * 0.5
+                    };
+                    if is_right { 2 } else { 1 }
+                } else if left_r.w > 0.0 {
+                    1
+                } else {
+                    0
+                }
+            };
+            let scroll_zone_changed = zone_of(prev.0, prev.1) != zone_of(x, y);
             let is_playing = self.smtc.status == "Playing" && !self.playback_loading;
 
             return is_playing
@@ -1134,7 +1190,13 @@ impl AppUi {
         let near_vol_trigger = !self.settings.player_bar_volume_expanded
             && self.bar_volume_visible
             && self.volume_popover_anchor.w > 0.0
-            && self.volume_popover_anchor.inset(-8.0, -8.0).contains(x, y);
+            && RectF::new(
+                self.volume_popover_anchor.x - 3.0,
+                self.volume_popover_anchor.y - 8.0,
+                self.volume_popover_anchor.w + 9.0,
+                self.volume_popover_anchor.h + 14.0,
+            )
+            .contains(x, y);
         let near_glass_overlay = now_in_tb
             || near_vol_trigger
             || self.show_volume_popover
@@ -1761,11 +1823,11 @@ impl AppUi {
                 .iter()
                 .rev()
                 .find(|hr| hr.rect.contains(x, y))
-                .map(|hr| hr.action.clone());
+                .map(|hr| (hr.rect, hr.action.clone()));
             if self.bili_video_stage.active_popover.is_some() {
                 let in_pop = self.bili_video_stage.popover_rect.w > 0.0
                     && self.bili_video_stage.popover_rect.contains(x, y);
-                if let Some(act) = hit {
+                if let Some((hit_rect, act)) = hit {
                     let is_pop_action = matches!(
                         act,
                         UiAction::ToggleBiliVideoPopover(_)
@@ -1800,6 +1862,7 @@ impl AppUi {
                             | UiAction::SetVolumeRatio(_)
                     );
                     if is_pop_action {
+                        self.last_clicked_hit_rect = Some(hit_rect);
                         self.execute_action(act);
                     } else if !in_pop {
                         self.bili_video_stage.active_popover = None;
@@ -1813,7 +1876,8 @@ impl AppUi {
                 }
                 return true;
             }
-            if let Some(act) = hit {
+            if let Some((hit_rect, act)) = hit {
+                self.last_clicked_hit_rect = Some(hit_rect);
                 self.execute_action(act);
             }
             return true;

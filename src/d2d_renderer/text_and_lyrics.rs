@@ -576,7 +576,8 @@ impl D2DRenderer {
         }
         let size_tenths = (size * 10.0).round().clamp(60.0, 1200.0) as u64;
         let w_q = (rect.w * 2.0).round().clamp(2.0, 16_000.0) as u32;
-        let h_q = (rect.h * 2.0).round().clamp(2.0, 8_000.0) as u32;
+        // Never less than `rect.h`: a line that just fits would be dropped.
+        let h_q = (rect.h * 2.0).ceil().clamp(2.0, 8_000.0) as u32;
         let mut key: u64 = 0x9ae1_6a3b_2f90_404f;
         for &b in text.as_bytes() {
             key = (key ^ b as u64).wrapping_mul(0x0100_0000_01b3);

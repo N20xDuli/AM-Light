@@ -687,6 +687,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("暂无支持者数据", ["暫無支持者資料", "No supporter data yet", "サポーターデータがありません", "후원자 데이터가 없습니다"]),
         ("贡献者", ["貢獻者", "Contributor", "貢献者", "기여자"]),
         ("赞助者", ["贊助者", "Supporter", "サポーター", "후원자"]),
+        ("捐献者", ["捐獻者", "Donator", "寄付者", "기부자"]),
         ("通过爱发电支持项目", ["透過愛發電支持專案", "Support on Afdian", "Afdian で支援する", "Afdian에서 후원하기"]),
         ("检查更新", ["檢查更新", "Check Updates", "更新確認", "업데이트 확인"]),
         ("正在检查…", ["正在檢查…", "Checking…", "確認中…", "확인 중…"]),

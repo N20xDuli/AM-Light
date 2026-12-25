@@ -2185,6 +2185,7 @@ impl AppUi {
                 || self.context_menu.is_some()
                 || self.show_queue_popover
                 || self.show_more_popover
+                || self.show_volume_popover
                 || self.output_device_popover_visible_in_main()
                 || self.show_sidebar_footer_popover;
             let target_a = eval_visualizer_hud_target(
@@ -2579,7 +2580,10 @@ impl AppUi {
             self.show_volume_popover = false;
             self.volume_popover_leave_sec = 0.0;
         }
-        if !self.show_volume_popover && !self.settings.player_bar_volume_expanded && self.bar_volume_visible {
+        if !self.show_volume_popover
+            && !self.settings.player_bar_volume_expanded
+            && self.bar_volume_visible
+        {
             // If `volume_popover_anchor` was just populated on this frame and pointer is already hovering it, open immediately.
             self.update_volume_popover_hover(bg_real_mouse.0, 0.0);
             if self.show_volume_popover && self.volume_popover_anim_t == 0.0 {

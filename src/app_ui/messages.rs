@@ -3301,8 +3301,12 @@ impl AppUi {
                                 self.bili_video_stage.active_cid = meta.cid;
                                 self.bili_video_stage.available_heights =
                                     meta.available_heights.clone();
-                                let is_playing =
-                                    self.smtc.status == "Playing" && !self.playback_loading;
+                                let launch_blocking =
+                                    self.bili_video_stage.is_launch_anim_active();
+                                let is_playing = self.smtc.status == "Playing"
+                                    && !self.playback_loading
+                                    && !launch_blocking
+                                    && !self.bili_video_stage.awaiting_startup_video_ready;
                                 if seamless && self.bili_video_engine.has_frame() {
                                     self.bili_video_engine.switch_stream_seamless(&self.rt, meta);
                                 } else {
@@ -3658,8 +3662,16 @@ impl AppUi {
                                 if info.is_favored {
                                     self.bili_video_stage.is_favored = true;
                                 }
+                                if info.video_width > 0 && info.video_height > 0 {
+                                    self.bili_video_stage.active_aspect_class =
+                                        page_bili_video::classify_bili_video_aspect(
+                                            info.video_width,
+                                            info.video_height,
+                                        );
+                                }
                                 self.bili_video_stage.page_info = Some(info);
                                 self.bili_video_stage.page_info_error = None;
+                                self.maybe_schedule_portrait_preload();
                             }
                             Err(err) => {
                                 self.bili_video_stage.page_info_error = Some(err);
@@ -5146,6 +5158,12 @@ impl AppUi {
                                     self.post_resume_sync_until = None;
                                 } else if err.abs() <= 0.012 {
                                     st.position_sec = pred_clamped;
+                                } else if active_be == PlaybackBackend::Bilibili
+                                    && err.abs() > 0.04
+                                {
+                                    // A video follows its sound exactly; a song eases a small error away.
+                                    self.playhead_anchor_sec = st.position_sec;
+                                    self.playhead_anchor_inst = now;
                                 } else if err.abs() <= 0.65 {
                                     let nudged = (pred + err * 0.45)
                                         .clamp(pred - 0.12, pred + 0.12)
@@ -5200,6 +5218,7 @@ impl AppUi {
                         && (st.position_sec - self.playhead_anchor_sec).abs() <= 1.15
                     {
                         st.position_sec = self.playhead_anchor_sec;
+                        self.smtc_anchor_calibrated = false;
                         self.post_resume_sync_until =
                             Some(now + std::time::Duration::from_millis(2500));
                     } else if st.position_is_calibrated {
@@ -5283,11 +5302,15 @@ impl AppUi {
                 && self.smtc_optimistic_seek.is_none()
                 && st.status == "Playing"
             {
-                let floored = self.apply_playhead_startup_monotonic_floor(st.position_sec, true);
-                if floored > st.position_sec {
-                    st.position_sec = floored;
-                    self.playhead_anchor_sec = floored;
-                    self.playhead_anchor_inst = now;
+                if active_be.uses_native_stream_player() && st.position_is_calibrated {
+                    self.playhead_startup_floor_sec = 0.0;
+                } else {
+                    let floored = self.apply_playhead_startup_monotonic_floor(st.position_sec, true);
+                    if floored > st.position_sec {
+                        st.position_sec = floored;
+                        self.playhead_anchor_sec = floored;
+                        self.playhead_anchor_inst = now;
+                    }
                 }
             }
         }

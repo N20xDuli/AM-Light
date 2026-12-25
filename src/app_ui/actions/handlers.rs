@@ -804,8 +804,53 @@ impl AppUi {
             self.note_container_start();
             let ticket = self.start_ticket();
             self.activate_playing_backend(PlaybackBackend::Bilibili);
+            let open_stage_now =
+                kind == "bili-video" && (self.is_bili_video_mode() || self.bili_video_stage.open);
+            let origin = self.last_clicked_hit_rect;
+            let mut stage_art: Option<String> = None;
+            if open_stage_now {
+                let matched_recent = self
+                    .recent_history_bundle
+                    .recent_containers
+                    .iter()
+                    .find(|c| c.id == id);
+                let matched_detail = self.detail_data.as_ref().filter(|d| d.id == id);
+                let title_seed = matched_recent
+                    .map(|c| c.title.clone())
+                    .or_else(|| matched_detail.map(|d| d.title.clone()))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| id.clone());
+                let artist_seed = matched_recent
+                    .map(|c| c.subtitle.clone())
+                    .or_else(|| matched_detail.map(|d| d.subtitle.clone()))
+                    .unwrap_or_default();
+                stage_art = matched_recent
+                    .and_then(|c| c.artwork_url.clone())
+                    .or_else(|| matched_detail.and_then(|d| d.artwork_url.clone()));
+                let track_id_seed = if id.starts_with("bili:") {
+                    id.clone()
+                } else {
+                    format!("bili:{id}")
+                };
+                self.smtc.title = title_seed;
+                if !artist_seed.is_empty() {
+                    self.smtc.artist = artist_seed;
+                }
+                self.smtc.adam_id = Some(track_id_seed);
+                if stage_art.is_some() {
+                    self.smtc.artwork_url = stage_art.clone();
+                }
+                self.smtc.position_sec = 0.0;
+                self.smtc.backend_mode = "bilibili".to_string();
+                self.playing_backend = Some(PlaybackBackend::Bilibili);
+                native_player::set_bili_video_stage_open(true);
+                native_player::set_bili_video_startup_hold(true);
+            }
             let transition_gen = native_player::begin_track_transition_gen();
             self.begin_optimistic_playback_loading(None, Some(id.clone()));
+            if open_stage_now {
+                self.open_bili_video_stage_from(origin, stage_art);
+            }
             self.rt.spawn(async move {
                 let tracks_res = if kind == "bili-song" || id.starts_with("bili:") {
                     Ok(vec![AgentTrackInput {

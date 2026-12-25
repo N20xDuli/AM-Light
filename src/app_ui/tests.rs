@@ -9062,10 +9062,33 @@ fn player_bar_volume_and_times_give_way_to_the_title_in_order() {
     frame(&mut ui, 1280, "bar_1280_vol_popover_dark");
     assert!(ui.show_volume_popover, "hovering collapsed volume icon must open vertical popover");
     assert!(
-        ui.volume_popover_rect.h > ui.volume_popover_rect.w * 2.0,
-        "collapsed volume popover must be vertical (top-to-bottom), got {:?}",
+        ui.volume_popover_rect.h > ui.volume_popover_rect.w * 2.0
+            && ui.volume_popover_rect.w <= 40.0
+            && ui.volume_popover_rect.h <= 145.0,
+        "collapsed volume popover must be compact vertical pill, got {:?}",
         ui.volume_popover_rect
     );
+    assert!(
+        ui.volume_popover_rect.bottom() < anchor.y,
+        "collapsed volume popover must float strictly above original speaker icon without covering it: pop={:?}, anchor={:?}",
+        ui.volume_popover_rect,
+        anchor
+    );
+    assert!(
+        !ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::ToggleBiliMute)
+            && ui.volume_popover_rect.contains(h.rect.center_x(), h.rect.center_y())),
+        "floating volume popover must not contain duplicate speaker/mute button"
+    );
+    assert!(
+        ui.hit_regions.iter().any(|h| matches!(h.action, UiAction::ToggleBiliMute)
+            && anchor.contains(h.rect.center_x(), h.rect.center_y())),
+        "original bar speaker icon must remain interactive"
+    );
+    // Crossing the vertical gap between bar icon and floating popover must retain open state
+    let gap_mid_y = (ui.volume_popover_rect.bottom() + anchor.y) * 0.5;
+    ui.on_mouse_move(anchor.center_x(), gap_mid_y);
+    frame(&mut ui, 1280, "bar_1280_vol_popover_corridor");
+    assert!(ui.show_volume_popover, "crossing air gap corridor must keep volume popover open");
     let vbar = ui
         .hit_regions
         .iter()
@@ -24051,7 +24074,38 @@ fn whats_new_and_transfer_modals_redesign_proof() {
     ui.step_and_render_ex(&mut r, 0.05, false);
     let m_t_1x_later = ui.more_popover_anim_t;
 
+    // The volume menu keeps the same time.
+    ui.show_more_popover = false;
+    ui.settings.player_bar_volume_expanded = false;
+    let volume_after = |ui: &mut AppUi, r: &mut D2DRenderer, speed: f32, steps: usize| {
+        ui.settings.animation_speed = speed;
+        ui.bar_volume_visible = true;
+        ui.volume_popover_anchor = RectF::new(1120.0, 740.0, 32.0, 32.0);
+        ui.mouse_pos = (1136.0, 756.0);
+        ui.show_volume_popover = true;
+        ui.volume_popover_anim_t = 0.0;
+        ui.volume_popover_open_spring.snap(0.0);
+        for _ in 0..steps {
+            ui.step_and_render_ex(r, 0.05, false);
+        }
+        ui.volume_popover_anim_t
+    };
+    let v_t_1x = volume_after(&mut ui, &mut r, 1.0, 1);
+    assert!(
+        (v_t_1x - m_t_1x).abs() < 0.005,
+        "volume_popover ({v_t_1x}) and more_popover ({m_t_1x}) must open at identical speed"
+    );
+    let v_t_1x_later = volume_after(&mut ui, &mut r, 1.0, 2);
+    let v_t_2x = volume_after(&mut ui, &mut r, 2.0, 1);
+    assert!(
+        (v_t_2x - v_t_1x_later).abs() < 0.01,
+        "animation_speed=2.0 must open the volume menu in half the time ({v_t_1x_later} != {v_t_2x})"
+    );
+    ui.show_volume_popover = false;
+    ui.mouse_pos = (0.0, 0.0);
+
     ui.settings.animation_speed = 2.0;
+    ui.show_more_popover = true;
     ui.more_popover_anim_t = 0.0;
     ui.more_popover_open_spring.snap(0.0);
     ui.step_and_render_ex(&mut r, 0.05, false);

@@ -109,14 +109,17 @@ impl Page {
     }
 
     /// Whether the paused page has nothing left to animate within `limit`. The fades run on real
-    /// time, and frames are drawn faster than that here.
+    /// time, everything else by the frame, so both get that long: a slow computer draws few frames
+    /// a second.
     fn rests_within(&mut self, at: f64, limit: std::time::Duration) -> bool {
         self.set_playing(false);
         // Long past the pointer-idle timers of the corner controls.
         self.ui.last_mouse_move_at = Instant::now() - std::time::Duration::from_secs(9);
         let start = Instant::now();
-        while start.elapsed() < limit {
+        let mut shown = 0.0;
+        while start.elapsed() < limit || shown < limit.as_secs_f32() {
             self.frame(at);
+            shown += DT;
             let view = &self.ui.lyrics_view;
             if !view.has_active_animation(false, false)
                 && !view.animator.is_moving()
@@ -331,7 +334,7 @@ fn lyrics_page_scenes_draw_cleanly_and_come_to_rest() {
     p.hold(15.0, 2);
     p.shot("18_reduce_motion");
     assert!(p.ui.lyrics_view.animator.line_states.iter().all(|s| s.y_spring.is_settled()));
-    let limit = std::time::Duration::from_secs(1);
+    let limit = std::time::Duration::from_secs(2);
     assert!(p.rests_within(15.0, limit), "keeps moving under reduce motion");
     p.ui.settings.reduce_motion = false;
     p.set_playing(true);
