@@ -1701,6 +1701,14 @@ fn clamp_wasapi_write_avail(
     raw_avail.min(max_out)
 }
 
+/// How many of the last `written` frames are only silence behind the end of the song. When the
+/// rates differ, the resampler still held the middle of its window back.
+fn silent_frames(written: u32, pcm_len: usize, step_src_per_out: f64) -> u32 {
+    let held = if step_src_per_out == 1.0 { 0 } else { SINC_HALF + 1 };
+    let sound = (pcm_len + held) as f64 / step_src_per_out.max(1e-6);
+    written.saturating_sub(sound.ceil() as u32)
+}
+
 #[inline]
 fn subtract_discarded_padding_from_played_frames(
     played_src_frames: f64,
@@ -6510,7 +6518,8 @@ fn wait_for_device_drain(
         if padding().is_none_or(|p| p == 0) || started.elapsed() >= limit {
             return DrainEnd::Drained;
         }
-        thread::sleep(Duration::from_millis(4));
+        // Short, so that the song which waits for this one starts within the same period.
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -6706,7 +6715,6 @@ struct WasapiRenderSession {
     buf_frames: u32,
     evt_guard: Option<EventHandleGuard>,
     use_event_callback: bool,
-    fade: declick::StreamFade,
 }
 
 unsafe fn query_wasapi_clock_ticks(s: &WasapiRenderSession) -> Option<u64> {
@@ -6834,7 +6842,6 @@ unsafe fn open_wasapi_render_session(
             .filter(|&f| f > 0)
             .map(|freq| (clk, freq))
     });
-    let fade = declick::StreamFade::of_client(&client);
 
     Ok(WasapiRenderSession {
         active_device_id,
@@ -6846,7 +6853,6 @@ unsafe fn open_wasapi_render_session(
         buf_frames,
         evt_guard,
         use_event_callback,
-        fade,
     })
 }
 
@@ -7488,6 +7494,7 @@ fn render_audio_source_pass(
         let mut audible_onset_base_sec = seek_base_sec;
         let mut started_at: Option<Instant> = None;
         let mut frames_written_since_start: u64 = 0;
+        let mut silent_tail: u32 = 0;
         let mut clock_start_ticks: Option<u64> = None;
         if !initial_paused {
             // Hold `anchor_instant = None` (`resuming_audio_clock = true`) until the first
@@ -7620,9 +7627,8 @@ fn render_audio_source_pass(
                     read_recovery = ReadRecovery::default();
                     if client_running && !paused {
                         let mut wasapi_reset_ok = true;
-                        if let Some(ref mut s) = wasapi {
-                            s.fade.fade_out();
-                            if let Err(e) = s.client.Stop() {
+                        if let Some(ref s) = wasapi {
+                            if let Err(e) = declick::stop_and_fade(&s.client) {
                                 crate::logger::warn(
                                     "native_player",
                                     &format!("WASAPI Stop() on seek failed: {e}"),
@@ -7717,8 +7723,7 @@ fn render_audio_source_pass(
                 output_lost_since = None;
                 if client_running {
                     let mut exact_pause_pos: Option<f64> = None;
-                    if let Some(ref mut s) = wasapi {
-                        s.fade.fade_out();
+                    if let Some(ref s) = wasapi {
                         if let Err(e) = s.client.Stop() {
                             crate::logger::warn(
                                 "native_player",
@@ -7857,11 +7862,12 @@ fn render_audio_source_pass(
             }
 
             if need_rebind || wasapi.is_none() {
-                if let Some(ref mut s) = wasapi {
-                    if client_running {
-                        s.fade.fade_out();
-                    }
-                    let _ = s.client.Stop();
+                if let Some(ref s) = wasapi {
+                    let _ = if client_running {
+                        declick::stop_and_fade(&s.client)
+                    } else {
+                        s.client.Stop()
+                    };
                     if let Ok(discarded_pad) = s.client.GetCurrentPadding() {
                         played_src_frames = subtract_discarded_padding_from_played_frames(
                             played_src_frames,
@@ -8449,12 +8455,13 @@ fn render_audio_source_pass(
             // (matching MSDN's `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` contract so strict USB/Bluetooth/APO
             // drivers drain and signal the event handle immediately without starving).
             if !client_running {
-                handover::wait_for_previous_song(gen, stop, true);
+                let silence = handover::wait_to_fill(gen, stop);
+                let mut behind_silence = false;
                 let mut resume_ok = true;
                 let mut resume_pos: Option<f64> = None;
                 let mut prefilled_frames: u64 = 0;
                 let mut start_clock_ticks: Option<u64> = None;
-                if let Some(ref mut s) = wasapi {
+                if let Some(ref s) = wasapi {
                     if need_reset_on_resume {
                         if let Err(e) = s.client.Reset() {
                             crate::logger::warn(
@@ -8468,19 +8475,22 @@ fn render_audio_source_pass(
                     if resume_ok {
                         let init_pad = s.client.GetCurrentPadding().unwrap_or(0);
                         if init_pad == 0 && !pcm_stereo.is_empty() {
+                            let silence = silence.unwrap_or(0).min(s.buf_frames / 2);
                             let prefill = clamp_wasapi_write_avail(
-                                s.buf_frames,
+                                s.buf_frames - silence,
                                 pcm_stereo.len(),
                                 step_src_per_out,
                                 eof,
                             );
                             if prefill >= 64 {
-                                if let Ok(ptr) = s.render.GetBuffer(prefill) {
+                                if let Ok(ptr) = s.render.GetBuffer(silence + prefill) {
                                     let out_ch = s.out_ch;
-                                    let out_slice = std::slice::from_raw_parts_mut(
+                                    let (before, out_slice) = std::slice::from_raw_parts_mut(
                                         ptr as *mut f32,
-                                        prefill as usize * out_ch,
-                                    );
+                                        (silence + prefill) as usize * out_ch,
+                                    )
+                                    .split_at_mut(silence as usize * out_ch);
+                                    before.fill(0.0);
                                     let frames_before_buf = played_src_frames;
                                     let starts_song = seek_base_sec + played_src_frames
                                         / f64::from(src_sr.max(1))
@@ -8506,8 +8516,9 @@ fn render_audio_source_pass(
                                             out_slice, s.out_sr, out_ch,
                                         );
                                     }
-                                    if s.render.ReleaseBuffer(prefill, 0).is_ok() {
-                                        prefilled_frames = prefill as u64;
+                                    if s.render.ReleaseBuffer(silence + prefill, 0).is_ok() {
+                                        prefilled_frames = u64::from(silence + prefill);
+                                        behind_silence = silence > 0;
                                     } else {
                                         played_src_frames = frames_before_buf;
                                         resume_ok = false;
@@ -8519,8 +8530,7 @@ fn render_audio_source_pass(
                         }
                     }
                     if resume_ok {
-                        handover::wait_for_previous_song(gen, stop, false);
-                        s.fade.before_start(prefilled_frames == 0);
+                        handover::wait_for_previous_song(gen, stop, behind_silence);
                         match s.client.Start() {
                             Ok(()) => {
                                 start_clock_ticks = query_wasapi_clock_ticks(s);
@@ -8579,7 +8589,6 @@ fn render_audio_source_pass(
             let Some(ref mut s) = wasapi else {
                 continue;
             };
-            s.fade.tick();
             let Ok(padding) = s.client.GetCurrentPadding() else {
                 let _ = s.client.Stop();
                 unheard_out_frames = s.buf_frames;
@@ -8728,6 +8737,7 @@ fn render_audio_source_pass(
             let out_slice =
                 std::slice::from_raw_parts_mut(ptr as *mut f32, avail as usize * out_ch);
             let frames_before_buf = played_src_frames;
+            silent_tail = silent_frames(avail, pcm_stereo.len(), step_src_per_out);
 
             gain_ramp.set_target(declick::volume_gain(vol), s.out_sr);
             if rate_active {
@@ -8823,7 +8833,7 @@ fn render_audio_source_pass(
                 if left_sec <= handover::START_NEXT_AHEAD_SEC {
                     handover_considered = true;
                     if handover::has_next(gen) {
-                        handover::song_heard_out_in(Duration::from_secs_f64(left_sec));
+                        handover::expect_end_of_song(gen, Duration::from_secs_f64(left_sec));
                         handed_over = true;
                         break;
                     }
@@ -8855,7 +8865,7 @@ fn render_audio_source_pass(
         if handed_over {
             dispatch_natural_eof(gen, stop);
         }
-        if let Some(ref mut s) = wasapi {
+        if let Some(ref s) = wasapi {
             // Between the two steps of a session change it can look like the user's for a moment.
             let mut taken_over = 0u8;
             let mut interrupted = || {
@@ -8881,6 +8891,7 @@ fn render_audio_source_pass(
                 };
                 let out_slice =
                     std::slice::from_raw_parts_mut(ptr as *mut f32, avail as usize * s.out_ch);
+                silent_tail = silent_frames(avail, pcm_stereo.len(), step_src_per_out);
                 declick::render_frames(out_slice, s.out_ch, &mut gain_ramp, || {
                     resampler.next_output(&mut pcm_stereo, &mut played_src_frames)
                 });
@@ -8891,19 +8902,31 @@ fn render_audio_source_pass(
                     break;
                 }
             }
+            let mut period = 0i64;
+            let _ = s.client.GetDevicePeriod(Some(&mut period), None);
+            let period = (period as f64 * f64::from(s.out_sr) / 1e7).round() as u32;
+            let frames_left = || {
+                let left = s.client.GetCurrentPadding().ok()?.saturating_sub(silent_tail);
+                handover::note_frames_left(gen, left, period);
+                Some(left)
+            };
             let heard_out = natural_finished
                 || (handed_over
                     && wait_for_device_drain(
-                        || s.client.GetCurrentPadding().ok(),
+                        frames_left,
                         &mut interrupted,
                         Duration::from_secs_f64(
                             f64::from(s.buf_frames) / f64::from(s.out_sr.max(1)) + 0.25,
                         ),
                     ) == DrainEnd::Drained);
-            if client_running && !heard_out {
-                s.fade.fade_out();
+            if handed_over {
+                handover::song_heard_out(gen);
             }
-            let _ = s.client.Stop();
+            let _ = if client_running && !heard_out {
+                declick::stop_and_fade(&s.client)
+            } else {
+                s.client.Stop()
+            };
         }
 
         if natural_finished {
@@ -11438,6 +11461,10 @@ mod tests {
         );
         assert_eq!(clamp_wasapi_write_avail(24_000, 0, 1.0, true), 64);
         assert_eq!(clamp_wasapi_write_avail(80, 5_000, 1.0, true), 80);
+        // The end of a song as the next one has to know it.
+        assert_eq!(silent_frames(125, 100, 1.0), 25);
+        assert_eq!(silent_frames(80, 5_000, 1.0), 0);
+        assert_eq!(silent_frames(clamp_wasapi_write_avail(24_000, 100, 0.5, true), 100, 0.5), 0);
 
         // 2. Onset resolver settles cleanly via exact delta, IAudioClock cross-check, or bounded buf drainage
         let (ok_hold, pos_hold) = resolve_audible_onset_and_pos(

@@ -4217,7 +4217,6 @@ impl Drop for InflightDownloadGuard {
 #[allow(clippy::too_many_arguments)]
 fn spawn_hls_download(
     rt: &tokio::runtime::Runtime,
-    http: &reqwest::Client,
     url: String,
     target_dim: u32,
     is_prefetch: bool,
@@ -4241,7 +4240,8 @@ fn spawn_hls_download(
         .next_download_token
         .fetch_add(1, Ordering::Relaxed)
         .wrapping_add(1);
-    let http_c = http.clone();
+    // Asked for each time, as the proxy may have changed.
+    let http_c = crate::http_client::cdn_media();
     let shared_c = Arc::clone(shared);
     let dl_map_c = Arc::clone(inflight_downloads);
     let ready_c = Arc::clone(ready_paths);
@@ -4321,7 +4321,6 @@ fn motion_worker_loop(
     let Some(rt) = rt_guard.0.as_ref() else {
         return;
     };
-    let http = crate::http_client::cdn_media().clone();
 
     let mut mf: Option<MfRuntime> = None;
     let mut decoders: HashMap<String, ActiveDecoderSlot> = HashMap::new();
@@ -4530,7 +4529,6 @@ fn motion_worker_loop(
             }
             spawn_hls_download(
                 &rt,
-                &http,
                 url,
                 eff_prefetch_dim,
                 true,
@@ -4684,7 +4682,6 @@ fn motion_worker_loop(
                 } else {
                     spawn_hls_download(
                         &rt,
-                        &http,
                         url,
                         eff_target_dim,
                         false,

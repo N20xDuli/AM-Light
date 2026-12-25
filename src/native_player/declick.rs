@@ -1,8 +1,8 @@
 //! Click-free starts, stops and volume changes for the shared-mode output.
 
 use std::thread;
-use std::time::{Duration, Instant};
-use windows::Win32::Media::Audio::{IAudioClient, IAudioStreamVolume};
+use std::time::Duration;
+use windows::Win32::Media::Audio::IAudioClient;
 
 /// Volume slider position to linear gain (perceptual curve, like the Apple Music slider).
 pub(super) fn volume_gain(vol: f32) -> f32 {
@@ -77,75 +77,17 @@ pub(super) fn render_frames(
     }
 }
 
-/// Fades what is already queued on the device, which the app can no longer rewrite.
-pub(super) struct StreamFade {
-    volume: Option<IAudioStreamVolume>,
-    levels: Vec<f32>,
-    fading_in_since: Option<Instant>,
-}
+/// How long the audio engine takes to fade out a stream after `Stop`.
+const ENGINE_FADE_OUT: Duration = Duration::from_millis(20);
 
-impl StreamFade {
-    /// The shared engine picks up a new level once per period.
-    const ENGINE_PERIOD: Duration = Duration::from_millis(10);
-    const FADE_IN: Duration = Duration::from_millis(50);
-
-    pub(super) unsafe fn of_client(client: &IAudioClient) -> Self {
-        let volume = client.GetService::<IAudioStreamVolume>().ok();
-        let channels = volume
-            .as_ref()
-            .and_then(|v| v.GetChannelCount().ok())
-            .unwrap_or(0);
-        Self {
-            volume: volume.filter(|_| channels > 0),
-            levels: vec![1.0; channels as usize],
-            fading_in_since: None,
-        }
-    }
-
-    unsafe fn set_level(&mut self, level: f32) -> bool {
-        self.levels.fill(level);
-        self.volume
-            .as_ref()
-            .is_some_and(|v| v.SetAllVolumes(&self.levels).is_ok())
-    }
-
-    /// Call right before stopping a running stream mid-song; returns once the device is silent.
-    pub(super) unsafe fn fade_out(&mut self) {
-        self.fading_in_since = None;
-        for level in [0.8, 0.6, 0.4, 0.2, 0.0] {
-            if !self.set_level(level) {
-                return;
-            }
-            thread::sleep(Self::ENGINE_PERIOD);
-        }
-    }
-
-    /// Call right before starting the stream. `queued_audio`: it resumes inside a buffer written
-    /// before the stop, so the rise has to happen here rather than in the samples.
-    pub(super) unsafe fn before_start(&mut self, queued_audio: bool) {
-        let start_silent = queued_audio && self.set_level(0.0);
-        self.fading_in_since = start_silent.then(Instant::now);
-        if !start_silent && self.levels.first().is_some_and(|&l| l != 1.0) {
-            self.set_level(1.0);
-        }
-    }
-
-    /// Advances a running fade-in; costs nothing otherwise.
-    pub(super) unsafe fn tick(&mut self) {
-        let Some(since) = self.fading_in_since else {
-            return;
-        };
-        let level = fade_in_level(since.elapsed(), Self::FADE_IN);
-        if level >= 1.0 || !self.set_level(level) {
-            self.fading_in_since = None;
-            self.set_level(1.0);
-        }
-    }
-}
-
-fn fade_in_level(elapsed: Duration, length: Duration) -> f32 {
-    let t = (elapsed.as_secs_f32() / length.as_secs_f32()).min(1.0);
-    t * t * (3.0 - 2.0 * t)
+/// Stops a running stream that is about to be reset or released in the middle of a song.
+///
+/// Windows itself fades a stream out on `Stop` and back in on `Start`, so a pause needs nothing
+/// else. Resetting or releasing the stream at once would cut that fade off with a click.
+pub(super) unsafe fn stop_and_fade(client: &IAudioClient) -> windows::core::Result<()> {
+    client.Stop()?;
+    thread::sleep(ENGINE_FADE_OUT);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -204,13 +146,5 @@ mod tests {
             render_frames(&mut out, ch, &mut GainRamp::new(1.0), || [1.0, 0.0]);
             assert_eq!(out, want);
         }
-    }
-
-    #[test]
-    fn fade_in_level_rises_from_zero_to_one() {
-        let len = Duration::from_millis(30);
-        assert_eq!(fade_in_level(Duration::ZERO, len), 0.0);
-        assert!((fade_in_level(Duration::from_millis(15), len) - 0.5).abs() < 1e-6);
-        assert_eq!(fade_in_level(Duration::from_millis(80), len), 1.0);
     }
 }

@@ -528,13 +528,20 @@ impl AppUi {
             )
             .await
             {
-                Ok(Ok(Ok(st))) => {
+                Ok(Ok(Ok(mut st))) => {
                     if get_active_playing_backend() != PlaybackBackend::AppleMusicNative {
                         let _ = tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
                         return;
                     }
                     if !ticket.is_newest() {
                         return;
+                    }
+                    if ticket.is_paused() {
+                        let paused =
+                            tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
+                        if let Ok(Ok(now)) = paused {
+                            st = now;
+                        }
                     }
                     let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                 }
@@ -612,11 +619,16 @@ impl AppUi {
                 )
                 .await
                 {
-                    Ok(Ok(st)) => {
+                    Ok(Ok(mut st)) => {
                         let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                             spotify_player::get_status(),
                         ));
                         if ticket.is_newest() {
+                            if ticket.is_paused() {
+                                st = spotify_player::control("pause", None, tok.as_deref())
+                                    .await
+                                    .unwrap_or(st);
+                            }
                             let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                         }
                     }
@@ -646,8 +658,15 @@ impl AppUi {
                 )
                 .await
                 {
-                    Ok(Ok(Ok(st))) => {
+                    Ok(Ok(Ok(mut st))) => {
                         if ticket.is_newest() {
+                            if ticket.is_paused() {
+                                let paused =
+                                    tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
+                                if let Ok(Ok(now)) = paused {
+                                    st = now;
+                                }
+                            }
                             let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                         }
                     }
@@ -688,8 +707,11 @@ impl AppUi {
                 .await;
                 let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
                 match res {
-                    Ok(Ok(st)) => {
+                    Ok(Ok(mut st)) => {
                         if ticket.is_newest() {
+                            if ticket.is_paused() {
+                                st = web_am_player::control("pause", None).await.unwrap_or(st);
+                            }
                             let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                         }
                     }
@@ -706,6 +728,14 @@ impl AppUi {
         }
 
         self.play_tracks_async_for_backend(base, clamped, None, Some(playing_be));
+    }
+
+    /// Whether the last skip was sent and the song it left is still shown.
+    fn is_skip_settling(&self) -> bool {
+        const LONGEST: std::time::Duration = std::time::Duration::from_secs(5);
+        self.skipped_from.as_ref().is_some_and(|(at, id, title)| {
+            at.elapsed() < LONGEST && *id == self.smtc.adam_id && *title == self.smtc.title
+        })
     }
 
     /// What to say when there is no next (or previous) song in the list Spotify plays.
@@ -808,10 +838,16 @@ impl AppUi {
                     }
                 }
             }
+            // These show the song before for a moment after a skip; it says nothing about where
+            // the player is by then.
+            let own_transport =
+                matches!(backend, PlaybackBackend::Spotify | PlaybackBackend::AppleMusicWeb);
+            let settling = own_transport && self.is_skip_settling();
             // The other players restart a song well under way and stop at the ends of the list by
             // themselves.
-            if matches!(backend, PlaybackBackend::Spotify | PlaybackBackend::AppleMusicWeb)
+            if own_transport
                 && is_prev
+                && !settling
                 && !self.playback_loading
                 && self.live_position() > 4.0
             {
@@ -819,6 +855,7 @@ impl AppUi {
                 return;
             }
             if backend == PlaybackBackend::Spotify
+                && !settling
                 && !self.hybrid_queue_active
                 && !self.repeat_on
                 && !self.repeat_mode.is_active()
@@ -827,6 +864,10 @@ impl AppUi {
                     self.set_banner(edge.to_string(), false);
                     return;
                 }
+            }
+            if own_transport {
+                self.skipped_from =
+                    Some((Instant::now(), self.smtc.adam_id.clone(), self.smtc.title.clone()));
             }
         } else if (effective_act.eq_ignore_ascii_case("play")
             || effective_act.eq_ignore_ascii_case("pause")
@@ -1215,6 +1256,7 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn open_confirm_prompt(&mut self, prompt: ConfirmPrompt) {
+        self.forget_prompt_focus();
         self.confirm_prompt = Some(prompt);
         self.close_prompt_open = true;
         self.context_menu = None;

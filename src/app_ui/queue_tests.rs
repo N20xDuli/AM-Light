@@ -754,3 +754,41 @@ fn previous_and_the_ends_of_the_list_work_the_same_on_spotify() {
     ui.control_player("next", None);
     assert_eq!(banner(&ui), "");
 }
+
+#[test]
+fn a_song_of_another_player_cannot_be_queued() {
+    let mut ui = ui_playing(PlaybackBackend::ExternalSmtc, &[], "");
+    ui.settings.playback_backend = PlaybackBackend::ExternalSmtc;
+    ui.smtc.title = "Song".to_string();
+    ui.smtc.artist = "Artist".to_string();
+    let theirs = AgentTrackInput {
+        name: "Song".to_string(),
+        artist_name: "Artist".to_string(),
+        ..Default::default()
+    };
+    ui.execute_action(UiAction::PlayNextTrack(theirs.clone()));
+    assert!(ui.play_next_queue.is_empty() && !ui.hybrid_queue_active);
+    ui.execute_action(UiAction::NextTrack);
+    assert!(!ui.hybrid_queue_active, "Next still goes to that player");
+
+    // Browsing another source meanwhile does not make it playable.
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    assert!(!ui.can_queue(&theirs));
+    assert!(ui.can_queue(&song("local:x")));
+}
+
+#[test]
+fn previous_right_after_next_is_not_lost() {
+    for be in [PlaybackBackend::Spotify, PlaybackBackend::AppleMusicWeb] {
+        let mut ui = ui_playing(be, &["sp:1", "sp:2", "sp:3"], "sp:2");
+        ui.on_playback_state_changed(state("sp:2", be, "Playing", 60.0, 200.0));
+        ui.control_player("next", None);
+        // The player has moved on, the song left behind is still on screen.
+        ui.control_player("prev", None);
+        assert!(ui.seek_antibounce_lock.is_none(), "{be:?} took it for a restart");
+        // Once the new song shows, a press well into it starts it over again.
+        ui.on_playback_state_changed(state("sp:3", be, "Playing", 60.0, 200.0));
+        ui.control_player("prev", None);
+        assert!(ui.seek_antibounce_lock.is_some(), "{be:?}");
+    }
+}

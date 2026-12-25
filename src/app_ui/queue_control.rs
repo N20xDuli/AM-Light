@@ -182,6 +182,14 @@ impl AppUi {
         }
     }
 
+    /// Whether AM Light can start this song itself. One that another player is playing has no source
+    /// here; queued all the same, it would keep Next and Previous from reaching that player.
+    pub(in crate::app_ui) fn can_queue(&self, tr: &AgentTrackInput) -> bool {
+        let external = PlaybackBackend::ExternalSmtc;
+        track_playback_backend(tr, self.settings.playback_backend) != external
+            && (self.effective_playing_backend() != external || !tr.effective_adam_id().is_empty())
+    }
+
     /// Index of the current song in `base` (see [`Self::base_queue_tracks`]).
     pub(in crate::app_ui) fn current_base_index(&self, base: &[AgentTrackInput]) -> Option<usize> {
         if self.hybrid_queue_active && !self.hybrid_queue.is_empty() {
