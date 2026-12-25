@@ -3548,16 +3548,16 @@ impl D2DRenderer {
             }
             SfIcon::ExpandWindow => {
                 // Crisp expand-out diagonal arrows inside frame (restore from Minimal Mode to full window)
-                let outer = RectF::new(cx - s * 0.56, cy - s * 0.48, s * 1.12, s * 0.96);
-                self.stroke_rounded_rect(outer, 2.2, color, 1.25);
+                let outer = RectF::new(cx - s * 0.70, cy - s * 0.60, s * 1.40, s * 1.20);
+                self.stroke_rounded_rect(outer, 2.4, color, 1.25);
                 // Top-right outward arrow head + diagonal shaft
-                let x0 = cx - s * 0.22;
-                let y0 = cy + s * 0.18;
-                let x1 = cx + s * 0.28;
-                let y1 = cy - s * 0.22;
+                let x0 = cx - s * 0.28;
+                let y0 = cy + s * 0.23;
+                let x1 = cx + s * 0.35;
+                let y1 = cy - s * 0.28;
                 self.draw_line(x0, y0, x1, y1, color, 1.35);
-                self.draw_line(x1 - s * 0.24, y1, x1, y1, color, 1.35);
-                self.draw_line(x1, y1, x1, y1 + s * 0.24, color, 1.35);
+                self.draw_line(x1 - s * 0.30, y1, x1, y1, color, 1.35);
+                self.draw_line(x1, y1, x1, y1 + s * 0.30, color, 1.35);
             }
             SfIcon::NetEaseCloud => {
                 // Iconic NetEase Cloud Music circular badge (Red = free, Gold = VIP, Gray = unavailable)

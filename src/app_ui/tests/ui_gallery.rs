@@ -213,6 +213,12 @@ const SCENES: &[(&str, SceneFn)] = &[
         s.frames(3);
         s.act(UiAction::ToggleContextSortSubmenu);
     }),
+    ("lyrics_menu", |s| s.lyrics_menu(ContextMenuTarget::NowPlaying)),
+    ("lyrics_menu_display", |s| {
+        s.lyrics_menu(ContextMenuTarget::NowPlaying);
+        s.act(UiAction::ToggleContextDisplaySubmenu);
+    }),
+    ("lyrics_menu_translate", |s| s.lyrics_menu(ContextMenuTarget::LyricsTranslate)),
     ("toast", |s| {
         s.home();
         s.toast("已添加到播放列表“Late Night Study”", false);
@@ -366,6 +372,7 @@ const STRIPS: &[(&str, SceneFn, SceneFn)] = &[
         s.home();
         s.queue();
     }, |s| s.act(UiAction::ToggleQueuePopover)),
+    ("move_sidebar_footer", |s| s.home(), |s| s.act(UiAction::ToggleSidebarFooterPopover)),
     ("move_more", |s| s.home(), |s| s.act(UiAction::ToggleMorePopover)),
     ("move_context_menu", |s| s.route(PageRoute::LibSongs), |s| s.context_menu()),
     ("move_card_hover", |s| s.home(), |s| {
@@ -597,6 +604,15 @@ impl Stage {
         self.ui.test_base_queue = Some(self.tracks(0..18));
         self.ui.play_next_queue = self.tracks(20..22).into();
         self.ui.play_next_queue_ver += 1;
+    }
+
+    fn lyrics_menu(&mut self, target: ContextMenuTarget) {
+        self.lyrics(word_lyrics());
+        self.frames(30);
+        self.ui.settings.local_bitperfect_enabled = true;
+        let button = RectF::new(self.w - 60.0, 24.0, 32.0, 32.0);
+        self.ui.context_menu = Some(ContextMenuState::new(button, target, true));
+        self.frames(3);
     }
 
     fn context_menu(&mut self) {

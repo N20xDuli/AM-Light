@@ -1,6 +1,16 @@
 use super::*;
 
 const DL_LOCKED_HINT: &str = "已锁定（鼠标穿透）";
+/// Measures of the menu that switches the source.
+/// Width of the column for check marks, in menus that have any.
+const MENU_MARK_W: f32 = 20.0;
+/// Minus, value and plus of the row for the lyrics offset.
+const STEPPER_W: f32 = 128.0;
+const FOOTER_MENU_PAD: f32 = 8.0;
+const FOOTER_MENU_ROW_H: f32 = 30.0;
+const FOOTER_MENU_TITLE_H: f32 = 24.0;
+const FOOTER_MENU_DIVIDER_H: f32 = 9.0;
+const FOOTER_MENU_SETTINGS_H: f32 = 44.0;
 
 /// Computes the screen-clamped rectangle and horizontal opening side (`true` = right of parent)
 /// for a cascading floating submenu anchored to `anchor_row` inside `parent_rect`.
@@ -201,12 +211,12 @@ impl AppUi {
         let mut status_w = 0.0f32;
         if let Some((title, ..)) = exclusive_row.as_ref() {
             content_w = content_w.max(236.0);
-            status_w = status_w.max(text_w(r, title, 12.8, 600) + 108.0);
+            status_w = status_w.max(text_w(r, title, 13.0, 500) + 108.0);
         }
         let dl_show_unlock =
             self.settings.desktop_lyrics_enabled && self.settings.desktop_lyrics_locked;
         let dl_right_reserve = if dl_show_unlock { 132.0 } else { 84.0 };
-        status_w = status_w.max(text_w(r, "桌面悬浮歌词", 12.8, 600) + 24.0 + dl_right_reserve);
+        status_w = status_w.max(text_w(r, "桌面悬浮歌词", 13.0, 500) + 24.0 + dl_right_reserve);
         if dl_show_unlock {
             let hint_w = text_w(r, DL_LOCKED_HINT, 10.8, 500) + 24.0 + dl_right_reserve;
             status_w = status_w.max(hint_w.min(256.0));
@@ -215,13 +225,16 @@ impl AppUi {
             .clamp(224.0, 254.0)
             .max(status_w.min(312.0))
             .min((area.w - 28.0).max(200.0));
-        let exclusive_sub_h = exclusive_row.as_ref().map_or(0.0, |(_, sub, ..)| {
-            r.measure_wrapped_text_height(sub, pop_w - 108.0, 10.8, 500).ceil().max(16.0)
-        });
-        let exclusive_sec_h = if exclusive_row.is_some() {
-            36.0 + exclusive_sub_h
-        } else {
-            0.0
+        let exclusive_sub_h = match exclusive_row.as_ref() {
+            Some((_, sub, ..)) if !sub.is_empty() => {
+                r.measure_wrapped_text_height(sub, pop_w - 108.0, 10.8, 500).ceil().max(16.0)
+            }
+            _ => 0.0,
+        };
+        let exclusive_sec_h = match exclusive_row {
+            Some(_) if exclusive_sub_h > 0.0 => 36.0 + exclusive_sub_h,
+            Some(_) => 44.0,
+            None => 0.0,
         };
         let dl_sub_h = r
             .measure_wrapped_text_height(DL_LOCKED_HINT, pop_w - 24.0 - dl_right_reserve, 10.8, 500)
@@ -274,7 +287,7 @@ impl AppUi {
         let pose = compute_turned_menu_pose(
             pop,
             anchor,
-            28.0,
+            r.menu_radius(28.0),
             open_t,
             is_closing,
             &self.menu_turns.more,
@@ -315,7 +328,7 @@ impl AppUi {
         let set_hov = set_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
         let set_hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "settings"), set_hov);
         if set_hov_t > 0.005 {
-            r.fill_rounded_rect(set_btn, set_btn.h * 0.5, lgd_hover_pill(set_hov_t));
+            r.fill_menu_row(set_btn, lgd_hover_pill(set_hov_t));
         }
         r.draw_icon(
             SfIcon::Gear,
@@ -325,8 +338,8 @@ impl AppUi {
         r.draw_text(
             "音频设置…",
             RectF::new(set_btn.x + 38.0, set_btn.y, set_btn.w - 50.0, set_btn.h),
-            13.2,
-            600,
+            13.0,
+            500,
             Theme::text_primary(),
             TextAlign::Left,
             true,
@@ -347,7 +360,7 @@ impl AppUi {
             let dev_hov_t =
                 self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "devices"), dev_hov || dev_open);
             if dev_hov_t > 0.005 {
-                r.fill_rounded_rect(dev_row, 19.0, lgd_hover_pill(dev_hov_t));
+                r.fill_menu_row(dev_row, lgd_hover_pill(dev_hov_t));
             }
             let (dev_icon, dev_name) = self.current_output_device();
             r.draw_icon(
@@ -359,8 +372,8 @@ impl AppUi {
             r.draw_text(
                 "输出设备",
                 RectF::new(dev_row.x + 38.0, dev_row.y + 5.0, dev_text_w, 19.0),
-                13.2,
-                600,
+                13.0,
+                500,
                 Theme::text_primary(),
                 TextAlign::Left,
                 true,
@@ -393,14 +406,14 @@ impl AppUi {
         let sleep_accent = Theme::accent();
         r.draw_icon(
             SfIcon::Clock,
-            RectF::new(pop.x + 18.0, iy + 5.0, 14.0, 14.0),
-            Theme::text_secondary(),
+            RectF::new(pop.x + 26.0, iy + 4.0, 16.0, 16.0),
+            Theme::text_primary().with_alpha(0.86),
         );
         r.draw_text(
             "定时关闭",
-            RectF::new(pop.x + 38.0, iy + 3.0, 86.0, 18.0),
-            12.8,
-            600,
+            RectF::new(pop.x + 50.0, iy + 3.0, 86.0, 18.0),
+            13.0,
+            500,
             Theme::text_primary(),
             TextAlign::Left,
             true,
@@ -417,7 +430,7 @@ impl AppUi {
             };
             r.draw_text(
                 &sleep_status,
-                RectF::new(pop.x + 124.0, iy + 3.0, pop.w - 142.0, 18.0),
+                RectF::new(pop.x + 136.0, iy + 3.0, pop.w - 154.0, 18.0),
                 11.4,
                 600,
                 sleep_accent,
@@ -558,7 +571,7 @@ impl AppUi {
                 let hov = row.contains(self.mouse_pos.0, self.mouse_pos.1);
                 let hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_row", &lbl), hov || sub_open);
                 if hov_t > 0.005 {
-                    r.fill_rounded_rect(row, row.h * 0.5, lgd_hover_pill(hov_t));
+                    r.fill_menu_row(row, lgd_hover_pill(hov_t));
                 }
                 r.draw_icon(
                     icon,
@@ -573,8 +586,8 @@ impl AppUi {
                 r.draw_text(
                     &lbl,
                     text_r,
-                    13.2,
-                    if hov_t > 0.5 { 600 } else { 500 },
+                    13.0,
+                    500,
                     Theme::text_primary(),
                     TextAlign::Left,
                     true,
@@ -604,33 +617,39 @@ impl AppUi {
             let ex_hov = ex_row.contains(self.mouse_pos.0, self.mouse_pos.1);
             let ex_hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "exclusive"), ex_hov);
             if ex_hov_t > 0.005 {
-                r.fill_rounded_rect(ex_row, 22.0, lgd_hover_pill(ex_hov_t));
+                r.fill_menu_row(ex_row, lgd_hover_pill(ex_hov_t));
             }
             r.draw_icon(
                 SfIcon::Speaker,
-                RectF::new(ex_row.x + 12.0, ex_row.center_y() - 8.0, 16.0, 16.0),
-                Theme::text_secondary(),
+                RectF::new(ex_row.x + 14.0, ex_row.center_y() - 8.0, 16.0, 16.0),
+                Theme::text_primary().with_alpha(0.86),
             );
             r.draw_text(
                 title,
-                RectF::new(ex_row.x + 36.0, ex_row.y + 4.0, ex_row.w - 84.0, 18.0),
-                12.8,
-                600,
+                if exclusive_sub_h > 0.0 {
+                    RectF::new(ex_row.x + 38.0, ex_row.y + 4.0, ex_row.w - 84.0, 18.0)
+                } else {
+                    RectF::new(ex_row.x + 38.0, ex_row.y, ex_row.w - 84.0, ex_row.h)
+                },
+                13.0,
+                500,
                 Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
             );
-            r.draw_text(
-                &ex_sub,
-                RectF::new(ex_row.x + 36.0, ex_row.y + 23.0, ex_row.w - 84.0, exclusive_sub_h),
-                10.8,
-                if ex_on { 500 } else { 400 },
-                ex_sub_col,
-                TextAlign::Left,
-                true,
-                exclusive_sub_h > 16.5,
-            );
+            if exclusive_sub_h > 0.0 {
+                r.draw_text(
+                    &ex_sub,
+                    RectF::new(ex_row.x + 38.0, ex_row.y + 23.0, ex_row.w - 84.0, exclusive_sub_h),
+                    10.8,
+                    if ex_on { 500 } else { 400 },
+                    ex_sub_col,
+                    TextAlign::Left,
+                    true,
+                    exclusive_sub_h > 16.5,
+                );
+            }
             let sw = RectF::new(ex_row.right() - 44.0, ex_row.center_y() - 9.5, 34.0, 19.0);
             self.draw_menu_switch(r, sw, Fx::ExclusiveSwitch);
             self.hit_regions.push(HitRegion {
@@ -652,20 +671,20 @@ impl AppUi {
             let dl_hov = dl_row.contains(self.mouse_pos.0, self.mouse_pos.1) && !unlock_hov;
             let dl_hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "desktop_lyrics"), dl_hov);
             if dl_hov_t > 0.005 {
-                r.fill_rounded_rect(dl_row, (dl_row.h * 0.5).min(22.0), lgd_hover_pill(dl_hov_t));
+                r.fill_menu_row(dl_row, lgd_hover_pill(dl_hov_t));
             }
             r.draw_icon(
                 SfIcon::LyricsBubble,
-                RectF::new(dl_row.x + 12.0, dl_row.center_y() - 8.0, 16.0, 16.0),
-                Theme::text_secondary(),
+                RectF::new(dl_row.x + 14.0, dl_row.center_y() - 8.0, 16.0, 16.0),
+                Theme::text_primary().with_alpha(0.86),
             );
             let right_reserve = dl_right_reserve;
             if show_unlock {
                 r.draw_text(
                     "桌面悬浮歌词",
-                    RectF::new(dl_row.x + 36.0, dl_row.y + 4.0, dl_row.w - right_reserve, 18.0),
-                    12.8,
-                    600,
+                    RectF::new(dl_row.x + 38.0, dl_row.y + 4.0, dl_row.w - right_reserve, 18.0),
+                    13.0,
+                    500,
                     Theme::text_primary(),
                     TextAlign::Left,
                     true,
@@ -673,7 +692,7 @@ impl AppUi {
                 );
                 r.draw_text(
                     DL_LOCKED_HINT,
-                    RectF::new(dl_row.x + 36.0, dl_row.y + 23.0, dl_row.w - right_reserve, dl_sub_h),
+                    RectF::new(dl_row.x + 38.0, dl_row.y + 23.0, dl_row.w - right_reserve, dl_sub_h),
                     10.8,
                     500,
                     Color::rgb(255, 159, 10),
@@ -684,9 +703,9 @@ impl AppUi {
             } else {
                 r.draw_text(
                     "桌面悬浮歌词",
-                    RectF::new(dl_row.x + 36.0, dl_row.y, dl_row.w - right_reserve, dl_row.h),
-                    12.8,
-                    600,
+                    RectF::new(dl_row.x + 38.0, dl_row.y, dl_row.w - right_reserve, dl_row.h),
+                    13.0,
+                    500,
                     Theme::text_primary(),
                     TextAlign::Left,
                     true,
@@ -727,7 +746,7 @@ impl AppUi {
             r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
             let vol = self.current_volume();
             let shown = self.player_fx.get(Fx::Volume).clamp(0.0, 1.0);
-            let speaker = RectF::new(pop.x + 14.0, iy + 1.0, 28.0, 28.0);
+            let speaker = RectF::new(pop.x + 20.0, iy + 1.0, 28.0, 28.0);
             r.draw_speaker_icon(
                 speaker.inset(5.5, 5.5),
                 Theme::text_primary().with_alpha(0.88),
@@ -740,9 +759,9 @@ impl AppUi {
             });
             r.draw_text(
                 &format!("播放音量  {:.0}%", vol * 100.0),
-                RectF::new(pop.x + 46.0, iy + 5.0, pop.w - 64.0, 20.0),
-                13.2,
-                600,
+                RectF::new(pop.x + 50.0, iy + 5.0, pop.w - 68.0, 20.0),
+                13.0,
+                500,
                 Theme::text_primary(),
                 TextAlign::Left,
                 true,
@@ -939,7 +958,7 @@ impl AppUi {
         } else {
             RectF::new(pop.center_x() - 16.0, pop.bottom() + 10.0, 32.0, 32.0)
         };
-        let corner_r = pop_w * 0.5;
+        let corner_r = r.menu_radius(pop_w * 0.5);
         let pose = compute_turned_menu_pose(
             pop,
             eff_anchor,
@@ -1139,7 +1158,7 @@ impl AppUi {
         let pose = compute_turned_menu_pose(
             pop,
             eff_anchor,
-            26.0,
+            r.menu_radius(26.0),
             open_t,
             is_closing,
             &self.menu_turns.output,
@@ -1432,24 +1451,14 @@ impl AppUi {
         }
     }
 
-    pub(in crate::app_ui) fn compute_sidebar_footer_popover_geometry(
+    /// Where the menu that switches the source opens from, its place and the height of its rows.
+    pub(in crate::app_ui) fn sidebar_footer_popover_layout(
         &self,
         win_rect: RectF,
+        n_sources: usize,
     ) -> (RectF, RectF, f32) {
-        let plugin_count = crate::plugins::bridge::list_active_plugin_backends().len();
-        let total = PlaybackBackend::ALL.len() + plugin_count;
         let pop_w = (Theme::SIDEBAR_WIDTH - sidebar::SIDEBAR_FOOTER_MARGIN * 2.0)
             .min((win_rect.w - 24.0).max(216.0));
-        let chip_gap = 6.0f32;
-        let chip_h = 30.0f32;
-        let rows = total.div_ceil(2);
-        let grid_h = (rows as f32) * chip_h + (rows.saturating_sub(1) as f32) * chip_gap;
-        let diag_h = if self.playback_mismatch_unread_count > 0 {
-            40.0f32
-        } else {
-            0.0f32
-        };
-        let pop_h = 14.0 + 18.0 + 8.0 + grid_h + 14.0 + diag_h + 46.0 + 10.0;
         let anchor = if self.sidebar_footer_popover_anchor.w > 4.0
             && self.sidebar_footer_popover_anchor.h > 4.0
         {
@@ -1462,125 +1471,90 @@ impl AppUi {
                 sidebar::SIDEBAR_FOOTER_H,
             )
         };
+        let has_error = self.playback_mismatch_unread_count > 0;
+        let rest = FOOTER_MENU_PAD * 2.0
+            + FOOTER_MENU_TITLE_H
+            + FOOTER_MENU_DIVIDER_H
+            + FOOTER_MENU_SETTINGS_H
+            + if has_error { FOOTER_MENU_ROW_H } else { 0.0 };
+        // Many plugins in a low window: the rows move closer together before the menu leaves it.
+        let room = anchor.y - win_rect.y - 24.0 - rest;
+        let row_h = (room / n_sources.max(1) as f32).clamp(22.0, FOOTER_MENU_ROW_H).floor();
+        let pop_h = rest + row_h * n_sources as f32;
         let min_x = win_rect.x + 8.0;
-        let max_x = (win_rect.right() - pop_w - 8.0).max(min_x);
-        let pop_x = anchor.x.clamp(min_x, max_x);
-        let desired_min_y = win_rect.y + TOP_BAR_GUARD_H + 8.0;
-        let max_y = (win_rect.bottom() - pop_h - 8.0).max(win_rect.y + 8.0);
-        let min_y = desired_min_y.min(max_y);
-        let pop_y = (anchor.y - pop_h - 8.0).clamp(min_y, max_y);
-        let anchor_r = self
-            .sidebar_footer_popover_anchor_radius
-            .clamp(0.0, anchor.h * 0.5);
-        (anchor, RectF::new(pop_x, pop_y, pop_w, pop_h), anchor_r)
+        let pop_x = anchor.x.clamp(min_x, (win_rect.right() - pop_w - 8.0).max(min_x));
+        let pop_y = (anchor.y - pop_h - 8.0).max(win_rect.y + 8.0);
+        (anchor, RectF::new(pop_x, pop_y, pop_w, pop_h), row_h)
     }
 
+    /// The menu of the sidebar footer: one row for each source, the current one with a check mark,
+    /// and the settings below them.
     pub(in crate::app_ui) fn draw_sidebar_footer_popover(
         &mut self,
         r: &mut D2DRenderer,
         win_rect: RectF,
     ) {
         let is_closing = !self.show_sidebar_footer_popover;
-        let (anchor, computed_pop, anchor_r) =
-            self.compute_sidebar_footer_popover_geometry(win_rect);
-        if self.show_sidebar_footer_popover && !self.sidebar_footer_popover_morph.is_open {
-            self.sidebar_footer_popover_morph.expand_from(
-                anchor,
-                anchor_r,
-                computed_pop,
-                22.0,
-                self.settings.reduce_motion,
-            );
-        }
-        let Some(pose) = self.sidebar_footer_popover_morph.pose() else {
+        let open_t = self.sidebar_footer_popover_t;
+        if open_t <= 0.008 {
             return;
-        };
+        }
 
-        let is_light = Theme::is_light();
-        let active_be = self.settings.playback_backend;
-        let active_bid = get_active_playback_backend_id();
-        let active_is_plugin = active_bid.is_plugin();
-        let plugin_backends = crate::plugins::bridge::list_active_plugin_backends();
-
-        struct PlatformChip {
+        struct Row {
+            source: Option<PlaybackBackend>,
             label: String,
-            accent: Color,
-            active: bool,
+            tint: Color,
+            current: bool,
             action: UiAction,
-            hover_seed: u64,
         }
-
-        let mut chips: Vec<PlatformChip> =
-            Vec::with_capacity(PlaybackBackend::ALL.len() + plugin_backends.len());
-        for be in PlaybackBackend::ALL {
-            let short = match be {
-                PlaybackBackend::AppleMusicNative => "Apple Music",
-                PlaybackBackend::AppleMusicWeb => "AM 网页",
-                PlaybackBackend::NetEase => "网易云音乐",
-                PlaybackBackend::QQMusic => "QQ 音乐",
-                PlaybackBackend::KuGou => "酷狗音乐",
-                PlaybackBackend::Local => "本地与 NAS",
-                PlaybackBackend::Bilibili => "B 站音频",
-                PlaybackBackend::Spotify => "Spotify",
-                PlaybackBackend::CustomSource => "自定义音源",
-                PlaybackBackend::ExternalSmtc => "外置 SMTC",
-            };
-            chips.push(PlatformChip {
-                label: short.to_string(),
-                accent: be.accent_color(),
-                active: !active_is_plugin && active_be == be,
+        let current_id = get_active_playback_backend_id();
+        let mut rows: Vec<Row> = PlaybackBackend::ALL
+            .into_iter()
+            .map(|be| Row {
+                source: Some(be),
+                label: i18n::translate_ui_text(be.display_name()).into_owned(),
+                tint: be.accent_color(),
+                current: !current_id.is_plugin() && self.settings.playback_backend == be,
                 action: UiAction::SetPlaybackBackend(be),
-                hover_seed: fnv1a_hover_key("sb_pop_be", short),
-            });
-        }
-        for (bid, _pid, name, accent) in plugin_backends {
-            let seed = fnv1a_hover_key("sb_pop_plg", &name) ^ (bid.raw() as u64);
-            chips.push(PlatformChip {
-                label: name,
-                accent,
-                active: active_bid == bid,
-                action: UiAction::SelectPluginBackend(bid),
-                hover_seed: seed,
+            })
+            .collect();
+        for (id, _, label, tint) in crate::plugins::bridge::list_active_plugin_backends() {
+            rows.push(Row {
+                source: None,
+                label,
+                tint,
+                current: current_id == id,
+                action: UiAction::SelectPluginBackend(id),
             });
         }
 
-        let pop_w = computed_pop.w;
-        let pad_x = 12.0f32;
-        let inner_w = (pop_w - pad_x * 2.0).max(120.0);
-        let chip_gap = 6.0f32;
-        let chip_h = 30.0f32;
-        let rows = chips.len().div_ceil(2);
-        let grid_h = (rows as f32) * chip_h + (rows.saturating_sub(1) as f32) * chip_gap;
-        let has_playback_err = self.playback_mismatch_unread_count > 0;
-
-        let pop = if is_closing
-            && self.sidebar_footer_popover_rect.w > 10.0
-            && self.sidebar_footer_popover_rect.h > 10.0
-        {
+        let (anchor, computed, row_h) = self.sidebar_footer_popover_layout(win_rect, rows.len());
+        let pop = if is_closing && self.sidebar_footer_popover_rect.w > 10.0 {
             self.sidebar_footer_popover_rect
         } else {
-            self.sidebar_footer_popover_rect = computed_pop;
-            computed_pop
+            self.sidebar_footer_popover_rect = computed;
+            computed
         };
-
         let hit_mark = self.hit_regions.len();
         if !is_closing {
-            // Outside-click dismiss scrim (pushed before anchor & SwallowClick so reverse hit-test
-            // lets Click 2 on the footer anchor reach ToggleSidebarFooterPopover for double-click!)
-            self.hit_regions.push(HitRegion {
-                rect: win_rect,
-                action: UiAction::CloseSidebarFooterPopover,
-            });
-            self.hit_regions.push(HitRegion {
-                rect: anchor,
-                action: UiAction::ToggleSidebarFooterPopover,
-            });
-            self.hit_regions.push(HitRegion {
-                rect: pop,
-                action: UiAction::SwallowClick,
-            });
+            // A second click on the footer has to reach it: a double click opens the settings.
+            for (rect, action) in [
+                (win_rect, UiAction::CloseSidebarFooterPopover),
+                (anchor, UiAction::ToggleSidebarFooterPopover),
+                (pop, UiAction::SwallowClick),
+            ] {
+                self.hit_regions.push(HitRegion { rect, action });
+            }
         }
 
+        let pose = compute_turned_menu_pose(
+            pop,
+            anchor,
+            r.menu_radius(22.0),
+            open_t,
+            is_closing,
+            &self.menu_turns.footer,
+        );
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,
@@ -1589,45 +1563,23 @@ impl AppUi {
             pose.blur_boost,
             self.glass_off(),
         );
-        if pose.alpha <= 0.015 || pose.content_alpha <= 0.01 {
-            if is_closing {
-                self.hit_regions.truncate(hit_mark);
-            }
+        if pose.alpha <= 0.015 {
+            self.hit_regions.truncate(hit_mark);
             return;
         }
-        let morph_guard = if pose.is_settled {
-            (false, false)
-        } else {
-            let pushed_layer = r.push_rounded_opacity_layer(
-                pose.rect,
-                pose.radius,
-                pose.content_alpha.clamp(0.0, 1.0),
-            );
-            let prog = ((pose.rect.h - anchor.h) / (pop.h - anchor.h).max(1.0)).clamp(0.0, 1.0);
-            let s = 0.94 + 0.06 * prog;
-            let tx = pose.rect.center_x() - s * pop.center_x();
-            let ty = pose.rect.bottom() - s * pop.bottom();
-            r.set_transform(&windows_numerics::Matrix3x2 {
-                M11: s,
-                M12: 0.0,
-                M21: 0.0,
-                M22: s,
-                M31: tx,
-                M32: ty,
-            });
-            (pushed_layer, true)
-        };
-        let div_col = if is_light {
-            Color::rgba(0, 0, 0, 0.08)
-        } else {
-            Color::rgba(255, 255, 255, 0.09)
-        };
+        let guard = self.begin_liquid_glass_more_content(r, pop, &pose);
 
-        // 1. Platform switcher (2-column compact chip grid)
-        let mut iy = pop.y + 14.0;
+        self.menu_nav.rows.clear();
+        self.menu_nav.view = pop;
+        let row_x = pop.x + FOOTER_MENU_PAD;
+        let row_w = pop.w - FOOTER_MENU_PAD * 2.0;
+        let icon_x = row_x + 38.0;
+        let text_x = row_x + 56.0;
+        let text_w = row_x + row_w - 10.0 - text_x;
+        let mut y = pop.y + FOOTER_MENU_PAD;
         r.draw_text(
             "切换平台",
-            RectF::new(pop.x + pad_x + 4.0, iy, inner_w - 8.0, 18.0),
+            RectF::new(row_x + 10.0, y, row_w - 20.0, FOOTER_MENU_TITLE_H),
             11.5,
             600,
             Theme::text_secondary(),
@@ -1635,178 +1587,115 @@ impl AppUi {
             true,
             false,
         );
-        iy += 26.0;
+        y += FOOTER_MENU_TITLE_H;
 
-        let chip_w = (inner_w - chip_gap) * 0.5;
-        for (idx, chip) in chips.into_iter().enumerate() {
-            let col = idx % 2;
-            let row = idx / 2;
-            let cr = RectF::new(
-                pop.x + pad_x + (col as f32) * (chip_w + chip_gap),
-                iy + (row as f32) * (chip_h + chip_gap),
-                chip_w,
-                chip_h,
-            );
-            let hov = !is_closing && cr.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let hov_t = self.eval_hover_alpha(chip.hover_seed, !chip.active && hov);
-            let bg = if chip.active {
-                chip.accent.with_alpha(if is_light { 0.14 } else { 0.22 })
-            } else {
-                Theme::control_fill().lerp(Theme::control_fill_hover(), hov_t)
-            };
-            let border = if chip.active {
-                chip.accent.with_alpha(if is_light { 0.45 } else { 0.58 })
-            } else if hov_t > 0.02 {
-                Theme::ink(if is_light {
-                    0.09 * hov_t
-                } else {
-                    0.14 * hov_t
-                })
-            } else {
-                Theme::ink(if is_light { 0.05 } else { 0.07 })
-            };
-            r.fill_rounded_rect(cr, 9.0, bg);
-            r.stroke_rounded_rect_inset(cr, 9.0, border, if chip.active { 1.0 } else { 0.75 });
-            r.fill_circle(cr.x + 11.0, cr.center_y(), 3.5, chip.accent);
-            let label_r = RectF::new(cr.x + 19.0, cr.y, cr.w - 23.0, cr.h);
-            let label_size = fit_text_size(r, &chip.label, 600, 11.6, 10.0, label_r.w - 1.0);
-            r.draw_text(
-                &chip.label,
-                label_r,
-                label_size,
-                if chip.active { 600 } else { 500 },
-                if chip.active {
-                    Theme::text_primary()
-                } else {
-                    Theme::text_primary().with_alpha(0.88)
-                },
+        for row in rows {
+            let rr = RectF::new(row_x, y, row_w, row_h);
+            y += row_h;
+            self.footer_menu_row(r, rr, &row.label, row.action, is_closing);
+            if row.current {
+                r.draw_menu_mark(rr, Theme::text_primary());
+            }
+            match row.source {
+                Some(be) => r.draw_platform_avatar_icon(icon_x, rr.center_y(), 9.0, be),
+                None => r.fill_circle(icon_x, rr.center_y(), 5.0, row.tint),
+            }
+            r.draw_text_raw(
+                &row.label,
+                RectF::new(text_x, rr.y, text_w, rr.h),
+                13.0,
+                500,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
             );
-            self.hit_regions.push(HitRegion {
-                rect: cr,
-                action: chip.action,
-            });
         }
-        iy += grid_h;
 
-        // Divider 1
-        r.draw_line(
-            pop.x + pad_x + 4.0,
-            iy + 7.0,
-            pop.right() - pad_x - 4.0,
-            iy + 7.0,
-            div_col,
-            1.0,
-        );
-        iy += 14.0;
+        let line_y = y + FOOTER_MENU_DIVIDER_H * 0.5;
+        r.draw_line(row_x + 10.0, line_y, row_x + row_w - 10.0, line_y, Theme::separator(), 1.0);
+        y += FOOTER_MENU_DIVIDER_H;
 
-        // 2. Optional playback diagnostics pill + full-width long-capsule Open Settings button
-        if has_playback_err {
-            let dr = RectF::new(pop.x + pad_x, iy, inner_w, 34.0);
-            let dhov = !is_closing && dr.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let dhov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop_act", "diag"), dhov);
-            let err_fg = if is_light {
-                Color::rgb(215, 0, 21)
-            } else {
-                Color::rgb(255, 105, 97)
-            };
-            r.fill_rounded_rect(
-                dr,
-                17.0,
-                err_fg.with_alpha(if is_light {
-                    0.10 + 0.06 * dhov_t
-                } else {
-                    0.14 + 0.08 * dhov_t
-                }),
-            );
-            r.draw_text(
-                "播放错误诊断",
-                RectF::new(dr.x + 14.0, dr.y, dr.w - 52.0, dr.h),
-                12.2,
-                600,
-                err_fg,
+        if self.playback_mismatch_unread_count > 0 {
+            let rr = RectF::new(row_x, y, row_w, FOOTER_MENU_ROW_H);
+            y += FOOTER_MENU_ROW_H;
+            let label = i18n::translate_ui_text("播放错误诊断").into_owned();
+            self.footer_menu_row(r, rr, &label, UiAction::OpenSettingsToDiagnostics, is_closing);
+            r.fill_circle(icon_x, rr.center_y(), 4.0, Theme::signal_red());
+            r.draw_text_raw(
+                &label,
+                RectF::new(text_x, rr.y, text_w - 28.0, rr.h),
+                13.0,
+                500,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
             );
-            let badge_r = RectF::new(dr.right() - 34.0, dr.center_y() - 9.0, 24.0, 18.0);
-            r.fill_rounded_rect(badge_r, 9.0, err_fg.with_alpha(0.20));
-            r.draw_text(
+            r.draw_text_raw(
                 &self.playback_mismatch_unread_count.to_string(),
-                badge_r,
-                11.0,
-                700,
-                err_fg,
-                TextAlign::Center,
+                RectF::new(rr.right() - 40.0, rr.y, 30.0, rr.h),
+                13.0,
+                500,
+                Theme::text_secondary(),
+                TextAlign::Right,
                 true,
                 false,
             );
-            self.hit_regions.push(HitRegion {
-                rect: dr,
-                action: UiAction::OpenSettingsToDiagnostics,
-            });
-            iy += 40.0;
         }
 
-        let set_r = RectF::new(pop.x + pad_x, iy, inner_w, 46.0);
-        let shov = !is_closing && set_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let shov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop_act", "settings_capsule"), shov);
-        r.fill_rounded_rect(
-            set_r,
-            23.0,
-            Theme::control_fill().lerp(Theme::control_fill_hover(), shov_t),
-        );
-        r.stroke_rounded_rect_inset(
-            set_r,
-            23.0,
-            Theme::ink(if is_light {
-                0.06 + 0.08 * shov_t
-            } else {
-                0.08 + 0.10 * shov_t
-            }),
-            0.75,
-        );
+        let rr = RectF::new(row_x, y, row_w, FOOTER_MENU_SETTINGS_H);
+        let label = i18n::translate_ui_text("打开设置").into_owned();
+        self.footer_menu_row(r, rr, &label, UiAction::Navigate(PageRoute::Settings), is_closing);
         r.draw_icon(
             SfIcon::Gear,
-            RectF::new(set_r.x + 15.0, set_r.center_y() - 8.0, 16.0, 16.0),
-            Theme::text_primary().with_alpha(0.90),
+            RectF::new(icon_x - 8.0, rr.center_y() - 8.0, 16.0, 16.0),
+            Theme::text_primary().with_alpha(0.86),
         );
-        r.draw_text(
-            "打开设置",
-            RectF::new(set_r.x + 40.0, set_r.y + 6.0, set_r.w - 64.0, 19.0),
-            13.0,
-            600,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        r.draw_text(
-            "双击左下角入口也可打开",
-            RectF::new(set_r.x + 40.0, set_r.y + 24.0, set_r.w - 64.0, 15.0),
-            10.5,
-            400,
-            Theme::text_secondary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        r.draw_icon(
-            SfIcon::ChevronRight,
-            RectF::new(set_r.right() - 22.0, set_r.center_y() - 6.0, 12.0, 12.0),
-            Theme::text_secondary(),
-        );
-        self.hit_regions.push(HitRegion {
-            rect: set_r,
-            action: UiAction::Navigate(PageRoute::Settings),
-        });
+        for (text, dy, h, size, weight, color) in [
+            (label.as_str(), 5.0, 18.0, 13.0, 500, Theme::text_primary()),
+            ("双击左下角入口也可打开", 23.0, 15.0, 10.5, 400, Theme::text_secondary()),
+        ] {
+            r.draw_text(
+                text,
+                RectF::new(text_x, rr.y + dy, text_w, h),
+                size,
+                weight,
+                color,
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
 
-        Self::end_popover_morph_content(r, morph_guard);
+        Self::end_popover_morph_content(r, guard);
         if is_closing {
             self.hit_regions.truncate(hit_mark);
         }
+    }
+
+    /// Highlight, click area and keyboard entry of one row of the footer menu.
+    fn footer_menu_row(
+        &mut self,
+        r: &mut D2DRenderer,
+        rr: RectF,
+        label: &str,
+        action: UiAction,
+        is_closing: bool,
+    ) {
+        let under_pointer = !is_closing && rr.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let hot = !is_closing && self.menu_nav.next_is_hot(false, under_pointer);
+        let t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop", label), hot);
+        if t > 0.005 {
+            let ink = if Theme::is_light() { 0.065 } else { 0.10 };
+            r.fill_menu_row(rr, Theme::ink(ink * t));
+        }
+        self.menu_nav.rows.push(menu_nav::MenuRow {
+            rect: rr,
+            action: action.clone(),
+            label: label.to_string(),
+        });
+        self.hit_regions.push(HitRegion { rect: rr, action });
     }
 
     pub(in crate::app_ui) fn draw_context_menu(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
@@ -2586,10 +2475,12 @@ impl AppUi {
                     });
                     if self.settings.local_bitperfect_enabled {
                         let (st_lbl, st_col) = self.local_bitperfect_status_summary();
-                        items.push(CtxMenuItem::StatusInfo {
-                            label: st_lbl,
-                            color: st_col,
-                        });
+                        if !st_lbl.is_empty() {
+                            items.push(CtxMenuItem::StatusInfo {
+                                label: st_lbl,
+                                color: st_col,
+                            });
+                        }
                     }
                 }
                 items.push(CtxMenuItem::IconAction {
@@ -2672,7 +2563,7 @@ impl AppUi {
                         for opt in opts {
                             let selected = opt.engine == effective;
                             display_submenu_items.push(CascadingSubmenuItem::IconOption {
-                                icon: if selected { SfIcon::Check } else { SfIcon::Layers },
+                                icon: SfIcon::Layers,
                                 label: opt.menu_label(),
                                 action: UiAction::SetLyricsViewEngine(opt.engine),
                                 selected,
@@ -2905,29 +2796,33 @@ impl AppUi {
         } else {
             12.0f32
         };
+        let has_marks = items
+            .iter()
+            .any(|it| matches!(it, CtxMenuItem::IconAction { toggle_state: Some(_), .. }));
+        let mark_w = if has_marks { MENU_MARK_W } else { 0.0 };
+        let offset_label_w = if is_now_playing {
+            let label = i18n::translate_ui_text("歌词偏移");
+            r.measure_single_line_text_width(label.as_ref(), 13.0, 500).ceil() + 1.0
+        } else {
+            114.0
+        };
         let base_menu_w = if bottom_sheet {
             win_rect.w - 24.0
         } else if is_now_playing {
-            // Follow measured content width dynamically while staying compact & demo-like.
+            // Long names may be cut off, the row with the buttons may not.
             let (min_w, max_w) = if is_lyrics_translate {
-                (194.0f32, 224.0f32)
+                (180.0f32, 240.0f32)
             } else {
-                (222.0f32, 254.0f32)
+                (222.0f32, 272.0f32)
             };
             let mut max_row_w = min_w;
+            let mut needed_w = 0.0f32;
             for it in &items {
                 match it {
-                    CtxMenuItem::IconAction {
-                        label,
-                        action,
-                        toggle_state,
-                        ..
-                    } => {
+                    CtxMenuItem::IconAction { label, action, .. } => {
                         let tr = i18n::translate_ui_text(label);
-                        let tw = r.measure_single_line_text_width(tr.as_ref(), 13.5, 600).ceil();
-                        let right_extra = if toggle_state.is_some() {
-                            58.0
-                        } else if matches!(
+                        let tw = r.measure_single_line_text_width(tr.as_ref(), 13.0, 500).ceil();
+                        let right_extra = if matches!(
                             action,
                             Some(
                                 UiAction::ToggleContextArtistSubmenu
@@ -2938,15 +2833,15 @@ impl AppUi {
                         } else {
                             20.0
                         };
-                        max_row_w = max_row_w.max(20.0 + 36.0 + tw + right_extra);
+                        max_row_w = max_row_w.max(20.0 + mark_w + 36.0 + tw + right_extra);
                     }
                     CtxMenuItem::LyricsOffsetStepper => {
-                        max_row_w = max_row_w.max(230.0);
+                        needed_w = 24.0 + mark_w + 36.0 + offset_label_w + 10.0 + STEPPER_W;
                     }
                     _ => {}
                 }
             }
-            max_row_w.clamp(min_w, max_w)
+            max_row_w.clamp(min_w, max_w).max(needed_w)
         } else {
             let is_minimal = matches!(cm.target, ContextMenuTarget::MinimalNowPlaying);
             let mut widest = if is_minimal { 196.0f32 } else { 224.0f32 };
@@ -2975,19 +2870,23 @@ impl AppUi {
             .min(win_rect.w.max(120.0));
         let row_h = if bottom_sheet {
             42.0
-        } else if is_now_playing {
-            38.0f32
         } else {
             34.0f32
         };
-        let info_h = 26.0f32;
+        // A status line stands below its row, in the column of the text, and wraps.
+        let info_x = if is_now_playing { 10.0 + mark_w + 36.0 } else { 8.0 + icon_gutter };
+        let info_w = (menu_w - info_x - 22.0).max(60.0);
+        let info_h_of = |r: &mut D2DRenderer, label: &str| {
+            let text = i18n::translate_ui_text(label);
+            r.measure_wrapped_text_height(text.as_ref(), info_w, 11.5, 500).ceil().max(16.0) + 10.0
+        };
         let div_h = if is_now_playing { 12.0f32 } else { 9.0f32 };
         let step_h = if is_now_playing { 40.0f32 } else { 38.0f32 };
         let items_h: f32 = items
             .iter()
             .map(|it| match it {
                 CtxMenuItem::Action { .. } | CtxMenuItem::IconAction { .. } => row_h,
-                CtxMenuItem::StatusInfo { .. } => info_h,
+                CtxMenuItem::StatusInfo { label, .. } => info_h_of(r, label),
                 CtxMenuItem::Divider => div_h,
                 CtxMenuItem::LyricsOffsetStepper => step_h,
             })
@@ -3051,7 +2950,7 @@ impl AppUi {
             });
         }
 
-        let popover_rad = if is_now_playing { 28.0 } else { 24.0 };
+        let popover_rad = r.menu_radius(if is_now_playing { 28.0 } else { 24.0 });
         let pose = compute_turned_menu_pose(
             menu_r,
             live_anchor,
@@ -3111,15 +3010,16 @@ impl AppUi {
         for item in items {
             match item {
                 CtxMenuItem::StatusInfo { label, color } => {
+                    let info_h = info_h_of(r, &label);
                     r.draw_text(
                         &label,
-                        RectF::new(menu_r.x + 20.0, cy, menu_r.w - 40.0, info_h),
+                        RectF::new(menu_r.x + info_x, cy, info_w, info_h - 4.0),
                         11.5,
-                        600,
+                        500,
                         color,
                         TextAlign::Left,
                         true,
-                        false,
+                        info_h > 27.0,
                     );
                     cy += info_h;
                 }
@@ -3154,14 +3054,14 @@ impl AppUi {
                     if is_now_playing {
                         r.draw_icon(
                             SfIcon::Clock,
-                            RectF::new(row_r.x + 12.0, row_r.center_y() - 8.0, 16.0, 16.0),
-                            Theme::text_primary().with_alpha(0.84),
+                            RectF::new(row_r.x + mark_w + 12.0, row_r.center_y() - 7.5, 15.0, 15.0),
+                            Theme::text_primary().with_alpha(0.86),
                         );
                         r.draw_text(
                             "歌词偏移",
-                            RectF::new(row_r.x + 36.0, row_r.y, 92.0, row_r.h),
-                            13.4,
-                            600,
+                            RectF::new(row_r.x + mark_w + 36.0, row_r.y, offset_label_w, row_r.h),
+                            13.0,
+                            500,
                             Theme::text_primary(),
                             TextAlign::Left,
                             true,
@@ -3170,7 +3070,7 @@ impl AppUi {
                     } else {
                         r.draw_text(
                             "歌词偏移",
-                            RectF::new(row_r.x + 12.0, row_r.y, 114.0, row_r.h),
+                            RectF::new(row_r.x + 12.0, row_r.y, offset_label_w, row_r.h),
                             13.0,
                             500,
                             Theme::text_primary(),
@@ -3334,42 +3234,36 @@ impl AppUi {
                         } else {
                             Color::rgba(255, 255, 255, 0.10 * hov_t)
                         };
-                        r.fill_rounded_rect(rr, rr.h * 0.5, pill_col);
+                        r.fill_menu_row(rr, pill_col);
                     }
                     let fg = if disabled {
                         Theme::text_primary().with_alpha(0.36)
                     } else if accent {
-                        if Theme::is_light() {
-                            Color::rgb(215, 0, 21)
-                        } else {
-                            Theme::accent().lerp(Theme::TEXT_PRIMARY, 0.25)
-                        }
+                        Theme::accent()
                     } else {
                         Theme::text_primary()
                     };
                     r.draw_icon(
                         icon,
-                        RectF::new(rr.x + 12.0, rr.center_y() - 8.0, 16.0, 16.0),
-                        fg.with_alpha(if disabled { 0.34 } else { 0.88 }),
+                        RectF::new(rr.x + mark_w + 12.0, rr.center_y() - 7.5, 15.0, 15.0),
+                        fg.with_alpha(if disabled { 0.34 } else { 0.86 }),
                     );
-                    let right_reserve = if toggle_state.is_some() {
-                        54.0
-                    } else if has_sub_chevron {
-                        34.0
-                    } else {
-                        14.0
-                    };
+                    if toggle_state == Some(true) {
+                        r.draw_menu_mark(rr, fg);
+                    }
+                    let right_reserve = if has_sub_chevron { 34.0 } else { 10.0 };
+                    let text_x = mark_w + 36.0;
                     let text_r = RectF::new(
-                        rr.x + 36.0,
+                        rr.x + text_x,
                         rr.y,
-                        (rr.w - 36.0 - right_reserve).max(40.0),
+                        (rr.w - text_x - right_reserve).max(40.0),
                         rr.h,
                     );
                     r.draw_text(
                         &lbl,
                         text_r,
-                        13.5,
-                        if disabled { 500 } else { 600 },
+                        13.0,
+                        500,
                         fg,
                         TextAlign::Left,
                         true,
@@ -3383,31 +3277,6 @@ impl AppUi {
                                 Theme::text_primary().with_alpha(0.90)
                             } else {
                                 Theme::text_secondary().with_alpha(0.72)
-                            },
-                        );
-                    }
-                    if let Some(is_on) = toggle_state {
-                        let sw = RectF::new(rr.right() - 42.0, rr.center_y() - 9.0, 32.0, 18.0);
-                        r.fill_rounded_rect(
-                            sw,
-                            9.0,
-                            if is_on {
-                                Theme::SIGNAL_GREEN.with_alpha(0.92)
-                            } else if Theme::is_light() {
-                                Color::rgba(120, 120, 128, 0.24)
-                            } else {
-                                Color::rgba(255, 255, 255, 0.16)
-                            },
-                        );
-                        let knob_x = if is_on { sw.right() - 9.0 } else { sw.x + 9.0 };
-                        r.fill_circle(
-                            knob_x,
-                            sw.center_y(),
-                            6.6,
-                            if is_on || Theme::is_light() {
-                                Color::rgb(255, 255, 255)
-                            } else {
-                                Color::rgba(255, 255, 255, 0.80)
                             },
                         );
                     }
@@ -3469,15 +3338,7 @@ impl AppUi {
                         } else {
                             Color::rgba(255, 255, 255, 0.095 * hov_t)
                         };
-                        r.fill_rounded_rect(rr, rr.h * 0.5, pill_col);
-                    }
-                    if submenu_open && !Theme::is_light() {
-                        r.stroke_rounded_rect(
-                            rr.inset(0.5, 0.5),
-                            (rr.h - 1.0) * 0.5,
-                            Theme::ink(0.12),
-                            1.0,
-                        );
+                        r.fill_menu_row(rr, pill_col);
                     }
                     let fg = if destructive {
                         if Theme::is_light() {
@@ -3682,10 +3543,18 @@ impl AppUi {
                     CascadingSubmenuItem::IconOption { .. } | CascadingSubmenuItem::Named { .. }
                 )
             });
+        let mark_w = if items.iter().any(|it| {
+            matches!(it, CascadingSubmenuItem::IconOption { selected, toggle_state, .. }
+                if *selected || toggle_state.is_some())
+        }) {
+            MENU_MARK_W
+        } else {
+            0.0
+        };
         let left_gutter = if has_selection_gutter {
-            28.0f32
+            30.0f32
         } else if has_icons {
-            36.0f32
+            36.0 + mark_w
         } else {
             14.0f32
         };
@@ -3697,15 +3566,10 @@ impl AppUi {
                     let tw = r.measure_single_line_text_width(tr.as_ref(), 13.0, 500).ceil();
                     max_row_w = max_row_w.max(left_gutter + tw + 36.0);
                 }
-                CascadingSubmenuItem::IconOption {
-                    label,
-                    toggle_state,
-                    ..
-                } => {
+                CascadingSubmenuItem::IconOption { label, .. } => {
                     let tr = i18n::translate_ui_text(label);
-                    let tw = r.measure_single_line_text_width(tr.as_ref(), 13.2, 600).ceil();
-                    let right_extra = if toggle_state.is_some() { 58.0 } else { 24.0 };
-                    max_row_w = max_row_w.max(16.0 + left_gutter + tw + right_extra);
+                    let tw = r.measure_single_line_text_width(tr.as_ref(), 13.0, 500).ceil();
+                    max_row_w = max_row_w.max(16.0 + left_gutter + tw + 16.0);
                 }
                 CascadingSubmenuItem::Named { label, .. } => {
                     let tw = r.measure_single_line_text_width(label, 13.0, 500).ceil();
@@ -3719,7 +3583,7 @@ impl AppUi {
                 CascadingSubmenuItem::Divider => {}
             }
         }
-        let row_h = if has_icons { 36.0f32 } else { 34.0f32 };
+        let row_h = 34.0f32;
         let div_h = 10.0f32;
         let pad_v = 8.0f32;
         let raw_h: f32 = pad_v * 2.0
@@ -3754,7 +3618,7 @@ impl AppUi {
         };
         let morph_anchor = RectF::new(edge_x, anchor_row.y, 20.0, anchor_row.h.max(24.0));
         let pose =
-            compute_turned_menu_pose(sub_r, morph_anchor, 24.0, open_t, is_closing, &turn);
+            compute_turned_menu_pose(sub_r, morph_anchor, r.menu_radius(24.0), open_t, is_closing, &turn);
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,
@@ -3830,7 +3694,7 @@ impl AppUi {
                         } else {
                             Color::rgba(255, 255, 255, 0.10 * hov_t)
                         };
-                        r.fill_rounded_rect(rr, rr.h * 0.5, pill_col);
+                        r.fill_menu_row(rr, pill_col);
                     }
                     r.draw_icon(
                         *icon,
@@ -3902,55 +3766,33 @@ impl AppUi {
                         } else {
                             Color::rgba(255, 255, 255, 0.10 * hov_t)
                         };
-                        r.fill_rounded_rect(rr, rr.h * 0.5, pill_col);
+                        r.fill_menu_row(rr, pill_col);
                     }
-                    let fg = if *selected && toggle_state.is_none() {
-                        if Theme::is_light() {
-                            Color::rgb(215, 0, 21)
-                        } else {
-                            Theme::accent().lerp(Theme::TEXT_PRIMARY, 0.25)
-                        }
-                    } else {
-                        Theme::text_primary()
-                    };
+                    let fg = Theme::text_primary();
+                    if toggle_state.unwrap_or(*selected) {
+                        r.draw_menu_mark(rr, fg);
+                    }
                     r.draw_icon(
                         *icon,
-                        RectF::new(rr.x + 12.0, rr.center_y() - 7.5, 15.0, 15.0),
+                        RectF::new(rr.x + mark_w + 12.0, rr.center_y() - 7.5, 15.0, 15.0),
                         fg.with_alpha(0.86),
                     );
-                    let right_reserve = if toggle_state.is_some() { 50.0 } else { 12.0 };
                     let text_r = RectF::new(
                         rr.x + left_gutter,
                         rr.y,
-                        (rr.w - left_gutter - right_reserve).max(32.0),
+                        (rr.w - left_gutter - 10.0).max(32.0),
                         rr.h,
                     );
                     r.draw_text(
                         label,
                         text_r,
-                        13.2,
-                        600,
+                        13.0,
+                        500,
                         fg,
                         TextAlign::Left,
                         true,
                         false,
                     );
-                    if let Some(is_on) = toggle_state {
-                        let sw = RectF::new(rr.right() - 40.0, rr.center_y() - 8.5, 30.0, 17.0);
-                        r.fill_rounded_rect(
-                            sw,
-                            8.5,
-                            if *is_on {
-                                Theme::SIGNAL_GREEN.with_alpha(0.92)
-                            } else if Theme::is_light() {
-                                Color::rgba(120, 120, 128, 0.24)
-                            } else {
-                                Color::rgba(255, 255, 255, 0.16)
-                            },
-                        );
-                        let knob_x = if *is_on { sw.right() - 8.5 } else { sw.x + 8.5 };
-                        r.fill_circle(knob_x, sw.center_y(), 6.2, Color::rgb(255, 255, 255));
-                    }
                     if emit_hits {
                         if let Some(hr) = rr_hit {
                             self.hit_regions.push(HitRegion {
@@ -3991,19 +3833,10 @@ impl AppUi {
                         } else {
                             Color::rgba(255, 255, 255, 0.10 * hov_t)
                         };
-                        r.fill_rounded_rect(rr, rr.h * 0.5, pill_col);
+                        r.fill_menu_row(rr, pill_col);
                     }
                     if *selected && has_selection_gutter {
-                        r.fill_circle(
-                            rr.x + 14.0,
-                            rr.center_y(),
-                            2.8,
-                            Theme::text_primary().with_alpha(if Theme::is_light() {
-                                0.78
-                            } else {
-                                0.84
-                            }),
-                        );
+                        r.draw_menu_mark(rr, Theme::text_primary());
                     }
                     let text_r = RectF::new(
                         rr.x + left_gutter,
@@ -4015,7 +3848,7 @@ impl AppUi {
                         label,
                         text_r,
                         13.0,
-                        if *selected { 600 } else { 500 },
+                        500,
                         Theme::text_primary(),
                         TextAlign::Left,
                         true,

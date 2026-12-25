@@ -195,7 +195,7 @@ impl AppUi {
         let pose = compute_turned_menu_pose(
             pop,
             anchor,
-            26.0,
+            r.menu_radius(26.0),
             open_t,
             is_closing,
             &self.menu_turns.queue,

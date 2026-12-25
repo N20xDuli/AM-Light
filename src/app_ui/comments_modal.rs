@@ -881,7 +881,8 @@ impl AppUi {
         platforms: &[CommentPlatform],
     ) {
         let (mx, my) = self.mouse_pos;
-        r.draw_liquid_glass_more_popover(menu, 18.0, 1.0, 0.9, 0.0, self.glass_off());
+        let radius = r.menu_radius(18.0);
+        r.draw_liquid_glass_more_popover(menu, radius, 1.0, 0.9, 0.0, self.glass_off());
         self.hit_regions.push(HitRegion {
             rect: menu,
             action: UiAction::SwallowClick,
@@ -899,11 +900,11 @@ impl AppUi {
                 } else {
                     Color::rgba(255, 255, 255, 0.095)
                 };
-                r.fill_rounded_rect(row, row.h * 0.5, pill_col);
+                r.fill_menu_row(row, pill_col);
             }
             r.draw_text(
                 p.short_label(),
-                RectF::new(row.x + 10.0, row.y, row.w - 40.0, row.h),
+                RectF::new(row.x + 30.0, row.y, row.w - 40.0, row.h),
                 14.0,
                 500,
                 pal.text_primary,
@@ -912,11 +913,7 @@ impl AppUi {
                 false,
             );
             if *p == self.comments_modal.platform {
-                r.draw_icon(
-                    SfIcon::Check,
-                    RectF::new(row.right() - 26.0, row.center_y() - 7.0, 14.0, 14.0),
-                    pal.text_primary,
-                );
+                r.draw_menu_mark(row, pal.text_primary);
             }
             self.hit_regions.push(HitRegion {
                 rect: row,

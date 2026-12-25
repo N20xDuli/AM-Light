@@ -1451,7 +1451,6 @@ impl AppUi {
         } else {
             [base_radii[0], base_radii[1], base_radii[1], base_radii[3]]
         };
-        self.sidebar_footer_popover_anchor_radius = foot_radii[0];
         let is_popover_open = self.show_sidebar_footer_popover;
         let is_settings_open = self.route == PageRoute::Settings || self.show_settings_overlay;
         let has_playback_err = self.playback_mismatch_unread_count > 0;

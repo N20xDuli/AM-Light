@@ -157,9 +157,15 @@ fn reveal_by(row: RectF, view: RectF) -> f32 {
 }
 
 impl AppUi {
-    /// Arrow keys, Home and End while a context menu is open.
+    /// Whether the keyboard belongs to an open menu.
+    pub(in crate::app_ui) fn menu_has_keys(&self) -> bool {
+        (self.context_menu.is_some() || self.show_sidebar_footer_popover)
+            && !self.has_blocking_modal()
+    }
+
+    /// Arrow keys, Home and End while a menu is open.
     pub fn on_menu_key_down(&mut self, vk: u16) -> bool {
-        if self.context_menu.is_none() || self.has_blocking_modal() {
+        if !self.menu_has_keys() {
             return false;
         }
         let nav = &self.menu_nav;

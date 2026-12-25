@@ -495,6 +495,19 @@ impl AppUi {
     }
 }
 
+/// Seconds a menu takes to open and to close. Only Liquid Glass grows out of its button and swings
+/// a little; the other materials fade like the menus of macOS 15.
+pub(in crate::app_ui) const GLASS_MENU_SECS: (f32, f32) = (0.52, 0.28);
+pub(in crate::app_ui) const PLAIN_MENU_SECS: (f32, f32) = (0.2, 0.16);
+
+pub(in crate::app_ui) fn menu_secs(plain: bool) -> (f32, f32) {
+    if plain {
+        PLAIN_MENU_SECS
+    } else {
+        GLASS_MENU_SECS
+    }
+}
+
 /// The parts of a menu's pose that change while it opens or closes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MenuShape {
@@ -522,6 +535,8 @@ impl MenuShape {
 /// so nothing jumps.
 #[derive(Clone, Copy, Debug)]
 pub struct MenuTurn {
+    /// Opens and closes like a menu without Liquid Glass.
+    pub(in crate::app_ui) plain: bool,
     closing: bool,
     rest: MenuShape,
     left: f32,
@@ -530,6 +545,7 @@ pub struct MenuTurn {
 impl Default for MenuTurn {
     fn default() -> Self {
         Self {
+            plain: false,
             closing: true,
             rest: MenuShape::default(),
             left: 0.0,
@@ -551,15 +567,38 @@ impl MenuTurn {
         self.closing = closing;
         self.left = 0.0;
         if half_way {
-            *t = menu_progress_at_scale(before.scale, closing);
-            self.rest = before.plus(menu_shape(*t, closing), -1.0);
+            *t = if self.plain {
+                plain_menu_progress_at_alpha(before.alpha, closing)
+            } else {
+                menu_progress_at_scale(before.scale, closing)
+            };
+            self.rest = before.plus(self.curve(*t, closing), -1.0);
             self.left = 1.0;
         }
     }
 
     pub fn shape(&self, t: f32) -> MenuShape {
         let k = self.left * self.left * (3.0 - 2.0 * self.left);
-        menu_shape(t, self.closing).plus(self.rest, k)
+        self.curve(t, self.closing).plus(self.rest, k)
+    }
+
+    pub(in crate::app_ui) fn curve(&self, t: f32, closing: bool) -> MenuShape {
+        if self.plain {
+            plain_menu_shape(t, closing)
+        } else {
+            menu_shape(t, closing)
+        }
+    }
+
+    /// Moves the clock of a menu on by one frame.
+    pub(in crate::app_ui) fn tick(&mut self, t: &mut f32, open: bool, dt: f32) {
+        self.follow(t, !open, dt);
+        let (opening, closing) = menu_secs(self.plain);
+        *t = if open {
+            (*t + dt / opening).min(1.0)
+        } else {
+            (*t - dt / closing).max(0.0)
+        };
     }
 
     pub fn is_blending(&self) -> bool {
@@ -591,12 +630,18 @@ pub struct MenuTurns {
     pub volume: MenuTurn,
     pub context: MenuTurn,
     pub context_submenu: MenuTurn,
+    pub footer: MenuTurn,
 }
 
 impl MenuTurns {
-    /// Ends every blend at once.
-    pub fn settle(&mut self) {
-        for turn in [
+    pub(in crate::app_ui) fn set_plain(&mut self, plain: bool) {
+        for turn in self.each_mut() {
+            turn.plain = plain;
+        }
+    }
+
+    fn each_mut(&mut self) -> [&mut MenuTurn; 8] {
+        [
             &mut self.queue,
             &mut self.more,
             &mut self.more_submenu,
@@ -604,7 +649,13 @@ impl MenuTurns {
             &mut self.volume,
             &mut self.context,
             &mut self.context_submenu,
-        ] {
+            &mut self.footer,
+        ]
+    }
+
+    /// Ends every blend at once.
+    pub fn settle(&mut self) {
+        for turn in self.each_mut() {
             turn.left = 0.0;
         }
     }
@@ -618,6 +669,7 @@ impl MenuTurns {
             &self.volume,
             &self.context,
             &self.context_submenu,
+            &self.footer,
         ]
         .iter()
         .any(|t| t.is_blending())
@@ -775,9 +827,9 @@ mod tests {
 
     #[test]
     fn turning_a_menu_round_never_jumps() {
-        for opening in [true, false] {
+        for (opening, plain) in [(true, false), (false, false), (true, true), (false, true)] {
             for i in 2..99 {
-                let mut turn = MenuTurn::default();
+                let mut turn = MenuTurn { plain, ..Default::default() };
                 let mut t = 0.0;
                 if !opening {
                     turn.follow(&mut t, false, 0.0);
@@ -790,8 +842,31 @@ mod tests {
                 while turn.is_blending() {
                     turn.follow(&mut t, !opening, 1.0 / 60.0);
                 }
-                assert_eq!(differ(turn.shape(t), menu_shape(t, !opening)), 0.0);
+                assert_eq!(differ(turn.shape(t), turn.curve(t, !opening)), 0.0);
             }
+        }
+    }
+
+    #[test]
+    fn a_menu_without_glass_fades_and_never_swings() {
+        let mut last = plain_menu_shape(0.0, false);
+        assert_eq!(last.alpha, 0.0);
+        for i in 1..=100 {
+            let now = plain_menu_shape(i as f32 / 100.0, false);
+            assert!(now.scale >= last.scale && now.alpha >= last.alpha && now.scale <= 1.0);
+            assert_eq!(plain_menu_shape(i as f32 / 100.0, true).scale, 1.0, "closes in place");
+            last = now;
+        }
+        assert_eq!((last.scale, last.alpha), (1.0, 1.0));
+
+        for (plain, frames) in [(true, 12), (false, 32)] {
+            let mut turn = MenuTurn { plain, ..Default::default() };
+            let (mut t, mut n) = (0.0, 0);
+            while t < 1.0 {
+                turn.tick(&mut t, true, 1.0 / 60.0);
+                n += 1;
+            }
+            assert!((frames..=frames + 1).contains(&n), "{n} frames");
         }
     }
 

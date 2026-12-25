@@ -522,7 +522,7 @@ impl AppUi {
         if self.local_playlist_dialog_input(ch) || self.dialog_char_input(ch) {
             return true;
         }
-        if self.context_menu.is_some() && !self.has_blocking_modal() {
+        if self.menu_has_keys() {
             self.menu_char_input(ch);
             return true;
         }

@@ -20720,7 +20720,7 @@ fn dec18_polish_settings_quality_compact_and_liquid_glass_more_proofs() {
     }
     let np_menu_w = ui.context_menu.as_ref().expect("NowPlaying menu").menu_rect.w;
     assert!(
-        np_menu_w >= 220.0 && np_menu_w <= 256.0,
+        np_menu_w >= 220.0 && np_menu_w <= 276.0,
         "NowPlaying popover width should follow demo compact bounds (got {np_menu_w})"
     );
     // Open floating cascading "显示" submenu matching Artist submenu style
@@ -22126,23 +22126,12 @@ fn sidebar_footer_popover_d2d_visual_proof() {
     assert!(!ui.show_settings_overlay);
     assert_eq!(ui.route, PageRoute::Home);
 
-    // Step 120ms (12 * 10ms) to verify smooth unhurried mid-open Liquid Rust morph pose
+    // 120 ms later the menu is still growing out of the footer
     ui.backdrop_fp.valid = false;
     for _ in 0..12 {
         ui.step_and_render_ex(&mut r, 0.01, false);
     }
-    let mid_pose = ui
-        .sidebar_footer_popover_morph
-        .pose()
-        .expect("morph pose must be visible at 120ms");
-    let target_pop = ui.sidebar_footer_popover_rect;
-    assert!(
-        mid_pose.rect.h > foot_hit.h + 40.0 && mid_pose.rect.h < target_pop.h - 20.0,
-        "at 120ms popover must be smoothly mid-expansion: mid_h={:.1}, foot_h={:.1}, target_h={:.1}",
-        mid_pose.rect.h,
-        foot_hit.h,
-        target_pop.h
-    );
+    assert!((0.1..0.5).contains(&ui.sidebar_footer_popover_t), "{}", ui.sidebar_footer_popover_t);
     if let Some(ref dir) = proof_dir {
         r.save_backbuffer_to_png(&dir.join("sidebar-footer-popover-opening-mid.png"))
             .expect("save mid-open popover screenshot");
@@ -22152,11 +22141,7 @@ fn sidebar_footer_popover_d2d_visual_proof() {
     for _ in 0..85 {
         ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
     }
-    let settled_pose = ui
-        .sidebar_footer_popover_morph
-        .pose()
-        .expect("morph pose must stay visible when settled");
-    assert!(settled_pose.is_settled, "popover must settle cleanly");
+    assert_eq!(ui.sidebar_footer_popover_t, 1.0, "popover must settle cleanly");
     let pop = ui.sidebar_footer_popover_rect;
     assert!(
         pop.x < 32.0 && pop.right() <= Theme::SIDEBAR_WIDTH + 8.0,
@@ -22218,10 +22203,7 @@ fn sidebar_footer_popover_d2d_visual_proof() {
     for _ in 0..45 {
         ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
     }
-    assert!(
-        !ui.sidebar_footer_popover_morph.is_visible(),
-        "popover must finish collapsing cleanly"
-    );
+    assert_eq!(ui.sidebar_footer_popover_t, 0.0, "popover must finish collapsing cleanly");
 
     // Reopen and verify Escape closes cleanly
     ui.execute_action(UiAction::ToggleSidebarFooterPopover);

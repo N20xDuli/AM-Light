@@ -113,6 +113,82 @@ fn song_menu_offers_every_playlist_beside_it() {
 }
 
 #[test]
+fn the_source_menu_is_one_column_and_answers_to_the_keyboard() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("source_menu");
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(w!("SourceMenu"));
+    let styles = [UiSurfaceStyle::LiquidGlass, UiSurfaceStyle::FrostedGlass, UiSurfaceStyle::Solid];
+    for (style, (w, h)) in styles.into_iter().flat_map(|s| [(s, (1200, 760)), (s, (1000, 600))]) {
+        r.resize(w, h, 1.0);
+        let mut ui = am_ui(3, false);
+        ui.settings.ui_surface_style = style;
+        ui.playback_mismatch_unread_count = 2;
+        frames(&mut ui, &mut r, 60);
+        ui.execute_action(UiAction::ToggleSidebarFooterPopover);
+        frames(&mut ui, &mut r, 60);
+        proof(&r, &format!("source-menu-{style:?}-{h}"));
+
+        let pop = ui.sidebar_footer_popover_rect;
+        assert!(pop.y >= 0.0 && pop.bottom() <= ui.sidebar_footer_popover_anchor.y, "{pop:?}");
+        let rows = &ui.menu_nav.rows;
+        assert_eq!(rows.len(), PlaybackBackend::ALL.len() + 2);
+        for pair in rows.windows(2) {
+            assert_eq!(pair[0].rect.x, pair[1].rect.x);
+            assert!(pair[1].rect.y >= pair[0].rect.bottom());
+        }
+        assert!(rows.last().unwrap().rect.bottom() <= pop.bottom());
+
+        for _ in 0..2 {
+            assert!(ui.on_menu_key_down(DOWN));
+        }
+        let UiAction::SetPlaybackBackend(second) = ui.menu_nav.rows[1].action else {
+            panic!("a source")
+        };
+        ui.menu_char_input('\r');
+        assert_eq!(ui.settings.playback_backend, second);
+        assert!(!ui.show_sidebar_footer_popover, "a choice closes the menu");
+        assert!(!ui.on_menu_key_down(DOWN), "the page gets the keys back");
+        assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    }
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+#[test]
+fn the_offset_row_keeps_its_label_clear_of_the_buttons() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("offset_row");
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(w!("OffsetRow"));
+    r.resize(1200, 820, 1.0);
+    for lang in [AppLanguage::ZhCn, AppLanguage::En, AppLanguage::Ja] {
+        i18n::set_active_language(lang);
+        let mut ui = am_ui(3, false);
+        ui.settings.language = lang;
+        ui.smtc.title = "Aspen".into();
+        ui.smtc.album = "A Rather Long Album Name for Rainy Sundays and Other Days".into();
+        ui.context_menu = Some(ContextMenuState::new(
+            RectF::new(700.0, 60.0, 32.0, 32.0),
+            ContextMenuTarget::NowPlaying,
+            true,
+        ));
+        frames(&mut ui, &mut r, 60);
+        proof(&r, &format!("offset-row-{lang:?}"));
+        let menu = ui.context_menu.as_ref().unwrap().menu_rect;
+        let minus = ui
+            .hit_regions
+            .iter()
+            .find(|h| matches!(h.action, UiAction::NudgeLyricsOffset(d) if d < 0.0))
+            .expect("minus")
+            .rect;
+        let label = i18n::translate_ui_text("歌词偏移");
+        let w = r.measure_single_line_text_width(label.as_ref(), 13.0, 500);
+        assert!(menu.x + 66.0 + w < minus.x, "{lang:?}: {w} wide, minus at {}", minus.x - menu.x);
+    }
+    i18n::set_active_language(AppLanguage::ZhCn);
+    assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+#[test]
 fn an_open_menu_holds_the_wheel_and_moves_on_right_click() {
     let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("menu_wheel");
     let (hwnd, com, mut r) = create_offscreen_test_renderer(w!("MenuWheel"));
