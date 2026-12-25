@@ -598,7 +598,9 @@ impl AppUi {
         const SIZE: f32 = 13.5;
         let ink = Theme::text_secondary();
         let w = w.min(560.0);
-        let folded_h = room.clamp(24.0, 62.0);
+        // Whole lines only, so that none is cut in half.
+        let line_h = r.measure_wrapped_text_height("国g", w, SIZE, 400).clamp(12.0, 30.0);
+        let folded_h = line_h * ((room.min(62.0) + 1.0) / line_h).floor().max(1.0);
         let short_h = r.measure_wrapped_text_height(text, w, SIZE, 400);
         if short_h <= folded_h + 1.0 {
             self.detail_desc_scroll_y = 0.0;
@@ -625,7 +627,7 @@ impl AppUi {
         }
         let sc = self.detail_desc_scroll_y;
         let top_fade = (sc * 1.1).clamp(0.0, 13.0);
-        let bot_fade = ((max_sc - sc) * 1.1).clamp(0.0, 15.0);
+        let bot_fade = ((max_sc - sc) * 1.1).clamp(0.0, (folded_h * 0.3).min(15.0));
         r.push_clip(rect);
         let faded = (top_fade > 0.2 || bot_fade > 0.2)
             && r.push_scroll_box_fade_layer(rect, top_fade, bot_fade);

@@ -74,6 +74,8 @@ enum QrImage {
 /// Colour sample in front of a name on a button: its radius, and where the name starts behind it.
 const SWATCH_R: f32 = 6.5;
 const SWATCH_LABEL_X: f32 = SWATCH_R * 2.0 + 6.0;
+const PRESET_GAP: f32 = 8.0;
+const PRESET_ROW_STEP: f32 = 28.0 + PRESET_GAP;
 
 /// Centres a colour sample and the name behind it on `button` as one group. Returns the middle of
 /// the sample and the place of the name.
@@ -2698,6 +2700,24 @@ impl AppUi {
         }
     }
 
+    /// Buttons per row: all in one if their names fit, otherwise equal rows.
+    fn theme_preset_columns(r: &mut D2DRenderer, w: f32) -> usize {
+        let need = THEME_PRESETS
+            .iter()
+            .map(|p| r.measure_single_line_text_width(&i18n::translate_ui_text(p.name), 11.6, 600))
+            .fold(0.0f32, f32::max)
+            + 12.0
+            + SWATCH_LABEL_X;
+        [THEME_PRESETS.len(), 3]
+            .into_iter()
+            .find(|&n| Self::theme_preset_width(w, n) >= need)
+            .unwrap_or(2)
+    }
+
+    fn theme_preset_width(w: f32, cols: usize) -> f32 {
+        ((w - PRESET_GAP * (cols as f32 - 1.0)) / cols as f32).max(58.0)
+    }
+
     fn draw_settings_subpage_appearance(
         &mut self,
         r: &mut D2DRenderer,
@@ -2709,7 +2729,10 @@ impl AppUi {
         let is_light = Theme::is_light();
         let top_guard = self.settings_top_guard_y();
         let surface = self.surface_style();
-        let h = 56.0 * 2.0 + 98.0 + Self::theme_color_block_height(false, self.accent_rgb_expanded);
+        let preset_cols = Self::theme_preset_columns(r, cw - 36.0);
+        let preset_rows = THEME_PRESETS.len().div_ceil(preset_cols);
+        let presets_h = 98.0 + (preset_rows as f32 - 1.0) * PRESET_ROW_STEP;
+        let h = 56.0 * 2.0 + presets_h + Self::theme_color_block_height(false, self.accent_rgb_expanded);
         if on_screen(y, h, view_h) {
             let top = Self::draw_settings_card(r, cx, y, cw, "", h);
             let mode = self.settings.theme_mode;
@@ -2753,14 +2776,12 @@ impl AppUi {
                 cx + cw - 18.0,
             );
             let active_pal = *self.settings.theme_palette(is_light);
-                let preset_gap = 8.0f32;
-                let preset_count = THEME_PRESETS.len() as f32;
-                let preset_w = ((cw - 36.0 - preset_gap * (preset_count - 1.0)) / preset_count).max(58.0);
+                let preset_w = Self::theme_preset_width(cw - 36.0, preset_cols);
             let preset_y = py + 56.0;
                 for (idx, preset) in THEME_PRESETS.iter().enumerate() {
                     let pr = RectF::new(
-                        cx + 18.0 + (idx as f32) * (preset_w + preset_gap),
-                        preset_y,
+                        cx + 18.0 + (idx % preset_cols) as f32 * (preset_w + PRESET_GAP),
+                        preset_y + (idx / preset_cols) as f32 * PRESET_ROW_STEP,
                         preset_w,
                         28.0,
                     );
@@ -2822,7 +2843,7 @@ impl AppUi {
                         action: UiAction::ApplyThemePreset(idx),
                     });
                 }
-            let py = py + 98.0;
+            let py = py + presets_h;
             Self::draw_ipad_divider(r, cx, cw, py);
             self.draw_theme_color_picker_block(
                 r,

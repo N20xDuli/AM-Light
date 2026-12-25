@@ -1976,6 +1976,28 @@ impl AppUi {
         // Hero Action Row: [Shuffle] [▶ 播放] [+ 资料库] [↻] [•••]
         // Wraps overflow buttons cleanly onto a second row at narrow widths (e.g. w = 532..700)
         // so neither pills nor `•••` ever clip off-screen or misalign HitRegions.
+        let is_virtual_pl =
+            detail.kind == "am-virtual-playlist" || am_import::is_virtual_playlist_id(&detail.id);
+        let show_detail_add = !detail.kind.starts_with("library-")
+            && !is_virtual_pl
+            && !is_artist
+            && detail.kind != bilibili_api::BILI_HIRES_KIND;
+        let is_cloud_backend = matches!(
+            self.settings.playback_backend,
+            PlaybackBackend::AppleMusicNative
+                | PlaybackBackend::AppleMusicWeb
+                | PlaybackBackend::NetEase
+                | PlaybackBackend::QQMusic
+                | PlaybackBackend::KuGou
+                | PlaybackBackend::Bilibili
+                | PlaybackBackend::Spotify
+        );
+        let show_detail_refresh = is_cloud_backend
+            && !is_artist
+            && !is_virtual_pl
+            && !detail.kind.starts_with("local-")
+            && !detail.kind.starts_with("webdav-")
+            && !detail.kind.starts_with("subsonic-");
         let allow_page_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
         let row_max_x = x0 + w;
         let mut next_bx = rx;
@@ -2034,7 +2056,13 @@ impl AppUi {
             let tw = r.measure_single_line_text_width(&tr, 15.0, 700);
             (16.0f32, 16.0f32, 5.0f32, 15.0f32, tw)
         };
+        // In a narrow window this button gives way first, so that “•••” keeps its place in the row.
+        let others = 54.0
+            + if show_detail_add { 52.0 } else { 0.0 }
+            + if show_detail_refresh { 52.0 } else { 0.0 }
+            + 54.0;
         let play_pill_w = play_min_w
+            .min(rw - others)
             .max((play_icon_w + play_gap + play_text_w + 32.0).ceil())
             .min(rw.max(play_min_w));
         let play_pill = place_hero_btn(play_pill_w, 12.0);
@@ -2105,13 +2133,7 @@ impl AppUi {
             });
         }
 
-        let is_virtual_pl =
-            detail.kind == "am-virtual-playlist" || am_import::is_virtual_playlist_id(&detail.id);
-        if !detail.kind.starts_with("library-")
-            && !is_virtual_pl
-            && !is_artist
-            && detail.kind != bilibili_api::BILI_HIRES_KIND
-        {
+        if show_detail_add {
             let add_btn = place_hero_btn(42.0, 10.0);
             let add_hov = allow_page_hov && add_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
             r.draw_liquid_glass_button(
@@ -2132,22 +2154,6 @@ impl AppUi {
                 },
             });
         }
-        let is_cloud_backend = matches!(
-            self.settings.playback_backend,
-            PlaybackBackend::AppleMusicNative
-                | PlaybackBackend::AppleMusicWeb
-                | PlaybackBackend::NetEase
-                | PlaybackBackend::QQMusic
-                | PlaybackBackend::KuGou
-                | PlaybackBackend::Bilibili
-                | PlaybackBackend::Spotify
-        );
-        let show_detail_refresh = is_cloud_backend
-            && !is_artist
-            && !is_virtual_pl
-            && !detail.kind.starts_with("local-")
-            && !detail.kind.starts_with("webdav-")
-            && !detail.kind.starts_with("subsonic-");
         if show_detail_refresh {
             let ref_btn = place_hero_btn(42.0, 10.0);
             let ref_hov = allow_page_hov && ref_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
