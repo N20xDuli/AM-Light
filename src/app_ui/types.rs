@@ -3730,6 +3730,8 @@ pub(in crate::app_ui) struct ActivePlaySession {
     pub(in crate::app_ui) accumulated_sec: f64,
     pub(in crate::app_ui) last_pos_sec: f64,
     pub(in crate::app_ui) last_tick: Instant,
+    /// Whether the song was playing since `last_tick`.
+    pub(in crate::app_ui) was_playing: bool,
     pub(in crate::app_ui) reported_local: bool,
     pub(in crate::app_ui) reported_cloud: bool,
     pub(in crate::app_ui) reported_start: bool,

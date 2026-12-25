@@ -839,7 +839,7 @@ mod win_app {
         SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT,
         WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-        WM_COMMAND, WM_DESTROY,
+        WM_COMMAND, WM_DESTROY, WM_ENDSESSION,
         WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
         WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_IME_STARTCOMPOSITION,
         WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
@@ -3960,6 +3960,19 @@ mod win_app {
                         let _ = DestroyWindow(hwnd);
                     }
                 }
+                LRESULT(0)
+            }
+
+            WM_ENDSESSION if wparam.0 != 0 => {
+                // Windows is shutting down and ends the process right after this.
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.flush_pending_disk_writes_sync();
+                            ctx.ui.report_last_play();
+                        }
+                    }
+                });
                 LRESULT(0)
             }
 

@@ -5308,11 +5308,12 @@ pub fn start_playback_file_for_gen(
         let prev_j = g.worker_join.take();
         let prev_p = stop_range_proxy_locked(&mut g);
         let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        cancel_downloads_older_than_inner(gen);
-
+        // At once: the song before is still playing and takes any other new session for the user's.
         if expected_gen.is_some_and(is_auto_start) {
             mark_auto_start(gen);
         }
+        cancel_downloads_older_than_inner(gen);
+
         if let Some((q, idx)) = tracks {
             install_queue_locked(&mut g, q, idx, gen);
         } else if let Some(idx) = jump_index {
@@ -5550,6 +5551,10 @@ fn start_playback_range_stream_inner(
         let prev_j = g.worker_join.take();
         let prev_p = stop_range_proxy_locked(&mut g);
         let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        // At once: the song before is still playing and takes any other new session for the user's.
+        if expected_gen.is_some_and(is_auto_start) {
+            mark_auto_start(gen);
+        }
         cancel_downloads_older_than_inner(gen);
         proxy.bind_session_gen(gen);
         let (local_url, observed, proxy_stop_flag, proxy_shutdown_tx, proxy_join) =
@@ -5557,9 +5562,6 @@ fn start_playback_range_stream_inner(
         let proxy_stop_pair = (Arc::clone(&proxy_stop_flag), proxy_shutdown_tx.clone());
         let proxy_exit_guard = ProxyExitGuard(Some((proxy_stop_flag, proxy_shutdown_tx)));
 
-        if expected_gen.is_some_and(is_auto_start) {
-            mark_auto_start(gen);
-        }
         if let Some((q, idx)) = tracks {
             install_queue_locked(&mut g, q, idx, gen);
         } else if let Some(idx) = jump_index {

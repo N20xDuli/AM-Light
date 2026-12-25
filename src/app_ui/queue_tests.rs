@@ -810,3 +810,20 @@ fn previous_right_after_next_is_not_lost() {
         assert!(ui.seek_antibounce_lock.is_some(), "{be:?}");
     }
 }
+
+#[test]
+fn a_pause_is_not_listening() {
+    let be = PlaybackBackend::NetEase;
+    let mut ui = ui_playing(be, &["ne:1"], "ne:1");
+    let after = |ui: &mut AppUi, sec: u64, status: &str| {
+        let sess = ui.active_play_session.as_mut().unwrap();
+        sess.last_tick -= std::time::Duration::from_secs(sec);
+        ui.smtc.status = status.into();
+        ui.update_active_play_session(be);
+        ui.active_play_session.as_ref().unwrap().accumulated_sec.round()
+    };
+    assert_eq!(after(&mut ui, 2, "Playing"), 2.0);
+    assert_eq!(after(&mut ui, 1, "Paused"), 3.0, "the second before the pause was heard");
+    assert_eq!(after(&mut ui, 4, "Playing"), 3.0, "the pause was not");
+    assert_eq!(after(&mut ui, 1, "Playing"), 4.0);
+}

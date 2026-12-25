@@ -719,17 +719,22 @@ impl AppUi {
                     match r {
                         PageRoute::LibSongs => {
                             if has_auth {
-                                if let Ok(songs) = spotify_api::fetch_user_saved_tracks(&tok).await {
-                                    let _ = tx.send(AsyncMsg::LibrarySongsLoaded {
+                                let _ = match spotify_api::fetch_user_saved_tracks(&tok).await {
+                                    Ok(songs) => tx.send(AsyncMsg::LibrarySongsLoaded {
                                         backend: PlaybackBackend::Spotify,
                                         songs,
-                                    });
-                                }
+                                    }),
+                                    Err(e) => tx.send(AsyncMsg::BannerError(format!("无法加载内容：{e}"))),
+                                };
                             }
                         }
                         PageRoute::LibPlaylists | PageRoute::LibAlbums | PageRoute::LibArtists => {
                             if has_auth {
-                                if let Ok(snap) = spotify_api::fetch_user_library_full(&tok).await {
+                                let snap = spotify_api::fetch_user_library_full(&tok).await;
+                                if let Err(e) = &snap {
+                                    let _ = tx.send(AsyncMsg::BannerError(format!("无法加载内容：{e}")));
+                                }
+                                if let Ok(snap) = snap {
                                     let mut all_pls: Vec<MediaCardItem> = snap
                                         .made_playlists
                                         .into_iter()
@@ -1002,7 +1007,7 @@ impl AppUi {
         let wanted = self.wake_hwnd != 0
             && ev.backend == PlaybackBackend::NetEase
             && self.settings.netease_scrobble
-            && !cookie.is_empty();
+            && netease_api::has_music_u_cookie(&cookie);
         wanted.then(|| async move {
             if let Err(e) = netease_api::report_play(&ev, stage, &cookie).await {
                 crate::logger::warn("netease", &format!("听歌记录上报失败（{stage:?}）：{e}"));
@@ -1129,6 +1134,7 @@ impl AppUi {
                 accumulated_sec: 0.0,
                 last_pos_sec: pos_sec,
                 last_tick: now,
+                was_playing: is_playing,
                 reported_start: false,
                 reported_local: false,
                 reported_cloud: false,
@@ -1143,7 +1149,9 @@ impl AppUi {
         let mut started: Option<PlayReportEvent> = None;
 
         if let Some(ref mut sess) = self.active_play_session {
-            if is_playing {
+            // Nothing is sent while a song is paused: the time until now belongs to the state
+            // before.
+            if sess.was_playing {
                 let dt = now
                     .saturating_duration_since(sess.last_tick)
                     .as_secs_f64()
@@ -1151,6 +1159,7 @@ impl AppUi {
                 sess.accumulated_sec += dt;
             }
             sess.last_tick = now;
+            sess.was_playing = is_playing;
             sess.last_pos_sec = pos_sec;
             if sess.track.duration_sec <= 0.5 && dur_sec > 0.5 {
                 sess.track.duration_sec = dur_sec;
