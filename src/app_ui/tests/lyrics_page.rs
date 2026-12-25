@@ -131,6 +131,49 @@ impl Page {
 }
 
 #[test]
+fn switched_off_pronunciation_leaves_every_line() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("lyrics_romaji");
+    let _viz_lock = crate::audio_viz::lock_viz_globals();
+    let (mut p, hwnd, com) = Page::new(windows::core::w!("LyricsRomaji"));
+    p.cover("lp://night", [(24, 42, 118), (186, 44, 92), (56, 128, 216)]);
+    let mut song = lyrics::parse_any_lyrics_file(SONG).expect("ttml");
+    for line in &mut song.lines {
+        line.romaji = Some("yo-zo-ra no na-ka o tada-yo-t-te".into());
+    }
+    p.ui.settings.lyrics_show_romaji = false;
+    p.ui.lyrics_view.show_romaji = false;
+    p.song("lp:r", "Velvet Horizon", "Aurora", "lp://night", Some(song));
+    p.open();
+    p.set_playing(false);
+    // The lines that wait, away from the moving background, drawn from their pictures.
+    let lines = |p: &mut Page| {
+        p.hold(11.0, 150);
+        let (w, _, px) = p.r.readback_backbuffer_bgra().expect("picture");
+        let mut out = Vec::new();
+        for y in 100..720usize {
+            let row = (y * w as usize + 660) * 4..(y * w as usize + 1240) * 4;
+            out.extend(px[row].chunks_exact(4).map(|c| c[1] as i32));
+        }
+        out
+    };
+    let apart = |a: &[i32], b: &[i32]| {
+        a.iter().zip(b).filter(|(x, y)| (*x - *y).abs() > 40).count()
+    };
+    let without = lines(&mut p);
+    p.ui.execute_action(UiAction::ToggleLyricsShowRomaji);
+    let with = lines(&mut p);
+    p.shot("romaji_on");
+    p.ui.execute_action(UiAction::ToggleLyricsShowRomaji);
+    let again = lines(&mut p);
+    p.shot("romaji_off");
+    let (shown, left) = (apart(&without, &with), apart(&without, &again));
+    assert!(shown > 2000, "the pronunciation is seen: {shown}");
+    assert!(left * 20 < shown, "{left} of {shown} pixels stay behind");
+    drop(p);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+#[test]
 fn lyrics_page_scenes_draw_cleanly_and_come_to_rest() {
     let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("lyrics_page");
     let _viz_lock = crate::audio_viz::lock_viz_globals();

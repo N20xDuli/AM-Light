@@ -3260,7 +3260,6 @@ impl AppUi {
             UiAction::ToggleLyricsShowRomaji => {
                 self.settings.lyrics_show_romaji = !self.settings.lyrics_show_romaji;
                 self.lyrics_view.show_romaji = self.settings.lyrics_show_romaji;
-                self.lyrics_view.invalidate_layout_cache();
                 self.settled_home_baseline_valid = false;
                 self.backdrop_fp.valid = false;
                 if self.wake_hwnd != 0 {

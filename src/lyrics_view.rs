@@ -4839,9 +4839,8 @@ impl LyricsViewState {
             && (old_key.lyrics_font_rev != lyrics_font_rev
                 || old_key.auto_hide_trad_zh != auto_hide_trad_zh
                 || old_key.trad_manual_override_on != trad_manual_override_on);
-        if !self.cached_line_layouts.is_empty() {
-            r.clear_lyrics_line_cache();
-        }
+        // Pictures of the lines as they were, also when the layouts were thrown away before.
+        r.clear_lyrics_line_cache();
         self.glow_slot_cache = [LyricsGlowSlotCache::default(); 2];
 
         // Per-line mixed-language Trad-ZH filter: hides redundant Trad->Simp lines while
