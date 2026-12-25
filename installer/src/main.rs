@@ -274,6 +274,7 @@ extern "system" {
     fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut PROCESSENTRY32W) -> i32;
     fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
     fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+    fn GetExitCodeProcess(h_process: *mut c_void, exit_code: *mut u32) -> i32;
     fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
     fn MoveFileExW(
         lp_existing_file_name: *const u16,
@@ -346,6 +347,26 @@ extern "system" {
     fn InitCommonControlsEx(picce: *const INITCOMMONCONTROLSEX) -> i32;
 }
 
+/// `SHELLEXECUTEINFOW`.
+#[repr(C)]
+struct ShellExecuteInfoW {
+    size: u32,
+    mask: u32,
+    hwnd: *mut c_void,
+    verb: *const u16,
+    file: *const u16,
+    parameters: *const u16,
+    directory: *const u16,
+    show: i32,
+    inst_app: *mut c_void,
+    id_list: *mut c_void,
+    class: *const u16,
+    class_key: *mut c_void,
+    hot_key: u32,
+    icon: *mut c_void,
+    process: *mut c_void,
+}
+
 #[link(name = "shell32")]
 extern "system" {
     fn SHBrowseForFolderW(lpbi: *mut BROWSEINFOW) -> *mut c_void;
@@ -358,6 +379,7 @@ extern "system" {
         dw_flags: u32,
         psz_path: *mut u16,
     ) -> i32;
+    fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
     fn ShellExecuteW(
         hwnd: *mut c_void,
         lp_operation: *const u16,
@@ -1426,6 +1448,99 @@ fn perform_install(opts: &InstallOpts) -> Result<PathBuf, String> {
     perform_install_with(opts, &mut |_, _| {})
 }
 
+/// Whether only an administrator may put AM Light into `dir`. Leaves nothing behind.
+fn folder_needs_admin(dir: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    let denied = |r: std::io::Result<()>| r.is_err_and(|e| is_access_denied_io_error(&e));
+    let Some(existing) = dir.ancestors().find(|d| d.is_dir()) else {
+        return false;
+    };
+    let probe = existing.join(format!(".am-light-{}.tmp", std::process::id()));
+    if existing != dir {
+        // Creating a folder and creating a file are separate rights, for example in C:\.
+        return denied(fs::create_dir(&probe).and_then(|()| fs::remove_dir(&probe)));
+    }
+    let replace = fs::OpenOptions::new().access_mode(DELETE).share_mode(7).open(dir.join("AM-Light.exe"));
+    denied(replace.map(drop)) || denied(fs::write(&probe, b"").and_then(|()| fs::remove_file(&probe)))
+}
+
+/// Has the program files changed by `write`, or by `elevate` where this process may not.
+fn change_program_files(
+    dir: &Path,
+    write: impl FnOnce() -> Result<(), String>,
+    elevate: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // SAFETY: no arguments, no preconditions.
+    if folder_needs_admin(dir) && unsafe { IsUserAnAdmin() } == 0 {
+        elevate()
+    } else {
+        write()
+    }
+}
+
+/// Closes AM Light and puts its files into `dir`.
+fn write_program_files(dir: &Path, exe_bytes: &[u8], dll_bytes: &[u8]) -> Result<(), String> {
+    terminate_running_am_light();
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("{}\n{}\n{e}", tr(text::ERR_FOLDER), dir.display()))?;
+    write_payload_atomic_with_retry(&dir.join("AM-Light.exe"), exe_bytes, 4000, true)?;
+    let target_dll = dir.join("amp_proxy.dll");
+    if write_payload_atomic_with_retry(&target_dll, dll_bytes, 1500, false).is_err() {
+        let _ = fs::write(&target_dll, dll_bytes);
+    }
+    let uninstaller_exe = dir.join("Uninstall-AM-Light.exe");
+    if let Ok(self_exe) = std::env::current_exe() {
+        if self_exe != uninstaller_exe {
+            let _ = fs::copy(&self_exe, &uninstaller_exe);
+        }
+    }
+    write_install_summary_txt(dir, APP_VERSION, detect_installed_apple_music_version());
+    ensure_medium_integrity(dir);
+    Ok(())
+}
+
+/// What the elevated copy of this installer does. Shortcuts, settings and starting the app stay
+/// with the first one, which runs as the signed-in user.
+fn write_embedded_program_files(dir: &Path) -> Result<(), String> {
+    let exe_bytes = decode_embedded_payload(AM_LIGHT_EXE_BYTES)?;
+    if exe_bytes.len() < 1024 {
+        return Err(tr(text::ERR_PACKAGE).to_string());
+    }
+    write_program_files(dir, &exe_bytes, &decode_embedded_payload(AMP_PROXY_DLL_BYTES)?)
+}
+
+/// Runs another copy of this program as administrator with `job` on `dir` and waits for it.
+/// AM Light is only closed once the rights are granted; `refused` is the text for when they are not.
+fn run_elevated(job: &str, dir: &Path, refused: [&'static str; 5]) -> Result<(), String> {
+    const NO_CLOSE_PROCESS_NO_ASYNC_NO_UI: u32 = 0x40 | 0x100 | 0x400;
+    let self_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let params = [job, "--target-dir", &dir.to_string_lossy()].map(quote_windows_arg).join(" ");
+    let (verb, file, params) = (to_w("runas"), to_w(&self_exe.to_string_lossy()), to_w(&params));
+    // SAFETY: all-zero is valid, the strings are NUL-terminated and outlive the call, and the
+    // process handle is closed once.
+    unsafe {
+        let mut info: ShellExecuteInfoW = zeroed();
+        info.size = size_of::<ShellExecuteInfoW>() as u32;
+        info.mask = NO_CLOSE_PROCESS_NO_ASYNC_NO_UI;
+        info.verb = verb.as_ptr();
+        info.file = file.as_ptr();
+        info.parameters = params.as_ptr();
+        info.show = SW_HIDE;
+        if ShellExecuteExW(&mut info) == 0 || info.process.is_null() {
+            return Err(format!("{}\n{}", tr(refused), dir.display()));
+        }
+        let mut code = 1u32;
+        WaitForSingleObject(info.process, u32::MAX);
+        GetExitCodeProcess(info.process, &mut code);
+        CloseHandle(info.process);
+        if code != 0 {
+            return Err(format!("{}\n{}", tr(text::ERR_IN_USE), dir.display()));
+        }
+    }
+    Ok(())
+}
+
 /// `progress(reached, next)` is called with the percent reached and the percent the step that
 /// starts now ends at.
 fn perform_install_with(
@@ -1439,29 +1554,12 @@ fn perform_install_with(
         return Err(tr(text::ERR_PACKAGE).to_string());
     }
     let dll_bytes = decode_embedded_payload(AMP_PROXY_DLL_BYTES).map_err(broken)?;
-    progress(45, 55);
-    terminate_running_am_light();
-    progress(55, 80);
-    fs::create_dir_all(&opts.dir)
-        .map_err(|e| format!("{}\n{}\n{e}", tr(text::ERR_FOLDER), opts.dir.display()))?;
-
-    let target_exe = opts.dir.join("AM-Light.exe");
-    let target_dll = opts.dir.join("amp_proxy.dll");
-    let uninstaller_exe = opts.dir.join("Uninstall-AM-Light.exe");
-
-    write_payload_atomic_with_retry(&target_exe, &exe_bytes, 4000, true)?;
-    progress(80, 90);
-    let _ = write_payload_atomic_with_retry(&target_dll, &dll_bytes, 1500, false)
-        .or_else(|_| fs::write(&target_dll, &dll_bytes).map_err(|e| format!("写入 {} 失败: {e}", target_dll.display())));
-
-    if let Ok(self_exe) = std::env::current_exe() {
-        if self_exe != uninstaller_exe {
-            let _ = fs::copy(&self_exe, &uninstaller_exe);
-        }
-    }
-
-    ensure_medium_integrity(&opts.dir);
+    progress(45, 90);
+    let write = || write_program_files(&opts.dir, &exe_bytes, &dll_bytes);
+    change_program_files(&opts.dir, write, || run_elevated("--write-files", &opts.dir, text::ERR_NEEDS_ADMIN))?;
     progress(90, 100);
+    let target_exe = opts.dir.join("AM-Light.exe");
+    let uninstaller_exe = opts.dir.join("Uninstall-AM-Light.exe");
 
     if opts.desktop_shortcut {
         if let Some(desktop) = special_folder(CSIDL_DESKTOPDIRECTORY) {
@@ -1508,9 +1606,7 @@ fn perform_install_with(
         persist_auto_update_pref(auto_upd);
     }
     if opts.write_summary {
-        let am_ver = detect_installed_apple_music_version();
         write_post_update_summary(APP_VERSION, &embedded_changelog_summary(APP_VERSION));
-        write_install_summary_txt(&opts.dir, APP_VERSION, am_ver);
     }
 
     Ok(target_exe)
@@ -1801,7 +1897,7 @@ fn remove_file_with_retry(path: &Path, max_wait_ms: u32) -> Result<(), String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) if start.elapsed().as_millis() >= u128::from(max_wait_ms) => {
                 return Err(format!(
-                    "无法删除 {}：{e}\n\n如果 AM Light 安装在需要管理员权限的目录，请以管理员身份运行卸载程序。",
+                    "无法删除 {}：{e}",
                     path.display()
                 ));
             }
@@ -1810,10 +1906,26 @@ fn remove_file_with_retry(path: &Path, max_wait_ms: u32) -> Result<(), String> {
     }
 }
 
-fn perform_uninstall(dir: &Path, clean_shortcuts: bool) -> Result<(), String> {
+/// Closes AM Light and removes its files, except for the running uninstaller.
+fn remove_program_files(dir: &Path) -> Result<(), String> {
     terminate_running_am_light();
-    // First of all: when it fails, the entry in the Windows settings must stay for another try.
     remove_file_with_retry(&dir.join("AM-Light.exe"), 3000)?;
+    for fname in ["amp_proxy.dll", "settings.json", "install-summary.txt"] {
+        let _ = fs::remove_file(dir.join(fname));
+    }
+    Ok(())
+}
+
+/// Returns whether the uninstaller itself is still to be removed by this process.
+fn perform_uninstall(dir: &Path, clean_shortcuts: bool) -> Result<bool, String> {
+    // First of all: when it fails, the entry in the Windows settings must stay for another try.
+    let mut own_rights = false;
+    let remove = || {
+        own_rights = true;
+        remove_program_files(dir)
+    };
+    let refused = text::ERR_UNINSTALL_NEEDS_ADMIN;
+    change_program_files(dir, remove, || run_elevated("--remove-files", dir, refused))?;
 
     if clean_shortcuts {
         if let Some(desktop) = special_folder(CSIDL_DESKTOPDIRECTORY) {
@@ -1828,42 +1940,32 @@ fn perform_uninstall(dir: &Path, clean_shortcuts: bool) -> Result<(), String> {
         }
     }
 
-    for fname in [
-        "amp_proxy.dll",
-        "settings.json",
-        "install-summary.txt",
-    ] {
-        let p = dir.join(fname);
-        if p.exists() {
-            let _ = fs::remove_file(&p);
-        }
-    }
-
-    Ok(())
+    Ok(own_rights)
 }
 
 /// The command that removes the uninstaller once its process has ended: `del` fails while the
 /// file is running, so it is tried once a second. The paths travel in environment variables, so
 /// no character in them can change the command, and `rmdir` only removes an empty folder.
-fn self_removal_command(uninstaller: &Path, dir: &Path) -> std::process::Command {
+fn self_removal_command(uninstaller: &Path, dir: &Path, tries: u32) -> std::process::Command {
     let mut cmd = std::process::Command::new("cmd.exe");
     cmd.env("AMLIGHT_UNINSTALLER", uninstaller)
         .env("AMLIGHT_INSTALL_DIR", dir)
         .current_dir(std::env::temp_dir())
-        .raw_arg(
-            "/d /v:off /c (for /l %i in (1,1,60) do @if exist \"%AMLIGHT_UNINSTALLER%\" \
+        .raw_arg(format!(
+            "/d /v:off /c (for /l %i in (1,1,{tries}) do @if exist \"%AMLIGHT_UNINSTALLER%\" \
              (del /f /q \"%AMLIGHT_UNINSTALLER%\" & ping 127.0.0.1 -n 2 >nul)) \
-             & rmdir \"%AMLIGHT_INSTALL_DIR%\"",
-        )
+             & rmdir \"%AMLIGHT_INSTALL_DIR%\""
+        ))
         .creation_flags(CREATE_NO_WINDOW);
     cmd
 }
 
-/// Must be the last step before this process exits, after every dialog has been closed.
-fn remove_uninstaller_and_empty_dir(dir: &Path) {
+/// Must be the last step before this process exits, after every dialog has been closed. `tries` is
+/// for how many seconds another copy of the uninstaller may still be running.
+fn remove_uninstaller_and_empty_dir(dir: &Path, tries: u32) {
     let uninstaller = dir.join("Uninstall-AM-Light.exe");
     if uninstaller.is_file() && fs::remove_file(&uninstaller).is_err() {
-        let _ = self_removal_command(&uninstaller, dir).spawn();
+        let _ = self_removal_command(&uninstaller, dir, tries).spawn();
     } else {
         let _ = fs::remove_dir(dir);
     }
@@ -1934,6 +2036,8 @@ fn main() {
     let mut silent = false;
     let mut silent_update = false;
     let mut elevated = false;
+    let mut write_files = false;
+    let mut remove_files = false;
     let mut launch_after_flag = false;
     let mut parent_pid: Option<u32> = None;
     let mut uninstall = invoked_as_uninstaller;
@@ -1949,6 +2053,10 @@ fn main() {
             silent_update = true;
         } else if a.eq_ignore_ascii_case("--elevated") {
             elevated = true;
+        } else if a.eq_ignore_ascii_case("--write-files") {
+            write_files = true;
+        } else if a.eq_ignore_ascii_case("--remove-files") {
+            remove_files = true;
         } else if a.eq_ignore_ascii_case("--launch-after") {
             launch_after_flag = true;
         } else if let Some(pid_s) = a.strip_prefix("--parent-pid=") {
@@ -1976,6 +2084,20 @@ fn main() {
             i += 1;
         }
         i += 1;
+    }
+
+    if write_files {
+        let done = target_dir_override.is_some_and(|dir| write_embedded_program_files(&dir).is_ok());
+        std::process::exit(if done { 0 } else { 1 });
+    }
+
+    if remove_files {
+        let Some(dir) = target_dir_override.filter(|dir| remove_program_files(dir).is_ok()) else {
+            std::process::exit(1);
+        };
+        // The copy that asked for this still says that it is done.
+        remove_uninstaller_and_empty_dir(&dir, 600);
+        return;
     }
 
     if silent_update {
@@ -2016,11 +2138,12 @@ fn main() {
         }
         let result = perform_uninstall(&target_dir, !no_shortcuts);
         let removed = result.is_ok();
+        let own_rights = matches!(result, Ok(true));
         let data_left = removed
             && delete_data
             && !remove_user_data(&user_data_dirs(), &configured_download_dirs());
         match result {
-            Ok(()) if !silent => unsafe {
+            Ok(_) if !silent => unsafe {
                 MessageBoxW(
                     null_mut(),
                     to_w(tr(if data_left {
@@ -2046,7 +2169,9 @@ fn main() {
         if !removed {
             std::process::exit(1);
         }
-        remove_uninstaller_and_empty_dir(&target_dir);
+        if own_rights {
+            remove_uninstaller_and_empty_dir(&target_dir, 60);
+        }
         return;
     }
 
@@ -2104,6 +2229,39 @@ mod tests {
             assert!(delete_data_label(lang, true).contains("Apple Music"));
         }
         assert!(delete_data_label(Lang::ZhCn, true).contains("等待同步到 Apple Music 的歌曲"));
+    }
+
+    #[test]
+    fn a_protected_folder_is_noticed_before_anything_is_touched() {
+        let dir = scratch_dir("protected");
+        let icacls = |args: &[&str]| {
+            let out = std::process::Command::new("icacls").arg(&dir).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        };
+        assert!(!folder_needs_admin(&dir));
+        assert!(!folder_needs_admin(&dir.join("new").join("AM-Light")));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "nothing is left behind");
+
+        let app = dir.join("AM-Light.exe");
+        fs::write(&app, b"old").unwrap();
+        // Everyone may no longer create files or folders in it, like Program Files.
+        icacls(&["/deny", "*S-1-1-0:(WD,AD)"]);
+        assert!(folder_needs_admin(&dir));
+        assert!(folder_needs_admin(&dir.join("new").join("AM-Light")));
+        // SAFETY: no arguments, no preconditions.
+        if unsafe { IsUserAnAdmin() } == 0 {
+            let refused = change_program_files(
+                &dir,
+                || panic!("closes the app without being able to replace it"),
+                || Err("refused".to_string()),
+            );
+            assert_eq!(refused, Err("refused".to_string()));
+        }
+        assert_eq!(fs::read(&app).unwrap(), b"old");
+        icacls(&["/remove:d", "*S-1-1-0"]);
+        let written = change_program_files(&dir, || Ok(()), || panic!("asks without need"));
+        assert_eq!(written, Ok(()));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2543,8 +2701,8 @@ mod tests {
         fs::write(shared.join("mine.txt"), b"keep").unwrap();
         assert!(fs::remove_file(&empty_exe).is_err(), "the running file must be locked");
 
-        let mut first = self_removal_command(&empty_exe, &empty).spawn().unwrap();
-        let mut second = self_removal_command(&shared_exe, &shared).spawn().unwrap();
+        let mut first = self_removal_command(&empty_exe, &empty, 60).spawn().unwrap();
+        let mut second = self_removal_command(&shared_exe, &shared, 60).spawn().unwrap();
         let _ = (a.wait(), b.wait(), first.wait(), second.wait());
         assert!(!empty.exists());
         assert!(!shared_exe.exists());

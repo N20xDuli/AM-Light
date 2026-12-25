@@ -136,6 +136,14 @@ pub const READY: [&str; 5] = [
     "現在のユーザー用にインストールします。管理者権限は不要です。",
     "현재 사용자용으로 설치합니다. 관리자 권한이 필요하지 않습니다.",
 ];
+/// Shown instead of `READY` for a folder such as Program Files.
+pub const READY_ADMIN: [&str; 5] = [
+    "安装到此文件夹需要管理员权限。",
+    "安裝到此資料夾需要系統管理員權限。",
+    "Administrator rights are needed to install in this folder.",
+    "このフォルダへのインストールには管理者権限が必要です。",
+    "이 폴더에 설치하려면 관리자 권한이 필요합니다.",
+];
 pub const INSTALLING: [&str; 5] = ["正在安装…", "正在安裝…", "Installing…", "インストール中…", "설치 중…"];
 pub const INSTALLED: [&str; 5] = ["安装完成", "安裝完成", "Installed", "インストール完了", "설치 완료"];
 /// Followed by the folder on the next line.
@@ -263,6 +271,20 @@ pub const ERR_FOLDER: [&str; 5] = [
     "This folder could not be created. Choose another location:",
     "フォルダを作成できません。別の場所を選んでください:",
     "폴더를 만들 수 없습니다. 다른 위치를 선택하세요.",
+];
+pub const ERR_NEEDS_ADMIN: [&str; 5] = [
+    "未获得管理员权限，未作任何更改。请重试，或换一个安装位置：",
+    "未取得系統管理員權限，未作任何變更。請再試一次，或換一個安裝位置：",
+    "Administrator rights were not granted, and nothing was changed. Try again or choose another location:",
+    "管理者権限が得られなかったため、何も変更していません。もう一度試すか、別の場所を選んでください:",
+    "관리자 권한을 얻지 못해 아무것도 변경하지 않았습니다. 다시 시도하거나 다른 위치를 선택하세요.",
+];
+pub const ERR_UNINSTALL_NEEDS_ADMIN: [&str; 5] = [
+    "未获得管理员权限，AM Light 没有卸载：",
+    "未取得系統管理員權限，AM Light 沒有解除安裝：",
+    "Administrator rights were not granted, and AM Light was not uninstalled:",
+    "管理者権限が得られなかったため、AM Light はアンインストールされていません:",
+    "관리자 권한을 얻지 못해 AM Light를 제거하지 않았습니다.",
 ];
 pub const ERR_WRITE: [&str; 5] = [
     "无法写入文件：",

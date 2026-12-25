@@ -765,7 +765,7 @@ unsafe fn create_controls(hwnd: *mut c_void) -> Gui {
         checks,
         notice,
         store,
-        status: label(tr(text::READY), SS_ENDELLIPSIS, IDC_STATUS_LBL),
+        status: label(tr(ready_text(Path::new(&dir))), SS_ENDELLIPSIS, IDC_STATUS_LBL),
         cancel: button(tr(text::CANCEL), BS_PUSHBUTTON, IDC_CANCEL_BTN),
         install: button(tr(text::INSTALL), BS_DEFPUSHBUTTON, IDC_INSTALL_BTN),
         field_rc: Rect::default(),
@@ -784,6 +784,7 @@ unsafe fn apply_title_bar_theme(hwnd: *mut c_void, dark: bool) {
     let _ = DwmSetWindowAttribute(hwnd, 20, &on as *const i32 as *const c_void, 4);
 }
 
+const EN_KILLFOCUS: usize = 0x0200;
 const WINDOW_STYLE: u32 = (WS_OVERLAPPEDWINDOW & !(WS_MAXIMIZEBOX | WS_THICKFRAME)) | WS_CLIPCHILDREN;
 
 unsafe fn outer_size(client_h: i32, scale: f32) -> (i32, i32) {
@@ -797,11 +798,45 @@ unsafe fn outer_size(client_h: i32, scale: f32) -> (i32, i32) {
     (rc.right - rc.left, rc.bottom - rc.top)
 }
 
+/// The main screen without the taskbar.
+unsafe fn work_area() -> Rect {
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    let mut area = Rect::default();
+    let found = SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut area as *mut Rect as *mut c_void, 0);
+    if found == 0 || area.bottom <= area.top {
+        area = Rect {
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+            ..Default::default()
+        };
+    }
+    area
+}
+
 unsafe fn set_status(g: &mut Gui, s: &str, is_error: bool) {
     g.status_is_error = is_error;
     GUI.set(Some(*g));
     let _ = SetWindowTextW(g.status, to_w(s).as_ptr());
     InvalidateRect(g.status, null(), 1);
+}
+
+fn ready_text(dir: &Path) -> [&'static str; 5] {
+    if folder_needs_admin(dir) {
+        text::READY_ADMIN
+    } else {
+        text::READY
+    }
+}
+
+/// Says what the folder in the field needs, once it is chosen or typed.
+unsafe fn on_dir_changed(g: &mut Gui) {
+    if INSTALLING.load(Ordering::Acquire) {
+        return;
+    }
+    let dir = PathBuf::from(read_control_text(g.dir_edit));
+    if dir.is_absolute() {
+        set_status(g, tr(ready_text(&dir)), false);
+    }
 }
 
 unsafe fn set_inputs_enabled(g: &Gui, on: bool) {
@@ -941,6 +976,10 @@ unsafe fn browse_for_dir(hwnd: *mut c_void, g: &Gui) {
         .is_some_and(|n| n.eq_ignore_ascii_case("AM-Light"));
     let dir = if is_app_dir { chosen } else { chosen.join("AM-Light") };
     let _ = SetWindowTextW(g.dir_edit, to_w(&dir.to_string_lossy()).as_ptr());
+    // The window may have got other fonts and sizes while the dialog was open.
+    if let Some(mut now) = GUI.get() {
+        on_dir_changed(&mut now);
+    }
 }
 
 /// The Explorer-style folder dialog, or the classic tree where that one is missing.
@@ -1065,12 +1104,18 @@ unsafe extern "system" fn setup_wnd_proc(
     if msg == WM_CREATE {
         let mut g = create_controls(hwnd);
         refresh_resources(&mut g);
-        let client_h = layout(&mut g);
+        let (mut w, mut h) = outer_size(layout(&mut g), g.scale);
+        // The buttons must not end up behind the taskbar of a small screen with a large scale.
+        let area = work_area();
+        while h > area.bottom - area.top && g.scale > 1.0 {
+            g.scale = (g.scale - 0.05).max(1.0);
+            refresh_resources(&mut g);
+            (w, h) = outer_size(layout(&mut g), g.scale);
+        }
         GUI.set(Some(g));
         apply_title_bar_theme(hwnd, g.dark && !g.contrast);
-        let (w, h) = outer_size(client_h, g.scale);
-        let x = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2).max(20);
-        let y = ((GetSystemMetrics(SM_CYSCREEN) - h) / 2).max(20);
+        let x = ((area.left + area.right - w) / 2).max(area.left);
+        let y = ((area.top + area.bottom - h) / 2).max(area.top);
         SetWindowPos(hwnd, null_mut(), x, y, w, h, 0x0014 /* NOZORDER | NOACTIVATE */);
         // Shows focus rings only once the keyboard is used, as dialogs do.
         SendMessageW(hwnd, WM_CHANGEUISTATE, UIS_INITIALIZE, 0);
@@ -1115,6 +1160,7 @@ unsafe extern "system" fn setup_wnd_proc(
         WM_COMMAND => {
             match w_param & 0xFFFF {
                 IDC_BROWSE_BTN => browse_for_dir(hwnd, &g),
+                IDC_DIR_EDIT if (w_param >> 16) & 0xFFFF == EN_KILLFOCUS => on_dir_changed(&mut g),
                 IDC_INSTALL_BTN | IDOK => start_install(hwnd, g),
                 IDC_OPEN_AM_STORE_BTN => open_store(hwnd),
                 IDC_CANCEL_BTN | IDCANCEL => {
