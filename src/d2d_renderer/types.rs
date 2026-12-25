@@ -1392,7 +1392,14 @@ pub enum SfIcon {
     MusicNote,
     PersonSquare,
     DownloadCircle,
+    /// All playlists: a page of tiles.
     PlaylistGrid,
+    /// One playlist: lines with a note.
+    PlaylistNote,
+    /// Hand something on: share, export.
+    Share,
+    /// Pronunciation of lyrics.
+    Phonetic,
     Star,
     Search,
     ChevronLeft,

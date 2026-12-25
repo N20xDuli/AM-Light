@@ -1332,7 +1332,7 @@ impl AppUi {
             tv_r,
             "bili_fav",
             "toview",
-            Some(SfIcon::PlaylistGrid),
+            Some(SfIcon::QueueList),
             "稍后再看",
             false,
             UiAction::Navigate(PageRoute::ContainerDetail {

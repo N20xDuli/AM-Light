@@ -3,7 +3,7 @@
 
 use super::*;
 
-const ALL_ICONS: [SfIcon; 61] = {
+const ALL_ICONS: [SfIcon; 64] = {
     use SfIcon::*;
     [
         House, Grid, Radio, Visualizer, Clock, Mic, Albums, MusicNote, PersonSquare,
@@ -13,7 +13,7 @@ const ALL_ICONS: [SfIcon; 61] = {
         Sparkles, WinMinimize, WinMaximize, WinRestore, WinClose, FullscreenEnter, FullscreenExit,
         MinimalMode, ExpandWindow, NetEaseCloud, UploadCloud, ListenTogetherPeople, Heartbeat,
         Comment, ThumbUp, ThumbUpFilled, Sun, Moon, SparklesOutline, Monitor, Layers, SquareBox,
-        Bell, Flame, BiliTv,
+        Bell, Flame, BiliTv, PlaylistNote, Share, Phonetic,
     ]
 };
 

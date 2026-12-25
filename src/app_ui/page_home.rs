@@ -403,7 +403,7 @@ impl AppUi {
         if !drew {
             r.fill_rounded_rect(rect, radius, Theme::bg_elevated());
             let icon = if card.artist {
-                SfIcon::PersonSquare
+                SfIcon::Mic
             } else if card.station {
                 SfIcon::Radio
             } else if card.track.is_some() || card.is_direct() {

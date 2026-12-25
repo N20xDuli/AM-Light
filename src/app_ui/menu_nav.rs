@@ -109,18 +109,18 @@ pub(in crate::app_ui) fn icon(action: &UiAction) -> Option<SfIcon> {
         UiAction::Navigate(PageRoute::ContainerDetail { kind, .. })
         | UiAction::MinimalOpenRoute(PageRoute::ContainerDetail { kind, .. }) => {
             if is_artist_media_kind(kind) {
-                SfIcon::PersonSquare
+                SfIcon::Mic
             } else if kind.contains("album") {
                 SfIcon::Albums
             } else {
-                SfIcon::PlaylistGrid
+                SfIcon::PlaylistNote
             }
         }
         UiAction::PlayNextTrack(_) => SfIcon::QueueList,
         UiAction::PlayDetailTracks { shuffle: true, .. }
         | UiAction::PlayContainer { shuffle: true, .. } => SfIcon::Shuffle,
         UiAction::PlayDetailTracks { .. } | UiAction::PlayContainer { .. } => SfIcon::Play,
-        UiAction::ToggleContextPlaylistSubmenu => SfIcon::PlaylistGrid,
+        UiAction::ToggleContextPlaylistSubmenu => SfIcon::PlaylistNote,
         UiAction::AddSongToLibrary(_) | UiAction::AddContainerToLibrary { .. } => SfIcon::Plus,
         UiAction::DownloadTrack(_) => SfIcon::DownloadCircle,
         UiAction::ImportTrackToAmLibrary { .. } => SfIcon::UploadCloud,
@@ -129,12 +129,12 @@ pub(in crate::app_ui) fn icon(action: &UiAction) -> Option<SfIcon> {
         }
         UiAction::RematchLocalTrackLyrics(_) => SfIcon::LyricsBubble,
         UiAction::ToggleContextSortSubmenu => SfIcon::AlignLeft,
-        UiAction::GoToArtistExact(_) | UiAction::ToggleContextArtistSubmenu => SfIcon::PersonSquare,
+        UiAction::GoToArtistExact(_) | UiAction::ToggleContextArtistSubmenu => SfIcon::Mic,
         UiAction::GoToAlbumByName { .. } => SfIcon::Albums,
         UiAction::RevealLocalTrackInExplorer(_) => SfIcon::Folder,
         UiAction::OpenPlaylistTransferModal => SfIcon::Layers,
         UiAction::ExportCurrentDetailJson | UiAction::ExportPlaylistCardJson { .. } => {
-            SfIcon::ExpandWindow
+            SfIcon::Share
         }
         UiAction::NextTrack => SfIcon::Next,
         UiAction::PrevTrack => SfIcon::Prev,

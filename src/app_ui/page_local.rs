@@ -1825,7 +1825,7 @@ impl AppUi {
                     false,
                 ),
                 (
-                    SfIcon::PlaylistGrid,
+                    SfIcon::PlaylistNote,
                     "添加到歌单",
                     UiAction::LocalBatchTogglePlaylistMenu,
                     false,
@@ -3406,7 +3406,7 @@ impl AppUi {
         };
         for pl in playlists.iter().skip(first).take(count) {
             secondary_items.push((
-                SfIcon::PlaylistGrid,
+                SfIcon::PlaylistNote,
                 &pl.name,
                 UiAction::Navigate(PageRoute::ContainerDetail {
                     kind: "local-playlist".to_string(),
@@ -3609,7 +3609,7 @@ impl AppUi {
             (if first < total { first } else { 0 }, room.saturating_sub(1).max(1))
         };
         for (pid, name) in playlists.into_iter().skip(first).take(count) {
-            rows.push((SfIcon::PlaylistGrid, name.clone(), add_to(Some(pid), name)));
+            rows.push((SfIcon::PlaylistNote, name.clone(), add_to(Some(pid), name)));
         }
         if count < total {
             let next = first + count;

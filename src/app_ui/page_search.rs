@@ -710,7 +710,7 @@ impl AppUi {
         if !drew {
             r.fill_rounded_rect(art, radius, Theme::bg_tertiary());
             let icon = if tile.round {
-                SfIcon::PersonSquare
+                SfIcon::Mic
             } else if tile.kind == "歌曲" {
                 SfIcon::MusicNote
             } else {

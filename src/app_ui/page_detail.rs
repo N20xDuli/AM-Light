@@ -1356,7 +1356,7 @@ impl AppUi {
                 r.fill_rounded_rect(cur_r, cur_rad, Theme::bg_elevated());
                 r.draw_icon(
                     if is_route_artist {
-                        SfIcon::PersonSquare
+                        SfIcon::Mic
                     } else {
                         SfIcon::Albums
                     },
@@ -1933,7 +1933,7 @@ impl AppUi {
             if !drew_hero {
                 r.fill_rounded_rect(art_rect, hero_rad, Theme::bg_elevated());
                 r.draw_icon(
-                    if is_artist { SfIcon::PersonSquare } else { SfIcon::Albums },
+                    if is_artist { SfIcon::Mic } else { SfIcon::Albums },
                     art_rect.inset(art_rect.h * 0.32, art_rect.h * 0.32),
                     Theme::text_muted(),
                 );

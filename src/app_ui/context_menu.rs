@@ -169,7 +169,7 @@ impl AppUi {
             let lbl = format!("前往艺人 · {a}");
             content_w = content_w.max(r.measure_single_line_text_width(&lbl, 13.0, 600).ceil() + 74.0);
             extra_items.push((
-                SfIcon::PersonSquare,
+                SfIcon::Mic,
                 lbl,
                 UiAction::GoToArtistExact(a),
                 false,
@@ -178,7 +178,7 @@ impl AppUi {
             let lbl = format!("前往艺人 ({} 位)", parsed_artists.len());
             content_w = content_w.max(r.measure_single_line_text_width(&lbl, 13.0, 600).ceil() + 88.0);
             extra_items.push((
-                SfIcon::PersonSquare,
+                SfIcon::Mic,
                 lbl,
                 UiAction::ToggleMorePopoverArtistSubmenu,
                 true,
@@ -365,7 +365,7 @@ impl AppUi {
         }
         r.draw_icon(
             SfIcon::Gear,
-            RectF::new(set_btn.x + 14.0, set_btn.center_y() - 8.5, 17.0, 17.0),
+            RectF::new(set_btn.x + 14.0, set_btn.center_y() - 8.0, 16.0, 16.0),
             Theme::text_primary().with_alpha(0.88),
         );
         r.draw_text(
@@ -398,7 +398,7 @@ impl AppUi {
             let (dev_icon, dev_name) = self.current_output_device();
             r.draw_icon(
                 dev_icon,
-                RectF::new(dev_row.x + 14.0, dev_row.center_y() - 8.5, 17.0, 17.0),
+                RectF::new(dev_row.x + 14.0, dev_row.center_y() - 8.0, 16.0, 16.0),
                 Theme::text_primary().with_alpha(0.88),
             );
             let dev_text_w = dev_row.w - 66.0;
@@ -819,7 +819,7 @@ impl AppUi {
                 more_artist_submenu_items
                     .into_iter()
                     .map(|name| CascadingSubmenuItem::Named {
-                        icon: SfIcon::PersonSquare,
+                        icon: SfIcon::Mic,
                         label: name.clone(),
                         action: UiAction::GoToArtistExact(name),
                     })
@@ -2291,7 +2291,7 @@ impl AppUi {
                 if parsed_artists.len() == 1 {
                     let a = parsed_artists[0].clone();
                     items.push(CtxMenuItem::IconAction {
-                        icon: SfIcon::PersonSquare,
+                        icon: SfIcon::Mic,
                         label: format!("前往艺人 · {a}"),
                         action: Some(UiAction::GoToArtistExact(a)),
                         accent: false,
@@ -2303,7 +2303,7 @@ impl AppUi {
                     let count = parsed_artists.len();
                     artist_submenu_items = parsed_artists;
                     items.push(CtxMenuItem::IconAction {
-                        icon: SfIcon::PersonSquare,
+                        icon: SfIcon::Mic,
                         label: format!("前往艺人 ({count} 位)"),
                         action: Some(UiAction::ToggleContextArtistSubmenu),
                         accent: false,
@@ -2371,7 +2371,7 @@ impl AppUi {
                 }
                 if playlist_track_opt.is_some() {
                     items.push(CtxMenuItem::IconAction {
-                        icon: SfIcon::PlaylistGrid,
+                        icon: SfIcon::PlaylistNote,
                         label: "添加到播放列表".to_string(),
                         action: Some(UiAction::ToggleContextPlaylistSubmenu),
                         accent: false,
@@ -2599,7 +2599,7 @@ impl AppUi {
                     disabled: false,
                 });
                 items.push(CtxMenuItem::IconAction {
-                    icon: SfIcon::Mic,
+                    icon: SfIcon::Phonetic,
                     label: "显示发音".to_string(),
                     action: Some(UiAction::ToggleLyricsShowRomaji),
                     accent: false,
@@ -2757,7 +2757,7 @@ impl AppUi {
                     playlist_submenu_items.push(CascadingSubmenuItem::Divider);
                 }
                 playlist_submenu_items.extend(own.into_iter().map(|(id, title)| {
-                    add_to(SfIcon::PlaylistGrid, id, title.clone(), title)
+                    add_to(SfIcon::PlaylistNote, id, title.clone(), title)
                 }));
             } else {
                 playlist_submenu_items.extend(
@@ -2766,7 +2766,7 @@ impl AppUi {
                         self.sidebar_playlists_with_virtual(),
                     )
                     .into_iter()
-                    .map(|pl| add_to(SfIcon::PlaylistGrid, pl.id, pl.title.clone(), pl.title)),
+                    .map(|pl| add_to(SfIcon::PlaylistNote, pl.id, pl.title.clone(), pl.title)),
                 );
             }
             if playlist_submenu_items.is_empty() {
@@ -3467,7 +3467,7 @@ impl AppUi {
                     artist_submenu_items
                         .into_iter()
                         .map(|name| CascadingSubmenuItem::Named {
-                            icon: SfIcon::PersonSquare,
+                            icon: SfIcon::Mic,
                             label: name.clone(),
                             action: UiAction::GoToArtistExact(name),
                         })

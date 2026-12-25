@@ -1605,6 +1605,9 @@ pub struct LyricsViewState {
     compact_was_lyrics_visible: bool,
     pub loading_hold_sec: f32,
     pub hit_zones: Vec<LyricsHitZone>,
+    /// Distance of the window buttons from the corner; the main window's own, so that they stay
+    /// where they are when the page opens.
+    pub top_bar_inset: f32,
     pub lyrics_column_rect: RectF,
     pub progress_bar_rect: RectF,
     pub volume_bar_rect: RectF,
@@ -1748,6 +1751,7 @@ impl Default for LyricsViewState {
             compact_was_lyrics_visible: false,
             loading_hold_sec: 0.0,
             hit_zones: Vec::with_capacity(64),
+            top_bar_inset: 10.0,
             lyrics_column_rect: RectF::default(),
             progress_bar_rect: RectF::default(),
             volume_bar_rect: RectF::default(),
@@ -3239,7 +3243,7 @@ impl LyricsViewState {
             r.restore_default_dc_aa_state();
             return;
         }
-        let top_y = win_rect.y + Theme::TOP_BAR_Y;
+        let top_y = win_rect.y + self.top_bar_inset;
         let btn_h = Theme::TOP_BAR_H;
         let btn_r = Theme::TOP_BAR_RADIUS;
         let [a_tl, a_tr, _a_bl, a_br] = self.immersive_corner_alphas;
@@ -3247,7 +3251,7 @@ impl LyricsViewState {
         // Precompute exact corner button-cluster bounds for tight X-ROI glass strips (P0-8:
         // only refresh strips when the 30 Hz aurora/background or layout/visibility actually changed!).
         let close_btn = RectF::new(win_rect.x + 20.0, top_y, btn_h, btn_h);
-        let close_x = win_rect.right() - 18.0 - btn_h;
+        let close_x = win_rect.right() - self.top_bar_inset - btn_h;
         let (max_x, min_x, fs_btn, fs_exit_txt_w) = if self.is_fullscreen {
             let min_x = close_x - 8.0 - btn_h;
             let exit_lbl = crate::i18n::translate_ui_text("退出全屏");
@@ -3423,7 +3427,7 @@ impl LyricsViewState {
                     continue;
                 }
                 let wb = RectF::new(wx, top_y, btn_h, btn_h);
-                self.draw_top_bar_button(r, wctl, wic, wb, 14.0);
+                self.draw_top_bar_button(r, wctl, wic, wb, 15.0);
                 if a_tr > 0.20 {
                     top_bar_hit_zones.push(LyricsHitZone {
                         rect: wb,
@@ -3971,13 +3975,13 @@ impl LyricsViewState {
         sheet_alpha: f32,
     ) {
         let sa = sheet_alpha.clamp(0.0, 1.0);
-        let top_y = win_rect.y + Theme::TOP_BAR_Y;
+        let top_y = win_rect.y + self.top_bar_inset;
         let btn_h = Theme::TOP_BAR_H;
         let btn_r = Theme::TOP_BAR_RADIUS;
         let [a_tl, a_tr, _a_bl, _a_br] = self.immersive_corner_alphas;
 
         let close_btn = RectF::new(win_rect.x + 20.0, top_y, btn_h, btn_h);
-        let close_x = win_rect.right() - 18.0 - btn_h;
+        let close_x = win_rect.right() - self.top_bar_inset - btn_h;
         let (max_x, min_x, fs_btn) = if self.is_fullscreen {
             let min_x = close_x - 8.0 - btn_h;
             let exit_lbl = crate::i18n::translate_ui_text("退出全屏");
@@ -4111,7 +4115,7 @@ impl LyricsViewState {
                 }
                 r.draw_icon(
                     wic,
-                    wb.inset(10.0, 10.0),
+                    wb.inset(9.5, 9.5),
                     Color::rgba(255, 255, 255, if whov { 1.0 } else { 0.90 }),
                 );
                 if a_tr > 0.20 {

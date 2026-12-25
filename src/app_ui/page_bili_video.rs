@@ -3357,7 +3357,7 @@ impl AppUi {
                 UiAction::ToggleBiliVideoFavorite,
             ),
             (
-                Some(SfIcon::ExpandWindow),
+                Some(SfIcon::Share),
                 "",
                 &share_lbl,
                 false,
@@ -3689,7 +3689,7 @@ impl AppUi {
                 UiAction::ToggleBiliVideoFavorite,
             ),
             (
-                Some(SfIcon::ExpandWindow),
+                Some(SfIcon::Share),
                 "",
                 &share_lbl,
                 false,
@@ -5211,7 +5211,7 @@ impl AppUi {
                 ),
                 (
                     "分享",
-                    Some(SfIcon::ExpandWindow),
+                    Some(SfIcon::Share),
                     &share_lbl,
                     false,
                     UiAction::ShareBiliVideo,

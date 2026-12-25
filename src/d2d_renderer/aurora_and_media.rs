@@ -3608,7 +3608,20 @@ impl D2DRenderer {
         }
 
         match icon {
-            SfIcon::Grid | SfIcon::PlaylistGrid => {
+            SfIcon::PlaylistGrid => {
+                // Three by three, so that it is told apart from `Grid` at a glance. Whole pixels:
+                // cells this small would turn into a grey patch.
+                let (cell, gap) = (self.snap_len(s * 0.37), self.snap_len(s * 0.20));
+                let half = cell * 1.5 + gap;
+                let (x0, y0) = (self.snap_pos(cx - half), self.snap_pos(cy - half));
+                for i in 0..9 {
+                    let (col, row) = ((i % 3) as f32, (i / 3) as f32);
+                    let at = RectF::new(x0 + col * (cell + gap), y0 + row * (cell + gap), cell, cell);
+                    self.fill_rounded_rect(at, cell * 0.28, color);
+                }
+            }
+            SfIcon::Grid => {
+
                 let g = s * 0.68;
                 let pad = s * 0.13;
                 let cell = g - pad;
@@ -3729,26 +3742,6 @@ impl D2DRenderer {
                     color,
                     sw_fs,
                 );
-            }
-            SfIcon::MinimalMode => {
-                // Crisp Apple-style compact mini-window / PiP glyph: outer frame + anchored inner mini square
-                let outer = RectF::new(cx - s * 0.58, cy - s * 0.48, s * 1.16, s * 0.96);
-                self.stroke_rounded_rect(outer, 2.2, color, 1.30);
-                let inner = RectF::new(cx - s * 0.42, cy - s * 0.30, s * 0.42, s * 0.60);
-                self.fill_rounded_rect(inner, 1.2, color.with_alpha(color.a * 0.88));
-            }
-            SfIcon::ExpandWindow => {
-                // Crisp expand-out diagonal arrows inside frame (restore from Minimal Mode to full window)
-                let outer = RectF::new(cx - s * 0.70, cy - s * 0.60, s * 1.40, s * 1.20);
-                self.stroke_rounded_rect(outer, 2.4, color, 1.25);
-                // Top-right outward arrow head + diagonal shaft
-                let x0 = cx - s * 0.28;
-                let y0 = cy + s * 0.23;
-                let x1 = cx + s * 0.35;
-                let y1 = cy - s * 0.28;
-                self.draw_line(x0, y0, x1, y1, color, 1.35);
-                self.draw_line(x1 - s * 0.30, y1, x1, y1, color, 1.35);
-                self.draw_line(x1, y1, x1, y1 + s * 0.30, color, 1.35);
             }
             SfIcon::NetEaseCloud => {
                 // Iconic NetEase Cloud Music circular badge (Red = free, Gold = VIP, Gray = unavailable)

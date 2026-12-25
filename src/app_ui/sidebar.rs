@@ -381,7 +381,7 @@ impl AppUi {
             r.fill_rounded_rect(cur_r, cur_rad, Theme::bg_elevated());
             r.draw_icon(
                 if anim.is_artist {
-                    SfIcon::PersonSquare
+                    SfIcon::Mic
                 } else {
                     SfIcon::Albums
                 },
@@ -2217,7 +2217,7 @@ impl AppUi {
         }
         r.draw_icon(
             SfIcon::Search,
-            RectF::new(sbox.x + 12.0, sbox.y + 9.5, 17.0, 17.0),
+            RectF::new(sbox.x + 11.5, sbox.y + 9.5, 17.0, 17.0),
             Theme::accent(),
         );
 
@@ -2938,7 +2938,7 @@ impl AppUi {
     fn sidebar_playlist_placeholder_icon(kind: &str) -> SfIcon {
         match kind {
             "am-virtual-playlist" => SfIcon::UploadCloud,
-            "bili-toview" => SfIcon::Clock,
+            "bili-toview" => SfIcon::QueueList,
             "bili-season" | "bili-series" => SfIcon::Albums,
             _ => SfIcon::MusicNote,
         }
@@ -4282,11 +4282,11 @@ impl AppUi {
             let rh = Theme::row_hover();
             r.fill_rounded_rect(row, 9.0, rh.with_alpha(rh.a * hov_t * sec_alpha));
         }
-        let ic_rect = RectF::new(row.x + 10.0, row.y + 8.5, 19.0, 19.0);
+        let ic_rect = RectF::new(row.x + 10.5, row.y + 8.5, 19.0, 19.0);
         r.draw_icon(btn.icon, ic_rect, Theme::accent().with_alpha(sec_alpha));
         r.draw_text(
             &btn.label,
-            RectF::new(row.x + 38.0, row.y, row.w - 50.0, row.h),
+            RectF::new(row.x + 40.0, row.y, row.w - 52.0, row.h),
             14.2,
             400,
             Theme::text_primary().with_alpha(sec_alpha),
@@ -4477,7 +4477,7 @@ impl AppUi {
         }
 
         let vis_alpha = (if hidden { 0.38 * edit_t } else { 1.0 }) * sec_alpha;
-        let ic_rect = RectF::new(row.x + 10.0, row.y + 8.5, 19.0, 19.0);
+        let ic_rect = RectF::new(row.x + 10.5, row.y + 8.5, 19.0, 19.0);
         if icon == SfIcon::Visualizer {
             self.last_sidebar_eq_rect = intersect_rect(ic_rect.inset(-2.5, -2.5), nav_clip);
         }
@@ -4496,7 +4496,7 @@ impl AppUi {
         }
         r.draw_text(
             label,
-            RectF::new(row.x + 38.0, row.y, row.w - 66.0, row.h),
+            RectF::new(row.x + 40.0, row.y, row.w - 68.0, row.h),
             14.2,
             if is_sel { 600 } else { 400 },
             Theme::text_primary().with_alpha(vis_alpha),

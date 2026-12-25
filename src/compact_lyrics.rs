@@ -562,6 +562,8 @@ impl LyricsViewState {
             );
         }
         let lyrics_ready = self.lyrics_available();
+        // 36 across, around the same centres as the 34 of the main window.
+        let corner = self.top_bar_inset - 1.0;
         let fx = &self.controls;
         let hit_zones = &mut self.hit_zones;
         let mut button =
@@ -607,7 +609,7 @@ impl LyricsViewState {
             true,
         );
         button(
-            RectF::new(win.x + 14.0, win.y + 10.0, 36.0, 36.0),
+            RectF::new(win.x + 14.0, win.y + corner, 36.0, 36.0),
             SfIcon::ChevronDown,
             19.0,
             LyricsHitAction::CloseLyrics,
@@ -637,12 +639,7 @@ impl LyricsViewState {
         .enumerate()
         {
             button(
-                RectF::new(
-                    win.right() - 48.0 - 40.0 * i as f32,
-                    win.y + 10.0,
-                    36.0,
-                    36.0,
-                ),
+                RectF::new(win.right() - corner - 36.0 - 42.0 * i as f32, win.y + corner, 36.0, 36.0),
                 icon,
                 15.0,
                 action,
@@ -938,7 +935,9 @@ impl LyricsViewState {
         }
 
         // Top window buttons (always crisp & clickable during morph)
-        let close_btn = RectF::new(win.x + 14.0, win.y + 10.0, 36.0, 36.0);
+        // 36 across, around the same centres as the 34 of the main window.
+        let corner = self.top_bar_inset - 1.0;
+        let close_btn = RectF::new(win.x + 14.0, win.y + corner, 36.0, 36.0);
         r.draw_icon(SfIcon::ChevronDown, close_btn.inset(8.5, 8.5), white.with_alpha(sa));
         self.hit_zones.push(LyricsHitZone {
             rect: close_btn,
@@ -960,7 +959,7 @@ impl LyricsViewState {
         .into_iter()
         .enumerate()
         {
-            let b = RectF::new(win.right() - 48.0 - 40.0 * i as f32, win.y + 10.0, 36.0, 36.0);
+            let b = RectF::new(win.right() - corner - 36.0 - 42.0 * i as f32, win.y + corner, 36.0, 36.0);
             r.draw_icon(ic, b.inset(10.5, 10.5), white.with_alpha(sa));
             self.hit_zones.push(LyricsHitZone {
                 rect: b,

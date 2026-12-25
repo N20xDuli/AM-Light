@@ -3569,6 +3569,7 @@ impl AppUi {
             self.settings.lyrics_antialiasing_enabled,
             self.settings.lyrics_antialiasing_mode,
         );
+        self.lyrics_view.top_bar_inset = self.concentric_top_bar_metrics().0;
         self.lyrics_view.draw(
             r,
             rect,

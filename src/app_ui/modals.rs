@@ -1690,7 +1690,7 @@ impl AppUi {
                 icon_sz,
             );
             r.draw_icon(
-                SfIcon::PersonSquare,
+                SfIcon::Mic,
                 icon_r,
                 if hov {
                     Theme::text_primary()

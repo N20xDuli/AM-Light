@@ -1658,7 +1658,7 @@ impl SettingsSurface {
         if self.focused {
             r.stroke_rounded_rect_inset(search, 13., Theme::accent(), 1.5);
         }
-        r.draw_icon(SfIcon::Search, RectF::new(23., 71., 15., 15.), muted);
+        r.draw_icon(SfIcon::Search, RectF::new(22.5, 71., 15., 15.), muted);
         let text_r = RectF::new(45., 61., sidebar - 85., 35.);
         if self.focused {
             self.query_edit.draw(

@@ -781,7 +781,7 @@ impl AppUi {
                 return self.draw_spotify_empty_prompt(r, x0, y, w);
             }
             let (icon, title) = if route_tag == 1 {
-                (SfIcon::PersonSquare, "暂无艺人")
+                (SfIcon::Mic, "暂无艺人")
             } else {
                 (SfIcon::Albums, "暂无专辑")
             };
@@ -902,7 +902,7 @@ impl AppUi {
                             r.fill_rounded_rect(art_r, art_rad, Theme::bg_elevated());
                             r.draw_icon(
                                 if is_artist {
-                                    SfIcon::PersonSquare
+                                    SfIcon::Mic
                                 } else {
                                     SfIcon::Albums
                                 },

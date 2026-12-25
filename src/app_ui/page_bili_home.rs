@@ -1304,7 +1304,7 @@ impl AppUi {
             (
                 "toview",
                 "稍后再看",
-                SfIcon::PlaylistGrid,
+                SfIcon::QueueList,
                 is_toview,
                 UiAction::Navigate(PageRoute::ContainerDetail {
                     kind: "bili-toview".to_string(),
@@ -2072,7 +2072,7 @@ impl AppUi {
         } else {
             let sx = toview_r.center_x() - (toview_text_w + 16.0) * 0.5;
             r.draw_icon(
-                SfIcon::PlaylistGrid,
+                SfIcon::QueueList,
                 RectF::new(sx, toview_r.center_y() - 6.0, 12.0, 12.0),
                 tv_fg,
             );
