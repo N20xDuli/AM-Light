@@ -8,6 +8,8 @@ const LEFT: u16 = 0x25;
 const RIGHT: u16 = 0x27;
 const HOME: u16 = 0x24;
 const DELETE: u16 = 0x2E;
+const TAB: u16 = 0x09;
+const DOWN: u16 = 0x28;
 
 fn local_ui() -> AppUi {
     let mut ui = AppUi::new(0);
@@ -405,7 +407,6 @@ fn playback_shortcuts_follow_apple_music_and_stay_out_of_text_fields() {
     ui.smtc.status = "Paused".into();
     ui.set_test_playhead_sec(60.0);
     const UP: u16 = 0x26;
-    const DOWN: u16 = 0x28;
 
     assert!(ui.on_playback_shortcut(UP, true, false, false, false));
     assert!((ui.settings.playback_volume - 0.55).abs() < 1e-6);
@@ -615,4 +616,296 @@ fn new_prompts_are_translated() {
             assert_ne!(translate_ui_text_for(text, lang), text, "{text}");
         }
     }
+}
+
+fn button(x: f32, action: UiAction) -> HitRegion {
+    HitRegion {
+        rect: RectF::new(x, 100.0, 60.0, 32.0),
+        action,
+    }
+}
+
+#[test]
+fn a_click_counts_only_where_it_began() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("press_target");
+    let mut ui = local_ui();
+    ui.hit_regions = vec![
+        button(300.0, UiAction::ToggleSidebarEdit),
+        button(400.0, UiAction::ToggleQueuePopover),
+    ];
+    let mut click = |from: f32, to: f32| {
+        ui.on_mouse_down(from, 110.0);
+        ui.on_mouse_up(to, 110.0);
+        (ui.sidebar_edit_mode, ui.show_queue_popover)
+    };
+    assert_eq!(click(310.0, 340.0), (true, false), "a small slip stays a click");
+    assert_eq!(click(310.0, 410.0), (true, false), "let go on another button");
+    assert_eq!(click(310.0, 700.0), (true, false), "let go beside it");
+    assert_eq!(click(700.0, 410.0), (true, false), "pressed beside it");
+    assert_eq!(click(410.0, 410.0), (true, true));
+    // A list that moves under a held button must not play a different song.
+    ui.show_queue_popover = false;
+    let row = |id: &str| button(300.0, UiAction::RunSearchQuery(id.into()));
+    ui.hit_regions = vec![row("a")];
+    ui.on_mouse_down(310.0, 110.0);
+    ui.hit_regions = vec![row("b")];
+    ui.on_mouse_up(310.0, 110.0);
+    assert!(ui.search_query.is_empty());
+}
+
+#[test]
+fn app_shortcuts_lead_around_the_app() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("app_shortcuts");
+    let mut ui = local_ui();
+    ui.route = PageRoute::Home;
+    let ctrl = |ui: &mut AppUi, key: u8| ui.on_app_shortcut(key.into(), true, false, false, false);
+    assert!(ctrl(&mut ui, b'2'));
+    assert_eq!(ui.route, PageRoute::Browse);
+    assert!(ctrl(&mut ui, b'7'));
+    assert_eq!(ui.route, PageRoute::LibAlbums);
+    assert!(ctrl(&mut ui, b'7'));
+    assert!(!ui.albums_cover_flow, "the same page again must not switch Cover Flow on");
+    ui.settings.hidden_sidebar_keys = vec!["browse".into()];
+    assert!(ctrl(&mut ui, b'2'));
+    assert_eq!(ui.route, PageRoute::Radio, "hidden entries are not counted");
+
+    // Back and forward, by key and as a mouse button would.
+    ui.scroll_y = 120.0;
+    assert!(ui.on_app_shortcut(0xDB, true, false, false, false));
+    assert_eq!(ui.route, PageRoute::LibAlbums);
+    assert!(ui.trigger_back_navigation());
+    assert_eq!(ui.route, PageRoute::Browse);
+    assert!(ui.on_app_shortcut(RIGHT, false, true, false, false));
+    assert!(ui.on_app_shortcut(0xDD, true, false, false, false));
+    assert_eq!((ui.route.clone(), ui.scroll_y), (PageRoute::Radio, 120.0));
+    assert!(!ui.trigger_forward_navigation());
+    assert!(ui.trigger_back_navigation());
+    ui.execute_action(UiAction::Navigate(PageRoute::LibSongs));
+    assert!(!ui.trigger_forward_navigation(), "a new page ends the way forward");
+
+    // Mute brings the old volume back.
+    ui.execute_action(UiAction::SetVolumeRatio(0.4));
+    assert!(ui.on_playback_shortcut(DOWN, true, true, false, false));
+    assert_eq!(ui.settings.playback_volume, 0.0);
+    assert!(ui.on_playback_shortcut(DOWN, true, true, false, true));
+    assert_eq!(ui.settings.playback_volume, 0.0, "a held key mutes once");
+    assert!(ui.on_playback_shortcut(DOWN, true, true, false, false));
+    assert!((ui.settings.playback_volume - 0.4).abs() < 1e-6);
+
+    assert!(ui.on_app_shortcut(b'U'.into(), true, true, false, false));
+    assert!(ui.show_queue_popover);
+    ui.close_prompt_open = true;
+    assert!(!ctrl(&mut ui, b'1'), "a question comes first");
+    assert_eq!(ui.route, PageRoute::LibSongs);
+}
+
+#[test]
+fn escape_closes_the_sidebar_drawer_and_edit_mode() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("esc_drawer");
+    let mut ui = local_ui();
+    ui.last_win_w = 700.0;
+    ui.sidebar_edit_mode = true;
+    ui.narrow_sidebar_overlay_open = true;
+    ui.navigate_to(PageRoute::LibSongs);
+    ui.narrow_sidebar_overlay_open = true;
+    assert!(ui.trigger_back_navigation());
+    assert!(!ui.narrow_sidebar_overlay_open);
+    assert_eq!(ui.route, PageRoute::LibSongs, "the drawer covers the page");
+    assert!(ui.handle_escape_key());
+    assert!(!ui.sidebar_edit_mode);
+    assert!(!ui.handle_escape_key());
+}
+
+#[test]
+fn search_shortcut_always_shows_the_box_it_types_into() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("search_key");
+    let mut ui = local_ui();
+    // A window too narrow for the sidebar: the drawer opens and stays while typing.
+    ui.last_win_w = 700.0;
+    ui.search_from_shortcut();
+    assert!(ui.search_focused && ui.narrow_sidebar_overlay_open);
+    assert_eq!(ui.route, PageRoute::Search);
+    ui.on_char_input('a');
+    assert!(ui.narrow_sidebar_overlay_open);
+    ui.on_char_input('\r');
+    assert!(!ui.narrow_sidebar_overlay_open, "Enter uncovers the results");
+    assert!(!ui.search_focused);
+    // A wide window whose sidebar is hidden, with the lyrics in front.
+    ui.last_win_w = 1200.0;
+    ui.settings.sidebar_collapsed = true;
+    ui.show_lyrics_overlay = true;
+    ui.search_from_shortcut();
+    assert!(!ui.settings.sidebar_collapsed && !ui.show_lyrics_overlay && ui.search_focused);
+    assert_eq!(ui.search_selected_text().as_deref(), Some("a"));
+}
+
+#[test]
+fn pointer_shapes_follow_what_lies_on_top() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("cursor");
+    let mut ui = local_ui();
+    (ui.last_win_w, ui.last_win_h) = (1200.0, 800.0);
+    ui.hit_regions = vec![
+        button(300.0, UiAction::TogglePlayPause),
+        button(400.0, UiAction::FocusLocalFilter),
+        button(500.0, UiAction::WindowToggleMaximize),
+    ];
+    assert!(ui.wants_hand_cursor_at(310.0, 110.0));
+    assert!(ui.is_text_cursor_at(410.0, 110.0));
+    assert!(ui.is_maximize_button_at(510.0, 110.0));
+    assert!(!ui.wants_hand_cursor_at(700.0, 110.0));
+    ui.hit_regions.push(HitRegion {
+        rect: RectF::new(0.0, 0.0, 1200.0, 800.0),
+        action: UiAction::CloseContextMenu,
+    });
+    assert!(!ui.wants_hand_cursor_at(310.0, 110.0), "a dialog covers the button");
+    assert!(!ui.is_maximize_button_at(510.0, 110.0));
+}
+
+#[test]
+fn space_acts_once_on_the_video_page() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("video_space");
+    let mut ui = local_ui();
+    ui.bili_video_stage.open = true;
+    ui.smtc.status = "Paused".into();
+    ui.smtc.title = "Song".into();
+    assert!(ui.on_bili_video_key_down(0x20, false, false, false, false));
+    let after_key = ui.smtc.status.clone();
+    assert!(ui.on_char_input(' '), "Windows sends the character as well");
+    assert_eq!(ui.smtc.status, after_key);
+}
+
+/// Draws a few frames, checks that the window has come to rest, and keeps a picture if asked to.
+fn settle(ui: &mut AppUi, r: &mut D2DRenderer, name: &str) {
+    frames(ui, r);
+    assert!(!ui.key_focus.is_waiting(), "{name}: still waiting");
+    if let Some(dir) = std::env::var_os("AMLIGHT_INPUT_PROOF_DIR").map(PathBuf::from) {
+        r.save_backbuffer_to_png(&dir.join(format!("{name}.png"))).unwrap();
+    }
+}
+
+fn press(ui: &mut AppUi, vk: u16) -> bool {
+    ui.on_focus_key(vk, false, false, false, false)
+}
+
+fn focused(ui: &AppUi) -> String {
+    ui.focused_action().map(|a| format!("{a:?}")).unwrap_or_default()
+}
+
+/// Presses Tab until it comes round, and names each stop.
+fn tab_round(ui: &mut AppUi, r: &mut D2DRenderer, name: &str) -> Vec<String> {
+    let mut stops: Vec<String> = Vec::new();
+    let mut places = Vec::new();
+    for i in 0..60 {
+        assert!(press(ui, TAB));
+        settle(ui, r, &format!("{name}-tab-{i:02}"));
+        let at = focused(ui);
+        assert!(!at.is_empty(), "stop {i} is lost");
+        let place = (at.clone(), ui.key_focus.rect_for_test().x as i32);
+        if places.first() == Some(&place) {
+            println!("{name}: {stops:#?}");
+            return stops;
+        }
+        places.push(place);
+        stops.push(at);
+    }
+    panic!("Tab does not come round: {stops:#?}");
+}
+
+#[test]
+fn the_keyboard_walks_a_long_list_and_its_menu() {
+    const APPS: u16 = 0x5D;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("key_walk");
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(w!("KeyWalk"));
+    r.resize(1200, 800, 1.0);
+    let mut ui = local_ui();
+    ui.local_songs = (0..60)
+        .map(|i| test_track(&format!("local:{i}"), &format!("Song {i:02}"), "Artist"))
+        .collect();
+    ui.local_lib_rev = ui.local_lib_rev.wrapping_add(1);
+    ui.route = PageRoute::LocalMusic;
+    ui.smtc.title = "Song 00".into();
+    ui.smtc.artist = "Artist".into();
+    ui.smtc.duration_sec = 200.0;
+    frames(&mut ui, &mut r);
+
+    let stops = tab_round(&mut ui, &mut r, "songs");
+    let count = |what: &str| stops.iter().filter(|s| s.starts_with(what)).count();
+    assert_eq!(count("Navigate(LocalMusic)"), 1, "the sidebar is entered at the open page");
+    assert_eq!(count("TogglePlayPause"), 1);
+    assert_eq!(count("PlayLocalVisibleTracks"), 2, "the Play button, and the list once");
+    assert_eq!(count("OpenLocalVisibleTrackContextMenu"), 0);
+
+    while !(focused(&ui).starts_with("PlayLocalVisibleTracks")
+        && ui.key_focus.rect_for_test().w > 300.0)
+    {
+        press(&mut ui, TAB);
+        frames(&mut ui, &mut r);
+    }
+    for i in 1..=30 {
+        press(&mut ui, DOWN);
+        settle(&mut ui, &mut r, &format!("songs-down-{i:02}"));
+        let rect = ui.key_focus.rect_for_test();
+        assert!(rect.y >= TOP_BAR_GUARD_H && rect.bottom() <= 710.0, "row {i} at {rect:?}");
+    }
+    assert!(focused(&ui).contains("index: 30"), "{}", focused(&ui));
+    assert!(press(&mut ui, APPS));
+    settle(&mut ui, &mut r, "songs-menu");
+    assert!(ui.context_menu.is_some());
+    press(&mut ui, DOWN);
+    settle(&mut ui, &mut r, "songs-menu-down");
+    assert!(ui.handle_escape_key());
+    settle(&mut ui, &mut r, "songs-menu-closed");
+    assert!(focused(&ui).contains("index: 30"), "back on the song: {}", focused(&ui));
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+#[test]
+fn the_keyboard_opens_an_album_and_comes_back_to_its_card() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("key_album");
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(w!("KeyAlbum"));
+    r.resize(1200, 800, 1.0);
+    let mut ui = local_ui();
+    let cards = (0..24)
+        .map(|i| MediaCardItem {
+            id: format!("album{i}"),
+            kind: "local-album".into(),
+            title: format!("Album {i:02}"),
+            subtitle: "Artist".into(),
+            ..Default::default()
+        })
+        .collect();
+    ui.lib_cards.insert("albums".into(), cards);
+    ui.lib_route_fetched_at.insert(
+        AppUi::lib_route_cache_key(PlaybackBackend::Local, "albums"),
+        Instant::now(),
+    );
+    ui.route = PageRoute::LibAlbums;
+    frames(&mut ui, &mut r);
+    let stops = tab_round(&mut ui, &mut r, "albums");
+    let cards = stops.iter().filter(|s| s.starts_with("OpenContainerFromCard")).count();
+    assert_eq!(cards, 1, "the grid is one stop: {stops:#?}");
+    while !focused(&ui).starts_with("OpenContainerFromCard") {
+        press(&mut ui, TAB);
+        frames(&mut ui, &mut r);
+    }
+    press(&mut ui, RIGHT);
+    assert!(focused(&ui).contains("album1\""), "{}", focused(&ui));
+    for i in 0..3 {
+        press(&mut ui, DOWN);
+        settle(&mut ui, &mut r, &format!("albums-down-{i}"));
+    }
+    let card = focused(&ui);
+    assert!(card.starts_with("OpenContainerFromCard"), "{card}");
+    assert!(ui.scroll_y > 100.0, "the page follows the ring");
+    ui.on_focus_key(0x0D, false, false, false, false);
+    assert!(ui.on_char_input('\r'));
+    assert!(matches!(ui.route, PageRoute::ContainerDetail { .. }));
+    settle(&mut ui, &mut r, "albums-opened");
+    assert!(ui.trigger_back_navigation());
+    settle(&mut ui, &mut r, "albums-back");
+    let same = |s: &str| s.split("card_rect").next().map(str::to_string);
+    assert_eq!(same(&focused(&ui)), same(&card), "back on the card");
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com);
 }

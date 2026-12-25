@@ -2558,3 +2558,53 @@ fn cover_flow_reflection_flips_bottom_edge_and_fades_to_true_transparency() {
         let _ = DestroyWindow(hwnd);
     }
 }
+
+#[test]
+fn single_line_text_shares_one_baseline_across_scripts() {
+    use windows::Win32::Graphics::DirectWrite::DWRITE_LINE_METRICS;
+    unsafe extern "system" fn test_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        DefWindowProcW(h, m, w, l)
+    }
+    let hwnd = unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let cls = w!("AMLightBaselineTestHost");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(test_wnd_proc),
+            hInstance: hinst,
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        let title = w!("AM Light Baseline Test");
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP, cls, title, WS_POPUP, 0, 0, 200, 120, None, None,
+            Some(hinst), None,
+        )
+        .expect("CreateWindowExW")
+    };
+    let mut renderer = D2DRenderer::new(hwnd, 200, 120, 1.0).expect("D2DRenderer::new");
+    let mut baseline = |text: &str| {
+        let (fmt, _) = renderer
+            .get_or_create_format(14.0, 500, TextAlign::Left, true, false, false)
+            .expect("text format");
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let layout = renderer.dwrite.CreateTextLayout(&utf16, &fmt, 400.0, 40.0).unwrap();
+            apply_ui_text_locale(&layout, text, utf16.len());
+            let mut line = [DWRITE_LINE_METRICS::default()];
+            let mut count = 0;
+            layout.GetLineMetrics(Some(&mut line), &mut count).unwrap();
+            assert_eq!(count, 1);
+            (line[0].baseline, line[0].height)
+        }
+    };
+    let latin = baseline("Library");
+    for text in ["资料库", "ライブラリ", "보관함", "Jay 周杰倫 – 晴天"] {
+        assert_eq!(baseline(text), latin, "{text}");
+    }
+    drop(renderer);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}

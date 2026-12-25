@@ -452,13 +452,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
             let _ = ScreenToClient(hwnd, &mut p);
-            if access(|win, _| {
-                win.surface
-                    .interactive(p.x as f32 / scale, p.y as f32 / scale)
-            })
-            .unwrap_or(false)
-            {
-                if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+            let (px, py) = (p.x as f32 / scale, p.y as f32 / scale);
+            let shape = access(|win, _| {
+                if win.surface.is_text_field_at(px, py) {
+                    Some(IDC_IBEAM)
+                } else {
+                    win.surface.interactive(px, py).then_some(IDC_HAND)
+                }
+            });
+            if let Some(Some(shape)) = shape {
+                if let Ok(cur) = LoadCursorW(None, shape) {
                     SetCursor(Some(cur));
                     return LRESULT(1);
                 }

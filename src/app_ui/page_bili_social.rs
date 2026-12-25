@@ -3,11 +3,13 @@
 //! Reuses palette tokens, avatar/pill helpers, and 16:9 video card rendering from `page_bili_home`.
 
 use super::page_bili_home::{
-    bili_border, bili_grid_columns, bili_pill_bg, bili_pill_hover,
-    bili_pink_text, bili_surface, bili_text_muted, bili_text_primary, bili_text_secondary,
-    format_bili_count, format_bili_duration, format_bili_pubdate, format_unread_badge, BILI_PINK,
+    bili_border, bili_pill_bg, bili_pill_hover, bili_pink_text, bili_surface, bili_text_muted,
+    bili_text_primary, bili_text_secondary, format_bili_count, format_bili_duration,
+    format_bili_pubdate, format_unread_badge, BiliGrid, BILI_PINK,
 };
+use super::page_bili_ui::land;
 use super::*;
+use crate::i18n::ui_label;
 use crate::bilibili_api::{
     BiliCard, BiliDynamicFilter, BiliDynamicItem, BiliDynamicUp, BiliMessageItem, BiliMessageTab,
     BiliMessageUnread,
@@ -54,6 +56,9 @@ pub struct BiliFavDetailMore {
     pub loading: bool,
 }
 
+const MESSAGE_CARD_H: f32 = 84.0;
+const MESSAGE_GAP: f32 = 10.0;
+
 fn unread_for_tab(unread: BiliMessageUnread, tab: BiliMessageTab) -> u32 {
     match tab {
         BiliMessageTab::Reply => unread.reply,
@@ -72,24 +77,22 @@ fn default_message_summary(tab: BiliMessageTab) -> &'static str {
     }
 }
 
-fn estimate_wrapped_lines(text: &str, max_w: f32, font_size: f32, max_lines: usize) -> usize {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || max_w <= font_size {
-        return 0;
+/// Height of `text` wrapped to `max_w`, at most `max_lines` lines; 0 for empty text. Drawn into a
+/// box of this height, longer text ends in "…".
+fn clamped_text_height(
+    r: &mut D2DRenderer,
+    text: &str,
+    max_w: f32,
+    font_size: f32,
+    max_lines: usize,
+) -> f32 {
+    let text = text.trim();
+    if text.is_empty() || max_w <= font_size {
+        return 0.0;
     }
-    let mut lines = 0usize;
-    for para in trimmed.split('\n') {
-        let mut units = 0.0f32;
-        for ch in para.chars() {
-            units += if ch.is_ascii() { 0.58 } else { 1.04 };
-        }
-        let para_w = units * font_size;
-        lines += ((para_w / max_w).ceil().max(1.0)) as usize;
-        if lines >= max_lines {
-            return max_lines;
-        }
-    }
-    lines.clamp(1, max_lines)
+    let line = r.measure_wrapped_text_height_raw("国", max_w, font_size, 400).max(font_size);
+    let full = r.measure_wrapped_text_height_raw(text, max_w, font_size, 400);
+    full.min(line * max_lines as f32).ceil() + 1.0
 }
 
 fn has_forward_content(item: &BiliDynamicItem) -> bool {
@@ -102,11 +105,11 @@ fn has_forward_content(item: &BiliDynamicItem) -> bool {
             .is_some_and(|s| !s.trim().is_empty())
 }
 
-fn dynamic_card_height(item: &BiliDynamicItem, inner_w: f32) -> f32 {
+fn dynamic_card_height(r: &mut D2DRenderer, item: &BiliDynamicItem, inner_w: f32) -> f32 {
     let mut h = 16.0 + 42.0 + 16.0; // top pad + header + bottom pad
-    let text_lines = estimate_wrapped_lines(&item.text, inner_w, 13.8, 6);
-    if text_lines > 0 {
-        h += text_lines as f32 * 21.0 + 10.0;
+    let text_h = clamped_text_height(r, &item.text, inner_w, 13.8, 6);
+    if text_h > 0.0 {
+        h += text_h + 10.0;
     }
     if item.video.is_some() {
         h += 116.0 + 12.0;
@@ -129,10 +132,7 @@ fn dynamic_card_height(item: &BiliDynamicItem, inner_w: f32) -> f32 {
             fh += 20.0;
         }
         if let Some(ref ft) = item.forward_text {
-            let fl = estimate_wrapped_lines(ft, (inner_w - 28.0).max(80.0), 12.6, 3);
-            if fl > 0 {
-                fh += fl as f32 * 19.0;
-            }
+            fh += clamped_text_height(r, ft, (inner_w - 28.0).max(80.0), 12.6, 3);
         }
         h += fh + 12.0;
     }
@@ -158,7 +158,7 @@ impl AppUi {
     ) -> f32 {
         let is_light = Theme::is_light();
         let card_w = w.min(440.0);
-        let card_h = 216.0;
+        let card_h = 226.0;
         let card = RectF::new(x0 + (w - card_w) * 0.5, y + 36.0, card_w, card_h);
         r.fill_rounded_rect(card, 14.0, bili_surface(is_light));
         r.stroke_rounded_rect(card, 14.0, bili_border(is_light), 1.0);
@@ -185,17 +185,17 @@ impl AppUi {
         );
         r.draw_text(
             subtitle,
-            RectF::new(card.x + 24.0, card.y + 114.0, card.w - 48.0, 24.0),
+            RectF::new(card.x + 24.0, card.y + 113.0, card.w - 48.0, 36.0),
             12.8,
             400,
             bili_text_secondary(is_light),
             TextAlign::Center,
             true,
-            false,
+            true,
         );
 
-        let btn = RectF::new(card.center_x() - 62.0, card.y + 154.0, 124.0, 36.0);
-        let hov = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let btn = RectF::new(card.center_x() - 66.0, card.y + 164.0, 132.0, 36.0);
+        let hov = self.bili_page_hover(btn);
         let hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_soc", "login_cta"), hov);
         r.fill_rounded_rect(btn, 18.0, BILI_PINK.lerp(Color::rgb(255, 134, 168), hov_t));
         r.draw_text(
@@ -215,30 +215,43 @@ impl AppUi {
         card.bottom() + 24.0
     }
 
-    fn draw_bili_centered_spinner(
+    /// Placeholder cards with an avatar and two lines, for messages and posts.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bili_skeleton_rows(
         &self,
         r: &mut D2DRenderer,
         x0: f32,
         y: f32,
         w: f32,
-        label: &str,
+        card_h: f32,
+        gap: f32,
+        rows: usize,
     ) -> f32 {
-        let cy = y + 72.0;
-        r.draw_loading_spinner(x0 + w * 0.5, cy, 14.0, self.spinner_phase, BILI_PINK);
-        r.draw_text(
-            label,
-            RectF::new(x0, cy + 22.0, w, 22.0),
-            13.0,
-            500,
-            bili_text_secondary(Theme::is_light()),
-            TextAlign::Center,
-            true,
-            false,
-        );
-        cy + 64.0
+        let is_light = Theme::is_light();
+        for row in 0..rows {
+            let card = RectF::new(x0, y + row as f32 * (card_h + gap), w, card_h);
+            if card.y > r.logical_height() + 40.0 {
+                break;
+            }
+            let a = self.skeleton_pulse_alpha(row as f32 * 0.42);
+            r.fill_rounded_rect(card, 12.0, bili_surface(is_light));
+            r.stroke_rounded_rect(card, 12.0, bili_border(is_light), 1.0);
+            r.fill_circle(card.x + 38.0, card.y + 38.0, 20.0, Theme::ink(a));
+            let text_x = card.x + 72.0;
+            let text_w = (card.w - 72.0 - 20.0).max(60.0);
+            for (dy, part, h) in [(20.0, 0.24, 13.0), (44.0, 0.62, 12.0)] {
+                let line = RectF::new(text_x, card.y + dy, text_w * part, h);
+                r.fill_rounded_rect(line, 4.0, Theme::ink(a * 0.85));
+            }
+            if card_h > 130.0 {
+                let block = RectF::new(text_x, card.y + 70.0, text_w.min(340.0), card_h - 88.0);
+                r.fill_rounded_rect(block, 8.0, Theme::ink(a * 0.7));
+            }
+        }
+        y + rows as f32 * (card_h + gap)
     }
 
-    fn draw_bili_empty_card(
+    pub(in crate::app_ui) fn draw_bili_empty_card(
         &self,
         r: &mut D2DRenderer,
         x0: f32,
@@ -279,8 +292,8 @@ impl AppUi {
     ) -> f32 {
         let is_light = Theme::is_light();
         let win_h = r.logical_height();
-        let card_h = 84.0;
-        let gap = 10.0;
+        let card_h = MESSAGE_CARD_H;
+        let gap = MESSAGE_GAP;
         for item in items {
             let card = RectF::new(x0, y, w, card_h);
             if card.bottom() >= -60.0 && card.y <= win_h + 80.0 {
@@ -351,24 +364,22 @@ impl AppUi {
                 }
 
                 // Summary text.
+                let fallback;
                 let summary = if item.summary.trim().is_empty() {
-                    default_message_summary(item.tab)
+                    fallback = ui_label(default_message_summary(item.tab));
+                    &fallback
                 } else {
                     item.summary.trim()
                 };
-                let sum_r = RectF::new(body_x, card.y + 39.0, body_w, 34.0);
-                r.push_clip(sum_r);
-                r.draw_text(
+                let sum_r = RectF::new(body_x, card.y + 38.0, body_w, 36.0);
+                r.draw_text_wrapped_ellipsis(
                     summary,
                     sum_r,
                     13.0,
                     400,
                     bili_text_secondary(is_light),
                     TextAlign::Left,
-                    false,
-                    true,
                 );
-                r.pop_clip();
 
                 // Right-side quoted source video/comment box.
                 if has_quote {
@@ -378,7 +389,7 @@ impl AppUi {
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
-                    let q_hov = bv_opt.is_some() && qr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                    let q_hov = bv_opt.is_some() && self.bili_page_hover(qr);
                     let q_hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_msg_q", &item.id), q_hov);
                     r.fill_rounded_rect(
                         qr,
@@ -391,19 +402,16 @@ impl AppUi {
                     } else {
                         bv_opt.unwrap_or("")
                     };
-                    let qtr = qr.inset(10.0, 8.0);
-                    r.push_clip(qtr);
-                    r.draw_text(
+                    let q_w = (qr.w - 20.0).max(40.0);
+                    let q_h = clamped_text_height(r, q_text, q_w, 11.6, 2);
+                    r.draw_text_wrapped_ellipsis(
                         q_text,
-                        qtr,
+                        RectF::new(qr.x + 10.0, qr.center_y() - q_h * 0.5, q_w, q_h),
                         11.6,
                         400,
                         bili_text_secondary(is_light).lerp(bili_text_primary(is_light), q_hov_t),
                         TextAlign::Left,
-                        true,
-                        true,
                     );
-                    r.pop_clip();
                     if let Some(bv) = bv_opt {
                         self.hit_regions.push(HitRegion {
                             rect: qr,
@@ -492,11 +500,18 @@ impl AppUi {
         let active_tab = self.bili_social.msg_tab;
         let mut tx = x0;
         let tab_h = 34.0;
-        for tab in BiliMessageTab::ALL {
+        let mut pills = [RectF::default(); BiliMessageTab::ALL.len()];
+        let mut active_at = 0usize;
+        for (tab_at, tab) in BiliMessageTab::ALL.into_iter().enumerate() {
             let label = tab.label();
             let count = unread_for_tab(unread, tab);
             let is_act = tab == active_tab;
-            let lw = r.measure_single_line_text_width(label, 13.0, if is_act { 600 } else { 500 });
+            let act_t = self.eval_bili_slide(
+                fnv1a_hover_key("bili_msg_tab_on", label),
+                if is_act { 1.0 } else { 0.0 },
+                0.01,
+            );
+            let lw = r.measure_single_line_text_width(&ui_label(label), 13.0, 600);
             let badge_extra = if count > 0 {
                 let bs = format_unread_badge(count);
                 (r.measure_single_line_text_width(&bs, 10.2, 700) + 10.0).max(18.0) + 6.0
@@ -509,33 +524,22 @@ impl AppUi {
                 y += tab_h + 8.0;
             }
             let pr = RectF::new(tx, y, pw, tab_h);
-            let hov = pr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov = self.bili_page_hover(pr);
             let hov_t = self.eval_hover_alpha(fnv1a_hover_key("bili_msg_tab", label), hov);
-            r.fill_rounded_rect(
-                pr,
-                17.0,
-                if is_act {
-                    BILI_PINK.with_alpha(if is_light { 0.13 } else { 0.22 })
-                } else {
-                    bili_surface(is_light).lerp(bili_pill_hover(is_light), hov_t)
-                },
-            );
-            r.stroke_rounded_rect(
-                pr,
-                17.0,
-                if is_act { BILI_PINK.with_alpha(0.55) } else { bili_border(is_light) },
-                1.0,
-            );
+            r.fill_rounded_rect(pr, 17.0, bili_surface(is_light).lerp(bili_pill_hover(is_light), hov_t));
+            r.stroke_rounded_rect(pr, 17.0, bili_border(is_light), 1.0);
+            pills[tab_at] = pr;
+            if is_act {
+                active_at = tab_at;
+            }
             r.draw_text(
                 label,
                 RectF::new(pr.x + 14.0, pr.y, lw + 2.0, pr.h),
                 13.0,
                 if is_act { 600 } else { 500 },
-                if is_act {
-                    bili_pink_text(is_light)
-                } else {
-                    bili_text_secondary(is_light).lerp(bili_text_primary(is_light), hov_t)
-                },
+                bili_text_secondary(is_light)
+                    .lerp(bili_text_primary(is_light), hov_t)
+                    .lerp(bili_pink_text(is_light), act_t),
                 TextAlign::Left,
                 true,
                 false,
@@ -553,13 +557,29 @@ impl AppUi {
             });
             tx += pw + 10.0;
         }
+        // One highlight slides between the tabs. It is see-through, so the labels show through it.
+        let at = self.eval_bili_slide(
+            fnv1a_hover_key("bili_msg_tab", "slider"),
+            active_at as f32,
+            land::UNIT,
+        );
+        let (from, to) = (pills[at.floor() as usize], pills[at.ceil() as usize]);
+        let part = at - at.floor();
+        let mix = |a: f32, b: f32| a + (b - a) * part;
+        let sel = RectF::new(mix(from.x, to.x), mix(from.y, to.y), mix(from.w, to.w), tab_h);
+        r.fill_rounded_rect(sel, 17.0, BILI_PINK.with_alpha(if is_light { 0.13 } else { 0.22 }));
+        r.stroke_rounded_rect(sel, 17.0, BILI_PINK.with_alpha(0.55), 1.0);
         y += tab_h + 16.0;
 
         let loading = self.bili_social.msg_loading;
         let err_opt = self.bili_social.msg_error.clone();
+        let shown = self.eval_bili_reveal(
+            fnv1a_hover_key("bili_msg", "reveal"),
+            !self.bili_social.msg_items.is_empty(),
+        );
         if self.bili_social.msg_items.is_empty() {
             if loading {
-                y = self.draw_bili_centered_spinner(r, x0, y, w, "正在加载消息…");
+                y = self.draw_bili_skeleton_rows(r, x0, y, w, MESSAGE_CARD_H, MESSAGE_GAP, 6);
             } else if let Some(ref err) = err_opt {
                 y = self.draw_bili_error_card(r, x0, y, w, err, false, UiAction::RefreshBiliMessages);
             } else {
@@ -570,7 +590,13 @@ impl AppUi {
                 y = self.draw_bili_error_card(r, x0, y, w, err, true, UiAction::RefreshBiliMessages);
             }
             let owned = std::mem::take(&mut self.bili_social.msg_items);
+            let fading = self.begin_bili_reveal(r, shown, |ui, r| {
+                ui.draw_bili_skeleton_rows(r, x0, y, w, MESSAGE_CARD_H, MESSAGE_GAP, 6);
+            });
             y = self.draw_bili_messages_list(r, x0, y, w, &owned);
+            if fading {
+                r.pop_layer();
+            }
             self.bili_social.msg_items = owned;
         }
         y + 110.0
@@ -620,9 +646,11 @@ impl AppUi {
         let mut sx = track_x0;
         let all_r = RectF::new(sx, strip.y + 10.0, slot_w, 72.0);
         let all_sel = selected_mid.is_none();
-        let all_hov = all_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-        if all_hov {
-            r.fill_rounded_rect(all_r, 8.0, bili_pill_bg(is_light));
+        let all_hov = self.bili_page_hover(all_r);
+        let all_t = self.eval_hover_alpha(fnv1a_hover_key("bdyn_up", "all"), all_hov);
+        if all_t > 0.01 {
+            let bg = bili_pill_bg(is_light);
+            r.fill_rounded_rect(all_r, 8.0, bg.with_alpha(bg.a * all_t));
         }
         let av_cx = all_r.center_x();
         let av_cy = all_r.y + 24.0;
@@ -660,13 +688,25 @@ impl AppUi {
             r.draw_line(sx, strip.y + 16.0, sx, strip.bottom() - 16.0, bili_border(is_light), 1.0);
             sx += 7.0;
             let track_clip = RectF::new(sx - 2.0, strip.y, (next_r.x - 4.0 - sx).max(0.0), strip.h);
+            let pitch = slot_w + slot_gap;
+            let slid = self.eval_bili_slide(
+                fnv1a_hover_key("bdyn_up_nav", "offset"),
+                offset as f32 * pitch,
+                land::DIP,
+            );
             r.push_clip(track_clip);
-            for up in ups.iter().skip(offset).take(up_slots) {
-                let sr = RectF::new(sx, strip.y + 10.0, slot_w, 72.0);
+            let first = (slid / pitch).floor().max(0.0) as usize;
+            let past = ((slid + track_clip.w) / pitch).ceil().max(0.0) as usize;
+            let origin = sx - slid;
+            for (i, up) in ups.iter().enumerate().take(past).skip(first) {
+                let sr = RectF::new(origin + i as f32 * pitch, strip.y + 10.0, slot_w, 72.0);
                 let is_sel = selected_mid == Some(up.mid);
-                let s_hov = sr.contains(self.mouse_pos.0, self.mouse_pos.1);
-                if s_hov {
-                    r.fill_rounded_rect(sr, 8.0, bili_pill_bg(is_light));
+                let s_hov = track_clip.contains(self.mouse_pos.0, self.mouse_pos.1)
+                    && self.bili_page_hover(sr);
+                let s_t = self.eval_hover_alpha(fnv1a_hover_key("bdyn_up", "") ^ up.mid, s_hov);
+                if s_t > 0.01 {
+                    let bg = bili_pill_bg(is_light);
+                    r.fill_rounded_rect(sr, 8.0, bg.with_alpha(bg.a * s_t));
                 }
                 let av_r = RectF::new(sr.center_x() - 22.0, sr.y + 2.0, 44.0, 44.0);
                 self.draw_bili_avatar_circle(
@@ -688,7 +728,7 @@ impl AppUi {
                 }
                 let nr = RectF::new(sr.x, sr.y + 52.0, sr.w, 16.0);
                 r.push_clip(nr);
-                r.draw_text(
+                r.draw_text_raw(
                     up.name.trim(),
                     nr,
                     11.2,
@@ -705,7 +745,20 @@ impl AppUi {
                         action: UiAction::SelectBiliDynamicUp(Some(up.mid)),
                     });
                 }
-                sx += slot_w + slot_gap;
+            }
+            // The row fades out where it goes on.
+            let more = ups.len() as f32 * pitch - slot_gap - slid - track_clip.w;
+            let base = bili_surface(is_light);
+            for (left, amount) in [(true, slid / 24.0), (false, more / 24.0)] {
+                let a = amount.clamp(0.0, 1.0);
+                if a <= 0.01 {
+                    continue;
+                }
+                let x = if left { track_clip.x } else { track_clip.right() - 26.0 };
+                let edge = RectF::new(x, strip.y + 4.0, 26.0, strip.h - 8.0);
+                let (solid, clear) = (base.with_alpha(a), base.with_alpha(0.0));
+                let (c0, c1) = if left { (solid, clear) } else { (clear, solid) };
+                r.fill_linear_gradient_rect(edge, 0.0, edge.x, edge.y, edge.right(), edge.y, c0, c1);
             }
             r.pop_clip();
         }
@@ -760,19 +813,11 @@ impl AppUi {
             if videos.is_empty() {
                 return self.draw_bili_empty_card(r, x0, y, w, SfIcon::Sparkles, "暂无视频动态");
             }
-            let cols = bili_grid_columns(w);
-            let gap_x = 16.0;
-            let gap_y = 20.0;
-            let col_w = ((w - gap_x * (cols - 1) as f32) / cols as f32).max(140.0);
-            let card_h = (col_w * 9.0 / 16.0).round() + 68.0;
+            let grid = BiliGrid::new(w);
             for (i, video) in videos.iter().enumerate() {
-                let row = i / cols;
-                let col = i % cols;
-                let cx = x0 + col as f32 * (col_w + gap_x);
-                let cy = y + row as f32 * (card_h + gap_y);
-                self.draw_bili_video_card(r, RectF::new(cx, cy, col_w, card_h), video, None, "bdyn_v");
+                self.draw_bili_video_card(r, grid.card(x0, y, i), video, None, "bdyn_v");
             }
-            return y + videos.len().div_ceil(cols) as f32 * (card_h + gap_y);
+            return y + grid.height(videos.len());
         }
 
         let win_h = r.logical_height();
@@ -783,7 +828,7 @@ impl AppUi {
         let inner_w = (feed_w - pad * 2.0 - body_indent).max(140.0);
 
         for item in items {
-            let ch = dynamic_card_height(item, inner_w);
+            let ch = dynamic_card_height(r, item, inner_w);
             let card = RectF::new(fx, y, feed_w, ch);
             if card.bottom() >= -80.0 && card.y <= win_h + 120.0 {
                 r.fill_rounded_rect(card, 12.0, bili_surface(is_light));
@@ -801,7 +846,7 @@ impl AppUi {
                 );
                 let bx = av_r.right() + 12.0;
                 let mut cy = card.y + pad;
-                r.draw_text(
+                r.draw_text_raw(
                     item.author_name.trim(),
                     RectF::new(bx, cy, inner_w, 20.0),
                     14.2,
@@ -831,29 +876,23 @@ impl AppUi {
                 cy += 42.0;
 
                 // Body text.
-                let text_lines = estimate_wrapped_lines(&item.text, inner_w, 13.8, 6);
-                if text_lines > 0 {
-                    let th = text_lines as f32 * 21.0;
-                    let tr = RectF::new(bx, cy, inner_w, th);
-                    r.push_clip(tr);
-                    r.draw_text(
+                let th = clamped_text_height(r, &item.text, inner_w, 13.8, 6);
+                if th > 0.0 {
+                    r.draw_text_wrapped_ellipsis(
                         item.text.trim(),
-                        tr,
+                        RectF::new(bx, cy, inner_w, th),
                         13.8,
                         400,
                         bili_text_primary(is_light),
                         TextAlign::Left,
-                        false,
-                        true,
                     );
-                    r.pop_clip();
                     cy += th + 10.0;
                 }
 
                 // Embedded clickable 16:9 video card.
                 if let Some(ref vid) = item.video {
                     let vr = RectF::new(bx, cy, inner_w.min(640.0), 116.0);
-                    let v_hov = vr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                    let v_hov = self.bili_page_hover(vr);
                     let v_hov_t = self.eval_hover_alpha(fnv1a_hover_key("bdyn_vc", &item.id), v_hov);
                     r.fill_rounded_rect(
                         vr,
@@ -881,18 +920,14 @@ impl AppUi {
                     let info_x = cov.right() + 14.0;
                     let info_w = (vr.right() - info_x - 14.0).max(60.0);
                     let vtr = RectF::new(info_x, vr.y + 12.0, info_w, 40.0);
-                    r.push_clip(vtr);
-                    r.draw_text(
+                    r.draw_text_wrapped_ellipsis(
                         &vid.title,
                         vtr,
                         13.6,
                         600,
                         bili_text_primary(is_light).lerp(bili_pink_text(is_light), v_hov_t),
                         TextAlign::Left,
-                        false,
-                        true,
                     );
-                    r.pop_clip();
                     let stats = if vid.play_count > 0 {
                         format!("{}播放 · {}弹幕", format_bili_count(vid.play_count), format_bili_count(vid.danmaku_count))
                     } else {
@@ -965,8 +1000,8 @@ impl AppUi {
                 if has_forward_content(item) {
                     let fa = item.forward_author.as_deref().map(str::trim).unwrap_or("");
                     let ft = item.forward_text.as_deref().map(str::trim).unwrap_or("");
-                    let fl = estimate_wrapped_lines(ft, (inner_w - 28.0).max(80.0), 12.6, 3);
-                    let fh = 20.0 + if fa.is_empty() { 0.0 } else { 20.0 } + fl as f32 * 19.0;
+                    let ft_h = clamped_text_height(r, ft, (inner_w - 28.0).max(80.0), 12.6, 3);
+                    let fh = 20.0 + if fa.is_empty() { 0.0 } else { 20.0 } + ft_h;
                     let fr = RectF::new(bx, cy, inner_w, fh);
                     r.fill_rounded_rect(fr, 8.0, bili_pill_bg(is_light));
                     r.fill_rounded_rect(
@@ -989,20 +1024,15 @@ impl AppUi {
                         );
                         fy += 20.0;
                     }
-                    if fl > 0 {
-                        let ftr = RectF::new(fr.x + 18.0, fy, (fr.w - 28.0).max(40.0), fl as f32 * 19.0);
-                        r.push_clip(ftr);
-                        r.draw_text(
+                    if ft_h > 0.0 {
+                        r.draw_text_wrapped_ellipsis(
                             ft,
-                            ftr,
+                            RectF::new(fr.x + 18.0, fy, (fr.w - 28.0).max(80.0), ft_h),
                             12.6,
                             400,
                             bili_text_secondary(is_light),
                             TextAlign::Left,
-                            false,
-                            true,
                         );
-                        r.pop_clip();
                     }
                     cy += fh + 12.0;
                 }
@@ -1037,9 +1067,10 @@ impl AppUi {
         };
         let x0 = x0 + ((w - col_w) * 0.5).max(0.0);
         let w = col_w;
+        let title_w = r.measure_single_line_text_width(&ui_label("动态"), 26.0, 700).ceil() + 4.0;
         r.draw_text(
-            "动态",
-            RectF::new(x0, y, 88.0, 34.0),
+            &ui_label("动态"),
+            RectF::new(x0, y, title_w, 34.0),
             26.0,
             700,
             bili_text_primary(is_light),
@@ -1063,10 +1094,10 @@ impl AppUi {
 
         // Filter segmented pills (`BiliDynamicFilter::ALL`: 视频 / 全部动态).
         let active_filter = self.bili_social.dyn_filter;
-        let mut fx = x0 + 78.0;
+        let mut fx = x0 + title_w + 22.0;
         for filter in BiliDynamicFilter::ALL {
             let lbl = filter.label();
-            let pw = (r.measure_single_line_text_width(lbl, 12.6, 600) + 24.0).max(74.0);
+            let pw = (r.measure_single_line_text_width(&ui_label(lbl), 12.6, 600) + 24.0).max(74.0);
             if fx + pw < x0 + w - 90.0 {
                 self.draw_bili_pill_button(
                     r,
@@ -1100,12 +1131,16 @@ impl AppUi {
 
         let loading = self.bili_social.dyn_loading;
         let err_opt = self.bili_social.dyn_error.clone();
+        let shown = self.eval_bili_reveal(
+            fnv1a_hover_key("bili_dyn", "reveal"),
+            !self.bili_social.dyn_items.is_empty(),
+        );
         if self.bili_social.dyn_items.is_empty() {
             if loading {
                 y = if active_filter == BiliDynamicFilter::Video {
-                    self.draw_bili_skeleton_grid(r, x0, y, w, 2)
+                    self.draw_bili_skeleton_grid(r, x0, y, w, 2, false)
                 } else {
-                    self.draw_bili_centered_spinner(r, x0, y, w, "正在加载动态…")
+                    self.draw_bili_skeleton_rows(r, x0, y, w, 170.0, 14.0, 4)
                 };
             } else if let Some(ref err) = err_opt {
                 y = self.draw_bili_error_card(r, x0, y, w, err, false, UiAction::RefreshBiliDynamic);
@@ -1117,7 +1152,26 @@ impl AppUi {
                 y = self.draw_bili_error_card(r, x0, y, w, err, true, UiAction::RefreshBiliDynamic);
             }
             let owned = std::mem::take(&mut self.bili_social.dyn_items);
+            let fading = self.begin_bili_reveal(r, shown, |ui, r| {
+                if active_filter == BiliDynamicFilter::Video {
+                    ui.draw_bili_skeleton_grid(r, x0, y, w, 2, false);
+                } else {
+                    ui.draw_bili_skeleton_rows(r, x0, y, w, 170.0, 14.0, 4);
+                }
+            });
             y = self.draw_bili_dynamic_items(r, x0, y, w, &owned);
+            if fading {
+                r.pop_layer();
+            }
+            if self.bili_social.dyn_has_more
+                && !loading
+                && err_opt.is_none()
+                && self.scroll_y > 40.0
+                && y < r.logical_height() * 2.0
+                && self.bili_wants_more(owned.last().map(|d| d.id.as_str()))
+            {
+                self.fetch_bili_dynamic_page(true);
+            }
             self.bili_social.dyn_items = owned;
 
             if self.bili_social.dyn_has_more || loading {
@@ -1127,6 +1181,7 @@ impl AppUi {
                     y,
                     w,
                     "bili_dyn",
+                    "加载更多",
                     loading,
                     UiAction::LoadMoreBiliDynamic,
                 );
@@ -1136,40 +1191,48 @@ impl AppUi {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_bili_load_more_button(
+    pub(in crate::app_ui) fn draw_bili_load_more_button(
         &mut self,
         r: &mut D2DRenderer,
         x0: f32,
         y: f32,
         w: f32,
         key: &str,
+        label: &str,
         loading: bool,
         action: UiAction,
     ) -> f32 {
         let is_light = Theme::is_light();
-        let btn = RectF::new(x0 + (w - 160.0) * 0.5, y + 6.0, 160.0, 36.0);
-        let hov = !loading && btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let hov_t = self.eval_hover_alpha(fnv1a_hover_key(key, "more"), hov);
-        r.fill_rounded_rect(
-            btn,
-            18.0,
-            bili_surface(is_light).lerp(bili_pill_hover(is_light), hov_t),
+        // While loading only a spinner is left, in the place of the button.
+        let label = ui_label(label);
+        let btn_w = (r.measure_single_line_text_width(&label, 13.0, 500) + 48.0).max(160.0);
+        let btn = RectF::new(x0 + (w - btn_w) * 0.5, y + 6.0, btn_w, 36.0);
+        let busy_t = self.eval_bili_slide(
+            fnv1a_hover_key(key, "more_busy"),
+            if loading { 1.0 } else { 0.0 },
+            0.01,
         );
-        r.stroke_rounded_rect(btn, 18.0, bili_border(is_light), 1.0);
-        if loading {
-            r.draw_loading_spinner(btn.center_x() - 32.0, btn.center_y(), 7.5, self.spinner_phase, BILI_PINK);
-            r.draw_text(
-                "正在加载…",
-                RectF::new(btn.center_x() - 18.0, btn.y, 88.0, btn.h),
-                12.8,
-                500,
-                bili_text_secondary(is_light),
-                TextAlign::Left,
-                true,
-                false,
+        if busy_t > 0.01 {
+            r.draw_loading_spinner(
+                btn.center_x(),
+                btn.center_y(),
+                10.0,
+                self.spinner_phase,
+                BILI_PINK.with_alpha(busy_t),
             );
-        } else {
-            r.draw_text("加载更多", btn, 13.0, 500, bili_text_primary(is_light), TextAlign::Center, true, false);
+        }
+        let idle_t = 1.0 - busy_t;
+        if idle_t > 0.01 {
+            let hov = !loading && self.bili_page_hover(btn);
+            let hov_t = self.eval_hover_alpha(fnv1a_hover_key(key, "more"), hov);
+            let bg = bili_surface(is_light).lerp(bili_pill_hover(is_light), hov_t);
+            let border = bili_border(is_light);
+            let fg = bili_text_primary(is_light);
+            r.fill_rounded_rect(btn, 18.0, bg.with_alpha(bg.a * idle_t));
+            r.stroke_rounded_rect(btn, 18.0, border.with_alpha(border.a * idle_t), 1.0);
+            r.draw_text_raw(&label, btn, 13.0, 500, fg.with_alpha(idle_t), TextAlign::Center, true, false);
+        }
+        if !loading {
             self.hit_regions.push(HitRegion { rect: btn, action });
         }
         y + 54.0
@@ -1211,6 +1274,7 @@ impl AppUi {
             y + 6.0,
             w,
             "bili_fav_detail",
+            "加载更多",
             loading,
             UiAction::LoadMoreBiliFavDetail,
         )
@@ -1261,7 +1325,8 @@ impl AppUi {
         }
 
         let ref_r = RectF::new(x0 + w - 82.0, y + 2.0, 82.0, 30.0);
-        let tv_r = RectF::new(ref_r.x - 102.0, y + 2.0, 94.0, 30.0);
+        let tv_w = (r.measure_single_line_text_width(&ui_label("稍后再看"), 12.2, 500) + 40.0).max(94.0);
+        let tv_r = RectF::new(ref_r.x - 8.0 - tv_w, y + 2.0, tv_w, 30.0);
         self.draw_bili_pill_button(
             r,
             tv_r,
@@ -1347,9 +1412,13 @@ impl AppUi {
 
         let loading = self.bili_social.fav_loading;
         let err_opt = self.bili_social.fav_error.clone();
+        let shown = self.eval_bili_reveal(
+            fnv1a_hover_key("bili_fav", "reveal"),
+            !self.bili_social.fav_tracks.is_empty(),
+        );
         if self.bili_social.fav_tracks.is_empty() {
             if loading {
-                y = self.draw_bili_skeleton_grid(r, x0, y, w, 2);
+                y = self.draw_bili_skeleton_grid(r, x0, y, w, 3, false);
             } else if let Some(ref err) = err_opt {
                 y = self.draw_bili_error_card(r, x0, y, w, err, false, UiAction::RefreshBiliFavorites);
             } else {
@@ -1360,8 +1429,24 @@ impl AppUi {
                 y = self.draw_bili_error_card(r, x0, y, w, err, true, UiAction::RefreshBiliFavorites);
             }
             let owned = std::mem::take(&mut self.bili_social.fav_tracks);
+            let fading = self.begin_bili_reveal(r, shown, |ui, r| {
+                ui.draw_bili_skeleton_grid(r, x0, y, w, 3, false);
+            });
             y = self.draw_bili_favorite_tracks_grid(r, x0, y, w, &owned);
+            if fading {
+                r.pop_layer();
+            }
+            let near_end = self.scroll_y > 40.0 && y < r.logical_height() * 2.0;
+            let last = owned.last().map(|t| t.id.clone());
             self.bili_social.fav_tracks = owned;
+            if near_end
+                && !loading
+                && err_opt.is_none()
+                && self.bili_social.fav_next_page.is_some()
+                && self.bili_wants_more(last.as_deref())
+            {
+                self.execute_action(UiAction::LoadMoreBiliFavorites);
+            }
         }
         if self.bili_social.fav_next_page.is_some()
             && (!loading || !self.bili_social.fav_tracks.is_empty())
@@ -1372,6 +1457,7 @@ impl AppUi {
                 y,
                 w,
                 "bili_fav",
+                "加载更多",
                 loading,
                 UiAction::LoadMoreBiliFavorites,
             );

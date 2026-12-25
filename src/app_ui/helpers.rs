@@ -1,5 +1,12 @@
 use super::*;
 
+/// Whether Ctrl and Shift are held, for clicks that select rows.
+pub(in crate::app_ui) fn selection_modifiers() -> (bool, bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+    let down = |vk: i32| unsafe { GetKeyState(vk) } < 0;
+    (down(i32::from(VK_CONTROL.0)), down(i32::from(VK_SHIFT.0)))
+}
+
 // ============================================================================
 // Pure Helper Functions
 // ============================================================================
@@ -27,13 +34,12 @@ pub fn compute_local_search_target_width(
     (query_text_w.max(0.0).ceil() + 68.0).clamp(min_active, cap)
 }
 
-/// Computes a safe banner toast width for any window/area width (including 264 DIP Minimal Mode)
-/// without ever violating `f32::clamp(min <= max)`.
-pub fn banner_toast_width_for_area(area_w: f32, msg: &str) -> f32 {
+/// Width of the banner toast around content `content_w` wide, for any window width (including
+/// 264 DIP Minimal Mode).
+pub fn banner_toast_width_for_area(area_w: f32, content_w: f32) -> f32 {
     let margin = if area_w < 360.0 { 24.0 } else { 60.0 };
     let max_w = (area_w - margin).max(120.0);
-    let min_w = 220.0f32.min(max_w);
-    (msg.chars().count() as f32 * 14.0 + 48.0).clamp(min_w, max_w)
+    (content_w + 36.0).clamp(120.0, max_w)
 }
 
 #[inline]
@@ -228,6 +234,24 @@ pub(in crate::app_ui) fn smtc_meta_key(title: &str, artist: &str) -> String {
 
 pub(in crate::app_ui) fn random_start_index(len: usize) -> usize {
     crate::backends::random_start_index(len)
+}
+
+/// Largest size up to `size` at which a UI label fits `max_w` on one line, never below `min_size`.
+pub(in crate::app_ui) fn fit_text_size(
+    r: &mut D2DRenderer,
+    label: &str,
+    weight: u16,
+    size: f32,
+    min_size: f32,
+    max_w: f32,
+) -> f32 {
+    let w = r.measure_single_line_text_width(&i18n::translate_ui_text(label), size, weight);
+    if w <= max_w {
+        size
+    } else {
+        // Text formats are cached by tenths of a DIP.
+        (size * max_w / w.max(1.0) * 10.0).floor().max(min_size * 10.0) / 10.0
+    }
 }
 
 pub(in crate::app_ui) fn intersect_rect(a: RectF, b: RectF) -> Option<RectF> {
@@ -1463,32 +1487,6 @@ pub(in crate::app_ui) fn format_dur(sec: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-/// Critically-damped 2nd-order smooth scroll integrator (`zeta = 1.0`, `omega = 21.5`).
-/// Builds velocity smoothly without instantaneous jumps and settles with zero overshoot or steppiness!
-pub(in crate::app_ui) fn step_critically_damped_scroll(pos: &mut f32, vel: &mut f32, target: f32, dt_sec: f32) {
-    let dt = dt_sec.clamp(0.001, 0.05);
-    if (*pos - target).abs() < 0.12 && vel.abs() < 0.8 {
-        *pos = target;
-        *vel = 0.0;
-        return;
-    }
-    let steps = ((dt / 0.004).ceil() as usize).clamp(1, 16);
-    let h = dt / (steps as f32);
-    let omega = 21.5f32;
-    let k = omega * omega;
-    let c = 2.0 * omega;
-    for _ in 0..steps {
-        let err = *pos - target;
-        let acc = -k * err - c * (*vel);
-        *vel += acc * h;
-        *pos += (*vel) * h;
-    }
-    if (*pos - target).abs() < 0.12 && vel.abs() < 0.8 {
-        *pos = target;
-        *vel = 0.0;
-    }
-}
-
 pub(in crate::app_ui) fn fnv1a_hover_key(ns: &str, id: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in ns.as_bytes() {
@@ -1864,7 +1862,10 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::Navigate(_) => "Navigate",
         UiAction::OpenContainerFromCard { .. } => "OpenContainerFromCard",
         UiAction::NavigateBack => "NavigateBack",
-        UiAction::FocusSearch | UiAction::ClearSearch | UiAction::RunSearchQuery(_) => "Search",
+        UiAction::FocusSearch
+        | UiAction::ClearSearch
+        | UiAction::RunSearchQuery(_)
+        | UiAction::RemoveRecentSearch(_) => "Search",
         UiAction::PlayContainer { .. } => "PlayContainer",
         UiAction::PlayDetailTracks { .. } => "PlayDetailTracks",
         UiAction::PlayTrackList { .. } => "PlayTrackList",
@@ -1891,6 +1892,7 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::OpenDownloadsFolder => "OpenDownloadsFolder",
         UiAction::OpenLogsFolder => "OpenLogsFolder",
         UiAction::RevealDownload(_) => "RevealDownload",
+        UiAction::PlayDownload(_) => "PlayDownload",
         UiAction::DeleteDownload(_) => "DeleteDownload",
         UiAction::ConfirmPromptAccept => "ConfirmPromptAccept",
         UiAction::SetAppLanguage(_) => "SetAppLanguage",

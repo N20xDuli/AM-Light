@@ -76,6 +76,8 @@ pub mod spotify_api;
 pub mod supporters;
 #[cfg(feature = "full-app")]
 pub mod sync_guard;
+#[cfg(all(feature = "full-app", target_os = "windows"))]
+pub mod taskbar_buttons;
 pub mod theme;
 #[cfg(feature = "full-app")]
 pub mod updater;
@@ -547,6 +549,28 @@ pub fn encode_tray_tip_utf16(text: &str) -> [u16; 128] {
     encode_utf16_fixed::<128>(text)
 }
 
+/// "Title - Artist" for the first row of the tray menu, or `None` when nothing is playing.
+/// `&` is doubled because a menu would take it for an access-key mark.
+#[cfg(feature = "full-app")]
+pub fn tray_song_label(title: &str, artist: &str) -> Option<String> {
+    const MAX_CHARS: usize = 42;
+    let (title, artist) = (title.trim(), artist.trim());
+    if title.is_empty() {
+        return None;
+    }
+    let full = if artist.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} - {artist}")
+    };
+    let mut label: String = full.chars().take(MAX_CHARS).collect();
+    if label.len() < full.len() {
+        label.truncate(label.trim_end().len());
+        label.push('…');
+    }
+    Some(label.replace('&', "&&"))
+}
+
 /// Encodes a tray balloon title into `NOTIFYICONDATAW.szInfoTitle` (`[u16; 64]`), safely truncated
 /// to at most 63 UTF-16 code units without splitting surrogate pairs, and always NUL-terminated.
 #[cfg(feature = "full-app")]
@@ -580,6 +604,13 @@ pub fn physical_size_from_monitor_rect(left: i32, top: i32, right: i32, bottom: 
 #[inline]
 pub fn is_xbutton1_wparam(wparam_val: usize) -> bool {
     ((wparam_val >> 16) & 0xFFFF) as u16 == 1
+}
+
+/// Returns `true` when a `WM_XBUTTONUP` `wParam` identifies mouse side-forward button `XBUTTON2` (`2`).
+#[cfg(feature = "full-app")]
+#[inline]
+pub fn is_xbutton2_wparam(wparam_val: usize) -> bool {
+    ((wparam_val >> 16) & 0xFFFF) as u16 == 2
 }
 
 /// Turns the four modifier keys into `(ctrl, alt)` as shortcuts should see them. Windows reports
@@ -733,6 +764,7 @@ pub fn compute_fullscreen_restore_plan(
 #[cfg(all(feature = "full-app", target_os = "windows"))]
 mod win_app {
     mod settings;
+    mod touch;
     use crate::am_agent;
     use crate::app_ui::{
         AppThemeMode, AppUi, CloseWindowAction, GlobalHotkeyBinding, GlobalHotkeySlot, PageRoute,
@@ -768,11 +800,12 @@ mod win_app {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{SetWaitableTimer, WaitForSingleObject};
     use windows::Win32::UI::Input::Ime::{
-        ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM,
+        ImmAssociateContextEx, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT,
+        COMPOSITIONFORM, HIMC, IACE_DEFAULT,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
-        HOT_KEY_MODIFIERS, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_F5,
+        HOT_KEY_MODIFIERS, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_F10, VK_F5,
         VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_MENU, VK_OEM_COMMA, VK_RCONTROL,
         VK_RETURN, VK_RMENU, VK_RWIN, VK_SHIFT,
     };
@@ -783,23 +816,25 @@ mod win_app {
         GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic,
         IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW,
         MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-        RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, WindowFromPoint, GWL_EXSTYLE,
+        RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetMenuDefaultItem, SetTimer,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+        WindowFromPoint, GWL_EXSTYLE,
         GWL_STYLE, HICON,
-        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
-        HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION,
-        MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
-        NCCALCSIZE_PARAMS, PM_REMOVE, QS_ALLINPUT, SIZE_MINIMIZED, SM_CXSCREEN,
-        SM_CYSCREEN,
+        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT,
+        HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION,
+        MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG,
+        MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_ALLINPUT, SC_KEYMENU,
+        SIZE_MINIMIZED, SM_CXSCREEN, SM_CYSCREEN,
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
         SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT,
         WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-        WM_DESTROY,
+        WM_COMMAND, WM_DESTROY,
         WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
         WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_IME_STARTCOMPOSITION,
-        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-        WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NULL, WM_PAINT,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+        WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NULL, WM_PAINT,
         WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_SIZING, WM_SYSCHAR,
         WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WNDCLASSEXW,
         WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
@@ -814,7 +849,7 @@ mod win_app {
     const IDM_TRAY_NEXT: usize = 40004;
     const IDM_TRAY_EXIT: usize = 40005;
     const IDM_TRAY_DESKTOP_LYRICS: usize = 40006;
-    const IDM_TRAY_DESKTOP_LYRICS_UNLOCK: usize = 40007;
+    const IDM_TRAY_DESKTOP_LYRICS_LOCK: usize = 40007;
     const IDM_TRAY_DESKTOP_LYRICS_ABOVE_TASKBAR: usize = 40008;
 
     const SIZEMOVE_TIMER_ID: usize = 0xA117;
@@ -838,6 +873,10 @@ mod win_app {
         in_sizemove: bool,
         last_modal_render: Instant,
         high_surrogate: Option<u16>,
+        /// Whether the input method is attached to the window, which it is only for text boxes.
+        ime_attached: bool,
+        /// Height of the panning finger on the last step, in DIP.
+        pan_y: Option<f32>,
         cached_hmon: isize,
         last_mon_poll: Instant,
         monitor_hz: u32,
@@ -915,6 +954,34 @@ mod win_app {
         };
         let _ = ImmSetCompositionWindow(himc, &cf);
         let _ = ImmReleaseContext(hwnd, himc);
+    }
+
+    /// Lets the input method take keys only while a text box has the focus. Otherwise it would
+    /// swallow shortcuts such as `L` and open its own window for them.
+    unsafe fn sync_ime(hwnd: HWND) {
+        let change = WIN_CTX.with(|cell| {
+            let mut borrow = cell.try_borrow_mut().ok()?;
+            let ctx = borrow.as_mut()?;
+            let want = ctx.ui.text_input_active();
+            (std::mem::replace(&mut ctx.ime_attached, want) != want).then_some(want)
+        });
+        if let Some(attach) = change {
+            let flags = if attach { IACE_DEFAULT } else { 0 };
+            let _ = ImmAssociateContextEx(hwnd, HIMC::default(), flags);
+        }
+    }
+
+    /// Client position in DIP of a screen point packed into a message.
+    unsafe fn screen_lparam_to_dip(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
+        let (x, y) = (lparam.0 as i16, (lparam.0 >> 16) as i16);
+        screen_to_dip(hwnd, i32::from(x), i32::from(y))
+    }
+
+    unsafe fn screen_to_dip(hwnd: HWND, x: i32, y: i32) -> (f32, f32) {
+        let mut pt = POINT { x, y };
+        let _ = ScreenToClient(hwnd, &mut pt);
+        let scale = dpi_scale_for_hwnd(hwnd);
+        (pt.x as f32 / scale, pt.y as f32 / scale)
     }
 
     /// Moves the window to `rect`. Crossing to a monitor with another DPI makes `WM_DPICHANGED`
@@ -1761,7 +1828,7 @@ mod win_app {
         let Ok(hmenu) = CreatePopupMenu() else {
             return;
         };
-        let (dl_enabled, dl_locked, dl_above_taskbar) = WIN_CTX.with(|cell| {
+        let (dl_enabled, dl_locked, dl_above_taskbar, playing, song) = WIN_CTX.with(|cell| {
             cell.try_borrow()
                 .ok()
                 .and_then(|b| {
@@ -1770,21 +1837,30 @@ mod win_app {
                             ctx.ui.settings.desktop_lyrics_enabled,
                             ctx.ui.settings.desktop_lyrics_locked,
                             ctx.ui.settings.desktop_lyrics_above_taskbar,
+                            ctx.ui.smtc.status == "Playing",
+                            crate::tray_song_label(&ctx.ui.smtc.title, &ctx.ui.smtc.artist),
                         )
                     })
                 })
-                .unwrap_or((false, false, false))
+                .unwrap_or((false, false, false, false, None))
         });
         let lbl_show = encode_wide_nul(&crate::i18n::translate_ui_text("显示主窗口"));
-        let lbl_play = encode_wide_nul(&crate::i18n::translate_ui_text("播放 / 暂停"));
+        let lbl_play =
+            encode_wide_nul(&crate::i18n::translate_ui_text(if playing { "暂停" } else { "播放" }));
         let lbl_prev = encode_wide_nul(&crate::i18n::translate_ui_text("上一首"));
         let lbl_next = encode_wide_nul(&crate::i18n::translate_ui_text("下一首"));
         let lbl_dl = encode_wide_nul(&crate::i18n::translate_ui_text("桌面悬浮歌词"));
-        let lbl_dl_unlock = encode_wide_nul(&crate::i18n::translate_ui_text("解锁桌面歌词"));
+        let lbl_dl_lock = encode_wide_nul(&crate::i18n::translate_ui_text("锁定桌面歌词"));
         let lbl_dl_above = encode_wide_nul(&crate::i18n::translate_ui_text("置于任务栏上方"));
         let lbl_exit = encode_wide_nul(&crate::i18n::translate_ui_text("退出 AM Light"));
 
+        if let Some(song) = &song {
+            let lbl_song = encode_wide_nul(song);
+            let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(lbl_song.as_ptr()));
+        }
         let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_SHOW, PCWSTR(lbl_show.as_ptr()));
+        // Bold, because clicking the tray icon does the same.
+        let _ = SetMenuDefaultItem(hmenu, IDM_TRAY_SHOW as u32, 0);
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_PLAY_PAUSE, PCWSTR(lbl_play.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_PREV, PCWSTR(lbl_prev.as_ptr()));
@@ -1798,6 +1874,13 @@ mod win_app {
             PCWSTR(lbl_dl.as_ptr()),
         );
         if dl_enabled {
+            let lock_flags = MF_STRING | if dl_locked { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(
+                hmenu,
+                lock_flags,
+                IDM_TRAY_DESKTOP_LYRICS_LOCK,
+                PCWSTR(lbl_dl_lock.as_ptr()),
+            );
             let above_flags = MF_STRING | if dl_above_taskbar { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(
                 hmenu,
@@ -1806,20 +1889,13 @@ mod win_app {
                 PCWSTR(lbl_dl_above.as_ptr()),
             );
         }
-        if dl_enabled && dl_locked {
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                IDM_TRAY_DESKTOP_LYRICS_UNLOCK,
-                PCWSTR(lbl_dl_unlock.as_ptr()),
-            );
-        }
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_EXIT, PCWSTR(lbl_exit.as_ptr()));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
+        win_compat::set_native_menu_theme(Some(!crate::theme::Theme::is_light()));
         let chosen = {
             let _modal = watchdog::enter_modal_pause();
             TrackPopupMenu(
@@ -1833,6 +1909,7 @@ mod win_app {
             )
             .0 as usize
         };
+        win_compat::set_native_menu_theme(None);
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(hmenu);
 
@@ -1878,11 +1955,11 @@ mod win_app {
                     }
                 });
             }
-            IDM_TRAY_DESKTOP_LYRICS_UNLOCK => {
+            IDM_TRAY_DESKTOP_LYRICS_LOCK => {
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
-                            ctx.ui.execute_action(UiAction::SetDesktopLyricsLocked(false));
+                            ctx.ui.execute_action(UiAction::SetDesktopLyricsLocked(!dl_locked));
                             ctx.dirty = true;
                         }
                     }
@@ -2056,6 +2133,22 @@ mod win_app {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
+            // The maximise button belongs to the frame only so that Windows shows its snap layouts;
+            // from here on the press is an ordinary one.
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wparam.0 == HTMAXBUTTON as usize => {
+                let _ = SetCapture(hwnd);
+                let (lx, ly) = screen_lparam_to_dip(hwnd, lparam);
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.on_mouse_down(lx, ly);
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+
             // Disable OS caption double-click maximize toggle while borderless fullscreen is active.
             WM_NCLBUTTONDBLCLK => {
                 if is_ctx_fullscreen() {
@@ -2123,15 +2216,20 @@ mod win_app {
 
                 let mut interactive = false;
                 let mut in_minimal = false;
+                let mut maximize_button = false;
                 WIN_CTX.with(|cell| {
                     if let Ok(borrow) = cell.try_borrow() {
                         if let Some(ctx) = borrow.as_ref() {
                             interactive = ctx.ui.is_interactive_at(lx, ly);
                             in_minimal = ctx.ui.minimal_mode;
+                            maximize_button = ctx.ui.is_maximize_button_at(lx, ly);
                         }
                     }
                 });
 
+                if maximize_button {
+                    return LRESULT(HTMAXBUTTON as isize);
+                }
                 if interactive {
                     return LRESULT(HTCLIENT as isize);
                 }
@@ -2213,11 +2311,11 @@ mod win_app {
                     WIN_CTX.with(|cell| {
                         if let Ok(borrow) = cell.try_borrow() {
                             if let Some(ctx) = borrow.as_ref() {
-                                hide_cursor = ctx.ui.should_hide_video_cursor();
+                                hide_cursor = ctx.ui.should_hide_idle_cursor();
                                 if !hide_cursor {
                                     let (lx, ly) = ctx.ui.mouse_pos;
                                     over_text = ctx.ui.is_text_cursor_at(lx, ly);
-                                    over_btn = !over_text && ctx.ui.is_interactive_at(lx, ly);
+                                    over_btn = !over_text && ctx.ui.wants_hand_cursor_at(lx, ly);
                                 }
                             }
                         }
@@ -2444,6 +2542,11 @@ mod win_app {
 
             WM_SYSCOMMAND => {
                 let cmd = crate::window_transition::syscommand_code(wparam.0);
+                // There is no menu bar: Alt or F10 alone would only eat the next key press, and
+                // Alt with a letter beep. Alt+Space still opens the window menu.
+                if cmd == SC_KEYMENU as usize && lparam.0 != b' ' as isize {
+                    return LRESULT(0);
+                }
                 if cmd == crate::window_transition::SC_MINIMIZE_CMD {
                     let mut intercept_for_anim = false;
                     WIN_CTX.with(|cell| {
@@ -2836,6 +2939,7 @@ mod win_app {
                         }
                     }
                 });
+                sync_ime(hwnd);
                 LRESULT(0)
             }
 
@@ -2846,13 +2950,17 @@ mod win_app {
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
-                            ctx.ui.on_mouse_up(px / scale, py / scale);
-                            ctx.dirty = true;
+                            // A press that began elsewhere, or was cancelled, is no click.
+                            if ctx.ui.mouse_down {
+                                ctx.ui.on_mouse_up(px / scale, py / scale);
+                                ctx.dirty = true;
+                            }
                         }
                     }
                 });
                 // After `on_mouse_up`: releasing sends WM_CAPTURECHANGED, which drops the drag.
                 let _ = ReleaseCapture();
+                sync_ime(hwnd);
                 LRESULT(0)
             }
 
@@ -2873,11 +2981,17 @@ mod win_app {
             }
 
             WM_XBUTTONUP => {
-                if crate::is_xbutton1_wparam(wparam.0) {
+                let back = crate::is_xbutton1_wparam(wparam.0);
+                if back || crate::is_xbutton2_wparam(wparam.0) {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
-                                if ctx.ui.trigger_back_navigation() {
+                                let went = if back {
+                                    ctx.ui.trigger_back_navigation()
+                                } else {
+                                    ctx.ui.trigger_forward_navigation()
+                                };
+                                if went {
                                     ctx.ui.note_user_interaction();
                                     ctx.dirty = true;
                                 }
@@ -2889,13 +3003,54 @@ mod win_app {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
-            WM_MOUSEWHEEL => {
-                let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                const MK_SHIFT: usize = 0x04;
+                const MK_CONTROL: usize = 0x08;
+                let delta = f32::from((wparam.0 >> 16) as i16) / 120.0;
+                if wparam.0 & MK_CONTROL != 0 {
+                    // Ctrl+wheel and touchpad pinches mean zoom, not scrolling.
+                    return LRESULT(0);
+                }
+                let sideways = msg == WM_MOUSEHWHEEL;
+                let (lx, ly) = screen_lparam_to_dip(hwnd, lparam);
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
-                            ctx.ui.on_wheel(delta);
-                            ctx.dirty = true;
+                            if ctx.ui.mouse_pos.0 < -9000.0 {
+                                // The window has just come up under a resting pointer.
+                                ctx.ui.on_mouse_move(lx, ly);
+                            }
+                            let mut used = false;
+                            if sideways {
+                                used = ctx.ui.on_wheel_h(delta, lx, ly);
+                            } else if wparam.0 & MK_SHIFT != 0 {
+                                used = ctx.ui.on_wheel_h(-delta, lx, ly);
+                            }
+                            if !used && !sideways {
+                                ctx.ui.on_wheel(delta);
+                                used = true;
+                            }
+                            ctx.dirty |= used;
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+
+            touch::WM_GESTURE => {
+                let Some(pan) = touch::read_pan(lparam) else {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                };
+                let (x, y) = screen_to_dip(hwnd, pan.x, pan.y);
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            let last = ctx.pan_y.take().filter(|_| !pan.begins);
+                            if let Some(last) = last {
+                                ctx.ui.on_pan(y - last, x, y);
+                                ctx.dirty = true;
+                            }
+                            ctx.pan_y = (!pan.ends).then_some(y);
                         }
                     }
                 });
@@ -2981,6 +3136,26 @@ mod win_app {
                     });
                     return LRESULT(0);
                 }
+                let mut handled = false;
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            // Shift+F10, the other menu key, arrives here too.
+                            handled = if vk == VK_F10.0 {
+                                ctx.ui.on_focus_key(vk, ctrl, alt_down, shift, is_repeat)
+                            } else {
+                                ctx.ui.on_app_shortcut(vk, ctrl, alt_down, shift, is_repeat)
+                            };
+                            if handled {
+                                ctx.ui.note_user_interaction();
+                                ctx.dirty = true;
+                            }
+                        }
+                    }
+                });
+                if handled {
+                    return LRESULT(0);
+                }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
@@ -3025,10 +3200,14 @@ mod win_app {
                                 }
                             } else if vk == VK_ESCAPE.0 {
                                 handled = ctx.ui.handle_escape_key();
+                            } else if !ctrl && !alt && ctx.ui.on_menu_key_down(vk) {
+                                handled = true;
                             } else if ctx.ui.local_playlist_dialog.is_some()
                                 && !(ctrl && vk == b'V' as u16)
                             {
-                                // Text reaches the dialog through WM_CHAR; shortcuts stay off.
+                                // Text reaches the dialog through WM_CHAR; only editing keys
+                                // work here, app shortcuts stay off.
+                                (handled, clip_to_write) = ctx.ui.on_text_key_down(vk, ctrl, shift);
                             } else if crate::is_f11_fullscreen_shortcut(vk, alt, ctrl, shift)
                                 || crate::is_alt_enter_fullscreen_shortcut(vk, alt, ctrl, shift)
                             {
@@ -3047,9 +3226,14 @@ mod win_app {
                             } else if ctx.ui.on_bili_video_key_down(vk, ctrl, alt, shift, is_repeat) {
                                 suppress_default = true;
                                 handled = true;
-                            } else if ctx.ui.on_playback_shortcut(vk, ctrl, alt, shift, is_repeat) {
+                            } else if ctx.ui.on_playback_shortcut(vk, ctrl, alt, shift, is_repeat)
+                                || ctx.ui.on_app_shortcut(vk, ctrl, alt, shift, is_repeat)
+                            {
+                                handled = true;
+                            } else if ctx.ui.on_local_music_key(vk, ctrl, alt, shift) {
                                 handled = true;
                             } else if !ctx.ui.search_focused
+                                && !ctx.ui.key_focus_visible()
                                 && !ctx.ui.show_settings_overlay
                                 && !ctx.ui.show_lyrics_overlay
                                 && ((ctx.ui.route == PageRoute::LibAlbums
@@ -3060,15 +3244,8 @@ mod win_app {
                             {
                                 // Left (0x25), Right (0x27), Enter (0x0D) navigation in Cover Flow Easter Egg!
                                 handled = ctx.ui.on_cover_flow_key(vk);
-                            } else if ctrl && vk == b'F' as u16 {
-                                if ctx.ui.show_settings_overlay {
-                                    ctx.ui.settings_overlay_focus_search();
-                                } else {
-                                    ctx.ui.execute_action(UiAction::FocusSearch);
-                                    if !ctx.ui.search_query.is_empty() {
-                                        ctx.ui.search_select_all();
-                                    }
-                                }
+                            } else if ctrl && !shift && vk == b'F' as u16 {
+                                ctx.ui.search_from_shortcut();
                                 handled = true;
                             } else if ctrl && vk == VK_OEM_COMMA.0 {
                                 ctx.ui.execute_action(UiAction::Navigate(PageRoute::Settings));
@@ -3088,6 +3265,9 @@ mod win_app {
                                 if k_ok {
                                     handled = true;
                                     clip_to_write = clip_opt;
+                                } else {
+                                    handled =
+                                        ctx.ui.on_focus_key(vk, ctrl, alt, shift, is_repeat);
                                 }
                             }
                             if handled {
@@ -3101,6 +3281,7 @@ mod win_app {
                 if let Some(txt) = clip_to_write {
                     write_clip_quick(&txt);
                 }
+                sync_ime(hwnd);
 
                 if handled || suppress_default {
                     LRESULT(0)
@@ -3132,6 +3313,7 @@ mod win_app {
 
             WM_CHAR => {
                 let cu = wparam.0 as u16;
+                let is_repeat = (lparam.0 & (1 << 30)) != 0;
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 let alt = GetKeyState(VK_MENU.0 as i32) < 0;
                 if !crate::is_typed_char(cu, ctrl, alt) {
@@ -3150,6 +3332,10 @@ mod win_app {
                                 char::from_u32(cu as u32)
                             };
                             if let Some(ch) = decoded_char {
+                                // Holding Space must not flip between play and pause.
+                                if is_repeat && !ctx.ui.text_input_active() {
+                                    return;
+                                }
                                 if ctx.ui.on_char_input(ch) {
                                     ctx.dirty = true;
                                 }
@@ -3157,6 +3343,7 @@ mod win_app {
                         }
                     }
                 });
+                sync_ime(hwnd);
                 LRESULT(0)
             }
 
@@ -3530,6 +3717,27 @@ mod win_app {
             }
 
             WM_SETTINGCHANGE => {
+                let contrast_changed = WIN_CTX.with(|cell| {
+                    let Ok(mut borrow) = cell.try_borrow_mut() else {
+                        return false;
+                    };
+                    let Some(ctx) = borrow.as_mut() else {
+                        return false;
+                    };
+                    let changed = ctx.ui.refresh_system_contrast();
+                    ctx.dirty |= changed;
+                    changed
+                });
+                if contrast_changed {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.dirty |= ctx.ui.refresh_windows_motion_settings();
+                        }
+                    }
+                });
                 if lparam_is_immersive_color_set(lparam) {
                     let mut changed_light: Option<bool> = None;
                     WIN_CTX.with(|cell| {
@@ -3653,6 +3861,27 @@ mod win_app {
                 LRESULT(0)
             }
 
+            WM_COMMAND => {
+                use crate::taskbar_buttons::TaskbarButton;
+                let Some(button) = TaskbarButton::from_command(wparam.0) else {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                };
+                let action = match button {
+                    TaskbarButton::Prev => UiAction::PrevTrack,
+                    TaskbarButton::PlayPause => UiAction::TogglePlayPause,
+                    TaskbarButton::Next => UiAction::NextTrack,
+                };
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.execute_action(action);
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+
             WM_APP_TRAY_UPDATE_TOOLTIP => {
                 apply_tray_tooltip_update(hwnd);
                 LRESULT(0)
@@ -3761,6 +3990,10 @@ mod win_app {
             }
 
             _ => {
+                if crate::taskbar_buttons::is_created_message(msg) {
+                    crate::taskbar_buttons::on_created();
+                    return LRESULT(0);
+                }
                 let is_taskbar_created = WIN_CTX.with(|cell| {
                     cell.try_borrow()
                         .ok()
@@ -4100,6 +4333,7 @@ mod win_app {
             crate::am_exclusive::register_wake_hwnd(hwnd_usize);
             let smtc_ok = crate::smtc::init_publisher(hwnd_usize);
             let mut ui = AppUi::new(hwnd_usize);
+            let _ = ui.refresh_windows_motion_settings();
             let saved_placement = ui.settings.window_placement.filter(|p| p.is_sane());
             apply_dwm_window_theme(hwnd, ui.effective_light_theme());
             ui.attach_dxgi_device_manager(
@@ -4172,6 +4406,8 @@ mod win_app {
                     in_sizemove: false,
                     last_modal_render: Instant::now(),
                     high_surrogate: None,
+                    ime_attached: true,
+                    pan_y: None,
                     cached_hmon: init_hmon,
                     last_mon_poll: init_mon_poll,
                     monitor_hz: init_mon_hz,
@@ -4212,6 +4448,7 @@ mod win_app {
             set_maximize_transition_suppressed(false);
             let _ = InvalidateRect(Some(hwnd), None, false);
             sync_global_hotkeys_for_hwnd(hwnd);
+            sync_ime(hwnd);
 
             win_compat::watch_session_screen(hwnd);
 
@@ -4236,6 +4473,7 @@ mod win_app {
                 let mut is_minimized = is_hidden;
                 let mut cloaked = false;
                 let mut animating = false;
+                let mut playback = None;
 
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
@@ -4274,6 +4512,8 @@ mod win_app {
                                 ctx.dirty = true;
                             }
                             animating = !is_minimized && ctx.ui.needs_continuous_animation();
+                            let smtc = &ctx.ui.smtc;
+                            playback = Some((smtc.status == "Playing", !smtc.title.is_empty()));
                         }
                     } else {
                         crate::logger::warn("ui", "Skipped re-entrant WIN_CTX borrow in main loop tick");
@@ -4284,6 +4524,9 @@ mod win_app {
 
                 // Only transition EcoQoS / timer-resolution guard on visible-animating <-> idle/minimized changes!
                 eco_qos_guard.apply(is_minimized, animating);
+                if let Some((playing, has_song)) = playback {
+                    crate::taskbar_buttons::sync(hwnd, playing, has_song);
+                }
 
                 if animating {
                     let frame_start = Instant::now();
@@ -4336,10 +4579,8 @@ mod win_app {
                                 ctx.dirty = false;
                                 pacing = ctx.ui.effective_frame_pacing();
                                 monitor_hz = ctx.monitor_hz;
-                                if ctx.ui.bili_video_stage.open && ctx.ui.is_window_fullscreen {
-                                    if ctx.ui.should_hide_video_cursor() {
-                                        let _ = SetCursor(None);
-                                    }
+                                if ctx.ui.should_hide_idle_cursor() {
+                                    let _ = SetCursor(None);
                                 }
                             }
                         } else {
@@ -4521,7 +4762,7 @@ mod win_app {
                                     ctx.renderer.release_row_fx_surfaces();
                                     ctx.renderer.trim_gpu_staging_if_dirty();
                                 } else {
-                                    idle_wake_ms = ctx.ui.idle_next_wake_ms();
+                                    idle_wake_ms = ctx.ui.next_idle_wake_ms();
                                 }
                             }
                         }
@@ -4601,6 +4842,19 @@ mod tray_tests {
         encode_tray_info_body_utf16, encode_tray_info_title_utf16, encode_tray_tip_utf16,
         format_tray_tooltip,
     };
+
+    #[test]
+    fn tray_song_label_is_short_and_safe_in_a_menu() {
+        assert_eq!(super::tray_song_label("  ", "Artist"), None);
+        assert_eq!(super::tray_song_label("Song", ""), Some("Song".to_string()));
+        assert_eq!(
+            super::tray_song_label("Rock & Roll", "A&B"),
+            Some("Rock && Roll - A&&B".to_string())
+        );
+        let long = super::tray_song_label(&"长".repeat(60), "某人").unwrap();
+        assert_eq!(long.chars().count(), 43);
+        assert!(long.ends_with('…'));
+    }
 
     #[test]
     fn tray_tooltip_formatting_and_utf16_truncation_safety() {

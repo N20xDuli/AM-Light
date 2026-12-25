@@ -14,6 +14,10 @@ impl AppUi {
             return;
         }
         if let Some(entry) = self.nav_history.pop() {
+            self.nav_forward.push(NavHistoryEntry {
+                route: self.route.clone(),
+                scroll_y: self.scroll_y.max(0.0),
+            });
             let be = self.settings.playback_backend;
             let restored_detail = if let PageRoute::ContainerDetail {
                 ref kind,
@@ -261,8 +265,8 @@ impl AppUi {
             self.last_detail_hero_rect = None;
             let restored_scroll = entry.scroll_y.max(0.0);
             self.route = entry.route.clone();
-            self.route_trans = if self.settings.reduce_motion { 1.0 } else { 0.0 };
-            self.route_trans_dir = -1.0;
+            self.begin_route_transition(-1.0);
+            self.scroll_restore = ScrollRestore::to(restored_scroll);
             self.scroll_y = restored_scroll;
             self.scroll_target_y = restored_scroll;
             self.scroll_vel_y = 0.0;

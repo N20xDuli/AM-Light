@@ -1,6 +1,9 @@
 mod index;
+mod keyboard;
 use super::*;
 use index::Setting;
+use keyboard::{draw_focus_ring, KeyFocus};
+use settings_widgets::{DrawnControl, SwitchDrag};
 use settings_nav::{SettingsDetailPage as Detail, SettingsSectionId as Section};
 
 impl AppUi {
@@ -235,8 +238,12 @@ impl AppUi {
         }
 
         let base_panel = Self::settings_overlay_panel_rect(win_rect);
-        let lift_y = (1.0 - ease) * 12.0;
-        let panel = RectF::new(base_panel.x, base_panel.y + lift_y, base_panel.w, base_panel.h);
+        // The panel grows the last few percent into place, as sheets do.
+        let scale = 0.965 + 0.035 * ease;
+        let panel = base_panel.inset(
+            base_panel.w * (1.0 - scale) * 0.5,
+            base_panel.h * (1.0 - scale) * 0.5,
+        );
         self.settings_overlay_rect = panel;
 
         // Soft modal backdrop blur + scrim
@@ -261,8 +268,14 @@ impl AppUi {
         }
         let pushed_fade = ease < 0.995 && r.push_opacity_layer(panel.inset(-2.0, -2.0), ease);
         let pushed_clip = r.push_rounded_clip(panel, 18.0);
-        r.set_transform(&windows_numerics::Matrix3x2::translation(panel.x, panel.y));
-        surface.draw_embedded(self, r, panel.w, panel.h, dt);
+        r.set_transform(&windows_numerics::Matrix3x2 {
+            M11: scale,
+            M22: scale,
+            M31: panel.x,
+            M32: panel.y,
+            ..Default::default()
+        });
+        surface.draw_embedded(self, r, base_panel.w, base_panel.h, dt);
         r.reset_transform();
         if mask_surface_hover {
             surface.pointer = saved_surface_ptr;
@@ -306,7 +319,7 @@ impl AppUi {
         let was_int = surface.last_hover_interactive;
         let was_link = surface.last_hover_link_idx;
         let was_hit = surface.last_hover_hit_idx;
-        let dragging = surface.drag.is_some();
+        let dragging = surface.is_dragging() || surface.pressed;
         surface.motion(self, lx, ly);
         let (now_int, now_link, now_hit) = surface.hover_probe(lx, ly);
         surface.last_hover_interactive = now_int;
@@ -478,12 +491,58 @@ impl AppUi {
 }
 
 pub(crate) const SETTINGS_TITLEBAR_H: f32 = 52.0;
+/// Height of a search result.
+const RESULT_H: f32 = 56.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsWindowCmd {
     Minimize,
     ToggleMaximize,
     Close,
+}
+
+/// The slider under the pointer: near its default the knob snaps to it, a double click sets it.
+#[derive(Clone, Copy)]
+struct SliderGrip {
+    bar: RectF,
+    default: f32,
+    reset: bool,
+}
+
+impl SliderGrip {
+    fn x(&self, x: f32) -> f32 {
+        let at = self.bar.x + self.bar.w * self.default;
+        if self.reset || (x - at).abs() <= 4.0 {
+            at
+        } else {
+            x
+        }
+    }
+}
+
+/// Buttons that go on stepping their value while they are held.
+fn is_stepper(action: &UiAction) -> bool {
+    matches!(
+        action,
+        UiAction::SetAnimationSpeed(_)
+            | UiAction::SetFrostedGlassOpacity(_)
+            | UiAction::SetFrostedGlassResolution(_)
+            | UiAction::SetLyricsFontScale(_)
+            | UiAction::SetLyricsCustomFps(_)
+            | UiAction::SetVizCustomFps(_)
+            | UiAction::SetDesktopLyricsFontSize(_)
+            | UiAction::PluginSetConfigNumber { .. }
+    )
+}
+
+/// How the page that is shown took the place of the one before.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum PageMove {
+    #[default]
+    Switch,
+    /// To a second-level page, which comes in from the right, and back.
+    Push,
+    Pop,
 }
 
 #[derive(Clone, Copy)]
@@ -519,6 +578,7 @@ pub(crate) struct SettingsSurface {
     target: Option<&'static Setting>,
     highlight: Option<(&'static Setting, Instant)>,
     section_fade_since: Option<Instant>,
+    page_move: PageMove,
     open_fade_since: Option<Instant>,
     pending_window_cmd: Option<SettingsWindowCmd>,
     last_lyrics_font_style: Option<d2d_renderer::LyricsFontStyle>,
@@ -531,6 +591,41 @@ pub(crate) struct SettingsSurface {
     detached: bool,
     prompt: Option<ConfirmPrompt>,
     prompt_open: bool,
+    /// The control the keyboard is on; hidden again once the pointer is used.
+    key_focus: Option<KeyFocus>,
+    /// `key_focus` of the first-level page below a second-level page.
+    parent_focus: Option<KeyFocus>,
+    tab_steps: i32,
+    enter_field: Option<UiAction>,
+    last_press: Option<Instant>,
+    /// The search result the arrow keys went to. Without one, Enter opens the first that can be.
+    result: Option<usize>,
+    reveal_result: bool,
+    last_click: Option<(Instant, f32, f32)>,
+    slider: Option<SliderGrip>,
+    /// When a − or + button that is held down steps again, and whether it has done so.
+    next_step: Option<(Instant, bool)>,
+    scrollbar: PageScrollbarState,
+    body_h: f32,
+    hover: HoverState,
+}
+
+/// Hover animations of a window of its own, kept apart from those of the main window.
+#[derive(Default)]
+struct HoverState {
+    alphas: HashMap<u64, f32>,
+    visited: HashSet<u64>,
+    bands: HashMap<u64, u8>,
+    settling: bool,
+}
+
+impl HoverState {
+    fn swap(&mut self, ui: &mut AppUi) {
+        std::mem::swap(&mut self.alphas, &mut ui.hover_alphas);
+        std::mem::swap(&mut self.visited, &mut ui.visited_hover_keys);
+        std::mem::swap(&mut self.bands, &mut ui.hover_backdrop_bands);
+        std::mem::swap(&mut self.settling, &mut ui.has_settling_hover);
+    }
 }
 
 impl SettingsSurface {
@@ -580,6 +675,7 @@ impl SettingsSurface {
         if self.detached {
             swap(&mut self.prompt, &mut ui.confirm_prompt);
             swap(&mut self.prompt_open, &mut ui.close_prompt_open);
+            self.hover.swap(ui);
         }
         ui.scroll_target_y = ui.scroll_y;
         ui.scroll_vel_y = 0.;
@@ -587,6 +683,7 @@ impl SettingsSurface {
         if self.detached {
             swap(&mut self.prompt, &mut ui.confirm_prompt);
             swap(&mut self.prompt_open, &mut ui.close_prompt_open);
+            self.hover.swap(ui);
         }
         swap(&mut self.max_scroll, &mut ui.max_scroll_y);
         swap(&mut self.scroll, &mut ui.scroll_y);
@@ -693,8 +790,10 @@ impl SettingsSurface {
         }
         self.target = target;
         if previous.0.is_some() && previous != (Some(section), detail) {
-            self.fade_page(ui);
+            self.fade_page(ui, PageMove::Switch);
+            ui.forget_settings_presses();
         }
+        self.key_focus = self.key_focus.filter(|focus| *focus == KeyFocus::Sidebar);
         self.query.clear();
         self.focused = false;
         self.reset_scroll();
@@ -702,13 +801,15 @@ impl SettingsSurface {
         self.links.clear();
         self.hits.clear();
     }
-    fn fade_page(&mut self, ui: &AppUi) {
+    fn fade_page(&mut self, ui: &AppUi, page_move: PageMove) {
+        self.page_move = page_move;
         self.section_fade_since = (!ui.settings.reduce_motion).then(Instant::now);
     }
     fn reset_scroll(&mut self) {
         self.scroll = 0.;
         self.scroll_target = 0.;
         self.scroll_vel = 0.;
+        self.result = None;
     }
     pub(crate) fn take_window_cmd(&mut self) -> Option<SettingsWindowCmd> {
         self.pending_window_cmd.take()
@@ -751,6 +852,9 @@ impl SettingsSurface {
         ctrl: bool,
         shift: bool,
     ) -> (bool, Option<String>) {
+        if self.navigation_key(ui, vk, ctrl, shift) {
+            return (true, None);
+        }
         if !self.focused {
             return self.scoped(ui, |_, ui| {
                 if ui.focused_text_field().is_some() {
@@ -787,6 +891,18 @@ impl SettingsSurface {
         self.field_edit.caret_pos(id)
     }
     pub(crate) fn text(&mut self, ui: &mut AppUi, ch: char) {
+        // Tab has already moved the focus when its key went down.
+        if ch == '\t' && !self.prompt_open {
+            return;
+        }
+        if matches!(ch, ' ' | '\r')
+            && !self.prompt_open
+            && !self.text_field_focused()
+            && !ui.settings_nav.lyrics_font_language_search_focused
+            && self.press_focused(ui)
+        {
+            return;
+        }
         if !self.focused || self.prompt_open {
             self.scoped(ui, |_, ui| ui.on_char_input(ch));
             return;
@@ -794,11 +910,11 @@ impl SettingsSurface {
         match ch {
             '\r' => {
                 if !self.query.trim().is_empty() {
-                    let first = index::results(&self.query)
-                        .into_iter()
-                        .find(|item| item.unavailable(ui).is_none());
-                    if let Some(item) = first {
+                    let results = index::results(&self.query);
+                    let chosen = results.get(self.chosen_result(ui, &results));
+                    if let Some(item) = chosen.filter(|item| item.unavailable(ui).is_none()) {
                         self.activate(ui, Link::Target(item));
+                        return;
                     }
                 }
             }
@@ -862,12 +978,20 @@ impl SettingsSurface {
     }
     /// Opens or leaves a second-level page. The scroll position comes with the action.
     fn navigate(&mut self, ui: &mut AppUi, action: UiAction) {
+        let push = matches!(action, UiAction::OpenSettingsDetail(_));
+        let focus = self.key_focus.take();
+        if push {
+            self.parent_focus = focus;
+            self.key_focus = focus.map(|_| KeyFocus::Back);
+        } else {
+            self.key_focus = self.parent_focus.take().filter(|_| focus.is_some());
+        }
         self.scoped(ui, |_, ui| ui.execute_action(action));
         self.clear_editor(ui);
         self.scroll_target = self.scroll;
         self.scroll_vel = 0.;
         self.highlight = None;
-        self.fade_page(ui);
+        self.fade_page(ui, if push { PageMove::Push } else { PageMove::Pop });
     }
     pub(crate) fn wheel(&mut self, ui: &mut AppUi, delta: f32) {
         if self.prompt_open {
@@ -882,7 +1006,11 @@ impl SettingsSurface {
                 ui.output_device_scroll_y = ui.output_device_scroll_target_y;
             });
         } else {
-            let step = delta * 108.0;
+            // Over the player, `on_wheel` has seen the message already.
+            if self.detached {
+                ui.wheel.note(delta, Instant::now());
+            }
+            let step = ui.wheel.travel(delta, 560., 108. / 84.);
             self.scroll_target = (self.scroll_target - step).clamp(0., self.max_scroll);
             if ui.settings.reduce_motion {
                 self.scroll = self.scroll_target;
@@ -893,7 +1021,7 @@ impl SettingsSurface {
         }
     }
     pub(crate) fn is_dragging(&self) -> bool {
-        self.drag.is_some()
+        self.drag.is_some() || self.pressed
     }
     pub(crate) fn dismiss_prompt(&mut self) {
         self.prompt_open = false;
@@ -902,7 +1030,11 @@ impl SettingsSurface {
     pub(crate) fn cancel_drag(&mut self, ui: &mut AppUi) {
         self.pressed = false;
         self.drag = None;
+        self.slider = None;
+        self.next_step = None;
         ui.plugins_ui.active_slider_drag = None;
+        ui.settings_controls.press_at = None;
+        ui.settings_controls.switch_drag = None;
     }
     pub(crate) fn hover_probe(&self, x: f32, y: f32) -> (bool, Option<usize>, Option<usize>) {
         let link_idx = self
@@ -926,10 +1058,27 @@ impl SettingsSurface {
         self.links.iter().any(|(rect, _)| rect.contains(x, y))
             || self.hits.iter().any(|h| h.rect.contains(x, y))
     }
+    pub(crate) fn is_text_field_at(&self, x: f32, y: f32) -> bool {
+        if let Some((_, link)) = self.links.iter().rev().find(|(rect, _)| rect.contains(x, y)) {
+            return matches!(link, Link::Search);
+        }
+        self.hits
+            .iter()
+            .rev()
+            .find(|h| h.rect.contains(x, y))
+            .is_some_and(|h| lifecycle::is_text_field_action(&h.action))
+    }
     pub(crate) fn motion(&mut self, ui: &mut AppUi, x: f32, y: f32) {
         self.pointer = (x, y);
+        if let Some(knob) = ui.settings_controls.switch_drag.as_mut().filter(|_| self.pressed) {
+            let dx = x - knob.press_x;
+            knob.moved |= dx.abs() > 3.0;
+            let start = if knob.on { 1.0 } else { 0.0 };
+            knob.pos = (start + dx / settings_widgets::SWITCH_TRAVEL).clamp(0.0, 1.0);
+        }
         if self.drag.is_some() {
             let is_sb = matches!(self.drag, Some(ActiveDrag::PageScrollbar { .. }));
+            let x = self.slider.map_or(x, |grip| grip.x(x));
             self.scoped(ui, |_, ui| ui.apply_drag_at_xy(x, y, false));
             if is_sb {
                 self.scroll_target = self.scroll;
@@ -937,16 +1086,76 @@ impl SettingsSurface {
             }
         }
     }
+    /// Keeps an address that was typed when its field is left, as Enter does.
+    fn commit_proxy(&mut self, ui: &mut AppUi) {
+        let Some((target, typed)) = &self.proxy_editor else {
+            return;
+        };
+        let target = *target;
+        let saved = match target {
+            NetworkProxyTarget::Playback => &ui.settings.playback_proxy_url,
+            NetworkProxyTarget::Updates => &ui.settings.update_proxy_url,
+        };
+        if typed.trim() != saved {
+            self.scoped(ui, |_, ui| ui.execute_action(UiAction::SaveNetworkProxyUrl(target)));
+        }
+    }
     pub(crate) fn down(&mut self, ui: &mut AppUi, x: f32, y: f32) {
         self.pointer = (x, y);
         self.pressed = true;
-        if !self.links.iter().any(|(r, _)| r.contains(x, y)) {
-            self.focused = false;
-            self.scoped(ui, |_, ui| ui.on_mouse_down(x, y));
-            if matches!(self.drag, Some(ActiveDrag::PageScrollbar { .. })) {
-                self.scroll_target = self.scroll;
-                self.scroll_vel = 0.;
+        self.key_focus = None;
+        self.slider = None;
+        ui.settings_controls.press_at = Some((x, y));
+        ui.settings_controls.switch_drag = None;
+        let double = self
+            .last_click
+            .replace((Instant::now(), x, y))
+            .is_some_and(|(at, px, py)| {
+                at.elapsed().as_millis() < 400 && (px - x).abs() < 5.0 && (py - y).abs() < 5.0
+            });
+        let editing = self.proxy_editor.as_ref().map(|(target, _)| *target);
+        let in_editor = self.hits.iter().any(|h| {
+            matches!(h.action, UiAction::FocusNetworkProxyUrl(target) if Some(target) == editing)
+                && h.rect.contains(x, y)
+        });
+        if !in_editor {
+            self.commit_proxy(ui);
+        }
+        if self.links.iter().any(|(r, _)| r.contains(x, y)) {
+            return;
+        }
+        self.focused = false;
+        self.scoped(ui, |_, ui| ui.on_mouse_down(x, y));
+        if matches!(self.drag, Some(ActiveDrag::PageScrollbar { .. })) {
+            self.scroll_target = self.scroll;
+            self.scroll_vel = 0.;
+        }
+        let hit = self.hits.iter().rev().find(|hit| hit.rect.contains(x, y));
+        self.next_step = hit
+            .filter(|hit| is_stepper(&hit.action))
+            .map(|_| (Instant::now() + std::time::Duration::from_millis(420), false));
+        let control = ui.settings_controls.drawn.iter().copied().find(|c| match c {
+            DrawnControl::Switch { track, .. } => track.inset(-4.0, -4.0).contains(x, y),
+            DrawnControl::Slider { hit, .. } => hit.contains(x, y),
+            DrawnControl::Segments { .. } => false,
+        });
+        match control {
+            Some(DrawnControl::Switch { id, on, .. }) => {
+                ui.settings_controls.switch_drag = Some(SwitchDrag {
+                    id,
+                    on,
+                    press_x: x,
+                    pos: if on { 1.0 } else { 0.0 },
+                    moved: false,
+                });
             }
+            Some(DrawnControl::Slider { bar, default: Some(default), .. })
+                if self.drag.is_some() =>
+            {
+                self.slider = Some(SliderGrip { bar, default, reset: double });
+                self.motion(ui, x, y);
+            }
+            _ => {}
         }
     }
     pub(crate) fn up(&mut self, ui: &mut AppUi, x: f32, y: f32) {
@@ -955,8 +1164,15 @@ impl SettingsSurface {
         }
         self.pressed = false;
         self.pointer = (x, y);
+        let press = ui.settings_controls.press_at.take();
+        let knob = ui.settings_controls.switch_drag.take();
+        let grip = self.slider.take();
+        if let Some((_, true)) = self.next_step.take() {
+            return;
+        }
         if let Some(drag) = self.drag.take() {
             let is_sb = matches!(drag, ActiveDrag::PageScrollbar { .. });
+            let x = grip.map_or(x, |grip| grip.x(x));
             self.scoped(ui, |_, ui| {
                 ui.active_drag = Some(drag);
                 ui.apply_drag_at_xy(x, y, true);
@@ -969,35 +1185,67 @@ impl SettingsSurface {
             }
             return;
         }
-        if let Some(&(_, link)) = self
-            .links
-            .iter()
-            .rev()
-            .find(|(rect, _)| rect.contains(x, y))
-        {
-            self.activate(ui, link);
+        // A press counts where it began: let go beside its control, it does nothing.
+        let (mut x, mut y) = (x, y);
+        if let Some(knob) = knob.filter(|knob| knob.moved) {
+            let Some(from) = press.filter(|_| (knob.pos > 0.5) != knob.on) else {
+                return;
+            };
+            (x, y) = from;
+        }
+        let (px, py) = press.unwrap_or((x, y));
+        let same_segments = ui.settings_controls.drawn.iter().any(|c| match c {
+            DrawnControl::Segments { rect, .. } => rect.contains(x, y) && rect.contains(px, py),
+            _ => false,
+        });
+        let link_at = |x, y| self.links.iter().rposition(|(rect, _)| rect.contains(x, y));
+        if let Some(i) = link_at(x, y) {
+            if link_at(px, py) == Some(i) {
+                self.activate(ui, self.links[i].1);
+            }
             return;
         }
-        let act = self
-            .hits
-            .iter()
-            .rev()
-            .find(|hit| hit.rect.contains(x, y))
-            .map(|hit| hit.action.clone());
-        match act {
-            Some(
-                UiAction::SettingsJumpSection(section) | UiAction::OpenSettingsSubpage(section),
-            ) => self.select(ui, section, None, None),
-            Some(action @ (UiAction::OpenSettingsDetail(_) | UiAction::CloseSettingsDetail)) => {
+        let hit_at = |x, y| self.hits.iter().rposition(|hit| hit.rect.contains(x, y));
+        match hit_at(x, y) {
+            Some(i) if same_segments || hit_at(px, py) == Some(i) => {
+                self.run_action(ui, self.hits[i].action.clone());
+            }
+            Some(_) => {}
+            None => ui.show_output_device_popover = false,
+        }
+    }
+    /// Steps a value again while its − or + button is held.
+    fn repeat_step(&mut self, ui: &mut AppUi) {
+        let Some((at, _)) = self.next_step.filter(|_| self.pressed) else {
+            return;
+        };
+        self.animating = true;
+        let now = Instant::now();
+        if now < at {
+            return;
+        }
+        self.next_step = Some((now + std::time::Duration::from_millis(75), true));
+        let (x, y) = self.pointer;
+        let (px, py) = ui.settings_controls.press_at.unwrap_or((x, y));
+        let held = |hit: &&HitRegion| hit.rect.contains(x, y) && hit.rect.contains(px, py);
+        let action = self.hits.iter().rev().find(held).map(|hit| hit.action.clone());
+        if let Some(action) = action.filter(is_stepper) {
+            self.run_action(ui, action);
+        }
+    }
+    fn run_action(&mut self, ui: &mut AppUi, action: UiAction) {
+        match action {
+            UiAction::SettingsJumpSection(section) | UiAction::OpenSettingsSubpage(section) => {
+                self.select(ui, section, None, None)
+            }
+            action @ (UiAction::OpenSettingsDetail(_) | UiAction::CloseSettingsDetail) => {
                 self.navigate(ui, action)
             }
-            Some(
-                action @ (UiAction::SetPlaybackBackend(_)
-                | UiAction::SelectPluginBackend(_)
-                | UiAction::RefreshCurrentView),
-            ) => ui.execute_action(action),
+            action @ (UiAction::SetPlaybackBackend(_)
+            | UiAction::SelectPluginBackend(_)
+            | UiAction::RefreshCurrentView) => ui.execute_action(action),
             // Pages open in the main window, so the settings make room for it.
-            Some(action @ UiAction::Navigate(_)) => {
+            action @ UiAction::Navigate(_) => {
                 Self::reset_focus(ui);
                 self.clear_editor(ui);
                 ui.show_lyrics_overlay = false;
@@ -1007,8 +1255,7 @@ impl SettingsSurface {
                     AppUi::post_win_msg(ui.wake_hwnd, WM_APP_TRAY_RESTORE_WINDOW);
                 }
             }
-            Some(action) => self.scoped(ui, |_, ui| ui.execute_action(action)),
-            None => ui.show_output_device_popover = false,
+            action => self.scoped(ui, |_, ui| ui.execute_action(action)),
         }
     }
 
@@ -1025,6 +1272,8 @@ impl SettingsSurface {
             .clamp(0.001, 0.05);
         self.last_frame_at = Some(now);
         self.scoped(ui, |surface, ui| surface.render(ui, r, maximized, dt));
+        self.enter_focused_field(ui);
+        self.repeat_step(ui);
     }
 
     pub(crate) fn draw_embedded(
@@ -1039,6 +1288,8 @@ impl SettingsSurface {
         self.scoped(ui, |surface, ui| {
             surface.render_contents(ui, r, w, h, true, false, 0.0, dt);
         });
+        self.enter_focused_field(ui);
+        self.repeat_step(ui);
     }
 
     fn render(&mut self, ui: &mut AppUi, r: &mut D2DRenderer, maximized: bool, dt: f32) {
@@ -1106,11 +1357,17 @@ impl SettingsSurface {
             ui.scroll_y = self.scroll_target;
             self.scroll_vel = 0.;
         } else {
-            step_critically_damped_scroll(
+            let omega = ui.wheel.omega();
+            if self.drag.is_none() {
+                self.scroll_target =
+                    rest_on_pixel(self.scroll_target, self.max_scroll, r.dpi_scale);
+            }
+            step_scroll(
                 &mut ui.scroll_y,
                 &mut self.scroll_vel,
                 self.scroll_target,
                 dt,
+                omega,
             );
         }
         let sidebar = (w * 0.24).clamp(184., 234.);
@@ -1142,7 +1399,13 @@ impl SettingsSurface {
         let ink = Theme::text_primary();
         let muted = Theme::text_secondary();
         self.links.clear();
+        self.body_h = body.h;
         ui.hit_regions.clear();
+        ui.settings_controls.drawn.clear();
+        if self.detached {
+            ui.visited_hover_keys.clear();
+            ui.has_settling_hover = false;
+        }
         self.animating = false;
         let old_settling = ui.has_settling_toggle;
         ui.has_settling_toggle = false;
@@ -1165,6 +1428,7 @@ impl SettingsSurface {
             None => x + 4.,
         };
         let title_w = (title_right_limit - title_x).min(x + width - 4. - title_x).max(80.);
+        let (section_alpha, section_dx, section_dy) = self.page_transition(ui, searching);
         let title_size = if back.is_some() {
             AppUi::fitting_size(r, &title, 23., 700, title_w - 4., 16.)
         } else {
@@ -1172,10 +1436,10 @@ impl SettingsSurface {
         };
         r.draw_text_raw(
             &title,
-            RectF::new(title_x, 8., title_w, 48.),
+            RectF::new(title_x + section_dx, 8., title_w, 48.),
             title_size,
             700,
-            ink,
+            ink.with_alpha(ink.a * section_alpha),
             TextAlign::Left,
             true,
             false,
@@ -1197,55 +1461,31 @@ impl SettingsSurface {
                 true,
             );
         }
-        let (section_alpha, section_dy) = if !searching && !ui.settings.reduce_motion {
-            if let Some(since) = self.section_fade_since {
-                let raw = (since.elapsed().as_secs_f32() * clamp_animation_speed(ui.settings.animation_speed) / 0.16).clamp(0.0, 1.0);
-                if raw >= 1.0 {
-                    self.section_fade_since = None;
-                    (1.0f32, 0.0f32)
-                } else {
-                    let eased = 1.0 - (1.0 - raw).powi(3);
-                    self.animating = true;
-                    (0.32 + 0.68 * eased, (1.0 - eased) * 8.0)
-                }
-            } else {
-                (1.0, 0.0)
-            }
-        } else {
-            self.section_fade_since = None;
-            (1.0, 0.0)
-        };
         r.push_clip(body);
         let pushed_section_fade = section_alpha < 0.995 && r.push_opacity_layer(body, section_alpha);
         let mut y = top + 6. + section_dy + open_dy - ui.scroll_y;
+        let mut reveal = None;
         if searching {
             let matches = index::results(&self.query);
-            if matches.is_empty() {
-                r.draw_text(
-                    "未找到匹配的设置",
-                    RectF::new(x, y, width, 60.),
-                    15.,
-                    400,
-                    muted,
-                    TextAlign::Center,
-                    true,
-                    false,
-                );
-            }
-            for setting in matches {
-                if y + 60. > top && y < h {
-                    self.link_row(ui, r, RectF::new(x, y, width, 56.), setting);
+            if std::mem::take(&mut self.reveal_result) {
+                let row = y + self.chosen_result(ui, &matches) as f32 * RESULT_H;
+                if row < top + 8. {
+                    reveal = Some(ui.scroll_y + row - top - 8.);
+                } else if row + RESULT_H > h - 8. {
+                    reveal = Some(ui.scroll_y + row + RESULT_H - h + 8.);
                 }
-                y += 62.;
             }
+            y = self.draw_results(ui, r, RectF::new(x, y, width, h), top, &matches);
         } else {
-            ui.settings_locating = self.target.is_some();
-            y = ui.draw_settings_page(r, x, y, width) + 6.;
+            ui.settings_locating = self.target.is_some() || self.tab_steps != 0;
+            y = ui.draw_settings_page(r, x + section_dx, y, width) + 6.;
             ui.settings_locating = false;
         }
         ui.max_scroll_y = (y - section_dy - open_dy + 32. + ui.scroll_y - h).max(0.);
         let mut jumped = false;
-        let mut desired = self.scroll_target;
+        let reveal = reveal.or(self.step_focus(ui, back.is_some(), body));
+        let mut desired = reveal.unwrap_or(self.scroll_target);
+        self.draw_page_focus(ui, r);
         if let Some(setting) = self.target.take() {
             let anchor = setting.anchor(&ui.hit_regions);
             if let Some(rect) = anchor {
@@ -1259,9 +1499,10 @@ impl SettingsSurface {
             if alpha <= 0. {
                 self.highlight = None;
             } else if let Some(rect) = setting.anchor(&ui.hit_regions) {
-                let row = RectF::new(x + 4., rect.center_y() - 21., width - 8., 42.);
-                r.fill_rounded_rect(row, 9., Theme::accent().with_alpha(alpha * 0.10));
-                r.stroke_rounded_rect_inset(row, 9., Theme::accent().with_alpha(alpha * 0.8), 1.4);
+                let half = (rect.h * 0.5).clamp(18., 25.);
+                let row = RectF::new(x + 4., rect.center_y() - half, width - 8., half * 2.);
+                r.fill_rounded_rect(row, 12., Theme::accent().with_alpha(alpha * 0.10));
+                r.stroke_rounded_rect_inset(row, 12., Theme::accent().with_alpha(alpha * 0.8), 1.4);
                 self.animating = true;
             }
         }
@@ -1276,8 +1517,26 @@ impl SettingsSurface {
             rect.h > 0.
         });
         clip_hit_regions_below_topbar(&mut ui.hit_regions, top);
+        // Rows fade out below the title instead of being cut.
+        let under = (ui.scroll_y / 3.).round().clamp(0., 8.) / 8.;
+        if under > 0. {
+            r.fill_linear_gradient_rect(
+                RectF::new(sidebar, top, w - sidebar, 20.),
+                0.,
+                0.,
+                top,
+                0.,
+                top + 20.,
+                bg.with_alpha(under),
+                bg.with_alpha(0.),
+            );
+        }
         if let Some(back) = &back {
-            ui.draw_settings_back_pill(r, x, 32., back, UiAction::CloseSettingsDetail);
+            let right =
+                ui.draw_settings_back_pill(r, x, 32., back, UiAction::CloseSettingsDetail);
+            if self.key_focus == Some(KeyFocus::Back) {
+                draw_focus_ring(r, RectF::new(x, 16., right - x, 32.), 16.);
+            }
         }
         let clamped_target = desired.clamp(0., ui.max_scroll_y);
         self.scroll_target = clamped_target;
@@ -1298,21 +1557,7 @@ impl SettingsSurface {
                 self.animating = true;
             }
         }
-        if ui.max_scroll_y > 0. {
-            let track = RectF::new(w - 14., top, 14., body.h);
-            let height = (body.h * body.h / (body.h + ui.max_scroll_y)).max(34.);
-            let thumb = RectF::new(
-                w - 8.,
-                top + (body.h - height) * ui.scroll_y / ui.max_scroll_y,
-                4.,
-                height,
-            );
-            r.fill_rounded_rect(thumb, 2., Theme::ink(0.27));
-            ui.hit_regions.push(HitRegion {
-                rect: track,
-                action: UiAction::ScrubPageScrollbar { track, thumb },
-            });
-        }
+        self.draw_scrollbar(ui, r, body, dt);
         r.fill_rect(
             RectF::new(0., 0., sidebar, h),
             Theme::sidebar_opaque().with_alpha(1.),
@@ -1383,16 +1628,14 @@ impl SettingsSurface {
         for (i, category) in Section::ALL.into_iter().enumerate() {
             let rect = RectF::new(10., 114. + i as f32 * pitch, sidebar - 20., pitch - 4.);
             let selected = category == section && !searching;
-            if selected || rect.contains(mx, my) {
-                r.fill_rounded_rect(
-                    rect,
-                    10.,
-                    if selected {
-                        Theme::accent_soft()
-                    } else {
-                        Theme::row_hover()
-                    },
-                );
+            let over = !selected && rect.contains(mx, my);
+            let lit = ui.eval_hover_alpha(fnv1a_hover_key("settings_sidebar", category.full_title()), over);
+            let fill = if selected { Theme::accent_soft() } else { Theme::row_hover() };
+            let fill = fill.with_alpha(fill.a * if selected { 1. } else { lit });
+            let fill = if over && ui.mouse_down { fill.with_alpha(fill.a * 1.7) } else { fill };
+            r.fill_rounded_rect(rect, 10., fill);
+            if self.key_focus == Some(KeyFocus::Sidebar) && category == section {
+                draw_focus_ring(r, rect, 10.);
             }
             let icon = RectF::new(21., rect.center_y() - 9., 18., 18.);
             r.draw_icon(
@@ -1423,11 +1666,13 @@ impl SettingsSurface {
         {
             self.links.clear();
             ui.hit_regions.clear();
+            ui.settings_controls.drawn.clear();
             if ui.show_output_device_popover {
                 ui.output_device_popover_open_spring.snap(1.);
                 ui.draw_output_device_popover(r, frame);
             }
             if ui.local_folder_modal.is_some() {
+                ui.local_folder_open_spring.snap(1.);
                 ui.draw_local_folder_picker_modal(r, frame);
             }
             if ui.listen_together.modal_open {
@@ -1504,60 +1749,160 @@ impl SettingsSurface {
             r.draw_icon(*icon, rect.inset(9.5, 9.5), icon_col);
             self.links.push((rect, Link::WindowControl(*cmd)));
         }
+        let scrubbing = matches!(ui.active_drag, Some(ActiveDrag::PageScrollbar { .. }));
         ui.decay_unvisited_hover_alphas(dt);
         self.animating |= ui.has_settling_toggle
             || ui.has_settling_hover
+            || self.scrollbar.is_animating(scrubbing)
             || (!embedded_overlay && r.has_active_glass_motion())
             || (detail == Some(Detail::Plugins) && ui.plugins_ui.has_settling_anims());
         ui.has_settling_toggle = old_settling;
         ui.frame_dt = saved_frame_dt;
     }
-    fn link_row(
+    /// Opacity and offset of the page while it takes the place of another.
+    fn page_transition(&mut self, ui: &AppUi, searching: bool) -> (f32, f32, f32) {
+        let Some(since) = self.section_fade_since.filter(|_| !searching && !ui.settings.reduce_motion)
+        else {
+            self.section_fade_since = None;
+            return (1., 0., 0.);
+        };
+        let secs = if self.page_move == PageMove::Switch { 0.16 } else { 0.26 };
+        let speed = clamp_animation_speed(ui.settings.animation_speed);
+        let raw = since.elapsed().as_secs_f32() * speed / secs;
+        if raw >= 1. {
+            self.section_fade_since = None;
+            return (1., 0., 0.);
+        }
+        self.animating = true;
+        let left = (1. - raw.max(0.)).powi(3);
+        let (dx, dy) = match self.page_move {
+            PageMove::Switch => (0., left * 8.),
+            PageMove::Push => (left * 36., 0.),
+            PageMove::Pop => (left * -36., 0.),
+        };
+        (1. - 0.68 * left, dx, dy)
+    }
+    fn draw_scrollbar(&mut self, ui: &mut AppUi, r: &mut D2DRenderer, body: RectF, dt: f32) {
+        let track = RectF::new(body.right() - 14., body.y, 14., body.h);
+        let held = matches!(ui.active_drag, Some(ActiveDrag::PageScrollbar { .. }));
+        let over = track.contains(ui.mouse_pos.0, ui.mouse_pos.1) && ui.active_drag.is_none();
+        self.scrollbar.step(
+            dt,
+            ui.scroll_y,
+            self.scroll_vel,
+            ui.max_scroll_y,
+            over,
+            held,
+            ui.settings.reduce_motion,
+        );
+        if ui.max_scroll_y <= 0. {
+            return;
+        }
+        let inner = body.inset(0., 4.);
+        let height = (inner.h * body.h / (body.h + ui.max_scroll_y)).max(34.);
+        let width = self.scrollbar.thumb_width(held);
+        let thumb = RectF::new(
+            body.right() - 4. - width,
+            inner.y + (inner.h - height) * ui.scroll_y / ui.max_scroll_y,
+            width,
+            height,
+        );
+        let ink = self.scrollbar.thumb_ink_alpha(held, false);
+        r.fill_rounded_rect(thumb, width * 0.5, Theme::ink(ink));
+        ui.hit_regions.push(HitRegion {
+            rect: track,
+            action: UiAction::ScrubPageScrollbar { track: RectF { y: inner.y, h: inner.h, ..track }, thumb },
+        });
+    }
+    fn chosen_result(&self, ui: &AppUi, found: &[&'static Setting]) -> usize {
+        let first = || found.iter().position(|item| item.unavailable(ui).is_none());
+        self.result.or_else(first).unwrap_or(0).min(found.len().saturating_sub(1))
+    }
+    /// The settings found for a search as one card, or what to do when there are none.
+    fn draw_results(
         &mut self,
-        ui: &AppUi,
+        ui: &mut AppUi,
         r: &mut D2DRenderer,
-        rect: RectF,
+        area: RectF,
+        top: f32,
+        found: &[&'static Setting],
+    ) -> f32 {
+        if found.is_empty() {
+            let mid = area.center_x();
+            r.draw_icon(
+                SfIcon::Search,
+                RectF::new(mid - 17., area.y + 56., 34., 34.),
+                Theme::ink(0.26),
+            );
+            let typed = self.query.trim();
+            r.draw_text(
+                &format!("未找到与“{typed}”匹配的设置"),
+                RectF::new(area.x, area.y + 106., area.w, 26.),
+                17.,
+                600,
+                Theme::text_primary(),
+                TextAlign::Center,
+                true,
+                false,
+            );
+            r.draw_text(
+                "请检查拼写，或换一个关键词。",
+                RectF::new(area.x, area.y + 134., area.w, 22.),
+                13.,
+                400,
+                Theme::text_secondary(),
+                TextAlign::Center,
+                true,
+                false,
+            );
+            return area.y + 170.;
+        }
+        let chosen = self.focused.then(|| self.chosen_result(ui, found));
+        let card = RectF::new(area.x, area.y, area.w, RESULT_H * found.len() as f32);
+        AppUi::draw_ipad_card_box(r, card, false);
+        for (i, setting) in found.iter().enumerate() {
+            let row = RectF::new(area.x, area.y + i as f32 * RESULT_H, area.w, RESULT_H);
+            if row.bottom() < top || row.y > area.h {
+                continue;
+            }
+            if i > 0 {
+                AppUi::draw_ipad_divider(r, row.x + 40., row.w - 40., row.y);
+            }
+            self.draw_result(ui, r, row, setting, chosen == Some(i));
+        }
+        card.bottom() + 8.
+    }
+    fn draw_result(
+        &mut self,
+        ui: &mut AppUi,
+        r: &mut D2DRenderer,
+        row: RectF,
         setting: &'static Setting,
+        chosen: bool,
     ) {
         let unavailable = setting.unavailable(ui);
-        let hovered =
-            unavailable.is_none() && rect.contains(ui.mouse_pos.0, ui.mouse_pos.1);
-        r.fill_rounded_rect(
-            rect,
-            12.,
-            if hovered {
-                Theme::row_hover()
-            } else {
-                Theme::card_surface()
-            },
-        );
-        let label = RectF::new(
-            rect.x + 17.,
-            rect.y,
-            rect.w - 55.,
-            33.,
-        );
-        r.draw_text_raw(
-            &setting.label_text(),
-            label,
-            14.,
-            500,
-            if unavailable.is_some() {
-                Theme::text_secondary()
-            } else {
-                Theme::text_primary()
-            },
-            TextAlign::Left,
-            true,
-            false,
-        );
+        if chosen {
+            r.fill_rounded_rect(row.inset(4., 4.), 12., Theme::accent_soft());
+        }
+        if unavailable.is_none() {
+            ui.draw_settings_row_highlight(r, row);
+        }
+        let light = Theme::is_light();
+        let accent = setting.section.badge_accent(light);
+        let dim = if unavailable.is_some() { 0.5 } else { 1. };
+        let chip = RectF::new(row.x + 16., row.center_y() - 14., 28., 28.);
+        r.fill_rounded_rect(chip, 8., accent.with_alpha(if light { 0.12 } else { 0.18 } * dim));
+        r.draw_icon(setting.section.icon(), chip.inset(6.5, 6.5), accent.with_alpha(dim));
+        let label = RectF::new(chip.right() + 14., row.y + 9., row.right() - chip.right() - 50., 20.);
+        let ink = if unavailable.is_some() { Theme::text_secondary() } else { Theme::text_primary() };
+        self.draw_result_label(r, label, &setting.label_text(), ink);
         let place = setting.place();
         r.draw_text_raw(
             &match &unavailable {
                 Some(reason) => format!("{place} · {reason}"),
                 None => place,
             },
-            RectF::new(label.x, rect.y + 29., label.w, 20.),
+            RectF::new(label.x, label.bottom() + 1., label.w, 18.),
             12.,
             400,
             Theme::text_secondary(),
@@ -1570,10 +1915,37 @@ impl SettingsSurface {
         }
         r.draw_icon(
             SfIcon::ChevronRight,
-            RectF::new(rect.right() - 28., rect.center_y() - 6., 12., 12.),
-            Theme::text_muted(),
+            RectF::new(row.right() - 28., row.center_y() - 6.5, 13., 13.),
+            Theme::ink(0.34),
         );
-        self.links.push((rect, Link::Target(setting)));
+        self.links.push((row, Link::Target(setting)));
+    }
+    /// The label of a result with the part that was typed in the accent colour.
+    fn draw_result_label(&self, r: &mut D2DRenderer, rect: RectF, label: &str, ink: Color) {
+        const SIZE: f32 = 14.5;
+        let low = label.to_lowercase();
+        let typed = self.query.trim().to_lowercase();
+        // Only where lower case has the same length do positions in it hold for the label.
+        let found = low.find(&typed).filter(|_| low.len() == label.len() && !typed.is_empty());
+        let found = found.map(|at| (at, at + typed.len()));
+        let found = found.filter(|&(a, b)| label.is_char_boundary(a) && label.is_char_boundary(b));
+        let Some((a, b)) = found.filter(|_| {
+            r.measure_single_line_text_width(label, SIZE, 500) < rect.w - 8.
+        }) else {
+            r.draw_text_raw(label, rect, SIZE, 400, ink, TextAlign::Left, true, false);
+            return;
+        };
+        let mut x = rect.x;
+        for (part, weight, color) in [
+            (&label[..a], 400, ink),
+            (&label[a..b], 600, Theme::accent()),
+            (&label[b..], 400, ink),
+        ] {
+            let w = r.measure_single_line_text_width(part, SIZE, weight);
+            let at = RectF::new(x, rect.y, w + 4., rect.h);
+            r.draw_text_raw(part, at, SIZE, weight, color, TextAlign::Left, true, false);
+            x += w;
+        }
     }
 }
 

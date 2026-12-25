@@ -302,7 +302,7 @@ impl D2DRenderer {
             let half = sw * 0.5;
             let ring_r = rect.inset(half, half);
             if ring_r.w > 1.0 && ring_r.h > 1.0 {
-                self.stroke_rounded_rect(
+                self.stroke_rounded_rect_raw(
                     ring_r,
                     (rad - half).max(0.0),
                     Theme::accent().with_alpha(0.75 * fa),
@@ -772,7 +772,7 @@ impl D2DRenderer {
                 if rim.a > 0.004 {
                     let br = r.inset(0.5, 0.5);
                     if br.w > 2.0 && br.h > 2.0 {
-                        self.stroke_rounded_rect(br, (rad - 0.5).max(0.0), rim, 1.0);
+                        self.stroke_rounded_rect_raw(br, (rad - 0.5).max(0.0), rim, 1.0);
                     }
                 }
                 self.draw_uniform_frosted_hover_highlight(r, rad, hover_t * op, press_t * op, false);
@@ -784,7 +784,7 @@ impl D2DRenderer {
                     } else {
                         Color::rgba(255, 255, 255, 0.08 * op)
                     };
-                    self.stroke_rounded_rect(ir, (rad - 1.0).max(0.0), inner_col, 1.0);
+                    self.stroke_rounded_rect_raw(ir, (rad - 1.0).max(0.0), inner_col, 1.0);
                 }
                 let rim = self.solid_outer_rim_color(op);
                 if rim.a > 0.004 {
@@ -938,7 +938,7 @@ impl D2DRenderer {
             // 4. Strictly VERTICAL Top & Bottom Specular Rim (+ dark contour in Dark Mode only)
             self.draw_vertical_glass_rim(r, rad, hover_t, rim_op * op, dark_sep * op);
             if style == UiSurfaceStyle::LiquidGlass && !self.light_mode {
-                self.stroke_rounded_rect(r, rad, Color::rgba(0, 0, 0, 0.20 * op), 1.0);
+                self.stroke_rounded_rect_raw(r, rad, Color::rgba(0, 0, 0, 0.20 * op), 1.0);
             }
         }
 
@@ -4082,7 +4082,7 @@ impl D2DRenderer {
         let scale = if is_button { 0.78 } else { 1.0 };
         if !self.light_mode {
             let side_dark = Color::rgba(0, 0, 0, 0.24 * op * scale);
-            self.stroke_rounded_rect(rect, rad, side_dark, if is_button { 1.0 } else { 1.1 });
+            self.stroke_rounded_rect_raw(rect, rad, side_dark, if is_button { 1.0 } else { 1.1 });
         }
 
         let inset = if is_button { 0.75 } else { 0.85 };
@@ -4319,7 +4319,7 @@ impl D2DRenderer {
                 self.fill_rounded_rect(rect, rad, fill);
                 let ir = rect.inset(1.0, 1.0);
                 if ir.w > 4.0 && ir.h > 4.0 {
-                    self.stroke_rounded_rect(
+                    self.stroke_rounded_rect_raw(
                         ir,
                         (rad - 1.0).max(0.0),
                         Color::rgba(255, 255, 255, 0.55 * fade_op),
@@ -4340,7 +4340,7 @@ impl D2DRenderer {
                 self.fill_rounded_rect(rect, rad, fill);
                 let ir = rect.inset(1.0, 1.0);
                 if ir.w > 4.0 && ir.h > 4.0 {
-                    self.stroke_rounded_rect(
+                    self.stroke_rounded_rect_raw(
                         ir,
                         (rad - 1.0).max(0.0),
                         Color::rgba(255, 255, 255, 0.09 * fade_op),
@@ -4424,7 +4424,7 @@ impl D2DRenderer {
             if rim.a > 0.004 {
                 let br = rect.inset(0.5, 0.5);
                 if br.w > 2.0 && br.h > 2.0 {
-                    self.stroke_rounded_rect(br, (rad - 0.5).max(0.0), rim, 1.0);
+                    self.stroke_rounded_rect_raw(br, (rad - 0.5).max(0.0), rim, 1.0);
                 }
             }
             return;
@@ -5444,7 +5444,7 @@ impl D2DRenderer {
             let opaque = frosted_tint.with_alpha(1.0);
             if rad > 0.25 {
                 self.fill_rounded_rect(sb_rect, rad, opaque);
-                self.stroke_rounded_rect(sb_rect, rad, hairline_col, 1.0);
+                self.stroke_rounded_rect_raw(sb_rect, rad, hairline_col, 1.0);
             } else {
                 self.fill_rect(sb_rect, opaque);
                 self.draw_line(
@@ -5887,7 +5887,7 @@ impl D2DRenderer {
             } else {
                 Color::rgba(255, 255, 255, 0.16)
             };
-            self.stroke_rounded_rect(sb_rect, rad, card_rim, 1.0);
+            self.stroke_rounded_rect_raw(sb_rect, rad, card_rim, 1.0);
         } else {
             if is_light {
                 // Subtle frosted inner highlight + crisp hairline separator
@@ -6598,7 +6598,7 @@ impl D2DRenderer {
                 } else {
                     Color::rgba(0, 0, 0, top_shadow_a * mul)
                 };
-                self.stroke_rounded_rect(ir, (rad - inset).max(0.0), sh_col, sw);
+                self.stroke_rounded_rect_raw(ir, (rad - inset).max(0.0), sh_col, sw);
             }
         }
         self.pop_clip();
@@ -6616,7 +6616,7 @@ impl D2DRenderer {
         };
         let cr = rect.inset(0.6, 0.6);
         if cr.w > 4.0 && cr.h > 4.0 {
-            self.stroke_rounded_rect(cr, (rad - 0.6).max(0.0), catch_col, 1.05);
+            self.stroke_rounded_rect_raw(cr, (rad - 0.6).max(0.0), catch_col, 1.05);
         }
         self.pop_clip();
     }

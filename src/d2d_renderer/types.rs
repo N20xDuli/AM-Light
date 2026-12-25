@@ -1380,7 +1380,7 @@ pub enum TextAlign {
     Right,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SfIcon {
     House,
     Grid,
@@ -1449,6 +1449,8 @@ pub enum SfIcon {
     Layers,
     /// Clean rounded solid surface square (Solid mode).
     SquareBox,
+    /// Over-ear headphones (output device).
+    Headphones,
     /// Horizontal text alignment icons (Lyrics alignment).
     AlignLeft,
     AlignCenter,
@@ -1459,6 +1461,8 @@ pub enum SfIcon {
     Flame,
     /// Rounded dual-antenna TV glyph (Bilibili brand mark).
     BiliTv,
+    /// Circled "i" (About).
+    Info,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1512,30 +1516,23 @@ pub enum GpuShaderDrawOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
 pub(in crate::d2d_renderer) enum IconGeomKind {
+    /// Stroked or filled part of an `icon_art` glyph.
+    ArtStroke(SfIcon),
+    ArtFill(SfIcon),
     RadioArcs,
-    MicArc,
     PersonShoulders,
-    DownloadArrow,
-    StarFill,
     MusicNoteFill,
-    PlayFill,
-    PrevFill,
-    NextFill,
-    ShuffleStrokes,
-    RepeatArrow,
-    RepeatOneDigit,
     TranslateStrokes,
-    CheckStroke,
     SpeakerBodyFill,
     SpeakerWaveStroke,
-    FolderStroke,
-    RefreshArc,
-    SparklesFill,
-    WinRestoreBack,
+    /// Loudspeaker cut in two along the mute slash.
+    SpeakerCutFill,
+    HeadphonesBand,
+    /// One arrow of the skip glyphs; `true` points forward.
+    SkipArrow(bool),
     FullscreenEnter,
     FullscreenExit,
     NetEaseSwirl,
-    UploadArrow,
     ListenTogetherPeople,
     HeartOutline,
     HeartbeatPulse,

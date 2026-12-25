@@ -513,6 +513,7 @@ impl AppUi {
             None => {}
         }
         self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
+        self.queue_row_was_removed(idx);
     }
 
     /// Moves row `from` so that it ends up at row `to`. "Play next" songs sit in front of the rest
@@ -563,18 +564,6 @@ impl AppUi {
         self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
     }
 
-    /// Row of the queue popover a song dragged to `y` would drop on.
-    pub(in crate::app_ui) fn queue_drop_row(&self, y: f32) -> usize {
-        let first = self.cached_queue_upcoming_at;
-        let end = if self.base_queue_editable() {
-            self.cached_queue_tracks.len()
-        } else {
-            first + self.play_next_queue.len()
-        };
-        let rel = y - (self.queue_popover_rect.y + 40.0) + self.queue_scroll_y;
-        ((rel / 40.0).floor().max(0.0) as usize).clamp(first, end.saturating_sub(1).max(first))
-    }
-
     /// Picks up row `idx` of the queue popover. The current and past songs cannot be moved, so a
     /// press on them stays an ordinary click.
     pub(in crate::app_ui) fn begin_queue_row_drag(&mut self, idx: usize, y: f32) -> bool {
@@ -611,7 +600,9 @@ impl AppUi {
         if !moved {
             self.execute_action(UiAction::JumpQueueIndex(drag.from));
         } else if self.queue_popover_rect.inset(-40.0, -40.0).contains(x, y) {
-            self.move_queue_row(drag.from, self.queue_drop_row(y));
+            let to = self.queue_drop_row(y);
+            self.move_queue_row(drag.from, to);
+            self.queue_fx.row_moved(drag.from, to);
         }
     }
 

@@ -1218,6 +1218,7 @@ impl AppUi {
         self.home_sections.clear();
         self.browse_sections.clear();
         self.expanded_shelf_ids.clear();
+        self.shelves.clear();
         self.expanded_shelves_rev = self.expanded_shelves_rev.wrapping_add(1);
         self.recent_history_bundle = PlayHistoryBundle::default();
         self.active_history_tab = if next.is_apple_music() {
@@ -1295,6 +1296,7 @@ impl AppUi {
         self.nav_history
             .retain(|entry| Self::is_route_compatible_with_backend(&entry.route, next));
         self.nav_history.dedup_by(|b, a| a.route == b.route);
+        self.nav_forward.clear();
         let next_prefix = format!("{next:?}:");
         self.detail_history_cache.retain(|(k, d, _)| {
             k.starts_with(&next_prefix)
@@ -2678,6 +2680,14 @@ impl AppUi {
         }
     }
 
+    pub(in crate::app_ui) fn clear_search_results(&mut self) {
+        self.search_artists.clear();
+        self.search_albums.clear();
+        self.search_playlists.clear();
+        self.search_songs.clear();
+        self.search_results_rev = self.search_results_rev.wrapping_add(1);
+    }
+
     pub fn cancel_in_flight_search(&mut self) {
         if let Some(h) = self.search_task_abort.take() {
             h.abort();
@@ -2878,36 +2888,45 @@ impl AppUi {
         }
     }
 
+    /// Remembers a search. While the box has focus every pause sends the text so far, so a text
+    /// that grows replaces its own beginning, and one that shrinks leaves the longer one alone.
     pub(in crate::app_ui) fn record_recent_search(&mut self, q: &str) {
         let clean = q.trim();
         if clean.is_empty() {
             return;
         }
-        let lower = clean.to_ascii_lowercase();
-        self.search_recent_queries
-            .retain(|x| x.to_ascii_lowercase() != lower);
+        let lower = clean.to_lowercase();
+        if self.search_focused {
+            if let Some(top) = self.search_recent_queries.first().map(|t| t.to_lowercase()) {
+                if top.len() > lower.len() && top.starts_with(&lower) {
+                    return;
+                }
+                if lower.starts_with(&top) {
+                    self.search_recent_queries.remove(0);
+                }
+            }
+        }
+        self.search_recent_queries.retain(|x| x.to_lowercase() != lower);
         self.search_recent_queries.insert(0, clean.to_string());
         self.search_recent_queries.truncate(8);
     }
 
     /// Searches for text the user has stopped typing, without pressing Enter.
     pub(in crate::app_ui) fn dispatch_typed_search(&mut self, query: String) {
-        let recent = self.search_recent_queries.clone();
         // Whoever opened another page right after typing stays there; the results wait.
         let left = self.typed_search_route.take().is_some_and(|r| r != self.route);
         if left {
-            self.start_search(query.clone(), 1, false);
+            self.start_search(query, 1, false);
         } else {
-            self.dispatch_search(query.clone());
+            self.dispatch_search(query);
         }
-        // Text on its way to a longer one, or being erased, is no search of its own.
-        let typed = query.to_lowercase();
-        if let Some(newest) = recent.first().map(|q| q.to_lowercase()) {
-            if newest != typed && newest.starts_with(&typed) {
-                self.search_recent_queries = recent;
-            } else if newest != typed && typed.starts_with(&newest) {
-                self.search_recent_queries.remove(1);
-            }
+    }
+
+    /// Keeps the recent searches for the next start.
+    pub(in crate::app_ui) fn store_recent_searches(&mut self) {
+        if self.settings.recent_searches != self.search_recent_queries {
+            self.settings.recent_searches = self.search_recent_queries.clone();
+            self.save_settings();
         }
     }
 
@@ -2957,11 +2976,11 @@ impl AppUi {
         self.search_page = target_page;
         self.search_loading = true;
         self.search_error = None;
+        // While typing, the page keeps the last answer (dimmed) until the next one is here.
         if self.search_completed_query != q {
-            self.search_artists.clear();
-            self.search_albums.clear();
-            self.search_playlists.clear();
-            self.search_songs.clear();
+            if !self.search_focused {
+                self.clear_search_results();
+            }
             self.search_num_pages = 1;
             self.search_total_results = 0;
             self.search_has_more = false;

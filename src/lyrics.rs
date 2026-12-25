@@ -631,6 +631,29 @@ pub struct ParsedLyrics {
 }
 
 impl ParsedLyrics {
+    /// `true` for lyrics that came without timing: [`parse_unsynced_plain_lyrics`] spreads such
+    /// lines evenly from 0.5 s, and an LRC file can stamp every line 0. Told by the stamps, not by
+    /// a stored flag, so that lyrics cached on disk by older versions are recognised too.
+    pub fn is_plain_text(&self) -> bool {
+        if self.lines.len() < 2 || self.is_syllable_synced {
+            return false;
+        }
+        let first = &self.lines[0];
+        if self.lines.iter().any(|l| l.has_word_sync) {
+            return false;
+        }
+        if self.lines.iter().all(|l| l.start_sec == 0.0) {
+            return true;
+        }
+        let step = first.end_sec - first.start_sec;
+        (first.start_sec - 0.5).abs() < 1e-6
+            && self.lines.len() >= 4
+            && self.lines.iter().enumerate().all(|(i, l)| {
+                (l.start_sec - (0.5 + i as f64 * step)).abs() < 1e-6
+                    && (l.end_sec - l.start_sec - step).abs() < 1e-6
+            })
+    }
+
     /// Deterministic 64-bit FNV-1a fingerprint covering source, sync granularity, all line texts,
     /// translations, backing vocals, and millisecond timestamps so source switches & edits
     /// always invalidate layout/bitmap/animator caches cleanly.
@@ -843,6 +866,10 @@ pub struct LineAnimState {
     pub press_spring: Spring1D,
     pub active_blend: Spring1D,
     pub blur_spring: Spring1D,
+    /// Text opacity while the line is not sung. Eases as the song moves nearer or further away.
+    pub rest_alpha: Spring1D,
+    /// Hover plate, `0.0..=1.0`.
+    pub hover_blend: Spring1D,
     pub syllable_lifts: Vec<Spring1D>,
     pub bg_syllable_lifts: Vec<Spring1D>,
     pub char_lifts: Vec<Spring1D>,
@@ -870,6 +897,8 @@ impl LineAnimState {
             // Smooth lightly-damped active blend & blur springs so lines glide organically into focus
             active_blend: Spring1D::new(0.0, 1.0, 115.0, 18.8),
             blur_spring: Spring1D::new(0.0, 1.0, 122.0, 20.4),
+            rest_alpha: Spring1D::new(LyricsAnimator::rest_alpha_at(4), 1.0, 122.0, 22.1),
+            hover_blend: Spring1D::new(0.0, 1.0, 260.0, 32.3),
             syllable_lifts: vec![Spring1D::syllable_lift(0.0); syllable_count],
             bg_syllable_lifts: vec![Spring1D::syllable_lift(0.0); bg_syllable_count],
             char_lifts: vec![Spring1D::char_lift(0.0); char_count],
@@ -893,12 +922,57 @@ impl LineAnimState {
     }
 }
 
+/// Look of the three interlude dots at one moment, see [`eval_interlude_dots`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InterludeDotsLook {
+    /// Scale of the whole group around its centre.
+    pub scale: f32,
+    /// Opacity of each dot.
+    pub alphas: [f32; 3],
+}
+
+/// The dots breathe as one group while they fill up from left to right. Just before the vocals come
+/// back they swell, then shrink away.
+pub fn eval_interlude_dots(st: &InterludeDotsState, reduce_motion: bool) -> InterludeDotsLook {
+    const POP_SEC: f32 = 0.95;
+    const VANISH_SEC: f32 = 0.30;
+    let smooth = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let env = st.scale_alpha.clamp(0.0, 1.0);
+    let alphas = std::array::from_fn(|d| {
+        let fill = smooth(st.progress * 3.0 - d as f32);
+        (0.26 + 0.72 * fill) * smooth(env * 1.6)
+    });
+    if reduce_motion {
+        return InterludeDotsLook { scale: 1.0, alphas };
+    }
+    let rem = st.remaining_sec.max(0.0);
+    let breath = 1.0 + 0.085 * (st.elapsed_sec * std::f32::consts::TAU / 3.6).sin();
+    let scale = if rem < VANISH_SEC {
+        1.26 * smooth(rem / VANISH_SEC)
+    } else if rem < POP_SEC {
+        let t = smooth((POP_SEC - rem) / (POP_SEC - VANISH_SEC));
+        breath + (1.26 - breath) * t
+    } else {
+        breath
+    };
+    InterludeDotsLook {
+        scale: scale * smooth(st.elapsed_sec / 0.42),
+        alphas,
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct InterludeDotsState {
     pub visible: bool,
     pub after_line_idx: Option<usize>, // None = intro before line 0
     pub progress: f32,                 // 0.0 .. 1.0
     pub scale_alpha: f32,              // 0.0 .. 1.0 entrance/exit envelope
+    /// Seconds since the break began, and until the dots have to be gone.
+    pub elapsed_sec: f32,
+    pub remaining_sec: f32,
 }
 
 impl Default for InterludeDotsState {
@@ -908,6 +982,8 @@ impl Default for InterludeDotsState {
             after_line_idx: None,
             progress: 0.0,
             scale_alpha: 0.0,
+            elapsed_sec: 0.0,
+            remaining_sec: 0.0,
         }
     }
 }
@@ -931,6 +1007,18 @@ pub struct LyricsAnimator {
     pub latin_by_word: bool,
     /// Vertical lift distance multiplier (`0.40` = Small, `0.70` = Medium, `1.00` = Large / current max).
     pub lift_distance_scale: f32,
+    /// Lines take their place at once instead of gliding there.
+    pub reduce_motion: bool,
+    /// Lyrics without timing: evenly lit, and they stay where the user scrolled them.
+    pub plain_text: bool,
+    /// Fade-in of the whole column (`0.0 -> 1.0`) after a track change or a far seek.
+    pub column_fade: f32,
+    /// Line the column was resting on when the user began to scroll. The text must not drift away
+    /// under the wheel while the song goes on.
+    browse_anchor: Option<usize>,
+    layout_anchor_idx: usize,
+    /// How far the wheel may move the column, up and down.
+    user_scroll_range: (f32, f32),
     interlude_latched: Option<Option<usize>>,
     layout_initialized: bool,
     heights_backfilled: bool,
@@ -961,6 +1049,12 @@ impl Default for LyricsAnimator {
             hovered_line: None,
             latin_by_word: true,
             lift_distance_scale: LyricsLiftDistance::Large.scale(),
+            reduce_motion: false,
+            plain_text: false,
+            column_fade: 1.0,
+            browse_anchor: None,
+            layout_anchor_idx: 0,
+            user_scroll_range: (-12_000.0, 12_000.0),
             interlude_latched: None,
             layout_initialized: false,
             heights_backfilled: false,
@@ -989,6 +1083,31 @@ impl LyricsAnimator {
     pub const INTERLUDE_MIN_SEC: f64 = 7.0; // Specs.instrumentalBreakVisualizationMinSeconds = 7.0 (+464)
     pub const INTERLUDE_HEIGHT: f32 = 40.0; // Specs.instrumentalBreakViewHeight = 40.0 (+480)
     pub const LINE_SPACING_IPAD: f32 = 28.0; // Specs.lineSpacing = 25.0+ (+80)
+    /// Text opacity of every line while the user scrolls through the song.
+    pub const BROWSE_ALPHA: f32 = 0.62;
+    /// Text opacity of the line under the pointer (`Specs.highlightLabelAlpha`).
+    pub const HOVER_ALPHA: f32 = 0.85;
+    /// Text opacity of lyrics that have no timing.
+    pub const PLAIN_ALPHA: f32 = 0.92;
+    /// Seconds the column takes to fade in after a track change or a far seek.
+    pub const COLUMN_FADE_SEC: f32 = 0.32;
+    /// Seconds without a wheel turn before the column goes back to the sung line.
+    const BROWSE_HOLD: Duration = Duration::from_millis(3200);
+    /// A jump longer than this is not flown over line by line.
+    fn far_jump_dip(viewport_h: f32) -> f32 {
+        (viewport_h * 1.4).max(640.0)
+    }
+
+    /// Resting text opacity of a line `dist` lines away from the sung one.
+    pub const fn rest_alpha_at(dist: usize) -> f32 {
+        match dist {
+            0 => 0.46,
+            1 => 0.34,
+            2 => 0.26,
+            3 => 0.20,
+            _ => 0.14,
+        }
+    }
 
     pub fn bind_lyrics(&mut self, key: &str, lyrics: &ParsedLyrics) {
         self.bind_lyrics_with_hash(key, lyrics, lyrics.content_hash());
@@ -1006,8 +1125,15 @@ impl LyricsAnimator {
             return;
         }
         let same_track_rebind = self.track_key == key && !key.is_empty();
+        let replaces_other_track = !self.track_key.is_empty() && !same_track_rebind;
         self.track_key = key.to_string();
         self.bound_content_hash = chash;
+        self.plain_text = lyrics.is_plain_text();
+        self.column_fade = if replaces_other_track && !lyrics.lines.is_empty() && !self.reduce_motion {
+            0.0
+        } else {
+            1.0
+        };
         self.primary_active_idx = None;
         self.secondary_active_idx = None;
         if !same_track_rebind {
@@ -1015,6 +1141,7 @@ impl LyricsAnimator {
             self.user_scroll_target = 0.0;
             self.user_scroll_vel = 0.0;
             self.user_scroll_until = None;
+            self.browse_anchor = None;
         }
         self.pressed_line = None;
         self.hovered_line = None;
@@ -1022,6 +1149,7 @@ impl LyricsAnimator {
         self.layout_initialized = false;
         self.heights_backfilled = false;
         self.last_anchor_idx = 0;
+        self.layout_anchor_idx = 0;
         self.last_playhead_sec = -1.0;
         self.last_line_playhead_sec = -1.0;
         self.interlude = InterludeDotsState::default();
@@ -1086,6 +1214,7 @@ impl LyricsAnimator {
         self.user_scroll_target = 0.0;
         self.user_scroll_vel = 0.0;
         self.user_scroll_until = None;
+        self.browse_anchor = None;
         self.interlude_latched = None;
         self.last_playhead_sec = -1.0;
         self.last_line_playhead_sec = -1.0;
@@ -1094,6 +1223,7 @@ impl LyricsAnimator {
             self.primary_active_idx = Some(target_line_idx);
             self.secondary_active_idx = None;
             self.last_anchor_idx = target_line_idx;
+            self.layout_anchor_idx = target_line_idx;
         }
     }
 
@@ -1123,6 +1253,7 @@ impl LyricsAnimator {
         self.user_scroll_target = 0.0;
         self.user_scroll_vel = 0.0;
         self.user_scroll_until = None;
+        self.browse_anchor = None;
         self.interlude_latched = None;
         self.last_playhead_sec = -1.0;
         self.last_line_playhead_sec = -1.0;
@@ -1162,7 +1293,7 @@ impl LyricsAnimator {
         } else {
             self.last_viewport_h.max(400.0)
         };
-        let anchor_idx = self.last_anchor_idx.min(n - 1);
+        let anchor_idx = self.layout_anchor_idx.min(n - 1);
         let vp_scale = (eff_vp_h / 720.0).clamp(0.92, 1.55);
         let dyn_line_spacing = Self::LINE_SPACING_IPAD * vp_scale;
 
@@ -1193,8 +1324,44 @@ impl LyricsAnimator {
     }
 
     pub fn on_user_wheel(&mut self, delta_px: f32) {
-        self.user_scroll_target = (self.user_scroll_target - delta_px).clamp(-12000.0, 12000.0);
-        self.user_scroll_until = Some(Instant::now() + Duration::from_millis(3200));
+        let (lo, hi) = self.user_scroll_range;
+        self.user_scroll_target = (self.user_scroll_target - delta_px).clamp(lo, hi);
+        let hold = if self.plain_text {
+            Duration::from_secs(24 * 3600)
+        } else {
+            Self::BROWSE_HOLD
+        };
+        self.user_scroll_until = Some(Instant::now() + hold);
+    }
+
+    /// `true` while another frame would draw the column differently, playback aside.
+    pub fn is_moving(&self) -> bool {
+        if self.line_states.is_empty() {
+            return false;
+        }
+        self.column_fade < 1.0
+            || (self.user_scroll_until.is_some() && !self.plain_text)
+            || (self.user_scroll_offset - self.user_scroll_target).abs() > 0.25
+            || self.user_scroll_vel.abs() > 0.5
+            || !self.interlude_height_spring.is_settled()
+            || self.line_states.iter().any(|s| {
+                !s.y_spring.is_settled()
+                    || s.stagger_delay_rem > 0.0
+                    || !s.press_spring.is_settled_norm()
+                    || !s.blur_spring.is_settled()
+                    || !s.scale_spring.is_settled_norm()
+                    || !s.active_blend.is_settled_norm()
+                    || !s.rest_alpha.is_settled_norm()
+                    || !s.hover_blend.is_settled_norm()
+                    || s.char_lifts.iter().any(|l| !l.is_settled_norm())
+                    || s.bg_char_lifts.iter().any(|l| !l.is_settled_norm())
+            })
+    }
+
+    /// Opacity factor of the whole column for the current `column_fade`.
+    pub fn column_opacity(&self) -> f32 {
+        let t = self.column_fade.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
     }
 
     pub fn is_user_scrolling(&self) -> bool {
@@ -1249,17 +1416,37 @@ impl LyricsAnimator {
             1.0 / 60.0
         };
         let is_hitch = dt_clean > Spring1D::HITCH_DT_THRESHOLD_SEC;
+        if self.reduce_motion {
+            self.column_fade = 1.0;
+        } else if self.column_fade < 1.0 {
+            self.column_fade = (self.column_fade + dt_clean / Self::COLUMN_FADE_SEC).min(1.0);
+        }
 
         // Smooth 2nd-order critically-damped manual scroll + auto-return to synced anchor
         if let Some(until) = self.user_scroll_until {
             if Instant::now() >= until {
                 self.user_scroll_until = None;
                 self.user_scroll_target = 0.0;
+                if self.user_scroll_offset.abs() > Self::far_jump_dip(viewport_h) {
+                    // Too far to fly back: hand the distance to the lines, which fade over instead.
+                    for st in &mut self.line_states {
+                        st.y_spring.value -= self.user_scroll_offset;
+                        st.y_spring.velocity = 0.0;
+                    }
+                    self.user_scroll_offset = 0.0;
+                    self.user_scroll_vel = 0.0;
+                }
+            } else {
+                let (lo, hi) = self.user_scroll_range;
+                self.user_scroll_target = self.user_scroll_target.clamp(lo, hi);
             }
         } else {
             self.user_scroll_target = 0.0;
         }
-        {
+        if self.reduce_motion {
+            self.user_scroll_offset = self.user_scroll_target;
+            self.user_scroll_vel = 0.0;
+        } else {
             let k = if self.user_scroll_until.is_some() { 320.0f32 } else { 90.0f32 };
             let c = if self.user_scroll_until.is_some() { 35.8f32 } else { 19.2f32 };
             let mut scroll_sp = Spring1D {
@@ -1303,6 +1490,8 @@ impl LyricsAnimator {
         let mut interlude_after: Option<usize> = None;
         let mut interlude_prog = 0.0f32;
         let mut interlude_env = 0.0f32;
+        let mut interlude_into = 0.0f32;
+        let mut interlude_rem = 0.0f32;
 
         let first_start = lyrics.lines[0].vocal_start_sec();
         let intro_latched = self.interlude_latched == Some(None);
@@ -1317,6 +1506,8 @@ impl LyricsAnimator {
             let span = intro_exit.max(0.1);
             interlude_prog = (line_playhead_sec / span).clamp(0.0, 1.0) as f32;
             let rem = (intro_exit - line_playhead_sec).max(0.0) as f32;
+            interlude_into = line_playhead_sec as f32;
+            interlude_rem = rem;
             interlude_env = if rem < 0.35 {
                 (rem / 0.35).clamp(0.0, 1.0)
             } else {
@@ -1353,6 +1544,8 @@ impl LyricsAnimator {
                         ((line_playhead_sec - prev_end) / eff_span).clamp(0.0, 1.0) as f32;
                     let into = (line_playhead_sec - prev_end) as f32;
                     let rem = (exit_t - line_playhead_sec).max(0.0) as f32;
+                    interlude_into = into;
+                    interlude_rem = rem;
                     interlude_env = (into / 0.42).min(rem / 0.35).clamp(0.0, 1.0);
                     break;
                 }
@@ -1369,6 +1562,8 @@ impl LyricsAnimator {
             after_line_idx: interlude_after,
             progress: interlude_prog,
             scale_alpha: interlude_env,
+            elapsed_sec: interlude_into,
+            remaining_sec: interlude_rem,
         };
         self.interlude_height_spring.target = if interlude_vis {
             Self::INTERLUDE_HEIGHT + 16.0
@@ -1462,6 +1657,11 @@ impl LyricsAnimator {
             }
         }
 
+        if self.plain_text {
+            active_1 = None;
+            active_2 = None;
+        }
+
         // 3. Anchor line index (`Specs.selectedLinePosition` at ~24% of viewport height on iPad)
         let anchor_idx = if interlude_vis {
             match interlude_after {
@@ -1491,8 +1691,17 @@ impl LyricsAnimator {
             last_past.unwrap_or(0)
         };
 
+        // While the user scrolls, the column keeps resting on the line it was on, so the text under
+        // the wheel does not shift each time the song reaches a new line.
+        let prev_anchor_idx = self.layout_anchor_idx;
+        let sung_anchor_idx = anchor_idx;
+        let anchor_idx = if self.user_scroll_until.is_some() && self.layout_initialized {
+            (*self.browse_anchor.get_or_insert(prev_anchor_idx)).min(lyrics.lines.len() - 1)
+        } else {
+            self.browse_anchor = None;
+            sung_anchor_idx
+        };
         let scroll_ref_idx = anchor_idx;
-        let prev_anchor_idx = self.last_anchor_idx;
         let line_changed = self.layout_initialized && prev_anchor_idx != anchor_idx;
         let anchor_jump = if self.layout_initialized {
             anchor_idx.abs_diff(prev_anchor_idx)
@@ -1502,7 +1711,8 @@ impl LyricsAnimator {
         let flush_stagger = is_hitch || anchor_jump >= 2;
         self.primary_active_idx = active_1;
         self.secondary_active_idx = active_2;
-        self.last_anchor_idx = anchor_idx;
+        self.last_anchor_idx = sung_anchor_idx;
+        self.layout_anchor_idx = anchor_idx;
         self.last_viewport_h = viewport_h;
 
         // Responsive vertical rhythm for large/fullscreen windows
@@ -1526,12 +1736,35 @@ impl LyricsAnimator {
 
         let selected_screen_y = (viewport_h * 0.24).clamp(68.0, 380.0);
         let anchor_rel = self.rel_y_scratch.get(anchor_idx).copied().unwrap_or(0.0);
+        self.user_scroll_range = (
+            (self.rel_y_scratch[0] - anchor_rel).min(0.0),
+            (self.rel_y_scratch[lyrics.lines.len() - 1] - anchor_rel).max(0.0),
+        );
+
+        // A far seek: put the lines close to their new place and fade the column over, instead of
+        // flying past half the song.
+        if self.layout_initialized && !self.reduce_motion {
+            let travel = self.line_states[anchor_idx].y_spring.value - selected_screen_y;
+            if travel.abs() > Self::far_jump_dip(viewport_h) {
+                let near = travel.signum() * viewport_h * 0.32;
+                for i in 0..lyrics.lines.len() {
+                    let st = &mut self.line_states[i];
+                    let desired_y = selected_screen_y + (self.rel_y_scratch[i] - anchor_rel);
+                    st.y_spring.value = desired_y + near;
+                    st.y_spring.velocity = 0.0;
+                    st.y_spring.target = desired_y;
+                    st.pending_target_y = desired_y;
+                    st.stagger_delay_rem = 0.0;
+                }
+                self.column_fade = 0.0;
+            }
+        }
 
         for i in 0..lyrics.lines.len() {
             let desired_y = selected_screen_y + (self.rel_y_scratch[i] - anchor_rel);
             let st = &mut self.line_states[i];
 
-            if !self.layout_initialized {
+            if !self.layout_initialized || self.reduce_motion {
                 st.y_spring.snap(desired_y);
                 st.pending_target_y = desired_y;
                 st.stagger_delay_rem = 0.0;
@@ -1579,12 +1812,30 @@ impl LyricsAnimator {
             let is_sel =
                 !interlude_vis && (active_1 == Some(i) || active_2 == Some(i) || bg_active);
             st.active_blend.target = if is_sel { 1.0 } else { 0.0 };
-            st.scale_spring.target = if is_sel { 1.0 } else { Self::DESELECTED_SCALE };
+            st.scale_spring.target = if is_sel || self.plain_text {
+                1.0
+            } else {
+                Self::DESELECTED_SCALE
+            };
 
             // Optical depth-of-field blur target (0.0 when selected, bg-active, hovered, or manually scrolling)
-            let dist = (i as isize - anchor_idx as isize).unsigned_abs();
+            let dist = (i as isize - sung_anchor_idx as isize).unsigned_abs();
             let is_hov = self.hovered_line == Some(i);
-            let target_sigma = if is_sel || is_hov || self.user_scroll_until.is_some() {
+            st.rest_alpha.target = if self.plain_text {
+                Self::PLAIN_ALPHA
+            } else if is_hov {
+                Self::HOVER_ALPHA
+            } else if self.user_scroll_until.is_some() {
+                Self::BROWSE_ALPHA
+            } else {
+                Self::rest_alpha_at(dist)
+            };
+            st.hover_blend.target = if is_hov { 1.0 } else { 0.0 };
+            let target_sigma = if is_sel
+                || is_hov
+                || self.user_scroll_until.is_some()
+                || self.plain_text
+            {
                 0.0
             } else {
                 match dist {
@@ -1597,8 +1848,16 @@ impl LyricsAnimator {
             };
             if !self.layout_initialized {
                 st.blur_spring.snap(target_sigma);
+                st.rest_alpha.snap(st.rest_alpha.target);
             } else {
                 st.blur_spring.target = target_sigma;
+            }
+            if self.reduce_motion {
+                st.blur_spring.snap(target_sigma);
+                st.scale_spring.snap(st.scale_spring.target);
+                st.press_spring.snap(st.press_spring.target);
+                st.rest_alpha.snap(st.rest_alpha.target);
+                st.hover_blend.snap(st.hover_blend.target);
             }
 
             st.y_spring.step(dt_clean);
@@ -1606,6 +1865,8 @@ impl LyricsAnimator {
             st.press_spring.step(dt_clean);
             st.active_blend.step(dt_clean);
             st.blur_spring.step(dt_clean);
+            st.rest_alpha.step(dt_clean);
+            st.hover_blend.step(dt_clean);
 
             // Unified +0.10s word time (`synced_playhead + 0.10`, identical to sweep!) with per-line `<0.50s` monotonic clamp
             let t_word = if is_sel {
@@ -11358,5 +11619,194 @@ mod bind_lyrics_hash_tests {
         // New track key rebinds even with the same content hash.
         b.bind_lyrics_with_hash("track:2", &edited, edited_hash);
         assert_eq!(b.track_key, "track:2");
+    }
+}
+
+#[cfg(test)]
+mod column_motion_tests {
+    use super::*;
+
+    const VP: f32 = 720.0;
+    const DT: f32 = 1.0 / 60.0;
+
+    /// `n` lines, four seconds each, starting at 1 s.
+    fn song(n: usize) -> ParsedLyrics {
+        let mut lrc = String::new();
+        for i in 0..n {
+            let t = 1 + i * 4;
+            lrc.push_str(&format!("[{:02}:{:02}.10]line number {i}\n", t / 60, t % 60));
+        }
+        parse_lrc_lyrics(&lrc, None, "t").expect("lrc")
+    }
+
+    fn bound(lyrics: &ParsedLyrics, at: f64) -> LyricsAnimator {
+        let mut an = LyricsAnimator::default();
+        an.bind_lyrics("song", lyrics);
+        run(&mut an, lyrics, at, 2.0);
+        an
+    }
+
+    /// Holds the playhead still for `sec` seconds.
+    fn run(an: &mut LyricsAnimator, lyrics: &ParsedLyrics, at: f64, sec: f32) {
+        for _ in 0..(sec / DT) as usize {
+            an.step(lyrics, at, VP, DT);
+        }
+    }
+
+    #[test]
+    fn a_line_change_eases_the_opacity_of_every_line() {
+        let lyr = song(12);
+        let mut an = bound(&lyr, 9.5);
+        assert_eq!(an.anchor_idx(), 2);
+        assert_eq!(an.line_states[4].rest_alpha.value, LyricsAnimator::rest_alpha_at(2));
+        assert!(!an.is_moving(), "a resting column must not ask for frames");
+
+        an.step(&lyr, 13.5, VP, DT);
+        assert_eq!(an.anchor_idx(), 3);
+        let first = an.line_states[4].rest_alpha.value;
+        assert!(
+            (first - LyricsAnimator::rest_alpha_at(2)).abs() < 0.03,
+            "opacity jumped to {first}"
+        );
+        assert!(an.is_moving());
+        run(&mut an, &lyr, 13.5, 2.0);
+        assert!((an.line_states[4].rest_alpha.value - LyricsAnimator::rest_alpha_at(1)).abs() < 0.003);
+        assert!(!an.is_moving());
+    }
+
+    #[test]
+    fn the_wheel_stops_at_the_first_and_last_line() {
+        let lyr = song(20);
+        let mut an = bound(&lyr, 21.5);
+        let first_y = an.line_states[0].y_spring.value;
+        let last_y = an.line_states[19].y_spring.value;
+        let rest_y = an.line_states[an.anchor_idx()].y_spring.value;
+        for _ in 0..200 {
+            an.on_user_wheel(-400.0);
+        }
+        assert!((an.user_scroll_target - (last_y - rest_y)).abs() < 1.0);
+        for _ in 0..400 {
+            an.on_user_wheel(400.0);
+        }
+        assert!((an.user_scroll_target - (first_y - rest_y)).abs() < 1.0);
+    }
+
+    #[test]
+    fn text_stays_put_under_the_wheel_while_the_song_goes_on() {
+        let lyr = song(20);
+        let mut an = bound(&lyr, 21.5);
+        an.on_user_wheel(-300.0);
+        run(&mut an, &lyr, 21.6, 0.8);
+        let y = an.line_states[9].y_spring.value;
+        let sung = an.anchor_idx();
+        run(&mut an, &lyr, 25.5, 0.8);
+        assert_eq!(an.anchor_idx(), sung + 1, "the highlight moves on");
+        assert_eq!(an.line_states[9].y_spring.value, y, "the text does not");
+
+        // Once let go, the column returns to the line that is sung by then.
+        an.user_scroll_until = Some(Instant::now());
+        run(&mut an, &lyr, 25.6, 2.0);
+        let anchor = &an.line_states[sung + 1];
+        assert!((anchor.y_spring.value - VP * 0.24).abs() < 0.5);
+        assert_eq!(an.user_scroll_offset, 0.0);
+        assert!(!an.is_moving());
+    }
+
+    #[test]
+    fn a_far_seek_fades_over_instead_of_flying_past_the_song() {
+        let lyr = song(60);
+        let mut an = bound(&lyr, 9.5);
+        an.release_user_scroll_for_seek();
+        an.step(&lyr, 201.5, VP, DT);
+        let y = an.line_states[an.anchor_idx()].y_spring.value;
+        assert!((y - VP * 0.24).abs() < VP * 0.4, "still {y} away");
+        assert!(an.column_opacity() < 0.1);
+        run(&mut an, &lyr, 201.5, 2.0);
+        assert_eq!(an.column_opacity(), 1.0);
+        assert!(!an.is_moving());
+
+        // A step to the next lines keeps gliding as before.
+        an.step(&lyr, 209.5, VP, DT);
+        assert_eq!(an.column_opacity(), 1.0);
+    }
+
+    #[test]
+    fn a_new_song_fades_its_lines_in_and_the_first_one_does_not() {
+        let lyr = song(8);
+        let mut an = LyricsAnimator::default();
+        an.bind_lyrics("a", &lyr);
+        assert_eq!(an.column_opacity(), 1.0);
+        an.bind_lyrics("b", &lyr);
+        assert_eq!(an.column_opacity(), 0.0);
+        run(&mut an, &lyr, 0.5, 0.6);
+        assert_eq!(an.column_opacity(), 1.0);
+        an.bind_lyrics("c", &ParsedLyrics::default());
+        assert_eq!(an.column_opacity(), 1.0, "nothing to fade in");
+        assert!(!an.is_moving());
+    }
+
+    #[test]
+    fn reduce_motion_puts_lines_in_place_at_once() {
+        let lyr = song(12);
+        let mut an = bound(&lyr, 9.5);
+        an.reduce_motion = true;
+        an.step(&lyr, 13.5, VP, DT);
+        let st = &an.line_states[3];
+        assert_eq!(st.y_spring.value, VP * 0.24);
+        assert_eq!(st.scale_spring.value, 1.0);
+        assert_eq!(st.blur_spring.value, 0.0);
+        an.on_user_wheel(-120.0);
+        an.step(&lyr, 13.5, VP, DT);
+        assert_eq!(an.user_scroll_offset, an.user_scroll_target);
+    }
+
+    #[test]
+    fn untimed_lyrics_are_evenly_lit_and_stay_where_they_are_scrolled() {
+        let raw = (0..14).map(|i| format!("plain line {i}")).collect::<Vec<_>>().join("\n");
+        let lyr = parse_unsynced_plain_lyrics(&raw, 210.0, "t").expect("plain");
+        assert!(lyr.is_plain_text());
+        assert!(!song(14).is_plain_text());
+
+        let mut an = bound(&lyr, 30.0);
+        assert!(an.plain_text);
+        for st in &an.line_states {
+            assert_eq!(st.active_blend.value, 0.0);
+            assert_eq!(st.blur_spring.value, 0.0);
+            assert!((st.rest_alpha.value - LyricsAnimator::PLAIN_ALPHA).abs() < 0.003);
+        }
+        an.on_user_wheel(-90.0);
+        run(&mut an, &lyr, 60.0, 5.0);
+        assert!((an.user_scroll_offset - 90.0).abs() < 0.1);
+        assert!(!an.is_moving(), "a resting page must not ask for frames");
+    }
+
+    #[test]
+    fn interlude_dots_fill_up_then_swell_and_shrink_away() {
+        let at = |elapsed: f32| {
+            let total = 10.0f32;
+            let remaining = total - elapsed;
+            eval_interlude_dots(
+                &InterludeDotsState {
+                    visible: true,
+                    after_line_idx: Some(0),
+                    progress: elapsed / total,
+                    scale_alpha: (elapsed / 0.42).min(remaining / 0.35).clamp(0.0, 1.0),
+                    elapsed_sec: elapsed,
+                    remaining_sec: remaining,
+                },
+                false,
+            )
+        };
+        let mid = at(4.0);
+        assert!(mid.alphas[0] > 0.9 && mid.alphas[2] < 0.3, "{mid:?}");
+        assert!((0.88..1.12).contains(&mid.scale));
+        assert!(at(9.68).scale > 1.2, "swells before the vocals");
+        assert!(at(9.98).scale < 0.1, "and is gone when they start");
+        let mut last = at(0.0).scale;
+        for i in 1..=1000 {
+            let now = at(i as f32 * 0.01).scale;
+            assert!((now - last).abs() < 0.09, "jump at {}", i as f32 * 0.01);
+            last = now;
+        }
     }
 }

@@ -772,6 +772,7 @@ impl AppUi {
 
         if is_next || is_prev {
             self.note_user_navigation();
+            self.player_fx.skipped(is_next);
         }
         if is_next && self.play_queued_next() {
             return;
@@ -1648,7 +1649,6 @@ impl AppUi {
                     || pl.kind == "qq-liked"
                     || pl.badge.as_deref() != Some("收藏歌单")
             })
-            .take(8)
             .collect()
     }
 

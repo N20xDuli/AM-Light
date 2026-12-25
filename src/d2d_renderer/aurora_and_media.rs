@@ -17,6 +17,49 @@ pub(in crate::d2d_renderer) struct AuroraCacheKey {
     crop_q: [i32; 4],
 }
 
+/// Cover that colours the lyrics background.
+#[derive(Clone)]
+struct MeshCover {
+    bmp: ID2D1Bitmap1,
+    w: f32,
+    h: f32,
+}
+
+/// Blend of the lyrics background from one song's cover to the next.
+#[derive(Default)]
+pub(in crate::d2d_renderer) struct MeshCoverFade {
+    cur: Option<MeshCover>,
+    from: Option<MeshCover>,
+    started: Option<std::time::Instant>,
+    missing_since: Option<std::time::Instant>,
+}
+
+impl MeshCoverFade {
+    const FADE_SEC: f32 = 0.9;
+    /// How long the old cover keeps colouring the background while the new one loads.
+    const HOLD_SEC: f32 = 2.5;
+
+    fn progress(&self) -> f32 {
+        let t = self
+            .started
+            .map_or(1.0, |t| t.elapsed().as_secs_f32() / Self::FADE_SEC)
+            .clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
+/// Extra dark veil over the lyrics background for bright covers, so that white text stays readable.
+/// `0.0` for everything up to a medium-light cover. The palette is capped at 0.72 per channel.
+fn aurora_bright_veil(palette: &[Color; 4]) -> f32 {
+    let luma = palette
+        .iter()
+        .map(|c| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b)
+        .sum::<f32>()
+        / 4.0;
+    let t = ((luma - 0.46) / 0.24).clamp(0.0, 1.0);
+    0.24 * t * t * (3.0 - 2.0 * t)
+}
+
 /// Physical-pixel `B8G8R8A8_UNORM` cache surface holding the exact D2D FP16 upscaled + TPDF
 /// dithered aurora frame between 30 Hz bakes.
 struct AuroraOutputCache {
@@ -272,21 +315,38 @@ impl D2DRenderer {
         if self.target_bitmap.is_none() || self.mesh_blur_effect.is_none() {
             return false;
         }
-        let art_bmp = artwork_key.and_then(|k| {
+        let found = artwork_key.and_then(|k| {
             let stem = crate::viz_support::artwork_canonical_stem(k);
             let art = self
                 .hero_cache
                 .get(&stem)
                 .or_else(|| self.thumb_cache.get(&stem))?;
             self.touch_art_entry(art);
-            Some((art.bitmap.clone(), art.width as f32, art.height as f32))
+            let cover = MeshCover {
+                bmp: art.bitmap.clone(),
+                w: art.width as f32,
+                h: art.height as f32,
+            };
+            Some((stem, cover))
         });
-        let Some((cov_bmp, aw, ah)) = art_bmp else {
-            return false;
+        let (stem, cover) = if let Some(found) = found {
+            self.mesh_cover_fade.missing_since = None;
+            found
+        } else {
+            let fade = &mut self.mesh_cover_fade;
+            let holds = artwork_key.is_some()
+                && !self.mesh_last_art_stem.is_empty()
+                && fade
+                    .missing_since
+                    .get_or_insert_with(std::time::Instant::now)
+                    .elapsed()
+                    .as_secs_f32()
+                    < MeshCoverFade::HOLD_SEC;
+            let Some(cover) = fade.cur.clone().filter(|_| holds) else {
+                return false;
+            };
+            (self.mesh_last_art_stem.clone(), cover)
         };
-        let stem = artwork_key
-            .map(crate::viz_support::artwork_canonical_stem)
-            .unwrap_or_default();
 
         let use_fp16 = self.use_fp16_aurora();
         // Always render full 384x384 FP16 (or 320x320 Legacy) mesh regardless of `VisualRenderTier`.
@@ -294,7 +354,8 @@ impl D2DRenderer {
         let half_f: f32 = mesh_f * 0.5;
         let scale_f: f32 = mesh_f / 320.0;
         let crop_inset: f32 = if use_fp16 { 20.0 } else { 16.0 };
-        let veil_alpha = if free_blur { 0.24f32 } else { 0.34f32 };
+        let veil_alpha =
+            if free_blur { 0.24f32 } else { 0.34f32 } + aurora_bright_veil(palette);
 
         unsafe {
             let (ready, need_alloc) = self.ensure_lyrics_mesh_surfaces();
@@ -325,6 +386,20 @@ impl D2DRenderer {
 
             if need_rebake {
                 self.mesh_last_fallback_bake_at = None;
+                let fade = &mut self.mesh_cover_fade;
+                if self.mesh_last_art_stem != stem {
+                    // The old cover is worth blending from only if it is what the page shows now.
+                    let on_screen = !need_alloc && !self.mesh_last_art_stem.is_empty();
+                    fade.from = fade.cur.take().filter(|_| on_screen);
+                    fade.started = fade.from.is_some().then(std::time::Instant::now);
+                }
+                fade.cur = Some(cover.clone());
+                let fade_t = fade.progress();
+                let fade_from = fade.from.clone();
+                if fade_t >= 1.0 {
+                    fade.from = None;
+                    fade.started = None;
+                }
                 self.suspend_dirty_clip();
                 self.dc.SetTarget(src_bmp);
                 self.dc.SetDpi(96.0, 96.0);
@@ -341,135 +416,27 @@ impl D2DRenderer {
                     right: mesh_f,
                     bottom: mesh_f,
                 };
-                let cov_dst = D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: aw,
-                    bottom: ah,
-                };
-                let hw = aw * 0.5;
-                let hh = ah * 0.5;
                 let breath = 1.0 + bass_energy * 0.10;
-
-                // Layer 1: Full-bleed overscaled anchor cover so all 4 edges stay outside canvas
-                {
-                    let ang = phase * 0.14;
-                    let (sa, ca) = ang.sin_cos();
-                    let draw_sz = 560.0 * scale_f * breath;
-                    let sx = draw_sz / aw.max(1.0);
-                    let sy = draw_sz / ah.max(1.0);
-                    let m11 = sx * ca;
-                    let m12 = sx * sa;
-                    let m21 = -sy * sa;
-                    let m22 = sy * ca;
-                    let cx = half_f + (phase * 0.21).sin() * (24.0 * scale_f);
-                    let cy = half_f + (phase * 0.17).cos() * (20.0 * scale_f);
-                    self.dc.SetTransform(&Matrix3x2 {
-                        M11: m11,
-                        M12: m12,
-                        M21: m21,
-                        M22: m22,
-                        M31: cx - hw * m11 - hh * m21,
-                        M32: cy - hw * m12 - hh * m22,
-                    });
-                    self.dc.DrawBitmap(
-                        &cov_bmp,
-                        Some(&cov_dst),
-                        0.92,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
-                        None,
-                        None,
-                    );
-                }
-
-                // Layer 2: 3 counter-orbiting cover currents masked by radial opacity gradient
-                let feather_opt = if use_fp16 {
-                    self.mesh_feather_brush.as_ref()
-                } else {
-                    self.mesh_feather_brush_legacy
-                        .as_ref()
-                        .or(self.mesh_feather_brush.as_ref())
-                };
-                if let Some(feather) = feather_opt {
-                    let currents = [
-                        (
-                            half_f + (phase * 0.28).cos() * (76.0 * scale_f),
-                            half_f + (phase * 0.22).sin() * (68.0 * scale_f),
-                            -phase * 0.25 + 1.1,
-                            370.0 * scale_f * breath,
-                            148.0 * scale_f,
-                            132.0 * scale_f,
-                            if free_blur { 0.86f32 } else { 0.78f32 },
-                        ),
-                        (
-                            half_f + (phase * 0.23 + 2.1).sin() * (82.0 * scale_f),
-                            half_f + (phase * 0.31 + 0.8).cos() * (74.0 * scale_f),
-                            phase * 0.21 + 2.6,
-                            356.0 * scale_f,
-                            142.0 * scale_f,
-                            154.0 * scale_f,
-                            if free_blur { 0.80 } else { 0.72 },
-                        ),
-                        (
-                            half_f + (phase * 0.19 + 4.2).cos() * (68.0 * scale_f),
-                            half_f + (phase * 0.26 + 3.4).sin() * (76.0 * scale_f),
-                            -phase * 0.18 + 4.3,
-                            384.0 * scale_f * breath,
-                            152.0 * scale_f,
-                            138.0 * scale_f,
-                            if free_blur { 0.74 } else { 0.66 },
-                        ),
-                    ];
-                    for (ox, oy, ang, draw_sz, rx, ry, alpha) in currents {
+                match fade_from.filter(|_| fade_t < 1.0) {
+                    Some(from) => {
+                        self.paint_mesh_cover(&from, phase, breath, mesh_f, use_fp16, free_blur);
                         self.dc.SetTransform(&Matrix3x2::identity());
-                        feather.SetOpacity(alpha);
-                        feather.SetTransform(&Matrix3x2 {
-                            M11: rx,
-                            M12: 0.0,
-                            M21: 0.0,
-                            M22: ry,
-                            M31: ox,
-                            M32: oy,
-                        });
-                        if let Ok(opacity_brush) = feather.cast() {
-                            let lp = D2D1_LAYER_PARAMETERS1 {
-                                contentBounds: full_mesh_rc,
-                                geometricMask: std::mem::ManuallyDrop::new(None),
-                                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                maskTransform: Matrix3x2::identity(),
-                                opacity: 1.0,
-                                opacityBrush: std::mem::ManuallyDrop::new(Some(opacity_brush)),
-                                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                            };
-                            self.dc.PushLayer(&lp, None);
-
-                            let (sa, ca) = ang.sin_cos();
-                            let sx = draw_sz / aw.max(1.0);
-                            let sy = draw_sz / ah.max(1.0);
-                            let m11 = sx * ca;
-                            let m12 = sx * sa;
-                            let m21 = -sy * sa;
-                            let m22 = sy * ca;
-                            self.dc.SetTransform(&Matrix3x2 {
-                                M11: m11,
-                                M12: m12,
-                                M21: m21,
-                                M22: m22,
-                                M31: ox - hw * m11 - hh * m21,
-                                M32: oy - hw * m12 - hh * m22,
-                            });
-                            self.dc.DrawBitmap(
-                                &cov_bmp,
-                                Some(&cov_dst),
-                                1.0,
-                                D2D1_INTERPOLATION_MODE_LINEAR,
-                                None,
-                                None,
-                            );
-                            self.dc.SetTransform(&Matrix3x2::identity());
-                            self.dc.PopLayer();
-                            let _ = std::mem::ManuallyDrop::into_inner(lp.opacityBrush);
-                        }
+                        let lp = D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: full_mesh_rc,
+                            geometricMask: std::mem::ManuallyDrop::new(None),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: Matrix3x2::identity(),
+                            opacity: fade_t,
+                            opacityBrush: std::mem::ManuallyDrop::new(None),
+                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                        };
+                        self.dc.PushLayer(&lp, None);
+                        self.paint_mesh_cover(&cover, phase, breath, mesh_f, use_fp16, free_blur);
+                        self.dc.SetTransform(&Matrix3x2::identity());
+                        self.dc.PopLayer();
+                    }
+                    None => {
+                        self.paint_mesh_cover(&cover, phase, breath, mesh_f, use_fp16, free_blur);
                     }
                 }
 
@@ -654,6 +621,164 @@ impl D2DRenderer {
             }
         }
         true
+    }
+
+    /// Paints one cover as the ground of the lyrics background: a full-bleed anchor and three
+    /// slowly orbiting, feathered copies. The caller has set the mesh surface as target.
+    unsafe fn paint_mesh_cover(
+        &self,
+        cover: &MeshCover,
+        phase: f32,
+        breath: f32,
+        mesh_f: f32,
+        use_fp16: bool,
+        free_blur: bool,
+    ) {
+        unsafe {
+            let (aw, ah) = (cover.w, cover.h);
+            let half_f = mesh_f * 0.5;
+            let scale_f = mesh_f / 320.0;
+            let full_mesh_rc = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: mesh_f,
+                bottom: mesh_f,
+            };
+            let cov_dst = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: aw,
+                bottom: ah,
+            };
+            let hw = aw * 0.5;
+            let hh = ah * 0.5;
+            // Layer 1: Full-bleed overscaled anchor cover so all 4 edges stay outside canvas
+            {
+                let ang = phase * 0.14;
+                let (sa, ca) = ang.sin_cos();
+                let draw_sz = 560.0 * scale_f * breath;
+                let sx = draw_sz / aw.max(1.0);
+                let sy = draw_sz / ah.max(1.0);
+                let m11 = sx * ca;
+                let m12 = sx * sa;
+                let m21 = -sy * sa;
+                let m22 = sy * ca;
+                let cx = half_f + (phase * 0.21).sin() * (24.0 * scale_f);
+                let cy = half_f + (phase * 0.17).cos() * (20.0 * scale_f);
+                self.dc.SetTransform(&Matrix3x2 {
+                    M11: m11,
+                    M12: m12,
+                    M21: m21,
+                    M22: m22,
+                    M31: cx - hw * m11 - hh * m21,
+                    M32: cy - hw * m12 - hh * m22,
+                });
+                self.dc.DrawBitmap(
+                    &cover.bmp,
+                    Some(&cov_dst),
+                    0.92,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+
+            // Layer 2: 3 counter-orbiting cover currents masked by radial opacity gradient
+            let feather_opt = if use_fp16 {
+                self.mesh_feather_brush.as_ref()
+            } else {
+                self.mesh_feather_brush_legacy
+                    .as_ref()
+                    .or(self.mesh_feather_brush.as_ref())
+            };
+            if let Some(feather) = feather_opt {
+                let currents = [
+                    (
+                        half_f + (phase * 0.28).cos() * (76.0 * scale_f),
+                        half_f + (phase * 0.22).sin() * (68.0 * scale_f),
+                        -phase * 0.25 + 1.1,
+                        370.0 * scale_f * breath,
+                        148.0 * scale_f,
+                        132.0 * scale_f,
+                        if free_blur { 0.86f32 } else { 0.78f32 },
+                    ),
+                    (
+                        half_f + (phase * 0.23 + 2.1).sin() * (82.0 * scale_f),
+                        half_f + (phase * 0.31 + 0.8).cos() * (74.0 * scale_f),
+                        phase * 0.21 + 2.6,
+                        356.0 * scale_f,
+                        142.0 * scale_f,
+                        154.0 * scale_f,
+                        if free_blur { 0.80 } else { 0.72 },
+                    ),
+                    (
+                        half_f + (phase * 0.19 + 4.2).cos() * (68.0 * scale_f),
+                        half_f + (phase * 0.26 + 3.4).sin() * (76.0 * scale_f),
+                        -phase * 0.18 + 4.3,
+                        384.0 * scale_f * breath,
+                        152.0 * scale_f,
+                        138.0 * scale_f,
+                        if free_blur { 0.74 } else { 0.66 },
+                    ),
+                ];
+                for (ox, oy, ang, draw_sz, rx, ry, alpha) in currents {
+                    self.dc.SetTransform(&Matrix3x2::identity());
+                    feather.SetOpacity(alpha);
+                    feather.SetTransform(&Matrix3x2 {
+                        M11: rx,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: ry,
+                        M31: ox,
+                        M32: oy,
+                    });
+                    if let Ok(opacity_brush) = feather.cast() {
+                        let lp = D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: full_mesh_rc,
+                            geometricMask: std::mem::ManuallyDrop::new(None),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: Matrix3x2::identity(),
+                            opacity: 1.0,
+                            opacityBrush: std::mem::ManuallyDrop::new(Some(opacity_brush)),
+                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                        };
+                        self.dc.PushLayer(&lp, None);
+
+                        let (sa, ca) = ang.sin_cos();
+                        let sx = draw_sz / aw.max(1.0);
+                        let sy = draw_sz / ah.max(1.0);
+                        let m11 = sx * ca;
+                        let m12 = sx * sa;
+                        let m21 = -sy * sa;
+                        let m22 = sy * ca;
+                        self.dc.SetTransform(&Matrix3x2 {
+                            M11: m11,
+                            M12: m12,
+                            M21: m21,
+                            M22: m22,
+                            M31: ox - hw * m11 - hh * m21,
+                            M32: oy - hw * m12 - hh * m22,
+                        });
+                        self.dc.DrawBitmap(
+                            &cover.bmp,
+                            Some(&cov_dst),
+                            1.0,
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                            None,
+                            None,
+                        );
+                        self.dc.SetTransform(&Matrix3x2::identity());
+                        self.dc.PopLayer();
+                        let _ = std::mem::ManuallyDrop::into_inner(lp.opacityBrush);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `true` while the lyrics background still blends over to a new cover.
+    pub fn lyrics_aurora_is_fading(&self) -> bool {
+        self.mesh_cover_fade.started.is_some()
     }
 
     /// Renders the fallback Lyrics aurora background (used while artwork is missing/loading).
@@ -1587,6 +1712,18 @@ impl D2DRenderer {
         }
     }
 
+    /// One-pixel line just inside a list-sized cover, so white artwork does not run into a white
+    /// page and black artwork does not vanish on a black one. Cards and hero covers get theirs
+    /// from the page that draws them.
+    fn draw_artwork_edge(&self, rect: RectF, radius: f32, opacity: f32) {
+        if !(24.0..=64.0).contains(&rect.w.max(rect.h)) {
+            return;
+        }
+        let px = 1.0 / self.dpi_scale;
+        let col = Theme::ink(if Theme::is_light() { 0.08 } else { 0.10 } * opacity.clamp(0.0, 1.0));
+        self.stroke_rounded_rect_inset(rect, radius, col, px);
+    }
+
     pub fn draw_rounded_artwork(
         &self,
         key: &str,
@@ -1606,17 +1743,35 @@ impl D2DRenderer {
         // Smooth 180ms cubic ease-out fade-in ONLY on brand-new unseen covers;
         // already-cached or resolution-upgraded covers render at full opacity with ZERO black frame!
         let fade_mul = if let Some(fm) = Self::artwork_fade_mul(art) {
-            let placeholder_bg = if self.light_mode {
-                Theme::LIGHT_BG_ELEVATED
-            } else {
-                Theme::BG_ELEVATED
-            };
+            let placeholder_bg = Theme::bg_elevated();
             self.fill_rounded_rect(rect, radius, placeholder_bg);
             fm
         } else {
             1.0
         };
         self.paint_cached_artwork_entry(art, rect, radius, opacity * fade_mul);
+        self.draw_artwork_edge(rect, radius, opacity);
+        true
+    }
+
+    /// Paints a cached cover at exactly `opacity`, without the plate and fade-in that
+    /// [`Self::draw_rounded_artwork`] gives a cover seen for the first time. For callers that run a
+    /// crossfade of their own.
+    pub fn draw_rounded_artwork_flat(
+        &self,
+        key: &str,
+        hero_res: bool,
+        rect: RectF,
+        radius: f32,
+        opacity: f32,
+    ) -> bool {
+        let Some((_, art)) = self.lookup_cached_artwork(key, hero_res) else {
+            return false;
+        };
+        self.touch_art_entry(art);
+        if rect.w > 1.0 && rect.h > 1.0 && opacity > 0.001 {
+            self.paint_cached_artwork_entry(art, rect, radius, opacity);
+        }
         true
     }
 
@@ -1655,19 +1810,17 @@ impl D2DRenderer {
                         // and crossfade the newly-uploaded high-res primary seamlessly on top.
                         self.paint_cached_artwork_entry(fb_art, rect, radius, opacity);
                         self.paint_cached_artwork_entry(p_art, rect, radius, opacity * fade_mul);
+                        self.draw_artwork_edge(rect, radius, opacity);
                         return true;
                     }
                 }
-                let placeholder_bg = if self.light_mode {
-                    Theme::LIGHT_BG_ELEVATED
-                } else {
-                    Theme::BG_ELEVATED
-                };
+                let placeholder_bg = Theme::bg_elevated();
                 self.fill_rounded_rect(rect, radius, placeholder_bg);
                 self.paint_cached_artwork_entry(p_art, rect, radius, opacity * fade_mul);
             } else {
                 self.paint_cached_artwork_entry(p_art, rect, radius, opacity);
             }
+            self.draw_artwork_edge(rect, radius, opacity);
             return true;
         }
 
@@ -1677,17 +1830,14 @@ impl D2DRenderer {
                 return true;
             }
             let fade_mul = if let Some(fm) = Self::artwork_fade_mul(fb_art) {
-                let placeholder_bg = if self.light_mode {
-                    Theme::LIGHT_BG_ELEVATED
-                } else {
-                    Theme::BG_ELEVATED
-                };
+                let placeholder_bg = Theme::bg_elevated();
                 self.fill_rounded_rect(rect, radius, placeholder_bg);
                 fm
             } else {
                 1.0
             };
             self.paint_cached_artwork_entry(fb_art, rect, radius, opacity * fade_mul);
+            self.draw_artwork_edge(rect, radius, opacity);
             return true;
         }
 
@@ -2012,6 +2162,7 @@ impl D2DRenderer {
             });
             self.fill_continuous_rounded_rect_with_brush(rect, radius, brush);
         }
+        self.draw_artwork_edge(rect, radius, a);
         true
     }
 
@@ -2658,20 +2809,35 @@ impl D2DRenderer {
     /// Smoothly rotates a crisp disclosure chevron between right-pointing (`open_t = 0.0`)
     /// and down-pointing (`open_t = 1.0`) with zero COM geometry allocations!
     pub fn draw_chevron_morph(&self, rect: RectF, open_t: f32, color: Color) {
-        let cx = rect.center_x();
-        let cy = rect.center_y();
         let s = rect.w.min(rect.h) * 0.5;
-        let sw = (s * 0.175).clamp(1.3, 2.0);
-        let ang = open_t.clamp(0.0, 1.0) * (PI * 0.5);
-        let (sa, ca) = ang.sin_cos();
-        let rot = |lx: f32, ly: f32| -> (f32, f32) {
-            (cx + lx * ca - ly * sa, cy + lx * sa + ly * ca)
-        };
-        let p0 = rot(-s * 0.22, -s * 0.46);
-        let p1 = rot(s * 0.26, 0.0);
-        let p2 = rot(-s * 0.22, s * 0.46);
-        self.draw_line(p0.0, p0.1, p1.0, p1.1, color, sw);
-        self.draw_line(p1.0, p1.1, p2.0, p2.1, color, sw);
+        if s <= 0.1 {
+            return;
+        }
+        let (cx, cy) = (rect.center_x(), rect.center_y());
+        let (sa, ca) = (open_t.clamp(0.0, 1.0) * (PI * 0.5)).sin_cos();
+        unsafe {
+            let mut saved = Matrix3x2::identity();
+            self.dc.GetTransform(&mut saved);
+            // Quarter turn around the icon centre, then whatever transform is active.
+            let (tx, ty) = (cx - cx * ca + cy * sa, cy - cx * sa - cy * ca);
+            self.dc.SetTransform(&Matrix3x2 {
+                M11: ca * saved.M11 + sa * saved.M21,
+                M12: ca * saved.M12 + sa * saved.M22,
+                M21: -sa * saved.M11 + ca * saved.M21,
+                M22: -sa * saved.M12 + ca * saved.M22,
+                M31: tx * saved.M11 + ty * saved.M21 + saved.M31,
+                M32: tx * saved.M12 + ty * saved.M22 + saved.M32,
+            });
+            self.stroke_cached_icon_geom(
+                IconGeomKind::ArtStroke(SfIcon::ChevronRight),
+                cx,
+                cy,
+                s * 0.86,
+                color,
+                (s * 0.175).clamp(1.3, 2.0),
+            );
+            self.dc.SetTransform(&saved);
+        }
     }
 
     pub fn draw_icon(&self, icon: SfIcon, rect: RectF, color: Color) {
@@ -2717,6 +2883,41 @@ impl D2DRenderer {
             };
 
             match kind {
+                IconGeomKind::ArtStroke(icon) | IconGeomKind::ArtFill(icon) => {
+                    let art = icon_art::icon_art(icon)?;
+                    let filled = matches!(kind, IconGeomKind::ArtFill(_));
+                    let (data, begin) = if filled {
+                        (art.fill, D2D1_FIGURE_BEGIN_FILLED)
+                    } else {
+                        (art.stroke, D2D1_FIGURE_BEGIN_HOLLOW)
+                    };
+                    sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+                    let mut open = false;
+                    icon_art::walk_path(data, |op| match op {
+                        icon_art::PathOp::Move(x, y) => {
+                            if open {
+                                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                            }
+                            sink.BeginFigure(pt2(x, y), begin);
+                            open = true;
+                        }
+                        icon_art::PathOp::Line(x, y) => sink.AddLine(pt2(x, y)),
+                        icon_art::PathOp::Cubic([x1, y1, x2, y2, x, y]) => {
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: pt2(x1, y1),
+                                point2: pt2(x2, y2),
+                                point3: pt2(x, y),
+                            });
+                        }
+                        icon_art::PathOp::Close => {
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            open = false;
+                        }
+                    });
+                    if open {
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    }
+                }
                 IconGeomKind::RadioArcs => {
                     for r in [0.46f32, 0.78f32] {
                         for side in [-1.0f32, 1.0f32] {
@@ -2730,14 +2931,6 @@ impl D2DRenderer {
                         }
                     }
                 }
-                IconGeomKind::MicArc => {
-                    let mut pts = [(0.0f32, 0.0f32); 9];
-                    for (k, slot) in pts.iter_mut().enumerate() {
-                        let a = (k as f32 / 8.0) * PI;
-                        *slot = (0.50 * a.cos(), -0.10 + 0.50 * a.sin());
-                    }
-                    add_poly(&pts, false, false);
-                }
                 IconGeomKind::PersonShoulders => {
                     let mut pts = [(0.0f32, 0.0f32); 7];
                     for (k, slot) in pts.iter_mut().enumerate() {
@@ -2745,53 +2938,6 @@ impl D2DRenderer {
                         *slot = (0.42 * a.cos(), 0.54 + 0.34 * a.sin());
                     }
                     add_poly(&pts, false, false);
-                }
-                IconGeomKind::DownloadArrow => {
-                    add_poly(&[(-0.26, 0.06), (0.0, 0.34), (0.26, 0.06)], false, false);
-                }
-                IconGeomKind::StarFill => {
-                    let mut pts = [(0.0f32, 0.0f32); 10];
-                    for (i, slot) in pts.iter_mut().enumerate() {
-                        let r = if i % 2 == 0 { 0.72 } else { 0.30 };
-                        let a = -PI * 0.5 + (i as f32) * (PI / 5.0);
-                        *slot = (r * a.cos(), r * a.sin());
-                    }
-                    add_poly(&pts, true, true);
-                }
-                IconGeomKind::PlayFill => {
-                    add_poly(&[(-0.42, -0.66), (0.66, 0.0), (-0.42, 0.66)], true, true);
-                }
-                IconGeomKind::PrevFill => {
-                    add_poly(&[(-0.02, -0.52), (-0.76, 0.0), (-0.02, 0.52)], true, true);
-                    add_poly(&[(0.72, -0.52), (-0.02, 0.0), (0.72, 0.52)], true, true);
-                }
-                IconGeomKind::NextFill => {
-                    add_poly(&[(-0.72, -0.52), (0.02, 0.0), (-0.72, 0.52)], true, true);
-                    add_poly(&[(0.02, -0.52), (0.76, 0.0), (0.02, 0.52)], true, true);
-                }
-                IconGeomKind::ShuffleStrokes => {
-                    add_poly(
-                        &[(-0.68, -0.36), (-0.18, -0.36), (0.22, 0.36), (0.66, 0.36)],
-                        false,
-                        false,
-                    );
-                    add_poly(
-                        &[(-0.68, 0.36), (-0.18, 0.36), (0.22, -0.36), (0.66, -0.36)],
-                        false,
-                        false,
-                    );
-                    add_poly(&[(0.46, -0.56), (0.68, -0.36), (0.46, -0.16)], false, false);
-                    add_poly(&[(0.46, 0.16), (0.68, 0.36), (0.46, 0.56)], false, false);
-                }
-                IconGeomKind::RepeatArrow => {
-                    // Aligned cleanly to the top rail (`y = -0.56`) near top-right (`x = 0.29..0.46`)
-                    // so the lower barb stays well clear of the center aperture for `RepeatOne`.
-                    add_poly(&[(0.29, -0.73), (0.46, -0.56), (0.29, -0.39)], false, false);
-                }
-                IconGeomKind::RepeatOneDigit => {
-                    // Single-pass round-joined SF-style sans-serif "1" (no overlapping DrawLine seam,
-                    // >= 1.4px negative space from rails & arrow even at 15px @ 100% DPI).
-                    add_poly(&[(-0.15, -0.07), (0.02, -0.21), (0.02, 0.21)], false, false);
                 }
                 IconGeomKind::TranslateStrokes => {
                     add_poly(&[(-0.36, -0.74), (-0.36, -0.56)], false, false);
@@ -2801,22 +2947,25 @@ impl D2DRenderer {
                     add_poly(&[(0.02, 0.70), (0.36, -0.08), (0.70, 0.70)], false, false);
                     add_poly(&[(0.15, 0.42), (0.57, 0.42)], false, false);
                 }
-                IconGeomKind::CheckStroke => {
-                    add_poly(&[(-0.52, 0.04), (-0.12, 0.46), (0.56, -0.42)], false, false);
-                }
                 IconGeomKind::SpeakerBodyFill => {
-                    add_poly(
-                        &[
-                            (-0.64, -0.24),
-                            (-0.32, -0.24),
-                            (0.06, -0.58),
-                            (0.06, 0.58),
-                            (-0.32, 0.24),
-                            (-0.64, 0.24),
-                        ],
-                        true,
-                        true,
-                    );
+                    add_poly(&player_glyphs::SPEAKER_BODY, true, true);
+                }
+                IconGeomKind::SpeakerCutFill => {
+                    for above in [true, false] {
+                        add_poly(&player_glyphs::speaker_beside_slash(above), true, true);
+                    }
+                }
+                IconGeomKind::HeadphonesBand => {
+                    let mut pts = [(-0.62f32, 0.16f32); 15];
+                    for (k, slot) in pts[1..14].iter_mut().enumerate() {
+                        let a = PI + (k as f32 / 12.0) * PI;
+                        *slot = (0.62 * a.cos(), -0.02 + 0.62 * a.sin());
+                    }
+                    pts[14] = (0.62, 0.16);
+                    add_poly(&pts, false, false);
+                }
+                IconGeomKind::SkipArrow(forward) => {
+                    add_poly(&player_glyphs::skip_arrow(forward), true, true);
                 }
                 IconGeomKind::SpeakerWaveStroke => {
                     let mut pts = [(0.0f32, 0.0f32); 7];
@@ -2825,58 +2974,6 @@ impl D2DRenderer {
                         *slot = (0.16 + 0.42 * a.cos(), 0.42 * a.sin());
                     }
                     add_poly(&pts, false, false);
-                }
-                IconGeomKind::FolderStroke => {
-                    add_poly(
-                        &[
-                            (-0.72, -0.52),
-                            (-0.18, -0.52),
-                            (0.02, -0.30),
-                            (0.72, -0.30),
-                            (0.72, 0.56),
-                            (-0.72, 0.56),
-                        ],
-                        false,
-                        true,
-                    );
-                }
-                IconGeomKind::RefreshArc => {
-                    let mut pts = [(0.0f32, 0.0f32); 13];
-                    for (k, slot) in pts.iter_mut().enumerate() {
-                        let a = -PI * 0.75 + (k as f32 / 12.0) * (PI * 1.55);
-                        *slot = (0.62 * a.cos(), 0.62 * a.sin());
-                    }
-                    add_poly(&pts, false, false);
-                }
-                IconGeomKind::SparklesFill => {
-                    add_poly(
-                        &[
-                            (0.0, -0.74),
-                            (0.18, -0.18),
-                            (0.74, 0.0),
-                            (0.18, 0.18),
-                            (0.0, 0.74),
-                            (-0.18, 0.18),
-                            (-0.74, 0.0),
-                            (-0.18, -0.18),
-                        ],
-                        true,
-                        true,
-                    );
-                }
-                IconGeomKind::WinRestoreBack => {
-                    // Matches `back = (-0.32, -0.54, 0.86, 0.86)` and `front = (-0.54, -0.30, 0.86, 0.86)`
-                    add_poly(
-                        &[
-                            (-0.32, -0.30),
-                            (-0.32, -0.54),
-                            (0.54, -0.54),
-                            (0.54, 0.32),
-                            (0.32, 0.32),
-                        ],
-                        false,
-                        false,
-                    );
                 }
                 IconGeomKind::NetEaseSwirl => {
                     // Signature NetEase Cloud Music treble-clef / vinyl swirl centered inside circular badge
@@ -2895,9 +2992,6 @@ impl D2DRenderer {
                     pts.push((-0.24, 0.08));
                     pts.push((-0.10, -0.06));
                     add_poly(&pts, false, false);
-                }
-                IconGeomKind::UploadArrow => {
-                    add_poly(&[(-0.32, -0.04), (0.0, -0.38), (0.32, -0.04)], false, false);
                 }
                 IconGeomKind::ListenTogetherPeople => {
                     // Foreground person rounded shoulder arch closed cleanly across the bottom
@@ -3309,14 +3403,18 @@ impl D2DRenderer {
         let s = rect.w.min(rect.h) * 0.5;
         let sw = (s * 0.17).clamp(1.35, 2.1);
 
-        match icon {
-            SfIcon::House => {
-                self.draw_line(cx - s * 0.78, cy - s * 0.02, cx, cy - s * 0.76, color, sw);
-                self.draw_line(cx, cy - s * 0.76, cx + s * 0.78, cy - s * 0.02, color, sw);
-                self.draw_line(cx - s * 0.56, cy - s * 0.10, cx - s * 0.56, cy + s * 0.72, color, sw);
-                self.draw_line(cx - s * 0.56, cy + s * 0.72, cx + s * 0.56, cy + s * 0.72, color, sw);
-                self.draw_line(cx + s * 0.56, cy + s * 0.72, cx + s * 0.56, cy - s * 0.10, color, sw);
+        if let Some(art) = icon_art::icon_art(icon) {
+            if !art.fill.is_empty() {
+                self.fill_cached_icon_geom(IconGeomKind::ArtFill(icon), cx, cy, s, color);
             }
+            if !art.stroke.is_empty() {
+                let kind = IconGeomKind::ArtStroke(icon);
+                self.stroke_cached_icon_geom(kind, cx, cy, s, color, sw * art.weight);
+            }
+            return;
+        }
+
+        match icon {
             SfIcon::Grid | SfIcon::PlaylistGrid => {
                 let g = s * 0.68;
                 let pad = s * 0.13;
@@ -3345,31 +3443,6 @@ impl D2DRenderer {
                     self.draw_line(bx, cy - hh, bx, cy + hh, color, sw * 1.15);
                 }
             }
-            SfIcon::Clock => {
-                self.stroke_circle(cx, cy, s * 0.74, color, sw);
-                self.draw_line(cx, cy - s * 0.42, cx, cy, color, sw);
-                self.draw_line(cx, cy, cx + s * 0.30, cy + s * 0.18, color, sw);
-            }
-            SfIcon::Mic => {
-                self.stroke_rounded_rect(
-                    RectF::new(cx - s * 0.26, cy - s * 0.76, s * 0.52, s * 0.88),
-                    s * 0.26,
-                    color,
-                    sw,
-                );
-                self.stroke_cached_icon_geom(IconGeomKind::MicArc, cx, cy, s, color, sw);
-                self.draw_line(cx, cy + s * 0.40, cx, cy + s * 0.76, color, sw);
-                self.draw_line(cx - s * 0.28, cy + s * 0.76, cx + s * 0.28, cy + s * 0.76, color, sw);
-            }
-            SfIcon::Albums => {
-                self.stroke_rounded_rect(
-                    RectF::new(cx - s * 0.62, cy - s * 0.44, s * 1.24, s * 1.18),
-                    s * 0.20,
-                    color,
-                    sw,
-                );
-                self.draw_line(cx - s * 0.44, cy - s * 0.66, cx + s * 0.44, cy - s * 0.66, color, sw);
-            }
             SfIcon::MusicNote => {
                 self.fill_cached_icon_geom(IconGeomKind::MusicNoteFill, cx, cy, s, color);
             }
@@ -3383,198 +3456,64 @@ impl D2DRenderer {
                 self.fill_circle(cx, cy - s * 0.16, s * 0.24, color);
                 self.stroke_cached_icon_geom(IconGeomKind::PersonShoulders, cx, cy, s, color, sw);
             }
-            SfIcon::DownloadCircle => {
-                self.stroke_circle(cx, cy, s * 0.74, color, sw);
-                self.draw_line(cx, cy - s * 0.36, cx, cy + s * 0.32, color, sw);
-                self.stroke_cached_icon_geom(IconGeomKind::DownloadArrow, cx, cy, s, color, sw);
-            }
-            SfIcon::Star => {
-                self.fill_cached_icon_geom(IconGeomKind::StarFill, cx, cy, s, color);
-            }
-            SfIcon::Search => {
-                let rc = s * 0.48;
-                self.stroke_circle(cx - s * 0.12, cy - s * 0.12, rc, color, sw * 1.05);
-                self.draw_line(
-                    cx + s * 0.22,
-                    cy + s * 0.22,
-                    cx + s * 0.68,
-                    cy + s * 0.68,
-                    color,
-                    sw * 1.15,
-                );
-            }
-            SfIcon::ChevronLeft => {
-                self.draw_line(cx + s * 0.24, cy - s * 0.54, cx - s * 0.28, cy, color, sw * 1.15);
-                self.draw_line(cx - s * 0.28, cy, cx + s * 0.24, cy + s * 0.54, color, sw * 1.15);
-            }
-            SfIcon::ChevronRight => {
-                self.draw_line(cx - s * 0.24, cy - s * 0.54, cx + s * 0.28, cy, color, sw * 1.15);
-                self.draw_line(cx + s * 0.28, cy, cx - s * 0.24, cy + s * 0.54, color, sw * 1.15);
-            }
-            SfIcon::ChevronUp => {
-                self.draw_line(cx - s * 0.46, cy + s * 0.18, cx, cy - s * 0.26, color, sw);
-                self.draw_line(cx, cy - s * 0.26, cx + s * 0.46, cy + s * 0.18, color, sw);
-            }
-            SfIcon::ChevronDown => {
-                self.draw_line(cx - s * 0.46, cy - s * 0.18, cx, cy + s * 0.26, color, sw);
-                self.draw_line(cx, cy + s * 0.26, cx + s * 0.46, cy - s * 0.18, color, sw);
-            }
-            SfIcon::SidebarLeft => {
-                let r = RectF::new(cx - s * 0.72, cy - s * 0.56, s * 1.44, s * 1.12);
-                self.stroke_rounded_rect(r, s * 0.22, color, sw);
-                self.draw_line(r.x + r.w * 0.34, r.y, r.x + r.w * 0.34, r.bottom(), color, sw);
-            }
-            SfIcon::Play => {
-                self.fill_cached_icon_geom(IconGeomKind::PlayFill, cx, cy, s, color);
-            }
             SfIcon::Pause => {
-                let bw = s * 0.34;
+                // Whole-pixel bars: a play/pause glyph is on screen all the time, and soft edges
+                // show most on two upright bars.
+                let bw = self.snap_len(s * 0.34);
                 let bh = s * 1.28;
-                self.fill_rounded_rect(
-                    RectF::new(cx - s * 0.48, cy - bh * 0.5, bw, bh),
-                    bw * 0.32,
-                    color,
-                );
-                self.fill_rounded_rect(
-                    RectF::new(cx + s * 0.14, cy - bh * 0.5, bw, bh),
-                    bw * 0.32,
-                    color,
-                );
-            }
-            SfIcon::Prev => {
-                self.fill_cached_icon_geom(IconGeomKind::PrevFill, cx, cy, s, color);
-            }
-            SfIcon::Next => {
-                self.fill_cached_icon_geom(IconGeomKind::NextFill, cx, cy, s, color);
-            }
-            SfIcon::Shuffle => {
-                self.stroke_cached_icon_geom(IconGeomKind::ShuffleStrokes, cx, cy, s, color, sw);
-            }
-            SfIcon::Repeat => {
-                let sw_rep = (s * 0.165).clamp(1.25, 2.0);
-                let r = RectF::new(cx - s * 0.76, cy - s * 0.56, s * 1.52, s * 1.12);
-                self.stroke_rounded_rect(r, s * 0.30, color, sw_rep);
-                self.stroke_cached_icon_geom(IconGeomKind::RepeatArrow, cx, cy, s, color, sw_rep);
-            }
-            SfIcon::RepeatOne => {
-                let sw_rep = (s * 0.165).clamp(1.25, 2.0);
-                let r = RectF::new(cx - s * 0.76, cy - s * 0.56, s * 1.52, s * 1.12);
-                self.stroke_rounded_rect(r, s * 0.30, color, sw_rep);
-                self.stroke_cached_icon_geom(IconGeomKind::RepeatArrow, cx, cy, s, color, sw_rep);
-                let sw1 = (s * 0.16).clamp(1.20, 1.95);
-                self.stroke_cached_icon_geom(IconGeomKind::RepeatOneDigit, cx, cy, s, color, sw1);
+                let left = self.snap_pos(cx - s * 0.31 - bw * 0.5);
+                let right = 2.0 * cx - left - bw;
+                for x in [left, right] {
+                    let bar = RectF::new(x, cy - bh * 0.5, bw, bh);
+                    self.fill_rounded_rect(bar, bw * 0.32, color);
+                }
             }
             SfIcon::Translate => {
                 // Crisp Apple SF Symbols-style dual `文 / A` translation glyph (cached PathGeometry!)
                 let sw_t = (sw * 0.92).clamp(1.25, 1.85);
                 self.stroke_cached_icon_geom(IconGeomKind::TranslateStrokes, cx, cy, s, color, sw_t);
             }
-            SfIcon::LyricsBubble => {
-                let r = RectF::new(cx - s * 0.72, cy - s * 0.64, s * 1.44, s * 1.12);
-                self.stroke_rounded_rect(r, s * 0.28, color, sw);
-                self.fill_circle(cx - s * 0.22, cy - s * 0.08, s * 0.12, color);
-                self.fill_circle(cx + s * 0.22, cy - s * 0.08, s * 0.12, color);
-                self.draw_line(
-                    cx - s * 0.24,
-                    cy + s * 0.48,
-                    cx - s * 0.44,
-                    cy + s * 0.74,
-                    color,
-                    sw,
-                );
-            }
-            SfIcon::QueueList => {
-                for (i, y_off) in [-0.44f32, 0.0, 0.44].iter().enumerate() {
-                    let y = cy + s * y_off;
-                    self.fill_circle(cx - s * 0.58, y, s * 0.11, color);
-                    let w_end = if i == 0 { 0.66 } else { 0.58 };
-                    self.draw_line(cx - s * 0.28, y, cx + s * w_end, y, color, sw);
-                }
-            }
             SfIcon::MoreDots => {
                 for x_off in [-0.52f32, 0.0, 0.52] {
                     self.fill_circle(cx + s * x_off, cy, s * 0.15, color);
                 }
             }
-            SfIcon::Plus => {
-                self.draw_line(cx - s * 0.56, cy, cx + s * 0.56, cy, color, sw * 1.15);
-                self.draw_line(cx, cy - s * 0.56, cx, cy + s * 0.56, color, sw * 1.15);
-            }
-            SfIcon::Check => {
-                self.stroke_cached_icon_geom(IconGeomKind::CheckStroke, cx, cy, s, color, sw * 1.2);
-            }
-            SfIcon::Gear => {
-                self.stroke_circle(cx, cy, s * 0.34, color, sw);
-                for i in 0..8 {
-                    let a = (i as f32) * (PI * 0.25);
-                    self.draw_line(
-                        cx + s * 0.48 * a.cos(),
-                        cy + s * 0.48 * a.sin(),
-                        cx + s * 0.74 * a.cos(),
-                        cy + s * 0.74 * a.sin(),
+            SfIcon::Headphones => {
+                self.stroke_cached_icon_geom(IconGeomKind::HeadphonesBand, cx, cy, s, color, sw);
+                for x in [-0.72f32, 0.42] {
+                    self.fill_rounded_rect(
+                        RectF::new(cx + s * x, cy + s * 0.08, s * 0.30, s * 0.60),
+                        s * 0.13,
                         color,
-                        sw * 1.15,
                     );
                 }
             }
-            SfIcon::Speaker => {
-                self.fill_cached_icon_geom(IconGeomKind::SpeakerBodyFill, cx, cy, s, color);
-                self.stroke_cached_icon_geom(IconGeomKind::SpeakerWaveStroke, cx, cy, s, color, sw);
-            }
-            SfIcon::Folder => {
-                self.stroke_cached_icon_geom(IconGeomKind::FolderStroke, cx, cy, s, color, sw);
-            }
-            SfIcon::Trash => {
-                self.draw_line(
-                    cx - s * 0.62,
-                    cy - s * 0.44,
-                    cx + s * 0.62,
-                    cy - s * 0.44,
-                    color,
-                    sw,
-                );
-                self.stroke_rounded_rect(
-                    RectF::new(cx - s * 0.46, cy - s * 0.40, s * 0.92, s * 1.06),
-                    s * 0.14,
-                    color,
-                    sw,
-                );
-            }
-            SfIcon::Refresh => {
-                self.stroke_cached_icon_geom(IconGeomKind::RefreshArc, cx, cy, s, color, sw);
-            }
-            SfIcon::Sparkles => {
-                self.fill_cached_icon_geom(IconGeomKind::SparklesFill, cx, cy, s, color);
-            }
+            // Caption glyphs are hairlines on the pixel grid, like the ones Windows draws itself.
             SfIcon::WinMinimize => {
-                self.draw_line(cx - s * 0.54, cy, cx + s * 0.54, cy, color, 1.35);
+                let t = self.snap_len(1.0);
+                let x = self.snap_pos(cx - s * 0.52);
+                let len = 2.0 * (cx - x);
+                self.fill_rect(RectF::new(x, self.snap_pos(cy - t * 0.5), len, t), color);
             }
             SfIcon::WinMaximize => {
-                let b = RectF::new(cx - s * 0.50, cy - s * 0.50, s * 1.00, s * 1.00);
-                self.stroke_rounded_rect(b, 2.0, color, 1.30);
+                let t = self.snap_len(1.0);
+                let side = self.snap_len(s);
+                let x = self.snap_pos(cx - side * 0.5);
+                let y = self.snap_pos(cy - side * 0.5);
+                self.stroke_rounded_rect_inset(RectF::new(x, y, side, side), 1.8, color, t);
             }
             SfIcon::WinRestore => {
-                let front = RectF::new(cx - s * 0.54, cy - s * 0.30, s * 0.86, s * 0.86);
-                self.stroke_cached_icon_geom(IconGeomKind::WinRestoreBack, cx, cy, s, color, 1.25);
-                self.stroke_rounded_rect(front, 1.8, color, 1.25);
-            }
-            SfIcon::WinClose => {
-                self.draw_line(
-                    cx - s * 0.50,
-                    cy - s * 0.50,
-                    cx + s * 0.50,
-                    cy + s * 0.50,
-                    color,
-                    1.40,
-                );
-                self.draw_line(
-                    cx + s * 0.50,
-                    cy - s * 0.50,
-                    cx - s * 0.50,
-                    cy + s * 0.50,
-                    color,
-                    1.40,
-                );
+                let t = self.snap_len(1.0);
+                let step = self.snap_len(s * 0.24);
+                let side = self.snap_len(s * 0.84);
+                let x = self.snap_pos(cx - (side + step) * 0.5);
+                let y = self.snap_pos(cy - (side - step) * 0.5);
+                let front = RectF::new(x, y, side, side);
+                self.stroke_rounded_rect_inset(front, 1.6, color, t);
+                // Visible top and right edge of the window behind it.
+                let (bx, by) = (x + step, y - step);
+                self.fill_rect(RectF::new(bx, by, side, t), color);
+                self.fill_rect(RectF::new(bx + side - t, by + t, t, side - t), color);
             }
             SfIcon::FullscreenEnter => {
                 let sw_fs = (s * 0.165).clamp(1.25, 1.85);
@@ -3628,11 +3567,6 @@ impl D2DRenderer {
                 let sw_ne = (s * 0.165).clamp(1.15, 1.85);
                 self.stroke_cached_icon_geom(IconGeomKind::NetEaseSwirl, cx, cy, s, glyph_col, sw_ne);
             }
-            SfIcon::UploadCloud => {
-                self.stroke_circle(cx, cy, s * 0.74, color, sw);
-                self.draw_line(cx, cy + s * 0.34, cx, cy - s * 0.32, color, sw);
-                self.stroke_cached_icon_geom(IconGeomKind::UploadArrow, cx, cy, s, color, sw);
-            }
             SfIcon::ListenTogetherPeople => {
                 // Crisp dual-person outline icon: foreground head circle + rounded shoulder arch
                 // paired with tucked left-rear open head arc & curved shoulder.
@@ -3660,86 +3594,6 @@ impl D2DRenderer {
                     color,
                     sw_ecg,
                 );
-            }
-            SfIcon::Comment => {
-                let body = RectF::new(cx - s * 0.76, cy - s * 0.66, s * 1.52, s * 1.10);
-                self.stroke_rounded_rect(body, s * 0.32, color, sw);
-                let base_y = body.bottom();
-                self.draw_line(cx - s * 0.40, base_y, cx - s * 0.52, cy + s * 0.80, color, sw);
-                self.draw_line(cx - s * 0.52, cy + s * 0.80, cx - s * 0.08, base_y, color, sw);
-                self.draw_line(cx - s * 0.40, cy - s * 0.26, cx + s * 0.40, cy - s * 0.26, color, sw);
-                self.draw_line(cx - s * 0.40, cy + s * 0.06, cx + s * 0.16, cy + s * 0.06, color, sw);
-            }
-            SfIcon::ThumbUp | SfIcon::ThumbUpFilled => {
-                let filled = matches!(icon, SfIcon::ThumbUpFilled);
-                let sw_t = (sw * 0.92).clamp(1.15, 1.85);
-                // Bilibili Web iconic thumbs-up geometry: rounded cuff + smooth curved thumb & palm.
-                let cuff = RectF::new(cx - s * 0.78, cy - s * 0.08, s * 0.30, s * 0.80);
-                if filled {
-                    self.fill_rounded_rect(cuff, s * 0.11, color);
-                } else {
-                    self.stroke_rounded_rect(cuff, s * 0.11, color, sw_t);
-                }
-                unsafe {
-                    if let Ok(path) = self.d2d_factory.CreatePathGeometry() {
-                        if let Ok(sink) = path.Open() {
-                            let p = |px: f32, py: f32| pt2(cx + s * px, cy + s * py);
-                            sink.BeginFigure(p(-0.34, -0.06), D2D1_FIGURE_BEGIN_FILLED);
-                            // Upward wrist-to-thumb curve
-                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                                point1: p(-0.20, -0.18),
-                                point2: p(-0.08, -0.46),
-                                point3: p(0.02, -0.74),
-                            });
-                            // Rounded thumb tip
-                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                                point1: p(0.10, -0.86),
-                                point2: p(0.28, -0.76),
-                                point3: p(0.24, -0.52),
-                            });
-                            // Inner thumb crook down to top of fingers
-                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                                point1: p(0.21, -0.34),
-                                point2: p(0.16, -0.22),
-                                point3: p(0.15, -0.16),
-                            });
-                            // Top edge of palm across to rounded index knuckle
-                            sink.AddLine(p(0.56, -0.16));
-                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                                point1: p(0.76, -0.16),
-                                point2: p(0.84, -0.02),
-                                point3: p(0.79, 0.16),
-                            });
-                            // Curved outer edge of stacked fingers down to heel
-                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                                point1: p(0.74, 0.36),
-                                point2: p(0.68, 0.56),
-                                point3: p(0.60, 0.66),
-                            });
-                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                                point1: p(0.54, 0.74),
-                                point2: p(0.46, 0.76),
-                                point3: p(0.32, 0.76),
-                            });
-                            // Bottom base back to cuff edge
-                            sink.AddLine(p(-0.24, 0.76));
-                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                                point1: p(-0.32, 0.76),
-                                point2: p(-0.34, 0.70),
-                                point3: p(-0.34, 0.62),
-                            });
-                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                            if sink.Close().is_ok() {
-                                let b = self.brush(color);
-                                if filled {
-                                    self.dc.FillGeometry(&path, b, None);
-                                } else {
-                                    self.dc.DrawGeometry(&path, b, sw_t, &self.round_stroke);
-                                }
-                            }
-                        }
-                    }
-                }
             }
             SfIcon::Sun => {
                 let sw_s = (s * 0.165).clamp(1.25, 1.95);
@@ -3813,43 +3667,6 @@ impl D2DRenderer {
                 self.draw_line(cx - s * 0.24, cy, cx + s * 0.66, cy, color, sw_a);
                 self.draw_line(cx - s * 0.48, cy + s * 0.44, cx + s * 0.66, cy + s * 0.44, color, sw_a);
             }
-            SfIcon::Bell => {
-                let sw_b = (s * 0.16).clamp(1.25, 1.90);
-                let dome = RectF::new(cx - s * 0.48, cy - s * 0.58, s * 0.96, s * 0.92);
-                self.stroke_rounded_rect(dome, s * 0.44, color, sw_b);
-                self.draw_line(cx - s * 0.68, cy + s * 0.36, cx + s * 0.68, cy + s * 0.36, color, sw_b);
-                self.draw_line(cx - s * 0.48, cy + s * 0.14, cx - s * 0.64, cy + s * 0.36, color, sw_b);
-                self.draw_line(cx + s * 0.48, cy + s * 0.14, cx + s * 0.64, cy + s * 0.36, color, sw_b);
-                self.fill_circle(cx, cy - s * 0.68, (s * 0.10).max(1.0), color);
-                self.fill_circle(cx, cy + s * 0.60, (s * 0.13).max(1.2), color);
-            }
-            SfIcon::Flame => {
-                let sw_f = (s * 0.16).clamp(1.25, 1.90);
-                let pts = [
-                    (0.02f32, -0.78f32),
-                    (0.42, -0.34),
-                    (0.58, 0.12),
-                    (0.44, 0.54),
-                    (0.08, 0.74),
-                    (-0.34, 0.62),
-                    (-0.56, 0.24),
-                    (-0.46, -0.18),
-                    (-0.18, -0.02),
-                    (-0.22, -0.44),
-                    (0.02, -0.78),
-                ];
-                for w in pts.windows(2) {
-                    self.draw_line(
-                        cx + s * w[0].0,
-                        cy + s * w[0].1,
-                        cx + s * w[1].0,
-                        cy + s * w[1].1,
-                        color,
-                        sw_f,
-                    );
-                }
-                self.fill_circle(cx + s * 0.02, cy + s * 0.34, (s * 0.16).max(1.2), color);
-            }
             SfIcon::BiliTv => {
                 let sw_tv = (s * 0.175).clamp(1.35, 2.15);
                 let body = RectF::new(cx - s * 0.78, cy - s * 0.40, s * 1.56, s * 1.06);
@@ -3859,6 +3676,13 @@ impl D2DRenderer {
                 self.draw_line(cx - s * 0.40, cy + s * 0.04, cx - s * 0.20, cy + s * 0.18, color, sw_tv);
                 self.draw_line(cx + s * 0.40, cy + s * 0.04, cx + s * 0.20, cy + s * 0.18, color, sw_tv);
             }
+            SfIcon::Info => {
+                self.stroke_circle(cx, cy, s * 0.76, color, sw);
+                self.fill_circle(cx, cy - s * 0.34, (sw * 0.68).max(0.9), color);
+                self.draw_line(cx, cy - s * 0.04, cx, cy + s * 0.38, color, sw * 1.1);
+            }
+            // The rest have outlines in `icon_art`.
+            _ => {}
         }
         let _ = D2D_SIZE_F::default();
     }
@@ -4304,7 +4128,7 @@ impl D2DRenderer {
                 );
             }
             PlaybackBackend::Local => {
-                self.stroke_cached_icon_geom(IconGeomKind::FolderStroke, cx, cy, s * 0.96, fg, sw);
+                self.stroke_cached_icon_geom(IconGeomKind::ArtStroke(SfIcon::Folder), cx, cy, s * 0.96, fg, sw);
             }
             PlaybackBackend::Bilibili => {
                 // Iconic Little TV screen + V antennae + angled eyes
@@ -5271,6 +5095,22 @@ pub(in crate::d2d_renderer) fn extract_quadrant_palette(bgra: &[u8], w: u32, h: 
         }
     }
     out
+}
+
+#[cfg(test)]
+mod aurora_veil_tests {
+    use super::*;
+
+    #[test]
+    fn only_bright_covers_get_a_darker_veil() {
+        let flat = |v: f32| [Color { r: v, g: v, b: v, a: 1.0 }; 4];
+        assert_eq!(aurora_bright_veil(&flat(0.10)), 0.0);
+        assert_eq!(aurora_bright_veil(&flat(0.45)), 0.0);
+        let light = aurora_bright_veil(&flat(0.60));
+        let white = aurora_bright_veil(&flat(0.72));
+        assert!(light > 0.05 && light < white, "{light} {white}");
+        assert!(white > 0.22 && white < 0.25);
+    }
 }
 
 #[cfg(test)]

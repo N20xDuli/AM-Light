@@ -197,6 +197,7 @@ pub(in crate::app_ui) enum TextFieldId {
     Nas(u8),
     CustomSourceUrl,
     Danmaku,
+    PlaylistName,
 }
 
 impl TextFieldId {
@@ -206,12 +207,18 @@ impl TextFieldId {
             Self::Proxy(_) => 512,
             Self::Nas(_) | Self::CustomSourceUrl => 1024,
             Self::Danmaku => bilibili_api::BILI_DANMAKU_MAX_CHARS,
+            Self::PlaylistName => local_playlists::MAX_NAME_CHARS,
         }
     }
 
-    /// What counts towards `max_len`: characters for danmaku, as the site does, else bytes.
+    fn counts_chars(self) -> bool {
+        matches!(self, Self::Danmaku | Self::PlaylistName)
+    }
+
+    /// What counts towards `max_len`: characters for danmaku (as the site does) and playlist
+    /// names, else bytes.
     fn len_of(self, text: &str) -> usize {
-        if self == Self::Danmaku {
+        if self.counts_chars() {
             text.chars().count()
         } else {
             text.len()
@@ -339,7 +346,7 @@ impl FieldEdit {
         let selected = selection(text, self.cursor, self.anchor)
             .map_or(0, |(a, b)| id.len_of(&text[a..b]));
         let room = id.max_len().saturating_sub(id.len_of(text) - selected);
-        let fit = if id == TextFieldId::Danmaku {
+        let fit = if id.counts_chars() {
             clean.char_indices().nth(room).map_or(clean.len(), |(i, _)| i)
         } else {
             clamp_idx(&clean, room)
@@ -445,6 +452,9 @@ impl FieldEdit {
 impl AppUi {
     /// The text field that keyboard input goes to, apart from the main search box.
     pub(in crate::app_ui) fn focused_text_field(&self) -> Option<TextFieldId> {
+        if let Some(dialog) = &self.local_playlist_dialog {
+            return dialog.edits_name().then_some(TextFieldId::PlaylistName);
+        }
         if self.language_picker_focused() || self.plugins_ui.focused_input.is_some() {
             return None;
         }
@@ -473,6 +483,7 @@ impl AppUi {
             || self.spotify_token_box_focused
             || self.language_picker_focused()
             || self.plugins_ui.focused_input.is_some()
+            || self.local_playlist_dialog.is_some()
             || self.focused_text_field().is_some()
             || (self.show_settings_overlay && self.settings_overlay_text_field_focused())
     }
@@ -490,6 +501,7 @@ impl AppUi {
             TextFieldId::Nas(2) => &mut self.nas_editor.password,
             TextFieldId::LocalFilter => &mut self.local_filter_query,
             TextFieldId::Danmaku => &mut self.bili_video_stage.danmaku_input,
+            TextFieldId::PlaylistName => self.local_playlist_dialog.as_mut()?.name_mut(),
             TextFieldId::Nas(_) | TextFieldId::SettingsSearch => return None,
         };
         Some(run(&mut self.field_edit, text))
@@ -524,7 +536,10 @@ impl AppUi {
         if self.close_prompt_open {
             return (false, None);
         }
-        if self.show_settings_overlay && !self.settings_window_view {
+        if self.show_settings_overlay
+            && !self.settings_window_view
+            && self.local_playlist_dialog.is_none()
+        {
             return self.settings_overlay_key_down(vk, ctrl, shift);
         }
         let Some(id) = self.focused_text_field() else {

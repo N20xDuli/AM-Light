@@ -2739,13 +2739,16 @@ fn test_audit_part3_hardening_cleanup_throttle_height_snap_and_dirty_rects() {
         std::fs::write(tmp_dir.join(f), b"MZtest").expect("write mock update file");
     }
     let removed = cleanup_stale_installers_in_dir(&tmp_dir, Some(keep_name));
-    assert_eq!(removed, 4, "must remove exactly 2 stale installers + 1 .part + 1 .tmp");
+    assert_eq!(removed, 3, "must remove exactly 2 stale installers + 1 .tmp");
     assert!(tmp_dir.join(keep_name).is_file(), "active staged installer must be preserved");
     assert!(tmp_dir.join("pending_update.json").is_file(), "manifest must be preserved");
     assert!(tmp_dir.join("keep_notes.txt").is_file(), "unrelated files must be preserved");
     assert!(!tmp_dir.join("AM-Light-Setup-v0.2.11-x64.exe").exists());
     assert!(!tmp_dir.join("AM-Light-Setup-v0.2.12-x64.exe").exists());
-    assert!(!tmp_dir.join("AM-Light-Setup-v0.2.13-x64.exe.part").exists());
+    assert!(
+        tmp_dir.join("AM-Light-Setup-v0.2.13-x64.exe.part").exists(),
+        "an unfinished download of the kept version can be resumed"
+    );
     assert!(!tmp_dir.join("pending_update.json.1234.1.tmp").exists());
     let _ = std::fs::remove_dir_all(&tmp_dir);
 

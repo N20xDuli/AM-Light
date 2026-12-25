@@ -1632,6 +1632,7 @@ impl AppUi {
             .map_or(true, |d| d.id != id || d.kind != kind)
         {
             self.detail_load_fx.reset();
+            self.detail_ui.about = DetailAbout::default();
             self.artist_release_tab = 0;
             self.sync_detail_sort_for_container(&kind, &id);
             self.detail_desc_scroll_y = 0.0;
@@ -1820,7 +1821,7 @@ impl AppUi {
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|t| parse_track_from_am_json(t, None, None))
+                    .filter_map(|t| Some(with_am_marks(parse_track_from_am_json(t, None, None)?, t, false)))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
@@ -1959,9 +1960,11 @@ impl AppUi {
             let meta = DetailExtraMeta::from_platform_detail(&det);
             return Ok((platform_detail_to_container(det), Some(meta)));
         }
-        Self::fetch_container_detail_api(sf, utok, kind, id, title_hint)
-            .await
-            .map(|d| (d, None))
+        let mut about = DetailAbout::default();
+        let det =
+            Self::fetch_am_container(sf, utok, kind, id, title_hint, false, &mut about).await?;
+        let meta = (!about.is_empty()).then(|| DetailExtraMeta { about, ..Default::default() });
+        Ok((det, meta))
     }
 
     pub async fn fetch_container_detail_api(
@@ -1983,6 +1986,21 @@ impl AppUi {
         id: String,
         title_hint: String,
         skip_editorial_video: bool,
+    ) -> Result<ContainerDetailData, String> {
+        let mut about = DetailAbout::default();
+        Self::fetch_am_container(sf, utok, kind, id, title_hint, skip_editorial_video, &mut about)
+            .await
+    }
+
+    /// Fills `about` along the way when the container is an Apple Music album.
+    async fn fetch_am_container(
+        sf: String,
+        utok: Option<String>,
+        kind: String,
+        id: String,
+        title_hint: String,
+        skip_editorial_video: bool,
+        about: &mut DetailAbout,
     ) -> Result<ContainerDetailData, String> {
                 if let Some(be) = Self::platform_detail_backend_for_kind(&kind) {
                     let ctx = runtime_ctx::fetch_context_for(be);
@@ -2308,11 +2326,17 @@ impl AppUi {
                         .map(|u| format_artwork_template(u, 600));
 
                     let is_album = kind == "library-albums";
+                    if let Some(root) = root.filter(|_| is_album) {
+                        *about = DetailAbout::from_am_album(root);
+                    }
                     let fb_album = is_album.then_some(title.as_str());
                     let fb_art = if is_album { artwork_url.as_deref() } else { None };
                     let tracks: Vec<AgentTrackInput> = raw_track_items
                         .iter()
-                        .filter_map(|t| parse_track_from_am_json(t, fb_album, fb_art))
+                        .filter_map(|t| {
+                            let tr = parse_track_from_am_json(t, fb_album, fb_art)?;
+                            Some(with_am_marks(tr, t, is_album))
+                        })
                         .collect();
 
                     Ok(ContainerDetailData {
@@ -2377,11 +2401,17 @@ impl AppUi {
                     )
                     .await;
                     let is_album = kind.contains("album");
+                    if is_album {
+                        *about = DetailAbout::from_am_album(root);
+                    }
                     let fb_album = is_album.then_some(title.as_str());
                     let fb_art = if is_album { artwork_url.as_deref() } else { None };
                     let tracks: Vec<AgentTrackInput> = all_track_items
                         .iter()
-                        .filter_map(|t| parse_track_from_am_json(t, fb_album, fb_art))
+                        .filter_map(|t| {
+                            let tr = parse_track_from_am_json(t, fb_album, fb_art)?;
+                            Some(with_am_marks(tr, t, is_album))
+                        })
                         .collect();
 
                     Ok(ContainerDetailData {
@@ -2397,6 +2427,25 @@ impl AppUi {
                         release_sections: Vec::new(),
                     })
                 }
+    }
+
+    /// Lists the output devices again unless that was done a moment ago.
+    pub(in crate::app_ui) fn refresh_output_devices_if_stale(&self) {
+        let fresh = !self.devices.is_empty()
+            && self
+                .last_devices_refreshed_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4));
+        if fresh || self.wake_hwnd == 0 {
+            return;
+        }
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            if let Ok(Ok(devs)) = tokio::task::spawn_blocking(audio_viz::list_output_devices).await {
+                let _ = tx.send(AsyncMsg::DevicesLoaded(devs));
+                Self::post_ui_wake(hwnd);
+            }
+        });
     }
 
     pub fn refresh_devices_and_prefs(&self, connect_agent: bool) {
@@ -2650,6 +2699,7 @@ impl AppUi {
             self.local_batch.playlist_menu_open = false;
             self.local_anim.batch_t = 0.0;
             self.local_anim.more_popover_t = 0.0;
+            self.local_anim.playlist_popover_t = 0.0;
             self.local_anim.search_focus_t = 0.0;
             self.local_anim.search_w_init = false;
         }
@@ -2706,15 +2756,17 @@ impl AppUi {
             } else {
                 self.nav_history.push(prev_entry);
             }
+            self.nav_forward.clear();
             while self.nav_history.len() > 24 {
                 self.nav_history.remove(0);
             }
             self.scroll_y = 0.0;
             self.scroll_target_y = 0.0;
             self.scroll_vel_y = 0.0;
+            self.shelves.forget(&next);
         }
-        self.route_trans = if self.settings.reduce_motion { 1.0 } else { 0.0 };
-        self.route_trans_dir = 1.0;
+        self.scroll_restore = None;
+        self.begin_route_transition(1.0);
         self.page_scrollbar.reset_for_route(self.scroll_y);
         self.alpha_index.reset_for_route();
         self.detail_load_fx.reset();
@@ -2941,12 +2993,14 @@ impl AppUi {
             || self.bili_video_stage.open
             || (!self.show_lyrics_overlay
                 && (self.context_menu.is_some()
+                    || self.narrow_sidebar_overlay_open
                     || self.local_more_menu_open
                     || self.local_batch.playlist_menu_open
                     || self.show_sidebar_footer_popover
                     || self.show_output_device_popover
                     || self.show_queue_popover
-                    || self.show_more_popover))
+                    || self.show_more_popover
+                    || self.narrow_sidebar_overlay_open))
         {
             return self.handle_escape_key();
         }
@@ -2980,6 +3034,27 @@ impl AppUi {
             return true;
         }
         false
+    }
+
+    /// Returns to the page that Back last left, as `Alt+Right` and the side button do in Apple Music.
+    pub fn trigger_forward_navigation(&mut self) -> bool {
+        if self.minimal_mode
+            || self.show_lyrics_overlay
+            || self.show_settings_overlay
+            || self.bili_video_stage.open
+            || self.has_blocking_modal()
+        {
+            return false;
+        }
+        let Some(entry) = self.nav_forward.pop().filter(|e| e.route != self.route) else {
+            return false;
+        };
+        let further = std::mem::take(&mut self.nav_forward);
+        self.navigate_to(entry.route);
+        self.nav_forward = further;
+        self.scroll_y = entry.scroll_y;
+        self.scroll_target_y = entry.scroll_y;
+        true
     }
 }
 

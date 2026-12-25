@@ -104,6 +104,7 @@ pub use page_local::{
 };
 pub use context_menu::{compute_cascading_submenu_rect, is_in_submenu_hover_corridor};
 pub use sidebar::{concentric_top_bar_metrics, sidebar_footer_corner_radii};
+use empty_state::{label_on, EmptyState};
 pub(in crate::app_ui) use sidebar::SidebarBackdropMode;
 
 /// 3-tier visual rendering optimization profile persisted in `AppSettings::visual_render_tier`.
@@ -219,30 +220,45 @@ mod alpha_index;
 mod comments_modal;
 mod compact;
 mod context_menu;
+mod detail_parts;
+use detail_parts::*;
+mod dialog_buttons;
+use dialog_buttons::{dialog_button_width, dialog_buttons_height, layout_dialog_buttons};
+mod empty_state;
 mod fetch;
 mod helpers;
 mod input;
+mod key_focus;
 mod lifecycle;
 mod live_tick;
+mod menu_nav;
 use live_tick::MiniProgress;
 mod local_playlists;
 mod messages;
 mod modals;
+mod motion;
+use motion::*;
 mod navigation;
 pub mod cache_stats;
 pub use cache_stats::{CacheMemCounts, CacheOverviewSnapshot, PlatformCacheEntry};
 mod page_bili_home;
 mod page_bili_social;
+mod page_bili_ui;
 mod page_bili_video;
 mod page_custom_sources;
 mod page_detail;
 mod page_home;
 mod page_local;
 mod page_plugins;
+mod page_search;
 mod page_settings;
 mod language_fonts;
 mod playback_and_sync;
+mod player_fx;
+use player_fx::{Fx, PlayerFx};
 mod queue_control;
+mod queue_popover;
+use queue_popover::QueueFx;
 mod queue_session;
 mod render_loop;
 mod runtime_ctx;
@@ -252,10 +268,15 @@ mod settings_model;
 pub mod settings_nav;
 mod settings_widgets;
 mod settings_window;
+mod shelf;
 pub(crate) use settings_window::{SettingsSurface, SettingsWindowCmd, SETTINGS_TITLEBAR_H};
 mod sidebar;
+mod sidebar_nav;
 mod text_edit;
+mod tooltip;
 use text_edit::{FieldTextStyle, TextFieldId};
+mod track_row;
+use track_row::*;
 mod types;
 
 pub use alpha_index::*;
@@ -296,9 +317,16 @@ pub struct AppUi {
     // Navigation, Page Transitions & Smooth Inertial Scroll
     pub route: PageRoute,
     pub nav_history: Vec<NavHistoryEntry>,
+    /// Pages left with Back, which Forward returns to. Going anywhere else clears them.
+    pub nav_forward: Vec<NavHistoryEntry>,
     detail_history_cache: Vec<(String, ContainerDetailData, Option<DetailExtraMeta>)>,
     pub route_trans: f32,
     pub route_trans_dir: f32,
+    /// Opacity left of the old page while it fades over the new one, `1.0` at the start.
+    page_fade_t: f32,
+    page_fade_pending: bool,
+    page_stretch: PageStretch,
+    scroll_restore: Option<ScrollRestore>,
     pub lyrics_open_spring: lyrics::Spring1D,
     pub scroll_y: f32,
     pub scroll_target_y: f32,
@@ -311,8 +339,9 @@ pub struct AppUi {
     pub sidebar_scroll_target_y: f32,
     pub sidebar_scroll_vel_y: f32,
     pub sidebar_max_scroll_y: f32,
-    last_wheel_inst: Option<Instant>,
-    wheel_streak: f32,
+    sidebar_scrollbar: PageScrollbarState,
+    wheel: WheelState,
+    wheel_glide: WheelGlide,
     pub sidebar_nav_rect: RectF,
     pub sidebar_edit_mode: bool,
     pub sec_library_open: bool,
@@ -326,12 +355,16 @@ pub struct AppUi {
     pub sidebar_sel_y_spring: lyrics::Spring1D,
     pub sidebar_sel_alpha_spring: lyrics::Spring1D,
     sidebar_sel_initialized: bool,
+    /// Hash of the row the selection pill rests on or travels to.
+    sidebar_sel_key: u64,
     last_hovered_interactive: bool,
     last_comments_hover_hit: Option<usize>,
 
     // Minimal Mode (compact sidebar-width square window: sidebar + drill-down list + bottom Now Playing bar)
     pub minimal_mode: bool,
     pub minimal_nav_stack: Vec<MinimalNavPage>,
+    /// Scroll offset each page below the top of `minimal_nav_stack` was left at.
+    minimal_scroll_stack: Vec<f32>,
     pub minimal_sec_discover_open: bool,
     pub minimal_sec_library_open: bool,
     pub minimal_sec_playlists_open: bool,
@@ -386,6 +419,7 @@ pub struct AppUi {
     pub browse_sections: Vec<HomeSection>,
     pub expanded_shelf_ids: HashSet<String>,
     pub expanded_shelves_rev: u64,
+    shelves: shelf::Shelves,
     pub recent_history_bundle: PlayHistoryBundle,
     pub active_history_tab: PlayHistoryTab,
     pub recent_history_rev: u64,
@@ -426,6 +460,7 @@ pub struct AppUi {
     pub last_detail_hb_pill_layout: Option<(RectF, RectF, RectF)>,
     spotify_auth_epoch: u64,
     pub detail_data: Option<ContainerDetailData>,
+    pub(in crate::app_ui) detail_ui: DetailPageUi,
     pub detail_loading: bool,
     pub detail_error: Option<String>,
     pub artist_release_tab: usize, // 0 = 全部, 1..=N = specific ArtistReleaseSection
@@ -653,6 +688,9 @@ pub struct AppUi {
     pub banner_hovered: bool,
     pub banner_can_expand: bool,
     banner_hover_last_at: Option<Instant>,
+    /// 0 → 1 while a new message takes the place of the one on screen.
+    banner_swap_t: f32,
+    banner_swap_from_w: f32,
     pub playback_loading: bool,
     pub playback_loading_started: Option<Instant>,
     pub playback_loading_track_id: Option<String>,
@@ -677,6 +715,11 @@ pub struct AppUi {
     // Pointer, Dragging & Hit-testing
     pub mouse_pos: (f32, f32),
     pub mouse_down: bool,
+    /// What the button went down on. A click counts only if it comes up on the same thing.
+    press_target: Option<u64>,
+    /// Rest of a horizontal wheel movement too small to turn a cover.
+    wheel_h_left: f32,
+    pub(in crate::app_ui) key_focus: key_focus::KeyFocus,
     pub active_drag: Option<ActiveDrag>,
     last_drag_ipc: Instant,
     last_repeat_trigger: Option<Instant>,
@@ -715,6 +758,8 @@ pub struct AppUi {
     has_settling_hover: bool,
     drawing_sidebar: bool,
     pub narrow_sidebar_overlay_open: bool,
+    /// The overlay sidebar was opened by the user, not left over from narrowing the window.
+    sidebar_drawer_used: bool,
     pub compact_tab_x: crate::popover_morph::LrAnimated,
     pub compact_tab_w: crate::popover_morph::LrAnimated,
     pub compact_tab_init: bool,
@@ -749,6 +794,7 @@ pub struct AppUi {
     home_eq_cadence_accum_sec: f32,
     last_sidebar_eq_rect: Option<RectF>,
     live: live_tick::LiveTick,
+    tooltip: tooltip::Tooltip,
     last_visible_playing_row_rect: Option<RectF>,
     last_detail_hero_rect: Option<RectF>,
     last_detail_hero_radius: f32,
@@ -792,6 +838,7 @@ pub struct AppUi {
     /// True while the detached Settings window is using the shared settings renderer.
     pub(crate) settings_window_view: bool,
     settings_locating: bool,
+    settings_controls: settings_widgets::SettingsControls,
     pub(crate) settings_hwnd: usize,
     pub(crate) pending_settings_section: Option<settings_nav::SettingsSectionId>,
     pub(crate) pending_settings_detail: Option<settings_nav::SettingsDetailPage>,
@@ -827,6 +874,7 @@ pub struct AppUi {
     pub pending_detail_motion_url: Option<String>,
     // Unified `•••` Liquid Glass Context Menu + Cross-Platform Playlist Transfer Modal + Play Next Queue
     pub context_menu: Option<ContextMenuState>,
+    menu_nav: menu_nav::MenuNav,
     pub artist_picker_modal: Option<ArtistPickerModal>,
     pub transfer_modal: Option<PlaylistTransferState>,
     pub bg_playlist_transfer: Option<PlaylistTransferState>,
@@ -847,6 +895,8 @@ pub struct AppUi {
     mini_marquee_start: Instant,
     mini_marquee_text_w: f32,
     mini_marquee_box_w: f32,
+    player_fx: PlayerFx,
+    queue_fx: QueueFx,
     pub queue_popover_rect: RectF,
     pub queue_scroll_y: f32,
     pub queue_scroll_target_y: f32,
@@ -885,6 +935,9 @@ pub struct AppUi {
     pub sidebar_footer_popover_rect: RectF,
     pub more_popover_artist_submenu_open: bool,
     pub more_popover_artist_row_rect: RectF,
+    /// The open submenu lists output devices instead of artists.
+    pub more_popover_submenu_devices: bool,
+    pub more_popover_devices_row_rect: RectF,
     pub more_popover_submenu_rect: RectF,
     pub more_popover_submenu_scroll_y: f32,
     pub more_popover_submenu_max_scroll_y: f32,
@@ -901,6 +954,7 @@ pub struct AppUi {
     pub queue_popover_anim_t: f32,
     pub output_device_popover_anim_t: f32,
     pub context_menu_anim_t: f32,
+    menu_turns: MenuTurns,
     pub lt_modal_open_spring: lyrics::Spring1D,
     pub transfer_modal_open_spring: lyrics::Spring1D,
     pub update_modal_open_spring: lyrics::Spring1D,
@@ -910,6 +964,8 @@ pub struct AppUi {
     pub banner_toast_spring: lyrics::Spring1D,
     pub banner_expand_spring: lyrics::Spring1D,
     closing_context_menu: Option<ContextMenuState>,
+    closing_local_folder_modal: Option<LocalFolderPickerModalState>,
+    local_folder_open_spring: lyrics::Spring1D,
     closing_transfer_modal: Option<PlaylistTransferState>,
     closing_update_modal: Option<UpdateAvailableModalState>,
     closing_whats_new_modal: Option<WhatsNewModalState>,
@@ -988,7 +1044,11 @@ impl AppUi {
 }
 
 #[cfg(test)]
+mod detail_tests;
+#[cfg(test)]
 mod input_tests;
+#[cfg(test)]
+mod player_tests;
 #[cfg(test)]
 mod queue_tests;
 #[cfg(test)]

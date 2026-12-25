@@ -210,7 +210,7 @@ impl AppUi {
             if self.settings.reduce_motion {
                 self.cover_flow_index = tgt;
             } else {
-                let k = (1.0 - (-14.0 * dt).exp()).clamp(0.05, 1.0);
+                let k = 1.0 - (-14.0 * dt).exp();
                 self.cover_flow_index += (tgt - self.cover_flow_index) * k;
                 if (self.cover_flow_index - tgt).abs() < 0.003 {
                     self.cover_flow_index = tgt;
@@ -222,7 +222,7 @@ impl AppUi {
             if self.settings.reduce_motion {
                 self.playlists_cover_flow_index = tgt;
             } else {
-                let k = (1.0 - (-14.0 * dt).exp()).clamp(0.05, 1.0);
+                let k = 1.0 - (-14.0 * dt).exp();
                 self.playlists_cover_flow_index += (tgt - self.playlists_cover_flow_index) * k;
                 if (self.playlists_cover_flow_index - tgt).abs() < 0.003 {
                     self.playlists_cover_flow_index = tgt;
@@ -298,6 +298,7 @@ impl AppUi {
             || self.am_sync_running
             || self.sidebar_playlists_refreshing
             || (self.route == PageRoute::LocalMusic && self.local_scanning)
+            || self.is_showing_loading_skeleton()
             || (self.settings.playback_backend == PlaybackBackend::Bilibili
                 && (self.bili_home.feed_loading
                     || self.bili_social.msg_loading
@@ -337,6 +338,11 @@ impl AppUi {
         let is_narrow = win_w < Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH;
         if !is_narrow {
             self.narrow_sidebar_overlay_open = false;
+            self.sidebar_drawer_used = false;
+        } else if self.narrow_sidebar_overlay_open {
+            self.sidebar_drawer_used = true;
+        } else if self.sidebar_open_spring.value <= 0.003 {
+            self.sidebar_drawer_used = false;
         }
         let want_sb = if is_narrow {
             if self.narrow_sidebar_overlay_open {
@@ -377,13 +383,16 @@ impl AppUi {
         // Advance nonlinear page transition, Lyrics expand/collapse spring & full Sidebar springs!
         if self.settings.reduce_motion {
             self.route_trans = 1.0;
-            self.lyrics_open_spring.snap(
-                if self.show_lyrics_overlay && !defer_lyrics_paint_for_minimal_restore {
-                    1.0
-                } else {
-                    0.0
-                },
-            );
+            let sheet = if self.show_lyrics_overlay && !defer_lyrics_paint_for_minimal_restore {
+                1.0
+            } else {
+                0.0
+            };
+            if self.lyrics_open_spring.value != sheet {
+                // The sheet stays put and only fades.
+                self.fade_whole_window();
+            }
+            self.lyrics_open_spring.snap(sheet);
             self.sidebar_open_spring.snap(want_sb);
             self.sec_library_spring.snap(want_lib);
             self.sec_playlists_spring.snap(want_pls);
@@ -404,7 +413,14 @@ impl AppUi {
             if defer_lyrics_paint_for_minimal_restore {
                 self.lyrics_open_spring.snap(0.0);
             } else {
-                self.lyrics_open_spring.target = if self.show_lyrics_overlay { 1.0 } else { 0.0 };
+                let (target, stiffness, damping) = if self.show_lyrics_overlay {
+                    (1.0, 168.0, 26.2)
+                } else {
+                    (0.0, 260.0, 32.4)
+                };
+                self.lyrics_open_spring.target = target;
+                self.lyrics_open_spring.stiffness = stiffness;
+                self.lyrics_open_spring.damping = damping;
                 self.lyrics_open_spring.step(anim_dt);
                 if self.lyrics_open_spring.is_settled_norm() {
                     self.lyrics_open_spring.snap(self.lyrics_open_spring.target);
@@ -482,6 +498,21 @@ impl AppUi {
             self.closing_context_menu = Some(cm.clone());
         }
         let ctx_open = self.context_menu.is_some();
+        let ctx_on_clock = self
+            .closing_context_menu
+            .as_ref()
+            .is_some_and(ContextMenuState::opens_on_clock);
+        if ctx_on_clock {
+            self.menu_turns
+                .context
+                .follow(&mut self.context_menu_anim_t, !ctx_open, anim_dt);
+        } else {
+            self.menu_turns.context.follow_spring(
+                &mut self.context_menu_open_spring,
+                !ctx_open,
+                anim_dt,
+            );
+        }
         if rm {
             self.context_menu_anim_t = if ctx_open { 1.0 } else { 0.0 };
         } else if ctx_open {
@@ -508,11 +539,17 @@ impl AppUi {
         );
         if !ctx_spring_alive && self.context_menu_anim_t <= 0.006 {
             self.closing_context_menu = None;
+            self.menu_nav.hot = None;
         }
         let want_ctx_sub = self
             .context_menu
             .as_ref()
             .is_some_and(ContextMenuState::has_floating_submenu);
+        self.menu_turns.context_submenu.follow_spring(
+            &mut self.context_submenu_open_spring,
+            !want_ctx_sub,
+            anim_dt,
+        );
         if !Self::step_overlay_spring(
             &mut self.context_submenu_open_spring,
             want_ctx_sub,
@@ -528,6 +565,11 @@ impl AppUi {
                 cm.submenu_rect = RectF::default();
             }
         }
+        self.menu_turns.queue.follow(
+            &mut self.queue_popover_anim_t,
+            !self.show_queue_popover,
+            anim_dt,
+        );
         if rm {
             self.queue_popover_anim_t = if self.show_queue_popover { 1.0 } else { 0.0 };
         } else if self.show_queue_popover {
@@ -555,6 +597,11 @@ impl AppUi {
         if !self.show_more_popover {
             self.more_popover_artist_submenu_open = false;
         }
+        self.menu_turns.more.follow(
+            &mut self.more_popover_anim_t,
+            !self.show_more_popover,
+            anim_dt,
+        );
         if rm {
             self.more_popover_anim_t = if self.show_more_popover { 1.0 } else { 0.0 };
         } else if self.show_more_popover {
@@ -579,6 +626,11 @@ impl AppUi {
             anim_dt,
             rm,
         );
+        self.menu_turns.more_submenu.follow_spring(
+            &mut self.more_popover_submenu_open_spring,
+            !(self.show_more_popover && self.more_popover_artist_submenu_open),
+            anim_dt,
+        );
         if !Self::step_overlay_spring(
             &mut self.more_popover_submenu_open_spring,
             self.show_more_popover && self.more_popover_artist_submenu_open,
@@ -600,6 +652,11 @@ impl AppUi {
         }
         let want_out_pop = self.show_output_device_popover
             && (self.route == PageRoute::Settings || self.show_settings_overlay);
+        self.menu_turns.output.follow(
+            &mut self.output_device_popover_anim_t,
+            !want_out_pop,
+            anim_dt,
+        );
         if rm {
             self.output_device_popover_anim_t = if want_out_pop { 1.0 } else { 0.0 };
         } else if want_out_pop {
@@ -627,6 +684,13 @@ impl AppUi {
             rm,
         );
         self.update_volume_popover_hover(self.mouse_pos, dt);
+        self.menu_turns.volume.follow(
+            &mut self.volume_popover_anim_t,
+            !self.show_volume_popover,
+            anim_dt,
+        );
+        self.step_tooltip(anim_dt);
+        self.step_menu_aim();
         if rm {
             self.volume_popover_anim_t = if self.show_volume_popover { 1.0 } else { 0.0 };
         } else if self.show_volume_popover {
@@ -651,6 +715,9 @@ impl AppUi {
             anim_dt,
             rm,
         );
+        if rm {
+            self.menu_turns.settle();
+        }
         let sb_visible = !self.settings.sidebar_collapsed || self.narrow_sidebar_overlay_open;
         if !sb_visible || self.show_lyrics_overlay || self.minimal_mode {
             self.show_sidebar_footer_popover = false;
@@ -708,21 +775,21 @@ impl AppUi {
             }
         }
         if self.theme_crossfade_pending_capture {
-            if !r.capture_theme_crossfade_snapshot() {
+            if !r.capture_crossfade_snapshot() {
                 self.theme_crossfade_t = 0.0;
             }
             self.theme_crossfade_pending_capture = false;
+            // Both share the picture, and this one covers the whole window.
+            self.page_fade_pending = false;
+            self.page_fade_t = 0.0;
         } else if self.theme_crossfade_t > 0.0 {
-            self.theme_crossfade_t = if rm {
-                0.0
-            } else {
-                (self.theme_crossfade_t - anim_dt / 0.30).max(0.0)
-            };
+            self.theme_crossfade_t = (self.theme_crossfade_t - anim_dt / 0.30).max(0.0);
             if self.theme_crossfade_t <= 0.004 {
                 self.theme_crossfade_t = 0.0;
-                r.clear_theme_crossfade_snapshot();
+                r.clear_crossfade_snapshot();
             }
         }
+        self.step_page_fade(r, anim_dt);
         let _ = Self::step_overlay_spring(
             &mut self.lt_modal_open_spring,
             self.listen_together.modal_open,
@@ -793,6 +860,22 @@ impl AppUi {
         ) {
             self.closing_artist_picker_modal = None;
         }
+        self.comments_modal.step_closing(anim_dt, rm);
+        if let Some(modal) = &self.local_folder_modal {
+            self.closing_local_folder_modal = Some(modal.clone());
+        }
+        if !Self::step_overlay_spring(
+            &mut self.local_folder_open_spring,
+            self.local_folder_modal.is_some(),
+            300.0,
+            26.0,
+            380.0,
+            39.0,
+            anim_dt,
+            rm,
+        ) {
+            self.closing_local_folder_modal = None;
+        }
         if self.local_playlist_dialog.is_some() {
             self.closing_local_playlist_dialog = None;
         }
@@ -827,6 +910,7 @@ impl AppUi {
                 self.closing_banner_toast = Some((msg.clone(), is_err));
             }
         }
+        self.banner_swap_t = if rm { 1.0 } else { (self.banner_swap_t + anim_dt / 0.22).min(1.0) };
         let banner_visible = Self::step_overlay_spring(
             &mut self.banner_toast_spring,
             self.banner_text.is_some(),
@@ -1091,39 +1175,60 @@ impl AppUi {
             self.minimal_scroll_vel_y = 0.0;
             self.detail_desc_scroll_y = self.detail_desc_scroll_target_y;
             self.detail_desc_scroll_vel_y = 0.0;
+            self.page_stretch.clear();
         } else {
-            step_critically_damped_scroll(
+            if self.active_drag.is_none() {
+                let px = r.dpi_scale;
+                self.scroll_target_y = rest_on_pixel(self.scroll_target_y, self.max_scroll_y, px);
+                self.sidebar_scroll_target_y =
+                    rest_on_pixel(self.sidebar_scroll_target_y, self.sidebar_max_scroll_y, px);
+                self.local_master_scroll_target_y = rest_on_pixel(
+                    self.local_master_scroll_target_y,
+                    self.local_master_max_scroll_y,
+                    px,
+                );
+            }
+            let omega = self.wheel.omega();
+            step_scroll(
                 &mut self.scroll_y,
                 &mut self.scroll_vel_y,
                 self.scroll_target_y,
                 dt,
+                omega,
             );
-            step_critically_damped_scroll(
+            self.page_stretch.step(dt);
+            step_scroll(
                 &mut self.sidebar_scroll_y,
                 &mut self.sidebar_scroll_vel_y,
                 self.sidebar_scroll_target_y,
                 dt,
+                omega,
             );
-            step_critically_damped_scroll(
+            step_scroll(
                 &mut self.local_master_scroll_y,
                 &mut self.local_master_scroll_vel_y,
                 self.local_master_scroll_target_y,
                 dt,
+                omega,
             );
-            step_critically_damped_scroll(
+            step_scroll(
                 &mut self.minimal_scroll_y,
                 &mut self.minimal_scroll_vel_y,
                 self.minimal_scroll_target_y,
                 dt,
+                omega,
             );
-            step_critically_damped_scroll(
+            step_scroll(
                 &mut self.detail_desc_scroll_y,
                 &mut self.detail_desc_scroll_vel_y,
                 self.detail_desc_scroll_target_y,
                 dt,
+                omega,
             );
         }
+        self.shelves.step(dt, anim_dt, self.settings.reduce_motion);
         self.step_popover_and_modal_scrolls(dt);
+        self.detail_ui.step(anim_dt, self.settings.reduce_motion);
         self.step_local_ui_animations(anim_dt);
         {
             let sb_drag = matches!(self.active_drag, Some(ActiveDrag::PageScrollbar { .. }));
@@ -1147,6 +1252,15 @@ impl AppUi {
                 sb_max,
                 sb_hov,
                 sb_drag,
+                self.settings.reduce_motion,
+            );
+            self.sidebar_scrollbar.step(
+                dt,
+                self.sidebar_scroll_y,
+                self.sidebar_scroll_vel_y,
+                if self.sidebar_nav_rect.w > 0.0 { self.sidebar_max_scroll_y } else { 0.0 },
+                false,
+                false,
                 self.settings.reduce_motion,
             );
             let alpha_drag = matches!(self.active_drag, Some(ActiveDrag::AlphaIndexScrub(_)));
@@ -1359,6 +1473,8 @@ impl AppUi {
             && custom_bg_active_now
             && r.has_active_custom_bg_animation(&custom_bg_cfg, self.settings.reduce_motion);
 
+        self.step_player_fx(r, anim_dt);
+
         // Pre-compute layout geometry needed by R4 Cadence Alignment & Dirty-Rect Plan
         let on_visualizer_page = self.route == PageRoute::Visualizer && !self.show_lyrics_overlay;
         let viz_fullscreen = on_visualizer_page && self.is_window_fullscreen;
@@ -1509,6 +1625,8 @@ impl AppUi {
             && self.settings.live_eq_icon_spectrum
             && !self.settings.reduce_motion
             && self.last_sidebar_eq_rect.is_some();
+        let eq_visible = sidebar_eq_visible
+            || (!self.settings.reduce_motion && !self.shelves.bars.is_empty());
         self.home_eq_cadence_accum_sec = (self.home_eq_cadence_accum_sec + dt).min(0.5);
         let cadence_sec = (self.motion_art.active_cadence_ms().clamp(16, 100) as f32) / 1000.0;
         let should_step_eq = if !was_settled_home_candidate {
@@ -1517,9 +1635,9 @@ impl AppUi {
             false
         } else if has_active_home_motion {
             motion_changed
-                || (sidebar_eq_visible && self.home_eq_cadence_accum_sec >= cadence_sec * 2.5)
+                || (eq_visible && self.home_eq_cadence_accum_sec >= cadence_sec * 2.5)
         } else {
-            sidebar_eq_visible && self.home_eq_cadence_accum_sec >= cadence_sec
+            eq_visible && self.home_eq_cadence_accum_sec >= cadence_sec
         };
 
         if should_step_eq {
@@ -1581,6 +1699,13 @@ impl AppUi {
                     let k = if raw_5[i] > self.eq_bars_smooth[i] { atk } else { rel };
                     self.eq_bars_smooth[i] += (raw_5[i] - self.eq_bars_smooth[i]) * k;
                 }
+            } else if self.settings.reduce_motion {
+                // Still bars, shaped like the visualizer icon, mark the song that is playing.
+                self.eq_bars_smooth = if is_playing_now {
+                    [0.38, 0.76, 1.0, 0.72, 0.42]
+                } else {
+                    [0.0; 5]
+                };
             } else {
                 let decay = (-12.0 * eq_dt).exp();
                 for b in &mut self.eq_bars_smooth {
@@ -1591,11 +1716,16 @@ impl AppUi {
                 }
             }
 
-            if was_settled_home_candidate && sidebar_eq_visible {
+            if was_settled_home_candidate && eq_visible {
                 let eq_changed = (0..5).any(|i| (self.eq_bars_smooth[i] - prev_eq[i]).abs() > 0.004);
                 if eq_changed {
-                    if let Some(eq_r) = self.last_sidebar_eq_rect {
+                    if let Some(eq_r) = self.last_sidebar_eq_rect.filter(|_| sidebar_eq_visible) {
                         dirty_rects.push(eq_r);
+                    }
+                    for bars in &self.shelves.bars {
+                        dirty_rects.push(*bars);
+                        dirty_top_glass |= bars.y < 78.0;
+                        dirty_bottom_glass |= bars.bottom() > win_h - 106.0;
                     }
                 }
             }
@@ -1660,6 +1790,20 @@ impl AppUi {
                 effective_lyrics_immersive,
                 self.context_menu.is_some() || reveal_fs_hud,
                 dt,
+                self.settings.reduce_motion,
+            );
+            let (pointer, mouse_down) = if self.has_blocking_modal_above_lyrics() {
+                ((-9999.0, -9999.0), false)
+            } else {
+                (self.mouse_pos, self.mouse_down)
+            };
+            self.lyrics_view.step_controls(
+                pointer,
+                mouse_down,
+                self.shuffle_on,
+                self.repeat_on,
+                is_playing_now,
+                anim_dt,
                 self.settings.reduce_motion,
             );
         }
@@ -1741,13 +1885,11 @@ impl AppUi {
             if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
+            self.draw_key_focus(r);
             self.decay_unvisited_hover_alphas(dt);
+            self.draw_tooltip(r, win_rect);
             self.has_active_glass_motion = r.has_active_glass_motion();
-            if self.theme_crossfade_t > 0.004 {
-                let t = self.theme_crossfade_t.clamp(0.0, 1.0);
-                let ease = t * t * (3.0 - 2.0 * t);
-                r.draw_theme_crossfade_overlay(ease);
-            }
+            self.draw_fading_frame(r, win_rect, None);
             self.sync_window_transition_to_renderer(r);
             let sync_int = if live_resize_no_vsync {
                 0
@@ -1807,8 +1949,6 @@ impl AppUi {
             self.settled_home_baseline_valid = false;
             r.release_lyrics_transition_surfaces();
             self.release_inactive_visualizer_resources(r, false);
-            self.hover_alphas.clear();
-            self.hover_backdrop_bands.clear();
             self.hit_regions.clear();
             let vid_plan = DirtyFramePlan::full();
             self.last_dirty_plan = vid_plan.clone();
@@ -1817,9 +1957,7 @@ impl AppUi {
             }
             self.live_ctx_anchor_this_frame = None;
             self.draw_bili_video_stage(r, win_rect);
-            if self.comments_modal.open {
-                self.draw_comments_modal(r, win_rect);
-            }
+            self.draw_comments_modal(r, win_rect);
             if let Some((msg, is_err)) = self
                 .banner_text
                 .as_ref()
@@ -1836,7 +1974,14 @@ impl AppUi {
             if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
+            self.draw_key_focus(r);
+            self.decay_unvisited_hover_alphas(dt);
+            self.draw_tooltip(r, win_rect);
             self.has_active_glass_motion = r.has_active_glass_motion();
+            if self.theme_crossfade_t > 0.004 {
+                let t = self.theme_crossfade_t.clamp(0.0, 1.0);
+                r.draw_crossfade_overlay(win_rect, t * t * (3.0 - 2.0 * t));
+            }
             self.sync_window_transition_to_renderer(r);
             let sync_int = if live_resize_no_vsync {
                 0
@@ -1911,9 +2056,7 @@ impl AppUi {
             if self.listen_together.modal_open || self.lt_modal_open_spring.value > 0.012 {
                 self.draw_listen_together_modal(r, win_rect);
             }
-            if self.comments_modal.open {
-                self.draw_comments_modal(r, win_rect);
-            }
+            self.draw_comments_modal(r, win_rect);
             if (self.update_modal.is_some()
                 || (self.closing_update_modal.is_some()
                     && self.update_modal_open_spring.value > 0.012))
@@ -1949,7 +2092,10 @@ impl AppUi {
             if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
+            self.draw_key_focus(r);
+            self.draw_tooltip(r, win_rect);
             self.has_active_glass_motion = r.has_active_glass_motion();
+            self.draw_fading_frame(r, win_rect, None);
             self.sync_window_transition_to_renderer(r);
             let sync_int = if live_resize_no_vsync {
                 0
@@ -2018,6 +2164,7 @@ impl AppUi {
             DirtyFramePlan::full()
         } else if was_settled_home_candidate
             && self.theme_crossfade_t <= 0.004
+            && self.page_fade_t <= 0.0
             && !self.show_settings_overlay
             && self.settings_overlay_open_t <= 0.008
         {
@@ -2079,16 +2226,19 @@ impl AppUi {
                 };
                 let area_w = (win_w - sb_layout_w).max(200.0);
                 let inner_w = (area_w - 64.0).max(200.0).min(1440.0);
-                let ease_trans = 1.0 - (1.0 - self.route_trans.clamp(0.0, 1.0)).powi(4);
-                let trans_dy = if self.settings.reduce_motion {
-                    0.0
-                } else {
-                    (1.0 - ease_trans) * 18.0 * self.route_trans_dir
-                };
+                let trans_dy = self.page_shift_y();
                 let art_sz = 228.0f32.min(inner_w * 0.34).max(164.0);
-                let rows_y0 = (62.0 - self.scroll_y + trans_dy) + art_sz + 28.0;
+                let rows_y0 = (62.0 - self.scroll_y + trans_dy) + art_sz + 28.0 + SORT_HEADER_H;
                 let row_h = Theme::TRACK_ROW_HEIGHT;
                 let row_w = inner_w + 16.0;
+                let row_paint = TrackRowPaint {
+                    style: TrackRowStyle {
+                        has_albums: lists_albums(&diff.new_tracks),
+                        ..Default::default()
+                    },
+                    glass_off: true,
+                    ..Default::default()
+                };
                 diff.bake_slots.clear();
                 let mut next_slot = 0usize;
                 for (e_idx, ent) in diff.entries.iter().enumerate() {
@@ -2117,26 +2267,14 @@ impl AppUi {
                             self.request_artwork_sized(r, u, false, 160);
                         }
                         if let Some(pad) = r.begin_row_fx_bake(next_slot, row_w, row_h) {
-                            Self::render_track_row_visuals(
+                            Self::paint_track_row(
                                 r,
                                 pad + 8.0,
                                 pad,
                                 inner_w,
                                 disp_num,
                                 tr,
-                                false,
-                                false,
-                                false,
-                                0.0,
-                                [0.0; 5],
-                                false,
-                                false,
-                                false,
-                                0.0,
-                                0.0,
-                                false,
-                                (0.0, 0.0),
-                                true,
+                                &row_paint,
                             );
                             r.end_row_fx_bake();
                             diff.bake_slots.insert(e_idx, next_slot);
@@ -2163,7 +2301,7 @@ impl AppUi {
         self.update_album_bg_expand_palette(r);
 
         if !on_visualizer_page || self.show_lyrics_overlay {
-            self.viz_state.close_menu();
+            self.viz_state.drop_menu();
         }
         let immersive_viz_active = on_visualizer_page
             && !self.show_lyrics_overlay
@@ -2198,7 +2336,7 @@ impl AppUi {
                 } else {
                     3.2
                 };
-                let k = (1.0 - (-rate * dt).exp()).clamp(0.02, 1.0);
+                let k = 1.0 - (-rate * dt).exp();
                 self.immersive_viz_hud_alpha += (target_a - self.immersive_viz_hud_alpha) * k;
                 if (target_a - self.immersive_viz_hud_alpha).abs() < 0.004 {
                     self.immersive_viz_hud_alpha = target_a;
@@ -2303,6 +2441,8 @@ impl AppUi {
             self.draw_alpha_index_overlay(r, content_area);
             self.draw_page_scrollbar_overlay(r, content_area);
         }
+        self.key_focus.content_end = self.hit_regions.len();
+        self.key_focus.chrome_start = usize::MAX;
 
         // Immediately sync URL-keyed viewport motion slots & scroll-active prefetch window right after drawing Home!
         // - Already-cached MP4s & warm-paused slots activate IMMEDIATELY (0ms debounce) even while fast scrolling!
@@ -2377,7 +2517,9 @@ impl AppUi {
                 56.0,
                 4.0,
             );
-            r.fill_rounded_rect(grip, 2.0, Theme::ink(0.28 * tb_guard_a));
+            // The collapsed page title takes the grip's place.
+            let grip_a = 0.28 * tb_guard_a * (1.0 - self.detail_title_collapse_t());
+            r.fill_rounded_rect(grip, 2.0, Theme::ink(grip_a));
         }
 
         // 2. LAYER 2: Docked Sidebar (wide windows), Reverse Flying Cover, Unified Top Bar, Floating MiniPlayer
@@ -2455,15 +2597,7 @@ impl AppUi {
         };
         if chrome_hud_alpha > 0.02 {
             if need_live_backdrop {
-                let has_hero_launch = self.cover_launch_anim.is_some()
-                    && matches!(self.route, PageRoute::ContainerDetail { .. });
-                let trans_t = self.route_trans.clamp(0.0, 1.0);
-                let ease = 1.0 - (1.0 - trans_t).powi(4);
-                let trans_dy = if self.settings.reduce_motion || has_hero_launch {
-                    0.0
-                } else {
-                    (1.0 - ease) * 18.0 * self.route_trans_dir
-                };
+                let trans_dy = self.page_shift_y();
                 let (tb_inset, tb_top_y, tb_btn_h) = self.concentric_top_bar_metrics();
                 let grip_overlaps_btn = if tb_guard_a > 0.006 {
                     let reopen_t = if is_narrow {
@@ -2607,7 +2741,11 @@ impl AppUi {
                 false
             };
             let hit_len_before_chrome = self.hit_regions.len();
+            self.key_focus.chrome_start = hit_len_before_chrome;
             self.draw_top_floating_nav(r, content_area, nav_sb_t);
+            if !compact {
+                self.draw_collapsed_detail_title(r, content_area, hit_len_before_chrome);
+            }
             if compact && !viz_fullscreen {
                 self.draw_compact_dock(r, win_rect);
             } else {
@@ -2632,13 +2770,15 @@ impl AppUi {
         }
         // Narrow-window floating sidebar drawer + click-to-dismiss scrim
         if is_narrow && !viz_fullscreen && sb_open_t > 0.003 {
-            r.fill_rect(win_rect, Theme::scrim(0.45 * sb_open_t));
-            self.hit_regions.push(HitRegion {
-                rect: win_rect,
-                action: UiAction::CloseNarrowSidebarOverlay,
-            });
-            let sb_x = -(1.0 - sb_open_t) * Theme::SIDEBAR_WIDTH;
-            let sb_rect = RectF::new(sb_x, 0.0, Theme::SIDEBAR_WIDTH, win_h);
+            // Narrowing the window only slides the docked sidebar away; it never dims the page.
+            if self.sidebar_drawer_used {
+                r.fill_rect(win_rect, Theme::scrim(0.45 * sb_open_t));
+                self.hit_regions.push(HitRegion {
+                    rect: win_rect,
+                    action: UiAction::CloseNarrowSidebarOverlay,
+                });
+            }
+            let sb_rect = Self::sidebar_drawer_rect(win_rect, sb_open_t);
             self.drawing_sidebar = true;
             if self.show_sidebar_footer_popover {
                 self.mouse_pos = (-9999.0, -9999.0);
@@ -2722,8 +2862,7 @@ impl AppUi {
         } else {
             self.local_more_menu_rect = RectF::default();
         }
-        if self.local_batch.active
-            && self.local_batch.playlist_menu_open
+        if (self.local_batch.playlist_menu_open || self.local_anim.playlist_popover_t > 0.012)
             && self.route == PageRoute::LocalMusic
         {
             self.draw_local_batch_playlist_popover(r, win_rect);
@@ -2737,9 +2876,7 @@ impl AppUi {
         {
             self.draw_context_menu(r, win_rect);
         }
-        if self.local_folder_modal.is_some() {
-            self.draw_local_folder_picker_modal(r, win_rect);
-        }
+        self.draw_local_folder_picker_modal(r, win_rect);
         if self.transfer_modal.is_some()
             || (self.closing_transfer_modal.is_some()
                 && self.transfer_modal_open_spring.value > 0.012)
@@ -2853,9 +2990,7 @@ impl AppUi {
         {
             self.draw_artist_picker_modal(r, win_rect);
         }
-        if self.comments_modal.open {
-            self.draw_comments_modal(r, win_rect);
-        }
+        self.draw_comments_modal(r, win_rect);
         self.draw_local_playlist_dialog(r, win_rect);
         if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
             self.draw_close_prompt_modal(r, win_rect);
@@ -2866,22 +3001,18 @@ impl AppUi {
             r.set_light_mode(false);
             self.hit_regions.clear();
             self.draw_bili_video_stage(r, win_rect);
-            if self.comments_modal.open {
-                self.draw_comments_modal(r, win_rect);
-            }
+            self.draw_comments_modal(r, win_rect);
             r.set_light_mode(prev_light);
         }
+        self.draw_key_focus(r);
+        self.draw_tooltip(r, win_rect);
         self.maybe_dispatch_hover_detail_prefetch();
         self.maybe_flush_viewport_local_covers();
 
         if live_fit {
             self.finish_live_frame(r);
         }
-        if self.theme_crossfade_t > 0.004 {
-            let t = self.theme_crossfade_t.clamp(0.0, 1.0);
-            let ease = t * t * (3.0 - 2.0 * t);
-            r.draw_theme_crossfade_overlay(ease);
-        }
+        self.draw_fading_frame(r, win_rect, Some(content_area));
         // Never combine Present(1..=4, 0) VBlank block with explicit hr_timer wait!
         self.has_active_glass_motion = r.has_active_glass_motion();
         self.sync_window_transition_to_renderer(r);
@@ -3085,7 +3216,7 @@ impl AppUi {
                                 ab.derived = target_derived;
                                 ab.derived_palette_tag = pal;
                             } else {
-                                let k = (1.0 - (-8.5 * self.frame_dt).exp()).clamp(0.05, 0.42);
+                                let k = (1.0 - (-8.5 * self.frame_dt).exp()).min(0.42);
                                 ab.derived = ab.derived.lerp(target_derived, k);
                                 for i in 0..4 {
                                     ab.palette[i] = ab.palette[i].lerp(pal[i], k);

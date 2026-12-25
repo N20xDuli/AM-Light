@@ -317,7 +317,7 @@ fn queue_popover_offers_editing_only_where_the_list_is_ours() {
         ui.step_and_render_ex(&mut renderer, 0.016, true);
         // Hover the third row.
         let pop = ui.queue_popover_rect;
-        ui.on_mouse_move(pop.x + 60.0, pop.y + 40.0 + 2.0 * 40.0 + 19.0);
+        ui.on_mouse_move(pop.x + 60.0, ui.queue_row_y(2) + 20.0);
         ui.step_and_render_ex(&mut renderer, 0.016, true);
         let has = |f: fn(&UiAction) -> bool| ui.hit_regions.iter().any(|h| f(&h.action));
         (
@@ -340,7 +340,8 @@ fn queue_popover_offers_editing_only_where_the_list_is_ours() {
     ui.hybrid_queue_active = true;
     hits(&mut ui);
     let pop = ui.queue_popover_rect;
-    let row_y = |i: f32| pop.y + 40.0 + i * 40.0 + 19.0;
+    let rows = [0, 1, 2, 3].map(|i| ui.queue_row_y(i) + 20.0);
+    let row_y = |i: f32| rows[i as usize];
     ui.on_mouse_down(pop.x + 60.0, row_y(2.0));
     ui.on_mouse_move(pop.x + 60.0, row_y(3.0));
     hits_nothing_started(&ui);
@@ -644,6 +645,7 @@ fn a_search_typed_before_leaving_the_page_does_not_pull_the_user_back() {
         ui.put_search_cache(key, SearchCatalogPayload { songs: songs(&[q]), ..Default::default() });
     }
     ui.route = PageRoute::Search;
+    ui.search_focused = true;
     let typed = |ui: &mut AppUi, q: &str| {
         ui.search_query = q.to_string();
         ui.typed_search_route = Some(ui.route.clone());
