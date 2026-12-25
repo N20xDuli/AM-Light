@@ -3262,7 +3262,7 @@ impl D2DRenderer {
         let rh_px = (rect.h * s).max(2.0);
         let rad_px = rad * s;
 
-        // Solid-BG_PRIMARY (+ tb_guard_a scrim) top-bar fast path: exact CPU vibrancy (`sat=1.26, con=1.03, lift=0.012`),
+        // Solid-BG_PRIMARY top-bar fast path: exact CPU vibrancy (`sat=1.26, con=1.03, lift=0.012`),
         // skipping snapshot copy, blur, displacement, and ImageBrush/PushLayer completely!
         if self.glass_snapshot_active && (ry_px + rh_px) <= (self.glass_strip_top_px as f32) + 2.0 {
             if let Some(solid_bg) = self.glass_top_solid_bg {
@@ -4435,8 +4435,8 @@ impl D2DRenderer {
                 };
                 let (shadow_close_a, shadow_far_a) = match (menu, self.light_mode) {
                     (false, _) => (0.0, 0.0),
-                    (true, true) => (0.05 * sh_s, 0.11 * sh_s),
-                    (true, false) => (0.16 * sh_s, 0.26 * sh_s),
+                    (true, true) => (0.025 * sh_s, 0.05 * sh_s),
+                    (true, false) => (0.06 * sh_s, 0.13 * sh_s),
                 };
                 let params = GlassSurfaceParams {
                     rect_px: RectF::new(
@@ -4457,7 +4457,7 @@ impl D2DRenderer {
                     caustic_strength: 0.0,
                     shadow_close_a,
                     shadow_far_a,
-                    shadow_dy_dip: if menu { 6.0 } else { 0.0 },
+                    shadow_dy_dip: if menu { 3.0 } else { 0.0 },
                     is_button: false,
                     is_prominent_light: false,
                     solid_bg: None,
@@ -4510,7 +4510,8 @@ impl D2DRenderer {
             // Softened Liquid Glass edge shadows (zero when `glass_shadow_enabled == false`).
             let (sh_close, sh_far, sh_dy) = if rad > 2.0 && sh_s > 0.01 {
                 if self.light_mode {
-                    (0.018 * sh_s, 0.026 * sh_s, 1.9 * (0.45 + 0.55 * sh_s))
+                    // White glass on a white page has nothing else that sets it apart.
+                    (0.03 * sh_s, 0.06 * sh_s, 3.0 * (0.45 + 0.55 * sh_s))
                 } else {
                     (0.125 * sh_s, 0.058 * sh_s, 2.5 * (0.45 + 0.55 * sh_s))
                 }

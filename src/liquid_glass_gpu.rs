@@ -1209,7 +1209,7 @@ float4 main(PSIn i) : SV_Target {
     // Restrained subtle outer hairline edge (matches Liquid Rust calibration)
     if (hairline > 0.001) {
         hairColor = lerp(float3(0.0, 0.0, 0.0), float3(0.08, 0.10, 0.14), lightMode);
-        hairAlpha = hairline * lerp(0.12, 0.055, lightMode);
+        hairAlpha = hairline * lerp(0.12, 0.08, lightMode);
     }
 
     // Internal reflection echo
@@ -1962,7 +1962,8 @@ pub fn resolve_glass_optics(p: &GlassSurfaceParams) -> ResolvedGlassOptics {
     if p.light_mode && !p.is_prominent_light {
         frost = frost.max(if p.is_button { 0.14 } else { 0.18 });
         if tuning.style != LiquidGlassStyle::Clear {
-            backdrop_blur_px = backdrop_blur_px.max((if p.is_button { 3.2 } else { 4.8 }) * dpr);
+            // A list below is dark text on white: less blur leaves it as grey smudges in the glass.
+            backdrop_blur_px = backdrop_blur_px.max((if p.is_button { 3.2 } else { 12.0 }) * dpr);
         }
     }
 
@@ -4099,6 +4100,10 @@ mod tests {
             light_mode: true,
             ..pill
         });
+        assert!(
+            light_pill.backdrop_blur_px >= 11.9 * pill.dpr,
+            "text below the light bar dissolves"
+        );
         assert_eq!(
             light_pill.refraction_px, pill_opt.refraction_px,
             "the player bar bends what is behind it as much in light mode as in dark mode"
