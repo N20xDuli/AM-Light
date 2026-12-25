@@ -56,6 +56,20 @@ impl Page {
             .collect()
     }
 
+    /// Pixels of about this colour in an area.
+    fn count(&self, area: RectF, wanted: Color) -> u32 {
+        let (w, h, px) = self.r.readback_backbuffer_bgra().expect("read back");
+        let near = |v: u8, c: f32| (f32::from(v) - c * 255.0).abs() < 28.0;
+        let mut n = 0;
+        for y in area.y.max(0.0) as u32..(area.bottom() as u32).min(h) {
+            for x in area.x.max(0.0) as u32..(area.right() as u32).min(w) {
+                let i = ((y * w + x) * 4) as usize;
+                n += u32::from(near(px[i], wanted.b) && near(px[i + 1], wanted.g) && near(px[i + 2], wanted.r));
+            }
+        }
+        n
+    }
+
     fn card(&self, wanted: &str) -> Option<RectF> {
         self.hits(|a| matches!(a, UiAction::OpenContainerFromCard { id, .. } if id == wanted))
             .first()
@@ -281,23 +295,33 @@ fn home_highlights_in_the_accent_and_not_in_the_colour_of_the_source() {
     }
     let see_all = p.hits(|a| matches!(a, UiAction::ToggleHomeShelfExpand(id) if id == "songs"))[1];
 
-    let (w, h, px) = p.r.readback_backbuffer_bgra().expect("read back");
-    let count = |area: RectF, wanted: Color| {
-        let near = |v: u8, c: f32| (f32::from(v) - c * 255.0).abs() < 28.0;
-        let mut n = 0;
-        for y in area.y.max(0.0) as u32..(area.bottom() as u32).min(h) {
-            for x in area.x.max(0.0) as u32..(area.right() as u32).min(w) {
-                let i = ((y * w + x) * 4) as usize;
-                n += u32::from(near(px[i], wanted.b) && near(px[i + 1], wanted.g) && near(px[i + 2], wanted.r));
-            }
-        }
-        n
-    };
-    assert!(count(see_all, Color::rgb(14, 108, 224)) > 20, "the link has the accent");
+    let accent = Color::rgb(14, 108, 224);
+    assert!(p.count(see_all, accent) > 20, "the link has the accent");
     // The sidebar still names the source in its colour.
     let source = PlaybackBackend::Local.accent_color();
-    assert_eq!(count(RectF::new(270.0, 0.0, 1010.0, 820.0), source), 0);
-    assert!(count(RectF::new(0.0, 700.0, 264.0, 120.0), source) > 20);
+    let page = RectF::new(270.0, 0.0, 1010.0, 820.0);
+    assert_eq!(p.count(page, source), 0);
+    assert!(p.count(RectF::new(0.0, 700.0, 264.0, 120.0), source) > 20);
+
+    // The same goes for the listening history, the sleep timer and its countdown.
+    let deadline = Instant::now() + std::time::Duration::from_secs(900);
+    p.ui.sleep_timer = SleepTimerMode::Minutes { total_minutes: 15, deadline };
+    p.ui.show_more_popover = true;
+    for _ in 0..60 {
+        p.frame();
+    }
+    assert!(p.count(p.ui.more_popover_rect, accent) > 100, "the chosen time has the accent");
+    assert_eq!(p.count(page, source), 0);
+    p.ui.show_more_popover = false;
+    for i in 0..6 {
+        p.ui.play_history_store.record_play(PlaybackBackend::Local, song(i), 1_700_000_000, Some(9.0));
+    }
+    p.ui.route = PageRoute::LibRecent;
+    for _ in 0..90 {
+        p.frame();
+    }
+    assert!(p.count(page, accent) > 100, "the history has the accent");
+    assert_eq!(p.count(page, source), 0);
 
     p.ui.settings.custom_accent_rgb = None;
     p.ui.settings.sync_theme_globals();
