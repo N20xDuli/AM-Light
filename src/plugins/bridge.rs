@@ -1277,6 +1277,8 @@ fn plugin_comments_to_page_result(
         total_pages,
         items,
         error: None,
+        bili_next_offset: None,
+        has_more: page_num < total_pages,
     }
 }
 
@@ -1297,6 +1299,8 @@ fn empty_comments_error(
         total_pages: 1,
         items: Vec::new(),
         error: Some(err),
+        bili_next_offset: None,
+        has_more: false,
     }
 }
 
@@ -2158,6 +2162,7 @@ am.register({
             want_other_total: false,
             ncm_cookie: None,
             bili_cookie: None,
+            bili_cursor_offset: None,
         })
         .await;
         assert_eq!(cpage.error, None);

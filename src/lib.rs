@@ -17,6 +17,8 @@ pub mod backends;
 pub mod bilibili_api;
 #[cfg(feature = "full-app")]
 pub mod bili_danmaku;
+#[cfg(feature = "full-app")]
+pub mod bili_sponsorblock;
 #[cfg(all(feature = "full-app", target_os = "windows"))]
 pub mod bili_video;
 #[cfg(feature = "full-app")]
@@ -2934,8 +2936,13 @@ mod win_app {
                                 ctx.mouse_leave_tracked = true;
                                 arm_leave = true;
                             }
-                            if (ctx.ui.mouse_pos.0 - lx).abs() > 0.5
-                                || (ctx.ui.mouse_pos.1 - ly).abs() > 0.5
+                            let move_eps = if ctx.ui.active_drag.is_some() {
+                                0.05
+                            } else {
+                                0.5
+                            };
+                            if (ctx.ui.mouse_pos.0 - lx).abs() > move_eps
+                                || (ctx.ui.mouse_pos.1 - ly).abs() > move_eps
                             {
                                 if ctx.ui.on_mouse_move(lx, ly) {
                                     ctx.dirty = true;

@@ -6,6 +6,7 @@
 //! `_LANG=zh|tw|en|ja|ko`, `_STYLE=liquid|frosted|solid`, `_PAUSED=1`, `_FRAMES=12` (motion strips).
 use super::*;
 use super::settings_nav::{SettingsDetailPage, SettingsSectionId};
+use crate::bili_sponsorblock::SponsorBlockCategory;
 use crate::backends::{HomeSection, HomeSectionLayout, PlatformCard, ShelfMoreTarget};
 use crate::comments::{
     CommentPlatform, CommentSortTab, CommentsPageResult, SongCommentItem, COMMENTS_PAGE_SIZE,
@@ -182,7 +183,8 @@ const SCENES: &[(&str, SceneFn)] = &[
     ("volume", |s| {
         s.home();
         s.frames(3);
-        s.ui.show_volume_popover = true;
+        let icon = s.ui.volume_popover_anchor;
+        s.at(icon.center_x(), icon.center_y());
     }),
     ("output_devices", |s| {
         s.home();
@@ -335,6 +337,7 @@ const SCENES: &[(&str, SceneFn)] = &[
     ("settings_cache", |s| s.settings_detail(SettingsDetailPage::Cache)),
     ("settings_custom_sources", |s| s.settings_detail(SettingsDetailPage::CustomSources)),
     ("settings_plugins", |s| s.settings_detail(SettingsDetailPage::Plugins)),
+    ("settings_bili", |s| s.settings_detail(SettingsDetailPage::BiliPlayback)),
     ("settings_window", |s| {
         s.home();
         s.frames(3);
@@ -354,6 +357,45 @@ const SCENES: &[(&str, SceneFn)] = &[
     ("bili_dynamic", |s| s.bili(PageRoute::BiliDynamic)),
     ("bili_messages", |s| s.bili(PageRoute::BiliMessages)),
     ("bili_video", |s| s.bili_video()),
+    ("bili_video_skipped", |s| {
+        s.bili_video();
+        s.skip_segments();
+        s.ui.bili_video_stage.sponsor_undo_toast = Some(page_bili_video::BiliSponsorSkipToast {
+            uuid: "s1".into(),
+            category: SponsorBlockCategory::Sponsor,
+            from_sec: 30.0,
+            to_sec: 68.0,
+            created_at: Instant::now(),
+        });
+    }),
+    ("bili_video_menu", |s| {
+        s.bili_video();
+        s.skip_segments();
+        s.ui.bili_video_stage.sponsor_prompt_seg =
+            s.ui.bili_video_stage.sponsor_segments.get(1).cloned();
+        s.frames(3);
+        s.act(UiAction::ToggleBiliVideoPopover(BiliVideoPopover::PlayerSettings));
+    }),
+    ("bili_video_danmaku", |s| {
+        s.bili_video();
+        s.frames(3);
+        s.act(UiAction::ToggleBiliVideoPopover(BiliVideoPopover::DanmakuSettings));
+    }),
+    ("bili_video_words", |s| {
+        s.bili_video();
+        s.ui.settings.bili_danmaku_blocklist_enabled = true;
+        s.ui.settings.bili_danmaku_blocklist =
+            strings(&["前方高能", "/233+/i", "剧透", "第一", "签到打卡", "火钳刘明", "/^[0-9]+$/"]);
+        s.ui.bili_video_stage.dm_settings_tab = 1;
+        s.frames(3);
+        s.act(UiAction::ToggleBiliVideoPopover(BiliVideoPopover::DanmakuSettings));
+    }),
+    ("bili_video_comments_end", |s| {
+        s.bili_video();
+        s.ui.bili_video_stage.comments_more_error = Some("timeout".into());
+        s.frames(3);
+        s.ui.bili_video_stage.left_scroll_target_y = 9000.0;
+    }),
 ];
 
 /// Name, what is on screen before, and what starts the change.
@@ -642,6 +684,8 @@ impl Stage {
             total_pages: 14,
             items: comments(),
             error: None,
+            bili_next_offset: None,
+            has_more: true,
         };
         self.ui.comments_modal.ingest(epoch, &key, page);
     }
@@ -687,6 +731,26 @@ impl Stage {
         self.ui.bili_social.fav_selected_id = "0".into();
         self.ui.bili_social.fav_tracks = self.tracks(0..18);
         self.route(route);
+    }
+
+    fn skip_segments(&mut self) {
+        let duration = self.ui.smtc.duration_sec;
+        self.ui.bili_video_stage.sponsor_segments = [
+            (SponsorBlockCategory::Intro, 0.0, 0.06),
+            (SponsorBlockCategory::Sponsor, 0.3, 0.42),
+            (SponsorBlockCategory::Outro, 0.93, 1.0),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (category, from, to))| crate::bili_sponsorblock::SponsorSegment {
+            uuid: format!("s{i}"),
+            cid: None,
+            category,
+            start_sec: duration * from,
+            end_sec: duration * to,
+            action_type: "skip".into(),
+        })
+        .collect();
     }
 
     fn bili_video(&mut self) {

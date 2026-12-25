@@ -2312,8 +2312,7 @@ impl AppUi {
         let docked_sb_backdrop_at_z0 = docked_sb_visible
             && !immersive_viz_active
             && !pre_drew_custom_bg
-            && self.album_bg_expand.is_some()
-            && !(docked_sb_alpha < 0.995 && r.width_px < 1920);
+            && self.album_bg_expand.is_some();
 
         if !pre_drew_custom_bg
             && self.route == PageRoute::Settings
@@ -2481,11 +2480,6 @@ impl AppUi {
                     }
                 }
             } else {
-                let pushed_sb = if docked_sb_alpha < 0.995 && r.width_px < 1920 {
-                    r.push_opacity_layer(RectF::new(0.0, 0.0, sb_layout_w + 4.0, win_h), docked_sb_alpha)
-                } else {
-                    false
-                };
                 let sb_backdrop_mode = if docked_sb_backdrop_at_z0 {
                     if surface_style.uses_live_backdrop() {
                         SidebarBackdropMode::AlbumExpandOverlay
@@ -2500,11 +2494,14 @@ impl AppUi {
                     SidebarBackdropMode::Standard
                 };
                 self.drawing_sidebar = true;
-                self.draw_ipad_sidebar(r, docked_sb_rect, !pushed_sb, sb_backdrop_mode);
+                self.draw_ipad_sidebar_ex(
+                    r,
+                    docked_sb_rect,
+                    true,
+                    sb_backdrop_mode,
+                    docked_sb_alpha,
+                );
                 self.drawing_sidebar = false;
-                if pushed_sb {
-                    r.pop_layer();
-                }
             }
         }
 
@@ -2742,7 +2739,7 @@ impl AppUi {
                 self.volume_popover_anim_t = if self.settings.reduce_motion {
                     1.0
                 } else {
-                    (anim_dt / 0.52).min(1.0)
+                    (anim_dt / 0.16).min(1.0)
                 };
             }
         }

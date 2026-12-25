@@ -149,6 +149,8 @@ index! {
         "同步观看历史", "B站 历史记录" [BILI] => ToggleBiliReportHistory,
         "视频硬件加速", "B站 硬件加速 硬件解码 GPU" [BILI] => ToggleBiliVideoHwAccel,
         "视频编码", "B站 AV1 HEVC H.264 AVC" [BILI] => SetBiliVideoCodecPref(_),
+        "空降助手", "B站 广告 跳过 赞助 片头 片尾 sponsorblock" [BILI] => ToggleBiliSponsorBlock,
+        "弹幕屏蔽词", "B站 弹幕 屏蔽 过滤 正则 关键词 danmaku" [BILI] => ToggleBiliDanmakuBlocklist,
     }
     Sources (Diagnostics) => {
         "诊断与修复", "播放故障 没声音 无法播放" [AM_NATIVE],
@@ -326,6 +328,7 @@ index! {
     About () => {
         "关于", "关于与更新",
         "检查更新", "版本 升级 更新 GitHub Releases" => CheckForUpdates,
+        "更新日志", "版本 更新概要 新功能 changelog whats new" => OpenWhatsNewModal,
         "运行与崩溃日志", "日志目录 log 崩溃" => OpenLogsFolder,
         "GitHub 仓库", "项目主页 源代码 反馈 帮助 问题" => OpenUrl(_),
     }

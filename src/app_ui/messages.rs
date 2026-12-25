@@ -175,7 +175,20 @@ impl AppUi {
         // Sync live Spotify engine status & passively captured Bearer/DPAPI sessions immediately
         if let Some(st) = spotify_player::take_status_if_changed() {
             let became_logged_in = st.logged_in && !self.spotify_status.logged_in;
+            let new_err = st
+                .last_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .filter(|e| self.spotify_status.last_error.as_deref().map(str::trim) != Some(*e))
+                .map(str::to_string);
             self.spotify_status = st;
+            if let Some(err) = new_err {
+                if self.effective_playing_backend() == PlaybackBackend::Spotify {
+                    self.clear_playback_loading();
+                }
+                self.set_banner(err, true);
+            }
             if became_logged_in && self.wake_hwnd != 0 {
                 self.verify_spotify_account_async(self.settings.spotify_token.clone(), false);
                 if self.settings.playback_backend == PlaybackBackend::Spotify {
@@ -1579,6 +1592,15 @@ impl AppUi {
                 }
                 AsyncMsg::SpotifyStatusUpdated(st) => {
                     let prev_logged_in = self.spotify_status.logged_in;
+                    let new_err = st
+                        .last_error
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|e| !e.is_empty())
+                        .filter(|e| {
+                            self.spotify_status.last_error.as_deref().map(str::trim) != Some(*e)
+                        })
+                        .map(str::to_string);
                     let mut triggered_verify = false;
                     if let Some(tok) = spotify_player::take_captured_bearer_token() {
                         if self.apply_captured_spotify_token(&tok) && self.wake_hwnd != 0 {
@@ -1587,6 +1609,12 @@ impl AppUi {
                     }
                     let became_logged_in = !prev_logged_in && st.logged_in;
                     self.spotify_status = st;
+                    if let Some(err) = new_err {
+                        if self.effective_playing_backend() == PlaybackBackend::Spotify {
+                            self.clear_playback_loading();
+                        }
+                        self.set_banner(err, true);
+                    }
                     if became_logged_in && self.wake_hwnd != 0 {
                         if !triggered_verify {
                             self.verify_spotify_account_async(self.settings.spotify_token.clone(), false);
@@ -3639,18 +3667,74 @@ impl AppUi {
                         }
                     }
                 }
-                AsyncMsg::BiliVideoCommentsLoaded { epoch, sort, res } => {
+                AsyncMsg::BiliVideoCommentsLoaded {
+                    epoch,
+                    sort,
+                    append,
+                    res,
+                } => {
                     if self.bili_video_stage.open
                         && epoch == self.bili_video_stage.comments_epoch
                         && sort == self.bili_video_stage.comments_sort
                     {
-                        self.bili_video_stage.comments_loading = false;
-                        self.bili_video_stage.comments_total = res
-                            .tab_total(sort)
-                            .or(res.hot_total)
-                            .or(res.latest_total);
-                        self.bili_video_stage.comments = res.items;
-                        self.bili_video_stage.comments_error = res.error;
+                        if !append {
+                            self.bili_video_stage.comments_loading = false;
+                            self.bili_video_stage.comments_loading_more = false;
+                            self.bili_video_stage.comments_more_error = None;
+                            self.bili_video_stage.comments_total = res
+                                .tab_total(sort)
+                                .or(res.hot_total)
+                                .or(res.latest_total);
+                            self.bili_video_stage.comments_next_offset = res.bili_next_offset;
+                            self.bili_video_stage.comments_has_more = res.has_more;
+                            self.bili_video_stage.comments_resolved_oid =
+                                (!res.resolved_song_id.is_empty()).then_some(res.resolved_song_id);
+                            self.bili_video_stage.comments_page = res.page.max(1);
+                            self.bili_video_stage.comments = res.items;
+                            self.bili_video_stage.comments_error = res.error;
+                        } else {
+                            self.bili_video_stage.comments_loading_more = false;
+                            if let Some(err) = res.error {
+                                self.bili_video_stage.comments_more_error = Some(err);
+                            } else {
+                                self.bili_video_stage.comments_more_error = None;
+                                if let Some(tot) = res
+                                    .tab_total(sort)
+                                    .or(res.hot_total)
+                                    .or(res.latest_total)
+                                {
+                                    self.bili_video_stage.comments_total = Some(tot);
+                                }
+                                if !res.resolved_song_id.is_empty() {
+                                    self.bili_video_stage.comments_resolved_oid =
+                                        Some(res.resolved_song_id);
+                                }
+                                self.bili_video_stage.comments_next_offset = res.bili_next_offset;
+                                let mut seen_ids: HashSet<String> = self
+                                    .bili_video_stage
+                                    .comments
+                                    .iter()
+                                    .filter(|c| !c.id.is_empty())
+                                    .map(|c| c.id.clone())
+                                    .collect();
+                                let mut added = 0usize;
+                                for item in res.items {
+                                    if !item.id.is_empty() && !seen_ids.insert(item.id.clone()) {
+                                        continue;
+                                    }
+                                    self.bili_video_stage.comments.push(item);
+                                    added += 1;
+                                }
+                                self.bili_video_stage.comments_page = self
+                                    .bili_video_stage
+                                    .comments_page
+                                    .saturating_add(1)
+                                    .max(res.page);
+                                self.bili_video_stage.comments_has_more = res.has_more
+                                    && added > 0
+                                    && self.bili_video_stage.comments.len() < 500;
+                            }
+                        }
                     }
                 }
                 AsyncMsg::BiliVideoLikeResult { bvid, liked, err } => {
@@ -3748,6 +3832,50 @@ impl AppUi {
                             }
                         }
                         self.set_banner("弹幕发送成功".to_string(), false);
+                    }
+                }
+                AsyncMsg::BiliSponsorSegmentsLoaded {
+                    epoch,
+                    bvid,
+                    cid,
+                    segments,
+                } => {
+                    if self.bili_video_stage.open
+                        && epoch == self.bili_video_stage.resolve_epoch
+                        && (self.bili_video_stage.active_bvid.is_empty()
+                            || self.bili_video_stage.active_bvid == bvid)
+                        && (cid == 0
+                            || self.bili_video_stage.active_cid == 0
+                            || self.bili_video_stage.active_cid == cid)
+                    {
+                        self.bili_video_stage.sponsor_segments = segments;
+                    }
+                }
+                AsyncMsg::BiliCloudDanmakuFiltersLoaded(res) => {
+                    self.bili_video_stage.dm_cloud_sync_busy = false;
+                    match res {
+                        Ok(rules) => {
+                            let mut existing: HashSet<String> = self
+                                .settings
+                                .bili_danmaku_blocklist
+                                .iter()
+                                .cloned()
+                                .collect();
+                            for rule in rules {
+                                let trimmed = rule.trim().to_string();
+                                if !trimmed.is_empty() && existing.insert(trimmed.clone()) {
+                                    self.settings.bili_danmaku_blocklist.push(trimmed);
+                                }
+                            }
+                            self.sync_bili_danmaku_blocklist_cache();
+                            if self.wake_hwnd != 0 {
+                                self.save_settings();
+                            }
+                            self.set_banner("已同步云端弹幕屏蔽词".to_string(), false);
+                        }
+                        Err(e) => {
+                            self.set_banner(e, true);
+                        }
                     }
                 }
             }
@@ -5164,10 +5292,16 @@ impl AppUi {
             }
         }
 
-        if matches!(
+        if (matches!(
             self.active_drag,
-            Some(ActiveDrag::LyricsVolume(_) | ActiveDrag::PopoverVolume(_))
-        ) {
+            Some(
+                ActiveDrag::LyricsVolume(_)
+                    | ActiveDrag::PopoverVolume(_)
+                    | ActiveDrag::VerticalVolume(_)
+            )
+        ) || is_volume_drag_guarded(self.wake_hwnd))
+            && self.smtc.volume.is_some()
+        {
             st.volume = self.smtc.volume;
         } else if st.volume.is_none() {
             st.volume = Some(self.settings.playback_volume.clamp(0.0, 1.0));
@@ -5223,10 +5357,7 @@ impl AppUi {
             };
 
         self.smtc = st;
-        if self.bili_video_stage.open
-            && self.bili_video_stage.awaiting_startup_video_ready
-            && self.is_playing_bilibili_track()
-        {
+        if self.bili_video_stage.open && self.is_playing_bilibili_track() {
             self.sync_bili_video_stage_track_and_clock(false);
         }
         if self.smtc.status == "Playing" && !self.playback_loading {

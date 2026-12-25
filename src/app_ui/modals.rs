@@ -7,9 +7,11 @@ enum BannerIcon {
 }
 
 impl AppUi {
-    /// Opens a Settings-style floating modal shell: backdrop blur + scrim, cubic ease-out lift,
-    /// solid `Theme::settings_canvas_bg()` fill (no outer Liquid Glass), rounded 18 DIP clip.
+    /// Opens a Settings-style floating modal shell: optional backdrop blur + dimming scrim,
+    /// cubic ease-out lift, solid `Theme::settings_canvas_bg()` fill (no outer Liquid Glass),
+    /// and rounded `corner_radius` DIP clip.
     /// Returns `Some((panel_rect, ease, pushed_fade, pushed_clip))` when content should render.
+    #[allow(clippy::too_many_arguments)]
     fn begin_settings_style_modal_shell(
         &mut self,
         r: &mut D2DRenderer,
@@ -18,6 +20,8 @@ impl AppUi {
         open_t: f32,
         is_closing: bool,
         backdrop_action: UiAction,
+        blur_backdrop: bool,
+        corner_radius: f32,
     ) -> Option<(RectF, f32, bool, bool)> {
         let raw_t = open_t.clamp(0.0, 1.0);
         if raw_t <= 0.012 {
@@ -32,7 +36,7 @@ impl AppUi {
             return None;
         }
 
-        if !self.settings.reduce_transparency {
+        if blur_backdrop && !self.settings.reduce_transparency {
             let blurred = r.draw_window_backdrop_blur(win_rect, 11.0 * ease, ease);
             let scrim_a = if blurred { 0.24 } else { 0.36 };
             r.fill_rect(win_rect, Theme::scrim(scrim_a * ease));
@@ -56,7 +60,7 @@ impl AppUi {
         }
 
         let pushed_fade = ease < 0.995 && r.push_opacity_layer(panel.inset(-2.0, -2.0), ease);
-        let pushed_clip = r.push_rounded_clip(panel, 18.0);
+        let pushed_clip = r.push_rounded_clip(panel, corner_radius);
         let sheet_bg = if Theme::is_light() {
             Color::rgb(255, 255, 255)
         } else {
@@ -72,6 +76,7 @@ impl AppUi {
         ease: f32,
         pushed_fade: bool,
         pushed_clip: bool,
+        corner_radius: f32,
     ) {
         if pushed_clip {
             r.pop_layer();
@@ -79,7 +84,7 @@ impl AppUi {
         if !Theme::is_light() {
             r.stroke_rounded_rect(
                 panel.inset(0.5, 0.5),
-                17.5,
+                (corner_radius - 0.5).max(1.0),
                 Color::rgba(255, 255, 255, 0.12 * ease),
                 1.0,
             );
@@ -87,6 +92,144 @@ impl AppUi {
         if pushed_fade {
             r.pop_layer();
         }
+    }
+
+    /// Clean macOS-style solid rounded-rectangle modal button (zero Liquid Glass).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_modal_rect_button(
+        &mut self,
+        r: &mut D2DRenderer,
+        rect: RectF,
+        radius: f32,
+        solid_accent: Option<Color>,
+        label: &str,
+        font_size: f32,
+        weight: u16,
+        text_color: Color,
+        action: Option<UiAction>,
+    ) {
+        let enabled = action.is_some();
+        let hov = enabled && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let down = enabled && self.mouse_down && hov;
+        let is_light = Theme::is_light();
+        if let Some(acc) = solid_accent {
+            let fill = if down {
+                acc.lerp(Color::rgb(0, 0, 0), if is_light { 0.16 } else { 0.14 })
+            } else if hov {
+                if is_light {
+                    acc.lerp(Color::rgb(0, 0, 0), 0.08)
+                } else {
+                    acc.lerp(Color::rgb(255, 255, 255), 0.10)
+                }
+            } else {
+                acc
+            };
+            r.fill_rounded_rect(rect, radius, fill);
+        } else {
+            let fill = if is_light {
+                Color::rgba(
+                    15,
+                    23,
+                    42,
+                    if down {
+                        0.12
+                    } else if hov {
+                        0.09
+                    } else {
+                        0.05
+                    },
+                )
+            } else {
+                Color::rgba(
+                    255,
+                    255,
+                    255,
+                    if down {
+                        0.14
+                    } else if hov {
+                        0.10
+                    } else {
+                        0.06
+                    },
+                )
+            };
+            r.fill_rounded_rect(rect, radius, fill);
+            r.stroke_rounded_rect(
+                rect.inset(0.5, 0.5),
+                (radius - 0.5).max(1.0),
+                Theme::separator(),
+                1.0,
+            );
+        }
+        r.draw_text(
+            label,
+            rect.inset(8.0, 0.0),
+            font_size,
+            weight,
+            text_color,
+            TextAlign::Center,
+            true,
+            false,
+        );
+        if let Some(act) = action {
+            self.hit_regions.push(HitRegion { rect, action: act });
+        }
+    }
+
+    /// Clean macOS-style solid rounded-rectangle close button (zero Liquid Glass).
+    fn draw_modal_close_rect_button(
+        &mut self,
+        r: &mut D2DRenderer,
+        btn: RectF,
+        radius: f32,
+        action: UiAction,
+    ) {
+        let hov = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let down = self.mouse_down && hov;
+        let fill = if Theme::is_light() {
+            Color::rgba(
+                15,
+                23,
+                42,
+                if down {
+                    0.12
+                } else if hov {
+                    0.09
+                } else {
+                    0.05
+                },
+            )
+        } else {
+            Color::rgba(
+                255,
+                255,
+                255,
+                if down {
+                    0.14
+                } else if hov {
+                    0.10
+                } else {
+                    0.06
+                },
+            )
+        };
+        r.fill_rounded_rect(btn, radius, fill);
+        r.stroke_rounded_rect(
+            btn.inset(0.5, 0.5),
+            (radius - 0.5).max(1.0),
+            Theme::separator(),
+            1.0,
+        );
+        r.draw_icon(
+            SfIcon::WinClose,
+            btn.inset(8.5, 8.5),
+            if hov {
+                Theme::text_primary()
+            } else {
+                Theme::text_secondary()
+            },
+        );
+        self.hit_regions.push(HitRegion { rect: btn, action });
     }
 
     #[inline]
@@ -237,19 +380,21 @@ impl AppUi {
         let is_ne_target = tm.target_backend == PlaybackBackend::NetEase;
         let has_toggle = !tm.running && !tm.done && (is_am_target || is_ne_target);
         let has_unmatched = tm.done && !tm.unmatched_tracks.is_empty();
-        let mw = 640.0f32.min((win_rect.w - 40.0).max(320.0));
+        let mw = 456.0f32.min((win_rect.w - 40.0).max(320.0));
         let mh = if has_unmatched {
-            (288.0 + tm.unmatched_tracks.len() as f32 * 30.0 + 42.0)
-                .clamp(386.0, 560.0)
-                .min((win_rect.h - 48.0).max(340.0))
+            (246.0 + tm.unmatched_tracks.len() as f32 * 28.0 + 34.0)
+                .clamp(336.0, 476.0)
+                .min((win_rect.h - 48.0).max(320.0))
         } else if tm.running {
-            346.0f32
+            272.0f32
         } else if tm.done {
-            364.0f32
+            278.0f32
+        } else if has_toggle {
+            368.0f32
         } else {
-            (if has_toggle { 426.0f32 } else { 356.0f32 }) + if mw < 520.0 { 46.0 } else { 0.0 }
+            306.0f32
         }
-        .min((win_rect.h - 40.0).max(280.0));
+        .min((win_rect.h - 40.0).max(260.0));
         let base_panel = RectF::new(
             win_rect.center_x() - mw * 0.5,
             win_rect.center_y() - mh * 0.5,
@@ -261,6 +406,7 @@ impl AppUi {
         } else {
             UiAction::ClosePlaylistTransferModal
         };
+        let modal_radius = 14.0f32;
         let Some((modal, ease, pushed_fade, pushed_clip)) = self.begin_settings_style_modal_shell(
             r,
             win_rect,
@@ -268,6 +414,8 @@ impl AppUi {
             open_t,
             is_closing,
             backdrop_act.clone(),
+            false,
+            modal_radius,
         ) else {
             if is_closing {
                 self.hit_regions.truncate(hit_mark);
@@ -278,14 +426,15 @@ impl AppUi {
             return;
         };
 
-        let px = modal.x + 26.0;
-        let pw = modal.w - 52.0;
+        let pad_x = 20.0f32;
+        let px = modal.x + pad_x;
+        let pw = modal.w - pad_x * 2.0;
 
-        // Header + circular close/minimize Liquid Glass capsule
+        // Compact header + plain solid rounded-rect close button
         r.draw_text(
             "跨平台歌单复制",
-            RectF::new(px, modal.y + 20.0, pw - 44.0, 28.0),
-            20.0,
+            RectF::new(px, modal.y + 16.0, pw - 36.0, 24.0),
+            17.5,
             700,
             Theme::text_primary(),
             TextAlign::Left,
@@ -295,73 +444,76 @@ impl AppUi {
         let src_sub = i18n::translate_ui_text(&format!("源歌单：「{}」 · 共 {} 首歌曲", tm.source_title, tm.total)).into_owned();
         r.draw_text_raw(
             &src_sub,
-            RectF::new(px, modal.y + 50.0, pw - 44.0, 20.0),
-            12.8,
+            RectF::new(px, modal.y + 42.0, pw - 36.0, 18.0),
+            12.0,
             400,
             Theme::text_secondary(),
             TextAlign::Left,
             true,
             false,
         );
-        let close_x_btn = RectF::new(modal.right() - 22.0 - 32.0, modal.y + 20.0, 32.0, 32.0);
-        self.draw_modal_close_capsule(r, close_x_btn, backdrop_act);
+        let close_x_btn = RectF::new(modal.right() - 16.0 - 28.0, modal.y + 16.0, 28.0, 28.0);
+        self.draw_modal_close_rect_button(r, close_x_btn, 7.0, backdrop_act);
 
-        let mut cursor_y = modal.y + 82.0;
-        r.draw_line(px, cursor_y - 6.0, px + pw, cursor_y - 6.0, Theme::separator(), 1.0);
+        let mut cursor_y = modal.y + 68.0;
+        r.draw_line(px, cursor_y - 4.0, px + pw, cursor_y - 4.0, Theme::separator(), 1.0);
 
         if !tm.running && !tm.done {
-            // Target platform selector (4 Liquid Glass capsule buttons)
+            // Target platform selector (compact 2x2 solid rounded-rect grid)
             r.draw_text(
                 "选择目标平台",
-                RectF::new(px, cursor_y + 4.0, pw, 18.0),
-                12.4,
+                RectF::new(px, cursor_y + 2.0, pw, 16.0),
+                12.0,
                 600,
                 Theme::text_secondary(),
                 TextAlign::Left,
                 true,
                 false,
             );
-            cursor_y += 28.0;
+            cursor_y += 22.0;
             let targets = [
                 (PlaybackBackend::AppleMusicNative, "Apple Music"),
                 (PlaybackBackend::NetEase, "网易云音乐"),
                 (PlaybackBackend::QQMusic, "QQ 音乐"),
                 (PlaybackBackend::Spotify, "Spotify"),
             ];
-            let gap = 10.0;
-            let cols = if mw < 520.0 { 2 } else { 4 };
-            let bw = (pw - gap * (cols - 1) as f32) / cols as f32;
-            for (i, (be, lbl)) in targets.into_iter().enumerate() {
-                let (col, row) = ((i % cols) as f32, (i / cols) as f32);
-                let br =
-                    RectF::new(px + col * (bw + gap), cursor_y + row * 46.0, bw, 36.0);
+            let gap_x = 8.0f32;
+            let gap_y = 8.0f32;
+            let bh = 32.0f32;
+            let bw = (pw - gap_x) * 0.5;
+            for (idx, (be, lbl)) in targets.into_iter().enumerate() {
+                let col = (idx % 2) as f32;
+                let row = (idx / 2) as f32;
+                let br = RectF::new(
+                    px + col * (bw + gap_x),
+                    cursor_y + row * (bh + gap_y),
+                    bw,
+                    bh,
+                );
                 let sel = tm.target_backend == be;
                 let acc = be.accent_color();
-                self.draw_modal_capsule_button(
+                self.draw_modal_rect_button(
                     r,
                     br,
-                    if sel {
-                        GlassBtnVariant::Tinted(acc)
-                    } else {
-                        GlassBtnVariant::Regular
-                    },
+                    8.0,
+                    sel.then_some(acc),
                     lbl,
                     12.2,
                     if sel { 600 } else { 500 },
                     if sel {
-                        Self::modal_tinted_fg(acc)
+                        Theme::on_accent(acc)
                     } else {
                         Theme::text_primary()
                     },
                     Some(UiAction::SelectTransferTarget(be)),
                 );
             }
-            cursor_y += if cols == 2 { 96.0 } else { 50.0 };
+            cursor_y += bh * 2.0 + gap_y + 10.0;
 
             // Optional fallback download row directly on sheet canvas (no inner card box)
             if is_am_target || is_ne_target {
                 r.draw_line(px, cursor_y, px + pw, cursor_y, Theme::separator(), 1.0);
-                cursor_y += 8.0;
+                cursor_y += 6.0;
                 let is_on = if is_am_target {
                     tm.fallback_download_to_am_library
                 } else {
@@ -381,17 +533,17 @@ impl AppUi {
                     )
                 };
                 let desc_h = r
-                    .measure_wrapped_text_height(desc, pw - 56.0, 11.2, 400)
+                    .measure_wrapped_text_height(desc, pw - 50.0, 11.0, 400)
                     .clamp(16.0, 32.0)
                     .ceil();
-                let opt_r = RectF::new(px - 8.0, cursor_y, pw + 16.0, 40.0 + desc_h);
+                let opt_r = RectF::new(px - 6.0, cursor_y, pw + 12.0, 34.0 + desc_h);
                 if opt_r.contains(self.mouse_pos.0, self.mouse_pos.1) {
-                    r.fill_rounded_rect(opt_r, 12.0, Theme::row_hover());
+                    r.fill_rounded_rect(opt_r, 10.0, Theme::row_hover());
                 }
                 r.draw_text(
                     title,
-                    RectF::new(px, opt_r.y + 8.0, pw - 56.0, 20.0),
-                    13.0,
+                    RectF::new(px, opt_r.y + 6.0, pw - 50.0, 18.0),
+                    12.6,
                     600,
                     Theme::text_primary(),
                     TextAlign::Left,
@@ -400,40 +552,40 @@ impl AppUi {
                 );
                 r.draw_text(
                     desc,
-                    RectF::new(px, opt_r.y + 30.0, pw - 56.0, desc_h + 2.0),
-                    11.2,
+                    RectF::new(px, opt_r.y + 26.0, pw - 50.0, desc_h + 2.0),
+                    11.0,
                     400,
                     Theme::text_secondary(),
                     TextAlign::Left,
                     false,
                     true,
                 );
-                let sw = RectF::new(px + pw - 38.0, opt_r.center_y() - 11.0, 38.0, 22.0);
+                let sw = RectF::new(px + pw - 36.0, opt_r.center_y() - 10.0, 36.0, 20.0);
                 r.fill_rounded_rect(
                     sw,
-                    11.0,
+                    10.0,
                     if is_on {
                         Color::rgba(52, 199, 89, 0.96)
                     } else {
                         Theme::ink(0.18)
                     },
                 );
-                let knob_x = if is_on { sw.right() - 11.0 } else { sw.x + 11.0 };
-                r.fill_circle(knob_x, sw.center_y(), 8.4, Color::rgb(255, 255, 255));
+                let knob_x = if is_on { sw.right() - 10.0 } else { sw.x + 10.0 };
+                r.fill_circle(knob_x, sw.center_y(), 7.6, Color::rgb(255, 255, 255));
                 self.hit_regions.push(HitRegion { rect: opt_r, action: act });
-                cursor_y += opt_r.h + 8.0;
+                cursor_y += opt_r.h + 6.0;
             }
 
             // Readiness hint / error directly on sheet canvas below a hairline separator
             r.draw_line(px, cursor_y, px + pw, cursor_y, Theme::separator(), 1.0);
-            cursor_y += 12.0;
-            let status_h = (modal.bottom() - 68.0 - cursor_y).max(40.0);
+            cursor_y += 10.0;
+            let status_h = (modal.bottom() - 56.0 - cursor_y).max(36.0);
             let status_r = RectF::new(px, cursor_y, pw, status_h);
             if let Some(ref err) = tm.error_msg {
                 r.draw_text(
                     err,
                     status_r,
-                    12.4,
+                    12.0,
                     500,
                     Theme::accent(),
                     TextAlign::Left,
@@ -476,7 +628,7 @@ impl AppUi {
                 r.draw_text(
                     ready_hint,
                     status_r,
-                    12.2,
+                    11.8,
                     400,
                     Theme::text_secondary(),
                     TextAlign::Left,
@@ -485,38 +637,40 @@ impl AppUi {
                 );
             }
 
-            // Bottom capsule buttons
+            // Bottom solid rounded-rect buttons
             let widths = [
-                dialog_button_width(r, "取消", 12.8, 500, 102.0),
-                dialog_button_width(r, "开始跨平台复制", 13.0, 600, 150.0),
+                dialog_button_width(r, "取消", 12.4, 500, 84.0),
+                dialog_button_width(r, "开始跨平台复制", 12.6, 600, 144.0),
             ];
             let rects =
-                layout_dialog_buttons(&widths, px, pw, modal.bottom() - 20.0, 36.0, true);
+                layout_dialog_buttons(&widths, px, pw, modal.bottom() - 16.0, 32.0, true);
             let (cancel_btn, go_btn) = (rects[0], rects[1]);
-            self.draw_modal_capsule_button(
+            self.draw_modal_rect_button(
                 r,
                 cancel_btn,
-                GlassBtnVariant::Regular,
+                8.0,
+                None,
                 "取消",
-                12.8,
+                12.4,
                 500,
                 Theme::text_primary(),
                 Some(UiAction::ClosePlaylistTransferModal),
             );
             let target_acc = tm.target_backend.accent_color();
-            self.draw_modal_capsule_button(
+            self.draw_modal_rect_button(
                 r,
                 go_btn,
-                GlassBtnVariant::Tinted(target_acc),
+                8.0,
+                Some(target_acc),
                 "开始跨平台复制",
-                13.0,
+                12.6,
                 600,
-                Self::modal_tinted_fg(target_acc),
+                Theme::on_accent(target_acc),
                 Some(UiAction::StartPlaylistTransfer),
             );
         } else if tm.running {
             // Running state directly on sheet canvas (no nested box)
-            let card_r = RectF::new(px, cursor_y + 12.0, pw, 108.0);
+            let card_r = RectF::new(px, cursor_y + 8.0, pw, 92.0);
             let pct = if tm.total > 0 {
                 (tm.completed.min(tm.total) as f32 / tm.total as f32).clamp(0.0, 1.0)
             } else {
@@ -533,8 +687,8 @@ impl AppUi {
             };
             r.draw_text(
                 &phase_hdr,
-                RectF::new(card_r.x, card_r.y + 4.0, card_r.w - 96.0, 22.0),
-                14.5,
+                RectF::new(card_r.x, card_r.y + 2.0, card_r.w - 80.0, 20.0),
+                13.8,
                 600,
                 Theme::text_primary(),
                 TextAlign::Left,
@@ -544,8 +698,8 @@ impl AppUi {
             let pct_lbl = format!("{}%", (pct * 100.0).round() as u32);
             r.draw_mono_text(
                 &pct_lbl,
-                RectF::new(card_r.right() - 80.0, card_r.y + 4.0, 80.0, 22.0),
-                14.0,
+                RectF::new(card_r.right() - 72.0, card_r.y + 2.0, 72.0, 20.0),
+                13.2,
                 600,
                 tm.target_backend.accent_color(),
                 TextAlign::Right,
@@ -569,8 +723,8 @@ impl AppUi {
             };
             r.draw_text(
                 &stat_line,
-                RectF::new(card_r.x, card_r.y + 32.0, card_r.w, 18.0),
-                12.2,
+                RectF::new(card_r.x, card_r.y + 26.0, card_r.w, 18.0),
+                11.8,
                 500,
                 Theme::text_secondary(),
                 TextAlign::Left,
@@ -579,28 +733,28 @@ impl AppUi {
             );
             r.draw_text_raw(
                 &tm.current_track_name,
-                RectF::new(card_r.x, card_r.y + 56.0, card_r.w, 18.0),
-                11.8,
+                RectF::new(card_r.x, card_r.y + 48.0, card_r.w, 16.0),
+                11.4,
                 400,
                 Theme::text_muted(),
                 TextAlign::Left,
                 true,
                 false,
             );
-            let bar = RectF::new(card_r.x, card_r.y + 88.0, card_r.w, 7.0);
-            r.fill_rounded_rect(bar, 3.5, Theme::ink(0.14));
+            let bar = RectF::new(card_r.x, card_r.y + 74.0, card_r.w, 6.0);
+            r.fill_rounded_rect(bar, 3.0, Theme::ink(0.14));
             let sweep_w = (bar.w * pct.max(0.05)).min(bar.w);
             r.fill_rounded_rect(
                 RectF::new(bar.x, bar.y, sweep_w, bar.h),
-                3.5,
+                3.0,
                 tm.target_backend.accent_color(),
             );
 
-            let hint_y = card_r.bottom() + 18.0;
+            let hint_y = card_r.bottom() + 10.0;
             r.draw_text(
                 "可点击「后台运行」或空白处收起窗口，复制将在左下角进度环中继续进行。",
-                RectF::new(px, hint_y, pw, 36.0),
-                12.0,
+                RectF::new(px, hint_y, pw, 32.0),
+                11.6,
                 400,
                 Theme::text_secondary(),
                 TextAlign::Left,
@@ -609,18 +763,19 @@ impl AppUi {
             );
 
             let widths = [
-                dialog_button_width(r, "停止复制", 12.6, 500, 110.0),
-                dialog_button_width(r, "后台运行", 12.8, 600, 130.0),
+                dialog_button_width(r, "停止复制", 12.2, 500, 102.0),
+                dialog_button_width(r, "后台运行", 12.4, 600, 116.0),
             ];
             let rects =
-                layout_dialog_buttons(&widths, px, pw, modal.bottom() - 20.0, 36.0, true);
+                layout_dialog_buttons(&widths, px, pw, modal.bottom() - 16.0, 32.0, true);
             let (stop_btn, bg_btn) = (rects[0], rects[1]);
-            self.draw_modal_capsule_button(
+            self.draw_modal_rect_button(
                 r,
                 stop_btn,
-                GlassBtnVariant::Regular,
+                8.0,
+                None,
                 "停止复制",
-                12.6,
+                12.2,
                 500,
                 if is_light {
                     Color::rgb(215, 0, 21)
@@ -630,21 +785,22 @@ impl AppUi {
                 Some(UiAction::CancelPlaylistTransfer),
             );
             let target_acc = tm.target_backend.accent_color();
-            self.draw_modal_capsule_button(
+            self.draw_modal_rect_button(
                 r,
                 bg_btn,
-                GlassBtnVariant::Tinted(target_acc),
+                8.0,
+                Some(target_acc),
                 "后台运行",
-                12.8,
+                12.4,
                 600,
-                Self::modal_tinted_fg(target_acc),
+                Theme::on_accent(target_acc),
                 Some(UiAction::MinimizePlaylistTransferModal),
             );
         } else {
             // Completed confirmation state: stats pills + contextual prompt + scrollable unmatched list
             let matched_n = tm.matched_tracks.len();
             let unmatched_n = tm.unmatched_tracks.len();
-            let pill_h = 30.0;
+            let pill_h = 26.0;
             let mut sx = px;
             let green = Theme::signal_green();
             let amber = if is_light {
@@ -653,36 +809,36 @@ impl AppUi {
                 Color::rgb(255, 189, 76)
             };
             let hit_lbl = i18n::translate_ui_text(&format!("命中 {matched_n} 首")).into_owned();
-            let hit_w = (r.measure_single_line_text_width(&hit_lbl, 12.2, 600) + 28.0).max(88.0);
+            let hit_w = (r.measure_single_line_text_width(&hit_lbl, 11.8, 600) + 22.0).max(78.0);
             let hit_pill = RectF::new(sx, cursor_y + 4.0, hit_w, pill_h);
             r.fill_rounded_rect(hit_pill, pill_h * 0.5, green.with_alpha(if is_light { 0.14 } else { 0.22 }));
-            r.draw_text_raw(&hit_lbl, hit_pill, 12.2, 600, green, TextAlign::Center, true, false);
-            sx = hit_pill.right() + 8.0;
+            r.draw_text_raw(&hit_lbl, hit_pill, 11.8, 600, green, TextAlign::Center, true, false);
+            sx = hit_pill.right() + 6.0;
 
             let miss_col = if unmatched_n > 0 { amber } else { Theme::text_secondary() };
             let miss_lbl = i18n::translate_ui_text(&format!("未命中 {unmatched_n} 首")).into_owned();
-            let miss_w = (r.measure_single_line_text_width(&miss_lbl, 12.2, 600) + 28.0).max(96.0);
+            let miss_w = (r.measure_single_line_text_width(&miss_lbl, 11.8, 600) + 22.0).max(86.0);
             let miss_pill = RectF::new(sx, cursor_y + 4.0, miss_w, pill_h);
             r.fill_rounded_rect(miss_pill, pill_h * 0.5, miss_col.with_alpha(if is_light { 0.14 } else { 0.20 }));
-            r.draw_text_raw(&miss_lbl, miss_pill, 12.2, 600, miss_col, TextAlign::Center, true, false);
-            sx = miss_pill.right() + 8.0;
+            r.draw_text_raw(&miss_lbl, miss_pill, 11.8, 600, miss_col, TextAlign::Center, true, false);
+            sx = miss_pill.right() + 6.0;
 
             if tm.fallback_imported > 0 {
                 let imp_lbl = i18n::translate_ui_text(&format!("已导入 {} 首", tm.fallback_imported)).into_owned();
-                let imp_w = (r.measure_single_line_text_width(&imp_lbl, 12.2, 600) + 28.0).max(92.0);
+                let imp_w = (r.measure_single_line_text_width(&imp_lbl, 11.8, 600) + 22.0).max(82.0);
                 let imp_pill = RectF::new(sx, cursor_y + 4.0, imp_w, pill_h);
                 r.fill_rounded_rect(imp_pill, pill_h * 0.5, Theme::accent().with_alpha(0.16));
-                r.draw_text_raw(&imp_lbl, imp_pill, 12.2, 600, Theme::accent(), TextAlign::Center, true, false);
+                r.draw_text_raw(&imp_lbl, imp_pill, 11.8, 600, Theme::accent(), TextAlign::Center, true, false);
             } else if tm.fallback_cloud_uploaded > 0 {
                 let up_lbl = i18n::translate_ui_text(&format!("云盘上传 {} 首", tm.fallback_cloud_uploaded)).into_owned();
-                let up_w = (r.measure_single_line_text_width(&up_lbl, 12.2, 600) + 28.0).max(106.0);
+                let up_w = (r.measure_single_line_text_width(&up_lbl, 11.8, 600) + 22.0).max(94.0);
                 let up_pill = RectF::new(sx, cursor_y + 4.0, up_w, pill_h);
                 r.fill_rounded_rect(up_pill, pill_h * 0.5, tm.target_backend.accent_color().with_alpha(0.16));
-                r.draw_text_raw(&up_lbl, up_pill, 12.2, 600, tm.target_backend.accent_color(), TextAlign::Center, true, false);
+                r.draw_text_raw(&up_lbl, up_pill, 11.8, 600, tm.target_backend.accent_color(), TextAlign::Center, true, false);
             }
-            cursor_y += 44.0;
+            cursor_y += 38.0;
 
-            // Contextual confirmation / next-step prompt card
+            // Contextual confirmation / next-step prompt
             let offer_am_stage2 = is_am_target && !tm.used_fallback_sync && unmatched_n > 0;
             let offer_ne_stage2 = is_ne_target && !tm.used_fallback_sync && unmatched_n > 0;
             let (prompt_txt, prompt_col) = if is_am_target && tm.used_fallback_sync && tm.fallback_imported > 0 {
@@ -721,38 +877,38 @@ impl AppUi {
             };
             let prompt_inner_w = pw.max(120.0);
             let prompt_txt_h = r
-                .measure_wrapped_text_height_raw(&prompt_txt, prompt_inner_w, 12.6, 400)
-                .max(18.0);
-            let prompt_h = prompt_txt_h + 6.0;
+                .measure_wrapped_text_height_raw(&prompt_txt, prompt_inner_w, 12.0, 400)
+                .max(16.0);
+            let prompt_h = prompt_txt_h + 4.0;
             r.draw_text_raw(
                 &prompt_txt,
                 RectF::new(px, cursor_y + 2.0, prompt_inner_w, prompt_txt_h + 2.0),
-                12.6,
+                12.0,
                 400,
                 prompt_col,
                 TextAlign::Left,
                 false,
                 true,
             );
-            cursor_y += prompt_h + 12.0;
+            cursor_y += prompt_h + 10.0;
 
             // Borderless scrollable unmatched song list directly on sheet canvas
-            let footer_top = modal.bottom() - 66.0;
-            if unmatched_n > 0 && footer_top - cursor_y > 68.0 {
+            let footer_top = modal.bottom() - 56.0;
+            if unmatched_n > 0 && footer_top - cursor_y > 56.0 {
                 r.draw_line(px, cursor_y, px + pw, cursor_y, Theme::separator(), 1.0);
-                cursor_y += 10.0;
+                cursor_y += 8.0;
                 r.draw_text_raw(
                     &i18n::translate_ui_text(&format!("未命中歌曲（{unmatched_n} 首）")),
-                    RectF::new(px, cursor_y, pw, 20.0),
-                    12.2,
+                    RectF::new(px, cursor_y, pw, 18.0),
+                    11.8,
                     600,
                     Theme::text_secondary(),
                     TextAlign::Left,
                     true,
                     false,
                 );
-                let row_h = 30.0f32;
-                let inner_y = cursor_y + 26.0;
+                let row_h = 28.0f32;
+                let inner_y = cursor_y + 22.0;
                 let avail_h = (footer_top - inner_y - 4.0).max(24.0);
                 let total_h = unmatched_n as f32 * row_h;
                 let inner_r = RectF::new(px, inner_y, pw, total_h.min(avail_h));
@@ -774,9 +930,9 @@ impl AppUi {
                     }
                     if i > 0 {
                         r.draw_line(
-                            inner_r.x + 8.0,
+                            inner_r.x + 6.0,
                             y,
-                            inner_r.right() - right_pad - 8.0,
+                            inner_r.right() - right_pad - 6.0,
                             y,
                             Theme::separator(),
                             1.0,
@@ -785,8 +941,8 @@ impl AppUi {
                     let idx_txt = format!("{}", i + 1);
                     r.draw_mono_text(
                         &idx_txt,
-                        RectF::new(inner_r.x + 6.0, y, 24.0, row_h),
-                        11.0,
+                        RectF::new(inner_r.x + 4.0, y, 22.0, row_h),
+                        10.8,
                         500,
                         Theme::text_muted(),
                         TextAlign::Right,
@@ -800,12 +956,12 @@ impl AppUi {
                     r.draw_text_raw(
                         &line_txt,
                         RectF::new(
-                            inner_r.x + 38.0,
+                            inner_r.x + 32.0,
                             y,
-                            (inner_r.w - 46.0 - right_pad).max(60.0),
+                            (inner_r.w - 38.0 - right_pad).max(60.0),
                             row_h,
                         ),
-                        12.2,
+                        11.8,
                         400,
                         Theme::text_primary(),
                         TextAlign::Left,
@@ -836,21 +992,21 @@ impl AppUi {
                 tm.unmatched_scroll_y = 0.0;
             }
 
-            // Bottom capsule buttons row (zero overlap, responsive width scaling)
-            let btn_y = modal.bottom() - 54.0;
-            let btn_h = 36.0;
-            let mut right_specs: Vec<(String, GlassBtnVariant, Color, UiAction)> = Vec::new();
+            // Bottom solid rounded-rect buttons row (zero overlap, responsive width scaling)
+            let btn_y = modal.bottom() - 48.0;
+            let btn_h = 32.0;
+            let mut right_specs: Vec<(String, Option<Color>, Color, UiAction)> = Vec::new();
             let target_acc = tm.target_backend.accent_color();
             if is_am_target && tm.fallback_imported > 0 {
                 right_specs.push((
                     i18n::translate_ui_text("打开导入目录").into_owned(),
-                    GlassBtnVariant::Regular,
+                    None,
                     Theme::text_primary(),
                     UiAction::OpenAmAutoAddFolder,
                 ));
                 right_specs.push((
                     i18n::translate_ui_text("打开并同步 Apple Music").into_owned(),
-                    GlassBtnVariant::Tinted(Theme::accent()),
+                    Some(Theme::accent()),
                     Theme::on_accent(Theme::accent()),
                     UiAction::SyncAmLibraryAndVerify {
                         playlist_id: tm.created_playlist_id.clone(),
@@ -859,28 +1015,25 @@ impl AppUi {
             } else if offer_am_stage2 {
                 right_specs.push((
                     i18n::translate_ui_text("下载并同步未命中歌曲").into_owned(),
-                    GlassBtnVariant::Tinted(Theme::accent()),
-                    Color::rgb(255, 255, 255),
+                    Some(Theme::accent()),
+                    Theme::on_accent(Theme::accent()),
                     UiAction::StartTransferFallbackForUnmatched,
                 ));
             } else if offer_ne_stage2 {
                 right_specs.push((
                     i18n::translate_ui_text("下载并上传至云盘").into_owned(),
-                    GlassBtnVariant::Tinted(target_acc),
-                    Self::modal_tinted_fg(target_acc),
+                    Some(target_acc),
+                    Theme::on_accent(target_acc),
                     UiAction::StartTransferFallbackForUnmatched,
                 ));
             }
             if !tm.matched_tracks.is_empty() {
+                let primary_play = right_specs.is_empty();
                 right_specs.push((
                     i18n::translate_ui_text("切换平台并播放").into_owned(),
-                    if right_specs.is_empty() {
-                        GlassBtnVariant::Tinted(target_acc)
-                    } else {
-                        GlassBtnVariant::Regular
-                    },
-                    if right_specs.is_empty() {
-                        Self::modal_tinted_fg(target_acc)
+                    primary_play.then_some(target_acc),
+                    if primary_play {
+                        Theme::on_accent(target_acc)
                     } else {
                         Theme::text_primary()
                     },
@@ -888,14 +1041,15 @@ impl AppUi {
                 ));
             }
 
-            let done_w = 78.0f32;
+            let done_w = 72.0f32;
             let done_btn = RectF::new(px, btn_y, done_w, btn_h);
-            self.draw_modal_capsule_button(
+            self.draw_modal_rect_button(
                 r,
                 done_btn,
-                GlassBtnVariant::Regular,
+                8.0,
+                None,
                 "完成",
-                12.6,
+                12.2,
                 500,
                 Theme::text_primary(),
                 Some(UiAction::ClosePlaylistTransferModal),
@@ -907,7 +1061,7 @@ impl AppUi {
                 let mut widths: Vec<f32> = right_specs
                     .iter()
                     .map(|(lbl, _, _, _)| {
-                        (r.measure_single_line_text_width(lbl, 12.0, 600) + 28.0).clamp(84.0, 210.0)
+                        (r.measure_single_line_text_width(lbl, 11.8, 600) + 22.0).clamp(72.0, 184.0)
                     })
                     .collect();
                 let sum_w: f32 = widths.iter().sum::<f32>() + gap * (widths.len() as f32 - 1.0);
@@ -915,21 +1069,28 @@ impl AppUi {
                     let gaps_total = gap * (widths.len() as f32 - 1.0);
                     let avail_buttons = (avail - gaps_total).max(widths.len() as f32 * 36.0);
                     let s = (avail_buttons / widths.iter().sum::<f32>().max(1.0)).clamp(0.35, 1.0);
-                    let min_bw = (avail_buttons / widths.len() as f32).clamp(36.0, 64.0);
+                    let min_bw = (avail_buttons / widths.len() as f32).clamp(36.0, 60.0);
                     for w in &mut widths {
                         *w = (*w * s).floor().max(min_bw);
                     }
                 }
                 let mut rx = px + pw;
-                for ((lbl, var, col, act), bw) in right_specs.into_iter().rev().zip(widths.into_iter().rev()) {
+                for ((lbl, fill, col, act), bw) in right_specs.into_iter().rev().zip(widths.into_iter().rev()) {
                     let br = RectF::new(rx - bw, btn_y, bw, btn_h);
-                    self.draw_modal_capsule_button(r, br, var, &lbl, 12.0, 600, col, Some(act));
+                    self.draw_modal_rect_button(r, br, 8.0, fill, &lbl, 11.8, 600, col, Some(act));
                     rx = br.x - gap;
                 }
             }
         }
 
-        Self::finish_settings_style_modal_shell(r, modal, ease, pushed_fade, pushed_clip);
+        Self::finish_settings_style_modal_shell(
+            r,
+            modal,
+            ease,
+            pushed_fade,
+            pushed_clip,
+            modal_radius,
+        );
         if is_closing {
             self.hit_regions.truncate(hit_mark);
             self.closing_transfer_modal = Some(tm);
@@ -1001,6 +1162,8 @@ impl AppUi {
             open_t,
             is_closing,
             backdrop_act,
+            true,
+            18.0,
         ) else {
             if is_closing {
                 self.hit_regions.truncate(hit_mark);
@@ -1187,7 +1350,7 @@ impl AppUi {
             (!modal_st.downloading).then_some(UiAction::StartAutoUpdateNow),
         );
 
-        Self::finish_settings_style_modal_shell(r, modal, ease, pushed_fade, pushed_clip);
+        Self::finish_settings_style_modal_shell(r, modal, ease, pushed_fade, pushed_clip, 18.0);
         if is_closing {
             self.hit_regions.truncate(hit_mark);
             self.closing_update_modal = Some(modal_st);
@@ -1240,6 +1403,8 @@ impl AppUi {
             open_t,
             is_closing,
             UiAction::DismissWhatsNewModal,
+            true,
+            18.0,
         ) else {
             if is_closing {
                 self.hit_regions.truncate(hit_mark);
@@ -1485,21 +1650,22 @@ impl AppUi {
             );
         }
 
-        // Bottom Liquid Glass capsule CTA
-        let ok_w = 148.0;
-        let ok_btn = RectF::new(modal.right() - 28.0 - ok_w, modal.bottom() - 51.0, ok_w, 36.0);
-        self.draw_modal_capsule_button(
+        // Bottom compact macOS-style solid rounded-rect CTA
+        let ok_w = 96.0;
+        let ok_btn = RectF::new(modal.right() - 28.0 - ok_w, modal.bottom() - 49.0, ok_w, 32.0);
+        self.draw_modal_rect_button(
             r,
             ok_btn,
-            GlassBtnVariant::Tinted(ios_blue),
+            8.0,
+            Some(ios_blue),
             "知道了",
-            13.2,
+            13.0,
             600,
             Color::rgb(255, 255, 255),
             Some(UiAction::DismissWhatsNewModal),
         );
 
-        Self::finish_settings_style_modal_shell(r, modal, ease, pushed_fade, pushed_clip);
+        Self::finish_settings_style_modal_shell(r, modal, ease, pushed_fade, pushed_clip, 18.0);
         if is_closing {
             self.hit_regions.truncate(hit_mark);
             self.closing_whats_new_modal = Some(wn);
@@ -3849,6 +4015,8 @@ impl AppUi {
             open_t,
             is_closing,
             UiAction::CloseLocalFolderPickerModal,
+            true,
+            18.0,
         ) else {
             if is_closing {
                 self.closing_local_folder_modal = Some(modal_state);
@@ -4028,7 +4196,7 @@ impl AppUi {
             Some(UiAction::ConfirmLocalFolderPickerModal),
         );
 
-        Self::finish_settings_style_modal_shell(r, modal, ease, pushed_fade, pushed_clip);
+        Self::finish_settings_style_modal_shell(r, modal, ease, pushed_fade, pushed_clip, 18.0);
         if is_closing {
             self.hit_regions.truncate(hit_mark);
             self.closing_local_folder_modal = Some(modal_state);

@@ -2749,6 +2749,8 @@ mod tests {
                 page: 1,
                 page_size: 20,
                 total_pages: 65,
+                bili_next_offset: None,
+                has_more: true,
                 items: vec![
                     SongCommentItem {
                         id: "1".into(),

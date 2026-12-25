@@ -601,7 +601,6 @@ impl AppUi {
             post_resume_sync_until: None,
             control_dispatch_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             play_pause_lane: Default::default(),
-            volume_lane: Default::default(),
             binaural_lane: Default::default(),
             smtc_seek_pre_univ: 0,
             native_seek_wait_seq: 0,

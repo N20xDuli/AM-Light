@@ -356,6 +356,7 @@ impl CommentsModalState {
                 want_other_total,
                 ncm_cookie: None,
                 bili_cookie: None,
+                bili_cursor_offset: None,
             },
         ))
     }

@@ -1194,6 +1194,7 @@ pub enum AsyncMsg {
     BiliVideoCommentsLoaded {
         epoch: u64,
         sort: crate::comments::CommentSortTab,
+        append: bool,
         res: crate::comments::CommentsPageResult,
     },
     BiliVideoLikeResult {
@@ -1220,6 +1221,13 @@ pub enum AsyncMsg {
         item: Option<crate::bili_danmaku::DanmakuItem>,
         err: Option<String>,
     },
+    BiliSponsorSegmentsLoaded {
+        epoch: u64,
+        bvid: String,
+        cid: u64,
+        segments: Vec<crate::bili_sponsorblock::SponsorSegment>,
+    },
+    BiliCloudDanmakuFiltersLoaded(Result<Vec<String>, String>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2144,6 +2152,19 @@ pub enum UiAction {
     RetryBiliVideoComments,
     /// Shows a long comment in full, or folds it again.
     ToggleBiliCommentExpand(String),
+    LoadMoreBiliVideoComments,
+    UndoBiliSponsorSkip,
+    AcceptBiliSponsorSkip,
+    DismissBiliSponsorPrompt,
+    ToggleBiliSponsorBlock,
+    ToggleBiliSponsorBlockAutoSkip,
+    ToggleBiliSponsorBlockCategory(crate::bili_sponsorblock::SponsorBlockCategory),
+    ToggleBiliDanmakuBlocklist,
+    AddBiliDanmakuBlockRule,
+    RemoveBiliDanmakuBlockRule(usize),
+    SyncBiliDanmakuCloudFilters,
+    FocusBiliDanmakuBlockInput,
+    SetBiliDanmakuSettingsTab(u8),
     FocusBiliDanmakuInput,
     SubmitBiliDanmaku,
     SelectBiliHomeTab(BiliHomeTab),
@@ -2213,6 +2234,7 @@ pub enum UiAction {
     StartAutoUpdateNow,
     SkipThisUpdateVersion,
     DisableAutoCheckUpdates,
+    OpenWhatsNewModal,
     DismissWhatsNewModal,
     OpenUrl(String),
     // Hidden-by-default spatial audio flavor disclosure

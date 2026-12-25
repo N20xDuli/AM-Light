@@ -799,6 +799,178 @@ pub fn insert_danmaku_sorted(items: &mut Vec<DanmakuItem>, item: DanmakuItem) {
     items.insert(idx, item);
 }
 
+// ============================================================================
+// Danmaku Keyword & Regex Blocklist (Zero Per-Frame Allocations)
+// ============================================================================
+
+fn parse_blocklist_regex_syntax(trimmed: &str) -> Option<(&str, bool)> {
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    if trimmed.len() >= 3 && trimmed.ends_with("/i") {
+        Some((&trimmed[1..trimmed.len() - 2], true))
+    } else if trimmed.len() >= 2 && trimmed.ends_with('/') {
+        Some((&trimmed[1..trimmed.len() - 1], false))
+    } else {
+        None
+    }
+}
+
+/// Validates and normalizes a user-entered danmaku blocklist rule.
+///
+/// Accepts plain case-insensitive substring keywords as well as `/pattern/` or `/pattern/i`
+/// regular expressions (bounded to a 256 KiB NFA/DFA size limit).
+pub fn validate_blocklist_rule(rule: &str) -> Result<String, String> {
+    let trimmed = rule.trim();
+    if trimmed.is_empty() {
+        return Err("屏蔽词不能为空".to_string());
+    }
+    if trimmed.chars().count() > 128 {
+        return Err("屏蔽词长度不能超过 128 个字符".to_string());
+    }
+    if let Some((pat, case_insensitive)) = parse_blocklist_regex_syntax(trimmed) {
+        if pat.is_empty() {
+            return Err("正则表达式不能为空".to_string());
+        }
+        #[cfg(feature = "full-app")]
+        {
+            regex::RegexBuilder::new(pat)
+                .case_insensitive(case_insensitive)
+                .size_limit(256 * 1024)
+                .build()
+                .map_err(|e| format!("无效正则: {e}"))?;
+        }
+        #[cfg(not(feature = "full-app"))]
+        let _ = case_insensitive;
+    }
+    Ok(trimmed.to_string())
+}
+
+fn hash_blocklist_rules(enabled: bool, rules: &[String]) -> u64 {
+    if !enabled {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut count: u64 = 0;
+    for r in rules {
+        let t = r.trim();
+        if t.is_empty() {
+            continue;
+        }
+        count += 1;
+        for b in t.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xFF;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if count == 0 {
+        return 0;
+    }
+    h ^= count;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    if h == 0 { 1 } else { h }
+}
+
+/// Compiled keyword and `/regex/` danmaku blocklist applied before lane assignment & density caps.
+#[derive(Clone, Debug, Default)]
+pub struct DanmakuBlocklist {
+    enabled: bool,
+    rules_hash: u64,
+    keywords_lower: Vec<String>,
+    #[cfg(feature = "full-app")]
+    regexes: Vec<regex::Regex>,
+}
+
+impl DanmakuBlocklist {
+    pub fn compile(rules: &[String]) -> Self {
+        let mut bl = Self::default();
+        bl.set_rules(true, rules);
+        bl
+    }
+
+    /// Recompiles rules only when `(enabled, hash(rules))` actually changes — 0 allocations on steady frames.
+    pub fn set_rules(&mut self, enabled: bool, rules: &[String]) -> bool {
+        let new_hash = hash_blocklist_rules(enabled, rules);
+        if self.enabled == enabled && self.rules_hash == new_hash {
+            return false;
+        }
+        self.enabled = enabled;
+        self.rules_hash = new_hash;
+        self.keywords_lower.clear();
+        #[cfg(feature = "full-app")]
+        self.regexes.clear();
+        if !enabled || new_hash == 0 {
+            return true;
+        }
+        for raw in rules {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((pat, case_insensitive)) = parse_blocklist_regex_syntax(trimmed) {
+                if !pat.is_empty() {
+                    #[cfg(feature = "full-app")]
+                    if let Ok(re) = regex::RegexBuilder::new(pat)
+                        .case_insensitive(case_insensitive)
+                        .size_limit(256 * 1024)
+                        .build()
+                    {
+                        self.regexes.push(re);
+                    }
+                    #[cfg(not(feature = "full-app"))]
+                    let _ = case_insensitive;
+                }
+            } else {
+                self.keywords_lower.push(trimmed.to_lowercase());
+            }
+        }
+        true
+    }
+
+    #[inline]
+    pub fn rules_hash(&self) -> u64 {
+        if self.enabled {
+            self.rules_hash
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        #[cfg(feature = "full-app")]
+        {
+            self.keywords_lower.is_empty() && self.regexes.is_empty()
+        }
+        #[cfg(not(feature = "full-app"))]
+        {
+            self.keywords_lower.is_empty()
+        }
+    }
+
+    pub fn is_blocked(&self, text: &str) -> bool {
+        if self.is_empty() || text.is_empty() {
+            return false;
+        }
+        if !self.keywords_lower.is_empty() {
+            let lower = text.to_lowercase();
+            if self.keywords_lower.iter().any(|kw| lower.contains(kw.as_str())) {
+                return true;
+            }
+        }
+        #[cfg(feature = "full-app")]
+        if self.regexes.iter().any(|re| re.is_match(text)) {
+            return true;
+        }
+        false
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DanmakuCacheKey {
     rev: u64,
@@ -813,6 +985,7 @@ struct DanmakuCacheKey {
     filter_bits: u8,
     max_visible: usize,
     reduce_motion: bool,
+    blocklist_hash: u64,
 }
 
 fn config_filter_bits(cfg: DanmakuConfig) -> u8 {
@@ -898,6 +1071,7 @@ pub struct DanmakuTimelineCache {
     base_opacity: f32,
     max_visible: usize,
     prevent_overlap_hud: bool,
+    blocklist: DanmakuBlocklist,
 }
 
 impl DanmakuTimelineCache {
@@ -907,6 +1081,11 @@ impl DanmakuTimelineCache {
         self.entries.clear();
         self.scratch_placed.clear();
         self.max_dur = 0.0;
+    }
+
+    /// Updates active danmaku keyword & `/regex/` blocklist rules. Recompiles only on hash change.
+    pub fn set_blocklist_rules(&mut self, enabled: bool, rules: &[String]) {
+        self.blocklist.set_rules(enabled, rules);
     }
 
     pub fn rebuild_count(&self) -> u64 {
@@ -1008,6 +1187,7 @@ impl DanmakuTimelineCache {
             filter_bits,
             max_visible,
             reduce_motion,
+            blocklist_hash: self.blocklist.rules_hash(),
         };
 
         let must_rebuild = self.key.map_or(true, |prev| {
@@ -1020,6 +1200,7 @@ impl DanmakuTimelineCache {
                 || prev.filter_bits != key.filter_bits
                 || prev.max_visible != key.max_visible
                 || prev.reduce_motion != key.reduce_motion
+                || prev.blocklist_hash != key.blocklist_hash
         });
 
         if self.key != Some(key) && (!defer_rebuild || must_rebuild) {
@@ -1235,7 +1416,10 @@ impl DanmakuTimelineCache {
         let mut on_screen_until: Vec<f64> = Vec::with_capacity(max_visible);
 
         for (idx, item) in items.iter().enumerate() {
-            if !item.time_sec.is_finite() || item.time_sec < 0.0 || !danmaku_item_visible(item, config)
+            if !item.time_sec.is_finite()
+                || item.time_sec < 0.0
+                || !danmaku_item_visible(item, config)
+                || self.blocklist.is_blocked(&item.text)
             {
                 continue;
             }
@@ -2185,5 +2369,54 @@ mod tests {
                 band_bottom
             );
         }
+    }
+
+    #[test]
+    fn danmaku_blocklist_filters_keywords_and_regex_before_lane_budgeting() {
+        assert_eq!(validate_blocklist_rule("  剧透  ").unwrap(), "剧透");
+        assert_eq!(validate_blocklist_rule("/^刷屏+$/i").unwrap(), "/^刷屏+$/i");
+        assert!(validate_blocklist_rule("   ").is_err());
+        assert!(validate_blocklist_rule("//").is_err());
+        assert!(validate_blocklist_rule("/[unclosed/").is_err());
+
+        let xml = r#"<i>
+            <d p="1.0,1,25,16777215,1,0,u,1">前方剧透注意</d>
+            <d p="1.05,1,25,16777215,2,0,u,2">SPAM12345</d>
+            <d p="1.10,1,25,16777215,3,0,u,3">Hello World</d>
+            <d p="1.15,1,25,16777215,4,0,u,4">正常好听的弹幕</d>
+        </i>"#;
+        let items = parse_danmaku_xml(xml);
+        let mut cache = DanmakuTimelineCache::default();
+        let vp = RectF::new(0.0, 0.0, 960.0, 540.0);
+        let mut cfg = DanmakuConfig::default();
+        cfg.max_visible = 1; // Only 1 visible allowed: blocked items must NOT consume this quota!
+
+        let rules = vec![
+            "剧透".to_string(),
+            "/^spam\\d+$/i".to_string(),
+            "hello".to_string(),
+        ];
+        cache.set_blocklist_rules(true, &rules);
+        let placed = cache.layout_frame_cached(&items, 1, cfg, 2.0, vp, false, |s, fs| {
+            s.chars().count() as f32 * fs * 0.9
+        });
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].text, "正常好听的弹幕");
+        let builds_after_first = cache.rebuild_count();
+
+        // Calling set_blocklist_rules with unchanged rules must NOT trigger any rebuild.
+        cache.set_blocklist_rules(true, &rules);
+        let _ = cache.layout_frame_cached(&items, 1, cfg, 2.1, vp, false, |s, fs| {
+            s.chars().count() as f32 * fs * 0.9
+        });
+        assert_eq!(cache.rebuild_count(), builds_after_first);
+
+        // Disabling blocklist restores all items cleanly.
+        cfg.max_visible = 10;
+        cache.set_blocklist_rules(false, &rules);
+        let unfiltered = cache.layout_frame_cached(&items, 1, cfg, 2.0, vp, false, |s, fs| {
+            s.chars().count() as f32 * fs * 0.9
+        });
+        assert_eq!(unfiltered.len(), 4);
     }
 }

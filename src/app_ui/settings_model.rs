@@ -133,6 +133,10 @@ pub(in crate::app_ui) fn default_true() -> bool {
     true
 }
 
+pub(in crate::app_ui) fn default_false() -> bool {
+    false
+}
+
 pub(in crate::app_ui) fn default_local_music_sort_mode() -> LocalMusicSortMode {
     LocalMusicSortMode::TitleAsc
 }
@@ -854,6 +858,29 @@ pub struct AppSettings {
     /// (TikTok/Douyin style). When `true`, mouse wheel adjusts playback volume instead.
     #[serde(default)]
     pub bili_portrait_scroll_volume: bool,
+    /// Enable PiliPlus-style SponsorBlock (空降助手) segment markers & skip helpers on Bilibili videos.
+    #[serde(default = "default_true")]
+    pub bili_sponsorblock_enabled: bool,
+    /// When `true`, automatically skips enabled SponsorBlock segments with an undo toast;
+    /// when `false`, shows a manual skip prompt pill instead.
+    #[serde(default = "default_true")]
+    pub bili_sponsorblock_auto_skip: bool,
+    #[serde(default = "default_true")]
+    pub bili_sponsorblock_skip_sponsor: bool,
+    #[serde(default = "default_true")]
+    pub bili_sponsorblock_skip_selfpromo: bool,
+    #[serde(default = "default_false")]
+    pub bili_sponsorblock_skip_intro: bool,
+    #[serde(default = "default_false")]
+    pub bili_sponsorblock_skip_outro: bool,
+    #[serde(default = "default_false")]
+    pub bili_sponsorblock_skip_interaction: bool,
+    /// Enable local keyword & `/regex/` Bilibili danmaku blocklist filtering.
+    #[serde(default = "default_true")]
+    pub bili_danmaku_blocklist_enabled: bool,
+    /// Persisted danmaku blocklist rules (plain case-insensitive keywords or `/pattern/` regexes).
+    #[serde(default)]
+    pub bili_danmaku_blocklist: Vec<String>,
     #[serde(default)]
     pub spotify_token: String,
     #[serde(default)]
@@ -1438,6 +1465,15 @@ impl Default for AppSettings {
             bili_danmaku_prevent_overlap_hud: true,
             bili_video_aspect_mode: BiliVideoAspectMode::Default,
             bili_portrait_scroll_volume: false,
+            bili_sponsorblock_enabled: true,
+            bili_sponsorblock_auto_skip: true,
+            bili_sponsorblock_skip_sponsor: true,
+            bili_sponsorblock_skip_selfpromo: true,
+            bili_sponsorblock_skip_intro: false,
+            bili_sponsorblock_skip_outro: false,
+            bili_sponsorblock_skip_interaction: false,
+            bili_danmaku_blocklist_enabled: true,
+            bili_danmaku_blocklist: Vec::new(),
             hidden_sidebar_keys: Vec::new(),
             sidebar_closed_sections: Vec::new(),
             auto_check_updates: true,
@@ -1534,6 +1570,30 @@ impl AppSettings {
             show_advanced: self.bili_danmaku_show_advanced,
             prevent_overlap_hud: self.bili_danmaku_prevent_overlap_hud,
         }
+    }
+
+    #[inline]
+    pub fn bili_sponsorblock_category_enabled(
+        &self,
+        cat: crate::bili_sponsorblock::SponsorBlockCategory,
+    ) -> bool {
+        use crate::bili_sponsorblock::SponsorBlockCategory;
+        match cat {
+            SponsorBlockCategory::Sponsor => self.bili_sponsorblock_skip_sponsor,
+            SponsorBlockCategory::SelfPromo => self.bili_sponsorblock_skip_selfpromo,
+            SponsorBlockCategory::Intro => self.bili_sponsorblock_skip_intro,
+            SponsorBlockCategory::Outro => self.bili_sponsorblock_skip_outro,
+            SponsorBlockCategory::Interaction => self.bili_sponsorblock_skip_interaction,
+        }
+    }
+
+    pub fn enabled_bili_sponsorblock_categories(
+        &self,
+    ) -> Vec<crate::bili_sponsorblock::SponsorBlockCategory> {
+        crate::bili_sponsorblock::SponsorBlockCategory::ALL
+            .into_iter()
+            .filter(|&cat| self.bili_sponsorblock_category_enabled(cat))
+            .collect()
     }
 
     /// Atomically updates `ui_surface_style` and synchronizes legacy `liquid_glass_enabled` &

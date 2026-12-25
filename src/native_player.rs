@@ -74,6 +74,52 @@ static PLAY_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 /// Session transition generation for which the user clicked Pause BEFORE playback finished opening.
 static PAUSED_TRANSITION_GEN: AtomicU64 = AtomicU64::new(0);
 static MIN_VALID_DOWNLOAD_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+/// Whether the Bilibili video stage UI is currently open (or opening for a video play).
+static BILI_VIDEO_STAGE_OPEN: AtomicBool = AtomicBool::new(false);
+/// Holds incoming Bilibili audio streams silently parked in `Paused` at 0:00 until video frame 0 settles.
+static BILI_VIDEO_HOLD_AUDIO: AtomicBool = AtomicBool::new(false);
+
+/// Updates whether the Bilibili Video Stage is open; closing immediately disarms startup audio hold.
+pub fn set_bili_video_stage_open(open: bool) {
+    BILI_VIDEO_STAGE_OPEN.store(open, Ordering::Release);
+    if !open {
+        BILI_VIDEO_HOLD_AUDIO.store(false, Ordering::Release);
+    }
+}
+
+/// Returns `true` while the Bilibili Video Stage is marked open.
+#[inline]
+pub fn is_bili_video_stage_open() -> bool {
+    BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire)
+}
+
+/// Explicitly arms or clears the Bilibili video startup audio hold so WASAPI starts parked
+/// in `Paused` with zero leaked PCM samples until video frame 0 is decoded.
+pub fn set_bili_video_startup_hold(hold: bool) {
+    BILI_VIDEO_HOLD_AUDIO.store(hold, Ordering::Release);
+}
+
+/// Immediately silences WASAPI output synchronously on the calling thread without waiting
+/// for an async `tokio::spawn_blocking` hop.
+pub fn pause_immediate_sync() {
+    NATIVE_PAUSED.store(true, Ordering::Release);
+    if let Ok(Some(mut g)) = PLAYER.try_lock_tracked("native_player::pause_immediate_sync") {
+        if g.active && !g.paused {
+            freeze_playhead_on_pause_locked(&mut g);
+        } else {
+            set_paused_locked(&mut g, true);
+        }
+    }
+    notify_player_worker();
+}
+
+/// Returns `true` when the active audio worker is alive and finished transitioning tracks.
+pub fn is_worker_ready() -> bool {
+    match PLAYER.try_lock_tracked("native_player::is_worker_ready") {
+        Ok(Some(g)) => g.active && !g.switching_track && g.worker_alive,
+        _ => false,
+    }
+}
 
 /// Raises the active WASAPI audio thread priority to `THREAD_PRIORITY_ABOVE_NORMAL` so UI/D2D
 /// frames and background scans never preempt audio buffer refills (restoring normal on drop).
@@ -1033,6 +1079,9 @@ pub fn begin_track_transition_with_queue(
     tracks: &[AgentTrackInput],
     index: usize,
 ) -> (u64, Option<usize>) {
+    if backend_tag == "bilibili" && BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire) {
+        BILI_VIDEO_HOLD_AUDIO.store(true, Ordering::Release);
+    }
     let gen = begin_track_transition_gen();
     (gen, install_transition_queue(gen, backend_tag, tracks, index))
 }
@@ -1045,6 +1094,9 @@ pub fn install_transition_queue(
     tracks: &[AgentTrackInput],
     index: usize,
 ) -> Option<usize> {
+    if backend_tag == "bilibili" && BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire) {
+        BILI_VIDEO_HOLD_AUDIO.store(true, Ordering::Release);
+    }
     if tracks.is_empty() {
         return None;
     }
@@ -5299,8 +5351,10 @@ pub fn start_playback_file_for_gen(
                 return Err(DOWNLOAD_CANCELLED_ERR.to_string());
             }
         }
-        let start_paused = expected_gen
-            .is_some_and(|eg| PAUSED_TRANSITION_GEN.load(Ordering::Acquire) == eg);
+        let start_paused = (tag_owned == "bilibili"
+            && BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire))
+            || expected_gen
+                .is_some_and(|eg| PAUSED_TRANSITION_GEN.load(Ordering::Acquire) == eg);
         PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
         if let Some(flag) = g.worker_stop.take() {
             flag.store(true, Ordering::Release);
@@ -5542,8 +5596,10 @@ fn start_playback_range_stream_inner(
                 return Err(DOWNLOAD_CANCELLED_ERR.to_string());
             }
         }
-        let start_paused = expected_gen
-            .is_some_and(|eg| PAUSED_TRANSITION_GEN.load(Ordering::Acquire) == eg);
+        let start_paused = (tag_owned == "bilibili"
+            && BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire))
+            || expected_gen
+                .is_some_and(|eg| PAUSED_TRANSITION_GEN.load(Ordering::Acquire) == eg);
         PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
         if let Some(flag) = g.worker_stop.take() {
             flag.store(true, Ordering::Release);
@@ -5965,6 +6021,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
     match act.as_str() {
         "play" => {
             PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
+            BILI_VIDEO_HOLD_AUDIO.store(false, Ordering::Release);
             let mut g = PLAYER
                 .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::control(play)")
                 .map_err(|e| e.to_string())?;
@@ -6042,6 +6099,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 return Ok(SmtcState::default());
             }
             if g.paused {
+                BILI_VIDEO_HOLD_AUDIO.store(false, Ordering::Release);
                 if should_resurrect_dead_worker(
                     g.active,
                     g.switching_track,
@@ -6171,6 +6229,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
         "stop" => {
             let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
             cancel_downloads_older_than_inner(next_gen);
+            BILI_VIDEO_HOLD_AUDIO.store(false, Ordering::Release);
             NATIVE_ACTIVE.store(false, Ordering::Release);
             NATIVE_PAUSED.store(false, Ordering::Release);
             match PLAYER.lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::control(stop)") {
@@ -6284,6 +6343,9 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
                 g.last_updated = Instant::now();
                 let tag = g.backend_tag.clone();
+                if tag == "bilibili" && BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire) {
+                    BILI_VIDEO_HOLD_AUDIO.store(true, Ordering::Release);
+                }
                 let req = build_auto_advance_dispatch_locked(&mut g, tag, next_idx, tr, next_gen);
                 let sr = next_snapshot_rev();
                 let st = snapshot_locked(&g);
@@ -6379,6 +6441,9 @@ fn resolve_natural_eof_locked(g: &mut PlayerShared) -> Option<AutoAdvanceDispatc
         set_pending_seek_locked(g, None);
         g.last_updated = Instant::now();
         let tag = g.backend_tag.clone();
+        if tag == "bilibili" && BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire) {
+            BILI_VIDEO_HOLD_AUDIO.store(true, Ordering::Release);
+        }
         let idx = g.queue_index;
         build_auto_advance_dispatch_locked(g, tag, idx, tr, next_gen)
     } else if repeat_mode == RepeatMode::All {
@@ -6395,6 +6460,9 @@ fn resolve_natural_eof_locked(g: &mut PlayerShared) -> Option<AutoAdvanceDispatc
         set_pending_seek_locked(g, None);
         g.last_updated = Instant::now();
         let tag = g.backend_tag.clone();
+        if tag == "bilibili" && BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire) {
+            BILI_VIDEO_HOLD_AUDIO.store(true, Ordering::Release);
+        }
         build_auto_advance_dispatch_locked(g, tag, 0, tr, next_gen)
     } else {
         set_paused_locked(g, true);
@@ -12179,5 +12247,60 @@ mod tests {
             .out_q
             .iter()
             .all(|[l, r]| l.is_finite() && r.is_finite() && l.abs() <= 1.05 && r.abs() <= 1.05));
+    }
+
+    #[test]
+    fn bili_video_startup_hold_arms_on_transitions_and_clears_on_play_stop_close() {
+        let _guard = PlaybackTestGuard;
+        let _ = stop_and_clear_timed(Duration::from_millis(500));
+        set_bili_video_stage_open(false);
+        assert!(!is_bili_video_stage_open());
+        assert!(!BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire));
+
+        set_bili_video_stage_open(true);
+        assert!(is_bili_video_stage_open());
+        let tracks = vec![mk_play_test_track("bili:BV1a:1"), mk_play_test_track("bili:BV1b:2")];
+        let _ = begin_track_transition_with_queue("bilibili", &tracks, 0);
+        assert!(
+            BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire),
+            "bilibili transition with video stage open must auto-arm startup hold"
+        );
+
+        let _ = control("play", None);
+        assert!(
+            !BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire),
+            "control('play') must clear startup hold"
+        );
+
+        // RepeatMode::One same-track EOF restart must NOT arm hold; advancing to track 2 MUST arm hold.
+        {
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::bili_hold_eof")
+                .unwrap();
+            g.backend_tag = "bilibili".to_string();
+            g.active = true;
+            g.queue = tracks.clone();
+            g.queue_index = 0;
+            g.repeat_mode = RepeatMode::One;
+            let _ = resolve_natural_eof_locked(&mut g);
+            assert!(
+                !BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire),
+                "RepeatMode::One same-track restart must not arm video hold"
+            );
+            g.repeat_mode = RepeatMode::Off;
+            let _ = resolve_natural_eof_locked(&mut g);
+            assert!(
+                BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire),
+                "EOF advancing to a different bilibili track must arm video hold"
+            );
+        }
+
+        let _ = control("stop", None);
+        assert!(!BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire));
+
+        set_bili_video_startup_hold(true);
+        assert!(BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire));
+        set_bili_video_stage_open(false);
+        assert!(!BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire));
     }
 }

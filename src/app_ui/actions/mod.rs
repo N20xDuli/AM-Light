@@ -432,7 +432,27 @@ impl AppUi {
                 if !self.check_netease_track_play_access(&list[idx]) {
                     return;
                 }
+                let target_track = list[idx].clone();
+                let open_bili_stage =
+                    self.is_bili_video_mode() && target_track.id.starts_with("bili:");
+                let origin = self.last_detail_hero_rect.or(self.last_clicked_hit_rect);
+                if open_bili_stage {
+                    self.smtc.title = target_track.name.clone();
+                    self.smtc.artist = target_track.artist_name.clone();
+                    self.smtc.album = target_track.album_name.clone();
+                    self.smtc.adam_id = Some(target_track.id.clone());
+                    self.smtc.artwork_url = target_track.artwork_url.clone();
+                    self.smtc.duration_sec = target_track.duration_sec;
+                    self.smtc.position_sec = 0.0;
+                    self.smtc.backend_mode = "bilibili".to_string();
+                    self.playing_backend = Some(PlaybackBackend::Bilibili);
+                    crate::native_player::set_bili_video_stage_open(true);
+                    crate::native_player::set_bili_video_startup_hold(true);
+                }
                 self.play_tracklist_unified(list, idx, Some(det_id));
+                if open_bili_stage {
+                    self.open_bili_video_stage_from(origin, target_track.artwork_url);
+                }
             }
             UiAction::PlayTrackList { source, index } => {
                 let is_local_music_source = matches!(source, TrackListSource::LocalMusicSongs);
@@ -442,6 +462,23 @@ impl AppUi {
                     let clicked = list[idx].clone();
                     if !self.check_netease_track_play_access(&clicked) {
                         return;
+                    }
+                    let open_bili_stage = !is_local_music_source
+                        && self.is_bili_video_mode()
+                        && clicked.id.starts_with("bili:");
+                    let origin = self.last_clicked_hit_rect;
+                    if open_bili_stage {
+                        self.smtc.title = clicked.name.clone();
+                        self.smtc.artist = clicked.artist_name.clone();
+                        self.smtc.album = clicked.album_name.clone();
+                        self.smtc.adam_id = Some(clicked.id.clone());
+                        self.smtc.artwork_url = clicked.artwork_url.clone();
+                        self.smtc.duration_sec = clicked.duration_sec;
+                        self.smtc.position_sec = 0.0;
+                        self.smtc.backend_mode = "bilibili".to_string();
+                        self.playing_backend = Some(PlaybackBackend::Bilibili);
+                        crate::native_player::set_bili_video_stage_open(true);
+                        crate::native_player::set_bili_video_startup_hold(true);
                     }
                     if is_local_music_source {
                         self.play_tracks_async_for_backend(
@@ -453,13 +490,35 @@ impl AppUi {
                     } else {
                         self.play_tracklist_unified(list, idx, None);
                     }
+                    if open_bili_stage {
+                        self.open_bili_video_stage_from(origin, clicked.artwork_url);
+                    }
                 }
             }
             UiAction::PlaySingleTrack(tr) => {
                 if !self.check_netease_track_play_access(&tr) {
                     return;
                 }
+                let open_bili_stage = self.is_bili_video_mode() && tr.id.starts_with("bili:");
+                let origin = self.last_clicked_hit_rect;
+                let art = tr.artwork_url.clone();
+                if open_bili_stage {
+                    self.smtc.title = tr.name.clone();
+                    self.smtc.artist = tr.artist_name.clone();
+                    self.smtc.album = tr.album_name.clone();
+                    self.smtc.adam_id = Some(tr.id.clone());
+                    self.smtc.artwork_url = tr.artwork_url.clone();
+                    self.smtc.duration_sec = tr.duration_sec;
+                    self.smtc.position_sec = 0.0;
+                    self.smtc.backend_mode = "bilibili".to_string();
+                    self.playing_backend = Some(PlaybackBackend::Bilibili);
+                    crate::native_player::set_bili_video_stage_open(true);
+                    crate::native_player::set_bili_video_startup_hold(true);
+                }
                 self.play_tracks_async(vec![tr], 0);
+                if open_bili_stage {
+                    self.open_bili_video_stage_from(origin, art);
+                }
             }
             UiAction::AddContainerToLibrary { kind, id } => {
                 self.add_to_library_async(kind, id);
@@ -519,49 +578,12 @@ impl AppUi {
                             | ActiveDrag::VerticalVolume(_)
                     )
                 );
-                if self.wake_hwnd != 0 && !dragging_vol {
+                if dragging_vol {
+                    mark_volume_drag_guard(self.wake_hwnd);
+                } else if self.wake_hwnd != 0 {
                     self.save_settings();
                 }
-                let backend = self.effective_playing_backend();
-                let sp_tok = non_empty_opt(&self.settings.spotify_token);
-                let tx = self.tx.clone();
-                let hwnd = self.wake_hwnd;
-                let turn = self.volume_lane.enter();
-                self.rt.spawn(async move {
-                    let Some(_busy) = turn.wait().await else {
-                        return;
-                    };
-                    let res = match backend {
-                        PlaybackBackend::NetEase
-                        | PlaybackBackend::QQMusic
-                        | PlaybackBackend::KuGou
-                        | PlaybackBackend::Local
-                        | PlaybackBackend::Bilibili
-                        | PlaybackBackend::CustomSource => {
-                            tokio::task::spawn_blocking(move || native_player::control("volume", Some(v)))
-                                .await
-                                .map_err(|e| e.to_string())
-                                .and_then(|r| r)
-                        }
-                        PlaybackBackend::AppleMusicWeb => {
-                            web_am_player::control("volume", Some(v)).await
-                        }
-                        PlaybackBackend::Spotify => {
-                            spotify_player::control("volume", Some(v), sp_tok.as_deref()).await
-                        }
-                        PlaybackBackend::AppleMusicNative => {
-                            tokio::task::spawn_blocking(move || am_agent::control("volume", Some(v)))
-                                .await
-                                .map_err(|e| e.to_string())
-                                .and_then(|r| r)
-                        }
-                        PlaybackBackend::ExternalSmtc => return,
-                    };
-                    if let (Ok(st), true) = (res, turn.is_newest()) {
-                        let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
-                        Self::post_ui_wake(hwnd);
-                    }
-                });
+                self.dispatch_volume_ipc(v, !dragging_vol);
             }
             UiAction::ScrubMiniPlayerSeek(bar) => {
                 let ratio = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0) as f64;
@@ -1434,7 +1456,8 @@ impl AppUi {
             UiAction::SyncSpotifyToken => {
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
-                if !spotify_player::get_status().running {
+                let st_now = spotify_player::get_status();
+                if !st_now.running && !st_now.window_visible && !st_now.logged_in {
                     self.set_banner(
                         "请先登录 Spotify".to_string(),
                         true,
@@ -1444,7 +1467,7 @@ impl AppUi {
                 self.rt.spawn(async move {
                     let _ = spotify_player::poll_and_sync_state().await;
                     let st = spotify_player::get_status();
-                    let captured = st.token_captured;
+                    let captured = st.token_captured || st.logged_in;
                     let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(st));
                     if captured {
                         let _ = tx.send(AsyncMsg::BannerNotice(
@@ -3889,6 +3912,13 @@ impl AppUi {
                 self.settings.auto_check_updates = false;
                 self.save_settings();
             }
+            UiAction::OpenWhatsNewModal => {
+                self.open_whats_new_modal(PostUpdateSummary {
+                    version: APP_VERSION.to_string(),
+                    notes: updater::embedded_changelog_summary(APP_VERSION),
+                    installed_at: String::new(),
+                });
+            }
             UiAction::DismissWhatsNewModal => {
                 if let Some(wn) = self.whats_new_modal.take() {
                     self.closing_whats_new_modal = Some(wn);
@@ -4919,6 +4949,7 @@ impl AppUi {
                     } else {
                         self.bili_video_stage.active_popover = None;
                         self.bili_video_stage.volume_popover_opened_by_hover = false;
+                        self.bili_video_stage.dm_block_focused = false;
                     }
                 } else {
                     self.bili_video_stage.active_popover = Some(pop);
@@ -4932,11 +4963,15 @@ impl AppUi {
                     self.bili_video_stage.popover_open_t =
                         if self.settings.reduce_motion { 1.0 } else { from.max(0.18) };
                     self.bili_video_stage.danmaku_focused = false;
+                    if pop != BiliVideoPopover::DanmakuSettings {
+                        self.bili_video_stage.dm_block_focused = false;
+                    }
                 }
             }
             UiAction::CloseBiliVideoPopover => {
                 self.bili_video_stage.active_popover = None;
                 self.bili_video_stage.volume_popover_opened_by_hover = false;
+                self.bili_video_stage.dm_block_focused = false;
             }
             UiAction::ExpandBiliPiP => {
                 self.bili_video_stage.left_scroll_target_y = 0.0;
@@ -5312,6 +5347,10 @@ impl AppUi {
                 self.smtc.position_sec = 0.0;
                 self.smtc.backend_mode = "bilibili".to_string();
                 self.playing_backend = Some(PlaybackBackend::Bilibili);
+                if open_stage {
+                    crate::native_player::set_bili_video_stage_open(true);
+                    crate::native_player::set_bili_video_startup_hold(true);
+                }
                 self.play_tracks_async(vec![track.clone()], 0);
                 self.fetch_bili_following_parts(track);
                 if open_stage {
@@ -5332,6 +5371,10 @@ impl AppUi {
                     self.smtc.position_sec = 0.0;
                     self.smtc.backend_mode = "bilibili".to_string();
                     self.playing_backend = Some(PlaybackBackend::Bilibili);
+                    if self.is_bili_video_mode() || self.bili_video_stage.open {
+                        crate::native_player::set_bili_video_stage_open(true);
+                        crate::native_player::set_bili_video_startup_hold(true);
+                    }
                     self.play_tracks_async(tracks.to_vec(), clamped_idx);
                     if self.is_bili_video_mode() {
                         self.open_bili_video_stage_from(origin, art);
@@ -5628,6 +5671,113 @@ impl AppUi {
                 let track_id = self.bili_video_stage.active_track_id.clone();
                 if !track_id.is_empty() {
                     self.dispatch_bili_video_comments(track_id, next);
+                }
+            }
+            UiAction::LoadMoreBiliVideoComments => {
+                self.dispatch_bili_video_comments_more();
+            }
+            UiAction::UndoBiliSponsorSkip => {
+                self.undo_bili_sponsor_skip();
+            }
+            UiAction::AcceptBiliSponsorSkip => {
+                self.accept_bili_sponsor_skip();
+            }
+            UiAction::DismissBiliSponsorPrompt => {
+                if let Some(seg) = self.bili_video_stage.sponsor_prompt_seg.take() {
+                    self.bili_video_stage.sponsor_skipped_uuids.insert(seg.uuid);
+                }
+            }
+            UiAction::ToggleBiliSponsorBlock => {
+                self.settings.bili_sponsorblock_enabled =
+                    !self.settings.bili_sponsorblock_enabled;
+                if !self.settings.bili_sponsorblock_enabled {
+                    self.bili_video_stage.sponsor_prompt_seg = None;
+                    self.bili_video_stage.sponsor_undo_toast = None;
+                }
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleBiliSponsorBlockAutoSkip => {
+                self.settings.bili_sponsorblock_auto_skip =
+                    !self.settings.bili_sponsorblock_auto_skip;
+                if self.settings.bili_sponsorblock_auto_skip {
+                    self.bili_video_stage.sponsor_prompt_seg = None;
+                }
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleBiliSponsorBlockCategory(cat) => {
+                use crate::bili_sponsorblock::SponsorBlockCategory;
+                match cat {
+                    SponsorBlockCategory::Sponsor => {
+                        self.settings.bili_sponsorblock_skip_sponsor =
+                            !self.settings.bili_sponsorblock_skip_sponsor;
+                    }
+                    SponsorBlockCategory::SelfPromo => {
+                        self.settings.bili_sponsorblock_skip_selfpromo =
+                            !self.settings.bili_sponsorblock_skip_selfpromo;
+                    }
+                    SponsorBlockCategory::Intro => {
+                        self.settings.bili_sponsorblock_skip_intro =
+                            !self.settings.bili_sponsorblock_skip_intro;
+                    }
+                    SponsorBlockCategory::Outro => {
+                        self.settings.bili_sponsorblock_skip_outro =
+                            !self.settings.bili_sponsorblock_skip_outro;
+                    }
+                    SponsorBlockCategory::Interaction => {
+                        self.settings.bili_sponsorblock_skip_interaction =
+                            !self.settings.bili_sponsorblock_skip_interaction;
+                    }
+                }
+                if self
+                    .bili_video_stage
+                    .sponsor_prompt_seg
+                    .as_ref()
+                    .is_some_and(|s| s.category == cat)
+                    && !self.settings.bili_sponsorblock_category_enabled(cat)
+                {
+                    self.bili_video_stage.sponsor_prompt_seg = None;
+                }
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleBiliDanmakuBlocklist => {
+                self.settings.bili_danmaku_blocklist_enabled =
+                    !self.settings.bili_danmaku_blocklist_enabled;
+                self.sync_bili_danmaku_blocklist_cache();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::AddBiliDanmakuBlockRule => {
+                self.add_bili_danmaku_block_rule_from_input();
+            }
+            UiAction::RemoveBiliDanmakuBlockRule(idx) => {
+                if idx < self.settings.bili_danmaku_blocklist.len() {
+                    self.settings.bili_danmaku_blocklist.remove(idx);
+                    self.sync_bili_danmaku_blocklist_cache();
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                    }
+                }
+            }
+            UiAction::SyncBiliDanmakuCloudFilters => {
+                self.dispatch_bili_cloud_dm_filters_sync();
+            }
+            UiAction::FocusBiliDanmakuBlockInput => {
+                self.search_focused = false;
+                self.search_sel_anchor = None;
+                self.bili_video_stage.danmaku_focused = false;
+                self.bili_video_stage.dm_block_focused = true;
+            }
+            UiAction::SetBiliDanmakuSettingsTab(tab) => {
+                self.bili_video_stage.dm_settings_tab = tab.min(1);
+                if self.bili_video_stage.dm_settings_tab != 1 {
+                    self.bili_video_stage.dm_block_focused = false;
                 }
             }
             UiAction::FocusBiliDanmakuInput => {

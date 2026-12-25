@@ -6,6 +6,7 @@ use super::page_bili_home::{
     format_bili_duration, BILI_BLUE, BILI_PINK,
 };
 use super::*;
+use crate::bili_sponsorblock::SponsorSegment;
 use crate::i18n::ui_label;
 use std::borrow::Cow;
 
@@ -53,6 +54,79 @@ pub(in crate::app_ui) struct HudPill {
     pub tint: Option<Color>,
     /// For a button that opens a menu: whether the menu is open.
     pub menu: Option<bool>,
+}
+
+/// Height of the small rounded entries in a player menu, and from one line of them to the next.
+pub(in crate::app_ui) const CHIP_H: f32 = 24.0;
+pub(in crate::app_ui) const CHIP_PITCH: f32 = 30.0;
+const CHIP_GAP: f32 = 6.0;
+
+/// Width of a chip for `label`, which is already in the interface language.
+pub(in crate::app_ui) fn hud_chip_width(r: &mut D2DRenderer, label: &str, dot: bool) -> f32 {
+    r.measure_single_line_text_width(label, 10.8, 600).ceil() + if dot { 29.0 } else { 18.0 }
+}
+
+/// Shares `room` equally, unless a label needs more than its part.
+pub(in crate::app_ui) fn choice_widths<const N: usize>(room: f32, need: [f32; N]) -> [f32; N] {
+    if need.iter().all(|&w| w <= room / N as f32) {
+        return [room / N as f32; N];
+    }
+    let spare = (room - need.iter().sum::<f32>()) / N as f32;
+    need.map(|w| w + spare)
+}
+
+/// Places chips in lines no wider than `row_w`: the offset from the left and the line of each.
+pub(in crate::app_ui) fn wrap_chips(
+    widths: impl Iterator<Item = f32>,
+    row_w: f32,
+) -> Vec<(f32, usize)> {
+    let (mut x, mut line) = (0.0f32, 0usize);
+    widths
+        .map(|w| {
+            if x > 0.0 && x + w > row_w + 0.5 {
+                x = 0.0;
+                line += 1;
+            }
+            let at = (x, line);
+            x += w + CHIP_GAP;
+            at
+        })
+        .collect()
+}
+
+/// Paints colored SponsorBlock segment markers over a seek bar rail before the playhead fill/thumb.
+fn draw_bili_sponsor_bar_markers(
+    r: &mut D2DRenderer,
+    pb: RectF,
+    duration_sec: f64,
+    segments: &[SponsorSegment],
+    settings: &AppSettings,
+    alpha: f32,
+) {
+    if !settings.bili_sponsorblock_enabled
+        || duration_sec <= 0.5
+        || segments.is_empty()
+        || alpha <= 0.02
+    {
+        return;
+    }
+    let rad = (pb.h * 0.5).max(1.0);
+    for seg in segments {
+        if !settings.bili_sponsorblock_category_enabled(seg.category) {
+            continue;
+        }
+        let s_frac = (seg.start_sec / duration_sec).clamp(0.0, 1.0) as f32;
+        let e_frac = (seg.end_sec / duration_sec).clamp(s_frac as f64, 1.0) as f32;
+        let sx = pb.x + pb.w * s_frac;
+        let sw = (pb.w * (e_frac - s_frac)).max(2.5).min((pb.right() - sx).max(0.0));
+        if sw >= 1.5 {
+            r.fill_rounded_rect(
+                RectF::new(sx, pb.y, sw, pb.h),
+                rad,
+                seg.category.bar_color().with_alpha(0.92 * alpha),
+            );
+        }
+    }
 }
 
 impl AppUi {
@@ -230,6 +304,14 @@ impl AppUi {
                 r.fill_rounded_rect(ahead, rad, Color::rgba(255, 255, 255, 0.22 * t));
             }
         }
+        draw_bili_sponsor_bar_markers(
+            r,
+            bar,
+            duration,
+            &self.bili_video_stage.sponsor_segments,
+            &self.settings,
+            1.0,
+        );
         let played = (self.smtc.position_sec / duration).clamp(0.0, 1.0) as f32;
         let fill_w = bar.w * played;
         if fill_w > 0.5 {
@@ -351,7 +433,8 @@ impl AppUi {
         r.fill_circle(knob_x, rect.center_y(), rad - 2.3, Color::rgb(255, 255, 255));
     }
 
-    /// Row of equal choices in a player menu. The highlight slides to the chosen one.
+    /// Row of choices in a player menu, equally wide unless a label needs more room. The highlight
+    /// slides to the chosen one.
     pub(in crate::app_ui) fn draw_bili_choice_row<const N: usize>(
         &mut self,
         r: &mut D2DRenderer,
@@ -361,8 +444,17 @@ impl AppUi {
         choices: [(Cow<'_, str>, bool, UiAction); N],
     ) {
         const GAP: f32 = 6.0;
-        let w = (row.w - GAP * (N as f32 - 1.0)) / N as f32;
-        let cell = |i: f32| RectF::new(row.x + i * (w + GAP), row.y, w, row.h);
+        let need = choices
+            .each_ref()
+            .map(|c| r.measure_single_line_text_width(&c.0, 11.0, 600).ceil() + 8.0);
+        let widths = choice_widths(row.w - GAP * (N as f32 - 1.0), need);
+        let cell = |at: f32| {
+            let i = (at.max(0.0) as usize).min(N - 1);
+            let x = row.x + widths[..i].iter().sum::<f32>() + i as f32 * GAP;
+            let t = at - i as f32;
+            let next = widths[(i + 1).min(N - 1)];
+            RectF::new(x + t * (widths[i] + GAP), row.y, widths[i] + (next - widths[i]) * t, row.h)
+        };
         let (mx, my) = self.mouse_pos;
         for i in 0..N {
             let id = fnv1a_hover_key("bv_choice", key) ^ (i as u64 + 1);
@@ -389,6 +481,162 @@ impl AppUi {
                 true,
                 false,
             );
+            self.hit_regions.push(HitRegion { rect, action });
+        }
+    }
+
+    /// Small entry of a player menu that is on or off, or that a click removes.
+    pub(in crate::app_ui) fn draw_bili_hud_chip(
+        &mut self,
+        r: &mut D2DRenderer,
+        rect: RectF,
+        label: &str,
+        dot: Option<Color>,
+        on: bool,
+        action: UiAction,
+    ) {
+        let key = fnv1a_hover_key("bv_chip", label);
+        let hov_t = self.eval_hover_alpha(key, rect.contains(self.mouse_pos.0, self.mouse_pos.1));
+        let on_t = self.eval_bili_slide(key, if on { 1.0 } else { 0.0 }, land::UNIT);
+        let accent = dot.unwrap_or(BILI_BLUE);
+        let bg = Color::rgba(255, 255, 255, 0.08 + 0.06 * hov_t)
+            .lerp(accent.with_alpha(0.22 + 0.08 * hov_t), on_t);
+        r.fill_rounded_rect(rect, 7.0, bg);
+        let mut text_r = rect.inset(8.0, 0.0);
+        if let Some(dot) = dot {
+            r.fill_circle(rect.x + 11.0, rect.center_y(), 3.2, dot.with_alpha(0.45 + 0.55 * on_t));
+            text_r = RectF::new(rect.x + 20.0, rect.y, (rect.w - 26.0).max(8.0), rect.h);
+        }
+        let fg = HUD_FG.with_alpha(0.62).lerp(HUD_FG, on_t.max(hov_t));
+        r.draw_text_raw(label, text_r, 10.8, 600, fg, TextAlign::Left, true, false);
+        self.hit_regions.push(HitRegion { rect, action });
+    }
+
+    /// Words and patterns that hide a danmaku, with the switch for them and the import from the
+    /// Bilibili account.
+    pub(in crate::app_ui) fn draw_bili_danmaku_blocklist(&mut self, r: &mut D2DRenderer, area: RectF) {
+        let busy = self.bili_video_stage.dm_cloud_sync_busy;
+        let sync_lbl = ui_label(if busy { "同步中…" } else { "同步云端" });
+        let sync_w = r.measure_single_line_text_width(&sync_lbl, 10.8, 600).ceil() + 22.0;
+        let sync_r = RectF::new(area.right() - sync_w, area.y, sync_w, 26.0);
+        let action = (!busy).then_some(UiAction::SyncBiliDanmakuCloudFilters);
+        self.draw_bili_menu_button(r, sync_r, "sync", &sync_lbl, action);
+
+        let on = self.settings.bili_danmaku_blocklist_enabled;
+        let sw_r = RectF::new(area.x, area.y, sync_r.x - area.x - 12.0, 26.0);
+        r.draw_text(
+            "启用弹幕屏蔽",
+            RectF::new(sw_r.x, sw_r.y, sw_r.w - 36.0, sw_r.h),
+            11.2,
+            500,
+            HUD_FG,
+            TextAlign::Left,
+            true,
+            false,
+        );
+        let sw = RectF::new(sw_r.right() - 30.0, sw_r.center_y() - 8.5, 30.0, 17.0);
+        self.draw_bili_mini_switch(r, sw, "blocklist", on);
+        self.hit_regions.push(HitRegion {
+            rect: sw_r,
+            action: UiAction::ToggleBiliDanmakuBlocklist,
+        });
+
+        let y = area.y + 36.0;
+        let add_lbl = ui_label("添加");
+        let add_w = (r.measure_single_line_text_width(&add_lbl, 10.8, 600).ceil() + 22.0).max(50.0);
+        let add_r = RectF::new(area.right() - add_w, y, add_w, 28.0);
+        self.draw_bili_menu_button(r, add_r, "add", &add_lbl, Some(UiAction::AddBiliDanmakuBlockRule));
+
+        let field = RectF::new(area.x, y, add_r.x - area.x - 6.0, 28.0);
+        let focused = self.bili_video_stage.dm_block_focused;
+        self.bili_video_stage.dm_block_input_rect = field;
+        r.fill_rounded_rect(field, 7.0, Color::rgba(255, 255, 255, 0.08));
+        let (edge, edge_w) = if focused {
+            (BILI_BLUE, 1.3)
+        } else {
+            (Color::rgba(255, 255, 255, 0.16), 0.9)
+        };
+        r.stroke_rounded_rect(field, 7.0, edge, edge_w);
+        let text_r = field.inset(8.0, 0.0);
+        r.push_clip(text_r);
+        if focused {
+            let style = FieldTextStyle {
+                size: 11.4,
+                weight: 400,
+                color: HUD_FG,
+                accent: BILI_BLUE,
+                mono: false,
+            };
+            self.draw_focused_text_field(r, TextFieldId::DanmakuBlocklistInput, text_r, style);
+        }
+        let typed = &self.bili_video_stage.dm_block_input;
+        if typed.is_empty() {
+            let hint = Color::rgba(235, 235, 245, 0.44);
+            r.draw_text("关键词 或 /正则/", text_r, 11.4, 400, hint, TextAlign::Left, true, false);
+        } else if !focused {
+            r.draw_text_raw(typed, text_r, 11.4, 400, HUD_FG, TextAlign::Left, true, false);
+        }
+        r.pop_clip();
+        self.hit_regions.push(HitRegion {
+            rect: field,
+            action: UiAction::FocusBiliDanmakuBlockInput,
+        });
+
+        let y = y + 38.0;
+        let rules: Vec<String> =
+            self.settings.bili_danmaku_blocklist.iter().map(|rule| format!("{rule}  ×")).collect();
+        if rules.is_empty() {
+            let rect = RectF::new(area.x, y + 28.0, area.w, 24.0);
+            let col = Color::rgba(235, 235, 245, 0.45);
+            r.draw_text("暂无屏蔽词", rect, 11.8, 400, col, TextAlign::Center, true, false);
+            return;
+        }
+        // Those that fit, and how many more there are.
+        let lines = (((area.bottom() - y - CHIP_H) / CHIP_PITCH).floor().max(0.0)) as usize + 1;
+        let fits = lines * 12;
+        let widths: Vec<f32> =
+            rules.iter().take(fits).map(|t| hud_chip_width(r, t, false).min(area.w)).collect();
+        let places = wrap_chips(widths.iter().copied(), area.w);
+        let all_fit = rules.len() <= fits && places.last().is_some_and(|at| at.1 < lines);
+        let last_line = if all_fit { lines } else { lines.saturating_sub(1).max(1) };
+        let mut drawn = 0;
+        for (i, ((dx, line), w)) in places.into_iter().zip(widths).enumerate() {
+            if line >= last_line {
+                break;
+            }
+            let rect = RectF::new(area.x + dx, y + line as f32 * CHIP_PITCH, w, CHIP_H);
+            let action = UiAction::RemoveBiliDanmakuBlockRule(i);
+            self.draw_bili_hud_chip(r, rect, &rules[i], None, on, action);
+            drawn += 1;
+        }
+        if drawn < rules.len() {
+            r.draw_mono_text(
+                &format!("+{}", rules.len() - drawn),
+                RectF::new(area.x, area.bottom() - 16.0, area.w, 16.0),
+                10.8,
+                500,
+                Color::rgba(235, 235, 245, 0.62),
+                TextAlign::Right,
+                true,
+            );
+        }
+    }
+
+    /// Small push button in a player menu; without an action it is dimmed.
+    fn draw_bili_menu_button(
+        &mut self,
+        r: &mut D2DRenderer,
+        rect: RectF,
+        key: &str,
+        label: &str,
+        action: Option<UiAction>,
+    ) {
+        let hov = action.is_some() && rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let t = self.eval_hover_alpha(fnv1a_hover_key("bv_menu_btn", key), hov);
+        r.fill_rounded_rect(rect, 7.0, Color::rgba(255, 255, 255, 0.10 + 0.08 * t));
+        let fg = HUD_FG.with_alpha(if action.is_some() { 0.90 } else { 0.55 });
+        r.draw_text_raw(label, rect.inset(3.0, 0.0), 10.8, 600, fg, TextAlign::Center, true, false);
+        if let Some(action) = action {
             self.hit_regions.push(HitRegion { rect, action });
         }
     }

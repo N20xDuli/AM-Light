@@ -11683,6 +11683,8 @@ fn comments_modal_state_tabs_platforms_pagination_cache_and_epoch_cancellation()
         page,
         page_size: COMMENTS_PAGE_SIZE,
         total_pages: 14,
+        bili_next_offset: None,
+        has_more: page < 14,
         items: vec![SongCommentItem {
             id: format!("c-{page}"),
             user_name: "Tester".to_string(),
@@ -12044,6 +12046,8 @@ fn comments_modal_offscreen_d2d_visual_proof_zero_errors() {
             page: 1,
             page_size: COMMENTS_PAGE_SIZE,
             total_pages: 14,
+            bili_next_offset: None,
+            has_more: true,
             items: sample_items.clone(),
             error: None,
         }
@@ -12096,6 +12100,8 @@ fn comments_modal_offscreen_d2d_visual_proof_zero_errors() {
             page: 1,
             page_size: COMMENTS_PAGE_SIZE,
             total_pages: 174,
+            bili_next_offset: None,
+            has_more: true,
             items: sample_items,
             error: None,
         }
@@ -12131,6 +12137,8 @@ fn comments_modal_offscreen_d2d_visual_proof_zero_errors() {
         page: 1,
         page_size: COMMENTS_PAGE_SIZE,
         total_pages: 1,
+        bili_next_offset: None,
+        has_more: false,
         items: Vec::new(),
         error: Some("网络超时".into()),
     });
@@ -12144,6 +12152,8 @@ fn comments_modal_offscreen_d2d_visual_proof_zero_errors() {
         page: 1,
         page_size: COMMENTS_PAGE_SIZE,
         total_pages: 1,
+        bili_next_offset: None,
+        has_more: false,
         items: Vec::new(),
         error: None,
     });
@@ -20097,6 +20107,8 @@ fn comments_modal_perf_benchmark_30_items() {
             page: 1,
             page_size: COMMENTS_PAGE_SIZE,
             total_pages: 14,
+            bili_next_offset: None,
+            has_more: true,
             items,
             error: None,
         },
@@ -20379,6 +20391,8 @@ fn polish_batch_local_search_banner_hover_and_comments_proof() {
             page: 1,
             page_size: COMMENTS_PAGE_SIZE,
             total_pages: 14,
+            bili_next_offset: None,
+            has_more: true,
             items: (0..8)
                 .map(|i| SongCommentItem {
                     id: format!("p-{i}"),

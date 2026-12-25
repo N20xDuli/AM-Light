@@ -53,7 +53,7 @@ pub const MEDIA_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const MEDIA_CACHE_TARGET_BYTES: u64 = 192 * 1024 * 1024;
 const IDLE_SHUTDOWN_SECS: u64 = 300; // 5 minutes
 const PREFETCH_TTL_SECS: u64 = 600; // 10 minutes
-const MIRROR_TTL_SECS: u64 = 23 * 3600;
+const MIRROR_TTL_SECS: u64 = 3600;
 
 static CDP_LOCAL_HTTP: Lazy<std::sync::Arc<reqwest::Client>> =
     Lazy::new(|| crate::http_client::local_cdp().clone());
@@ -70,6 +70,7 @@ static DESIRED_VOLUME_BITS: AtomicU32 = AtomicU32::new(0x3f40_0000); // 0.75f32
 static DESIRED_QUALITY: AtomicU8 = AtomicU8::new(1); // 0 = Standard128, 1 = High256
 static REPEAT_MODE: AtomicU8 = AtomicU8::new(0); // 0 = Off, 1 = All, 2 = One
 static SHUFFLE_ENABLED: AtomicBool = AtomicBool::new(false);
+static EXTERNAL_NEXT_PENDING: AtomicBool = AtomicBool::new(false);
 static FREE_DOWNGRADE_LATCHED: AtomicBool = AtomicBool::new(false);
 static ZERO_RENDER_WIDEVINE_FAILED: AtomicBool = AtomicBool::new(false);
 static LIFECYCLE_GEN: AtomicU64 = AtomicU64::new(1);
@@ -667,7 +668,12 @@ async fn resolve_track_media(
     explicit_cred: Option<&str>,
 ) -> Result<ResolvedSpotifyMedia, String> {
     let uri = format!("spotify:track:{clean_track_id}");
+    let plan_known = spotify_api::cached_account_plan_known();
+    if plan_known == Some(false) {
+        FREE_DOWNGRADE_LATCHED.store(true, Ordering::Release);
+    }
     let allow_high = quality == SpotifyQuality::High256
+        && plan_known != Some(false)
         && !FREE_DOWNGRADE_LATCHED.load(Ordering::Acquire)
         && DENIED_HIGH_QUALITY_URIS
             .lock()
@@ -786,12 +792,25 @@ async fn resolve_track_media(
     Ok(resolved)
 }
 
-async fn resolve_cdn_mirrors(file_id: &str, explicit_cred: Option<&str>) -> Vec<String> {
+fn evict_cdn_mirrors(file_id: &str) {
     let key = file_id.to_ascii_lowercase();
-    if let Ok(g) = CDN_MIRRORS.lock() {
-        if let Some((urls, at)) = g.get(&key) {
-            if at.elapsed() < Duration::from_secs(MIRROR_TTL_SECS) {
-                return urls.clone();
+    if let Ok(mut g) = CDN_MIRRORS.lock() {
+        g.remove(&key);
+    }
+}
+
+async fn resolve_cdn_mirrors_ex(
+    file_id: &str,
+    explicit_cred: Option<&str>,
+    force_refresh: bool,
+) -> (Vec<String>, bool) {
+    let key = file_id.to_ascii_lowercase();
+    if !force_refresh {
+        if let Ok(g) = CDN_MIRRORS.lock() {
+            if let Some((urls, at)) = g.get(&key) {
+                if at.elapsed() < Duration::from_secs(MIRROR_TTL_SECS) {
+                    return (urls.clone(), true);
+                }
             }
         }
     }
@@ -801,10 +820,10 @@ async fn resolve_cdn_mirrors(file_id: &str, explicit_cred: Option<&str>) -> Vec<
     let Ok((200, bytes, _)) =
         spotify_api::spclient_get_raw(&path, "application/json", true, explicit_cred).await
     else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let urls: Vec<String> = val
         .get("cdnurl")
@@ -827,7 +846,7 @@ async fn resolve_cdn_mirrors(file_id: &str, explicit_cred: Option<&str>) -> Vec<
             g.insert(key, (urls.clone(), Instant::now()));
         }
     }
-    urls
+    (urls, false)
 }
 
 // ============================================================================
@@ -956,6 +975,36 @@ pub fn clear_media_cache() -> Result<u64, String> {
     Ok(freed)
 }
 
+/// Extracts the exact requested segment payload from a CDN HTTP response.
+/// When a byte range was requested (`Some((s, e))`) but the CDN ignored `Range` and returned
+/// `HTTP 200` with the full file, slices `&bytes[s..=e]` (or rejects out-of-bounds responses)
+/// instead of corrupting MSE buffers and `.seg` disk caches.
+fn extract_segment_payload(
+    status: u16,
+    bytes: Vec<u8>,
+    byte_range: Option<(u64, u64)>,
+) -> Result<Vec<u8>, String> {
+    match (status, byte_range) {
+        (206, _) => Ok(bytes),
+        (200, None) => Ok(bytes),
+        (200, Some((start, end))) => {
+            if start > end {
+                return Err(format!("无效的字节范围: {start}-{end}"));
+            }
+            let s = usize::try_from(start).map_err(|_| "字节范围起始偏移溢出".to_string())?;
+            let e = usize::try_from(end).map_err(|_| "字节范围结束偏移溢出".to_string())?;
+            if e >= bytes.len() {
+                return Err(format!(
+                    "CDN HTTP 200 响应长度 ({}) 小于请求范围 {start}-{end}",
+                    bytes.len()
+                ));
+            }
+            Ok(bytes[s..=e].to_vec())
+        }
+        _ => Err(format!("CDN HTTP {status}")),
+    }
+}
+
 async fn fetch_segment_bytes(
     file_id: &str,
     primary_url: &str,
@@ -984,10 +1033,12 @@ async fn fetch_segment_bytes(
         let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
         let st = resp.status().as_u16();
         if st == 200 || st == 206 {
-            resp.bytes()
+            let raw = resp
+                .bytes()
                 .await
                 .map(|b| b.to_vec())
-                .map_err(|e| e.without_url().to_string())
+                .map_err(|e| e.without_url().to_string())?;
+            extract_segment_payload(st, raw, byte_range)
         } else {
             Err(format!("CDN HTTP {st}"))
         }
@@ -997,10 +1048,19 @@ async fn fetch_segment_bytes(
         Ok(bytes) => {
             let bytes_c = bytes.clone();
             tokio::task::spawn_blocking(move || write_cached_segment(&key, &bytes_c));
-            return Ok(bytes);
+            Ok(bytes)
         }
-            Err(first_err) => {
-            // Fail over to `storage-resolve` mirror CDNs for the same file_id.
+        Err(first_err) => {
+            // `/storage-resolve` returns full-file URLs suitable ONLY for byte-range requests;
+            // separate per-segment URLs (`byte_range.is_none()`) must not fail over to full-file mirrors.
+            if byte_range.is_none() {
+                crate::logger::error(
+                    "spotify",
+                    &format!("Primary CDN segment fetch failed (no byte range): {first_err}"),
+                );
+                return Err(format!("拉取 Spotify 音频分段失败: {first_err}"));
+            }
+
             let primary_host = url::Url::parse(primary_url)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_string));
@@ -1012,7 +1072,8 @@ async fn fetch_segment_bytes(
                     byte_range
                 ),
             );
-            let mirrors = resolve_cdn_mirrors(file_id, explicit_cred).await;
+            let mut tried_urls: HashSet<String> = HashSet::new();
+            let (mirrors, was_cached) = resolve_cdn_mirrors_ex(file_id, explicit_cred, false).await;
             for mirror in mirrors {
                 let mhost = url::Url::parse(&mirror)
                     .ok()
@@ -1020,10 +1081,41 @@ async fn fetch_segment_bytes(
                 if mhost.is_some() && mhost == primary_host {
                     continue;
                 }
+                if !tried_urls.insert(mirror.clone()) {
+                    continue;
+                }
                 if let Ok(bytes) = try_url(mirror, range_hdr.clone()).await {
                     let bytes_c = bytes.clone();
                     tokio::task::spawn_blocking(move || write_cached_segment(&key, &bytes_c));
                     return Ok(bytes);
+                }
+            }
+            // If all cached mirrors failed (e.g. expired signed URLs), evict and re-resolve once.
+            if was_cached {
+                crate::logger::warn(
+                    "spotify",
+                    &format!(
+                        "All cached CDN mirrors failed (range={:?}); evicting CDN_MIRRORS and re-resolving once",
+                        byte_range
+                    ),
+                );
+                evict_cdn_mirrors(file_id);
+                let (fresh_mirrors, _) = resolve_cdn_mirrors_ex(file_id, explicit_cred, true).await;
+                for mirror in fresh_mirrors {
+                    let mhost = url::Url::parse(&mirror)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string));
+                    if mhost.is_some() && mhost == primary_host {
+                        continue;
+                    }
+                    if !tried_urls.insert(mirror.clone()) {
+                        continue;
+                    }
+                    if let Ok(bytes) = try_url(mirror, range_hdr.clone()).await {
+                        let bytes_c = bytes.clone();
+                        tokio::task::spawn_blocking(move || write_cached_segment(&key, &bytes_c));
+                        return Ok(bytes);
+                    }
                 }
             }
             crate::logger::error(
@@ -1073,12 +1165,26 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
   let desiredVol = 0.75;
   let widevineCert = null;
 
-  async function ensureCert() {
+  async function ensureCert(gen) {
     if (widevineCert) return widevineCert;
-    const r = await fetch('/cert', { headers: HDRS });
-    if (!r.ok) return null;
-    widevineCert = new Uint8Array(await r.arrayBuffer());
-    return widevineCert;
+    const certUrl = gen ? ('/cert?gen=' + gen) : '/cert';
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const r = await fetch(certUrl, { headers: HDRS });
+        if (r.ok) {
+          const bytes = new Uint8Array(await r.arrayBuffer());
+          if (bytes.byteLength > 0) {
+            widevineCert = bytes;
+            return widevineCert;
+          }
+        }
+        postEvent({ gen: gen || 0, type: 'diag', t: 0, code: r.status, msg: 'cert_fetch_http=' + r.status + ' attempt=' + (attempt + 1) });
+      } catch (e) {
+        postEvent({ gen: gen || 0, type: 'diag', t: 0, code: 0, msg: 'cert_fetch_err=' + e + ' attempt=' + (attempt + 1) });
+      }
+      if (attempt === 0) await new Promise((res) => setTimeout(res, 250));
+    }
+    return null;
   }
 
   function b64ToBytes(b64) {
@@ -1094,12 +1200,51 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     return s;
   }
 
+  const WIDEVINE_SYS_ID = [0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21, 0xed];
+
+  // Extracts the Widevine `pssh` box (`edef8ba9-79d6-4ace-a3c8-27dcd51d21ed`) from
+  // concatenated ISO BMFF `cenc` initData (e.g. [PlayReady || Widevine]) so `moov`
+  // and `moof` encrypted events dedup identically. Falls back to raw bytes when no
+  // Widevine UUID box is present (preserving synthetic unit-test fixtures).
+  function extractWidevinePssh(rawBytes) {
+    if (!rawBytes || rawBytes.byteLength === 0) return null;
+    const u8 = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    let off = 0;
+    while (off + 8 <= u8.byteLength) {
+      let size = dv.getUint32(off, false);
+      const isPssh = u8[off + 4] === 0x70 && u8[off + 5] === 0x73 && u8[off + 6] === 0x73 && u8[off + 7] === 0x68;
+      if (size === 0) {
+        size = u8.byteLength - off;
+      } else if (size === 1) {
+        if (off + 16 > u8.byteLength) break;
+        if (dv.getUint32(off + 8, false) !== 0) break;
+        size = dv.getUint32(off + 12, false);
+      }
+      if (size < 8 || off + size > u8.byteLength) break;
+      if (isPssh && size >= 32) {
+        let match = true;
+        for (let i = 0; i < 16; i++) {
+          if (u8[off + 12 + i] !== WIDEVINE_SYS_ID[i]) {
+            match = false;
+            break;
+          }
+        }
+        if (match) {
+          return u8.slice(off, off + size);
+        }
+      }
+      off += size;
+    }
+    return u8;
+  }
+
   function normalizeWidevinePsshBox(rawBytes) {
     if (!rawBytes || rawBytes.byteLength === 0) return null;
     const u8 = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
     // Already a full MP4 `pssh` box (`[size:4]['pssh':4]...`)
     if (u8.byteLength >= 32 && u8[4] === 0x70 && u8[5] === 0x73 && u8[6] === 0x73 && u8[7] === 0x68) {
-      return u8;
+      return extractWidevinePssh(u8);
     }
     // Wrap raw Widevine PSSH protobuf data in a standard ISO BMFF v0 `pssh` box.
     const total = 32 + u8.byteLength;
@@ -1108,10 +1253,60 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     dv.setUint32(0, total, false);
     box.set([0x70, 0x73, 0x73, 0x68], 4); // "pssh"
     dv.setUint32(8, 0, false); // version=0, flags=0
-    box.set([0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21, 0xed], 12);
+    box.set(WIDEVINE_SYS_ID, 12);
     dv.setUint32(28, u8.byteLength, false);
     box.set(u8, 32);
     return box;
+  }
+
+  const KEY_SESSION_LRU_MAX = 8;
+  let sharedMediaKeys = null;
+  let sharedMediaKeysCodec = '';
+  let sharedMediaKeysAudio = null;
+  let pendingDetachPromise = null;
+  const keySessionLru = new Map();
+
+  function isKeySessionUsable(ks) {
+    if (!ks || !ks.keyStatuses) return false;
+    for (const [, st] of ks.keyStatuses) {
+      if (st === 'usable') return true;
+    }
+    return false;
+  }
+
+  function touchKeySessionLru(key, ks) {
+    keySessionLru.delete(key);
+    keySessionLru.set(key, ks);
+    while (keySessionLru.size > KEY_SESSION_LRU_MAX) {
+      const oldestKey = keySessionLru.keys().next().value;
+      const oldestKs = keySessionLru.get(oldestKey);
+      keySessionLru.delete(oldestKey);
+      if (oldestKs && typeof oldestKs.close === 'function') {
+        try { oldestKs.close().catch(() => {}); } catch (_) {}
+      }
+    }
+  }
+
+  function evictKeySessionLru(key, ks) {
+    const curKs = keySessionLru.get(key);
+    if (curKs && (!ks || curKs === ks)) {
+      keySessionLru.delete(key);
+    }
+    if (ks && typeof ks.close === 'function') {
+      try { ks.close().catch(() => {}); } catch (_) {}
+    }
+  }
+
+  function clearAllSharedKeySessions() {
+    for (const ks of keySessionLru.values()) {
+      if (ks && typeof ks.close === 'function') {
+        try { ks.close().catch(() => {}); } catch (_) {}
+      }
+    }
+    keySessionLru.clear();
+    sharedMediaKeys = null;
+    sharedMediaKeysCodec = '';
+    sharedMediaKeysAudio = null;
   }
 
   function waitUpdateEnd(sb) {
@@ -1122,19 +1317,34 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
   function teardown(session) {
     if (!session) return;
     session.alive = false;
-    try { session.abort.abort(); } catch (_) {}
-    try { session.licenseAbort.abort(); } catch (_) {}
+    try { if (session.abort) session.abort.abort(); } catch (_) {}
+    try { if (session.licenseAbort) session.licenseAbort.abort(); } catch (_) {}
     clearInterval(session.pumpTimer);
     clearInterval(session.timeTimer);
     if (session.keySessions) {
       for (const ks of session.keySessions) {
-        try { ks.close().catch(() => {}); } catch (_) {}
+        let retained = false;
+        for (const cachedKs of keySessionLru.values()) {
+          if (cachedKs === ks && isKeySessionUsable(ks)) {
+            retained = true;
+            break;
+          }
+        }
+        if (!retained && ks && typeof ks.close === 'function') {
+          try { ks.close().catch(() => {}); } catch (_) {}
+        }
       }
       session.keySessions.length = 0;
     }
     if (session.audio) {
-      try { session.audio.pause(); } catch (_) {}
-      try { session.audio.setMediaKeys(null).catch(() => {}); } catch (_) {}
+      try { if (typeof session.audio.pause === 'function') session.audio.pause(); } catch (_) {}
+      if (typeof session.audio.setMediaKeys === 'function') {
+        const dp = Promise.resolve(session.audio.setMediaKeys(null)).catch(() => {});
+        if (sharedMediaKeysAudio === session.audio) {
+          pendingDetachPromise = dp;
+          sharedMediaKeysAudio = null;
+        }
+      }
       try { session.audio.removeAttribute('src'); session.audio.load(); } catch (_) {}
       try { session.audio.remove(); } catch (_) {}
     }
@@ -1144,27 +1354,75 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
   }
 
   async function setupWidevine(session, codec, psshBase64) {
-    const access = await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{
-      initDataTypes: ['cenc'],
-      audioCapabilities: [{ contentType: codec, robustness: '' }],
-      distinctiveIdentifier: 'optional',
-      persistentState: 'optional',
-    }]);
-    const keys = await access.createMediaKeys();
-    const cert = await ensureCert();
-    if (cert && cert.byteLength > 0) {
-      try { await keys.setServerCertificate(cert); } catch (_) {}
+    if (pendingDetachPromise) {
+      try { await pendingDetachPromise; } catch (_) {}
+      pendingDetachPromise = null;
     }
-    await session.audio.setMediaKeys(keys);
+    if (sharedMediaKeysAudio && sharedMediaKeysAudio !== session.audio) {
+      try {
+        if (typeof sharedMediaKeysAudio.setMediaKeys === 'function') {
+          await sharedMediaKeysAudio.setMediaKeys(null);
+        }
+      } catch (_) {}
+      sharedMediaKeysAudio = null;
+    }
+
+    const createFreshMediaKeys = async () => {
+      const access = await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{
+        initDataTypes: ['cenc'],
+        audioCapabilities: [{ contentType: codec, robustness: '' }],
+        distinctiveIdentifier: 'optional',
+        persistentState: 'optional',
+      }]);
+      const freshKeys = await access.createMediaKeys();
+      const cert = await ensureCert(session.gen);
+      if (cert && cert.byteLength > 0 && typeof freshKeys.setServerCertificate === 'function') {
+        try { await freshKeys.setServerCertificate(cert); } catch (_) {}
+      }
+      return freshKeys;
+    };
+
+    let keys = null;
+    if (sharedMediaKeys && sharedMediaKeysCodec === codec) {
+      keys = sharedMediaKeys;
+    } else {
+      clearAllSharedKeySessions();
+      keys = await createFreshMediaKeys();
+      sharedMediaKeys = keys;
+      sharedMediaKeysCodec = codec;
+    }
+
+    try {
+      await session.audio.setMediaKeys(keys);
+    } catch (_) {
+      clearAllSharedKeySessions();
+      keys = await createFreshMediaKeys();
+      sharedMediaKeys = keys;
+      sharedMediaKeysCodec = codec;
+      await session.audio.setMediaKeys(keys);
+    }
+    sharedMediaKeysAudio = session.audio;
 
     const requestLicense = async (initDataType, initData, isPreload) => {
-      if (!session.alive || session.licenseRateLimited || !initData || initData.byteLength === 0) return;
-      const u8 = initData instanceof Uint8Array ? initData : new Uint8Array(initData);
-      const dedupKey = (initDataType || 'cenc') + ':' + bytesToHex(u8);
+      if (!session.alive || session.licenseRateLimited || session.licenseFailed || !initData || initData.byteLength === 0) return;
+      const rawU8 = initData instanceof Uint8Array ? initData : new Uint8Array(initData);
+      const normType = initDataType || 'cenc';
+      const u8 = normType === 'cenc' ? (extractWidevinePssh(rawU8) || rawU8) : rawU8;
+      const dedupKey = normType + ':' + bytesToHex(u8);
       const origin = isPreload ? 'manifest' : 'encrypted';
       if (session.requestedInitKeys.has(dedupKey)) {
         postEvent({ gen: session.gen, type: 'diag', t: session.audio.currentTime || 0, code: 0, msg: 'license_init_duplicate origin=' + origin });
         return;
+      }
+      const cachedKs = keySessionLru.get(dedupKey);
+      if (cachedKs && isKeySessionUsable(cachedKs)) {
+        touchKeySessionLru(dedupKey, cachedKs);
+        session.requestedInitKeys.add(dedupKey);
+        postEvent({ gen: session.gen, type: 'diag', t: session.audio.currentTime || 0, code: 0, msg: 'license_lru_hit origin=' + origin + ' lru_size=' + keySessionLru.size });
+        if (session.maybeResumePlayback) session.maybeResumePlayback();
+        return;
+      } else if (cachedKs) {
+        evictKeySessionLru(dedupKey, cachedKs);
       }
       session.requestedInitKeys.add(dedupKey);
       postEvent({ gen: session.gen, type: 'diag', t: session.audio.currentTime || 0, code: 0, msg: 'license_init origin=' + origin + ' init_count=' + session.requestedInitKeys.size });
@@ -1172,18 +1430,35 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
       const ks = keys.createSession('temporary');
       session.keySessions.push(ks);
       ks.addEventListener('keystatuseschange', () => {
-        if (!session.alive) return;
+        let becameUsable = false;
+        let badStatus = null;
         for (const [, st] of ks.keyStatuses) {
           if (st === 'usable') {
+            becameUsable = true;
+          } else if (st === 'output-restricted' || st === 'internal-error' || st === 'expired' || st === 'released') {
+            badStatus = st;
+          }
+        }
+        if (badStatus) {
+          evictKeySessionLru(dedupKey, ks);
+          if (session.alive) {
+            postEvent({ gen: session.gen, type: 'error', t: session.audio.currentTime || 0, code: 0, msg: 'key_status=' + badStatus });
+          }
+          return;
+        }
+        if (becameUsable) {
+          if (!session.licenseRateLimited && !session.licenseFailed) {
+            touchKeySessionLru(dedupKey, ks);
+          }
+          if (session.alive) {
             postEvent({ gen: session.gen, type: 'diag', t: session.audio.currentTime || 0, code: 0, msg: 'key_usable' });
-          } else if (st === 'output-restricted' || st === 'internal-error' || st === 'expired') {
-            postEvent({ gen: session.gen, type: 'error', t: session.audio.currentTime || 0, code: 0, msg: 'key_status=' + st });
+            if (session.maybeResumePlayback) session.maybeResumePlayback();
           }
         }
       });
       ks.addEventListener('message', async (me) => {
-        if (!session.alive || session.licenseRateLimited) return;
-        const signal = session.licenseAbort.signal;
+        if (!session.alive || session.licenseRateLimited || session.licenseFailed) return;
+        const signal = session.licenseAbort ? session.licenseAbort.signal : undefined;
         postEvent({ gen: session.gen, type: 'diag', t: session.audio.currentTime || 0, code: 0, msg: 'license_message origin=' + origin + ' request=' + requestSeq + ' type=' + me.messageType });
         try {
           const resp = await fetch('/license?gen=' + session.gen, {
@@ -1192,29 +1467,32 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
             body: me.message,
             signal,
           });
-          if (!session.alive || session.licenseRateLimited || signal.aborted) return;
+          if (!session.alive || session.licenseRateLimited || session.licenseFailed || (signal && signal.aborted)) return;
           postEvent({ gen: session.gen, type: 'diag', t: session.audio.currentTime || 0, code: resp.status, msg: 'license_response request=' + requestSeq + ' status=' + resp.status });
           if (!resp.ok) {
+            session.licenseFailed = true;
             if (resp.status === 429) {
               // No automatic retries or new requests for this failed generation.
               session.licenseRateLimited = true;
-              session.wantPlay = false;
-              session.audio.pause();
-              session.licenseAbort.abort();
             }
+            session.wantPlay = false;
+            try { if (session.audio && typeof session.audio.pause === 'function') session.audio.pause(); } catch (_) {}
+            try { if (session.licenseAbort) session.licenseAbort.abort(); } catch (_) {}
+            try { if (session.abort) session.abort.abort(); } catch (_) {}
+            evictKeySessionLru(dedupKey, ks);
             postEvent({ gen: session.gen, type: 'error', t: session.audio.currentTime || 0, code: resp.status, msg: 'license http=' + resp.status });
             return;
           }
           const lic = new Uint8Array(await resp.arrayBuffer());
-          if (!session.alive || session.licenseRateLimited || signal.aborted) return;
+          if (!session.alive || session.licenseRateLimited || session.licenseFailed || (signal && signal.aborted)) return;
           await ks.update(lic);
         } catch (err) {
-          if (!session.alive || signal.aborted || session.licenseRateLimited) return;
+          if (!session.alive || (signal && signal.aborted) || session.licenseRateLimited || session.licenseFailed) return;
           postEvent({ gen: session.gen, type: 'error', t: session.audio.currentTime || 0, code: 0, msg: 'license err: ' + err });
         }
       });
       try {
-        await ks.generateRequest(initDataType || 'cenc', u8);
+        await ks.generateRequest(normType, u8);
       } catch (err) {
         session.requestedInitKeys.delete(dedupKey);
         if (isPreload) {
@@ -1275,10 +1553,44 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     return null;
   }
 
-  // Scan ALL buffered ranges to snap over small forward priming/seek gaps (<1.5s)
-  // even when earlier ranges remain in `buffered[0]` after a forward seek.
+  // Computes continuous buffered runway ahead of `pos`, bridging small AAC edit-list /
+  // segment-boundary micro-gaps (<= 0.5s) across consecutive ranges so `pump()` does not
+  // blast-download every remaining segment when stalled on a 30ms segment gap.
+  function computeBufferedAheadBridged(buffered, pos) {
+    if (!buffered || buffered.length === 0) return 0;
+    let reach = null;
+    for (let i = 0; i < buffered.length; i++) {
+      const start = buffered.start(i);
+      const end = buffered.end(i);
+      if (reach === null) {
+        if (pos >= start - 0.05 && pos <= end) {
+          reach = end;
+        } else if (start > pos && start - pos <= 0.5) {
+          reach = end;
+        }
+      } else {
+        if (start - reach <= 0.5) {
+          if (end > reach) reach = end;
+        } else {
+          break;
+        }
+      }
+    }
+    return reach !== null ? Math.max(0, reach - pos) : 0;
+  }
+
+  // Scan ALL buffered ranges to snap over small forward priming/segment-boundary micro-gaps
+  // (<1.5s) when `audio.readyState < 3`. Treats `ct` as covered by `[start, end]` ONLY when
+  // `ct < end - 0.12` so a playhead stalled 5–100ms before a segment gap snaps across cleanly.
   function snapOverPrimingGap(audio) {
     if (!audio || audio.readyState >= 3 || !audio.buffered || audio.buffered.length === 0) {
+      return false;
+    }
+    const session = arguments.length > 1
+      ? arguments[1]
+      : ((typeof cur !== 'undefined' && cur && cur.audio === audio) ? cur : null);
+    const now = Date.now();
+    if (session && session.lastGapSnapAt && (now - session.lastGapSnapAt) < 350) {
       return false;
     }
     const ct = audio.currentTime || 0;
@@ -1287,7 +1599,7 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     for (let i = 0; i < audio.buffered.length; i++) {
       const start = audio.buffered.start(i);
       const end = audio.buffered.end(i);
-      if (ct >= start && ct < end) {
+      if (ct >= start && ct < end - 0.12) {
         covered = true;
         break;
       }
@@ -1299,7 +1611,11 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     }
     if (!covered && nearestStart !== null) {
       try {
-        audio.currentTime = nearestStart;
+        if (session) session.lastGapSnapAt = now;
+        audio.currentTime = nearestStart + 0.001;
+        if (session && session.maybeResumePlayback) {
+          session.maybeResumePlayback();
+        }
         return true;
       } catch (_) {}
     }
@@ -1362,6 +1678,7 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
       abort: new AbortController(),
       licenseAbort: new AbortController(),
       licenseRateLimited: false,
+      licenseFailed: false,
       nextIdx: findSegmentIndex(meta.segments, effectiveInitPos),
       fetching: false,
       seeking: false,
@@ -1371,6 +1688,7 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
       requestedInitKeys: new Set(),
       keySessions: [],
       lastPos: 0,
+      lastGapSnapAt: 0,
       stallTicks: 0,
       pumpTimer: null,
       timeTimer: null,
@@ -1419,8 +1737,18 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
           ' fetching=' + session.fetching + ' seeking=' + session.seeking +
           ' sb_updating=' + !!(session.sb && session.sb.updating) + ' ms=' + ms.readyState });
     };
-    audio.addEventListener('waiting', () => bufferDiag('buffer_waiting'));
-    audio.addEventListener('stalled', () => bufferDiag('buffer_stalled'));
+    audio.addEventListener('waiting', () => {
+      bufferDiag('buffer_waiting');
+      if (session.wantPlay && !session.seeking) {
+        snapOverPrimingGap(audio, session);
+      }
+    });
+    audio.addEventListener('stalled', () => {
+      bufferDiag('buffer_stalled');
+      if (session.wantPlay && !session.seeking) {
+        snapOverPrimingGap(audio, session);
+      }
+    });
 
     for (const evName of ['playing', 'pause', 'waiting', 'seeked']) {
       audio.addEventListener(evName, () => {
@@ -1440,13 +1768,13 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     });
 
     const pump = async () => {
-      if (!session.alive || session.licenseRateLimited || !session.sb || session.fetching || session.seeking || session.endedStream) return;
+      if (!session.alive || session.licenseRateLimited || session.licenseFailed || !session.sb || session.fetching || session.seeking || session.endedStream) return;
       if (ms.readyState === 'closed') return;
       const myAbort = session.abort;
       const tNow = audio.currentTime || 0;
-      const cov = findBufferedRangeCovering(audio.buffered, tNow);
-      if (cov && (cov.end - tNow) >= 28 && session.nextIdx > 0) {
-        snapOverPrimingGap(audio);
+      const bufferedAhead = computeBufferedAheadBridged(audio.buffered, tNow);
+      if (bufferedAhead >= 28 && session.nextIdx > 0) {
+        snapOverPrimingGap(audio, session);
         maybeResumePlayback();
         return;
       }
@@ -1460,7 +1788,7 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
             } else if (ms.readyState === 'ended') {
               session.endedStream = true;
             }
-            snapOverPrimingGap(audio);
+            snapOverPrimingGap(audio, session);
             maybeResumePlayback();
           }
         } catch (_) {}
@@ -1503,10 +1831,27 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
           session.sb.appendBuffer(buf);
           await waitUpdateEnd(session.sb);
         } catch (qErr) {
-          if (qErr && qErr.name === 'QuotaExceededError' && ms.readyState === 'open' && curT > 8) {
+          if (qErr && qErr.name === 'QuotaExceededError' && ms.readyState === 'open') {
+            let evicted = false;
             try {
-              session.sb.remove(0, Math.max(0, curT - 5));
-              await waitUpdateEnd(session.sb);
+              if (curT > 8) {
+                session.sb.remove(0, Math.max(0, curT - 5));
+                await waitUpdateEnd(session.sb);
+                evicted = true;
+              }
+              if (audio.buffered && audio.buffered.length > 0) {
+                let maxEnd = 0;
+                for (let bi = 0; bi < audio.buffered.length; bi++) {
+                  const be = audio.buffered.end(bi);
+                  if (be > maxEnd) maxEnd = be;
+                }
+                if (maxEnd > curT + 60) {
+                  session.sb.remove(curT + 60, maxEnd + 1);
+                  await waitUpdateEnd(session.sb);
+                  evicted = true;
+                }
+              }
+              if (!evicted) throw qErr;
               if (!session.alive || session.abort !== myAbort || session.seeking || ms.readyState === 'closed') return;
               session.sb.appendBuffer(buf);
               await waitUpdateEnd(session.sb);
@@ -1520,7 +1865,7 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
         if (!session.alive || session.abort !== myAbort || session.seeking) return;
         session.nextIdx = idx + 1;
         if (idx < 4) bufferDiag('segment_appended idx=' + idx);
-        snapOverPrimingGap(audio);
+        snapOverPrimingGap(audio, session);
         maybeResumePlayback();
       } catch (err) {
         if (err && err.name !== 'AbortError' && session.alive && session.abort === myAbort) {
@@ -1571,6 +1916,9 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
         session.pumpTimer = setInterval(() => { pump(); }, 500);
         session.timeTimer = setInterval(() => {
           if (!session.alive) return;
+          if (session.wantPlay && !audio.paused && audio.readyState < 3 && !session.seeking) {
+            snapOverPrimingGap(audio, session);
+          }
           const pos = audio.currentTime || 0;
           if (!audio.paused && audio.readyState >= 3) {
             postEvent({ gen, type: 'time', t: pos, code: 0, msg: '' });
@@ -1605,6 +1953,9 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
       }
       return;
     }
+    if (cur.licenseRateLimited || cur.licenseFailed) {
+      return;
+    }
     const target = Math.max(0, Math.min(clampedSec, cur.meta.duration || clampedSec));
     if (!cur.initReady || !cur.sb) {
       cur.pendingSeek = target;
@@ -1616,6 +1967,7 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
     session.endedSent = false;
     session.endedStream = false;
     session.stallTicks = 0;
+    session.lastGapSnapAt = 0;
     try { session.abort.abort(); } catch (_) {}
     session.abort = new AbortController();
     session.fetching = false;
@@ -1657,12 +2009,18 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
       });
     } else if (cmd.op === 'play') {
       if (cur && (!cmd.gen || cur.gen === cmd.gen)) {
-        if (cur.licenseRateLimited) return;
+        if (cur.licenseRateLimited || cur.licenseFailed) return;
         cur.wantPlay = true;
         cur.audio.play().catch(() => {});
       } else if (!cur && loadingGen && (!cmd.gen || cmd.gen === loadingGen)) {
         pendingWantPlayGen = loadingGen;
         pendingWantPlay = true;
+      }
+    } else if (cmd.op === 'replay') {
+      if (cur && (!cmd.gen || cur.gen === cmd.gen) && cur.alive) {
+        if (cur.licenseRateLimited || cur.licenseFailed) return;
+        cur.wantPlay = true;
+        seekTrack(cur.gen, 0);
       }
     } else if (cmd.op === 'pause') {
       if (cur && (!cmd.gen || cur.gen === cmd.gen)) {
@@ -1686,6 +2044,7 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
       pendingWantPlay = null;
       teardown(cur);
       cur = null;
+      clearAllSharedKeySessions();
     } else if (cmd.op === 'shutdown') {
       ++loadSeq;
       loadingGen = 0;
@@ -1695,6 +2054,7 @@ const MICRO_PLAYER_HTML: &str = r#"<!doctype html>
       pendingWantPlay = null;
       teardown(cur);
       cur = null;
+      clearAllSharedKeySessions();
       try { window.close(); } catch (_) {}
     }
   }
@@ -2359,7 +2719,7 @@ impl MicroHostState {
                     q.retain(|c| {
                         !matches!(
                             c.get("op").and_then(Value::as_str),
-                            Some("load" | "play" | "pause" | "seek")
+                            Some("load" | "play" | "pause" | "seek" | "replay")
                         )
                     });
                 }
@@ -2646,7 +3006,34 @@ pub fn set_quality(q: SpotifyQuality) {
         SpotifyQuality::Standard128 => 0,
         SpotifyQuality::High256 => 1,
     };
-    DESIRED_QUALITY.store(v, Ordering::Release);
+    let prev = DESIRED_QUALITY.swap(v, Ordering::AcqRel);
+    if v == 1 && prev != 1 && spotify_api::cached_account_plan_known() != Some(false) {
+        FREE_DOWNGRADE_LATCHED.store(false, Ordering::Release);
+    }
+}
+
+/// Synchronizes authoritative Spotify subscription plan (`account-settings` probe) into
+/// the Free-tier downgrade latch so Free accounts skip the wasted 256k -> 403 license POST
+/// and upgraded Premium accounts immediately unlock 256k again.
+pub fn sync_account_plan_known(plan_known: Option<bool>) {
+    match plan_known {
+        Some(false) => {
+            FREE_DOWNGRADE_LATCHED.store(true, Ordering::Release);
+        }
+        Some(true) => {
+            FREE_DOWNGRADE_LATCHED.store(false, Ordering::Release);
+            if let Ok(mut s) = DENIED_HIGH_QUALITY_URIS.lock() {
+                s.clear();
+            }
+        }
+        None => {}
+    }
+}
+
+/// Tells the Spotify player whether the UI's `play_next_queue` owns the next song,
+/// preventing Spotify's internal auto-advance from racing with it on track end.
+pub fn set_external_next_pending(pending: bool) {
+    EXTERNAL_NEXT_PENDING.store(pending, Ordering::Release);
 }
 
 pub fn get_quality() -> SpotifyQuality {
@@ -2944,6 +3331,70 @@ fn allocate_local_port() -> Result<u16, String> {
     Ok(port)
 }
 
+fn configured_playback_proxy_url() -> Option<String> {
+    for path in crate::paths::settings_v2_paths(false) {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let enabled = val
+            .get("playback_proxy_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !enabled {
+            return None;
+        }
+        let url_str = val
+            .get("playback_proxy_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if let Ok(parsed) = url::Url::parse(url_str) {
+            if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+                return Some(url_str.to_string());
+            }
+        }
+        return None;
+    }
+    None
+}
+
+fn build_edge_launch_args_with_proxy(
+    profile: &Path,
+    cdp_port: Option<u16>,
+    start_url: &str,
+    mode: SpotifyLaunchMode,
+    proxy_server: Option<&str>,
+) -> Vec<String> {
+    let mut args = build_edge_launch_args_for_mode(profile, cdp_port, start_url, mode);
+    if let Some(proxy) = proxy_server.map(str::trim).filter(|s| !s.is_empty()) {
+        // Insert before any trailing positional URL (e.g. ZeroRenderMicroAudio's `start_url`).
+        let insert_at = if matches!(mode, SpotifyLaunchMode::ZeroRenderMicroAudio) && !args.is_empty()
+        {
+            args.len() - 1
+        } else {
+            args.len()
+        };
+        args.insert(insert_at, format!("--proxy-server={proxy}"));
+        if !args.iter().any(|a| a.starts_with("--proxy-bypass-list=")) {
+            let bypass_at = if matches!(mode, SpotifyLaunchMode::ZeroRenderMicroAudio)
+                && !args.is_empty()
+            {
+                args.len() - 1
+            } else {
+                args.len()
+            };
+            args.insert(
+                bypass_at,
+                "--proxy-bypass-list=127.0.0.1;localhost".to_string(),
+            );
+        }
+    }
+    args
+}
+
 /// Builds Chromium/Edge launch arguments for a given `SpotifyLaunchMode`.
 /// Preserves Widevine CDM (never passes `--disable-component-update`).
 pub fn build_edge_launch_args_for_mode(
@@ -2958,6 +3409,7 @@ pub fn build_edge_launch_args_for_mode(
             format!("--user-data-dir={}", profile.display()),
             format!("--disk-cache-size={SPOTIFY_DISK_CACHE_BYTES}"),
             format!("--media-cache-size={SPOTIFY_MEDIA_CACHE_BYTES}"),
+            "--proxy-bypass-list=127.0.0.1;localhost".to_string(),
             "--autoplay-policy=no-user-gesture-required".to_string(),
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
@@ -2979,6 +3431,7 @@ pub fn build_edge_launch_args_for_mode(
             format!("--app={start_url}"),
             format!("--disk-cache-size={SPOTIFY_DISK_CACHE_BYTES}"),
             format!("--media-cache-size={SPOTIFY_MEDIA_CACHE_BYTES}"),
+            "--proxy-bypass-list=127.0.0.1;localhost".to_string(),
             "--autoplay-policy=no-user-gesture-required".to_string(),
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
@@ -3371,7 +3824,17 @@ async fn handle_micro_http_connection(
                 write_http_response(&mut stream, "204 No Content", "text/plain", b"").await
             }
             ("GET", "/cert") => {
-                let cert_res = fetch_widevine_certificate().await;
+                let gen_id = parse_query_u64(query, "gen").unwrap_or(0);
+                let explicit_cred = if gen_id != 0 {
+                    host.gens
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&gen_id).cloned())
+                        .and_then(|gm| gm.explicit_cred.clone())
+                } else {
+                    None
+                };
+                let cert_res = fetch_widevine_certificate(explicit_cred.as_deref()).await;
                 match cert_res {
                     Ok(bytes) => {
                         write_http_response(
@@ -3673,26 +4136,44 @@ fn parse_query_u64(query: &str, key: &str) -> Option<u64> {
     None
 }
 
-async fn fetch_widevine_certificate() -> Result<Vec<u8>, String> {
+async fn fetch_widevine_certificate(explicit_cred: Option<&str>) -> Result<Vec<u8>, String> {
     if let Ok(g) = WIDEVINE_CERT_CACHE.lock() {
         if let Some(ref c) = *g {
             return Ok(c.clone());
         }
     }
-    let (status, bytes, _) = spotify_api::spclient_get_raw(
-        "/widevine-license/v1/application-certificate",
-        "application/octet-stream",
-        false,
-        None,
-    )
-    .await?;
-    if status != 200 || bytes.is_empty() {
-        return Err(format!("获取 Widevine 证书失败 (HTTP {status})"));
+    let mut last_err = String::new();
+    for attempt in 0..2u8 {
+        match spotify_api::spclient_get_raw(
+            "/widevine-license/v1/application-certificate",
+            "application/octet-stream",
+            false,
+            explicit_cred,
+        )
+        .await
+        {
+            Ok((200, bytes, _)) if !bytes.is_empty() => {
+                if let Ok(mut g) = WIDEVINE_CERT_CACHE.lock() {
+                    *g = Some(bytes.clone());
+                }
+                return Ok(bytes);
+            }
+            Ok((status, _, _)) => {
+                last_err = format!("获取 Widevine 证书失败 (HTTP {status})");
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
-    if let Ok(mut g) = WIDEVINE_CERT_CACHE.lock() {
-        *g = Some(bytes.clone());
-    }
-    Ok(bytes)
+    crate::logger::warn(
+        "spotify",
+        &format!("Widevine server certificate fetch failed after retry: {last_err}"),
+    );
+    Err(last_err)
 }
 
 fn should_trigger_free_downgrade(
@@ -3759,6 +4240,8 @@ fn handle_license_rejection(gmedia: &Arc<ActiveGenMedia>, status: u16, retry_aft
                                 g.raw_pos_at = None;
                                 g.idle_since = Some(Instant::now());
                                 g.last_state.status = "Paused".to_string();
+                                g.last_state.sampled_at = None;
+                                g.last_state.position_is_calibrated = true;
                                 Some((g.last_state.clone(), build_status_from_runtime(&g)))
                             } else {
                                 None
@@ -3805,6 +4288,7 @@ fn handle_license_rejection(gmedia: &Arc<ActiveGenMedia>, status: u16, retry_aft
                 g.idle_since = Some(Instant::now());
                 g.last_state.status = "Paused".to_string();
                 g.last_state.sampled_at = None;
+                g.last_state.position_is_calibrated = true;
                 Some((g.last_state.clone(), build_status_from_runtime(&g)))
             } else {
                 None
@@ -3975,26 +4459,67 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
                     "spotify",
                     &format!("Track ended: gen={gen} t={pos_sec:.2}s reason={msg}"),
                 );
+                let end_pos = if g.last_state.duration_sec > 0.0 {
+                    g.last_state.duration_sec
+                } else {
+                    clamped_pos
+                };
                 g.is_playing_live = false;
                 g.raw_pos_at = None;
                 g.idle_since = Some(now);
                 g.last_state.status = "Paused".to_string();
+                g.last_state.position_sec = end_pos;
                 g.last_state.sampled_at = None;
+                g.last_state.position_is_calibrated = true;
                 g.saved_resume_pos_sec = 0.0;
                 // A song the user chose may still be loading; the queue already points at it.
                 let load_under_way = g.load_seq != g.settled_load_seq;
+                // UI `play_next_queue` owns the next song; do not auto-advance or replay.
+                let external_next = EXTERNAL_NEXT_PENDING.load(Ordering::Acquire);
                 if let Some(i) =
                     index_after_song_end(get_repeat_mode(), g.queue.len(), g.queue_index)
-                        .filter(|_| !load_under_way)
+                        .filter(|_| !load_under_way && !external_next)
                 {
-                    g.queue_index = i;
-                    auto_advance_next =
-                        Some((g.queue[i].clone(), g.explicit_cred.clone(), g.load_seq));
+                    let can_replay_in_place = i == g.queue_index
+                        && gen != 0
+                        && gen == g.active_gen
+                        && host
+                            .gens
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(&gen).cloned())
+                            .is_some_and(|m| !m.license_rate_limited.load(Ordering::Acquire));
+                    if can_replay_in_place {
+                        // Zero-license replay on the already-authorized MediaKeySession.
+                        g.idle_since = None;
+                        g.raw_pos_sec = 0.0;
+                        g.raw_pos_at = None;
+                        g.saved_resume_pos_sec = 0.0;
+                        g.is_playing_live = false;
+                        g.last_error = None;
+                        g.pause_latch.reset();
+                        g.last_state.status = "Playing".to_string();
+                        g.last_state.position_sec = 0.0;
+                        g.last_state.sampled_at = None;
+                        g.last_state.position_is_calibrated = false;
+                        host.push_command(json!({ "op": "replay", "gen": gen }));
+                    } else {
+                        g.queue_index = i;
+                        auto_advance_next =
+                            Some((g.queue[i].clone(), g.explicit_cred.clone(), g.load_seq));
+                    }
                 }
             }
             "error" => {
-                // Ignore transient 403 when Free downgrade reload is already running.
-                if !(code == 403 && FREE_DOWNGRADE_LATCHED.load(Ordering::Acquire)) {
+                // Ignore transient 403 ONLY for the specific generation whose 128k downgrade reload
+                // is already running (never swallow real 403s on later 128k tracks!).
+                let gen_downgrading = host
+                    .gens
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&gen).cloned())
+                    .is_some_and(|m| m.downgrade_triggered.load(Ordering::Acquire));
+                if !(code == 403 && gen_downgrading) {
                     crate::logger::error(
                         "spotify",
                         &format!(
@@ -4006,6 +4531,7 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
                     g.idle_since = Some(Instant::now());
                     g.last_state.status = "Paused".to_string();
                     g.last_state.sampled_at = None;
+                    g.last_state.position_is_calibrated = true;
                     if g.last_error.is_none() && !msg.is_empty() {
                         g.last_error = Some(format!("Spotify 播放错误: {msg}"));
                     }
@@ -4063,7 +4589,7 @@ async fn play_next_after_end(first: AgentTrackInput, cred: Option<String>, mut l
             return;
         };
         crate::logger::error("spotify", &format!("Auto-advance next track failed: {err}"));
-        let st_snap = {
+        let snaps = {
             let Ok(mut g) = RUNTIME
                 .lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::play_next_after_end.failed")
             else {
@@ -4091,9 +4617,16 @@ async fn play_next_after_end(first: AgentTrackInput, cred: Option<String>, mut l
             }
             g.queue_index = first_index.min(g.queue.len().saturating_sub(1));
             g.last_error = Some(err);
-            build_status_from_runtime(&g)
+            g.is_playing_live = false;
+            g.raw_pos_at = None;
+            g.idle_since = Some(Instant::now());
+            g.last_state.status = "Paused".to_string();
+            g.last_state.sampled_at = None;
+            g.last_state.position_is_calibrated = true;
+            (g.last_state.clone(), build_status_from_runtime(&g))
         };
-        update_cached_status(&st_snap);
+        update_cached_state(&snaps.0);
+        update_cached_status(&snaps.1);
         wake_ui();
         return;
     }
@@ -4679,6 +5212,7 @@ async fn load_and_play_single_track(
                 g.idle_since = Some(Instant::now());
                 g.last_state.status = "Paused".to_string();
                 g.last_state.sampled_at = None;
+                g.last_state.position_is_calibrated = true;
                 (g.last_state.clone(), build_status_from_runtime(&g))
             });
         if let Some((state_snap, st_snap)) = snaps {
@@ -4687,6 +5221,15 @@ async fn load_and_play_single_track(
         }
         wake_ui();
         return Err(err_msg);
+    }
+
+    // Guard auth BEFORE starting the hidden Edge in `ensure_micro_host_started()` so signed-out
+    // playback attempts never leave an idle Edge process running.
+    let has_explicit_cred = explicit_cred
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_explicit_cred && !auth::has_user_session() {
+        return Err("未登录 Spotify 账号，请点击「登录 Spotify」或粘贴 sp_dc Cookie".to_string());
     }
 
     // Reserve a monotonic `load_seq`, snapshot `LIFECYCLE_GEN`, and clear `idle_since`
@@ -5291,6 +5834,18 @@ pub async fn control(
         "seek" => {
             let target_sec = value.unwrap_or(0.0).max(0.0);
             if let Some(host) = host_opt {
+                let rate_limited = host
+                    .gens
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&cur_gen).cloned())
+                    .is_some_and(|media| media.license_rate_limited.load(Ordering::Acquire));
+                if rate_limited {
+                    if let Some(wait) = license_cooldown_remaining(Instant::now()) {
+                        return Err(format_license_rate_limit_error(wait));
+                    }
+                    return Err("Spotify Widevine 授权已失效，请重新播放".to_string());
+                }
                 host.push_command(json!({ "op": "seek", "gen": cur_gen, "pos": target_sec }));
                 let state_snap = RUNTIME
                     .lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::control.seek")
@@ -5500,11 +6055,13 @@ pub async fn ensure_started(visible: bool) -> Result<SpotifyWebStatus, String> {
     }
 
     // Launch at `about:blank` FIRST so CDP hooks arm BEFORE navigating to Spotify login!
-    let args = build_edge_launch_args_for_mode(
+    let playback_proxy = configured_playback_proxy_url();
+    let args = build_edge_launch_args_with_proxy(
         &profile,
         Some(port),
         "about:blank",
         SpotifyLaunchMode::InteractiveLogin,
+        playback_proxy.as_deref(),
     );
     let login_job = MicroHostJob::create_kill_on_close();
     let mut cmd = Command::new(&browser);
@@ -5656,6 +6213,46 @@ pub async fn ensure_started(visible: bool) -> Result<SpotifyWebStatus, String> {
     Ok(get_status())
 }
 
+async fn harvest_login_window_once(port: u16, epoch: u64) -> bool {
+    if let Ok(Some((identity, cookie_hdr))) = try_harvest_cdp_login(port, epoch, true).await {
+        if auth::current_cookie_epoch() != epoch {
+            let _ = tokio::task::spawn_blocking(close_login_window_sync).await;
+            wake_ui();
+            return true;
+        }
+        if identity.is_valid_user() {
+            auth::install_captured_identity(identity.clone(), cookie_hdr.clone(), epoch);
+            if auth::current_cookie_epoch() != epoch {
+                let _ = tokio::task::spawn_blocking(close_login_window_sync).await;
+                wake_ui();
+                return true;
+            }
+            let st_snap = RUNTIME
+                .lock_timeout(
+                    RUNTIME_LOCK_TIMEOUT,
+                    "spotify_player::harvest_login_window_once.capture",
+                )
+                .ok()
+                .map(|mut g| {
+                    g.logged_in = true;
+                    g.last_error = None;
+                    // Pass cookie if captured (so app_ui saves/verifies renewable session) or token.
+                    g.captured_bearer_token = Some(
+                        cookie_hdr.unwrap_or_else(|| identity.access_token.clone()),
+                    );
+                    build_status_from_runtime(&g)
+                });
+            if let Some(st) = st_snap {
+                update_cached_status(&st);
+            }
+            let _ = tokio::task::spawn_blocking(close_login_window_sync).await;
+            wake_ui();
+            return true;
+        }
+    }
+    false
+}
+
 async fn monitor_login_window(port: u16, epoch: u64, expected_gen: u64) {
     loop {
         tokio::time::sleep(Duration::from_millis(750)).await;
@@ -5689,41 +6286,8 @@ async fn monitor_login_window(port: u16, epoch: u64, expected_gen: u64) {
             return;
         }
 
-        if let Ok(Some((identity, cookie_hdr))) = try_harvest_cdp_login(port, epoch, true).await {
-            if auth::current_cookie_epoch() != epoch {
-                let _ = tokio::task::spawn_blocking(close_login_window_sync).await;
-                wake_ui();
-                return;
-            }
-            if identity.is_valid_user() {
-                auth::install_captured_identity(identity.clone(), cookie_hdr.clone(), epoch);
-                if auth::current_cookie_epoch() != epoch {
-                    let _ = tokio::task::spawn_blocking(close_login_window_sync).await;
-                    wake_ui();
-                    return;
-                }
-                let st_snap = RUNTIME
-                    .lock_timeout(
-                        RUNTIME_LOCK_TIMEOUT,
-                        "spotify_player::monitor_login_window.capture",
-                    )
-                    .ok()
-                    .map(|mut g| {
-                        g.logged_in = true;
-                        g.last_error = None;
-                        // Pass cookie if captured (so app_ui saves/verifies renewable session) or token.
-                        g.captured_bearer_token = Some(
-                            cookie_hdr.unwrap_or_else(|| identity.access_token.clone()),
-                        );
-                        build_status_from_runtime(&g)
-                    });
-                if let Some(st) = st_snap {
-                    update_cached_status(&st);
-                }
-                let _ = tokio::task::spawn_blocking(close_login_window_sync).await;
-                wake_ui();
-                return;
-            }
+        if harvest_login_window_once(port, epoch).await {
+            return;
         }
     }
 }
@@ -5804,13 +6368,13 @@ async fn try_harvest_cdp_login(
     };
 
     let auth_obj = parsed.get("auth").unwrap_or(&Value::Null);
-    let client_token = auth_obj
+    let mut client_token = auth_obj
         .get("clientToken")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_string();
-    let client_token_ttl_secs = auth_obj
+    let mut client_token_ttl_secs = auth_obj
         .get("clientTokenTtlSecs")
         .and_then(Value::as_u64)
         .filter(|&s| s > 0);
@@ -5846,6 +6410,47 @@ async fn try_harvest_cdp_login(
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            // Give `open.spotify.com` up to 2 extra polls (~1.5s) to finish calling
+            // `clienttoken.spotify.com/v1/clienttoken` so we capture the real client-token
+            // directly (and `spotify_auth::get_user_identity` also mints it if still empty).
+            if client_token.is_empty() && !client_id.is_empty() {
+                for _ in 0..2u8 {
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                    if auth::current_cookie_epoch() != epoch {
+                        return Ok(None);
+                    }
+                    if let Ok(re_eval) = cdp
+                        .send(
+                            "Runtime.evaluate",
+                            json!({
+                                "expression": "JSON.stringify(window.__amLightSpAuth || null)",
+                                "returnByValue": true
+                            }),
+                            2,
+                        )
+                        .await
+                    {
+                        let raw_ct = re_eval
+                            .pointer("/result/value")
+                            .and_then(Value::as_str)
+                            .unwrap_or("{}");
+                        let v_ct: Value = serde_json::from_str(raw_ct).unwrap_or(Value::Null);
+                        let ct = v_ct
+                            .get("clientToken")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if !ct.is_empty() {
+                            client_token = ct.to_string();
+                            client_token_ttl_secs = v_ct
+                                .get("clientTokenTtlSecs")
+                                .and_then(Value::as_u64)
+                                .filter(|&s| s > 0);
+                            break;
+                        }
+                    }
+                }
+            }
             return Ok(Some((
                 SpotifyIdentity {
                     access_token,
@@ -5931,12 +6536,32 @@ impl Drop for ZeroRenderRefreshGuard {
     }
 }
 
+fn parse_spotify_cookie_pairs(cookie_hdr: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for part in cookie_hdr.split(';') {
+        let trimmed = part.trim();
+        let trimmed = trimmed
+            .strip_prefix("Cookie:")
+            .or_else(|| trimmed.strip_prefix("cookie:"))
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let name = k.trim();
+            let val = v.trim();
+            if !name.is_empty() && !val.is_empty() {
+                pairs.push((name.to_string(), val.to_string()));
+            }
+        }
+    }
+    pairs
+}
+
 /// Self-healing zero-render Edge cookie/token refresh fallback invoked by `spotify_auth` ONLY if
 /// Spotify rotates the Web Player TOTP scheme before dynamic bundle extraction catches up.
 async fn zero_render_edge_refresh_once() -> Result<(SpotifyIdentity, Option<String>), String> {
-    if !auth::has_saved_cookies() {
+    let Some(sealed_cookies) = auth::load_sealed_cookies() else {
         return Err("未登录 Spotify 账号，跳过静默令牌刷新".to_string());
-    }
+    };
     let Ok(_profile_guard) = LOGIN_PROFILE_LOCK.try_lock() else {
         return Err("Spotify 登录配置目录正在使用中，跳过静默令牌刷新".to_string());
     };
@@ -5975,11 +6600,13 @@ async fn zero_render_edge_refresh_once() -> Result<(SpotifyIdentity, Option<Stri
         return Err("Spotify 已退出登录，取消静默令牌刷新".to_string());
     }
 
-    let args = build_edge_launch_args_for_mode(
+    let playback_proxy = configured_playback_proxy_url();
+    let args = build_edge_launch_args_with_proxy(
         &profile,
         Some(port),
         "about:blank",
         SpotifyLaunchMode::ZeroRenderMicroAudio,
+        playback_proxy.as_deref(),
     );
     let refresh_job = MicroHostJob::create_kill_on_close();
     let mut cmd = Command::new(&browser);
@@ -6019,6 +6646,27 @@ async fn zero_render_edge_refresh_once() -> Result<(SpotifyIdentity, Option<Stri
                 if let Ok(mut cdp) = CdpConn::connect(&ws).await {
                     let _ = cdp.send("Page.enable", json!({}), 3).await;
                     let _ = cdp.send("Network.enable", json!({}), 3).await;
+                    // Inject DPAPI-sealed `sp_dc` cookies into the Edge profile BEFORE navigating
+                    // so users who signed in via `PasteSpotifyToken` (empty Edge profile) can refresh!
+                    for (name, value) in parse_spotify_cookie_pairs(&sealed_cookies) {
+                        if matches!(name.as_str(), "sp_dc" | "sp_key" | "sp_t") {
+                            let _ = cdp
+                                .send(
+                                    "Network.setCookie",
+                                    json!({
+                                        "name": name,
+                                        "value": value,
+                                        "domain": ".spotify.com",
+                                        "path": "/",
+                                        "secure": true,
+                                        "httpOnly": matches!(name.as_str(), "sp_dc" | "sp_key"),
+                                        "sameSite": "None"
+                                    }),
+                                    3,
+                                )
+                                .await;
+                        }
+                    }
                     let hooked = cdp
                         .send(
                             "Page.addScriptToEvaluateOnNewDocument",
@@ -6189,8 +6837,9 @@ pub async fn toggle_window_visibility_async() -> Result<bool, String> {
         .map_err(|e| format!("切换 Spotify 窗口任务失败: {e}"))?
 }
 
-/// Zero-cost cached playback state snapshot (during playback, events are pushed over
-/// localhost HTTP `/event` -> `wake_ui()`, with zero CDP polling!).
+/// Zero-cost cached playback state snapshot during normal playback; if the interactive
+/// Spotify login window is currently open, triggers an immediate non-blocking CDP harvest
+/// check (e.g. when the user clicks "Sync Spotify Token").
 pub async fn poll_and_sync_state() -> Result<SmtcState, String> {
     let Ok(_lc) = LIFECYCLE_LOCK.try_lock() else {
         return Ok(get_playback_state());
@@ -6207,6 +6856,26 @@ pub async fn poll_and_sync_state() -> Result<SmtcState, String> {
             crate::logger::warn("spotify", "Micro-host died while playing; pausing");
             drop_dead_micro_host(&host).await;
         }
+    }
+    let open_login_port = RUNTIME
+        .try_lock_tracked("spotify_player::poll_and_sync_state.login_check")
+        .ok()
+        .flatten()
+        .and_then(|mut g| {
+            if let Some(ref mut lw) = g.login_win {
+                if lw.is_alive() {
+                    Some(lw.cdp_port)
+                } else {
+                    g.login_win = None;
+                    None
+                }
+            } else {
+                None
+            }
+        });
+    if let Some(port) = open_login_port {
+        let epoch = auth::current_cookie_epoch();
+        let _ = harvest_login_window_once(port, epoch).await;
     }
     Ok(get_playback_state())
 }
@@ -8297,5 +8966,231 @@ mod license_cooldown_tests {
 
         reset_license_cooldown();
         assert_eq!(license_cooldown_remaining(Instant::now()), None);
+    }
+
+    #[test]
+    fn extract_segment_payload_slices_http_200_ranges_and_rejects_invalid_bounds() {
+        let full = vec![10u8, 11, 12, 13, 14, 15, 16, 17, 18, 19];
+
+        // HTTP 206 passes through exact bytes untouched.
+        assert_eq!(
+            extract_segment_payload(206, vec![12, 13, 14], Some((2, 4))).unwrap(),
+            vec![12, 13, 14]
+        );
+        // HTTP 200 without byte_range passes through full payload untouched.
+        assert_eq!(
+            extract_segment_payload(200, full.clone(), None).unwrap(),
+            full
+        );
+        // HTTP 200 WITH byte_range slices inclusive [s..=e] instead of corrupting MSE/cache.
+        assert_eq!(
+            extract_segment_payload(200, full.clone(), Some((2, 5))).unwrap(),
+            vec![12, 13, 14, 15]
+        );
+        assert_eq!(
+            extract_segment_payload(200, full.clone(), Some((0, 9))).unwrap(),
+            full
+        );
+        // Out-of-bounds or inverted ranges must be rejected cleanly.
+        assert!(extract_segment_payload(200, full.clone(), Some((2, 10))).is_err());
+        assert!(extract_segment_payload(200, full.clone(), Some((5, 3))).is_err());
+        assert!(extract_segment_payload(403, full, Some((0, 3))).is_err());
+    }
+
+    #[test]
+    fn launch_args_include_proxy_bypass_and_optional_playback_proxy() {
+        let prof = PathBuf::from(r"C:\Users\Test\AppData\Local\AMLight\spotify_audio_profile");
+        let zero = build_edge_launch_args_for_mode(
+            &prof,
+            None,
+            "http://127.0.0.1:45678/#k=abc",
+            SpotifyLaunchMode::ZeroRenderMicroAudio,
+        );
+        assert!(zero.iter().any(|a| a == "--proxy-bypass-list=127.0.0.1;localhost"));
+        assert_eq!(zero.last().map(String::as_str), Some("http://127.0.0.1:45678/#k=abc"));
+
+        let fallback = build_edge_launch_args_for_mode(
+            &prof,
+            None,
+            "http://127.0.0.1:45678/#k=abc",
+            SpotifyLaunchMode::FallbackHiddenWindow,
+        );
+        assert!(fallback.iter().any(|a| a == "--proxy-bypass-list=127.0.0.1;localhost"));
+
+        let login_proxy = build_edge_launch_args_with_proxy(
+            &prof,
+            Some(54321),
+            "about:blank",
+            SpotifyLaunchMode::InteractiveLogin,
+            Some("http://127.0.0.1:7890"),
+        );
+        assert!(login_proxy.iter().any(|a| a == "--proxy-server=http://127.0.0.1:7890"));
+        assert!(login_proxy.iter().any(|a| a == "--proxy-bypass-list=127.0.0.1;localhost"));
+
+        let refresh_proxy = build_edge_launch_args_with_proxy(
+            &prof,
+            Some(54322),
+            "about:blank",
+            SpotifyLaunchMode::ZeroRenderMicroAudio,
+            Some("http://127.0.0.1:7890"),
+        );
+        assert!(refresh_proxy.iter().any(|a| a == "--proxy-server=http://127.0.0.1:7890"));
+        assert_eq!(refresh_proxy.last().map(String::as_str), Some("about:blank"));
+    }
+
+    #[test]
+    fn parse_spotify_cookie_pairs_extracts_dpapi_cookies_for_cdp_injection() {
+        let pairs = parse_spotify_cookie_pairs("Cookie: sp_dc=AQTestToken123; sp_key=key456; sp_t=t789");
+        assert_eq!(
+            pairs,
+            vec![
+                ("sp_dc".to_string(), "AQTestToken123".to_string()),
+                ("sp_key".to_string(), "key456".to_string()),
+                ("sp_t".to_string(), "t789".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn micro_player_html_contains_widevine_pssh_extractor_and_gap_snap_guards() {
+        assert!(MICRO_PLAYER_HTML.contains("function extractWidevinePssh("));
+        assert!(MICRO_PLAYER_HTML.contains("function computeBufferedAheadBridged("));
+        assert!(MICRO_PLAYER_HTML.contains("ct >= start && ct < end - 0.12"));
+        assert!(MICRO_PLAYER_HTML.contains("cmd.op === 'replay'"));
+        assert!(MICRO_PLAYER_HTML.contains("session.licenseFailed = true"));
+        assert!(MICRO_PLAYER_HTML.contains("keySessionLru"));
+        assert!(MICRO_PLAYER_HTML.contains("'/cert?gen=' + gen"));
+    }
+
+    #[test]
+    fn repeat_one_sends_zero_license_replay_and_external_next_skips_auto_advance() {
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let live_host = Arc::new(MicroHostState {
+            server_port: 0,
+            auth_key: "6".repeat(64),
+            profile_dir: None,
+            child: Mutex::new(None),
+            child_pid: None,
+            job: Mutex::new(None),
+            server_stop: Some(stop_tx),
+            cmd_queue: Mutex::new(VecDeque::new()),
+            cmd_notify: Arc::new(Notify::new()),
+            ready_notify: Arc::new(Notify::new()),
+            page_ready: AtomicBool::new(true),
+            eme_status: AtomicU8::new(1),
+            eme_error: Mutex::new(None),
+            active_command_polls: AtomicUsize::new(1),
+            last_activity_ms: AtomicU64::new(monotonic_now_ms()),
+            gens: Mutex::new(HashMap::new()),
+        });
+        let mk_track = |id: &str| AgentTrackInput {
+            id: format!("sp:{id}"),
+            catalog_id: Some(id.to_string()),
+            name: format!("Track {id}"),
+            duration_sec: 180.0,
+            ..AgentTrackInput::default()
+        };
+        let active_media = Arc::new(ActiveGenMedia {
+            gen: 42,
+            track: mk_track("aaa"),
+            media: ResolvedSpotifyMedia {
+                track_id: "aaa".to_string(),
+                file_id: "file_aaa".to_string(),
+                bitrate_bps: 128_000,
+                has_lower_fallback: false,
+                duration_sec: 180.0,
+                hls: ParsedHlsStream {
+                    init_url: None,
+                    init_byte_range: None,
+                    pssh_base64: None,
+                    codec: "audio/mp4; codecs=\"mp4a.40.2\"".to_string(),
+                    segments: Vec::new(),
+                    total_duration_sec: 180.0,
+                },
+                resolved_at: Instant::now(),
+            },
+            explicit_cred: None,
+            downgrade_triggered: AtomicBool::new(false),
+            license_rate_limited: AtomicBool::new(false),
+        });
+        live_host.gens.lock().unwrap().insert(42, active_media.clone());
+
+        {
+            let mut g = RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::repeat_ext.setup")
+                .unwrap();
+            *g = SpotifyRuntime::default();
+            g.micro_host = Some(live_host.clone());
+            g.active_gen = 42;
+            g.queue = vec![mk_track("aaa"), mk_track("bbb")];
+            g.queue_index = 0;
+            g.last_state = SmtcState {
+                active: true,
+                title: "Track aaa".to_string(),
+                status: "Playing".to_string(),
+                position_sec: 179.0,
+                duration_sec: 180.0,
+                adam_id: Some("sp:aaa".to_string()),
+                backend_mode: "spotify".to_string(),
+                ..SmtcState::default()
+            };
+        }
+
+        // 1. RepeatMode::One with EXTERNAL_NEXT_PENDING=false pushes in-place `"replay"`.
+        set_external_next_pending(false);
+        set_repeat_mode(RepeatMode::One);
+        handle_micro_player_event(&live_host, &json!({ "gen": 42, "type": "ended", "t": 180.0 }));
+        let cmds = live_host.drain_commands();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].get("op").and_then(Value::as_str), Some("replay"));
+        assert_eq!(cmds[0].get("gen").and_then(Value::as_u64), Some(42));
+
+        // 2. EXTERNAL_NEXT_PENDING=true skips both replay and queue auto-advance!
+        set_external_next_pending(true);
+        set_repeat_mode(RepeatMode::Off);
+        handle_micro_player_event(&live_host, &json!({ "gen": 42, "type": "ended", "t": 180.0 }));
+        assert!(live_host.drain_commands().is_empty());
+        {
+            let g = RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::repeat_ext.verify_ext")
+                .unwrap();
+            assert_eq!(g.queue_index, 0, "external_next_pending must not advance Spotify queue");
+            assert_eq!(g.last_state.status, "Paused");
+            assert!(g.last_state.position_is_calibrated);
+        }
+
+        // 3. Real 403 on a 128k track (downgrade_triggered=false) is NOT swallowed even when
+        //    global FREE_DOWNGRADE_LATCHED=true, and sets position_is_calibrated=true!
+        FREE_DOWNGRADE_LATCHED.store(true, Ordering::Release);
+        handle_micro_player_event(
+            &live_host,
+            &json!({ "gen": 42, "type": "error", "t": 0.0, "code": 403, "msg": "license http=403" }),
+        );
+        {
+            let g = RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::repeat_ext.verify_403")
+                .unwrap();
+            assert!(
+                g.last_error.is_some(),
+                "real 403 on non-downgrading gen must surface error even when FREE_DOWNGRADE_LATCHED=true"
+            );
+            assert!(
+                g.last_state.position_is_calibrated,
+                "terminal error must set position_is_calibrated=true so loading spinner clears"
+            );
+        }
+
+        // Cleanup global state
+        set_external_next_pending(false);
+        set_repeat_mode(RepeatMode::Off);
+        FREE_DOWNGRADE_LATCHED.store(false, Ordering::Release);
+        {
+            let mut g = RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::repeat_ext.cleanup")
+                .unwrap();
+            *g = SpotifyRuntime::default();
+        }
+        update_cached_state(&SmtcState::default());
+        update_cached_status(&SpotifyWebStatus::default());
     }
 }

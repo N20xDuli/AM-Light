@@ -1500,7 +1500,153 @@ impl AppUi {
             "不支持硬件解码时自动使用软件解码。",
             20.0,
         );
-        y + group_height("", h, 20.0)
+        let mut y = y + group_height("", h, 20.0);
+
+        // Card 2: Bilibili SponsorBlock ("空降助手")
+        let is_light = Theme::is_light();
+        let sb_on = self.settings.bili_sponsorblock_enabled;
+        let chip_h = 26.0f32;
+        let chip_gap_x = 8.0f32;
+        let chip_gap_y = 8.0f32;
+        let chip_start_x = cx + 42.0;
+        let chip_max_x = (cx + cw - 18.0).max(chip_start_x + 120.0);
+        let mut chip_layouts: Vec<(crate::bili_sponsorblock::SponsorBlockCategory, String, f32, f32, f32)> =
+            Vec::with_capacity(crate::bili_sponsorblock::SponsorBlockCategory::ALL.len());
+        let mut chip_row_h = 0.0f32;
+        if sb_on {
+            let mut cur_x = chip_start_x;
+            let mut cur_y_rel = 10.0f32;
+            for cat in crate::bili_sponsorblock::SponsorBlockCategory::ALL {
+                let lbl = i18n::ui_label(cat.label()).into_owned();
+                let w = (r.measure_single_line_text_width(&lbl, 11.8, 500) + 30.0)
+                    .clamp(62.0, (chip_max_x - chip_start_x).max(62.0));
+                if cur_x > chip_start_x && cur_x + w > chip_max_x {
+                    cur_x = chip_start_x;
+                    cur_y_rel += chip_h + chip_gap_y;
+                }
+                chip_layouts.push((cat, lbl, cur_x, cur_y_rel, w));
+                cur_x += w + chip_gap_x;
+            }
+            chip_row_h = cur_y_rel + chip_h + 12.0;
+        }
+        let sb_card_h = NOTE_H + if sb_on { DEP_H + chip_row_h } else { 0.0 };
+        let mut sb_next = row_cursor(
+            cx,
+            Self::draw_settings_card(r, cx, y, cw, "", sb_card_h),
+            cw,
+        );
+        self.draw_settings_toggle_row(
+            r,
+            sb_next(NOTE_H),
+            RowKind::First,
+            SettingsToggleId::BackendBiliSkip,
+            "空降助手",
+            "自动跳过广告与片头",
+            sb_on,
+            UiAction::ToggleBiliSponsorBlock,
+        );
+        if sb_on {
+            self.draw_settings_toggle_row(
+                r,
+                sb_next(DEP_H),
+                RowKind::Dependent,
+                SettingsToggleId::BackendBiliSkipAuto,
+                "自动跳过",
+                "",
+                self.settings.bili_sponsorblock_auto_skip,
+                UiAction::ToggleBiliSponsorBlockAutoSkip,
+            );
+            let chips_row = sb_next(chip_row_h);
+            Self::draw_ipad_divider(r, chips_row.x + 24.0, chips_row.w - 24.0, chips_row.y);
+            for (cat, lbl, x_pos, y_rel, w) in chip_layouts {
+                let chip_r = RectF::new(x_pos, chips_row.y + y_rel, w, chip_h);
+                let active = self.settings.bili_sponsorblock_category_enabled(cat);
+                let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
+                    && chip_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let col = cat.bar_color();
+                let bg = if active {
+                    col.with_alpha(if hov {
+                        if is_light { 0.22 } else { 0.30 }
+                    } else if is_light {
+                        0.14
+                    } else {
+                        0.22
+                    })
+                } else if hov {
+                    Theme::ink(if is_light { 0.09 } else { 0.12 })
+                } else {
+                    Theme::ink(if is_light { 0.05 } else { 0.07 })
+                };
+                let border = if active {
+                    col.with_alpha(if is_light { 0.55 } else { 0.60 })
+                } else {
+                    Theme::separator()
+                };
+                r.fill_rounded_rect(chip_r, chip_h * 0.5, bg);
+                r.stroke_rounded_rect(chip_r.inset(0.5, 0.5), chip_h * 0.5 - 0.5, border, 1.0);
+                r.fill_circle(
+                    chip_r.x + 11.0,
+                    chip_r.center_y(),
+                    3.2,
+                    if active { col } else { col.with_alpha(0.45) },
+                );
+                r.draw_text_raw(
+                    &lbl,
+                    RectF::new(chip_r.x + 18.0, chip_r.y, (chip_r.w - 24.0).max(24.0), chip_r.h),
+                    11.8,
+                    if active { 600 } else { 400 },
+                    if active {
+                        Theme::text_primary()
+                    } else {
+                        Theme::text_secondary()
+                    },
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                self.hit_regions.push(HitRegion {
+                    rect: chip_r,
+                    action: UiAction::ToggleBiliSponsorBlockCategory(cat),
+                });
+            }
+        }
+        y += group_height("", sb_card_h, 0.0);
+
+        // Card 3: Danmaku Blocklist ("弹幕屏蔽词") + Cloud Sync ("同步云端")
+        let dm_card_h = NOTE_H + ROW_H;
+        let mut dm_next = row_cursor(
+            cx,
+            Self::draw_settings_card(r, cx, y, cw, "", dm_card_h),
+            cw,
+        );
+        let dm_count_sub = i18n::translate_ui_text(&format!(
+            "{} 条规则",
+            self.settings.bili_danmaku_blocklist.len()
+        ))
+        .into_owned();
+        self.draw_settings_toggle_row(
+            r,
+            dm_next(NOTE_H),
+            RowKind::First,
+            SettingsToggleId::BackendBiliDanmakuBlocklist,
+            "弹幕屏蔽词",
+            &dm_count_sub,
+            self.settings.bili_danmaku_blocklist_enabled,
+            UiAction::ToggleBiliDanmakuBlocklist,
+        );
+        let sync_row = dm_next(ROW_H);
+        Self::draw_ipad_divider(r, cx, cw, sync_row.y);
+        let busy = self.bili_video_stage.dm_cloud_sync_busy;
+        self.draw_ipad_action_link_row(
+            r,
+            sync_row,
+            if busy { "同步中…" } else { "同步云端" },
+            "",
+            link_color(),
+            false,
+            (!busy).then_some(UiAction::SyncBiliDanmakuCloudFilters),
+        );
+        y + group_height("", dm_card_h, 0.0)
     }
 
     /// Short state of the playback diagnosis and the colour of its dot, if it needs attention.
@@ -5517,7 +5663,7 @@ impl AppUi {
                 .clone()
                 .map(|url| ("前往下载", String::new(), UiAction::OpenUrl(url)))
         };
-        let h = ROW_H * (6.0 + if update.is_some() { 1.0 } else { 0.0 });
+        let h = ROW_H * (7.0 + if update.is_some() { 1.0 } else { 0.0 });
         if !on_screen(y, h, view_h) {
             return y + group_height("", h, 0.0);
         }
@@ -5546,6 +5692,13 @@ impl AppUi {
         if let Some((label, detail, action)) = update {
             links.push((label, detail, Theme::signal_green(), true, Some(action)));
         }
+        links.push((
+            "更新日志",
+            updater::current_display_version(),
+            blue,
+            true,
+            Some(UiAction::OpenWhatsNewModal),
+        ));
         links.push((
             "运行与崩溃日志",
             if has_crash { "存在崩溃记录" } else { "打开日志目录" }.to_string(),

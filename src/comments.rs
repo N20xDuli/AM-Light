@@ -172,6 +172,8 @@ pub struct CommentsPageResult {
     pub page_size: u32,
     pub total_pages: u32,
     pub items: Vec<SongCommentItem>,
+    pub bili_next_offset: Option<String>,
+    pub has_more: bool,
     pub error: Option<String>,
 }
 
@@ -513,8 +515,24 @@ fn parse_kg_comment(v: &Value) -> Option<SongCommentItem> {
     })
 }
 
-/// Parses Bilibili `/x/v2/reply/wbi/main` or `/x/v2/reply` responses into `(items, total)`.
-pub fn parse_bili_comments_page(json: &Value) -> Result<(Vec<SongCommentItem>, u64), String> {
+/// Parsed Bilibili comments page including WBI cursor pagination metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BiliCommentsPageParsed {
+    pub items: Vec<SongCommentItem>,
+    pub total: u64,
+    pub next_offset: Option<String>,
+    pub is_end: bool,
+}
+
+/// Parses Bilibili `/x/v2/reply/wbi/main` or `/x/v2/reply` responses into items, total count,
+/// WBI `pagination_reply.next_offset`, and `cursor.is_end`.
+///
+/// Pass `include_pinned = false` for `page > 1` so pinned `top_replies` / `top.upper` entries are
+/// never duplicated on subsequent infinite-scroll pages.
+pub fn parse_bili_comments_page_ex(
+    json: &Value,
+    include_pinned: bool,
+) -> Result<BiliCommentsPageParsed, String> {
     let code = json.get("code").and_then(Value::as_i64).unwrap_or(-1);
     if code != 0 {
         let msg = json
@@ -527,19 +545,21 @@ pub fn parse_bili_comments_page(json: &Value) -> Result<(Vec<SongCommentItem>, u
     let mut items = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
 
-    if let Some(top_arr) = data.and_then(|d| d.get("top_replies")).and_then(Value::as_array) {
-        for node in top_arr {
-            if let Some(item) = parse_bili_comment(node) {
-                if item.id.is_empty() || seen_ids.insert(item.id.clone()) {
-                    items.push(item);
+    if include_pinned {
+        if let Some(top_arr) = data.and_then(|d| d.get("top_replies")).and_then(Value::as_array) {
+            for node in top_arr {
+                if let Some(item) = parse_bili_comment(node) {
+                    if item.id.is_empty() || seen_ids.insert(item.id.clone()) {
+                        items.push(item);
+                    }
                 }
             }
         }
-    }
-    if let Some(upper_top) = data.and_then(|d| d.pointer("/top/upper")).filter(|v| v.is_object()) {
-        if let Some(item) = parse_bili_comment(upper_top) {
-            if item.id.is_empty() || seen_ids.insert(item.id.clone()) {
-                items.push(item);
+        if let Some(upper_top) = data.and_then(|d| d.pointer("/top/upper")).filter(|v| v.is_object()) {
+            if let Some(item) = parse_bili_comment(upper_top) {
+                if item.id.is_empty() || seen_ids.insert(item.id.clone()) {
+                    items.push(item);
+                }
             }
         }
     }
@@ -556,7 +576,37 @@ pub fn parse_bili_comments_page(json: &Value) -> Result<(Vec<SongCommentItem>, u
         .or_else(|| u64_field(data.and_then(|d| d.pointer("/page/count"))))
         .or_else(|| u64_field(data.and_then(|d| d.pointer("/page/acount"))))
         .unwrap_or(items.len() as u64);
-    Ok((items, total))
+
+    let cursor = data.and_then(|d| d.get("cursor"));
+    let next_offset = cursor
+        .and_then(|c| c.pointer("/pagination_reply/next_offset"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let is_end = if let Some(c) = cursor {
+        c.get("is_end")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| next_offset.is_none() && items.is_empty())
+    } else {
+        let pn = u64_field(data.and_then(|d| d.pointer("/page/num"))).unwrap_or(1);
+        let ps = u64_field(data.and_then(|d| d.pointer("/page/size")))
+            .unwrap_or(u64::from(COMMENTS_PAGE_SIZE))
+            .max(1);
+        items.is_empty() || pn.saturating_mul(ps) >= total
+    };
+
+    Ok(BiliCommentsPageParsed {
+        items,
+        total,
+        next_offset,
+        is_end,
+    })
+}
+
+/// Parses Bilibili `/x/v2/reply/wbi/main` or `/x/v2/reply` responses into `(items, total)`.
+pub fn parse_bili_comments_page(json: &Value) -> Result<(Vec<SongCommentItem>, u64), String> {
+    parse_bili_comments_page_ex(json, true).map(|p| (p.items, p.total))
 }
 
 fn parse_bili_comment(v: &Value) -> Option<SongCommentItem> {
@@ -1295,12 +1345,16 @@ async fn fetch_bili_tab_page(
     page: u32,
     page_size: u32,
     bili_cookie: Option<&str>,
-) -> Result<(Vec<SongCommentItem>, u64), String> {
-    if page <= 1 {
+    bili_cursor_offset: Option<&str>,
+) -> Result<BiliCommentsPageParsed, String> {
+    let include_pinned = page <= 1;
+    let cursor = bili_cursor_offset.map(str::trim).filter(|s| !s.is_empty());
+    if page <= 1 || cursor.is_some() {
         let mode = match tab {
             CommentSortTab::Hot => "3",
             CommentSortTab::Latest => "2",
         };
+        let pagination_str = json!({ "offset": cursor.unwrap_or("") }).to_string();
         let params = [
             ("oid", oid.to_string()),
             ("type", "1".to_string()),
@@ -1308,7 +1362,7 @@ async fn fetch_bili_tab_page(
             ("plat", "1".to_string()),
             ("seek_rpid", String::new()),
             ("web_location", "1315875".to_string()),
-            ("pagination_str", r#"{"offset":""}"#.to_string()),
+            ("pagination_str", pagination_str),
         ];
         if let Ok(json) = crate::bilibili_api::get_wbi_json_public(
             "https://api.bilibili.com/x/v2/reply/wbi/main",
@@ -1317,14 +1371,14 @@ async fn fetch_bili_tab_page(
         )
         .await
         {
-            if let Ok(parsed) = parse_bili_comments_page(&json) {
+            if let Ok(parsed) = parse_bili_comments_page_ex(&json, include_pinned) {
                 return Ok(parsed);
             }
         }
     }
     let url = bili_comments_legacy_url(oid, tab, page, page_size);
     let json = crate::bilibili_api::get_json_public(&url, bili_cookie).await?;
-    parse_bili_comments_page(&json)
+    parse_bili_comments_page_ex(&json, include_pinned)
 }
 
 async fn fetch_tab_page(
@@ -1334,13 +1388,29 @@ async fn fetch_tab_page(
     page: u32,
     page_size: u32,
     bili_cookie: Option<&str>,
-) -> Result<(Vec<SongCommentItem>, u64), String> {
+    bili_cursor_offset: Option<&str>,
+) -> Result<BiliCommentsPageParsed, String> {
     if matches!(platform, CommentPlatform::Bili) {
-        return fetch_bili_tab_page(song_id, tab, page, page_size, bili_cookie).await;
+        return fetch_bili_tab_page(
+            song_id,
+            tab,
+            page,
+            page_size,
+            bili_cookie,
+            bili_cursor_offset,
+        )
+        .await;
     }
     let url = comments_url(platform, song_id, tab, page, page_size);
     let json = get_json(&url, referer_for(platform)).await?;
-    parse_page(platform, &json, tab)
+    let (items, total) = parse_page(platform, &json, tab)?;
+    let tp = total_pages(total, page_size);
+    Ok(BiliCommentsPageParsed {
+        items,
+        total,
+        next_offset: None,
+        is_end: page >= tp,
+    })
 }
 
 /// One comment page request. `resolved_song_id` skips track matching when already known, and
@@ -1355,6 +1425,7 @@ pub struct CommentsFetchRequest {
     pub want_other_total: bool,
     pub ncm_cookie: Option<String>,
     pub bili_cookie: Option<String>,
+    pub bili_cursor_offset: Option<String>,
 }
 
 pub async fn fetch_comments_page(req: CommentsFetchRequest) -> CommentsPageResult {
@@ -1384,6 +1455,8 @@ pub async fn fetch_comments_page(req: CommentsFetchRequest) -> CommentsPageResul
         page_size: COMMENTS_PAGE_SIZE,
         total_pages: 1,
         items: Vec::new(),
+        bili_next_offset: None,
+        has_more: false,
         error: None,
     };
     let song_id = match req.resolved_song_id.clone() {
@@ -1406,23 +1479,42 @@ pub async fn fetch_comments_page(req: CommentsFetchRequest) -> CommentsPageResul
     out.resolved_song_id = song_id.clone();
 
     let bili_ck = req.bili_cookie.as_deref();
-    let main = fetch_tab_page(&req.platform, &song_id, req.tab, page, COMMENTS_PAGE_SIZE, bili_ck);
+    let main = fetch_tab_page(
+        &req.platform,
+        &song_id,
+        req.tab,
+        page,
+        COMMENTS_PAGE_SIZE,
+        bili_ck,
+        req.bili_cursor_offset.as_deref(),
+    );
     let other_tab = req.tab.other();
     let other = async {
         if req.want_other_total {
-            fetch_tab_page(&req.platform, &song_id, other_tab, 1, 1, bili_ck)
+            fetch_tab_page(&req.platform, &song_id, other_tab, 1, 1, bili_ck, None)
                 .await
                 .ok()
-                .map(|(_, total)| total)
+                .map(|p| p.total)
         } else {
             None
         }
     };
     let (main_res, other_total) = tokio::join!(main, other);
     match main_res {
-        Ok((items, total)) => {
-            out.items = items;
+        Ok(parsed) => {
+            let total = parsed.total;
             out.total_pages = total_pages(total, COMMENTS_PAGE_SIZE);
+            out.bili_next_offset = parsed.next_offset;
+            out.has_more = if matches!(req.platform, CommentPlatform::Bili) {
+                !parsed.is_end
+                    && (out.bili_next_offset.is_some()
+                        || (!parsed.items.is_empty()
+                            && u64::from(page).saturating_mul(u64::from(COMMENTS_PAGE_SIZE))
+                                < total))
+            } else {
+                page < out.total_pages
+            };
+            out.items = parsed.items;
             match req.tab {
                 CommentSortTab::Hot => {
                     out.hot_total = Some(total);
@@ -1800,5 +1892,97 @@ mod tests {
             )),
             "email address a@b.com must not be parsed as @mention: {segs:?}"
         );
+    }
+
+    #[test]
+    fn bili_comments_ex_parses_wbi_cursor_is_end_and_skips_pinned_on_page_two() {
+        let page1 = json!({
+            "code": 0,
+            "data": {
+                "cursor": {
+                    "all_count": 420,
+                    "is_end": false,
+                    "pagination_reply": {
+                        "next_offset": "{\"type\":1,\"direction\":1,\"Data\":{\"cursor\":2}}"
+                    }
+                },
+                "top_replies": [{
+                    "rpid_str": "100",
+                    "ctime": 1739518819i64,
+                    "like": 999,
+                    "member": { "uname": "UP主", "avatar": "" },
+                    "content": { "message": "置顶公告" }
+                }],
+                "top": {
+                    "upper": {
+                        "rpid_str": "101",
+                        "ctime": 1739518819i64,
+                        "like": 888,
+                        "member": { "uname": "UP主", "avatar": "" },
+                        "content": { "message": "第二条置顶" }
+                    }
+                },
+                "replies": [{
+                    "rpid_str": "200",
+                    "ctime": 1739605219i64,
+                    "like": 12,
+                    "member": { "uname": "观众A", "avatar": "" },
+                    "content": { "message": "第一页正文" }
+                }]
+            }
+        });
+        let p1 = parse_bili_comments_page_ex(&page1, true).unwrap();
+        assert_eq!(p1.total, 420);
+        assert!(!p1.is_end);
+        assert_eq!(
+            p1.next_offset.as_deref(),
+            Some("{\"type\":1,\"direction\":1,\"Data\":{\"cursor\":2}}")
+        );
+        assert_eq!(p1.items.len(), 3, "page 1 includes pinned replies");
+        assert_eq!(p1.items[0].id, "100");
+        assert_eq!(p1.items[2].id, "200");
+
+        let p2_skip = parse_bili_comments_page_ex(&page1, false).unwrap();
+        assert_eq!(p2_skip.items.len(), 1, "page 2+ must skip pinned top replies");
+        assert_eq!(p2_skip.items[0].id, "200");
+
+        let end_page = json!({
+            "code": 0,
+            "data": {
+                "cursor": {
+                    "all_count": 420,
+                    "is_end": true,
+                    "pagination_reply": { "next_offset": "" }
+                },
+                "replies": [{
+                    "rpid_str": "300",
+                    "ctime": 1739605219i64,
+                    "like": 5,
+                    "member": { "uname": "观众B", "avatar": "" },
+                    "content": { "message": "最后一条" }
+                }]
+            }
+        });
+        let p_end = parse_bili_comments_page_ex(&end_page, false).unwrap();
+        assert!(p_end.is_end);
+        assert_eq!(p_end.next_offset, None);
+        assert_eq!(p_end.items.len(), 1);
+
+        let legacy_mid = json!({
+            "code": 0,
+            "data": {
+                "page": { "num": 1, "size": 20, "count": 45 },
+                "replies": [{
+                    "rpid": 401,
+                    "ctime": 1700000000i64,
+                    "like": 1,
+                    "member": { "uname": "U", "avatar": "" },
+                    "content": { "message": "legacy" }
+                }]
+            }
+        });
+        let leg = parse_bili_comments_page_ex(&legacy_mid, false).unwrap();
+        assert!(!leg.is_end);
+        assert_eq!(leg.next_offset, None);
     }
 }

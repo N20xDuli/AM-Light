@@ -315,6 +315,7 @@ impl AppUi {
             || self.local_folder_modal.is_some()
             || self.listen_together.modal_open
             || self.update_modal.is_some()
+            || self.whats_new_modal.is_some()
             || self.close_prompt_open
     }
 
@@ -1012,6 +1013,7 @@ impl SettingsSurface {
             || ui.recording_global_hotkey.is_some()
             || ui.local_folder_modal.is_some()
             || ui.update_modal.is_some()
+            || ui.whats_new_modal.is_some()
             || ui.listen_together.modal_open
         {
             return self.scoped(ui, |_, ui| ui.handle_escape_key());
@@ -1045,6 +1047,7 @@ impl SettingsSurface {
         }
         if ui.show_output_device_popover
             || ui.local_folder_modal.is_some()
+            || ui.whats_new_modal.is_some()
             || ui.listen_together.modal_open
         {
             self.scoped(ui, |_, ui| {
@@ -1735,6 +1738,7 @@ impl SettingsSurface {
                 || ui.local_folder_modal.is_some()
                 || ui.listen_together.modal_open
                 || ui.update_modal.is_some()
+                || ui.whats_new_modal.is_some()
                 || ui.close_prompt_open)
         {
             self.links.clear();
@@ -1756,6 +1760,10 @@ impl SettingsSurface {
             if ui.update_modal.is_some() {
                 ui.update_modal_open_spring.snap(1.);
                 ui.draw_update_available_modal(r, frame);
+            }
+            if ui.whats_new_modal.is_some() {
+                ui.whats_new_modal_open_spring.snap(1.);
+                ui.draw_whats_new_modal(r, frame);
             }
             if ui.close_prompt_open {
                 // The spring belongs to the main window, which may show a question of its own.

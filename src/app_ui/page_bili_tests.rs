@@ -2006,3 +2006,271 @@ fn bili_page_pictures() {
         i18n::set_active_language(AppLanguage::ZhCn);
     });
 }
+
+#[test]
+fn ui_polish_volume_modals_bili_piliplus_proof() {
+    use crate::bili_sponsorblock::{SponsorBlockCategory, SponsorSegment};
+
+    with_renderer(|r| {
+        let proof_dir = std::env::var_os("AMLIGHT_BILI_VIDEO_PROOF_DIR").map(PathBuf::from);
+        let save = |r: &mut D2DRenderer, name: &str| {
+            if let Some(ref d) = proof_dir {
+                let _ = std::fs::create_dir_all(d);
+                r.save_backbuffer_to_png(&d.join(name)).expect("save polish proof png");
+            }
+        };
+
+        // 1. Playback bar loading spinner (no outer border) + concentric downward Volume popover (single icon, neutral drag)
+        let mut ui = AppUi::new(0);
+        ui.settings.language = AppLanguage::ZhCn;
+        i18n::set_active_language(AppLanguage::ZhCn);
+        ui.settings.theme_mode = AppThemeMode::Dark;
+        Theme::set_light_mode(false);
+        r.set_light_mode(false);
+        ui.settings.reduce_motion = true;
+        ui.settings.player_bar_volume_expanded = false;
+        ui.settings.playback_volume = 0.62;
+        ui.smtc.volume = Some(0.62);
+        ui.smtc.title = "晴天 (Live)".to_string();
+        ui.smtc.artist = "周杰伦".to_string();
+        ui.smtc.status = "Playing".to_string();
+        ui.smtc.duration_sec = 269.0;
+        ui.smtc.position_sec = 64.0;
+        ui.playback_loading = true;
+        ui.step_and_render_ex(r, 0.016, false);
+
+        // Open volume popover by hovering the real collapsed speaker icon, then start a real VerticalVolume drag
+        let anchor = ui.volume_popover_anchor;
+        assert!(anchor.w >= 28.0, "MiniPlayer must expose volume button anchor: {anchor:?}");
+        ui.on_mouse_move(anchor.center_x(), anchor.center_y());
+        for _ in 0..2 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        let pop = ui.volume_popover_rect;
+        assert!(pop.h > pop.w * 2.0, "volume popover must stay vertical: {pop:?}");
+        assert!(
+            (pop.bottom() - (anchor.bottom() + 6.0)).abs() <= 4.0,
+            "volume popover must shift down directly over original speaker icon: pop={pop:?}, anchor={anchor:?}"
+        );
+        let vbar = ui
+            .hit_regions
+            .iter()
+            .find_map(|h| match h.action {
+                UiAction::ScrubVerticalVolume(bar) => Some(bar),
+                _ => None,
+            })
+            .expect("vertical volume slider hit region");
+        let drag_y = vbar.bottom() - vbar.h * 0.78;
+        ui.on_mouse_down(vbar.center_x(), drag_y);
+        assert!(matches!(ui.active_drag, Some(ActiveDrag::VerticalVolume(_))));
+        let mut stale = ui.smtc.clone();
+        stale.volume = Some(0.25);
+        ui.tx.send(AsyncMsg::PlaybackUpdated(stale)).unwrap();
+        ui.drain_messages(r);
+        assert!(
+            (ui.smtc.volume.unwrap_or(0.0) - 0.78).abs() < 0.04,
+            "stale PlaybackUpdated must not overwrite ActiveDrag::VerticalVolume, got {:?}",
+            ui.smtc.volume
+        );
+        ui.step_and_render_ex(r, 0.016, false);
+        save(r, "08_loading_spinner_and_concentric_volume_popover.png");
+        ui.on_mouse_up(vbar.center_x(), drag_y);
+        ui.active_drag = None;
+        ui.show_volume_popover = false;
+        ui.volume_popover_anim_t = 0.0;
+        ui.playback_loading = false;
+
+        // 2. Settings > About OpenWhatsNewModal + macOS rounded-rect button
+        ui.execute_action(UiAction::OpenWhatsNewModal);
+        assert!(ui.whats_new_modal.is_some(), "OpenWhatsNewModal must open changelog modal");
+        ui.whats_new_modal_open_spring.snap(1.0);
+        for _ in 0..2 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        save(r, "09_whats_new_modal_rect_button.png");
+        ui.whats_new_modal = None;
+
+        // 3. Cross-Platform Transfer modal (compact 456 DIP, 2x2 plain solid rounded-rect buttons, NO backdrop blur!)
+        let checker = synthetic_checkerboard_bmp(320, 180, 8);
+        let mut feed = Vec::new();
+        for i in 0..8 {
+            let url = format!("https://test.local/xfer_checker_{i}.bmp");
+            assert!(r.insert_artwork_bytes(url.clone(), &checker, false));
+            feed.push(BiliFeedVideoItem {
+                bvid: format!("BV1xfer{i:04}"),
+                cid: Some(2000 + i as u64),
+                title: format!("清晰背景测试 #{i}"),
+                author: "UP".to_string(),
+                cover_url: Some(url),
+                track_input: track(&format!("bili:BV1xfer{i:04}:{}", 2000 + i), "Xfer"),
+                ..Default::default()
+            });
+        }
+        ui.settings.playback_backend = PlaybackBackend::Bilibili;
+        ui.bili_home.feed_items = feed;
+        ui.route = PageRoute::Home;
+        for _ in 0..2 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        let (bw, bh, before_bgra) = r.readback_backbuffer_bgra().expect("readback before transfer modal");
+        let sharp_before = region_edge_energy(&before_bgra, bw, bh, 960, 180, 1240, 620);
+
+        ui.transfer_modal = Some(PlaylistTransferState {
+            source_title: "我的精选歌单".to_string(),
+            source_kind: "bili-fav".to_string(),
+            source_tracks: vec![
+                track("bili:BV1a:1", "晴天"),
+                track("bili:BV1b:2", "七里香"),
+            ],
+            target_backend: PlaybackBackend::NetEase,
+            fallback_download_to_am_library: false,
+            fallback_download_to_netease_cloud: false,
+            running: false,
+            done: false,
+            completed: 0,
+            matched: 0,
+            fallback_imported: 0,
+            fallback_failed: 0,
+            fallback_cloud_uploaded: 0,
+            used_fallback_sync: false,
+            total: 2,
+            phase_label: String::new(),
+            current_track_name: String::new(),
+            result_msg: None,
+            error_msg: None,
+            created_playlist_id: None,
+            matched_tracks: Vec::new(),
+            unmatched_tracks: Vec::new(),
+            unmatched_scroll_y: 0.0,
+            unmatched_max_scroll_y: 0.0,
+        });
+        ui.transfer_modal_open_spring.snap(1.0);
+        for _ in 0..2 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        let (aw, ah, after_bgra) = r.readback_backbuffer_bgra().expect("readback after transfer modal");
+        let edge_after = region_edge_energy(&after_bgra, aw, ah, 960, 180, 1240, 620);
+        // Plain dimming scrim (~0.36) scales contrast linearly by ~0.64, whereas blur crushes it by >85%
+        assert!(
+            edge_after > sharp_before * 0.40,
+            "transfer modal must NOT blur backdrop behind window: before={sharp_before:.2}, after={edge_after:.2}"
+        );
+        save(r, "10_transfer_modal_compact_solid_no_blur.png");
+        ui.transfer_modal = None;
+
+        // 4. Bilibili PiliPlus features: SponsorBlock auto-skip + undo toast + timeline markers + Danmaku blocklist + 30 comments
+        open_stage(&mut ui, 1000);
+        ui.smtc.duration_sec = 248.0;
+        ui.smtc.position_sec = 32.0;
+        ui.playhead_anchor_sec = 32.0;
+        ui.playhead_anchor_inst = Instant::now();
+        ui.bili_video_stage.page_info = Some(sample_rich_page_info(1920, 1080));
+        // 30 comments (> old 20-item hard cap!)
+        let mut comments_30 = sample_rich_comments_20();
+        for i in 20..30 {
+            let mut c = comments_30[i % 6].clone();
+            c.id = format!("extra-rc-{i}");
+            c.user_name = format!("无限下滑评论者 #{i}");
+            comments_30.push(c);
+        }
+        ui.bili_video_stage.comments = comments_30;
+        ui.bili_video_stage.comments_total = Some(1840);
+        ui.bili_video_stage.comments_has_more = true;
+
+        ui.bili_video_engine
+            .inject_test_frame(640, 360, synthetic_video_frame_bgra(640, 360, 0));
+        ui.bili_video_stage.video_aspect_override_for_test = Some((1920, 1080));
+
+        // Seed SponsorBlock segments & verify auto-skip + undo toast
+        ui.settings.bili_sponsorblock_enabled = true;
+        ui.settings.bili_sponsorblock_auto_skip = true;
+        ui.settings.bili_sponsorblock_skip_sponsor = true;
+        ui.bili_video_stage.sponsor_segments = vec![
+            SponsorSegment {
+                uuid: "seg-intro-1".into(),
+                cid: Some(1000),
+                category: SponsorBlockCategory::Intro,
+                start_sec: 0.0,
+                end_sec: 14.0,
+                action_type: "skip".into(),
+            },
+            SponsorSegment {
+                uuid: "seg-sponsor-1".into(),
+                cid: Some(1000),
+                category: SponsorBlockCategory::Sponsor,
+                start_sec: 30.0,
+                end_sec: 68.0,
+                action_type: "skip".into(),
+            },
+            SponsorSegment {
+                uuid: "seg-outro-1".into(),
+                cid: Some(1000),
+                category: SponsorBlockCategory::Outro,
+                start_sec: 222.0,
+                end_sec: 248.0,
+                action_type: "skip".into(),
+            },
+        ];
+        ui.sync_bili_video_stage_track_and_clock(false);
+        assert!(
+            ui.bili_video_stage.sponsor_skipped_uuids.contains("seg-sponsor-1"),
+            "SponsorBlock auto-skip must skip active sponsor segment"
+        );
+        assert!(
+            ui.bili_video_stage.sponsor_undo_toast.is_some(),
+            "SponsorBlock auto-skip must show interactive undo toast"
+        );
+        assert!(
+            ui.smtc.position_sec >= 67.5,
+            "playhead must jump past sponsor segment end, got {}",
+            ui.smtc.position_sec
+        );
+
+        // Configure Danmaku blocklist rules & open DanmakuSettings popover on Tab 1 (屏蔽词)
+        ui.settings.bili_danmaku_blocklist_enabled = true;
+        ui.settings.bili_danmaku_blocklist = vec!["高能".to_string(), "/233+/i".to_string()];
+        ui.sync_bili_danmaku_blocklist_cache();
+        ui.bili_video_stage.danmaku_enabled = true;
+        ui.bili_video_stage.danmaku_items = sample_dense_danmaku_48(68.0);
+        ui.bili_video_stage.danmaku_rev = ui.bili_video_stage.danmaku_rev.wrapping_add(1);
+        ui.bili_video_stage.dm_settings_tab = 1;
+        ui.bili_video_stage.active_popover = Some(BiliVideoPopover::DanmakuSettings);
+        ui.bili_video_stage.popover_open_t = 1.0;
+        ui.mouse_pos = (400.0, 300.0);
+        for _ in 0..3 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        save(r, "11_bili_sponsorblock_and_danmaku_blocklist.png");
+
+        // Verify Undo jumps back and does NOT re-skip the same segment
+        ui.execute_action(UiAction::UndoBiliSponsorSkip);
+        assert!(
+            (ui.smtc.position_sec - 32.0).abs() <= 1.5,
+            "UndoBiliSponsorSkip must jump back to pre-skip position, got {}",
+            ui.smtc.position_sec
+        );
+        ui.sync_bili_video_stage_track_and_clock(false);
+        assert!(
+            ui.smtc.position_sec < 40.0,
+            "undone sponsor segment must not auto-skip a second time"
+        );
+
+        // Verify Favorites / ContainerDetail cover zoom is NOT suppressed!
+        ui.close_bili_video_stage_ex(false);
+        ui.settings.reduce_motion = false;
+        ui.route = PageRoute::ContainerDetail {
+            kind: "bili-fav".to_string(),
+            id: "12345".to_string(),
+            title_hint: "默认收藏夹".to_string(),
+        };
+        ui.open_bili_video_stage_from(
+            Some(RectF::new(120.0, 260.0, 220.0, 124.0)),
+            Some("https://test.local/fav_cover.jpg".to_string()),
+        );
+        assert!(
+            ui.bili_video_stage.launch_from_rect.is_some(),
+            "opening Bilibili video from Favorites ContainerDetail must keep cover zoom launch rect"
+        );
+        assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    });
+}

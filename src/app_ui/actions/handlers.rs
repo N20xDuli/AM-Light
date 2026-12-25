@@ -885,7 +885,7 @@ impl AppUi {
         {
             let tok = self.settings.spotify_token.trim().to_string();
             let is_direct_track = kind == "sp-song" || kind == "sp-track" || id.starts_with("sp:");
-            if tok.is_empty() && !spotify_api::has_saved_session() && !is_direct_track {
+            if tok.is_empty() && !spotify_api::has_saved_session() {
                 self.set_banner(
                     "请先登录 Spotify".to_string(),
                     true,

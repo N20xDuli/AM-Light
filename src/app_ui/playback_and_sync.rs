@@ -797,7 +797,14 @@ impl AppUi {
                 || effective_act.eq_ignore_ascii_case("stop"))
         {
             self.clear_bili_video_seek_wait();
-            self.clear_bili_video_startup_wait();
+            if (is_next || is_prev)
+                && self.bili_video_stage.open
+                && self.is_playing_bilibili_track()
+            {
+                crate::native_player::set_bili_video_startup_hold(true);
+            } else {
+                self.clear_bili_video_startup_wait();
+            }
         }
 
         if is_next || is_prev {

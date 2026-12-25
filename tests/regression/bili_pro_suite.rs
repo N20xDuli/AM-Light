@@ -355,6 +355,8 @@ fn test_bili_pro_end_to_end_state_and_four_direct2d_1280x820_proofs() {
                 total_pages: comments::total_pages(total_cnt, 20),
                 items: parsed_items,
                 error: None,
+                bili_next_offset: None,
+                has_more: false,
             }
         ));
         // Open platform dropdown briefly to confirm BILI sits cleanly alongside NCM/QM/KG

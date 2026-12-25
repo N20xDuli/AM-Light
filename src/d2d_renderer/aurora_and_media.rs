@@ -2589,11 +2589,11 @@ impl D2DRenderer {
         self.release_danmaku_sprite_cache();
     }
 
-    /// Renders a YouTube-Web-style bottom Ambient Mode glow behind `player_r`, dynamically sampling
-    /// the lower 48% of the active live video frame (both zero-copy DXGI and CPU BGRA) — or cover
-    /// art while buffering — into a `64×36` smoothed GPU bitmap, pre-baking blur + radial mask at
-    /// 96 DPI into a `128×72` bitmap at <= 15 Hz, and compositing with a single `DrawBitmap` per frame
-    /// (0 COM allocs, 0 `PushLayer`, 0 per-frame blur, 100% HiDPI-invariant).
+    /// Renders a subtle horizontal bottom Ambient Light strip hugging the bottom edge of `player_r`,
+    /// dynamically sampling the bottom 18% of the active live video frame (both zero-copy DXGI and
+    /// CPU BGRA) — or cover art while buffering — into a `96×16` smoothed GPU bitmap, pre-baking
+    /// blur + wide shallow mask at 96 DPI into a `192×32` bitmap at <= 15 Hz, and compositing with
+    /// a single `DrawBitmap` per frame (0 COM allocs, 0 `PushLayer`, 0 per-frame blur, HiDPI-invariant).
     #[cfg(feature = "full-app")]
     pub fn draw_video_bottom_ambient_glow(
         &mut self,
@@ -2646,31 +2646,31 @@ impl D2DRenderer {
                     Color::rgb(120, 90, 210),
                     Color::rgb(251, 114, 153),
                 ]);
-            let rx = player_r.w * 0.42;
-            let ry = 76.0f32.min(player_r.h * 0.45).max(46.0);
+            let rx = player_r.w * 0.48;
+            let ry = 22.0f32.min(player_r.h * 0.16).max(14.0);
             self.fill_radial_glow(
                 player_r.x + player_r.w * 0.34,
-                player_r.bottom() + 6.0,
+                player_r.bottom() + 4.0,
                 rx,
                 ry,
-                pal[0].with_alpha(0.24 * strength),
+                pal[0].with_alpha(0.11 * strength),
                 pal[0].with_alpha(0.0),
             );
             self.fill_radial_glow(
                 player_r.x + player_r.w * 0.68,
-                player_r.bottom() + 6.0,
+                player_r.bottom() + 4.0,
                 rx,
                 ry,
-                pal[1].with_alpha(0.22 * strength),
+                pal[1].with_alpha(0.10 * strength),
                 pal[1].with_alpha(0.0),
             );
             return;
         };
 
-        const AMB_W: u32 = 64;
-        const AMB_H: u32 = 36;
-        const BAKED_W: u32 = 128;
-        const BAKED_H: u32 = 72;
+        const AMB_W: u32 = 96;
+        const AMB_H: u32 = 16;
+        const BAKED_W: u32 = 192;
+        const BAKED_H: u32 = 32;
         unsafe {
             if self.video_ambient_bmp.is_none() {
                 let props = D2D1_BITMAP_PROPERTIES1 {
@@ -2716,10 +2716,10 @@ impl D2DRenderer {
             }
             if self.video_ambient_mask_brush.is_none() {
                 const MASK_STOPS: [(f32, f32); 5] = [
-                    (0.00, 0.62),
-                    (0.28, 0.46),
-                    (0.56, 0.22),
-                    (0.80, 0.05),
+                    (0.00, 0.28),
+                    (0.30, 0.22),
+                    (0.62, 0.10),
+                    (0.85, 0.025),
                     (1.00, 0.00),
                 ];
                 let stops: [D2D1_GRADIENT_STOP; 5] =
@@ -2742,10 +2742,10 @@ impl D2DRenderer {
                     .ok()
                     .and_then(|coll| {
                         let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                            center: pt2(64.0, 42.0),
+                            center: pt2(96.0, 6.0),
                             gradientOriginOffset: pt2(0.0, 0.0),
-                            radiusX: 66.0,
-                            radiusY: 36.0,
+                            radiusX: 98.0,
+                            radiusY: 24.0,
                         };
                         self.dc.CreateRadialGradientBrush(&props, None, &coll).ok()
                     });
@@ -2815,10 +2815,10 @@ impl D2DRenderer {
                     } else {
                         0.26f32
                     };
-                    // Sample lower 48% of the frame (matching YouTube's bottom-edge color bleed).
+                    // Sample bottom 18% of the frame for a subtle edge-hugging horizontal ambient bar.
                     let src_rc = D2D_RECT_F {
                         left: 0.0,
-                        top: sz.height * 0.52,
+                        top: sz.height * 0.82,
                         right: sz.width,
                         bottom: sz.height,
                     };
@@ -2838,7 +2838,7 @@ impl D2DRenderer {
                     );
                     self.flush_dc();
 
-                    // Pre-bake blurred + radially masked 128×72 glow strictly at 96.0 DPI!
+                    // Pre-bake blurred + shallow wide masked 192×32 ambient strip strictly at 96.0 DPI!
                     self.dc.SetTarget(&baked_bmp);
                     self.dc.SetDpi(96.0, 96.0);
                     self.dc.SetTransform(&Matrix3x2::identity());
@@ -2876,7 +2876,7 @@ impl D2DRenderer {
                     self.dc.SetTransform(&scale_2x);
                     if let Some(ref eff) = self.video_ambient_blur_effect {
                         eff.SetInput(0, &amb_bmp, true);
-                        let sigma = 5.0f32.to_le_bytes();
+                        let sigma = 3.5f32.to_le_bytes();
                         let _ = eff.SetValue(
                             D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
                             D2D1_PROPERTY_TYPE_FLOAT,
@@ -2934,9 +2934,9 @@ impl D2DRenderer {
             if !self.video_ambient_seeded {
                 return;
             }
-            let bleed_x = (player_r.w * 0.075).clamp(24.0, 56.0);
-            let bleed_bot = (player_r.h * 0.24).clamp(62.0, 108.0);
-            let bleed_top = (player_r.h * 0.20).clamp(32.0, 72.0);
+            let bleed_x = (player_r.w * 0.03).clamp(10.0, 26.0);
+            let bleed_top = 8.0f32;
+            let bleed_bot = (player_r.h * 0.075).clamp(20.0, 34.0);
             let glow_r = RectF::new(
                 player_r.x - bleed_x,
                 player_r.bottom() - bleed_top,
