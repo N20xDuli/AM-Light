@@ -1,5 +1,6 @@
 use super::*;
 use crate::i18n::ResolvedLang;
+use windows::Win32::Graphics::DirectWrite::{IDWriteFontFace3, DWRITE_FONT_SIMULATIONS_BOLD};
 
 struct Face {
     collection: Option<IDWriteFontCollection>,
@@ -108,16 +109,108 @@ pub(super) fn ui_text_key_seed(seed: u64) -> u64 {
 }
 
 pub(super) fn apply_ui_text_locale(layout: &IDWriteTextLayout, text: &str, utf16_len: usize) {
-    let Some(tag) = ui_text_locale(text, crate::i18n::active_resolved_language()) else {
+    if text.is_ascii() {
         return;
-    };
-    let range = DWRITE_TEXT_RANGE {
-        startPosition: 0,
-        length: utf16_len as u32,
-    };
-    unsafe {
-        let _ = layout.SetLocaleName(&HSTRING::from(tag), range);
     }
+    let tag = ui_text_locale(text, crate::i18n::active_resolved_language());
+    if let Some(tag) = tag {
+        let range = DWRITE_TEXT_RANGE {
+            startPosition: 0,
+            length: utf16_len as u32,
+        };
+        unsafe {
+            let _ = layout.SetLocaleName(&HSTRING::from(tag), range);
+        }
+    }
+    keep_real_bold(layout, text, tag.unwrap_or("zh-CN"));
+}
+
+/// Lightest face that passes for bold.
+const LEAST_BOLD: i32 = 550;
+
+/// Gives Chinese characters the boldest face their font has. Where a font stops at SemiBold,
+/// DirectWrite would rather thicken the regular face than use that one for Bold, and the strokes
+/// come out uneven.
+fn keep_real_bold(layout: &IDWriteTextLayout, text: &str, tag: &'static str) {
+    thread_local! {
+        static REAL: std::cell::RefCell<HashMap<(i32, &'static str), i32>> = Default::default();
+    }
+    let asked = unsafe { IDWriteTextFormat::GetFontWeight(layout) }.0;
+    if asked < LEAST_BOLD {
+        return;
+    }
+    let ranges = han_ranges(text);
+    if ranges.is_empty() {
+        return;
+    }
+    let set = |weight: i32| {
+        for &range in &ranges {
+            unsafe {
+                let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT(weight), range);
+            }
+        }
+    };
+    if let Some(real) = REAL.with_borrow(|known| known.get(&(asked, tag)).copied()) {
+        if real != asked {
+            set(real);
+        }
+        return;
+    }
+    let mut real = asked;
+    let mut weight = asked;
+    loop {
+        match drawn_bold(layout, &ranges) {
+            // Nothing Chinese is left of a text cut short: ask the next one.
+            None => return set(asked),
+            Some(true) => {
+                real = weight;
+                break;
+            }
+            Some(false) => {
+                weight -= 100;
+                if weight < LEAST_BOLD {
+                    // No bold face at all: better a thickened one.
+                    set(asked);
+                    break;
+                }
+                set(weight);
+            }
+        }
+    }
+    REAL.with_borrow_mut(|known| known.insert((asked, tag), real));
+}
+
+/// Whether the characters in `ranges` are drawn with a face that is bold by itself.
+fn drawn_bold(layout: &IDWriteTextLayout, ranges: &[DWRITE_TEXT_RANGE]) -> Option<bool> {
+    let line = lyrics_glyphs::shape_text_layout(layout, None)?;
+    let run = line.runs.iter().find(|run| {
+        run.clusters.first().is_some_and(|c| {
+            ranges.iter().any(|r| (r.startPosition..r.startPosition + r.length).contains(&c.u16_start))
+        })
+    })?;
+    let face = run.font_face.cast::<IDWriteFontFace3>().ok()?;
+    unsafe {
+        let thickened = face.GetSimulations().0 & DWRITE_FONT_SIMULATIONS_BOLD.0 != 0;
+        Some(!thickened && face.GetWeight().0 >= LEAST_BOLD)
+    }
+}
+
+/// The parts of `text` drawn in the Chinese font: characters, kana and full-width punctuation.
+fn han_ranges(text: &str) -> Vec<DWRITE_TEXT_RANGE> {
+    let mut ranges: Vec<DWRITE_TEXT_RANGE> = Vec::new();
+    let mut at = 0u32;
+    for ch in text.chars() {
+        let len = ch.len_utf16() as u32;
+        let hangul = matches!(ch as u32, 0x1100..=0x11ff | 0x3130..=0x318f | 0xa960..=0xa97f | 0xac00..=0xd7ff);
+        if is_cjk_lyrics_glyph(ch) && !hangul {
+            match ranges.last_mut() {
+                Some(last) if last.startPosition + last.length == at => last.length += len,
+                _ => ranges.push(DWRITE_TEXT_RANGE { startPosition: at, length: len }),
+            }
+        }
+        at += len;
+    }
+    ranges
 }
 
 /// Locale whose fonts should draw `text`, or `None` for the zh-CN default of UI text formats.
@@ -127,10 +220,9 @@ fn ui_text_locale(text: &str, ui: ResolvedLang) -> Option<&'static str> {
     if text.is_ascii() {
         return None;
     }
-    // The middle dot and the long vowel mark also turn up in Chinese titles.
-    let has_kana = text.chars().any(|c| is_kana(c) && !matches!(c, '・' | 'ー' | '･'));
+    // A Japanese title in any other language stays on that default: Windows would draw it in Yu
+    // Gothic UI, whose narrow kana look squeezed beside the rest of the interface.
     let (tag, code_page) = match ui {
-        _ if has_kana => ("ja-JP", 932),
         ResolvedLang::Ja => ("ja-JP", 932),
         ResolvedLang::ZhTw => ("zh-TW", 950),
         _ => return None,
@@ -285,6 +377,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bold_chinese_text_uses_the_bold_face_and_not_a_thickened_one() {
+        let text = "最近播放 NAS";
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+            for weight in [600, 700, 800] {
+                // A Latin font, so that Windows picks the Chinese one, as beside the bundled Inter.
+                let format = dwrite
+                    .CreateTextFormat(
+                        &HSTRING::from("Arial"),
+                        None,
+                        DWRITE_FONT_WEIGHT(weight),
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        20.0,
+                        &HSTRING::from("zh-CN"),
+                    )
+                    .unwrap();
+                let layout = dwrite.CreateTextLayout(&utf16, &format, 400.0, 40.0).unwrap();
+                keep_real_bold(&layout, text, "zh-CN");
+                assert_eq!(drawn_bold(&layout, &han_ranges(text)), Some(true), "{weight}");
+            }
+        }
+    }
+
+    #[test]
+    fn han_ranges_leave_latin_and_hangul_to_their_own_fonts() {
+        let ranges = |text: &str| -> Vec<(u32, u32)> {
+            han_ranges(text).iter().map(|r| (r.startPosition, r.length)).collect()
+        };
+        assert_eq!(ranges("Jay 周杰倫 – 晴天"), [(4, 3), (10, 2)]);
+        assert_eq!(ranges("夜に駆ける、보관함"), [(0, 6)]);
+        assert!(ranges("Library").is_empty());
+    }
+
+    #[test]
     fn ui_text_picks_glyph_shapes_for_its_language() {
         use ResolvedLang::{En, Ja, Ko, ZhCn, ZhTw};
         assert_eq!(ui_text_locale("Library", Ja), None);
@@ -295,9 +423,11 @@ mod tests {
         // Simplified-only characters are missing from both fonts.
         assert_eq!(ui_text_locale("我爱你", Ja), None);
         assert_eq!(ui_text_locale("简单爱", ZhTw), None);
-        // Japanese titles keep one font in every UI language.
-        for ui in [ZhCn, ZhTw, En, Ja, Ko] {
-            assert_eq!(ui_text_locale("夜に駆ける", ui), Some("ja-JP"));
+        // Japanese titles get the narrow kana of the Japanese font only in a Japanese interface.
+        assert_eq!(ui_text_locale("夜に駆ける", Ja), Some("ja-JP"));
+        for ui in [ZhCn, ZhTw, En, Ko] {
+            assert_eq!(ui_text_locale("夜に駆ける", ui), None);
+            assert_ne!(ui_text_locale("プロポーズ", ui), Some("ja-JP"));
         }
         assert_eq!(ui_text_locale("乔治・哈里森", ZhCn), None);
     }
