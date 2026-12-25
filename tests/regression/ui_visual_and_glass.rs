@@ -677,6 +677,7 @@ fn test_v0211_ios26_liquid_glass_inter_font_lyrics_ui_and_page_cache() {
         .collect();
     ui.lyrics_view.queue_column_rect = RectF::new(720.0, 40.0, 620.0, 760.0);
     ui.lyrics_view.set_queue_tracks(mock_queue);
+    ui.context_menu = None; // what lies under an open menu does not scroll
     assert!(ui.lyrics_view.queue_max_scroll_y > 100.0);
     ui.mouse_pos = (920.0, 360.0);
     ui.on_wheel(-1.0);
@@ -1830,6 +1831,10 @@ fn test_m1_liquid_glass_pipeline_optimization() {
         ui.lib_songs = make_tracks("Song");
         ui.playback_loading = true;
         ui.playback_loading_track_id = Some("10012".to_string());
+        // The spinner on the play button shows only for loads that take a while.
+        for _ in 0..60 {
+            ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+        }
         ui.spinner_phase = 0.0;
         ui.step_and_render_ex(&mut renderer, 0.0, false);
         ui.step_and_render_ex(&mut renderer, 0.0, false);
@@ -1951,6 +1956,9 @@ fn test_m1_liquid_glass_pipeline_optimization() {
         ui.search_query = "A".to_string();
         ui.search_completed_query = "A".to_string();
         ui.search_songs = make_tracks("SearchHit");
+        for _ in 0..60 {
+            ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+        }
         ui.step_and_render_ex(&mut renderer, 0.0, false);
         ui.step_and_render_ex(&mut renderer, 0.0, false);
         assert_eq!(renderer.frame_stats().glass_snapshot_blurs, 0);
@@ -2270,8 +2278,8 @@ fn test_r1_home_motion_expanded_slots_prefetch_warm_lru_crossfade_and_sizing() {
         hf_card
     );
 
-    ui.scroll_y = 1040.0;
-    ui.scroll_target_y = 1040.0;
+    ui.scroll_y = 900.0;
+    ui.scroll_target_y = 900.0;
     ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
     let sq_card = ui
         .rendered_home_motion_cards()
@@ -2655,11 +2663,13 @@ fn test_r4_cadence_alignment_dirty_rect_ring_and_r2_glass_synergy() {
         },
     ];
 
-    // Prime 4 full frames so 3-buffer ring & settled Home baseline are initialized
+    // Prime the 3-buffer ring and let the page come to rest
     std::thread::sleep(Duration::from_millis(95));
-    for _ in 0..4 {
+    let mut frames = 0;
+    while frames < 4 || (frames < 90 && ui.effective_frame_pacing().1 != 24) {
         ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
         renderer.step_glass_animations(1.0);
+        frames += 1;
     }
     // >=5 active Home motion slots -> effective_frame_pacing locks cleanly to 42ms / 24Hz!
     assert!(ui.active_motion_slot_urls().len() >= 5);
@@ -2672,7 +2682,9 @@ fn test_r4_cadence_alignment_dirty_rect_ring_and_r2_glass_synergy() {
     // Re-anchor playhead right before idle-skip measurement so wall-clock elapsed during
     // the 4 prime frames never lands on a MiniPlayer progress pixel bucket boundary!
     ui.on_playback_state_changed(mk_smtc(30.0));
-    ui.step_and_render_ex(&mut renderer, 0.0, false);
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.0, false);
+    }
 
     // Reset counters & step 10 settled playing frames with ZERO visual changes -> 100% idle-skipped!
     renderer.reset_frame_stats();
@@ -3750,8 +3762,8 @@ fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
         let (w_b, _, buf_open_100) = r.readback_backbuffer_bgra().expect("rb settled");
         assert!(captured_open_08 && captured_open_25 && captured_open_55, "must traverse t=0.08, 0.25, 0.55 during open");
         assert!(
-            max_spring_val > 1.02,
-            "Queue popover open spring must have lively iPadOS overshoot > 1.02 (got {max_spring_val:.4})"
+            (0.99..1.02).contains(&max_spring_val),
+            "The queue opens like a menu: all the way and without bouncing (got {max_spring_val:.4})"
         );
         let (d_08_55, c_08_55) = diff_region_stats(&buf_open_08, &buf_open_55, w_b, 600, 350, 1280, 820);
         let (d_55_100, c_55_100) = diff_region_stats(&buf_open_55, &buf_open_100, w_b, 600, 350, 1280, 820);

@@ -687,6 +687,8 @@ impl Theme {
     /// Apple Music Signature Crimson (`#FA2D48`) — used sparingly for sidebar glyphs & active accents
     pub const ACCENT_RED: Color = Color::rgb(250, 45, 72);
     pub const ACCENT_RED_HOVER: Color = Color::rgb(255, 69, 93);
+    /// The close button under the pointer: red whatever accent colour the user picked.
+    pub const CLOSE_HOVER: Color = Self::ACCENT_RED;
     /// Hero Primary Call-to-Action Pill (`#FFFFFF` bg + `#0A0A0D` text = 19.4:1 contrast, matching screenshot `▶ 播放`)
     pub const HERO_PLAY_BG: Color = Color::rgb(255, 255, 255);
     pub const HERO_PLAY_FG: Color = Color::rgb(10, 10, 13);

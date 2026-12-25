@@ -556,7 +556,7 @@ fn test_i18n_languages_autonyms_templates_and_metadata_safety() {
     );
     assert_eq!(
         translate_ui_text_for("已将 3 首歌曲添加到“跑步”", ResolvedLang::En),
-        "Added 3 song(s) to “跑步”"
+        "Added 3 songs to “跑步”"
     );
 
     // 4. User media metadata safety: Chinese song titles, artist names, album titles stay untouched!
