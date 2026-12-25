@@ -3726,11 +3726,6 @@ pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics>
 
     let yrc = yrc.trim_start_matches('\u{feff}');
     let yrc_offset_sec = parse_lrc_offset_sec_opt(yrc).unwrap_or(0.0);
-    let trans_map = tlyric
-        .map(|tr| parse_lrc_timestamp_map_with_default_offset(tr, yrc_offset_sec))
-        .unwrap_or_default();
-    let mut trans_used = vec![false; trans_map.len()];
-    let mut trans_align = MonotonicTransCursor::default();
     let mut lines = Vec::new();
 
     for raw_line in yrc.lines() {
@@ -3815,13 +3810,6 @@ pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics>
             .filter(|v| v.is_finite())
             .fold(start_sec, f64::max);
         let end_sec = raw_end_sec.max(max_syl_end);
-        let translation = find_closest_translation_monotonic_with_cursor(
-            &trans_map,
-            &mut trans_used,
-            &mut trans_align,
-            start_sec,
-            1.35,
-        );
         let is_rtl = contains_rtl_chars(&main_text);
         let word_cjk_units = build_word_cjk_units_from_syllables(&syllables);
         let char_units = build_char_units_from_syllables(&syllables);
@@ -3840,7 +3828,7 @@ pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics>
             bg_syllables: Vec::new(),
             bg_word_cjk_units: Vec::new(),
             bg_char_units: Vec::new(),
-            translation,
+            translation: None,
             translation_language: None,
             romaji: None,
             is_duet_secondary: false,
@@ -3854,6 +3842,15 @@ pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics>
 
     lines.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
 
+    if let Some(tr) = tlyric {
+        let trans = parse_lrc_timestamp_map_with_default_offset(tr, yrc_offset_sec);
+        let timed: Vec<(f64, &str)> = lines.iter().map(|l| (l.start_sec, l.text.as_str())).collect();
+        let own = pair_translations(&timed, &trans);
+        for (line, own) in lines.iter_mut().zip(own) {
+            line.translation = own.map(|j| trans[j].1.clone());
+        }
+    }
+
     Some(ParsedLyrics {
         source_name: "逐字同步歌词".to_string(),
         is_syllable_synced: true,
@@ -3861,6 +3858,36 @@ pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics>
         songwriters: Vec::new(),
         source_lang: None,
     })
+}
+
+/// NetEase keeps two versions of a song: `yrc` with its translation `ytlrc`, and `lrc` with
+/// `tlyric`. The times differ, and `ytlrc` often lacks lines that `tlyric` has. A line found in
+/// both versions takes the translation written for its words.
+pub fn parse_yrc_lyrics_with_lrc(
+    yrc: &str,
+    ytlrc: Option<&str>,
+    lrc: Option<&str>,
+    tlyric: Option<&str>,
+) -> Option<ParsedLyrics> {
+    let (Some(lrc), Some(tlyric)) = (lrc, tlyric) else {
+        return parse_yrc_lyrics(yrc, ytlrc.or(tlyric));
+    };
+    let mut parsed = parse_yrc_lyrics(yrc, ytlrc)?;
+    let (pairs, _, offset_sec) = parse_lrc_timestamp_map_with_clears_and_offset(lrc, 0.0);
+    let trans = parse_lrc_timestamp_map_with_default_offset(tlyric, offset_sec);
+    let timed: Vec<(f64, &str)> = pairs.iter().map(|(t, s)| (*t, s.as_str())).collect();
+    let version: Vec<TimedTranslation> = pairs
+        .iter()
+        .zip(pair_translations(&timed, &trans))
+        .map(|((t, text), own)| TimedTranslation {
+            start_sec: *t,
+            text: strip_inline_lrc_tags(text),
+            translation: own.map(|j| trans[j].1.clone()),
+        })
+        .collect();
+    // With `ytlrc` at hand a line sung with other words stays without a translation.
+    fill_translations_from_version(&mut parsed.lines, &version, ytlrc.is_none());
+    Some(parsed)
 }
 
 /// Parses KuGou word-by-word KRC (`[lineStartMs,lineDurMs]<relStartMs,wordDurMs,0>字...`)
@@ -4165,73 +4192,120 @@ fn parse_lrc_timestamp_map_with_default_offset(
     parse_lrc_timestamp_map_with_clears_and_offset(lrc, default_offset_sec).0
 }
 
-#[derive(Clone, Copy, Debug)]
-struct MonotonicTransCursor {
-    cursor: usize,
-    prev_target: f64,
+/// How far a translation may stand from its line when no line has its exact time.
+const TRANSLATION_MAX_DIFF_SEC: f64 = 1.35;
+
+/// Finds the translation of each line, as an index into `trans`; both lists are sorted by time.
+/// A translation with the time of a line belongs to that line. The others go to the nearest line
+/// that is left, closest pairs first and in order, so an untranslated line just before a
+/// translated one does not take its text. Credits ("作词: …") only go with credits.
+fn pair_translations(lines: &[(f64, &str)], trans: &[(f64, String)]) -> Vec<Option<usize>> {
+    const SAME_TIME_SEC: f64 = 0.025;
+    // More than this many within reach of one line is untimed text, not a translation.
+    const MAX_NEAR: usize = 32;
+    let line_credit: Vec<bool> = lines.iter().map(|(_, s)| is_credit_or_meta_line(s)).collect();
+    let trans_credit: Vec<bool> = trans.iter().map(|(_, s)| is_credit_or_meta_line(s)).collect();
+    let mut of_line = vec![None; lines.len()];
+    let mut used = vec![false; trans.len()];
+    let mut first = 0usize;
+    for (i, &(start, _)) in lines.iter().enumerate() {
+        while first < trans.len() && (used[first] || trans[first].0 < start - SAME_TIME_SEC) {
+            first += 1;
+        }
+        let own = (first..trans.len())
+            .take_while(|&j| trans[j].0 <= start + SAME_TIME_SEC)
+            .find(|&j| !used[j] && trans_credit[j] == line_credit[i]);
+        if let Some(j) = own {
+            of_line[i] = Some(j);
+            used[j] = true;
+        }
+    }
+
+    let mut near: Vec<(f64, usize, usize)> = Vec::new();
+    for (i, &(start, _)) in lines.iter().enumerate() {
+        if of_line[i].is_some() {
+            continue;
+        }
+        let first = trans.partition_point(|(t, _)| *t < start - TRANSLATION_MAX_DIFF_SEC);
+        near.extend(
+            trans[first..]
+                .iter()
+                .enumerate()
+                .take_while(|(_, (t, _))| *t <= start + TRANSLATION_MAX_DIFF_SEC)
+                .map(|(k, (t, _))| ((t - start).abs(), i, first + k))
+                .filter(|&(_, _, k)| !used[k] && trans_credit[k] == line_credit[i])
+                .take(MAX_NEAR),
+        );
+    }
+    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut pairs: std::collections::BTreeMap<usize, usize> =
+        of_line.iter().enumerate().filter_map(|(i, j)| j.map(|j| (i, j))).collect();
+    for (_, i, j) in near {
+        let in_order = pairs.range(..i).next_back().is_none_or(|(_, &before)| before < j)
+            && pairs.range(i..).next().is_none_or(|(_, &after)| after > j);
+        if of_line[i].is_none() && !used[j] && in_order {
+            of_line[i] = Some(j);
+            used[j] = true;
+            pairs.insert(i, j);
+        }
+    }
+    of_line
 }
 
-impl Default for MonotonicTransCursor {
-    fn default() -> Self {
-        Self {
-            cursor: 0,
-            prev_target: f64::NEG_INFINITY,
-        }
-    }
+/// A line of another version of the same song.
+struct TimedTranslation {
+    start_sec: f64,
+    text: String,
+    translation: Option<String>,
 }
 
-/// O(L + T) amortized two-pointer monotonic translation alignment on sorted `trans` timestamps.
-/// Falls back cleanly to O(log T) `partition_point` if a malformed file ever emits an out-of-order line.
-fn find_closest_translation_monotonic_with_cursor(
-    trans: &[(f64, String)],
-    used: &mut [bool],
-    state: &mut MonotonicTransCursor,
-    target_sec: f64,
-    max_diff_sec: f64,
-) -> Option<String> {
-    if trans.is_empty() {
-        return None;
-    }
-    let min_t = target_sec - max_diff_sec;
-    let max_t = target_sec + max_diff_sec;
-
-    if target_sec < state.prev_target {
-        state.cursor = trans.partition_point(|(t, _)| *t < min_t);
-    } else {
-        while state.cursor < trans.len()
-            && (used.get(state.cursor).copied().unwrap_or(false) || trans[state.cursor].0 < min_t)
-        {
-            state.cursor += 1;
-        }
-    }
-    state.prev_target = target_sec;
-
-    let mut best: Option<(f64, usize)> = None;
-    let mut idx = state.cursor;
-    while idx < trans.len() {
-        let t = trans[idx].0;
-        if t > max_t {
-            break;
-        }
-        if !used.get(idx).copied().unwrap_or(false) {
-            let diff = (t - target_sec).abs();
-            if diff <= max_diff_sec && best.is_none_or(|(bd, _)| diff < bd) {
-                best = Some((diff, idx));
+/// Fills missing translations from another version of the song: first from the line with the same
+/// words, then, with `by_time`, by the time alone for lines that only one version has.
+fn fill_translations_from_version(
+    lines: &mut [LyricLine],
+    version: &[TimedTranslation],
+    by_time: bool,
+) {
+    const MAX_APART_SEC: f64 = 4.0;
+    let words = |s: &str| -> String {
+        s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    };
+    let version_words: Vec<String> = version.iter().map(|v| words(&v.text)).collect();
+    let mut matched = vec![false; version.len()];
+    let mut rest = Vec::new();
+    let mut next = 0usize;
+    for (i, line) in lines.iter_mut().enumerate() {
+        let own = words(&line.text);
+        let apart = |k: usize| (version[k].start_sec - line.start_sec).abs();
+        let same = (next..version.len())
+            .take_while(|&k| version[k].start_sec <= line.start_sec + MAX_APART_SEC)
+            .filter(|&k| !own.is_empty() && version_words[k] == own && apart(k) <= MAX_APART_SEC)
+            .min_by(|&a, &b| apart(a).total_cmp(&apart(b)));
+        if let Some(k) = same {
+            matched[k] = true;
+            next = k + 1;
+            if line.translation.is_none() {
+                line.translation = version[k].translation.clone();
             }
+        } else if line.translation.is_none() {
+            rest.push(i);
         }
-        idx += 1;
     }
-
-    if let Some((_, best_idx)) = best {
-        if let Some(u) = used.get_mut(best_idx) {
-            *u = true;
-        }
-        while state.cursor < trans.len() && used.get(state.cursor).copied().unwrap_or(false) {
-            state.cursor += 1;
-        }
-        return Some(trans[best_idx].1.clone());
+    if !by_time {
+        return;
     }
-    None
+    let left: Vec<(f64, String)> = version
+        .iter()
+        .zip(&matched)
+        .filter(|(_, matched)| !**matched)
+        .filter_map(|(v, _)| v.translation.clone().map(|t| (v.start_sec, t)))
+        .collect();
+    let timed: Vec<(f64, &str)> =
+        rest.iter().map(|&i| (lines[i].start_sec, lines[i].text.as_str())).collect();
+    let own_of_rest = pair_translations(&timed, &left);
+    for (&i, own) in rest.iter().zip(own_of_rest) {
+        lines[i].translation = own.map(|j| left[j].1.clone());
+    }
 }
 
 /// Parses standard or enhanced LRC (`[mm:ss.xx]` + optional `<mm:ss.xx>` word tags) + optional `tlyric`.
@@ -4246,8 +4320,8 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
     let ext_trans = tlyric
         .map(|tr| parse_lrc_timestamp_map_with_default_offset(tr, lrc_offset_sec))
         .unwrap_or_default();
-    let mut ext_used = vec![false; ext_trans.len()];
-    let mut ext_align = MonotonicTransCursor::default();
+    let timed: Vec<(f64, &str)> = raw_pairs.iter().map(|(t, s)| (*t, s.as_str())).collect();
+    let ext_of_line = pair_translations(&timed, &ext_trans);
 
     // Lines with identical timestamps become one line: `(primary, translation, romaji)`.
     // Larger groups are not translations but untimed text stamped `[00:00.00]`, so they stay pairs.
@@ -4266,13 +4340,7 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
                 .count();
             group_max_take = if group_left <= MAX_GROUP { group_left } else { 2 };
         }
-        let tr = find_closest_translation_monotonic_with_cursor(
-            &ext_trans,
-            &mut ext_used,
-            &mut ext_align,
-            t,
-            1.35,
-        );
+        let tr = ext_of_line[next].map(|j| ext_trans[j].1.clone());
         let take = if tr.is_some() { 1 } else { group_left.min(group_max_take) };
         let (own_tr, romaji) = split_secondary_lrc_lines(txt, &raw_pairs[next + 1..next + take]);
         merged.push((t, txt.clone(), tr.or(own_tr), romaji));
@@ -5549,7 +5617,7 @@ pub fn invalidate_local_lyrics_cache() {
 // (`%LOCALAPPDATA%\AMLight\lyrics_online_cache\`, bounded LRU <= 2000 files)
 // ============================================================================
 
-const LOCAL_ONLINE_LYRICS_CACHE_VERSION: u32 = 2;
+const LOCAL_ONLINE_LYRICS_CACHE_VERSION: u32 = 3;
 const LOCAL_ONLINE_LYRICS_CACHE_MAX_FILES: usize = 2_000;
 /// Strict duration tolerance (seconds) enforced when upgrading Local Music tracks to online
 /// word-by-word lyrics so mismatched remasters / radio edits / intro-shifted masters are rejected.
@@ -5563,6 +5631,13 @@ struct DiskOnlineLyricsEntry {
     #[serde(default)]
     syllable_upgrade_checked: bool,
     lyrics: ParsedLyrics,
+}
+
+impl DiskOnlineLyricsEntry {
+    /// Saved before version 3, when a translation could be stored with the wrong line.
+    fn has_old_translations(&self) -> bool {
+        self.version < 3 && self.lyrics.lines.iter().any(|l| l.translation.is_some())
+    }
 }
 
 #[cfg(test)]
@@ -5695,7 +5770,7 @@ fn load_local_online_lyrics_disk_cache_entry(key: &str) -> Option<DiskOnlineLyri
     let path = online_lyrics_cache_file_path(&dir, key);
     let raw = std::fs::read(&path).ok()?;
     let entry: DiskOnlineLyricsEntry = serde_json::from_slice(&raw).ok()?;
-    let valid_version = entry.version == 1 || entry.version == LOCAL_ONLINE_LYRICS_CACHE_VERSION;
+    let valid_version = (1..=LOCAL_ONLINE_LYRICS_CACHE_VERSION).contains(&entry.version);
     if !valid_version || entry.key != key || entry.lyrics.lines.is_empty() {
         return None;
     }
@@ -6280,6 +6355,7 @@ struct LocalOfflineLyricsProbe {
     immediate_hit: Option<ParsedLyrics>,
     local_line_fallback: Option<ParsedLyrics>,
     disk_line_fallback: Option<ParsedLyrics>,
+    disk_old_translations: Option<ParsedLyrics>,
     unsynced_embedded_fallback: Option<String>,
 }
 
@@ -6475,6 +6551,7 @@ async fn fetch_lyrics_with_pref_ex_inner(
 
     let mut local_offline_line_fallback: Option<ParsedLyrics> = None;
     let mut disk_cache_line_fallback: Option<ParsedLyrics> = None;
+    let mut disk_old_translations: Option<ParsedLyrics> = None;
     let mut unsynced_embedded_fallback: Option<String> = None;
 
     if is_local_track {
@@ -6558,15 +6635,18 @@ async fn fetch_lyrics_with_pref_ex_inner(
             //      tracks with no online syllable lyrics never cause repeated network storms.
             //    - Stale v1 / unchecked line-only cache is stashed as fallback and re-evaluated
             //      once against online word-by-word sources.
+            //    - Translations saved before v3 are fetched again, and used only while offline.
             if check_disk_cache {
                 if let Some(entry) = load_local_online_lyrics_disk_cache_entry(&key_bg) {
+                    if entry.has_old_translations() {
+                        out.disk_old_translations = Some(entry.lyrics);
+                        return out;
+                    }
                     if !try_local_offline || entry.lyrics.is_syllable_synced {
                         out.immediate_hit = Some(entry.lyrics);
                         return out;
                     }
-                    if entry.version >= LOCAL_ONLINE_LYRICS_CACHE_VERSION
-                        && entry.syllable_upgrade_checked
-                    {
+                    if entry.version >= 2 && entry.syllable_upgrade_checked {
                         if let Some(local_fb) = out.local_line_fallback.take() {
                             out.immediate_hit = Some(local_fb);
                             return out;
@@ -6593,6 +6673,7 @@ async fn fetch_lyrics_with_pref_ex_inner(
         }
         local_offline_line_fallback = probe.local_line_fallback;
         disk_cache_line_fallback = probe.disk_line_fallback;
+        disk_old_translations = probe.disk_old_translations;
         unsynced_embedded_fallback = probe.unsynced_embedded_fallback;
 
         // If local line-only lyrics exist and decoded duration hasn't arrived yet (`<= 5.0s`),
@@ -7027,6 +7108,14 @@ async fn fetch_lyrics_with_pref_ex_inner(
         }
     }
 
+    // Kept in memory only: the next start asks again.
+    if let Some(old) = disk_old_translations.take_if(|l| l.is_syllable_synced) {
+        if can_cache {
+            put_cache_bounded(&key, Some(old.clone()));
+        }
+        return Some(old);
+    }
+
     // If online strict word-by-word upgrade did not succeed and the local track already has
     // sidecar / library / embedded line-synced lyrics, preserve them rather than replacing them
     // with an online line-only fallback! Persist a checked marker so restarts never loop online.
@@ -7110,6 +7199,13 @@ async fn fetch_lyrics_with_pref_ex_inner(
             .await;
             return Some(parsed);
         }
+    }
+
+    if let Some(old) = disk_old_translations {
+        if can_cache {
+            put_cache_bounded(&key, Some(old.clone()));
+        }
+        return Some(old);
     }
 
     if let Some(disk_fb) = disk_cache_line_fallback {
@@ -7792,37 +7888,24 @@ async fn backfill_netease_translations_ex(
         require_cand_dur_when_known,
     )
     .await;
-    let mut trans_map: Vec<(f64, String)> = Vec::new();
     for sid in song_ids {
         let Some(ne_parsed) = fetch_netease_lyrics_by_song_id(&sid.to_string(), 1500).await else {
             continue;
         };
-        let extracted: Vec<(f64, String)> = ne_parsed
-            .lines
-            .into_iter()
-            .filter_map(|l| l.translation.map(|tr| (l.start_sec, tr)))
-            .collect();
-        if !extracted.is_empty() {
-            trans_map = extracted;
-            break;
-        }
-    }
-    if trans_map.is_empty() {
-        return;
-    }
-    let mut used = vec![false; trans_map.len()];
-    let mut align = MonotonicTransCursor::default();
-    for line in &mut parsed.lines {
-        if line.translation.is_some() {
+        if ne_parsed.lines.iter().all(|l| l.translation.is_none()) {
             continue;
         }
-        line.translation = find_closest_translation_monotonic_with_cursor(
-            &trans_map,
-            &mut used,
-            &mut align,
-            line.start_sec,
-            1.35,
-        );
+        let version: Vec<TimedTranslation> = ne_parsed
+            .lines
+            .into_iter()
+            .map(|l| TimedTranslation {
+                start_sec: l.start_sec,
+                text: l.text,
+                translation: l.translation,
+            })
+            .collect();
+        fill_translations_from_version(&mut parsed.lines, &version, true);
+        return;
     }
 }
 
@@ -9753,6 +9836,177 @@ mod tests {
                 ("作词:A", Some("作曲:B / 编曲:C"), None),
             ]
         );
+    }
+
+    fn texts_with_translations(p: &ParsedLyrics) -> Vec<(&str, Option<&str>)> {
+        p.lines.iter().map(|l| (l.text.as_str(), l.translation.as_deref())).collect()
+    }
+
+    #[test]
+    fn a_line_without_a_translation_does_not_take_the_next_one() {
+        // The short call comes right before a translated line.
+        let want = [("ラララ", None), ("朝の手紙", Some("清晨的信")), ("海の色", Some("海的颜色"))];
+        let lrc = "[00:24.28]ラララ\n[00:24.70]朝の手紙\n[00:29.69]海の色\n";
+        let tr = "[00:24.28]\n[00:24.70]清晨的信\n[00:29.69]海的颜色\n";
+        let parsed = parse_lrc_lyrics(lrc, Some(tr), "t").expect("lrc");
+        assert_eq!(texts_with_translations(&parsed), want);
+
+        let yrc = "[24280,400](24280,400,0)ラララ\n[24703,3000](24703,3000,0)朝の手紙\n\
+                   [29690,3000](29690,3000,0)海の色\n";
+        let parsed = parse_yrc_lyrics(yrc, Some(tr)).expect("yrc");
+        assert_eq!(texts_with_translations(&parsed), want);
+
+        // Translations that are all a little late still find their lines.
+        let late = "[00:25.05]清晨的信\n[00:30.04]海的颜色\n";
+        let parsed = parse_lrc_lyrics(lrc, Some(late), "t").expect("lrc");
+        assert_eq!(texts_with_translations(&parsed), want);
+    }
+
+    #[test]
+    fn translations_keep_their_order_and_reach() {
+        let pair = |lines: &[f64], trans: &[f64]| {
+            let lines: Vec<(f64, &str)> = lines.iter().map(|t| (*t, "歌")).collect();
+            let trans: Vec<(f64, String)> = trans.iter().map(|t| (*t, "译".into())).collect();
+            pair_translations(&lines, &trans)
+        };
+        assert_eq!(pair(&[1.0, 5.0], &[]), [None, None]);
+        assert_eq!(pair(&[1.0, 5.0], &[2.3, 6.4]), [Some(0), None]);
+        // The second line is nearest to both; the first keeps the earlier one.
+        assert_eq!(pair(&[1.0, 2.0], &[1.8, 2.1]), [Some(0), Some(1)]);
+        // 1.4 is nearer to the last line, but the line before it has a later translation.
+        assert_eq!(pair(&[1.0, 1.6, 1.7], &[1.4, 1.6]), [Some(0), Some(1), None]);
+        // Untimed text, all at zero, goes line by line.
+        assert_eq!(pair(&[0.0; 3], &[0.0; 3]), [Some(0), Some(1), Some(2)]);
+
+        // The credits share the time of the first line.
+        let lrc = "[00:00.00]作词 : A\n[00:00.00]作曲 : B\n[00:00.50]朝\n";
+        let parsed = parse_lrc_lyrics(lrc, Some("[00:00.00]早晨\n"), "t").expect("lrc");
+        assert_eq!(parsed.lines.last().unwrap().translation.as_deref(), Some("早晨"));
+        let yrc = "[0,0](0,0,0)作词 : A\n[0,900](0,900,0)朝\n";
+        let parsed = parse_yrc_lyrics(yrc, Some("[00:00.00]早晨\n")).expect("yrc");
+        assert_eq!(
+            texts_with_translations(&parsed),
+            [("作词 : A", None), ("朝", Some("早晨"))]
+        );
+    }
+
+    #[test]
+    fn word_timed_lines_take_translations_from_the_line_timed_version() {
+        let yrc = "[0,3000](0,3000,0)“朝”ってなに\n[6980,2000](6980,2000,0)窓の外\n\
+                   [9720,2000](9720,2000,0)誰かが好き\n[12000,2000](12000,2000,0)風の音\n";
+        let lrc = "[00:01.37]「朝」ってなに\n[00:07.02]窓の外\n\
+                   [00:09.79]あなたが好き\n[00:12.05]風の音\n";
+        let tlyric = "[00:01.37]早晨是什么\n[00:07.02]窗外\n[00:09.79]喜欢你\n[00:12.05]风声\n";
+        let ytlrc = "[00:06.98]窗外\n";
+        let parsed = parse_yrc_lyrics_with_lrc(yrc, Some(ytlrc), Some(lrc), Some(tlyric)).unwrap();
+        assert_eq!(
+            texts_with_translations(&parsed),
+            [
+                ("“朝”ってなに", Some("早晨是什么")),
+                ("窓の外", Some("窗外")),
+                // Sung with other words than the ones that were translated.
+                ("誰かが好き", None),
+                ("風の音", Some("风声")),
+            ]
+        );
+        // Without a translation of its own the word-timed version falls back to the time.
+        let parsed = parse_yrc_lyrics_with_lrc(yrc, None, Some(lrc), Some(tlyric)).unwrap();
+        let got: Vec<_> = parsed.lines.iter().map(|l| l.translation.as_deref()).collect();
+        assert_eq!(got, [Some("早晨是什么"), Some("窗外"), Some("喜欢你"), Some("风声")]);
+        let parsed = parse_yrc_lyrics_with_lrc(yrc, None, None, Some(tlyric)).unwrap();
+        assert_eq!(parsed.lines[1].translation.as_deref(), Some("窗外"));
+    }
+
+    #[tokio::test]
+    async fn saved_translations_from_before_version_3_are_fetched_again() {
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "amlight_old_translations_{}_{}",
+            std::process::id(),
+            unix_now_secs_lyrics()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        set_test_online_lyrics_cache_dir_override(Some(dir.clone()));
+
+        let lrc = "[00:10.00]ラララ\n[00:10.80]朝の手紙\n";
+        let mut wrong = parse_lrc_lyrics(lrc, None, "网易云歌词 (LRC)").unwrap();
+        wrong.lines[0].translation = Some("清晨的信".into());
+        let fetch = |pref: LyricsSourcePref, id: &str| {
+            fetch_lyrics_with_pref_ex(
+                pref,
+                Some(id.to_string()),
+                "朝の手紙".to_string(),
+                "試験".to_string(),
+                String::new(),
+                200.0,
+                "cn".to_string(),
+                None,
+                false,
+                false,
+            )
+        };
+        let mut online = TestOnlineLyricsMock::default();
+        online.netease_candidates.push(crate::netease_api::NetEaseLyricSearchCandidate {
+            id: 4242,
+            name: "朝の手紙".to_string(),
+            artists: "試験".to_string(),
+            album: String::new(),
+            alias: String::new(),
+            duration_sec: 200.0,
+        });
+        online.netease_lyrics_json.insert(
+            4242,
+            serde_json::json!({
+                "code": 200,
+                "lrc": { "lyric": lrc },
+                "tlyric": { "lyric": "[00:10.80]清晨的信\n" }
+            }),
+        );
+        let online = Arc::new(online);
+        for pref in [LyricsSourcePref::Auto, LyricsSourcePref::NetEase] {
+            let id = format!("local:old_translations_{pref:?}");
+            let mut key = make_lyrics_cache_key(Some(&id), "朝の手紙", "試験");
+            if pref != LyricsSourcePref::Auto {
+                key = format!("{key}#src:{pref:?}");
+            }
+            let path = online_lyrics_cache_file_path(&dir, &key);
+            let v2 = serde_json::json!({
+                "version": 2u32,
+                "key": key,
+                "saved_unix_secs": unix_now_secs_lyrics(),
+                "syllable_upgrade_checked": true,
+                "lyrics": wrong
+            });
+            std::fs::write(&path, serde_json::to_vec(&v2).unwrap()).expect("write v2");
+            invalidate_local_lyrics_cache();
+
+            // Offline the saved lyrics are still shown, and stay marked as old.
+            {
+                let _g = install_test_online_lyrics_mock(Arc::new(TestOnlineLyricsMock::default()));
+                let got = fetch(pref, &id).await.expect("saved lyrics");
+                assert_eq!(got.lines[0].translation.as_deref(), Some("清晨的信"), "{pref:?}");
+                let saved = load_local_online_lyrics_disk_cache_entry(&key).expect("entry");
+                assert_eq!(saved.version, 2, "{pref:?}");
+            }
+            invalidate_local_lyrics_cache();
+            let _g = install_test_online_lyrics_mock(online.clone());
+            let calls = online.netease_lyric_calls.load(Ordering::SeqCst);
+            for _ in 0..2 {
+                let got = fetch(pref, &id).await.expect("lyrics");
+                assert_eq!(
+                    texts_with_translations(&got),
+                    [("ラララ", None), ("朝の手紙", Some("清晨的信"))],
+                    "{pref:?}"
+                );
+                invalidate_local_lyrics_cache();
+            }
+            assert_eq!(online.netease_lyric_calls.load(Ordering::SeqCst), calls + 1, "{pref:?}");
+        }
+        set_test_online_lyrics_cache_dir_override(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

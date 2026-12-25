@@ -7332,26 +7332,25 @@ pub fn parse_netease_lyrics_json(json: &Value) -> Option<ParsedLyrics> {
         extract_netease_lyric_credits(l, &mut credits);
     }
 
-    let aux_selected: Option<(String, bool)> = [
-        (ytlrc, false),
-        (tlyric, false),
-        (yromalrc, true),
-        (romalrc, true),
-    ]
-    .into_iter()
-    .find_map(|(raw, is_roma)| {
-        let norm = normalize_aux_lyric_to_lrc(raw?);
-        (!norm.trim().is_empty()).then_some((norm, is_roma))
-    });
-    let aux_ref = aux_selected.as_ref().map(|(s, _)| s.as_str());
-    let used_roma_only = aux_selected
-        .as_ref()
-        .map(|(_, is_roma)| *is_roma)
-        .unwrap_or(false);
+    let aux = |raw: Option<&str>| {
+        raw.map(normalize_aux_lyric_to_lrc).filter(|s| !s.trim().is_empty())
+    };
+    let (word_tr, line_tr) = (aux(ytlrc), aux(tlyric));
+    let (word_tr, line_tr) = (word_tr.as_deref(), line_tr.as_deref());
+    let roma = if word_tr.is_none() && line_tr.is_none() {
+        aux(yromalrc).or_else(|| aux(romalrc))
+    } else {
+        None
+    };
+    let used_roma_only = roma.is_some();
 
     let mut parsed_opt = None;
     if let Some(y) = yrc {
-        if let Some(mut parsed) = lyrics::parse_yrc_lyrics(y, aux_ref) {
+        let with_aux = match roma.as_deref() {
+            Some(roma) => lyrics::parse_yrc_lyrics(y, Some(roma)),
+            None => lyrics::parse_yrc_lyrics_with_lrc(y, word_tr, lrc, line_tr),
+        };
+        if let Some(mut parsed) = with_aux {
             parsed.source_name = if used_roma_only {
                 "网易云逐字歌词 (YRC·音译)".to_string()
             } else {
@@ -7367,6 +7366,7 @@ pub fn parse_netease_lyrics_json(json: &Value) -> Option<ParsedLyrics> {
             } else {
                 "网易云歌词 (LRC)"
             };
+            let aux_ref = line_tr.or(word_tr).or(roma.as_deref());
             if let Some(parsed) = lyrics::parse_lrc_lyrics(l, aux_ref, label) {
                 parsed_opt = Some(parsed);
             }

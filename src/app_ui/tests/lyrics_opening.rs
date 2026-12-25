@@ -102,5 +102,7 @@ fn cover_flies_from_the_bar_to_the_lyrics_page_and_back() {
     ui.execute_action(UiAction::ToggleLyricsOverlay);
     assert!(flight(&mut ui, &mut r, 60).is_empty(), "nothing flies without a cover");
 
+    drop(ui);
+    drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
 }
