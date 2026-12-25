@@ -1930,8 +1930,8 @@ impl AppUi {
                     let sp_i = std::sync::Arc::clone(&sp_tok_m);
                     let chinese_names = std::sync::Arc::clone(&chinese_names);
                     async move {
-                        let (name, artist) = chinese_names
-                            .get(src.effective_adam_id_str())
+                        let (name, artist) = am_api::apple_song_number(&src)
+                            .and_then(|id| chinese_names.get(id))
                             .map_or((&src.name, &src.artist_name), |(name, artist)| (name, artist));
                         match target {
                             PlaybackBackend::AppleMusicNative

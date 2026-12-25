@@ -80,7 +80,7 @@ where
         end: Option<usize>,
     ) -> Result<QqPlaylistPage, String> {
         if let Some(page) = self.ready.remove(&offset) {
-            return page;
+            return self.or_again(offset, page).await;
         }
         let mut offsets = vec![offset];
         if let Some(end) = end {
@@ -93,9 +93,24 @@ where
         let pages =
             crate::http_client::join_ordered(offsets.iter().map(|&o| (self.fetcher)(o))).await;
         self.ready = offsets.into_iter().zip(pages).collect();
-        self.ready
-            .remove(&offset)
-            .unwrap_or_else(|| Ok(QqPlaylistPage::default()))
+        let page = self.ready.remove(&offset).unwrap_or_else(|| Ok(QqPlaylistPage::default()));
+        self.or_again(offset, page).await
+    }
+
+    /// A page that failed is asked for once more: without it the list ends there.
+    async fn or_again(
+        &self,
+        offset: usize,
+        page: Result<QqPlaylistPage, String>,
+    ) -> Result<QqPlaylistPage, String> {
+        if page.is_ok() {
+            return page;
+        }
+        let page = (self.fetcher)(offset).await;
+        if let Err(e) = &page {
+            crate::logger::warn("qq", &format!("第 {} 首之后的歌曲未能载入：{e}", offset));
+        }
+        page
     }
 }
 

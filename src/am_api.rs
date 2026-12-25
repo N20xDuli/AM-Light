@@ -1330,6 +1330,14 @@ fn localize_amp_url(url: String, locale: &str) -> String {
     }
 }
 
+/// The number Apple's catalog knows a song by. Songs of other services have numbers of their own,
+/// which mean another song there; their IDs carry the name of the service before a colon.
+pub fn apple_song_number(track: &crate::am_agent::AgentTrackInput) -> Option<&str> {
+    let id = track.effective_adam_id_str();
+    let apples = !track.id.contains(':') && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+    apples.then_some(id)
+}
+
 /// Title and artist by song ID as Apple's catalog has them in Chinese, for a search on a Chinese
 /// service. Empty when the app shows these names anyway; songs of other services are left out.
 pub async fn chinese_song_names(
@@ -1343,10 +1351,7 @@ pub async fn chinese_song_names(
         return names;
     }
     let sf = if storefront.trim().is_empty() { "cn" } else { storefront.trim() };
-    let ids: Vec<&str> = (tracks.iter())
-        .map(|t| t.effective_adam_id_str())
-        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
-        .collect();
+    let ids: Vec<&str> = tracks.iter().filter_map(apple_song_number).collect();
     for ids in ids.chunks(IDS_PER_REQUEST) {
         let url = format!("{AMP_API_BASE}v1/catalog/{sf}/songs?ids={}&l=zh-Hans-CN", ids.join(","));
         if let Ok(json) = fetch_amp_url(url, user_token.clone(), None, Some(sf.to_string())).await {
@@ -6532,6 +6537,15 @@ mod tests {
         let names = song_names_by_id(&json);
         assert_eq!(names, [("1".to_string(), ("千里之外".to_string(), "周杰伦".to_string()))]);
         assert!(song_names_by_id(&serde_json::json!({})).is_empty());
+        let song = |id: &str, number: &str| crate::am_agent::AgentTrackInput {
+            id: id.into(),
+            catalog_id: Some(number.into()),
+            ..Default::default()
+        };
+        assert_eq!(apple_song_number(&song("i.abc", "1440833098")), Some("1440833098"));
+        for other in ["ne:186016", "subsonic:home:42"] {
+            assert_eq!(apple_song_number(&song(other, "186016")), None, "{other}");
+        }
     }
 
     #[test]
