@@ -1466,8 +1466,8 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
         ui.on_wheel(-1.0);
         assert!(
             ui.bili_video_stage.left_scroll_target_y > 0.0
-                && ui.bili_video_stage.left_margin_flash_t > 0.5,
-            "scrolling in left outer blank margin must scroll left column and trigger margin flash"
+                && ui.bili_video_stage.left_scroll_hold_sec > 0.5,
+            "scrolling in left outer blank margin must scroll left column without drawing a left edge bar"
         );
         ui.mouse_pos = (1904.0, 500.0);
         ui.on_wheel(-1.0);
@@ -1476,6 +1476,22 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
             "scrolling in right outer blank margin must trigger right margin visual feedback"
         );
         ui.step_and_render_ex(r, 0.016, false);
+        // Verify NO pink edge progress bar is painted along the far-left blank margin (x=4..9)
+        let (bw, bh, bgra) = r.readback_backbuffer_bgra().expect("readback margin scroll proof");
+        let mut left_pink_px = 0u32;
+        for py in 80..(bh.saturating_sub(40)) {
+            for px in 4..10u32.min(bw) {
+                let idx = ((py as usize) * (bw as usize) + (px as usize)) * 4;
+                let (b, g, red) = (bgra[idx] as i32, bgra[idx + 1] as i32, bgra[idx + 2] as i32);
+                if red - g > 40 && red > 140 && b > 60 {
+                    left_pink_px += 1;
+                }
+            }
+        }
+        assert_eq!(
+            left_pink_px, 0,
+            "left outer blank margin must NOT render a left-edge progress bar (found {left_pink_px} pink pixels)"
+        );
         if let Some(ref d) = proof_dir {
             r.save_backbuffer_to_png(&d.join("15_bili_margin_scroll_feedback.png"))
                 .expect("save margin scroll feedback proof");
@@ -2042,5 +2058,95 @@ fn ui_polish_volume_modals_bili_piliplus_proof() {
         }
         ui.close_settings_overlay();
         assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    });
+}
+
+#[test]
+fn real_bv1zvu_hevc_and_avc_48frame_dxva_no_aliasing_and_monotonic_pts() {
+    let Some(sample_dir) = std::env::var_os("AMLIGHT_REAL_VIDEO_SAMPLE_DIR").map(PathBuf::from)
+    else {
+        return;
+    };
+    with_renderer(|r| {
+        for fname in ["bv_hevc.m4s", "bv_avc.m4s"] {
+            let path = sample_dir.join(fname);
+            if !path.is_file() {
+                continue;
+            }
+            let (backend, frames) =
+                crate::bili_video::test_decode_consecutive_frames_with_3_live_pins(
+                    &path,
+                    r.mf_dxgi_device_manager(),
+                    r.d3d_device(),
+                    48,
+                )
+                .unwrap_or_else(|e| panic!("failed decoding {fname}: {e}"));
+            assert!(
+                frames.len() >= 24,
+                "{fname}: expected >= 24 decoded frames, got {}",
+                frames.len()
+            );
+            let mut prev_pts = -1.0f64;
+            let mut distinct_ptrs = std::collections::HashSet::new();
+            for f in &frames {
+                assert!(
+                    f.pts_sec + 1e-6 >= prev_pts,
+                    "{fname}: non-monotonic PTS at frame {}: {:.4} < {:.4}",
+                    f.frame_seq,
+                    f.pts_sec,
+                    prev_pts
+                );
+                prev_pts = f.pts_sec;
+                if let Some(ref tex) = f.dxgi_texture {
+                    use windows::core::Interface;
+                    distinct_ptrs.insert(tex.as_raw() as usize);
+                }
+                // Exercise real D2D zero-copy DXGI render + LockDevice + EndDraw per frame!
+                r.begin_draw(Color::rgb(0, 0, 0));
+                let dst = RectF::new(0.0, 0.0, 854.0, 360.0);
+                if let Some(ref tex) = f.dxgi_texture {
+                    let _ = r.draw_dxgi_video_frame_ex(
+                        fname,
+                        f.width,
+                        f.height,
+                        f.frame_seq,
+                        tex,
+                        dst,
+                        0.0,
+                        1.0,
+                        false,
+                    );
+                } else {
+                    let _ = r.draw_bgra_video_frame_ex(
+                        fname,
+                        f.width,
+                        f.height,
+                        f.frame_seq,
+                        &f.bgra,
+                        dst,
+                        0.0,
+                        1.0,
+                        false,
+                    );
+                }
+                r.end_draw_and_present(false);
+            }
+            eprintln!(
+                "REAL_BV1ZVU_DECODE file={fname} backend={backend:?} frames={} distinct_dxgi_tex={} pts=[{:.3}..{:.3}] d2d_errors={}",
+                frames.len(),
+                distinct_ptrs.len(),
+                frames.first().map(|f| f.pts_sec).unwrap_or(0.0),
+                frames.last().map(|f| f.pts_sec).unwrap_or(0.0),
+                r.total_d2d_end_draw_errors()
+            );
+            if backend.is_hardware() {
+                assert!(
+                    distinct_ptrs.len() >= 4,
+                    "{fname}: hardware DXVA 4-slot lease ring must use >= 4 distinct textures under 3-frame pin, got {}",
+                    distinct_ptrs.len()
+                );
+            }
+            assert_eq!(r.total_d2d_end_draw_errors(), 0);
+        }
     });
 }

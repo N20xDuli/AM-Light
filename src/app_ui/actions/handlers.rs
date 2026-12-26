@@ -836,6 +836,10 @@ impl AppUi {
                     self.smtc.artwork_url = stage_art.clone();
                 }
                 self.smtc.position_sec = 0.0;
+                self.smtc.status = "Paused".to_string();
+                self.playhead_anchor_sec = 0.0;
+                self.playhead_anchor_inst = Instant::now();
+                self.smtc_anchor_calibrated = false;
                 self.smtc.backend_mode = "bilibili".to_string();
                 self.playing_backend = Some(PlaybackBackend::Bilibili);
                 native_player::set_bili_video_stage_open(true);
@@ -844,6 +848,8 @@ impl AppUi {
             let transition_gen = native_player::begin_track_transition_gen();
             self.begin_optimistic_playback_loading(None, Some(id.clone()));
             if open_stage_now {
+                self.smtc.status = "Paused".to_string();
+                native_player::set_bili_video_startup_hold(true);
                 self.open_bili_video_stage_from(origin, stage_art);
             }
             self.rt.spawn(async move {

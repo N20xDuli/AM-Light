@@ -231,15 +231,12 @@ impl AppUi {
                         self.bili_video_stage.right_scroll_vel_y = 0.0;
                     }
                 } else if left_r.w > 0.0 {
-                    let in_left_margin = mx < left_r.x;
                     let in_single_right_margin = right_r.w <= 0.0 && mx > left_r.right();
                     self.bili_video_stage.left_scroll_target_y =
                         (self.bili_video_stage.left_scroll_target_y - px)
                             .clamp(0.0, self.bili_video_stage.left_max_scroll_y.max(0.0));
                     self.bili_video_stage.left_scroll_hold_sec = 1.05;
-                    if in_left_margin {
-                        self.bili_video_stage.left_margin_flash_t = 1.0;
-                    } else if in_single_right_margin {
+                    if in_single_right_margin {
                         self.bili_video_stage.right_margin_flash_t = 1.0;
                     }
                     if self.settings.reduce_motion {

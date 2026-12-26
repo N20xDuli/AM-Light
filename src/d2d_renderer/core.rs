@@ -69,26 +69,40 @@ impl D2DRenderer {
             let d3d_feature_level = d3d_device.GetFeatureLevel();
 
             // Enable thread-safe immediate-context protection for shared MF DXVA video threads.
+            let mut d3d_multithread: Option<ID3D11Multithread> = None;
             if let Ok(mt) = d3d_device.cast::<ID3D11Multithread>() {
                 let _ = mt.SetMultithreadProtected(true);
+                d3d_multithread = Some(mt);
             }
             if let Ok(ctx) = d3d_device.GetImmediateContext() {
                 if let Ok(mt) = ctx.cast::<ID3D11Multithread>() {
                     let _ = mt.SetMultithreadProtected(true);
+                    if d3d_multithread.is_none() {
+                        d3d_multithread = Some(mt);
+                    }
                 }
             }
 
             let mut mf_dxgi_device_manager: Option<IMFDXGIDeviceManager> = None;
             let mut mf_dxgi_reset_token: u32 = 0;
+            let mut mf_dev_handle = windows::Win32::Foundation::HANDLE::default();
             if d3d_video_support {
                 let mut token: u32 = 0;
                 if let Some(mgr) = crate::win_compat::try_create_mf_dxgi_device_manager(&mut token) {
                     if mgr.ResetDevice(&d3d_device, token).is_ok() {
+                        if let Ok(h) = mgr.OpenDeviceHandle() {
+                            mf_dev_handle = h;
+                        }
                         mf_dxgi_device_manager = Some(mgr);
                         mf_dxgi_reset_token = token;
                     }
                 }
             }
+            let d3d_lock = D3dRenderLockHost::new(
+                mf_dxgi_device_manager.clone(),
+                mf_dev_handle,
+                d3d_multithread,
+            );
 
             let dxgi_device: IDXGIDevice = d3d_device
                 .cast()
@@ -1292,7 +1306,7 @@ impl D2DRenderer {
                 supports_fp16_effects,
                 lyrics_aurora_pipeline: LyricsAuroraPipeline::HighPrecision,
                 visual_render_tier: VisualRenderTier::default(),
-                aurora_opt: aurora_and_media::AuroraOptState::default(),
+                aurora_opt: aurora_and_media::AuroraOptState::with_d3d_lock(d3d_lock),
                 mesh_feather_brush,
                 mesh_feather_brush_legacy,
                 cherenkov_brush,
@@ -2389,10 +2403,17 @@ impl D2DRenderer {
     }
 
     #[inline]
+    pub(in crate::d2d_renderer) fn lock_d3d_render(&self) -> D3dRenderLockGuard<'_> {
+        self.aurora_opt.d3d_lock.lock()
+    }
+
+    #[inline]
     pub(in crate::d2d_renderer) fn flush_dc(&self) {
+        let _d3d_lock = self.lock_d3d_render();
         unsafe {
             let _ = self.dc.Flush(None, None);
         }
+        drop(_d3d_lock);
         self.dc_flush_seq.set(self.dc_flush_seq.get().wrapping_add(1));
     }
 
@@ -2528,10 +2549,12 @@ impl D2DRenderer {
                 colorContext: std::mem::ManuallyDrop::new(None),
             };
 
-            let bmp = self
-                .dc
-                .CreateBitmapFromDxgiSurface(&surface, Some(&props))
-                .map_err(|e| format!("CreateBitmapFromDxgiSurface 失败: {e}"))?;
+            let bmp = {
+                let _d3d_lock = self.lock_d3d_render();
+                self.dc
+                    .CreateBitmapFromDxgiSurface(&surface, Some(&props))
+                    .map_err(|e| format!("CreateBitmapFromDxgiSurface 失败: {e}"))?
+            };
 
             self.dc.SetTarget(&bmp);
             self.dc.SetDpi(dpi, dpi);
@@ -3194,7 +3217,10 @@ impl D2DRenderer {
             self.suspend_dirty_clip();
             self.dirty_state.borrow_mut().active_dirty_clip_px = None;
 
-            let hr_end = self.dc.EndDraw(None, None);
+            let hr_end = {
+                let _d3d_lock = self.lock_d3d_render();
+                self.dc.EndDraw(None, None)
+            };
             self.dc_flush_seq.set(self.dc_flush_seq.get().wrapping_add(1));
             if hr_end.is_err() {
                 self.bump_stat(|st| st.d2d_end_draw_errors = st.d2d_end_draw_errors.saturating_add(1));
@@ -3359,28 +3385,32 @@ impl D2DRenderer {
             ) else {
                 return false;
             };
-            d3d_ctx.CopyResource(&dst_res, &src_res);
-            let Ok(surface) = copy_tex.cast::<IDXGISurface>() else {
-                return false;
-            };
-            let dpi = 96.0 * self.dpi_scale;
-            let alpha_mode = if self.premultiplied_swapchain {
-                D2D1_ALPHA_MODE_PREMULTIPLIED
-            } else {
-                D2D1_ALPHA_MODE_IGNORE
-            };
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: alpha_mode,
-                },
-                dpiX: dpi,
-                dpiY: dpi,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                colorContext: std::mem::ManuallyDrop::new(None),
-            };
-            let Ok(bmp) = self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) else {
-                return false;
+            let bmp = {
+                let _d3d_lock = self.lock_d3d_render();
+                d3d_ctx.CopyResource(&dst_res, &src_res);
+                let Ok(surface) = copy_tex.cast::<IDXGISurface>() else {
+                    return false;
+                };
+                let dpi = 96.0 * self.dpi_scale;
+                let alpha_mode = if self.premultiplied_swapchain {
+                    D2D1_ALPHA_MODE_PREMULTIPLIED
+                } else {
+                    D2D1_ALPHA_MODE_IGNORE
+                };
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: alpha_mode,
+                    },
+                    dpiX: dpi,
+                    dpiY: dpi,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                let Ok(bmp) = self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) else {
+                    return false;
+                };
+                bmp
             };
             self.theme_crossfade_bmp = Some(bmp);
             true
@@ -3864,41 +3894,44 @@ impl D2DRenderer {
             };
             let src_surface: IDXGISurface =
                 src_tex.cast().map_err(|e| format!("src IDXGISurface: {e}"))?;
-            let src_bmp = self
-                .dc
-                .CreateBitmapFromDxgiSurface(
-                    &src_surface,
-                    Some(&D2D1_BITMAP_PROPERTIES1 {
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: src_alpha_mode,
-                        },
-                        dpiX: dpi,
-                        dpiY: dpi,
-                        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                        colorContext: std::mem::ManuallyDrop::new(None),
-                    }),
-                )
-                .map_err(|e| format!("CreateBitmapFromDxgiSurface src: {e}"))?;
-
             let dst_surface: IDXGISurface =
                 dst_tex.cast().map_err(|e| format!("dst IDXGISurface: {e}"))?;
-            let dst_bmp = self
-                .dc
-                .CreateBitmapFromDxgiSurface(
-                    &dst_surface,
-                    Some(&D2D1_BITMAP_PROPERTIES1 {
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                        },
-                        dpiX: dpi,
-                        dpiY: dpi,
-                        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-                        colorContext: std::mem::ManuallyDrop::new(None),
-                    }),
-                )
-                .map_err(|e| format!("CreateBitmapFromDxgiSurface dst: {e}"))?;
+            let (src_bmp, dst_bmp) = {
+                let _d3d_lock = self.lock_d3d_render();
+                let src_bmp = self
+                    .dc
+                    .CreateBitmapFromDxgiSurface(
+                        &src_surface,
+                        Some(&D2D1_BITMAP_PROPERTIES1 {
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: src_alpha_mode,
+                            },
+                            dpiX: dpi,
+                            dpiY: dpi,
+                            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                            colorContext: std::mem::ManuallyDrop::new(None),
+                        }),
+                    )
+                    .map_err(|e| format!("CreateBitmapFromDxgiSurface src: {e}"))?;
+                let dst_bmp = self
+                    .dc
+                    .CreateBitmapFromDxgiSurface(
+                        &dst_surface,
+                        Some(&D2D1_BITMAP_PROPERTIES1 {
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                            },
+                            dpiX: dpi,
+                            dpiY: dpi,
+                            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                            colorContext: std::mem::ManuallyDrop::new(None),
+                        }),
+                    )
+                    .map_err(|e| format!("CreateBitmapFromDxgiSurface dst: {e}"))?;
+                (src_bmp, dst_bmp)
+            };
 
             // 3. Composite with the exact shared WindowTransitionSample transform & opacity
             let lw = (w as f32) / self.dpi_scale.max(1.0);
@@ -3943,7 +3976,10 @@ impl D2DRenderer {
                 );
             }
             self.dc.SetTransform(&Matrix3x2::identity());
-            let hr_end = self.dc.EndDraw(None, None);
+            let hr_end = {
+                let _d3d_lock = self.lock_d3d_render();
+                self.dc.EndDraw(None, None)
+            };
             self.dc_flush_seq.set(self.dc_flush_seq.get().wrapping_add(1));
 
             // Always restore original swapchain backbuffer target before returning

@@ -317,8 +317,14 @@ impl AppUi {
             self.playback_loading_track_id = None;
             self.playback_loading_container_id = None;
             if self.smtc.status == "Playing" && !self.smtc_anchor_calibrated {
-                self.playhead_anchor_inst = Instant::now();
-                self.smtc_anchor_calibrated = true;
+                let native_uncalibrated = playing_be.uses_native_stream_player() && {
+                    let live = crate::native_player::live_audio_clock();
+                    live.active && !live.calibrated
+                };
+                if !native_uncalibrated {
+                    self.playhead_anchor_inst = Instant::now();
+                    self.smtc_anchor_calibrated = true;
+                }
             }
         }
 
@@ -1068,7 +1074,59 @@ impl AppUi {
                         }
                     }
                 } else if self.smtc.status == "Playing" {
-                    if self.playback_loading
+                    let active_be = self.effective_playing_backend();
+                    let in_optimistic_seek = self
+                        .smtc_optimistic_seek
+                        .is_some_and(|(_, inst)| inst.elapsed().as_secs_f64() < 2.5);
+                    if active_be.uses_native_stream_player() && !in_optimistic_seek {
+                        let live = crate::native_player::live_audio_clock();
+                        if live.active {
+                            let dur = if self.smtc.duration_sec.is_finite()
+                                && self.smtc.duration_sec > 0.0
+                            {
+                                self.smtc.duration_sec
+                            } else {
+                                f64::MAX
+                            };
+                            if !live.is_playing || !live.calibrated {
+                                // HOLD position at `live.position_sec` (ZERO phantom wall-clock
+                                // progress while audio is stalled, uncalibrated, or held!).
+                                let held_pos = live.position_sec.clamp(0.0, dur);
+                                self.smtc.position_sec = held_pos;
+                                self.playhead_anchor_sec = held_pos;
+                                self.playhead_anchor_inst = Instant::now();
+                            } else {
+                                let dt_ext = live
+                                    .anchor_instant
+                                    .map(|t| t.elapsed().as_secs_f64().clamp(0.0, 0.25))
+                                    .unwrap_or(0.0);
+                                let target_pos = (live.position_sec
+                                    + dt_ext * live.playback_rate.max(0.1))
+                                .clamp(0.0, dur);
+                                self.smtc.position_sec = target_pos;
+                                self.playhead_anchor_sec = target_pos;
+                                self.playhead_anchor_inst = Instant::now();
+                            }
+                        } else if self.playback_loading
+                            || (!self.smtc_anchor_calibrated && self.playhead_anchor_sec <= 0.02)
+                        {
+                            // Hold at `playhead_anchor_sec` (typically `0.0s`) during startup buffering
+                            // until calibrated audio onset arrives — prevents premature `0:00 -> 0:01`
+                            // wall-clock drift and prevents poisoning `playhead_startup_floor_sec`.
+                            self.smtc.position_sec = self.playhead_anchor_sec;
+                        } else {
+                            let rate = native_player::get_playback_rate();
+                            let live = self.playhead_anchor_sec
+                                + self.playhead_anchor_inst.elapsed().as_secs_f64() * rate;
+                            let clamped_live = if self.smtc.duration_sec > 0.0 {
+                                live.min(self.smtc.duration_sec)
+                            } else {
+                                live
+                            };
+                            self.smtc.position_sec =
+                                self.apply_playhead_startup_monotonic_floor(clamped_live, true);
+                        }
+                    } else if self.playback_loading
                         || (!self.smtc_anchor_calibrated && self.playhead_anchor_sec <= 0.02)
                     {
                         // Hold at `playhead_anchor_sec` (typically `0.0s`) during startup buffering
@@ -1076,7 +1134,7 @@ impl AppUi {
                         // wall-clock drift and prevents poisoning `playhead_startup_floor_sec`.
                         self.smtc.position_sec = self.playhead_anchor_sec;
                     } else {
-                        let rate = if self.effective_playing_backend().uses_native_stream_player() {
+                        let rate = if active_be.uses_native_stream_player() {
                             native_player::get_playback_rate()
                         } else {
                             1.0

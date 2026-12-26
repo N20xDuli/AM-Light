@@ -348,7 +348,6 @@ pub struct BiliVideoStageState {
     pub right_scroll_active_t: f32,
     pub left_scroll_active_target: f32,
     pub right_scroll_active_target: f32,
-    pub left_margin_flash_t: f32,
     pub right_margin_flash_t: f32,
     pub active_popover: Option<BiliVideoPopover>,
     pub popover_anchor: RectF,
@@ -404,6 +403,7 @@ pub struct BiliVideoStageState {
     pub awaiting_startup_started_at: Option<Instant>,
     pub startup_resume_playing: bool,
     pub startup_hold_audio_paused: bool,
+    pub presented_frame_session_id: u64,
     pub right_key_down_at: Option<Instant>,
     pub right_key_long_press_active: bool,
     pub shortcut_osd: Option<(String, Instant)>,
@@ -504,7 +504,6 @@ impl Default for BiliVideoStageState {
             right_scroll_active_t: 0.0,
             left_scroll_active_target: 0.0,
             right_scroll_active_target: 0.0,
-            left_margin_flash_t: 0.0,
             right_margin_flash_t: 0.0,
             active_popover: None,
             popover_anchor: RectF::default(),
@@ -560,6 +559,7 @@ impl Default for BiliVideoStageState {
             awaiting_startup_started_at: None,
             startup_resume_playing: false,
             startup_hold_audio_paused: false,
+            presented_frame_session_id: 0,
             right_key_down_at: None,
             right_key_long_press_active: false,
             shortcut_osd: None,
@@ -606,7 +606,6 @@ impl BiliVideoStageState {
                 || self.right_scroll_hold_sec > 0.005
                 || (self.left_scroll_active_t - self.left_scroll_active_target).abs() > 0.01
                 || (self.right_scroll_active_t - self.right_scroll_active_target).abs() > 0.01
-                || self.left_margin_flash_t > 0.005
                 || self.right_margin_flash_t > 0.005)
     }
 
@@ -1150,6 +1149,18 @@ impl AppUi {
         ) && !track_id.is_empty()
         {
             self.dispatch_bili_video_and_danmaku(track_id);
+        } else if native_player::is_bili_video_hold_audio() {
+            if !self.bili_video_stage.is_launch_anim_active()
+                && self.bili_video_engine.has_frame()
+            {
+                self.bili_video_stage.awaiting_startup_video_ready = true;
+                self.bili_video_stage.awaiting_startup_started_at = Some(Instant::now());
+                self.bili_video_stage.startup_resume_playing = !self.paused_by_user;
+                self.bili_video_stage.startup_hold_audio_paused = true;
+                self.sync_bili_video_stage_track_and_clock(false);
+            } else {
+                self.arm_bili_video_startup_wait();
+            }
         }
     }
 
@@ -1182,10 +1193,21 @@ impl AppUi {
             self.bili_video_stage.launch_from_rect = None;
             self.bili_video_stage.launch_artwork_url = None;
             self.bili_video_stage.launch_started_at = None;
-        } else if self.bili_video_stage.is_launch_anim_active()
+        } else if (self.bili_video_stage.is_launch_anim_active()
+            || native_player::is_bili_video_hold_audio())
             && !self.bili_video_stage.awaiting_startup_video_ready
         {
-            self.arm_bili_video_startup_wait();
+            if !self.bili_video_stage.is_launch_anim_active()
+                && self.bili_video_engine.has_frame()
+            {
+                self.bili_video_stage.awaiting_startup_video_ready = true;
+                self.bili_video_stage.awaiting_startup_started_at = Some(Instant::now());
+                self.bili_video_stage.startup_resume_playing = !self.paused_by_user;
+                self.bili_video_stage.startup_hold_audio_paused = true;
+                self.sync_bili_video_stage_track_and_clock(false);
+            } else {
+                self.arm_bili_video_startup_wait();
+            }
         }
     }
 
@@ -1234,7 +1256,6 @@ impl AppUi {
         self.bili_video_stage.right_scroll_active_t = 0.0;
         self.bili_video_stage.left_scroll_active_target = 0.0;
         self.bili_video_stage.right_scroll_active_target = 0.0;
-        self.bili_video_stage.left_margin_flash_t = 0.0;
         self.bili_video_stage.right_margin_flash_t = 0.0;
         self.bili_video_stage.aspect_rect_anim_active = false;
         self.bili_video_stage.layout_mode_transition_t = 1.0;
@@ -1261,6 +1282,7 @@ impl AppUi {
         self.bili_video_stage.resolve_epoch = self.bili_video_stage.resolve_epoch.wrapping_add(1);
         self.bili_video_stage.comments_epoch = self.bili_video_stage.comments_epoch.wrapping_add(1);
         self.bili_video_stage.active_track_id.clear();
+        self.bili_video_stage.presented_frame_session_id = 0;
         self.clear_bili_video_seek_wait();
         self.clear_bili_video_startup_wait();
         self.release_bili_speed_boost();
@@ -1545,6 +1567,7 @@ impl AppUi {
         self.bili_video_stage.resolve_epoch = self.bili_video_stage.resolve_epoch.wrapping_add(1);
         let epoch = self.bili_video_stage.resolve_epoch;
         self.bili_video_stage.active_track_id = track_id.clone();
+        self.bili_video_stage.presented_frame_session_id = 0;
         if !same_track {
             self.bili_video_stage.danmaku_items.clear();
             self.bili_video_stage.danmaku_cache.clear();
@@ -1605,7 +1628,6 @@ impl AppUi {
             self.bili_video_stage.pip_info_max_scroll_y = 0.0;
             self.bili_video_stage.left_scroll_hold_sec = 0.0;
             self.bili_video_stage.right_scroll_hold_sec = 0.0;
-            self.bili_video_stage.left_margin_flash_t = 0.0;
             self.bili_video_stage.right_margin_flash_t = 0.0;
             self.bili_video_stage.pip_active = false;
             self.bili_video_stage.pip_visual_t = 0.0;
@@ -2158,6 +2180,7 @@ impl AppUi {
             self.clear_bili_video_startup_wait();
             return;
         }
+        self.bili_video_stage.presented_frame_session_id = 0;
         native_player::set_bili_video_startup_hold(true);
         self.bili_video_engine.set_startup_hold(true);
         self.bili_video_stage.awaiting_startup_video_ready = true;
@@ -2165,17 +2188,13 @@ impl AppUi {
         self.bili_video_stage.startup_resume_playing = !self.paused_by_user;
         self.bili_video_stage.startup_hold_audio_paused = true;
         if self.smtc.status == "Playing" {
-            native_player::pause_immediate_sync();
-            self.bili_video_stage.internal_seek_pause_guard = true;
-            self.control_player("pause", None);
-            self.bili_video_stage.internal_seek_pause_guard = false;
-            if self.wake_hwnd == 0 {
-                self.smtc.status = "Paused".to_string();
-                if self.smtc.position_sec < 2.5 {
-                    self.smtc.position_sec = 0.0;
-                    self.playhead_anchor_sec = 0.0;
-                    self.playhead_anchor_inst = Instant::now();
-                }
+            let _ = crate::native_player::pause_for_video_sync_if_playing();
+            self.smtc.status = "Paused".to_string();
+            self.smtc_anchor_calibrated = false;
+            if self.wake_hwnd == 0 && self.smtc.position_sec < 2.5 {
+                self.smtc.position_sec = 0.0;
+                self.playhead_anchor_sec = 0.0;
+                self.playhead_anchor_inst = Instant::now();
             }
         }
     }
@@ -2190,10 +2209,9 @@ impl AppUi {
         self.bili_video_stage.seek_pause_resume_playing = was_playing;
         if was_playing && self.bili_video_engine.is_loading_or_seeking() {
             let saved_pos = self.smtc.position_sec.max(0.0);
-            native_player::pause_immediate_sync();
-            self.bili_video_stage.internal_seek_pause_guard = true;
-            self.control_player("pause", None);
-            self.bili_video_stage.internal_seek_pause_guard = false;
+            let _ = crate::native_player::pause_for_video_sync_if_playing();
+            self.smtc.status = "Paused".to_string();
+            self.smtc_anchor_calibrated = false;
             self.smtc.position_sec = saved_pos;
             self.playhead_anchor_sec = saved_pos;
             self.playhead_anchor_inst = Instant::now();
@@ -2221,10 +2239,9 @@ impl AppUi {
             && (self.bili_video_engine.is_loading_or_seeking()
                 || (clamped - self.smtc.position_sec).abs() > 0.35);
         if pre_paused {
-            native_player::pause_immediate_sync();
-            self.bili_video_stage.internal_seek_pause_guard = true;
-            self.control_player("pause", None);
-            self.bili_video_stage.internal_seek_pause_guard = false;
+            let _ = crate::native_player::pause_for_video_sync_if_playing();
+            self.smtc.status = "Paused".to_string();
+            self.smtc_anchor_calibrated = false;
         }
         self.control_player("seek", Some(clamped));
         self.sync_bili_video_stage_track_and_clock(true);
@@ -2234,10 +2251,9 @@ impl AppUi {
             self.bili_video_stage.awaiting_seek_started_at = Some(Instant::now());
             self.bili_video_stage.seek_pause_resume_playing = should_resume;
             if !pre_paused && (self.smtc.status == "Playing" || self.playback_loading) {
-                native_player::pause_immediate_sync();
-                self.bili_video_stage.internal_seek_pause_guard = true;
-                self.control_player("pause", None);
-                self.bili_video_stage.internal_seek_pause_guard = false;
+                let _ = crate::native_player::pause_for_video_sync_if_playing();
+                self.smtc.status = "Paused".to_string();
+                self.smtc_anchor_calibrated = false;
             }
             self.smtc.position_sec = clamped;
             self.playhead_anchor_sec = clamped;
@@ -2283,7 +2299,7 @@ impl AppUi {
                 && bv == self.bili_video_stage.active_bvid
                 && match (cid_opt.filter(|&c| c > 0), self.bili_video_stage.active_cid) {
                     (Some(c1), c2) if c2 > 0 => c1 == c2,
-                    _ => true,
+                    _ => false,
                 }
         } else {
             false
@@ -2305,25 +2321,36 @@ impl AppUi {
                 self.bili_video_stage.startup_hold_audio_paused = true;
             }
             if self.smtc.status == "Playing" {
-                native_player::pause_immediate_sync();
-                self.bili_video_stage.internal_seek_pause_guard = true;
-                self.control_player("pause", None);
-                self.bili_video_stage.internal_seek_pause_guard = false;
-                if self.wake_hwnd == 0 {
-                    self.smtc.status = "Paused".to_string();
-                }
+                let _ = crate::native_player::pause_for_video_sync_if_playing();
+                self.smtc.status = "Paused".to_string();
+                self.smtc_anchor_calibrated = false;
             }
         }
 
         if self.bili_video_stage.awaiting_startup_video_ready && !launch_blocking {
+            let startup_timeout_sec = if self.bili_video_engine.is_actively_probing_or_buffering() {
+                18.0
+            } else {
+                8.0
+            };
             let timed_out = self
                 .bili_video_stage
                 .awaiting_startup_started_at
-                .is_some_and(|t| t.elapsed().as_secs_f32() >= 8.0);
+                .is_some_and(|t| t.elapsed().as_secs_f32() >= startup_timeout_sec);
             let failed =
                 matches!(self.bili_video_engine.status(), BiliVideoStatus::Unavailable(_));
-            let video_ready = self.bili_video_engine.is_seek_settled()
-                || (self.bili_video_engine.has_frame() && self.smtc.position_sec < 3.0);
+            let has_frame = self.bili_video_engine.has_frame();
+            let active_sid = self.bili_video_engine.active_session_id();
+            let base_video_ready = self.bili_video_engine.is_seek_settled()
+                || (has_frame && self.smtc.position_sec < 3.0);
+            let video_ready = if self.wake_hwnd != 0 {
+                base_video_ready
+                    && has_frame
+                    && (active_sid == 0
+                        || self.bili_video_stage.presented_frame_session_id == active_sid)
+            } else {
+                base_video_ready
+            };
             let audio_preroll_ready =
                 self.wake_hwnd == 0 || native_player::is_audio_preroll_ready();
             if (video_ready && audio_preroll_ready) || failed || timed_out {
@@ -2331,8 +2358,17 @@ impl AppUi {
                 let held = self.bili_video_stage.startup_hold_audio_paused;
                 self.clear_bili_video_startup_wait();
                 if resume && !self.paused_by_user {
-                    let rewind_to_zero =
-                        self.smtc.position_sec > 0.05 && self.smtc.position_sec < 3.0;
+                    let live_pos = if self.wake_hwnd != 0 {
+                        let live = crate::native_player::live_audio_clock();
+                        if live.active {
+                            live.position_sec.max(self.smtc.position_sec)
+                        } else {
+                            self.smtc.position_sec
+                        }
+                    } else {
+                        self.smtc.position_sec
+                    };
+                    let rewind_to_zero = live_pos > 0.05 && live_pos < 3.0;
                     if self.wake_hwnd != 0
                         && native_player::release_bili_startup_hold_and_play(rewind_to_zero)
                     {
@@ -2342,10 +2378,14 @@ impl AppUi {
                         self.smtc.status = "Playing".to_string();
                         if rewind_to_zero {
                             self.smtc.position_sec = 0.0;
-                            self.playhead_anchor_sec = 0.0;
-                            self.playhead_anchor_inst = Instant::now();
-                            self.smtc_anchor_calibrated = false;
                         }
+                        self.playhead_anchor_sec = if rewind_to_zero {
+                            0.0
+                        } else {
+                            self.smtc.position_sec
+                        };
+                        self.playhead_anchor_inst = Instant::now();
+                        self.smtc_anchor_calibrated = false;
                     } else {
                         native_player::set_bili_video_startup_hold(false);
                         let audio_ready = !self.playback_loading
@@ -2378,17 +2418,13 @@ impl AppUi {
                 self.bili_video_stage.startup_hold_audio_paused = true;
                 native_player::set_bili_video_startup_hold(true);
                 self.bili_video_engine.set_startup_hold(true);
-                native_player::pause_immediate_sync();
-                self.bili_video_stage.internal_seek_pause_guard = true;
-                self.control_player("pause", None);
-                self.bili_video_stage.internal_seek_pause_guard = false;
-                if self.wake_hwnd == 0 {
-                    self.smtc.status = "Paused".to_string();
-                    if self.smtc.position_sec < 2.5 {
-                        self.smtc.position_sec = 0.0;
-                        self.playhead_anchor_sec = 0.0;
-                        self.playhead_anchor_inst = Instant::now();
-                    }
+                let _ = crate::native_player::pause_for_video_sync_if_playing();
+                self.smtc.status = "Paused".to_string();
+                self.smtc_anchor_calibrated = false;
+                if self.wake_hwnd == 0 && self.smtc.position_sec < 2.5 {
+                    self.smtc.position_sec = 0.0;
+                    self.playhead_anchor_sec = 0.0;
+                    self.playhead_anchor_inst = Instant::now();
                 }
             }
         }
@@ -2629,8 +2665,6 @@ impl AppUi {
             (self.bili_video_stage.left_scroll_hold_sec - dt).max(0.0);
         self.bili_video_stage.right_scroll_hold_sec =
             (self.bili_video_stage.right_scroll_hold_sec - dt).max(0.0);
-        self.bili_video_stage.left_margin_flash_t =
-            (self.bili_video_stage.left_margin_flash_t - dt / 0.65).max(0.0);
         self.bili_video_stage.right_margin_flash_t =
             (self.bili_video_stage.right_margin_flash_t - dt / 0.65).max(0.0);
         let is_playing = self.smtc.status == "Playing" && !self.playback_loading;
@@ -3138,6 +3172,14 @@ impl AppUi {
             );
         }
 
+        if self.bili_video_stage.awaiting_startup_video_ready
+            && self.wake_hwnd != 0
+            && !self.bili_video_stage.is_launch_anim_active()
+            && self.bili_video_stage.presented_frame_session_id != 0
+        {
+            self.sync_bili_video_stage_track_and_clock(false);
+        }
+
         self.draw_bili_video_popover(r, win_rect, glass_off);
         self.draw_bili_video_confirm(r, win_rect);
     }
@@ -3348,6 +3390,8 @@ impl AppUi {
             });
             if let Some(drawn_rect) = drawn_opt {
                 fit_rect = drawn_rect;
+                self.bili_video_stage.presented_frame_session_id =
+                    self.bili_video_engine.active_session_id();
             }
         } else {
             r.fill_rounded_rect(fit_rect, corner_r, Color::rgb(14, 16, 22));
@@ -4117,21 +4161,7 @@ impl AppUi {
             );
         }
 
-        // Subtle luminous edge scroll indicators when wheeling inside outer blank margins.
-        let left_margin_w = left_scroll_rect.x - win_rect.x;
-        if left_margin_w >= 12.0 && self.bili_video_stage.left_margin_flash_t > 0.01 {
-            draw_bili_margin_edge_indicator(
-                r,
-                win_rect.x + 5.0,
-                body_rect.y + 18.0,
-                (body_rect.h - 36.0).max(40.0),
-                left_sb_scroll_y,
-                left_sb_max_y,
-                left_scroll_rect.h,
-                left_content_h,
-                self.bili_video_stage.left_margin_flash_t,
-            );
-        }
+        // Subtle luminous edge scroll indicator when wheeling inside the right outer blank margin.
         if self.bili_video_stage.right_margin_flash_t > 0.01 {
             if let Some(rr) = right_scroll_rect_opt {
                 let right_margin_w = win_rect.right() - rr.right();

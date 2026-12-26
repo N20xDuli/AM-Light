@@ -4251,6 +4251,12 @@ impl AppUi {
             }
         } else {
             self.playback_loading_track_id = None;
+            if self.bili_video_stage.open || native_player::is_bili_video_hold_audio() {
+                self.smtc.status = "Paused".to_string();
+                self.smtc.position_sec = 0.0;
+                self.playhead_anchor_sec = 0.0;
+                self.playhead_anchor_inst = Instant::now();
+            }
         }
     }
 
@@ -4918,7 +4924,7 @@ impl AppUi {
                 self.native_seek_wait_seq = 0;
                 self.playhead_anchor_sec = st.position_sec;
                 self.playhead_anchor_inst = now;
-                self.smtc_anchor_calibrated = st.position_is_calibrated;
+                self.smtc_anchor_calibrated = st.position_is_calibrated && st.status == "Playing";
                 if st.timeline_updated_univ != 0 {
                     self.last_smtc_timeline_univ = st.timeline_updated_univ;
                 }
@@ -5064,7 +5070,7 @@ impl AppUi {
                         if st.position_is_calibrated {
                             self.playhead_anchor_sec = st.position_sec;
                             self.playhead_anchor_inst = now;
-                            self.smtc_anchor_calibrated = true;
+                            self.smtc_anchor_calibrated = st.status == "Playing";
                         } else {
                             st.position_sec = expected_clamped;
                             self.playhead_anchor_sec = expected_clamped;
@@ -5233,12 +5239,14 @@ impl AppUi {
                     {
                         // Managed backends (`native_player`, `spotify_player`, `web_am_player`) publish
                         // authoritative calibrated paused timestamps once hardware Stop() settles —
-                        // accept directly so pause/resume never drifts, while uncalibrated pre-Stop()
-                        // or lagging MusicKit snapshots fall through to `pause_back_tol` protection.
+                        // accept directly so pause/resume never drifts, while never allowing a Paused
+                        // snapshot to arm `smtc_anchor_calibrated = true` for future `Playing`
+                        // wall-clock extrapolation.
+                        let incoming_playing = st.status == "Playing";
                         self.optimistic_pause_until = None;
                         self.playhead_anchor_sec = st.position_sec;
                         self.playhead_anchor_inst = now;
-                        self.smtc_anchor_calibrated = true;
+                        self.smtc_anchor_calibrated = st.position_is_calibrated && incoming_playing;
                         if st.timeline_updated_univ != 0 {
                             self.last_smtc_timeline_univ = st.timeline_updated_univ;
                         }
@@ -5256,19 +5264,22 @@ impl AppUi {
                         {
                             st.position_sec = self.playhead_anchor_sec;
                         } else {
+                            let incoming_playing = st.status == "Playing";
                             self.optimistic_pause_until = None;
                             self.playhead_anchor_sec = st.position_sec;
                             self.playhead_anchor_inst = now;
-                            self.smtc_anchor_calibrated = st.position_is_calibrated;
+                            self.smtc_anchor_calibrated =
+                                st.position_is_calibrated && incoming_playing;
                         }
                         if st.timeline_updated_univ != 0 && !same_smtc_univ {
                             self.last_smtc_timeline_univ = st.timeline_updated_univ;
                         }
                     }
                 } else {
+                    let incoming_playing = st.status == "Playing";
                     self.playhead_anchor_sec = st.position_sec;
                     self.playhead_anchor_inst = now;
-                    self.smtc_anchor_calibrated = st.position_is_calibrated;
+                    self.smtc_anchor_calibrated = st.position_is_calibrated && incoming_playing;
                     self.reset_playhead_startup_floor(st.position_sec <= 1.5);
                     if st.position_sec > 0.0 && st.position_sec <= 1.5 {
                         self.playhead_startup_floor_sec = st.position_sec;
@@ -5361,7 +5372,10 @@ impl AppUi {
             };
 
         self.smtc = st;
-        if self.bili_video_stage.open && self.is_playing_bilibili_track() {
+        if self.bili_video_stage.open
+            && self.is_playing_bilibili_track()
+            && !(self.bili_video_stage.awaiting_startup_video_ready && self.wake_hwnd != 0)
+        {
             self.sync_bili_video_stage_track_and_clock(false);
         }
         if self.smtc.status == "Playing" && !self.playback_loading {

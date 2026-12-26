@@ -2155,6 +2155,145 @@ pub struct RenderFrameStats {
     pub d2d_end_draw_errors: u64,
 }
 
+pub(in crate::d2d_renderer) const MOTION_DXGI_SLOTS: usize = 4;
+
+/// Owns the UI render thread's `IMFDXGIDeviceManager` device handle (closed cleanly on `Drop`)
+/// and `ID3D11Multithread` interface so Direct2D calls sharing the D3D11 device with Media
+/// Foundation DXVA workers serialize in strict lock order: `LockDevice` (outer) ->
+/// `ID3D11Multithread::Enter` (inner).
+pub(in crate::d2d_renderer) struct D3dRenderLockHost {
+    mf_mgr: Option<IMFDXGIDeviceManager>,
+    mf_dev_handle: windows::Win32::Foundation::HANDLE,
+    d3d_multithread: Option<ID3D11Multithread>,
+}
+
+impl Default for D3dRenderLockHost {
+    fn default() -> Self {
+        Self {
+            mf_mgr: None,
+            mf_dev_handle: windows::Win32::Foundation::HANDLE::default(),
+            d3d_multithread: None,
+        }
+    }
+}
+
+impl D3dRenderLockHost {
+    pub(in crate::d2d_renderer) fn new(
+        mf_mgr: Option<IMFDXGIDeviceManager>,
+        mf_dev_handle: windows::Win32::Foundation::HANDLE,
+        d3d_multithread: Option<ID3D11Multithread>,
+    ) -> Self {
+        let (mgr, handle) = match mf_mgr {
+            Some(m) if !mf_dev_handle.is_invalid() => (Some(m), mf_dev_handle),
+            _ => (None, windows::Win32::Foundation::HANDLE::default()),
+        };
+        Self {
+            mf_mgr: mgr,
+            mf_dev_handle: handle,
+            d3d_multithread,
+        }
+    }
+
+    #[inline]
+    pub(in crate::d2d_renderer) fn lock(&self) -> D3dRenderLockGuard<'_> {
+        D3dRenderLockGuard::acquire(
+            self.mf_mgr.as_ref(),
+            self.mf_dev_handle,
+            self.d3d_multithread.as_ref(),
+        )
+    }
+}
+
+impl Drop for D3dRenderLockHost {
+    fn drop(&mut self) {
+        if let Some(ref mgr) = self.mf_mgr {
+            if !self.mf_dev_handle.is_invalid() {
+                unsafe {
+                    let _ = mgr.CloseDeviceHandle(self.mf_dev_handle);
+                }
+                self.mf_dev_handle = windows::Win32::Foundation::HANDLE::default();
+            }
+        }
+    }
+}
+
+/// Lightweight RAII guard acquiring `IMFDXGIDeviceManager::LockDevice` (outer) and
+/// `ID3D11Multithread::Enter` (inner) — matching `bili_video.rs`'s exact lock order so
+/// cross-thread deadlock is impossible — and releasing in reverse order on `Drop`.
+pub(in crate::d2d_renderer) struct D3dRenderLockGuard<'a> {
+    mf_mgr: Option<&'a IMFDXGIDeviceManager>,
+    mf_dev_handle: windows::Win32::Foundation::HANDLE,
+    _locked_dev: Option<ID3D11Device>,
+    dev_locked: bool,
+    d3d_multithread: Option<&'a ID3D11Multithread>,
+    mt_entered: bool,
+}
+
+impl<'a> D3dRenderLockGuard<'a> {
+    #[inline]
+    fn acquire(
+        mf_mgr: Option<&'a IMFDXGIDeviceManager>,
+        mf_dev_handle: windows::Win32::Foundation::HANDLE,
+        d3d_multithread: Option<&'a ID3D11Multithread>,
+    ) -> Self {
+        let mut locked_dev: Option<ID3D11Device> = None;
+        let mut dev_locked = false;
+        if let Some(mgr) = mf_mgr {
+            if !mf_dev_handle.is_invalid() {
+                let mut dev_raw: *mut c_void = std::ptr::null_mut();
+                unsafe {
+                    if mgr
+                        .LockDevice(mf_dev_handle, &ID3D11Device::IID, &mut dev_raw, true)
+                        .is_ok()
+                    {
+                        if !dev_raw.is_null() {
+                            locked_dev = Some(ID3D11Device::from_raw(dev_raw));
+                        }
+                        dev_locked = true;
+                    }
+                }
+            }
+        }
+        let mut mt_entered = false;
+        if let Some(mt) = d3d_multithread {
+            unsafe {
+                mt.Enter();
+            }
+            mt_entered = true;
+        }
+        Self {
+            mf_mgr,
+            mf_dev_handle,
+            _locked_dev: locked_dev,
+            dev_locked,
+            d3d_multithread,
+            mt_entered,
+        }
+    }
+}
+
+impl Drop for D3dRenderLockGuard<'_> {
+    fn drop(&mut self) {
+        if self.mt_entered {
+            if let Some(mt) = self.d3d_multithread {
+                unsafe {
+                    mt.Leave();
+                }
+            }
+            self.mt_entered = false;
+        }
+        self._locked_dev = None;
+        if self.dev_locked {
+            if let Some(mgr) = self.mf_mgr {
+                unsafe {
+                    let _ = mgr.UnlockDevice(self.mf_dev_handle, false);
+                }
+            }
+            self.dev_locked = false;
+        }
+    }
+}
+
 #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
 pub(in crate::d2d_renderer) struct MotionDxgiSlot {
     pub(in crate::d2d_renderer) dxgi_tex_ptr: usize,
@@ -2167,8 +2306,8 @@ pub(in crate::d2d_renderer) struct MotionDxgiSlot {
 
 #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
 pub(in crate::d2d_renderer) struct MotionTextureEntry {
-    /// 2-slot ping-pong cache matching double-buffered DXVA `out_tex` (zero COM re-wrap on alternating frames!).
-    pub(in crate::d2d_renderer) dxgi_slots: [Option<MotionDxgiSlot>; 2],
+    /// 4-slot ring cache matching the 4-slot lease-guarded DXVA `out_tex` ring (100% zero-copy cache hit!).
+    pub(in crate::d2d_renderer) dxgi_slots: [Option<MotionDxgiSlot>; MOTION_DXGI_SLOTS],
     pub(in crate::d2d_renderer) dxgi_next_replace: usize,
     pub(in crate::d2d_renderer) active_dxgi_slot: Option<usize>,
     /// CPU fallback bitmap/brush when DXVA is unavailable.

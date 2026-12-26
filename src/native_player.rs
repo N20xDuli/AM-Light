@@ -75,6 +75,8 @@ static MIN_VALID_DOWNLOAD_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 static BILI_VIDEO_STAGE_OPEN: AtomicBool = AtomicBool::new(false);
 /// Holds incoming Bilibili audio streams silently parked in `Paused` at 0:00 until video frame 0 settles.
 static BILI_VIDEO_HOLD_AUDIO: AtomicBool = AtomicBool::new(false);
+/// Session generation token associated with the currently armed `BILI_VIDEO_HOLD_AUDIO` gate.
+static BILI_VIDEO_HOLD_GEN: AtomicU64 = AtomicU64::new(0);
 /// Set once the active native audio worker has completed initial PCM pre-roll (or exited/failed
 /// so callers waiting on startup sync never deadlock).
 static AUDIO_PREROLL_READY: AtomicBool = AtomicBool::new(false);
@@ -181,11 +183,61 @@ fn record_first_audio_pts(gen: u64, pts_sec: f64) {
     }
 }
 
+/// Marks `LIVE_AUDIO_CLOCK` (and `PLAYER` if immediately lockable) uncalibrated while preserving
+/// the last audible `position_sec`, preventing video or UI progress bars from marching ahead
+/// during a WASAPI drain stall or slow network decode stall.
+fn mark_live_audio_clock_uncalibrated(gen: u64) {
+    let updated = {
+        let mut c = LIVE_AUDIO_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if c.session_gen == gen && c.active {
+            c.calibrated = false;
+            c.anchor_instant = None;
+            true
+        } else {
+            false
+        }
+    };
+    if updated {
+        if let Ok(Some(mut g)) =
+            PLAYER.try_lock_tracked("native_player::mark_live_audio_clock_uncalibrated")
+        {
+            if PLAY_SESSION_GEN.load(Ordering::Acquire) == gen && g.active && !g.paused {
+                g.resuming_audio_clock = true;
+                g.anchor_instant = None;
+            }
+        }
+    }
+}
+
+#[inline]
+fn arm_bili_video_startup_hold_for_gen(gen: u64) {
+    BILI_VIDEO_HOLD_GEN.store(gen, Ordering::Release);
+    BILI_VIDEO_HOLD_AUDIO.store(true, Ordering::Release);
+}
+
+#[inline]
+fn clear_bili_video_startup_hold() {
+    BILI_VIDEO_HOLD_AUDIO.store(false, Ordering::Release);
+    BILI_VIDEO_HOLD_GEN.store(0, Ordering::Release);
+}
+
+#[inline]
+fn is_bili_video_hold_armed_for_gen(expected_gen: Option<u64>) -> bool {
+    if !BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire) {
+        return false;
+    }
+    let hold_gen = BILI_VIDEO_HOLD_GEN.load(Ordering::Acquire);
+    hold_gen == 0
+        || expected_gen.is_none()
+        || expected_gen == Some(hold_gen)
+        || hold_gen == PLAY_SESSION_GEN.load(Ordering::Acquire)
+}
+
 /// Updates whether the Bilibili Video Stage is open; closing immediately disarms startup audio hold.
 pub fn set_bili_video_stage_open(open: bool) {
     BILI_VIDEO_STAGE_OPEN.store(open, Ordering::Release);
     if !open {
-        BILI_VIDEO_HOLD_AUDIO.store(false, Ordering::Release);
+        clear_bili_video_startup_hold();
     }
 }
 
@@ -198,7 +250,11 @@ pub fn is_bili_video_stage_open() -> bool {
 /// Explicitly arms or clears the Bilibili video startup audio hold so WASAPI starts parked
 /// in `Paused` with zero leaked PCM samples until video frame 0 is decoded.
 pub fn set_bili_video_startup_hold(hold: bool) {
-    BILI_VIDEO_HOLD_AUDIO.store(hold, Ordering::Release);
+    if hold {
+        arm_bili_video_startup_hold_for_gen(PLAY_SESSION_GEN.load(Ordering::Acquire));
+    } else {
+        clear_bili_video_startup_hold();
+    }
 }
 
 /// Returns whether the Bilibili startup audio hold gate is currently armed.
@@ -212,7 +268,7 @@ pub fn is_bili_video_hold_audio() -> bool {
 /// races and UI seek-antibounce locks). Returns `true` when an active live session was released.
 pub fn release_bili_startup_hold_and_play(rewind_to_zero: bool) -> bool {
     PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
-    BILI_VIDEO_HOLD_AUDIO.store(false, Ordering::Release);
+    clear_bili_video_startup_hold();
     let release_info = {
         let Ok(mut g) = PLAYER.lock_timeout(
             PLAYER_QUICK_LOCK_TIMEOUT,
@@ -233,12 +289,12 @@ pub fn release_bili_startup_hold_and_play(rewind_to_zero: bool) -> bool {
         if did_rewind {
             g.position_sec = 0.0;
             set_pending_seek_locked(&mut g, Some(0.0));
-            g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
         }
         if was_paused || did_rewind {
             set_paused_locked(&mut g, false);
             g.resuming_audio_clock = true;
             g.anchor_instant = None;
+            g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
             g.last_updated = Instant::now();
         }
         let gen = PLAY_SESSION_GEN.load(Ordering::Acquire);
@@ -260,13 +316,45 @@ pub fn release_bili_startup_hold_and_play(rewind_to_zero: bool) -> bool {
     true
 }
 
+/// Synchronous, lock-timeout-safe internal pause specifically for Bilibili video startup/seek sync.
+/// Unlike `control("pause")`, this NEVER touches `PAUSED_TRANSITION_GEN` and NEVER spawns async
+/// threads, keeping `NATIVE_PAUSED == g.paused` strictly consistent under `PLAYER`.
+pub fn pause_for_video_sync_if_playing() -> bool {
+    let pause_info = {
+        let Ok(mut g) = PLAYER.lock_timeout(
+            PLAYER_QUICK_LOCK_TIMEOUT,
+            "native_player::pause_for_video_sync_if_playing",
+        ) else {
+            return false;
+        };
+        if !g.active || g.paused || g.switching_track {
+            return false;
+        }
+        freeze_playhead_on_pause_locked(&mut g);
+        g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
+        let gen = PLAY_SESSION_GEN.load(Ordering::Acquire);
+        let pos = g.position_sec;
+        let epoch = g.timeline_epoch.max(0) as u64;
+        let rev = next_snapshot_rev();
+        let snap = snapshot_locked(&g);
+        (gen, pos, epoch, rev, snap)
+    };
+    let (gen, pos, epoch, rev, snap) = pause_info;
+    publish_live_audio_clock(gen, true, false, false, pos, None, epoch);
+    publish_ui_snapshot(rev, &snap);
+    notify_player_worker();
+    wake_ui();
+    true
+}
+
 /// Immediately silences WASAPI output synchronously on the calling thread without waiting
-/// for an async `tokio::spawn_blocking` hop.
+/// for an async `tokio::spawn_blocking` hop. Never mutates `NATIVE_PAUSED` outside `PLAYER`
+/// so `NATIVE_PAUSED == g.paused` remains strictly consistent.
 pub fn pause_immediate_sync() {
-    NATIVE_PAUSED.store(true, Ordering::Release);
-    let clock_update = if let Ok(Some(mut g)) =
-        PLAYER.try_lock_tracked("native_player::pause_immediate_sync")
-    {
+    let clock_update = if let Ok(mut g) = PLAYER.lock_timeout(
+        PLAYER_QUICK_LOCK_TIMEOUT,
+        "native_player::pause_immediate_sync",
+    ) {
         if g.active && !g.paused {
             freeze_playhead_on_pause_locked(&mut g);
         } else {
@@ -1267,10 +1355,13 @@ pub fn begin_track_transition_with_queue(
     tracks: &[AgentTrackInput],
     index: usize,
 ) -> (u64, Option<usize>) {
-    if backend_tag == "bilibili" && BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire) {
-        BILI_VIDEO_HOLD_AUDIO.store(true, Ordering::Release);
-    }
     let gen = begin_track_transition_gen();
+    if backend_tag == "bilibili"
+        && (BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire)
+            || BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire))
+    {
+        arm_bili_video_startup_hold_for_gen(gen);
+    }
     (gen, install_transition_queue(gen, backend_tag, tracks, index))
 }
 
@@ -1282,8 +1373,11 @@ pub fn install_transition_queue(
     tracks: &[AgentTrackInput],
     index: usize,
 ) -> Option<usize> {
-    if backend_tag == "bilibili" && BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire) {
-        BILI_VIDEO_HOLD_AUDIO.store(true, Ordering::Release);
+    if backend_tag == "bilibili"
+        && (BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire)
+            || BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire))
+    {
+        arm_bili_video_startup_hold_for_gen(gen);
     }
     if tracks.is_empty() {
         return None;
@@ -1661,6 +1755,9 @@ pub fn begin_track_transition_gen() -> u64 {
     let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     clear_audio_preroll_ready();
     PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
+    if BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire) {
+        BILI_VIDEO_HOLD_GEN.store(next_gen, Ordering::Release);
+    }
     cancel_downloads_older_than_inner(next_gen);
     let (prev_join, proxy_join, snap_update, timeline_epoch) =
         if let Ok(Some(mut g)) = PLAYER.try_lock_tracked("native_player::begin_track_transition_gen")
@@ -1685,7 +1782,8 @@ pub fn begin_track_transition_gen() -> u64 {
             let st = snapshot_locked(&g);
             (wj, pj, Some((rev, st)), epoch)
         } else {
-            NATIVE_PAUSED.store(true, Ordering::Release);
+            // Never mutate `NATIVE_PAUSED` without holding `PLAYER` (prevents `NATIVE_PAUSED` /
+            // `g.paused` torn state); the bumped `PLAY_SESSION_GEN` already stops any outgoing worker.
             (None, None, None, 0)
         };
     publish_live_audio_clock(next_gen, false, false, false, 0.0, None, timeline_epoch);
@@ -5513,6 +5611,7 @@ pub fn stop_and_clear_timed(timeout: Duration) -> Result<(), LockFault> {
     let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     clear_audio_preroll_ready();
     cancel_downloads_older_than_inner(next_gen);
+    clear_bili_video_startup_hold();
     NATIVE_ACTIVE.store(false, Ordering::Release);
     NATIVE_PAUSED.store(false, Ordering::Release);
     publish_live_audio_clock(next_gen, false, false, false, 0.0, None, 0);
@@ -5621,8 +5720,8 @@ pub fn start_playback_file_for_gen(
                 return Err(DOWNLOAD_CANCELLED_ERR.to_string());
             }
         }
-        let start_paused = (tag_owned == "bilibili"
-            && BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire))
+        let bili_hold = tag_owned == "bilibili" && is_bili_video_hold_armed_for_gen(expected_gen);
+        let start_paused = bili_hold
             || expected_gen
                 .is_some_and(|eg| PAUSED_TRANSITION_GEN.load(Ordering::Acquire) == eg);
         PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
@@ -5632,6 +5731,9 @@ pub fn start_playback_file_for_gen(
         let prev_j = g.worker_join.take();
         let prev_p = stop_range_proxy_locked(&mut g);
         let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        if bili_hold && BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire) {
+            BILI_VIDEO_HOLD_GEN.store(gen, Ordering::Release);
+        }
         clear_audio_preroll_ready();
         cancel_downloads_older_than_inner(gen);
 
@@ -5891,8 +5993,8 @@ fn start_playback_range_stream_inner(
                 return Err(DOWNLOAD_CANCELLED_ERR.to_string());
             }
         }
-        let start_paused = (tag_owned == "bilibili"
-            && BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire))
+        let bili_hold = tag_owned == "bilibili" && is_bili_video_hold_armed_for_gen(expected_gen);
+        let start_paused = bili_hold
             || expected_gen
                 .is_some_and(|eg| PAUSED_TRANSITION_GEN.load(Ordering::Acquire) == eg);
         PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
@@ -5902,6 +6004,9 @@ fn start_playback_range_stream_inner(
         let prev_j = g.worker_join.take();
         let prev_p = stop_range_proxy_locked(&mut g);
         let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        if bili_hold && BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire) {
+            BILI_VIDEO_HOLD_GEN.store(gen, Ordering::Release);
+        }
         clear_audio_preroll_ready();
         cancel_downloads_older_than_inner(gen);
         proxy.bind_session_gen(gen);
@@ -6312,6 +6417,12 @@ fn start_queue_index(index: usize, start_at_sec: f64, auto: bool) -> Result<Smtc
         g.last_updated = Instant::now();
         NATIVE_ACTIVE.store(true, Ordering::Release);
         let tag = g.backend_tag.clone();
+        if tag == "bilibili"
+            && (BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire)
+                || BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire))
+        {
+            arm_bili_video_startup_hold_for_gen(next_gen);
+        }
         let req = build_auto_advance_dispatch_locked(&mut g, tag, next_idx, tr, next_gen);
         let resumable = start_at_sec > 0.05
             && !(g.duration_sec > 0.5 && start_at_sec >= g.duration_sec - 0.5);
@@ -6342,8 +6453,6 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
     let act = action.trim().to_ascii_lowercase();
     match act.as_str() {
         "play" => {
-            PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
-            BILI_VIDEO_HOLD_AUDIO.store(false, Ordering::Release);
             let mut g = PLAYER
                 .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::control(play)")
                 .map_err(|e| e.to_string())?;
@@ -6351,6 +6460,22 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 drop(g);
                 return Ok(SmtcState::default());
             }
+            if g.switching_track {
+                // Do NOT clear `BILI_VIDEO_HOLD_AUDIO`, flip `g.paused = false`, or mark
+                // `LIVE_AUDIO_CLOCK.is_playing = true` while an incoming track is still resolving
+                // (prevents a stale in-flight async `control("play")` from clobbering the incoming
+                // track's Bilibili video startup hold).
+                if !BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire) {
+                    PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
+                }
+                let rev = next_snapshot_rev();
+                let snap = snapshot_locked(&g);
+                drop(g);
+                publish_ui_snapshot(rev, &snap);
+                return Ok(snap);
+            }
+            PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
+            clear_bili_video_startup_hold();
             if should_resurrect_dead_worker(
                 g.active,
                 g.switching_track,
@@ -6432,8 +6557,24 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 drop(g);
                 return Ok(SmtcState::default());
             }
+            if g.switching_track {
+                // Never clear `BILI_VIDEO_HOLD_AUDIO`, flip `g.paused = false`, or mark
+                // `LIVE_AUDIO_CLOCK.is_playing = true` while an incoming track is still resolving.
+                if !BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire) {
+                    let cur_gen = PLAY_SESSION_GEN.load(Ordering::Acquire);
+                    if cur_gen > 0 && PAUSED_TRANSITION_GEN.load(Ordering::Acquire) == cur_gen {
+                        PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
+                    }
+                }
+                let rev = next_snapshot_rev();
+                let snap = snapshot_locked(&g);
+                drop(g);
+                publish_ui_snapshot(rev, &snap);
+                return Ok(snap);
+            }
             let now_playing = if g.paused {
-                BILI_VIDEO_HOLD_AUDIO.store(false, Ordering::Release);
+                PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
+                clear_bili_video_startup_hold();
                 if should_resurrect_dead_worker(
                     g.active,
                     g.switching_track,
@@ -6585,7 +6726,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
             let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
             clear_audio_preroll_ready();
             cancel_downloads_older_than_inner(next_gen);
-            BILI_VIDEO_HOLD_AUDIO.store(false, Ordering::Release);
+            clear_bili_video_startup_hold();
             NATIVE_ACTIVE.store(false, Ordering::Release);
             NATIVE_PAUSED.store(false, Ordering::Release);
             publish_live_audio_clock(next_gen, false, false, false, 0.0, None, 0);
@@ -6705,8 +6846,11 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 g.timeline_epoch = g.timeline_epoch.wrapping_add(1).max(1);
                 g.last_updated = Instant::now();
                 let tag = g.backend_tag.clone();
-                if tag == "bilibili" && BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire) {
-                    BILI_VIDEO_HOLD_AUDIO.store(true, Ordering::Release);
+                if tag == "bilibili"
+                    && (BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire)
+                        || BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire))
+                {
+                    arm_bili_video_startup_hold_for_gen(next_gen);
                 }
                 let req = build_auto_advance_dispatch_locked(&mut g, tag, next_idx, tr, next_gen);
                 let sr = next_snapshot_rev();
@@ -6789,6 +6933,12 @@ fn resolve_natural_eof_locked(g: &mut PlayerShared) -> Option<AutoAdvanceDispatc
         g.last_updated = Instant::now();
         let tr = g.queue[g.queue_index].clone();
         let tag = g.backend_tag.clone();
+        if tag == "bilibili"
+            && (BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire)
+                || BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire))
+        {
+            arm_bili_video_startup_hold_for_gen(next_gen);
+        }
         let idx = g.queue_index;
         build_auto_advance_dispatch_locked(g, tag, idx, tr, next_gen)
     } else if g.queue_index + 1 < g.queue.len() {
@@ -6806,8 +6956,11 @@ fn resolve_natural_eof_locked(g: &mut PlayerShared) -> Option<AutoAdvanceDispatc
         set_pending_seek_locked(g, None);
         g.last_updated = Instant::now();
         let tag = g.backend_tag.clone();
-        if tag == "bilibili" && BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire) {
-            BILI_VIDEO_HOLD_AUDIO.store(true, Ordering::Release);
+        if tag == "bilibili"
+            && (BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire)
+                || BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire))
+        {
+            arm_bili_video_startup_hold_for_gen(next_gen);
         }
         let idx = g.queue_index;
         build_auto_advance_dispatch_locked(g, tag, idx, tr, next_gen)
@@ -6826,8 +6979,11 @@ fn resolve_natural_eof_locked(g: &mut PlayerShared) -> Option<AutoAdvanceDispatc
         set_pending_seek_locked(g, None);
         g.last_updated = Instant::now();
         let tag = g.backend_tag.clone();
-        if tag == "bilibili" && BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire) {
-            BILI_VIDEO_HOLD_AUDIO.store(true, Ordering::Release);
+        if tag == "bilibili"
+            && (BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire)
+                || BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire))
+        {
+            arm_bili_video_startup_hold_for_gen(next_gen);
         }
         build_auto_advance_dispatch_locked(g, tag, 0, tr, next_gen)
     } else {
@@ -7930,6 +8086,7 @@ fn render_audio_source_pass(
             .map(|g| g.paused)
             .unwrap_or(false);
         let mut client_running = false;
+        let mut drain_stall_since: Option<Instant> = None;
         let mut force_rebind = false;
         let mut need_resume_wake = true;
         let mut awaiting_audible_onset = !initial_paused;
@@ -8160,6 +8317,7 @@ fn render_audio_source_pass(
             // Never nest `PLAYER` inside `PLAYER_WAKE`: read wake seq first, check `PLAYER` unlocked from `PLAYER_WAKE`,
             // then wait on `PLAYER_WAKE` only if wake seq did not advance (zero missed wakeups, leaf `PLAYER_WAKE`).
             if paused && !need_initial_paused_preroll {
+                drain_stall_since = None;
                 note_output_playing(None);
                 if client_running {
                     let mut exact_pause_pos: Option<f64> = None;
@@ -8227,7 +8385,12 @@ fn render_audio_source_pass(
                     let still_paused = match PLAYER
                         .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::render_pause_check")
                     {
-                        Ok(pg) => pg.paused && pg.pending_seek_sec.is_none(),
+                        Ok(pg) => {
+                            if NATIVE_PAUSED.load(Ordering::Acquire) != pg.paused {
+                                NATIVE_PAUSED.store(pg.paused, Ordering::Release);
+                            }
+                            pg.paused && pg.pending_seek_sec.is_none()
+                        }
                         Err(_) => false,
                     };
                     if !still_paused {
@@ -8385,6 +8548,8 @@ fn render_audio_source_pass(
             } else {
                 urgent_min
             };
+            let refill_started_at = Instant::now();
+            let mut refill_stall_marked = false;
             let mut aborted_for_transport = false;
             while !eof && pcm_stereo.len() < pre_write_target {
                 if stop.load(Ordering::Acquire) || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen {
@@ -8398,7 +8563,20 @@ fn render_audio_source_pass(
                 }
                 if let AudioSourceReader::OggBuiltIn(ref mut ogg) = reader {
                     let before_len = pcm_stereo.len();
-                    match ogg.read_interleaved_f32(&mut ogg_pcm_buf) {
+                    let read_started = Instant::now();
+                    let ogg_res = ogg.read_interleaved_f32(&mut ogg_pcm_buf);
+                    if !refill_stall_marked
+                        && client_running
+                        && !need_initial_paused_preroll
+                        && !NATIVE_PAUSED.load(Ordering::Acquire)
+                        && (read_started.elapsed() > Duration::from_millis(350)
+                            || refill_started_at.elapsed() > Duration::from_millis(350))
+                    {
+                        refill_stall_marked = true;
+                        mark_live_audio_clock_uncalibrated(gen);
+                        need_resume_wake = true;
+                    }
+                    match ogg_res {
                         Ok(crate::ogg_decoder::OggReadChunk::EndOfStream) => {
                             eof = true;
                             break;
@@ -8527,6 +8705,8 @@ fn render_audio_source_pass(
                             }
                             if read_error_recoveries < MAX_READ_ERROR_RECOVERIES {
                                 read_error_recoveries += 1;
+                                mark_live_audio_clock_uncalibrated(gen);
+                                need_resume_wake = true;
                                 let cur_padding = wasapi
                                     .as_ref()
                                     .and_then(|s| s.client.GetCurrentPadding().ok())
@@ -8577,6 +8757,7 @@ fn render_audio_source_pass(
                 let mut flags = 0u32;
                 let mut sample_ts_100ns: i64 = -1;
                 let mut sample_opt = None;
+                let read_started = Instant::now();
                 let read_res = mf_reader.ReadSample(
                     MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
                     0,
@@ -8585,6 +8766,17 @@ fn render_audio_source_pass(
                     Some(&mut sample_ts_100ns),
                     Some(&mut sample_opt),
                 );
+                if !refill_stall_marked
+                    && client_running
+                    && !need_initial_paused_preroll
+                    && !NATIVE_PAUSED.load(Ordering::Acquire)
+                    && (read_started.elapsed() > Duration::from_millis(350)
+                        || refill_started_at.elapsed() > Duration::from_millis(350))
+                {
+                    refill_stall_marked = true;
+                    mark_live_audio_clock_uncalibrated(gen);
+                    need_resume_wake = true;
+                }
                 let fatal_read_err: Option<(u32, String)> = match read_res {
                     Err(e) => {
                         if stop.load(Ordering::Acquire)
@@ -8691,6 +8883,7 @@ fn render_audio_source_pass(
                 if let Some((hr_u32, err_str)) = fatal_read_err {
                     if read_error_recoveries < MAX_READ_ERROR_RECOVERIES {
                         read_error_recoveries += 1;
+                        mark_live_audio_clock_uncalibrated(gen);
                         let cur_padding = wasapi
                             .as_ref()
                             .and_then(|s| s.client.GetCurrentPadding().ok())
@@ -8965,6 +9158,7 @@ fn render_audio_source_pass(
             // (matching MSDN's `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` contract so strict USB/Bluetooth/APO
             // drivers drain and signal the event handle immediately without starving).
             if !client_running {
+                drain_stall_since = None;
                 let mut resume_ok = true;
                 let mut resume_pos: Option<f64> = None;
                 let mut prefilled_frames: u64 = 0;
@@ -9117,6 +9311,22 @@ fn render_audio_source_pass(
                 clamp_wasapi_write_avail(raw_avail, pcm_stereo.len(), step_src_per_out, eof)
             };
             if avail < 64 {
+                if client_running && !paused && !eof {
+                    let stalled_at = *drain_stall_since.get_or_insert_with(Instant::now);
+                    if stalled_at.elapsed() >= Duration::from_millis(1500) {
+                        drain_stall_since = None;
+                        mark_live_audio_clock_uncalibrated(gen);
+                        need_resume_wake = true;
+                        crate::logger::warn(
+                            "native_player",
+                            "WASAPI padding failed to drain for >1500ms while playing; forcing device rebind",
+                        );
+                        force_rebind = true;
+                        continue;
+                    }
+                } else {
+                    drain_stall_since = None;
+                }
                 // Hardware WASAPI ring is full: opportunistically top up `pcm_stereo` toward 0.50s
                 // in small steps (checking pause/seek/stop between packets) before sleeping!
                 if !eof && pcm_stereo.len() < refill_target && pending_seek_align.is_none() {
@@ -9206,6 +9416,7 @@ fn render_audio_source_pass(
                         // if WASAPI drained while we decoded.
                         if let Ok(new_pad) = s.client.GetCurrentPadding() {
                             if s.buf_frames.saturating_sub(new_pad) >= 64 {
+                                drain_stall_since = None;
                                 continue;
                             }
                         }
@@ -9220,6 +9431,7 @@ fn render_audio_source_pass(
                 }
                 continue;
             }
+            drain_stall_since = None;
             let Ok(ptr) = s.render.GetBuffer(avail) else {
                 let _ = s.client.Stop();
                 played_src_frames = subtract_discarded_padding_from_played_frames(
@@ -12087,8 +12299,15 @@ mod tests {
             set_auto_advance_gen_callback(Arc::new(|_, _, _, _| {}));
             SHUFFLE_ENABLED_ATOMIC.store(false, Ordering::Release);
             set_repeat_mode(RepeatMode::Off);
+            set_bili_video_stage_open(false);
+            PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
             let _ = stop_and_clear_timed(Duration::from_millis(500));
         }
+    }
+
+    fn lock_bili_sync_test() -> std::sync::MutexGuard<'static, ()> {
+        static TEST_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn seed_live_queue(ids: &[&str], index: usize) {
@@ -12459,6 +12678,7 @@ mod tests {
 
     #[test]
     fn bili_video_startup_hold_arms_on_transitions_and_clears_on_play_stop_close() {
+        let _serial = lock_bili_sync_test();
         let _guard = PlaybackTestGuard;
         let _ = stop_and_clear_timed(Duration::from_millis(500));
         set_bili_video_stage_open(false);
@@ -12468,19 +12688,29 @@ mod tests {
         set_bili_video_stage_open(true);
         assert!(is_bili_video_stage_open());
         let tracks = vec![mk_play_test_track("bili:BV1a:1"), mk_play_test_track("bili:BV1b:2")];
-        let _ = begin_track_transition_with_queue("bilibili", &tracks, 0);
+        let (tgen, _) = begin_track_transition_with_queue("bilibili", &tracks, 0);
         assert!(
             BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire),
             "bilibili transition with video stage open must auto-arm startup hold"
         );
+        assert_eq!(BILI_VIDEO_HOLD_GEN.load(Ordering::Acquire), tgen);
 
+        // Once the track has finished switching (`switching_track == false`), explicit `control("play")`
+        // clears the hold.
+        {
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::bili_hold_settle_switch")
+                .unwrap();
+            g.switching_track = false;
+            g.worker_alive = true;
+        }
         let _ = control("play", None);
         assert!(
             !BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire),
-            "control('play') must clear startup hold"
+            "control('play') after switching_track clears must clear startup hold"
         );
 
-        // RepeatMode::One same-track EOF restart must NOT arm hold; advancing to track 2 MUST arm hold.
+        // Both RepeatMode::One EOF restart AND advancing to track 2 MUST arm hold + BILI_VIDEO_HOLD_GEN.
         {
             let mut g = PLAYER
                 .lock_timeout(Duration::from_secs(2), "test::bili_hold_eof")
@@ -12492,16 +12722,37 @@ mod tests {
             g.repeat_mode = RepeatMode::One;
             let _ = resolve_natural_eof_locked(&mut g);
             assert!(
-                !BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire),
-                "RepeatMode::One same-track restart must not arm video hold"
+                BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire),
+                "RepeatMode::One EOF restart with video stage open must arm video hold"
             );
+            assert_eq!(
+                BILI_VIDEO_HOLD_GEN.load(Ordering::Acquire),
+                PLAY_SESSION_GEN.load(Ordering::Acquire)
+            );
+            clear_bili_video_startup_hold();
             g.repeat_mode = RepeatMode::Off;
             let _ = resolve_natural_eof_locked(&mut g);
             assert!(
                 BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire),
                 "EOF advancing to a different bilibili track must arm video hold"
             );
+            assert_eq!(
+                BILI_VIDEO_HOLD_GEN.load(Ordering::Acquire),
+                PLAY_SESSION_GEN.load(Ordering::Acquire)
+            );
         }
+
+        // `jump_to_queue_index` must also arm hold + BILI_VIDEO_HOLD_GEN when stage is open.
+        clear_bili_video_startup_hold();
+        let _ = jump_to_queue_index(0).expect("jump_to_queue_index");
+        assert!(
+            BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire),
+            "jump_to_queue_index on bilibili with video stage open must arm video hold"
+        );
+        assert_eq!(
+            BILI_VIDEO_HOLD_GEN.load(Ordering::Acquire),
+            PLAY_SESSION_GEN.load(Ordering::Acquire)
+        );
 
         let _ = control("stop", None);
         assert!(!BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire));
@@ -12513,7 +12764,178 @@ mod tests {
     }
 
     #[test]
+    fn release_bili_startup_hold_without_rewind_bumps_epoch_and_holds_uncalibrated_until_drain() {
+        let _serial = lock_bili_sync_test();
+        let _guard = PlaybackTestGuard;
+        let _ = stop_and_clear_timed(Duration::from_millis(500));
+        set_bili_video_stage_open(true);
+        let tracks = vec![mk_play_test_track("bili:BV1ep:201")];
+        let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        arm_bili_video_startup_hold_for_gen(gen);
+        mark_audio_preroll_ready_for_gen(gen);
+        let epoch_before = {
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::bili_release_no_rewind")
+                .unwrap();
+            g.backend_tag = "bilibili".to_string();
+            g.active = true;
+            g.queue = tracks;
+            g.queue_index = 0;
+            g.switching_track = false;
+            g.worker_alive = true;
+            g.resuming_audio_clock = false;
+            g.awaiting_pause_settle = false;
+            g.position_sec = 0.0;
+            set_paused_locked(&mut g, true);
+            g.timeline_epoch = 7;
+            g.timeline_epoch
+        };
+        publish_live_audio_clock(gen, true, false, true, 0.0, None, epoch_before as u64);
+
+        assert!(
+            release_bili_startup_hold_and_play(false),
+            "release_bili_startup_hold_and_play(false) must release parked active stream"
+        );
+        assert!(!BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire));
+        assert_eq!(BILI_VIDEO_HOLD_GEN.load(Ordering::Acquire), 0);
+
+        let snap = get_playback_state();
+        assert_eq!(snap.status, "Playing");
+        assert!(
+            snap.timeline_updated_univ > epoch_before,
+            "release without rewind must bump timeline_epoch ({} -> {})",
+            epoch_before,
+            snap.timeline_updated_univ
+        );
+        assert!(
+            !snap.position_is_calibrated,
+            "released Playing snapshot must stay uncalibrated until WASAPI drains"
+        );
+
+        let clk = live_audio_clock();
+        assert!(clk.active && clk.is_playing);
+        assert!(
+            !clk.calibrated && clk.anchor_instant.is_none(),
+            "LIVE_AUDIO_CLOCK must remain uncalibrated with no anchor until audio drains"
+        );
+        assert_eq!(clk.timeline_epoch, snap.timeline_updated_univ as u64);
+
+        // Once WASAPI drains audible frames, clock calibrates cleanly.
+        assert!(sync_audible_clock_to_player(gen, 0.015, false, true, true));
+        let clk_drained = live_audio_clock();
+        assert!(clk_drained.active && clk_drained.is_playing && clk_drained.calibrated);
+        assert!(clk_drained.anchor_instant.is_some());
+        assert!((clk_drained.position_sec - 0.015).abs() < 1e-6);
+
+        // Stall uncalibration preserves last audible position and clears anchor_instant.
+        mark_live_audio_clock_uncalibrated(gen);
+        let clk_stalled = live_audio_clock();
+        assert!(clk_stalled.active && !clk_stalled.calibrated && clk_stalled.anchor_instant.is_none());
+        assert!((clk_stalled.position_sec - 0.015).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pause_for_video_sync_if_playing_keeps_native_paused_consistent_without_arming_transition_gen()
+    {
+        let _serial = lock_bili_sync_test();
+        let _guard = PlaybackTestGuard;
+        let _ = stop_and_clear_timed(Duration::from_millis(500));
+        PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
+        let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let tracks = vec![mk_play_test_track("bili:BV1syncpause:301")];
+        let epoch_before = {
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::pause_for_video_sync")
+                .unwrap();
+            g.backend_tag = "bilibili".to_string();
+            g.active = true;
+            g.queue = tracks;
+            g.queue_index = 0;
+            g.switching_track = false;
+            g.worker_alive = true;
+            g.position_sec = 12.5;
+            g.duration_sec = 200.0;
+            g.timeline_epoch = 11;
+            set_paused_locked(&mut g, false);
+            g.timeline_epoch
+        };
+        publish_live_audio_clock(gen, true, true, true, 12.5, Some(Instant::now()), epoch_before as u64);
+
+        assert!(pause_for_video_sync_if_playing());
+        assert_eq!(
+            PAUSED_TRANSITION_GEN.load(Ordering::Acquire),
+            0,
+            "pause_for_video_sync_if_playing must never arm PAUSED_TRANSITION_GEN"
+        );
+        {
+            let g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::pause_for_video_sync_verify")
+                .unwrap();
+            assert!(g.paused);
+            assert_eq!(NATIVE_PAUSED.load(Ordering::Acquire), g.paused);
+            assert!(g.timeline_epoch > epoch_before);
+        }
+        let clk = live_audio_clock();
+        assert!(clk.active && !clk.is_playing && !clk.calibrated && clk.anchor_instant.is_none());
+
+        // Calling again while already paused returns false and still never touches PAUSED_TRANSITION_GEN.
+        assert!(!pause_for_video_sync_if_playing());
+        assert_eq!(PAUSED_TRANSITION_GEN.load(Ordering::Acquire), 0);
+
+        // Calling while switching_track == true returns false and never arms PAUSED_TRANSITION_GEN.
+        {
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::pause_for_video_sync_switch")
+                .unwrap();
+            set_paused_locked(&mut g, false);
+            g.switching_track = true;
+        }
+        assert!(!pause_for_video_sync_if_playing());
+        assert_eq!(PAUSED_TRANSITION_GEN.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn control_play_while_switching_track_does_not_clear_bili_video_hold() {
+        let _serial = lock_bili_sync_test();
+        let _guard = PlaybackTestGuard;
+        let _ = stop_and_clear_timed(Duration::from_millis(500));
+        set_bili_video_stage_open(true);
+        let tracks = vec![mk_play_test_track("bili:BV1race:401"), mk_play_test_track("bili:BV1race:402")];
+        let (tgen, _) = begin_track_transition_with_queue("bilibili", &tracks, 0);
+        assert!(BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire));
+        assert_eq!(BILI_VIDEO_HOLD_GEN.load(Ordering::Acquire), tgen);
+
+        // Simulate stale in-flight async `control("play")` and `control("toggle")` from previous track.
+        let play_snap = control("play", None).expect("control(play) during switching_track");
+        assert_eq!(play_snap.status, "Paused");
+        assert!(
+            BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire),
+            "control('play') during switching_track must NOT clear BILI_VIDEO_HOLD_AUDIO"
+        );
+        assert_eq!(BILI_VIDEO_HOLD_GEN.load(Ordering::Acquire), tgen);
+        assert!(!live_audio_clock().is_playing);
+
+        let toggle_snap = control("toggle", None).expect("control(toggle) during switching_track");
+        assert_eq!(toggle_snap.status, "Paused");
+        assert!(
+            BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire),
+            "control('toggle') during switching_track must NOT clear BILI_VIDEO_HOLD_AUDIO"
+        );
+        assert_eq!(BILI_VIDEO_HOLD_GEN.load(Ordering::Acquire), tgen);
+        assert!(!live_audio_clock().is_playing);
+        {
+            let g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::play_during_switch_verify")
+                .unwrap();
+            assert!(g.switching_track);
+            assert!(g.paused);
+            assert_eq!(NATIVE_PAUSED.load(Ordering::Acquire), g.paused);
+        }
+    }
+
+    #[test]
     fn live_audio_clock_preroll_ready_and_atomic_startup_release() {
+        let _serial = lock_bili_sync_test();
         let _guard = PlaybackTestGuard;
         let _ = stop_and_clear_timed(Duration::from_millis(500));
         set_bili_video_stage_open(true);

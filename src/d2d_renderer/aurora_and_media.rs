@@ -39,6 +39,9 @@ pub(in crate::d2d_renderer) struct AuroraOptState {
     /// Diagnostics (cumulative): cache blits and D2D-graph cache renders.
     pub(in crate::d2d_renderer) stat_cache_blits: u64,
     pub(in crate::d2d_renderer) stat_cache_renders_d2d: u64,
+    /// Shared D3D11/DXGI cross-thread lock host (`LockDevice` -> `ID3D11Multithread::Enter`)
+    /// owned by `D2DRenderer` and released automatically on `Drop`.
+    pub(in crate::d2d_renderer) d3d_lock: D3dRenderLockHost,
 }
 
 impl Default for AuroraOptState {
@@ -51,11 +54,18 @@ impl Default for AuroraOptState {
             glow_slot_scale: [1.0; 2],
             stat_cache_blits: 0,
             stat_cache_renders_d2d: 0,
+            d3d_lock: D3dRenderLockHost::default(),
         }
     }
 }
 
 impl AuroraOptState {
+    pub(in crate::d2d_renderer) fn with_d3d_lock(d3d_lock: D3dRenderLockHost) -> Self {
+        Self {
+            d3d_lock,
+            ..Self::default()
+        }
+    }
     /// Drops the cached composited aurora bitmap.
     pub(in crate::d2d_renderer) fn reset(&mut self) {
         self.cache_valid = false;
@@ -1743,7 +1753,7 @@ impl D2DRenderer {
         self.draw_motion_artwork(frame, rect, radius, opacity)
     }
 
-    /// Returns how many DXVA ping-pong surface slots (0..=2) are currently cached for `key`.
+    /// Returns how many DXVA ring surface slots (0..=4) are currently cached for `key`.
     pub fn motion_dxgi_cached_slot_count(&self, key: &str) -> usize {
         self.motion_textures
             .get(key)
@@ -1751,9 +1761,10 @@ impl D2DRenderer {
             .unwrap_or(0)
     }
 
-    /// Zero-copy DXGI (`CreateBitmapFromDxgiSurface`, 2-slot ping-pong cache matching double-buffered
-    /// DXVA `out_tex`) or target-resolution CPU-fallback (`CopyFromMemory`) renderer for
-    /// `MotionFrameSnapshot` with a bounded 28-entry LRU cache, `LINEAR` aspect-fill scaling, and zero `PushLayer`.
+    /// Zero-copy DXGI (`CreateBitmapFromDxgiSurface`, 4-slot ring cache matching the 4-slot
+    /// lease-guarded DXVA `out_tex` ring) or target-resolution CPU-fallback (`CopyFromMemory`)
+    /// renderer for `MotionFrameSnapshot` with a bounded 28-entry LRU cache, `LINEAR` aspect-fill
+    /// scaling, and zero `PushLayer`.
     #[cfg(feature = "full-app")]
     pub fn draw_motion_artwork(
         &mut self,
@@ -1786,7 +1797,9 @@ impl D2DRenderer {
                 });
                 if let Some(idx) = matched_idx {
                     entry.active_dxgi_slot = Some(idx);
-                    entry.dxgi_next_replace = 1 - idx;
+                    if entry.dxgi_next_replace == idx {
+                        entry.dxgi_next_replace = (idx + 1) % MOTION_DXGI_SLOTS;
+                    }
                     entry.last_used_frame = touch_stamp;
                     if entry.cached_seq != frame.frame_seq {
                         entry.cached_seq = frame.frame_seq;
@@ -1806,39 +1819,43 @@ impl D2DRenderer {
                 }
                 used_dxva = true;
             } else {
-                let wrapped = unsafe {
-                    dxgi_tex.cast::<IDXGISurface>().ok().and_then(|surface| {
-                        let make_props = |alpha_mode| D2D1_BITMAP_PROPERTIES1 {
-                            pixelFormat: D2D1_PIXEL_FORMAT {
-                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                alphaMode: alpha_mode,
-                            },
-                            dpiX: 96.0,
-                            dpiY: 96.0,
-                            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                            colorContext: std::mem::ManuallyDrop::new(None),
-                        };
-                        let bmp = self
-                            .dc
-                            .CreateBitmapFromDxgiSurface(
-                                &surface,
-                                Some(&make_props(D2D1_ALPHA_MODE_IGNORE)),
-                            )
-                            .or_else(|_| {
-                                self.dc.CreateBitmapFromDxgiSurface(
+                let wrapped = {
+                    let _d3d_lock = self.lock_d3d_render();
+                    unsafe {
+                        dxgi_tex.cast::<IDXGISurface>().ok().and_then(|surface| {
+                            let make_props = |alpha_mode| D2D1_BITMAP_PROPERTIES1 {
+                                pixelFormat: D2D1_PIXEL_FORMAT {
+                                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                    alphaMode: alpha_mode,
+                                },
+                                dpiX: 96.0,
+                                dpiY: 96.0,
+                                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                                colorContext: std::mem::ManuallyDrop::new(None),
+                            };
+                            let bmp = self
+                                .dc
+                                .CreateBitmapFromDxgiSurface(
                                     &surface,
-                                    Some(&make_props(D2D1_ALPHA_MODE_PREMULTIPLIED)),
+                                    Some(&make_props(D2D1_ALPHA_MODE_IGNORE)),
                                 )
-                            })
-                            .ok()?;
-                        let b_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
-                            extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                            extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                            interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
-                        };
-                        let bbrush = self.dc.CreateBitmapBrush(&bmp, Some(&b_props), None).ok()?;
-                        Some((bmp, bbrush))
-                    })
+                                .or_else(|_| {
+                                    self.dc.CreateBitmapFromDxgiSurface(
+                                        &surface,
+                                        Some(&make_props(D2D1_ALPHA_MODE_PREMULTIPLIED)),
+                                    )
+                                })
+                                .ok()?;
+                            let b_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+                            };
+                            let bbrush =
+                                self.dc.CreateBitmapBrush(&bmp, Some(&b_props), None).ok()?;
+                            Some((bmp, bbrush))
+                        })
+                    }
                 };
                 if let Some((bmp, bbrush)) = wrapped {
                     let new_slot = MotionDxgiSlot {
@@ -1850,17 +1867,21 @@ impl D2DRenderer {
                         _dxgi_tex_keepalive: dxgi_tex.clone(),
                     };
                     if let Some(entry) = self.motion_textures.get_mut(&frame.key) {
-                        // Prefer an empty slot first (for 2-slot ping-pong warmup), else replace the LRU slot
-                        let target_idx = if entry.dxgi_slots[0].is_none() {
-                            0
-                        } else if entry.dxgi_slots[1].is_none() {
-                            1
+                        // Prefer an empty slot first (for 4-slot ring warmup), else replace the oldest non-active slot.
+                        let target_idx = if let Some(empty_idx) =
+                            entry.dxgi_slots.iter().position(Option::is_none)
+                        {
+                            empty_idx
                         } else {
-                            entry.dxgi_next_replace & 1
+                            let mut cand = entry.dxgi_next_replace % MOTION_DXGI_SLOTS;
+                            if entry.active_dxgi_slot == Some(cand) {
+                                cand = (cand + 1) % MOTION_DXGI_SLOTS;
+                            }
+                            cand
                         };
                         entry.dxgi_slots[target_idx] = Some(new_slot);
                         entry.active_dxgi_slot = Some(target_idx);
-                        entry.dxgi_next_replace = 1 - target_idx;
+                        entry.dxgi_next_replace = (target_idx + 1) % MOTION_DXGI_SLOTS;
                         entry.cpu_surface = None;
                         entry.cached_seq = frame.frame_seq;
                         entry.last_used_frame = touch_stamp;
@@ -1872,7 +1893,7 @@ impl D2DRenderer {
                         self.motion_textures.insert(
                             frame.key.clone(),
                             MotionTextureEntry {
-                                dxgi_slots: [Some(new_slot), None],
+                                dxgi_slots: [Some(new_slot), None, None, None],
                                 dxgi_next_replace: 1,
                                 active_dxgi_slot: Some(0),
                                 cpu_surface: None,
@@ -1944,7 +1965,7 @@ impl D2DRenderer {
                     self.motion_textures.insert(
                         frame.key.clone(),
                         MotionTextureEntry {
-                            dxgi_slots: [None, None],
+                            dxgi_slots: [None, None, None, None],
                             dxgi_next_replace: 0,
                             active_dxgi_slot: None,
                             cpu_surface: Some((bmp, bbrush, frame.width, frame.height)),
@@ -1963,7 +1984,7 @@ impl D2DRenderer {
                 }
             } else if let Some(entry) = self.motion_textures.get_mut(&frame.key) {
                 entry.last_used_frame = touch_stamp;
-                entry.dxgi_slots = [None, None];
+                entry.dxgi_slots = [None, None, None, None];
                 entry.active_dxgi_slot = None;
                 let bgra_changed = !entry
                     .last_bgra_arc
@@ -2000,7 +2021,7 @@ impl D2DRenderer {
         };
         let Some((brush, fw, fh)) = entry
             .active_dxgi_slot
-            .and_then(|idx| entry.dxgi_slots[idx].as_ref())
+            .and_then(|idx| entry.dxgi_slots.get(idx).and_then(|s| s.as_ref()))
             .map(|s| (&s.brush, (s.width as f32).max(1.0), (s.height as f32).max(1.0)))
             .or_else(|| {
                 entry
@@ -2033,7 +2054,7 @@ impl D2DRenderer {
     }
 
     /// Draws a zero-copy DXGI `ID3D11Texture2D` (BGRA8) video frame aspect-fit (letterboxed) inside
-    /// `rect`, reusing `motion_textures`'s 2-slot ping-pong `CreateBitmapFromDxgiSurface` cache.
+    /// `rect`, reusing `motion_textures`'s 4-slot ring `CreateBitmapFromDxgiSurface` cache.
     #[cfg(feature = "full-app")]
     #[allow(clippy::too_many_arguments)]
     pub fn draw_dxgi_video_frame(
@@ -2092,7 +2113,9 @@ impl D2DRenderer {
             });
             if let Some(idx) = matched {
                 entry.active_dxgi_slot = Some(idx);
-                entry.dxgi_next_replace = 1 - idx;
+                if entry.dxgi_next_replace == idx {
+                    entry.dxgi_next_replace = (idx + 1) % MOTION_DXGI_SLOTS;
+                }
                 entry.cached_seq = frame_seq;
                 entry.last_used_frame = touch_stamp;
                 true
@@ -2103,35 +2126,41 @@ impl D2DRenderer {
             false
         };
         if !cache_hit {
-            let (bmp, bbrush) = unsafe {
-                let surface = dxgi_tex.cast::<IDXGISurface>().ok()?;
-                let make_props = |alpha_mode| D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: alpha_mode,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                    colorContext: std::mem::ManuallyDrop::new(None),
-                };
-                let bmp = self
-                    .dc
-                    .CreateBitmapFromDxgiSurface(&surface, Some(&make_props(D2D1_ALPHA_MODE_IGNORE)))
-                    .or_else(|_| {
-                        self.dc.CreateBitmapFromDxgiSurface(
+            let (bmp, bbrush) = {
+                let _d3d_lock = self.lock_d3d_render();
+                unsafe {
+                    let surface = dxgi_tex.cast::<IDXGISurface>().ok()?;
+                    let make_props = |alpha_mode| D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: alpha_mode,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                        colorContext: std::mem::ManuallyDrop::new(None),
+                    };
+                    let bmp = self
+                        .dc
+                        .CreateBitmapFromDxgiSurface(
                             &surface,
-                            Some(&make_props(D2D1_ALPHA_MODE_PREMULTIPLIED)),
+                            Some(&make_props(D2D1_ALPHA_MODE_IGNORE)),
                         )
-                    })
-                    .ok()?;
-                let b_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
-                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                    interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
-                };
-                let bbrush = self.dc.CreateBitmapBrush(&bmp, Some(&b_props), None).ok()?;
-                (bmp, bbrush)
+                        .or_else(|_| {
+                            self.dc.CreateBitmapFromDxgiSurface(
+                                &surface,
+                                Some(&make_props(D2D1_ALPHA_MODE_PREMULTIPLIED)),
+                            )
+                        })
+                        .ok()?;
+                    let b_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                        extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                        extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                        interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+                    };
+                    let bbrush = self.dc.CreateBitmapBrush(&bmp, Some(&b_props), None).ok()?;
+                    (bmp, bbrush)
+                }
             };
             let new_slot = MotionDxgiSlot {
                 dxgi_tex_ptr: tex_ptr,
@@ -2142,16 +2171,20 @@ impl D2DRenderer {
                 _dxgi_tex_keepalive: dxgi_tex.clone(),
             };
             if let Some(entry) = self.motion_textures.get_mut(cache_key) {
-                let target_idx = if entry.dxgi_slots[0].is_none() {
-                    0
-                } else if entry.dxgi_slots[1].is_none() {
-                    1
+                let target_idx = if let Some(empty_idx) =
+                    entry.dxgi_slots.iter().position(Option::is_none)
+                {
+                    empty_idx
                 } else {
-                    entry.dxgi_next_replace & 1
+                    let mut cand = entry.dxgi_next_replace % MOTION_DXGI_SLOTS;
+                    if entry.active_dxgi_slot == Some(cand) {
+                        cand = (cand + 1) % MOTION_DXGI_SLOTS;
+                    }
+                    cand
                 };
                 entry.dxgi_slots[target_idx] = Some(new_slot);
                 entry.active_dxgi_slot = Some(target_idx);
-                entry.dxgi_next_replace = 1 - target_idx;
+                entry.dxgi_next_replace = (target_idx + 1) % MOTION_DXGI_SLOTS;
                 entry.cpu_surface = None;
                 entry.cached_seq = frame_seq;
                 entry.last_used_frame = touch_stamp;
@@ -2163,7 +2196,7 @@ impl D2DRenderer {
                 self.motion_textures.insert(
                     cache_key.to_string(),
                     MotionTextureEntry {
-                        dxgi_slots: [Some(new_slot), None],
+                        dxgi_slots: [Some(new_slot), None, None, None],
                         dxgi_next_replace: 1,
                         active_dxgi_slot: Some(0),
                         cpu_surface: None,
@@ -2178,7 +2211,7 @@ impl D2DRenderer {
             self.gpu_staging_dirty = true;
         }
         let entry = self.motion_textures.get(cache_key)?;
-        let slot = entry.dxgi_slots[entry.active_dxgi_slot?].as_ref()?;
+        let slot = entry.dxgi_slots.get(entry.active_dxgi_slot?)?.as_ref()?;
         let fw = (slot.width as f32).max(1.0);
         let fh = (slot.height as f32).max(1.0);
         let scale = if cover {
@@ -2336,7 +2369,7 @@ impl D2DRenderer {
                 self.motion_textures.insert(
                     cache_key.to_string(),
                     MotionTextureEntry {
-                        dxgi_slots: [None, None],
+                        dxgi_slots: [None, None, None, None],
                         dxgi_next_replace: 0,
                         active_dxgi_slot: None,
                         cpu_surface: Some((bmp, bbrush, width, height)),
@@ -2350,7 +2383,7 @@ impl D2DRenderer {
             }
         } else if let Some(entry) = self.motion_textures.get_mut(cache_key) {
             entry.last_used_frame = touch_stamp;
-            entry.dxgi_slots = [None, None];
+            entry.dxgi_slots = [None, None, None, None];
             entry.active_dxgi_slot = None;
             let bgra_changed =
                 entry.last_bgra_ptr != bgra_ptr || entry.last_bgra_sample != bgra_sample;
@@ -2461,7 +2494,7 @@ impl D2DRenderer {
         let (live_bmp_opt, src_seq) = if let Some(entry) = self.motion_textures.get(cache_key) {
             let bmp = entry
                 .active_dxgi_slot
-                .and_then(|idx| entry.dxgi_slots[idx].as_ref())
+                .and_then(|idx| entry.dxgi_slots.get(idx).and_then(|s| s.as_ref()))
                 .map(|s| s._bitmap.clone())
                 .or_else(|| entry.cpu_surface.as_ref().map(|(b, _, _, _)| b.clone()));
             (bmp, entry.cached_seq)

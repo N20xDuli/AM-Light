@@ -42,12 +42,13 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
     D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D,
+    D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE, D3D11_VIDEO_PROCESSOR_CAPS,
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_RATE_NORMAL, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_NV12,
@@ -55,13 +56,14 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMFDXGIBuffer, IMFDXGIDeviceManager, MFNominalRange_0_255, MFT_CATEGORY_VIDEO_DECODER,
-    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFVideoFormat_ARGB32, MFVideoFormat_AV1,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_IYUV, MFVideoFormat_NV12,
-    MFVideoFormat_P010, MFVideoFormat_RGB32, MFVideoFormat_YUY2, MFVideoTransferMatrix_BT601,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
+    IMFDXGIBuffer, IMFDXGIDeviceManager, MFNominalRange_0_255, MFSampleExtension_Discontinuity,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFVideoFormat_ARGB32, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_IYUV, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_RGB32,
+    MFVideoFormat_YUY2, MFVideoTransferMatrix_BT601, MF_MT_FRAME_RATE, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_D3D_MANAGER,
+    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -110,6 +112,9 @@ const CATCHUP_RESEEK_AFTER_SEC: f64 = 12.0;
 const CATCHUP_PROGRESS_INTERVAL: Duration = Duration::from_millis(600);
 /// Maximum cached `ID3D11VideoProcessorInputView` entries per DXVA pipeline.
 const MAX_CACHED_VPIVS: usize = 32;
+/// Number of lease-guarded BGRA output slots in [`DxvaVideoPipeline`] so `shared.latest_frame`,
+/// UI `frame_opt`, `slot.pending_frame`, and prior ambient-glow sampling NEVER collide.
+const DXVA_OUT_RING_SLOTS: usize = 4;
 /// Win32 process creation flag hiding console windows when spawning optional `ffmpeg.exe`.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Target output frame rate for the optional `ffmpeg.exe` software fallback pipe.
@@ -198,6 +203,10 @@ pub struct DecodedVideoFrame {
     pub frame_seq: u64,
     pub bgra: Arc<Vec<u8>>,
     pub dxgi_texture: Option<ID3D11Texture2D>,
+    /// Lease token pinning the DXVA ring slot while this frame is live (held for `Arc::strong_count`
+    /// and released automatically on `Drop`).
+    #[allow(dead_code)]
+    pub(crate) dxgi_lease: Option<Arc<()>>,
     pub backend: BiliDecodeBackend,
 }
 
@@ -217,6 +226,7 @@ impl DecodedVideoFrame {
             frame_seq,
             bgra,
             dxgi_texture: None,
+            dxgi_lease: None,
             backend: BiliDecodeBackend::MediaFoundationSoftware,
         }
     }
@@ -1893,6 +1903,31 @@ impl BiliVideoEngine {
     /// Returns `true` when video playback or buffering is currently active (lock-free).
     pub fn is_active(&self) -> bool {
         self.signals.is_active.load(Ordering::Acquire)
+    }
+
+    /// Returns the active session ID if a video session is currently active, else `0`.
+    pub fn active_session_id(&self) -> u64 {
+        self.shared
+            .0
+            .lock()
+            .map(|st| if st.clock.active { st.clock.session_id } else { 0 })
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` while the active video session is still resolving playurl metadata or
+    /// actively probing/buffering streams.
+    pub fn is_actively_probing_or_buffering(&self) -> bool {
+        self.shared
+            .0
+            .lock()
+            .map(|st| {
+                st.clock.active
+                    && matches!(
+                        st.status,
+                        Some(BiliVideoStatus::Resolving | BiliVideoStatus::Buffering { .. })
+                    )
+            })
+            .unwrap_or(false)
     }
 
     /// Returns current `(width, height)` video dimensions without locking or string allocation.
@@ -4791,7 +4826,7 @@ fn compute_clean_display_crop(
     } else {
         coded_w
     };
-    let clean_h = if initial_h > 0 && initial_h < coded_h && coded_h - initial_h <= 64 {
+    let clean_h = if initial_h > 0 && initial_h < coded_h && coded_h - initial_h <= 72 {
         initial_h
     } else {
         coded_h
@@ -4902,9 +4937,48 @@ fn rect_eq(a: RECT, b: RECT) -> bool {
     a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
 }
 
+/// Selects the first slot `(cursor + k) % 4` whose lease has `Arc::strong_count == 1`
+/// (not currently referenced by `shared.latest_frame`, UI `frame_opt`, `slot.pending_frame`,
+/// or prior ambient-glow sampling), advancing `cursor` past it and returning `(slot, lease)`.
+/// Returns `None` if all 4 slots are simultaneously leased in-flight.
+fn acquire_free_dxva_ring_slot(
+    leases: &[Arc<()>; DXVA_OUT_RING_SLOTS],
+    cursor: &mut usize,
+) -> Option<(usize, Arc<()>)> {
+    let start = *cursor % DXVA_OUT_RING_SLOTS;
+    for k in 0..DXVA_OUT_RING_SLOTS {
+        let slot = (start + k) % DXVA_OUT_RING_SLOTS;
+        if Arc::strong_count(&leases[slot]) == 1 {
+            *cursor = (slot + 1) % DXVA_OUT_RING_SLOTS;
+            return Some((slot, Arc::clone(&leases[slot])));
+        }
+    }
+    None
+}
+
+/// Guards decoded sample PTS against negative values and non-monotonic backward dips on quirky
+/// containers while allowing legitimate resets on `MFSampleExtension_Discontinuity` or post-seek.
+#[inline]
+fn sanitize_sample_pts_sec(
+    raw_ts_100ns: i64,
+    prev_sample_pts_sec: Option<f64>,
+    discontinuity: bool,
+) -> f64 {
+    let raw_pts = (raw_ts_100ns as f64 / 10_000_000.0).max(0.0);
+    if !discontinuity {
+        if let Some(prev) = prev_sample_pts_sec {
+            if raw_pts + 0.001 < prev {
+                return prev;
+            }
+        }
+    }
+    raw_pts
+}
+
 enum DxvaConvertedFrame {
     GpuTexture {
         texture: ID3D11Texture2D,
+        lease: Option<Arc<()>>,
         width: u32,
         height: u32,
     },
@@ -4925,16 +4999,19 @@ struct DxvaVideoPipeline {
     multithread: Option<ID3D11Multithread>,
     vp_enum: Option<ID3D11VideoProcessorEnumerator>,
     vp: Option<ID3D11VideoProcessor>,
-    /// 2-slot ping-pong BGRA output ring so D2D reading frame N-1 never races with
-    /// `VideoProcessorBlt` writing frame N.
-    out_tex: [Option<ID3D11Texture2D>; 2],
-    out_vpov: [Option<ID3D11VideoProcessorOutputView>; 2],
+    /// 4-slot lease-guarded BGRA output ring so D2D reading frame N, `shared.latest_frame`,
+    /// `slot.pending_frame`, and ambient-glow sampling NEVER race with `VideoProcessorBlt`.
+    out_tex: [Option<ID3D11Texture2D>; DXVA_OUT_RING_SLOTS],
+    out_vpov: [Option<ID3D11VideoProcessorOutputView>; DXVA_OUT_RING_SLOTS],
+    out_leases: [Arc<()>; DXVA_OUT_RING_SLOTS],
     out_ring_idx: usize,
     vpiv_cache: HashMap<(usize, u32), ID3D11VideoProcessorInputView>,
     configured_in_w: u32,
     configured_in_h: u32,
     configured_out_w: u32,
     configured_out_h: u32,
+    configured_fps_num: u32,
+    configured_fps_den: u32,
     configured_yuv_matrix: u32,
     configured_nominal_range: u32,
     last_src_rect: Option<RECT>,
@@ -4973,14 +5050,17 @@ impl DxvaVideoPipeline {
                 multithread,
                 vp_enum: None,
                 vp: None,
-                out_tex: [None, None],
-                out_vpov: [None, None],
+                out_tex: std::array::from_fn(|_| None),
+                out_vpov: std::array::from_fn(|_| None),
+                out_leases: std::array::from_fn(|_| Arc::new(())),
                 out_ring_idx: 0,
                 vpiv_cache: HashMap::with_capacity(16),
                 configured_in_w: 0,
                 configured_in_h: 0,
                 configured_out_w: 0,
                 configured_out_h: 0,
+                configured_fps_num: 0,
+                configured_fps_den: 0,
                 configured_yuv_matrix: u32::MAX,
                 configured_nominal_range: u32::MAX,
                 last_src_rect: None,
@@ -4992,10 +5072,58 @@ impl DxvaVideoPipeline {
         }
     }
 
+    #[inline]
+    fn bgra_output_tex_desc(out_w: u32, out_h: u32) -> D3D11_TEXTURE2D_DESC {
+        D3D11_TEXTURE2D_DESC {
+            Width: out_w,
+            Height: out_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        }
+    }
+
+    unsafe fn create_vpiv(
+        video_device: &ID3D11VideoDevice,
+        vp_enum: &ID3D11VideoProcessorEnumerator,
+        src_tex: &ID3D11Texture2D,
+        mip_slice: u32,
+        array_slice: u32,
+    ) -> Result<ID3D11VideoProcessorInputView, String> {
+        let vpiv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: mip_slice,
+                    ArraySlice: array_slice,
+                },
+            },
+        };
+        let mut vpiv_opt: Option<ID3D11VideoProcessorInputView> = None;
+        video_device
+            .CreateVideoProcessorInputView(src_tex, vp_enum, &vpiv_desc, Some(&mut vpiv_opt))
+            .map_err(|e| format!("CreateVideoProcessorInputView 失败: {e}"))?;
+        vpiv_opt.ok_or_else(|| "CreateVideoProcessorInputView 返回空".to_string())
+    }
+
+    fn clear_vpiv_cache(&mut self) {
+        self.vpiv_cache.clear();
+    }
+
     fn reset_video_processor(&mut self) {
         self.vpiv_cache.clear();
-        self.out_vpov = [None, None];
-        self.out_tex = [None, None];
+        self.out_vpov = std::array::from_fn(|_| None);
+        self.out_tex = std::array::from_fn(|_| None);
+        self.out_leases = std::array::from_fn(|_| Arc::new(()));
         self.vp = None;
         self.vp_enum = None;
         self.last_src_rect = None;
@@ -5005,6 +5133,8 @@ impl DxvaVideoPipeline {
         self.configured_in_h = 0;
         self.configured_out_w = 0;
         self.configured_out_h = 0;
+        self.configured_fps_num = 0;
+        self.configured_fps_den = 0;
         self.configured_yuv_matrix = u32::MAX;
         self.configured_nominal_range = u32::MAX;
     }
@@ -5016,12 +5146,15 @@ impl DxvaVideoPipeline {
         self.vp_disabled = self.video_device.is_none() || self.video_ctx.is_none();
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn ensure_processor(
         &mut self,
         in_w: u32,
         in_h: u32,
         out_w: u32,
         out_h: u32,
+        fps_num: u32,
+        fps_den: u32,
         yuv_matrix: u32,
         nominal_range: u32,
     ) -> Result<(), String> {
@@ -5034,16 +5167,18 @@ impl DxvaVideoPipeline {
             .as_ref()
             .ok_or_else(|| "ID3D11VideoContext 不可用".to_string())?;
 
+        let eff_fps_num = fps_num.max(1);
+        let eff_fps_den = fps_den.max(1);
         let same_geom = self.vp_enum.is_some()
             && self.vp.is_some()
-            && self.out_tex[0].is_some()
-            && self.out_tex[1].is_some()
-            && self.out_vpov[0].is_some()
-            && self.out_vpov[1].is_some()
+            && self.out_tex.iter().all(Option::is_some)
+            && self.out_vpov.iter().all(Option::is_some)
             && self.configured_in_w == in_w
             && self.configured_in_h == in_h
             && self.configured_out_w == out_w
-            && self.configured_out_h == out_h;
+            && self.configured_out_h == out_h
+            && self.configured_fps_num == eff_fps_num
+            && self.configured_fps_den == eff_fps_den;
         if same_geom
             && self.configured_yuv_matrix == yuv_matrix
             && self.configured_nominal_range == nominal_range
@@ -5057,18 +5192,16 @@ impl DxvaVideoPipeline {
             self.last_dst_rect = None;
             self.out_ring_idx = 0;
 
+            let frame_rate = DXGI_RATIONAL {
+                Numerator: eff_fps_num,
+                Denominator: eff_fps_den,
+            };
             let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                InputFrameRate: DXGI_RATIONAL {
-                    Numerator: 30,
-                    Denominator: 1,
-                },
+                InputFrameRate: frame_rate,
                 InputWidth: in_w,
                 InputHeight: in_h,
-                OutputFrameRate: DXGI_RATIONAL {
-                    Numerator: 30,
-                    Denominator: 1,
-                },
+                OutputFrameRate: frame_rate,
                 OutputWidth: out_w,
                 OutputHeight: out_h,
                 Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
@@ -5076,25 +5209,29 @@ impl DxvaVideoPipeline {
             let vp_enum = video_device
                 .CreateVideoProcessorEnumerator(&content_desc)
                 .map_err(|e| format!("CreateVideoProcessorEnumerator 失败: {e}"))?;
+            // Pick the first rate-conversion cap requiring PastFrames == 0 && FutureFrames == 0
+            // so drivers never engage temporal motion-adaptive deinterlacing on progressive streams.
+            let mut rate_conv_idx = 0u32;
+            let mut vp_caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
+            if vp_enum.GetVideoProcessorCaps(&mut vp_caps).is_ok() {
+                for i in 0..vp_caps.RateConversionCapsCount {
+                    let mut rc_caps = D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS::default();
+                    if vp_enum
+                        .GetVideoProcessorRateConversionCaps(i, &mut rc_caps)
+                        .is_ok()
+                        && rc_caps.PastFrames == 0
+                        && rc_caps.FutureFrames == 0
+                    {
+                        rate_conv_idx = i;
+                        break;
+                    }
+                }
+            }
             let vp = video_device
-                .CreateVideoProcessor(&vp_enum, 0)
+                .CreateVideoProcessor(&vp_enum, rate_conv_idx)
                 .map_err(|e| format!("CreateVideoProcessor 失败: {e}"))?;
 
-            let tex_desc = D3D11_TEXTURE2D_DESC {
-                Width: out_w,
-                Height: out_h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
+            let tex_desc = Self::bgra_output_tex_desc(out_w, out_h);
             let vpov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
@@ -5102,9 +5239,11 @@ impl DxvaVideoPipeline {
                 },
             };
 
-            let mut new_out_tex: [Option<ID3D11Texture2D>; 2] = [None, None];
-            let mut new_out_vpov: [Option<ID3D11VideoProcessorOutputView>; 2] = [None, None];
-            for i in 0..2 {
+            let mut new_out_tex: [Option<ID3D11Texture2D>; DXVA_OUT_RING_SLOTS] =
+                std::array::from_fn(|_| None);
+            let mut new_out_vpov: [Option<ID3D11VideoProcessorOutputView>; DXVA_OUT_RING_SLOTS] =
+                std::array::from_fn(|_| None);
+            for i in 0..DXVA_OUT_RING_SLOTS {
                 let mut out_tex_opt: Option<ID3D11Texture2D> = None;
                 self.d3d_dev
                     .CreateTexture2D(&tex_desc, None, Some(&mut out_tex_opt))
@@ -5132,14 +5271,29 @@ impl DxvaVideoPipeline {
             self.vp = Some(vp);
             self.out_tex = new_out_tex;
             self.out_vpov = new_out_vpov;
+            self.out_leases = std::array::from_fn(|_| Arc::new(()));
             self.configured_in_w = in_w;
             self.configured_in_h = in_h;
             self.configured_out_w = out_w;
             self.configured_out_h = out_h;
+            self.configured_fps_num = eff_fps_num;
+            self.configured_fps_den = eff_fps_den;
         }
 
         if let Some(ref vp) = self.vp {
             let _mt = MultithreadGuard::enter(self.multithread.as_ref());
+            video_ctx.VideoProcessorSetStreamFrameFormat(
+                vp,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            video_ctx.VideoProcessorSetStreamOutputRate(
+                vp,
+                0,
+                D3D11_VIDEO_PROCESSOR_OUTPUT_RATE_NORMAL,
+                false,
+                None,
+            );
             video_ctx.VideoProcessorSetStreamAutoProcessingMode(vp, 0, false);
             video_ctx.VideoProcessorSetOutputAlphaFillMode(
                 vp,
@@ -5182,9 +5336,11 @@ impl DxvaVideoPipeline {
         crop_h: u32,
         out_w: u32,
         out_h: u32,
+        fps_num: u32,
+        fps_den: u32,
         yuv_matrix: u32,
         nominal_range: u32,
-    ) -> Result<ID3D11Texture2D, String> {
+    ) -> Result<(ID3D11Texture2D, Option<Arc<()>>), String> {
         let mgr = self.mgr.clone();
         let _dev_lock = DxgiDeviceLockGuard::lock(&mgr, self.h_device)?;
         self.ensure_processor(
@@ -5192,6 +5348,8 @@ impl DxvaVideoPipeline {
             src_desc.Height,
             out_w,
             out_h,
+            fps_num,
+            fps_den,
             yuv_matrix,
             nominal_range,
         )?;
@@ -5200,32 +5358,36 @@ impl DxvaVideoPipeline {
             .video_device
             .as_ref()
             .ok_or_else(|| "ID3D11VideoDevice 不可用".to_string())?;
-        let vpiv_key = (src_tex.as_raw() as usize, subresource_index);
-        let vpiv = if let Some(cached) = self.vpiv_cache.get(&vpiv_key) {
-            cached.clone()
-        } else {
-            if self.vpiv_cache.len() >= MAX_CACHED_VPIVS {
-                self.vpiv_cache.clear();
+        let mip_levels = src_desc.MipLevels.max(1);
+        let mip_slice = subresource_index % mip_levels;
+        let array_slice = subresource_index / mip_levels;
+        let vpiv = if src_desc.ArraySize > 1 {
+            let vpiv_key = (src_tex.as_raw() as usize, subresource_index);
+            if let Some(cached) = self.vpiv_cache.get(&vpiv_key) {
+                cached.clone()
+            } else {
+                if self.vpiv_cache.len() >= MAX_CACHED_VPIVS {
+                    self.vpiv_cache.clear();
+                }
+                let created = Self::create_vpiv(
+                    video_device,
+                    self.vp_enum.as_ref().unwrap(),
+                    src_tex,
+                    mip_slice,
+                    array_slice,
+                )?;
+                self.vpiv_cache.insert(vpiv_key, created.clone());
+                created
             }
-            let vp_enum = self.vp_enum.as_ref().unwrap();
-            let vpiv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: subresource_index,
-                    },
-                },
-            };
-            let mut vpiv_opt: Option<ID3D11VideoProcessorInputView> = None;
-            video_device
-                .CreateVideoProcessorInputView(src_tex, vp_enum, &vpiv_desc, Some(&mut vpiv_opt))
-                .map_err(|e| format!("CreateVideoProcessorInputView 失败: {e}"))?;
-            let created =
-                vpiv_opt.ok_or_else(|| "CreateVideoProcessorInputView 返回空".to_string())?;
-            self.vpiv_cache.insert(vpiv_key, created.clone());
-            created
+        } else {
+            // Do not cache single-slice per-sample textures in vpiv_cache so VRAM is never pinned.
+            Self::create_vpiv(
+                video_device,
+                self.vp_enum.as_ref().unwrap(),
+                src_tex,
+                mip_slice,
+                array_slice,
+            )?
         };
 
         let clamped_x = crop_x.min(src_desc.Width.saturating_sub(1));
@@ -5251,13 +5413,50 @@ impl DxvaVideoPipeline {
             bottom: out_h as i32,
         };
 
-        let ring_slot = self.out_ring_idx & 1;
+        let (out_tex, out_vpov, lease) = if let Some((ring_slot, lease_token)) =
+            acquire_free_dxva_ring_slot(&self.out_leases, &mut self.out_ring_idx)
+        {
+            (
+                self.out_tex[ring_slot].as_ref().unwrap().clone(),
+                self.out_vpov[ring_slot].as_ref().unwrap().clone(),
+                Some(lease_token),
+            )
+        } else {
+            // Every pooled ring slot is simultaneously leased in-flight: allocate a fresh
+            // unpooled BGRA texture + VPOV rather than EVER overwriting a live GPU texture.
+            let tex_desc = Self::bgra_output_tex_desc(out_w, out_h);
+            let mut unpooled_tex_opt: Option<ID3D11Texture2D> = None;
+            self.d3d_dev
+                .CreateTexture2D(&tex_desc, None, Some(&mut unpooled_tex_opt))
+                .map_err(|e| format!("CreateTexture2D(BGRA unpooled) 失败: {e}"))?;
+            let unpooled_tex =
+                unpooled_tex_opt.ok_or_else(|| "CreateTexture2D(unpooled) 返回空纹理".to_string())?;
+            let vpov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let vp_enum = self.vp_enum.as_ref().unwrap();
+            let mut unpooled_vpov_opt: Option<ID3D11VideoProcessorOutputView> = None;
+            video_device
+                .CreateVideoProcessorOutputView(
+                    &unpooled_tex,
+                    vp_enum,
+                    &vpov_desc,
+                    Some(&mut unpooled_vpov_opt),
+                )
+                .map_err(|e| format!("CreateVideoProcessorOutputView(unpooled) 失败: {e}"))?;
+            let unpooled_vpov = unpooled_vpov_opt
+                .ok_or_else(|| "CreateVideoProcessorOutputView(unpooled) 返回空".to_string())?;
+            (unpooled_tex, unpooled_vpov, None)
+        };
+
         let update_src = self.last_src_rect.map_or(true, |r| !rect_eq(r, src_rect));
         let update_dst = self.last_dst_rect.map_or(true, |r| !rect_eq(r, dst_rect));
 
         let blt_res = {
             let vp = self.vp.as_ref().unwrap();
-            let out_vpov = self.out_vpov[ring_slot].as_ref().unwrap();
             let video_ctx = self.video_ctx.as_ref().unwrap();
             let _mt = MultithreadGuard::enter(self.multithread.as_ref());
             if update_src {
@@ -5280,9 +5479,14 @@ impl DxvaVideoPipeline {
                 pInputSurfaceRight: ManuallyDrop::new(None),
                 ppFutureSurfacesRight: std::ptr::null_mut(),
             };
-            let res = video_ctx.VideoProcessorBlt(vp, out_vpov, 0, std::slice::from_ref(&stream));
+            let res = video_ctx.VideoProcessorBlt(vp, &out_vpov, 0, std::slice::from_ref(&stream));
             ManuallyDrop::drop(&mut stream.pInputSurface);
             ManuallyDrop::drop(&mut stream.pInputSurfaceRight);
+            if res.is_ok() {
+                // Flush the D3D11 immediate context while still holding `_mt` and `_dev_lock`,
+                // BEFORE returning and dropping `IMFSample` (returning the DXVA slice to the MFT).
+                self.imm_ctx.Flush();
+            }
             res
         };
         blt_res.map_err(|e| format!("VideoProcessorBlt 失败: {e}"))?;
@@ -5293,9 +5497,7 @@ impl DxvaVideoPipeline {
         if update_dst {
             self.last_dst_rect = Some(dst_rect);
         }
-        let out_tex = self.out_tex[ring_slot].as_ref().unwrap().clone();
-        self.out_ring_idx = ring_slot ^ 1;
-        Ok(out_tex)
+        Ok((out_tex, lease))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5515,6 +5717,8 @@ impl DxvaVideoPipeline {
         crop_y: u32,
         crop_w: u32,
         crop_h: u32,
+        fps_num: u32,
+        fps_den: u32,
         yuv_matrix: u32,
         nominal_range: u32,
         frame_pool: &mut Vec<Arc<Vec<u8>>>,
@@ -5539,12 +5743,15 @@ impl DxvaVideoPipeline {
                 eff_h,
                 out_w,
                 out_h,
+                fps_num,
+                fps_den,
                 yuv_matrix,
                 nominal_range,
             ) {
-                Ok(texture) => {
+                Ok((texture, lease)) => {
                     return Ok(DxvaConvertedFrame::GpuTexture {
                         texture,
+                        lease,
                         width: out_w,
                         height: out_h,
                     });
@@ -5628,9 +5835,12 @@ struct MfStreamReader {
     crop_w: u32,
     crop_h: u32,
     default_stride: i32,
+    frame_rate_num: u32,
+    frame_rate_den: u32,
     yuv_matrix: u32,
     nominal_range: u32,
     last_pts_sec: Option<f64>,
+    prev_sample_pts_sec: Option<f64>,
     eof: bool,
     frame_pool: Vec<Arc<Vec<u8>>>,
     empty_bgra: Arc<Vec<u8>>,
@@ -5643,8 +5853,11 @@ impl MfStreamReader {
         bundle: &DxvaDeviceBundle,
     ) -> Result<Self, String> {
         let pipeline = DxvaVideoPipeline::new(bundle)?;
-        let (reader, pixel_fmt) = Self::create_hw_reader(mf, source, &bundle.mgr.0, true)
-            .or_else(|_| Self::create_hw_reader(mf, source, &bundle.mgr.0, false))?;
+        // Try `enable_advanced_vp = false` FIRST so Media Foundation delivers raw DXVA NV12/P010
+        // surfaces straight into our progressive `ID3D11VideoProcessor` without XVP interference;
+        // fall back to `true` only if raw DXVA negotiation fails.
+        let (reader, pixel_fmt) = Self::create_hw_reader(mf, source, &bundle.mgr.0, false)
+            .or_else(|_| Self::create_hw_reader(mf, source, &bundle.mgr.0, true))?;
 
         let mut s = Self {
             reader,
@@ -5660,9 +5873,12 @@ impl MfStreamReader {
             crop_w: 0,
             crop_h: 0,
             default_stride: 0,
+            frame_rate_num: 30,
+            frame_rate_den: 1,
             yuv_matrix: 0,
             nominal_range: 0,
             last_pts_sec: None,
+            prev_sample_pts_sec: None,
             eof: false,
             frame_pool: Vec::with_capacity(4),
             empty_bgra: Arc::new(Vec::new()),
@@ -5691,9 +5907,12 @@ impl MfStreamReader {
             crop_w: 0,
             crop_h: 0,
             default_stride: 0,
+            frame_rate_num: 30,
+            frame_rate_den: 1,
             yuv_matrix: 0,
             nominal_range: 0,
             last_pts_sec: None,
+            prev_sample_pts_sec: None,
             eof: false,
             frame_pool: Vec::with_capacity(4),
             empty_bgra: Arc::new(Vec::new()),
@@ -5897,6 +6116,30 @@ impl MfStreamReader {
                 fallback_stride
             };
 
+            let mut fps_packed = 0u64;
+            let (frame_rate_num, frame_rate_den) = if (cur.vtbl::<MfAttributesVtbl>().get_uint64)(
+                cur.as_raw(),
+                &MF_MT_FRAME_RATE,
+                &mut fps_packed,
+            )
+            .is_ok()
+            {
+                let num = (fps_packed >> 32) as u32;
+                let den = (fps_packed & 0xFFFF_FFFF) as u32;
+                if num > 0 && den > 0 {
+                    let fps = (num as f64) / (den as f64);
+                    if (1.0..=240.0).contains(&fps) {
+                        (num, den)
+                    } else {
+                        (30, 1)
+                    }
+                } else {
+                    (30, 1)
+                }
+            } else {
+                (30, 1)
+            };
+
             let mut yuv_matrix = 0u32;
             let _ = (cur.vtbl::<MfAttributesVtbl>().get_uint32)(
                 cur.as_raw(),
@@ -5917,6 +6160,8 @@ impl MfStreamReader {
             self.crop_w = cw.max(1);
             self.crop_h = ch.max(1);
             self.default_stride = stride;
+            self.frame_rate_num = frame_rate_num;
+            self.frame_rate_den = frame_rate_den;
             self.yuv_matrix = yuv_matrix;
             self.nominal_range = nominal_range;
             if let Some(ref mut dxva) = self.dxva {
@@ -5947,8 +6192,12 @@ impl MfStreamReader {
                 &GUID_NULL,
                 &pv,
             );
+            if let Some(ref mut dxva) = self.dxva {
+                dxva.clear_vpiv_cache();
+            }
             self.eof = false;
             self.last_pts_sec = Some(clamped);
+            self.prev_sample_pts_sec = None;
         }
     }
 
@@ -5982,11 +6231,20 @@ impl MfStreamReader {
                 self.eof = true;
                 return Ok(None);
             }
-            let pts_sec = (ts_100ns as f64 / 10_000_000.0).max(0.0);
-            self.last_pts_sec = Some(pts_sec);
             let Some(sample) = sample else {
                 return Ok(None);
             };
+            let mut disc_val = 0u32;
+            let discontinuity = (sample.vtbl::<MfSampleVtbl>().base.get_uint32)(
+                sample.as_raw(),
+                &MFSampleExtension_Discontinuity,
+                &mut disc_val,
+            )
+            .is_ok()
+                && disc_val != 0;
+            let pts_sec = sanitize_sample_pts_sec(ts_100ns, self.prev_sample_pts_sec, discontinuity);
+            self.prev_sample_pts_sec = Some(pts_sec);
+            self.last_pts_sec = Some(pts_sec);
             if !decode_pixels {
                 return Ok(None);
             }
@@ -6027,6 +6285,8 @@ impl MfStreamReader {
                                     self.crop_y,
                                     self.crop_w,
                                     self.crop_h,
+                                    self.frame_rate_num,
+                                    self.frame_rate_den,
                                     self.yuv_matrix,
                                     self.nominal_range,
                                     &mut self.frame_pool,
@@ -6036,6 +6296,7 @@ impl MfStreamReader {
                             return Ok(Some(match converted {
                                 DxvaConvertedFrame::GpuTexture {
                                     texture,
+                                    lease,
                                     width,
                                     height,
                                 } => DecodedVideoFrame {
@@ -6045,6 +6306,7 @@ impl MfStreamReader {
                                     frame_seq: seq,
                                     bgra: Arc::clone(&self.empty_bgra),
                                     dxgi_texture: Some(texture),
+                                    dxgi_lease: lease,
                                     backend: BiliDecodeBackend::MediaFoundationHardware,
                                 },
                                 DxvaConvertedFrame::CpuBgra {
@@ -6058,6 +6320,7 @@ impl MfStreamReader {
                                     frame_seq: seq,
                                     bgra,
                                     dxgi_texture: None,
+                                    dxgi_lease: None,
                                     backend: BiliDecodeBackend::MediaFoundationHardware,
                                 },
                             }));
@@ -6216,6 +6479,7 @@ impl MfStreamReader {
                 frame_seq: seq,
                 bgra: out_arc,
                 dxgi_texture: None,
+                dxgi_lease: None,
                 backend: self.reported_backend,
             }))
         }
@@ -6521,6 +6785,7 @@ impl FfmpegStreamReader {
                     frame_seq: seq,
                     bgra: arc,
                     dxgi_texture: None,
+                    dxgi_lease: None,
                     backend: BiliDecodeBackend::FfmpegSoftware,
                 }))
             }
@@ -6678,8 +6943,8 @@ struct SeekCatchUp {
     tail: Option<f64>,
     last_read_pts: Option<f64>,
     frame_gap: f64,
-    /// Newest frame not past the position. At most one more frame is converted after it, so the
-    /// two-texture GPU ring cannot overwrite it before it is shown.
+    /// Newest frame not past the position; retains its `dxgi_lease` so the 4-slot lease-guarded
+    /// GPU ring cannot overwrite it before it is shown.
     landed: Option<DecodedVideoFrame>,
     last_shown_at: Instant,
 }
@@ -7591,6 +7856,14 @@ fn video_decoder_worker_loop(
                         PendingFrameDecision::PublishNow => {
                             sync_delta_to_publish = Some(aligned_pts - target_pos);
                             frame_to_publish = slot.pending_frame.take();
+                            let lead_sec = aligned_pts - target_pos;
+                            if lead_sec > 0.0005 {
+                                // Pace before decoding the next lookahead frame while `delta` is
+                                // still positive so we avoid zero-sleep immediate double-decodes.
+                                let wait_sec =
+                                    (lead_sec / playback_rate.max(0.5)).clamp(0.001, 0.012);
+                                wait_dur_opt = Some(Duration::from_secs_f64(wait_sec));
+                            }
                         }
                         PendingFrameDecision::Wait(wait_dur) => {
                             wait_dur_opt = Some(wait_dur);
@@ -9128,4 +9401,177 @@ mod tests {
         assert_eq!(eng.preload_cache_len(), 0);
         assert_eq!(crate::native_player::preloaded_bili_audio_len(), 0);
     }
+
+    #[test]
+    fn dxva_4slot_lease_allocator_never_overwrites_live_frames_and_recycles_cleanly() {
+        let leases: [Arc<()>; DXVA_OUT_RING_SLOTS] = std::array::from_fn(|_| Arc::new(()));
+        let mut cursor = 0usize;
+
+        // 3 frames simultaneously live: `latest_frame` + `ui_snapshot` (clone) + `pending_frame`.
+        let (slot0, latest_lease) =
+            acquire_free_dxva_ring_slot(&leases, &mut cursor).expect("slot 0 free");
+        assert_eq!(slot0, 0);
+        let ui_snapshot_lease = Arc::clone(&latest_lease);
+
+        let (slot1, pending_lease) =
+            acquire_free_dxva_ring_slot(&leases, &mut cursor).expect("slot 1 free");
+        assert_eq!(slot1, 1);
+
+        let (slot2, glow_lease) =
+            acquire_free_dxva_ring_slot(&leases, &mut cursor).expect("slot 2 free");
+        assert_eq!(slot2, 2);
+
+        // Next decode while all 3 prior frames are live MUST land on slot 3 (never 0, 1, or 2).
+        let (slot3, extra_lease) =
+            acquire_free_dxva_ring_slot(&leases, &mut cursor).expect("slot 3 free");
+        assert_eq!(slot3, 3);
+
+        // All 4 slots simultaneously leased -> allocator returns `None` (forces unpooled texture)
+        // instead of EVER overwriting an in-flight GPU surface.
+        assert!(acquire_free_dxva_ring_slot(&leases, &mut cursor).is_none());
+
+        // Dropping `latest_frame`'s ref while `ui_snapshot` STILL holds slot 0 keeps slot 0 protected.
+        drop(latest_lease);
+        assert!(acquire_free_dxva_ring_slot(&leases, &mut cursor).is_none());
+
+        // Dropping `ui_snapshot` frees slot 0 (strong_count == 1) so it recycles cleanly.
+        drop(ui_snapshot_lease);
+        let (recycled0, recycled0_lease) =
+            acquire_free_dxva_ring_slot(&leases, &mut cursor).expect("slot 0 recycled");
+        assert_eq!(recycled0, 0);
+
+        // Dropping all remaining leases recycles slots 1 -> 2 -> 3 cleanly in round-robin order.
+        drop(pending_lease);
+        drop(glow_lease);
+        drop(extra_lease);
+        drop(recycled0_lease);
+
+        let mut visited = Vec::new();
+        for _ in 0..DXVA_OUT_RING_SLOTS {
+            let (s, l) =
+                acquire_free_dxva_ring_slot(&leases, &mut cursor).expect("ring slot free");
+            visited.push(s);
+            drop(l);
+        }
+        assert_eq!(visited, vec![1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn active_session_id_and_probing_buffering_transitions() {
+        let eng = BiliVideoEngine::new();
+        assert_eq!(eng.active_session_id(), 0);
+        assert!(!eng.is_actively_probing_or_buffering());
+
+        // Resolving state: non-zero active session ID & actively probing.
+        eng.mark_resolving();
+        let sid1 = eng.active_session_id();
+        assert!(sid1 > 0);
+        assert!(eng.is_actively_probing_or_buffering());
+
+        // Buffering state: retains active session ID & actively buffering.
+        eng.test_configure_seek_state(
+            true,
+            BiliVideoStatus::Buffering {
+                progress: Some(0.25),
+                label: "buffering".to_string(),
+            },
+            false,
+            false,
+        );
+        assert_eq!(eng.active_session_id(), sid1);
+        assert!(eng.is_actively_probing_or_buffering());
+
+        // Playing state: active session ID stays non-zero, probing/buffering becomes false.
+        eng.inject_test_frame(64, 36, vec![0u8; 64 * 36 * 4]);
+        assert_eq!(eng.active_session_id(), sid1);
+        assert!(!eng.is_actively_probing_or_buffering());
+
+        // Unavailable stops active session.
+        eng.mark_unavailable("network error".to_string());
+        assert_eq!(eng.active_session_id(), 0);
+        assert!(!eng.is_actively_probing_or_buffering());
+
+        // Next session gets a strictly newer ID; stop() returns to 0 / false.
+        eng.mark_resolving();
+        let sid2 = eng.active_session_id();
+        assert!(sid2 > sid1);
+        assert!(eng.is_actively_probing_or_buffering());
+
+        eng.stop();
+        assert_eq!(eng.active_session_id(), 0);
+        assert!(!eng.is_actively_probing_or_buffering());
+
+        // Verify HEVC 64-CTU 1080 -> 1152 clean crop and monotonic PTS guard helpers.
+        assert_eq!(
+            compute_clean_display_crop(2560, 1152, None, 2560, 1080),
+            (0, 0, 2560, 1080)
+        );
+        assert_eq!(sanitize_sample_pts_sec(-500_000, None, false), 0.0);
+        assert!((sanitize_sample_pts_sec(9_950_000, Some(1.0), false) - 1.0).abs() < 1e-6);
+        assert!((sanitize_sample_pts_sec(8_000_000, Some(1.0), true) - 0.8).abs() < 1e-6);
+        assert!((sanitize_sample_pts_sec(8_000_000, None, false) - 0.8).abs() < 1e-6);
+    }
+}
+
+/// Test-only helper that opens a local MP4/M4S sample through the real hardware DXVA (fallback SW)
+/// `MfStreamReader`, decodes up to `max_frames` consecutive frames while keeping 3 live frames
+/// simultaneously pinned (`latest` + `ui_snapshot` + `pending`), and returns every decoded frame
+/// so callers can verify monotonic PTS, distinct GPU texture pointers, and D2D rendering.
+#[cfg(test)]
+pub fn test_decode_consecutive_frames_with_3_live_pins(
+    path: &Path,
+    dxgi_mgr: Option<IMFDXGIDeviceManager>,
+    d3d_dev: Option<ID3D11Device>,
+    max_frames: usize,
+) -> Result<(BiliDecodeBackend, Vec<DecodedVideoFrame>), String> {
+    let _com = ComInitGuard::init_mta();
+    let mf = MfVideoRuntime::shared()?;
+    let source = VideoMediaSource::LocalFile(path.to_path_buf());
+    let mut reader = match (dxgi_mgr, d3d_dev) {
+        (Some(mgr), Some(dev)) => {
+            if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+                unsafe {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+            }
+            let bundle = DxvaDeviceBundle {
+                mgr: SendDxgiDeviceManager(mgr),
+                d3d_dev: dev,
+            };
+            MfStreamReader::open_hw(mf, &source, &bundle)
+                .or_else(|_| MfStreamReader::open_sw(mf, &source))?
+        }
+        _ => MfStreamReader::open_sw(mf, &source)?,
+    };
+    let backend = reader.reported_backend;
+    let mut frames: Vec<DecodedVideoFrame> = Vec::with_capacity(max_frames);
+    let mut pinned: VecDeque<DecodedVideoFrame> = VecDeque::with_capacity(3);
+    let mut seq = 0u64;
+    while frames.len() < max_frames {
+        match reader.read_frame(true, seq + 1)? {
+            Some(f) => {
+                seq += 1;
+                if let Some(ref tex) = f.dxgi_texture {
+                    let cur_ptr = tex.as_raw() as usize;
+                    for held in &pinned {
+                        if let Some(ref htex) = held.dxgi_texture {
+                            if htex.as_raw() as usize == cur_ptr {
+                                return Err(format!(
+                                    "DXVA texture aliasing on frame {seq}: ptr=0x{cur_ptr:x} still held by frame {}",
+                                    held.frame_seq
+                                ));
+                            }
+                        }
+                    }
+                }
+                if pinned.len() == 3 {
+                    pinned.pop_front();
+                }
+                pinned.push_back(f.clone());
+                frames.push(f);
+            }
+            None => break,
+        }
+    }
+    Ok((backend, frames))
 }

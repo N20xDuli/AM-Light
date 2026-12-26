@@ -569,6 +569,19 @@ impl AppUi {
         self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
 
         if playing_be.uses_native_stream_player() {
+            if playing_be == PlaybackBackend::Bilibili
+                && (self.is_bili_video_mode() || self.bili_video_stage.open)
+            {
+                crate::native_player::set_bili_video_startup_hold(true);
+                self.bili_video_engine.stop();
+                self.bili_video_stage.presented_frame_session_id = 0;
+                self.bili_video_engine.set_startup_hold(true);
+                if self.wake_hwnd != 0 {
+                    self.bili_video_stage.active_track_id.clear();
+                    self.bili_video_stage.active_bvid.clear();
+                    self.bili_video_stage.active_cid = 0;
+                }
+            }
             self.begin_optimistic_playback_loading(base.get(clamped), None);
             if self.wake_hwnd == 0 {
                 let _ = native_player::jump_to_queue_index(clamped);
@@ -732,6 +745,12 @@ impl AppUi {
         }
         let is_next = effective_act.eq_ignore_ascii_case("next");
         let is_prev = effective_act.eq_ignore_ascii_case("prev");
+        let is_bili_video_nav = (is_next || is_prev)
+            && ((backend == PlaybackBackend::Bilibili
+                && (self.is_bili_video_mode() || self.bili_video_stage.open))
+                || (self.bili_video_stage.open && self.is_playing_bilibili_track()));
+        let is_prev_restart_only =
+            is_prev && self.smtc.position_sec > 4.0 && !self.playback_loading;
 
         if !self.bili_video_stage.internal_seek_pause_guard
             && (is_next
@@ -742,10 +761,7 @@ impl AppUi {
         {
             self.clear_bili_video_seek_wait();
             let launch_blocking = self.bili_video_stage.is_launch_anim_active();
-            if (is_next || is_prev)
-                && self.bili_video_stage.open
-                && self.is_playing_bilibili_track()
-            {
+            if is_bili_video_nav && !is_prev_restart_only {
                 crate::native_player::set_bili_video_startup_hold(true);
                 self.bili_video_engine.set_startup_hold(true);
             } else if launch_blocking && effective_act.eq_ignore_ascii_case("pause") {
@@ -756,7 +772,7 @@ impl AppUi {
                 // Never unpause mid-zoom; record desire to resume once cover zoom completes.
                 self.bili_video_stage.startup_resume_playing = true;
                 return;
-            } else {
+            } else if !is_bili_video_nav {
                 crate::native_player::set_bili_video_startup_hold(false);
                 self.clear_bili_video_startup_wait();
             }
@@ -764,6 +780,10 @@ impl AppUi {
 
         if is_next || is_prev {
             self.note_user_navigation();
+        }
+        if is_next && !self.play_next_queue.is_empty() && is_bili_video_nav {
+            self.bili_video_engine.stop();
+            self.bili_video_stage.presented_frame_session_id = 0;
         }
         if is_next && self.play_queued_next() {
             return;
@@ -777,13 +797,28 @@ impl AppUi {
                 && !self.has_active_playback()
                 && !self.hybrid_queue_active
             {
+                if is_bili_video_nav && !is_prev_restart_only {
+                    crate::native_player::set_bili_video_startup_hold(false);
+                    self.bili_video_engine.set_startup_hold(false);
+                }
                 self.set_banner("未在播放".to_string(), false);
                 return;
             }
             if self.hybrid_queue_active {
+                let wraps_hybrid = self.repeat_mode.is_active() || self.repeat_on;
                 if is_next {
+                    let can_advance = !self.hybrid_queue.is_empty()
+                        && (self.hybrid_queue_index + 1 < self.hybrid_queue.len() || wraps_hybrid);
+                    if can_advance && is_bili_video_nav {
+                        self.bili_video_engine.stop();
+                        self.bili_video_stage.presented_frame_session_id = 0;
+                    }
                     if self.advance_hybrid_queue(1) {
                         return;
+                    }
+                    if is_bili_video_nav {
+                        crate::native_player::set_bili_video_startup_hold(false);
+                        self.bili_video_engine.set_startup_hold(false);
                     }
                     self.set_banner("已是最后一首".to_string(), false);
                     return;
@@ -791,8 +826,18 @@ impl AppUi {
                     let should_restart_only =
                         self.smtc.position_sec > 4.0 && !self.playback_loading;
                     if !should_restart_only {
+                        let can_retreat = !self.hybrid_queue.is_empty()
+                            && (self.hybrid_queue_index > 0 || wraps_hybrid);
+                        if can_retreat && is_bili_video_nav {
+                            self.bili_video_engine.stop();
+                            self.bili_video_stage.presented_frame_session_id = 0;
+                        }
                         if self.advance_hybrid_queue(-1) {
                             return;
+                        }
+                        if is_bili_video_nav {
+                            crate::native_player::set_bili_video_startup_hold(false);
+                            self.bili_video_engine.set_startup_hold(false);
                         }
                         self.set_banner("已是第一首".to_string(), false);
                         return;
@@ -861,6 +906,10 @@ impl AppUi {
                 let at_edge = if is_next { q_idx + 1 >= q_len } else { q_idx == 0 };
                 let wraps = self.repeat_on || self.repeat_mode.is_active();
                 if enforce_native_queue && q_len == 0 {
+                    if is_bili_video_nav && !is_prev_restart_only {
+                        crate::native_player::set_bili_video_startup_hold(false);
+                        self.bili_video_engine.set_startup_hold(false);
+                    }
                     self.playback_loading = false;
                     self.playback_loading_started = None;
                     self.playback_loading_track_id = None;
@@ -869,6 +918,10 @@ impl AppUi {
                     return;
                 }
                 if enforce_native_queue && !should_restart_only && at_edge && !wraps {
+                    if is_bili_video_nav {
+                        crate::native_player::set_bili_video_startup_hold(false);
+                        self.bili_video_engine.set_startup_hold(false);
+                    }
                     self.playback_loading = false;
                     self.playback_loading_started = None;
                     self.playback_loading_track_id = None;
@@ -893,6 +946,17 @@ impl AppUi {
                     self.playback_loading_started = Some(Instant::now());
                     self.playback_loading_track_id = None;
                     self.smtc.status = "Paused".to_string();
+                    if is_bili_video_nav {
+                        crate::native_player::set_bili_video_startup_hold(true);
+                        self.bili_video_engine.stop();
+                        self.bili_video_stage.presented_frame_session_id = 0;
+                        self.bili_video_engine.set_startup_hold(true);
+                        if self.wake_hwnd != 0 {
+                            self.bili_video_stage.active_track_id.clear();
+                            self.bili_video_stage.active_bvid.clear();
+                            self.bili_video_stage.active_cid = 0;
+                        }
+                    }
                 }
             }
         } else if effective_act.eq_ignore_ascii_case("pause") {
