@@ -867,6 +867,23 @@ mod win32_impl {
         .ok()
     }
 
+    /// Cached `QueryPerformanceFrequency` ticks per second (works with or without `full-app`).
+    fn qpc_frequency_ticks_per_sec() -> i64 {
+        extern "system" {
+            fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
+        }
+        static FREQ: OnceLock<i64> = OnceLock::new();
+        *FREQ.get_or_init(|| {
+            let mut freq = 0i64;
+            let ok = unsafe { QueryPerformanceFrequency(&mut freq) != 0 };
+            if ok && freq > 0 {
+                freq
+            } else {
+                10_000_000
+            }
+        })
+    }
+
     /// The compositor's current refresh clock; `None` while it does not run.
     pub fn compositor_vblank_clock() -> Option<crate::VblankClock> {
         let mut info = DWM_TIMING_INFO {
@@ -878,7 +895,7 @@ mod win32_impl {
         (info.qpcVBlank > 0 && info.qpcRefreshPeriod > 0).then(|| crate::VblankClock {
             vblank: info.qpcVBlank as i64,
             period: info.qpcRefreshPeriod as i64,
-            ticks_per_sec: crate::plugins::clock_shm::query_qpc_freq(),
+            ticks_per_sec: qpc_frequency_ticks_per_sec(),
         })
     }
 

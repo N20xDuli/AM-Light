@@ -10,6 +10,9 @@ use std::hash::Hash;
 /// A menu grows out of its button, and goes back.
 pub const MENU_IN: LrSpring = LrSpring::new(0.28, 0.18);
 pub const MENU_OUT: LrSpring = LrSpring::new(0.20, 0.0);
+/// The volume capsule grows unhurriedly out of the speaker button, and goes back.
+pub const VOLUME_IN: LrSpring = LrSpring::new(0.46, 0.14);
+pub const VOLUME_OUT: LrSpring = LrSpring::new(0.32, 0.0);
 /// Dialogs and notices.
 pub const DIALOG_IN: LrSpring = LrSpring::new(0.34, 0.12);
 pub const DIALOG_OUT: LrSpring = LrSpring::new(0.22, 0.0);
@@ -92,9 +95,9 @@ impl<K: Eq + Hash + Clone> Speeds<K> {
 mod tests {
     use super::*;
 
-    const ALL: [LrSpring; 13] = [
-        MENU_IN, MENU_OUT, DIALOG_IN, DIALOG_OUT, SHEET_IN, SHEET_OUT, PANEL, CARDS, CONTROL, LENS,
-        FOLLOW, PRESS, RELEASE,
+    const ALL: [LrSpring; 15] = [
+        MENU_IN, MENU_OUT, VOLUME_IN, VOLUME_OUT, DIALOG_IN, DIALOG_OUT, SHEET_IN, SHEET_OUT,
+        PANEL, CARDS, CONTROL, LENS, FOLLOW, PRESS, RELEASE,
     ];
 
     /// Every value after each frame, until it rests.

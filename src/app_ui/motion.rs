@@ -503,6 +503,8 @@ impl AppUi {
 /// Seconds a menu without Liquid Glass takes to fade in and out. In macOS 15 menus are there at
 /// once; these only take the edge off.
 pub(in crate::app_ui) const PLAIN_MENU_SECS: (f32, f32) = (0.15, 0.13);
+/// Seconds the volume capsule without Liquid Glass takes to fade in and out.
+const PLAIN_VOLUME_SECS: (f32, f32) = (0.26, 0.20);
 /// Up to here a menu counts as shut. It is open at exactly 1, and glass may swing a little past it.
 pub(in crate::app_ui) const MENU_SHUT: f32 = 0.012;
 /// A menu this close to its place, and this slow, has arrived: less than a pixel.
@@ -586,26 +588,55 @@ impl MenuTurn {
 
     /// Moves the clock of a menu on by one frame.
     pub(in crate::app_ui) fn tick(&mut self, t: &mut f32, open: bool, dt: f32) {
+        self.tick_with(t, open, dt, (pace::MENU_IN, pace::MENU_OUT), PLAIN_MENU_SECS);
+    }
+
+    /// Moves the clock of the volume capsule on by one frame, using its calmer spring and fade.
+    pub(in crate::app_ui) fn tick_volume(&mut self, t: &mut f32, open: bool, dt: f32) {
+        self.tick_with(
+            t,
+            open,
+            dt,
+            (pace::VOLUME_IN, pace::VOLUME_OUT),
+            PLAIN_VOLUME_SECS,
+        );
+    }
+
+    fn tick_with(
+        &mut self,
+        t: &mut f32,
+        open: bool,
+        dt: f32,
+        springs: (LrSpring, LrSpring),
+        plain_secs: (f32, f32),
+    ) {
         if *t != self.at {
             // Opened anew somewhere else: this one starts from rest.
             self.velocity = 0.0;
         }
         self.follow(t, !open, dt);
-        self.advance(t, open, dt);
+        self.advance(t, open, dt, springs, plain_secs);
         self.at = *t;
     }
 
-    fn advance(&mut self, t: &mut f32, open: bool, dt: f32) {
+    fn advance(
+        &mut self,
+        t: &mut f32,
+        open: bool,
+        dt: f32,
+        springs: (LrSpring, LrSpring),
+        plain_secs: (f32, f32),
+    ) {
         if self.plain {
             self.velocity = 0.0;
             *t = if open {
-                (*t + dt / PLAIN_MENU_SECS.0).min(1.0)
+                (*t + dt / plain_secs.0).min(1.0)
             } else {
-                (*t - dt / PLAIN_MENU_SECS.1).max(0.0)
+                (*t - dt / plain_secs.1).max(0.0)
             };
             return;
         }
-        let pace = if open { pace::MENU_IN } else { pace::MENU_OUT };
+        let pace = if open { springs.0 } else { springs.1 };
         pace::glide(t, &mut self.velocity, f32::from(open), dt, pace, MENU_NEAR);
         if *t <= MENU_SHUT && (!open || *t < 0.0) {
             self.jump(t, false);
@@ -910,6 +941,50 @@ mod tests {
         assert!(at(60.0, 0.1) > 0.7, "most of it is there after a tenth of a second");
         assert!(at(60.0, 0.2) > 0.98, "done after a fifth");
         assert_eq!(at(60.0, 0.6), 1.0);
+    }
+
+    #[test]
+    fn volume_capsule_opens_more_calmly_than_menus() {
+        let vol_at = |hz: f32, sec: f32| {
+            let (mut turn, mut t) = (MenuTurn::default(), 0.0);
+            for _ in 0..(sec * hz).round() as usize {
+                turn.tick_volume(&mut t, true, 1.0 / hz);
+                assert!(t <= 1.015, "{hz} Hz: runs past its size to {t}");
+            }
+            t
+        };
+        let (mut menu_turn, mut menu_t) = (MenuTurn::default(), 0.0);
+        for _ in 0..6 {
+            menu_turn.tick(&mut menu_t, true, 1.0 / 60.0);
+        }
+        assert!(vol_at(60.0, 0.1) < menu_t, "volume opens more calmly than menus");
+        for hz in RATES {
+            assert!(
+                (vol_at(hz, 0.25) - vol_at(240.0, 0.25)).abs() < 0.01,
+                "{hz} Hz after 0.25 s"
+            );
+        }
+        assert_eq!(vol_at(60.0, 0.9), 1.0);
+
+        let (mut close_turn, mut close_t) = (MenuTurn::default(), 0.0);
+        close_turn.jump(&mut close_t, true);
+        for _ in 0..42 {
+            close_turn.tick_volume(&mut close_t, false, 1.0 / 60.0);
+        }
+        assert_eq!(close_t, 0.0);
+
+        let mut plain = MenuTurn { plain: true, ..Default::default() };
+        let (mut t, mut open_frames, mut close_frames) = (0.0, 0, 0);
+        while t < 1.0 {
+            plain.tick_volume(&mut t, true, 1.0 / 60.0);
+            open_frames += 1;
+        }
+        while t > 0.0 {
+            plain.tick_volume(&mut t, false, 1.0 / 60.0);
+            close_frames += 1;
+        }
+        assert!((15..=17).contains(&open_frames), "{open_frames} frames");
+        assert!((12..=13).contains(&close_frames), "{close_frames} frames");
     }
 
     #[test]

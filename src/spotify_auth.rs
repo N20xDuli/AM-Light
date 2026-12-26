@@ -1639,7 +1639,12 @@ async fn get_user_identity_inner(
 
     if let Some(cookies) = load_sealed_cookies() {
         if let Some(err) = renewed_meanwhile.and_then(|o| o.error.clone()) {
-            return build_legacy_bearer_identity(explicit_cred).ok_or(err);
+            return match build_legacy_bearer_identity(explicit_cred) {
+                Some(legacy_id) => {
+                    Ok(ensure_client_token_for_user_locked(legacy_id, epoch).await)
+                }
+                None => Err(err),
+            };
         }
         let result =
             renew_user_identity_from_cookies(&cookies, epoch, force_refresh, explicit_cred).await;

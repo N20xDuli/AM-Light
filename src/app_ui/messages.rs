@@ -5164,10 +5164,14 @@ impl AppUi {
                                     self.post_resume_sync_until = None;
                                 } else if err.abs() <= 0.012 {
                                     st.position_sec = pred_clamped;
-                                } else if active_be == PlaybackBackend::Bilibili
-                                    && err.abs() > 0.04
+                                } else if (active_be == PlaybackBackend::Bilibili
+                                    && err.abs() > 0.04)
+                                    || (active_be.uses_native_stream_player()
+                                        && crate::native_player::live_audio_clock().active)
                                 {
-                                    // A video follows its sound exactly; a song eases a small error away.
+                                    // Video and live native-player audio clocks lock directly to
+                                    // audio (matching `render_loop.rs`); non-live/external backends
+                                    // ease small errors away.
                                     self.playhead_anchor_sec = st.position_sec;
                                     self.playhead_anchor_inst = now;
                                 } else if err.abs() <= 0.65 {

@@ -186,8 +186,13 @@ impl D2DRenderer {
         let hit = self.aurora_opt.cache_valid
             && self.aurora_opt.cache_key == Some(key)
             && self.aurora_opt.cache.is_some();
-        if !hit && !self.render_aurora_output_cache(out_bmp, key, crop_src) {
-            self.aurora_opt.cache_valid = false;
+        if !hit
+            && (self.hold_lyrics_backdrop
+                || !self.render_aurora_output_cache(out_bmp, key, crop_src))
+        {
+            if !self.hold_lyrics_backdrop {
+                self.aurora_opt.cache_valid = false;
+            }
             self.composite_lyrics_mesh_dithered(out_bmp, win_rect, crop_src);
             return;
         }
@@ -201,7 +206,9 @@ impl D2DRenderer {
         let orig_blend = self.dc.GetPrimitiveBlend();
         self.dc.SetDpi(96.0, 96.0);
         self.dc.SetTransform(&Matrix3x2::identity());
-        self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+        if !self.hold_lyrics_backdrop {
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+        }
         let dst_rc = D2D_RECT_F {
             left: dst_x,
             top: dst_y,
@@ -216,7 +223,9 @@ impl D2DRenderer {
             None,
             None,
         );
-        self.dc.SetPrimitiveBlend(orig_blend);
+        if !self.hold_lyrics_backdrop {
+            self.dc.SetPrimitiveBlend(orig_blend);
+        }
         self.dc.SetDpi(dpi_x, dpi_y);
         self.dc.SetTransform(&orig_xform);
         self.aurora_opt.stat_cache_blits = self.aurora_opt.stat_cache_blits.wrapping_add(1);
@@ -368,22 +377,35 @@ impl D2DRenderer {
             if free_blur { 0.24f32 } else { 0.34f32 } + aurora_bright_veil(palette);
 
         unsafe {
-            let (ready, need_alloc) = self.ensure_lyrics_mesh_surfaces();
+            let (ready, need_alloc) = if self.hold_lyrics_backdrop {
+                let dim = self.lyrics_aurora_mesh_dim();
+                let ready = self.mesh_last_bake_at.is_some()
+                    && self.lyrics_mesh_bmp.is_some()
+                    && self.lyrics_mesh_out_bmp.as_ref().is_some_and(|b| {
+                        let sz = b.GetPixelSize();
+                        sz.width == dim && sz.height == dim
+                    });
+                (ready, false)
+            } else {
+                self.ensure_lyrics_mesh_surfaces()
+            };
             if !ready {
                 return false;
             }
 
             // Always run the 30 Hz aurora timer (matching v0.3.0: paused / reduce-motion never
-            // freeze the flowing lyrics aurora).
+            // freeze the flowing lyrics aurora). Never rebake or call `dc.SetTarget` while
+            // `hold_lyrics_backdrop` is active inside an open opacity layer (`PushLayer`).
             let timer_due = self
                 .mesh_last_bake_at
                 .map(|t| t.elapsed() >= std::time::Duration::from_millis(33))
                 .unwrap_or(true);
-            let need_rebake = need_alloc
-                || self.mesh_last_art_stem != stem
-                || self.mesh_last_free_blur != free_blur
-                || self.mesh_last_pipeline != self.lyrics_aurora_pipeline
-                || (timer_due && !self.hold_lyrics_backdrop);
+            let need_rebake = !self.hold_lyrics_backdrop
+                && (need_alloc
+                    || self.mesh_last_art_stem != stem
+                    || self.mesh_last_free_blur != free_blur
+                    || self.mesh_last_pipeline != self.lyrics_aurora_pipeline
+                    || timer_due);
 
             let (Some(src_bmp), Some(out_bmp), Some(blur)) = (
                 self.lyrics_mesh_bmp.clone(),
@@ -847,18 +869,29 @@ impl D2DRenderer {
 
         if self.use_fp16_aurora() && self.target_bitmap.is_some() {
             // Matches `ensure_lyrics_mesh_surfaces` (always 384x384 in FP16).
-            let mesh_f: f32 = self.lyrics_aurora_mesh_dim() as f32;
+            let dim = self.lyrics_aurora_mesh_dim();
+            let mesh_f: f32 = dim as f32;
             unsafe {
-                let (ready, need_alloc) = self.ensure_lyrics_mesh_surfaces();
-                if ready {
-                    let need_fb_bake = need_alloc
-                        || !self.mesh_last_art_stem.is_empty()
-                        || self.mesh_last_free_blur != free_blur
-                        || self.mesh_last_pipeline != self.lyrics_aurora_pipeline
-                        || self.mesh_last_fallback_bake_at.is_none_or(|t| {
-                            !self.hold_lyrics_backdrop
-                                && t.elapsed() >= std::time::Duration::from_millis(33)
+                let (ready, need_alloc) = if self.hold_lyrics_backdrop {
+                    let ready = self.mesh_last_fallback_bake_at.is_some()
+                        && self.lyrics_mesh_bmp.is_some()
+                        && self.lyrics_mesh_out_bmp.as_ref().is_some_and(|b| {
+                            let sz = b.GetPixelSize();
+                            sz.width == dim && sz.height == dim
                         });
+                    (ready, false)
+                } else {
+                    self.ensure_lyrics_mesh_surfaces()
+                };
+                if ready {
+                    let need_fb_bake = !self.hold_lyrics_backdrop
+                        && (need_alloc
+                            || !self.mesh_last_art_stem.is_empty()
+                            || self.mesh_last_free_blur != free_blur
+                            || self.mesh_last_pipeline != self.lyrics_aurora_pipeline
+                            || self.mesh_last_fallback_bake_at.is_none_or(|t| {
+                                t.elapsed() >= std::time::Duration::from_millis(33)
+                            }));
                     if let Some(out_bmp) = self.lyrics_mesh_out_bmp.clone() {
                         let out_bmp = &out_bmp;
                         if need_fb_bake {
@@ -917,7 +950,9 @@ impl D2DRenderer {
 
         // Legacy / non-FP16 direct backbuffer path (zero offscreen effect overhead)
         // The old cover is no longer on the page, so the next one must not blend from it.
-        self.mesh_last_art_stem.clear();
+        if !self.hold_lyrics_backdrop {
+            self.mesh_last_art_stem.clear();
+        }
         self.fill_rect(win_rect, base_bg);
         for (nx, ny, r_mul, col, alpha) in orbs {
             let ox = win_rect.x + w * nx;

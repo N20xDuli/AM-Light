@@ -97,7 +97,11 @@ impl SongEnd {
     /// Waits until the next song may fill its device buffer, and returns the silence to put first.
     /// Without one, the next song has to wait until this one is heard out.
     fn wait_to_fill(&self, given_up: impl Fn() -> bool) -> Option<u32> {
-        self.wait(Stage::LastPeriod, |end| end - PREFILL_AHEAD, given_up);
+        self.wait(
+            Stage::LastPeriod,
+            |end| end.checked_sub(PREFILL_AHEAD).unwrap_or_else(Instant::now),
+            given_up,
+        );
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.last_frames.filter(|_| st.stage == Stage::Playing)
     }
@@ -139,6 +143,8 @@ pub(super) fn has_next(gen: u64) -> bool {
             PLAY_SESSION_GEN.load(Ordering::Acquire) == gen
                 && !g.paused
                 && g.pending_seek_sec.is_none()
+                && !(g.backend_tag == "bilibili"
+                    && super::BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire))
                 && next_index_locked(&g).is_some()
         })
 }
@@ -183,7 +189,9 @@ pub(super) fn song_heard_out(gen: u64) {
 /// that follow on their own do not count.
 pub(super) fn user_took_over() -> bool {
     let cur = PLAY_SESSION_GEN.load(Ordering::Acquire);
-    !is_auto_start(cur) || PAUSED_TRANSITION_GEN.load(Ordering::Acquire) == cur
+    !is_auto_start(cur)
+        || PAUSED_TRANSITION_GEN.load(Ordering::Acquire) == cur
+        || super::NATIVE_PAUSED.load(Ordering::Acquire)
 }
 
 /// Holds a song that follows on its own until it may fill its device buffer; returns the frames of
@@ -200,8 +208,10 @@ pub(super) fn wait_for_previous_song(gen: u64, stop: &AtomicBool, behind_silence
     }
 }
 
-fn is_over(gen: u64, stop: &AtomicBool) -> bool {
-    stop.load(Ordering::Acquire) || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+pub(super) fn is_over(gen: u64, stop: &AtomicBool) -> bool {
+    stop.load(Ordering::Acquire)
+        || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+        || super::NATIVE_PAUSED.load(Ordering::Acquire)
 }
 
 #[cfg(test)]

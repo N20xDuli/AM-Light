@@ -803,6 +803,11 @@ enum PartError {
     Final(String),
 }
 
+#[inline]
+fn is_download_cancelled(cancel_flag: Option<&AtomicBool>) -> bool {
+    cancel_flag.is_some_and(|f| f.load(Ordering::Acquire))
+}
+
 /// Downloads `url` into `part_path` and returns the SHA-256 of the complete, checked file. With a
 /// published checksum an earlier partial file is continued, and kept when the line fails for good.
 async fn fetch_to_part<F>(
@@ -829,10 +834,18 @@ where
     let mut idle_tries = 0;
     let mut started_over = false;
     loop {
+        if is_download_cancelled(cancel_flag) {
+            let _ = fs::remove_file(part_path);
+            return Err("cancelled".to_string());
+        }
         let had = part_len();
         let actual = match append_to_part(client, url, part_path, progress_cb, cancel_flag).await {
             Ok(sha) => sha,
             Err(PartError::Interrupted(e)) => {
+                if is_download_cancelled(cancel_flag) {
+                    let _ = fs::remove_file(part_path);
+                    return Err("cancelled".to_string());
+                }
                 if expected.is_none() {
                     let _ = fs::remove_file(part_path);
                     return Err(e);
@@ -842,6 +855,10 @@ where
                     return Err(e);
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
+                if is_download_cancelled(cancel_flag) {
+                    let _ = fs::remove_file(part_path);
+                    return Err("cancelled".to_string());
+                }
                 continue;
             }
             Err(PartError::Final(e)) => {
@@ -885,6 +902,10 @@ where
     let net_err = |e: reqwest::Error| PartError::Interrupted(format!("安装包下载中断: {e}"));
     let stalled = |_| PartError::Interrupted("安装包下载中断: 服务器长时间没有响应".to_string());
 
+    if is_download_cancelled(cancel_flag) {
+        return Err(PartError::Final("cancelled".to_string()));
+    }
+
     let mut file = File::options()
         .read(true)
         .write(true)
@@ -896,6 +917,9 @@ where
     let mut done = 0u64;
     let mut buf = vec![0u8; 65_536];
     loop {
+        if is_download_cancelled(cancel_flag) {
+            return Err(PartError::Final("cancelled".to_string()));
+        }
         let n = file.read(&mut buf).map_err(disk_err)?;
         if n == 0 {
             break;
@@ -904,6 +928,9 @@ where
         done += n as u64;
     }
 
+    if is_download_cancelled(cancel_flag) {
+        return Err(PartError::Final("cancelled".to_string()));
+    }
     let mut req = client.get(url).header("Accept", "application/octet-stream");
     if done > 0 {
         req = req.header("Range", format!("bytes={done}-"));
@@ -912,6 +939,9 @@ where
         .await
         .map_err(stalled)?
         .map_err(net_err)?;
+    if is_download_cancelled(cancel_flag) {
+        return Err(PartError::Final("cancelled".to_string()));
+    }
     let status = resp.status().as_u16();
     match status {
         206 if done > 0 => {}
@@ -934,7 +964,7 @@ where
     let total_len = resp.content_length().map(|rest| done + rest);
     progress_cb(done, total_len);
     loop {
-        if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        if is_download_cancelled(cancel_flag) {
             return Err(PartError::Final("cancelled".to_string()));
         }
         let Some(chunk) = tokio::time::timeout(DOWNLOAD_STALL, resp.chunk())
@@ -944,10 +974,16 @@ where
         else {
             break;
         };
+        if is_download_cancelled(cancel_flag) {
+            return Err(PartError::Final("cancelled".to_string()));
+        }
         file.write_all(&chunk).map_err(disk_err)?;
         hasher.update(&chunk);
         done += chunk.len() as u64;
         progress_cb(done, total_len);
+    }
+    if is_download_cancelled(cancel_flag) {
+        return Err(PartError::Final("cancelled".to_string()));
     }
     file.sync_all().map_err(disk_err)?;
     Ok(hasher.finalize_hex())

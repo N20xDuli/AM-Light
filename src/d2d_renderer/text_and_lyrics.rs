@@ -578,7 +578,7 @@ impl D2DRenderer {
         let w_q = (rect.w * 2.0).round().clamp(2.0, 16_000.0) as u32;
         // Never less than `rect.h`: a line that just fits would be dropped.
         let h_q = (rect.h * 2.0).ceil().clamp(2.0, 8_000.0) as u32;
-        let mut key: u64 = 0x9ae1_6a3b_2f90_404f;
+        let mut key: u64 = ui_text_key_seed(0x9ae1_6a3b_2f90_404f);
         for &b in text.as_bytes() {
             key = (key ^ b as u64).wrapping_mul(0x0100_0000_01b3);
         }
@@ -606,6 +606,7 @@ impl D2DRenderer {
                 let Ok(layout) = made else {
                     return;
                 };
+                apply_ui_text_locale(&layout, text, utf16.len());
                 let trim = DWRITE_TRIMMING {
                     granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                     delimiter: 0,
@@ -2857,7 +2858,8 @@ impl D2DRenderer {
         let had_any = !self.lyrics_bmp_cache.is_empty()
             || self.active_glow_slots.iter().any(|s| s.bitmap.is_some())
             || self.lyrics_mesh_bmp.is_some()
-            || self.lyrics_mesh_out_bmp.is_some();
+            || self.lyrics_mesh_out_bmp.is_some()
+            || self.soft_content_slot.bitmap.is_some();
         if !had_any {
             return;
         }
@@ -2894,6 +2896,7 @@ impl D2DRenderer {
             slot.used_dip_w = 0.0;
             slot.used_dip_h = 0.0;
         }
+        self.release_soft_content();
         for eff in [
             &self.blur_effect,
             &self.line_blur_effect,
@@ -3102,6 +3105,7 @@ impl D2DRenderer {
     /// intermediate resources, and invokes `IDXGIDevice3::Trim()`.
     pub fn trim_gpu_memory(&mut self) {
         self.trim_gpu_caches_lightweight();
+        self.release_soft_content();
         self.modal_blur_cap_bmp = None;
         self.modal_blur_half_bmp = None;
         self.modal_blur_cap_size = (0, 0);

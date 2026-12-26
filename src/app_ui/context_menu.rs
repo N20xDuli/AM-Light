@@ -8,6 +8,7 @@ const MENU_MARK_W: f32 = 20.0;
 const STEPPER_W: f32 = 128.0;
 const FOOTER_MENU_PAD: f32 = 8.0;
 const FOOTER_MENU_ROW_H: f32 = 30.0;
+const FOOTER_MENU_MIN_ROW_H: f32 = 26.0;
 const FOOTER_MENU_TITLE_H: f32 = 24.0;
 const FOOTER_MENU_DIVIDER_H: f32 = 9.0;
 const FOOTER_MENU_SETTINGS_H: f32 = 44.0;
@@ -1511,10 +1512,13 @@ impl AppUi {
             + FOOTER_MENU_DIVIDER_H
             + FOOTER_MENU_SETTINGS_H
             + if has_error { FOOTER_MENU_ROW_H } else { 0.0 };
-        // Many plugins in a low window: the rows move closer together before the menu leaves it.
-        let room = anchor.y - win_rect.y - 24.0 - rest;
-        let row_h = (room / n_sources.max(1) as f32).clamp(22.0, FOOTER_MENU_ROW_H).floor();
-        let pop_h = rest + row_h * n_sources as f32;
+        let max_pop_h = (anchor.y - win_rect.y - 8.0 - 8.0).max(160.0);
+        // Keep rows comfortable (>= 26 DIP) and clamp popover height so it never covers the anchor.
+        let room = (max_pop_h - rest).max(0.0);
+        let row_h = (room / n_sources.max(1) as f32)
+            .clamp(FOOTER_MENU_MIN_ROW_H, FOOTER_MENU_ROW_H)
+            .floor();
+        let pop_h = (rest + row_h * n_sources as f32).min(max_pop_h);
         let min_x = win_rect.x + 8.0;
         let pop_x = anchor.x.clamp(min_x, (win_rect.right() - pop_w - 8.0).max(min_x));
         let pop_y = (anchor.y - pop_h - 8.0).max(win_rect.y + 8.0);
@@ -1610,10 +1614,10 @@ impl AppUi {
         let icon_x = row_x + 38.0;
         let text_x = row_x + 56.0;
         let text_w = row_x + row_w - 10.0 - text_x;
-        let mut y = pop.y + FOOTER_MENU_PAD;
+        let title_y = pop.y + FOOTER_MENU_PAD;
         r.draw_text(
             "切换平台",
-            RectF::new(row_x + 10.0, y, row_w - 20.0, FOOTER_MENU_TITLE_H),
+            RectF::new(row_x + 10.0, title_y, row_w - 20.0, FOOTER_MENU_TITLE_H),
             11.5,
             600,
             Theme::text_secondary(),
@@ -1621,12 +1625,34 @@ impl AppUi {
             true,
             false,
         );
-        y += FOOTER_MENU_TITLE_H;
 
+        let has_error = self.playback_mismatch_unread_count > 0;
+        let footer_h = FOOTER_MENU_DIVIDER_H
+            + if has_error { FOOTER_MENU_ROW_H } else { 0.0 }
+            + FOOTER_MENU_SETTINGS_H;
+        let list_top = title_y + FOOTER_MENU_TITLE_H;
+        let footer_top = (pop.bottom() - FOOTER_MENU_PAD - footer_h).max(list_top);
+        let list_rect = RectF::new(pop.x, list_top, pop.w, (footer_top - list_top).max(0.0));
+        let list_clipped = rows.len() as f32 * row_h > list_rect.h + 0.5;
+        if list_clipped {
+            r.push_clip(list_rect);
+        }
+
+        let mut row_y = list_top;
         for row in rows {
-            let rr = RectF::new(row_x, y, row_w, row_h);
-            y += row_h;
-            self.footer_menu_row(r, rr, &row.label, row.action, is_closing);
+            let rr = RectF::new(row_x, row_y, row_w, row_h);
+            row_y += row_h;
+            if list_clipped && rr.y >= list_rect.bottom() {
+                break;
+            }
+            let hit_rect = if list_clipped {
+                let y0 = rr.y.max(list_rect.y);
+                let y1 = rr.bottom().min(list_rect.bottom());
+                (y1 - y0 > 2.0).then(|| RectF::new(rr.x, y0, rr.w, y1 - y0))
+            } else {
+                Some(rr)
+            };
+            self.footer_menu_row(r, rr, hit_rect, &row.label, row.action, is_closing);
             if row.current {
                 r.draw_menu_mark(rr, Theme::text_primary());
             }
@@ -1646,15 +1672,27 @@ impl AppUi {
             );
         }
 
+        if list_clipped {
+            r.pop_clip();
+        }
+        let mut y = footer_top;
+
         let line_y = y + FOOTER_MENU_DIVIDER_H * 0.5;
         r.draw_line(row_x + 10.0, line_y, row_x + row_w - 10.0, line_y, Theme::separator(), 1.0);
         y += FOOTER_MENU_DIVIDER_H;
 
-        if self.playback_mismatch_unread_count > 0 {
+        if has_error {
             let rr = RectF::new(row_x, y, row_w, FOOTER_MENU_ROW_H);
             y += FOOTER_MENU_ROW_H;
             let label = i18n::translate_ui_text("播放错误诊断").into_owned();
-            self.footer_menu_row(r, rr, &label, UiAction::OpenSettingsToDiagnostics, is_closing);
+            self.footer_menu_row(
+                r,
+                rr,
+                Some(rr),
+                &label,
+                UiAction::OpenSettingsToDiagnostics,
+                is_closing,
+            );
             r.fill_circle(icon_x, rr.center_y(), 4.0, Theme::signal_red());
             r.draw_text_raw(
                 &label,
@@ -1680,7 +1718,14 @@ impl AppUi {
 
         let rr = RectF::new(row_x, y, row_w, FOOTER_MENU_SETTINGS_H);
         let label = i18n::translate_ui_text("打开设置").into_owned();
-        self.footer_menu_row(r, rr, &label, UiAction::Navigate(PageRoute::Settings), is_closing);
+        self.footer_menu_row(
+            r,
+            rr,
+            Some(rr),
+            &label,
+            UiAction::Navigate(PageRoute::Settings),
+            is_closing,
+        );
         r.draw_icon(
             SfIcon::Gear,
             RectF::new(icon_x - 8.0, rr.center_y() - 8.0, 16.0, 16.0),
@@ -1713,23 +1758,29 @@ impl AppUi {
         &mut self,
         r: &mut D2DRenderer,
         rr: RectF,
+        hit_rect: Option<RectF>,
         label: &str,
         action: UiAction,
         is_closing: bool,
     ) {
-        let under_pointer = !is_closing && rr.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let hot = !is_closing && self.menu_nav.next_is_hot(false, under_pointer);
+        let hot = !is_closing
+            && hit_rect.is_some_and(|hr| {
+                self.menu_nav
+                    .next_is_hot(false, hr.contains(self.mouse_pos.0, self.mouse_pos.1))
+            });
         let t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop", label), hot);
         if t > 0.005 {
             let ink = if Theme::is_light() { 0.065 } else { 0.10 };
             r.fill_menu_row(rr, Theme::ink(ink * t));
         }
-        self.menu_nav.rows.push(menu_nav::MenuRow {
-            rect: rr,
-            action: action.clone(),
-            label: label.to_string(),
-        });
-        self.hit_regions.push(HitRegion { rect: rr, action });
+        if let Some(hr) = hit_rect {
+            self.menu_nav.rows.push(menu_nav::MenuRow {
+                rect: hr,
+                action: action.clone(),
+                label: label.to_string(),
+            });
+            self.hit_regions.push(HitRegion { rect: hr, action });
+        }
     }
 
     pub(in crate::app_ui) fn draw_context_menu(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
@@ -4078,5 +4129,33 @@ impl AppUi {
             });
             right_x = px - gap;
         }
+    }
+}
+
+#[cfg(test)]
+mod footer_popover_layout_tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_footer_popover_stays_above_anchor_and_comfortable_with_many_plugins() {
+        let ui = AppUi::new(0);
+        let win = RectF::new(0.0, 0.0, 1280.0, 800.0);
+
+        let (anchor10, pop10, row_h10) =
+            ui.sidebar_footer_popover_layout(win, PlaybackBackend::ALL.len());
+        assert_eq!(row_h10, FOOTER_MENU_ROW_H);
+        assert!(pop10.y >= 8.0, "pop10={pop10:?}");
+        assert!(pop10.bottom() <= anchor10.y - 8.0 + 0.01, "pop10={pop10:?} anchor={anchor10:?}");
+
+        let (anchor40, pop40, row_h40) = ui.sidebar_footer_popover_layout(win, 40);
+        assert!(row_h40 >= FOOTER_MENU_MIN_ROW_H, "row_h40={row_h40}");
+        assert!(pop40.y >= 8.0, "pop40={pop40:?}");
+        assert!(pop40.bottom() <= anchor40.y - 8.0 + 0.01, "pop40={pop40:?} anchor={anchor40:?}");
+
+        let short_win = RectF::new(0.0, 0.0, 960.0, 420.0);
+        let (anchor_s, pop_s, row_h_s) = ui.sidebar_footer_popover_layout(short_win, 20);
+        assert!(row_h_s >= FOOTER_MENU_MIN_ROW_H, "row_h_s={row_h_s}");
+        assert!(pop_s.y >= 8.0, "pop_s={pop_s:?}");
+        assert!(pop_s.bottom() <= anchor_s.y - 8.0 + 0.01, "pop_s={pop_s:?} anchor={anchor_s:?}");
     }
 }

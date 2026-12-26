@@ -46,7 +46,8 @@ impl Pool {
     fn builder(self) -> reqwest::ClientBuilder {
         let b = reqwest::Client::builder()
             .http2_keep_alive_interval(H2_PING_INTERVAL)
-            .http2_keep_alive_timeout(H2_PING_TIMEOUT);
+            .http2_keep_alive_timeout(H2_PING_TIMEOUT)
+            .http2_keep_alive_while_idle(true);
         match self {
             Self::BrowserApi => b
                 .connect_timeout(Duration::from_secs(6))
@@ -290,6 +291,7 @@ fn current_system_proxy() -> Arc<SystemProxy> {
 fn read_system_proxy() -> SystemProxy {
     const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
     const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
     const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
 
     #[link(name = "advapi32")]
@@ -317,7 +319,7 @@ fn read_system_proxy() -> SystemProxy {
                     HKEY_CURRENT_USER,
                     subkey.as_ptr(),
                     name.as_ptr(),
-                    RRF_RT_REG_SZ,
+                    RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
                     std::ptr::null_mut(),
                     buf.as_mut_ptr().cast(),
                     &mut len,

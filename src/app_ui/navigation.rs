@@ -1025,7 +1025,7 @@ impl AppUi {
         }
         if let Some(report) = self.netease_play_report(sess.report(false), PlayReportStage::Finished) {
             self.rt.block_on(async {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), report).await;
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), report).await;
             });
         }
     }

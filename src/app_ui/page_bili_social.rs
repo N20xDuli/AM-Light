@@ -558,12 +558,18 @@ impl AppUi {
             tx += pw + 10.0;
         }
         // One highlight slides between the tabs. It is see-through, so the labels show through it.
-        let at = self.eval_bili_slide(
-            fnv1a_hover_key("bili_msg_tab", "slider"),
-            active_at as f32,
-            land::UNIT,
+        let max_idx = pills.len().saturating_sub(1);
+        let at = self
+            .eval_bili_slide(
+                fnv1a_hover_key("bili_msg_tab", "slider"),
+                active_at as f32,
+                land::UNIT,
+            )
+            .clamp(0.0, max_idx as f32);
+        let (from, to) = (
+            pills[(at.floor() as usize).min(max_idx)],
+            pills[(at.ceil() as usize).min(max_idx)],
         );
-        let (from, to) = (pills[at.floor() as usize], pills[at.ceil() as usize]);
         let part = at - at.floor();
         let mix = |a: f32, b: f32| a + (b - a) * part;
         let sel = RectF::new(mix(from.x, to.x), mix(from.y, to.y), mix(from.w, to.w), tab_h);

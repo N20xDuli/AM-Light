@@ -1333,7 +1333,7 @@ pub fn ask_uninstall(target_dir: &Path, data_label: Option<&str>) -> Option<bool
             MB_YESNO | MB_ICONQUESTION | flags,
         ) == IDYES
     };
-    if !ask(format!("{}\n{dir}", tr(text::UNINSTALL_QUESTION)), 0) {
+    if !ask(format!("{}\n{dir}", tr(text::UNINSTALL_QUESTION)), MB_DEFBUTTON2) {
         return None;
     }
     Some(data_label.is_some_and(|label| {
@@ -1412,7 +1412,7 @@ unsafe fn ask_uninstall_task_dialog(dir: &str, data_label: Option<&str>) -> Opti
         content: content.as_ptr(),
         button_count: buttons.len() as u32,
         buttons: buttons.as_ptr(),
-        default_button: BTN_UNINSTALL,
+        default_button: IDCANCEL as i32,
         radio_count: 0,
         radios: null(),
         default_radio: 0,

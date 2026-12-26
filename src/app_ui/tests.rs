@@ -24092,8 +24092,8 @@ fn whats_new_and_transfer_modals_redesign_proof() {
     };
     let v_t_1x = volume_after(&mut ui, &mut r, 1.0, 1);
     assert!(
-        (v_t_1x - m_t_1x).abs() < 0.005,
-        "volume_popover ({v_t_1x}) and more_popover ({m_t_1x}) must open at identical speed"
+        v_t_1x > 0.0 && v_t_1x < m_t_1x,
+        "volume_popover ({v_t_1x}) must open more calmly than more_popover ({m_t_1x})"
     );
     let v_t_1x_later = volume_after(&mut ui, &mut r, 1.0, 2);
     let v_t_2x = volume_after(&mut ui, &mut r, 2.0, 1);

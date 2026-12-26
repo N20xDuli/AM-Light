@@ -618,20 +618,24 @@ impl AppUi {
         self.update_volume_popover_hover(self.mouse_pos, dt);
         self.step_tooltip(anim_dt);
         self.step_menu_aim();
-        Self::step_menu_clock(
-            &mut self.menu_turns.volume,
-            &mut self.volume_popover_anim_t,
-            &self.volume_popover_open_spring,
-            self.show_volume_popover,
-            anim_dt,
-            rm,
-        );
-        let _ = Self::step_menu_spring(
-            &mut self.volume_popover_open_spring,
-            self.show_volume_popover,
-            anim_dt,
-            rm,
-        );
+        if rm {
+            self.menu_turns.volume.follow(
+                &mut self.volume_popover_anim_t,
+                !self.show_volume_popover,
+                anim_dt,
+            );
+            self.menu_turns
+                .volume
+                .jump(&mut self.volume_popover_anim_t, self.show_volume_popover);
+        } else {
+            self.menu_turns.volume.tick_volume(
+                &mut self.volume_popover_anim_t,
+                self.show_volume_popover,
+                anim_dt,
+            );
+        }
+        self.volume_popover_open_spring
+            .snap(self.volume_popover_anim_t.clamp(0.0, 1.0));
         // A narrow window hides the sidebar by itself.
         let sb_docked = !self.settings.sidebar_collapsed
             && self.last_win_w >= Theme::SIDEBAR_AUTO_COLLAPSE_WIDTH;
@@ -2645,17 +2649,25 @@ impl AppUi {
             // If `volume_popover_anchor` was just populated on this frame and pointer is already hovering it, open immediately.
             self.update_volume_popover_hover(bg_real_mouse.0, 0.0);
             if self.show_volume_popover && self.volume_popover_anim_t == 0.0 {
-                self.volume_popover_anim_t = if self.settings.reduce_motion {
-                    1.0
+                if self.settings.reduce_motion {
+                    self.menu_turns
+                        .volume
+                        .follow(&mut self.volume_popover_anim_t, false, anim_dt);
+                    self.menu_turns
+                        .volume
+                        .jump(&mut self.volume_popover_anim_t, true);
                 } else {
-                    (anim_dt / 0.16).min(1.0)
-                };
+                    self.menu_turns.volume.tick_volume(
+                        &mut self.volume_popover_anim_t,
+                        true,
+                        anim_dt,
+                    );
+                }
+                self.volume_popover_open_spring
+                    .snap(self.volume_popover_anim_t.clamp(0.0, 1.0));
             }
         }
-        if self.show_volume_popover
-            || self.volume_popover_open_spring.value > 0.012
-            || self.volume_popover_anim_t > 0.008
-        {
+        if self.show_volume_popover || self.volume_popover_anim_t > 0.008 {
             self.draw_volume_popover(r, content_area);
         }
         self.draw_plugin_status_pills(r, content_area);
@@ -2796,12 +2808,17 @@ impl AppUi {
                         lyrics_motion_frame.as_ref(),
                     );
                     if let Some(bar) = bar {
-                        self.lyrics_view.fade_content(
-                            r,
-                            win_rect,
-                            art_key.as_deref(),
-                            self.player_fx.page_content(),
-                        );
+                        if matches!(
+                            self.effective_lyrics_view_engine(),
+                            crate::plugins::lyrics_canvas::LyricsViewEngine::Builtin
+                        ) {
+                            self.lyrics_view.fade_content(
+                                r,
+                                win_rect,
+                                art_key.as_deref(),
+                                self.player_fx.page_content(),
+                            );
+                        }
                         let (card, radius) = player_fx::grown_bar(bar, self.player_fx.window, grown);
                         let shift = (card.center_x() - win_rect.center_x(), card.y);
                         r.end_lyrics_sheet_in_card(card, radius, self.player_fx.page_cover(), shift);

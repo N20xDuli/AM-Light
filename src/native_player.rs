@@ -4574,14 +4574,27 @@ async fn proxy_get_block(
                 .and_then(|v| v.to_str().ok()),
             ctx.cfg.default_content_type,
         );
-        if status == 200 && buf.is_empty() {
-            // Upstream ignores `Range`: switch the whole stream to ONE sequential spool download.
-            return if ctx.start_spool(resp, ct, shutdown_rx.clone()).is_some() {
-                Err(BlockFetchError::SwitchedToSpool)
-            } else {
-                ctx.shared.passthrough_only.store(true, Ordering::Release);
-                Err(BlockFetchError::Passthrough)
-            };
+        if status == 200 {
+            if buf.is_empty() {
+                // Upstream ignores `Range`: switch the whole stream to ONE sequential spool download.
+                return if ctx.start_spool(resp, ct, shutdown_rx.clone()).is_some() {
+                    Err(BlockFetchError::SwitchedToSpool)
+                } else {
+                    ctx.shared.passthrough_only.store(true, Ordering::Release);
+                    Err(BlockFetchError::Passthrough)
+                };
+            }
+            if ctx.cfg.candidate_urls.len() > 1 {
+                // Resuming mid-block against a mirror that ignored `Range`: rotate to the next candidate.
+                ctx.skip_upstream();
+                if retry.wait(shutdown_rx).await {
+                    continue;
+                }
+                if ctx.is_stopped(shutdown_rx) {
+                    return Err(BlockFetchError::Cancelled);
+                }
+            }
+            return Err(BlockFetchError::Status(502));
         }
         if status != 206 {
             return Err(BlockFetchError::Status(502));
@@ -8610,10 +8623,14 @@ fn render_audio_source_pass(
                         .map(|pg| pg.paused && pg.awaiting_pause_settle)
                         .unwrap_or(false);
                     if need_idle_settle {
+                        let idle_pad = wasapi
+                            .as_ref()
+                            .and_then(|s| s.client.GetCurrentPadding().ok())
+                            .unwrap_or(0);
                         let idle_pos = compute_audible_position_sec(
                             seek_base_sec,
                             played_src_frames,
-                            0,
+                            idle_pad,
                             step_src_per_out,
                             src_sr,
                         );
@@ -9375,6 +9392,12 @@ fn render_audio_source_pass(
             if !client_running {
                 drain_stall_since = None;
                 let silence = handover::wait_to_fill(gen, stop);
+                if NATIVE_PAUSED.load(Ordering::Acquire)
+                    || stop.load(Ordering::Acquire)
+                    || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+                {
+                    continue;
+                }
                 let mut behind_silence = false;
                 let mut resume_ok = true;
                 let mut resume_pos: Option<f64> = None;
@@ -9450,6 +9473,12 @@ fn render_audio_source_pass(
                     }
                     if resume_ok {
                         handover::wait_for_previous_song(gen, stop, behind_silence);
+                        if NATIVE_PAUSED.load(Ordering::Acquire)
+                            || stop.load(Ordering::Acquire)
+                            || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+                        {
+                            continue;
+                        }
                         match s.client.Start() {
                             Ok(()) => {
                                 start_clock_ticks = query_wasapi_clock_ticks(s);
@@ -13517,5 +13546,82 @@ mod tests {
         assert_eq!(preloaded_bili_audio_len(), 1);
         clear_preloaded_bili_audio();
         assert_eq!(preloaded_bili_audio_len(), 0);
+    }
+
+    #[test]
+    fn handover_has_next_excludes_bilibili_when_video_stage_is_open() {
+        let _serial = lock_bili_sync_test();
+        let _guard = PlaybackTestGuard;
+        let _ = stop_and_clear_timed(Duration::from_millis(500));
+        set_repeat_mode(RepeatMode::Off);
+        set_external_next_pending(false);
+        set_bili_video_stage_open(false);
+        let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::handover_bili_stage")
+                .unwrap();
+            let _ = clear_player_fields_locked(&mut g);
+            g.active = true;
+            g.backend_tag = "bilibili".to_string();
+            g.queue = vec![
+                mk_play_test_track("bili:BV1a:1"),
+                mk_play_test_track("bili:BV1b:2"),
+            ];
+            g.queue_index = 0;
+            set_paused_locked(&mut g, false);
+        }
+
+        assert!(
+            handover::has_next(gen),
+            "bilibili audio-only playback should still allow gapless handover"
+        );
+
+        set_bili_video_stage_open(true);
+        assert!(
+            !handover::has_next(gen),
+            "open Bilibili video stage must disable gapless handover"
+        );
+
+        {
+            let mut g = PLAYER
+                .lock_timeout(Duration::from_secs(2), "test::handover_other_backend")
+                .unwrap();
+            g.backend_tag = "netease".to_string();
+        }
+        assert!(
+            handover::has_next(gen),
+            "non-bilibili backends must not be blocked by Bilibili video stage flag"
+        );
+
+        set_bili_video_stage_open(false);
+    }
+
+    #[test]
+    fn handover_pause_aborts_user_took_over_and_is_over() {
+        let _serial = lock_bili_sync_test();
+        let _guard = PlaybackTestGuard;
+        let _ = stop_and_clear_timed(Duration::from_millis(500));
+        let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        mark_auto_start(gen);
+        PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
+        NATIVE_PAUSED.store(false, Ordering::Release);
+        let stop = AtomicBool::new(false);
+
+        assert!(!handover::user_took_over());
+        assert!(!handover::is_over(gen, &stop));
+
+        NATIVE_PAUSED.store(true, Ordering::Release);
+        assert!(
+            handover::user_took_over(),
+            "NATIVE_PAUSED must cancel Song A's handover drain immediately"
+        );
+        assert!(
+            handover::is_over(gen, &stop),
+            "NATIVE_PAUSED must abort Song B's handover wait immediately"
+        );
+
+        NATIVE_PAUSED.store(false, Ordering::Release);
+        AUTO_START_GEN.store(0, Ordering::Release);
     }
 }
