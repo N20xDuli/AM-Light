@@ -322,7 +322,7 @@ impl AppUi {
             let footer = "支持洛雪音源 (LX) 和 MusicFree。脚本无法访问本地文件和系统命令。";
             let foot_h = Self::settings_footer_height(r, footer, cw);
             let sec_h = 25.0 + card_h + 6.0 + foot_h + 10.0;
-            if y + sec_h >= -80.0 && y <= view_h + 80.0 {
+            if settings_widgets::near_view(y, sec_h, view_h) {
                 let cy = Self::draw_ipad_section_header(r, cx, y, cw, "导入音源");
                 let card = RectF::new(cx, cy, cw, card_h);
                 Self::draw_ipad_card_box(r, card, false);
@@ -335,23 +335,7 @@ impl AppUi {
                 let input_r = RectF::new(cx + 18.0, cy + 12.0, input_w, 34.0);
                 self.custom_source_ui.url_box_rect = input_r;
 
-                let input_bg = if is_light {
-                    Color::rgba(118, 118, 128, 0.10)
-                } else {
-                    Color::rgba(255, 255, 255, 0.07)
-                };
-                let input_border = if self.custom_source_ui.url_focused {
-                    accent.with_alpha(0.85)
-                } else {
-                    Theme::card_border()
-                };
-                r.fill_rounded_rect(input_r, 9.0, input_bg);
-                r.stroke_rounded_rect_inset(
-                    input_r,
-                    9.0,
-                    input_border,
-                    if self.custom_source_ui.url_focused { 1.4 } else { 1.0 },
-                );
+                self.draw_settings_field_box(r, input_r, self.custom_source_ui.url_focused);
 
                 if self.custom_source_ui.url_focused {
                     self.draw_focused_text_field(
@@ -496,7 +480,7 @@ impl AppUi {
                 (sources_len as f32) * row_h
             };
             let sec_h = 25.0 + card_h + 12.0;
-            if y + sec_h >= -80.0 && y <= view_h + 80.0 {
+            if settings_widgets::near_view(y, sec_h, view_h) {
                 let active_id = self
                     .custom_source_ui
                     .registry
@@ -522,7 +506,7 @@ impl AppUi {
                 } else {
                     for (idx, src) in sources.iter().enumerate() {
                         let ry = cy + (idx as f32) * row_h;
-                        if ry + row_h < -40.0 || ry > view_h + 40.0 {
+                        if !settings_widgets::near_view(ry, row_h, view_h) {
                             continue;
                         }
                         if idx > 0 {
@@ -718,7 +702,7 @@ impl AppUi {
             let card_h = dir_row_h + body_h;
             let sec_h = 27.0 + card_h + 24.0;
 
-            if y + sec_h >= -80.0 && y <= view_h + 80.0 {
+            if settings_widgets::near_view(y, sec_h, view_h) {
                 let tasks = std::mem::take(&mut self.custom_source_ui.download_tasks);
                 let active_cnt = tasks.iter().filter(|t| t.status.is_active()).count();
                 let done_cnt = tasks.len().saturating_sub(active_cnt);
@@ -760,7 +744,7 @@ impl AppUi {
 
                 for (idx, task) in tasks.iter().enumerate() {
                     let ty = cy + dir_row_h + (idx as f32) * task_row_h;
-                    if ty + task_row_h < -40.0 || ty > view_h + 40.0 {
+                    if !settings_widgets::near_view(ty, task_row_h, view_h) {
                         continue;
                     }
                     Self::draw_ipad_divider(r, cx, cw, ty);

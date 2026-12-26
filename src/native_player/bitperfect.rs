@@ -44,7 +44,7 @@ const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71
 const E_INVALIDARG_HR: HRESULT = HRESULT(0x8007_0057_u32 as i32);
 const HNS_PER_SEC: f64 = 10_000_000.0;
 /// Decoded frames kept ahead of the device (seconds).
-const QUEUE_AHEAD_SEC: f64 = 0.5;
+const QUEUE_AHEAD_SEC: f64 = 3.0;
 /// Consecutive undecodable packets tolerated before giving up on the file.
 const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 16;
 /// The device stopped asking for audio for this long: treat it as lost.
@@ -2013,7 +2013,11 @@ unsafe fn render_bitperfect_inner(
         let stream_copy = stream.clone();
         thread::Builder::new()
             .name(format!("am-bitperfect-decode-{gen}"))
-            .spawn(move || run_decoder(*src, url, stream_copy, dec_thread, ahead_samples))
+            .spawn(move || {
+                // Other programs that keep every core busy must not hold up the music.
+                let _priority = unsafe { super::AudioThreadPriorityGuard::boost() };
+                run_decoder(*src, url, stream_copy, dec_thread, ahead_samples)
+            })
             .map_err(|e| format!("无法启动解码线程: {e}"))?;
     }
     let _decoder_quit = DecoderQuit(dec.clone());
@@ -2058,6 +2062,7 @@ unsafe fn render_bitperfect_inner(
     let mut last_default_probe = Instant::now();
     let mut device_failures = 0usize;
     let mut natural_finished = false;
+    let mut next_announced = false;
     // Set when the switch is turned off mid-track: the position the regular path continues from.
     let mut switch_out: Option<f64> = None;
     // Set on pause: the device is released and the track resumes from here.
@@ -2329,6 +2334,7 @@ unsafe fn render_bitperfect_inner(
         // 5. Publish the audible position from the device clock.
         let played = sink.played_sec();
         last_pos = audible(&sink, seek_base_sec, &mut tl);
+        handover::announce_when_near_end(gen, last_pos, info.dur_sec, &mut next_announced);
         if awaiting_onset {
             if played > onset_ref_sec + 0.001
                 && sync_audible_clock_and_settle_seek(

@@ -8,9 +8,14 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+mod gui;
+mod text;
+
+use text::{tr, Lang};
 
 const AM_LIGHT_EXE_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/payload_am_light.exe.lzms"));
@@ -80,7 +85,6 @@ const WS_THICKFRAME: u32 = 0x0004_0000;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_TABSTOP: u32 = 0x0001_0000;
-const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
 
 const BS_PUSHBUTTON: u32 = 0x0000_0000;
 const BS_DEFPUSHBUTTON: u32 = 0x0000_0001;
@@ -137,16 +141,6 @@ const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
 const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
 const MAX_PATH_W: usize = 520;
 
-static H_DIR_EDIT: AtomicIsize = AtomicIsize::new(0);
-static H_CHK_DESKTOP: AtomicIsize = AtomicIsize::new(0);
-static H_CHK_STARTMENU: AtomicIsize = AtomicIsize::new(0);
-static H_CHK_LAUNCH: AtomicIsize = AtomicIsize::new(0);
-static H_CHK_AUTO_UPDATE: AtomicIsize = AtomicIsize::new(0);
-static H_STATUS_LBL: AtomicIsize = AtomicIsize::new(0);
-static H_INSTALL_BTN: AtomicIsize = AtomicIsize::new(0);
-static H_FONT_TITLE: AtomicIsize = AtomicIsize::new(0);
-static H_FONT_BODY: AtomicIsize = AtomicIsize::new(0);
-static GUI_AM_UPGRADE_NOTICE: OnceLock<Option<String>> = OnceLock::new();
 static PENDING_GUI_LAUNCH: Mutex<Option<PendingGuiLaunch>> = Mutex::new(None);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -280,6 +274,7 @@ extern "system" {
     fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut PROCESSENTRY32W) -> i32;
     fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
     fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+    fn GetExitCodeProcess(h_process: *mut c_void, exit_code: *mut u32) -> i32;
     fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
     fn MoveFileExW(
         lp_existing_file_name: *const u16,
@@ -323,7 +318,6 @@ extern "system" {
     fn LoadIconW(h_instance: *mut c_void, lp_icon_name: *const u16) -> *mut c_void;
     fn LoadCursorW(h_instance: *mut c_void, lp_cursor_name: *const u16) -> *mut c_void;
     fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, u_type: u32) -> i32;
-    fn GetDpiForSystem() -> u32;
     fn GetSystemMetrics(n_index: i32) -> i32;
 }
 
@@ -353,9 +347,30 @@ extern "system" {
     fn InitCommonControlsEx(picce: *const INITCOMMONCONTROLSEX) -> i32;
 }
 
+/// `SHELLEXECUTEINFOW`.
+#[repr(C)]
+struct ShellExecuteInfoW {
+    size: u32,
+    mask: u32,
+    hwnd: *mut c_void,
+    verb: *const u16,
+    file: *const u16,
+    parameters: *const u16,
+    directory: *const u16,
+    show: i32,
+    inst_app: *mut c_void,
+    id_list: *mut c_void,
+    class: *const u16,
+    class_key: *mut c_void,
+    hot_key: u32,
+    icon: *mut c_void,
+    process: *mut c_void,
+}
+
 #[link(name = "shell32")]
 extern "system" {
     fn SHBrowseForFolderW(lpbi: *mut BROWSEINFOW) -> *mut c_void;
+    fn IsUserAnAdmin() -> i32;
     fn SHGetPathFromIDListW(pidl: *const c_void, psz_path: *mut u16) -> i32;
     fn SHGetFolderPathW(
         hwnd: *mut c_void,
@@ -364,6 +379,7 @@ extern "system" {
         dw_flags: u32,
         psz_path: *mut u16,
     ) -> i32;
+    fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
     fn ShellExecuteW(
         hwnd: *mut c_void,
         lp_operation: *const u16,
@@ -411,6 +427,15 @@ extern "system" {
     ) -> i32;
     fn RegCloseKey(h_key: isize) -> i32;
     fn RegDeleteTreeW(h_key: isize, lp_sub_key: *const u16) -> i32;
+    fn RegGetValueW(
+        h_key: isize,
+        lp_sub_key: *const u16,
+        lp_value: *const u16,
+        dw_flags: u32,
+        pdw_type: *mut u32,
+        pv_data: *mut u16,
+        pcb_data: *mut u32,
+    ) -> i32;
     fn RegOpenKeyExW(
         h_key: isize,
         lp_sub_key: *const u16,
@@ -445,7 +470,37 @@ fn special_folder(csidl: i32) -> Option<PathBuf> {
     (!s.is_empty()).then(|| PathBuf::from(s))
 }
 
+/// The folder the last installation registered, if AM Light is still there.
+fn registered_install_dir() -> Option<PathBuf> {
+    const RRF_RT_REG_SZ: u32 = 2;
+    let mut buf = [0u16; 1024];
+    let mut bytes = size_of_val(&buf) as u32;
+    // SAFETY: the names are NUL-terminated and `bytes` is the size of `buf`.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            to_w(UNINSTALL_KEY_SUB).as_ptr(),
+            to_w("InstallLocation").as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr(),
+            &mut bytes,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0)?;
+    let dir = PathBuf::from(String::from_utf16(&buf[..end]).ok()?);
+    dir.join("AM-Light.exe").is_file().then_some(dir)
+}
+
+/// An installed AM Light is updated where it is; a second copy elsewhere would leave the old one
+/// behind without an uninstaller.
 fn default_install_dir() -> PathBuf {
+    if let Some(dir) = registered_install_dir() {
+        return dir;
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         return PathBuf::from(local).join("Programs").join("AM-Light");
     }
@@ -494,7 +549,7 @@ fn terminate_running_am_light() {
 
 fn create_shortcut(lnk_path: &Path, target_exe: &Path, work_dir: &Path, desc: &str) -> Result<(), String> {
     if let Some(parent) = lnk_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建快捷方式目录失败: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| format!("{}\n{e}", tr(text::ERR_SHORTCUT)))?;
     }
     unsafe {
         let _ = CoInitializeEx(null_mut(), 2 /* COINIT_APARTMENTTHREADED */);
@@ -507,7 +562,7 @@ fn create_shortcut(lnk_path: &Path, target_exe: &Path, work_dir: &Path, desc: &s
             &mut sl_ptr,
         );
         if hr < 0 || sl_ptr.is_null() {
-            return Err(format!("CoCreateInstance(ShellLink) 失败: 0x{:08X}", hr as u32));
+            return Err(format!("{}\n0x{:08X}", tr(text::ERR_SHORTCUT), hr as u32));
         }
         let vtbl = *(sl_ptr as *const *const *const c_void);
         let qi_fn: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
@@ -544,12 +599,12 @@ fn create_shortcut(lnk_path: &Path, target_exe: &Path, work_dir: &Path, desc: &s
             let _ = pf_release(pf_ptr);
             let _ = release_fn(sl_ptr);
             if hr_save < 0 {
-                return Err(format!("保存快捷方式失败: 0x{:08X}", hr_save as u32));
+                return Err(format!("{}\n0x{:08X}", tr(text::ERR_SHORTCUT), hr_save as u32));
             }
             return Ok(());
         }
         let _ = release_fn(sl_ptr);
-        Err(format!("QueryInterface(IPersistFile) 失败: 0x{:08X}", hr_qi as u32))
+        Err(format!("{}\n0x{:08X}", tr(text::ERR_SHORTCUT), hr_qi as u32))
     }
 }
 
@@ -708,31 +763,29 @@ fn evaluate_apple_music_upgrade_notice(ver: Option<(u16, u16, u16, u16)>) -> Opt
 }
 
 fn build_install_complete_message(
+    lang: Lang,
     version: &str,
     install_dir: &Path,
     am_ver: Option<(u16, u16, u16, u16)>,
 ) -> String {
     let mut msg = format!(
-        "AM Light v{} 已成功安装到：\n{}",
-        version,
+        "AM Light v{version}\n{}\n{}",
+        lang.pick(text::INSTALLED_AT),
         install_dir.display()
     );
     if evaluate_apple_music_upgrade_notice(am_ver).is_some() {
-        match am_ver {
-            Some(v) => {
-                msg.push_str(&format!(
-                    "\n\n提示：当前 Apple Music（{}）低于 1.1792+ 分支，建议通过 Microsoft Store 更新至最新版。",
-                    format_quad_version(v)
-                ));
-            }
-            None => {
-                msg.push_str(
-                    "\n\n提示：未检测到 Microsoft Store 版 Apple Music，若使用本地后端建议前往商店安装 1.1792+ 最新版。",
-                );
-            }
-        }
+        msg.push_str("\n\n");
+        msg.push_str(&apple_music_notice(lang, am_ver));
     }
     msg
+}
+
+/// Short form of [`evaluate_apple_music_upgrade_notice`] for the interface.
+fn apple_music_notice(lang: Lang, am_ver: Option<(u16, u16, u16, u16)>) -> String {
+    match am_ver {
+        Some(v) => lang.pick(text::AM_OLD).replace("{}", &format_quad_version(v)),
+        None => lang.pick(text::AM_MISSING).to_string(),
+    }
 }
 
 fn format_install_summary_text(
@@ -909,7 +962,7 @@ fn write_payload_atomic_with_retry_ex(
 ) -> Result<(), WritePayloadError> {
     if let Some(parent) = target_path.parent() {
         if let Err(e) = fs::create_dir_all(parent) {
-            let msg = format!("无法创建目录 {}: {e}", parent.display());
+            let msg = format!("{}\n{}\n{e}", tr(text::ERR_FOLDER), parent.display());
             return if is_access_denied_io_error(&e) {
                 Err(WritePayloadError::AccessDenied(msg))
             } else {
@@ -930,7 +983,7 @@ fn write_payload_atomic_with_retry_ex(
     })();
     if let Err(e) = write_res {
         let _ = fs::remove_file(&new_path);
-        let msg = format!("写入 {} 失败: {e}", new_path.display());
+        let msg = format!("{}\n{}\n{e}", tr(text::ERR_WRITE), target_path.display());
         return if is_access_denied_io_error(&e) {
             Err(WritePayloadError::AccessDenied(msg))
         } else {
@@ -949,7 +1002,8 @@ fn write_payload_atomic_with_retry_ex(
         if elapsed_ms >= max_wait_ms {
             let _ = fs::remove_file(&new_path);
             let msg = format!(
-                "替换 {} 超时（Win32 错误码 {last_win32_err}，文件可能权限不足或仍被占用）",
+                "{}\n{}\n(Win32 {last_win32_err})",
+                tr(text::ERR_IN_USE),
                 target_path.display()
             );
             return if last_win32_err == ERROR_ACCESS_DENIED {
@@ -1391,29 +1445,121 @@ fn decode_embedded_payload(raw: &[u8]) -> Result<Cow<'_, [u8]>, String> {
 }
 
 fn perform_install(opts: &InstallOpts) -> Result<PathBuf, String> {
-    let exe_bytes = decode_embedded_payload(AM_LIGHT_EXE_BYTES)?;
-    if exe_bytes.len() < 1024 {
-        return Err("安装包未内置有效 AM-Light.exe 负载。".to_string());
+    perform_install_with(opts, &mut |_, _| {})
+}
+
+/// Whether only an administrator may put AM Light into `dir`. Leaves nothing behind.
+fn folder_needs_admin(dir: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    let denied = |r: std::io::Result<()>| r.is_err_and(|e| is_access_denied_io_error(&e));
+    let Some(existing) = dir.ancestors().find(|d| d.is_dir()) else {
+        return false;
+    };
+    let probe = existing.join(format!(".am-light-{}.tmp", std::process::id()));
+    if existing != dir {
+        // Creating a folder and creating a file are separate rights, for example in C:\.
+        return denied(fs::create_dir(&probe).and_then(|()| fs::remove_dir(&probe)));
     }
-    let dll_bytes = decode_embedded_payload(AMP_PROXY_DLL_BYTES)?;
+    let replace = fs::OpenOptions::new().access_mode(DELETE).share_mode(7).open(dir.join("AM-Light.exe"));
+    denied(replace.map(drop)) || denied(fs::write(&probe, b"").and_then(|()| fs::remove_file(&probe)))
+}
+
+/// Has the program files changed by `write`, or by `elevate` where this process may not.
+fn change_program_files(
+    dir: &Path,
+    write: impl FnOnce() -> Result<(), String>,
+    elevate: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // SAFETY: no arguments, no preconditions.
+    if folder_needs_admin(dir) && unsafe { IsUserAnAdmin() } == 0 {
+        elevate()
+    } else {
+        write()
+    }
+}
+
+/// Closes AM Light and puts its files into `dir`.
+fn write_program_files(dir: &Path, exe_bytes: &[u8], dll_bytes: &[u8]) -> Result<(), String> {
     terminate_running_am_light();
-    fs::create_dir_all(&opts.dir).map_err(|e| format!("无法创建安装目录 {}: {e}", opts.dir.display()))?;
-
-    let target_exe = opts.dir.join("AM-Light.exe");
-    let target_dll = opts.dir.join("amp_proxy.dll");
-    let uninstaller_exe = opts.dir.join("Uninstall-AM-Light.exe");
-
-    write_payload_atomic_with_retry(&target_exe, &exe_bytes, 4000, true)?;
-    let _ = write_payload_atomic_with_retry(&target_dll, &dll_bytes, 1500, false)
-        .or_else(|_| fs::write(&target_dll, &dll_bytes).map_err(|e| format!("写入 {} 失败: {e}", target_dll.display())));
-
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("{}\n{}\n{e}", tr(text::ERR_FOLDER), dir.display()))?;
+    write_payload_atomic_with_retry(&dir.join("AM-Light.exe"), exe_bytes, 4000, true)?;
+    let target_dll = dir.join("amp_proxy.dll");
+    if write_payload_atomic_with_retry(&target_dll, dll_bytes, 1500, false).is_err() {
+        let _ = fs::write(&target_dll, dll_bytes);
+    }
+    let uninstaller_exe = dir.join("Uninstall-AM-Light.exe");
     if let Ok(self_exe) = std::env::current_exe() {
         if self_exe != uninstaller_exe {
             let _ = fs::copy(&self_exe, &uninstaller_exe);
         }
     }
+    write_install_summary_txt(dir, APP_VERSION, detect_installed_apple_music_version());
+    ensure_medium_integrity(dir);
+    Ok(())
+}
 
-    ensure_medium_integrity(&opts.dir);
+/// What the elevated copy of this installer does. Shortcuts, settings and starting the app stay
+/// with the first one, which runs as the signed-in user.
+fn write_embedded_program_files(dir: &Path) -> Result<(), String> {
+    let exe_bytes = decode_embedded_payload(AM_LIGHT_EXE_BYTES)?;
+    if exe_bytes.len() < 1024 {
+        return Err(tr(text::ERR_PACKAGE).to_string());
+    }
+    write_program_files(dir, &exe_bytes, &decode_embedded_payload(AMP_PROXY_DLL_BYTES)?)
+}
+
+/// Runs another copy of this program as administrator with `job` on `dir` and waits for it.
+/// AM Light is only closed once the rights are granted; `refused` is the text for when they are not.
+fn run_elevated(job: &str, dir: &Path, refused: [&'static str; 5]) -> Result<(), String> {
+    const NO_CLOSE_PROCESS_NO_ASYNC_NO_UI: u32 = 0x40 | 0x100 | 0x400;
+    let self_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let params = [job, "--target-dir", &dir.to_string_lossy()].map(quote_windows_arg).join(" ");
+    let (verb, file, params) = (to_w("runas"), to_w(&self_exe.to_string_lossy()), to_w(&params));
+    // SAFETY: all-zero is valid, the strings are NUL-terminated and outlive the call, and the
+    // process handle is closed once.
+    unsafe {
+        let mut info: ShellExecuteInfoW = zeroed();
+        info.size = size_of::<ShellExecuteInfoW>() as u32;
+        info.mask = NO_CLOSE_PROCESS_NO_ASYNC_NO_UI;
+        info.verb = verb.as_ptr();
+        info.file = file.as_ptr();
+        info.parameters = params.as_ptr();
+        info.show = SW_HIDE;
+        if ShellExecuteExW(&mut info) == 0 || info.process.is_null() {
+            return Err(format!("{}\n{}", tr(refused), dir.display()));
+        }
+        let mut code = 1u32;
+        WaitForSingleObject(info.process, u32::MAX);
+        GetExitCodeProcess(info.process, &mut code);
+        CloseHandle(info.process);
+        if code != 0 {
+            return Err(format!("{}\n{}", tr(text::ERR_IN_USE), dir.display()));
+        }
+    }
+    Ok(())
+}
+
+/// `progress(reached, next)` is called with the percent reached and the percent the step that
+/// starts now ends at.
+fn perform_install_with(
+    opts: &InstallOpts,
+    progress: &mut dyn FnMut(u32, u32),
+) -> Result<PathBuf, String> {
+    progress(0, 45);
+    let broken = |e: String| format!("{}\n\n{e}", tr(text::ERR_PACKAGE));
+    let exe_bytes = decode_embedded_payload(AM_LIGHT_EXE_BYTES).map_err(broken)?;
+    if exe_bytes.len() < 1024 {
+        return Err(tr(text::ERR_PACKAGE).to_string());
+    }
+    let dll_bytes = decode_embedded_payload(AMP_PROXY_DLL_BYTES).map_err(broken)?;
+    progress(45, 90);
+    let write = || write_program_files(&opts.dir, &exe_bytes, &dll_bytes);
+    change_program_files(&opts.dir, write, || run_elevated("--write-files", &opts.dir, text::ERR_NEEDS_ADMIN))?;
+    progress(90, 100);
+    let target_exe = opts.dir.join("AM-Light.exe");
+    let uninstaller_exe = opts.dir.join("Uninstall-AM-Light.exe");
 
     if opts.desktop_shortcut {
         if let Some(desktop) = special_folder(CSIDL_DESKTOPDIRECTORY) {
@@ -1435,11 +1581,18 @@ fn perform_install(opts: &InstallOpts) -> Result<PathBuf, String> {
                 "AM Light Apple Music Desktop Client",
             )?;
             if uninstaller_exe.exists() {
+                // An earlier installation may have named it in another language.
+                for lang in Lang::ALL {
+                    let _ = fs::remove_file(
+                        sm_dir.join(format!("{}.lnk", lang.pick(text::UNINSTALL_TITLE))),
+                    );
+                }
+                let name = tr(text::UNINSTALL_TITLE);
                 let _ = create_shortcut(
-                    &sm_dir.join("卸载 AM Light.lnk"),
+                    &sm_dir.join(format!("{name}.lnk")),
                     &uninstaller_exe,
                     &opts.dir,
-                    "卸载 AM Light",
+                    name,
                 );
             }
         }
@@ -1453,23 +1606,35 @@ fn perform_install(opts: &InstallOpts) -> Result<PathBuf, String> {
         persist_auto_update_pref(auto_upd);
     }
     if opts.write_summary {
-        let am_ver = detect_installed_apple_music_version();
         write_post_update_summary(APP_VERSION, &embedded_changelog_summary(APP_VERSION));
-        write_install_summary_txt(&opts.dir, APP_VERSION, am_ver);
     }
 
     Ok(target_exe)
 }
 
+/// Starts the app with the rights of the signed-in user. Started directly by an installer that
+/// runs as administrator it would inherit them, and Windows then blocks dropping files on it.
+fn spawn_app(target_exe: &Path, work_dir: &Path) -> std::io::Result<()> {
+    // SAFETY: no arguments, no preconditions.
+    if target_exe.is_file() && unsafe { IsUserAnAdmin() } != 0 {
+        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        // The Explorer that is already running takes over the request.
+        let explorer = Path::new(&windows).join("explorer.exe");
+        if std::process::Command::new(explorer).arg(target_exe).spawn().is_ok() {
+            return Ok(());
+        }
+    }
+    std::process::Command::new(target_exe).current_dir(work_dir).spawn().map(|_| ())
+}
+
 fn launch_installed_app(target_exe: &Path, work_dir: &Path) -> Result<(), String> {
-    std::process::Command::new(target_exe)
-        .current_dir(work_dir)
-        .spawn()
-        .map(|_| ())
+    spawn_app(target_exe, work_dir)
         .map_err(|e| {
             format!(
-                "AM Light 已成功安装到：\n{}\n\n但自动启动失败（{}）：{e}",
+                "{}\n{}\n\n{}\n{}\n{e}",
+                tr(text::INSTALLED_AT),
                 work_dir.display(),
+                tr(text::LAUNCH_FAILED),
                 target_exe.display()
             )
         })
@@ -1488,6 +1653,7 @@ fn plan_gui_post_install(
         })
     } else {
         GuiPostInstallAction::ShowSummaryAndClose(build_install_complete_message(
+            text::ui_lang(),
             APP_VERSION,
             install_dir,
             am_ver,
@@ -1507,7 +1673,7 @@ unsafe fn complete_gui_install_on_window<F>(
     F: FnMut(*mut c_void, &str),
 {
     if !h_stat.is_null() {
-        let _ = SetWindowTextW(h_stat, to_w("安装成功！").as_ptr());
+        let _ = SetWindowTextW(h_stat, to_w(tr(text::INSTALLED)).as_ptr());
     }
     match plan_gui_post_install(launch_after, target_exe, install_dir, am_ver) {
         GuiPostInstallAction::CloseAndLaunch(pending) => {
@@ -1660,7 +1826,7 @@ fn perform_silent_update(
 ) -> Result<(), String> {
     let exe_bytes = decode_embedded_payload(AM_LIGHT_EXE_BYTES)?;
     if exe_bytes.len() < 1024 {
-        return Err("安装包未内置有效 AM-Light.exe 负载。".to_string());
+        return Err(tr(text::ERR_PACKAGE).to_string());
     }
     let dll_bytes = decode_embedded_payload(AMP_PROXY_DLL_BYTES)?;
     if let Some(pid) = parent_pid {
@@ -1717,15 +1883,49 @@ fn perform_silent_update(
     write_install_summary_txt(target_dir, APP_VERSION, am_ver);
 
     if launch_after {
-        let _ = std::process::Command::new(&target_exe)
-            .current_dir(target_dir)
-            .spawn();
+        let _ = spawn_app(&target_exe, target_dir);
     }
     Ok(())
 }
 
-fn perform_uninstall(dir: &Path, clean_shortcuts: bool) -> Result<(), String> {
+/// A process that was just ended, or a virus scanner, may hold the file for a moment.
+fn remove_file_with_retry(path: &Path, max_wait_ms: u32) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if start.elapsed().as_millis() >= u128::from(max_wait_ms) => {
+                return Err(format!(
+                    "无法删除 {}：{e}",
+                    path.display()
+                ));
+            }
+            Err(_) => unsafe { Sleep(150) },
+        }
+    }
+}
+
+/// Closes AM Light and removes its files, except for the running uninstaller.
+fn remove_program_files(dir: &Path) -> Result<(), String> {
     terminate_running_am_light();
+    remove_file_with_retry(&dir.join("AM-Light.exe"), 3000)?;
+    for fname in ["amp_proxy.dll", "settings.json", "install-summary.txt"] {
+        let _ = fs::remove_file(dir.join(fname));
+    }
+    Ok(())
+}
+
+/// Returns whether the uninstaller itself is still to be removed by this process.
+fn perform_uninstall(dir: &Path, clean_shortcuts: bool) -> Result<bool, String> {
+    // First of all: when it fails, the entry in the Windows settings must stay for another try.
+    let mut own_rights = false;
+    let remove = || {
+        own_rights = true;
+        remove_program_files(dir)
+    };
+    let refused = text::ERR_UNINSTALL_NEEDS_ADMIN;
+    change_program_files(dir, remove, || run_elevated("--remove-files", dir, refused))?;
 
     if clean_shortcuts {
         if let Some(desktop) = special_folder(CSIDL_DESKTOPDIRECTORY) {
@@ -1740,43 +1940,32 @@ fn perform_uninstall(dir: &Path, clean_shortcuts: bool) -> Result<(), String> {
         }
     }
 
-    for fname in [
-        "AM-Light.exe",
-        "amp_proxy.dll",
-        "settings.json",
-        "install-summary.txt",
-    ] {
-        let p = dir.join(fname);
-        if p.exists() {
-            let _ = fs::remove_file(&p);
-        }
-    }
-
-    Ok(())
+    Ok(own_rights)
 }
 
 /// The command that removes the uninstaller once its process has ended: `del` fails while the
 /// file is running, so it is tried once a second. The paths travel in environment variables, so
 /// no character in them can change the command, and `rmdir` only removes an empty folder.
-fn self_removal_command(uninstaller: &Path, dir: &Path) -> std::process::Command {
+fn self_removal_command(uninstaller: &Path, dir: &Path, tries: u32) -> std::process::Command {
     let mut cmd = std::process::Command::new("cmd.exe");
     cmd.env("AMLIGHT_UNINSTALLER", uninstaller)
         .env("AMLIGHT_INSTALL_DIR", dir)
         .current_dir(std::env::temp_dir())
-        .raw_arg(
-            "/d /v:off /c (for /l %i in (1,1,60) do @if exist \"%AMLIGHT_UNINSTALLER%\" \
+        .raw_arg(format!(
+            "/d /v:off /c (for /l %i in (1,1,{tries}) do @if exist \"%AMLIGHT_UNINSTALLER%\" \
              (del /f /q \"%AMLIGHT_UNINSTALLER%\" & ping 127.0.0.1 -n 2 >nul)) \
-             & rmdir \"%AMLIGHT_INSTALL_DIR%\"",
-        )
+             & rmdir \"%AMLIGHT_INSTALL_DIR%\""
+        ))
         .creation_flags(CREATE_NO_WINDOW);
     cmd
 }
 
-/// Must be the last step before this process exits, after every dialog has been closed.
-fn remove_uninstaller_and_empty_dir(dir: &Path) {
+/// Must be the last step before this process exits, after every dialog has been closed. `tries` is
+/// for how many seconds another copy of the uninstaller may still be running.
+fn remove_uninstaller_and_empty_dir(dir: &Path, tries: u32) {
     let uninstaller = dir.join("Uninstall-AM-Light.exe");
     if uninstaller.is_file() && fs::remove_file(&uninstaller).is_err() {
-        let _ = self_removal_command(&uninstaller, dir).spawn();
+        let _ = self_removal_command(&uninstaller, dir, tries).spawn();
     } else {
         let _ = fs::remove_dir(dir);
     }
@@ -1805,12 +1994,12 @@ fn has_songs_waiting_to_sync() -> bool {
     appdata_amlight_dir().is_some_and(|d| holds_file(&d.join("am_staging")))
 }
 
-fn delete_data_question(songs_waiting: bool) -> String {
-    let songs = if songs_waiting { "、等待同步到 Apple Music 的歌曲" } else { "" };
-    format!(
-        "是否同时删除设置、登录信息、本地歌单、导入的歌词{songs}与缓存？\n\n\
-         删除后无法恢复。选择「否」将保留这些数据，已下载的歌曲不受影响。"
-    )
+fn delete_data_label(lang: Lang, songs_waiting: bool) -> &'static str {
+    lang.pick(if songs_waiting {
+        text::DELETE_DATA_AND_SONGS
+    } else {
+        text::DELETE_DATA
+    })
 }
 
 /// Deletes the data folders. A folder that holds the user's own download folder is kept.
@@ -1837,478 +2026,6 @@ fn configured_download_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-fn read_control_text(hwnd: *mut c_void) -> String {
-    unsafe {
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
-            return String::new();
-        }
-        let mut buf = vec![0u16; (len as usize) + 1];
-        let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        String::from_utf16_lossy(&buf[..got.max(0) as usize]).trim().to_string()
-    }
-}
-
-fn dpi_scale() -> f32 {
-    unsafe {
-        let d = GetDpiForSystem();
-        if d > 0 {
-            (d as f32 / 96.0).max(1.0)
-        } else {
-            1.0
-        }
-    }
-}
-
-unsafe fn set_font_all(hwnd: *mut c_void, hfont: *mut c_void) {
-    SendMessageW(hwnd, WM_SETFONT, hfont as usize, 1);
-}
-
-unsafe extern "system" fn setup_wnd_proc(
-    hwnd: *mut c_void,
-    msg: u32,
-    w_param: usize,
-    l_param: isize,
-) -> isize {
-    match msg {
-        WM_CREATE => {
-            let sc = dpi_scale();
-            let px = |v: i32| -> i32 { ((v as f32) * sc).round() as i32 };
-            let hinst = GetModuleHandleW(null());
-
-            let face = to_w("Microsoft YaHei UI");
-            let f_title = CreateFontW(
-                -px(20), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr(),
-            );
-            let f_body = CreateFontW(
-                -px(13), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr(),
-            );
-            H_FONT_TITLE.store(f_title as isize, Ordering::Release);
-            H_FONT_BODY.store(f_body as isize, Ordering::Release);
-
-            let cls_static = to_w("STATIC");
-            let cls_edit = to_w("EDIT");
-            let cls_btn = to_w("BUTTON");
-
-            let h_title = CreateWindowExW(
-                0,
-                cls_static.as_ptr(),
-                to_w("AM Light 安装向导").as_ptr(),
-                WS_CHILD | WS_VISIBLE | SS_LEFT,
-                px(24), px(18), px(440), px(28),
-                hwnd, null_mut(), hinst, null_mut(),
-            );
-            set_font_all(h_title, f_title);
-
-            let h_sub = CreateWindowExW(
-                0,
-                cls_static.as_ptr(),
-                to_w(&format!(
-                    "版本 {} · 原生 Direct2D Apple Music 桌面客户端",
-                    current_display_version()
-                ))
-                .as_ptr(),
-                WS_CHILD | WS_VISIBLE | SS_LEFT,
-                px(24), px(50), px(450), px(20),
-                hwnd, null_mut(), hinst, null_mut(),
-            );
-            set_font_all(h_sub, f_body);
-
-            let h_dir_lbl = CreateWindowExW(
-                0,
-                cls_static.as_ptr(),
-                to_w("安装目录:").as_ptr(),
-                WS_CHILD | WS_VISIBLE | SS_LEFT,
-                px(24), px(88), px(120), px(20),
-                hwnd, null_mut(), hinst, null_mut(),
-            );
-            set_font_all(h_dir_lbl, f_body);
-
-            let def_dir = default_install_dir();
-            let h_edit = CreateWindowExW(
-                WS_EX_CLIENTEDGE,
-                cls_edit.as_ptr(),
-                to_w(&def_dir.to_string_lossy()).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                px(24), px(112), px(352), px(26),
-                hwnd, IDC_DIR_EDIT as *mut c_void, hinst, null_mut(),
-            );
-            set_font_all(h_edit, f_body);
-            H_DIR_EDIT.store(h_edit as isize, Ordering::Release);
-
-            let h_browse = CreateWindowExW(
-                0,
-                cls_btn.as_ptr(),
-                to_w("浏览...").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                px(384), px(111), px(88), px(28),
-                hwnd, IDC_BROWSE_BTN as *mut c_void, hinst, null_mut(),
-            );
-            set_font_all(h_browse, f_body);
-
-            let h_chk_d = CreateWindowExW(
-                0,
-                cls_btn.as_ptr(),
-                to_w("创建桌面快捷方式").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                px(24), px(152), px(220), px(22),
-                hwnd, IDC_CHK_DESKTOP as *mut c_void, hinst, null_mut(),
-            );
-            set_font_all(h_chk_d, f_body);
-            SendMessageW(h_chk_d, BM_SETCHECK, BST_CHECKED, 0);
-            H_CHK_DESKTOP.store(h_chk_d as isize, Ordering::Release);
-
-            let h_chk_s = CreateWindowExW(
-                0,
-                cls_btn.as_ptr(),
-                to_w("创建开始菜单快捷方式").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                px(24), px(180), px(220), px(22),
-                hwnd, IDC_CHK_STARTMENU as *mut c_void, hinst, null_mut(),
-            );
-            set_font_all(h_chk_s, f_body);
-            SendMessageW(h_chk_s, BM_SETCHECK, BST_CHECKED, 0);
-            H_CHK_STARTMENU.store(h_chk_s as isize, Ordering::Release);
-
-            let h_chk_l = CreateWindowExW(
-                0,
-                cls_btn.as_ptr(),
-                to_w("安装完成后立即启动 AM Light").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                px(24), px(208), px(260), px(22),
-                hwnd, IDC_CHK_LAUNCH as *mut c_void, hinst, null_mut(),
-            );
-            set_font_all(h_chk_l, f_body);
-            SendMessageW(h_chk_l, BM_SETCHECK, BST_CHECKED, 0);
-            H_CHK_LAUNCH.store(h_chk_l as isize, Ordering::Release);
-
-            let h_chk_u = CreateWindowExW(
-                0,
-                cls_btn.as_ptr(),
-                to_w("自动下载更新并在下次启动时静默安装").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                px(24), px(236), px(448), px(22),
-                hwnd, IDC_CHK_AUTO_UPDATE as *mut c_void, hinst, null_mut(),
-            );
-            set_font_all(h_chk_u, f_body);
-            let auto_upd_init = if read_existing_auto_update_pref() {
-                BST_CHECKED
-            } else {
-                BST_UNCHECKED
-            };
-            SendMessageW(h_chk_u, BM_SETCHECK, auto_upd_init, 0);
-            H_CHK_AUTO_UPDATE.store(h_chk_u as isize, Ordering::Release);
-
-            let upgrade_notice = GUI_AM_UPGRADE_NOTICE.get().and_then(|n| n.as_deref());
-            let y_off = if let Some(notice) = upgrade_notice {
-                let h_notice = CreateWindowExW(
-                    0,
-                    cls_static.as_ptr(),
-                    to_w(notice).as_ptr(),
-                    WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-                    px(24), px(266), px(448), px(64),
-                    hwnd, IDC_AM_NOTICE_LBL as *mut c_void, hinst, null_mut(),
-                );
-                set_font_all(h_notice, f_body);
-                72
-            } else {
-                0
-            };
-
-            let h_stat = CreateWindowExW(
-                0,
-                cls_static.as_ptr(),
-                to_w("准备就绪，将安装到用户本地目录（无需管理员权限）。").as_ptr(),
-                WS_CHILD | WS_VISIBLE | SS_LEFT,
-                px(24), px(272 + y_off), px(448), px(20),
-                hwnd, IDC_STATUS_LBL as *mut c_void, hinst, null_mut(),
-            );
-            set_font_all(h_stat, f_body);
-            H_STATUS_LBL.store(h_stat as isize, Ordering::Release);
-
-            if upgrade_notice.is_some() {
-                let h_store = CreateWindowExW(
-                    0,
-                    cls_btn.as_ptr(),
-                    to_w("前往商店更新 Apple Music").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                    px(24), px(302 + y_off), px(208), px(32),
-                    hwnd, IDC_OPEN_AM_STORE_BTN as *mut c_void, hinst, null_mut(),
-                );
-                set_font_all(h_store, f_body);
-            }
-
-            let h_inst = CreateWindowExW(
-                0,
-                cls_btn.as_ptr(),
-                to_w("立即安装").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                px(272), px(302 + y_off), px(96), px(32),
-                hwnd, IDC_INSTALL_BTN as *mut c_void, hinst, null_mut(),
-            );
-            set_font_all(h_inst, f_body);
-            H_INSTALL_BTN.store(h_inst as isize, Ordering::Release);
-
-            let h_cancel = CreateWindowExW(
-                0,
-                cls_btn.as_ptr(),
-                to_w("取消").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                px(376), px(302 + y_off), px(96), px(32),
-                hwnd, IDC_CANCEL_BTN as *mut c_void, hinst, null_mut(),
-            );
-            set_font_all(h_cancel, f_body);
-            0
-        }
-
-        WM_COMMAND => {
-            let id = w_param & 0xFFFF;
-            match id {
-                IDC_BROWSE_BTN => {
-                    let mut disp = [0u16; MAX_PATH_W];
-                    let title = to_w("选择 AM Light 安装目录");
-                    let mut bi = BROWSEINFOW {
-                        hwnd_owner: hwnd,
-                        pidl_root: null(),
-                        psz_display_name: disp.as_mut_ptr(),
-                        lpsz_title: title.as_ptr(),
-                        ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
-                        lpfn: null(),
-                        l_param: 0,
-                        i_image: 0,
-                    };
-                    let pidl = SHBrowseForFolderW(&mut bi);
-                    if !pidl.is_null() {
-                        let mut chosen = [0u16; MAX_PATH_W];
-                        if SHGetPathFromIDListW(pidl, chosen.as_mut_ptr()) != 0 {
-                            let end = chosen.iter().position(|&c| c == 0).unwrap_or(chosen.len());
-                            let base = String::from_utf16_lossy(&chosen[..end]);
-                            let p = PathBuf::from(&base);
-                            let final_p = if p
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| n.eq_ignore_ascii_case("AM-Light"))
-                            {
-                                p
-                            } else {
-                                p.join("AM-Light")
-                            };
-                            let h_edit = H_DIR_EDIT.load(Ordering::Acquire) as *mut c_void;
-                            if !h_edit.is_null() {
-                                let wt = to_w(&final_p.to_string_lossy());
-                                let _ = SetWindowTextW(h_edit, wt.as_ptr());
-                            }
-                        }
-                        CoTaskMemFree(pidl);
-                    }
-                    0
-                }
-                IDC_INSTALL_BTN => {
-                    let h_edit = H_DIR_EDIT.load(Ordering::Acquire) as *mut c_void;
-                    let h_chk_d = H_CHK_DESKTOP.load(Ordering::Acquire) as *mut c_void;
-                    let h_chk_s = H_CHK_STARTMENU.load(Ordering::Acquire) as *mut c_void;
-                    let h_chk_l = H_CHK_LAUNCH.load(Ordering::Acquire) as *mut c_void;
-                    let h_chk_u = H_CHK_AUTO_UPDATE.load(Ordering::Acquire) as *mut c_void;
-                    let h_stat = H_STATUS_LBL.load(Ordering::Acquire) as *mut c_void;
-                    let h_btn = H_INSTALL_BTN.load(Ordering::Acquire) as *mut c_void;
-
-                    let dir_txt = read_control_text(h_edit);
-                    let dir = if dir_txt.is_empty() {
-                        default_install_dir()
-                    } else {
-                        PathBuf::from(dir_txt)
-                    };
-                    let auto_upd = SendMessageW(h_chk_u, BM_GETCHECK, 0, 0)
-                        == BST_CHECKED as isize;
-                    let launch_after =
-                        SendMessageW(h_chk_l, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-                    let opts = InstallOpts {
-                        dir,
-                        desktop_shortcut: SendMessageW(h_chk_d, BM_GETCHECK, 0, 0)
-                            == BST_CHECKED as isize,
-                        startmenu_shortcut: SendMessageW(h_chk_s, BM_GETCHECK, 0, 0)
-                            == BST_CHECKED as isize,
-                        register_app: true,
-                        auto_download_silent_install: Some(auto_upd),
-                        write_summary: true,
-                    };
-
-                    let _ = EnableWindow(h_btn, 0);
-                    let _ = SetWindowTextW(h_stat, to_w("正在复制文件与创建快捷方式...").as_ptr());
-                    UpdateWindow(hwnd);
-
-                    match perform_install(&opts) {
-                        Ok(target_exe) => {
-                            let am_ver = if launch_after {
-                                None
-                            } else {
-                                detect_installed_apple_music_version()
-                            };
-                            complete_gui_install_on_window(
-                                hwnd,
-                                h_stat,
-                                launch_after,
-                                target_exe,
-                                &opts.dir,
-                                am_ver,
-                                |owner, complete_msg| {
-                                    MessageBoxW(
-                                        owner,
-                                        to_w(complete_msg).as_ptr(),
-                                        to_w("安装完成").as_ptr(),
-                                        MB_OK | MB_ICONINFORMATION,
-                                    );
-                                },
-                            );
-                        }
-                        Err(e) => {
-                            let _ = EnableWindow(h_btn, 1);
-                            let _ = SetWindowTextW(h_stat, to_w("安装失败，请查看提示。").as_ptr());
-                            MessageBoxW(
-                                hwnd,
-                                to_w(&e).as_ptr(),
-                                to_w("安装失败").as_ptr(),
-                                MB_OK | MB_ICONERROR,
-                            );
-                        }
-                    }
-                    0
-                }
-                IDC_OPEN_AM_STORE_BTN => {
-                    let verb = to_w("open");
-                    let uri = to_w(APPLE_MUSIC_MS_STORE_URI);
-                    let ret = ShellExecuteW(
-                        hwnd,
-                        verb.as_ptr(),
-                        uri.as_ptr(),
-                        null(),
-                        null(),
-                        SW_SHOWNORMAL,
-                    );
-                    if ret <= 32 {
-                        let fallback = to_w(APPLE_MUSIC_MS_STORE_WEB_URL);
-                        let _ = ShellExecuteW(
-                            hwnd,
-                            verb.as_ptr(),
-                            fallback.as_ptr(),
-                            null(),
-                            null(),
-                            SW_SHOWNORMAL,
-                        );
-                    }
-                    0
-                }
-                IDC_CANCEL_BTN => {
-                    let _ = DestroyWindow(hwnd);
-                    0
-                }
-                _ => DefWindowProcW(hwnd, msg, w_param, l_param),
-            }
-        }
-
-        WM_DESTROY => {
-            let ft = H_FONT_TITLE.swap(0, Ordering::AcqRel) as *mut c_void;
-            if !ft.is_null() {
-                let _ = DeleteObject(ft);
-            }
-            let fb = H_FONT_BODY.swap(0, Ordering::AcqRel) as *mut c_void;
-            if !fb.is_null() {
-                let _ = DeleteObject(fb);
-            }
-            PostQuitMessage(0);
-            0
-        }
-
-        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
-    }
-}
-
-fn run_gui_installer() {
-    set_pending_gui_launch(None);
-    unsafe {
-        let _ = CoInitializeEx(null_mut(), 2);
-        let icc = INITCOMMONCONTROLSEX {
-            dw_size: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dw_icc: 0x0000_0008 | 0x0000_4000, // ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES
-        };
-        let _ = InitCommonControlsEx(&icc);
-
-        let hinst = GetModuleHandleW(null());
-        let cls_name = to_w("AMLightInstallerWnd");
-        let h_icon = LoadIconW(hinst, 1usize as *const u16);
-        let h_cursor = LoadCursorW(null_mut(), 32512usize as *const u16);
-
-        let wc = WNDCLASSEXW {
-            cb_size: size_of::<WNDCLASSEXW>() as u32,
-            style: 0x0003,
-            lpfn_wnd_proc: setup_wnd_proc,
-            cb_cls_extra: 0,
-            cb_wnd_extra: 0,
-            h_instance: hinst,
-            h_icon,
-            h_cursor,
-            hbr_background: (5 /* COLOR_WINDOW */ + 1) as isize as *mut c_void,
-            lpsz_menu_name: null(),
-            lpsz_class_name: cls_name.as_ptr(),
-            h_icon_sm: h_icon,
-        };
-        if RegisterClassExW(&wc) == 0 {
-            return;
-        }
-
-        let has_upgrade_notice = GUI_AM_UPGRADE_NOTICE
-            .get_or_init(|| {
-                evaluate_apple_music_upgrade_notice(detect_installed_apple_music_version())
-            })
-            .is_some();
-
-        let sc = dpi_scale();
-        let win_w = (508.0 * sc).round() as i32;
-        let win_h = ((if has_upgrade_notice { 458.0 } else { 386.0 }) * sc).round() as i32;
-        let scr_w = GetSystemMetrics(SM_CXSCREEN);
-        let scr_h = GetSystemMetrics(SM_CYSCREEN);
-        let pos_x = ((scr_w - win_w) / 2).max(20);
-        let pos_y = ((scr_h - win_h) / 2).max(20);
-
-        let style = WS_OVERLAPPEDWINDOW & !(WS_MAXIMIZEBOX | WS_THICKFRAME);
-        let hwnd = CreateWindowExW(
-            0,
-            cls_name.as_ptr(),
-            to_w(&format!("AM Light {} 安装程序", current_display_version())).as_ptr(),
-            style,
-            pos_x,
-            pos_y,
-            win_w,
-            win_h,
-            null_mut(),
-            null_mut(),
-            hinst,
-            null_mut(),
-        );
-        if hwnd.is_null() {
-            return;
-        }
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        let _ = UpdateWindow(hwnd);
-
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            let _ = TranslateMessage(&msg);
-            let _ = DispatchMessageW(&msg);
-        }
-        CoUninitialize();
-
-        let _ = finish_pending_gui_launch(|err| {
-            MessageBoxW(
-                null_mut(),
-                to_w(err).as_ptr(),
-                to_w("启动失败").as_ptr(),
-                MB_OK | MB_ICONERROR,
-            );
-        });
-    }
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let invoked_as_uninstaller = std::env::current_exe()
@@ -2319,6 +2036,8 @@ fn main() {
     let mut silent = false;
     let mut silent_update = false;
     let mut elevated = false;
+    let mut write_files = false;
+    let mut remove_files = false;
     let mut launch_after_flag = false;
     let mut parent_pid: Option<u32> = None;
     let mut uninstall = invoked_as_uninstaller;
@@ -2334,6 +2053,10 @@ fn main() {
             silent_update = true;
         } else if a.eq_ignore_ascii_case("--elevated") {
             elevated = true;
+        } else if a.eq_ignore_ascii_case("--write-files") {
+            write_files = true;
+        } else if a.eq_ignore_ascii_case("--remove-files") {
+            remove_files = true;
         } else if a.eq_ignore_ascii_case("--launch-after") {
             launch_after_flag = true;
         } else if let Some(pid_s) = a.strip_prefix("--parent-pid=") {
@@ -2363,6 +2086,20 @@ fn main() {
         i += 1;
     }
 
+    if write_files {
+        let done = target_dir_override.is_some_and(|dir| write_embedded_program_files(&dir).is_ok());
+        std::process::exit(if done { 0 } else { 1 });
+    }
+
+    if remove_files {
+        let Some(dir) = target_dir_override.filter(|dir| remove_program_files(dir).is_ok()) else {
+            std::process::exit(1);
+        };
+        // The copy that asked for this still says that it is done.
+        remove_uninstaller_and_empty_dir(&dir, 600);
+        return;
+    }
+
     if silent_update {
         let target_dir = target_dir_override
             .or(dir_override)
@@ -2388,44 +2125,34 @@ fn main() {
                 .and_then(|p| p.parent().map(Path::to_path_buf))
                 .unwrap_or_else(default_install_dir)
         });
+        let mut delete_data = false;
         if !silent {
-            let ans = unsafe {
-                MessageBoxW(
-                    null_mut(),
-                    to_w(&format!("确定要卸载 AM Light 并移除以下目录吗？\n{}", target_dir.display()))
-                        .as_ptr(),
-                    to_w("卸载 AM Light").as_ptr(),
-                    MB_YESNO | MB_ICONQUESTION,
-                )
-            };
-            if ans != IDYES {
-                return;
+            let label = user_data_dirs()
+                .iter()
+                .any(|d| d.is_dir())
+                .then(|| delete_data_label(text::ui_lang(), has_songs_waiting_to_sync()));
+            match gui::ask_uninstall(&target_dir, label) {
+                Some(also_data) => delete_data = also_data,
+                None => return,
             }
         }
-        let delete_data = !silent
-            && user_data_dirs().iter().any(|d| d.is_dir())
-            && unsafe {
-                MessageBoxW(
-                    null_mut(),
-                    to_w(&delete_data_question(has_songs_waiting_to_sync())).as_ptr(),
-                    to_w("卸载 AM Light").as_ptr(),
-                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                )
-            } == IDYES;
         let result = perform_uninstall(&target_dir, !no_shortcuts);
-        let data_left =
-            delete_data && !remove_user_data(&user_data_dirs(), &configured_download_dirs());
+        let removed = result.is_ok();
+        let own_rights = matches!(result, Ok(true));
+        let data_left = removed
+            && delete_data
+            && !remove_user_data(&user_data_dirs(), &configured_download_dirs());
         match result {
-            Ok(()) if !silent => unsafe {
+            Ok(_) if !silent => unsafe {
                 MessageBoxW(
                     null_mut(),
-                    to_w(if data_left {
-                        "AM Light 已卸载完成，部分数据未能删除。"
+                    to_w(tr(if data_left {
+                        text::UNINSTALLED_DATA_LEFT
                     } else {
-                        "AM Light 已卸载完成。"
-                    })
+                        text::UNINSTALLED
+                    }))
                     .as_ptr(),
-                    to_w("卸载完成").as_ptr(),
+                    to_w(tr(text::UNINSTALL_TITLE)).as_ptr(),
                     MB_OK | MB_ICONINFORMATION,
                 );
             },
@@ -2433,13 +2160,18 @@ fn main() {
                 MessageBoxW(
                     null_mut(),
                     to_w(&e).as_ptr(),
-                    to_w("卸载失败").as_ptr(),
+                    to_w(tr(text::UNINSTALL_FAILED)).as_ptr(),
                     MB_OK | MB_ICONERROR,
                 );
             },
             _ => {}
         }
-        remove_uninstaller_and_empty_dir(&target_dir);
+        if !removed {
+            std::process::exit(1);
+        }
+        if own_rights {
+            remove_uninstaller_and_empty_dir(&target_dir, 60);
+        }
         return;
     }
 
@@ -2466,7 +2198,7 @@ fn main() {
         return;
     }
 
-    run_gui_installer();
+    gui::run_gui_installer();
 }
 
 #[cfg(test)]
@@ -2474,9 +2206,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_uninstall_that_cannot_delete_the_app_reports_it() {
+        let dir = scratch_dir("uninstall_locked");
+        let exe = dir.join("AM-Light.exe");
+        assert!(remove_file_with_retry(&exe, 0).is_ok());
+        fs::write(&exe, b"x").unwrap();
+        let open = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new().read(true).share_mode(1).open(&exe).unwrap()
+        };
+        assert!(remove_file_with_retry(&exe, 200).is_err());
+        assert!(exe.is_file());
+        drop(open);
+        assert!(remove_file_with_retry(&exe, 1000).is_ok());
+        assert!(!exe.exists());
+    }
+
+    #[test]
     fn uninstall_question_names_waiting_songs_only_when_there_are_some() {
-        assert!(!delete_data_question(false).contains("Apple Music"));
-        assert!(delete_data_question(true).contains("等待同步到 Apple Music 的歌曲"));
+        for lang in Lang::ALL {
+            assert!(!delete_data_label(lang, false).contains("Apple Music"));
+            assert!(delete_data_label(lang, true).contains("Apple Music"));
+        }
+        assert!(delete_data_label(Lang::ZhCn, true).contains("等待同步到 Apple Music 的歌曲"));
+    }
+
+    #[test]
+    fn a_protected_folder_is_noticed_before_anything_is_touched() {
+        let dir = scratch_dir("protected");
+        let icacls = |args: &[&str]| {
+            let out = std::process::Command::new("icacls").arg(&dir).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        };
+        assert!(!folder_needs_admin(&dir));
+        assert!(!folder_needs_admin(&dir.join("new").join("AM-Light")));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "nothing is left behind");
+
+        let app = dir.join("AM-Light.exe");
+        fs::write(&app, b"old").unwrap();
+        // Everyone may no longer create files or folders in it, like Program Files.
+        icacls(&["/deny", "*S-1-1-0:(WD,AD)"]);
+        assert!(folder_needs_admin(&dir));
+        assert!(folder_needs_admin(&dir.join("new").join("AM-Light")));
+        // SAFETY: no arguments, no preconditions.
+        if unsafe { IsUserAnAdmin() } == 0 {
+            let refused = change_program_files(
+                &dir,
+                || panic!("closes the app without being able to replace it"),
+                || Err("refused".to_string()),
+            );
+            assert_eq!(refused, Err("refused".to_string()));
+        }
+        assert_eq!(fs::read(&app).unwrap(), b"old");
+        icacls(&["/remove:d", "*S-1-1-0"]);
+        let written = change_program_files(&dir, || Ok(()), || panic!("asks without need"));
+        assert_eq!(written, Ok(()));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2602,23 +2387,23 @@ mod tests {
     fn install_complete_message_and_summary_reflect_apple_music_status() {
         let dir = Path::new(r"C:\Users\Test\AppData\Local\Programs\AM-Light");
 
-        let ok_msg = build_install_complete_message("0.2.13", dir, Some((1, 1792, 39942, 0)));
-        assert!(!ok_msg.contains("1.1792+"));
+        let ok_msg = build_install_complete_message(Lang::ZhCn, "0.2.13", dir, Some((1, 1792, 39942, 0)));
+        assert!(!ok_msg.contains("1.1792"));
         let ok_sum = format_install_summary_text("0.2.13", dir, Some((1, 1792, 39942, 0)));
         assert!(ok_sum.contains("AppleMusicVersion: 1.1792.39942.0"));
         assert!(!ok_sum.contains("AppleMusicUpgradeNotice:"));
 
-        let old_msg = build_install_complete_message("0.2.13", dir, Some((1, 1536, 28741, 0)));
+        let old_msg = build_install_complete_message(Lang::ZhCn, "0.2.13", dir, Some((1, 1536, 28741, 0)));
         assert!(old_msg.contains("1.1536.28741.0"));
-        assert!(old_msg.contains("1.1792+"));
+        assert!(old_msg.contains("1.1792 或更高版本"));
         let old_sum = format_install_summary_text("0.2.13", dir, Some((1, 1536, 28741, 0)));
         assert!(old_sum.contains("AppleMusicVersion: 1.1536.28741.0"));
         assert!(old_sum.contains("AppleMusicUpgradeNotice:"));
         assert!(old_sum.contains(APPLE_MUSIC_MS_STORE_URI));
 
-        let none_msg = build_install_complete_message("0.2.13", dir, None);
+        let none_msg = build_install_complete_message(Lang::ZhCn, "0.2.13", dir, None);
         assert!(none_msg.contains("未检测到"));
-        assert!(none_msg.contains("1.1792+"));
+        assert!(none_msg.contains("1.1792 或更高版本"));
         let none_sum = format_install_summary_text("0.2.13", dir, None);
         assert!(none_sum.contains("AppleMusicVersion: not detected"));
         assert!(none_sum.contains("AppleMusicUpgradeNotice:"));
@@ -2916,8 +2701,8 @@ mod tests {
         fs::write(shared.join("mine.txt"), b"keep").unwrap();
         assert!(fs::remove_file(&empty_exe).is_err(), "the running file must be locked");
 
-        let mut first = self_removal_command(&empty_exe, &empty).spawn().unwrap();
-        let mut second = self_removal_command(&shared_exe, &shared).spawn().unwrap();
+        let mut first = self_removal_command(&empty_exe, &empty, 60).spawn().unwrap();
+        let mut second = self_removal_command(&shared_exe, &shared, 60).spawn().unwrap();
         let _ = (a.wait(), b.wait(), first.wait(), second.wait());
         assert!(!empty.exists());
         assert!(!shared_exe.exists());

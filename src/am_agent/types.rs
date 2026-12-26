@@ -648,6 +648,15 @@ pub(in crate::am_agent) fn build_library_playback_params(items: Vec<PlistValue>,
     )])
 }
 
+/// The qualities Apple Music offers a song in, without the marks AM Light keeps beside them, such
+/// as `explicit`, `disc:1` and `am-pending-sync`.
+fn apple_audio_traits(t: &AgentTrackInput) -> impl Iterator<Item = &str> {
+    t.audio_traits
+        .iter()
+        .map(String::as_str)
+        .filter(|s| *s != "explicit" && !s.contains(':') && !s.starts_with("am-"))
+}
+
 pub(in crate::am_agent) fn build_store_item_plist(t: &AgentTrackInput) -> PlistValue {
     let aid = t.effective_adam_id();
     let sf = get_active_storefront();
@@ -660,7 +669,7 @@ pub(in crate::am_agent) fn build_store_item_plist(t: &AgentTrackInput) -> PlistV
     // AMPLibraryAgent's CreateOptimisticTrackFromResourceDict reads items[i]["attributes"]["audioTraits"]
     // to populate trackInfo->aucp (0x04=lossless, 0x10=hi-res-lossless, 0x01=atmos/spatial).
     // Without attributes.audioTraits, aucp is 0 and AMPLibraryAgent stays on legacy SNPlayer (AAC) instead of CMPlayer!
-    let traits_list: Vec<PlistValue> = if t.audio_traits.is_empty() {
+    let traits_list: Vec<PlistValue> = if apple_audio_traits(t).next().is_none() {
         [
             "hi-res-lossless",
             "lossless",
@@ -672,11 +681,8 @@ pub(in crate::am_agent) fn build_store_item_plist(t: &AgentTrackInput) -> PlistV
         .map(|s| PlistValue::String(s.to_string()))
         .collect()
     } else {
-        let mut v: Vec<PlistValue> = t
-            .audio_traits
-            .iter()
-            .map(|s| PlistValue::String(s.clone()))
-            .collect();
+        let mut v: Vec<PlistValue> =
+            apple_audio_traits(t).map(|s| PlistValue::String(s.to_string())).collect();
         if !t.audio_traits.iter().any(|s| s == "lossy-stereo") {
             v.push(PlistValue::String("lossy-stereo".to_string()));
         }

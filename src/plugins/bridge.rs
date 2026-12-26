@@ -2311,7 +2311,7 @@ am.register({
                 hover_t: 0.0,
                 unlock_reveal_t: 0.0,
                 unlock_hover_t: 0.0,
-                hovered_button: None,
+                button_hover_t: [0.0; 9],
                 pressed_button: None,
                 playing: true,
                 volume: 0.72,

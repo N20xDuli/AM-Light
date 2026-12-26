@@ -117,6 +117,7 @@ impl AppUi {
             }
             Err(e) => {
                 self.netease_personal_fm_last_err_at = Some(Instant::now());
+                self.netease_personal_fm_checked_rev = None;
                 if is_initial {
                     self.netease_personal_fm_active = false;
                     self.playback_loading = false;
@@ -158,7 +159,14 @@ impl AppUi {
         {
             return;
         }
+        // Called on every wake: one look at each state of the queue is enough. It also keeps a batch
+        // that brought nothing new from being asked for again and again.
+        let queue_rev = native_player::queue_rev();
+        if self.netease_personal_fm_checked_rev == Some(queue_rev) {
+            return;
+        }
         let (cur_idx, q_len, q_ids) = native_player::get_queue_progress();
+        self.netease_personal_fm_checked_rev = Some(queue_rev);
         for id in &q_ids {
             self.record_personal_fm_seen_id(id);
         }
@@ -238,6 +246,8 @@ impl AppUi {
             position_sec: live_pos,
             duration_sec: dur,
             track_key: track_key.clone(),
+            shuffle: self.shuffle_on,
+            repeat: self.repeat_mode,
         };
         let need_thumb = smtc::sync_publisher_state(&payload, force_timeline);
 
@@ -272,9 +282,19 @@ impl AppUi {
                 if let Some(url) = art_url_opt {
                     let target_url = upgrade_artwork_request_url(&url, false);
                     self.rt.spawn(async move {
-                        if let Ok(bytes) = am_api::fetch_artwork_bytes(&target_url, false).await {
-                            let _ = tx.send(AsyncMsg::SmtcThumbnailBytesReady { track_key, bytes });
-                            Self::post_ui_wake(hwnd);
+                        // Nothing asks for this cover again while the song plays, so a dropped
+                        // connection must not leave the media card blank.
+                        for retry_after_sec in [4, 15, 0] {
+                            if let Ok(bytes) =
+                                am_api::fetch_artwork_bytes(&target_url, false).await
+                            {
+                                let _ =
+                                    tx.send(AsyncMsg::SmtcThumbnailBytesReady { track_key, bytes });
+                                Self::post_ui_wake(hwnd);
+                                return;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(retry_after_sec))
+                                .await;
                         }
                     });
                 } else if let Some(b64) = thumb_b64_opt {
@@ -437,6 +457,12 @@ impl AppUi {
         }
     }
 
+    /// Whether loading this picture was given up, in any of its sizes.
+    pub(in crate::app_ui) fn artwork_failed(&self, url: &str) -> bool {
+        let stem = am_api::artwork_canonical_stem_ref(url);
+        self.failed_art.iter().any(|key| key.ends_with(stem))
+    }
+
     pub fn should_disable_lyrics_cover_compression(
         mode: LyricsCoverClarityMode,
         phys_size: (u32, u32),
@@ -504,6 +530,13 @@ impl AppUi {
         target_dim: u32,
     ) {
         self.request_artwork_sized_ex(renderer, url, hero, target_dim, true);
+    }
+
+    /// The new page may show the same cover. It was not requested again while this request was
+    /// pending, so the page needs another frame to do that.
+    fn report_artwork_cancelled(tx: &std::sync::mpsc::Sender<AsyncMsg>, hwnd: usize, req_key: String) {
+        let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
+        Self::post_ui_wake(hwnd);
     }
 
     pub fn request_artwork_sized_ex(
@@ -578,7 +611,7 @@ impl AppUi {
             // Drop stale off-route artwork requests immediately before network/disk/WIC work!
             if epoch_cancellable && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch
             {
-                let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
+                Self::report_artwork_cancelled(&tx, hwnd, req_key);
                 return;
             }
             match am_api::fetch_artwork_bytes_if_current(
@@ -592,7 +625,7 @@ impl AppUi {
                     if epoch_cancellable
                         && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch
                     {
-                        let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
+                        Self::report_artwork_cancelled(&tx, hwnd, req_key);
                         return;
                     }
                     // Gate WIC image decodes with a bounded semaphore so bursty scrolling never
@@ -601,7 +634,7 @@ impl AppUi {
                     if epoch_cancellable
                         && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch
                     {
-                        let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
+                        Self::report_artwork_cancelled(&tx, hwnd, req_key);
                         return;
                     }
                     // Decode & scale WIC pixels off the UI thread so fast scrolling never stalls D2D!
@@ -615,7 +648,7 @@ impl AppUi {
                     if epoch_cancellable
                         && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch
                     {
-                        let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
+                        Self::report_artwork_cancelled(&tx, hwnd, req_key);
                         return;
                     }
                     if let Some(decoded) = decoded_opt {
@@ -633,7 +666,7 @@ impl AppUi {
                     }
                 }
                 Err(e) if e == "CANCELLED" => {
-                    let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
+                    Self::report_artwork_cancelled(&tx, hwnd, req_key);
                 }
                 Err(_) => {
                     let _ = tx.send(AsyncMsg::ArtworkFailed { req_key });
@@ -771,6 +804,7 @@ impl AppUi {
                 });
             }
         }
+        self.sync_smtc_publisher(false);
     }
 
     /// Hot-switches 3-state repeat mode (`Off -> All -> One`) across all engines and
@@ -802,6 +836,7 @@ impl AppUi {
                 });
             }
         }
+        self.sync_smtc_publisher(false);
     }
 
     /// Switches the active audio playback engine to `target` with strict single-song mutual exclusion.
@@ -1187,7 +1222,7 @@ impl AppUi {
             self.resume_seek_sec = None;
             // A start still under way belongs to the cleared list: its failure must not bring it back.
             self.restored_list_start = None;
-            self.play_start_seq = self.play_start_seq.wrapping_add(1);
+            self.new_start_request();
             self.hybrid_queue_active = false;
             self.hybrid_queue.clear();
             self.hybrid_original_queue.clear();
@@ -1206,6 +1241,7 @@ impl AppUi {
         self.home_sections.clear();
         self.browse_sections.clear();
         self.expanded_shelf_ids.clear();
+        self.shelves.clear();
         self.expanded_shelves_rev = self.expanded_shelves_rev.wrapping_add(1);
         self.recent_history_bundle = PlayHistoryBundle::default();
         self.active_history_tab = if next.is_apple_music() {
@@ -1288,6 +1324,7 @@ impl AppUi {
         self.nav_history
             .retain(|entry| Self::is_route_compatible_with_backend(&entry.route, next));
         self.nav_history.dedup_by(|b, a| a.route == b.route);
+        self.nav_forward.clear();
         let next_prefix = format!("{next:?}:");
         self.detail_history_cache.retain(|(k, d, _)| {
             k.starts_with(&next_prefix)
@@ -2675,6 +2712,14 @@ impl AppUi {
         }
     }
 
+    pub(in crate::app_ui) fn clear_search_results(&mut self) {
+        self.search_artists.clear();
+        self.search_albums.clear();
+        self.search_playlists.clear();
+        self.search_songs.clear();
+        self.search_results_rev = self.search_results_rev.wrapping_add(1);
+    }
+
     pub fn cancel_in_flight_search(&mut self) {
         if let Some(h) = self.search_task_abort.take() {
             h.abort();
@@ -2830,6 +2875,7 @@ impl AppUi {
             h.abort();
         }
         self.search_debounce_gen = self.search_debounce_gen.wrapping_add(1);
+        self.typed_search_route = Some(self.route.clone());
         self.refresh_local_search_matches();
 
         let q = self.search_query.trim().to_string();
@@ -2874,16 +2920,46 @@ impl AppUi {
         }
     }
 
+    /// Remembers a search. While the box has focus every pause sends the text so far, so a text
+    /// that grows replaces its own beginning, and one that shrinks leaves the longer one alone.
     pub(in crate::app_ui) fn record_recent_search(&mut self, q: &str) {
         let clean = q.trim();
         if clean.is_empty() {
             return;
         }
-        let lower = clean.to_ascii_lowercase();
-        self.search_recent_queries
-            .retain(|x| x.to_ascii_lowercase() != lower);
+        let lower = clean.to_lowercase();
+        if self.search_focused {
+            if let Some(top) = self.search_recent_queries.first().map(|t| t.to_lowercase()) {
+                if top.len() > lower.len() && top.starts_with(&lower) {
+                    return;
+                }
+                if lower.starts_with(&top) {
+                    self.search_recent_queries.remove(0);
+                }
+            }
+        }
+        self.search_recent_queries.retain(|x| x.to_lowercase() != lower);
         self.search_recent_queries.insert(0, clean.to_string());
         self.search_recent_queries.truncate(8);
+    }
+
+    /// Searches for text the user has stopped typing, without pressing Enter.
+    pub(in crate::app_ui) fn dispatch_typed_search(&mut self, query: String) {
+        // Whoever opened another page right after typing stays there; the results wait.
+        let left = self.typed_search_route.take().is_some_and(|r| r != self.route);
+        if left {
+            self.start_search(query, 1, false);
+        } else {
+            self.dispatch_search(query);
+        }
+    }
+
+    /// Keeps the recent searches for the next start.
+    pub(in crate::app_ui) fn store_recent_searches(&mut self) {
+        if self.settings.recent_searches != self.search_recent_queries {
+            self.settings.recent_searches = self.search_recent_queries.clone();
+            self.save_settings();
+        }
     }
 
     pub fn dispatch_search(&mut self, query: String) {
@@ -2895,6 +2971,16 @@ impl AppUi {
     }
 
     pub fn dispatch_search_page(&mut self, query: String, page: u32, force_refresh: bool) {
+        if query.trim().is_empty() {
+            return;
+        }
+        if self.route != PageRoute::Search {
+            self.navigate_to(PageRoute::Search);
+        }
+        self.start_search(query, page, force_refresh);
+    }
+
+    fn start_search(&mut self, query: String, page: u32, force_refresh: bool) {
         let q = query.trim().to_string();
         if q.is_empty() {
             return;
@@ -2907,13 +2993,11 @@ impl AppUi {
         self.record_recent_search(&q);
         self.refresh_local_search_matches();
 
-        if self.route != PageRoute::Search {
-            self.navigate_to(PageRoute::Search);
-        }
-
         if !force_refresh && self.try_apply_cached_search_page(&q, target_page) {
-            self.scroll_y = 0.0;
-            self.scroll_target_y = 0.0;
+            if self.route == PageRoute::Search {
+                self.scroll_y = 0.0;
+                self.scroll_target_y = 0.0;
+            }
             return;
         }
 
@@ -2924,11 +3008,11 @@ impl AppUi {
         self.search_page = target_page;
         self.search_loading = true;
         self.search_error = None;
+        // While typing, the page keeps the last answer (dimmed) until the next one is here.
         if self.search_completed_query != q {
-            self.search_artists.clear();
-            self.search_albums.clear();
-            self.search_playlists.clear();
-            self.search_songs.clear();
+            if !self.search_focused {
+                self.clear_search_results();
+            }
             self.search_num_pages = 1;
             self.search_total_results = 0;
             self.search_has_more = false;

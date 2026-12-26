@@ -132,11 +132,11 @@ impl Biquad {
         let y = self.b0 * x + self.z1;
         self.z1 = self.b1 * x - self.a1 * y + self.z2;
         self.z2 = self.b2 * x - self.a2 * y;
-        if y.abs() < 1e-20 {
-            0.0
-        } else {
-            y
+        // Both or neither: dropping one of a low-frequency pair feeds the other.
+        if self.z1.abs() + self.z2.abs() < 1e-20 {
+            self.reset_state();
         }
+        y
     }
 
     fn set_peaking(&mut self, fc: f32, q: f32, gain_db: f32, fs: f32) {
@@ -537,8 +537,8 @@ impl BinauralEngine {
                 + 0.22 * self.room_line_l.read_frac(r_t4)
                 + 0.16 * self.room_line_r.read_frac(r_t6);
 
-            self.room_damp_l += damp_a * (er_l - self.room_damp_l);
-            self.room_damp_r += damp_a * (er_r - self.room_damp_r);
+            self.room_damp_l = flush_tiny(self.room_damp_l + damp_a * (er_l - self.room_damp_l));
+            self.room_damp_r = flush_tiny(self.room_damp_r + damp_a * (er_r - self.room_damp_r));
             self.room_fb_l = self.room_damp_l;
             self.room_fb_r = self.room_damp_r;
 
@@ -597,6 +597,17 @@ impl BinauralEngine {
         self.room_damp_r = 0.0;
         self.room_fb_l = 0.0;
         self.room_fb_r = 0.0;
+    }
+}
+
+/// Filter memory far below audibility becomes silence: left alone it settles in the denormal
+/// range, where every operation is slow for as long as the music is paused.
+#[inline]
+fn flush_tiny(x: f32) -> f32 {
+    if x.abs() < 1e-20 {
+        0.0
+    } else {
+        x
     }
 }
 
@@ -2087,6 +2098,25 @@ pub use win::{apply_binaural_config, get_binaural_status, shutdown_binaural_clea
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn engine_memory_reaches_true_silence_after_the_music_stops() {
+        let mut engine = BinauralEngine::new(48_000, BinauralConfig::default());
+        let mut noise: Vec<[f32; 2]> = (0..4_800)
+            .map(|i| [((i * 7919) % 2001) as f32 / 1000.0 - 1.0, ((i * 104_729) % 2001) as f32 / 1000.0 - 1.0])
+            .collect();
+        engine.process_stereo_block(&mut noise);
+        for _ in 0..150 {
+            engine.process_stereo_block(&mut vec![[0.0f32; 2]; 960]);
+        }
+        let mut last = vec![[0.0f32; 2]; 960];
+        engine.process_stereo_block(&mut last);
+        let loudest = last.iter().flatten().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert_eq!(loudest, 0.0);
+        for state in [engine.warmth_l.z1, engine.surr_bp.z2, engine.center_concha.z1, engine.room_damp_l] {
+            assert_eq!(state, 0.0);
+        }
+    }
 
     #[cfg(target_os = "windows")]
     #[test]

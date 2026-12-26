@@ -52,6 +52,10 @@ const ENGINE_SHUTDOWN_ERR: &str = "网页 Apple Music 引擎已关闭";
 const RUNTIME_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 const CDP_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const CDP_WRITE_TIMEOUT_ERR: &str = "Edge CDP 写入超时";
+const CDP_UNREACHABLE_PREFIX: &str = "CDP 端口不可达";
+const CDP_REPLY_TIMEOUT_SUFFIX: &str = "响应超时";
+/// Polls failing for this long mean the page is hung or crashed, so its song is not playing.
+const WEB_AM_POLL_STALL_LIMIT: Duration = Duration::from_secs(12);
 
 #[inline]
 pub fn current_lifecycle_gen() -> u64 {
@@ -1390,15 +1394,37 @@ fn reap_exited_child_in_runtime(g: &mut WebAmRuntime) -> bool {
         false
     };
     if exited {
-        g.child = None;
-        g.child_pid = None;
-        g.cdp_port = 0;
-        g.last_ws_url = None;
-        g.ready = false;
-        g.authorized_since = None;
-        WEB_AM_ACTIVE.store(false, Ordering::Release);
+        forget_exited_browser(g);
     }
     exited
+}
+
+fn forget_exited_browser(g: &mut WebAmRuntime) {
+    g.child = None;
+    g.child_pid = None;
+    g.cdp_port = 0;
+    g.last_ws_url = None;
+    g.ready = false;
+    g.authorized_since = None;
+    WEB_AM_ACTIVE.store(false, Ordering::Release);
+}
+
+/// Settles the runtime after a failed poll. A browser whose process could not be identified after
+/// Edge relaunched itself is only known to be gone by its closed port, and a hung page must not
+/// keep its last song "playing".
+fn note_poll_failure(g: &mut WebAmRuntime, err: &str, since_last_poll: Duration) {
+    if g.child.is_none()
+        && g.child_pid.is_none()
+        && !g.starting_in_progress
+        && err.starts_with(CDP_UNREACHABLE_PREFIX)
+    {
+        forget_exited_browser(g);
+        return;
+    }
+    g.last_error = Some(err.to_string());
+    if since_last_poll >= WEB_AM_POLL_STALL_LIMIT && g.last_state.status == "Playing" {
+        g.last_state.status = "Paused".to_string();
+    }
 }
 
 // ============================================================================
@@ -2010,6 +2036,8 @@ async fn resume_playback_snapshot_on_port(
 
     let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string());
     let desired_vol = get_saved_volume().clamp(0.0, 1.0);
+    let desired_rep: u8 =
+        RepeatMode::from_u8(DESIRED_REPEAT_MODE.load(Ordering::Acquire)).musickit_code();
     let seek_pos = snap.position_sec.max(0.0);
     let seek_clause = if seek_pos > 2.0 {
         format!("try {{ await mk.seekToTime({seek_pos:.3}); }} catch (e) {{}}")
@@ -2022,6 +2050,7 @@ async fn resume_playback_snapshot_on_port(
             if (!mk) return "NO_MK";
             mk.volume = {desired_vol:.3};
             await mk.setQueue({{ songs: {ids_json}, startWith: {target_idx}, startPlaying: true }});
+            mk.repeatMode = {desired_rep};
             if (mk.playbackState !== 2) {{
                 try {{ await mk.play(); }} catch (e) {{}}
             }}
@@ -2040,6 +2069,14 @@ async fn resume_playback_snapshot_on_port(
     let _ = poll_playback_state_core(false).await;
 }
 
+/// A crashed or hung page is still listed as a tab but never answers.
+async fn page_answers(port: u16) -> bool {
+    match cdp_eval_on_port(port, "1", false).await {
+        Ok(_) => true,
+        Err(e) => is_cdp_error_safe_to_resend(&e),
+    }
+}
+
 /// Ensures isolated Edge/Chrome MusicKit web engine is running and responsive on CDP.
 pub async fn ensure_started(storefront: &str, show_window: bool) -> Result<u16, String> {
     let _lifecycle = LIFECYCLE_LOCK.lock().await;
@@ -2054,7 +2091,11 @@ pub async fn ensure_started(storefront: &str, show_window: bool) -> Result<u16, 
         (g.cdp_port, g.launch_mode, g.bg_widevine_failed)
     };
 
-    if existing_port != 0 && find_am_tab_ws_url(existing_port).await.is_ok() {
+    if existing_port != 0
+        && find_am_tab_ws_url(existing_port).await.is_ok()
+        && (current_mode == WebAmLaunchMode::InteractiveWindow
+            || page_answers(existing_port).await)
+    {
         if lifecycle_cancelled(my_gen) {
             return Err(ENGINE_SHUTDOWN_ERR.to_string());
         }
@@ -2489,7 +2530,7 @@ async fn find_am_tab_ws_url(port: u16) -> Result<String, String> {
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("CDP 端口不可达: {e}"))?;
+        .map_err(|e| format!("{CDP_UNREACHABLE_PREFIX}: {e}"))?;
     let tabs: Vec<Value> = resp
         .json()
         .await
@@ -3160,7 +3201,8 @@ async fn poll_playback_state_core(allow_auto_hide: bool) -> Result<(SmtcState, b
                 .ok()
                 .and_then(|mut g| {
                     if g.cdp_port == port {
-                        g.last_error = Some(e.clone());
+                        let since_last_poll = g.last_poll.elapsed();
+                        note_poll_failure(&mut g, &e, since_last_poll);
                         Some(build_status_from_runtime(&g))
                     } else {
                         None
@@ -3251,6 +3293,12 @@ struct CdpSession {
 static CDP_SESSION: Lazy<tokio::sync::Mutex<Option<CdpSession>>> =
     Lazy::new(|| tokio::sync::Mutex::new(None));
 
+/// Whether a command that failed on the kept socket may be sent again on a new one. One that got
+/// no reply in time still runs in the page: sending it again would skip two songs, not one.
+fn is_cdp_error_safe_to_resend(err: &str) -> bool {
+    err != CDP_WRITE_TIMEOUT_ERR && !err.ends_with(CDP_REPLY_TIMEOUT_SUFFIX)
+}
+
 impl CdpSession {
     async fn connect(port: u16, ws_url: String) -> Result<Self, String> {
         let stripped = ws_url
@@ -3336,14 +3384,14 @@ impl CdpSession {
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                return Err(format!("CDP {method} 执行超时"));
+                return Err(format!("CDP {method} {CDP_REPLY_TIMEOUT_SUFFIX}"));
             }
             let frame_txt = tokio::time::timeout(
                 rem,
                 ws_read_text_with_pong(&mut self.reader, &mut self.writer),
             )
             .await
-            .map_err(|_| format!("CDP {method} 响应超时"))??;
+            .map_err(|_| format!("CDP {method} {CDP_REPLY_TIMEOUT_SUFFIX}"))??;
             let Ok(resp) = serde_json::from_str::<Value>(&frame_txt) else {
                 continue;
             };
@@ -3362,7 +3410,7 @@ impl CdpSession {
     }
 
     async fn eval(&mut self, expression: &str, await_promise: bool) -> Result<Value, String> {
-        let timeout_sec = if await_promise { 8 } else { 4 };
+        let timeout_sec = if await_promise { 15 } else { 4 };
         let res = self
             .call_method(
                 "Runtime.evaluate",
@@ -3398,7 +3446,7 @@ async fn cdp_call_on_port(
                 Err(e) if e.starts_with("CDP 方法错误(") => return Err(e),
                 Err(e) => {
                     *guard = None;
-                    if e == CDP_WRITE_TIMEOUT_ERR {
+                    if !is_cdp_error_safe_to_resend(&e) {
                         return Err(e);
                     }
                 }
@@ -3445,7 +3493,7 @@ async fn cdp_eval_on_port(
                 Err(e) if e.starts_with("MusicKit 异常:") => return Err(e),
                 Err(e) => {
                     *guard = None;
-                    if e == CDP_WRITE_TIMEOUT_ERR {
+                    if !is_cdp_error_safe_to_resend(&e) {
                         return Err(e);
                     }
                 }
@@ -3492,7 +3540,7 @@ pub async fn cdp_eval_reused_url(
                 Err(e) if e.starts_with("MusicKit 异常:") => return Err(e),
                 Err(e) => {
                     *guard = None;
-                    if e == CDP_WRITE_TIMEOUT_ERR {
+                    if !is_cdp_error_safe_to_resend(&e) {
                         return Err(e);
                     }
                 }
@@ -4362,6 +4410,45 @@ mod tests {
         );
 
         WEB_AM_ACTIVE.store(prev_active, Ordering::Release);
+    }
+
+    #[test]
+    fn unanswered_cdp_commands_are_not_sent_twice() {
+        assert!(!is_cdp_error_safe_to_resend(CDP_WRITE_TIMEOUT_ERR));
+        assert!(!is_cdp_error_safe_to_resend("CDP Runtime.evaluate 响应超时"));
+        // The kept socket went stale between two commands.
+        assert!(is_cdp_error_safe_to_resend("CDP 读取帧头失败: early eof"));
+        assert!(is_cdp_error_safe_to_resend("CDP 连接已关闭"));
+    }
+
+    #[test]
+    fn failed_polls_drop_a_vanished_browser_and_pause_a_hung_page() {
+        let playing = || WebAmRuntime {
+            cdp_port: 9222,
+            child_pid: Some(4242),
+            last_state: SmtcState {
+                active: true,
+                status: "Playing".to_string(),
+                title: "Song".to_string(),
+                ..SmtcState::default()
+            },
+            ..WebAmRuntime::default()
+        };
+        let mut g = playing();
+        note_poll_failure(&mut g, "CDP Runtime.evaluate 响应超时", Duration::from_secs(5));
+        assert_eq!(g.last_state.status, "Playing", "one slow answer is not a hang");
+        assert!(g.last_error.is_some());
+        note_poll_failure(&mut g, "CDP Runtime.evaluate 响应超时", Duration::from_secs(13));
+        assert_eq!(g.last_state.status, "Paused");
+        assert_eq!(g.last_state.title, "Song");
+        assert_eq!(g.cdp_port, 9222);
+
+        // Only a browser without a known process is judged by its port.
+        note_poll_failure(&mut g, "CDP 端口不可达: refused", Duration::from_secs(14));
+        assert_eq!(g.cdp_port, 9222);
+        g.child_pid = None;
+        note_poll_failure(&mut g, "CDP 端口不可达: refused", Duration::from_secs(14));
+        assert_eq!(g.cdp_port, 0);
     }
 
     #[test]

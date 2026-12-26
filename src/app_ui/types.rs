@@ -102,7 +102,7 @@ pub struct ContextMenuState {
     pub show_display_submenu: bool,
     pub show_artist_submenu: bool,
     pub show_sort_submenu: bool,
-    /// `0` = none, `1` = sort, `2` = artist, `3` = display (tracks the last floating submenu for smooth close morphs).
+    /// `0` = none, `1` = sort, `2` = artist, `3` = display, `4` = playlists (tracks the last floating submenu for smooth close morphs).
     pub last_floating_submenu: u8,
     pub from_lyrics: bool,
     pub scroll_y: f32,
@@ -111,6 +111,7 @@ pub struct ContextMenuState {
     pub sort_row_rect: RectF,
     pub artist_row_rect: RectF,
     pub display_row_rect: RectF,
+    pub playlist_row_rect: RectF,
     pub submenu_anchor_row: RectF,
     pub submenu_rect: RectF,
     pub submenu_scroll_y: f32,
@@ -139,6 +140,7 @@ impl ContextMenuState {
             sort_row_rect: RectF::default(),
             artist_row_rect: RectF::default(),
             display_row_rect: RectF::default(),
+            playlist_row_rect: RectF::default(),
             submenu_anchor_row: RectF::default(),
             submenu_rect: RectF::default(),
             submenu_scroll_y: 0.0,
@@ -148,7 +150,46 @@ impl ContextMenuState {
 
     #[inline]
     pub fn has_floating_submenu(&self) -> bool {
-        self.show_sort_submenu || self.show_artist_submenu || self.show_display_submenu
+        self.floating_submenu() != 0
+    }
+
+    /// The open submenu, numbered as in `last_floating_submenu`.
+    pub fn floating_submenu(&self) -> u8 {
+        if self.show_sort_submenu {
+            1
+        } else if self.show_artist_submenu {
+            2
+        } else if self.show_display_submenu {
+            3
+        } else if self.show_playlist_submenu {
+            4
+        } else {
+            0
+        }
+    }
+
+    pub fn set_floating_submenu(&mut self, kind: u8) {
+        self.show_sort_submenu = kind == 1;
+        self.show_artist_submenu = kind == 2;
+        self.show_display_submenu = kind == 3;
+        self.show_playlist_submenu = kind == 4;
+        if kind != 0 {
+            self.last_floating_submenu = kind;
+            self.submenu_scroll_y = 0.0;
+        }
+    }
+
+    /// The submenu whose row lies at this point.
+    pub fn submenu_row_at(&self, x: f32, y: f32) -> u8 {
+        [
+            self.sort_row_rect,
+            self.artist_row_rect,
+            self.display_row_rect,
+            self.playlist_row_rect,
+        ]
+        .iter()
+        .position(|row| row.w > 1.0 && row.contains(x, y))
+        .map_or(0, |i| i as u8 + 1)
     }
 }
 
@@ -785,6 +826,7 @@ pub enum AsyncMsg {
     },
     BannerNotice(String),
     BannerError(String),
+    AmLibraryItemAdded,
     /// A song could not be started. `auto`: it was not the user who asked for it.
     TrackStartFailed {
         request: StartRequest,
@@ -1196,6 +1238,7 @@ pub struct DetailExtraMeta {
     pub extra_tags: Vec<String>,
     pub initial_track_index: Option<usize>,
     pub is_subscribed: Option<bool>,
+    pub about: DetailAbout,
 }
 
 impl DetailExtraMeta {
@@ -1219,6 +1262,7 @@ impl DetailExtraMeta {
             extra_tags: det.extra_tags.clone(),
             initial_track_index: det.initial_track_index,
             is_subscribed: det.is_subscribed,
+            about: DetailAbout::default(),
         }
     }
 }
@@ -1262,6 +1306,11 @@ pub enum ActiveDrag {
     BiliPortraitSwipe {
         start_y: f32,
         cur_y: f32,
+        dragged: bool,
+    },
+    BiliCarousel {
+        start_x: f32,
+        cur_x: f32,
         dragged: bool,
     },
     BinauralWidth(RectF),
@@ -1481,6 +1530,7 @@ pub enum UiAction {
     SetArtistReleaseTab(usize),
     RunSearchQuery(String),
     ClearRecentSearches,
+    RemoveRecentSearch(String),
     PlayContainer {
         kind: String,
         id: String,
@@ -1530,6 +1580,7 @@ pub enum UiAction {
     OpenLogsFolder,
     TogglePauseDownloads(bool),
     RevealDownload(String),
+    PlayDownload(String),
     DeleteDownload(String),
     // Custom Audio Sources & Track Download Manager actions
     FocusCustomSourceUrlInput,
@@ -1754,6 +1805,8 @@ pub enum UiAction {
     OpenWebKuGou,
     // Unified HomeSection & Listening History actions
     ToggleHomeShelfExpand(String),
+    /// Scrolls a shelf by one page of cards.
+    PageShelf { key: u64, forward: bool },
     OpenShelfMore(ShelfMoreTarget),
     PlayShelfTrack {
         from_browse: bool,
@@ -1989,8 +2042,13 @@ pub enum UiAction {
     ToggleContextArtistSubmenu,
     ToggleContextSortSubmenu,
     ToggleMorePopoverArtistSubmenu,
+    ToggleMorePopoverDevicesSubmenu,
     SetDetailSortField(DetailSortField),
     SetDetailSortDescending(bool),
+    /// Column title: ascending, descending, back to the list's own order.
+    CycleDetailSort(DetailSortField),
+    ToggleDetailDescription,
+    ToggleAllTopSongs,
     AddTrackToPlaylist {
         playlist_id: String,
         playlist_name: String,
@@ -2083,6 +2141,9 @@ pub enum UiAction {
     ShareBiliVideo,
     ToggleBiliFollowUp,
     ToggleBiliVideoCommentSort,
+    RetryBiliVideoComments,
+    /// Shows a long comment in full, or folds it again.
+    ToggleBiliCommentExpand(String),
     LoadMoreBiliVideoComments,
     UndoBiliSponsorSkip,
     AcceptBiliSponsorSkip,
@@ -2284,6 +2345,17 @@ pub struct DetailSortMode {
     pub descending: bool,
 }
 
+impl DetailSortMode {
+    /// What a click on a column title does: ascending, descending, back to the list's own order.
+    pub fn cycled(self, field: DetailSortField) -> Self {
+        match (self.field == field, self.descending) {
+            (false, _) => Self { field, descending: false },
+            (true, false) => Self { field, descending: true },
+            (true, true) => Self::default(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 pub enum LocalMusicSortMode {
     #[default]
@@ -2403,6 +2475,12 @@ pub struct LocalBatchState {
     pub playlist_menu_first: usize,
     pub playlist_btn_rect: RectF,
     pub playlist_menu_rect: RectF,
+    /// The button the menu grows from; kept while it closes.
+    pub playlist_menu_anchor: RectF,
+    /// Last row clicked: where a Shift+click starts its range.
+    pub anchor_id: Option<String>,
+    /// Where the song rows are, to tell a click on a row from one on the Play button.
+    pub rows_rect: RectF,
 }
 
 #[derive(Clone, Debug)]
@@ -2419,11 +2497,19 @@ pub struct LocalUiAnimState {
     pub sort_reveal_t: f32,
     /// `•••` popover open/close animation progress (`0.0..=1.0`)
     pub more_popover_t: f32,
+    pub(in crate::app_ui) more_turn: motion::MenuTurn,
+    /// The same for the menu that adds selected songs to a playlist
+    pub playlist_popover_t: f32,
+    pub(in crate::app_ui) playlist_turn: motion::MenuTurn,
     /// Search pill focus/blur blend (`0.0..=1.0`) and animated width (DIP)
     pub search_focus_t: f32,
     pub search_w: f32,
     pub search_w_target: f32,
     pub search_w_init: bool,
+    /// Search page results fading in (`0.0..=1.0`), and the query they were last shown for
+    pub results_reveal_t: f32,
+    pub results_shown_for: String,
+    pub(in crate::app_ui) speeds: pace::Speeds<&'static str>,
 }
 
 impl Default for LocalUiAnimState {
@@ -2437,10 +2523,16 @@ impl Default for LocalUiAnimState {
             tab_pill_init: false,
             sort_reveal_t: 1.0,
             more_popover_t: 0.0,
+            more_turn: motion::MenuTurn::default(),
+            playlist_popover_t: 0.0,
+            playlist_turn: motion::MenuTurn::default(),
             search_focus_t: 0.0,
             search_w: 138.0,
             search_w_target: 138.0,
             search_w_init: false,
+            results_reveal_t: 1.0,
+            results_shown_for: String::new(),
+            speeds: Default::default(),
         }
     }
 }
@@ -2668,7 +2760,6 @@ pub(in crate::app_ui) struct BackdropFingerprint {
     pub(in crate::app_ui) scroll_y_bits: u32,
     pub(in crate::app_ui) sb_layout_w_bits: u32,
     pub(in crate::app_ui) trans_dy_bits: u32,
-    pub(in crate::app_ui) tb_guard_bits: u32,
     pub(in crate::app_ui) content_hash: u64,
     pub(in crate::app_ui) hover_top_hash: u64,
     pub(in crate::app_ui) hover_bottom_hash: u64,
@@ -2785,6 +2876,8 @@ pub struct AlbumBgExpandState {
     /// `sync_derived_if_palette_mutated` recomputes `derived` automatically.
     pub derived_palette_tag: [Color; 4],
     pub palette_resolved: bool,
+    /// How much of the colour shows. It stays at 0 until the colours of the cover are known.
+    pub strength: f32,
     /// Outgoing detail backdrop palette retained beneath an in-page card-expand transition
     /// so Detail A -> Detail B card transitions never flash back to black.
     pub underlay_palette: Option<[Color; 4]>,
@@ -2816,17 +2909,6 @@ impl AlbumBgExpandState {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct PopoverMorphFrame {
-    pub rect: RectF,
-    pub radius: f32,
-    pub glass_alpha: f32,
-    pub content_alpha: f32,
-    pub blur_boost: f32,
-    pub shadow_scale: f32,
-    pub is_settled: bool,
-}
-
 #[inline]
 pub(crate) fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     if (edge1 - edge0).abs() < 1e-6 {
@@ -2836,257 +2918,203 @@ pub(crate) fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Animated frame pose ported from `LiquidGlassDeliverable/demos/rust/src/anim.rs`:
-/// glass frame scales about the `•••` anchor with a 1.030 open overshoot (`440ms` open / `220ms` close)
-/// while menu content scales and shifts upward independently and gets clipped by the rounded glass boundary.
+/// One frame of a menu or dialog that opens or closes.
 #[derive(Clone, Copy, Debug)]
 pub struct LiquidGlassMorePose {
     pub rect: RectF,
     pub radius: f32,
     pub alpha: f32,
+    pub content_alpha: f32,
+    /// How far the content is out of focus.
+    pub content_blur: f32,
     pub content_scale: f32,
-    pub content_ty: f32,
+    /// Moves the scaled content to its place.
+    pub content_offset: (f32, f32),
     pub blur_boost: f32,
     pub shadow_scale: f32,
     pub is_settled: bool,
 }
 
-const LGD_OPEN_SCALE_TABLE: [(f32, f32); 22] = [
-    (0.000, 0.190),
-    (0.038, 0.328),
-    (0.077, 0.430),
-    (0.115, 0.585),
-    (0.154, 0.713),
-    (0.192, 0.785),
-    (0.269, 0.870),
-    (0.308, 0.915),
-    (0.346, 0.964),
-    (0.385, 0.998),
-    (0.423, 1.013),
-    (0.462, 1.026),
-    (0.500, 1.030),
-    (0.538, 1.030),
-    (0.577, 1.028),
-    (0.654, 1.023),
-    (0.692, 1.019),
-    (0.769, 1.011),
-    (0.846, 1.009),
-    (0.923, 1.005),
-    (0.962, 1.003),
-    (1.000, 1.000),
-];
-
-const LGD_CLOSE_SCALE_TABLE: [(f32, f32); 13] = [
-    (0.000, 1.000),
-    (0.076, 0.972),
-    (0.152, 0.900),
-    (0.227, 0.836),
-    (0.303, 0.731),
-    (0.379, 0.655),
-    (0.455, 0.582),
-    (0.530, 0.482),
-    (0.606, 0.420),
-    (0.682, 0.339),
-    (0.758, 0.294),
-    (0.909, 0.235),
-    (1.000, 0.190),
-];
-
-#[inline]
-fn lgd_table_lookup(tab: &[(f32, f32)], u: f32) -> f32 {
-    if u <= tab[0].0 {
-        return tab[0].1;
-    }
-    for i in 1..tab.len() {
-        if u <= tab[i].0 {
-            let (ua, sa) = tab[i - 1];
-            let (ub, sb) = tab[i];
-            return sa + (sb - sa) * (u - ua) / (ub - ua);
-        }
-    }
-    tab[tab.len() - 1].1
-}
-
-/// Evaluates the LiquidGlassDeliverable open/close popover pose for normalized progress `open_t`.
-pub fn compute_liquid_glass_more_pose(
-    target: RectF,
-    anchor_rect: RectF,
-    target_radius: f32,
-    open_t: f32,
-    is_closing: bool,
-) -> LiquidGlassMorePose {
-    let tc = open_t.clamp(0.0, 1.0);
-    if !is_closing && (open_t - 1.0).abs() < 0.004 && open_t >= 0.996 {
-        return LiquidGlassMorePose {
-            rect: target,
-            radius: target_radius.min(target.w * 0.5).min(target.h * 0.5),
+impl LiquidGlassMorePose {
+    fn settled(rect: RectF, radius: f32) -> Self {
+        Self {
+            rect,
+            radius: radius.min(rect.w * 0.5).min(rect.h * 0.5),
             alpha: 1.0,
+            content_alpha: 1.0,
+            content_blur: 0.0,
             content_scale: 1.0,
-            content_ty: 0.0,
+            content_offset: (0.0, 0.0),
             blur_boost: 0.0,
             shadow_scale: 1.0,
             is_settled: true,
-        };
+        }
     }
+}
 
-    let (scale, alpha, content_scale, content_ty_ratio, radius_add) = if is_closing {
-        let v = (1.0 - tc).clamp(0.0, 1.0);
-        let c = 1.0 + 1.41 * v.powf(1.41);
-        (
-            lgd_table_lookup(&LGD_CLOSE_SCALE_TABLE, v),
-            (1.0 - v).clamp(0.0, 1.0),
-            c,
-            -0.274 * v.powf(0.75),
-            1.5 * v.powf(4.0),
-        )
+/// Shape of a menu without Liquid Glass: it fades in while it grows a little from its button and
+/// fades out where it is.
+pub(in crate::app_ui) fn plain_menu_shape(t: f32, closing: bool) -> motion::MenuShape {
+    let t = t.clamp(0.0, 1.0);
+    let (scale, alpha) = if closing {
+        (1.0, t)
     } else {
-        let u = tc;
-        let c = 1.0 + 1.41 * (1.0 - u).powf(6.7);
-        (
-            lgd_table_lookup(&LGD_OPEN_SCALE_TABLE, u),
-            smoothstep(0.0, 0.06, u),
-            c,
-            -0.244 * (1.0 - u).powf(3.0),
-            1.5 * (1.0 - u).powf(4.0),
-        )
+        (1.0 - 0.06 * (1.0 - t).powi(3), smoothstep(0.0, 0.6, t))
     };
+    motion::MenuShape { scale, alpha }
+}
 
-    let has_anchor = anchor_rect.w > 4.0 && anchor_rect.h > 4.0;
-    let ax = if has_anchor {
-        anchor_rect.center_x()
+/// Progress at which [`plain_menu_shape`] is as visible as `alpha`.
+pub(in crate::app_ui) fn plain_menu_progress_at_alpha(alpha: f32, closing: bool) -> f32 {
+    if closing {
+        return alpha.clamp(0.0, 1.0);
+    }
+    let (mut lo, mut hi) = (0.0f32, 0.6f32);
+    for _ in 0..16 {
+        let mid = (lo + hi) * 0.5;
+        if plain_menu_shape(mid, false).alpha < alpha {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi
+}
+
+/// How the content of a menu is being drawn, from `begin_liquid_glass_more_content` to
+/// `end_popover_morph_content`.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::app_ui) enum MenuContent {
+    Settled,
+    Moving { layer: bool },
+    /// Into a picture of its own that is then blurred.
+    Soft { rect: RectF, radius: f32, blur: f32, alpha: f32 },
+}
+
+/// The glass a menu grows out of: its button, or a drop where the pointer clicked.
+fn glass_source(target: RectF, anchor: RectF) -> RectF {
+    const DROP: f32 = 28.0;
+    let (anchor, w, h) = if anchor.w > 0.0 || anchor.x != 0.0 || anchor.y != 0.0 {
+        let w = anchor.w.clamp(DROP, target.w.max(DROP));
+        (anchor, w, anchor.h.clamp(DROP, (target.h * 0.5).max(DROP)))
     } else {
-        target.right() - 24.0
+        (RectF::new(target.right() - 24.0, target.bottom() + 14.0, 0.0, 0.0), DROP, DROP)
     };
-    let ay = if has_anchor {
-        anchor_rect.center_y()
-    } else {
-        target.bottom() + 14.0
+    // Out of a wide row the menu grows where it is closest.
+    let near = |at: f32, from: f32, len: f32, size: f32| {
+        let (lo, hi) = (from + size * 0.5, from + len - size * 0.5);
+        if lo < hi { at.clamp(lo, hi) } else { from + len * 0.5 }
     };
+    let cx = near(target.center_x(), anchor.x, anchor.w, w);
+    let cy = near(target.center_y(), anchor.y, anchor.h, h);
+    RectF::new(cx - w * 0.5, cy - h * 0.5, w, h)
+}
 
-    let x = ax + scale * (target.x - ax);
-    let y = ay + scale * (target.y - ay);
-    let w = (target.w * scale).max(16.0);
-    let h = (target.h * scale).max(16.0);
-    let rect = RectF::new(x, y, w, h);
-    let radius = (target_radius * (1.0 + radius_add) * scale)
-        .min(w * 0.5)
-        .min(h * 0.5);
-    let blur_t = ((content_scale - 1.0) / 0.35).clamp(0.0, 1.0);
-
+/// Liquid Glass turns its button into the menu, as in Apple's recording (WWDC25, session 284): one
+/// piece of glass changes its outline from that of the button to that of the menu. Apple's menu
+/// covers its button and runs ahead of its size. Ours stands beside it, where that would push the
+/// near edge past its place and back again: all edges arrive together. The content is as wide as
+/// the glass and comes into focus while it grows, so the glass is never seen empty. Closing takes
+/// the same way back, but the content goes first: `letting_go` is 0 while the menu opens and 1
+/// while it closes.
+pub fn glass_menu_pose(
+    target: RectF,
+    anchor: RectF,
+    target_radius: f32,
+    open_t: f32,
+    is_closing: bool,
+    letting_go: f32,
+) -> LiquidGlassMorePose {
+    if !is_closing && open_t == 1.0 {
+        return LiquidGlassMorePose::settled(target, target_radius);
+    }
+    let p = ((open_t - motion::MENU_SHUT) / (1.0 - motion::MENU_SHUT)).clamp(0.0, 1.05);
+    let from = glass_source(target, anchor);
+    let mix = |a: f32, b: f32, k: f32| a + (b - a) * k;
+    let (w, h) = (mix(from.w, target.w, p), mix(from.h, target.h, p));
+    let rect = RectF::new(
+        mix(from.x, target.x, p),
+        mix(from.y, target.y, p),
+        w,
+        h,
+    );
+    let alpha = smoothstep(0.0, 0.1, p);
+    let coming = ((p - 0.12) / 0.6).clamp(0.0, 1.0);
+    let going = ((p - 0.5) / 0.5).clamp(0.0, 1.0);
+    let focus = mix(coming, going, letting_go);
+    let content_scale = rect.w / target.w.max(1.0);
     LiquidGlassMorePose {
         rect,
-        radius,
+        radius: mix(from.w.min(from.h) * 0.5, target_radius, p).min(w.min(h) * 0.5),
         alpha,
+        content_alpha: smoothstep(0.0, 1.0, focus),
+        content_blur: 5.0 * (1.0 - focus),
         content_scale,
-        content_ty: content_ty_ratio * target.h,
-        blur_boost: blur_t * 1.45,
-        shadow_scale: (0.35 + 0.65 * tc) * alpha,
+        content_offset: (
+            rect.x - target.x * content_scale,
+            rect.y - target.y * content_scale,
+        ),
+        blur_boost: 0.0,
+        // The larger the glass, the higher it floats.
+        shadow_scale: (0.3 + 0.7 * p) * alpha,
         is_settled: false,
     }
 }
 
-/// Computes the fluid iPadOS 26 trigger-origin droplet -> squircle morph geometry,
-/// uncapped spring overshoot (`+3..5%` width/height), separate glass vs content opacity
-/// (fast content fade-out during close suck-back), and dynamic blur boost.
-pub fn compute_popover_morph(
+/// Pose of a menu that may have been turned round half way.
+pub(in crate::app_ui) fn compute_turned_menu_pose(
     target: RectF,
-    anchor_rect: RectF,
+    anchor: RectF,
     target_radius: f32,
-    t: f32,
+    open_t: f32,
     is_closing: bool,
-    is_modal: bool,
-) -> PopoverMorphFrame {
-    let tc = t.clamp(0.0, 1.0);
-    if !is_closing && (t - 1.0).abs() < 0.002 {
-        return PopoverMorphFrame {
-            rect: target,
-            radius: target_radius,
-            glass_alpha: 1.0,
-            content_alpha: 1.0,
-            blur_boost: 0.0,
-            shadow_scale: 1.0,
-            is_settled: true,
-        };
+    turn: &motion::MenuTurn,
+) -> LiquidGlassMorePose {
+    if !turn.plain {
+        return glass_menu_pose(target, anchor, target_radius, open_t, is_closing, turn.letting_go);
     }
-    // Uncapped above 1.0 so spring overshoot expands width/height organically by +3..5%!
-    let u = t.max(0.0);
-    if is_modal {
-        let w = (target.w * (0.76 + 0.24 * u)).max(40.0);
-        let h = (target.h * (0.76 + 0.24 * u)).max(40.0);
-        let has_anchor = anchor_rect.w > 4.0 && anchor_rect.h > 4.0;
-        let travel = smoothstep(0.0, 0.85, tc);
-        let cx = if has_anchor {
-            anchor_rect.center_x() + (target.center_x() - anchor_rect.center_x()) * travel
-        } else {
-            target.center_x()
-        };
-        let cy = if has_anchor {
-            anchor_rect.center_y() + (target.center_y() - anchor_rect.center_y()) * travel
-        } else {
-            target.center_y() + (1.0 - u) * 18.0
-        };
-        let rect = RectF::new(cx - w * 0.5, cy - h * 0.5, w, h);
-        let start_r = (target_radius + 14.0).min(w.min(h) * 0.5);
-        let radius = start_r + (target_radius - start_r) * smoothstep(0.25, 0.90, tc);
-        let glass_alpha = smoothstep(0.0, 0.18, t);
-        let content_alpha = if is_closing {
-            smoothstep(0.50, 0.90, t)
-        } else {
-            smoothstep(0.16, 0.62, t)
-        };
-        let blur_boost = (1.0 - tc).powf(1.4) * 6.0;
-        let shadow_scale = (0.40 + 0.60 * tc) * glass_alpha;
-        PopoverMorphFrame {
-            rect,
-            radius,
-            glass_alpha,
-            content_alpha,
-            blur_boost,
-            shadow_scale,
-            is_settled: false,
-        }
+    let shape = if turn.is_blending() {
+        turn.shape(open_t)
+    } else if !is_closing && open_t == 1.0 {
+        return LiquidGlassMorePose::settled(target, target_radius);
     } else {
-        let has_anchor = anchor_rect.w > 4.0 && anchor_rect.h > 4.0;
-        let (ax, ay, aw, ah) = if has_anchor {
-            (
-                anchor_rect.center_x(),
-                anchor_rect.center_y(),
-                anchor_rect.w,
-                anchor_rect.h,
-            )
-        } else {
-            (anchor_rect.x, anchor_rect.y, 34.0, 34.0)
-        };
-        let start_w = aw.clamp(28.0, (target.w * 0.34).max(28.0));
-        let start_h = ah.clamp(28.0, (target.h * 0.24).max(28.0));
-        let w = (start_w + (target.w - start_w) * u).max(16.0);
-        let h = (start_h + (target.h - start_h) * u).max(16.0);
-        let x0 = ax - start_w * 0.5;
-        let y0 = ay - start_h * 0.5;
-        let sign_y = if target.center_y() < ay { 1.0 } else { -1.0 };
-        let elastic_kick = (1.0 - tc) * (1.0 - tc) * sign_y * 6.0;
-        let x = x0 + (target.x - x0) * u;
-        let y = y0 + (target.y - y0) * u + elastic_kick;
-        let rect = RectF::new(x, y, w, h);
-        let pill_r = w.min(h) * 0.5;
-        let radius = pill_r + (target_radius - pill_r) * smoothstep(0.32, 0.90, tc);
-        let glass_alpha = smoothstep(0.0, 0.16, t);
-        let content_alpha = if is_closing {
-            smoothstep(0.58, 0.92, t)
-        } else {
-            smoothstep(0.32, 0.76, t)
-        };
-        let blur_boost = (1.0 - tc).powf(1.5) * 8.0;
-        let shadow_scale = (0.32 + 0.68 * tc) * glass_alpha;
-        PopoverMorphFrame {
-            rect,
-            radius,
-            glass_alpha,
-            content_alpha,
-            blur_boost,
-            shadow_scale,
-            is_settled: false,
-        }
+        plain_menu_shape(open_t, is_closing)
+    };
+    let about = if anchor.w > 4.0 && anchor.h > 4.0 {
+        (anchor.center_x(), anchor.center_y())
+    } else {
+        (target.right() - 24.0, target.bottom() + 14.0)
+    };
+    plain_menu_pose(target, about, target_radius, shape)
+}
+
+/// Without Liquid Glass a menu or dialog grows as a whole about the point `about`.
+pub(in crate::app_ui) fn plain_menu_pose(
+    target: RectF,
+    about: (f32, f32),
+    target_radius: f32,
+    shape: motion::MenuShape,
+) -> LiquidGlassMorePose {
+    let scale = shape.scale;
+    let alpha = shape.alpha.clamp(0.0, 1.0);
+    let offset = (about.0 * (1.0 - scale), about.1 * (1.0 - scale));
+    let rect = RectF::new(
+        offset.0 + target.x * scale,
+        offset.1 + target.y * scale,
+        target.w * scale,
+        target.h * scale,
+    );
+    LiquidGlassMorePose {
+        rect,
+        radius: (target_radius * scale).min(rect.w * 0.5).min(rect.h * 0.5),
+        alpha,
+        content_alpha: alpha,
+        content_blur: 0.0,
+        content_scale: scale,
+        content_offset: offset,
+        blur_boost: 0.0,
+        shadow_scale: alpha,
+        is_settled: false,
     }
 }
 
@@ -3450,6 +3478,8 @@ pub const PLAY_HISTORY_SCHEMA_VERSION: u32 = 1;
 pub const PLAY_HISTORY_MAX_PER_BACKEND: usize = 300;
 /// Minimum active playback seconds before recording/scrobbling a track into listening history.
 pub const PLAY_HISTORY_REPORT_MIN_SEC: f64 = 15.0;
+/// A song skipped sooner than this was not listened to.
+pub const PLAY_REPORT_START_SEC: f64 = 5.0;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -3475,8 +3505,8 @@ impl PlayHistoryDiskStore {
 
     pub fn save_to_path(&self, path: &std::path::Path) {
         if let Ok(txt) = serde_json::to_string(self) {
-            // Non-critical rebuildable cache: keep atomic tmp+rename without blocking `sync_all()`.
-            AppSettings::write_file_atomically_ex(&path.to_path_buf(), &txt, false);
+            // The local listening history exists nowhere else, so it has to survive a power loss.
+            AppSettings::write_file_atomically_ex(&path.to_path_buf(), &txt, true);
         }
     }
 
@@ -3544,10 +3574,28 @@ pub(in crate::app_ui) struct ActivePlaySession {
     pub(in crate::app_ui) accumulated_sec: f64,
     pub(in crate::app_ui) last_pos_sec: f64,
     pub(in crate::app_ui) last_tick: Instant,
+    /// Whether the song was playing since `last_tick`.
+    pub(in crate::app_ui) was_playing: bool,
     pub(in crate::app_ui) reported_local: bool,
     pub(in crate::app_ui) reported_cloud: bool,
+    pub(in crate::app_ui) reported_start: bool,
     pub(in crate::app_ui) source_kind: Option<String>,
     pub(in crate::app_ui) source_id: Option<String>,
+}
+
+impl ActivePlaySession {
+    /// What a service is told about this play.
+    pub(in crate::app_ui) fn report(&self, completed: bool) -> PlayReportEvent {
+        PlayReportEvent {
+            backend: self.backend,
+            track: self.track.clone(),
+            played_sec: self.accumulated_sec,
+            duration_sec: self.track.duration_sec,
+            source_kind: self.source_kind.clone(),
+            source_id: self.source_id.clone(),
+            completed,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

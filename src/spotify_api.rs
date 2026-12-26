@@ -36,28 +36,63 @@ const CHARTS_PAGE_URI: &str = "spotify:page:0JQ5DAudkNjCgYMM0TZXDw";
 const CHARTS_FEATURED_SECTION_URI: &str = "spotify:section:0JQ5DAzQHECxDlYNI6xD1g";
 const CHARTS_DAILY_SECTION_URI: &str = "spotify:section:0JQ5DAzQHECxDlYNI6xD1i";
 
-const DETAIL_MAX_TRACKS: usize = 300;
-const SAVED_MAX_TRACKS: usize = 200;
-const MAX_ALBUM_PAGES: usize = 40;
+const DETAIL_MAX_TRACKS: usize = 4000;
+const SAVED_MAX_TRACKS: usize = 2000;
+const LIBRARY_MAX_ITEMS: usize = 2000;
+const PAGE_CONCURRENCY: usize = 3;
+/// Pause before a failed page is asked for again.
+const PAGE_RETRY_WAIT: Duration = Duration::from_millis(800);
+/// Longest `Retry-After` worth waiting for while a page is loading.
+const MAX_RATE_LIMIT_WAIT_SECS: u64 = 5;
 const HASH_REFRESH_COOLDOWN_SECS: u64 = 600;
 const HASH_REFRESH_FAILURE_BACKOFF_SECS: u64 = 15;
 const MAX_WEBPACK_CHUNK_FETCHES: usize = 48;
 
-fn next_paginated_cursor(
-    tracks_len: usize,
-    pages_fetched: usize,
-    max_pages: usize,
-    next_url: Option<String>,
-    seen_urls: &mut HashSet<String>,
-) -> Option<String> {
-    if tracks_len >= DETAIL_MAX_TRACKS || pages_fetched >= max_pages {
-        return None;
+/// Reads the pages after the first `first_len` items of a list of `total`, a few at a time, and
+/// hands them to `on_page` in order. An empty page ends the list. A page that fails twice fails the
+/// whole list: a shortened one would look complete and replace the saved copy.
+async fn read_remaining_pages<F, Fut>(
+    first_len: usize,
+    total: usize,
+    page_size: usize,
+    fetch: F,
+    mut on_page: impl FnMut(&Value) -> usize,
+) -> Result<(), String>
+where
+    F: Fn(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    let mut offset = first_len;
+    while first_len > 0 && offset < total {
+        // Offsets assume full pages; after a short one the next batch restarts from its real end.
+        let offsets = (0..PAGE_CONCURRENCY)
+            .map(|i| offset + i * page_size)
+            .take_while(|&o| o < total);
+        let pages =
+            crate::http_client::join_ordered(offsets.map(|o| {
+                let (page, again) = (fetch(o), fetch(o));
+                async move {
+                    let mut res = page.await;
+                    if res.is_err() {
+                        tokio::time::sleep(PAGE_RETRY_WAIT).await;
+                        res = again.await;
+                    }
+                    (o, res)
+                }
+            }))
+            .await;
+        for (at, page) in pages {
+            if at != offset {
+                break;
+            }
+            let count = on_page(&page?);
+            if count == 0 {
+                return Ok(());
+            }
+            offset += count;
+        }
     }
-    let next = next_url.filter(|u| u.starts_with("https://"))?;
-    if !seen_urls.insert(next.clone()) {
-        return None;
-    }
-    Some(next)
+    Ok(())
 }
 
 const RFC3986_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -1093,7 +1128,7 @@ async fn pathfinder_query_once(
     )
     .await?;
 
-    let val: Value = serde_json::from_slice(&resp_bytes)
+    let mut val: Value = serde_json::from_slice(&resp_bytes)
         .map_err(|e| TransportError::Other(format!("解析 Pathfinder JSON 失败 ({op_name}): {e}")))?;
 
     if let Some(errs) = val.get("errors").and_then(Value::as_array) {
@@ -1117,7 +1152,16 @@ async fn pathfinder_query_once(
         }
     }
 
-    Ok(val.get("data").cloned().unwrap_or(Value::Null))
+    Ok(val.get_mut("data").map(Value::take).unwrap_or(Value::Null))
+}
+
+/// How long to wait before repeating a rate-limited request, unless it is too long for a page load.
+fn short_rate_limit_wait(retry_after: Option<&str>) -> Option<Duration> {
+    let secs = match retry_after {
+        Some(s) => s.trim().parse::<u64>().ok()?,
+        None => 1,
+    };
+    (secs <= MAX_RATE_LIMIT_WAIT_SECS).then(|| Duration::from_secs(secs.max(1)))
 }
 
 async fn pathfinder_query(
@@ -1141,7 +1185,16 @@ async fn pathfinder_query(
         }
     };
 
-    match pathfinder_query_once(op_name, &hash, &variables, require_user, explicit_cred).await {
+    let mut res =
+        pathfinder_query_once(op_name, &hash, &variables, require_user, explicit_cred).await;
+    if let Err(TransportError::RateLimited(retry_after)) = &res {
+        if let Some(wait) = short_rate_limit_wait(retry_after.as_deref()) {
+            tokio::time::sleep(wait).await;
+            res = pathfinder_query_once(op_name, &hash, &variables, require_user, explicit_cred)
+                .await;
+        }
+    }
+    match res {
         Ok(data) => Ok(data),
         Err(TransportError::StaleQuery(_)) => {
             if refresh_persisted_hashes(op_name, &hash).await {
@@ -1862,11 +1915,8 @@ pub async fn fetch_user_library_full(cred: &str) -> Result<SpotifyLibrarySnapsho
     let explicit_opt = (!cred.trim().is_empty()).then_some(cred.trim());
     let my_username = cached_account_user_id().unwrap_or_default();
 
-    let mut snap = SpotifyLibrarySnapshot::default();
-    let mut offset = 0usize;
-
-    loop {
-        let data = pathfinder_query(
+    let fetch = |offset: usize| {
+        pathfinder_query(
             "libraryV3",
             json!({
                 "filters": [],
@@ -1883,63 +1933,69 @@ pub async fn fetch_user_library_full(cred: &str) -> Result<SpotifyLibrarySnapsho
             true,
             explicit_opt,
         )
-        .await?;
+    };
+    let first = fetch(0).await?;
+    let total = first
+        .pointer("/me/libraryV3/totalCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let mut snap = SpotifyLibrarySnapshot::default();
+    let first_len = collect_library_page(&first, &my_username, &mut snap);
+    read_remaining_pages(first_len, total.min(LIBRARY_MAX_ITEMS), 50, fetch, |data| {
+        collect_library_page(data, &my_username, &mut snap)
+    })
+    .await?;
+    Ok(snap)
+}
 
-        let lib_node = data.pointer("/me/libraryV3").unwrap_or(&Value::Null);
-        let total = lib_node
-            .get("totalCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
-        let items = lib_node
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
+/// Sorts one `libraryV3` page into `snap` and returns how many entries it held.
+fn collect_library_page(
+    data: &Value,
+    my_username: &str,
+    snap: &mut SpotifyLibrarySnapshot,
+) -> usize {
+    let Some(items) = data
+        .pointer("/me/libraryV3/items")
+        .and_then(Value::as_array)
+    else {
+        return 0;
+    };
+    for entry in items {
+        let entity = entry.pointer("/item/data").unwrap_or(&Value::Null);
+        let typename = entity
+            .get("__typename")
+            .and_then(Value::as_str)
             .unwrap_or_default();
-        let batch_len = items.len();
+        let uri = entity.get("uri").and_then(Value::as_str).unwrap_or_default();
 
-        for entry in &items {
-            let entity = entry.pointer("/item/data").unwrap_or(&Value::Null);
-            let typename = entity
-                .get("__typename")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let uri = entity.get("uri").and_then(Value::as_str).unwrap_or_default();
-
-            if typename == "PseudoPlaylist" || uri == LIKED_SONGS_URI {
-                snap.liked_count = entity
-                    .pointer("/content/totalCount")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize);
-                continue;
-            }
-            let Some(card) = parse_gql_entity_card(entity, None) else {
-                continue;
-            };
-            match card.kind.as_str() {
-                "sp-artist" => snap.artists.push(card),
-                "sp-album" => snap.albums.push(card),
-                "sp-playlist" => {
-                    let owner_u = entity
-                        .pointer("/ownerV2/data/username")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    if !my_username.is_empty() && owner_u == my_username {
-                        snap.made_playlists.push(card);
-                    } else {
-                        snap.saved_playlists.push(card);
-                    }
-                }
-                _ => {}
-            }
+        if typename == "PseudoPlaylist" || uri == LIKED_SONGS_URI {
+            snap.liked_count = entity
+                .pointer("/content/totalCount")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            continue;
         }
-
-        offset += batch_len;
-        if batch_len == 0 || offset >= total || offset >= 250 {
-            break;
+        let Some(card) = parse_gql_entity_card(entity, None) else {
+            continue;
+        };
+        match card.kind.as_str() {
+            "sp-artist" => snap.artists.push(card),
+            "sp-album" => snap.albums.push(card),
+            "sp-playlist" => {
+                let owner_u = entity
+                    .pointer("/ownerV2/data/username")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !my_username.is_empty() && owner_u == my_username {
+                    snap.made_playlists.push(card);
+                } else {
+                    snap.saved_playlists.push(card);
+                }
+            }
+            _ => {}
         }
     }
-
-    Ok(snap)
+    items.len()
 }
 
 pub async fn fetch_user_library_playlists(cred: &str) -> Result<Vec<SpotifyCard>, String> {
@@ -1998,57 +2054,35 @@ fn extract_home_saved_tracks(saved_data: &Value) -> (Vec<AgentTrackInput>, Optio
 }
 
 pub async fn fetch_user_saved_tracks(cred: &str) -> Result<Vec<AgentTrackInput>, String> {
-    let explicit_opt = (!cred.trim().is_empty()).then_some(cred.trim());
-    let mut tracks = Vec::new();
-    let mut offset = 0usize;
-    let mut pages_fetched = 0usize;
-    let mut seen_next = HashSet::new();
-    let mut next_cursor = Some(format!(
-        "{PATHFINDER_URL}?op=fetchLibraryTracks&offset=0"
-    ));
+    fetch_saved_tracks_up_to(cred, SAVED_MAX_TRACKS).await
+}
 
-    while tracks.len() < SAVED_MAX_TRACKS
-        && next_paginated_cursor(
-            tracks.len(),
-            pages_fetched,
-            MAX_ALBUM_PAGES,
-            next_cursor.take(),
-            &mut seen_next,
-        )
-        .is_some()
-    {
-        pages_fetched += 1;
-        let data = pathfinder_query(
+async fn fetch_saved_tracks_up_to(cred: &str, max: usize) -> Result<Vec<AgentTrackInput>, String> {
+    let explicit_opt = (!cred.trim().is_empty()).then_some(cred.trim());
+    let fetch = |offset: usize| {
+        pathfinder_query(
             "fetchLibraryTracks",
             json!({ "offset": offset, "limit": 50 }),
             true,
             explicit_opt,
         )
-        .await?;
-
+    };
+    let first = fetch(0).await?;
+    let total = first
+        .pointer("/me/library/tracks/totalCount")
+        .and_then(Value::as_u64)
+        .map_or(max, |n| (n as usize).min(max));
+    let mut tracks = Vec::new();
+    let mut on_page = |data: &Value| {
         let items = data
             .pointer("/me/library/tracks/items")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if items.is_empty() {
-            break;
-        }
-        let batch_len = items.len();
-        for entry in &items {
-            if let Some(tr) = parse_library_track_entry(entry) {
-                tracks.push(tr);
-            }
-        }
-        offset += batch_len;
-        if batch_len < 50 {
-            break;
-        }
-        next_cursor = Some(format!(
-            "{PATHFINDER_URL}?op=fetchLibraryTracks&offset={offset}"
-        ));
-    }
-
+            .map_or(&[][..], Vec::as_slice);
+        tracks.extend(items.iter().filter_map(parse_library_track_entry));
+        items.len()
+    };
+    let first_len = on_page(&first);
+    read_remaining_pages(first_len, total, 50, fetch, on_page).await?;
     Ok(tracks)
 }
 
@@ -2735,7 +2769,8 @@ pub async fn fetch_radio_tracks(cred: &str) -> Result<Vec<AgentTrackInput>, Stri
     let is_logged_in = !trimmed.is_empty() || auth::has_user_session();
 
     if is_logged_in {
-        if let Ok(saved) = fetch_user_saved_tracks(trimmed).await {
+        // The first page is enough: a seed, or at most 40 songs to shuffle.
+        if let Ok(saved) = fetch_saved_tracks_up_to(trimmed, 50).await {
             if let Some(first) = saved.first() {
                 let seed = format!("spotify:track:{}", strip_sp_prefix(&first.id));
                 if let Ok(mut radio) = fetch_radio_tracks_for_seed(&seed, trimmed).await {
@@ -3051,30 +3086,10 @@ pub async fn fetch_detail(kind: &str, id: &str, cred: &str) -> Result<SpotifyDet
         "sp-playlist" | "playlist" => {
             let uri = format!("spotify:playlist:{clean_id}");
             let mut tracks = Vec::new();
-            let mut offset = 0usize;
             let mut title = "Spotify 歌单".to_string();
             let mut owner_name = "Spotify".to_string();
-            let mut owner_id: Option<String> = None;
-            let mut description = String::new();
-            let mut artwork_url = None;
-            let mut total_reported = 0usize;
-            let mut pages_fetched = 0usize;
-            let mut seen_next = HashSet::new();
-            let mut next_cursor = Some(format!(
-                "{PATHFINDER_URL}?op=fetchPlaylist&uri={uri}&offset=0"
-            ));
-
-            while next_paginated_cursor(
-                tracks.len(),
-                pages_fetched,
-                MAX_ALBUM_PAGES,
-                next_cursor.take(),
-                &mut seen_next,
-            )
-            .is_some()
-            {
-                pages_fetched += 1;
-                let data = pathfinder_query(
+            let fetch = |offset: usize| {
+                pathfinder_query(
                     "fetchPlaylist",
                     json!({
                         "uri": uri,
@@ -3085,66 +3100,59 @@ pub async fn fetch_detail(kind: &str, id: &str, cred: &str) -> Result<SpotifyDet
                     false,
                     explicit_opt,
                 )
-                .await?;
-
-                let pl = data.get("playlistV2").unwrap_or(&Value::Null);
-                if pl.get("uri").and_then(Value::as_str).unwrap_or("").is_empty() {
-                    if offset == 0 {
-                        return Err("Spotify 歌单不存在或无权访问 (404)".to_string());
-                    }
-                    break;
-                }
-                if offset == 0 {
-                    if let Some(n) = pl.get("name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-                        title = n.trim().to_string();
-                    }
-                    if let Some(o) = pl
-                        .pointer("/ownerV2/data/name")
-                        .or_else(|| pl.pointer("/ownerV2/data/username"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        owner_name = o.trim().to_string();
-                    }
-                    owner_id = pl
-                        .pointer("/ownerV2/data/username")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    description = pl
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(clean_html_description)
-                        .unwrap_or_default();
-                    artwork_url = pick_gql_image(pl.get("images"));
-                    total_reported = pl
-                        .pointer("/content/totalCount")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as usize;
-                }
-
-                let items = pl
-                    .pointer("/content/items")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let fetched = items.len();
-                for entry in &items {
-                    if let Some(tr_node) = entry.pointer("/itemV2/data") {
-                        if let Some(tr) = parse_gql_track(tr_node, None, None) {
-                            tracks.push(tr);
-                        }
-                    }
-                }
-                offset += fetched;
-                if fetched == 0 || offset >= total_reported {
-                    break;
-                }
-                next_cursor = Some(format!(
-                    "{PATHFINDER_URL}?op=fetchPlaylist&uri={uri}&offset={offset}"
-                ));
+            };
+            let first = fetch(0).await?;
+            let pl = first.get("playlistV2").unwrap_or(&Value::Null);
+            if pl.get("uri").and_then(Value::as_str).unwrap_or("").is_empty() {
+                return Err("Spotify 歌单不存在或无权访问 (404)".to_string());
             }
+            if let Some(n) = pl.get("name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                title = n.trim().to_string();
+            }
+            if let Some(o) = pl
+                .pointer("/ownerV2/data/name")
+                .or_else(|| pl.pointer("/ownerV2/data/username"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                owner_name = o.trim().to_string();
+            }
+            let owner_id = pl
+                .pointer("/ownerV2/data/username")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let description = pl
+                .get("description")
+                .and_then(Value::as_str)
+                .map(clean_html_description)
+                .unwrap_or_default();
+            let artwork_url = pick_gql_image(pl.get("images"));
+            let total_reported = pl
+                .pointer("/content/totalCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+
+            let mut on_page = |data: &Value| {
+                let items = data
+                    .pointer("/playlistV2/content/items")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
+                tracks.extend(items.iter().filter_map(|entry| {
+                    parse_gql_track(entry.pointer("/itemV2/data")?, None, None)
+                }));
+                items.len()
+            };
+            let first_len = on_page(&first);
+            read_remaining_pages(
+                first_len,
+                total_reported.min(DETAIL_MAX_TRACKS),
+                100,
+                fetch,
+                on_page,
+            )
+            .await?;
 
             let count = total_reported.max(tracks.len());
             Ok(SpotifyDetail {
@@ -3168,31 +3176,9 @@ pub async fn fetch_detail(kind: &str, id: &str, cred: &str) -> Result<SpotifyDet
         "sp-album" | "album" => {
             let uri = format!("spotify:album:{clean_id}");
             let mut tracks = Vec::new();
-            let mut offset = 0usize;
             let mut title = "Spotify 专辑".to_string();
-            let mut artists = String::new();
-            let mut first_artist_id: Option<String> = None;
-            let mut year = String::new();
-            let mut label = String::new();
-            let mut artwork_url: Option<String> = None;
-            let mut total_reported = 0usize;
-            let mut pages_fetched = 0usize;
-            let mut seen_next = HashSet::new();
-            let mut next_cursor = Some(format!(
-                "{PATHFINDER_URL}?op=getAlbum&uri={uri}&offset=0"
-            ));
-
-            while next_paginated_cursor(
-                tracks.len(),
-                pages_fetched,
-                MAX_ALBUM_PAGES,
-                next_cursor.take(),
-                &mut seen_next,
-            )
-            .is_some()
-            {
-                pages_fetched += 1;
-                let data = pathfinder_query(
+            let fetch = |offset: usize| {
+                pathfinder_query(
                     "getAlbum",
                     json!({
                         "uri": uri,
@@ -3203,72 +3189,63 @@ pub async fn fetch_detail(kind: &str, id: &str, cred: &str) -> Result<SpotifyDet
                     false,
                     explicit_opt,
                 )
-                .await?;
-
-                let alb = data.get("albumUnion").unwrap_or(&Value::Null);
-                if alb.get("uri").and_then(Value::as_str).unwrap_or("").is_empty() {
-                    if offset == 0 {
-                        return Err("Spotify 专辑不存在 (404)".to_string());
-                    }
-                    break;
-                }
-                if offset == 0 {
-                    if let Some(n) = alb.get("name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-                        title = n.trim().to_string();
-                    }
-                    artists = extract_gql_artists(alb);
-                    first_artist_id = alb
-                        .pointer("/artists/items/0/uri")
-                        .and_then(Value::as_str)
-                        .map(|u| uri_tail_id(u).to_string())
-                        .filter(|s| !s.is_empty());
-                    year = alb
-                        .pointer("/date/isoString")
-                        .and_then(Value::as_str)
-                        .and_then(|s| s.get(..10))
-                        .map(str::to_string)
-                        .or_else(|| {
-                            alb.pointer("/date/year")
-                                .and_then(Value::as_u64)
-                                .map(|y| y.to_string())
-                        })
-                        .unwrap_or_default();
-                    label = alb
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
-                    artwork_url = pick_gql_image(alb.get("coverArt"));
-                    total_reported = alb
-                        .pointer("/tracksV2/totalCount")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as usize;
-                }
-
-                let items = alb
-                    .pointer("/tracksV2/items")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let fetched = items.len();
-                for entry in &items {
-                    if let Some(tr_node) = entry.get("track") {
-                        if let Some(tr) =
-                            parse_gql_track(tr_node, Some(&title), artwork_url.as_deref())
-                        {
-                            tracks.push(tr);
-                        }
-                    }
-                }
-                offset += fetched;
-                if fetched == 0 || offset >= total_reported {
-                    break;
-                }
-                next_cursor = Some(format!(
-                    "{PATHFINDER_URL}?op=getAlbum&uri={uri}&offset={offset}"
-                ));
+            };
+            let first = fetch(0).await?;
+            let alb = first.get("albumUnion").unwrap_or(&Value::Null);
+            if alb.get("uri").and_then(Value::as_str).unwrap_or("").is_empty() {
+                return Err("Spotify 专辑不存在 (404)".to_string());
             }
+            if let Some(n) = alb.get("name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                title = n.trim().to_string();
+            }
+            let artists = extract_gql_artists(alb);
+            let first_artist_id = alb
+                .pointer("/artists/items/0/uri")
+                .and_then(Value::as_str)
+                .map(|u| uri_tail_id(u).to_string())
+                .filter(|s| !s.is_empty());
+            let year = alb
+                .pointer("/date/isoString")
+                .and_then(Value::as_str)
+                .and_then(|s| s.get(..10))
+                .map(str::to_string)
+                .or_else(|| {
+                    alb.pointer("/date/year")
+                        .and_then(Value::as_u64)
+                        .map(|y| y.to_string())
+                })
+                .unwrap_or_default();
+            let label = alb
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let artwork_url = pick_gql_image(alb.get("coverArt"));
+            let total_reported = alb
+                .pointer("/tracksV2/totalCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+
+            let mut on_page = |data: &Value| {
+                let items = data
+                    .pointer("/albumUnion/tracksV2/items")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
+                tracks.extend(items.iter().filter_map(|entry| {
+                    parse_gql_track(entry.get("track")?, Some(&title), artwork_url.as_deref())
+                }));
+                items.len()
+            };
+            let first_len = on_page(&first);
+            read_remaining_pages(
+                first_len,
+                total_reported.min(DETAIL_MAX_TRACKS),
+                50,
+                fetch,
+                on_page,
+            )
+            .await?;
 
             let count = total_reported.max(tracks.len());
             let subtitle = match (!artists.is_empty(), !year.is_empty()) {
@@ -4308,41 +4285,53 @@ mod tests {
         assert!(e429.contains("429") && e429.contains("12"));
     }
 
+    #[tokio::test]
+    async fn remaining_pages_arrive_in_order_and_end_at_a_gap() {
+        let page = |from: usize, len: usize| json!((from..from + len).collect::<Vec<_>>());
+        let mut got: Vec<u64> = Vec::new();
+        let mut keep = |data: &Value| {
+            let items = data.as_array().unwrap();
+            got.extend(items.iter().filter_map(Value::as_u64));
+            items.len()
+        };
+
+        // The page at 100 is short, so the list continues from its real end.
+        let fetch = |o: usize| async move {
+            Ok(page(o, if o == 100 { 30 } else { (460 - o).min(50) }))
+        };
+        read_remaining_pages(50, 460, 50, fetch, &mut keep).await.unwrap();
+        assert_eq!(got, (50..460).collect::<Vec<u64>>());
+
+        got.clear();
+        let mut keep = |data: &Value| {
+            let items = data.as_array().unwrap();
+            got.extend(items.iter().filter_map(Value::as_u64));
+            items.len()
+        };
+        // One lost connection is made good, a page that stays away fails the list.
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let tries = &tries;
+        let fetch = |o: usize| async move {
+            let lost = o == 100 && tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+            if lost { Err("reset".to_string()) } else { Ok(page(o, 50)) }
+        };
+        read_remaining_pages(50, 500, 50, fetch, &mut keep).await.unwrap();
+        assert_eq!(got, (50..500).collect::<Vec<u64>>());
+
+        let fetch = |o: usize| async move {
+            if o == 100 { Err("reset".to_string()) } else { Ok(page(o, 50)) }
+        };
+        let res = read_remaining_pages(50, 500, 50, fetch, |d| d.as_array().unwrap().len()).await;
+        assert_eq!(res, Err("reset".to_string()));
+    }
+
     #[test]
-    fn album_pagination_caps_at_max_pages_and_breaks_self_referencing_cursor() {
-        assert_eq!(MAX_ALBUM_PAGES, 40);
-
-        // 1. Self-referencing `next` cursor stops immediately on the second iteration
-        let mut seen = HashSet::new();
-        let cyclic = "https://api.spotify.com/v1/albums/abc/tracks?offset=50";
-        let first = next_paginated_cursor(0, 0, MAX_ALBUM_PAGES, Some(cyclic.to_string()), &mut seen);
-        assert_eq!(first.as_deref(), Some(cyclic));
-        let second = next_paginated_cursor(0, 1, MAX_ALBUM_PAGES, Some(cyclic.to_string()), &mut seen);
-        assert!(second.is_none(), "self-referencing cursor must break immediately");
-
-        // 2. Distinct cursors stop strictly at MAX_ALBUM_PAGES (40) even if tracks_len stays 0
-        let mut seen_many = HashSet::new();
-        let mut count = 0usize;
-        for page in 0..100 {
-            let url = format!("https://api.spotify.com/v1/albums/abc/tracks?offset={page}");
-            if next_paginated_cursor(0, count, MAX_ALBUM_PAGES, Some(url), &mut seen_many).is_none()
-            {
-                break;
-            }
-            count += 1;
-        }
-        assert_eq!(count, MAX_ALBUM_PAGES);
-
-        // 3. Non-HTTPS cursors are rejected
-        let mut seen_http = HashSet::new();
-        assert!(next_paginated_cursor(
-            0,
-            0,
-            MAX_ALBUM_PAGES,
-            Some("http://api.spotify.com/v1/albums/abc/tracks?offset=50".to_string()),
-            &mut seen_http
-        )
-        .is_none());
+    fn only_a_short_rate_limit_is_waited_out() {
+        assert_eq!(short_rate_limit_wait(Some("2")), Some(Duration::from_secs(2)));
+        assert_eq!(short_rate_limit_wait(Some("0")), Some(Duration::from_secs(1)));
+        assert_eq!(short_rate_limit_wait(None), Some(Duration::from_secs(1)));
+        assert_eq!(short_rate_limit_wait(Some("3600")), None);
+        assert_eq!(short_rate_limit_wait(Some("soon")), None);
     }
 
     #[test]

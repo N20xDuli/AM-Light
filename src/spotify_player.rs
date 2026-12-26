@@ -2811,6 +2811,10 @@ struct SpotifyRuntime {
     captured_bearer_token: Option<String>,
     active_gen: u64,
     load_seq: u64,
+    /// The last load that started or failed; differs from `load_seq` while one is under way.
+    settled_load_seq: u64,
+    /// The load that was under way when the user paused: it has to come up paused.
+    paused_load_seq: u64,
     active_reaper_gen: u64,
     queue: Vec<AgentTrackInput>,
     original_queue: Vec<AgentTrackInput>,
@@ -2830,6 +2834,31 @@ struct SpotifyRuntime {
 }
 
 impl SpotifyRuntime {
+    /// Play or pause while a song loads is meant for that song.
+    fn note_play_or_pause(&mut self, play: bool) {
+        let loading = self.load_seq != self.settled_load_seq;
+        self.paused_load_seq = if loading && !play { self.load_seq } else { 0 };
+    }
+
+    /// A load that failed or was given up is no longer waited for.
+    fn settle_load(&mut self, seq: u64) {
+        if self.load_seq == seq && self.settled_load_seq != seq {
+            self.settled_load_seq = seq;
+            if !self.is_playing_live && self.idle_since.is_none() {
+                self.idle_since = Some(Instant::now());
+            }
+        }
+    }
+
+    /// How far the chosen song has played. The previous one is still heard while it loads, and its
+    /// position must not make Previous restart a song that has just been chosen.
+    fn position_for_skip(&self) -> f64 {
+        if self.load_seq != self.settled_load_seq {
+            return 0.0;
+        }
+        self.raw_pos_sec + self.raw_pos_at.map_or(0.0, |at| at.elapsed().as_secs_f64())
+    }
+
     #[inline]
     fn apply_pause_latch(&mut self) {
         self.pause_latch.apply(&mut self.last_state);
@@ -2850,6 +2879,8 @@ impl Default for SpotifyRuntime {
             captured_bearer_token: None,
             active_gen: 0,
             load_seq: 0,
+            settled_load_seq: 0,
+            paused_load_seq: 0,
             active_reaper_gen: 0,
             queue: Vec::new(),
             original_queue: Vec::new(),
@@ -4323,7 +4354,7 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
         _ => {}
     }
 
-    let mut auto_advance_next: Option<(AgentTrackInput, Option<String>)> = None;
+    let mut auto_advance_next: Option<(AgentTrackInput, Option<String>, u64)> = None;
     let mut cache_snaps: Option<(SmtcState, SpotifyWebStatus)> = None;
 
     if let Ok(mut g) = RUNTIME.lock_timeout(
@@ -4441,14 +4472,16 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
                 g.last_state.sampled_at = None;
                 g.last_state.position_is_calibrated = true;
                 g.saved_resume_pos_sec = 0.0;
-                let repeat_mode = RepeatMode::from_u8(REPEAT_MODE.load(Ordering::Acquire));
+                // A song the user chose may still be loading; the queue already points at it.
+                let load_under_way = g.load_seq != g.settled_load_seq;
+                // UI `play_next_queue` owns the next song; do not auto-advance or replay.
                 let external_next = EXTERNAL_NEXT_PENDING.load(Ordering::Acquire);
-                if external_next {
-                    // UI `play_next_queue` owns the next song; do not auto-advance or replay.
-                } else if repeat_mode == RepeatMode::One
-                    || (repeat_mode == RepeatMode::All && g.queue.len() == 1)
+                if let Some(i) =
+                    index_after_song_end(get_repeat_mode(), g.queue.len(), g.queue_index)
+                        .filter(|_| !load_under_way && !external_next)
                 {
-                    let can_replay_in_place = gen != 0
+                    let can_replay_in_place = i == g.queue_index
+                        && gen != 0
                         && gen == g.active_gen
                         && host
                             .gens
@@ -4470,18 +4503,10 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
                         g.last_state.sampled_at = None;
                         g.last_state.position_is_calibrated = false;
                         host.push_command(json!({ "op": "replay", "gen": gen }));
-                    } else if let Some(tr) = g.queue.get(g.queue_index).cloned() {
-                        auto_advance_next = Some((tr, g.explicit_cred.clone()));
-                    }
-                } else if g.queue_index + 1 < g.queue.len() {
-                    g.queue_index += 1;
-                    if let Some(tr) = g.queue.get(g.queue_index).cloned() {
-                        auto_advance_next = Some((tr, g.explicit_cred.clone()));
-                    }
-                } else if repeat_mode == RepeatMode::All && !g.queue.is_empty() {
-                    g.queue_index = 0;
-                    if let Some(tr) = g.queue.first().cloned() {
-                        auto_advance_next = Some((tr, g.explicit_cred.clone()));
+                    } else {
+                        g.queue_index = i;
+                        auto_advance_next =
+                            Some((g.queue[i].clone(), g.explicit_cred.clone(), g.load_seq));
                     }
                 }
             }
@@ -4528,43 +4553,82 @@ fn handle_micro_player_event(host: &Arc<MicroHostState>, ev: &Value) {
 
     wake_ui();
 
-    if let Some((next_track, cred)) = auto_advance_next {
-        let ended_gen = gen;
-        tokio::spawn(async move {
-            if let Err(err) =
-                load_and_play_single_track(next_track, 0.0, true, cred.as_deref()).await
+    if let Some((next_track, cred, load_seq)) = auto_advance_next {
+        tokio::spawn(play_next_after_end(next_track, cred, load_seq));
+    }
+}
+
+fn index_after_song_end(repeat: RepeatMode, queue_len: usize, index: usize) -> Option<usize> {
+    if queue_len == 0 {
+        return None;
+    }
+    match repeat {
+        RepeatMode::One => (index < queue_len).then_some(index),
+        _ if index + 1 < queue_len => Some(index + 1),
+        RepeatMode::All => Some(0),
+        RepeatMode::Off => None,
+    }
+}
+
+/// Songs that may fail in a row before playback stops; a dead network fails every song.
+const MAX_FAILED_AUTO_ADVANCES: u32 = 3;
+
+/// Starts the song after one that ended, passing over songs that cannot be played (removed, not
+/// available in the region) the way the built-in player does. `load_seq` is the load the ended
+/// song belonged to: anything the user starts in the meantime wins.
+async fn play_next_after_end(first: AgentTrackInput, cred: Option<String>, mut load_seq: u64) {
+    let lifecycle_gen = current_lifecycle_gen();
+    let mut track = first;
+    let mut first_failed_index = None;
+    for failed in 1.. {
+        match RUNTIME.lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::play_next_after_end") {
+            Ok(g) if g.load_seq == load_seq => {}
+            _ => return,
+        }
+        let Err(err) = load_and_play_single_track(track, 0.0, true, cred.as_deref()).await else {
+            return;
+        };
+        crate::logger::error("spotify", &format!("Auto-advance next track failed: {err}"));
+        let snaps = {
+            let Ok(mut g) = RUNTIME
+                .lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::play_next_after_end.failed")
+            else {
+                return;
+            };
+            // The failed load itself took the next number.
+            let own_seq = load_seq.wrapping_add(1).max(1);
+            if lifecycle_cancelled(lifecycle_gen) || (g.load_seq != own_seq && g.load_seq != load_seq)
             {
-                crate::logger::error(
-                    "spotify",
-                    &format!("Auto-advance next track failed: {err}"),
-                );
-                let snaps = RUNTIME
-                    .lock_timeout(
-                        RUNTIME_LOCK_TIMEOUT,
-                        "spotify_player::auto_advance_next.err",
-                    )
-                    .ok()
-                    .and_then(|mut g| {
-                        if ended_gen == 0 || g.active_gen == ended_gen {
-                            g.last_error = Some(err);
-                            g.is_playing_live = false;
-                            g.raw_pos_at = None;
-                            g.idle_since = Some(Instant::now());
-                            g.last_state.status = "Paused".to_string();
-                            g.last_state.sampled_at = None;
-                            g.last_state.position_is_calibrated = true;
-                            Some((g.last_state.clone(), build_status_from_runtime(&g)))
-                        } else {
-                            None
-                        }
-                    });
-                if let Some((state_snap, st_snap)) = snaps {
-                    update_cached_state(&state_snap);
-                    update_cached_status(&st_snap);
-                }
-                wake_ui();
+                return;
             }
-        });
+            load_seq = g.load_seq;
+            let first_index = *first_failed_index.get_or_insert(g.queue_index);
+            let repeat = get_repeat_mode();
+            let next = index_after_song_end(repeat, g.queue.len(), g.queue_index).filter(|&i| {
+                failed < MAX_FAILED_AUTO_ADVANCES
+                    && repeat != RepeatMode::One
+                    && i != first_index
+                    && license_cooldown_remaining(Instant::now()).is_none()
+            });
+            if let Some(i) = next {
+                g.queue_index = i;
+                track = g.queue[i].clone();
+                continue;
+            }
+            g.queue_index = first_index.min(g.queue.len().saturating_sub(1));
+            g.last_error = Some(err);
+            g.is_playing_live = false;
+            g.raw_pos_at = None;
+            g.idle_since = Some(Instant::now());
+            g.last_state.status = "Paused".to_string();
+            g.last_state.sampled_at = None;
+            g.last_state.position_is_calibrated = true;
+            (g.last_state.clone(), build_status_from_runtime(&g))
+        };
+        update_cached_state(&snaps.0);
+        update_cached_status(&snaps.1);
+        wake_ui();
+        return;
     }
 }
 
@@ -4638,7 +4702,9 @@ fn spawn_micro_http_accept_loop(
                             let sr = accept_stop.clone();
                             tokio::spawn(handle_micro_http_connection(stream, h, sr));
                         }
-                        Err(_) => break,
+                        // A connection reset before it was accepted fails here too; the listener
+                        // itself stays good.
+                        Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
                     }
                 }
             }
@@ -5104,6 +5170,17 @@ fn spawn_idle_reaper(expected_gen: u64, reaper_gen: u64, target_weak: Weak<Micro
 // Playback & Queue Control
 // ============================================================================
 
+/// Settles a load however it ends, also when its future is dropped.
+struct LoadUnderWay(u64);
+
+impl Drop for LoadUnderWay {
+    fn drop(&mut self) {
+        if let Ok(mut g) = RUNTIME.lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::settle_load") {
+            g.settle_load(self.0);
+        }
+    }
+}
+
 async fn load_and_play_single_track(
     track: AgentTrackInput,
     start_pos_sec: f64,
@@ -5146,7 +5223,7 @@ async fn load_and_play_single_track(
         return Err(err_msg);
     }
 
-    // Guard auth BEFORE spawning background Edge in `ensure_micro_host_started()` so signed-out
+    // Guard auth BEFORE starting the hidden Edge in `ensure_micro_host_started()` so signed-out
     // playback attempts never leave an idle Edge process running.
     let has_explicit_cred = explicit_cred
         .map(str::trim)
@@ -5170,26 +5247,14 @@ async fn load_and_play_single_track(
         g.idle_since = None;
         g.load_seq
     };
+    let _under_way = LoadUnderWay(my_load_seq);
 
     let quality = get_quality();
     let joined = tokio::try_join!(
         ensure_micro_host_started(),
         resolve_track_media(&clean_id, quality, explicit_cred)
     );
-    let (host, media) = match joined {
-        Ok(pair) => pair,
-        Err(err) => {
-            if let Ok(mut g) = RUNTIME.lock_timeout(
-                RUNTIME_LOCK_TIMEOUT,
-                "spotify_player::load_and_play_single_track.err_idle",
-            ) {
-                if g.load_seq == my_load_seq && !g.is_playing_live && g.idle_since.is_none() {
-                    g.idle_since = Some(Instant::now());
-                }
-            }
-            return Err(err);
-        }
-    };
+    let (host, media) = joined?;
 
     let kbps = (media.bitrate_bps / 1000).max(96);
     let dur = if media.duration_sec > 0.0 {
@@ -5227,6 +5292,8 @@ async fn load_and_play_single_track(
         {
             CommitDecision::Cancelled("Spotify 已重启，请重试")
         } else {
+            let want_play = want_play && g.paused_load_seq != my_load_seq;
+            g.settled_load_seq = my_load_seq;
             g.active_gen = g.active_gen.wrapping_add(1).max(1);
             let next_gen = g.active_gen;
             g.active_bitrate_kbps = kbps;
@@ -5442,6 +5509,76 @@ pub async fn jump_to_queue_index(
     load_and_play_single_track(target, 0.0, true, eff_cred.as_deref()).await
 }
 
+/// Uninstalls a micro-host whose browser is gone and shows its song as paused, ready to resume.
+async fn drop_dead_micro_host(dead_host: &Arc<MicroHostState>) {
+    let taken = RUNTIME
+        .lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::drop_dead_micro_host")
+        .ok()
+        .and_then(|mut g| {
+            if g.micro_host
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, dead_host))
+            {
+                g.is_playing_live = false;
+                g.raw_pos_at = None;
+                g.idle_since = None;
+                g.last_state.status = "Paused".to_string();
+                g.last_state.position_sec = g.saved_resume_pos_sec;
+                g.last_state.sampled_at = None;
+                let h = g.micro_host.take();
+                Some((h, g.last_state.clone(), build_status_from_runtime(&g)))
+            } else {
+                None
+            }
+        });
+    if let Some((h_opt, ps, st)) = taken {
+        update_cached_state(&ps);
+        update_cached_status(&st);
+        if let Some(h) = h_opt {
+            let _ = tokio::task::spawn_blocking(move || teardown_micro_host_instance(h)).await;
+        }
+        wake_ui();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManualSkip {
+    Stay,
+    Restart,
+    To(usize),
+}
+
+/// Where Next / Previous go: Previous restarts a song that has played for a while, and without
+/// repeat both stop at the ends of the queue, like the built-in player.
+fn manual_skip_target(
+    is_next: bool,
+    queue_len: usize,
+    index: usize,
+    position_sec: f64,
+    repeat: RepeatMode,
+) -> ManualSkip {
+    if queue_len == 0 {
+        return ManualSkip::Stay;
+    }
+    if is_next {
+        if index + 1 < queue_len {
+            ManualSkip::To(index + 1)
+        } else if repeat.is_active() {
+            ManualSkip::To(0)
+        } else {
+            ManualSkip::Stay
+        }
+    } else if position_sec > 4.0 {
+        ManualSkip::Restart
+    } else if index > 0 {
+        ManualSkip::To(index - 1)
+    } else if repeat.is_active() {
+        ManualSkip::To(queue_len - 1)
+    } else {
+        ManualSkip::Stay
+    }
+}
+
 pub async fn control(
     action: &str,
     value: Option<f64>,
@@ -5492,35 +5629,7 @@ pub async fn control(
                     "spotify",
                     &format!("Micro-host not alive during control({act}); clearing dead host"),
                 );
-                let taken = RUNTIME
-                    .lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::control.clear_dead")
-                    .ok()
-                    .and_then(|mut g| {
-                        if g.micro_host
-                            .as_ref()
-                            .is_some_and(|cur| Arc::ptr_eq(cur, &dead_host))
-                        {
-                            g.is_playing_live = false;
-                            g.raw_pos_at = None;
-                            g.idle_since = None;
-                            g.last_state.status = "Paused".to_string();
-                            let h = g.micro_host.take();
-                            let ps = g.last_state.clone();
-                            let st = build_status_from_runtime(&g);
-                            Some((h, ps, st))
-                        } else {
-                            None
-                        }
-                    });
-                if let Some((h_opt, ps, st)) = taken {
-                    update_cached_state(&ps);
-                    update_cached_status(&st);
-                    if let Some(h) = h_opt {
-                        let _ = tokio::task::spawn_blocking(move || teardown_micro_host_instance(h))
-                            .await;
-                    }
-                    wake_ui();
-                }
+                drop_dead_micro_host(&dead_host).await;
                 None
             }
             None => None,
@@ -5556,20 +5665,37 @@ pub async fn control(
                 if g.queue.is_empty() {
                     return Err("Spotify 播放队列为空".to_string());
                 }
-                let next_i = if act == "next" {
-                    (g.queue_index + 1) % g.queue.len()
-                } else if g.queue_index == 0 {
-                    g.queue.len() - 1
-                } else {
-                    g.queue_index - 1
-                };
-                g.queue_index = next_i;
-                g.queue[next_i].clone()
+                let live_pos = g.position_for_skip();
+                match manual_skip_target(
+                    act == "next",
+                    g.queue.len(),
+                    g.queue_index,
+                    live_pos,
+                    get_repeat_mode(),
+                ) {
+                    ManualSkip::Stay => None,
+                    ManualSkip::Restart => Some(None),
+                    ManualSkip::To(i) => {
+                        g.queue_index = i;
+                        Some(Some(g.queue[i].clone()))
+                    }
+                }
             };
-            load_and_play_single_track(next_track, 0.0, true, cred_opt.as_deref()).await
+            match next_track {
+                None => Ok(get_playback_state()),
+                Some(None) => Box::pin(control("seek", Some(0.0), bearer_token)).await,
+                Some(Some(track)) => {
+                    load_and_play_single_track(track, 0.0, true, cred_opt.as_deref()).await
+                }
+            }
         }
         "play" | "toggle" => {
             let want_play = if act == "play" { true } else { !was_playing };
+            if let Ok(mut g) =
+                RUNTIME.lock_timeout(RUNTIME_LOCK_TIMEOUT, "spotify_player::control.while_loading")
+            {
+                g.note_play_or_pause(want_play);
+            }
             if let Some(host) = host_opt {
                 if want_play {
                     let rate_limited = host.gens.lock().ok()
@@ -5671,7 +5797,9 @@ pub async fn control(
                 .map(|mut g| {
                     if act == "stop" {
                         g.load_seq = g.load_seq.wrapping_add(1).max(1);
+                        g.settled_load_seq = g.load_seq;
                     }
+                    g.note_play_or_pause(false);
                     if g.is_playing_live {
                         if let Some(at) = g.raw_pos_at {
                             g.raw_pos_sec += at.elapsed().as_secs_f64();
@@ -6716,6 +6844,19 @@ pub async fn poll_and_sync_state() -> Result<SmtcState, String> {
     let Ok(_lc) = LIFECYCLE_LOCK.try_lock() else {
         return Ok(get_playback_state());
     };
+    // Every event comes from the page, so nothing else reports that its browser died mid-song.
+    let playing_host = RUNTIME
+        .try_lock_tracked("spotify_player::poll_and_sync_state")
+        .ok()
+        .flatten()
+        .filter(|g| g.is_playing_live || g.last_state.status == "Playing")
+        .and_then(|g| g.micro_host.clone());
+    if let Some(host) = playing_host {
+        if !host.is_process_alive() {
+            crate::logger::warn("spotify", "Micro-host died while playing; pausing");
+            drop_dead_micro_host(&host).await;
+        }
+    }
     let open_login_port = RUNTIME
         .try_lock_tracked("spotify_player::poll_and_sync_state.login_check")
         .ok()
@@ -7380,6 +7521,61 @@ https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1
         assert!((parsed.total_duration_sec - 8.5).abs() < 1e-6);
 
         assert!(parse_hls_media_playlist("#EXTM3U\n#EXT-X-ENDLIST\n", None).is_err());
+    }
+
+    #[test]
+    fn manual_skip_restarts_and_stops_at_queue_ends_without_repeat() {
+        use ManualSkip::*;
+        let (off, all) = (RepeatMode::Off, RepeatMode::All);
+        assert_eq!(manual_skip_target(true, 3, 0, 90.0, off), To(1));
+        assert_eq!(manual_skip_target(true, 3, 2, 90.0, off), Stay);
+        assert_eq!(manual_skip_target(true, 3, 2, 90.0, all), To(0));
+        assert_eq!(manual_skip_target(false, 3, 1, 1.0, off), To(0));
+        assert_eq!(manual_skip_target(false, 3, 1, 9.0, off), Restart);
+        assert_eq!(manual_skip_target(false, 3, 0, 1.0, off), Stay);
+        assert_eq!(manual_skip_target(false, 3, 0, 1.0, all), To(2));
+        assert_eq!(manual_skip_target(true, 0, 0, 0.0, all), Stay);
+    }
+
+    #[test]
+    fn previous_while_the_next_song_loads_goes_back() {
+        let mut g = SpotifyRuntime { raw_pos_sec: 90.0, load_seq: 3, settled_load_seq: 3, ..Default::default() };
+        assert_eq!(g.position_for_skip(), 90.0);
+        g.load_seq = 4;
+        let back = manual_skip_target(false, 3, 1, g.position_for_skip(), RepeatMode::Off);
+        assert_eq!(back, ManualSkip::To(0));
+    }
+
+    #[test]
+    fn a_pause_while_a_song_loads_is_for_that_song() {
+        let mut g = SpotifyRuntime { load_seq: 4, settled_load_seq: 3, ..Default::default() };
+        g.note_play_or_pause(false);
+        assert_eq!(g.paused_load_seq, 4);
+        g.note_play_or_pause(true);
+        assert_eq!(g.paused_load_seq, 0, "played again before it was there");
+        g.settled_load_seq = 4;
+        g.note_play_or_pause(false);
+        assert_eq!(g.paused_load_seq, 0, "nothing loads");
+    }
+
+    #[test]
+    fn a_load_that_was_given_up_is_no_longer_waited_for() {
+        let mut g = SpotifyRuntime { load_seq: 4, settled_load_seq: 3, ..Default::default() };
+        g.settle_load(3);
+        assert_eq!(g.settled_load_seq, 3, "a newer one is under way");
+        g.settle_load(4);
+        assert_eq!(g.settled_load_seq, 4);
+        assert!(g.idle_since.is_some());
+    }
+
+    #[test]
+    fn song_end_follows_the_repeat_mode() {
+        assert_eq!(index_after_song_end(RepeatMode::Off, 3, 1), Some(2));
+        assert_eq!(index_after_song_end(RepeatMode::Off, 3, 2), None);
+        assert_eq!(index_after_song_end(RepeatMode::All, 3, 2), Some(0));
+        assert_eq!(index_after_song_end(RepeatMode::All, 1, 0), Some(0));
+        assert_eq!(index_after_song_end(RepeatMode::One, 3, 1), Some(1));
+        assert_eq!(index_after_song_end(RepeatMode::One, 0, 0), None);
     }
 
     #[test]
@@ -8550,6 +8746,20 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
         assert_eq!(st_seek0.position_sec, 0.0);
         assert!(!st_seek0.position_is_calibrated);
         assert_eq!(st_seek0.sampled_at, None);
+
+        // 4. The song ends while a song the user picked is still loading: the queue keeps pointing
+        //    at the picked one instead of advancing past it.
+        {
+            let mut g = RUNTIME
+                .lock_timeout(Duration::from_secs(2), "test::startup_onset.ended")
+                .unwrap();
+            g.queue = vec![AgentTrackInput::default(); 3];
+            g.queue_index = 1;
+            g.settled_load_seq = 4;
+            g.load_seq = 5;
+        }
+        handle_micro_player_event(&live_host, &json!({ "gen": 11, "type": "ended", "t": 200.0 }));
+        assert_eq!(RUNTIME.lock_timeout(Duration::from_secs(2), "test").unwrap().queue_index, 1);
 
         {
             let mut g = RUNTIME

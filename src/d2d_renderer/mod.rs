@@ -87,7 +87,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_FEATURE_TAG_SLASHED_ZERO, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT,
-    DWRITE_GRID_FIT_MODE_DISABLED, DWRITE_GRID_FIT_MODE_ENABLED, DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_GRID_FIT_MODE_DISABLED, DWRITE_GRID_FIT_MODE_ENABLED, DWRITE_HIT_TEST_METRICS,
+    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_PIXEL_GEOMETRY_FLAT,
     DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
@@ -363,13 +364,16 @@ mod arc_ring;
 mod aurora_and_media;
 mod core;
 mod glass;
+mod icon_art;
 pub mod lyrics_glyphs;
 mod squircle;
 mod text_and_lyrics;
 mod types;
 mod language_fonts;
 mod live_parts;
+mod player_glyphs;
 pub(crate) use language_fonts::LanguageFontSet;
+use language_fonts::{apply_ui_text_locale, ui_text_key_seed, UI_BASELINE_EM, UI_LINE_HEIGHT_EM};
 
 pub use arc_ring::{
     eval_indeterminate_arc_geometry, eval_progress_arc_geometry, ProgressArcGeometry,
@@ -416,7 +420,7 @@ pub struct D2DRenderer {
     pub needs_dcomp_commit: bool,
     pub swap_buffer_count: u32,
     pub target_bitmap: Option<ID2D1Bitmap1>,
-    theme_crossfade_bmp: Option<ID2D1Bitmap1>,
+    crossfade_bmp: Option<ID2D1Bitmap1>,
     has_presented_frame: bool,
     modal_blur_cap_bmp: Option<ID2D1Bitmap1>,
     modal_blur_half_bmp: Option<ID2D1Bitmap1>,
@@ -617,16 +621,23 @@ pub struct D2DRenderer {
     // Reusable 2-slot active-line glyph bloom bitmaps + 320x320 rotating album-art mesh bitmaps + playlist diff row pool
     pub active_glow_slots: [ActiveGlowSlot; 2],
     pub row_fx_slots: Vec<RowFxSlot>,
+    /// Content of a glass menu while it is out of focus.
+    soft_content_slot: RowFxSlot,
     lyrics_mesh_bmp: Option<ID2D1Bitmap1>,
     lyrics_mesh_out_bmp: Option<ID2D1Bitmap1>,
     mesh_last_bake_at: Option<std::time::Instant>,
     mesh_last_fallback_bake_at: Option<std::time::Instant>,
+    /// Keeps the lyrics background as it was painted last: inside a layer the target must not change.
+    pub hold_lyrics_backdrop: bool,
     mesh_last_art_stem: String,
+    mesh_cover_fade: aurora_and_media::MeshCoverFade,
     mesh_last_free_blur: bool,
     mesh_last_pipeline: LyricsAuroraPipeline,
     mesh_aurora_bake_seq: u64,
     fade_mask_key: Option<(i32, i32, i32, i32, i32, i32)>,
     fade_mask_brush: Option<ID2D1LinearGradientBrush>,
+    /// Masks of the scroll boxes on screen, newest last.
+    scroll_box_masks: Vec<((i32, i32, i32, i32, i32, i32), ID2D1LinearGradientBrush)>,
     marquee_mask_key: Option<(i32, i32, i32, i32, i32, u32, bool)>,
     marquee_mask_brush: Option<ID2D1LinearGradientBrush>,
     marquee_shadow_brush: Option<ID2D1LinearGradientBrush>,

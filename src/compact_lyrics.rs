@@ -274,12 +274,12 @@ fn smoothstep01(t: f32) -> f32 {
 }
 
 #[inline]
-fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+pub(super) fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
 #[inline]
-fn lerp_rect(a: RectF, b: RectF, t: f32) -> RectF {
+pub(super) fn lerp_rect(a: RectF, b: RectF, t: f32) -> RectF {
     RectF::new(
         lerp_f32(a.x, b.x, t),
         lerp_f32(a.y, b.y, t),
@@ -379,7 +379,6 @@ impl LyricsViewState {
         loading: bool,
         connecting: bool,
         spinner: f32,
-        shuffle: bool,
         repeat: bool,
         pointer: (f32, f32),
         pressed: bool,
@@ -436,61 +435,34 @@ impl LyricsViewState {
 
         let cover = layout.cover;
         let radius = layout.cover_radius;
-        r.draw_soft_cover_shadow(cover, radius, 8.0, 12.0, 0.18 * sa);
-        self.last_draw_cover_rect = cover;
-        self.last_draw_had_motion_cover = !reduce_motion
-            && motion.is_some_and(|mf| r.draw_motion_artwork(mf, cover, radius, sa));
-        if !self.last_draw_had_motion_cover
-            && !artwork.is_some_and(|url| {
-                r.draw_rounded_artwork(url, true, cover, radius, sa)
-                    || r.draw_rounded_artwork(url, false, cover, radius, sa)
-            })
-        {
-            r.fill_rounded_rect(cover, radius, white.with_alpha(0.10 * sa));
-            r.draw_icon(
-                SfIcon::MusicNote,
-                cover.inset(cover.w * 0.29, cover.h * 0.29),
-                white.with_alpha(0.6 * sa),
-            );
-        }
-        r.stroke_rounded_rect(cover, radius, white.with_alpha(0.15 * sa), 1.0);
-
-        let title = if smtc.title.is_empty() {
-            "未在播放"
-        } else {
-            &smtc.title
-        };
-        let artist = if connecting {
-            "正在加载…"
-        } else if smtc.artist.is_empty() {
-            "未在播放"
-        } else {
-            &smtc.artist
-        };
-        self.last_draw_title_rect = layout.title_rect;
-        r.draw_text(
-            title,
-            layout.title_rect,
-            19.0,
-            700,
-            white.with_alpha(sa),
-            TextAlign::Left,
-            true,
-            false,
+        self.draw_stage_cover(
+            r,
+            artwork,
+            motion,
+            StageCover {
+                rect: cover,
+                radius,
+                note: cover.inset(cover.w * 0.29, cover.h * 0.29),
+                rim: 0.15,
+                shadow: (8.0, 12.0, 0.18),
+            },
+            reduce_motion,
+            sa,
         );
-        r.draw_text(
-            artist,
+        self.draw_stage_title(r, &smtc.title, layout.title_rect, 19.0, sa, reduce_motion);
+        self.draw_stage_artist(
+            r,
+            &smtc.artist,
+            connecting,
             layout.artist_rect,
             15.0,
-            500,
-            white.with_alpha(0.76 * sa),
-            TextAlign::Left,
-            true,
-            false,
+            0.76 * sa,
+            reduce_motion,
         );
         self.last_draw_dots_btn_rect = layout.dots_btn;
 
         // Animated Lyrics panel (GPU Gaussian blur-fade-in via `lyrics_reveal_progress` + smooth slide)
+        self.draw_outgoing_lines(r, (1.0 - q_t) * sa);
         let lyr_alpha = (lyr_spring_t * (1.0 - q_t * 0.85) * sa).clamp(0.0, 1.0);
         if panel.h > 1.0 && lyr_alpha > 0.01 && (loading || lyrics.is_some()) {
             let lyr_dy = (1.0 - lyr_spring_t) * 24.0;
@@ -539,16 +511,18 @@ impl LyricsViewState {
         }
 
         self.was_showing_queue = self.show_queue;
-        let progress = layout.progress;
+        let bar_hov = self.controls.hover(LyricsControl::Progress);
+        let bar_held = self.controls.press(LyricsControl::Progress);
+        let progress = layout.progress.inset(0.0, -(1.0 * bar_hov + 1.2 * bar_held));
         self.progress_bar_rect = progress;
         self.last_draw_progress_area_rect =
             RectF::new(layout.left, progress.y - 9.0, layout.width, 44.0);
-        r.fill_rounded_rect(progress, 2.5, white.with_alpha(0.3 * sa));
+        r.fill_rounded_rect(progress, progress.h * 0.5, white.with_alpha(0.3 * sa));
         if smtc.duration_sec > 0.5 && !connecting {
             let fraction = (smtc.position_sec / smtc.duration_sec).clamp(0.0, 1.0) as f32;
             draw_smooth_progress_fill(r, progress, fraction, white.with_alpha(sa));
             self.hit_zones.push(LyricsHitZone {
-                rect: progress.inset(0.0, -9.0),
+                rect: layout.progress.inset(0.0, -9.0),
                 action: LyricsHitAction::ScrubProgressBar(progress),
                 line_idx: None,
             });
@@ -568,7 +542,7 @@ impl LyricsViewState {
                 times,
                 12.0,
                 500,
-                white.with_alpha(0.72 * sa),
+                white.with_alpha((0.72 + 0.24 * bar_held) * sa),
                 align,
                 true,
             );
@@ -589,36 +563,41 @@ impl LyricsViewState {
                 sa,
             );
         }
-        let translation = self.effective_show_translation();
+        let lyrics_ready = self.lyrics_available();
+        // 36 across, around the same centres as the 34 of the main window.
+        let corner = self.top_bar_inset - 1.0;
+        let fx = &self.controls;
+        let hit_zones = &mut self.hit_zones;
         let mut button =
-            |rect: RectF, icon: SfIcon, size: f32, action: LyricsHitAction, selected: bool| {
-                let hovered = rect.contains(pointer.0, pointer.1);
-                if selected || hovered {
-                    let alpha = if hovered && pressed {
-                        0.32
-                    } else if selected {
-                        0.21
+            |rect: RectF, icon: SfIcon, size: f32, action: LyricsHitAction, always_plate: bool| {
+                let Some(ctl) = LyricsControl::of(&action) else {
+                    return;
+                };
+                let on = if always_plate { 0.21 } else { 0.0 };
+                let plate = fx.plate_alpha(ctl, 0.12, 0.21, 0.32).max(on);
+                if plate > 0.004 {
+                    r.fill_rounded_rect(rect, rect.h * 0.5, white.with_alpha(plate * sa));
+                }
+                let size = size * fx.glyph_scale(ctl);
+                if ctl == LyricsControl::Play {
+                    if connecting {
+                        r.draw_loading_spinner(
+                            rect.center_x(),
+                            rect.center_y(),
+                            13.0,
+                            spinner,
+                            white.with_alpha(sa),
+                        );
                     } else {
-                        0.12
-                    };
-                    r.fill_rounded_rect(rect, rect.h * 0.5, white.with_alpha(alpha * sa));
-                }
-                if connecting && matches!(action, LyricsHitAction::TogglePlayPause) {
-                    r.draw_loading_spinner(
-                        rect.center_x(),
-                        rect.center_y(),
-                        13.0,
-                        spinner,
-                        white.with_alpha(sa),
-                    );
+                        fx.draw_play_pause(r, rect, size, white.with_alpha(sa));
+                    }
                 } else {
-                    r.draw_icon(
-                        icon,
-                        rect.inset((rect.w - size) * 0.5, (rect.h - size) * 0.5),
-                        white.with_alpha(sa),
-                    );
+                    let set_aside = !lyrics_ready
+                        && matches!(ctl, LyricsControl::Lyrics | LyricsControl::Translate);
+                    let alpha = if set_aside { 0.36 } else { 1.0 };
+                    r.draw_icon(icon, centered_square(rect, size), white.with_alpha(alpha * sa));
                 }
-                self.hit_zones.push(LyricsHitZone {
+                hit_zones.push(LyricsHitZone {
                     rect,
                     action,
                     line_idx: None,
@@ -632,7 +611,7 @@ impl LyricsViewState {
             true,
         );
         button(
-            RectF::new(win.x + 14.0, win.y + 10.0, 36.0, 36.0),
+            RectF::new(win.x + 14.0, win.y + corner, 36.0, 36.0),
             SfIcon::ChevronDown,
             19.0,
             LyricsHitAction::CloseLyrics,
@@ -662,74 +641,34 @@ impl LyricsViewState {
         .enumerate()
         {
             button(
-                RectF::new(
-                    win.right() - 48.0 - 40.0 * i as f32,
-                    win.y + 10.0,
-                    36.0,
-                    36.0,
-                ),
+                RectF::new(win.right() - corner - 36.0 - 42.0 * i as f32, win.y + corner, 36.0, 36.0),
                 icon,
                 15.0,
                 action,
                 false,
             );
         }
-        let play_icon = if smtc.status == "Playing" {
-            SfIcon::Pause
-        } else {
-            SfIcon::Play
-        };
-        let repeat_vis = eval_lyrics_repeat_visual(
-            self.repeat_mode,
-            repeat,
-            layout.transport_rects[4].contains(pointer.0, pointer.1),
-            pressed,
-        );
-        for (i, (icon, action, selected, size)) in [
-            (
-                SfIcon::Shuffle,
-                LyricsHitAction::ToggleShuffle,
-                shuffle,
-                19.0,
-            ),
-            (SfIcon::Prev, LyricsHitAction::PrevTrack, false, 30.0),
-            (play_icon, LyricsHitAction::TogglePlayPause, false, 40.0),
-            (SfIcon::Next, LyricsHitAction::NextTrack, false, 30.0),
-            (
-                repeat_vis.icon,
-                LyricsHitAction::ToggleRepeat,
-                repeat_vis.active_dot_color.is_some(),
-                19.0,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            button(layout.transport_rects[i], icon, size, action, selected);
+        let repeat_icon = eval_lyrics_repeat_visual(self.repeat_mode, repeat, false, false).icon;
+        for (rect, (icon, action, size)) in layout.transport_rects.into_iter().zip([
+            (SfIcon::Shuffle, LyricsHitAction::ToggleShuffle, 19.0),
+            (SfIcon::Prev, LyricsHitAction::PrevTrack, 30.0),
+            (SfIcon::Play, LyricsHitAction::TogglePlayPause, 40.0),
+            (SfIcon::Next, LyricsHitAction::NextTrack, 30.0),
+            (repeat_icon, LyricsHitAction::ToggleRepeat, 19.0),
+        ]) {
+            button(rect, icon, size, action, false);
         }
         self.last_draw_translate_btn_rect = layout.dock_rects[1];
-        for (i, (icon, action, active)) in [
-            (
-                SfIcon::LyricsBubble,
-                LyricsHitAction::ToggleLyricsVisible,
-                lyrics_visible,
-            ),
+        for (rect, (icon, action)) in layout.dock_rects.into_iter().zip([
+            (SfIcon::LyricsBubble, LyricsHitAction::ToggleLyricsVisible),
             (
                 SfIcon::Translate,
                 LyricsHitAction::OpenTranslationMenu(layout.dock_rects[1]),
-                translation || self.show_romaji,
             ),
-            (SfIcon::Comment, LyricsHitAction::OpenComments, false),
-            (
-                SfIcon::QueueList,
-                LyricsHitAction::ToggleLyricsQueue,
-                self.show_queue,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            button(layout.dock_rects[i], icon, 21.0, action, active);
+            (SfIcon::Comment, LyricsHitAction::OpenComments),
+            (SfIcon::QueueList, LyricsHitAction::ToggleLyricsQueue),
+        ]) {
+            button(rect, icon, 21.0, action, false);
         }
     }
 
@@ -782,24 +721,20 @@ impl LyricsViewState {
         // Interpolated Album Cover + Radius
         let cover = lerp_rect(wide.cov_rect, portrait.cover, pt);
         let radius = lerp_f32(wide.cov_radius, portrait.cover_radius, pt);
-        r.draw_soft_cover_shadow(cover, radius, 8.0, 12.0, lerp_f32(0.14, 0.18, pt) * sa);
-        self.last_draw_cover_rect = cover;
-        self.last_draw_had_motion_cover = !reduce_motion
-            && motion.is_some_and(|mf| r.draw_motion_artwork(mf, cover, radius, sa));
-        if !self.last_draw_had_motion_cover
-            && !artwork.is_some_and(|url| {
-                r.draw_rounded_artwork(url, true, cover, radius, sa)
-                    || r.draw_rounded_artwork(url, false, cover, radius, sa)
-            })
-        {
-            r.fill_rounded_rect(cover, radius, white.with_alpha(0.10 * sa));
-            r.draw_icon(
-                SfIcon::MusicNote,
-                cover.inset(cover.w * 0.29, cover.h * 0.29),
-                white.with_alpha(0.52 * sa),
-            );
-        }
-        r.stroke_rounded_rect(cover, radius, white.with_alpha(0.15 * sa), 1.0);
+        self.draw_stage_cover(
+            r,
+            artwork,
+            motion,
+            StageCover {
+                rect: cover,
+                radius,
+                note: cover.inset(cover.w * 0.29, cover.h * 0.29),
+                rim: 0.15,
+                shadow: (8.0, 12.0, lerp_f32(0.14, 0.18, pt)),
+            },
+            reduce_motion,
+            sa,
+        );
 
         // Interpolated Title, Artist & Dots Button (prevent title from overlapping shrinking cover)
         let mut title_r = lerp_rect(wide.title_rect, portrait.title_rect, pt);
@@ -813,42 +748,20 @@ impl LyricsViewState {
         }
         let title_sz = lerp_f32(wide.title_sz, 19.0, pt);
         let artist_sz = lerp_f32(wide.artist_sz, 15.0, pt);
-        let title = if smtc.title.is_empty() {
-            "未在播放"
-        } else {
-            &smtc.title
-        };
-        let artist = if connecting {
-            "正在加载…"
-        } else if smtc.artist.is_empty() {
-            "未在播放"
-        } else {
-            &smtc.artist
-        };
-        self.last_draw_title_rect = title_r;
         self.last_draw_dots_btn_rect = dots_r;
-        r.draw_text(
-            title,
-            title_r,
-            title_sz,
-            700,
-            white.with_alpha(sa),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        r.draw_text(
-            artist,
+        self.draw_stage_title(r, &smtc.title, title_r, title_sz, sa, reduce_motion);
+        self.draw_stage_artist(
+            r,
+            &smtc.artist,
+            connecting,
             artist_r,
             artist_sz,
-            500,
-            white.with_alpha(0.76 * sa),
-            TextAlign::Left,
-            true,
-            false,
+            0.76 * sa,
+            reduce_motion,
         );
         r.fill_rounded_rect(dots_r, dots_r.h * 0.5, white.with_alpha(0.16 * pt * sa));
-        r.draw_icon(SfIcon::MoreDots, dots_r.inset(8.5, 8.5), white.with_alpha(sa));
+        let dots_sz = lerp_f32(wide.dots_btn.w * 0.54, 21.0, pt);
+        r.draw_icon(SfIcon::MoreDots, centered_square(dots_r, dots_sz), white.with_alpha(sa));
         self.hit_zones.push(LyricsHitZone {
             rect: dots_r,
             action: LyricsHitAction::OpenMoreMenu(dots_r),
@@ -986,37 +899,35 @@ impl LyricsViewState {
         }
 
         // Interpolated 5 Transport Buttons
-        let play_icon = if smtc.status == "Playing" {
-            SfIcon::Pause
-        } else {
-            SfIcon::Play
-        };
-        let morph_rep_rect = lerp_rect(wide.transport_rects[4], portrait.transport_rects[4], pt);
-        let morph_rep_vis = eval_lyrics_repeat_visual(
-            self.repeat_mode,
-            repeat,
-            morph_rep_rect.contains(pointer.0, pointer.1),
-            pressed,
-        );
+        let repeat_vis = eval_lyrics_repeat_visual(self.repeat_mode, repeat, false, false);
         let specs = [
-            (SfIcon::Shuffle, LyricsHitAction::ToggleShuffle, shuffle, lerp_f32(wide.sz_sm, 19.0, pt)),
-            (SfIcon::Prev, LyricsHitAction::PrevTrack, false, lerp_f32(wide.sz_md, 30.0, pt)),
-            (play_icon, LyricsHitAction::TogglePlayPause, false, lerp_f32(wide.sz_lg, 40.0, pt)),
-            (SfIcon::Next, LyricsHitAction::NextTrack, false, lerp_f32(wide.sz_md, 30.0, pt)),
+            (SfIcon::Shuffle, LyricsHitAction::ToggleShuffle, shuffle, lerp_f32(wide.sz_sm * 0.58, 19.0, pt)),
+            (SfIcon::Prev, LyricsHitAction::PrevTrack, false, lerp_f32(wide.sz_md * 0.56, 30.0, pt)),
+            (SfIcon::Play, LyricsHitAction::TogglePlayPause, false, lerp_f32(wide.sz_lg * 0.56, 40.0, pt)),
+            (SfIcon::Next, LyricsHitAction::NextTrack, false, lerp_f32(wide.sz_md * 0.56, 30.0, pt)),
             (
-                morph_rep_vis.icon,
+                repeat_vis.icon,
                 LyricsHitAction::ToggleRepeat,
-                morph_rep_vis.active_dot_color.is_some(),
-                lerp_f32(wide.sz_sm, 19.0, pt),
+                repeat_vis.active_dot_color.is_some(),
+                lerp_f32(wide.sz_sm * 0.58, 19.0, pt),
             ),
         ];
         for (i, (ic, act, selected, sz)) in specs.into_iter().enumerate() {
             let rect = lerp_rect(wide.transport_rects[i], portrait.transport_rects[i], pt);
             if selected {
-                r.fill_rounded_rect(rect, rect.h * 0.5, white.with_alpha(0.20 * sa));
+                // The wide layout marks an active mode with a dot, the narrow one with a plate.
+                r.fill_rounded_rect(rect, rect.h * 0.5, white.with_alpha(0.21 * pt * sa));
+                r.fill_circle(
+                    rect.center_x(),
+                    wide.toggle_active_dot_cy,
+                    2.0,
+                    white.with_alpha(0.94 * (1.0 - pt * 4.0).max(0.0) * sa),
+                );
             }
             if connecting && i == 2 {
                 r.draw_loading_spinner(rect.center_x(), rect.center_y(), 13.0, spinner, white.with_alpha(sa));
+            } else if i == 2 {
+                self.controls.draw_play_pause(r, rect, sz, white.with_alpha(sa));
             } else {
                 r.draw_icon(ic, rect.inset((rect.w - sz) * 0.5, (rect.h - sz) * 0.5), white.with_alpha(sa));
             }
@@ -1028,7 +939,9 @@ impl LyricsViewState {
         }
 
         // Top window buttons (always crisp & clickable during morph)
-        let close_btn = RectF::new(win.x + 14.0, win.y + 10.0, 36.0, 36.0);
+        // 36 across, around the same centres as the 34 of the main window.
+        let corner = self.top_bar_inset - 1.0;
+        let close_btn = RectF::new(win.x + 14.0, win.y + corner, 36.0, 36.0);
         r.draw_icon(SfIcon::ChevronDown, close_btn.inset(8.5, 8.5), white.with_alpha(sa));
         self.hit_zones.push(LyricsHitZone {
             rect: close_btn,
@@ -1043,24 +956,26 @@ impl LyricsViewState {
             ),
             (SfIcon::WinMinimize, LyricsHitAction::WinMinimize),
             (
-                if self.is_fullscreen {
-                    SfIcon::FullscreenExit
-                } else {
-                    SfIcon::FullscreenEnter
-                },
+                if self.is_fullscreen { SfIcon::FullscreenExit } else { SfIcon::FullscreenEnter },
                 LyricsHitAction::ToggleFullscreen,
             ),
         ]
         .into_iter()
         .enumerate()
         {
-            let b = RectF::new(win.right() - 48.0 - 40.0 * i as f32, win.y + 10.0, 36.0, 36.0);
+            let b = RectF::new(win.right() - corner - 36.0 - 42.0 * i as f32, win.y + corner, 36.0, 36.0);
             r.draw_icon(ic, b.inset(10.5, 10.5), white.with_alpha(sa));
             self.hit_zones.push(LyricsHitZone {
                 rect: b,
                 action: act,
                 line_idx: None,
             });
+        }
+
+        // The wide layout's corner buttons leave before the dock takes over
+        let corner_a = (1.0 - pt * 3.0).clamp(0.0, 1.0) * sa;
+        if corner_a > 0.02 {
+            self.draw_bottom_right_glass_controls(r, win, corner_a);
         }
 
         // Portrait bottom dock crossfades in by `pt`

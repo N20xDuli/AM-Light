@@ -273,6 +273,16 @@ impl AppUi {
                             self.control_player("seek", Some(clamped));
                         }
                     }
+                    smtc::SmtcPublishedCommand::Shuffle(on) => {
+                        if self.shuffle_on != on {
+                            self.apply_shuffle_mode(on);
+                        }
+                    }
+                    smtc::SmtcPublishedCommand::Repeat(mode) => {
+                        if self.repeat_mode != mode {
+                            self.apply_repeat_mode(mode);
+                        }
+                    }
                 }
             }
         }
@@ -564,7 +574,7 @@ impl AppUi {
                         self.search_debounce_abort = None;
                         let q = self.search_query.trim().to_string();
                         if !q.is_empty() && q != self.last_dispatched_query {
-                            self.dispatch_search(q);
+                            self.dispatch_typed_search(q);
                         }
                     }
                 }
@@ -598,6 +608,9 @@ impl AppUi {
                             self.search_loading = false;
                             self.search_task_abort = None;
                             self.search_error = Some(e);
+                            if self.search_completed_query != self.last_dispatched_query {
+                                self.clear_search_results();
+                            }
                         }
                     }
                 },
@@ -2032,11 +2045,7 @@ impl AppUi {
                     // Monotonic native-stream guard: never let an out-of-order/stale async snapshot
                     // (e.g. intermediate `"Paused"` from `control("next")` or older track) clobber
                     // the live authoritative `native_player` state!
-                    if matches!(
-                        st.backend_mode.as_str(),
-                        "netease" | "qqmusic" | "local" | "am-pending" | "bilibili" | "custom-source"
-                    ) && native_player::is_active()
-                    {
+                    if is_native_player_tag(&st.backend_mode) && native_player::is_active() {
                         let cur_seq = native_player::state_seq();
                         let live = native_player::get_playback_state();
                         let same_live_track = (!st.title.is_empty()
@@ -2445,13 +2454,18 @@ impl AppUi {
                     }
                 }
                 AsyncMsg::BannerNotice(s) => self.set_banner(s, false),
-                AsyncMsg::BannerError(s) => {
-                    self.playback_loading = false;
-                    self.playback_loading_started = None;
-                    self.playback_loading_track_id = None;
-                    self.playback_loading_container_id = None;
-                    self.set_banner(s, true);
+                AsyncMsg::AmLibraryItemAdded => {
+                    // The library pages read their lists anew the next time they are opened.
+                    for be in [PlaybackBackend::AppleMusicNative, PlaybackBackend::AppleMusicWeb] {
+                        for key in ["recent", "artists", "albums", "songs", "playlists"] {
+                            self.lib_route_fetched_at
+                                .remove(&Self::lib_route_cache_key(be, key));
+                        }
+                    }
+                    self.set_banner("已添加到资料库".to_string(), false);
                 }
+                // Says nothing about a song being started: that is `TrackStartFailed`.
+                AsyncMsg::BannerError(s) => self.set_banner(s, true),
                 AsyncMsg::TrackStartFailed { request, error, auto } => {
                     self.on_track_start_failed(request, error, auto);
                 }
@@ -3995,7 +4009,7 @@ impl AppUi {
                 self.search_debounce_abort = None;
                 let q = self.search_query.trim().to_string();
                 if !q.is_empty() && q != self.last_dispatched_query {
-                    self.dispatch_search(q);
+                    self.dispatch_typed_search(q);
                 }
             }
         }
@@ -4047,6 +4061,13 @@ impl AppUi {
 
     pub(in crate::app_ui) fn set_banner_with_duration(&mut self, msg: String, is_err: bool, duration_ms: u64) {
         self.banner_duration_ms = duration_ms.max(1500);
+        let replaces = self
+            .banner_text
+            .as_ref()
+            .is_some_and(|(old, old_err, _)| *old != msg || *old_err != is_err);
+        if replaces && !self.settings.reduce_motion && self.banner_toast_spring.value > 0.5 {
+            self.banner_swap_t = 0.0;
+        }
         self.banner_text = Some((msg, is_err, Instant::now()));
         self.banner_hovered = false;
         self.banner_can_expand = false;
@@ -4178,6 +4199,12 @@ impl AppUi {
         track: Option<&AgentTrackInput>,
         container_id: Option<String>,
     ) {
+        if !self.playback_loading {
+            self.loading_replaces = Some((
+                smtc_meta_key(&self.smtc.title, &self.smtc.artist),
+                self.live_position(),
+            ));
+        }
         self.playback_loading = true;
         self.playback_loading_started = Some(Instant::now());
         self.playback_loading_container_id = container_id;
@@ -4335,6 +4362,16 @@ impl AppUi {
                 .map(|t| t.elapsed().as_millis())
                 .unwrap_or(9999);
 
+            if elapsed_ms < 5200
+                && matches!(st.backend_mode.as_str(), "web-am" | "spotify")
+                && self.loading_replaces.as_ref().is_some_and(|(song, at)| {
+                    // The same song started over reports from 0:00 again.
+                    *song == cur_mk && *at > 2.0 && st.position_sec > *at - 1.0
+                })
+            {
+                return;
+            }
+
             // Adopt resolved `storeAdamID` immediately once `resolved_epoch >= loading_cmd_epoch`
             // (eliminates the 5.2s `0.00s` freeze on `i.xxxx` library tracks & regional store aliases!)
             if let Some((ref agent_aid, _, _, _, resolved_ep)) = live_agent {
@@ -4365,18 +4402,8 @@ impl AppUi {
                 let epoch_resolved = live_agent
                     .as_ref()
                     .is_some_and(|(_, _, _, _, ep)| *ep > 0 && *ep >= self.loading_cmd_epoch);
-                let is_native_or_managed = matches!(
-                    st.backend_mode.as_str(),
-                    "netease"
-                        | "qqmusic"
-                        | "kugou"
-                        | "local"
-                        | "am-pending"
-                        | "bilibili"
-                        | "custom-source"
-                        | "web-am"
-                        | "spotify"
-                );
+                let is_native_or_managed = is_native_player_tag(&st.backend_mode)
+                    || matches!(st.backend_mode.as_str(), "web-am" | "spotify");
                 let got_match = st.adam_id.as_deref() == Some(want_aid.as_str())
                     || (epoch_resolved && st.backend_mode == "agent")
                     || (is_native_or_managed
@@ -4572,17 +4599,8 @@ impl AppUi {
             }
         }
 
-        let is_managed_backend = matches!(
-            st.backend_mode.as_str(),
-            "agent"
-                | "netease"
-                | "qqmusic"
-                | "local"
-                | "am-pending"
-                | "bilibili"
-                | "web-am"
-                | "spotify"
-        );
+        let is_managed_backend = is_native_player_tag(&st.backend_mode)
+            || matches!(st.backend_mode.as_str(), "agent" | "web-am" | "spotify");
         let is_external_smtc = live_agent.is_none() && !is_managed_backend;
 
         // Compensate sample age accurately across BOTH managed backends (`native_player`,
@@ -5146,9 +5164,10 @@ impl AppUi {
                                     self.post_resume_sync_until = None;
                                 } else if err.abs() <= 0.012 {
                                     st.position_sec = pred_clamped;
-                                } else if active_be.uses_native_stream_player()
+                                } else if active_be == PlaybackBackend::Bilibili
                                     && err.abs() > 0.04
                                 {
+                                    // A video follows its sound exactly; a song eases a small error away.
                                     self.playhead_anchor_sec = st.position_sec;
                                     self.playhead_anchor_inst = now;
                                 } else if err.abs() <= 0.65 {

@@ -104,6 +104,8 @@ pub struct CommentsModalState {
     pub scroll_target_y: f32,
     pub max_scroll_y: f32,
     pub open_t: f32,
+    open_vel: f32,
+    scroll_vel: f32,
     pub modal_rect: RectF,
     pub list_rect: RectF,
     /// Effective Light/Dark appearance for this frame (the Lyrics page itself is always dark).
@@ -136,6 +138,8 @@ impl Default for CommentsModalState {
             scroll_target_y: 0.0,
             max_scroll_y: 0.0,
             open_t: 0.0,
+            open_vel: 0.0,
+            scroll_vel: 0.0,
             modal_rect: RectF::default(),
             list_rect: RectF::default(),
             light: false,
@@ -152,7 +156,6 @@ impl CommentsModalState {
         platform: CommentPlatform,
     ) -> Option<(u64, CommentsFetchRequest)> {
         if !self.open {
-            self.open_t = 0.0;
             self.last_frame_at = None;
         }
         self.open = true;
@@ -295,10 +298,24 @@ impl CommentsModalState {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.open
-            && (self.loading
-                || self.open_t < 0.999
-                || (self.scroll_y - self.scroll_target_y).abs() > 0.25)
+        if !self.open {
+            return self.open_t > 0.0;
+        }
+        self.loading
+            || self.open_t != 1.0
+            || self.scroll_y != self.scroll_target_y
+    }
+
+    /// Fades a closed modal out. Opening is timed while it is drawn.
+    pub fn step_closing(&mut self, dt: f32, reduce_motion: bool) {
+        if self.open || self.open_t <= 0.0 {
+            return;
+        }
+        if reduce_motion {
+            (self.open_t, self.open_vel) = (0.0, 0.0);
+        } else {
+            pace::glide(&mut self.open_t, &mut self.open_vel, 0.0, dt, pace::DIALOG_OUT, 0.004);
+        }
     }
 
     pub fn scroll_by(&mut self, px: f32, reduce_motion: bool) {
@@ -595,7 +612,19 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn draw_comments_modal(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
+        let light = self.comments_modal.light;
+        let prev_theme_light = Theme::is_light();
+        let prev_r_light = r.is_light_mode();
         if !self.comments_modal.open {
+            if self.comments_modal.open_t > 0.01 {
+                let hits = self.hit_regions.len();
+                Theme::set_light_mode(light);
+                r.set_light_mode(light);
+                self.draw_comments_modal_inner(r, win_rect, light);
+                Theme::set_light_mode(prev_theme_light);
+                r.set_light_mode(prev_r_light);
+                self.hit_regions.truncate(hits);
+            }
             return;
         }
         self.sync_comments_modal_track();
@@ -611,21 +640,20 @@ impl AppUi {
         {
             let st = &mut self.comments_modal;
             if reduce_motion {
-                st.open_t = 1.0;
+                (st.open_t, st.open_vel) = (1.0, 0.0);
                 st.scroll_y = st.scroll_target_y;
             } else {
-                st.open_t = (st.open_t + dt / 0.22).min(1.0);
-                let k = 1.0 - (-18.0 * dt).exp();
-                st.scroll_y += (st.scroll_target_y - st.scroll_y) * k;
-                if (st.scroll_y - st.scroll_target_y).abs() < 0.25 {
-                    st.scroll_y = st.scroll_target_y;
-                }
+                pace::glide(&mut st.open_t, &mut st.open_vel, 1.0, dt, pace::DIALOG_IN, 0.002);
+                step_scroll(
+                    &mut st.scroll_y,
+                    &mut st.scroll_vel,
+                    st.scroll_target_y,
+                    dt,
+                    SCROLL_OMEGA,
+                );
             }
         }
 
-        let light = self.comments_modal.light;
-        let prev_theme_light = Theme::is_light();
-        let prev_r_light = r.is_light_mode();
         Theme::set_light_mode(light);
         r.set_light_mode(light);
         self.draw_comments_modal_inner(r, win_rect, light);
@@ -639,7 +667,7 @@ impl AppUi {
         let dropdown_platforms = dropdown_open.then(comments::available_platforms);
         let lay = compute_comments_modal_layout(win_rect, dropdown_platforms.as_deref());
         let t = self.comments_modal.open_t.clamp(0.0, 1.0);
-        let ease = 1.0 - (1.0 - t).powi(3);
+        let ease = smoothstep(0.0, 0.7, t);
         let (mx, my) = self.mouse_pos;
         let mouse_down = self.mouse_down;
         self.comments_modal.modal_rect = lay.modal;
@@ -651,7 +679,7 @@ impl AppUi {
             action: UiAction::Comments(CommentsModalAction::Close),
         });
 
-        let lift = (1.0 - ease) * 14.0;
+        let lift = (1.0 - t) * 14.0;
         let modal = RectF::new(lay.modal.x, lay.modal.y + lift, lay.modal.w, lay.modal.h);
         let dy = modal.y - lay.modal.y;
         let shift = |rc: RectF| RectF::new(rc.x, rc.y + dy, rc.w, rc.h);
@@ -867,7 +895,8 @@ impl AppUi {
         platforms: &[CommentPlatform],
     ) {
         let (mx, my) = self.mouse_pos;
-        r.draw_liquid_glass_more_popover(menu, 18.0, 1.0, 0.9, 0.0, self.glass_off());
+        let radius = r.menu_radius(18.0);
+        r.draw_liquid_glass_more_popover(menu, radius, 1.0, 0.9, 0.0, self.glass_off());
         self.hit_regions.push(HitRegion {
             rect: menu,
             action: UiAction::SwallowClick,
@@ -885,11 +914,11 @@ impl AppUi {
                 } else {
                     Color::rgba(255, 255, 255, 0.095)
                 };
-                r.fill_rounded_rect(row, row.h * 0.5, pill_col);
+                r.fill_menu_row(row, pill_col);
             }
             r.draw_text(
                 p.short_label(),
-                RectF::new(row.x + 10.0, row.y, row.w - 40.0, row.h),
+                RectF::new(row.x + 30.0, row.y, row.w - 40.0, row.h),
                 14.0,
                 500,
                 pal.text_primary,
@@ -898,11 +927,7 @@ impl AppUi {
                 false,
             );
             if *p == self.comments_modal.platform {
-                r.draw_icon(
-                    SfIcon::Check,
-                    RectF::new(row.right() - 26.0, row.center_y() - 7.0, 14.0, 14.0),
-                    pal.text_primary,
-                );
+                r.draw_menu_mark(row, pal.text_primary);
             }
             self.hit_regions.push(HitRegion {
                 rect: row,

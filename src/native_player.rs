@@ -44,6 +44,9 @@ use windows::Win32::System::Variant::VT_I8;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 mod bitperfect;
+mod declick;
+mod handover;
+pub use handover::set_next_song_callback;
 pub use bitperfect::{
     bitperfect_status_rev, bitperfect_status_text, is_enabled as is_bitperfect_enabled,
     set_enabled as set_bitperfect_enabled,
@@ -2033,8 +2036,14 @@ fn clamp_wasapi_write_avail(
     step_src_per_out: f64,
     eof: bool,
 ) -> u32 {
-    if eof || raw_avail == 0 {
-        return raw_avail;
+    if eof {
+        // Only what is left plus the filter's tail: silence behind the last note would delay the
+        // next song.
+        let left = (pcm_len + SINC_HALF + 1) as f64 / step_src_per_out.max(1e-6);
+        return raw_avail.min((left.ceil() as u32).max(64));
+    }
+    if raw_avail == 0 {
+        return 0;
     }
     let usable_src = pcm_len.saturating_sub(SINC_HALF + 2);
     if usable_src == 0 {
@@ -2042,6 +2051,14 @@ fn clamp_wasapi_write_avail(
     }
     let max_out = ((usable_src as f64) / step_src_per_out.max(1e-6)).floor() as u32;
     raw_avail.min(max_out)
+}
+
+/// How many of the last `written` frames are only silence behind the end of the song. When the
+/// rates differ, the resampler still held the middle of its window back.
+fn silent_frames(written: u32, pcm_len: usize, step_src_per_out: f64) -> u32 {
+    let held = if step_src_per_out == 1.0 { 0 } else { SINC_HALF + 1 };
+    let sound = (pcm_len + held) as f64 / step_src_per_out.max(1e-6);
+    written.saturating_sub(sound.ceil() as u32)
 }
 
 #[inline]
@@ -2352,13 +2369,7 @@ impl PolyphaseSincResampler {
         if self.exact_ratio > 0 {
             let base = self.exact_phase_idx * SINC_TAPS;
             let row = &self.table[base..base + SINC_TAPS];
-            let mut acc_l = 0.0f32;
-            let mut acc_r = 0.0f32;
-            for k in 0..SINC_TAPS {
-                let w = row[k];
-                acc_l += sl[k] * w;
-                acc_r += sr[k] * w;
-            }
+            let out = fir_stereo(sl, sr, row, row, 0.0);
             self.exact_phase_idx += 1;
             if self.exact_phase_idx >= self.exact_ratio {
                 self.exact_phase_idx = 0;
@@ -2369,24 +2380,17 @@ impl PolyphaseSincResampler {
                     self.push_ring([0.0, 0.0]);
                 }
             }
-            return [acc_l, acc_r];
+            return out;
         }
 
         let scaled = (self.phase * (SINC_PHASES as f64)).clamp(0.0, SINC_PHASES as f64);
         let p0 = (scaled.floor() as usize).min(SINC_PHASES - 1);
         let p1 = p0 + 1;
         let alpha = (scaled - (p0 as f64)) as f32;
-        let one_minus = 1.0 - alpha;
         let row0 = &self.table[p0 * SINC_TAPS..(p0 + 1) * SINC_TAPS];
         let row1 = &self.table[p1 * SINC_TAPS..(p1 + 1) * SINC_TAPS];
 
-        let mut acc_l = 0.0f32;
-        let mut acc_r = 0.0f32;
-        for k in 0..SINC_TAPS {
-            let w = row0[k] * one_minus + row1[k] * alpha;
-            acc_l += sl[k] * w;
-            acc_r += sr[k] * w;
-        }
+        let out = fir_stereo(sl, sr, row0, row1, alpha);
 
         self.phase += self.step;
         while self.phase >= 1.0 {
@@ -2399,8 +2403,53 @@ impl PolyphaseSincResampler {
             }
         }
 
-        [acc_l, acc_r]
+        out
     }
+}
+
+/// Both channels through the filter row `alpha` of the way from `row0` to `row1`. Four lanes at a
+/// time by hand: the compiler may not reorder float sums, so it leaves the plain loop scalar.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn fir_stereo(l: &[f32], r: &[f32], row0: &[f32], row1: &[f32], alpha: f32) -> [f32; 2] {
+    use std::arch::x86_64::*;
+    const _: () = assert!(SINC_TAPS % 4 == 0);
+    assert!(
+        l.len() == SINC_TAPS
+            && r.len() == SINC_TAPS
+            && row0.len() == SINC_TAPS
+            && row1.len() == SINC_TAPS
+    );
+    let sum = |v: __m128| -> f32 {
+        let mut lanes = [0.0f32; 4];
+        unsafe { _mm_storeu_ps(lanes.as_mut_ptr(), v) };
+        (lanes[0] + lanes[2]) + (lanes[1] + lanes[3])
+    };
+    // SAFETY: SSE2 is part of the x86_64 baseline and every slice holds SINC_TAPS samples.
+    unsafe {
+        let a = _mm_set1_ps(alpha);
+        let (mut acc_l, mut acc_r) = (_mm_setzero_ps(), _mm_setzero_ps());
+        for k in (0..SINC_TAPS).step_by(4) {
+            let w0 = _mm_loadu_ps(row0.as_ptr().add(k));
+            let w1 = _mm_loadu_ps(row1.as_ptr().add(k));
+            let w = _mm_add_ps(w0, _mm_mul_ps(_mm_sub_ps(w1, w0), a));
+            acc_l = _mm_add_ps(acc_l, _mm_mul_ps(_mm_loadu_ps(l.as_ptr().add(k)), w));
+            acc_r = _mm_add_ps(acc_r, _mm_mul_ps(_mm_loadu_ps(r.as_ptr().add(k)), w));
+        }
+        [sum(acc_l), sum(acc_r)]
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn fir_stereo(l: &[f32], r: &[f32], row0: &[f32], row1: &[f32], alpha: f32) -> [f32; 2] {
+    let mut out = [0.0f32; 2];
+    for k in 0..SINC_TAPS {
+        let w = row0[k] + (row1[k] - row0[k]) * alpha;
+        out[0] += l[k] * w;
+        out[1] += r[k] * w;
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4037,6 +4086,9 @@ struct RangeProxyShared {
     inflight: Mutex<HashMap<u64, (Arc<tokio::sync::Mutex<()>>, usize)>>,
     spool: Mutex<Option<Arc<ProxySpool>>>,
     passthrough_only: AtomicBool,
+    reading_ahead: AtomicBool,
+    /// Block the player reads from.
+    playing_block: AtomicU64,
     write_through: Option<RangeProxyWriteThrough>,
     nonce: u64,
 }
@@ -4048,6 +4100,8 @@ impl RangeProxyShared {
             inflight: Mutex::new(HashMap::new()),
             spool: Mutex::new(None),
             passthrough_only: AtomicBool::new(false),
+            reading_ahead: AtomicBool::new(false),
+            playing_block: AtomicU64::new(0),
             write_through,
             nonce: RANGE_PROXY_NONCE.fetch_add(1, Ordering::Relaxed),
         }
@@ -4168,6 +4222,13 @@ impl ProxyCtx {
             .unwrap_or_else(|| self.cfg.default_content_type.to_string())
     }
 
+    /// The next request starts with the candidate after the current one.
+    fn skip_upstream(&self) {
+        if let Ok(mut g) = self.obs.lock() {
+            g.active_url_idx = g.active_url_idx.wrapping_add(1);
+        }
+    }
+
     fn current_spool(&self) -> Option<Arc<ProxySpool>> {
         self.shared.spool.lock().ok().and_then(|g| g.clone())
     }
@@ -4200,6 +4261,51 @@ impl ProxyCtx {
         {
             self.store_block(0, Arc::new(seed.data), seed.total);
         }
+    }
+
+    /// Keeps downloading after `blk` in the background, whatever the player does meanwhile, so a
+    /// network that stops for a while is not heard.
+    fn read_ahead(&self, blk: u64, shutdown_rx: &tokio::sync::watch::Receiver<bool>) {
+        self.shared.playing_block.store(blk, Ordering::Release);
+        if self.next_block_ahead().is_none()
+            || self.shared.reading_ahead.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let ctx = self.clone();
+        let mut shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut failed = false;
+                while let Some(n) = ctx.next_block_ahead() {
+                    if proxy_get_block(&ctx, n, &mut shutdown_rx).await.is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+                ctx.shared.reading_ahead.store(false, Ordering::Release);
+                // The player may have moved on between the last look and the line above.
+                if failed
+                    || ctx.next_block_ahead().is_none()
+                    || ctx.shared.reading_ahead.swap(true, Ordering::AcqRel)
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// The first missing block after the one being played, within the distance worth keeping.
+    fn next_block_ahead(&self) -> Option<u64> {
+        let n_blocks = self.known_total()?.div_ceil(RANGE_PROXY_BLOCK_BYTES);
+        let from = self.shared.playing_block.load(Ordering::Acquire) + 1;
+        let b = self.shared.blocks.lock().ok()?;
+        let ahead = if b.disk.is_some() {
+            RANGE_PROXY_READ_AHEAD_BLOCKS
+        } else {
+            RANGE_PROXY_RAM_BLOCKS as u64 - 2
+        };
+        (from..n_blocks.min(from + ahead)).find(|n| !b.ram.contains_key(n) && !b.on_disk.contains(n))
     }
 
     fn lookup_block(&self, blk: u64) -> Option<Arc<Vec<u8>>> {
@@ -4424,90 +4530,176 @@ async fn proxy_get_block(
     if ctx.shared.passthrough_only.load(Ordering::Acquire) {
         return Err(BlockFetchError::Passthrough);
     }
-    let total = ctx.known_total();
     let blk_start = blk * RANGE_PROXY_BLOCK_BYTES;
-    let blk_end = match total {
-        Some(t) if blk_start >= t => return Err(BlockFetchError::Status(416)),
-        Some(t) => (blk_start + RANGE_PROXY_BLOCK_BYTES).min(t) - 1,
-        None => blk_start + RANGE_PROXY_BLOCK_BYTES - 1,
-    };
-    let range = format!("bytes={blk_start}-{blk_end}");
-    let mut resp = match send_upstream_with_failover(
-        &ctx.cfg,
-        &ctx.obs,
-        reqwest::Method::GET,
-        Some(&range),
-        &ctx.stop,
-        shutdown_rx,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(_) if ctx.is_stopped(shutdown_rx) => return Err(BlockFetchError::Cancelled),
-        Err((code, _)) => return Err(BlockFetchError::Status(code)),
-    };
-    let status = resp.status().as_u16();
-    let ct = pick_proxy_content_type(
-        resp.headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok()),
-        ctx.cfg.default_content_type,
-    );
-    if status == 200 {
-        // Upstream ignores `Range`: switch the whole stream to ONE sequential spool download.
-        return if ctx.start_spool(resp, ct, shutdown_rx.clone()).is_some() {
-            Err(BlockFetchError::SwitchedToSpool)
-        } else {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut retry = BlockRetry::new(ctx.known_total().is_some());
+    // Each round asks for what is still missing: a dropped connection costs only its own tail.
+    loop {
+        let total = ctx.known_total();
+        let blk_end = match total {
+            Some(t) if blk_start >= t => return Err(BlockFetchError::Status(416)),
+            Some(t) => (blk_start + RANGE_PROXY_BLOCK_BYTES).min(t) - 1,
+            None => blk_start + RANGE_PROXY_BLOCK_BYTES - 1,
+        };
+        let from = blk_start + buf.len() as u64;
+        let range = format!("bytes={from}-{blk_end}");
+        let sent = send_upstream_with_failover(
+            &ctx.cfg,
+            &ctx.obs,
+            reqwest::Method::GET,
+            Some(&range),
+            &ctx.stop,
+            shutdown_rx,
+        );
+        let sent = match retry.stall_limit {
+            Some(limit) => tokio::time::timeout(limit, sent)
+                .await
+                .unwrap_or_else(|_| Err((504, "upstream stalled".to_string()))),
+            None => sent.await,
+        };
+        let mut resp = match sent {
+            Ok(r) => r,
+            Err(_) if ctx.is_stopped(shutdown_rx) => return Err(BlockFetchError::Cancelled),
+            Err((code, _)) => {
+                if is_transient_upstream_status(code) && retry.wait(shutdown_rx).await {
+                    continue;
+                }
+                return Err(BlockFetchError::Status(code));
+            }
+        };
+        let status = resp.status().as_u16();
+        let ct = pick_proxy_content_type(
+            resp.headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            ctx.cfg.default_content_type,
+        );
+        if status == 200 && buf.is_empty() {
+            // Upstream ignores `Range`: switch the whole stream to ONE sequential spool download.
+            return if ctx.start_spool(resp, ct, shutdown_rx.clone()).is_some() {
+                Err(BlockFetchError::SwitchedToSpool)
+            } else {
+                ctx.shared.passthrough_only.store(true, Ordering::Release);
+                Err(BlockFetchError::Passthrough)
+            };
+        }
+        if status != 206 {
+            return Err(BlockFetchError::Status(502));
+        }
+        let (bounds, cr_total) = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(parse_content_range_bounds)
+            .unwrap_or((None, None));
+        if total.is_some() && cr_total.is_some() && total != cr_total {
+            // Another file behind a fallback address: its bytes must not be mixed into this one.
+            ctx.skip_upstream();
+            if retry.wait(shutdown_rx).await {
+                continue;
+            }
+            return Err(BlockFetchError::Status(502));
+        }
+        let new_total = total.or(cr_total);
+        let Some((s, e)) = bounds else {
+            return Err(BlockFetchError::Status(502));
+        };
+        let full_end = new_total.map(|t| (blk_start + RANGE_PROXY_BLOCK_BYTES).min(t) - 1);
+        if s != from || new_total.is_none() || Some(e) != full_end {
+            // Unaligned / capped / unknown-length `206`s: fall back to plain passthrough.
             ctx.shared.passthrough_only.store(true, Ordering::Release);
-            Err(BlockFetchError::Passthrough)
-        };
-    }
-    if status != 206 {
-        return Err(BlockFetchError::Status(502));
-    }
-    let (bounds, cr_total) = resp
-        .headers()
-        .get(reqwest::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .map(parse_content_range_bounds)
-        .unwrap_or((None, None));
-    let new_total = total.or(cr_total);
-    let Some((s, e)) = bounds else {
-        return Err(BlockFetchError::Status(502));
-    };
-    let full_end = new_total.map(|t| (blk_start + RANGE_PROXY_BLOCK_BYTES).min(t) - 1);
-    if s != blk_start || new_total.is_none() || Some(e) != full_end {
-        // Unaligned / capped / unknown-length `206`s: fall back to plain passthrough.
-        ctx.shared.passthrough_only.store(true, Ordering::Release);
-        return Err(BlockFetchError::Passthrough);
-    }
-    if let Ok(mut g) = ctx.obs.lock() {
-        g.content_length = new_total;
-        g.content_type = Some(ct);
-    }
-    let expected = (e - s + 1) as usize;
-    let mut buf: Vec<u8> = Vec::with_capacity(expected);
-    while buf.len() < expected {
-        if ctx.is_stopped(shutdown_rx) {
-            return Err(BlockFetchError::Cancelled);
+            return Err(BlockFetchError::Passthrough);
         }
-        let next = tokio::select! {
-            _ = shutdown_rx.wait_for(|&v| v) => return Err(BlockFetchError::Cancelled),
-            res = resp.chunk() => res,
-        };
-        match next {
-            Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
-            Ok(None) => break,
-            Err(_) => return Err(BlockFetchError::Status(502)),
+        if let Ok(mut g) = ctx.obs.lock() {
+            g.content_length = new_total;
+            g.content_type = Some(ct);
+        }
+        let expected = (e - blk_start + 1) as usize;
+        buf.reserve_exact(expected - buf.len());
+        let received_before = buf.len();
+        while buf.len() < expected {
+            if ctx.is_stopped(shutdown_rx) {
+                return Err(BlockFetchError::Cancelled);
+            }
+            let next = tokio::select! {
+                _ = shutdown_rx.wait_for(|&v| v) => return Err(BlockFetchError::Cancelled),
+                res = tokio::time::timeout(RANGE_PROXY_BODY_STALL, resp.chunk()) => res,
+            };
+            match next {
+                Ok(Ok(Some(chunk))) => {
+                    let take = chunk.len().min(expected - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                _ => break,
+            }
+        }
+        if buf.len() == expected {
+            let data = Arc::new(buf);
+            ctx.store_block(blk, Arc::clone(&data), new_total);
+            return Ok(data);
+        }
+        if buf.len() > received_before {
+            retry = BlockRetry::new(true);
+        }
+        // This source broke off mid-block: the next round starts with the following candidate.
+        ctx.skip_upstream();
+        if !retry.wait(shutdown_rx).await {
+            return Err(if ctx.is_stopped(shutdown_rx) {
+                BlockFetchError::Cancelled
+            } else {
+                BlockFetchError::Status(502)
+            });
         }
     }
-    if buf.len() < expected {
-        return Err(BlockFetchError::Status(502));
+}
+
+/// Bytes that stop coming for this long mean a dead connection (sleep, Wi-Fi change), not a slow one.
+const RANGE_PROXY_BODY_STALL: Duration = Duration::from_secs(8);
+/// How long a stream that already delivered data is retried before the listener sees an error.
+const RANGE_PROXY_RETRY_BUDGET: Duration = Duration::from_secs(12);
+/// Blocks fetched ahead of the one being played when they can be kept on disk: about 40 seconds
+/// of 24-bit/192 kHz FLAC, most of a song in CD quality.
+const RANGE_PROXY_READ_AHEAD_BLOCKS: u64 = 32;
+
+fn is_transient_upstream_status(code: u16) -> bool {
+    matches!(code, 408 | 429 | 500 | 502 | 504)
+}
+
+/// Backoff between attempts at one block.
+struct BlockRetry {
+    give_up_at: Instant,
+    delay: Duration,
+    /// Longest wait for response headers; unlimited for a source that has not answered yet, which
+    /// may be a disk spinning up.
+    stall_limit: Option<Duration>,
+}
+
+impl BlockRetry {
+    fn new(source_has_answered: bool) -> Self {
+        let budget = if source_has_answered {
+            RANGE_PROXY_RETRY_BUDGET
+        } else {
+            Duration::from_millis(800)
+        };
+        Self {
+            give_up_at: Instant::now() + budget,
+            delay: Duration::from_millis(250),
+            stall_limit: source_has_answered.then_some(RANGE_PROXY_BODY_STALL),
+        }
     }
-    buf.truncate(expected);
-    let data = Arc::new(buf);
-    ctx.store_block(blk, Arc::clone(&data), new_total);
-    Ok(data)
+
+    /// Sleeps before the next attempt; `false` when time is up or the proxy is shutting down.
+    async fn wait(&mut self, shutdown_rx: &mut tokio::sync::watch::Receiver<bool>) -> bool {
+        if Instant::now() + self.delay > self.give_up_at {
+            return false;
+        }
+        let stopped = tokio::select! {
+            _ = shutdown_rx.wait_for(|&v| v) => true,
+            _ = tokio::time::sleep(self.delay) => false,
+        };
+        self.delay = (self.delay * 2).min(Duration::from_secs(2));
+        !stopped
+    }
 }
 
 async fn handle_range_proxy_conn(
@@ -4742,6 +4934,7 @@ async fn serve_range_proxy_request(
                 Err(_) => return ConnOutcome::Close,
             },
         };
+        ctx.read_ahead(blk, shutdown_rx);
         let blk_start = blk * RANGE_PROXY_BLOCK_BYTES;
         let lo = (pos - blk_start) as usize;
         let hi = ((end + 1 - blk_start) as usize).min(data.len());
@@ -5735,11 +5928,12 @@ pub fn start_playback_file_for_gen(
             BILI_VIDEO_HOLD_GEN.store(gen, Ordering::Release);
         }
         clear_audio_preroll_ready();
-        cancel_downloads_older_than_inner(gen);
-
+        // At once: the song before is still playing and takes any other new session for the user's.
         if expected_gen.is_some_and(is_auto_start) {
             mark_auto_start(gen);
         }
+        cancel_downloads_older_than_inner(gen);
+
         if let Some((q, idx)) = tracks {
             install_queue_locked(&mut g, q, idx, gen);
         } else if let Some(idx) = jump_index {
@@ -6008,6 +6202,10 @@ fn start_playback_range_stream_inner(
             BILI_VIDEO_HOLD_GEN.store(gen, Ordering::Release);
         }
         clear_audio_preroll_ready();
+        // At once: the song before is still playing and takes any other new session for the user's.
+        if expected_gen.is_some_and(is_auto_start) {
+            mark_auto_start(gen);
+        }
         cancel_downloads_older_than_inner(gen);
         proxy.bind_session_gen(gen);
         let (local_url, observed, proxy_stop_flag, proxy_shutdown_tx, proxy_join) =
@@ -6015,9 +6213,6 @@ fn start_playback_range_stream_inner(
         let proxy_stop_pair = (Arc::clone(&proxy_stop_flag), proxy_shutdown_tx.clone());
         let proxy_exit_guard = ProxyExitGuard(Some((proxy_stop_flag, proxy_shutdown_tx)));
 
-        if expected_gen.is_some_and(is_auto_start) {
-            mark_auto_start(gen);
-        }
         if let Some((q, idx)) = tracks {
             install_queue_locked(&mut g, q, idx, gen);
         } else if let Some(idx) = jump_index {
@@ -7132,7 +7327,8 @@ fn wait_for_device_drain(
         if padding().is_none_or(|p| p == 0) || started.elapsed() >= limit {
             return DrainEnd::Drained;
         }
-        thread::sleep(Duration::from_millis(4));
+        // Short, so that the song which waits for this one starts within the same period.
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -7880,6 +8076,48 @@ fn publish_decoded_specs(
     }
 }
 
+/// Opens a fresh reader positioned for the sample at `at_sec`.
+unsafe fn reopen_reader_at(
+    source_url_or_path: &str,
+    stream: &ResolvedAudioStream,
+    at_sec: f64,
+) -> Result<OpenedMfReader, String> {
+    let mut opened = open_mf_source_reader(source_url_or_path, stream)?;
+    if at_sec > 0.05 {
+        let last = (opened.file_dur_sec - 0.05).max(0.0);
+        let at = if opened.file_dur_sec > 0.5 { at_sec.min(last) } else { at_sec };
+        opened.reader.seek_to(at)?;
+    }
+    Ok(opened)
+}
+
+/// Limits reader reopenings to two in a row; a long healthy stretch in between starts afresh.
+#[derive(Default)]
+struct ReadRecovery {
+    used: u32,
+    last: Option<Instant>,
+}
+
+impl ReadRecovery {
+    const MAX_IN_A_ROW: u32 = 2;
+    const HEALTHY_AFTER: Duration = Duration::from_secs(30);
+
+    fn allow(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|t| now.duration_since(t) >= Self::HEALTHY_AFTER)
+        {
+            self.used = 0;
+        }
+        self.last = Some(now);
+        self.used += 1;
+        self.used <= Self::MAX_IN_A_ROW
+    }
+}
+
+/// How long playback waits for an output to come back (PC waking up, headset reconnecting).
+const OUTPUT_RETURN_WAIT: Duration = Duration::from_secs(6);
+
 /// How one pass over a track ended.
 enum PassEnd {
     Done,
@@ -7962,6 +8200,8 @@ fn render_audio_source_pass(
         match probe {
             bitperfect::Probe::Lossless(source) => {
                 mark_audio_preroll_ready_for_gen(gen);
+                // Exclusive access would cut off the shared stream still playing the last song.
+                handover::wait_for_previous_song(gen, stop, false);
                 match bitperfect::render_bitperfect_loop(
                     source,
                     source_url_or_path,
@@ -8087,12 +8327,14 @@ fn render_audio_source_pass(
             .unwrap_or(false);
         let mut client_running = false;
         let mut drain_stall_since: Option<Instant> = None;
+        let mut gain_ramp = declick::GainRamp::new(0.0);
         let mut force_rebind = false;
         let mut need_resume_wake = true;
         let mut awaiting_audible_onset = !initial_paused;
         let mut audible_onset_base_sec = seek_base_sec;
         let mut started_at: Option<Instant> = None;
         let mut frames_written_since_start: u64 = 0;
+        let mut silent_tail: u32 = 0;
         let mut clock_start_ticks: Option<u64> = None;
         if !initial_paused {
             // Hold `anchor_instant = None` (`resuming_audio_clock = true`) until the first
@@ -8110,9 +8352,10 @@ fn render_audio_source_pass(
         let mut last_default_probe = Instant::now();
         // Frames still queued on a device that vanished: written, but never heard.
         let mut unheard_out_frames: u32 = 0;
-        let mut consecutive_rebind_errs = 0usize;
-        let mut read_error_recoveries = 0usize;
-        const MAX_READ_ERROR_RECOVERIES: usize = 1;
+        let mut output_lost_since: Option<Instant> = None;
+        let mut read_recovery = ReadRecovery::default();
+        // The pending alignment continues audio that is already decoded: the clock keeps running.
+        let mut align_keeps_clock = false;
 
         // Decoded stereo f32 ring buffer at `src_sr`
         let mut pcm_stereo: VecDeque<[f32; 2]> = VecDeque::with_capacity(src_sr as usize);
@@ -8122,6 +8365,10 @@ fn render_audio_source_pass(
         let mut played_src_frames: f64 = 0.0;
         let mut last_state_sync = Instant::now();
         let mut natural_finished = false;
+        let mut next_announced = false;
+        // The next song was started while this one still had audio queued.
+        let mut handed_over = false;
+        let mut handover_considered = false;
         let mut first_audio_pts_captured = initial_seek_sec > 0.05;
         let mut need_initial_paused_preroll = initial_paused;
         let mut preroll_marked = false;
@@ -8219,11 +8466,12 @@ fn render_audio_source_pass(
                     seek_base_sec = clamped_target;
                     let allow_reopen_retry = !is_http_media_url(Path::new(source_url_or_path));
                     pending_seek_align = Some((clamped_target, allow_reopen_retry, 0));
-                    read_error_recoveries = 0;
+                    align_keeps_clock = false;
+                    read_recovery = ReadRecovery::default();
                     if client_running && !paused {
                         let mut wasapi_reset_ok = true;
                         if let Some(ref s) = wasapi {
-                            if let Err(e) = s.client.Stop() {
+                            if let Err(e) = declick::stop_and_fade(&s.client) {
                                 crate::logger::warn(
                                     "native_player",
                                     &format!("WASAPI Stop() on seek failed: {e}"),
@@ -8319,6 +8567,7 @@ fn render_audio_source_pass(
             if paused && !need_initial_paused_preroll {
                 drain_stall_since = None;
                 note_output_playing(None);
+                output_lost_since = None;
                 if client_running {
                     let mut exact_pause_pos: Option<f64> = None;
                     if let Some(ref s) = wasapi {
@@ -8466,7 +8715,11 @@ fn render_audio_source_pass(
 
             if need_rebind || wasapi.is_none() {
                 if let Some(ref s) = wasapi {
-                    let _ = s.client.Stop();
+                    let _ = if client_running {
+                        declick::stop_and_fade(&s.client)
+                    } else {
+                        s.client.Stop()
+                    };
                     if let Ok(discarded_pad) = s.client.GetCurrentPadding() {
                         played_src_frames = subtract_discarded_padding_from_played_frames(
                             played_src_frames,
@@ -8500,16 +8753,29 @@ fn render_audio_source_pass(
                         resampler.reconfigure(src_sr, new_s.out_sr);
                         wasapi = Some(new_s);
                         client_running = false;
-                        consecutive_rebind_errs = 0;
                     }
                     Err(_) => {
-                        consecutive_rebind_errs += 1;
-                        if consecutive_rebind_errs >= 3 {
+                        let lost_since = match output_lost_since {
+                            Some(t) => t,
+                            None => {
+                                // Silence from here on: hold the clock where the sound stopped.
+                                let _ = sync_audible_clock_to_player_ex(
+                                    gen,
+                                    heard_until,
+                                    false,
+                                    true,
+                                    true,
+                                    false,
+                                );
+                                *output_lost_since.insert(Instant::now())
+                            }
+                        };
+                        if lost_since.elapsed() >= OUTPUT_RETURN_WAIT {
                             return Err(WorkerError::device(
                                 "音频输出设备切换失败，请检查输出设备设置".to_string(),
                             ));
                         }
-                        thread::sleep(Duration::from_millis(60));
+                        thread::sleep(Duration::from_millis(120));
                         continue;
                     }
                 }
@@ -8628,6 +8894,8 @@ fn render_audio_source_pass(
                             }
                             let mut start_frame = 0usize;
                             let mut discarded_preroll = false;
+                            let clock_before =
+                                (seek_base_sec, audible_onset_base_sec, played_src_frames);
                             if let Some((target_sec, _allow_reopen, discarded_cnt)) =
                                 pending_seek_align
                             {
@@ -8668,6 +8936,11 @@ fn render_audio_source_pass(
                                     }
                                 }
                             }
+                            if align_keeps_clock && pending_seek_align.is_none() {
+                                (seek_base_sec, audible_onset_base_sec, played_src_frames) =
+                                    clock_before;
+                                align_keeps_clock = false;
+                            }
                             if discarded_preroll {
                                 empty_reads = 0;
                                 consecutive_stream_ticks = 0;
@@ -8703,46 +8976,24 @@ fn render_audio_source_pass(
                             {
                                 break;
                             }
-                            if read_error_recoveries < MAX_READ_ERROR_RECOVERIES {
-                                read_error_recoveries += 1;
+                            if read_recovery.allow(Instant::now()) {
                                 mark_live_audio_clock_uncalibrated(gen);
                                 need_resume_wake = true;
-                                let cur_padding = wasapi
-                                    .as_ref()
-                                    .and_then(|s| s.client.GetCurrentPadding().ok())
-                                    .unwrap_or(0);
-                                let resume_pos = compute_audible_position_sec(
-                                    seek_base_sec,
-                                    played_src_frames,
-                                    cur_padding,
-                                    step_src_per_out,
-                                    src_sr,
-                                );
-                                let mut reopened =
-                                    open_mf_source_reader(source_url_or_path, stream).map_err(
-                                        |open_err| {
-                                            format!("OGG 音频流读取中断且恢复失败: {err_str} ({open_err})")
-                                        },
-                                    )?;
-                                if resume_pos > 0.05 {
-                                    let clamped_resume = if reopened.file_dur_sec > 0.5 {
-                                        resume_pos.clamp(0.0, (reopened.file_dur_sec - 0.05).max(0.0))
-                                    } else {
-                                        resume_pos.max(0.0)
-                                    };
-                                    reopened.reader.seek_to(clamped_resume).map_err(|seek_err| {
-                                        format!("OGG 音频流中断后定位恢复失败: {err_str} ({seek_err})")
-                                    })?;
-                                    seek_base_sec = clamped_resume;
-                                    pending_seek_align = Some((clamped_resume, false, 0));
-                                } else {
-                                    seek_base_sec = 0.0;
-                                    pending_seek_align = None;
-                                }
-                                reader = reopened.reader;
-                                pcm_stereo.clear();
-                                resampler.reset();
-                                played_src_frames = 0.0;
+                                let at = match pending_seek_align {
+                                    Some((target, ..)) => target,
+                                    None => {
+                                        align_keeps_clock = true;
+                                        seek_base_sec
+                                            + (played_src_frames + pcm_stereo.len() as f64)
+                                                / f64::from(src_sr.max(1))
+                                    }
+                                };
+                                reader = reopen_reader_at(source_url_or_path, stream, at)
+                                    .map_err(|e| {
+                                        format!("OGG 音频流读取中断且恢复失败: {err_str} ({e})")
+                                    })?
+                                    .reader;
+                                pending_seek_align = Some((at, false, 0));
                                 empty_reads = 0;
                                 continue;
                             }
@@ -8881,51 +9132,33 @@ fn render_audio_source_pass(
                 };
 
                 if let Some((hr_u32, err_str)) = fatal_read_err {
-                    if read_error_recoveries < MAX_READ_ERROR_RECOVERIES {
-                        read_error_recoveries += 1;
+                    if read_recovery.allow(Instant::now()) {
                         mark_live_audio_clock_uncalibrated(gen);
-                        let cur_padding = wasapi
-                            .as_ref()
-                            .and_then(|s| s.client.GetCurrentPadding().ok())
-                            .unwrap_or(0);
-                        let resume_pos = compute_audible_position_sec(
-                            seek_base_sec,
-                            played_src_frames,
-                            cur_padding,
-                            step_src_per_out,
-                            src_sr,
-                        );
+                        need_resume_wake = true;
+                        let at = match pending_seek_align {
+                            Some((target, ..)) => target,
+                            None => {
+                                align_keeps_clock = true;
+                                seek_base_sec
+                                    + (played_src_frames + pcm_stereo.len() as f64)
+                                        / f64::from(src_sr.max(1))
+                            }
+                        };
                         crate::logger::warn(
                             "native_player",
                             &format!(
-                                "MF ReadSample error ({err_str}) at {resume_pos:.2}s; attempting clean reader recovery"
+                                "MF ReadSample error ({err_str}) at {at:.2}s; attempting clean reader recovery"
                             ),
                         );
-                        let mut reopened = open_mf_source_reader(source_url_or_path, stream)
-                            .map_err(|open_err| {
-                                format!("音频流读取中断且恢复失败: {err_str} ({open_err})")
-                            })?;
-                        if resume_pos > 0.05 {
-                            let clamped_resume = if reopened.file_dur_sec > 0.5 {
-                                resume_pos.clamp(0.0, (reopened.file_dur_sec - 0.05).max(0.0))
-                            } else {
-                                resume_pos.max(0.0)
-                            };
-                            reopened
-                                .reader
-                                .seek_to(clamped_resume)
-                                .map_err(|seek_err| {
-                                    format!(
-                                        "音频流读取中断后定位恢复失败: {err_str} ({seek_err})"
-                                    )
-                                })?;
-                            seek_base_sec = clamped_resume;
-                            pending_seek_align = Some((clamped_resume, false, 0));
-                        } else {
-                            seek_base_sec = 0.0;
-                            pending_seek_align = None;
-                        }
+                        let reopened = reopen_reader_at(source_url_or_path, stream, at)
+                            .map_err(|e| format!("音频流读取中断且恢复失败: {err_str} ({e})"))?;
+                        reader = reopened.reader;
+                        pending_seek_align = Some((at, false, 0));
                         if reopened.src_sr != src_sr || reopened.src_ch != src_ch {
+                            seek_base_sec = at;
+                            align_keeps_clock = false;
+                            played_src_frames = 0.0;
+                            pcm_stereo.clear();
                             src_sr = reopened.src_sr;
                             src_ch = reopened.src_ch;
                             if let Some(ref s) = wasapi {
@@ -8933,34 +9166,10 @@ fn render_audio_source_pass(
                                 resampler.reconfigure(src_sr, s.out_sr);
                             }
                             force_rebind = true;
-                        }
-                        reader = reopened.reader;
-                        pcm_stereo.clear();
-                        resampler.reset();
-                        played_src_frames = 0.0;
-                        empty_reads = 0;
-                        consecutive_stream_ticks = 0;
-                        if client_running {
-                            let mut reset_ok = true;
-                            if let Some(ref s) = wasapi {
-                                if s.client.Stop().is_err()
-                                    || s.client.Reset().is_err()
-                                    || s.client.Start().is_err()
-                                {
-                                    reset_ok = false;
-                                }
-                            } else {
-                                reset_ok = false;
-                            }
-                            if !reset_ok {
-                                client_running = false;
-                                force_rebind = true;
-                            }
-                        }
-                        need_resume_wake = true;
-                        if force_rebind {
                             break;
                         }
+                        empty_reads = 0;
+                        consecutive_stream_ticks = 0;
                         continue;
                     }
                     return Err(format_mf_decode_error(
@@ -8997,6 +9206,8 @@ fn render_audio_source_pass(
                     let frames = floats.len() / src_ch;
                     let mut start_frame = 0usize;
 
+                    let clock_before =
+                        (seek_base_sec, audible_onset_base_sec, played_src_frames);
                     if let Some((target_sec, allow_reopen_retry, discarded_cnt)) =
                         pending_seek_align
                     {
@@ -9082,6 +9293,10 @@ fn render_audio_source_pass(
                         }
                     }
 
+                    if align_keeps_clock && pending_seek_align.is_none() {
+                        (seek_base_sec, audible_onset_base_sec, played_src_frames) = clock_before;
+                        align_keeps_clock = false;
+                    }
                     if !discarded_preroll {
                         if !first_audio_pts_captured && frames > start_frame {
                             let first_pts = if sample_ts_100ns >= 0 {
@@ -9159,6 +9374,8 @@ fn render_audio_source_pass(
             // drivers drain and signal the event handle immediately without starving).
             if !client_running {
                 drain_stall_since = None;
+                let silence = handover::wait_to_fill(gen, stop);
+                let mut behind_silence = false;
                 let mut resume_ok = true;
                 let mut resume_pos: Option<f64> = None;
                 let mut prefilled_frames: u64 = 0;
@@ -9177,44 +9394,50 @@ fn render_audio_source_pass(
                     if resume_ok {
                         let init_pad = s.client.GetCurrentPadding().unwrap_or(0);
                         if init_pad == 0 && !pcm_stereo.is_empty() {
+                            let silence = silence.unwrap_or(0).min(s.buf_frames / 2);
                             let prefill = clamp_wasapi_write_avail(
-                                s.buf_frames,
+                                s.buf_frames - silence,
                                 pcm_stereo.len(),
                                 step_src_per_out,
                                 eof,
                             );
                             if prefill >= 64 {
-                                if let Ok(ptr) = s.render.GetBuffer(prefill) {
+                                if let Ok(ptr) = s.render.GetBuffer(silence + prefill) {
                                     let out_ch = s.out_ch;
-                                    let out_slice = std::slice::from_raw_parts_mut(
+                                    let (before, out_slice) = std::slice::from_raw_parts_mut(
                                         ptr as *mut f32,
-                                        prefill as usize * out_ch,
-                                    );
+                                        (silence + prefill) as usize * out_ch,
+                                    )
+                                    .split_at_mut(silence as usize * out_ch);
+                                    before.fill(0.0);
                                     let frames_before_buf = played_src_frames;
-                                    let gain = vol.clamp(0.0, 1.0).powf(1.35);
-                                    for f in 0..prefill as usize {
-                                        let lr = resampler
-                                            .next_output(&mut pcm_stereo, &mut played_src_frames);
-                                        let l = lr[0] * gain;
-                                        let r = lr[1] * gain;
-                                        let base = f * out_ch;
-                                        if out_ch == 1 {
-                                            out_slice[base] = (l + r) * 0.5;
-                                        } else {
-                                            out_slice[base] = l;
-                                            out_slice[base + 1] = r;
-                                            for c in 2..out_ch {
-                                                out_slice[base + c] = 0.0;
-                                            }
-                                        }
-                                    }
+                                    let starts_song = seek_base_sec + played_src_frames
+                                        / f64::from(src_sr.max(1))
+                                        < 0.05;
+                                    gain_ramp.restart(
+                                        declick::volume_gain(vol),
+                                        starts_song,
+                                        s.out_sr,
+                                    );
+                                    declick::render_frames(
+                                        out_slice,
+                                        out_ch,
+                                        &mut gain_ramp,
+                                        || {
+                                            resampler.next_output(
+                                                &mut pcm_stereo,
+                                                &mut played_src_frames,
+                                            )
+                                        },
+                                    );
                                     if crate::plugins::audio_dsp::is_chain_active() {
                                         crate::plugins::audio_dsp::process_native_pcm(
                                             out_slice, s.out_sr, out_ch,
                                         );
                                     }
-                                    if s.render.ReleaseBuffer(prefill, 0).is_ok() {
-                                        prefilled_frames = prefill as u64;
+                                    if s.render.ReleaseBuffer(silence + prefill, 0).is_ok() {
+                                        prefilled_frames = u64::from(silence + prefill);
+                                        behind_silence = silence > 0;
                                     } else {
                                         played_src_frames = frames_before_buf;
                                         resume_ok = false;
@@ -9226,6 +9449,7 @@ fn render_audio_source_pass(
                         }
                     }
                     if resume_ok {
+                        handover::wait_for_previous_song(gen, stop, behind_silence);
                         match s.client.Start() {
                             Ok(()) => {
                                 start_clock_ticks = query_wasapi_clock_ticks(s);
@@ -9281,7 +9505,7 @@ fn render_audio_source_pass(
             }
 
             // 3. Render into WASAPI buffer (recover cleanly on device invalidation/unplug)
-            let Some(ref s) = wasapi else {
+            let Some(ref mut s) = wasapi else {
                 continue;
             };
             let Ok(padding) = s.client.GetCurrentPadding() else {
@@ -9450,43 +9674,19 @@ fn render_audio_source_pass(
             let out_slice =
                 std::slice::from_raw_parts_mut(ptr as *mut f32, avail as usize * out_ch);
             let frames_before_buf = played_src_frames;
+            silent_tail = silent_frames(avail, pcm_stereo.len(), step_src_per_out);
 
-            // Perceptual loudness curve (`vol^1.35`) feels natural like Apple Music slider
-            let gain = vol.clamp(0.0, 1.0).powf(1.35);
+            gain_ramp.set_target(declick::volume_gain(vol), s.out_sr);
             if rate_active {
                 let mut stretched_consumed = 0.0f64;
-                for f in 0..avail as usize {
-                    let lr = resampler.next_output(&mut tempo_ola.out_q, &mut stretched_consumed);
-                    let l = lr[0] * gain;
-                    let r = lr[1] * gain;
-                    let base = f * out_ch;
-                    if out_ch == 1 {
-                        out_slice[base] = (l + r) * 0.5;
-                    } else {
-                        out_slice[base] = l;
-                        out_slice[base + 1] = r;
-                        for c in 2..out_ch {
-                            out_slice[base + c] = 0.0;
-                        }
-                    }
-                }
+                declick::render_frames(out_slice, out_ch, &mut gain_ramp, || {
+                    resampler.next_output(&mut tempo_ola.out_q, &mut stretched_consumed)
+                });
                 played_src_frames += stretched_consumed * cur_rate;
             } else {
-                for f in 0..avail as usize {
-                    let lr = resampler.next_output(&mut pcm_stereo, &mut played_src_frames);
-                    let l = lr[0] * gain;
-                    let r = lr[1] * gain;
-                    let base = f * out_ch;
-                    if out_ch == 1 {
-                        out_slice[base] = (l + r) * 0.5;
-                    } else {
-                        out_slice[base] = l;
-                        out_slice[base + 1] = r;
-                        for c in 2..out_ch {
-                            out_slice[base + c] = 0.0;
-                        }
-                    }
-                }
+                declick::render_frames(out_slice, out_ch, &mut gain_ramp, || {
+                    resampler.next_output(&mut pcm_stereo, &mut played_src_frames)
+                });
             }
             if crate::plugins::audio_dsp::is_chain_active() {
                 crate::plugins::audio_dsp::process_native_pcm(out_slice, s.out_sr, out_ch);
@@ -9506,7 +9706,7 @@ fn render_audio_source_pass(
                 continue;
             }
             frames_written_since_start = frames_written_since_start.saturating_add(avail as u64);
-            consecutive_rebind_errs = 0;
+            output_lost_since = None;
 
             // 4. Sync exact audible playhead (subtracting WASAPI hardware buffer padding) every ~45ms
             //    (or immediately once the first audible frames > 1ms drain through WASAPI after Start/Reset!)
@@ -9540,6 +9740,7 @@ fn render_audio_source_pass(
                     s.out_sr,
                     started_at.map(|t| t.elapsed()),
                 );
+                handover::announce_when_near_end(gen, pos_sec, file_dur_sec, &mut next_announced);
                 if onset_ready {
                     let critical_sync = need_resume_wake || awaiting_audible_onset;
                     let synced = sync_audible_clock_and_settle_seek(
@@ -9560,7 +9761,23 @@ fn render_audio_source_pass(
                 }
             }
 
-            // 5. Check clean EOF once ring drained
+            // 5. Nearly over and another song follows: start it now, so that it is ready when the
+            //    rest of this one has been heard.
+            if eof && !handover_considered && !rate_active && !awaiting_audible_onset {
+                let queued = padding.saturating_add(avail);
+                let left_sec = pcm_stereo.len() as f64 / f64::from(src_sr.max(1))
+                    + f64::from(queued) / f64::from(s.out_sr.max(1));
+                if left_sec <= handover::START_NEXT_AHEAD_SEC {
+                    handover_considered = true;
+                    if handover::has_next(gen) {
+                        handover::expect_end_of_song(gen, Duration::from_secs_f64(left_sec));
+                        handed_over = true;
+                        break;
+                    }
+                }
+            }
+
+            // 6. Check clean EOF once ring drained
             if eof && pcm_stereo.is_empty() {
                 let queued_sec = f64::from(s.buf_frames) / f64::from(s.out_sr.max(1));
                 let end = wait_for_device_drain(
@@ -9582,8 +9799,71 @@ fn render_audio_source_pass(
             }
         }
 
+        if handed_over {
+            dispatch_natural_eof(gen, stop);
+        }
         if let Some(ref s) = wasapi {
-            let _ = s.client.Stop();
+            // Between the two steps of a session change it can look like the user's for a moment.
+            let mut taken_over = 0u8;
+            let mut interrupted = || {
+                taken_over = if handover::user_took_over() { taken_over + 1 } else { 0 };
+                taken_over >= 2
+            };
+            while handed_over && !pcm_stereo.is_empty() && !interrupted() {
+                let Ok(padding) = s.client.GetCurrentPadding() else {
+                    break;
+                };
+                let avail = clamp_wasapi_write_avail(
+                    s.buf_frames.saturating_sub(padding),
+                    pcm_stereo.len(),
+                    step_src_per_out,
+                    true,
+                );
+                if avail < 64 {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                let Ok(ptr) = s.render.GetBuffer(avail) else {
+                    break;
+                };
+                let out_slice =
+                    std::slice::from_raw_parts_mut(ptr as *mut f32, avail as usize * s.out_ch);
+                silent_tail = silent_frames(avail, pcm_stereo.len(), step_src_per_out);
+                declick::render_frames(out_slice, s.out_ch, &mut gain_ramp, || {
+                    resampler.next_output(&mut pcm_stereo, &mut played_src_frames)
+                });
+                if crate::plugins::audio_dsp::is_chain_active() {
+                    crate::plugins::audio_dsp::process_native_pcm(out_slice, s.out_sr, s.out_ch);
+                }
+                if s.render.ReleaseBuffer(avail, 0).is_err() {
+                    break;
+                }
+            }
+            let mut period = 0i64;
+            let _ = s.client.GetDevicePeriod(Some(&mut period), None);
+            let period = (period as f64 * f64::from(s.out_sr) / 1e7).round() as u32;
+            let frames_left = || {
+                let left = s.client.GetCurrentPadding().ok()?.saturating_sub(silent_tail);
+                handover::note_frames_left(gen, left, period);
+                Some(left)
+            };
+            let heard_out = natural_finished
+                || (handed_over
+                    && wait_for_device_drain(
+                        frames_left,
+                        &mut interrupted,
+                        Duration::from_secs_f64(
+                            f64::from(s.buf_frames) / f64::from(s.out_sr.max(1)) + 0.25,
+                        ),
+                    ) == DrainEnd::Drained);
+            if handed_over {
+                handover::song_heard_out(gen);
+            }
+            let _ = if client_running && !heard_out {
+                declick::stop_and_fade(&s.client)
+            } else {
+                s.client.Stop()
+            };
         }
 
         if natural_finished {
@@ -10131,17 +10411,18 @@ mod tests {
                 let bytes = resp.bytes().await.expect("64k bytes");
                 assert_eq!(&bytes[..], &payload[s..=e]);
             }
+            let first_block_fetches = rec
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|h| h.get("range").is_some_and(|r| r.starts_with("bytes=0-")))
+                .count();
             assert_eq!(
-                rec.lock().unwrap().len(),
-                1,
+                first_block_fetches, 1,
                 "8 x 64 KiB reads must coalesce into a single 1 MiB upstream fetch"
             );
-            assert!(
-                find_cached_stream_file(&tmp_dir, cache_key).is_none(),
-                "incomplete stream must NOT be promoted to persistent cache yet"
-            );
 
-            // Read across block 1 boundary -> triggers 2nd upstream fetch and completes [0..total)
+            // Block 1 comes from the read-ahead (or joins it) and completes [0..total)
             let s2 = 1024 * 1024;
             let e2 = total - 1;
             let resp2 = client
@@ -10166,6 +10447,155 @@ mod tests {
         stop_ok.store(true, Ordering::Release);
         let _ = join_ok.join();
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Serves `payload` with ranges; `reply(request number, start, end)` may shorten the body (the
+    /// connection then breaks off) and picks the total length it claims.
+    fn spawn_flaky_upstream(
+        payload: Vec<u8>,
+        reply: impl Fn(usize, usize, usize) -> (usize, usize) + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<(usize, usize)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/a.flac", listener.local_addr().expect("addr"));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut sock) = conn else { break };
+                let mut range = None;
+                for line in BufReader::new(sock.try_clone().expect("clone")).lines() {
+                    let Ok(line) = line else { break };
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("range") {
+                            range = parse_byte_range_header(v.trim());
+                        }
+                    }
+                }
+                let Some((Some(start), Some(end))) = range else { continue };
+                let (start, end) = (start as usize, (end as usize).min(payload.len() - 1));
+                let nth = {
+                    let mut l = log.lock().unwrap();
+                    l.push((start, end));
+                    l.len() - 1
+                };
+                let (send, total) = reply(nth, start, end);
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    end - start + 1
+                );
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.write_all(&payload[start..start + send.min(end - start + 1)]);
+            }
+        });
+        (url, asked)
+    }
+
+    #[test]
+    fn range_proxy_keeps_downloading_while_the_player_stays_at_the_start() {
+        const MB: usize = RANGE_PROXY_BLOCK_BYTES as usize;
+        let mut payload: Vec<u8> = (0..12 * MB).map(|i| (i * 31 % 251) as u8).collect();
+        payload[0..4].copy_from_slice(b"fLaC");
+        let dir = std::env::temp_dir().join(format!(
+            "amlight_ahead_{}_{}",
+            std::process::id(),
+            RANGE_PROXY_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("dir");
+        let on_disk = RangeProxyWriteThrough { dir: dir.clone(), key: 7, fallback_ext: "flac" };
+        // Without a file to keep it in, no more than the memory holds is fetched.
+        for (keep, blocks) in [(Some(on_disk), 12), (None, 1 + RANGE_PROXY_RAM_BLOCKS - 2)] {
+            let len = payload.len();
+            let (url, asked) = spawn_flaky_upstream(payload.clone(), move |_, _, _| (usize::MAX, len));
+            let stream = ResolvedAudioStream {
+                url,
+                file_ext: "flac".to_string(),
+                use_range_stream: true,
+                ..Default::default()
+            };
+            let mut proxy = RangeProxyServer::start_ex(stream, keep, None).expect("start proxy");
+            let mut src = crate::ogg_decoder::LoopbackHttpRangeMediaSource::open(&proxy.local_url)
+                .expect("open through the proxy");
+            let mut head = [0u8; 4096];
+            src.read_exact(&mut head).expect("first bytes");
+            let until = Instant::now() + Duration::from_secs(10);
+            while asked.lock().unwrap().len() < blocks && Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            thread::sleep(Duration::from_millis(120));
+            assert_eq!(asked.lock().unwrap().len(), blocks);
+            drop(src);
+            assert!(read_all_through_proxy(&proxy) == payload);
+            proxy.shutdown();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn read_all_through_proxy(proxy: &RangeProxyServer) -> Vec<u8> {
+        let mut src = crate::ogg_decoder::LoopbackHttpRangeMediaSource::open(&proxy.local_url)
+            .expect("open through the proxy");
+        let mut got = Vec::new();
+        src.read_to_end(&mut got).expect("read through the proxy");
+        got
+    }
+
+    #[test]
+    fn range_proxy_resumes_a_block_whose_connection_broke_off() {
+        let payload: Vec<u8> = (0..300_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let len = payload.len();
+        let (url, asked) = spawn_flaky_upstream(payload.clone(), move |nth, start, end| {
+            (if nth == 0 { 100_000 } else { end - start + 1 }, len)
+        });
+        let mut proxy = RangeProxyServer::start_ex(
+            ResolvedAudioStream { url, file_ext: "flac".into(), ..Default::default() },
+            None,
+            None,
+        )
+        .expect("proxy");
+        assert!(read_all_through_proxy(&proxy) == payload);
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[1].0, 100_000, "only the missing tail is asked for again");
+        proxy.shutdown();
+    }
+
+    #[test]
+    fn range_proxy_never_mixes_in_a_fallback_of_another_length() {
+        let payload: Vec<u8> = (0..1_500_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let len = payload.len();
+        // Fails once inside the second block; the fallback then offers a different file.
+        let (good, _) = spawn_flaky_upstream(payload.clone(), move |nth, start, end| {
+            (if nth == 1 { 1000 } else { end - start + 1 }, len)
+        });
+        let (other, other_asked) = spawn_flaky_upstream(vec![0xEE; len], move |_, start, end| {
+            (end - start + 1, len + 777)
+        });
+        let mut proxy = RangeProxyServer::start_ex(
+            ResolvedAudioStream {
+                url: good,
+                fallback_urls: vec![other],
+                file_ext: "flac".into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .expect("proxy");
+        assert!(read_all_through_proxy(&proxy) == payload);
+        assert!(!other_asked.lock().unwrap().is_empty());
+        proxy.shutdown();
+    }
+
+    #[test]
+    fn reader_recovery_allows_two_in_a_row_and_recovers_after_a_healthy_stretch() {
+        let mut r = ReadRecovery::default();
+        let t = Instant::now();
+        assert!(r.allow(t));
+        assert!(r.allow(t + Duration::from_secs(1)));
+        assert!(!r.allow(t + Duration::from_secs(2)));
+        assert!(r.allow(t + Duration::from_secs(40)));
     }
 
     #[test]
@@ -12014,9 +12444,15 @@ mod tests {
         );
         assert_eq!(
             clamp_wasapi_write_avail(24_000, 100, 1.0, true),
-            24_000,
-            "EOF drains cleanly without clamping"
+            125,
+            "at EOF the rest of the song and the filter tail go out, without padding"
         );
+        assert_eq!(clamp_wasapi_write_avail(24_000, 0, 1.0, true), 64);
+        assert_eq!(clamp_wasapi_write_avail(80, 5_000, 1.0, true), 80);
+        // The end of a song as the next one has to know it.
+        assert_eq!(silent_frames(125, 100, 1.0), 25);
+        assert_eq!(silent_frames(80, 5_000, 1.0), 0);
+        assert_eq!(silent_frames(clamp_wasapi_write_avail(24_000, 100, 0.5, true), 100, 0.5), 0);
 
         // 2. Onset resolver settles cleanly via exact delta, IAudioClock cross-check, or bounded buf drainage
         let (ok_hold, pos_hold) = resolve_audible_onset_and_pos(

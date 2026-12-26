@@ -2202,7 +2202,7 @@ fn test_phase2_perf_network_audio_dsp_and_aux_storage() {
             let sf_c = Arc::clone(&sf);
             let fc = Arc::clone(&fetch_calls);
             tasks.push(tokio::spawn(async move {
-                sf_c.get_or_fetch(false, 1_000, move || {
+                sf_c.get_or_fetch(1_000, move || {
                     let fc = Arc::clone(&fc);
                     async move {
                         fc.fetch_add(1, Ordering::SeqCst);

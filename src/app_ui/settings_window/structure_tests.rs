@@ -782,3 +782,229 @@ fn a_page_opened_from_the_settings_shows_in_the_main_window() {
     assert_eq!(ui.route, PageRoute::Visualizer);
     assert!(!ui.show_settings_overlay);
 }
+
+fn drawn(ui: &AppUi, want: impl Fn(&DrawnControl) -> bool) -> DrawnControl {
+    *ui.settings_controls.drawn.iter().find(|c| want(c)).expect("control on the page")
+}
+
+fn drag(s: &mut SettingsSurface, ui: &mut AppUi, from: (f32, f32), to: (f32, f32)) {
+    s.motion(ui, from.0, from.1);
+    s.down(ui, from.0, from.1);
+    s.motion(ui, (from.0 + to.0) * 0.5, (from.1 + to.1) * 0.5);
+    s.motion(ui, to.0, to.1);
+    s.up(ui, to.0, to.1);
+}
+
+#[test]
+fn a_press_counts_only_where_it_began() {
+    let mut b = Bench::new("settings_press", 980, 720);
+    let mut s = SettingsSurface::detached();
+    s.open(&mut b.ui);
+    b.show(&mut s, Section::General, None);
+    let ask = hit(&s, |a| matches!(a, UiAction::SetCloseWindowAction(CloseWindowAction::Ask))).unwrap();
+    let exit = hit(&s, |a| matches!(a, UiAction::SetCloseWindowAction(CloseWindowAction::Exit))).unwrap();
+    let row = hit(&s, |a| matches!(a, UiAction::ToggleAutoCheckUpdates)).unwrap();
+    let on = b.ui.settings.auto_check_updates;
+    let at = |r: RectF| (r.center_x(), r.center_y());
+    drag(&mut s, &mut b.ui, at(ask), at(row));
+    assert_eq!(b.ui.settings.auto_check_updates, on, "let go on another control");
+    let library = s
+        .links
+        .iter()
+        .find(|(_, link)| matches!(link, Link::Category(Section::Library)))
+        .unwrap()
+        .0;
+    drag(&mut s, &mut b.ui, at(row), at(library));
+    assert_eq!(b.ui.settings_nav.active_subpage, Some(Section::General));
+    // Within one segmented control the thumb goes along.
+    drag(&mut s, &mut b.ui, at(ask), at(exit));
+    assert_eq!(b.ui.settings.close_window_action, CloseWindowAction::Exit);
+    s.draw(&mut b.ui, &mut b.r);
+    // A knob goes where it is dragged, and a short pull lets it go back.
+    let DrawnControl::Switch { track, on, .. } =
+        drawn(&b.ui, |c| matches!(c, DrawnControl::Switch { .. }))
+    else {
+        unreachable!()
+    };
+    let knob = |to: f32| (track.x + 14.0 + 20.0 * to, track.center_y());
+    let (from, to) = if on { (1.0, 0.0) } else { (0.0, 1.0) };
+    drag(&mut s, &mut b.ui, knob(from), knob(from + (to - from) * 0.3));
+    assert_eq!(b.ui.settings.auto_check_updates, on);
+    drag(&mut s, &mut b.ui, knob(from), (knob(to).0, knob(to).1 + 90.0));
+    assert_eq!(b.ui.settings.auto_check_updates, !on, "the pointer may leave the row");
+    b.close();
+}
+
+#[test]
+fn a_double_click_sets_a_slider_to_its_default() {
+    let mut b = Bench::new("settings_slider", 980, TALL);
+    b.ui.settings.set_surface_style(UiSurfaceStyle::LiquidGlass);
+    let mut s = SettingsSurface::detached();
+    s.open(&mut b.ui);
+    b.show(&mut s, Section::Appearance, Some(Detail::Material));
+    let want = AppSettings::default().animation_speed;
+    let slider = hit(&s, |a| matches!(a, UiAction::ScrubAnimationSpeed(_))).unwrap();
+    let DrawnControl::Slider { bar, .. } =
+        drawn(&b.ui, |c| matches!(c, DrawnControl::Slider { hit, .. } if *hit == slider))
+    else {
+        unreachable!()
+    };
+    // Held down, + goes on by itself, and letting go does not add another step.
+    b.ui.settings.animation_speed = 0.5;
+    s.draw(&mut b.ui, &mut b.r);
+    let plus = |s: &SettingsSurface| {
+        let up = |a: &UiAction| matches!(a, UiAction::SetAnimationSpeed(v) if *v > 0.5);
+        hit(s, up).map(|r| (r.center_x(), r.center_y()))
+    };
+    let (x, y) = plus(&s).unwrap();
+    s.down(&mut b.ui, x, y);
+    for _ in 0..3 {
+        s.next_step = s.next_step.map(|(_, stepped)| (Instant::now(), stepped));
+        s.draw(&mut b.ui, &mut b.r);
+        assert!(s.animating);
+    }
+    s.up(&mut b.ui, x, y);
+    assert!((b.ui.settings.animation_speed - 0.8).abs() < 0.01, "{}", b.ui.settings.animation_speed);
+    s.draw(&mut b.ui, &mut b.r);
+    assert!(!s.animating);
+    let far = (bar.right() - 6.0, bar.center_y());
+    drag(&mut s, &mut b.ui, far, far);
+    assert!((b.ui.settings.animation_speed - want).abs() > 0.3);
+    drag(&mut s, &mut b.ui, far, far);
+    assert!((b.ui.settings.animation_speed - want).abs() < 0.01, "{}", b.ui.settings.animation_speed);
+    b.close();
+}
+
+#[test]
+fn the_settings_can_be_used_from_the_keyboard() {
+    const TAB: u16 = 0x09;
+    const RIGHT: u16 = 0x27;
+    const DOWN: u16 = 0x28;
+    let mut b = Bench::new("settings_keys", 760, 420);
+    let mut s = SettingsSurface::detached();
+    s.open(&mut b.ui);
+    b.show(&mut s, Section::General, None);
+    let key = |b: &mut Bench, s: &mut SettingsSurface, vk: u16, shift: bool| {
+        assert!(s.key_down(&mut b.ui, vk, false, shift).0, "key {vk:#x}");
+        if vk == TAB {
+            // The character that follows the key must not do anything of its own.
+            s.text(&mut b.ui, '\t');
+        }
+        s.draw(&mut b.ui, &mut b.r);
+        s.draw(&mut b.ui, &mut b.r);
+    };
+    key(&mut b, &mut s, TAB, false);
+    assert!(matches!(s.key_focus, Some(KeyFocus::Page(..))));
+    let language = b.ui.settings.language;
+    key(&mut b, &mut s, RIGHT, false);
+    assert_ne!(b.ui.settings.language, language, "arrows choose a segment");
+    i18n::set_active_language(AppLanguage::ZhCn);
+    key(&mut b, &mut s, TAB, false);
+    key(&mut b, &mut s, TAB, false);
+    let on = b.ui.settings.auto_check_updates;
+    s.text(&mut b.ui, ' ');
+    assert_eq!(b.ui.settings.auto_check_updates, !on, "Space presses the switch");
+    s.text(&mut b.ui, ' ');
+    assert_eq!(b.ui.settings.auto_check_updates, !on, "a held key does not switch it back");
+    // Back up to the sidebar, where the arrows change the page.
+    for _ in 0..3 {
+        key(&mut b, &mut s, TAB, true);
+    }
+    assert_eq!(s.key_focus, Some(KeyFocus::Sidebar));
+    for _ in 0..Section::Lyrics.index() {
+        key(&mut b, &mut s, DOWN, false);
+    }
+    assert_eq!(b.ui.settings_nav.active_subpage, Some(Section::Lyrics));
+    // Every control of a long page is reached once, and the page follows.
+    let mut seen: Vec<(i32, i32)> = Vec::new();
+    loop {
+        key(&mut b, &mut s, TAB, false);
+        let Some(KeyFocus::Page(x, y)) = s.key_focus else { break };
+        let top = y - s.scroll;
+        assert!((64.0..420.0).contains(&top), "focus at {top} is out of view");
+        assert!(!seen.contains(&(x as i32, y as i32)), "{x} {y} twice");
+        seen.push((x as i32, y as i32));
+    }
+    assert_eq!(s.key_focus, Some(KeyFocus::Search));
+    assert!(seen.len() > 8 && s.focused, "{seen:?}");
+    // A page opened with Enter starts at its back control, and Esc returns to its row.
+    s.key_focus = None;
+    s.focused = false;
+    s.draw(&mut b.ui, &mut b.r);
+    let entry = |a: &UiAction| matches!(a, UiAction::OpenSettingsDetail(Detail::Typography));
+    while !hit(&s, entry).is_some_and(|row| {
+        matches!(s.key_focus, Some(KeyFocus::Page(_, y)) if (y - s.scroll - row.center_y()).abs() < 2.0)
+    }) {
+        key(&mut b, &mut s, TAB, false);
+        assert_ne!(s.key_focus, Some(KeyFocus::Search), "the row was never reached");
+    }
+    let row = s.key_focus;
+    s.last_press = None;
+    s.text(&mut b.ui, '\r');
+    s.draw(&mut b.ui, &mut b.r);
+    assert_eq!(b.ui.settings_nav.active_detail, Some(Detail::Typography));
+    assert_eq!(s.key_focus, Some(KeyFocus::Back));
+    assert!(s.escape(&mut b.ui));
+    assert_eq!(s.key_focus, row);
+    // The arrows choose among the results, and Enter opens the one they are on.
+    s.focus_search(&mut b.ui);
+    s.paste(&mut b.ui, "字号");
+    s.draw(&mut b.ui, &mut b.r);
+    assert_eq!(s.chosen_result(&b.ui, &index::results("字号")), 0);
+    key(&mut b, &mut s, DOWN, false);
+    assert_eq!(s.result, Some(1));
+    s.text(&mut b.ui, '\r');
+    assert_eq!(b.ui.settings_nav.active_detail, Some(Detail::DesktopLyrics));
+    // Tab into a text field types there, Tab again leaves it.
+    b.show(&mut s, Section::General, Some(Detail::Proxy));
+    s.key_focus = Some(KeyFocus::Back);
+    key(&mut b, &mut s, TAB, false);
+    key(&mut b, &mut s, TAB, false);
+    assert!(s.proxy_editor.is_some());
+    s.paste(&mut b.ui, "http://127.0.0.1:7890");
+    key(&mut b, &mut s, TAB, false);
+    assert!(s.proxy_editor.is_none());
+    assert_eq!(b.ui.settings.playback_proxy_url, "http://127.0.0.1:7890");
+    b.close();
+}
+
+#[test]
+fn settings_animations_come_to_rest() {
+    let mut b = Bench::new("settings_rest", 980, 560);
+    b.ui.settings.reduce_motion = false;
+    let mut s = SettingsSurface::detached();
+    s.open(&mut b.ui);
+    let settle = |b: &mut Bench, s: &mut SettingsSurface, what: &str| {
+        let ago = |ms| Some(Instant::now() - std::time::Duration::from_millis(ms));
+        s.last_frame_at = ago(16);
+        s.draw(&mut b.ui, &mut b.r);
+        assert!(s.animating, "{what} does not move");
+        s.section_fade_since = s.section_fade_since.and(ago(1000));
+        s.open_fade_since = None;
+        for _ in 0..160 {
+            s.last_frame_at = ago(16);
+            s.draw(&mut b.ui, &mut b.r);
+        }
+        assert!(!s.animating, "{what} never ends");
+    };
+    b.show(&mut s, Section::Lyrics, None);
+    let row = hit(&s, |a| matches!(a, UiAction::ToggleLyricsImmersiveMode)).unwrap();
+    s.motion(&mut b.ui, row.center_x(), row.center_y());
+    settle(&mut b, &mut s, "hover");
+    s.down(&mut b.ui, row.center_x(), row.center_y());
+    settle(&mut b, &mut s, "press");
+    s.up(&mut b.ui, row.center_x(), row.center_y());
+    settle(&mut b, &mut s, "switch");
+    s.wheel(&mut b.ui, -1.0);
+    settle(&mut b, &mut s, "scrolling");
+    s.wheel(&mut b.ui, 1.0);
+    settle(&mut b, &mut s, "scrolling back");
+    let entry = hit(&s, |a| matches!(a, UiAction::OpenSettingsDetail(Detail::Motion))).unwrap();
+    click(&mut s, &mut b.ui, entry);
+    assert!(s.page_move == PageMove::Push);
+    settle(&mut b, &mut s, "push");
+    assert!(s.escape(&mut b.ui));
+    assert!(s.page_move == PageMove::Pop);
+    settle(&mut b, &mut s, "pop");
+    b.close();
+}

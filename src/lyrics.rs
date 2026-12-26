@@ -1,3 +1,4 @@
+use crate::popover_morph::LrSpring;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -631,6 +632,29 @@ pub struct ParsedLyrics {
 }
 
 impl ParsedLyrics {
+    /// `true` for lyrics that came without timing: [`parse_unsynced_plain_lyrics`] spreads such
+    /// lines evenly from 0.5 s, and an LRC file can stamp every line 0. Told by the stamps, not by
+    /// a stored flag, so that lyrics cached on disk by older versions are recognised too.
+    pub fn is_plain_text(&self) -> bool {
+        if self.lines.len() < 2 || self.is_syllable_synced {
+            return false;
+        }
+        let first = &self.lines[0];
+        if self.lines.iter().any(|l| l.has_word_sync) {
+            return false;
+        }
+        if self.lines.iter().all(|l| l.start_sec == 0.0) {
+            return true;
+        }
+        let step = first.end_sec - first.start_sec;
+        (first.start_sec - 0.5).abs() < 1e-6
+            && self.lines.len() >= 4
+            && self.lines.iter().enumerate().all(|(i, l)| {
+                (l.start_sec - (0.5 + i as f64 * step)).abs() < 1e-6
+                    && (l.end_sec - l.start_sec - step).abs() < 1e-6
+            })
+    }
+
     /// Deterministic 64-bit FNV-1a fingerprint covering source, sync granularity, all line texts,
     /// translations, backing vocals, and millisecond timestamps so source switches & edits
     /// always invalidate layout/bitmap/animator caches cleanly.
@@ -726,6 +750,19 @@ impl Spring1D {
             stiffness,
             damping,
         }
+    }
+
+    /// A spring of [`crate::pace`].
+    pub const fn paced(initial: f32, pace: LrSpring) -> Self {
+        let (stiffness, damping) = pace.constants();
+        Self::new(initial, 1.0, stiffness, damping)
+    }
+
+    /// Moves towards `target` from now on, and keeps its speed.
+    pub fn aim(&mut self, target: f32, pace: LrSpring) {
+        self.target = target;
+        self.mass = 1.0;
+        (self.stiffness, self.damping) = pace.constants();
     }
 
     /// Maximum physics substep (<= 1/250s) for unconditional stability across 4..240+ Hz.
@@ -843,6 +880,10 @@ pub struct LineAnimState {
     pub press_spring: Spring1D,
     pub active_blend: Spring1D,
     pub blur_spring: Spring1D,
+    /// Text opacity while the line is not sung. Eases as the song moves nearer or further away.
+    pub rest_alpha: Spring1D,
+    /// Hover plate, `0.0..=1.0`.
+    pub hover_blend: Spring1D,
     pub syllable_lifts: Vec<Spring1D>,
     pub bg_syllable_lifts: Vec<Spring1D>,
     pub char_lifts: Vec<Spring1D>,
@@ -870,6 +911,8 @@ impl LineAnimState {
             // Smooth lightly-damped active blend & blur springs so lines glide organically into focus
             active_blend: Spring1D::new(0.0, 1.0, 115.0, 18.8),
             blur_spring: Spring1D::new(0.0, 1.0, 122.0, 20.4),
+            rest_alpha: Spring1D::new(LyricsAnimator::rest_alpha_at(4), 1.0, 122.0, 22.1),
+            hover_blend: Spring1D::new(0.0, 1.0, 260.0, 32.3),
             syllable_lifts: vec![Spring1D::syllable_lift(0.0); syllable_count],
             bg_syllable_lifts: vec![Spring1D::syllable_lift(0.0); bg_syllable_count],
             char_lifts: vec![Spring1D::char_lift(0.0); char_count],
@@ -893,12 +936,57 @@ impl LineAnimState {
     }
 }
 
+/// Look of the three interlude dots at one moment, see [`eval_interlude_dots`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InterludeDotsLook {
+    /// Scale of the whole group around its centre.
+    pub scale: f32,
+    /// Opacity of each dot.
+    pub alphas: [f32; 3],
+}
+
+/// The dots breathe as one group while they fill up from left to right. Just before the vocals come
+/// back they swell, then shrink away.
+pub fn eval_interlude_dots(st: &InterludeDotsState, reduce_motion: bool) -> InterludeDotsLook {
+    const POP_SEC: f32 = 0.95;
+    const VANISH_SEC: f32 = 0.30;
+    let smooth = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let env = st.scale_alpha.clamp(0.0, 1.0);
+    let alphas = std::array::from_fn(|d| {
+        let fill = smooth(st.progress * 3.0 - d as f32);
+        (0.26 + 0.72 * fill) * smooth(env * 1.6)
+    });
+    if reduce_motion {
+        return InterludeDotsLook { scale: 1.0, alphas };
+    }
+    let rem = st.remaining_sec.max(0.0);
+    let breath = 1.0 + 0.085 * (st.elapsed_sec * std::f32::consts::TAU / 3.6).sin();
+    let scale = if rem < VANISH_SEC {
+        1.26 * smooth(rem / VANISH_SEC)
+    } else if rem < POP_SEC {
+        let t = smooth((POP_SEC - rem) / (POP_SEC - VANISH_SEC));
+        breath + (1.26 - breath) * t
+    } else {
+        breath
+    };
+    InterludeDotsLook {
+        scale: scale * smooth(st.elapsed_sec / 0.42),
+        alphas,
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct InterludeDotsState {
     pub visible: bool,
     pub after_line_idx: Option<usize>, // None = intro before line 0
     pub progress: f32,                 // 0.0 .. 1.0
     pub scale_alpha: f32,              // 0.0 .. 1.0 entrance/exit envelope
+    /// Seconds since the break began, and until the dots have to be gone.
+    pub elapsed_sec: f32,
+    pub remaining_sec: f32,
 }
 
 impl Default for InterludeDotsState {
@@ -908,6 +996,8 @@ impl Default for InterludeDotsState {
             after_line_idx: None,
             progress: 0.0,
             scale_alpha: 0.0,
+            elapsed_sec: 0.0,
+            remaining_sec: 0.0,
         }
     }
 }
@@ -931,6 +1021,18 @@ pub struct LyricsAnimator {
     pub latin_by_word: bool,
     /// Vertical lift distance multiplier (`0.40` = Small, `0.70` = Medium, `1.00` = Large / current max).
     pub lift_distance_scale: f32,
+    /// Lines take their place at once instead of gliding there.
+    pub reduce_motion: bool,
+    /// Lyrics without timing: evenly lit, and they stay where the user scrolled them.
+    pub plain_text: bool,
+    /// Fade-in of the whole column (`0.0 -> 1.0`) after a track change or a far seek.
+    pub column_fade: f32,
+    /// Line the column was resting on when the user began to scroll. The text must not drift away
+    /// under the wheel while the song goes on.
+    browse_anchor: Option<usize>,
+    layout_anchor_idx: usize,
+    /// How far the wheel may move the column, up and down.
+    user_scroll_range: (f32, f32),
     interlude_latched: Option<Option<usize>>,
     layout_initialized: bool,
     heights_backfilled: bool,
@@ -961,6 +1063,12 @@ impl Default for LyricsAnimator {
             hovered_line: None,
             latin_by_word: true,
             lift_distance_scale: LyricsLiftDistance::Large.scale(),
+            reduce_motion: false,
+            plain_text: false,
+            column_fade: 1.0,
+            browse_anchor: None,
+            layout_anchor_idx: 0,
+            user_scroll_range: (-12_000.0, 12_000.0),
             interlude_latched: None,
             layout_initialized: false,
             heights_backfilled: false,
@@ -989,6 +1097,31 @@ impl LyricsAnimator {
     pub const INTERLUDE_MIN_SEC: f64 = 7.0; // Specs.instrumentalBreakVisualizationMinSeconds = 7.0 (+464)
     pub const INTERLUDE_HEIGHT: f32 = 40.0; // Specs.instrumentalBreakViewHeight = 40.0 (+480)
     pub const LINE_SPACING_IPAD: f32 = 28.0; // Specs.lineSpacing = 25.0+ (+80)
+    /// Text opacity of every line while the user scrolls through the song.
+    pub const BROWSE_ALPHA: f32 = 0.62;
+    /// Text opacity of the line under the pointer (`Specs.highlightLabelAlpha`).
+    pub const HOVER_ALPHA: f32 = 0.85;
+    /// Text opacity of lyrics that have no timing.
+    pub const PLAIN_ALPHA: f32 = 0.92;
+    /// Seconds the column takes to fade in after a track change or a far seek.
+    pub const COLUMN_FADE_SEC: f32 = 0.32;
+    /// Seconds without a wheel turn before the column goes back to the sung line.
+    const BROWSE_HOLD: Duration = Duration::from_millis(3200);
+    /// A jump longer than this is not flown over line by line.
+    fn far_jump_dip(viewport_h: f32) -> f32 {
+        (viewport_h * 1.4).max(640.0)
+    }
+
+    /// Resting text opacity of a line `dist` lines away from the sung one.
+    pub const fn rest_alpha_at(dist: usize) -> f32 {
+        match dist {
+            0 => 0.46,
+            1 => 0.34,
+            2 => 0.26,
+            3 => 0.20,
+            _ => 0.14,
+        }
+    }
 
     pub fn bind_lyrics(&mut self, key: &str, lyrics: &ParsedLyrics) {
         self.bind_lyrics_with_hash(key, lyrics, lyrics.content_hash());
@@ -1006,8 +1139,15 @@ impl LyricsAnimator {
             return;
         }
         let same_track_rebind = self.track_key == key && !key.is_empty();
+        let replaces_other_track = !self.track_key.is_empty() && !same_track_rebind;
         self.track_key = key.to_string();
         self.bound_content_hash = chash;
+        self.plain_text = lyrics.is_plain_text();
+        self.column_fade = if replaces_other_track && !lyrics.lines.is_empty() && !self.reduce_motion {
+            0.0
+        } else {
+            1.0
+        };
         self.primary_active_idx = None;
         self.secondary_active_idx = None;
         if !same_track_rebind {
@@ -1015,6 +1155,7 @@ impl LyricsAnimator {
             self.user_scroll_target = 0.0;
             self.user_scroll_vel = 0.0;
             self.user_scroll_until = None;
+            self.browse_anchor = None;
         }
         self.pressed_line = None;
         self.hovered_line = None;
@@ -1022,6 +1163,7 @@ impl LyricsAnimator {
         self.layout_initialized = false;
         self.heights_backfilled = false;
         self.last_anchor_idx = 0;
+        self.layout_anchor_idx = 0;
         self.last_playhead_sec = -1.0;
         self.last_line_playhead_sec = -1.0;
         self.interlude = InterludeDotsState::default();
@@ -1086,6 +1228,7 @@ impl LyricsAnimator {
         self.user_scroll_target = 0.0;
         self.user_scroll_vel = 0.0;
         self.user_scroll_until = None;
+        self.browse_anchor = None;
         self.interlude_latched = None;
         self.last_playhead_sec = -1.0;
         self.last_line_playhead_sec = -1.0;
@@ -1094,6 +1237,7 @@ impl LyricsAnimator {
             self.primary_active_idx = Some(target_line_idx);
             self.secondary_active_idx = None;
             self.last_anchor_idx = target_line_idx;
+            self.layout_anchor_idx = target_line_idx;
         }
     }
 
@@ -1123,6 +1267,7 @@ impl LyricsAnimator {
         self.user_scroll_target = 0.0;
         self.user_scroll_vel = 0.0;
         self.user_scroll_until = None;
+        self.browse_anchor = None;
         self.interlude_latched = None;
         self.last_playhead_sec = -1.0;
         self.last_line_playhead_sec = -1.0;
@@ -1162,7 +1307,7 @@ impl LyricsAnimator {
         } else {
             self.last_viewport_h.max(400.0)
         };
-        let anchor_idx = self.last_anchor_idx.min(n - 1);
+        let anchor_idx = self.layout_anchor_idx.min(n - 1);
         let vp_scale = (eff_vp_h / 720.0).clamp(0.92, 1.55);
         let dyn_line_spacing = Self::LINE_SPACING_IPAD * vp_scale;
 
@@ -1193,8 +1338,44 @@ impl LyricsAnimator {
     }
 
     pub fn on_user_wheel(&mut self, delta_px: f32) {
-        self.user_scroll_target = (self.user_scroll_target - delta_px).clamp(-12000.0, 12000.0);
-        self.user_scroll_until = Some(Instant::now() + Duration::from_millis(3200));
+        let (lo, hi) = self.user_scroll_range;
+        self.user_scroll_target = (self.user_scroll_target - delta_px).clamp(lo, hi);
+        let hold = if self.plain_text {
+            Duration::from_secs(24 * 3600)
+        } else {
+            Self::BROWSE_HOLD
+        };
+        self.user_scroll_until = Some(Instant::now() + hold);
+    }
+
+    /// `true` while another frame would draw the column differently, playback aside.
+    pub fn is_moving(&self) -> bool {
+        if self.line_states.is_empty() {
+            return false;
+        }
+        self.column_fade < 1.0
+            || (self.user_scroll_until.is_some() && !self.plain_text)
+            || (self.user_scroll_offset - self.user_scroll_target).abs() > 0.25
+            || self.user_scroll_vel.abs() > 0.5
+            || !self.interlude_height_spring.is_settled()
+            || self.line_states.iter().any(|s| {
+                !s.y_spring.is_settled()
+                    || s.stagger_delay_rem > 0.0
+                    || !s.press_spring.is_settled_norm()
+                    || !s.blur_spring.is_settled()
+                    || !s.scale_spring.is_settled_norm()
+                    || !s.active_blend.is_settled_norm()
+                    || !s.rest_alpha.is_settled_norm()
+                    || !s.hover_blend.is_settled_norm()
+                    || s.char_lifts.iter().any(|l| !l.is_settled_norm())
+                    || s.bg_char_lifts.iter().any(|l| !l.is_settled_norm())
+            })
+    }
+
+    /// Opacity factor of the whole column for the current `column_fade`.
+    pub fn column_opacity(&self) -> f32 {
+        let t = self.column_fade.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
     }
 
     pub fn is_user_scrolling(&self) -> bool {
@@ -1249,17 +1430,37 @@ impl LyricsAnimator {
             1.0 / 60.0
         };
         let is_hitch = dt_clean > Spring1D::HITCH_DT_THRESHOLD_SEC;
+        if self.reduce_motion {
+            self.column_fade = 1.0;
+        } else if self.column_fade < 1.0 {
+            self.column_fade = (self.column_fade + dt_clean / Self::COLUMN_FADE_SEC).min(1.0);
+        }
 
         // Smooth 2nd-order critically-damped manual scroll + auto-return to synced anchor
         if let Some(until) = self.user_scroll_until {
             if Instant::now() >= until {
                 self.user_scroll_until = None;
                 self.user_scroll_target = 0.0;
+                if self.user_scroll_offset.abs() > Self::far_jump_dip(viewport_h) {
+                    // Too far to fly back: hand the distance to the lines, which fade over instead.
+                    for st in &mut self.line_states {
+                        st.y_spring.value -= self.user_scroll_offset;
+                        st.y_spring.velocity = 0.0;
+                    }
+                    self.user_scroll_offset = 0.0;
+                    self.user_scroll_vel = 0.0;
+                }
+            } else {
+                let (lo, hi) = self.user_scroll_range;
+                self.user_scroll_target = self.user_scroll_target.clamp(lo, hi);
             }
         } else {
             self.user_scroll_target = 0.0;
         }
-        {
+        if self.reduce_motion {
+            self.user_scroll_offset = self.user_scroll_target;
+            self.user_scroll_vel = 0.0;
+        } else {
             let k = if self.user_scroll_until.is_some() { 320.0f32 } else { 90.0f32 };
             let c = if self.user_scroll_until.is_some() { 35.8f32 } else { 19.2f32 };
             let mut scroll_sp = Spring1D {
@@ -1303,6 +1504,8 @@ impl LyricsAnimator {
         let mut interlude_after: Option<usize> = None;
         let mut interlude_prog = 0.0f32;
         let mut interlude_env = 0.0f32;
+        let mut interlude_into = 0.0f32;
+        let mut interlude_rem = 0.0f32;
 
         let first_start = lyrics.lines[0].vocal_start_sec();
         let intro_latched = self.interlude_latched == Some(None);
@@ -1317,6 +1520,8 @@ impl LyricsAnimator {
             let span = intro_exit.max(0.1);
             interlude_prog = (line_playhead_sec / span).clamp(0.0, 1.0) as f32;
             let rem = (intro_exit - line_playhead_sec).max(0.0) as f32;
+            interlude_into = line_playhead_sec as f32;
+            interlude_rem = rem;
             interlude_env = if rem < 0.35 {
                 (rem / 0.35).clamp(0.0, 1.0)
             } else {
@@ -1353,6 +1558,8 @@ impl LyricsAnimator {
                         ((line_playhead_sec - prev_end) / eff_span).clamp(0.0, 1.0) as f32;
                     let into = (line_playhead_sec - prev_end) as f32;
                     let rem = (exit_t - line_playhead_sec).max(0.0) as f32;
+                    interlude_into = into;
+                    interlude_rem = rem;
                     interlude_env = (into / 0.42).min(rem / 0.35).clamp(0.0, 1.0);
                     break;
                 }
@@ -1369,6 +1576,8 @@ impl LyricsAnimator {
             after_line_idx: interlude_after,
             progress: interlude_prog,
             scale_alpha: interlude_env,
+            elapsed_sec: interlude_into,
+            remaining_sec: interlude_rem,
         };
         self.interlude_height_spring.target = if interlude_vis {
             Self::INTERLUDE_HEIGHT + 16.0
@@ -1462,6 +1671,11 @@ impl LyricsAnimator {
             }
         }
 
+        if self.plain_text {
+            active_1 = None;
+            active_2 = None;
+        }
+
         // 3. Anchor line index (`Specs.selectedLinePosition` at ~24% of viewport height on iPad)
         let anchor_idx = if interlude_vis {
             match interlude_after {
@@ -1491,8 +1705,17 @@ impl LyricsAnimator {
             last_past.unwrap_or(0)
         };
 
+        // While the user scrolls, the column keeps resting on the line it was on, so the text under
+        // the wheel does not shift each time the song reaches a new line.
+        let prev_anchor_idx = self.layout_anchor_idx;
+        let sung_anchor_idx = anchor_idx;
+        let anchor_idx = if self.user_scroll_until.is_some() && self.layout_initialized {
+            (*self.browse_anchor.get_or_insert(prev_anchor_idx)).min(lyrics.lines.len() - 1)
+        } else {
+            self.browse_anchor = None;
+            sung_anchor_idx
+        };
         let scroll_ref_idx = anchor_idx;
-        let prev_anchor_idx = self.last_anchor_idx;
         let line_changed = self.layout_initialized && prev_anchor_idx != anchor_idx;
         let anchor_jump = if self.layout_initialized {
             anchor_idx.abs_diff(prev_anchor_idx)
@@ -1502,7 +1725,8 @@ impl LyricsAnimator {
         let flush_stagger = is_hitch || anchor_jump >= 2;
         self.primary_active_idx = active_1;
         self.secondary_active_idx = active_2;
-        self.last_anchor_idx = anchor_idx;
+        self.last_anchor_idx = sung_anchor_idx;
+        self.layout_anchor_idx = anchor_idx;
         self.last_viewport_h = viewport_h;
 
         // Responsive vertical rhythm for large/fullscreen windows
@@ -1526,12 +1750,35 @@ impl LyricsAnimator {
 
         let selected_screen_y = (viewport_h * 0.24).clamp(68.0, 380.0);
         let anchor_rel = self.rel_y_scratch.get(anchor_idx).copied().unwrap_or(0.0);
+        self.user_scroll_range = (
+            (self.rel_y_scratch[0] - anchor_rel).min(0.0),
+            (self.rel_y_scratch[lyrics.lines.len() - 1] - anchor_rel).max(0.0),
+        );
+
+        // A far seek: put the lines close to their new place and fade the column over, instead of
+        // flying past half the song.
+        if self.layout_initialized && !self.reduce_motion {
+            let travel = self.line_states[anchor_idx].y_spring.value - selected_screen_y;
+            if travel.abs() > Self::far_jump_dip(viewport_h) {
+                let near = travel.signum() * viewport_h * 0.32;
+                for i in 0..lyrics.lines.len() {
+                    let st = &mut self.line_states[i];
+                    let desired_y = selected_screen_y + (self.rel_y_scratch[i] - anchor_rel);
+                    st.y_spring.value = desired_y + near;
+                    st.y_spring.velocity = 0.0;
+                    st.y_spring.target = desired_y;
+                    st.pending_target_y = desired_y;
+                    st.stagger_delay_rem = 0.0;
+                }
+                self.column_fade = 0.0;
+            }
+        }
 
         for i in 0..lyrics.lines.len() {
             let desired_y = selected_screen_y + (self.rel_y_scratch[i] - anchor_rel);
             let st = &mut self.line_states[i];
 
-            if !self.layout_initialized {
+            if !self.layout_initialized || self.reduce_motion {
                 st.y_spring.snap(desired_y);
                 st.pending_target_y = desired_y;
                 st.stagger_delay_rem = 0.0;
@@ -1579,12 +1826,30 @@ impl LyricsAnimator {
             let is_sel =
                 !interlude_vis && (active_1 == Some(i) || active_2 == Some(i) || bg_active);
             st.active_blend.target = if is_sel { 1.0 } else { 0.0 };
-            st.scale_spring.target = if is_sel { 1.0 } else { Self::DESELECTED_SCALE };
+            st.scale_spring.target = if is_sel || self.plain_text {
+                1.0
+            } else {
+                Self::DESELECTED_SCALE
+            };
 
             // Optical depth-of-field blur target (0.0 when selected, bg-active, hovered, or manually scrolling)
-            let dist = (i as isize - anchor_idx as isize).unsigned_abs();
+            let dist = (i as isize - sung_anchor_idx as isize).unsigned_abs();
             let is_hov = self.hovered_line == Some(i);
-            let target_sigma = if is_sel || is_hov || self.user_scroll_until.is_some() {
+            st.rest_alpha.target = if self.plain_text {
+                Self::PLAIN_ALPHA
+            } else if is_hov {
+                Self::HOVER_ALPHA
+            } else if self.user_scroll_until.is_some() {
+                Self::BROWSE_ALPHA
+            } else {
+                Self::rest_alpha_at(dist)
+            };
+            st.hover_blend.target = if is_hov { 1.0 } else { 0.0 };
+            let target_sigma = if is_sel
+                || is_hov
+                || self.user_scroll_until.is_some()
+                || self.plain_text
+            {
                 0.0
             } else {
                 match dist {
@@ -1597,8 +1862,16 @@ impl LyricsAnimator {
             };
             if !self.layout_initialized {
                 st.blur_spring.snap(target_sigma);
+                st.rest_alpha.snap(st.rest_alpha.target);
             } else {
                 st.blur_spring.target = target_sigma;
+            }
+            if self.reduce_motion {
+                st.blur_spring.snap(target_sigma);
+                st.scale_spring.snap(st.scale_spring.target);
+                st.press_spring.snap(st.press_spring.target);
+                st.rest_alpha.snap(st.rest_alpha.target);
+                st.hover_blend.snap(st.hover_blend.target);
             }
 
             st.y_spring.step(dt_clean);
@@ -1606,6 +1879,8 @@ impl LyricsAnimator {
             st.press_spring.step(dt_clean);
             st.active_blend.step(dt_clean);
             st.blur_spring.step(dt_clean);
+            st.rest_alpha.step(dt_clean);
+            st.hover_blend.step(dt_clean);
 
             // Unified +0.10s word time (`synced_playhead + 0.10`, identical to sweep!) with per-line `<0.50s` monotonic clamp
             let t_word = if is_sel {
@@ -3451,11 +3726,6 @@ pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics>
 
     let yrc = yrc.trim_start_matches('\u{feff}');
     let yrc_offset_sec = parse_lrc_offset_sec_opt(yrc).unwrap_or(0.0);
-    let trans_map = tlyric
-        .map(|tr| parse_lrc_timestamp_map_with_default_offset(tr, yrc_offset_sec))
-        .unwrap_or_default();
-    let mut trans_used = vec![false; trans_map.len()];
-    let mut trans_align = MonotonicTransCursor::default();
     let mut lines = Vec::new();
 
     for raw_line in yrc.lines() {
@@ -3540,13 +3810,6 @@ pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics>
             .filter(|v| v.is_finite())
             .fold(start_sec, f64::max);
         let end_sec = raw_end_sec.max(max_syl_end);
-        let translation = find_closest_translation_monotonic_with_cursor(
-            &trans_map,
-            &mut trans_used,
-            &mut trans_align,
-            start_sec,
-            1.35,
-        );
         let is_rtl = contains_rtl_chars(&main_text);
         let word_cjk_units = build_word_cjk_units_from_syllables(&syllables);
         let char_units = build_char_units_from_syllables(&syllables);
@@ -3565,7 +3828,7 @@ pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics>
             bg_syllables: Vec::new(),
             bg_word_cjk_units: Vec::new(),
             bg_char_units: Vec::new(),
-            translation,
+            translation: None,
             translation_language: None,
             romaji: None,
             is_duet_secondary: false,
@@ -3579,6 +3842,15 @@ pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics>
 
     lines.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
 
+    if let Some(tr) = tlyric {
+        let trans = parse_lrc_timestamp_map_with_default_offset(tr, yrc_offset_sec);
+        let timed: Vec<(f64, &str)> = lines.iter().map(|l| (l.start_sec, l.text.as_str())).collect();
+        let own = pair_translations(&timed, &trans);
+        for (line, own) in lines.iter_mut().zip(own) {
+            line.translation = own.map(|j| trans[j].1.clone());
+        }
+    }
+
     Some(ParsedLyrics {
         source_name: "逐字同步歌词".to_string(),
         is_syllable_synced: true,
@@ -3586,6 +3858,36 @@ pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics>
         songwriters: Vec::new(),
         source_lang: None,
     })
+}
+
+/// NetEase keeps two versions of a song: `yrc` with its translation `ytlrc`, and `lrc` with
+/// `tlyric`. The times differ, and `ytlrc` often lacks lines that `tlyric` has. A line found in
+/// both versions takes the translation written for its words.
+pub fn parse_yrc_lyrics_with_lrc(
+    yrc: &str,
+    ytlrc: Option<&str>,
+    lrc: Option<&str>,
+    tlyric: Option<&str>,
+) -> Option<ParsedLyrics> {
+    let (Some(lrc), Some(tlyric)) = (lrc, tlyric) else {
+        return parse_yrc_lyrics(yrc, ytlrc.or(tlyric));
+    };
+    let mut parsed = parse_yrc_lyrics(yrc, ytlrc)?;
+    let (pairs, _, offset_sec) = parse_lrc_timestamp_map_with_clears_and_offset(lrc, 0.0);
+    let trans = parse_lrc_timestamp_map_with_default_offset(tlyric, offset_sec);
+    let timed: Vec<(f64, &str)> = pairs.iter().map(|(t, s)| (*t, s.as_str())).collect();
+    let version: Vec<TimedTranslation> = pairs
+        .iter()
+        .zip(pair_translations(&timed, &trans))
+        .map(|((t, text), own)| TimedTranslation {
+            start_sec: *t,
+            text: strip_inline_lrc_tags(text),
+            translation: own.map(|j| trans[j].1.clone()),
+        })
+        .collect();
+    // With `ytlrc` at hand a line sung with other words stays without a translation.
+    fill_translations_from_version(&mut parsed.lines, &version, ytlrc.is_none());
+    Some(parsed)
 }
 
 /// Parses KuGou word-by-word KRC (`[lineStartMs,lineDurMs]<relStartMs,wordDurMs,0>字...`)
@@ -3890,73 +4192,120 @@ fn parse_lrc_timestamp_map_with_default_offset(
     parse_lrc_timestamp_map_with_clears_and_offset(lrc, default_offset_sec).0
 }
 
-#[derive(Clone, Copy, Debug)]
-struct MonotonicTransCursor {
-    cursor: usize,
-    prev_target: f64,
+/// How far a translation may stand from its line when no line has its exact time.
+const TRANSLATION_MAX_DIFF_SEC: f64 = 1.35;
+
+/// Finds the translation of each line, as an index into `trans`; both lists are sorted by time.
+/// A translation with the time of a line belongs to that line. The others go to the nearest line
+/// that is left, closest pairs first and in order, so an untranslated line just before a
+/// translated one does not take its text. Credits ("作词: …") only go with credits.
+fn pair_translations(lines: &[(f64, &str)], trans: &[(f64, String)]) -> Vec<Option<usize>> {
+    const SAME_TIME_SEC: f64 = 0.025;
+    // More than this many within reach of one line is untimed text, not a translation.
+    const MAX_NEAR: usize = 32;
+    let line_credit: Vec<bool> = lines.iter().map(|(_, s)| is_credit_or_meta_line(s)).collect();
+    let trans_credit: Vec<bool> = trans.iter().map(|(_, s)| is_credit_or_meta_line(s)).collect();
+    let mut of_line = vec![None; lines.len()];
+    let mut used = vec![false; trans.len()];
+    let mut first = 0usize;
+    for (i, &(start, _)) in lines.iter().enumerate() {
+        while first < trans.len() && (used[first] || trans[first].0 < start - SAME_TIME_SEC) {
+            first += 1;
+        }
+        let own = (first..trans.len())
+            .take_while(|&j| trans[j].0 <= start + SAME_TIME_SEC)
+            .find(|&j| !used[j] && trans_credit[j] == line_credit[i]);
+        if let Some(j) = own {
+            of_line[i] = Some(j);
+            used[j] = true;
+        }
+    }
+
+    let mut near: Vec<(f64, usize, usize)> = Vec::new();
+    for (i, &(start, _)) in lines.iter().enumerate() {
+        if of_line[i].is_some() {
+            continue;
+        }
+        let first = trans.partition_point(|(t, _)| *t < start - TRANSLATION_MAX_DIFF_SEC);
+        near.extend(
+            trans[first..]
+                .iter()
+                .enumerate()
+                .take_while(|(_, (t, _))| *t <= start + TRANSLATION_MAX_DIFF_SEC)
+                .map(|(k, (t, _))| ((t - start).abs(), i, first + k))
+                .filter(|&(_, _, k)| !used[k] && trans_credit[k] == line_credit[i])
+                .take(MAX_NEAR),
+        );
+    }
+    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut pairs: std::collections::BTreeMap<usize, usize> =
+        of_line.iter().enumerate().filter_map(|(i, j)| j.map(|j| (i, j))).collect();
+    for (_, i, j) in near {
+        let in_order = pairs.range(..i).next_back().is_none_or(|(_, &before)| before < j)
+            && pairs.range(i..).next().is_none_or(|(_, &after)| after > j);
+        if of_line[i].is_none() && !used[j] && in_order {
+            of_line[i] = Some(j);
+            used[j] = true;
+            pairs.insert(i, j);
+        }
+    }
+    of_line
 }
 
-impl Default for MonotonicTransCursor {
-    fn default() -> Self {
-        Self {
-            cursor: 0,
-            prev_target: f64::NEG_INFINITY,
-        }
-    }
+/// A line of another version of the same song.
+struct TimedTranslation {
+    start_sec: f64,
+    text: String,
+    translation: Option<String>,
 }
 
-/// O(L + T) amortized two-pointer monotonic translation alignment on sorted `trans` timestamps.
-/// Falls back cleanly to O(log T) `partition_point` if a malformed file ever emits an out-of-order line.
-fn find_closest_translation_monotonic_with_cursor(
-    trans: &[(f64, String)],
-    used: &mut [bool],
-    state: &mut MonotonicTransCursor,
-    target_sec: f64,
-    max_diff_sec: f64,
-) -> Option<String> {
-    if trans.is_empty() {
-        return None;
-    }
-    let min_t = target_sec - max_diff_sec;
-    let max_t = target_sec + max_diff_sec;
-
-    if target_sec < state.prev_target {
-        state.cursor = trans.partition_point(|(t, _)| *t < min_t);
-    } else {
-        while state.cursor < trans.len()
-            && (used.get(state.cursor).copied().unwrap_or(false) || trans[state.cursor].0 < min_t)
-        {
-            state.cursor += 1;
-        }
-    }
-    state.prev_target = target_sec;
-
-    let mut best: Option<(f64, usize)> = None;
-    let mut idx = state.cursor;
-    while idx < trans.len() {
-        let t = trans[idx].0;
-        if t > max_t {
-            break;
-        }
-        if !used.get(idx).copied().unwrap_or(false) {
-            let diff = (t - target_sec).abs();
-            if diff <= max_diff_sec && best.is_none_or(|(bd, _)| diff < bd) {
-                best = Some((diff, idx));
+/// Fills missing translations from another version of the song: first from the line with the same
+/// words, then, with `by_time`, by the time alone for lines that only one version has.
+fn fill_translations_from_version(
+    lines: &mut [LyricLine],
+    version: &[TimedTranslation],
+    by_time: bool,
+) {
+    const MAX_APART_SEC: f64 = 4.0;
+    let words = |s: &str| -> String {
+        s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    };
+    let version_words: Vec<String> = version.iter().map(|v| words(&v.text)).collect();
+    let mut matched = vec![false; version.len()];
+    let mut rest = Vec::new();
+    let mut next = 0usize;
+    for (i, line) in lines.iter_mut().enumerate() {
+        let own = words(&line.text);
+        let apart = |k: usize| (version[k].start_sec - line.start_sec).abs();
+        let same = (next..version.len())
+            .take_while(|&k| version[k].start_sec <= line.start_sec + MAX_APART_SEC)
+            .filter(|&k| !own.is_empty() && version_words[k] == own && apart(k) <= MAX_APART_SEC)
+            .min_by(|&a, &b| apart(a).total_cmp(&apart(b)));
+        if let Some(k) = same {
+            matched[k] = true;
+            next = k + 1;
+            if line.translation.is_none() {
+                line.translation = version[k].translation.clone();
             }
+        } else if line.translation.is_none() {
+            rest.push(i);
         }
-        idx += 1;
     }
-
-    if let Some((_, best_idx)) = best {
-        if let Some(u) = used.get_mut(best_idx) {
-            *u = true;
-        }
-        while state.cursor < trans.len() && used.get(state.cursor).copied().unwrap_or(false) {
-            state.cursor += 1;
-        }
-        return Some(trans[best_idx].1.clone());
+    if !by_time {
+        return;
     }
-    None
+    let left: Vec<(f64, String)> = version
+        .iter()
+        .zip(&matched)
+        .filter(|(_, matched)| !**matched)
+        .filter_map(|(v, _)| v.translation.clone().map(|t| (v.start_sec, t)))
+        .collect();
+    let timed: Vec<(f64, &str)> =
+        rest.iter().map(|&i| (lines[i].start_sec, lines[i].text.as_str())).collect();
+    let own_of_rest = pair_translations(&timed, &left);
+    for (&i, own) in rest.iter().zip(own_of_rest) {
+        lines[i].translation = own.map(|j| left[j].1.clone());
+    }
 }
 
 /// Parses standard or enhanced LRC (`[mm:ss.xx]` + optional `<mm:ss.xx>` word tags) + optional `tlyric`.
@@ -3971,8 +4320,8 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
     let ext_trans = tlyric
         .map(|tr| parse_lrc_timestamp_map_with_default_offset(tr, lrc_offset_sec))
         .unwrap_or_default();
-    let mut ext_used = vec![false; ext_trans.len()];
-    let mut ext_align = MonotonicTransCursor::default();
+    let timed: Vec<(f64, &str)> = raw_pairs.iter().map(|(t, s)| (*t, s.as_str())).collect();
+    let ext_of_line = pair_translations(&timed, &ext_trans);
 
     // Lines with identical timestamps become one line: `(primary, translation, romaji)`.
     // Larger groups are not translations but untimed text stamped `[00:00.00]`, so they stay pairs.
@@ -3991,13 +4340,7 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
                 .count();
             group_max_take = if group_left <= MAX_GROUP { group_left } else { 2 };
         }
-        let tr = find_closest_translation_monotonic_with_cursor(
-            &ext_trans,
-            &mut ext_used,
-            &mut ext_align,
-            t,
-            1.35,
-        );
+        let tr = ext_of_line[next].map(|j| ext_trans[j].1.clone());
         let take = if tr.is_some() { 1 } else { group_left.min(group_max_take) };
         let (own_tr, romaji) = split_secondary_lrc_lines(txt, &raw_pairs[next + 1..next + take]);
         merged.push((t, txt.clone(), tr.or(own_tr), romaji));
@@ -5274,7 +5617,7 @@ pub fn invalidate_local_lyrics_cache() {
 // (`%LOCALAPPDATA%\AMLight\lyrics_online_cache\`, bounded LRU <= 2000 files)
 // ============================================================================
 
-const LOCAL_ONLINE_LYRICS_CACHE_VERSION: u32 = 2;
+const LOCAL_ONLINE_LYRICS_CACHE_VERSION: u32 = 3;
 const LOCAL_ONLINE_LYRICS_CACHE_MAX_FILES: usize = 2_000;
 /// Strict duration tolerance (seconds) enforced when upgrading Local Music tracks to online
 /// word-by-word lyrics so mismatched remasters / radio edits / intro-shifted masters are rejected.
@@ -5288,6 +5631,13 @@ struct DiskOnlineLyricsEntry {
     #[serde(default)]
     syllable_upgrade_checked: bool,
     lyrics: ParsedLyrics,
+}
+
+impl DiskOnlineLyricsEntry {
+    /// Saved before version 3, when a translation could be stored with the wrong line.
+    fn has_old_translations(&self) -> bool {
+        self.version < 3 && self.lyrics.lines.iter().any(|l| l.translation.is_some())
+    }
 }
 
 #[cfg(test)]
@@ -5420,7 +5770,7 @@ fn load_local_online_lyrics_disk_cache_entry(key: &str) -> Option<DiskOnlineLyri
     let path = online_lyrics_cache_file_path(&dir, key);
     let raw = std::fs::read(&path).ok()?;
     let entry: DiskOnlineLyricsEntry = serde_json::from_slice(&raw).ok()?;
-    let valid_version = entry.version == 1 || entry.version == LOCAL_ONLINE_LYRICS_CACHE_VERSION;
+    let valid_version = (1..=LOCAL_ONLINE_LYRICS_CACHE_VERSION).contains(&entry.version);
     if !valid_version || entry.key != key || entry.lyrics.lines.is_empty() {
         return None;
     }
@@ -6005,6 +6355,7 @@ struct LocalOfflineLyricsProbe {
     immediate_hit: Option<ParsedLyrics>,
     local_line_fallback: Option<ParsedLyrics>,
     disk_line_fallback: Option<ParsedLyrics>,
+    disk_old_translations: Option<ParsedLyrics>,
     unsynced_embedded_fallback: Option<String>,
 }
 
@@ -6200,6 +6551,7 @@ async fn fetch_lyrics_with_pref_ex_inner(
 
     let mut local_offline_line_fallback: Option<ParsedLyrics> = None;
     let mut disk_cache_line_fallback: Option<ParsedLyrics> = None;
+    let mut disk_old_translations: Option<ParsedLyrics> = None;
     let mut unsynced_embedded_fallback: Option<String> = None;
 
     if is_local_track {
@@ -6283,15 +6635,18 @@ async fn fetch_lyrics_with_pref_ex_inner(
             //      tracks with no online syllable lyrics never cause repeated network storms.
             //    - Stale v1 / unchecked line-only cache is stashed as fallback and re-evaluated
             //      once against online word-by-word sources.
+            //    - Translations saved before v3 are fetched again, and used only while offline.
             if check_disk_cache {
                 if let Some(entry) = load_local_online_lyrics_disk_cache_entry(&key_bg) {
+                    if entry.has_old_translations() {
+                        out.disk_old_translations = Some(entry.lyrics);
+                        return out;
+                    }
                     if !try_local_offline || entry.lyrics.is_syllable_synced {
                         out.immediate_hit = Some(entry.lyrics);
                         return out;
                     }
-                    if entry.version >= LOCAL_ONLINE_LYRICS_CACHE_VERSION
-                        && entry.syllable_upgrade_checked
-                    {
+                    if entry.version >= 2 && entry.syllable_upgrade_checked {
                         if let Some(local_fb) = out.local_line_fallback.take() {
                             out.immediate_hit = Some(local_fb);
                             return out;
@@ -6318,6 +6673,7 @@ async fn fetch_lyrics_with_pref_ex_inner(
         }
         local_offline_line_fallback = probe.local_line_fallback;
         disk_cache_line_fallback = probe.disk_line_fallback;
+        disk_old_translations = probe.disk_old_translations;
         unsynced_embedded_fallback = probe.unsynced_embedded_fallback;
 
         // If local line-only lyrics exist and decoded duration hasn't arrived yet (`<= 5.0s`),
@@ -6752,6 +7108,14 @@ async fn fetch_lyrics_with_pref_ex_inner(
         }
     }
 
+    // Kept in memory only: the next start asks again.
+    if let Some(old) = disk_old_translations.take_if(|l| l.is_syllable_synced) {
+        if can_cache {
+            put_cache_bounded(&key, Some(old.clone()));
+        }
+        return Some(old);
+    }
+
     // If online strict word-by-word upgrade did not succeed and the local track already has
     // sidecar / library / embedded line-synced lyrics, preserve them rather than replacing them
     // with an online line-only fallback! Persist a checked marker so restarts never loop online.
@@ -6835,6 +7199,13 @@ async fn fetch_lyrics_with_pref_ex_inner(
             .await;
             return Some(parsed);
         }
+    }
+
+    if let Some(old) = disk_old_translations {
+        if can_cache {
+            put_cache_bounded(&key, Some(old.clone()));
+        }
+        return Some(old);
     }
 
     if let Some(disk_fb) = disk_cache_line_fallback {
@@ -7517,37 +7888,24 @@ async fn backfill_netease_translations_ex(
         require_cand_dur_when_known,
     )
     .await;
-    let mut trans_map: Vec<(f64, String)> = Vec::new();
     for sid in song_ids {
         let Some(ne_parsed) = fetch_netease_lyrics_by_song_id(&sid.to_string(), 1500).await else {
             continue;
         };
-        let extracted: Vec<(f64, String)> = ne_parsed
-            .lines
-            .into_iter()
-            .filter_map(|l| l.translation.map(|tr| (l.start_sec, tr)))
-            .collect();
-        if !extracted.is_empty() {
-            trans_map = extracted;
-            break;
-        }
-    }
-    if trans_map.is_empty() {
-        return;
-    }
-    let mut used = vec![false; trans_map.len()];
-    let mut align = MonotonicTransCursor::default();
-    for line in &mut parsed.lines {
-        if line.translation.is_some() {
+        if ne_parsed.lines.iter().all(|l| l.translation.is_none()) {
             continue;
         }
-        line.translation = find_closest_translation_monotonic_with_cursor(
-            &trans_map,
-            &mut used,
-            &mut align,
-            line.start_sec,
-            1.35,
-        );
+        let version: Vec<TimedTranslation> = ne_parsed
+            .lines
+            .into_iter()
+            .map(|l| TimedTranslation {
+                start_sec: l.start_sec,
+                text: l.text,
+                translation: l.translation,
+            })
+            .collect();
+        fill_translations_from_version(&mut parsed.lines, &version, true);
+        return;
     }
 }
 
@@ -9480,6 +9838,177 @@ mod tests {
         );
     }
 
+    fn texts_with_translations(p: &ParsedLyrics) -> Vec<(&str, Option<&str>)> {
+        p.lines.iter().map(|l| (l.text.as_str(), l.translation.as_deref())).collect()
+    }
+
+    #[test]
+    fn a_line_without_a_translation_does_not_take_the_next_one() {
+        // The short call comes right before a translated line.
+        let want = [("ラララ", None), ("朝の手紙", Some("清晨的信")), ("海の色", Some("海的颜色"))];
+        let lrc = "[00:24.28]ラララ\n[00:24.70]朝の手紙\n[00:29.69]海の色\n";
+        let tr = "[00:24.28]\n[00:24.70]清晨的信\n[00:29.69]海的颜色\n";
+        let parsed = parse_lrc_lyrics(lrc, Some(tr), "t").expect("lrc");
+        assert_eq!(texts_with_translations(&parsed), want);
+
+        let yrc = "[24280,400](24280,400,0)ラララ\n[24703,3000](24703,3000,0)朝の手紙\n\
+                   [29690,3000](29690,3000,0)海の色\n";
+        let parsed = parse_yrc_lyrics(yrc, Some(tr)).expect("yrc");
+        assert_eq!(texts_with_translations(&parsed), want);
+
+        // Translations that are all a little late still find their lines.
+        let late = "[00:25.05]清晨的信\n[00:30.04]海的颜色\n";
+        let parsed = parse_lrc_lyrics(lrc, Some(late), "t").expect("lrc");
+        assert_eq!(texts_with_translations(&parsed), want);
+    }
+
+    #[test]
+    fn translations_keep_their_order_and_reach() {
+        let pair = |lines: &[f64], trans: &[f64]| {
+            let lines: Vec<(f64, &str)> = lines.iter().map(|t| (*t, "歌")).collect();
+            let trans: Vec<(f64, String)> = trans.iter().map(|t| (*t, "译".into())).collect();
+            pair_translations(&lines, &trans)
+        };
+        assert_eq!(pair(&[1.0, 5.0], &[]), [None, None]);
+        assert_eq!(pair(&[1.0, 5.0], &[2.3, 6.4]), [Some(0), None]);
+        // The second line is nearest to both; the first keeps the earlier one.
+        assert_eq!(pair(&[1.0, 2.0], &[1.8, 2.1]), [Some(0), Some(1)]);
+        // 1.4 is nearer to the last line, but the line before it has a later translation.
+        assert_eq!(pair(&[1.0, 1.6, 1.7], &[1.4, 1.6]), [Some(0), Some(1), None]);
+        // Untimed text, all at zero, goes line by line.
+        assert_eq!(pair(&[0.0; 3], &[0.0; 3]), [Some(0), Some(1), Some(2)]);
+
+        // The credits share the time of the first line.
+        let lrc = "[00:00.00]作词 : A\n[00:00.00]作曲 : B\n[00:00.50]朝\n";
+        let parsed = parse_lrc_lyrics(lrc, Some("[00:00.00]早晨\n"), "t").expect("lrc");
+        assert_eq!(parsed.lines.last().unwrap().translation.as_deref(), Some("早晨"));
+        let yrc = "[0,0](0,0,0)作词 : A\n[0,900](0,900,0)朝\n";
+        let parsed = parse_yrc_lyrics(yrc, Some("[00:00.00]早晨\n")).expect("yrc");
+        assert_eq!(
+            texts_with_translations(&parsed),
+            [("作词 : A", None), ("朝", Some("早晨"))]
+        );
+    }
+
+    #[test]
+    fn word_timed_lines_take_translations_from_the_line_timed_version() {
+        let yrc = "[0,3000](0,3000,0)“朝”ってなに\n[6980,2000](6980,2000,0)窓の外\n\
+                   [9720,2000](9720,2000,0)誰かが好き\n[12000,2000](12000,2000,0)風の音\n";
+        let lrc = "[00:01.37]「朝」ってなに\n[00:07.02]窓の外\n\
+                   [00:09.79]あなたが好き\n[00:12.05]風の音\n";
+        let tlyric = "[00:01.37]早晨是什么\n[00:07.02]窗外\n[00:09.79]喜欢你\n[00:12.05]风声\n";
+        let ytlrc = "[00:06.98]窗外\n";
+        let parsed = parse_yrc_lyrics_with_lrc(yrc, Some(ytlrc), Some(lrc), Some(tlyric)).unwrap();
+        assert_eq!(
+            texts_with_translations(&parsed),
+            [
+                ("“朝”ってなに", Some("早晨是什么")),
+                ("窓の外", Some("窗外")),
+                // Sung with other words than the ones that were translated.
+                ("誰かが好き", None),
+                ("風の音", Some("风声")),
+            ]
+        );
+        // Without a translation of its own the word-timed version falls back to the time.
+        let parsed = parse_yrc_lyrics_with_lrc(yrc, None, Some(lrc), Some(tlyric)).unwrap();
+        let got: Vec<_> = parsed.lines.iter().map(|l| l.translation.as_deref()).collect();
+        assert_eq!(got, [Some("早晨是什么"), Some("窗外"), Some("喜欢你"), Some("风声")]);
+        let parsed = parse_yrc_lyrics_with_lrc(yrc, None, None, Some(tlyric)).unwrap();
+        assert_eq!(parsed.lines[1].translation.as_deref(), Some("窗外"));
+    }
+
+    #[tokio::test]
+    async fn saved_translations_from_before_version_3_are_fetched_again() {
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "amlight_old_translations_{}_{}",
+            std::process::id(),
+            unix_now_secs_lyrics()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        set_test_online_lyrics_cache_dir_override(Some(dir.clone()));
+
+        let lrc = "[00:10.00]ラララ\n[00:10.80]朝の手紙\n";
+        let mut wrong = parse_lrc_lyrics(lrc, None, "网易云歌词 (LRC)").unwrap();
+        wrong.lines[0].translation = Some("清晨的信".into());
+        let fetch = |pref: LyricsSourcePref, id: &str| {
+            fetch_lyrics_with_pref_ex(
+                pref,
+                Some(id.to_string()),
+                "朝の手紙".to_string(),
+                "試験".to_string(),
+                String::new(),
+                200.0,
+                "cn".to_string(),
+                None,
+                false,
+                false,
+            )
+        };
+        let mut online = TestOnlineLyricsMock::default();
+        online.netease_candidates.push(crate::netease_api::NetEaseLyricSearchCandidate {
+            id: 4242,
+            name: "朝の手紙".to_string(),
+            artists: "試験".to_string(),
+            album: String::new(),
+            alias: String::new(),
+            duration_sec: 200.0,
+        });
+        online.netease_lyrics_json.insert(
+            4242,
+            serde_json::json!({
+                "code": 200,
+                "lrc": { "lyric": lrc },
+                "tlyric": { "lyric": "[00:10.80]清晨的信\n" }
+            }),
+        );
+        let online = Arc::new(online);
+        for pref in [LyricsSourcePref::Auto, LyricsSourcePref::NetEase] {
+            let id = format!("local:old_translations_{pref:?}");
+            let mut key = make_lyrics_cache_key(Some(&id), "朝の手紙", "試験");
+            if pref != LyricsSourcePref::Auto {
+                key = format!("{key}#src:{pref:?}");
+            }
+            let path = online_lyrics_cache_file_path(&dir, &key);
+            let v2 = serde_json::json!({
+                "version": 2u32,
+                "key": key,
+                "saved_unix_secs": unix_now_secs_lyrics(),
+                "syllable_upgrade_checked": true,
+                "lyrics": wrong
+            });
+            std::fs::write(&path, serde_json::to_vec(&v2).unwrap()).expect("write v2");
+            invalidate_local_lyrics_cache();
+
+            // Offline the saved lyrics are still shown, and stay marked as old.
+            {
+                let _g = install_test_online_lyrics_mock(Arc::new(TestOnlineLyricsMock::default()));
+                let got = fetch(pref, &id).await.expect("saved lyrics");
+                assert_eq!(got.lines[0].translation.as_deref(), Some("清晨的信"), "{pref:?}");
+                let saved = load_local_online_lyrics_disk_cache_entry(&key).expect("entry");
+                assert_eq!(saved.version, 2, "{pref:?}");
+            }
+            invalidate_local_lyrics_cache();
+            let _g = install_test_online_lyrics_mock(online.clone());
+            let calls = online.netease_lyric_calls.load(Ordering::SeqCst);
+            for _ in 0..2 {
+                let got = fetch(pref, &id).await.expect("lyrics");
+                assert_eq!(
+                    texts_with_translations(&got),
+                    [("ラララ", None), ("朝の手紙", Some("清晨的信"))],
+                    "{pref:?}"
+                );
+                invalidate_local_lyrics_cache();
+            }
+            assert_eq!(online.netease_lyric_calls.load(Ordering::SeqCst), calls + 1, "{pref:?}");
+        }
+        set_test_online_lyrics_cache_dir_override(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn untimed_lrc_stamped_all_zero_keeps_every_line() {
         let lrc: String = (0..6).map(|i| format!("[00:00.00]line {i}\n")).collect();
@@ -11358,5 +11887,194 @@ mod bind_lyrics_hash_tests {
         // New track key rebinds even with the same content hash.
         b.bind_lyrics_with_hash("track:2", &edited, edited_hash);
         assert_eq!(b.track_key, "track:2");
+    }
+}
+
+#[cfg(test)]
+mod column_motion_tests {
+    use super::*;
+
+    const VP: f32 = 720.0;
+    const DT: f32 = 1.0 / 60.0;
+
+    /// `n` lines, four seconds each, starting at 1 s.
+    fn song(n: usize) -> ParsedLyrics {
+        let mut lrc = String::new();
+        for i in 0..n {
+            let t = 1 + i * 4;
+            lrc.push_str(&format!("[{:02}:{:02}.10]line number {i}\n", t / 60, t % 60));
+        }
+        parse_lrc_lyrics(&lrc, None, "t").expect("lrc")
+    }
+
+    fn bound(lyrics: &ParsedLyrics, at: f64) -> LyricsAnimator {
+        let mut an = LyricsAnimator::default();
+        an.bind_lyrics("song", lyrics);
+        run(&mut an, lyrics, at, 2.0);
+        an
+    }
+
+    /// Holds the playhead still for `sec` seconds.
+    fn run(an: &mut LyricsAnimator, lyrics: &ParsedLyrics, at: f64, sec: f32) {
+        for _ in 0..(sec / DT) as usize {
+            an.step(lyrics, at, VP, DT);
+        }
+    }
+
+    #[test]
+    fn a_line_change_eases_the_opacity_of_every_line() {
+        let lyr = song(12);
+        let mut an = bound(&lyr, 9.5);
+        assert_eq!(an.anchor_idx(), 2);
+        assert_eq!(an.line_states[4].rest_alpha.value, LyricsAnimator::rest_alpha_at(2));
+        assert!(!an.is_moving(), "a resting column must not ask for frames");
+
+        an.step(&lyr, 13.5, VP, DT);
+        assert_eq!(an.anchor_idx(), 3);
+        let first = an.line_states[4].rest_alpha.value;
+        assert!(
+            (first - LyricsAnimator::rest_alpha_at(2)).abs() < 0.03,
+            "opacity jumped to {first}"
+        );
+        assert!(an.is_moving());
+        run(&mut an, &lyr, 13.5, 2.0);
+        assert!((an.line_states[4].rest_alpha.value - LyricsAnimator::rest_alpha_at(1)).abs() < 0.003);
+        assert!(!an.is_moving());
+    }
+
+    #[test]
+    fn the_wheel_stops_at_the_first_and_last_line() {
+        let lyr = song(20);
+        let mut an = bound(&lyr, 21.5);
+        let first_y = an.line_states[0].y_spring.value;
+        let last_y = an.line_states[19].y_spring.value;
+        let rest_y = an.line_states[an.anchor_idx()].y_spring.value;
+        for _ in 0..200 {
+            an.on_user_wheel(-400.0);
+        }
+        assert!((an.user_scroll_target - (last_y - rest_y)).abs() < 1.0);
+        for _ in 0..400 {
+            an.on_user_wheel(400.0);
+        }
+        assert!((an.user_scroll_target - (first_y - rest_y)).abs() < 1.0);
+    }
+
+    #[test]
+    fn text_stays_put_under_the_wheel_while_the_song_goes_on() {
+        let lyr = song(20);
+        let mut an = bound(&lyr, 21.5);
+        an.on_user_wheel(-300.0);
+        run(&mut an, &lyr, 21.6, 0.8);
+        let y = an.line_states[9].y_spring.value;
+        let sung = an.anchor_idx();
+        run(&mut an, &lyr, 25.5, 0.8);
+        assert_eq!(an.anchor_idx(), sung + 1, "the highlight moves on");
+        assert_eq!(an.line_states[9].y_spring.value, y, "the text does not");
+
+        // Once let go, the column returns to the line that is sung by then.
+        an.user_scroll_until = Some(Instant::now());
+        run(&mut an, &lyr, 25.6, 2.0);
+        let anchor = &an.line_states[sung + 1];
+        assert!((anchor.y_spring.value - VP * 0.24).abs() < 0.5);
+        assert_eq!(an.user_scroll_offset, 0.0);
+        assert!(!an.is_moving());
+    }
+
+    #[test]
+    fn a_far_seek_fades_over_instead_of_flying_past_the_song() {
+        let lyr = song(60);
+        let mut an = bound(&lyr, 9.5);
+        an.release_user_scroll_for_seek();
+        an.step(&lyr, 201.5, VP, DT);
+        let y = an.line_states[an.anchor_idx()].y_spring.value;
+        assert!((y - VP * 0.24).abs() < VP * 0.4, "still {y} away");
+        assert!(an.column_opacity() < 0.1);
+        run(&mut an, &lyr, 201.5, 2.0);
+        assert_eq!(an.column_opacity(), 1.0);
+        assert!(!an.is_moving());
+
+        // A step to the next lines keeps gliding as before.
+        an.step(&lyr, 209.5, VP, DT);
+        assert_eq!(an.column_opacity(), 1.0);
+    }
+
+    #[test]
+    fn a_new_song_fades_its_lines_in_and_the_first_one_does_not() {
+        let lyr = song(8);
+        let mut an = LyricsAnimator::default();
+        an.bind_lyrics("a", &lyr);
+        assert_eq!(an.column_opacity(), 1.0);
+        an.bind_lyrics("b", &lyr);
+        assert_eq!(an.column_opacity(), 0.0);
+        run(&mut an, &lyr, 0.5, 0.6);
+        assert_eq!(an.column_opacity(), 1.0);
+        an.bind_lyrics("c", &ParsedLyrics::default());
+        assert_eq!(an.column_opacity(), 1.0, "nothing to fade in");
+        assert!(!an.is_moving());
+    }
+
+    #[test]
+    fn reduce_motion_puts_lines_in_place_at_once() {
+        let lyr = song(12);
+        let mut an = bound(&lyr, 9.5);
+        an.reduce_motion = true;
+        an.step(&lyr, 13.5, VP, DT);
+        let st = &an.line_states[3];
+        assert_eq!(st.y_spring.value, VP * 0.24);
+        assert_eq!(st.scale_spring.value, 1.0);
+        assert_eq!(st.blur_spring.value, 0.0);
+        an.on_user_wheel(-120.0);
+        an.step(&lyr, 13.5, VP, DT);
+        assert_eq!(an.user_scroll_offset, an.user_scroll_target);
+    }
+
+    #[test]
+    fn untimed_lyrics_are_evenly_lit_and_stay_where_they_are_scrolled() {
+        let raw = (0..14).map(|i| format!("plain line {i}")).collect::<Vec<_>>().join("\n");
+        let lyr = parse_unsynced_plain_lyrics(&raw, 210.0, "t").expect("plain");
+        assert!(lyr.is_plain_text());
+        assert!(!song(14).is_plain_text());
+
+        let mut an = bound(&lyr, 30.0);
+        assert!(an.plain_text);
+        for st in &an.line_states {
+            assert_eq!(st.active_blend.value, 0.0);
+            assert_eq!(st.blur_spring.value, 0.0);
+            assert!((st.rest_alpha.value - LyricsAnimator::PLAIN_ALPHA).abs() < 0.003);
+        }
+        an.on_user_wheel(-90.0);
+        run(&mut an, &lyr, 60.0, 5.0);
+        assert!((an.user_scroll_offset - 90.0).abs() < 0.1);
+        assert!(!an.is_moving(), "a resting page must not ask for frames");
+    }
+
+    #[test]
+    fn interlude_dots_fill_up_then_swell_and_shrink_away() {
+        let at = |elapsed: f32| {
+            let total = 10.0f32;
+            let remaining = total - elapsed;
+            eval_interlude_dots(
+                &InterludeDotsState {
+                    visible: true,
+                    after_line_idx: Some(0),
+                    progress: elapsed / total,
+                    scale_alpha: (elapsed / 0.42).min(remaining / 0.35).clamp(0.0, 1.0),
+                    elapsed_sec: elapsed,
+                    remaining_sec: remaining,
+                },
+                false,
+            )
+        };
+        let mid = at(4.0);
+        assert!(mid.alphas[0] > 0.9 && mid.alphas[2] < 0.3, "{mid:?}");
+        assert!((0.88..1.12).contains(&mid.scale));
+        assert!(at(9.68).scale > 1.2, "swells before the vocals");
+        assert!(at(9.98).scale < 0.1, "and is gone when they start");
+        let mut last = at(0.0).scale;
+        for i in 1..=1000 {
+            let now = at(i as f32 * 0.01).scale;
+            assert!((now - last).abs() < 0.09, "jump at {}", i as f32 * 0.01);
+            last = now;
+        }
     }
 }

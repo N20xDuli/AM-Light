@@ -292,7 +292,7 @@ pub(super) async fn webdav_propfind(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("WebDAV 请求失败: {e}"))?;
+        .map_err(|e| format!("WebDAV 请求失败: {}", e.without_url()))?;
     let status = resp.status();
     if status.as_u16() == 401 || status.as_u16() == 403 {
         crate::logger::warn("webdav", &format!("sign-in refused: HTTP {}", status.as_u16()));
@@ -304,7 +304,7 @@ pub(super) async fn webdav_propfind(
     let text = resp
         .text()
         .await
-        .map_err(|e| format!("读取 WebDAV XML 失败: {e}"))?;
+        .map_err(|e| format!("读取 WebDAV XML 失败: {}", e.without_url()))?;
     Ok(parse_webdav_propfind_xml(&text))
 }
 
@@ -377,6 +377,17 @@ pub(super) async fn scan_webdav_source(source: &LocalNasSource) -> Result<Vec<Tr
             source.id,
             &md5_hex(cur_dir_key.as_bytes())[..12]
         );
+
+        let album_name = if is_disc_subfolder_name(&folder_name) {
+            cur_dir_key
+                .rsplit('/')
+                .filter(|s| !s.is_empty())
+                .nth(1)
+                .unwrap_or(&folder_name)
+                .to_string()
+        } else {
+            folder_name.clone()
+        };
 
         let mut folder_cover_url: Option<String> = None;
         let mut dir_audio_items: Vec<(Url, String, u64)> = Vec::new();
@@ -470,7 +481,7 @@ pub(super) async fn scan_webdav_source(source: &LocalNasSource) -> Result<Vec<Tr
                 kind: Some("local-song".to_string()),
                 name: fn_title,
                 artist_name: fn_artist.unwrap_or_else(|| src_name.clone()),
-                album_name: folder_name.clone(),
+                album_name: album_name.clone(),
                 duration_sec: 0.0,
                 artwork_url: folder_cover_url.clone(),
                 audio_traits,
@@ -486,6 +497,9 @@ pub(super) async fn scan_webdav_source(source: &LocalNasSource) -> Result<Vec<Tr
                 sample_rate: 0,
                 bit_depth: 0,
                 track_number: track_no,
+                disc_number: disc_subfolder_number(&folder_name),
+                album_artist: None,
+                compilation: false,
                 file_size_bytes: content_len,
                 mtime_secs: 0,
                 folder_id: folder_id.clone(),
@@ -622,11 +636,12 @@ pub(super) async fn subsonic_get_json(
     extra_params: &[(&str, &str)],
 ) -> Result<Value, String> {
     let url = build_subsonic_url(source, endpoint, extra_params)?;
+    // The address holds what is needed to sign in, so no error may repeat it.
     let resp = LOCAL_HTTP
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("Subsonic 连接失败: {e}"))?;
+        .map_err(|e| format!("Subsonic 连接失败: {}", e.without_url()))?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("Subsonic 返回 HTTP {}", status.as_u16()));
@@ -634,7 +649,7 @@ pub(super) async fn subsonic_get_json(
     let val: Value = resp
         .json()
         .await
-        .map_err(|e| format!("解析 Subsonic JSON 失败: {e}"))?;
+        .map_err(|e| format!("解析 Subsonic JSON 失败: {}", e.without_url()))?;
     let _ = parse_subsonic_envelope(&val)?;
     Ok(val)
 }
@@ -728,6 +743,9 @@ pub(super) fn parse_subsonic_song(source: &LocalNasSource, v: &Value) -> Option<
         sample_rate,
         bit_depth,
         track_number: if track_no > 0 { Some(track_no) } else { None },
+        disc_number: None,
+        album_artist: None,
+        compilation: false,
         file_size_bytes,
         mtime_secs: 0,
         folder_id: String::new(),
@@ -988,6 +1006,167 @@ pub(super) fn track_to_editorial_item(track: &AgentTrackInput) -> EditorialItem 
     }
 }
 
+fn disc_and_track(rec: &TrackRecord) -> (u32, u32) {
+    (rec.disc_number.unwrap_or(1), rec.track_number.unwrap_or(u32::MAX))
+}
+
+/// The artists a song is listed under. Tags with several artist values are joined by " / ", see
+/// `audio_tags`; names such as "AC/DC" are written without the spaces.
+fn artist_names(artist: &str) -> impl Iterator<Item = &str> {
+    let whole = artist.trim();
+    let parts = whole.split(" / ").map(str::trim).filter(|p| !p.is_empty());
+    let several = parts.clone().nth(1).is_some();
+    parts.filter(move |_| several).chain((!several).then_some(whole))
+}
+
+/// Order of the songs of one album.
+fn album_order_cmp(a: &TrackRecord, b: &TrackRecord) -> std::cmp::Ordering {
+    disc_and_track(a)
+        .cmp(&disc_and_track(b))
+        .then_with(|| a.track.name.cmp(&b.track.name))
+}
+
+fn main_artist_key(artist: &str) -> String {
+    if is_unknown_artist_name(artist) {
+        return String::new();
+    }
+    split_artist_parts(artist).into_iter().next().unwrap_or_default()
+}
+
+/// Owner of albums by several artists.
+const VARIOUS_KEY: &str = "various";
+
+fn album_artist_key(name: &str) -> String {
+    if is_unknown_artist_name(name) {
+        // "Various Artists", "群星" and the like.
+        return VARIOUS_KEY.to_string();
+    }
+    main_artist_key(name)
+}
+
+/// Who an album belongs to, for each of the songs in `idxs`, which share an album name. Without an
+/// album artist tag it is the artist all songs in the album's folder have in common, or the folder.
+/// The folder also owns a compilation whose songs each name their own artist as the album artist.
+fn album_owners(records: &[TrackRecord], idxs: &[usize]) -> Vec<String> {
+    let tagged = |rec: &TrackRecord| match &rec.album_artist {
+        Some(name) => Some(album_artist_key(name)),
+        None => rec.compilation.then(|| VARIOUS_KEY.to_string()),
+    };
+    let folder = |rec: &TrackRecord| {
+        let dir = rec.local_path.as_deref().and_then(Path::parent);
+        match dir.filter(|_| is_disc_subfolder_name(&rec.folder_name)).and_then(Path::parent) {
+            Some(album_dir) => canonical_path_key(album_dir),
+            None => rec.folder_id.clone(),
+        }
+    };
+    #[derive(Default)]
+    struct Folder {
+        tagged: HashSet<String>,
+        artists: HashSet<String>,
+        /// Some album artist is not just the artist of the song that names it.
+        has_real_owner: bool,
+        positions: HashMap<(u32, u32), String>,
+        /// Two owners have a song at the same position, so these are several albums.
+        clash: bool,
+    }
+    let mut folders: HashMap<String, Folder> = HashMap::new();
+    for &i in idxs {
+        let rec = &records[i];
+        let f = folders.entry(folder(rec)).or_default();
+        let artist = main_artist_key(&rec.track.artist_name);
+        let Some(owner) = tagged(rec) else {
+            f.artists.insert(artist);
+            continue;
+        };
+        f.has_real_owner |= rec.album_artist.is_some() && owner != artist;
+        if rec.track_number.is_some() {
+            let first = f.positions.entry(disc_and_track(rec)).or_insert_with(|| owner.clone());
+            f.clash |= *first != owner;
+        }
+        f.tagged.insert(owner);
+    }
+    let single = |set: &HashSet<String>| set.iter().next().filter(|_| set.len() == 1).cloned();
+    idxs.iter()
+        .map(|&i| {
+            let key = folder(&records[i]);
+            let f = &folders[&key];
+            let compilation = f.tagged.len() > 1 && !f.has_real_owner && !f.clash;
+            tagged(&records[i])
+                .filter(|_| !compilation)
+                .or_else(|| single(&f.tagged))
+                .or_else(|| single(&f.artists).filter(|_| !compilation))
+                .unwrap_or_else(|| format!("folder {key}"))
+        })
+        .collect()
+}
+
+/// Songs per album. Albums of the same name are kept apart when their album artists differ or, for
+/// songs without that tag, when two owners have a song at the same position. The key of an album
+/// whose name is unique is just the name.
+fn group_by_album(records: &[TrackRecord]) -> HashMap<String, Vec<usize>> {
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, rec) in records.iter().enumerate() {
+        by_name
+            .entry(rec.track.album_name.trim().to_ascii_lowercase())
+            .or_default()
+            .push(idx);
+    }
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::with_capacity(by_name.len());
+    for (name, idxs) in by_name {
+        if is_generic_album_name(&name) {
+            groups.insert(name, idxs);
+            continue;
+        }
+        let owners = album_owners(records, &idxs);
+        let mut tagged_owner: Option<&str> = None;
+        let mut positions: HashMap<(u32, u32), &str> = HashMap::new();
+        let split = idxs.iter().zip(&owners).any(|(&i, owner)| {
+            let rec = &records[i];
+            if (rec.album_artist.is_some() || rec.compilation)
+                && *tagged_owner.get_or_insert(owner) != *owner
+            {
+                return true;
+            }
+            rec.track_number.is_some()
+                && *positions.entry(disc_and_track(rec)).or_insert(owner) != *owner
+        });
+        if !split {
+            groups.insert(name, idxs);
+            continue;
+        }
+        for (i, owner) in idxs.into_iter().zip(owners) {
+            groups.entry(format!("{name}\u{1f}{owner}")).or_default().push(i);
+        }
+    }
+    groups
+}
+
+/// The artist shown on an album card.
+fn album_display_artist(records: &[TrackRecord], songs: &[usize]) -> String {
+    const VARIOUS: &str = "群星";
+    let mut tagged = songs.iter().filter_map(|&i| records[i].album_artist.as_deref());
+    if let Some(name) = tagged.next() {
+        let owner = album_artist_key(name);
+        if tagged.all(|other| album_artist_key(other) == owner) {
+            return name.to_string();
+        }
+    }
+    let artists: HashSet<&str> = songs.iter().map(|&i| records[i].track.artist_name.as_str()).collect();
+    let main: HashSet<String> = artists.iter().map(|a| main_artist_key(a)).collect();
+    if main.len() > 2 || songs.iter().any(|&i| records[i].compilation) {
+        return VARIOUS.to_string();
+    }
+    if main.len() == 1 {
+        // Guests make a name longer: `A`, `A / B`, `A feat. C`.
+        if let Some(name) = artists.iter().min_by_key(|a| (a.len(), **a)) {
+            return name.to_string();
+        }
+    }
+    songs
+        .first()
+        .map_or_else(|| "未知艺人".to_string(), |&i| records[i].track.artist_name.clone())
+}
+
 pub(super) fn build_snapshot(
     sources: &[LocalNasSource],
     fingerprint: String,
@@ -1042,25 +1221,21 @@ pub(super) fn build_snapshot(
         b.mtime_secs
             .cmp(&a.mtime_secs)
             .then_with(|| a.track.album_name.cmp(&b.track.album_name))
-            .then_with(|| {
-                a.track_number
-                    .unwrap_or(u32::MAX)
-                    .cmp(&b.track_number.unwrap_or(u32::MAX))
-            })
-            .then_with(|| a.track.name.cmp(&b.track.name))
+            .then_with(|| album_order_cmp(a, b))
     });
 
     // 1. Group local/SMB/WebDAV records by index into `records` (0 TrackRecord clones!).
-    let mut album_groups: HashMap<String, Vec<usize>> = HashMap::new();
+    let album_groups = group_by_album(&records);
     let mut artist_groups: HashMap<String, Vec<usize>> = HashMap::new();
     let mut folder_groups: HashMap<String, Vec<usize>> = HashMap::new();
 
     for (idx, rec) in records.iter().enumerate() {
-        let alb_key = rec.track.album_name.trim().to_ascii_lowercase();
-        album_groups.entry(alb_key).or_default().push(idx);
-
-        let art_key = rec.track.artist_name.trim().to_ascii_lowercase();
-        artist_groups.entry(art_key).or_default().push(idx);
+        for name in artist_names(&rec.track.artist_name) {
+            let songs = artist_groups.entry(name.to_ascii_lowercase()).or_default();
+            if songs.last() != Some(&idx) {
+                songs.push(idx);
+            }
+        }
 
         folder_groups
             .entry(rec.folder_id.clone())
@@ -1072,33 +1247,17 @@ pub(super) fn build_snapshot(
     let mut albums: Vec<LocalCard> = Vec::new();
     let mut album_tracks: HashMap<String, (LocalCard, Vec<usize>)> = HashMap::new();
     let mut album_order: Vec<(u64, LocalCard, Vec<usize>, String)> = Vec::new();
+    let mut album_id_of: Vec<String> = vec![String::new(); records.len()];
 
     for (alb_key, mut grp) in album_groups {
         let max_mtime = grp.iter().map(|&i| records[i].mtime_secs).max().unwrap_or(0);
-        grp.sort_by(|&a, &b| {
-            let ra = &records[a];
-            let rb = &records[b];
-            ra.track_number
-                .unwrap_or(u32::MAX)
-                .cmp(&rb.track_number.unwrap_or(u32::MAX))
-                .then_with(|| ra.track.name.cmp(&rb.track.name))
-        });
+        grp.sort_by(|&a, &b| album_order_cmp(&records[a], &records[b]));
 
         let first_rec = grp.first().map(|&i| &records[i]);
         let album_title = first_rec
             .map(|r| r.track.album_name.clone())
             .unwrap_or_else(|| "未知专辑".to_string());
-        let distinct_artists: HashSet<&str> = grp
-            .iter()
-            .map(|&i| records[i].track.artist_name.as_str())
-            .collect();
-        let display_artist = if distinct_artists.len() > 2 {
-            "群星".to_string()
-        } else {
-            first_rec
-                .map(|r| r.track.artist_name.clone())
-                .unwrap_or_else(|| "未知艺人".to_string())
-        };
+        let display_artist = album_display_artist(&records, &grp);
         let art = grp
             .iter()
             .find_map(|&i| records[i].track.artwork_url.clone());
@@ -1117,6 +1276,9 @@ pub(super) fn build_snapshot(
         };
         let source_id = first_rec.map(|r| r.source_id.clone()).unwrap_or_default();
         let alb_id = format!("alb-{}", &md5_hex(alb_key.as_bytes())[..16]);
+        for &i in &grp {
+            album_id_of[i].clone_from(&alb_id);
+        }
         let card = LocalCard {
             id: alb_id,
             kind: "local-album".to_string(),
@@ -1154,27 +1316,25 @@ pub(super) fn build_snapshot(
             ra.track
                 .album_name
                 .cmp(&rb.track.album_name)
-                .then_with(|| {
-                    ra.track_number
-                        .unwrap_or(u32::MAX)
-                        .cmp(&rb.track_number.unwrap_or(u32::MAX))
-                })
-                .then_with(|| ra.track.name.cmp(&rb.track.name))
+                .then_with(|| album_order_cmp(ra, rb))
         });
         let first_rec = grp.first().map(|&i| &records[i]);
         let artist_name = first_rec
-            .map(|r| r.track.artist_name.clone())
+            .and_then(|r| {
+                artist_names(&r.track.artist_name)
+                    .find(|name| name.to_ascii_lowercase() == art_key)
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| "未知艺人".to_string());
         let art = grp
             .iter()
             .find_map(|&i| records[i].track.artwork_url.clone());
-        let mut rel_album_ids: HashSet<String> = HashSet::new();
+        let mut rel_album_ids: HashSet<&str> = HashSet::new();
         let mut rel_albums: Vec<LocalCard> = Vec::new();
         for &i in &grp {
-            let ak = records[i].track.album_name.trim().to_ascii_lowercase();
-            let aid = format!("alb-{}", &md5_hex(ak.as_bytes())[..16]);
-            if rel_album_ids.insert(aid.clone()) {
-                if let Some((acard, _)) = album_tracks.get(&aid) {
+            let aid = &album_id_of[i];
+            if rel_album_ids.insert(aid) {
+                if let Some((acard, _)) = album_tracks.get(aid) {
                     rel_albums.push(acard.clone());
                 }
             }
@@ -1204,14 +1364,7 @@ pub(super) fn build_snapshot(
     let mut folder_list: Vec<(LocalCard, Vec<usize>, String)> = Vec::new();
 
     for (fid, mut grp) in folder_groups {
-        grp.sort_by(|&a, &b| {
-            let ra = &records[a];
-            let rb = &records[b];
-            ra.track_number
-                .unwrap_or(u32::MAX)
-                .cmp(&rb.track_number.unwrap_or(u32::MAX))
-                .then_with(|| ra.track.name.cmp(&rb.track.name))
-        });
+        grp.sort_by(|&a, &b| album_order_cmp(&records[a], &records[b]));
         let first = grp.first().map(|&i| &records[i]);
         let folder_name = first
             .map(|r| r.folder_name.clone())

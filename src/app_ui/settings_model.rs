@@ -661,6 +661,8 @@ pub(in crate::app_ui) const CUSTOM_BG_SWATCHES: [([u8; 3], &str); 8] = [
 ];
 
 pub const TOP_BAR_GUARD_H: f32 = 58.0;
+/// Down to here content that scrolls below the top controls fades out.
+pub const SCROLL_EDGE_H: f32 = 80.0;
 pub const MAIN_CONTENT_TOP_Y: f32 = 62.0;
 pub const AM_LIBRARY_ARTISTS_PATH: &str =
     "v1/me/library/artists?limit=100&include=catalog&l=zh-Hans-CN";
@@ -989,6 +991,12 @@ pub struct AppSettings {
     #[serde(default)]
     pub aggressive_memory_release: bool,
     pub reduce_motion: bool,
+    /// `reduce_motion` is on only because animation effects are off in Windows. Never saved.
+    #[serde(skip)]
+    pub reduce_motion_from_windows: bool,
+    /// The person wants animations here although they are off in Windows.
+    #[serde(default)]
+    pub animate_despite_windows: bool,
     pub reduce_transparency: bool,
     pub lyrics_free_blur: bool,
     #[serde(default)]
@@ -1049,7 +1057,13 @@ pub struct AppSettings {
     /// Persisted sort mode for Local Music (defaults to alphabetical `TitleAsc`).
     #[serde(default = "default_local_music_sort_mode")]
     pub local_music_sort_mode: LocalMusicSortMode,
+    /// Recent searches shown on the search page, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_searches: Vec<String>,
     pub hidden_sidebar_keys: Vec<String>,
+    /// Sidebar sections the user has folded.
+    #[serde(default)]
+    pub sidebar_closed_sections: Vec<String>,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default)]
@@ -1412,6 +1426,8 @@ impl Default for AppSettings {
             live_eq_icon_spectrum: true,
             aggressive_memory_release: false,
             reduce_motion: false,
+            reduce_motion_from_windows: false,
+            animate_despite_windows: false,
             reduce_transparency: false,
             lyrics_free_blur: false,
             lyrics_aurora_pipeline: LyricsAuroraPipeline::HighPrecision,
@@ -1436,6 +1452,7 @@ impl Default for AppSettings {
             player_bar_show_progress_time: false,
             player_bar_volume_expanded: false,
             local_music_sort_mode: default_local_music_sort_mode(),
+            recent_searches: Vec::new(),
             bili_ui_mode: BiliUiMode::Video,
             bili_danmaku_opacity: default_bili_danmaku_opacity(),
             bili_danmaku_font_scale: default_bili_danmaku_font_scale(),
@@ -1460,6 +1477,7 @@ impl Default for AppSettings {
             bili_danmaku_blocklist_enabled: true,
             bili_danmaku_blocklist: Vec::new(),
             hidden_sidebar_keys: Vec::new(),
+            sidebar_closed_sections: Vec::new(),
             auto_check_updates: true,
             playback_proxy_enabled: false,
             playback_proxy_url: String::new(),
@@ -1605,7 +1623,7 @@ impl AppSettings {
     /// of `reduce_transparency` or `liquid_glass_enabled` in existing tests.
     #[inline]
     pub fn effective_surface_style(&self) -> UiSurfaceStyle {
-        if self.reduce_transparency {
+        if self.reduce_transparency || Theme::is_high_contrast() {
             UiSurfaceStyle::Solid
         } else if self.ui_surface_style == UiSurfaceStyle::Solid {
             if self.liquid_glass_enabled {
@@ -1824,9 +1842,11 @@ impl AppSettings {
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp_name = format!("settings_v2.{}.{seq}.tmp", std::process::id());
         let tmp_path = path.with_file_name(tmp_name);
+        let mut tmp_created = false;
         let wrote_tmp = (|| -> std::io::Result<()> {
             use std::io::Write;
             let mut f = fs::File::create(&tmp_path)?;
+            tmp_created = true;
             f.write_all(content.as_bytes())?;
             if durable_sync {
                 f.sync_all()?;
@@ -1844,9 +1864,36 @@ impl AppSettings {
             }
         }
         let _ = fs::remove_file(&tmp_path);
+        if let Err(e) = wrote_tmp {
+            // Writing in place truncates the file first, so on a full disk it would lose the old
+            // content too. It only helps in a folder that refuses new files.
+            if tmp_created || e.kind() == std::io::ErrorKind::StorageFull {
+                crate::logger::warn("Settings", &format!("could not save {}: {e}", path.display()));
+                return;
+            }
+        }
         if fs::write(path, content).is_err() {
             std::thread::sleep(std::time::Duration::from_millis(24));
             let _ = fs::write(path, content);
+        }
+    }
+
+    /// Writes the newest snapshot of a debounced save, once every earlier save has reached the
+    /// disk. An older snapshot can therefore never land last, and a save made while the window
+    /// closes waits for one that is still running.
+    pub(in crate::app_ui) fn write_pending<T>(
+        dirty: &std::sync::atomic::AtomicBool,
+        pending: &std::sync::Mutex<Option<T>>,
+        write: impl FnOnce(T),
+    ) {
+        static DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+        if !dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let snapshot = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(snapshot) = snapshot {
+            write(snapshot);
         }
     }
 
@@ -2029,7 +2076,38 @@ impl AppSettings {
         Some(s)
     }
 
+    /// Follows "Animation effects" in Windows. Returns whether `reduce_motion` changed.
+    pub fn follow_windows_animations(&mut self, windows_on: bool) -> bool {
+        if windows_on {
+            self.animate_despite_windows = false;
+        }
+        let was = self.reduce_motion;
+        if !windows_on && !self.reduce_motion && !self.animate_despite_windows {
+            self.reduce_motion = true;
+            self.reduce_motion_from_windows = true;
+        } else if windows_on && self.reduce_motion_from_windows {
+            self.reduce_motion = false;
+            self.reduce_motion_from_windows = false;
+        }
+        self.reduce_motion != was
+    }
+
+    /// The person's own choice. Turning it off against Windows holds until Windows changes.
+    pub fn toggle_reduce_motion(&mut self) {
+        self.reduce_motion = !self.reduce_motion;
+        self.animate_despite_windows = self.reduce_motion_from_windows && !self.reduce_motion;
+        self.reduce_motion_from_windows = false;
+    }
+
     pub fn save_to_paths(&self, paths: &[PathBuf]) {
+        if self.reduce_motion_from_windows {
+            let own = Self {
+                reduce_motion: false,
+                reduce_motion_from_windows: false,
+                ..self.clone()
+            };
+            return own.save_to_paths(paths);
+        }
         if let Ok(txt) = serde_json::to_string_pretty(self) {
             for (idx, p) in paths.iter().enumerate() {
                 // Only `sync_all()` the primary settings file; secondary mirror stays atomic
@@ -2422,5 +2500,31 @@ mod lenient_settings_load_tests {
         let before = corrupt_copies(&file);
         let _ = AppSettings::load_from_paths(&[file.clone()]);
         assert_eq!(corrupt_copies(&file), before);
+    }
+
+    #[test]
+    fn a_debounced_save_waits_for_the_one_before_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let dirty = Arc::new(AtomicBool::new(true));
+        let pending = Arc::new(Mutex::new(Some(1)));
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (d, p, w) = (Arc::clone(&dirty), Arc::clone(&pending), Arc::clone(&written));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let slow = std::thread::spawn(move || {
+            AppSettings::write_pending(&d, &p, |v| {
+                started_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                w.lock().unwrap().push(v);
+            });
+        });
+        started_rx.recv().unwrap();
+        *pending.lock().unwrap() = Some(2);
+        dirty.store(true, Ordering::Release);
+        AppSettings::write_pending(&dirty, &pending, |v| written.lock().unwrap().push(v));
+        assert_eq!(*written.lock().unwrap(), [1, 2]);
+        AppSettings::write_pending(&dirty, &pending, |v| written.lock().unwrap().push(v));
+        assert_eq!(written.lock().unwrap().len(), 2);
+        slow.join().unwrap();
     }
 }

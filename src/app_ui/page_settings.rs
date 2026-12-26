@@ -42,7 +42,7 @@ fn group_height(header: &str, card_h: f32, footer_h: f32) -> f32 {
 }
 
 fn on_screen(y: f32, h: f32, view_h: f32) -> bool {
-    y + h >= -60.0 && y <= view_h + 60.0
+    settings_widgets::near_view(y, h, view_h)
 }
 
 /// Account part of a source: name and state, buttons, and the sign-in code while one is shown.
@@ -69,6 +69,20 @@ struct AccountQr {
 enum QrImage {
     Modules(usize, Vec<bool>),
     Artwork(Option<String>),
+}
+
+/// Colour sample in front of a name on a button: its radius, and where the name starts behind it.
+const SWATCH_R: f32 = 6.5;
+const SWATCH_LABEL_X: f32 = SWATCH_R * 2.0 + 6.0;
+const PRESET_GAP: f32 = 8.0;
+const PRESET_ROW_STEP: f32 = 28.0 + PRESET_GAP;
+
+/// Centres a colour sample and the name behind it on `button` as one group. Returns the middle of
+/// the sample and the place of the name.
+fn swatch_and_label(button: RectF, name_w: f32) -> (f32, RectF) {
+    let name_w = name_w.min(button.w - 12.0 - SWATCH_LABEL_X).max(1.0);
+    let x = button.x + (button.w - SWATCH_LABEL_X - name_w) * 0.5;
+    (x + SWATCH_R, RectF::new(x + SWATCH_LABEL_X, button.y, name_w + 1.0, button.h))
 }
 
 impl AppUi {
@@ -466,8 +480,7 @@ impl AppUi {
         }
         let w = (row.w * 0.48).min(300.0);
         let field = RectF::new(row.right() - 18.0 - w, row.y + 8.0, w, row.h - 16.0);
-        r.fill_rounded_rect(field, 8.0, Theme::ink(0.05));
-        r.stroke_rounded_rect_inset(field, 8.0, Theme::accent(), 1.3);
+        self.draw_settings_field_box(r, field, true);
         self.draw_focused_text_field(
             r,
             TextFieldId::Proxy(target),
@@ -1302,8 +1315,6 @@ impl AppUi {
         cw: f32,
         view_h: f32,
     ) -> f32 {
-        let is_light = Theme::is_light();
-        let ios_blue = link_color();
         let muted_50 = Self::settings_note_color();
         let muted_56 = muted_50;
         let header = "账号与地区";
@@ -1385,35 +1396,7 @@ impl AppUi {
         self.token_box_rect = tbox;
         let tbox_hov = self.mouse_pos.1 >= self.settings_top_guard_y()
             && tbox.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.fill_rounded_rect(
-            tbox,
-            9.0,
-            if is_light {
-                if tbox_hov || self.token_box_focused {
-                    Color::rgb(255, 255, 255)
-                } else {
-                    Color::rgb(245, 245, 247)
-                }
-            } else if tbox_hov {
-                Color::rgb(22, 22, 26)
-            } else {
-                Color::rgb(16, 16, 18)
-            },
-        );
-        r.stroke_rounded_rect_inset(
-            tbox,
-            9.0,
-            if self.token_box_focused {
-                ios_blue
-            } else if tbox_hov {
-                Theme::ink(0.24)
-            } else if !self.settings.user_token.is_empty() {
-                Theme::signal_green().with_alpha(0.45)
-            } else {
-                Theme::ink(0.11)
-            },
-            if self.token_box_focused || tbox_hov { 1.3 } else { 1.0 },
-        );
+        self.draw_settings_field_box(r, tbox, self.token_box_focused);
         let box_text = if !self.settings.user_token.is_empty() {
             let masked = am_api::mask_user_token_preview(&self.settings.user_token);
             format!("已保存：{masked}（按 Ctrl+V 更新）")
@@ -1458,78 +1441,6 @@ impl AppUi {
         y + group_h
     }
 
-    /// Renders a Bilibili detail-page iOS toggle row using a dedicated non-overlapping `u64`
-    /// animation key (disjoint from `SettingsToggleId` `101..=901`).
-    #[allow(clippy::too_many_arguments)]
-    fn draw_bili_custom_toggle_row(
-        &mut self,
-        r: &mut D2DRenderer,
-        row: RectF,
-        kind: RowKind,
-        anim_key: u64,
-        title: &str,
-        note: &str,
-        is_on: bool,
-        action: UiAction,
-    ) {
-        let is_light = Theme::is_light();
-        let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
-            && row.contains(self.mouse_pos.0, self.mouse_pos.1);
-        if hov {
-            r.fill_rounded_rect(row.inset(4.0, 4.0), 12.0, Theme::row_hover());
-        }
-        Self::draw_settings_row_text(r, row, kind, title, note, row.right() - 74.0);
-
-        #[cfg(test)]
-        assert!(
-            self.seen_toggle_ids_this_frame.insert(anim_key),
-            "Duplicate bili settings toggle anim_key={anim_key} drawn twice in one frame!"
-        );
-        let tgt = if is_on { 1.0f32 } else { 0.0f32 };
-        let entry = self.toggle_slide_anims.entry(anim_key).or_insert(tgt);
-        let pos = if self.settings.reduce_motion || (*entry - tgt).abs() < 0.004 {
-            *entry = tgt;
-            tgt
-        } else {
-            let k = (1.0 - (-22.0 * self.frame_dt).exp()).clamp(0.08, 1.0);
-            *entry += (tgt - *entry) * k;
-            if (*entry - tgt).abs() < 0.004 {
-                *entry = tgt;
-            } else {
-                self.has_settling_toggle = true;
-            }
-            *entry
-        };
-
-        let sw = RectF::new(row.right() - 18.0 - 48.0, row.center_y() - 14.0, 48.0, 28.0);
-        let off_col = if is_light {
-            if hov {
-                Color::rgba(120, 120, 128, 0.32)
-            } else {
-                Color::rgba(120, 120, 128, 0.22)
-            }
-        } else if hov {
-            Color::rgba(134, 134, 142, 0.44)
-        } else {
-            Color::rgba(120, 120, 128, 0.36)
-        };
-        let track_col = off_col.lerp(Color::rgb(52, 199, 89), pos);
-        r.fill_rounded_rect(sw, 14.0, track_col);
-
-        let knob_x = sw.x + 14.0 + pos * (sw.w - 28.0);
-        let knob_y = sw.center_y();
-        if r.surface_style() != UiSurfaceStyle::FrostedGlass {
-            r.fill_circle(
-                knob_x,
-                knob_y + 1.0,
-                11.8,
-                Color::rgba(0, 0, 0, if is_light { 0.07 } else { 0.24 }),
-            );
-        }
-        r.fill_circle(knob_x, knob_y, 11.5, Color::rgb(255, 255, 255));
-        self.hit_regions.push(HitRegion { rect: row, action });
-    }
-
     fn draw_settings_bili_playback(
         &mut self,
         r: &mut D2DRenderer,
@@ -1538,10 +1449,6 @@ impl AppUi {
         cw: f32,
         _view_h: f32,
     ) -> f32 {
-        const TOGGLE_KEY_BILI_SPONSORBLOCK: u64 = 1805;
-        const TOGGLE_KEY_BILI_SPONSORBLOCK_AUTO_SKIP: u64 = 1806;
-        const TOGGLE_KEY_BILI_DANMAKU_BLOCKLIST: u64 = 1807;
-
         let h = 54.0 * 2.0 + ROW_H * 3.0;
         let mut next = row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, "", h), cw);
         let cdn = self.settings.bili_cdn_pref;
@@ -1628,22 +1535,22 @@ impl AppUi {
             Self::draw_settings_card(r, cx, y, cw, "", sb_card_h),
             cw,
         );
-        self.draw_bili_custom_toggle_row(
+        self.draw_settings_toggle_row(
             r,
             sb_next(NOTE_H),
             RowKind::First,
-            TOGGLE_KEY_BILI_SPONSORBLOCK,
+            SettingsToggleId::BackendBiliSkip,
             "空降助手",
             "自动跳过广告与片头",
             sb_on,
             UiAction::ToggleBiliSponsorBlock,
         );
         if sb_on {
-            self.draw_bili_custom_toggle_row(
+            self.draw_settings_toggle_row(
                 r,
                 sb_next(DEP_H),
                 RowKind::Dependent,
-                TOGGLE_KEY_BILI_SPONSORBLOCK_AUTO_SKIP,
+                SettingsToggleId::BackendBiliSkipAuto,
                 "自动跳过",
                 "",
                 self.settings.bili_sponsorblock_auto_skip,
@@ -1717,11 +1624,11 @@ impl AppUi {
             self.settings.bili_danmaku_blocklist.len()
         ))
         .into_owned();
-        self.draw_bili_custom_toggle_row(
+        self.draw_settings_toggle_row(
             r,
             dm_next(NOTE_H),
             RowKind::First,
-            TOGGLE_KEY_BILI_DANMAKU_BLOCKLIST,
+            SettingsToggleId::BackendBiliDanmakuBlocklist,
             "弹幕屏蔽词",
             &dm_count_sub,
             self.settings.bili_danmaku_blocklist_enabled,
@@ -1794,7 +1701,7 @@ impl AppUi {
         {
             let card_h = 104.0f32;
             let sec_h = 27.0 + card_h + 20.0;
-            if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+            if settings_widgets::near_view(y, sec_h, view_h) {
                 let cy = Self::draw_ipad_section_header(
                     r,
                     cx,
@@ -1819,7 +1726,7 @@ impl AppUi {
                     && (!self.drm_diag.healthy
                         || !self.drm_diag.hklm_redirections.is_empty());
                 let repair_lbl = if self.drm_repair_running {
-                    "修复中..."
+                    "修复中…"
                 } else {
                     "修复"
                 };
@@ -1912,7 +1819,7 @@ impl AppUi {
             };
             let card_h = base_h + err_panel_h;
             let sec_h = 27.0 + card_h + 20.0;
-            if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+            if settings_widgets::near_view(y, sec_h, view_h) {
                 let cy = Self::draw_ipad_section_header(
                     r,
                     cx,
@@ -1936,7 +1843,7 @@ impl AppUi {
                     .as_ref()
                     .is_some_and(|rep| rep.is_outdated || !rep.installed);
                 let verify_lbl = if self.amp_compat_checking {
-                    "检测中..."
+                    "检测中…"
                 } else {
                     "检测"
                 };
@@ -2643,7 +2550,7 @@ impl AppUi {
             let sources = std::mem::take(&mut self.settings.local_sources);
             let mut next = row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, header, h), cw);
             let r0 = next(ROW_H);
-            if r0.bottom() >= -40.0 && r0.y <= view_h + 40.0 {
+            if on_screen(r0.y, r0.h, view_h) {
                 self.draw_settings_button_row(
                     r,
                     r0,
@@ -2661,7 +2568,7 @@ impl AppUi {
                 .filter(|s| s.kind == LocalSourceKind::LocalFolder)
             {
                 let rr = next(NOTE_H);
-                if rr.bottom() < -40.0 || rr.y > view_h + 40.0 {
+                if !on_screen(rr.y, rr.h, view_h) {
                     continue;
                 }
                 self.draw_library_location_row(
@@ -2673,7 +2580,7 @@ impl AppUi {
                 );
             }
             let r_net = next(ROW_H);
-            if r_net.bottom() >= -40.0 && r_net.y <= view_h + 40.0 {
+            if on_screen(r_net.y, r_net.h, view_h) {
                 self.draw_settings_button_row(
                     r,
                     r_net,
@@ -2691,7 +2598,7 @@ impl AppUi {
                 .filter(|s| s.kind != LocalSourceKind::LocalFolder)
             {
                 let rr = next(NOTE_H);
-                if rr.bottom() < -40.0 || rr.y > view_h + 40.0 {
+                if !on_screen(rr.y, rr.h, view_h) {
                     continue;
                 }
                 self.draw_library_location_row(
@@ -2703,7 +2610,7 @@ impl AppUi {
                 );
             }
             let r_scan = next(NOTE_H);
-            if r_scan.bottom() >= -40.0 && r_scan.y <= view_h + 40.0 {
+            if on_screen(r_scan.y, r_scan.h, view_h) {
                 self.draw_settings_button_row(
                     r,
                     r_scan,
@@ -2733,7 +2640,7 @@ impl AppUi {
             );
             for dir in &dirs {
                 let rr = next(NOTE_H);
-                if rr.bottom() < -40.0 || rr.y > view_h + 40.0 {
+                if !on_screen(rr.y, rr.h, view_h) {
                     continue;
                 }
                 let leaf = std::path::Path::new(dir)
@@ -2855,33 +2762,7 @@ impl AppUi {
             let focused = self.nas_editor.focused_field == Some(f_idx);
             let hov = self.mouse_pos.1 >= self.settings_top_guard_y()
                 && fr.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.fill_rounded_rect(
-                fr,
-                9.0,
-                if is_light {
-                    if hov || focused {
-                        Color::rgb(255, 255, 255)
-                    } else {
-                        Color::rgb(245, 245, 247)
-                    }
-                } else if hov || focused {
-                    Color::rgb(22, 22, 26)
-                } else {
-                    Color::rgb(16, 16, 18)
-                },
-            );
-            r.stroke_rounded_rect_inset(
-                fr,
-                9.0,
-                if focused {
-                    be_accent
-                } else if hov {
-                    Theme::ink(0.24)
-                } else {
-                    Theme::ink(0.11)
-                },
-                if focused || hov { 1.3 } else { 1.0 },
-            );
+            self.draw_settings_field_box(r, fr, focused);
             if val.is_empty() || !focused {
                 let shown = if val.is_empty() {
                     placeholder.to_string()
@@ -2917,7 +2798,7 @@ impl AppUi {
                         size: 12.0,
                         weight: 500,
                         color: Theme::text_primary(),
-                        accent: be_accent,
+                        accent: Theme::accent(),
                         mono: true,
                     },
                 );
@@ -2931,16 +2812,17 @@ impl AppUi {
 
         // Action buttons for inline NAS form
         let test_lbl = if self.nas_editor.testing {
-            "测试中..."
+            "测试中…"
         } else {
             "测试连接"
         };
         let mut fx = cx + 18.0;
-        for (lbl, bw, acc, act) in [
-            (test_lbl, 86.0f32, None, UiAction::TestNasConnection),
-            ("保存并扫描", 98.0, Some(be_accent), UiAction::SaveNasSource),
-            ("取消", 62.0, None, UiAction::ToggleNasEditor),
+        for (lbl, acc, act) in [
+            (test_lbl, None, UiAction::TestNasConnection),
+            ("保存并扫描", Some(be_accent), UiAction::SaveNasSource),
+            ("取消", None, UiAction::ToggleNasEditor),
         ] {
+            let bw = Self::settings_button_width(r, lbl);
             let br = RectF::new(fx, cur_y + 2.0, bw, 28.0);
             self.draw_ipad_pill_btn(r, br, lbl, acc, false, Some(act));
             fx += bw + 8.0;
@@ -2964,6 +2846,24 @@ impl AppUi {
         }
     }
 
+    /// Buttons per row: all in one if their names fit, otherwise equal rows.
+    fn theme_preset_columns(r: &mut D2DRenderer, w: f32) -> usize {
+        let need = THEME_PRESETS
+            .iter()
+            .map(|p| r.measure_single_line_text_width(&i18n::translate_ui_text(p.name), 11.6, 600))
+            .fold(0.0f32, f32::max)
+            + 12.0
+            + SWATCH_LABEL_X;
+        [THEME_PRESETS.len(), 3]
+            .into_iter()
+            .find(|&n| Self::theme_preset_width(w, n) >= need)
+            .unwrap_or(2)
+    }
+
+    fn theme_preset_width(w: f32, cols: usize) -> f32 {
+        ((w - PRESET_GAP * (cols as f32 - 1.0)) / cols as f32).max(58.0)
+    }
+
     fn draw_settings_subpage_appearance(
         &mut self,
         r: &mut D2DRenderer,
@@ -2975,7 +2875,10 @@ impl AppUi {
         let is_light = Theme::is_light();
         let top_guard = self.settings_top_guard_y();
         let surface = self.surface_style();
-        let h = 56.0 * 2.0 + 98.0 + Self::theme_color_block_height(false, self.accent_rgb_expanded);
+        let preset_cols = Self::theme_preset_columns(r, cw - 36.0);
+        let preset_rows = THEME_PRESETS.len().div_ceil(preset_cols);
+        let presets_h = 98.0 + (preset_rows as f32 - 1.0) * PRESET_ROW_STEP;
+        let h = 56.0 * 2.0 + presets_h + Self::theme_color_block_height(false, self.accent_rgb_expanded);
         if on_screen(y, h, view_h) {
             let top = Self::draw_settings_card(r, cx, y, cw, "", h);
             let mode = self.settings.theme_mode;
@@ -3019,14 +2922,12 @@ impl AppUi {
                 cx + cw - 18.0,
             );
             let active_pal = *self.settings.theme_palette(is_light);
-                let preset_gap = 8.0f32;
-                let preset_count = THEME_PRESETS.len() as f32;
-                let preset_w = ((cw - 36.0 - preset_gap * (preset_count - 1.0)) / preset_count).max(58.0);
+                let preset_w = Self::theme_preset_width(cw - 36.0, preset_cols);
             let preset_y = py + 56.0;
                 for (idx, preset) in THEME_PRESETS.iter().enumerate() {
                     let pr = RectF::new(
-                        cx + 18.0 + (idx as f32) * (preset_w + preset_gap),
-                        preset_y,
+                        cx + 18.0 + (idx % preset_cols) as f32 * (preset_w + PRESET_GAP),
+                        preset_y + (idx / preset_cols) as f32 * PRESET_ROW_STEP,
                         preset_w,
                         28.0,
                     );
@@ -3059,15 +2960,19 @@ impl AppUi {
                     }
                     let dot_rgb = pal_p.effective_rgb(ThemeColorRole::Accent, is_light);
                     let dot_bg = pal_p.effective_rgb(ThemeColorRole::Canvas, is_light);
-                    let dot_cx = pr.x + 12.5;
-                    let dot_cy = pr.center_y();
-                    r.fill_circle(dot_cx, dot_cy, 6.2, Color::rgb(dot_bg[0], dot_bg[1], dot_bg[2]));
-                    r.fill_circle(dot_cx + 3.2, dot_cy, 4.4, Color::rgb(dot_rgb[0], dot_rgb[1], dot_rgb[2]));
                     let name = i18n::translate_ui_text(preset.name);
-                    let size = Self::fitting_size(r, &name, 11.6, 600, (pr.w - 26.0).max(24.0), 9.0);
+                    let room = pr.w - 12.0 - SWATCH_LABEL_X;
+                    let size = Self::fitting_size(r, &name, 11.6, 600, room, 9.0);
+                    let name_w = r.measure_single_line_text_width(&name, size, 600).ceil();
+                    let (swatch_x, label) = swatch_and_label(pr, name_w);
+                    let cy = pr.center_y();
+                    // The accent on the background it comes with.
+                    r.fill_circle(swatch_x, cy, SWATCH_R, Color::rgb(dot_bg[0], dot_bg[1], dot_bg[2]));
+                    r.stroke_circle(swatch_x, cy, SWATCH_R - 0.5, Theme::ink(0.20), 1.0);
+                    r.fill_circle(swatch_x, cy, 3.6, Color::rgb(dot_rgb[0], dot_rgb[1], dot_rgb[2]));
                     r.draw_text(
                         &name,
-                        RectF::new(pr.x + 21.0, pr.y, (pr.w - 24.0).max(24.0), pr.h),
+                        label,
                         size,
                         if active { 600 } else { 500 },
                         if active {
@@ -3075,7 +2980,7 @@ impl AppUi {
                         } else {
                             Theme::text_primary()
                         },
-                        TextAlign::Center,
+                        TextAlign::Left,
                         true,
                         false,
                     );
@@ -3084,7 +2989,7 @@ impl AppUi {
                         action: UiAction::ApplyThemePreset(idx),
                     });
                 }
-            let py = py + 98.0;
+            let py = py + presets_h;
             Self::draw_ipad_divider(r, cx, cw, py);
             self.draw_theme_color_picker_block(
                 r,
@@ -3341,7 +3246,8 @@ impl AppUi {
                 if self.settings.custom_bg_gradient_enabled {
                     // Stop selector (`起点色 | 中间色 | 终点色`) + Mid toggle pill (52px)
                     let has_mid = self.settings.custom_bg_gradient_mid_color.is_some();
-                    let mid_btn_w = 78.0f32;
+                    let mid_label = if has_mid { "移除中间色" } else { "+ 中间色" };
+                    let mid_btn_w = Self::settings_button_width(r, mid_label).max(78.0);
                     let mid_btn_r =
                         RectF::new(cx + cw - 18.0 - mid_btn_w, py + 11.0, mid_btn_w, 30.0);
                     let mid_hov = self.mouse_pos.1 >= top_guard
@@ -3370,7 +3276,7 @@ impl AppUi {
                         );
                     }
                     r.draw_text(
-                        if has_mid { "移除中间色" } else { "+ 中间色" },
+                        mid_label,
                         mid_btn_r,
                         11.2,
                         500,
@@ -4046,7 +3952,7 @@ impl AppUi {
                 next(ROW_H),
                 RowKind::Next,
                 SettingsToggleId::AppearanceSidebarFooterShowUserProfile,
-                "左下侧栏显示个人头像与信息",
+                "侧栏底部显示头像与昵称",
                 "",
                 self.settings.sidebar_footer_show_user_profile,
                 UiAction::ToggleSidebarFooterShowUserProfile,
@@ -4056,7 +3962,7 @@ impl AppUi {
                 next(ROW_H),
                 RowKind::Next,
                 SettingsToggleId::AppearanceSidebarFooterCapsuleButton,
-                "左下侧栏入口使用胶囊样式",
+                "侧栏底部按钮使用胶囊样式",
                 "",
                 self.settings.sidebar_footer_capsule_button,
                 UiAction::ToggleSidebarFooterCapsuleButton,
@@ -4125,7 +4031,7 @@ impl AppUi {
                 RowKind::Next,
                 SettingsToggleId::AppearancePlayerBarVolumeExpanded,
                 "音量调节默认展开",
-                "关闭时鼠标靠近音量图标弹出竖向浮窗。",
+                "关闭时，将指针移到音量图标上即可调节。",
                 self.settings.player_bar_volume_expanded,
                 UiAction::TogglePlayerBarVolumeExpanded,
             );
@@ -4486,7 +4392,7 @@ impl AppUi {
                 family.trim().to_string()
             };
             let row = RectF::new(cx, ry, cw, NOTE_H);
-            let import = ("导入字体...", Some(import));
+            let import = ("导入字体…", Some(import));
             if custom {
                 let reset = ("恢复默认", Some(reset));
                 self.draw_settings_button_row(
@@ -4865,6 +4771,16 @@ impl AppUi {
                     );
                         let mut sx = cx + cw - 18.0 - st_total_w;
                         let guard_y = self.settings_top_guard_y();
+                        // One text size for the four, so that a long name does not stand out.
+                        let icon_width = |style| match style {
+                            d2d_renderer::QualityIconStyle::Wave
+                            | d2d_renderer::QualityIconStyle::Badge => 19.0,
+                            _ => 14.0,
+                        };
+                        let size = d2d_renderer::QualityIconStyle::ALL.into_iter().fold(11.4, |size, style| {
+                            let room = st_pill_w - 16.0 - icon_width(style);
+                            Self::fitting_size(r, &i18n::ui_label(style.label()), size, 600, room, 9.0)
+                        });
                         for style in d2d_renderer::QualityIconStyle::ALL {
                             let selected = current_style == style;
                             let pr = RectF::new(sx, ry + 10.0, st_pill_w, 28.0);
@@ -4895,11 +4811,7 @@ impl AppUi {
                             } else {
                                 q_lbl_col
                             };
-                            let icon_w = match style {
-                                d2d_renderer::QualityIconStyle::Wave
-                                | d2d_renderer::QualityIconStyle::Badge => 19.0,
-                                _ => 14.0,
-                            };
+                            let icon_w = icon_width(style);
                             r.draw_quality_tier_icon(
                                 RectF::new(pr.x + 7.0, pr.center_y() - 6.5, icon_w, 13.0),
                                 tier,
@@ -4910,7 +4822,6 @@ impl AppUi {
                             let tx = pr.x + 7.0 + icon_w + 4.0;
                             let label = i18n::ui_label(style.label());
                             let room = pr.right() - 3.0 - tx;
-                            let size = Self::fitting_size(r, &label, 11.4, 600, room - 2.0, 9.0);
                             r.draw_text(
                                 &label,
                                 RectF::new(tx, pr.y, room, pr.h),
@@ -4992,6 +4903,9 @@ impl AppUi {
             );
             let mut cpx = cx + cw - 18.0 - col_total;
             let guard_y = self.settings_top_guard_y();
+            let size = d2d_renderer::QualityBadgeFillColor::ALL.into_iter().fold(10.8, |size, c| {
+                Self::fitting_size(r, &i18n::ui_label(c.label()), size, 600, col_w - 20.0, 8.6)
+            });
             for fcol in d2d_renderer::QualityBadgeFillColor::ALL {
                 let selected = qcfg.fill_color == fcol;
                 let pr = RectF::new(cpx, ry + 11.0, col_w, 26.0);
@@ -5023,7 +4937,6 @@ impl AppUi {
                     0.7,
                 );
                 let label = i18n::ui_label(fcol.label());
-                let size = Self::fitting_size(r, &label, 10.6, 600, pr.w - 20.0, 8.6);
                 r.draw_text(
                     &label,
                     RectF::new(pr.x + 17.0, pr.y, pr.w - 18.0, pr.h),
@@ -5390,7 +5303,11 @@ impl AppUi {
                 RowKind::Next,
                 SettingsToggleId::AppearanceReduceMotion,
                 "减弱动态效果",
-                "同时停用动态封面和实时频谱图标。",
+                if self.settings.reduce_motion_from_windows {
+                    "Windows 已关闭动画效果，因此自动打开。"
+                } else {
+                    "同时停用动态封面和实时频谱图标。"
+                },
                 self.settings.reduce_motion,
                 UiAction::ToggleReduceMotion,
             );
@@ -5474,10 +5391,11 @@ impl AppUi {
                 ],
             );
             let mut py = cy + NOTE_H;
+            let clear_w = Self::settings_button_width(r, "清理");
             for ent in &entries {
-                if py + 54.0 >= -40.0 && py <= view_h + 40.0 {
+                if on_screen(py, 54.0, view_h) {
                     Self::draw_ipad_divider(r, cx, cw, py);
-                    let clear_btn_r = RectF::new(cx + cw - 18.0 - 52.0, py + 14.0, 52.0, 26.0);
+                    let clear_btn_r = RectF::new(cx + cw - 18.0 - clear_w, py + 13.0, clear_w, 28.0);
                     let size_r = RectF::new(clear_btn_r.x - 86.0, py, 78.0, 54.0);
                     let lbl_w = (size_r.x - (cx + 18.0) - 8.0).max(110.0);
                     r.draw_text(
@@ -5765,7 +5683,7 @@ impl AppUi {
             .unwrap_or_else(|| "GitHub Releases".to_string());
         let has_crash = crate::logger::has_recent_crash_log();
         let mut links = vec![(
-            if checking { "正在检查..." } else { "检查更新" },
+            if checking { "正在检查…" } else { "检查更新" },
             status,
             blue,
             false,
@@ -5869,7 +5787,7 @@ impl AppUi {
                     + (rows.saturating_sub(1) as f32) * cell_gap_y
             };
             let sup_sec_h = body_h + 18.0;
-            if y + sup_sec_h >= -60.0 && y <= view_h + 60.0 {
+            if settings_widgets::near_view(y, sup_sec_h, view_h) {
                 let cy = y;
                 let card = RectF::new(cx, cy, cw, body_h);
                 Self::draw_ipad_card_box(r, card, false);
@@ -5932,7 +5850,7 @@ impl AppUi {
                             cell_w,
                             cell_h,
                         );
-                        if cell_r.bottom() < -40.0 || cell_r.y > view_h + 40.0 {
+                        if !on_screen(cell_r.y, cell_r.h, view_h) {
                             continue;
                         }
                         let clickable = entry.profile_url.is_some();
@@ -6103,7 +6021,7 @@ impl AppUi {
         {
             let card_h = 96.0f32;
             let sec_h = 27.0 + card_h + 16.0;
-            if y + sec_h >= -60.0 && y <= view_h + 60.0 {
+            if settings_widgets::near_view(y, sec_h, view_h) {
                 let cy = Self::draw_ipad_section_header(r, cx, y, cw, "支持项目");
                 let card = RectF::new(cx, cy, cw, card_h);
                 Self::draw_ipad_card_box(r, card, false);
@@ -6189,31 +6107,10 @@ impl AppUi {
 
         let mut right_x = cx + cw - 18.0;
         if custom_opt.is_some() {
-            let rst_w = 48.0f32;
+            let rst_w = Self::settings_button_width(r, "重置") - 4.0;
             let rst_r = RectF::new(right_x - rst_w, py + 8.0, rst_w, 24.0);
-            let hov = self.mouse_pos.1 >= top_guard && rst_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.fill_rounded_rect(
-                rst_r,
-                12.0,
-                if hov { Theme::control_fill_hover() } else { Theme::control_fill() },
-            );
-            if !is_light {
-                r.stroke_rounded_rect_inset(rst_r, 12.0, Theme::control_border(), 1.0);
-            }
-            r.draw_text(
-                "重置",
-                rst_r,
-                11.4,
-                500,
-                Theme::text_secondary(),
-                TextAlign::Center,
-                true,
-                false,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: rst_r,
-                action: UiAction::SetThemeColor(target, None),
-            });
+            let reset = UiAction::SetThemeColor(target, None);
+            self.draw_ipad_pill_btn(r, rst_r, "重置", None, false, Some(reset));
             right_x = rst_r.x - 6.0;
         }
 
@@ -6243,22 +6140,24 @@ impl AppUi {
                 1.0,
             );
         }
-        r.draw_text(
-            if rgb_expanded { "RGB ▴" } else { "RGB ▾" },
-            rgb_r,
+        let rgb_ink = if rgb_expanded { Theme::accent() } else { Theme::text_secondary() };
+        r.draw_text_raw(
+            "RGB",
+            RectF::new(rgb_r.x + 10.0, rgb_r.y, 28.0, rgb_r.h),
             11.2,
             600,
-            if rgb_expanded {
-                Theme::accent()
-            } else {
-                Theme::text_secondary()
-            },
-            TextAlign::Center,
+            rgb_ink,
+            TextAlign::Left,
             true,
             false,
         );
+        r.draw_icon(
+            if rgb_expanded { SfIcon::ChevronUp } else { SfIcon::ChevronDown },
+            RectF::new(rgb_r.right() - 19.0, rgb_r.center_y() - 4.5, 9.0, 9.0),
+            rgb_ink,
+        );
         self.hit_regions.push(HitRegion {
-            rect: rgb_r,
+            rect: rgb_r.inset(0.0, -3.0),
             action: UiAction::ToggleThemeColorRgb(target),
         });
         right_x = rgb_r.x - 6.0;
@@ -6476,5 +6375,22 @@ pub(in crate::app_ui) const fn visual_render_tier_description(
         VisualRenderTier::Lossless => "完整的折射和色散效果。",
         VisualRenderTier::Balanced => "降低 GPU 占用。",
         VisualRenderTier::Eco => "最省电（默认）。",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_colour_sample_and_its_name_stand_in_the_middle_of_the_button() {
+        let button = RectF::new(40.0, 10.0, 100.0, 28.0);
+        for name_w in [23.0, 35.0, 500.0] {
+            let (sample, name) = swatch_and_label(button, name_w);
+            let left = sample - SWATCH_R - button.x;
+            let right = button.right() - (name.right() - 1.0);
+            assert!((left - right).abs() < 0.01 && left >= 5.9, "{name_w}: {left} and {right}");
+            assert!((name.x - (sample + SWATCH_R) - 6.0).abs() < 0.01);
+        }
     }
 }

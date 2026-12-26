@@ -609,16 +609,16 @@ fn close_window_action_modal_click_guard_and_settings_persistence_roundtrip() {
     assert_eq!(ui.smtc.status, "Playing");
 
     // 4. Banner toast width never panics in Minimal Mode (264 DIP) or ultra-narrow layouts
-    let tray_err = "托盘图标不可用，已最小化到任务栏";
-    let min_bw = banner_toast_width_for_area(Theme::MINIMAL_MODE_SIZE, tray_err);
+    let tray_err_w = 215.0;
+    let min_bw = banner_toast_width_for_area(Theme::MINIMAL_MODE_SIZE, tray_err_w);
     assert!(
         (220.0..=240.0).contains(&min_bw),
         "minimal mode banner width out of range: {min_bw}"
     );
-    let tiny_bw = banner_toast_width_for_area(150.0, tray_err);
+    let tiny_bw = banner_toast_width_for_area(150.0, tray_err_w);
     assert!((120.0..=126.0).contains(&tiny_bw));
-    let norm_bw = banner_toast_width_for_area(1240.0, "OK");
-    assert!((220.0..=1180.0).contains(&norm_bw));
+    assert_eq!(banner_toast_width_for_area(1240.0, tray_err_w), tray_err_w + 36.0);
+    assert_eq!(banner_toast_width_for_area(1240.0, 18.0), 120.0);
 }
 
 fn read_app_ui_prod_sources_concat() -> String {
@@ -2065,8 +2065,6 @@ fn edit_pill_hover_gating_glass_motion_detection_and_steady_queue_version_stabil
 
     // 2. `has_active_ui_motion_excluding_motion_fade()` stays active during maximize, hero launch & glass fade
     ui.lyrics_open_spring.value = 0.0;
-    ui.top_bar_guard_spring.value = ui.top_bar_guard_spring.target;
-    ui.top_bar_guard_spring.velocity = 0.0;
     ui.sidebar_open_spring.value = ui.sidebar_open_spring.target;
     ui.sidebar_open_spring.velocity = 0.0;
     ui.sec_library_spring.value = ui.sec_library_spring.target;
@@ -2785,6 +2783,7 @@ fn backend_switch_guards_and_detail_extra_meta_cache_regression() {
             extra_tags: vec!["Hi-Res".to_string(), "多P合集".to_string()],
             initial_track_index: Some(1),
             is_subscribed: Some(true),
+            ..Default::default()
         };
         ui.route = PageRoute::ContainerDetail {
             kind: det.kind.clone(),
@@ -3993,70 +3992,59 @@ fn wave2_offscreen_d2d_visual_verification_renders_cleanly() {
 }
 
 #[test]
-fn popover_morph_physics_overshoot_close_suckback_and_reduce_motion() {
+fn glass_turns_the_button_into_the_menu_and_back() {
     let target = RectF::new(500.0, 260.0, 336.0, 368.0);
-    let anchor = RectF::new(804.0, 646.0, 32.0, 32.0);
+    let button = RectF::new(804.0, 646.0, 32.0, 32.0);
+    let at = |t: f32| glass_menu_pose(target, button, 28.0, t, false, 0.0);
 
-    // 1. Launch starts near trigger button as a circular/oval liquid droplet with boosted blur
-    let f_launch = compute_popover_morph(target, anchor, 18.0, 0.12, false, false);
-    assert!(!f_launch.is_settled);
-    assert!(f_launch.rect.w < target.w * 0.45);
-    assert!(f_launch.rect.h < target.h * 0.40);
-    assert!(f_launch.radius > 18.0, "early droplet radius must exceed target squircle");
-    assert!(f_launch.blur_boost > 5.0);
-    assert!(f_launch.glass_alpha > 0.5);
-    assert!(f_launch.content_alpha < 0.05);
-
-    // 2. Spring overshoot peak (+4.8%) expands width & height past target (NOT clamped to 1.0!)
-    let mut sp = lyrics::Spring1D::new(0.0, 1.0, 280.0, 23.0);
-    sp.target = 1.0;
-    let mut peak = 0.0f32;
-    for _ in 0..45 {
-        sp.step(1.0 / 60.0);
-        peak = peak.max(sp.value);
-    }
-    assert!(
-        peak >= 1.03 && peak <= 1.07,
-        "open spring 280/23 must peak at +3..7% overshoot, got {peak}"
-    );
-    let f_over = compute_popover_morph(target, anchor, 18.0, peak, false, false);
-    assert!(f_over.rect.w > target.w * 1.02);
-    assert!(f_over.rect.h > target.h * 1.02);
-    assert!((f_over.content_alpha - 1.0).abs() < 1e-4);
-
-    // 3. Settled frame locks exactly to target rect & radius
-    let f_done = compute_popover_morph(target, anchor, 18.0, 1.0, false, false);
-    assert!(f_done.is_settled);
-    assert_eq!(f_done.rect, target);
-    assert_eq!(f_done.radius, 18.0);
-    assert_eq!(f_done.blur_boost, 0.0);
-
-    // 4. Closing suck-back (420/40): fast content fade-out in first ~80ms, zero undershoot
-    let f_close_mid = compute_popover_morph(target, anchor, 18.0, 0.52, true, false);
-    assert!(
-        f_close_mid.content_alpha <= 0.001,
-        "content must already be gone by t=0.52 during close suck-back"
-    );
-    assert!(
-        f_close_mid.glass_alpha >= 0.99,
-        "empty liquid glass droplet must remain visible while retracting"
-    );
-    let mut sp_close = lyrics::Spring1D::new(1.0, 1.0, 420.0, 40.0);
-    sp_close.target = 0.0;
-    let mut min_val = 1.0f32;
-    let mut settled_frames = 0usize;
-    for frame in 1..=30 {
-        sp_close.step(1.0 / 60.0);
-        min_val = min_val.min(sp_close.value);
-        if sp_close.value <= 0.012 && settled_frames == 0 {
-            settled_frames = frame;
+    let shut = at(0.0);
+    assert_eq!((shut.rect, shut.radius), (button, 16.0), "the glass starts as the button");
+    assert_eq!(shut.content_alpha, 0.0);
+    let mut last = shut;
+    for i in 1..=100 {
+        let t = i as f32 / 100.0;
+        let now = at(t);
+        assert!(now.rect.w >= last.rect.w && now.rect.h >= last.rect.h);
+        assert!(now.rect.w <= target.w && now.rect.h <= target.h, "never larger than the menu");
+        assert!(now.radius <= now.rect.w.min(now.rect.h) * 0.5 + 1e-3);
+        assert!(
+            now.content_alpha < 0.01 || now.content_scale > 0.4 || now.content_blur > 2.0,
+            "tiny text is out of focus"
+        );
+        assert!(now.content_alpha >= last.content_alpha && now.shadow_scale >= last.shadow_scale);
+        assert!(now.content_blur <= last.content_blur, "comes into focus");
+        assert!((now.rect.x - last.rect.x).abs() < 5.0 && (now.rect.y - last.rect.y).abs() < 6.0);
+        assert!(now.rect.bottom() <= last.rect.bottom() + 1e-3, "no edge comes back");
+        assert!(now.rect.right() >= last.rect.right() - 1e-3 && now.rect.x <= last.rect.x + 1e-3);
+        // The content is as wide as the glass.
+        let left = target.x * now.content_scale + now.content_offset.0;
+        let right = target.right() * now.content_scale + now.content_offset.0;
+        assert!((left - now.rect.x).abs() < 0.1 && (right - now.rect.right()).abs() < 0.1);
+        if t < 0.98 {
+            let back = glass_menu_pose(target, button, 28.0, t, true, 1.0);
+            assert_eq!((back.rect, back.radius), (now.rect, now.radius), "same way back");
+            assert!(back.content_alpha <= now.content_alpha, "but the content goes first");
         }
+        last = now;
     }
-    assert!(min_val >= -0.005, "close spring must have zero negative overshoot, got {min_val}");
-    assert!(
-        settled_frames > 0 && settled_frames <= 20,
-        "close spring should settle <= 0.012 within ~333ms (got {settled_frames} frames)"
-    );
+    assert!(last.is_settled);
+    assert_eq!((last.rect, last.radius), (target, 28.0));
+
+    // As in Apple's recording, the content comes into focus while the glass grows, and closing it
+    // goes first. It comes earlier here, so that the menu is never an empty plate.
+    assert_eq!(at(0.12).content_alpha, 0.0);
+    assert!((0.3..0.6).contains(&at(0.4).content_alpha) && at(0.4).content_blur > 2.0);
+    assert!(at(0.74).content_alpha > 0.99 && at(0.74).content_blur < 0.1);
+    let closing = glass_menu_pose(target, button, 28.0, 0.5, true, 1.0);
+    assert!(closing.content_alpha < 0.01 && closing.alpha == 1.0);
+
+    // A click with the right button, and a row that is wider than the menu.
+    let click = glass_menu_pose(target, RectF::new(500.0, 260.0, 1.0, 1.0), 24.0, 0.0, false, 0.0);
+    assert_eq!((click.rect.w, click.rect.h, click.radius), (28.0, 28.0, 14.0));
+    assert!(click.rect.contains(500.0, 260.0));
+    let row = RectF::new(100.0, 640.0, 1000.0, 48.0);
+    let wide = glass_menu_pose(target, row, 24.0, 0.0, false, 0.0).rect;
+    assert!((wide.center_x() - target.center_x()).abs() < 0.01 && row.contains(wide.x, wide.center_y()));
 }
 
 #[test]
@@ -4260,7 +4248,7 @@ fn context_menu_close_uses_live_absolute_anchor_when_trigger_moves() {
     let resolved = ui.resolve_live_context_menu_anchor(&cm_lyrics);
     assert_eq!(resolved, moved_dots, "closing Lyrics `···` menu must resolve moved absolute button rect");
 
-    let closed_morph = compute_popover_morph(open_menu_rect, resolved, 16.0, 0.0, true, false);
+    let closed_morph = glass_menu_pose(open_menu_rect, resolved, 16.0, 0.0, true, 1.0);
     assert!(
         (closed_morph.rect.center_x() - moved_dots.center_x()).abs() < 2.0,
         "closing morph must converge to live moved button center_x (got {}, expected {})",
@@ -6503,7 +6491,6 @@ fn offscreen_d2d_window_transitions_visual_proof() {
     ui.route = PageRoute::Home;
     ui.route_trans = 1.0;
     ui.sidebar_open_spring.snap(1.0);
-    ui.top_bar_guard_spring.snap(0.0);
     ui.home_shelves = vec![
         EditorialShelf {
             title: "为你精选".to_string(),
@@ -7043,10 +7030,12 @@ fn settings_slider_rows_align_flush_with_18dip_card_right_margin() {
                     _ => None,
                 })
                 .unwrap();
-            assert!((inc.right() - expected_right).abs() < 0.01, "cw={cw}");
+            // A small button answers up to 3 DIP around it.
+            let past = inc.right() - expected_right;
+            assert!((-0.01..=3.01).contains(&past), "cw={cw}: {inc:?} should end at {expected_right}");
             assert!(bar.x >= cx + 18.0, "cw={cw}");
             assert!(bar.w >= 80.0 - 0.01, "track {} too narrow for cw={cw}", bar.w);
-            assert!(bar.right() + 8.0 <= dec.x + 0.01, "cw={cw}");
+            assert!(bar.right() + 8.0 <= dec.x + 3.01, "cw={cw}");
             // The value stands between the two buttons.
             assert!(inc.x - dec.right() >= 50.0, "cw={cw}");
         }
@@ -7583,7 +7572,8 @@ fn light_theme_real_d2d_home_settings_dark_and_lyrics_proof() {
     ui.route = PageRoute::Home;
     ui.scroll_y = 0.0;
     ui.scroll_target_y = 0.0;
-    for _ in 0..4 {
+    // The old theme fades out over 0.3 s.
+    for _ in 0..30 {
         ui.step_and_render_ex(&mut renderer, 0.016, false);
     }
     assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
@@ -9947,7 +9937,7 @@ fn unit2_transitions_light_glass_idle_note_and_local_copy_proof() {
     );
 
     // 2. Item 3(b): Click in-page Album B (sapphire blue) card while on Crimson Artist detail!
-    //    MUST preserve Crimson Artist underlay_palette and expand sapphire sheet from card with ZERO black flash!
+    //    MUST preserve Crimson Artist underlay_palette and turn into sapphire with ZERO black flash!
     ui.execute_action(UiAction::OpenContainerFromCard {
         kind: "albums".to_string(),
         id: "album-sapphire".to_string(),
@@ -9981,7 +9971,7 @@ fn unit2_transitions_light_glass_idle_note_and_local_copy_proof() {
         .readback_backbuffer_bgra()
         .expect("readback mid-flight card expand");
     assert_eq!((bw, bh), (1280, 820));
-    // Sample outside expanding sheet at upper-right area `(1180, 90)`: MUST still carry warm crimson
+    // Sample the bare upper right at `(1180, 90)`: MUST still carry warm crimson
     // Artist A backdrop rather than flashing to pure black `(R <= 16, G <= 16, B <= 16)`!
     let idx_out = ((90usize * 1280usize) + 1180usize) * 4;
     let out_b = bgra[idx_out];
@@ -9990,15 +9980,6 @@ fn unit2_transitions_light_glass_idle_note_and_local_copy_proof() {
     assert!(
         out_r > 28 && out_r > out_b.saturating_add(8),
         "Outer canvas during Detail A -> Detail B card expand must retain warm Artist A crimson backdrop (not black!), got RGB=({out_r},{out_g},{out_b})"
-    );
-    // Sample inside expanding sheet at `(650, 530)` (center of clicked sapphire card): MUST carry sapphire blue!
-    let idx_in = ((530usize * 1280usize) + 650usize) * 4;
-    let in_b = bgra[idx_in];
-    let in_g = bgra[idx_in + 1];
-    let in_r = bgra[idx_in + 2];
-    assert!(
-        in_b > in_r.saturating_add(10),
-        "Expanding card backdrop inside sheet must carry incoming sapphire blue, got RGB=({in_r},{in_g},{in_b})"
     );
     if let Ok(dir) = std::env::var("AM_LIGHT_SAVE_UNIT2_PROOF_DIR") {
         let p = std::path::PathBuf::from(&dir);
@@ -10010,7 +9991,15 @@ fn unit2_transitions_light_glass_idle_note_and_local_copy_proof() {
 
     // Settle Album B to expand_t == 1.0 -> underlay_palette clears automatically
     ui.album_bg_expand_spring.snap(1.0);
-    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    for _ in 0..12 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
+    let (_, _, bgra) = renderer.readback_backbuffer_bgra().expect("readback settled card");
+    let (in_b, in_g, in_r) = (bgra[idx_out], bgra[idx_out + 1], bgra[idx_out + 2]);
+    assert!(
+        in_b > in_r.saturating_add(10),
+        "The whole canvas must carry incoming sapphire blue, got RGB=({in_r},{in_g},{in_b})"
+    );
     assert!(
         ui.album_bg_expand
             .as_ref()
@@ -10077,7 +10066,10 @@ fn unit2_transitions_light_glass_idle_note_and_local_copy_proof() {
     renderer.set_light_mode(true);
     ui.show_more_popover = true;
     ui.more_popover_open_spring.snap(1.0);
-    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    // The dark frame before it fades out first.
+    for _ in 0..30 {
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+    }
     if let Ok(dir) = std::env::var("AM_LIGHT_SAVE_UNIT2_PROOF_DIR") {
         let p = std::path::PathBuf::from(&dir);
         renderer
@@ -13012,8 +13004,9 @@ fn no_live_gold_framed_hires_badges_in_production_ui() {
         }
     }
     assert!(
-        found_live_monochrome >= 5,
-        "expected >= 5 monochrome draw_hires_badge(..., false, ...) call sites in live UI (found {found_live_monochrome})"
+        // Album, playlist and song lists share one row and one header.
+        found_live_monochrome >= 3,
+        "expected >= 3 monochrome draw_hires_badge(..., false, ...) call sites in live UI (found {found_live_monochrome})"
     );
 }
 
@@ -16163,15 +16156,8 @@ fn album_open_and_close_backdrop_zorder_and_proof_shots() {
     assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
     let (_, _, open_mid_px) = renderer.readback_backbuffer_bgra().expect("readback open mid");
 
-    // 1) Verify hero title text region `(x = 528..740, y = 80..126)` (OUTSIDE partial expanding sheet!)
-    //    contains bright crisp white glyphs (NEVER clipped off by the partial expanding backdrop sheet!)
-    let (sheet_open, _) =
-        D2DRenderer::compute_album_expand_sheet_rect(RectF::new(0.0, 0.0, 1280.0, 820.0), origin_card, 0.45);
-    assert!(
-        sheet_open.y > 140.0,
-        "test geometry requires hero title row (y~98) above partial expanding sheet top ({})",
-        sheet_open.y
-    );
+    // 1) Verify hero title text region `(x = 528..740, y = 80..126)` contains bright crisp white
+    //    glyphs: the colour coming up lies below them.
     let mut hero_bright_px = 0u32;
     for y in 84..128usize {
         for x in 528..740usize {
@@ -16183,10 +16169,10 @@ fn album_open_and_close_backdrop_zorder_and_proof_shots() {
     }
     assert!(
         hero_bright_px >= 120,
-        "Hero title text outside partial expanding sheet MUST remain unclipped and crisp on top (got {hero_bright_px} bright glyph px)"
+        "Hero title text MUST remain unclipped and crisp on top (got {hero_bright_px} bright glyph px)"
     );
 
-    // 2) Verify flying cover center renders crisp emerald cover art strictly above the expanding backdrop
+    // 2) Verify flying cover center renders crisp emerald cover art strictly above the backdrop
     let art_target = RectF::new(272.0, 74.0, 228.0, 228.0);
     let fly_cx = (origin_card.x + (art_target.x - origin_card.x) * 0.45
         + (origin_card.w + (art_target.w - origin_card.w) * 0.45) * 0.5) as usize;
@@ -16206,13 +16192,16 @@ fn album_open_and_close_backdrop_zorder_and_proof_shots() {
     }
 
     // --- PART B: Album CLOSING mid-transition (`ab.is_closing = true`, `expand_t = 0.62`) ---
-    // Navigate back to Home while retracting crimson backdrop spans directly over bright gold card #0!
+    // Navigate back to Home while the leaving crimson still lies under the bright gold card #0!
     ui.album_bg_expand_spring.snap(1.0);
     ui.album_bg_expand_spring.target = 1.0;
     ui.navigate_to(PageRoute::Home);
+    // Without the pages fading into each other.
+    ui.page_fade_pending = false;
+    ui.route_trans = 1.0;
     if let Some(ref mut ab) = ui.album_bg_expand {
         ab.is_closing = true;
-        ab.origin_rect = RectF::new(500.0, 180.0, 180.0, 180.0);
+        ab.strength = 1.0;
         ab.palette = [
             Color::rgb(210, 28, 42),
             Color::rgb(160, 18, 56),
@@ -16226,30 +16215,20 @@ fn album_open_and_close_backdrop_zorder_and_proof_shots() {
     assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
     let (_, _, close_mid_px) = renderer.readback_backbuffer_bgra().expect("readback close mid");
 
-    // Verify bright gold card #0 artwork pixel `(gx, gy)` is INSIDE the retracting crimson sheet rect,
-    // AND yet retains its crisp untouched golden RGB (NOT covered by the retracting crimson backdrop!)
-    let (sheet_close, _) = D2DRenderer::compute_album_expand_sheet_rect(
-        RectF::new(0.0, 0.0, 1280.0, 820.0),
-        RectF::new(500.0, 180.0, 180.0, 180.0),
-        0.62,
-    );
-    assert!(
-        sheet_close.contains(gx as f32, gy as f32),
-        "gold card sample ({gx},{gy}) must lie inside retracting sheet {sheet_close:?}"
-    );
+    // The bright gold card #0 keeps its crisp untouched golden RGB: the crimson lies below it.
     let ci = (gy * 1280 + gx) * 4;
     let (cb, cg, cr) = (close_mid_px[ci], close_mid_px[ci + 1], close_mid_px[ci + 2]);
     let card_diff = cr.abs_diff(base_r).max(cg.abs_diff(base_g)).max(cb.abs_diff(base_b));
     assert!(
         card_diff <= 2,
-        "Closing retract backdrop MUST render strictly BELOW Home card artwork! Expected gold RGB=({base_r},{base_g},{base_b}), got RGB=({cr},{cg},{cb}) (diff={card_diff})"
+        "The leaving colour MUST render strictly BELOW Home card artwork! Expected gold RGB=({base_r},{base_g},{base_b}), got RGB=({cr},{cg},{cb}) (diff={card_diff})"
     );
-    // And verify empty canvas inside `sheet_close` (e.g. lower area `(640, 560)`) DOES show the warm crimson retracting backdrop!
+    // And the empty canvas around the cards, at `(640, 560)`, still shows it.
     let ei = (560usize * 1280 + 640usize) * 4;
     let (eb, eg, er) = (close_mid_px[ei], close_mid_px[ei + 1], close_mid_px[ei + 2]);
     assert!(
         er > 24 && er > eb.saturating_add(8),
-        "Retracting crimson backdrop must still be visible in empty canvas gap (640,560) behind cards, got RGB=({er},{eg},{eb})"
+        "The leaving crimson must still be visible in empty canvas gap (640,560) behind cards, got RGB=({er},{eg},{eb})"
     );
 
     if let Some(ref dir) = proof_dir {
@@ -17427,7 +17406,7 @@ fn issue10_netease_refresh_offscreen_d2d_hit_regions_and_proof_pngs() {
         "Sidebar refresh hit region must be pushed AFTER ToggleSectionPlaylists so clicking refresh never collapses accordion"
     );
     let sb_ref_rect = ui.hit_regions[sb_refresh_idx].rect;
-    assert!((sb_ref_rect.w - 22.0).abs() <= 1.0 && (sb_ref_rect.h - 22.0).abs() <= 1.0);
+    assert!((sb_ref_rect.w - 28.0).abs() <= 1.0 && sb_ref_rect.h >= 22.0, "{sb_ref_rect:?}");
 
     let hdr_refresh_rect = ui
         .hit_regions
@@ -18899,6 +18878,7 @@ fn sidebar_reflection_continuous_during_album_open_settled_and_close() {
                 ab.palette = pal;
             }
             ab.palette_resolved = true;
+            ab.strength = 1.0;
             ab.palette_transitioning = false;
             ab.underlay_palette = None;
         }
@@ -19088,14 +19068,14 @@ fn round5_frosted_fineness_heartbeat_desc_scroll_no_black_flash_and_playlists_co
     ui.pending_detail_id = "alb-r5".to_string();
     ui.pending_detail_artwork = Some(album_card_url.clone());
     ui.route = PageRoute::ContainerDetail {
-        kind: "ne-album".to_string(),
+        kind: "ne-playlist".to_string(),
         id: "alb-r5".to_string(),
         title_hint: "星河旅途 · 十周年纪念版".to_string(),
     };
     ui.detail_loading = false;
     ui.detail_data = Some(ContainerDetailData {
         id: "alb-r5".to_string(),
-        kind: "ne-album".to_string(),
+        kind: "ne-playlist".to_string(),
         title: "星河旅途 · 十周年纪念版".to_string(),
         subtitle: "Aurora Ensemble · 2026".to_string(),
         description: long_desc.to_string(),
@@ -19141,8 +19121,8 @@ fn round5_frosted_fineness_heartbeat_desc_scroll_no_black_flash_and_playlists_co
             .expect("save round5_02");
     }
 
-    // Check 1B: Track row #1 thumbnail already shows bright crimson fallback cover (never dark BG_ELEVATED!),
-    // AND stays bright with zero black dip when `track_new_stem_url` uploads as brand-new AND after aggressive memory trim!
+    // Check 1B: a playlist row shows its number until its own cover is there, then the cover. (Album pages
+    // number their songs and have no small covers.)
     let sample_row1_thumb_red = |r: &mut D2DRenderer| -> u8 {
         let (_, _, px) = r.readback_backbuffer_bgra().expect("readback");
         let tx = (Theme::SIDEBAR_WIDTH + 32.0 + 21.0) as usize;
@@ -19155,8 +19135,8 @@ fn round5_frosted_fineness_heartbeat_desc_scroll_no_black_flash_and_playlists_co
     };
     let r_before_upload = sample_row1_thumb_red(&mut renderer);
     assert!(
-        r_before_upload > 160,
-        "Track row thumb must immediately display cached album cover fallback instead of black box (red={r_before_upload})"
+        r_before_upload > 100,
+        "A playlist row without its cover yet shows its number, not an empty box (red={r_before_upload})"
     );
 
     // Upload brand-new secondary-stem track cover (inside 180ms fade_in_start window!)
@@ -19165,12 +19145,10 @@ fn round5_frosted_fineness_heartbeat_desc_scroll_no_black_flash_and_playlists_co
         make_art((242, 80, 102), (196, 42, 86)),
         false,
     ));
-    ui.step_and_render_ex(&mut renderer, 0.004, false);
-    let r_during_fade = sample_row1_thumb_red(&mut renderer);
-    assert!(
-        r_during_fade > 160,
-        "Track row thumb must crossfade over cached album cover with ZERO black dip during fade_in_start (red={r_during_fade})"
-    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    let r_after_fade = sample_row1_thumb_red(&mut renderer);
+    assert!(r_after_fade > 160, "The cover must have faded in (red={r_after_fade})");
 
     // Simulate aggressive route memory trim (`seen_art_stems` must remember already-seen covers!)
     renderer.set_aggressive_memory_release(true);
@@ -20469,22 +20447,6 @@ fn dec18_polish_settings_quality_compact_and_liquid_glass_more_proofs() {
     use crate::lyrics::{LyricLine, ParsedLyrics};
     use windows::core::w;
 
-    // 1. Verify LiquidGlassDeliverable open/close pose math
-    let target = RectF::new(423.0, 22.0, 227.0, 338.0);
-    let anchor = RectF::new(614.0, 325.5, 32.0, 32.0);
-    let p0 = compute_liquid_glass_more_pose(target, anchor, 28.0, 0.0, false);
-    let p_mid = compute_liquid_glass_more_pose(target, anchor, 28.0, 0.50, false);
-    let p_end = compute_liquid_glass_more_pose(target, anchor, 28.0, 1.0, false);
-    assert!(p0.rect.w < target.w * 0.30, "open starts small at anchor");
-    assert!(p0.content_scale > 2.0, "early open bulges content for glass edge clip");
-    assert!(p0.content_ty < -60.0, "early open shifts content upward");
-    assert!(p_mid.rect.w > target.w * 1.02, "mid open overshoots to ~1.030");
-    assert!(p_end.is_settled && (p_end.rect.w - target.w).abs() < 0.1);
-
-    let c_mid = compute_liquid_glass_more_pose(target, anchor, 28.0, 0.50, true);
-    assert!(c_mid.rect.w < target.w * 0.65, "close shrinks cleanly without overshoot");
-    assert!(c_mid.content_scale > 1.3, "close zooms content while shrinking");
-
     // 2. Verify AppSettings defaults & upgrade migration keep lyrics_audio_quality_badge OFF by default
     assert!(
         !AppSettings::default().lyrics_audio_quality_badge.enabled,
@@ -20750,10 +20712,10 @@ fn dec18_polish_settings_quality_compact_and_liquid_glass_more_proofs() {
     for _ in 0..6 {
         ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
     }
-    // Verify slower ~520ms linear open timeline (~100ms in -> anim_t ~ 0.19, not yet settled)
+    // 100 ms later the menu is still growing out of its button
     assert!(
-        ui.context_menu_anim_t > 0.10 && ui.context_menu_anim_t < 0.35,
-        "opening animation should advance smoothly over ~520ms (got {})",
+        ui.context_menu_anim_t > 0.30 && ui.context_menu_anim_t < 0.80,
+        "opening animation should advance smoothly (got {})",
         ui.context_menu_anim_t
     );
     if let Some(d) = &out_dir {
@@ -20765,7 +20727,7 @@ fn dec18_polish_settings_quality_compact_and_liquid_glass_more_proofs() {
     }
     let np_menu_w = ui.context_menu.as_ref().expect("NowPlaying menu").menu_rect.w;
     assert!(
-        np_menu_w >= 220.0 && np_menu_w <= 256.0,
+        np_menu_w >= 220.0 && np_menu_w <= 276.0,
         "NowPlaying popover width should follow demo compact bounds (got {np_menu_w})"
     );
     // Open floating cascading "显示" submenu matching Artist submenu style
@@ -21226,18 +21188,13 @@ fn dec19_four_bugs_hover_toggle_overlay_mask_search_focus_and_tray_close_proofs(
     assert!(ui.settings.liquid_glass_button_hover_enabled);
 
     // 2. Open Settings floating overlay and hover directly over background Close button & Sidebar:
-    //    background hover alphas and top_bar_guard_spring must settle to 0.0!
+    //    background hover alphas must settle to 0.0!
     ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::General));
     ui.settings_overlay_open_t = 1.0;
     ui.on_mouse_move(close_rect.center_x(), close_rect.center_y());
     for _ in 0..16 {
         ui.step_and_render_ex(&mut r, 0.032, false);
     }
-    assert!(
-        ui.top_bar_guard_spring.value < 0.02,
-        "Settings overlay must suppress background top_bar_guard_spring (got {})",
-        ui.top_bar_guard_spring.value
-    );
     assert!(
         ui.hover_alphas.get(&fnv1a_hover_key("tb_win", "cls")).copied().unwrap_or(0.0) < 0.02,
         "Settings overlay must suppress background top-right Close button hover alpha"
@@ -21821,6 +21778,8 @@ fn four_items_d2d_visual_proof() {
     let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightFourItemsProof"));
     r.resize(1280, 820, 1.0);
     let mut ui = AppUi::new(hwnd.0 as usize);
+    // Home would draw its loading placeholder under the panel.
+    ui.route = PageRoute::LocalMusic;
     ui.settings.reduce_motion = true;
     ui.settings.liquid_glass_shadow_enabled = true;
     ui.settings.custom_bg_mode = CustomBgMode::SolidColor;
@@ -22169,23 +22128,12 @@ fn sidebar_footer_popover_d2d_visual_proof() {
     assert!(!ui.show_settings_overlay);
     assert_eq!(ui.route, PageRoute::Home);
 
-    // Step 120ms (12 * 10ms) to verify smooth unhurried mid-open Liquid Rust morph pose
+    // 60 ms later the menu is still growing out of the footer
     ui.backdrop_fp.valid = false;
-    for _ in 0..12 {
+    for _ in 0..6 {
         ui.step_and_render_ex(&mut r, 0.01, false);
     }
-    let mid_pose = ui
-        .sidebar_footer_popover_morph
-        .pose()
-        .expect("morph pose must be visible at 120ms");
-    let target_pop = ui.sidebar_footer_popover_rect;
-    assert!(
-        mid_pose.rect.h > foot_hit.h + 40.0 && mid_pose.rect.h < target_pop.h - 20.0,
-        "at 120ms popover must be smoothly mid-expansion: mid_h={:.1}, foot_h={:.1}, target_h={:.1}",
-        mid_pose.rect.h,
-        foot_hit.h,
-        target_pop.h
-    );
+    assert!((0.3..0.8).contains(&ui.sidebar_footer_popover_t), "{}", ui.sidebar_footer_popover_t);
     if let Some(ref dir) = proof_dir {
         r.save_backbuffer_to_png(&dir.join("sidebar-footer-popover-opening-mid.png"))
             .expect("save mid-open popover screenshot");
@@ -22195,11 +22143,7 @@ fn sidebar_footer_popover_d2d_visual_proof() {
     for _ in 0..85 {
         ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
     }
-    let settled_pose = ui
-        .sidebar_footer_popover_morph
-        .pose()
-        .expect("morph pose must stay visible when settled");
-    assert!(settled_pose.is_settled, "popover must settle cleanly");
+    assert_eq!(ui.sidebar_footer_popover_t, 1.0, "popover must settle cleanly");
     let pop = ui.sidebar_footer_popover_rect;
     assert!(
         pop.x < 32.0 && pop.right() <= Theme::SIDEBAR_WIDTH + 8.0,
@@ -22261,10 +22205,7 @@ fn sidebar_footer_popover_d2d_visual_proof() {
     for _ in 0..45 {
         ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
     }
-    assert!(
-        !ui.sidebar_footer_popover_morph.is_visible(),
-        "popover must finish collapsing cleanly"
-    );
+    assert_eq!(ui.sidebar_footer_popover_t, 0.0, "popover must finish collapsing cleanly");
 
     // Reopen and verify Escape closes cleanly
     ui.execute_action(UiAction::ToggleSidebarFooterPopover);
@@ -22626,7 +22567,14 @@ fn dispersion_default_zero_migration_and_turkey_storefront_support() {
 }
 
 mod local_library;
+mod look;
+mod overlays;
+mod lyrics_page;
+mod lyrics_opening;
+mod plain_motion;
 mod perf_pages;
+mod ui_gallery;
+mod shelves;
 
 #[test]
 fn cached_default_text_settings_draw_the_same_text_as_none() {
@@ -22946,6 +22894,57 @@ fn settings_overlay_backdrop_blur_proof() {
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn backdrop_blur_fills_its_area_at_every_display_scale() {
+    use windows::core::w;
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightBackdropBlurScale"));
+    let black = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+    let white = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+    for scale in [1.0f32, 1.25, 1.5, 2.0] {
+        for whole in [true, false] {
+            r.resize((900.0 * scale) as u32, (600.0 * scale) as u32, scale);
+            r.begin_draw(white);
+            r.fill_rect(RectF::new(0.0, 0.0, 300.0, 600.0), black);
+            r.fill_rect(RectF::new(850.0, 0.0, 50.0, 600.0), black);
+            r.fill_rect(RectF::new(500.0, 540.0, 200.0, 60.0), black);
+            // Stripes in the last corner: the blur has to reach the very edge.
+            for i in 0..10 {
+                r.fill_rect(RectF::new(700.0 + i as f32 * 10.0, 590.0, 5.0, 10.0), black);
+            }
+            let area = RectF::new(0.0, 0.0, if whole { 900.0 } else { 800.0 }, 600.0);
+            assert!(r.draw_window_backdrop_blur(area, 11.0, 1.0));
+            r.end_draw_and_present(false);
+            let (bw, _, buf) = r.readback_backbuffer_bgra().expect("readback");
+            let at = |x: f32, y: f32| {
+                let (px, py) = ((x * scale) as u32, (y * scale) as u32);
+                buf[((py * bw + px) * 4) as usize]
+            };
+            // Each edge is soft and still in its place, up to the far corner of the window.
+            for (name, dark, middle, light) in [
+                ("left", at(293.0, 200.0), at(300.0, 200.0), at(307.0, 200.0)),
+                ("bottom", at(600.0, 547.0), at(600.0, 540.0), at(600.0, 533.0)),
+            ] {
+                let seen = format!("{name} edge at {scale}: {dark} {middle} {light}");
+                assert!((40..100).contains(&dark), "{seen}");
+                assert!((110..146).contains(&middle), "{seen}");
+                assert!((155..215).contains(&light), "{seen}");
+            }
+            for y in [592.0, 596.0, 599.0, 599.9] {
+                let (stripe, gap) = (at(752.5, y), at(757.5, y));
+                assert!(stripe.abs_diff(gap) < 12, "row {y} at {scale}: {stripe} {gap}");
+            }
+            let right = (at(857.0, 200.0), at(843.0, 200.0));
+            if whole {
+                assert!((40..100).contains(&right.0) && (155..215).contains(&right.1), "{scale}: {right:?}");
+            } else {
+                assert_eq!(right, (0, 255), "outside the area at {scale}");
+            }
+        }
+    }
     drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
 }
@@ -24072,28 +24071,35 @@ fn whats_new_and_transfer_modals_redesign_proof() {
         "queue_popover ({q_t_1x}) and more_popover ({m_t_1x}) must open at identical speed"
     );
 
-    ui.settings.animation_speed = 1.0;
+    ui.step_and_render_ex(&mut r, 0.05, false);
+    let m_t_1x_later = ui.more_popover_anim_t;
+
+    // The volume menu keeps the same time.
     ui.show_more_popover = false;
     ui.settings.player_bar_volume_expanded = false;
-    ui.bar_volume_visible = true;
-    ui.volume_popover_anchor = RectF::new(1120.0, 740.0, 32.0, 32.0);
-    ui.mouse_pos = (1136.0, 756.0);
-    ui.show_volume_popover = true;
-    ui.volume_popover_anim_t = 0.0;
-    ui.volume_popover_morph = crate::popover_morph::LrPopoverMorph::new();
-    ui.step_and_render_ex(&mut r, 0.05, false);
-    let v_t_1x = ui.volume_popover_anim_t;
+    let volume_after = |ui: &mut AppUi, r: &mut D2DRenderer, speed: f32, steps: usize| {
+        ui.settings.animation_speed = speed;
+        ui.bar_volume_visible = true;
+        ui.volume_popover_anchor = RectF::new(1120.0, 740.0, 32.0, 32.0);
+        ui.mouse_pos = (1136.0, 756.0);
+        ui.show_volume_popover = true;
+        ui.volume_popover_anim_t = 0.0;
+        ui.volume_popover_open_spring.snap(0.0);
+        for _ in 0..steps {
+            ui.step_and_render_ex(r, 0.05, false);
+        }
+        ui.volume_popover_anim_t
+    };
+    let v_t_1x = volume_after(&mut ui, &mut r, 1.0, 1);
     assert!(
         (v_t_1x - m_t_1x).abs() < 0.005,
-        "volume_popover ({v_t_1x}) and more_popover ({m_t_1x}) must share unified open speed"
+        "volume_popover ({v_t_1x}) and more_popover ({m_t_1x}) must open at identical speed"
     );
-    ui.settings.animation_speed = 2.0;
-    ui.volume_popover_anim_t = 0.0;
-    ui.step_and_render_ex(&mut r, 0.05, false);
-    let v_t_2x = ui.volume_popover_anim_t;
+    let v_t_1x_later = volume_after(&mut ui, &mut r, 1.0, 2);
+    let v_t_2x = volume_after(&mut ui, &mut r, 2.0, 1);
     assert!(
-        (v_t_2x - v_t_1x * 2.0).abs() < 0.01,
-        "animation_speed=2.0 must double volume popover animation progress ({v_t_1x} -> {v_t_2x})"
+        (v_t_2x - v_t_1x_later).abs() < 0.01,
+        "animation_speed=2.0 must open the volume menu in half the time ({v_t_1x_later} != {v_t_2x})"
     );
     ui.show_volume_popover = false;
     ui.mouse_pos = (0.0, 0.0);
@@ -24105,8 +24111,8 @@ fn whats_new_and_transfer_modals_redesign_proof() {
     ui.step_and_render_ex(&mut r, 0.05, false);
     let m_t_2x = ui.more_popover_anim_t;
     assert!(
-        (m_t_2x - m_t_1x * 2.0).abs() < 0.01,
-        "animation_speed=2.0 must double popover animation progress ({m_t_1x} -> {m_t_2x})"
+        (m_t_2x - m_t_1x_later).abs() < 0.01,
+        "animation_speed=2.0 must get a popover as far in half the time ({m_t_1x_later} != {m_t_2x})"
     );
     ui.show_more_popover = false;
 

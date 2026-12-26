@@ -556,7 +556,7 @@ fn test_i18n_languages_autonyms_templates_and_metadata_safety() {
     );
     assert_eq!(
         translate_ui_text_for("已将 3 首歌曲添加到“跑步”", ResolvedLang::En),
-        "Added 3 song(s) to “跑步”"
+        "Added 3 songs to “跑步”"
     );
 
     // 4. User media metadata safety: Chinese song titles, artist names, album titles stay untouched!
@@ -1276,6 +1276,7 @@ fn test_v0212_windows_smtc_publisher_timeline_commands_and_self_loop_guard() {
             position_sec: 12.345,
             duration_sec: 223.0,
             track_key: "稻香\x1f周杰伦\x1f魔杰座".to_string(),
+            ..Default::default()
         };
         let need_thumb = smtc::sync_publisher_state(&payload, true);
         assert!(need_thumb);
@@ -2184,10 +2185,9 @@ fn test_v0213_qq_playlist_pagination_5000_and_cover_accuracy() {
         )
         .await;
         assert_eq!(tracks.len(), 100);
-        assert_eq!(
-            calls.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "identical page fingerprint must abort pagination immediately on first repeat"
+        assert!(
+            calls.load(std::sync::atomic::Ordering::SeqCst) <= 4,
+            "identical page fingerprint must abort pagination within the first read-ahead batch"
         );
         let empty_page = QqPlaylistPage::default();
         assert_eq!(empty_page.tracks.len(), 0);

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -555,20 +555,21 @@ pub fn parse_github_release_json(json: &Value) -> Result<ReleaseUpdateInfo, Stri
     })
 }
 
-static DOWNLOAD_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+/// A count, since a cancelled download may end after its replacement has started.
+static DOWNLOADS_RUNNING: AtomicU64 = AtomicU64::new(0);
 
 struct DownloadInProgressGuard;
 
 impl DownloadInProgressGuard {
     fn acquire() -> Self {
-        DOWNLOAD_IN_PROGRESS.store(true, Ordering::Release);
+        DOWNLOADS_RUNNING.fetch_add(1, Ordering::AcqRel);
         Self
     }
 }
 
 impl Drop for DownloadInProgressGuard {
     fn drop(&mut self) {
-        DOWNLOAD_IN_PROGRESS.store(false, Ordering::Release);
+        DOWNLOADS_RUNNING.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -578,7 +579,7 @@ pub fn shared_http_client() -> Result<std::sync::Arc<reqwest::Client>, String> {
 }
 
 fn cleanup_stale_updates_on_check(info: &ReleaseUpdateInfo) {
-    if DOWNLOAD_IN_PROGRESS.load(Ordering::Acquire) {
+    if DOWNLOADS_RUNNING.load(Ordering::Acquire) > 0 {
         return;
     }
     let Some(dir) = updates_dir() else {
@@ -689,7 +690,7 @@ fn sanitize_installer_filename(info: &ReleaseUpdateInfo) -> String {
 }
 
 /// Deletes stale `AM-Light-Setup-*.exe`, leftover `.part`, and `.tmp` files in `dir`,
-/// keeping `keep_filename` (if provided) and `pending_update.json`.
+/// keeping `keep_filename` (if provided), its unfinished download and `pending_update.json`.
 /// Returns the number of deleted files.
 pub fn cleanup_stale_installers_in_dir(dir: &Path, keep_filename: Option<&str>) -> usize {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -708,7 +709,10 @@ pub fn cleanup_stale_installers_in_dir(dir: &Path, keep_filename: Option<&str>) 
         if name.eq_ignore_ascii_case(PENDING_MANIFEST_FILE) {
             continue;
         }
-        if keep.is_some_and(|k| name.eq_ignore_ascii_case(k)) {
+        if keep.is_some_and(|k| {
+            let stem = name.strip_suffix(".part").unwrap_or(&name);
+            stem.eq_ignore_ascii_case(k)
+        }) {
             continue;
         }
         let low = name.to_ascii_lowercase();
@@ -786,6 +790,169 @@ pub fn stage_installer_bytes_to_dir(
     Ok(manifest)
 }
 
+/// Longest silence of the server before a try counts as failed. The download as a whole has no
+/// limit, because a slow line may need many minutes for it.
+const DOWNLOAD_STALL: Duration = Duration::from_secs(30);
+/// Tries in a row that may fail without receiving anything.
+const DOWNLOAD_MAX_IDLE_TRIES: u32 = 3;
+
+enum PartError {
+    /// The line failed; what has arrived is good.
+    Interrupted(String),
+    /// Another try would fail the same way, or the user cancelled.
+    Final(String),
+}
+
+/// Downloads `url` into `part_path` and returns the SHA-256 of the complete, checked file. With a
+/// published checksum an earlier partial file is continued, and kept when the line fails for good.
+async fn fetch_to_part<F>(
+    client: &reqwest::Client,
+    url: &str,
+    part_path: &Path,
+    expected_sha256: Option<&str>,
+    progress_cb: &mut F,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<String, String>
+where
+    F: FnMut(u64, Option<u64>) + Send,
+{
+    let expected = match expected_sha256.filter(|s| !s.trim().is_empty()) {
+        Some(raw) => Some(
+            normalize_sha256_digest(raw).ok_or_else(|| "期望的 SHA-256 摘要格式无效".to_string())?,
+        ),
+        None => None,
+    };
+    let part_len = || fs::metadata(part_path).map_or(0, |m| m.len());
+    if expected.is_none() {
+        let _ = fs::remove_file(part_path);
+    }
+    let mut idle_tries = 0;
+    let mut started_over = false;
+    loop {
+        let had = part_len();
+        let actual = match append_to_part(client, url, part_path, progress_cb, cancel_flag).await {
+            Ok(sha) => sha,
+            Err(PartError::Interrupted(e)) => {
+                if expected.is_none() {
+                    let _ = fs::remove_file(part_path);
+                    return Err(e);
+                }
+                idle_tries = if part_len() > had { 0 } else { idle_tries + 1 };
+                if idle_tries >= DOWNLOAD_MAX_IDLE_TRIES {
+                    return Err(e);
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            Err(PartError::Final(e)) => {
+                let _ = fs::remove_file(part_path);
+                return Err(e);
+            }
+        };
+        let problem = if !is_valid_pe_file(part_path) {
+            "下载的安装包无效（文件不完整或缺少 PE MZ 头）".to_string()
+        } else {
+            match &expected {
+                Some(exp) if *exp != actual => format!(
+                    "安装包 SHA-256 校验失败 (期望 {}, 实际 {})",
+                    &exp[..12],
+                    &actual[..12]
+                ),
+                _ => return Ok(actual),
+            }
+        };
+        let _ = fs::remove_file(part_path);
+        // The earlier part may have been damaged or belong to a replaced release file.
+        if had == 0 || started_over {
+            return Err(problem);
+        }
+        started_over = true;
+    }
+}
+
+/// One request for the bytes that `part_path` does not hold yet. Returns the SHA-256 of the file.
+async fn append_to_part<F>(
+    client: &reqwest::Client,
+    url: &str,
+    part_path: &Path,
+    progress_cb: &mut F,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<String, PartError>
+where
+    F: FnMut(u64, Option<u64>) + Send,
+{
+    let disk_err = |e: std::io::Error| PartError::Final(format!("写入下载数据失败: {e}"));
+    let net_err = |e: reqwest::Error| PartError::Interrupted(format!("安装包下载中断: {e}"));
+    let stalled = |_| PartError::Interrupted("安装包下载中断: 服务器长时间没有响应".to_string());
+
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(part_path)
+        .map_err(|e| PartError::Final(format!("创建下载临时文件失败: {e}")))?;
+    let mut hasher = Sha256Hasher::new();
+    let mut done = 0u64;
+    let mut buf = vec![0u8; 65_536];
+    loop {
+        let n = file.read(&mut buf).map_err(disk_err)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        done += n as u64;
+    }
+
+    let mut req = client.get(url).header("Accept", "application/octet-stream");
+    if done > 0 {
+        req = req.header("Range", format!("bytes={done}-"));
+    }
+    let mut resp = tokio::time::timeout(DOWNLOAD_STALL, req.send())
+        .await
+        .map_err(stalled)?
+        .map_err(net_err)?;
+    let status = resp.status().as_u16();
+    match status {
+        206 if done > 0 => {}
+        // Nothing is missing: the last run ended between the last byte and the rename.
+        416 if done > 0 => return Ok(hasher.finalize_hex()),
+        200 => {
+            if done > 0 {
+                file.set_len(0).map_err(disk_err)?;
+                file.rewind().map_err(disk_err)?;
+                hasher = Sha256Hasher::new();
+                done = 0;
+            }
+        }
+        408 | 429 | 500..=599 => {
+            return Err(PartError::Interrupted(format!("下载安装包 HTTP {status}")))
+        }
+        _ => return Err(PartError::Final(format!("下载安装包 HTTP {status}"))),
+    }
+
+    let total_len = resp.content_length().map(|rest| done + rest);
+    progress_cb(done, total_len);
+    loop {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err(PartError::Final("cancelled".to_string()));
+        }
+        let Some(chunk) = tokio::time::timeout(DOWNLOAD_STALL, resp.chunk())
+            .await
+            .map_err(stalled)?
+            .map_err(net_err)?
+        else {
+            break;
+        };
+        file.write_all(&chunk).map_err(disk_err)?;
+        hasher.update(&chunk);
+        done += chunk.len() as u64;
+        progress_cb(done, total_len);
+    }
+    file.sync_all().map_err(disk_err)?;
+    Ok(hasher.finalize_hex())
+}
+
 /// Streams the GitHub release setup executable into `%LOCALAPPDATA%\AMLight\updates\<name>.part`,
 /// verifies PE `MZ` header and optional SHA-256, atomically renames to `.exe`, and writes
 /// `pending_update.json` atomically.
@@ -833,90 +1000,16 @@ where
     }
 
     let client = shared_http_client()?;
-
-    let mut resp = client
-        .get(&info.installer_url)
-        .timeout(Duration::from_secs(300))
-        .header("Accept", "application/octet-stream")
-        .send()
-        .await
-        .map_err(|e| format!("下载安装包失败: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("下载安装包 HTTP {}", resp.status().as_u16()));
-    }
-
-    let total_len = resp.content_length();
     let part_path = dir.join(format!("{installer_name}.part"));
-    let mut part_file =
-        File::create(&part_path).map_err(|e| format!("创建下载临时文件失败: {e}"))?;
-    let mut hasher = Sha256Hasher::new();
-    let mut downloaded = 0u64;
-    let mut header_buf = [0u8; 2];
-    let mut header_filled = 0usize;
-
-    progress_cb(0, total_len);
-
-    loop {
-        if cancel_flag
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::Acquire))
-        {
-            drop(part_file);
-            let _ = fs::remove_file(&part_path);
-            return Err("cancelled".to_string());
-        }
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                if header_filled < 2 {
-                    let take = (2 - header_filled).min(chunk.len());
-                    header_buf[header_filled..header_filled + take]
-                        .copy_from_slice(&chunk[..take]);
-                    header_filled += take;
-                }
-                if let Err(e) = part_file.write_all(&chunk) {
-                    drop(part_file);
-                    let _ = fs::remove_file(&part_path);
-                    return Err(format!("写入下载数据失败: {e}"));
-                }
-                hasher.update(&chunk);
-                downloaded = downloaded.saturating_add(chunk.len() as u64);
-                progress_cb(downloaded, total_len);
-            }
-            Ok(None) => break,
-            Err(e) => {
-                drop(part_file);
-                let _ = fs::remove_file(&part_path);
-                return Err(format!("安装包下载中断: {e}"));
-            }
-        }
-    }
-
-    if let Err(e) = part_file.sync_all() {
-        drop(part_file);
-        let _ = fs::remove_file(&part_path);
-        return Err(format!("同步下载文件失败: {e}"));
-    }
-    drop(part_file);
-
-    if downloaded < MIN_PE_BYTES || header_filled < 2 || header_buf != *b"MZ" {
-        let _ = fs::remove_file(&part_path);
-        return Err("下载的安装包无效（文件不完整或缺少 PE MZ 头）".to_string());
-    }
-
-    let computed_sha = hasher.finalize_hex();
-    if let Some(exp_raw) = info.expected_sha256.as_deref().filter(|s| !s.trim().is_empty()) {
-        let exp = normalize_sha256_digest(exp_raw)
-            .ok_or_else(|| "期望的 SHA-256 摘要格式无效".to_string())?;
-        if computed_sha != exp {
-            let _ = fs::remove_file(&part_path);
-            return Err(format!(
-                "安装包 SHA-256 校验失败 (期望 {}, 实际 {})",
-                &exp[..12],
-                &computed_sha[..12]
-            ));
-        }
-    }
+    let computed_sha = fetch_to_part(
+        &client,
+        &info.installer_url,
+        &part_path,
+        info.expected_sha256.as_deref(),
+        &mut progress_cb,
+        cancel_flag.as_deref(),
+    )
+    .await?;
 
     if fs::rename(&part_path, &final_path).is_err() {
         let _ = fs::remove_file(&final_path);
@@ -1881,6 +1974,126 @@ mod tests {
         assert!(s41.contains("独立无边框设置窗口"));
         assert!(s41.contains("翻译浮窗"));
         assert!(s41.contains("默认关闭"));
+    }
+
+    /// Answers each connection with the next script entry: the bytes to send for a request that
+    /// starts at `offset`, and closes. Returns the address and the offsets that were asked for.
+    fn serve(
+        answers: Vec<Box<dyn Fn(usize) -> Vec<u8> + Send>>,
+    ) -> (String, std::thread::JoinHandle<Vec<usize>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/setup.exe", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut offsets = Vec::new();
+            for answer in answers {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    conn.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+                let offset = head
+                    .split_once("bytes=")
+                    .and_then(|(_, r)| r.split_once('-'))
+                    .map_or(0, |(n, _)| n.parse().unwrap());
+                offsets.push(offset);
+                conn.write_all(&answer(offset)).unwrap();
+            }
+            offsets
+        });
+        (url, handle)
+    }
+
+    fn installer_bytes() -> Vec<u8> {
+        let mut v = b"MZ".to_vec();
+        v.extend((0..40_000u32).map(|i| (i % 251) as u8));
+        v
+    }
+
+    fn partial(body: &[u8], offset: usize, sent: usize) -> Vec<u8> {
+        let status = if offset > 0 { "206 Partial Content" } else { "200 OK" };
+        let mut v = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len() - offset
+        )
+        .into_bytes();
+        v.extend_from_slice(&body[offset..(offset + sent).min(body.len())]);
+        v
+    }
+
+    fn run_fetch(url: &str, part: &Path, sha: Option<&str>) -> Result<String, String> {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fetch_to_part(&client, url, part, sha, &mut |_, _| {}, None))
+    }
+
+    #[test]
+    fn a_broken_download_goes_on_where_it_stopped() {
+        let dir = crate::paths::ScopedTestDataDir::temp_unique("update_resume");
+        let part = dir.root().join("setup.exe.part");
+        let body = installer_bytes();
+        let sha = sha256_hex(&body);
+        let (b1, b2) = (body.clone(), body.clone());
+        let (url, server) = serve(vec![
+            Box::new(move |o| partial(&b1, o, 10_000)),
+            Box::new(move |o| partial(&b2, o, usize::MAX >> 1)),
+        ]);
+        assert_eq!(run_fetch(&url, &part, Some(&sha)), Ok(sha));
+        assert_eq!(server.join().unwrap(), [0, 10_000]);
+        assert_eq!(fs::read(&part).unwrap(), body);
+    }
+
+    #[test]
+    fn a_part_of_another_file_is_downloaded_again() {
+        let dir = crate::paths::ScopedTestDataDir::temp_unique("update_stale_part");
+        let part = dir.root().join("setup.exe.part");
+        fs::write(&part, vec![7u8; 500]).unwrap();
+        let body = installer_bytes();
+        let sha = sha256_hex(&body);
+        let (b1, b2) = (body.clone(), body.clone());
+        let (url, server) = serve(vec![
+            Box::new(move |o| partial(&b1, o, usize::MAX >> 1)),
+            Box::new(move |o| partial(&b2, o, usize::MAX >> 1)),
+        ]);
+        assert_eq!(run_fetch(&url, &part, Some(&sha)), Ok(sha));
+        assert_eq!(server.join().unwrap(), [500, 0]);
+        assert_eq!(fs::read(&part).unwrap(), body);
+    }
+
+    #[test]
+    fn a_file_that_never_fits_its_checksum_ends_the_download() {
+        let dir = crate::paths::ScopedTestDataDir::temp_unique("update_wrong_sum");
+        let part = dir.root().join("setup.exe.part");
+        let body = installer_bytes();
+        let wrong = sha256_hex(b"another file");
+        let answer = |sent: usize| -> Box<dyn Fn(usize) -> Vec<u8> + Send> {
+            let body = body.clone();
+            Box::new(move |o| partial(&body, o, sent))
+        };
+        // The line breaks every time, so no try starts at the beginning and ends at the end.
+        let all = usize::MAX >> 1;
+        let (url, server) = serve(vec![answer(10_000), answer(all), answer(10_000), answer(all)]);
+        assert!(run_fetch(&url, &part, Some(&wrong)).is_err());
+        assert_eq!(server.join().unwrap(), [0, 10_000, 0, 10_000]);
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn without_a_checksum_nothing_is_continued() {
+        let dir = crate::paths::ScopedTestDataDir::temp_unique("update_no_sum");
+        let part = dir.root().join("setup.exe.part");
+        fs::write(&part, vec![7u8; 500]).unwrap();
+        let body = installer_bytes();
+        let (url, server) = serve(vec![Box::new(move |o| partial(&body, o, 10_000))]);
+        assert!(run_fetch(&url, &part, None).is_err());
+        assert_eq!(server.join().unwrap(), [0]);
+        assert!(!part.exists());
     }
 
     #[test]

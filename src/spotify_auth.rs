@@ -1064,12 +1064,32 @@ async fn try_scrape_fresh_totp_secrets() -> Option<Vec<TotpSecretEntry>> {
     Some(found)
 }
 
+#[derive(Debug)]
+struct TokenError {
+    message: String,
+    /// No answer from Spotify at all: another TOTP version, the web bundle or a browser would
+    /// only wait for the same timeout again.
+    unreachable: bool,
+}
+
+impl TokenError {
+    fn unreachable(message: String) -> Self {
+        Self { message, unreachable: true }
+    }
+}
+
+impl From<String> for TokenError {
+    fn from(message: String) -> Self {
+        Self { message, unreachable: false }
+    }
+}
+
 async fn request_api_token_once(
     cookie_header: Option<&str>,
     entry: &TotpSecretEntry,
     local_ms: i64,
     server_ms: i64,
-) -> Result<(SpotifyIdentity, u16), String> {
+) -> Result<(SpotifyIdentity, u16), TokenError> {
     let query = build_token_query(&entry.secret_bytes, entry.version, local_ms, server_ms);
     let url = format!("{SPOTIFY_API_TOKEN_URL}?{query}");
     let mut req = AUTH_HTTP
@@ -1083,15 +1103,15 @@ async fn request_api_token_once(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("请求 Spotify /api/token 失败: {e}"))?;
+        .map_err(|e| TokenError::unreachable(format!("请求 Spotify /api/token 失败: {e}")))?;
     let status = resp.status().as_u16();
     let text = resp
         .text()
         .await
-        .map_err(|e| format!("读取 Spotify /api/token 响应失败: {e}"))?;
+        .map_err(|e| TokenError::unreachable(format!("读取 Spotify /api/token 响应失败: {e}")))?;
 
     if status != 200 {
-        return Err(format!("HTTP {status}: {}", text.chars().take(120).collect::<String>()));
+        return Err(format!("HTTP {status}: {}", text.chars().take(120).collect::<String>()).into());
     }
 
     let val: Value =
@@ -1142,7 +1162,7 @@ async fn fetch_web_player_identity(
     cookie_header: Option<&str>,
     require_client_token: bool,
     force_refresh: bool,
-) -> Result<SpotifyIdentity, String> {
+) -> Result<SpotifyIdentity, TokenError> {
     if force_refresh {
         invalidate_client_token();
     }
@@ -1151,6 +1171,7 @@ async fn fetch_web_player_identity(
 
     let mut candidates = load_totp_candidates();
     let mut last_err = String::new();
+    let mut unreachable = false;
     let mut obtained: Option<SpotifyIdentity> = None;
 
     for entry in candidates.iter().take(3) {
@@ -1160,13 +1181,17 @@ async fn fetch_web_player_identity(
                 break;
             }
             Err(e) => {
-                last_err = e;
+                last_err = e.message;
+                unreachable = e.unreachable;
+                if unreachable {
+                    break;
+                }
             }
         }
     }
 
     // If all cached/built-in TOTP versions were rejected, scrape the live bundle once.
-    if obtained.is_none() {
+    if obtained.is_none() && !unreachable {
         if let Some(fresh_entries) = try_scrape_fresh_totp_secrets().await {
             let local_ms2 = now_unix_ms();
             let server_ms2 = fetch_spotify_server_time_ms().await.unwrap_or(local_ms2);
@@ -1179,7 +1204,7 @@ async fn fetch_web_player_identity(
                         obtained = Some(id);
                         break;
                     }
-                    Err(e) => last_err = e,
+                    Err(e) => last_err = e.message,
                 }
             }
             candidates.extend(fresh_entries);
@@ -1187,16 +1212,17 @@ async fn fetch_web_player_identity(
         }
     }
 
-    let mut id = obtained.ok_or_else(|| {
-        if last_err.is_empty() {
+    let mut id = obtained.ok_or_else(|| TokenError {
+        message: if last_err.is_empty() {
             "获取 Spotify Web Player 令牌失败".to_string()
         } else {
             format!("获取 Spotify Web Player 令牌失败 ({last_err})")
-        }
+        },
+        unreachable,
     })?;
 
     if cookie_header.is_some() && id.is_anonymous {
-        return Err("Spotify 登录 Cookie 已失效（返回访客令牌），请重新登录".to_string());
+        return Err("Spotify 登录 Cookie 已失效（返回访客令牌），请重新登录".to_string().into());
     }
 
     // Attach or acquire client-token (never reuse stale cache on `force_refresh`).
@@ -1214,7 +1240,7 @@ async fn fetch_web_player_identity(
             }
             Err(e) => {
                 if require_client_token {
-                    return Err(e);
+                    return Err(e.into());
                 }
             }
         }
@@ -1237,8 +1263,53 @@ struct IdentityStore {
 
 static IDENTITY_STORE: Lazy<RwLock<IdentityStore>> =
     Lazy::new(|| RwLock::new(IdentityStore::default()));
-static USER_RENEW_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
-static GUEST_RENEW_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+
+/// How the last renewal ended, kept in the renewal lock for the requests queued behind it. A page
+/// asks for many things at once: without this, each of them would repeat a failed renewal (and
+/// its timeouts) one after the other.
+struct RenewOutcome {
+    finished_at: std::time::Instant,
+    epoch: u64,
+    error: Option<String>,
+}
+
+const LATE_REFUSALS: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl RenewOutcome {
+    fn new<T>(epoch: u64, result: &Result<T, String>) -> Self {
+        Self {
+            finished_at: std::time::Instant::now(),
+            epoch,
+            error: result.as_ref().err().cloned(),
+        }
+    }
+
+    fn answers(&self, asked_at: std::time::Instant, epoch: u64) -> bool {
+        // Refusals of the old token still come in after a renewal that worked.
+        let late = if self.error.is_none() { LATE_REFUSALS } else { std::time::Duration::ZERO };
+        self.finished_at + late >= asked_at && self.epoch == epoch
+    }
+}
+
+static USER_RENEW_LOCK: Lazy<tokio::sync::Mutex<Option<RenewOutcome>>> =
+    Lazy::new(|| tokio::sync::Mutex::new(None));
+static GUEST_RENEW_LOCK: Lazy<tokio::sync::Mutex<Option<RenewOutcome>>> =
+    Lazy::new(|| tokio::sync::Mutex::new(None));
+
+/// A browser renewal that found nothing is not tried again for this long.
+const EDGE_REFRESH_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+/// Cookie epoch and time of the last browser renewal that failed.
+static LAST_FAILED_EDGE_REFRESH: Mutex<Option<(u64, std::time::Instant)>> = Mutex::new(None);
+
+fn edge_refresh_allowed(
+    last_failed: Option<(u64, std::time::Instant)>,
+    epoch: u64,
+    now: std::time::Instant,
+) -> bool {
+    last_failed.is_none_or(|(e, at)| {
+        e != epoch || now.saturating_duration_since(at) >= EDGE_REFRESH_RETRY_AFTER
+    })
+}
 
 fn read_fresh_user_identity_inner(
     force_refresh: bool,
@@ -1412,7 +1483,9 @@ async fn import_sp_dc_cookie_internal(
     if COOKIE_EPOCH.load(Ordering::Acquire) != expected_epoch {
         return Err("Spotify 登录状态已变更，取消导入旧凭证".to_string());
     }
-    let id = fetch_web_player_identity(Some(&cookie_hdr), true, force_refresh).await?;
+    let id = fetch_web_player_identity(Some(&cookie_hdr), true, force_refresh)
+        .await
+        .map_err(|e| e.message)?;
     if COOKIE_EPOCH.load(Ordering::Acquire) != expected_epoch {
         return Err("Spotify 已退出登录，放弃写入旧凭证".to_string());
     }
@@ -1514,13 +1587,22 @@ async fn get_user_identity_inner(
         .map(str::to_string)
         .or_else(current_user_access_token_snapshot);
 
-    let _single_flight = USER_RENEW_LOCK.lock().await;
+    let asked_at = std::time::Instant::now();
+    let mut last_renewal = USER_RENEW_LOCK.lock().await;
     let epoch = current_cookie_epoch();
+    let renewed_meanwhile = last_renewal
+        .as_ref()
+        .filter(|o| o.answers(asked_at, epoch));
 
     // Post-lock reuse: succeeds for both normal refreshes AND coalesced 401 herds once a
-    // peer has rotated the cached access token and populated its client-token.
+    // peer has rotated the cached access token and populated its client-token. A caller that
+    // names the refused token never gets that same token back.
+    let just_renewed =
+        failed_access_token.is_none() && renewed_meanwhile.is_some_and(|o| o.error.is_none());
     if let Some(id) = read_fresh_user_identity(false) {
-        if should_reuse_cached_user_after_lock(force_refresh, prev_tok.as_deref(), &id) {
+        if just_renewed
+            || should_reuse_cached_user_after_lock(force_refresh, prev_tok.as_deref(), &id)
+        {
             return Ok(id);
         }
     }
@@ -1543,74 +1625,104 @@ async fn get_user_identity_inner(
         }
     }
 
-    if let Some(cred) = explicit_cred.map(str::trim).filter(|s| !s.is_empty()) {
-        if let ParsedSpotifyCredential::Cookie(_) = parse_spotify_credential(cred) {
-            return import_sp_dc_cookie_internal(cred, epoch, force_refresh).await;
+    let explicit_cookie = explicit_cred
+        .map(str::trim)
+        .filter(|c| matches!(parse_spotify_credential(c), ParsedSpotifyCredential::Cookie(_)));
+    if let Some(cred) = explicit_cookie {
+        if let Some(err) = renewed_meanwhile.and_then(|o| o.error.clone()) {
+            return Err(err);
         }
+        let result = import_sp_dc_cookie_internal(cred, epoch, force_refresh).await;
+        *last_renewal = Some(RenewOutcome::new(epoch, &result));
+        return result;
     }
 
-    let sealed_cookies = load_sealed_cookies();
-
-    if let Some(ref cookies) = sealed_cookies {
-        match fetch_web_player_identity(Some(cookies), true, force_refresh).await {
-            Ok(id) => {
-                if COOKIE_EPOCH.load(Ordering::Acquire) != epoch {
-                    return Err("Spotify 已退出登录".to_string());
-                }
-                install_captured_identity(id.clone(), None, epoch);
-                return Ok(id);
-            }
-            Err(e) if e.contains("访客令牌") => {
-                // Cookies are signed out; drop stale vault so we don't spin.
-                drop_stale_cookies_if_unchanged(cookies);
-                if let Ok(mut g) = IDENTITY_STORE.write() {
-                    g.user = None;
-                }
-                return Err(e);
-            }
-            Err(primary_err) => {
-                // Self-healing fallback: try zero-render Edge profile renewal ONLY while still
-                // signed in with an unchanged DPAPI vault epoch.
-                if COOKIE_EPOCH.load(Ordering::Acquire) == epoch && has_saved_cookies() {
-                    let hook_opt = EDGE_REFRESH_HOOK.read().ok().and_then(|g| *g);
-                    if let Some(hook) = hook_opt {
-                        if let Ok((fresh_id, fresh_cookies)) = hook().await {
-                            if COOKIE_EPOCH.load(Ordering::Acquire) != epoch {
-                                return Err("Spotify 已退出登录".to_string());
-                            }
-                            if fresh_id.is_valid_user() {
-                                let completed =
-                                    ensure_client_token_for_user_locked(fresh_id, epoch).await;
-                                if COOKIE_EPOCH.load(Ordering::Acquire) != epoch {
-                                    return Err("Spotify 已退出登录".to_string());
-                                }
-                                install_captured_identity(completed.clone(), fresh_cookies, epoch);
-                                return Ok(completed);
-                            }
-                        }
-                    }
-                }
-                // Fall through to check if an explicit legacy Bearer token was provided.
-                if let Some(legacy_id) = build_legacy_bearer_identity(explicit_cred) {
-                    let completed = ensure_client_token_for_user_locked(legacy_id, epoch).await;
-                    return Ok(completed);
-                }
-                return Err(primary_err);
-            }
+    if let Some(cookies) = load_sealed_cookies() {
+        if let Some(err) = renewed_meanwhile.and_then(|o| o.error.clone()) {
+            return build_legacy_bearer_identity(explicit_cred).ok_or(err);
         }
+        let result =
+            renew_user_identity_from_cookies(&cookies, epoch, force_refresh, explicit_cred).await;
+        *last_renewal = Some(RenewOutcome::new(epoch, &result));
+        return result;
     }
 
     // No DPAPI cookies: try explicit or stored legacy Bearer token if not forced-expired.
     if !force_refresh {
         if let Some(legacy_id) = build_legacy_bearer_identity(explicit_cred) {
-            let completed = ensure_client_token_for_user_locked(legacy_id, epoch).await;
-            return Ok(completed);
+            return Ok(ensure_client_token_for_user_locked(legacy_id, epoch).await);
         }
     }
 
     // Never invoke EDGE_REFRESH_HOOK when signed out / no DPAPI cookie vault exists,
     // so logging out cannot silently resurrect a prior browser profile session.
     Err("未登录 Spotify 账号，请点击「登录 Spotify」或粘贴 sp_dc Cookie".to_string())
+}
+
+/// Call it with `USER_RENEW_LOCK` held.
+async fn renew_user_identity_from_cookies(
+    cookies: &str,
+    epoch: u64,
+    force_refresh: bool,
+    explicit_cred: Option<&str>,
+) -> Result<SpotifyIdentity, String> {
+    match fetch_web_player_identity(Some(cookies), true, force_refresh).await {
+        Ok(id) => {
+            if COOKIE_EPOCH.load(Ordering::Acquire) != epoch {
+                return Err("Spotify 已退出登录".to_string());
+            }
+            install_captured_identity(id.clone(), None, epoch);
+            Ok(id)
+        }
+        Err(e) if e.message.contains("访客令牌") => {
+            // Cookies are signed out; drop stale vault so we don't spin.
+            drop_stale_cookies_if_unchanged(cookies);
+            if let Ok(mut g) = IDENTITY_STORE.write() {
+                g.user = None;
+            }
+            Err(e.message)
+        }
+        Err(primary_err) => {
+            // Self-healing fallback: try zero-render Edge profile renewal ONLY while still
+            // signed in with an unchanged DPAPI vault epoch.
+            if !primary_err.unreachable
+                && COOKIE_EPOCH.load(Ordering::Acquire) == epoch
+                && has_saved_cookies()
+                && edge_refresh_allowed(
+                    *LAST_FAILED_EDGE_REFRESH.lock().unwrap_or_else(|p| p.into_inner()),
+                    epoch,
+                    std::time::Instant::now(),
+                )
+            {
+                let hook_opt = EDGE_REFRESH_HOOK.read().ok().and_then(|g| *g);
+                if let Some(hook) = hook_opt {
+                    if let Ok((fresh_id, fresh_cookies)) = hook().await {
+                        if COOKIE_EPOCH.load(Ordering::Acquire) != epoch {
+                            return Err("Spotify 已退出登录".to_string());
+                        }
+                        if fresh_id.is_valid_user() {
+                            let completed =
+                                ensure_client_token_for_user_locked(fresh_id, epoch).await;
+                            if COOKIE_EPOCH.load(Ordering::Acquire) != epoch {
+                                return Err("Spotify 已退出登录".to_string());
+                            }
+                            install_captured_identity(completed.clone(), fresh_cookies, epoch);
+                            return Ok(completed);
+                        }
+                    }
+                    *LAST_FAILED_EDGE_REFRESH.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some((epoch, std::time::Instant::now()));
+                }
+            }
+            // Fall through to check if an explicit legacy Bearer token was provided.
+            match build_legacy_bearer_identity(explicit_cred) {
+                Some(legacy_id) => {
+                    Ok(ensure_client_token_for_user_locked(legacy_id, epoch).await)
+                }
+                None => Err(primary_err.message),
+            }
+        }
+    }
 }
 
 fn build_legacy_bearer_identity(explicit_cred: Option<&str>) -> Option<SpotifyIdentity> {
@@ -1667,17 +1779,27 @@ pub async fn get_guest_identity(force_refresh: bool) -> Result<SpotifyIdentity, 
     if let Some(id) = read_fresh_guest_identity(force_refresh) {
         return Ok(id);
     }
-    let _single_flight = GUEST_RENEW_LOCK.lock().await;
-    if !force_refresh {
+    let asked_at = std::time::Instant::now();
+    let mut last_renewal = GUEST_RENEW_LOCK.lock().await;
+    let renewed_meanwhile = last_renewal.as_ref().filter(|o| o.answers(asked_at, 0));
+    if !force_refresh || renewed_meanwhile.is_some_and(|o| o.error.is_none()) {
         if let Some(id) = read_fresh_guest_identity(false) {
             return Ok(id);
         }
     }
-    let id = fetch_web_player_identity(None, false, force_refresh).await?;
-    if let Ok(mut g) = IDENTITY_STORE.write() {
-        g.guest = Some(id.clone());
+    if let Some(err) = renewed_meanwhile.and_then(|o| o.error.clone()) {
+        return Err(err);
     }
-    Ok(id)
+    let result = fetch_web_player_identity(None, false, force_refresh)
+        .await
+        .map_err(|e| e.message);
+    if let Ok(id) = &result {
+        if let Ok(mut g) = IDENTITY_STORE.write() {
+            g.guest = Some(id.clone());
+        }
+    }
+    *last_renewal = Some(RenewOutcome::new(0, &result));
+    result
 }
 
 /// Obtains the best identity for catalog reads: signed-in user identity when available,
@@ -1894,6 +2016,31 @@ mod tests {
         assert!(!vault_path.exists());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn a_renewal_answers_only_requests_that_waited_for_it() {
+        use std::time::{Duration, Instant};
+        let waiting_since = Instant::now();
+        let failed = RenewOutcome::new(7, &Err::<(), _>("offline".to_string()));
+        assert_eq!(failed.error.as_deref(), Some("offline"));
+        assert!(failed.answers(waiting_since, 7));
+        assert!(!failed.answers(waiting_since, 8), "signed out in between");
+        assert!(!failed.answers(failed.finished_at + Duration::from_millis(1), 7));
+        let worked = RenewOutcome::new(7, &Ok(()));
+        assert!(worked.error.is_none());
+        assert!(worked.answers(worked.finished_at + Duration::from_secs(1), 7));
+        assert!(!worked.answers(worked.finished_at + Duration::from_secs(11), 7));
+    }
+
+    #[test]
+    fn browser_renewal_pauses_after_a_failure_until_the_account_changes() {
+        use std::time::Instant;
+        let now = Instant::now();
+        assert!(edge_refresh_allowed(None, 1, now));
+        assert!(!edge_refresh_allowed(Some((1, now)), 1, now));
+        assert!(edge_refresh_allowed(Some((1, now)), 2, now));
+        assert!(edge_refresh_allowed(Some((1, now)), 1, now + EDGE_REFRESH_RETRY_AFTER));
     }
 
     #[test]

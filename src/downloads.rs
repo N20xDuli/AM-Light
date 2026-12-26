@@ -518,8 +518,10 @@ pub fn reveal_in_explorer(target_path: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        // Explorer splits its command line at commas unless the path itself is quoted.
         Command::new("explorer.exe")
-            .arg(format!("/select,{}", p.display()))
+            .raw_arg(format!("/select,\"{}\"", p.display()))
             .spawn()
             .map_err(|e| format!("打开资源管理器失败: {e}"))?;
         Ok(())

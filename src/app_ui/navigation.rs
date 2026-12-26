@@ -247,7 +247,7 @@ impl AppUi {
                             let mut cards: Vec<MediaCardItem> = Vec::new();
                             if !ck.trim().is_empty() {
                                 if let Ok(albs) =
-                                    netease_api::fetch_subscribed_albums(&ck, 60, 0).await
+                                    netease_api::fetch_subscribed_albums(&ck).await
                                 {
                                     cards = albs.into_iter().map(platform_card_to_media_card).collect();
                                 }
@@ -275,7 +275,7 @@ impl AppUi {
                             let mut cards: Vec<MediaCardItem> = Vec::new();
                             if !ck.trim().is_empty() {
                                 if let Ok(arts) =
-                                    netease_api::fetch_subscribed_artists(&ck, 60, 0).await
+                                    netease_api::fetch_subscribed_artists(&ck).await
                                 {
                                     cards = arts.into_iter().map(platform_card_to_media_card).collect();
                                 }
@@ -719,17 +719,22 @@ impl AppUi {
                     match r {
                         PageRoute::LibSongs => {
                             if has_auth {
-                                if let Ok(songs) = spotify_api::fetch_user_saved_tracks(&tok).await {
-                                    let _ = tx.send(AsyncMsg::LibrarySongsLoaded {
+                                let _ = match spotify_api::fetch_user_saved_tracks(&tok).await {
+                                    Ok(songs) => tx.send(AsyncMsg::LibrarySongsLoaded {
                                         backend: PlaybackBackend::Spotify,
                                         songs,
-                                    });
-                                }
+                                    }),
+                                    Err(e) => tx.send(AsyncMsg::BannerError(format!("无法加载内容：{e}"))),
+                                };
                             }
                         }
                         PageRoute::LibPlaylists | PageRoute::LibAlbums | PageRoute::LibArtists => {
                             if has_auth {
-                                if let Ok(snap) = spotify_api::fetch_user_library_full(&tok).await {
+                                let snap = spotify_api::fetch_user_library_full(&tok).await;
+                                if let Err(e) = &snap {
+                                    let _ = tx.send(AsyncMsg::BannerError(format!("无法加载内容：{e}")));
+                                }
+                                if let Ok(snap) = snap {
                                     let mut all_pls: Vec<MediaCardItem> = snap
                                         .made_playlists
                                         .into_iter()
@@ -964,16 +969,10 @@ impl AppUi {
             if gen_arc.load(std::sync::atomic::Ordering::Acquire) != gen {
                 return;
             }
-            if !dirty_arc.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                return;
-            }
-            let to_write = snap_arc.lock().ok().and_then(|mut g| g.take());
-            if let Some(store) = to_write {
-                let _ = tokio::task::spawn_blocking(move || {
-                    store.save_to_path(&path);
-                })
-                .await;
-            }
+            let _ = tokio::task::spawn_blocking(move || {
+                AppSettings::write_pending(&dirty_arc, &snap_arc, |store| store.save_to_path(&path));
+            })
+            .await;
         });
     }
 
@@ -998,17 +997,47 @@ impl AppUi {
         self.save_play_history_async();
     }
 
+    /// NetEase wants to know when a song starts and how long it was listened to in the end.
+    fn netease_play_report(
+        &self,
+        ev: PlayReportEvent,
+        stage: PlayReportStage,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        let cookie = self.settings.netease_cookie.trim().to_string();
+        let wanted = self.wake_hwnd != 0
+            && ev.backend == PlaybackBackend::NetEase
+            && self.settings.netease_scrobble
+            && netease_api::has_music_u_cookie(&cookie);
+        wanted.then(|| async move {
+            if let Err(e) = netease_api::report_play(&ev, stage, &cookie).await {
+                crate::logger::warn("netease", &format!("听歌记录上报失败（{stage:?}）：{e}"));
+            }
+        })
+    }
+
+    /// The song that is still playing when the program ends counts too.
+    pub fn report_last_play(&mut self) {
+        let Some(sess) = self.active_play_session.take() else {
+            return;
+        };
+        if sess.reported_cloud || sess.accumulated_sec < PLAY_HISTORY_REPORT_MIN_SEC {
+            return;
+        }
+        if let Some(report) = self.netease_play_report(sess.report(false), PlayReportStage::Finished) {
+            self.rt.block_on(async {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), report).await;
+            });
+        }
+    }
+
     pub(in crate::app_ui) fn dispatch_play_report(&self, ev: PlayReportEvent) {
         if self.wake_hwnd == 0 {
             return;
         }
         match ev.backend {
-            PlaybackBackend::NetEase if self.settings.netease_scrobble => {
-                let ck = self.settings.netease_cookie.trim().to_string();
-                if !ck.is_empty() {
-                    self.rt.spawn(async move {
-                        let _ = netease_api::report_play_scrobble(&ev, &ck).await;
-                    });
+            PlaybackBackend::NetEase => {
+                if let Some(report) = self.netease_play_report(ev, PlayReportStage::Finished) {
+                    self.rt.spawn(report);
                 }
             }
             PlaybackBackend::Bilibili if self.settings.bili_report_history => {
@@ -1062,7 +1091,14 @@ impl AppUi {
         let same_session = self
             .active_play_session
             .as_ref()
-            .is_some_and(|s| s.track_key == cur_key);
+            .is_some_and(|s| {
+                // Repeated: from the end straight back to the start is another play.
+                let replayed = s.accumulated_sec >= threshold_sec
+                    && dur_sec > 4.0
+                    && s.last_pos_sec >= dur_sec - 3.5
+                    && pos_sec < 3.0;
+                s.track_key == cur_key && !replayed
+            });
 
         if !same_session {
             if let Some(prev) = self.active_play_session.take() {
@@ -1077,15 +1113,7 @@ impl AppUi {
                             Some(prev.last_pos_sec),
                         );
                     }
-                    self.dispatch_play_report(PlayReportEvent {
-                        backend: prev.backend,
-                        track: prev.track,
-                        played_sec: prev.accumulated_sec,
-                        duration_sec: prev_dur,
-                        source_kind: prev.source_kind,
-                        source_id: prev.source_id,
-                        completed,
-                    });
+                    self.dispatch_play_report(prev.report(completed));
                 }
             }
             let track = AgentTrackInput {
@@ -1106,6 +1134,8 @@ impl AppUi {
                 accumulated_sec: 0.0,
                 last_pos_sec: pos_sec,
                 last_tick: now,
+                was_playing: is_playing,
+                reported_start: false,
                 reported_local: false,
                 reported_cloud: false,
                 source_kind: None,
@@ -1116,9 +1146,12 @@ impl AppUi {
 
         let mut report_local_payload: Option<(PlaybackBackend, AgentTrackInput, f64)> = None;
         let mut report_cloud_payload: Option<PlayReportEvent> = None;
+        let mut started: Option<PlayReportEvent> = None;
 
         if let Some(ref mut sess) = self.active_play_session {
-            if is_playing {
+            // Nothing is sent while a song is paused: the time until now belongs to the state
+            // before.
+            if sess.was_playing {
                 let dt = now
                     .saturating_duration_since(sess.last_tick)
                     .as_secs_f64()
@@ -1126,6 +1159,7 @@ impl AppUi {
                 sess.accumulated_sec += dt;
             }
             sess.last_tick = now;
+            sess.was_playing = is_playing;
             sess.last_pos_sec = pos_sec;
             if sess.track.duration_sec <= 0.5 && dur_sec > 0.5 {
                 sess.track.duration_sec = dur_sec;
@@ -1137,19 +1171,27 @@ impl AppUi {
                 sess.reported_local = true;
                 report_local_payload = Some((sess.backend, sess.track.clone(), pos_sec));
             }
-            let near_eof = dur_sec > 4.0 && pos_sec >= dur_sec - 3.5;
-            if !sess.reported_cloud && (sess.accumulated_sec >= threshold_sec || near_eof) {
-                sess.reported_cloud = true;
-                report_cloud_payload = Some(PlayReportEvent {
-                    backend: sess.backend,
-                    track: sess.track.clone(),
-                    played_sec: sess.accumulated_sec,
-                    duration_sec: dur_sec,
-                    source_kind: sess.source_kind.clone(),
-                    source_id: sess.source_id.clone(),
-                    completed: near_eof,
-                });
+            if !sess.reported_start && sess.accumulated_sec >= PLAY_REPORT_START_SEC {
+                sess.reported_start = true;
+                started = Some(sess.report(false));
             }
+            let near_eof = dur_sec > 4.0 && pos_sec >= dur_sec - 3.5;
+            let long_enough = sess.accumulated_sec >= threshold_sec;
+            // NetEase counts the time listened to, which is known only at the end.
+            let due = if sess.backend == PlaybackBackend::NetEase {
+                long_enough && near_eof
+            } else {
+                long_enough || near_eof
+            };
+            if !sess.reported_cloud && due {
+                sess.reported_cloud = true;
+                report_cloud_payload = Some(sess.report(near_eof));
+            }
+        }
+        if let Some(report) =
+            started.and_then(|ev| self.netease_play_report(ev, PlayReportStage::Started))
+        {
+            self.rt.spawn(report);
         }
         if let Some((be, tr, pos)) = report_local_payload {
             self.record_local_play_event(be, tr, Some(pos));
@@ -1185,16 +1227,10 @@ impl AppUi {
             if gen_arc.load(std::sync::atomic::Ordering::Acquire) != gen {
                 return;
             }
-            if !dirty_arc.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                return;
-            }
-            let to_write = snap_arc.lock().ok().and_then(|mut g| g.take());
-            if let Some(cache) = to_write {
-                let _ = tokio::task::spawn_blocking(move || {
-                    cache.save_to_path(&path);
-                })
-                .await;
-            }
+            let _ = tokio::task::spawn_blocking(move || {
+                AppSettings::write_pending(&dirty_arc, &snap_arc, |cache| cache.save_to_path(&path));
+            })
+            .await;
         });
     }
 
@@ -1344,21 +1380,23 @@ impl AppUi {
         // Preserve already-known track artwork URLs across SWR background revalidations so an
         // already-displayed track cover never dips to `None` / black while metadata updates.
         if let Some(ref prev) = self.detail_data {
-            if prev.id == data.id {
+            if prev.id == data.id && data.tracks.iter().any(|t| t.artwork_url.is_none()) {
+                let mut known: HashMap<&str, &String> = HashMap::new();
+                for pt in &prev.tracks {
+                    if let Some(art) = &pt.artwork_url {
+                        for id in [pt.effective_adam_id_str(), pt.id.as_str()] {
+                            if !id.is_empty() {
+                                known.entry(id).or_insert(art);
+                            }
+                        }
+                    }
+                }
                 for tr in &mut data.tracks {
                     if tr.artwork_url.is_none() {
-                        let eff = tr.effective_adam_id_str();
-                        if let Some(prev_art) = prev
-                            .tracks
-                            .iter()
-                            .find(|pt| {
-                                (!eff.is_empty() && pt.effective_adam_id_str() == eff)
-                                    || pt.id == tr.id
-                            })
-                            .and_then(|pt| pt.artwork_url.clone())
-                        {
-                            tr.artwork_url = Some(prev_art);
-                        }
+                        tr.artwork_url = known
+                            .get(tr.effective_adam_id_str())
+                            .or_else(|| known.get(tr.id.as_str()))
+                            .map(|art| art.to_string());
                     }
                 }
             }
@@ -1635,6 +1673,7 @@ impl AppUi {
             .map_or(true, |d| d.id != id || d.kind != kind)
         {
             self.detail_load_fx.reset();
+            self.detail_ui.about = DetailAbout::default();
             self.artist_release_tab = 0;
             self.sync_detail_sort_for_container(&kind, &id);
             self.detail_desc_scroll_y = 0.0;
@@ -1823,7 +1862,7 @@ impl AppUi {
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|t| parse_track_from_am_json(t, None, None))
+                    .filter_map(|t| Some(with_am_marks(parse_track_from_am_json(t, None, None)?, t, false)))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
@@ -1962,9 +2001,11 @@ impl AppUi {
             let meta = DetailExtraMeta::from_platform_detail(&det);
             return Ok((platform_detail_to_container(det), Some(meta)));
         }
-        Self::fetch_container_detail_api(sf, utok, kind, id, title_hint)
-            .await
-            .map(|d| (d, None))
+        let mut about = DetailAbout::default();
+        let det =
+            Self::fetch_am_container(sf, utok, kind, id, title_hint, false, &mut about).await?;
+        let meta = (!about.is_empty()).then(|| DetailExtraMeta { about, ..Default::default() });
+        Ok((det, meta))
     }
 
     pub async fn fetch_container_detail_api(
@@ -1986,6 +2027,21 @@ impl AppUi {
         id: String,
         title_hint: String,
         skip_editorial_video: bool,
+    ) -> Result<ContainerDetailData, String> {
+        let mut about = DetailAbout::default();
+        Self::fetch_am_container(sf, utok, kind, id, title_hint, skip_editorial_video, &mut about)
+            .await
+    }
+
+    /// Fills `about` along the way when the container is an Apple Music album.
+    async fn fetch_am_container(
+        sf: String,
+        utok: Option<String>,
+        kind: String,
+        id: String,
+        title_hint: String,
+        skip_editorial_video: bool,
+        about: &mut DetailAbout,
     ) -> Result<ContainerDetailData, String> {
                 if let Some(be) = Self::platform_detail_backend_for_kind(&kind) {
                     let ctx = runtime_ctx::fetch_context_for(be);
@@ -2311,11 +2367,17 @@ impl AppUi {
                         .map(|u| format_artwork_template(u, 600));
 
                     let is_album = kind == "library-albums";
+                    if let Some(root) = root.filter(|_| is_album) {
+                        *about = DetailAbout::from_am_album(root);
+                    }
                     let fb_album = is_album.then_some(title.as_str());
                     let fb_art = if is_album { artwork_url.as_deref() } else { None };
                     let tracks: Vec<AgentTrackInput> = raw_track_items
                         .iter()
-                        .filter_map(|t| parse_track_from_am_json(t, fb_album, fb_art))
+                        .filter_map(|t| {
+                            let tr = parse_track_from_am_json(t, fb_album, fb_art)?;
+                            Some(with_am_marks(tr, t, is_album))
+                        })
                         .collect();
 
                     Ok(ContainerDetailData {
@@ -2380,11 +2442,17 @@ impl AppUi {
                     )
                     .await;
                     let is_album = kind.contains("album");
+                    if is_album {
+                        *about = DetailAbout::from_am_album(root);
+                    }
                     let fb_album = is_album.then_some(title.as_str());
                     let fb_art = if is_album { artwork_url.as_deref() } else { None };
                     let tracks: Vec<AgentTrackInput> = all_track_items
                         .iter()
-                        .filter_map(|t| parse_track_from_am_json(t, fb_album, fb_art))
+                        .filter_map(|t| {
+                            let tr = parse_track_from_am_json(t, fb_album, fb_art)?;
+                            Some(with_am_marks(tr, t, is_album))
+                        })
                         .collect();
 
                     Ok(ContainerDetailData {
@@ -2400,6 +2468,25 @@ impl AppUi {
                         release_sections: Vec::new(),
                     })
                 }
+    }
+
+    /// Lists the output devices again unless that was done a moment ago.
+    pub(in crate::app_ui) fn refresh_output_devices_if_stale(&self) {
+        let fresh = !self.devices.is_empty()
+            && self
+                .last_devices_refreshed_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4));
+        if fresh || self.wake_hwnd == 0 {
+            return;
+        }
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            if let Ok(Ok(devs)) = tokio::task::spawn_blocking(audio_viz::list_output_devices).await {
+                let _ = tx.send(AsyncMsg::DevicesLoaded(devs));
+                Self::post_ui_wake(hwnd);
+            }
+        });
     }
 
     pub fn refresh_devices_and_prefs(&self, connect_agent: bool) {
@@ -2540,12 +2627,11 @@ impl AppUi {
             if let Some(ref mut ab) = self.album_bg_expand {
                 if !self.settings.reduce_motion && self.album_bg_expand_spring.value > 0.02 {
                     ab.is_closing = true;
+                    // The card it came from is not on the next page.
+                    ab.origin_from_card = false;
                     ab.underlay_palette = None;
                     ab.palette_transitioning = false;
-                    self.album_bg_expand_spring.mass = 1.0;
-                    self.album_bg_expand_spring.stiffness = 380.0;
-                    self.album_bg_expand_spring.damping = 39.0;
-                    self.album_bg_expand_spring.target = 0.0;
+                    self.album_bg_expand_spring.aim(0.0, pace::PANEL);
                 } else {
                     self.album_bg_expand = None;
                     self.album_bg_expand_spring.snap(0.0);
@@ -2577,7 +2663,7 @@ impl AppUi {
                 let prev_pal = if was_on_detail {
                     self.album_bg_expand
                         .as_ref()
-                        .filter(|a| !a.is_closing)
+                        .filter(|a| !a.is_closing && a.palette_resolved)
                         .map(|a| a.palette)
                 } else {
                     None
@@ -2614,20 +2700,15 @@ impl AppUi {
                     derived: init_derived,
                     derived_palette_tag: init_pal,
                     palette_resolved: prev_pal.is_some(),
+                    strength: prev_pal.and(self.album_bg_expand.as_ref()).map_or(0.0, |a| a.strength),
                     underlay_palette: None,
                     underlay_derived: None,
                     palette_transitioning: false,
                     is_closing: false,
                 });
-                if was_on_detail || self.settings.reduce_motion {
-                    // Sidebar / non-card switch while already on a ContainerDetail view:
-                    // keep full backdrop settled (`expand_t = 1.0`) and smoothly crossfade colors
-                    // instead of replaying a card-expand animation.
-                    self.album_bg_expand_spring.snap(1.0);
-                } else {
-                    self.album_bg_expand_spring = lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0);
-                    self.album_bg_expand_spring.target = 1.0;
-                }
+                // No cover flies here: the colour only fades, and between two such pages one turns
+                // into the other.
+                self.album_bg_expand_spring.snap(1.0);
             }
         }
         if next != PageRoute::LibAlbums {
@@ -2653,12 +2734,15 @@ impl AppUi {
             self.local_batch.playlist_menu_open = false;
             self.local_anim.batch_t = 0.0;
             self.local_anim.more_popover_t = 0.0;
+            self.local_anim.playlist_popover_t = 0.0;
             self.local_anim.search_focus_t = 0.0;
             self.local_anim.search_w_init = false;
         }
         if self.is_aggressive_memory_trim_enabled() {
             self.pending_route_mem_trim = true;
         }
+        // Covers that failed while the network was down get another chance on the next page.
+        self.failed_art.retain(|key| key.contains("local-art://"));
         let new_art_epoch = self
             .art_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
@@ -2707,15 +2791,17 @@ impl AppUi {
             } else {
                 self.nav_history.push(prev_entry);
             }
+            self.nav_forward.clear();
             while self.nav_history.len() > 24 {
                 self.nav_history.remove(0);
             }
             self.scroll_y = 0.0;
             self.scroll_target_y = 0.0;
             self.scroll_vel_y = 0.0;
+            self.shelves.forget(&next);
         }
-        self.route_trans = if self.settings.reduce_motion { 1.0 } else { 0.0 };
-        self.route_trans_dir = 1.0;
+        self.scroll_restore = None;
+        self.begin_route_transition(1.0);
         self.page_scrollbar.reset_for_route(self.scroll_y);
         self.alpha_index.reset_for_route();
         self.detail_load_fx.reset();
@@ -2942,12 +3028,14 @@ impl AppUi {
             || self.bili_video_stage.open
             || (!self.show_lyrics_overlay
                 && (self.context_menu.is_some()
+                    || self.narrow_sidebar_overlay_open
                     || self.local_more_menu_open
                     || self.local_batch.playlist_menu_open
                     || self.show_sidebar_footer_popover
                     || self.show_output_device_popover
                     || self.show_queue_popover
-                    || self.show_more_popover))
+                    || self.show_more_popover
+                    || self.narrow_sidebar_overlay_open))
         {
             return self.handle_escape_key();
         }
@@ -2981,6 +3069,28 @@ impl AppUi {
             return true;
         }
         false
+    }
+
+    /// Returns to the page that Back last left, as `Alt+Right` and the side button do in Apple Music.
+    pub fn trigger_forward_navigation(&mut self) -> bool {
+        if self.minimal_mode
+            || self.show_lyrics_overlay
+            || self.show_settings_overlay
+            || self.bili_video_stage.open
+            || self.has_blocking_modal()
+        {
+            return false;
+        }
+        let Some(entry) = self.nav_forward.pop().filter(|e| e.route != self.route) else {
+            return false;
+        };
+        let further = std::mem::take(&mut self.nav_forward);
+        self.navigate_to(entry.route);
+        self.nav_forward = further;
+        self.scroll_restore = ScrollRestore::to(entry.scroll_y);
+        self.scroll_y = entry.scroll_y;
+        self.scroll_target_y = entry.scroll_y;
+        true
     }
 }
 

@@ -201,8 +201,9 @@ fn local_playlists_are_created_edited_and_kept_after_restart() {
     }));
     assert_eq!(shown(&ui), ["local:b", "local:c"]);
     ui.execute_action(UiAction::LocalPlaylist(LocalPlaylistAction::Rename(card.id.clone())));
+    // The whole name is selected, so typing replaces it.
     ui.on_char_input('\u{08}');
-    ui.on_paste_text("2\n");
+    ui.on_paste_text("跑步 2\n");
     ui.on_char_input('\r');
     assert_eq!(ui.local_playlists[0].title, "跑步 2");
 
@@ -373,9 +374,9 @@ fn downloads_page_buttons_fit_their_labels_in_every_language() {
         };
         assert!(open.w >= width("打开文件夹", 12.4, 500), "{lang:?}");
         assert!(sync.w - 32.0 >= width("同步资料库", 12.3, 500), "{lang:?}");
-        assert!(sync.right() <= open.x, "{lang:?}");
+        assert!(sync.right() <= open.x || sync.bottom() <= open.y, "{lang:?}");
         let title_right = TITLE_X + width("已下载", 28.0, 700);
-        let leftmost = ui
+        let buttons: Vec<RectF> = ui
             .hit_regions
             .iter()
             .filter(|h| {
@@ -384,11 +385,17 @@ fn downloads_page_buttons_fit_their_labels_in_every_language() {
                     UiAction::SyncAmLibraryAndVerify { .. }
                         | UiAction::TogglePauseDownloads(_)
                         | UiAction::UploadLocalFilesToAmLibrary
+                        | UiAction::OpenDownloadsFolder
                 )
             })
-            .map(|h| h.rect.x)
-            .fold(f32::MAX, f32::min);
-        assert!(leftmost >= title_right, "{lang:?}: {leftmost} < {title_right}");
+            .map(|h| h.rect)
+            .collect();
+        assert_eq!(buttons.len(), 4, "{lang:?}: no button may be dropped");
+        // Beside the title, or all of them below it.
+        let title_bottom = MAIN_CONTENT_TOP_Y + 38.0;
+        for b in &buttons {
+            assert!(b.x >= title_right || b.y >= title_bottom, "{lang:?}: {b:?} covers the title");
+        }
     }
     i18n::set_active_language(AppLanguage::ZhCn);
     drop(ui);

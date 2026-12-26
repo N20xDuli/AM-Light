@@ -1,5 +1,8 @@
 use super::*;
 
+/// How much thicker a frosted menu is than the bars.
+const FROSTED_MENU_THICKNESS: f32 = 1.3;
+
 impl D2DRenderer {
     /// Light Mode ambient elevation for buttons, pills, popovers and cards: slate-tinted,
     /// Gaussian-diffused (`Theme::LIGHT_SHADOW_*`), peak alpha clamped to `0.04..=0.09`.
@@ -63,8 +66,10 @@ impl D2DRenderer {
             } else {
                 Color::rgba(255, 255, 255, 0.22 * op)
             }
+        } else if self.light_mode {
+            Color::rgba(0, 0, 0, 0.10 * op)
         } else {
-            self.solid_outer_rim_color(op)
+            Color::rgba(0, 0, 0, 0.42 * op)
         }
     }
 
@@ -79,7 +84,7 @@ impl D2DRenderer {
     }
 
     /// Computes D2D Gaussian blur standard deviation in the resolution-scaled frosted target,
-    /// keeping perceptual world-space blur sigma invariant (`16.0 DIP * dpi_scale`) across all
+    /// keeping perceptual world-space blur sigma invariant (`FROSTED_BLUR_DIP * dpi_scale`) across all
     /// `frosted_glass_resolution` settings (`0.25..=1.00`) so fineness changes without altering blur radius.
     #[inline]
     pub(in crate::d2d_renderer) fn frosted_d2d_sigma_scaled(&self, dpi_scale: f32) -> f32 {
@@ -89,7 +94,7 @@ impl D2DRenderer {
             1.0
         };
         let res = self.frosted_glass_resolution_clamped();
-        let world_sigma = 16.0 * s;
+        let world_sigma = crate::liquid_glass_gpu::FROSTED_BLUR_DIP * s;
         (world_sigma * res).clamp(2.4, 48.0)
     }
 
@@ -269,6 +274,7 @@ impl D2DRenderer {
                 },
                 light_mode: self.light_mode,
                 frosted_only: false,
+                menu: false,
             };
             if self.try_draw_gpu_liquid_glass_surface_ex(params, 1.0, false) {
                 if !is_prominent {
@@ -302,7 +308,7 @@ impl D2DRenderer {
             let half = sw * 0.5;
             let ring_r = rect.inset(half, half);
             if ring_r.w > 1.0 && ring_r.h > 1.0 {
-                self.stroke_rounded_rect(
+                self.stroke_rounded_rect_raw(
                     ring_r,
                     (rad - half).max(0.0),
                     Theme::accent().with_alpha(0.75 * fa),
@@ -448,6 +454,7 @@ impl D2DRenderer {
                 },
                 light_mode: self.light_mode,
                 frosted_only: false,
+                menu: false,
             };
             if self.try_draw_gpu_liquid_glass_surface_ex(params, op, false) {
                 if !is_prominent {
@@ -566,6 +573,7 @@ impl D2DRenderer {
                 },
                 light_mode: self.light_mode,
                 frosted_only: false,
+                menu: false,
             };
             if self.try_draw_gpu_liquid_glass_surface_ex(params, 1.0, false) {
                 self.record_live_glass_rect(rect);
@@ -772,7 +780,7 @@ impl D2DRenderer {
                 if rim.a > 0.004 {
                     let br = r.inset(0.5, 0.5);
                     if br.w > 2.0 && br.h > 2.0 {
-                        self.stroke_rounded_rect(br, (rad - 0.5).max(0.0), rim, 1.0);
+                        self.stroke_rounded_rect_raw(br, (rad - 0.5).max(0.0), rim, 1.0);
                     }
                 }
                 self.draw_uniform_frosted_hover_highlight(r, rad, hover_t * op, press_t * op, false);
@@ -784,7 +792,7 @@ impl D2DRenderer {
                     } else {
                         Color::rgba(255, 255, 255, 0.08 * op)
                     };
-                    self.stroke_rounded_rect(ir, (rad - 1.0).max(0.0), inner_col, 1.0);
+                    self.stroke_rounded_rect_raw(ir, (rad - 1.0).max(0.0), inner_col, 1.0);
                 }
                 let rim = self.solid_outer_rim_color(op);
                 if rim.a > 0.004 {
@@ -938,7 +946,7 @@ impl D2DRenderer {
             // 4. Strictly VERTICAL Top & Bottom Specular Rim (+ dark contour in Dark Mode only)
             self.draw_vertical_glass_rim(r, rad, hover_t, rim_op * op, dark_sep * op);
             if style == UiSurfaceStyle::LiquidGlass && !self.light_mode {
-                self.stroke_rounded_rect(r, rad, Color::rgba(0, 0, 0, 0.20 * op), 1.0);
+                self.stroke_rounded_rect_raw(r, rad, Color::rgba(0, 0, 0, 0.20 * op), 1.0);
             }
         }
 
@@ -1056,6 +1064,7 @@ impl D2DRenderer {
                     },
                     light_mode: self.light_mode,
                     frosted_only: true,
+                    menu: false,
                 };
                 if self.try_draw_gpu_liquid_glass_surface(params, 1.0) {
                     return;
@@ -1208,6 +1217,7 @@ impl D2DRenderer {
                     },
                     light_mode: self.light_mode,
                     frosted_only: false,
+                    menu: false,
                 };
                 if self.try_draw_gpu_liquid_glass_surface(params, 1.0) {
                     if !is_prominent {
@@ -3257,7 +3267,7 @@ impl D2DRenderer {
         let rh_px = (rect.h * s).max(2.0);
         let rad_px = rad * s;
 
-        // Solid-BG_PRIMARY (+ tb_guard_a scrim) top-bar fast path: exact CPU vibrancy (`sat=1.26, con=1.03, lift=0.012`),
+        // Solid-BG_PRIMARY top-bar fast path: exact CPU vibrancy (`sat=1.26, con=1.03, lift=0.012`),
         // skipping snapshot copy, blur, displacement, and ImageBrush/PushLayer completely!
         if self.glass_snapshot_active && (ry_px + rh_px) <= (self.glass_strip_top_px as f32) + 2.0 {
             if let Some(solid_bg) = self.glass_top_solid_bg {
@@ -4080,7 +4090,7 @@ impl D2DRenderer {
         let scale = if is_button { 0.78 } else { 1.0 };
         if !self.light_mode {
             let side_dark = Color::rgba(0, 0, 0, 0.24 * op * scale);
-            self.stroke_rounded_rect(rect, rad, side_dark, if is_button { 1.0 } else { 1.1 });
+            self.stroke_rounded_rect_raw(rect, rad, side_dark, if is_button { 1.0 } else { 1.1 });
         }
 
         let inset = if is_button { 0.75 } else { 0.85 };
@@ -4219,7 +4229,7 @@ impl D2DRenderer {
             Color::rgba(255, 255, 255, 0.22)
         };
         let style = self.resolve_surface_style(reduce_transparency);
-        self.draw_liquid_glass_ex(
+        self.draw_glass_panel(
             rect,
             rad,
             18.0,
@@ -4229,11 +4239,45 @@ impl D2DRenderer {
             shadow_scale,
             blur_boost,
             reduce_transparency,
+            true,
         );
-        // When Solid/Frosted fallback was used, still keep the subtle directional bezel for popovers.
-        if style != UiSurfaceStyle::LiquidGlass {
-            self.draw_lgd_directional_bezel(rect, rad, op, false);
+        // The bright rim belongs to glass. The other materials end in a hairline, which the
+        // frosted one brings along.
+        if style == UiSurfaceStyle::Solid {
+            let (outer, inner) = if self.light_mode { (0.13, 0.0) } else { (0.42, 0.13) };
+            self.stroke_rounded_rect_raw(rect, rad, Color::rgba(0, 0, 0, outer * op), 1.0);
+            if inner > 0.0 {
+                let r = rect.inset(1.0, 1.0);
+                let line = Color::rgba(255, 255, 255, inner * op);
+                self.stroke_rounded_rect_raw(r, (rad - 1.0).max(0.0), line, 1.0);
+            }
         }
+    }
+
+    /// Corner radius of a menu: `glass` for Liquid Glass, small on the other materials.
+    pub fn menu_radius(&self, glass: f32) -> f32 {
+        if self.surface_style == UiSurfaceStyle::LiquidGlass {
+            glass
+        } else {
+            12.0
+        }
+    }
+
+    /// Background of the menu row under the pointer: a capsule on Liquid Glass, a rounded
+    /// rectangle on the other materials.
+    pub fn fill_menu_row(&mut self, row: RectF, color: Color) {
+        let radius = if self.surface_style == UiSurfaceStyle::LiquidGlass {
+            row.h * 0.5
+        } else {
+            6.0
+        };
+        self.fill_rounded_rect(row, radius, color);
+    }
+
+    /// Check mark at the leading edge of a menu row: this is on, or this is the one chosen.
+    pub fn draw_menu_mark(&mut self, row: RectF, color: Color) {
+        let mark = RectF::new(row.x + 9.0, row.center_y() - 6.0, 12.0, 12.0);
+        self.draw_icon(SfIcon::Check, mark, color);
     }
 
     pub fn draw_liquid_glass(
@@ -4294,6 +4338,36 @@ impl D2DRenderer {
         blur_boost: f32,
         reduce_transparency: bool,
     ) {
+        self.draw_glass_panel(
+            rect,
+            radius,
+            sigma,
+            tint,
+            rim_color,
+            opacity,
+            shadow_scale,
+            blur_boost,
+            reduce_transparency,
+            false,
+        );
+    }
+
+    /// [`Self::draw_liquid_glass_ex`], or a `menu`. A frosted menu is a thicker material, because it
+    /// is all small text, and floats above the page on a soft shadow that bars and cards go without.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_glass_panel(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        sigma: f32,
+        tint: Color,
+        rim_color: Color,
+        opacity: f32,
+        shadow_scale: f32,
+        blur_boost: f32,
+        reduce_transparency: bool,
+        menu: bool,
+    ) {
         let fade_op = if opacity.is_finite() {
             opacity.clamp(0.0, 1.0)
         } else {
@@ -4317,7 +4391,7 @@ impl D2DRenderer {
                 self.fill_rounded_rect(rect, rad, fill);
                 let ir = rect.inset(1.0, 1.0);
                 if ir.w > 4.0 && ir.h > 4.0 {
-                    self.stroke_rounded_rect(
+                    self.stroke_rounded_rect_raw(
                         ir,
                         (rad - 1.0).max(0.0),
                         Color::rgba(255, 255, 255, 0.55 * fade_op),
@@ -4338,7 +4412,7 @@ impl D2DRenderer {
                 self.fill_rounded_rect(rect, rad, fill);
                 let ir = rect.inset(1.0, 1.0);
                 if ir.w > 4.0 && ir.h > 4.0 {
-                    self.stroke_rounded_rect(
+                    self.stroke_rounded_rect_raw(
                         ir,
                         (rad - 1.0).max(0.0),
                         Color::rgba(255, 255, 255, 0.09 * fade_op),
@@ -4354,14 +4428,20 @@ impl D2DRenderer {
         }
 
         if style == UiSurfaceStyle::FrostedGlass {
+            let thickness = if menu { FROSTED_MENU_THICKNESS } else { 1.0 };
             if self.liquid_glass_gpu.is_some() {
                 let s = self.dpi_scale.max(1.0);
                 let glaze_base = if self.light_mode {
-                    Theme::bg_elevated().with_alpha(self.frosted_fill_alpha(0.95, 0.0))
+                    Theme::bg_elevated().with_alpha(self.frosted_fill_alpha(0.95 * thickness, 0.0))
                 } else {
                     Theme::bg_elevated()
                         .lerp(Theme::bg_tertiary(), 0.25)
-                        .with_alpha(self.frosted_fill_alpha(0.92, 0.0))
+                        .with_alpha(self.frosted_fill_alpha(0.92 * thickness, 0.0))
+                };
+                let (shadow_close_a, shadow_far_a) = match (menu, self.light_mode) {
+                    (false, _) => (0.0, 0.0),
+                    (true, true) => (0.025 * sh_s, 0.05 * sh_s),
+                    (true, false) => (0.06 * sh_s, 0.13 * sh_s),
                 };
                 let params = GlassSurfaceParams {
                     rect_px: RectF::new(
@@ -4380,9 +4460,9 @@ impl D2DRenderer {
                     press_t: 0.0,
                     caustic_px: (rect.center_x() * s, rect.center_y() * s),
                     caustic_strength: 0.0,
-                    shadow_close_a: 0.0,
-                    shadow_far_a: 0.0,
-                    shadow_dy_dip: 0.0,
+                    shadow_close_a,
+                    shadow_far_a,
+                    shadow_dy_dip: if menu { 3.0 } else { 0.0 },
                     is_button: false,
                     is_prominent_light: false,
                     solid_bg: None,
@@ -4390,6 +4470,7 @@ impl D2DRenderer {
                     tuning: self.glass_tuning,
                     light_mode: self.light_mode,
                     frosted_only: true,
+                    menu,
                 };
                 if self.try_draw_gpu_liquid_glass_surface(params, fade_op) {
                     return;
@@ -4399,7 +4480,7 @@ impl D2DRenderer {
             let glaze_base = if self.light_mode {
                 let c = Theme::bg_elevated();
                 let a = if frosted_drawn {
-                    self.frosted_fill_alpha(1.0, 0.0)
+                    self.frosted_fill_alpha(thickness, 0.0)
                 } else {
                     self.frosted_fill_alpha(1.0, 0.24).clamp(0.40, 0.97)
                 };
@@ -4407,7 +4488,7 @@ impl D2DRenderer {
             } else {
                 let c = Theme::bg_elevated().lerp(Theme::bg_tertiary(), 0.25);
                 let a = if frosted_drawn {
-                    self.frosted_fill_alpha(0.95, 0.0)
+                    self.frosted_fill_alpha(0.95 * thickness, 0.0)
                 } else {
                     self.frosted_fill_alpha(0.95, 0.24).clamp(0.38, 0.97)
                 };
@@ -4422,7 +4503,7 @@ impl D2DRenderer {
             if rim.a > 0.004 {
                 let br = rect.inset(0.5, 0.5);
                 if br.w > 2.0 && br.h > 2.0 {
-                    self.stroke_rounded_rect(br, (rad - 0.5).max(0.0), rim, 1.0);
+                    self.stroke_rounded_rect_raw(br, (rad - 0.5).max(0.0), rim, 1.0);
                 }
             }
             return;
@@ -4435,7 +4516,8 @@ impl D2DRenderer {
             // Softened Liquid Glass edge shadows (zero when `glass_shadow_enabled == false`).
             let (sh_close, sh_far, sh_dy) = if rad > 2.0 && sh_s > 0.01 {
                 if self.light_mode {
-                    (0.018 * sh_s, 0.026 * sh_s, 1.9 * (0.45 + 0.55 * sh_s))
+                    // White glass on a white page has nothing else that sets it apart.
+                    (0.03 * sh_s, 0.06 * sh_s, 3.0 * (0.45 + 0.55 * sh_s))
                 } else {
                     (0.125 * sh_s, 0.058 * sh_s, 2.5 * (0.45 + 0.55 * sh_s))
                 }
@@ -4473,6 +4555,7 @@ impl D2DRenderer {
                 tuning: self.glass_tuning,
                 light_mode: self.light_mode,
                 frosted_only: false,
+                menu,
             };
             if self.try_draw_gpu_liquid_glass_surface(params, fade_op) {
                 self.draw_lgd_directional_bezel(rect, rad, fade_op, false);
@@ -5481,7 +5564,7 @@ impl D2DRenderer {
             let opaque = frosted_tint.with_alpha(1.0);
             if rad > 0.25 {
                 self.fill_rounded_rect(sb_rect, rad, opaque);
-                self.stroke_rounded_rect(sb_rect, rad, hairline_col, 1.0);
+                self.stroke_rounded_rect_raw(sb_rect, rad, hairline_col, 1.0);
             } else {
                 self.fill_rect(sb_rect, opaque);
                 self.draw_line(
@@ -5927,7 +6010,7 @@ impl D2DRenderer {
             } else {
                 Color::rgba(255, 255, 255, 0.16 * overlay_a)
             };
-            self.stroke_rounded_rect(sb_rect, rad, card_rim, 1.0);
+            self.stroke_rounded_rect_raw(sb_rect, rad, card_rim, 1.0);
         } else {
             if is_light {
                 // Subtle frosted inner highlight + crisp hairline separator
@@ -6744,7 +6827,7 @@ impl D2DRenderer {
                 } else {
                     Color::rgba(0, 0, 0, top_shadow_a * mul)
                 };
-                self.stroke_rounded_rect(ir, (rad - inset).max(0.0), sh_col, sw);
+                self.stroke_rounded_rect_raw(ir, (rad - inset).max(0.0), sh_col, sw);
             }
         }
         self.pop_clip();
@@ -6762,7 +6845,7 @@ impl D2DRenderer {
         };
         let cr = rect.inset(0.6, 0.6);
         if cr.w > 4.0 && cr.h > 4.0 {
-            self.stroke_rounded_rect(cr, (rad - 0.6).max(0.0), catch_col, 1.05);
+            self.stroke_rounded_rect_raw(cr, (rad - 0.6).max(0.0), catch_col, 1.05);
         }
         self.pop_clip();
     }

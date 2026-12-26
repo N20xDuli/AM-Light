@@ -677,6 +677,7 @@ fn test_v0211_ios26_liquid_glass_inter_font_lyrics_ui_and_page_cache() {
         .collect();
     ui.lyrics_view.queue_column_rect = RectF::new(720.0, 40.0, 620.0, 760.0);
     ui.lyrics_view.set_queue_tracks(mock_queue);
+    ui.context_menu = None; // what lies under an open menu does not scroll
     assert!(ui.lyrics_view.queue_max_scroll_y > 100.0);
     ui.mouse_pos = (920.0, 360.0);
     ui.on_wheel(-1.0);
@@ -1557,7 +1558,6 @@ fn test_m1_liquid_glass_pipeline_optimization() {
     ui.show_lyrics_overlay = false;
     ui.route_trans = 1.0;
     ui.sidebar_open_spring.snap(1.0);
-    ui.top_bar_guard_spring.snap(0.0);
     ui.mouse_pos = (-100.0, -100.0);
     ui.smtc = SmtcState {
         title: "Liquid Glass M1".to_string(),
@@ -1669,23 +1669,31 @@ fn test_m1_liquid_glass_pipeline_optimization() {
         "settled scrolled Home must reuse cached top & bottom strips"
     );
 
-    // 3. Top-Bar Scrim (tb_guard_a > 0.5 at scroll_y = 0.0)
+    // 3. The pointer over the top bar changes nothing behind it
     ui.scroll_y = 0.0;
     ui.scroll_target_y = 0.0;
-    ui.mouse_pos = (700.0, 20.0);
-    ui.top_bar_guard_spring.snap(1.0);
-    ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
-    ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
-    let st_scrim = renderer.frame_stats();
-    assert_eq!(st_scrim.glass_push_layers, 0);
-    assert!(
-        st_scrim.glass_solid_fastpath_draws >= 6,
-        "scrim top bar at scroll_y=0 must still use solid fastpath (>=6), got {}",
-        st_scrim.glass_solid_fastpath_draws
-    );
-    assert_eq!(st_scrim.glass_snapshot_blurs, 0, "scrim top bar settled frame must have 0 blurs");
     ui.mouse_pos = (-100.0, -100.0);
-    ui.top_bar_guard_spring.snap(0.0);
+    ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+    let (_, _, away) = renderer.readback_backbuffer_bgra().expect("pointer away");
+    ui.mouse_pos = (700.0, 20.0);
+    for _ in 0..30 {
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+    }
+    let st_over = renderer.frame_stats();
+    assert_eq!(st_over.glass_push_layers, 0);
+    assert!(
+        st_over.glass_solid_fastpath_draws >= 6,
+        "the top bar over a page that is not scrolled must use the solid fastpath (>=6), got {}",
+        st_over.glass_solid_fastpath_draws
+    );
+    assert_eq!(st_over.glass_snapshot_blurs, 0, "settled frame must have 0 blurs");
+    let (gw, _, over) = renderer.readback_backbuffer_bgra().expect("pointer over the top bar");
+    let at = |x: usize, y: usize| (y * gw as usize + x) * 4;
+    for y in [8usize, 28, 30, 57] {
+        let i = at(700, y);
+        assert_eq!(away[i..i + 3], over[i..i + 3], "no strip and no grip at y {y}");
+    }
+    ui.mouse_pos = (-100.0, -100.0);
 
     // 4. !use_batch_snapshot fallback parity (More popover rendered after end_glass_backdrop_snapshot)
     ui.show_more_popover = true;
@@ -1801,7 +1809,6 @@ fn test_m1_liquid_glass_pipeline_optimization() {
         ui.show_lyrics_overlay = false;
         ui.lyrics_open_spring.snap(0.0);
         ui.mouse_pos = (-100.0, -100.0);
-        ui.top_bar_guard_spring.snap(0.0);
         ui.sidebar_open_spring.snap(1.0);
         ui.settings.sidebar_collapsed = false;
         ui.settings.reduce_motion = false;
@@ -1830,6 +1837,10 @@ fn test_m1_liquid_glass_pipeline_optimization() {
         ui.lib_songs = make_tracks("Song");
         ui.playback_loading = true;
         ui.playback_loading_track_id = Some("10012".to_string());
+        // The spinner on the play button shows only for loads that take a while.
+        for _ in 0..60 {
+            ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+        }
         ui.spinner_phase = 0.0;
         ui.step_and_render_ex(&mut renderer, 0.0, false);
         ui.step_and_render_ex(&mut renderer, 0.0, false);
@@ -1951,6 +1962,9 @@ fn test_m1_liquid_glass_pipeline_optimization() {
         ui.search_query = "A".to_string();
         ui.search_completed_query = "A".to_string();
         ui.search_songs = make_tracks("SearchHit");
+        for _ in 0..60 {
+            ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+        }
         ui.step_and_render_ex(&mut renderer, 0.0, false);
         ui.step_and_render_ex(&mut renderer, 0.0, false);
         assert_eq!(renderer.frame_stats().glass_snapshot_blurs, 0);
@@ -2012,49 +2026,18 @@ fn test_m1_liquid_glass_pipeline_optimization() {
         ui.is_window_focused = true;
         ui.settings.playback_backend = PlaybackBackend::NetEase;
 
-        //    8f. top_bar_solid_bg grip occlusion at win_w = 880, tb_guard_a = 1.0, in_room = true
-        ui.scroll_y = 0.0;
-        ui.scroll_target_y = 0.0;
-        ui.top_bar_guard_spring.snap(1.0);
+        //    8f. The wide window uses the solid fastpath while the page is not scrolled
         ui.listen_together.in_room = true;
         ui.listen_together.room_id = "room1".to_string();
-        ui.step_and_render_ex(&mut renderer, 0.0, false);
-        assert_eq!(
-            renderer.frame_stats().glass_solid_fastpath_draws, 0,
-            "win_w=880 with tb_guard_a=1.0 and overlapping Listen Together must disable top_bar_solid_bg"
-        );
-        let (gw, gh, grip_at_0) = renderer.readback_backbuffer_bgra().expect("grip scroll=0");
-        ui.scroll_y = 2.5;
-        ui.scroll_target_y = 2.5;
-        ui.step_and_render_ex(&mut renderer, 0.0, false);
-        let (_, _, grip_at_25) = renderer.readback_backbuffer_bgra().expect("grip scroll=2.5");
-        let grip_max_diff = (24..34.min(gh as usize))
-            .flat_map(|py| (564..604.min(gw as usize)).map(move |px| (py, px)))
-            .map(|(py, px)| {
-                let i = (py * gw as usize + px) * 4;
-                grip_at_0[i]
-                    .abs_diff(grip_at_25[i])
-                    .max(grip_at_0[i + 1].abs_diff(grip_at_25[i + 1]))
-                    .max(grip_at_0[i + 2].abs_diff(grip_at_25[i + 2]))
-            })
-            .max()
-            .unwrap_or(0);
-        assert!(
-            grip_max_diff <= 4,
-            "lt_r over grip at win_w=880 must match GPU blur within <= 4 (got {grip_max_diff})"
-        );
-
-        // Confirm wide win_w=1400 still uses fastpath when grip does NOT overlap lt_r
         renderer.resize(1400, 880, 1.0);
         ui.scroll_y = 0.0;
         ui.scroll_target_y = 0.0;
         ui.step_and_render_ex(&mut renderer, 0.0, false);
         assert!(
             renderer.frame_stats().glass_solid_fastpath_draws >= 6,
-            "win_w=1400 non-overlapping grip must keep top_bar_solid_bg fastpath"
+            "win_w=1400 must keep top_bar_solid_bg fastpath"
         );
         ui.listen_together.in_room = false;
-        ui.top_bar_guard_spring.snap(0.0);
     }
 
     unsafe {
@@ -2189,7 +2172,6 @@ fn test_r1_home_motion_expanded_slots_prefetch_warm_lru_crossfade_and_sizing() {
     ui.show_lyrics_overlay = false;
     ui.route_trans = 1.0;
     ui.sidebar_open_spring.snap(1.0);
-    ui.top_bar_guard_spring.snap(0.0);
     ui.mouse_pos = (-100.0, -100.0);
     ui.smtc = SmtcState {
         title: "R1 Home Motion".to_string(),
@@ -2270,8 +2252,8 @@ fn test_r1_home_motion_expanded_slots_prefetch_warm_lru_crossfade_and_sizing() {
         hf_card
     );
 
-    ui.scroll_y = 1040.0;
-    ui.scroll_target_y = 1040.0;
+    ui.scroll_y = 900.0;
+    ui.scroll_target_y = 900.0;
     ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
     let sq_card = ui
         .rendered_home_motion_cards()
@@ -2319,6 +2301,8 @@ fn test_r1_home_motion_expanded_slots_prefetch_warm_lru_crossfade_and_sizing() {
     ui.scroll_y = 0.0;
     ui.scroll_target_y = 0.0;
     ui.scroll_vel_y = 0.0;
+    // Covers start moving 80 ms after the page has stopped scrolling.
+    std::thread::sleep(Duration::from_millis(100));
     ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
     assert!(
         ui.visible_home_motion_urls().len() >= 18
@@ -2605,7 +2589,6 @@ fn test_r4_cadence_alignment_dirty_rect_ring_and_r2_glass_synergy() {
     ui.show_lyrics_overlay = false;
     ui.route_trans = 1.0;
     ui.sidebar_open_spring.snap(1.0);
-    ui.top_bar_guard_spring.snap(0.0);
     ui.mouse_pos = (-100.0, -100.0);
     let mk_smtc = |pos: f64| SmtcState {
         active: true,
@@ -2655,11 +2638,13 @@ fn test_r4_cadence_alignment_dirty_rect_ring_and_r2_glass_synergy() {
         },
     ];
 
-    // Prime 4 full frames so 3-buffer ring & settled Home baseline are initialized
+    // Prime the 3-buffer ring and let the page come to rest
     std::thread::sleep(Duration::from_millis(95));
-    for _ in 0..4 {
+    let mut frames = 0;
+    while frames < 4 || (frames < 90 && ui.effective_frame_pacing().1 != 24) {
         ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
         renderer.step_glass_animations(1.0);
+        frames += 1;
     }
     // >=5 active Home motion slots -> effective_frame_pacing locks cleanly to 42ms / 24Hz!
     assert!(ui.active_motion_slot_urls().len() >= 5);
@@ -2672,7 +2657,9 @@ fn test_r4_cadence_alignment_dirty_rect_ring_and_r2_glass_synergy() {
     // Re-anchor playhead right before idle-skip measurement so wall-clock elapsed during
     // the 4 prime frames never lands on a MiniPlayer progress pixel bucket boundary!
     ui.on_playback_state_changed(mk_smtc(30.0));
-    ui.step_and_render_ex(&mut renderer, 0.0, false);
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut renderer, 0.0, false);
+    }
 
     // Reset counters & step 10 settled playing frames with ZERO visual changes -> 100% idle-skipped!
     renderer.reset_frame_stats();
@@ -3108,7 +3095,7 @@ fn test_liquid_glass_rework_hlsl_optics_settings_and_visual_qa() {
 fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
     use am_light_lib::am_agent::AgentTrackInput;
     use am_light_lib::app_ui::{
-        compute_popover_morph, AppSettings, AppUi, ContainerDetailData, MediaCardItem,
+        glass_menu_pose, AppSettings, AppUi, ContainerDetailData, MediaCardItem,
         PageRoute, UiAction, WhatsNewModalState,
     };
     use am_light_lib::audio_viz::AudioOutputDevice;
@@ -3327,23 +3314,14 @@ fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
     {
         let target = RectF::new(920.0, 420.0, 336.0, 368.0);
         let anchor = RectF::new(1210.0, 800.0, 36.0, 36.0);
-        let m08 = compute_popover_morph(target, anchor, 18.0, 0.08, false, false);
-        let m25 = compute_popover_morph(target, anchor, 18.0, 0.25, false, false);
-        let m55 = compute_popover_morph(target, anchor, 18.0, 0.55, false, false);
-        let m_over = compute_popover_morph(target, anchor, 18.0, 1.045, false, false);
-        let m100 = compute_popover_morph(target, anchor, 18.0, 1.0, false, false);
-        let m_close_mid = compute_popover_morph(target, anchor, 18.0, 0.55, true, false);
+        let at = |t: f32, closing: bool| glass_menu_pose(target, anchor, 18.0, t, closing, f32::from(closing));
+        let (m08, m25, m55, m100) = (at(0.08, false), at(0.25, false), at(0.55, false), at(1.0, false));
+        let m_close = at(0.35, true);
         assert!(m08.rect.w < target.w * 0.45 && m08.rect.h < target.h * 0.45, "t=0.08 must start small near anchor");
-        assert!(m08.radius > 18.0 || (m08.radius - m08.rect.w.min(m08.rect.h) * 0.5).abs() < 1.5, "t=0.08 must be droplet/pill shaped");
-        assert!(m08.blur_boost > 5.0 && m100.blur_boost == 0.0, "blur_boost must ramp down cleanly");
-        assert!(m25.rect.w > m08.rect.w && m55.rect.w > m25.rect.w, "popover must expand monotonically before overshoot");
-        assert!(m_over.rect.w > target.w * 1.02 && m_over.rect.h > target.h * 1.02, "spring overshoot must NOT be clamped!");
-        assert!(m_close_mid.content_alpha < 0.05 && m_close_mid.glass_alpha > 0.95, "close must fade text fast while glass droplet retracts");
-        println!(
-            "[QA-1-MATH] m08=({:.1}x{:.1},r={:.1},blur={:.1},ga={:.2},ca={:.2}) over=({:.1}x{:.1}) close@0.55=(ga={:.2},ca={:.2})",
-            m08.rect.w, m08.rect.h, m08.radius, m08.blur_boost, m08.glass_alpha, m08.content_alpha,
-            m_over.rect.w, m_over.rect.h, m_close_mid.glass_alpha, m_close_mid.content_alpha
-        );
+        assert!((m08.radius - m08.rect.w.min(m08.rect.h) * 0.5).abs() < 15.0, "t=0.08 must be shaped like the button");
+        assert!(m25.rect.w > m08.rect.w && m55.rect.w > m25.rect.w, "popover must expand monotonically");
+        assert!(m100.is_settled && m100.rect == target && m100.radius == 18.0);
+        assert!(m_close.content_alpha < 0.05 && m_close.alpha > 0.95, "close must fade text fast while the glass retracts");
     }
 
     // --------------------------------------------------------------------
@@ -3750,8 +3728,8 @@ fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
         let (w_b, _, buf_open_100) = r.readback_backbuffer_bgra().expect("rb settled");
         assert!(captured_open_08 && captured_open_25 && captured_open_55, "must traverse t=0.08, 0.25, 0.55 during open");
         assert!(
-            max_spring_val > 1.02,
-            "Queue popover open spring must have lively iPadOS overshoot > 1.02 (got {max_spring_val:.4})"
+            (0.99..1.02).contains(&max_spring_val),
+            "The queue opens like a menu: all the way and without bouncing (got {max_spring_val:.4})"
         );
         let (d_08_55, c_08_55) = diff_region_stats(&buf_open_08, &buf_open_55, w_b, 600, 350, 1280, 820);
         let (d_55_100, c_55_100) = diff_region_stats(&buf_open_55, &buf_open_100, w_b, 600, 350, 1280, 820);
@@ -4410,7 +4388,6 @@ fn test_continuous_squircle_corners_offscreen_proof() {
     ui.show_lyrics_overlay = false;
     ui.route_trans = 1.0;
     ui.sidebar_open_spring.snap(1.0);
-    ui.top_bar_guard_spring.snap(0.0);
     ui.mouse_pos = (-100.0, -100.0);
     ui.devices = vec![AudioOutputDevice {
         id: "studio-dac".to_string(),

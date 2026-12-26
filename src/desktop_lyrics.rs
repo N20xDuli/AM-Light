@@ -46,8 +46,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Brush, ID2D1Factory, ID2D1LinearGradientBrush, ID2D1PathGeometry,
-    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
-    D2D1_ARC_SIZE_SMALL, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
     D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
@@ -59,7 +60,7 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteRenderingParams, IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_GRID_FIT_MODE_DISABLED,
-    DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PIXEL_GEOMETRY_FLAT,
+    DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PIXEL_GEOMETRY_FLAT,
     DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
     DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -70,7 +71,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDeviceCaps,
     GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, ReleaseDC, RemoveFontResourceExW,
     SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    DIB_RGB_COLORS, FR_PRIVATE, HBITMAP, HDC, HGDIOBJ, LOGPIXELSX, MONITORINFO,
+    DIB_RGB_COLORS, FR_PRIVATE, HBITMAP, HDC, HGDIOBJ, HMONITOR, LOGPIXELSX, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::Graphics::Imaging::{
@@ -99,7 +100,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS, WM_APP, WM_CAPTURECHANGED, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_QUIT, WM_SETCURSOR, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_QUIT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_WINDOWPOSCHANGING,
+    WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, HTCLIENT,
     HTTRANSPARENT,
 };
@@ -171,6 +173,15 @@ const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 const MAX_STATIC_WAIT: Duration = Duration::from_secs(2);
 const HOVER_FADE_SEC: f32 = 0.16;
+const BUTTON_FADE_SEC: f32 = 0.10;
+/// Fade of the whole overlay when it is switched on or closed.
+const APPEAR_FADE_SEC: f32 = 0.20;
+/// Glide back onto the screen after a drag that ended past an edge.
+const GLIDE_SEC: f32 = 0.24;
+/// While dragging, the window is pulled to the screen's centre line and edges within this distance.
+const SNAP_DIST_DIP: f32 = 10.0;
+/// Volume change per wheel notch over the volume control.
+const WHEEL_VOLUME_STEP: f32 = 0.04;
 const DRAG_THRESHOLD_PX: i32 = 3;
 /// Clock disagreement (seconds) above which a new playhead anchor is pushed to the overlay.
 pub const CLOCK_RESYNC_TOLERANCE_SEC: f64 = 0.04;
@@ -1223,6 +1234,8 @@ pub struct LineTransitionDraw<'a> {
     pub outgoing_secondary_is_duet_secondary: bool,
     pub outgoing_secondary_is_rtl: bool,
     pub outgoing_was_sung: bool,
+    /// Lyric line behind `outgoing_primary`, for its language fonts.
+    pub outgoing_line: Option<&'a DesktopLyricLine>,
     pub promote_from_secondary: bool,
     pub progress: f32,
     pub direction: i8,
@@ -1241,6 +1254,19 @@ pub struct LiveWordLiftValues<'a> {
     pub primary_word_time_sec: Option<f64>,
     pub secondary_word_time_sec: Option<f64>,
 }
+
+/// Size of a line in the second row relative to its size in the main row. A long line is shrunk to
+/// `text_w` in the main row, so it grows less (or not at all) on its way up.
+pub fn promoted_size_ratio(secondary_w: f32, font_ratio: f32, text_w: f32) -> f32 {
+    if secondary_w <= 0.0 {
+        return font_ratio;
+    }
+    let main_w = (secondary_w / font_ratio).min(text_w.max(secondary_w));
+    (secondary_w / main_w).clamp(font_ratio, 1.0)
+}
+
+/// Smallest scale a line is drawn at during a line change (the second line's size is 0.62).
+const MIN_LINE_SCALE: f32 = 0.5;
 
 /// Continuous 2nd-order `Spring1D` motion engine mirroring `LyricsAnimator` (`src/lyrics.rs`):
 /// - `Spring1D::line_change` (`k=92, c=19.2`, critically damped cushion settle) for vertical scroll
@@ -1416,6 +1442,39 @@ impl DesktopLyricsSpringEngine {
         self.has_outgoing = true;
     }
 
+    /// Starts the promoted line at the size it had as the second line, so it grows into place
+    /// instead of jumping. Call after [`Self::trigger_line_change`].
+    pub fn grow_promoted_line_from(&mut self, size_ratio: f32) {
+        self.in_scale.value = size_ratio.clamp(MIN_LINE_SCALE, 1.0);
+    }
+
+    /// Carries the lift of the sung words over to the outgoing line, which is drawn as one piece.
+    /// Call after [`Self::trigger_line_change`].
+    pub fn carry_outgoing_lift(&mut self, lift: f32) {
+        self.out_y.value += lift;
+        self.out_y.target += lift;
+    }
+
+    /// Mean lift of the words of the line that is on screen now.
+    pub fn mean_primary_lift(&self) -> f32 {
+        if self.primary_lifts.is_empty() {
+            return 0.0;
+        }
+        self.primary_lifts.iter().map(|sp| sp.value).sum::<f32>() / self.primary_lifts.len() as f32
+    }
+
+    /// Only the second line changes (translation switched, a background vocal comes or goes):
+    /// crossfades it in place while the main line keeps still.
+    pub fn trigger_secondary_change(&mut self) {
+        self.out_y.snap(0.0);
+        self.out_scale.snap(1.0);
+        self.out_alpha.snap(self.sec_alpha.value.clamp(0.0, 1.0));
+        self.out_alpha.target = 0.0;
+        self.sec_alpha.snap(0.0);
+        self.sec_alpha.target = 1.0;
+        self.has_outgoing = true;
+    }
+
     pub fn step_line_springs(&mut self, anim_dt: f32, reduce_motion: bool) {
         if reduce_motion {
             self.snap_settled();
@@ -1459,10 +1518,10 @@ impl DesktopLyricsSpringEngine {
                 0.0
             },
             out_dy: self.out_y.value,
-            out_scale: self.out_scale.value.clamp(0.82, 1.15),
+            out_scale: self.out_scale.value.clamp(MIN_LINE_SCALE, 1.15),
             in_alpha: self.in_alpha.value.clamp(0.0, 1.0),
             in_dy: self.in_y.value,
-            in_scale: self.in_scale.value.clamp(0.82, 1.15),
+            in_scale: self.in_scale.value.clamp(MIN_LINE_SCALE, 1.15),
             sec_in_alpha: self.sec_alpha.value.clamp(0.0, 1.0),
             sec_in_dy: self.sec_y.value,
         }
@@ -1856,6 +1915,19 @@ fn primary_line_h(font_size: f32) -> f32 {
     font_size * 1.45
 }
 
+/// From the middle of the main line to the middle of the second line, which makes room for a
+/// romanized line in between.
+fn second_row_distance(font_size: f32, romaji: bool) -> f32 {
+    let line1_h = primary_line_h(font_size);
+    let line2_h = secondary_font_size(font_size) * 1.5;
+    let line2_top = if romaji {
+        line1_h - 6.0 + romaji_font_size(font_size) * 1.28 - 1.0
+    } else {
+        line1_h + 2.0
+    };
+    line2_top + (line2_h - line1_h) * 0.5
+}
+
 /// Overlay window size in DIPs for a given lyric font size (dual-line layout).
 pub fn overlay_size_dip(font_size: f32) -> (f32, f32) {
     overlay_size_dip_for(font_size, false)
@@ -1920,6 +1992,46 @@ pub fn clamp_to_rect(pos: [i32; 2], size: (i32, i32), bounds: ScreenRect) -> [i3
     let x = pos[0].min(bounds.right - size.0).max(bounds.left);
     let y = pos[1].min(bounds.bottom - size.1).max(bounds.top);
     [x, y]
+}
+
+/// Narrows the overlay to the monitor, so that its outer buttons never end up off screen.
+pub fn fit_overlay_size(size: (i32, i32), bounds: ScreenRect) -> (i32, i32) {
+    (size.0.min((bounds.right - bounds.left).max(1)), size.1)
+}
+
+/// Magnetic drag: pulls the window to the centre line or to an edge of `bounds` when it is within
+/// `dist` pixels of it.
+pub fn snap_drag_pos(pos: [i32; 2], size: (i32, i32), bounds: ScreenRect, dist: i32) -> [i32; 2] {
+    let nearest = |p: i32, stops: &[i32]| {
+        stops
+            .iter()
+            .copied()
+            .filter(|s| (p - s).abs() <= dist)
+            .min_by_key(|s| (p - s).abs())
+            .unwrap_or(p)
+    };
+    let center_x = bounds.left + (bounds.right - bounds.left - size.0) / 2;
+    [
+        nearest(pos[0], &[center_x, bounds.left, bounds.right - size.0]),
+        nearest(pos[1], &[bounds.top, bounds.bottom - size.1]),
+    ]
+}
+
+/// Window top-left that keeps the grabbed point under the cursor when the window is resized in the
+/// middle of a drag (another DPI on the next monitor).
+pub fn drag_pos_after_resize(
+    pos: [i32; 2],
+    cursor: [i32; 2],
+    old: (i32, i32),
+    new: (i32, i32),
+) -> [i32; 2] {
+    let keep = |p: i32, c: i32, old: i32, new: i32| {
+        c - ((c - p) as f32 * new as f32 / old.max(1) as f32).round() as i32
+    };
+    [
+        keep(pos[0], cursor[0], old.0, new.0),
+        keep(pos[1], cursor[1], old.1, new.1),
+    ]
 }
 
 /// Default placement: horizontally centred, 48 px above the bottom of the primary work area.
@@ -2009,6 +2121,17 @@ pub fn volume_slider_rect(width_dip: f32) -> DipRect {
     }
 }
 
+/// The slider can also be grabbed by the part of its knob that sticks out at either end.
+#[inline]
+pub fn volume_slider_hit_rect(width_dip: f32) -> DipRect {
+    let r = volume_slider_rect(width_dip);
+    DipRect {
+        x: r.x - 3.0,
+        w: r.w + 11.0,
+        ..r
+    }
+}
+
 #[inline]
 pub fn hit_test_locked_unlock(width_dip: f32, x: f32, y: f32) -> bool {
     unlock_badge_rect(width_dip).contains(x, y)
@@ -2064,7 +2187,8 @@ pub struct OverlayRenderInput<'a> {
     pub unlock_reveal_t: f32,
     /// 0..1 hover emphasis for the top-right quick-unlock badge while locked.
     pub unlock_hover_t: f32,
-    pub hovered_button: Option<OverlayButton>,
+    /// 0..1 hover highlight per button, indexed by `OverlayButton as usize`.
+    pub button_hover_t: [f32; OverlayButton::ALL.len()],
     pub pressed_button: Option<OverlayButton>,
     pub playing: bool,
     pub volume: f32,
@@ -2098,10 +2222,6 @@ struct CachedFormats {
     secondary: IDWriteTextFormat,
     romaji: IDWriteTextFormat,
     duet_secondary: IDWriteTextFormat,
-    control: IDWriteTextFormat,
-    label_yi: Option<IDWriteTextLayout>,
-    label_dan: Option<IDWriteTextLayout>,
-    label_shuang: Option<IDWriteTextLayout>,
 }
 
 struct LoadedOverlayFonts {
@@ -2227,6 +2347,8 @@ pub struct OverlayRenderer {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     text_params: Option<IDWriteRenderingParams>,
+    /// Round caps and joins for the icons, like the rest of the app's icon set.
+    round_stroke: Option<ID2D1StrokeStyle>,
     wic: IWICImagingFactory,
     surface: Option<RenderSurface>,
     formats: Option<CachedFormats>,
@@ -2459,10 +2581,24 @@ impl OverlayRenderer {
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                     .map_err(|e| format!("WIC factory: {e}"))?;
+            let round_stroke = d2d
+                .CreateStrokeStyle(
+                    &D2D1_STROKE_STYLE_PROPERTIES {
+                        startCap: D2D1_CAP_STYLE_ROUND,
+                        endCap: D2D1_CAP_STYLE_ROUND,
+                        dashCap: D2D1_CAP_STYLE_ROUND,
+                        lineJoin: D2D1_LINE_JOIN_ROUND,
+                        miterLimit: 10.0,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .ok();
             Ok(Self {
                 d2d,
                 dwrite,
                 text_params,
+                round_stroke,
                 wic,
                 surface: None,
                 formats: None,
@@ -2638,25 +2774,6 @@ impl OverlayRenderer {
         let secondary = self.make_format(secondary_font_size(font_size), sec_weight, loaded)?;
         let romaji = self.make_format(romaji_font_size(font_size), sec_weight, loaded)?;
         let duet_secondary = self.make_format(duet_sec_size, weight as i32, loaded)?;
-        let control = self.make_format(12.5, 600, loaded)?;
-        unsafe {
-            let _ = control.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = control.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
-        let make_ctrl_label = |txt: &str| -> Option<IDWriteTextLayout> {
-            let wide: Vec<u16> = txt.encode_utf16().collect();
-            unsafe {
-                let lay = self
-                    .dwrite
-                    .CreateTextLayout(&wide, &control, BUTTON_SIZE, BUTTON_SIZE)
-                    .ok()?;
-                let _ = lay.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                Some(lay)
-            }
-        };
-        let label_yi = make_ctrl_label("译");
-        let label_dan = make_ctrl_label("单");
-        let label_shuang = make_ctrl_label("双");
         self.formats = Some(CachedFormats {
             font_size,
             font_weight: weight,
@@ -2664,10 +2781,6 @@ impl OverlayRenderer {
             secondary,
             romaji,
             duet_secondary,
-            control,
-            label_yi,
-            label_dan,
-            label_shuang,
         });
         self.primary_layout = None;
         self.secondary_layout = None;
@@ -2944,13 +3057,17 @@ impl OverlayRenderer {
             SecondaryKind::Translation | SecondaryKind::NextLine => &[],
         };
         let secondary_align = match inp.frame.secondary_kind {
-            SecondaryKind::DuetVocal | SecondaryKind::BackgroundVocal => resolve_line_align(
-                inp.style.align,
-                duet_split,
-                inp.frame.secondary_is_duet_secondary,
-                inp.frame.secondary_is_rtl,
-            ),
-            SecondaryKind::Translation | SecondaryKind::NextLine => primary_align,
+            // The next line already waits on its own singer's side, so it does not cross the
+            // window when its turn comes.
+            SecondaryKind::DuetVocal | SecondaryKind::BackgroundVocal | SecondaryKind::NextLine => {
+                resolve_line_align(
+                    inp.style.align,
+                    duet_split,
+                    inp.frame.secondary_is_duet_secondary,
+                    inp.frame.secondary_is_rtl,
+                )
+            }
+            SecondaryKind::Translation => primary_align,
         };
         let secondary_slot = if inp.frame.secondary_kind == SecondaryKind::DuetVocal {
             LayoutSlot::DuetSecondary
@@ -3029,11 +3146,11 @@ impl OverlayRenderer {
                     text_w,
                     line1_h,
                     out_p_align,
-                    None,
-                    &[],
+                    tr.outgoing_line.and_then(|l| l.language.as_deref()),
+                    tr.outgoing_line.map_or(&[][..], |l| l.language_spans.as_slice()),
                 )
                 .ok()
-                .map(|(l, _)| l)
+                .map(|(l, _)| (l, out_p_align))
             } else {
                 None
             };
@@ -3068,13 +3185,17 @@ impl OverlayRenderer {
                             tr.outgoing_secondary_is_duet_secondary,
                             tr.outgoing_secondary_is_rtl,
                         );
+                        let language = tr
+                            .outgoing_line
+                            .filter(|_| tr.outgoing_secondary_is_translation)
+                            .and_then(|l| l.translation_language.as_deref());
                         self.cached_layout(
                             LayoutSlot::OutgoingSecondary,
                             s,
                             text_w,
                             line2_h,
                             s_align,
-                            None,
+                            language,
                             &[],
                         )
                         .ok()
@@ -3088,7 +3209,6 @@ impl OverlayRenderer {
             None
         };
 
-        let formats = self.formats.as_ref().ok_or("formats")?;
         let surface = self.surface.as_ref().ok_or("surface missing")?;
         let rt = &surface.rt;
         let brush = &surface.brush;
@@ -3123,7 +3243,7 @@ impl OverlayRenderer {
                 );
             }
 
-            if !inp.style.locked && hover_t > 0.004 {
+            if hover_t > 0.004 {
                 let pill = DipRect {
                     x: 1.0,
                     y: 1.0,
@@ -3136,9 +3256,10 @@ impl OverlayRenderer {
                 self.stroke_continuous_rect(rt, brush, pill, 16.0, 1.0);
             }
 
+            // Lyrics stay out of the toolbar, but may fade out across the strip while it is hidden.
             let lyric_clip = D2D_RECT_F {
                 left: 0.0,
-                top: (CONTROL_STRIP_H - 6.0).max(0.0),
+                top: (CONTROL_STRIP_H - 6.0) * hover_t,
                 right: w_dip,
                 bottom: h_dip,
             };
@@ -3156,22 +3277,31 @@ impl OverlayRenderer {
                 rt.SetTransform(&xf);
             };
             let identity_xf = windows_numerics::Matrix3x2::identity();
+            // Lines grow and shrink from the side they are aligned to.
+            let pivot_x = |align: DesktopLyricsAlign| match align {
+                DesktopLyricsAlign::Left => PAD_X,
+                DesktopLyricsAlign::Center => w_dip * 0.5,
+                DesktopLyricsAlign::Right => w_dip - PAD_X,
+            };
+            let outline_r = (font_size * 0.05).max(1.2);
 
             // 1. Outgoing line glide-out + fade-out
             if let Some((out_p, out_rom, out_sec, tr)) = outgoing_pack {
                 let out_op = (opacity * kin.out_alpha).clamp(0.0, 1.0);
                 if out_op > 0.004 {
                     if (kin.out_scale - 1.0).abs() > 0.001 {
-                        apply_scale_xf(rt, kin.out_scale, w_dip * 0.5, line1_y + line1_h * 0.5 + kin.out_dy);
+                        let align = out_p.as_ref().map_or(primary_align, |(_, align)| *align);
+                        let cy = line1_y + line1_h * 0.5 + kin.out_dy;
+                        apply_scale_xf(rt, kin.out_scale, pivot_x(align), cy);
                     }
-                    if let Some(ref lay) = out_p {
+                    if let Some((ref lay, _)) = out_p {
                         let orig = v2(PAD_X, line1_y + kin.out_dy);
                         Self::draw_legible_text(
                             rt,
                             brush,
                             lay,
                             orig,
-                            1.0,
+                            outline_r,
                             out_op,
                             inp.style.outline_enabled,
                             None,
@@ -3224,7 +3354,6 @@ impl OverlayRenderer {
 
             // 2. Incoming active line glide-in + scale-settle + fade-in
             let in_op = (opacity * kin.in_alpha).clamp(0.0, 1.0);
-            let outline_r = (font_size * 0.05).max(1.2);
             let primary_live_lifts = live_lifts.map_or(&[][..], |l| l.primary);
             let secondary_live_lifts = live_lifts.map_or(&[][..], |l| l.secondary);
             let primary_t = live_lifts
@@ -3236,7 +3365,7 @@ impl OverlayRenderer {
             if in_op > 0.004 {
                 let in_base_xf = if (kin.in_scale - 1.0).abs() > 0.001 {
                     let sc = kin.in_scale;
-                    let cx = w_dip * 0.5;
+                    let cx = pivot_x(primary_align);
                     let cy = line1_y + line1_h * 0.5 + kin.in_dy;
                     let xf = windows_numerics::Matrix3x2 {
                         M11: sc,
@@ -3442,17 +3571,18 @@ impl OverlayRenderer {
 
             rt.PopAxisAlignedClip();
 
-            if inp.style.locked {
-                self.draw_locked_unlock_badge(
-                    rt,
-                    brush,
-                    w_dip,
-                    inp.unlock_reveal_t.clamp(0.0, 1.0),
-                    inp.unlock_hover_t.clamp(0.0, 1.0),
-                );
-            } else if hover_t > 0.004 {
-                self.draw_controls(rt, brush, formats, inp, w_dip, hover_t);
+            // Right after locking or unlocking both are visible for a moment: the toolbar fades
+            // around the padlock, which stays in its place.
+            if hover_t > 0.004 {
+                self.draw_controls(rt, brush, inp, w_dip, hover_t);
             }
+            self.draw_locked_unlock_badge(
+                rt,
+                brush,
+                w_dip,
+                inp.unlock_reveal_t.clamp(0.0, 1.0),
+                inp.unlock_hover_t.clamp(0.0, 1.0),
+            );
 
             if let Err(e) = rt.EndDraw(None, None) {
                 self.end_draw_errors += 1;
@@ -4560,7 +4690,6 @@ impl OverlayRenderer {
         &self,
         rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
-        formats: &CachedFormats,
         inp: &OverlayRenderInput<'_>,
         w_dip: f32,
         hover_t: f32,
@@ -4586,20 +4715,26 @@ impl OverlayRenderer {
         rt.FillEllipse(&knob_el, brush);
 
         let accent_rgb = sung_color(inp.style.accent);
+        self.draw_button_caption(rt, brush, inp, w_dip, hover_t);
+        let round = self.round_stroke.as_ref();
         for (btn, r) in button_rects(w_dip) {
-            let hovered = inp.hovered_button == Some(btn);
+            if btn == OverlayButton::Lock && inp.style.locked {
+                continue; // the unlock badge has taken its place
+            }
+            let btn_t = inp.button_hover_t[btn as usize].clamp(0.0, 1.0);
             let pressed = inp.pressed_button == Some(btn);
             let active_toggle = match btn {
                 OverlayButton::ToggleTranslation => inp.style.show_translation,
                 OverlayButton::ToggleSingleLine => inp.style.single_line,
                 _ => false,
             };
-            if hovered || pressed || active_toggle {
-                if active_toggle && !hovered && !pressed {
-                    brush.SetColor(&color(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.30 * hover_t));
-                } else {
-                    brush.SetColor(&color(1.0, 1.0, 1.0, if pressed { 0.28 } else { 0.16 } * hover_t));
-                }
+            if active_toggle {
+                brush.SetColor(&color(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.34 * hover_t));
+                self.fill_continuous_rect(rt, brush, r, r.h * 0.5);
+            }
+            if btn_t > 0.004 || pressed {
+                let fill = if pressed { 0.28 } else { 0.16 * btn_t };
+                brush.SetColor(&color(1.0, 1.0, 1.0, fill * hover_t));
                 self.fill_continuous_rect(rt, brush, r, r.h * 0.5);
             }
             let (cx, cy) = (r.cx(), r.cy());
@@ -4608,7 +4743,7 @@ impl OverlayRenderer {
                 OverlayButton::Prev | OverlayButton::Next => {
                     let s = if btn == OverlayButton::Next { 1.0 } else { -1.0 };
                     brush.SetColor(&color(1.0, 1.0, 1.0, a));
-                    self.stroke_polygon(
+                    self.stroke_polyline(
                         rt,
                         brush,
                         &[
@@ -4616,69 +4751,61 @@ impl OverlayRenderer {
                             (cx + 2.8 * s, cy),
                             (cx - 4.5 * s, cy + 5.4),
                         ],
+                        true,
                         1.65,
                     );
                     let bar_x = cx + 5.2 * s;
-                    rt.DrawLine(v2(bar_x, cy - 5.4), v2(bar_x, cy + 5.4), brush, 1.65, None);
+                    rt.DrawLine(v2(bar_x, cy - 5.2), v2(bar_x, cy + 5.2), brush, 1.65, round);
                 }
                 OverlayButton::PlayPause => {
                     brush.SetColor(&color(1.0, 1.0, 1.0, a));
                     if inp.playing {
                         for dx in [-3.1f32, 3.1] {
                             rt.DrawLine(
-                                v2(cx + dx, cy - 6.0),
-                                v2(cx + dx, cy + 6.0),
+                                v2(cx + dx, cy - 5.4),
+                                v2(cx + dx, cy + 5.4),
                                 brush,
-                                1.8,
-                                None,
+                                2.0,
+                                round,
                             );
                         }
                     } else {
-                        self.stroke_polygon(
+                        self.stroke_polyline(
                             rt,
                             brush,
-                            &[(cx - 3.8, cy - 6.2), (cx + 5.6, cy), (cx - 3.8, cy + 6.2)],
+                            &[(cx - 3.8, cy - 6.0), (cx + 5.6, cy), (cx - 3.8, cy + 6.0)],
+                            true,
                             1.7,
                         );
                     }
                 }
-                OverlayButton::ToggleTranslation | OverlayButton::ToggleSingleLine => {
-                    let (label, cached_lay): (&str, Option<&IDWriteTextLayout>) =
-                        if btn == OverlayButton::ToggleTranslation {
-                            ("译", formats.label_yi.as_ref())
-                        } else if inp.style.single_line {
-                            ("单", formats.label_dan.as_ref())
-                        } else {
-                            ("双", formats.label_shuang.as_ref())
-                        };
-                    let col = if active_toggle {
-                        color(1.0, 1.0, 1.0, a)
+                OverlayButton::ToggleTranslation => {
+                    // The app's own 文/A glyph: the same in every interface language.
+                    let a = if active_toggle { a } else { 0.72 * hover_t };
+                    brush.SetColor(&color(1.0, 1.0, 1.0, a));
+                    const S: f32 = 8.6;
+                    let strokes: [&[(f32, f32)]; 6] = [
+                        &[(-0.36, -0.74), (-0.36, -0.56)],
+                        &[(-0.72, -0.50), (0.02, -0.50)],
+                        &[(-0.14, -0.48), (-0.34, -0.14), (-0.68, 0.10)],
+                        &[(-0.54, -0.38), (-0.32, -0.12), (-0.06, 0.06)],
+                        &[(0.02, 0.70), (0.36, -0.08), (0.70, 0.70)],
+                        &[(0.15, 0.42), (0.57, 0.42)],
+                    ];
+                    for pts in strokes {
+                        let pts: Vec<(f32, f32)> =
+                            pts.iter().map(|&(x, y)| (cx + x * S, cy + y * S)).collect();
+                        self.stroke_polyline(rt, brush, &pts, false, 1.35);
+                    }
+                }
+                OverlayButton::ToggleSingleLine => {
+                    // One or two lines of lyrics, as they are shown now.
+                    brush.SetColor(&color(1.0, 1.0, 1.0, a));
+                    if inp.style.single_line {
+                        rt.DrawLine(v2(cx - 5.6, cy), v2(cx + 5.6, cy), brush, 2.0, round);
                     } else {
-                        color(1.0, 1.0, 1.0, 0.72 * hover_t)
-                    };
-                    brush.SetColor(&col);
-                    if let Some(lay) = cached_lay {
-                        rt.DrawTextLayout(
-                            v2(r.x, r.y),
-                            lay,
-                            brush,
-                            D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
-                        );
-                    } else {
-                        let utf16: Vec<u16> = label.encode_utf16().collect();
-                        rt.DrawText(
-                            &utf16,
-                            &formats.control,
-                            &D2D_RECT_F {
-                                left: r.x,
-                                top: r.y,
-                                right: r.x + r.w,
-                                bottom: r.y + r.h,
-                            },
-                            brush,
-                            D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
+                        rt.DrawLine(v2(cx - 5.6, cy - 2.9), v2(cx + 5.6, cy - 2.9), brush, 2.0, round);
+                        rt.DrawLine(v2(cx - 3.6, cy + 3.1), v2(cx + 3.6, cy + 3.1), brush, 1.6, round);
                     }
                 }
                 OverlayButton::Settings => {
@@ -4686,8 +4813,8 @@ impl OverlayRenderer {
                 }
                 OverlayButton::Close => {
                     brush.SetColor(&color(1.0, 1.0, 1.0, a));
-                    rt.DrawLine(v2(cx - 4.4, cy - 4.4), v2(cx + 4.4, cy + 4.4), brush, 1.65, None);
-                    rt.DrawLine(v2(cx + 4.4, cy - 4.4), v2(cx - 4.4, cy + 4.4), brush, 1.65, None);
+                    rt.DrawLine(v2(cx - 4.4, cy - 4.4), v2(cx + 4.4, cy + 4.4), brush, 1.65, round);
+                    rt.DrawLine(v2(cx + 4.4, cy - 4.4), v2(cx - 4.4, cy + 4.4), brush, 1.65, round);
                 }
                 OverlayButton::Lock => {
                     self.draw_padlock_outline(rt, brush, cx, cy, false, a);
@@ -4695,7 +4822,7 @@ impl OverlayRenderer {
                 OverlayButton::Mute => {
                     brush.SetColor(&color(1.0, 1.0, 1.0, a));
                     // Minimal speaker glyph
-                    self.stroke_polygon(
+                    self.stroke_polyline(
                         rt,
                         brush,
                         &[
@@ -4706,20 +4833,84 @@ impl OverlayRenderer {
                             (cx - 3.0, cy + 2.4),
                             (cx - 5.8, cy + 2.4),
                         ],
+                        true,
                         1.5,
                     );
                     if vol <= 0.005 {
-                        rt.DrawLine(v2(cx + 2.8, cy - 2.6), v2(cx + 6.6, cy + 2.6), brush, 1.5, None);
-                        rt.DrawLine(v2(cx + 6.6, cy - 2.6), v2(cx + 2.8, cy + 2.6), brush, 1.5, None);
+                        rt.DrawLine(v2(cx + 3.2, cy - 2.2), v2(cx + 7.0, cy + 2.2), brush, 1.5, round);
+                        rt.DrawLine(v2(cx + 7.0, cy - 2.2), v2(cx + 3.2, cy + 2.2), brush, 1.5, round);
                     } else {
-                        rt.DrawLine(v2(cx + 3.4, cy - 2.2), v2(cx + 3.4, cy + 2.2), brush, 1.5, None);
+                        rt.DrawLine(v2(cx + 3.6, cy - 1.8), v2(cx + 3.6, cy + 1.8), brush, 1.5, round);
                         if vol > 0.45 {
-                            rt.DrawLine(v2(cx + 5.8, cy - 4.0), v2(cx + 5.8, cy + 4.0), brush, 1.5, None);
+                            rt.DrawLine(v2(cx + 6.2, cy - 3.6), v2(cx + 6.2, cy + 3.6), brush, 1.5, round);
                         }
                     }
                 }
             }
         }
+    }
+
+    /// Name of the hovered button of the right group, in the empty part of the toolbar beside it.
+    unsafe fn draw_button_caption(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        inp: &OverlayRenderInput<'_>,
+        w_dip: f32,
+        hover_t: f32,
+    ) {
+        const SIZE: f32 = 12.0;
+        let captions = [
+            (OverlayButton::ToggleTranslation, "显示翻译"),
+            (
+                OverlayButton::ToggleSingleLine,
+                if inp.style.single_line { "单行" } else { "双行" },
+            ),
+            (OverlayButton::Settings, "设置"),
+            (OverlayButton::Close, "关闭桌面歌词"),
+            (OverlayButton::Lock, "锁定桌面歌词"),
+        ];
+        let Some((btn, key)) = captions
+            .into_iter()
+            .max_by(|a, b| {
+                inp.button_hover_t[a.0 as usize].total_cmp(&inp.button_hover_t[b.0 as usize])
+            })
+            .filter(|(b, _)| inp.button_hover_t[*b as usize] > 0.004)
+        else {
+            return;
+        };
+        let rects = button_rects(w_dip);
+        let left = rects[OverlayButton::Next as usize].1;
+        let right = rects[OverlayButton::ToggleTranslation as usize].1;
+        let room = right.x - 10.0 - (left.x + left.w + 12.0);
+        let text: Vec<u16> = crate::i18n::translate_ui_text(key).encode_utf16().collect();
+        let layout = self
+            .loaded_fonts
+            .as_ref()
+            .and_then(|fonts| self.make_format(SIZE, 500, fonts).ok())
+            .and_then(|format| {
+                self.dwrite
+                    .CreateTextLayout(&text, &format, room.max(1.0), right.h)
+                    .ok()
+            });
+        let Some(layout) = layout else {
+            return;
+        };
+        let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let mut m = DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut m).is_err() || m.width > room {
+            return; // no room at small sizes
+        }
+        let a = 0.78 * hover_t * inp.button_hover_t[btn as usize].clamp(0.0, 1.0);
+        brush.SetColor(&color(1.0, 1.0, 1.0, a));
+        rt.DrawTextLayout(
+            v2(right.x - 10.0 - room, right.y),
+            &layout,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+        );
     }
 
     unsafe fn draw_locked_unlock_badge(
@@ -4840,11 +5031,12 @@ impl OverlayRenderer {
         pass(0.0, 0.0);
     }
 
-    unsafe fn stroke_polygon(
+    unsafe fn stroke_polyline(
         &self,
         rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pts: &[(f32, f32)],
+        closed: bool,
         stroke_w: f32,
     ) {
         let Some(&(x0, y0)) = pts.first() else {
@@ -4860,10 +5052,18 @@ impl OverlayRenderer {
         for &(x, y) in &pts[1..] {
             sink.AddLine(v2(x, y));
         }
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.EndFigure(if closed { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
         if sink.Close().is_ok() {
-            rt.DrawGeometry(&geo, brush, stroke_w, None);
+            rt.DrawGeometry(&geo, brush, stroke_w, self.round_stroke.as_ref());
         }
+    }
+
+    /// Width in DIPs of the second line as it was last drawn.
+    fn secondary_text_width(&self) -> Option<f32> {
+        let layout = &self.secondary_layout.as_ref()?.layout;
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut m) }.ok()?;
+        (m.width > 0.0).then_some(m.width)
     }
 
     /// Copies the last rendered frame as premultiplied top-down BGRA (`w * 4` stride).
@@ -5021,8 +5221,35 @@ struct DragState {
     moved: bool,
 }
 
+/// Eased move of the window to `to` (after a drag past the screen edge, or a position reset).
+struct Glide {
+    from: [i32; 2],
+    to: [i32; 2],
+    t: f32,
+}
+
+impl Glide {
+    fn pos(&self) -> [i32; 2] {
+        let inv = 1.0 - self.t.clamp(0.0, 1.0);
+        let e = 1.0 - inv * inv * inv;
+        let lerp = |a: i32, b: i32| a + ((b - a) as f32 * e).round() as i32;
+        [lerp(self.from[0], self.to[0]), lerp(self.from[1], self.to[1])]
+    }
+}
+
+/// Moves `v` toward `target` by at most `step`.
+#[inline]
+fn approach(v: f32, target: f32, step: f32) -> f32 {
+    if v < target {
+        (v + step).min(target)
+    } else {
+        (v - step).max(target)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct RenderedLineSnapshot {
+    track: Option<Arc<DesktopLyricsTrack>>,
     track_ptr: usize,
     line_idx: Option<usize>,
     secondary_line_idx: Option<usize>,
@@ -5066,11 +5293,19 @@ struct OverlayState {
     volume_dragging: bool,
     pre_mute_volume: f32,
     last_tick: Instant,
+    /// The last wait was for the very next frame, not for the next lyric line or the mouse.
+    in_motion: bool,
     next_frame_at: Option<Instant>,
     last_zorder_watch: Instant,
     hovered_button: Option<OverlayButton>,
+    button_hover_t: [f32; OverlayButton::ALL.len()],
     pressed_button: Option<OverlayButton>,
     drag: Option<DragState>,
+    glide: Option<Glide>,
+    /// 0..1 fade of the whole window; `closing` runs it backwards before the close is reported.
+    appear_t: f32,
+    closing: bool,
+    wheel_rem: i32,
     hidden: bool,
     needs_reclamp: bool,
     dirty: bool,
@@ -5110,6 +5345,33 @@ fn primary_work_rect() -> ScreenRect {
             virtual_screen_rect()
         }
     }
+}
+
+/// The part of monitor `mon` the overlay may use (see [`select_monitor_clamp_rect`]).
+fn monitor_bounds(mon: HMONITOR, above_taskbar: bool) -> Option<ScreenRect> {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool().then(|| {
+        select_monitor_clamp_rect(
+            ScreenRect::from_rect(mi.rcMonitor),
+            ScreenRect::from_rect(mi.rcWork),
+            above_taskbar,
+        )
+    })
+}
+
+/// Bounds of the monitor that shows most of the window.
+fn monitor_bounds_of(pos: [i32; 2], size: (i32, i32), above_taskbar: bool) -> ScreenRect {
+    let rc = RECT {
+        left: pos[0],
+        top: pos[1],
+        right: pos[0] + size.0,
+        bottom: pos[1] + size.1,
+    };
+    let mon = unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) };
+    monitor_bounds(mon, above_taskbar).unwrap_or_else(virtual_screen_rect)
 }
 
 /// Places the window fully on a connected monitor: clamp into the virtual desktop, then into the
@@ -5226,9 +5488,13 @@ fn run_overlay(shared: &Arc<Shared>, main_hwnd: usize) {
         }
 
         let scale = window_scale(hwnd);
-        let size = overlay_size_px_for(snap.style.font_size, snap.style.single_line, scale);
-        let pos = resolve_screen_pos(snap.pos, size, snap.style.above_taskbar);
+        let above = snap.style.above_taskbar;
+        let full = overlay_size_px_for(snap.style.font_size, snap.style.single_line, scale);
+        let near = resolve_screen_pos(snap.pos, full, above);
+        let size = fit_overlay_size(full, monitor_bounds_of(near, full, above));
+        let pos = resolve_screen_pos(snap.pos, size, above);
         let locked = snap.style.locked;
+        let reduce_motion = snap.style.reduce_motion;
         let init_vol = if snap.volume > 0.02 { snap.volume } else { 0.65 };
         let now_init = Instant::now();
         OVERLAY.with(|cell| {
@@ -5253,11 +5519,17 @@ fn run_overlay(shared: &Arc<Shared>, main_hwnd: usize) {
                 volume_dragging: false,
                 pre_mute_volume: init_vol,
                 last_tick: now_init,
+                in_motion: false,
                 next_frame_at: None,
                 last_zorder_watch: now_init,
                 hovered_button: None,
+                button_hover_t: [0.0; OverlayButton::ALL.len()],
                 pressed_button: None,
                 drag: None,
+                glide: None,
+                appear_t: if reduce_motion { 1.0 } else { 0.0 },
+                closing: false,
+                wheel_rem: 0,
                 hidden: false,
                 needs_reclamp: false,
                 dirty: true,
@@ -5427,8 +5699,9 @@ impl OverlayState {
         self.applied_locked = locked;
         self.set_click_through(locked);
         if locked {
+            // `hover_t` runs down from here while the closed padlock takes the button's place.
             self.hover = false;
-            self.hover_t = 0.0;
+            self.unlock_reveal_t = self.unlock_reveal_t.max(self.hover_t);
             self.hovered_button = None;
             self.pressed_button = None;
             if self.drag.take().is_some() {
@@ -5439,9 +5712,60 @@ impl OverlayState {
         } else {
             self.unlock_hovered = false;
             self.unlock_pressed = false;
-            self.unlock_hover_t = 0.0;
         }
         self.dirty = true;
+    }
+
+    /// Moves the window to `self.pos` without touching its picture.
+    fn place_window(&self) {
+        let (insert_after, flags) = if self.snap.style.above_taskbar {
+            (Some(HWND_TOPMOST), SWP_NOSIZE | SWP_NOACTIVATE)
+        } else {
+            (None, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+        };
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, insert_after, self.pos[0], self.pos[1], 0, 0, flags);
+        }
+    }
+
+    fn glide_to(&mut self, to: [i32; 2]) {
+        if self.snap.style.reduce_motion || to == self.pos {
+            self.glide = None;
+            self.pos = to;
+            self.place_window();
+        } else {
+            self.glide = Some(Glide {
+                from: self.pos,
+                to,
+                t: 0.0,
+            });
+        }
+    }
+
+    /// Where the window is, or is on its way to.
+    fn resting_pos(&self) -> [i32; 2] {
+        self.glide.as_ref().map_or(self.pos, |g| g.to)
+    }
+
+    /// Adopts the size the current style, DPI and monitor ask for. Returns whether it changed.
+    fn refresh_size(&mut self) -> bool {
+        let old = self.size;
+        let full = overlay_size_px_for(
+            self.snap.style.font_size,
+            self.snap.style.single_line,
+            self.scale,
+        );
+        let above = self.snap.style.above_taskbar;
+        let next = fit_overlay_size(full, monitor_bounds_of(self.pos, old, above));
+        if next == old {
+            return false;
+        }
+        self.pos = resize_anchor_pos(self.resting_pos(), old, next);
+        self.glide = None;
+        self.size = next;
+        self.surface = None;
+        self.dirty = true;
+        true
     }
 
     fn assert_above_taskbar_zorder(&mut self, force: bool) {
@@ -5464,25 +5788,28 @@ impl OverlayState {
         }
     }
 
-    fn apply_overlay_target_size(&mut self, new_size: (i32, i32)) {
-        let anchored = resize_anchor_pos(self.pos, self.size, new_size);
-        self.size = new_size;
-        self.pos = resolve_screen_pos(Some(anchored), new_size, self.snap.style.above_taskbar);
-        self.surface = None;
-        self.post_main(DesktopLyricsCommand::Moved, pack_screen_pos(self.pos));
+    /// Adopts the size the current style asks for at once, whole on the screen. A running line
+    /// change ends, since it was laid out for the old size.
+    fn apply_overlay_target_size(&mut self) {
+        // Compared with the window itself, not with the previous style: the toolbar's own line
+        // toggle has already changed that one.
+        if self.refresh_size() {
+            self.active_transition = None;
+            self.spring_engine.snap_settled();
+            self.pos = resolve_screen_pos(Some(self.pos), self.size, self.snap.style.above_taskbar);
+            self.post_main(DesktopLyricsCommand::Moved, pack_screen_pos(self.pos));
+        }
     }
 
-    fn apply_snapshot(&mut self, snap: DesktopLyricsSnapshot) {
+    fn apply_snapshot(&mut self, mut snap: DesktopLyricsSnapshot) {
         let reposition = snap.pos_epoch != self.snap.pos_epoch;
-        let target_size = overlay_size_px_for(
-            snap.style.font_size,
-            snap.style.single_line,
-            self.scale,
-        );
-        let resized = target_size != self.size;
         let above_changed = snap.style.above_taskbar != self.snap.style.above_taskbar;
         let locked = snap.style.locked;
-        if resized || snap.style.reduce_motion || snap.style.line_transition == DesktopLyricsLineTransition::Off {
+        if self.volume_dragging {
+            // This snapshot is older than the finger on the slider.
+            snap.volume = self.snap.volume;
+        }
+        if snap.style.reduce_motion || snap.style.line_transition == DesktopLyricsLineTransition::Off {
             self.active_transition = None;
             self.spring_engine.snap_settled();
         }
@@ -5498,32 +5825,20 @@ impl OverlayState {
         }
         self.snap = snap;
         self.set_locked_style(locked);
-        if resized {
-            self.apply_overlay_target_size(target_size);
-        }
+        self.apply_overlay_target_size();
         if reposition {
-            self.pos = resolve_screen_pos(self.snap.pos, self.size, self.snap.style.above_taskbar);
+            let to = resolve_screen_pos(self.snap.pos, self.size, self.snap.style.above_taskbar);
+            self.glide_to(to);
         }
         if above_changed {
             if self.snap.style.above_taskbar {
                 self.last_zorder_watch = Instant::now();
                 self.assert_above_taskbar_zorder(true);
             } else {
-                let clamped = resolve_screen_pos(Some(self.pos), self.size, false);
-                if clamped != self.pos {
-                    self.pos = clamped;
-                    unsafe {
-                        let _ = SetWindowPos(
-                            self.hwnd,
-                            None,
-                            self.pos[0],
-                            self.pos[1],
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                    }
-                    self.post_main(DesktopLyricsCommand::Moved, pack_screen_pos(self.pos));
+                let to = resolve_screen_pos(Some(self.resting_pos()), self.size, false);
+                if to != self.resting_pos() {
+                    self.glide_to(to);
+                    self.post_main(DesktopLyricsCommand::Moved, pack_screen_pos(to));
                 }
             }
         }
@@ -5534,25 +5849,29 @@ impl OverlayState {
         let scale = window_scale(self.hwnd);
         if (scale - self.scale).abs() > 0.001 {
             self.scale = scale;
-            let old_size = self.size;
-            let new_size = overlay_size_px_for(
-                self.snap.style.font_size,
-                self.snap.style.single_line,
-                scale,
-            );
-            self.pos = resize_anchor_pos(self.pos, old_size, new_size);
+            let (old_pos, old_size) = (self.pos, self.size);
+            self.refresh_size();
             if let Some(drag) = self.drag.as_mut() {
-                drag.origin = resize_anchor_pos(drag.origin, old_size, new_size);
+                let cur = cursor_screen_pos();
+                self.pos = drag_pos_after_resize(old_pos, cur, old_size, self.size);
+                drag.origin = self.pos;
+                drag.press_cursor = cur;
             }
-            self.size = new_size;
             self.surface = None;
             self.needs_reclamp = true;
             self.dirty = true;
         }
         if self.needs_reclamp && self.drag.is_none() {
             self.needs_reclamp = false;
-            self.pos = resolve_screen_pos(Some(self.pos), self.size, self.snap.style.above_taskbar);
-            self.dirty = true;
+            self.refresh_size();
+            let to = resolve_screen_pos(
+                Some(self.resting_pos()),
+                self.size,
+                self.snap.style.above_taskbar,
+            );
+            if to != self.resting_pos() {
+                self.glide_to(to);
+            }
         }
     }
 
@@ -5573,7 +5892,13 @@ impl OverlayState {
             self.assert_above_taskbar_zorder(false);
         }
 
-        let dt = now.saturating_duration_since(self.last_tick).as_secs_f32().min(0.1);
+        // After a sleep an animation starts with its first frame, not 100 ms into it.
+        let max_dt = if self.in_motion {
+            0.1
+        } else {
+            frame_interval_for_hz(self.snap.style.lyrics_motion.target_fps_hz).as_secs_f32()
+        };
+        let dt = now.saturating_duration_since(self.last_tick).as_secs_f32().min(max_dt);
         let anim_spd = if self.snap.style.animation_speed.is_finite() {
             self.snap.style.animation_speed.clamp(0.5, 2.0)
         } else {
@@ -5581,6 +5906,32 @@ impl OverlayState {
         };
         let anim_dt = dt * anim_spd;
         self.last_tick = now;
+        let reduce_motion = self.snap.style.reduce_motion;
+        let fade = |sec: f32| if reduce_motion { 1.0 } else { anim_dt / sec };
+
+        if let Some(glide) = self.glide.as_mut() {
+            glide.t = (glide.t + fade(GLIDE_SEC)).min(1.0);
+            self.pos = glide.pos();
+            if glide.t >= 1.0 {
+                self.glide = None;
+            }
+            self.place_window();
+        }
+        let appear_target = if self.closing { 0.0 } else { 1.0 };
+        let fading = self.appear_t != appear_target;
+        if fading {
+            self.appear_t = approach(self.appear_t, appear_target, fade(APPEAR_FADE_SEC));
+            if self.closing && self.appear_t <= 0.0 {
+                self.post_main(DesktopLyricsCommand::Close, 0);
+            }
+        }
+        for (i, t) in self.button_hover_t.iter_mut().enumerate() {
+            let on = [self.hovered_button, self.pressed_button]
+                .into_iter()
+                .flatten()
+                .any(|b| b as usize == i);
+            *t = approach(*t, if on { 1.0 } else { 0.0 }, fade(BUTTON_FADE_SEC));
+        }
         if self.snap.style.locked {
             let cur = cursor_screen_pos();
             let lx = (cur[0] - self.pos[0]) as f32 / self.scale;
@@ -5605,50 +5956,23 @@ impl OverlayState {
             self.unlock_hovered = hit_badge;
             self.set_click_through(!(hit_badge || self.unlock_pressed));
             let rtgt = if near_win { 1.0 } else { 0.0 };
-            if self.unlock_reveal_t != rtgt {
-                let step = anim_dt / HOVER_FADE_SEC;
-                self.unlock_reveal_t = if rtgt > self.unlock_reveal_t {
-                    (self.unlock_reveal_t + step).min(rtgt)
-                } else {
-                    (self.unlock_reveal_t - step).max(rtgt)
-                };
-            }
+            self.unlock_reveal_t = approach(self.unlock_reveal_t, rtgt, fade(HOVER_FADE_SEC));
             let utgt = if hit_badge || self.unlock_pressed {
                 1.0
             } else {
                 0.0
             };
-            if self.unlock_hover_t != utgt {
-                let step = anim_dt / HOVER_FADE_SEC;
-                self.unlock_hover_t = if utgt > self.unlock_hover_t {
-                    (self.unlock_hover_t + step).min(utgt)
-                } else {
-                    (self.unlock_hover_t - step).max(utgt)
-                };
-            }
-        } else if self.unlock_hover_t != 0.0
-            || self.unlock_reveal_t != 0.0
-            || self.unlock_hovered
-            || self.unlock_pressed
-        {
-            self.unlock_reveal_t = 0.0;
-            self.unlock_hover_t = 0.0;
-            self.unlock_hovered = false;
-            self.unlock_pressed = false;
+            self.unlock_hover_t = approach(self.unlock_hover_t, utgt, fade(HOVER_FADE_SEC));
+        } else {
+            self.unlock_reveal_t = approach(self.unlock_reveal_t, 0.0, fade(HOVER_FADE_SEC));
+            self.unlock_hover_t = approach(self.unlock_hover_t, 0.0, fade(HOVER_FADE_SEC));
         }
         let target = if (self.hover || self.volume_dragging) && !self.snap.style.locked {
             1.0
         } else {
             0.0
         };
-        if self.hover_t != target {
-            let step = anim_dt / HOVER_FADE_SEC;
-            self.hover_t = if target > self.hover_t {
-                (self.hover_t + step).min(target)
-            } else {
-                (self.hover_t - step).max(target)
-            };
-        }
+        self.hover_t = approach(self.hover_t, target, fade(HOVER_FADE_SEC));
 
         let t = self.snap.position_at(now);
         // Align line-change trigger headstart (`+0.10s`) with `LyricsAnimator::ANIMATION_HEADSTART_SEC`
@@ -5670,17 +5994,31 @@ impl OverlayState {
 
         let cur_track_ptr = track.as_deref().map_or(0usize, |tr| tr.lines.as_ptr() as usize);
         let font_size = clamp_font_size(self.snap.style.font_size);
-        let line_step_dip = (primary_line_h(font_size) + 2.0).max(font_size * 0.95);
+        let had_romaji = self
+            .last_rendered_line
+            .as_ref()
+            .and_then(|prev| prev.romaji.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+        let line_step_dip = second_row_distance(font_size, had_romaji);
         let eff_mode = if self.snap.style.reduce_motion {
             DesktopLyricsLineTransition::Off
         } else {
             self.snap.style.line_transition
         };
+        // Lyrics that arrive while the title is shown leave the title where it is.
         let line_changed = self.last_rendered_line.as_ref().is_some_and(|prev| {
             prev.primary != frame.primary
                 || prev.line_idx != frame.line_idx
-                || prev.track_ptr != cur_track_ptr
+                || (prev.track_ptr != cur_track_ptr && frame.line_idx.is_some())
         });
+        let secondary_changed = !line_changed
+            && eff_mode != DesktopLyricsLineTransition::Off
+            && !self.snap.style.single_line
+            && !self.spring_engine.has_outgoing
+            && self
+                .last_rendered_line
+                .as_ref()
+                .is_some_and(|prev| prev.secondary.as_deref() != frame.secondary);
         if line_changed {
             if let Some(prev) = self.last_rendered_line.take() {
                 if eff_mode != DesktopLyricsLineTransition::Off && !prev.primary.trim().is_empty() {
@@ -5701,6 +6039,7 @@ impl OverlayState {
                             && prev.secondary_line_idx == frame.line_idx)
                             || (!prev.secondary_is_translation
                                 && prev.secondary.as_deref() == Some(frame.primary)));
+                    let lift = self.spring_engine.mean_primary_lift();
                     self.spring_engine.trigger_line_change(
                         eff_mode,
                         direction,
@@ -5709,6 +6048,15 @@ impl OverlayState {
                         font_size,
                         self.snap.style.reduce_motion,
                     );
+                    self.spring_engine.carry_outgoing_lift(lift);
+                    if promote_from_secondary {
+                        let text_w = (self.width_dip() - PAD_X * 2.0).max(40.0);
+                        self.spring_engine.grow_promoted_line_from(promoted_size_ratio(
+                            self.renderer.secondary_text_width().unwrap_or(0.0),
+                            secondary_font_size(font_size) / font_size,
+                            text_w,
+                        ));
+                    }
                     self.active_transition = Some(ActiveLineTransition {
                         outgoing: prev,
                         direction,
@@ -5719,6 +6067,18 @@ impl OverlayState {
                     self.active_transition = None;
                     self.spring_engine.snap_settled();
                 }
+            }
+        } else if secondary_changed {
+            if let Some(mut prev) = self.last_rendered_line.take() {
+                prev.primary.clear();
+                prev.romaji = None;
+                self.spring_engine.trigger_secondary_change();
+                self.active_transition = Some(ActiveLineTransition {
+                    outgoing: prev,
+                    direction: 0,
+                    promote_from_secondary: false,
+                    mode: eff_mode,
+                });
             }
         }
         let next_sec_idx = if frame.secondary_kind == SecondaryKind::NextLine {
@@ -5743,6 +6103,7 @@ impl OverlayState {
         });
         if need_snapshot_update {
             self.last_rendered_line = Some(RenderedLineSnapshot {
+                track: track.clone(),
                 track_ptr: cur_track_ptr,
                 line_idx: frame.line_idx,
                 secondary_line_idx: next_sec_idx,
@@ -5866,6 +6227,9 @@ impl OverlayState {
             secondary_word_anim.then_some(secondary_word_t),
         );
         if !self.dirty && self.last_visual_key == Some(key) {
+            if fading {
+                self.show_surface();
+            }
             return;
         }
         self.dirty = false;
@@ -5881,7 +6245,7 @@ impl OverlayState {
             hover_t: self.hover_t,
             unlock_reveal_t: self.unlock_reveal_t,
             unlock_hover_t: self.unlock_hover_t,
-            hovered_button: self.hovered_button,
+            button_hover_t: self.button_hover_t,
             pressed_button: self.pressed_button,
             playing: self.snap.playing,
             volume: self.snap.volume,
@@ -5896,6 +6260,12 @@ impl OverlayState {
             outgoing_secondary_is_duet_secondary: tr.outgoing.secondary_is_duet_secondary,
             outgoing_secondary_is_rtl: tr.outgoing.secondary_is_rtl,
             outgoing_was_sung: tr.outgoing.was_sung,
+            outgoing_line: tr
+                .outgoing
+                .track
+                .as_deref()
+                .zip(tr.outgoing.line_idx)
+                .and_then(|(t, i)| t.lines.get(i)),
             promote_from_secondary: tr.promote_from_secondary,
             progress: 0.5,
             direction: tr.direction,
@@ -6008,17 +6378,19 @@ impl OverlayState {
         if let Some(tr) = self.active_transition.as_ref() {
             fnv_mix(&mut h, &[tr.direction as u8, tr.mode as u8]);
             fnv_mix(&mut h, tr.outgoing.primary.as_bytes());
+            fnv_mix(&mut h, tr.outgoing.secondary.as_deref().unwrap_or("").as_bytes());
         }
         fnv_mix(&mut h, &((self.hover_t * 256.0) as u32).to_le_bytes());
         fnv_mix(&mut h, &((self.unlock_reveal_t * 256.0) as u32).to_le_bytes());
         fnv_mix(&mut h, &((self.unlock_hover_t * 256.0) as u32).to_le_bytes());
         fnv_mix(&mut h, &((self.snap.volume * 200.0).round() as u32).to_le_bytes());
-        let btn = |b: Option<OverlayButton>| b.map_or(0xff, |b| b as u8);
+        for t in self.button_hover_t {
+            fnv_mix(&mut h, &[(t * 64.0) as u8]);
+        }
         fnv_mix(
             &mut h,
             &[
-                btn(self.hovered_button),
-                btn(self.pressed_button),
+                self.pressed_button.map_or(0xff, |b| b as u8),
                 self.snap.playing as u8,
                 self.snap.style.locked as u8,
                 self.unlock_pressed as u8,
@@ -6038,10 +6410,20 @@ impl OverlayState {
         if self.renderer.copy_pixels(surface.pixels_mut()).is_err() {
             return;
         }
+        self.show_surface();
+    }
+
+    /// Hands the last picture to the compositor at the current position and fade.
+    fn show_surface(&self) {
+        let Some(surface) = self.surface.as_ref() else {
+            return;
+        };
+        let (w, h) = self.size;
+        let a = self.appear_t.clamp(0.0, 1.0);
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: (a * a * (3.0 - 2.0 * a) * 255.0).round() as u8,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let pt_dst = POINT {
@@ -6070,6 +6452,7 @@ impl OverlayState {
     fn next_delay(&mut self, now: Instant) -> Option<Duration> {
         if self.hidden {
             self.next_frame_at = None;
+            self.in_motion = false;
             return None;
         }
         let target = if (self.hover || self.volume_dragging) && !self.snap.style.locked {
@@ -6083,10 +6466,18 @@ impl OverlayState {
             0.0
         };
         let frame_period = frame_interval_for_hz(self.snap.style.lyrics_motion.target_fps_hz);
+        let locked = self.snap.style.locked;
         let continuous_motion = self.hover_t != target
-            || (self.snap.style.locked
+            || (locked
                 && (self.unlock_hover_t != utgt
-                    || (self.unlock_reveal_t > 0.004 && self.unlock_reveal_t < 0.996)))
+                    || (self.unlock_reveal_t > 0.0 && self.unlock_reveal_t < 1.0)))
+            || (!locked && (self.unlock_hover_t > 0.0 || self.unlock_reveal_t > 0.0))
+            || self.glide.is_some()
+            || self.appear_t != if self.closing { 0.0 } else { 1.0 }
+            || OverlayButton::ALL.iter().any(|&b| {
+                let on = self.hovered_button == Some(b) || self.pressed_button == Some(b);
+                self.button_hover_t[b as usize] != if on { 1.0 } else { 0.0 }
+            })
             || self.active_transition.is_some()
             || self.spring_engine.has_active_motion();
 
@@ -6117,6 +6508,7 @@ impl OverlayState {
 
         let effective =
             effective_overlay_wait_delay(anim_delay, self.snap.style.above_taskbar, self.hidden);
+        self.in_motion = effective.is_some_and(|d| d <= frame_period);
         match effective {
             Some(d) if d <= frame_period => {
                 // Monotonic deadline pacing: absorb render + UpdateLayeredWindow cost inside
@@ -6187,25 +6579,16 @@ impl OverlayState {
                 drag.moved = true;
             }
             if drag.moved {
-                let next = drag_window_pos(drag.origin, drag.press_cursor, cur);
+                let raw = drag_window_pos(drag.origin, drag.press_cursor, cur);
+                let mon = unsafe {
+                    MonitorFromPoint(POINT { x: cur[0], y: cur[1] }, MONITOR_DEFAULTTONEAREST)
+                };
+                let snap_px = (SNAP_DIST_DIP * self.scale).round() as i32;
+                let next = monitor_bounds(mon, self.snap.style.above_taskbar)
+                    .map_or(raw, |bounds| snap_drag_pos(raw, self.size, bounds, snap_px));
                 if next != self.pos {
                     self.pos = next;
-                    let (insert_after, flags) = if self.snap.style.above_taskbar {
-                        (Some(HWND_TOPMOST), SWP_NOSIZE | SWP_NOACTIVATE)
-                    } else {
-                        (None, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
-                    };
-                    unsafe {
-                        let _ = SetWindowPos(
-                            self.hwnd,
-                            insert_after,
-                            next[0],
-                            next[1],
-                            0,
-                            0,
-                            flags,
-                        );
-                    }
+                    self.place_window();
                 }
             }
             return;
@@ -6215,12 +6598,7 @@ impl OverlayState {
             let sr = volume_slider_rect(self.width_dip());
             let v = ((x - sr.x) / sr.w.max(1.0)).clamp(0.0, 1.0);
             if (self.snap.volume - v).abs() > 0.003 {
-                self.snap.volume = v;
-                if v > 0.02 {
-                    self.pre_mute_volume = v;
-                }
-                self.dirty = true;
-                self.post_main(DesktopLyricsCommand::SetVolume, (v * 1000.0).round() as isize);
+                self.set_volume(v);
             }
             return;
         }
@@ -6243,15 +6621,9 @@ impl OverlayState {
             return;
         }
         let sr = volume_slider_rect(self.width_dip());
-        if sr.contains(x, y) {
+        if volume_slider_hit_rect(self.width_dip()).contains(x, y) {
             self.volume_dragging = true;
-            let v = ((x - sr.x) / sr.w.max(1.0)).clamp(0.0, 1.0);
-            self.snap.volume = v;
-            if v > 0.02 {
-                self.pre_mute_volume = v;
-            }
-            self.dirty = true;
-            self.post_main(DesktopLyricsCommand::SetVolume, (v * 1000.0).round() as isize);
+            self.set_volume(((x - sr.x) / sr.w.max(1.0)).clamp(0.0, 1.0));
             unsafe {
                 SetCapture(self.hwnd);
             }
@@ -6261,6 +6633,7 @@ impl OverlayState {
             self.pressed_button = Some(b);
             return;
         }
+        self.glide = None;
         self.drag = Some(DragState {
             press_cursor: cursor_screen_pos(),
             origin: self.pos,
@@ -6274,26 +6647,74 @@ impl OverlayState {
     fn finish_drag(&mut self) {
         if let Some(drag) = self.drag.take() {
             if drag.moved {
-                self.pos = resolve_screen_pos(Some(self.pos), self.size, self.snap.style.above_taskbar);
-                let (insert_after, flags) = if self.snap.style.above_taskbar {
-                    (Some(HWND_TOPMOST), SWP_NOSIZE | SWP_NOACTIVATE)
-                } else {
-                    (None, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
-                };
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        insert_after,
-                        self.pos[0],
-                        self.pos[1],
-                        0,
-                        0,
-                        flags,
-                    );
-                }
-                self.post_main(DesktopLyricsCommand::Moved, pack_screen_pos(self.pos));
+                self.refresh_size();
+                let to = resolve_screen_pos(Some(self.pos), self.size, self.snap.style.above_taskbar);
+                self.glide_to(to);
+                self.post_main(DesktopLyricsCommand::Moved, pack_screen_pos(to));
             }
         }
+    }
+
+    /// The pointer over the overlay, tested against what is under it now (not at the last move).
+    fn cursor_over_control(&self) -> bool {
+        let cur = cursor_screen_pos();
+        let x = (cur[0] - self.pos[0]) as f32 / self.scale;
+        let y = (cur[1] - self.pos[1]) as f32 / self.scale;
+        let w = self.width_dip();
+        if self.snap.style.locked {
+            return hit_test_locked_unlock(w, x, y);
+        }
+        self.drag.is_none()
+            && (self.volume_dragging
+                || hit_test_button(w, x, y).is_some()
+                || volume_slider_hit_rect(w).contains(x, y))
+    }
+
+    /// Ctrl + wheel changes the lyric size, the wheel over the volume control the volume.
+    fn on_mouse_wheel(&mut self, wparam: WPARAM, lparam: LPARAM) {
+        const WHEEL_DELTA: i32 = 120;
+        const MK_CONTROL: usize = 0x0008;
+        if self.snap.style.locked || self.volume_dragging {
+            return;
+        }
+        self.wheel_rem += ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+        let notches = self.wheel_rem / WHEEL_DELTA;
+        if notches == 0 {
+            return;
+        }
+        self.wheel_rem -= notches * WHEEL_DELTA;
+        if wparam.0 & MK_CONTROL != 0 {
+            let cmd = if notches > 0 {
+                DesktopLyricsCommand::FontUp
+            } else {
+                DesktopLyricsCommand::FontDown
+            };
+            for _ in 0..notches.abs().min(4) {
+                self.post_main(cmd, 0);
+            }
+            return;
+        }
+        let pt = unpack_screen_pos(lparam.0);
+        let x = (pt[0] - self.pos[0]) as f32 / self.scale;
+        let y = (pt[1] - self.pos[1]) as f32 / self.scale;
+        let w = self.width_dip();
+        if volume_slider_hit_rect(w).contains(x, y)
+            || hit_test_button(w, x, y) == Some(OverlayButton::Mute)
+        {
+            let v = (self.snap.volume + notches as f32 * WHEEL_VOLUME_STEP).clamp(0.0, 1.0);
+            if v != self.snap.volume {
+                self.set_volume(v);
+            }
+        }
+    }
+
+    fn set_volume(&mut self, v: f32) {
+        self.snap.volume = v;
+        if v > 0.02 {
+            self.pre_mute_volume = v;
+        }
+        self.dirty = true;
+        self.post_main(DesktopLyricsCommand::SetVolume, (v * 1000.0).round() as isize);
     }
 
     fn on_lbutton_up(&mut self, lparam: LPARAM) {
@@ -6315,8 +6736,6 @@ impl OverlayState {
                 self.snap.style.locked = false;
                 self.set_locked_style(false);
                 self.start_hover_tracking();
-                self.unlock_hover_t = 0.0;
-                self.unlock_hovered = false;
                 self.dirty = true;
                 self.post_main(DesktopLyricsCommand::Unlock, 0);
             }
@@ -6350,6 +6769,11 @@ impl OverlayState {
                 self.snap.style.locked = true;
                 self.set_locked_style(true);
             }
+            OverlayButton::Close => {
+                // Fades out first; `tick` reports the close at the end.
+                self.closing = true;
+                return;
+            }
             OverlayButton::Mute => {
                 let next = if self.snap.volume > 0.01 {
                     self.pre_mute_volume = self.snap.volume;
@@ -6368,16 +6792,7 @@ impl OverlayState {
             }
             OverlayButton::ToggleSingleLine => {
                 self.snap.style.single_line = !self.snap.style.single_line;
-                let target_size = overlay_size_px_for(
-                    self.snap.style.font_size,
-                    self.snap.style.single_line,
-                    self.scale,
-                );
-                if target_size != self.size {
-                    self.active_transition = None;
-                    self.spring_engine.snap_settled();
-                    self.apply_overlay_target_size(target_size);
-                }
+                self.apply_overlay_target_size();
                 self.dirty = true;
             }
             _ => {}
@@ -6424,6 +6839,10 @@ unsafe extern "system" fn overlay_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_MOUSEWHEEL => {
+            with_state(|st| st.on_mouse_wheel(wparam, lparam));
+            LRESULT(0)
+        }
         WM_MOUSELEAVE_MSG => {
             with_state(|st| {
                 if st.drag.is_none() {
@@ -6464,9 +6883,8 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
         }
         WM_SETCURSOR => {
-            let over_button =
-                with_state(|st| st.hovered_button.is_some() || st.unlock_hovered).unwrap_or(false);
-            let cursor = LoadCursorW(None, if over_button { IDC_HAND } else { IDC_SIZEALL });
+            let over_control = with_state(|st| st.cursor_over_control()).unwrap_or(false);
+            let cursor = LoadCursorW(None, if over_control { IDC_HAND } else { IDC_SIZEALL });
             if let Ok(c) = cursor {
                 SetCursor(Some(c));
                 return LRESULT(1);
@@ -6487,7 +6905,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_DPICHANGED | WM_DISPLAYCHANGE => {
+        WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             // Sent synchronously (e.g. from SetWindowPos while dragging across monitors), so only
             // flag here; `tick` re-reads the DPI and re-clamps outside any state borrow.
             with_state(|st| st.needs_reclamp = true);
@@ -6786,6 +7204,98 @@ mod tests {
     }
 
     #[test]
+    fn desktop_lyrics_window_fits_the_monitor_and_snaps_while_dragged() {
+        let screen = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        // 48 pt lyrics at 200 % are 2800 px wide: more than this monitor.
+        let huge = overlay_size_px_for(FONT_SIZE_MAX, false, 2.0);
+        assert!(huge.0 > 1920);
+        assert_eq!(fit_overlay_size(huge, screen), (1920, huge.1));
+        assert_eq!(fit_overlay_size((840, 125), screen), (840, 125));
+
+        let size = (840, 125);
+        assert_eq!(snap_drag_pos([533, 400], size, screen, 10), [540, 400], "centre line");
+        assert_eq!(snap_drag_pos([-7, 6], size, screen, 10), [0, 0], "top left corner");
+        assert_eq!(snap_drag_pos([1085, 921], size, screen, 10), [1080, 915], "bottom right corner");
+        assert_eq!(snap_drag_pos([300, 400], size, screen, 10), [300, 400], "free in between");
+        assert_eq!(snap_drag_pos([-60, 400], size, screen, 10), [-60, 400], "free past the edge");
+
+        // 100 % -> 200 %: the point under the cursor stays under the cursor.
+        let moved = drag_pos_after_resize([1900, 300], [2110, 350], (840, 125), (1680, 250));
+        assert_eq!(moved, [2110 - 420, 350 - 100]);
+    }
+
+    #[test]
+    fn desktop_lyrics_glide_and_fades_end_exactly() {
+        let mut glide = Glide {
+            from: [-120, 40],
+            to: [0, 60],
+            t: 0.0,
+        };
+        assert_eq!(glide.pos(), [-120, 40]);
+        glide.t = 0.5;
+        assert!(glide.pos()[0] > -60, "eases out");
+        glide.t = 1.0;
+        assert_eq!(glide.pos(), [0, 60]);
+
+        let mut v = 0.0f32;
+        for _ in 0..200 {
+            v = approach(v, 1.0, 0.013);
+        }
+        assert_eq!(v, 1.0);
+        assert_eq!(approach(0.7, 0.0, 1.0), 0.0, "reduced motion jumps to the end");
+    }
+
+    #[test]
+    fn desktop_lyrics_promoted_line_grows_from_the_second_row_without_a_jump() {
+        let ratio = secondary_font_size(28.0) / 28.0;
+        assert!((promoted_size_ratio(200.0, ratio, 796.0) - ratio).abs() < 1e-5);
+        assert_eq!(promoted_size_ratio(0.0, ratio, 796.0), ratio);
+        // Half shrunk, then not growing at all.
+        let half = promoted_size_ratio(600.0, ratio, 796.0);
+        assert!(half > ratio && half < 1.0);
+        assert_eq!(promoted_size_ratio(796.0, ratio, 796.0), 1.0);
+
+        let mut eng = DesktopLyricsSpringEngine::new();
+        eng.trigger_line_change(DesktopLyricsLineTransition::SlideFade, 1, true, 35.0, 28.0, false);
+        eng.carry_outgoing_lift(-3.0);
+        eng.grow_promoted_line_from(ratio);
+        let start = eng.line_kinematics();
+        assert!((start.in_scale - ratio).abs() < 1e-5, "starts at the size it had");
+        assert!((start.in_dy - 35.0).abs() < 1e-3, "starts where it was");
+        assert_eq!(start.out_dy, -3.0, "the old line keeps the lift of its words");
+        let mut frames = 0;
+        while eng.has_active_motion() {
+            eng.step_line_springs(1.0 / 60.0, false);
+            frames += 1;
+            assert!(frames < 180, "the line change must settle");
+        }
+        let end = eng.line_kinematics();
+        assert!((end.in_scale - 1.0).abs() < 0.01 && end.in_dy.abs() < 0.1 && end.out_alpha == 0.0);
+    }
+
+    #[test]
+    fn desktop_lyrics_second_line_change_leaves_the_main_line_alone() {
+        let mut eng = DesktopLyricsSpringEngine::new();
+        eng.trigger_secondary_change();
+        let k = eng.line_kinematics();
+        assert_eq!((k.in_alpha, k.in_dy, k.in_scale), (1.0, 0.0, 1.0));
+        assert_eq!((k.out_alpha, k.sec_in_alpha), (1.0, 0.0));
+        let mut frames = 0;
+        while eng.has_active_motion() {
+            eng.step_line_springs(1.0 / 60.0, false);
+            assert_eq!(eng.line_kinematics().in_dy, 0.0);
+            frames += 1;
+            assert!(frames < 180);
+        }
+        assert!((eng.line_kinematics().sec_in_alpha - 1.0).abs() < 0.01);
+    }
+
+    #[test]
     fn desktop_lyrics_buttons_hit_test_by_center_and_miss_gaps() {
         let (w, _) = overlay_size_dip(FONT_SIZE_DEFAULT);
         let rects = button_rects(w);
@@ -6962,7 +7472,9 @@ mod tests {
                 hover_t,
                 unlock_reveal_t: 0.0,
                 unlock_hover_t: 0.0,
-                hovered_button: hovered,
+                button_hover_t: std::array::from_fn(|i| {
+                    if hovered.is_some_and(|b| b as usize == i) { 1.0 } else { 0.0 }
+                }),
                 pressed_button: None,
                 playing: true,
                 volume: 0.72,
@@ -7035,7 +7547,7 @@ mod tests {
                     hover_t: 0.0,
                     unlock_reveal_t: uhov,
                     unlock_hover_t: uhov,
-                    hovered_button: None,
+                    button_hover_t: [0.0; 9],
                     pressed_button: None,
                     playing: true,
                     volume: 0.72,
@@ -7116,7 +7628,7 @@ mod tests {
                 hover_t: 0.0,
                 unlock_reveal_t: 0.0,
                 unlock_hover_t: 0.0,
-                hovered_button: None,
+                button_hover_t: [0.0; 9],
                 pressed_button: None,
                 playing: true,
                 volume: 0.72,
@@ -7401,7 +7913,7 @@ mod tests {
                 hover_t: 0.0,
                 unlock_reveal_t: 0.0,
                 unlock_hover_t: 0.0,
-                hovered_button: None,
+                button_hover_t: [0.0; 9],
                 pressed_button: None,
                 playing: true,
                 volume: 0.72,
@@ -7659,7 +8171,7 @@ mod tests {
                     hover_t: 0.0,
                     unlock_reveal_t: 0.0,
                     unlock_hover_t: 0.0,
-                    hovered_button: None,
+                    button_hover_t: [0.0; 9],
                     pressed_button: None,
                     playing: true,
                     volume: 0.72,
@@ -7718,6 +8230,7 @@ mod tests {
             outgoing_secondary_is_duet_secondary: false,
             outgoing_secondary_is_rtl: false,
             outgoing_was_sung: true,
+            outgoing_line: track.lines.first(),
             promote_from_secondary: false,
             progress: 0.35,
             direction: 1,
@@ -7737,7 +8250,7 @@ mod tests {
                     hover_t: 0.0,
                     unlock_reveal_t: 0.0,
                     unlock_hover_t: 0.0,
-                    hovered_button: None,
+                    button_hover_t: [0.0; 9],
                     pressed_button: None,
                     playing: true,
                     volume: 0.72,
@@ -7972,7 +8485,7 @@ mod tests {
                     hover_t: 0.0,
                     unlock_reveal_t: 0.0,
                     unlock_hover_t: 0.0,
-                    hovered_button: None,
+                    button_hover_t: [0.0; 9],
                     pressed_button: None,
                     playing: true,
                     volume: 0.72,

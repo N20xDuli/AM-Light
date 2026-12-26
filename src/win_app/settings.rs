@@ -481,8 +481,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let _ = ScreenToClient(hwnd, &mut p);
             let lx = p.x as f32 / scale;
             let ly = p.y as f32 / scale;
-            let cursor = access(|win, ui| {
-                if win.surface.is_text_cursor_at(ui, lx, ly) {
+            let cursor = access(|win, _| {
+                if win.surface.is_text_field_at(lx, ly) {
                     Some(win.cursor_ibeam)
                 } else if win.surface.interactive(lx, ly) {
                     Some(win.cursor_hand)
@@ -696,6 +696,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_CHAR => {
+            let repeated = lp.0 & (1 << 30) != 0;
             access(|win, ui| {
                 let unit = wp.0 as u16;
                 if (0xd800..=0xdbff).contains(&unit) {
@@ -710,6 +711,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     1
                 };
                 for ch in char::decode_utf16(units[..len].iter().copied()).flatten() {
+                    if repeated && !crate::repeat_may_type(ch, win.surface.typing(ui)) {
+                        continue;
+                    }
                     if !ch.is_control() || matches!(ch, '\r' | '\u{8}') {
                         win.surface.text(ui, ch);
                     }

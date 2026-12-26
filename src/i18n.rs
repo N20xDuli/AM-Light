@@ -182,7 +182,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
     let entries: &[(&'static str, [&'static str; 4])] = &[
         // --- Sidebar & Navigation ---
         ("主页", ["首頁", "Home", "ホーム", "홈"]),
-        ("新发现", ["新發現", "New", "見つける", "새로운 음악"]),
+        ("新发现", ["新發現", "New", "新着", "새로운 음악"]),
         ("广播", ["廣播", "Radio", "ラジオ", "라디오"]),
         ("可视化", ["視覺化", "Visualizer", "ビジュアライザ", "시각화"]),
         ("搜索", ["搜尋", "Search", "検索", "검색"]),
@@ -193,8 +193,8 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("歌曲", ["歌曲", "Songs", "曲", "노래"]),
         ("专属推荐", ["專屬推薦", "Made For You", "あなたにおすすめ", "맞춤 추천"]),
         ("已下载", ["已下載", "Downloaded", "ダウンロード済み", "다운로드됨"]),
-        ("播放列表", ["播放清單", "Playlists", "プレイリスト", "플레이리스트"]),
-        ("所有播放列表", ["所有播放清單", "All Playlists", "すべてのプレイリスト", "모든 플레이리스트"]),
+        ("播放列表", ["播放列表", "Playlists", "プレイリスト", "플레이리스트"]),
+        ("所有播放列表", ["所有播放列表", "All Playlists", "すべてのプレイリスト", "모든 플레이리스트"]),
         ("设置", ["設定", "Settings", "設定", "설정"]),
         ("编辑", ["編輯", "Edit", "編集", "편집"]),
         ("完成", ["完成", "Done", "完了", "완료"]),
@@ -267,9 +267,9 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "QQ 뮤직 네이티브 WASAPI 재생, 인기 차트·플레이리스트 및 쿠키 고음질 지원"
         ]),
         ("搜索 Apple Music", ["搜尋 Apple Music", "Search Apple Music", "Apple Music を検索", "Apple Music 검색"]),
-        ("搜索网易云歌曲、专辑、歌单", ["搜尋網易雲歌曲、專輯、歌單", "Search NetEase songs, albums...", "NetEase の曲・アルバムを検索", "넷이즈 노래·앨범·플레이리스트 검색"]),
-        ("搜索 QQ 音乐歌曲、专辑、歌单", ["搜尋 QQ 音樂歌曲、專輯、歌單", "Search QQ Music songs, albums...", "QQ Music の曲・アルバムを検索", "QQ 뮤직 노래·앨범·플레이리스트 검색"]),
-        ("搜索曲库（切换对应后端播放）", ["搜尋曲庫（切換對應後端播放）", "Search catalog...", "カタログを検索...", "카탈로그 검색..."]),
+        ("搜索网易云歌曲、专辑、歌单", ["搜尋網易雲歌曲、專輯、歌單", "Search NetEase songs, albums…", "NetEase の曲・アルバムを検索", "넷이즈 노래·앨범·플레이리스트 검색"]),
+        ("搜索 QQ 音乐歌曲、专辑、歌单", ["搜尋 QQ 音樂歌曲、專輯、歌單", "Search QQ Music songs, albums…", "QQ Music の曲・アルバムを検索", "QQ 뮤직 노래·앨범·플레이리스트 검색"]),
+        ("搜索曲库（切换对应后端播放）", ["搜尋曲庫（切換對應後端播放）", "Search catalog…", "カタログを検索…", "카탈로그 검색…"]),
         ("在左侧搜索栏输入歌曲、艺人或专辑名称（支持中文输入法与 Ctrl+V 粘贴）。", [
             "在左側搜尋欄輸入歌曲、藝人或專輯名稱（支援輸入法與 Ctrl+V 貼上）。",
             "Type a song, artist, or album in the search box on the left (supports IME & Ctrl+V).",
@@ -291,7 +291,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("切换平台并播放", ["切換平台並播放", "Switch & Play", "切替えて再生", "전환 후 재생"]),
         ("Apple Music 云端歌单", ["Apple Music 雲端歌單", "Apple Music Cloud", "Apple Music クラウド", "Apple Music 클라우드"]),
         ("网易云云端歌单", ["網易雲雲端歌單", "NetEase Cloud", "NetEase クラウド", "넷이즈 클라우드"]),
-        ("QQ 音乐匹配队列", ["QQ 音樂配對佇列", "QQ Music Queue", "QQ Music キュー", "QQ 뮤직 재생목록"]),
+        ("QQ 音乐匹配队列", ["QQ 音樂配對佇列", "QQ Music Queue", "QQ Music キュー", "QQ 뮤직 플레이리스트"]),
         ("未命中歌曲自动下载转码并上传 Apple Music 资料库", [
             "未命中歌曲自動下載轉碼並上傳 Apple Music 資料庫",
             "Auto-download & convert unmatched tracks (ALAC) to Apple Music Library",
@@ -317,10 +317,10 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "Apple Music에서 거부됨 (Not Added)"
         ]),
         ("被拒收 · 重试", ["被拒收 · 重試", "Rejected · Retry", "拒否・再試行", "거부됨 · 재시도"]),
-        ("混合播放列表", ["混合播放清單", "Hybrid Playlist", "ハイブリッドプレイリスト", "하이브리드 플레이리스트"]),
+        ("混合播放列表", ["混合播放列表", "Hybrid Playlist", "ハイブリッドプレイリスト", "하이브리드 플레이리스트"]),
         ("重试", ["重試", "Retry", "再試行", "재시도"]),
         ("待同步", ["待同步", "Pending", "同期待ち", "동기화 대기"]),
-        ("同步中...", ["同步中...", "Syncing...", "同期中...", "동기화 중..."]),
+        ("同步中...", ["同步中…", "Syncing…", "同期中…", "동기화 중…"]),
         ("等待云端确认", ["等待雲端確認", "Awaiting Cloud", "クラウド確認待ち", "클라우드 확인 대기"]),
         ("未验证 · 重试", ["未驗證 · 重試", "Unverified · Retry", "未確認・再試行", "미확인 · 재시도"]),
         ("Apple Music 资料库同步状态", [
@@ -414,26 +414,26 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("更新歌单", ["更新歌單", "Updated Playlist", "更新プレイリスト", "업데이트됨"]),
         ("新发行", ["新發行", "New Release", "ニューリリース", "신규 발매"]),
         ("Apple Music 艺人", ["Apple Music 藝人", "Apple Music Artist", "Apple Music アーティスト", "Apple Music 아티스트"]),
-        ("正在载入曲目列表...", ["正在載入曲目清單...", "Loading tracklist...", "トラックを読み込み中...", "트랙 목록 불러오는 중..."]),
+        ("正在载入曲目列表...", ["正在載入曲目清單…", "Loading tracklist…", "トラックを読み込み中…", "트랙 목록 불러오는 중…"]),
         ("未能载入内容，请点击右上角刷新重试。", ["未能載入內容，請點擊右上角重新整理重試。", "Failed to load content. Click Refresh to retry.", "読み込みに失敗しました。更新ボタンを押して再試行してください。", "콘텐츠를 불러오지 못했습니다. 새로고침을 눌러 다시 시도하세요."]),
-        ("暂无内容或正在加载中...", ["暫無內容或正在載入中...", "Loading or no items available...", "読み込み中、または項目がありません...", "항목이 없거나 불러오는 중..."]),
+        ("暂无内容或正在加载中...", ["暫無內容或正在載入中…", "Loading or no items available…", "読み込み中、または項目がありません…", "항목이 없거나 불러오는 중…"]),
         ("未在播放", ["未在播放", "Not Playing", "停止中", "재생 중이 아님"]),
         ("前往设置", ["前往設定", "Open Settings", "設定を開く", "설정으로 이동"]),
-        ("同步资料库歌曲...", ["同步資料庫歌曲...", "Syncing library songs...", "ライブラリ曲を同期中...", "보관함 노래 동기화 중..."]),
-        ("正在同步资料库歌曲...", ["正在同步資料庫歌曲...", "Syncing library songs...", "ライブラリ曲を同期中...", "보관함 노래 동기화 중..."]),
+        ("同步资料库歌曲...", ["同步資料庫歌曲…", "Syncing library songs…", "ライブラリ曲を同期中…", "보관함 노래 동기화 중…"]),
+        ("正在同步资料库歌曲...", ["正在同步資料庫歌曲…", "Syncing library songs…", "ライブラリ曲を同期中…", "보관함 노래 동기화 중…"]),
         ("未知标题", ["未知標題", "Unknown Title", "タイトル不明", "제목 없음"]),
 
         // --- Lyrics Overlay & Controls ---
-        ("AM Light · 正在匹配同步歌词...", ["AM Light · 正在配對同步歌詞...", "AM Light · Matching synced lyrics...", "AM Light · 同期歌詞を検索中...", "AM Light · 싱크 가사 매칭 중..."]),
+        ("AM Light · 正在匹配同步歌词...", ["AM Light · 正在配對同步歌詞…", "AM Light · Matching synced lyrics…", "AM Light · 同期歌詞を検索中…", "AM Light · 싱크 가사 매칭 중…"]),
         ("AM Light · 纯音乐", ["AM Light · 純音樂", "AM Light · Instrumental", "AM Light · インストゥルメンタル", "AM Light · 연주곡"]),
-        ("正在匹配逐字同步歌词...", ["正在配對逐字同步歌詞...", "Matching word-by-word lyrics...", "タイム同期歌詞を検索中...", "글자별 싱크 가사 매칭 중..."]),
+        ("正在匹配逐字同步歌词...", ["正在配對逐字同步歌詞…", "Matching word-by-word lyrics…", "タイム同期歌詞を検索中…", "글자별 싱크 가사 매칭 중…"]),
         ("暂无歌词", ["暫無歌詞", "No Lyrics Available", "歌詞がありません", "가사 없음"]),
         ("纯音乐", ["純音樂", "Instrumental", "インスト", "연주곡"]),
         ("译", ["譯", "Tr", "訳", "번역"]),
         ("流光", ["流光", "Aurora", "オーロラ", "오로라"]),
         ("柔焦", ["柔焦", "Soft", "ソフト", "소프트"]),
         ("沉浸", ["沉浸", "Focus", "没入", "몰입"]),
-        ("导入", ["匯入", "Import", "読込", "불러오기"]),
+        ("导入", ["匯入", "Import", "読み込む", "가져오기"]),
         ("AMLL 词库", ["AMLL 詞庫", "AMLL DB", "AMLL", "AMLL"]),
         ("Apple Music 同步歌词", ["Apple Music 同步歌詞", "Apple Music Lyrics", "Apple Music 歌詞", "Apple Music 가사"]),
         ("Apple Music 逐词歌词", ["Apple Music 逐詞歌詞", "Apple Music Syllable Lyrics", "Apple Music タイム歌詞", "Apple Music 음절 가사"]),
@@ -448,8 +448,8 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("网页版 Apple Music 播放引擎 (Edge MusicKit JS)", ["網頁版 Apple Music 播放引擎 (Edge MusicKit JS)", "Apple Music Web Engine (Edge MusicKit JS)", "Apple Music Web エンジン (Edge MusicKit JS)", "Apple Music 웹 엔진 (Edge MusicKit JS)"]),
         ("网页版 Apple Music 播放引擎 (后台零渲染引擎)", ["網頁版 Apple Music 播放引擎 (背景零渲染引擎)", "Apple Music Web Engine (Silent Background Audio Engine)", "Apple Music Web エンジン (バックグラウンド音声エンジン)", "Apple Music 웹 엔진 (백그라운드 제로 렌더 오디오 엔진)"]),
         ("启动 / 网页登录", ["啟動 / 網頁登入", "Launch / Sign In", "起動 / ログイン", "실행 / 로그인"]),
-        ("显示网页窗口", ["顯示網頁視窗", "Show Web Window", "ウィンドウ表示", "웹 창 표시"]),
-        ("隐藏网页窗口", ["隱藏網頁視窗", "Hide Web Window", "ウィンドウ非表示", "웹 창 숨기기"]),
+        ("显示网页窗口", ["顯示網頁視窗", "Show Web Window", "ウィンドウを表示", "웹 창 표시"]),
+        ("隐藏网页窗口", ["隱藏網頁視窗", "Hide Web Window", "ウィンドウを隠す", "웹 창 숨기기"]),
         ("切回后台无窗", ["切回背景無窗", "Background Mode", "バックグラウンドへ", "백그라운드 전환"]),
         ("使用本机 Edge 独立配置文件运行 MusicKit JS（支持 Widevine 完整曲库与电台，登录后自动同步个人资料库 Token）", [
             "使用本機 Edge 獨立設定檔執行 MusicKit JS（支援 Widevine 完整曲庫與電台，登入後自動同步個人資料庫 Token）",
@@ -471,11 +471,11 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ]),
         ("网易云账号", ["網易雲帳號", "NetEase Account", "NetEase アカウント", "넷이즈 계정"]),
         ("网易云音质", ["網易雲音質", "NetEase Quality", "NetEase 音質", "넷이즈 음질"]),
-        ("扫码登录", ["掃碼登入", "QR Login", "QRログイン", "QR 로그인"]),
-        ("粘贴 Cookie", ["貼上 Cookie", "Paste Cookie", "Cookie貼付", "쿠키 붙여넣기"]),
+        ("扫码登录", ["掃碼登入", "QR Sign In", "QR コードでログイン", "QR 코드 로그인"]),
+        ("粘贴 Cookie", ["貼上 Cookie", "Paste Cookie", "Cookie を貼り付け", "쿠키 붙여넣기"]),
         ("网页端", ["網頁端", "Web", "Web", "웹"]),
         ("退出", ["登出", "Sign Out", "ログアウト", "로그아웃"]),
-        ("刷新二维码", ["重新整理二維碼", "Refresh QR", "QR更新", "QR 새로고침"]),
+        ("刷新二维码", ["重新整理 QR Code", "Refresh QR Code", "QR コードを更新", "QR 코드 새로고침"]),
         ("QQ 音乐账号", ["QQ 音樂帳號", "QQ Music Account", "QQ Music アカウント", "QQ 뮤직 계정"]),
         ("QQ 音乐音质", ["QQ 音樂音質", "QQ Music Quality", "QQ Music 音質", "QQ 뮤직 음질"]),
         ("清除", ["清除", "Clear", "クリア", "지우기"]),
@@ -498,8 +498,8 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("播放故障诊断与 DRM 修复", ["播放故障診斷與 DRM 修復", "Playback Diagnostics & DRM Repair", "再生トラブル診断・DRM修復", "재생 진단 및 DRM 복구"]),
         ("重新检测", ["重新檢測", "Re-check", "再診断", "다시 검사"]),
         ("一键修复", ["一鍵修復", "1-Click Repair", "ワンクリック修復", "원클릭 복구"]),
-        ("修复中...", ["修復中...", "Repairing...", "修復中...", "복구 중..."]),
-        ("项目主页", ["專案首頁", "Repair Repo", "詳細ページ", "복구 저장소"]),
+        ("修复中…", ["修復中…", "Repairing…", "修復中…", "복구 중…"]),
+        ("项目主页", ["專案首頁", "Project Page", "プロジェクトページ", "프로젝트 페이지"]),
 
         // --- Settings: Audio, Lyrics, Visualizer, Appearance, About ---
         ("音频与播放", ["音訊與播放", "Audio & Playback", "オーディオと再生", "오디오 및 재생"]),
@@ -623,7 +623,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("外观、性能与内存", ["外觀、效能與記憶體", "Appearance, Performance & Memory", "外観・パフォーマンス・メモリ", "외관, 성능 및 메모리"]),
         ("沉浸式窗口边框圆角", ["沉浸式視窗邊框圓角", "Window Corner Radius", "ウィンドウ角丸半径", "창 모서리 둥글기"]),
         ("液态玻璃材质", ["液態玻璃材質", "Liquid Glass Material", "リキッドガラス質感", "리퀴드 글래스 재질"]),
-        ("液态玻璃风格", ["液態玻璃風格", "Liquid Glass Style", "リキッドガラススタイル", "리퀴드 글래스 스타일"]),
+        ("液态玻璃风格", ["液態玻璃風格", "Liquid Glass Style", "Liquid Glass のスタイル", "리퀴드 글래스 스타일"]),
         ("自适应", ["自適應", "Adaptive", "自動", "자동"]),
         ("清澈通透", ["清澈通透", "Clear", "クリア", "투명"]),
         ("柔和磨砂", ["柔和磨砂", "Frosted", "フロスト", "반투명"]),
@@ -635,7 +635,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "既定オフ。オンでサイドバーとボタンにリアルタイム屈折ガラスを適用",
             "기본 꺼짐. 켜면 사이드바와 컨트롤에 실시간 굴절 유리 효과를 적용합니다"
         ]),
-        ("减弱动态效果", ["減弱動態效果", "Reduce Motion", "視差・アニメ軽減", "동작 줄이기"]),
+        ("减弱动态效果", ["減弱動態效果", "Reduce Motion", "視差効果を減らす", "동작 줄이기"]),
         ("收敛弹簧、封面展开与粒子运动（不影响歌词页流光背景）", [
             "收斂彈簧、封面展開與粒子運動（不影響歌詞頁流光背景）",
             "Dampens springs, cover transitions & particle motion (preserves lyrics aurora background)",
@@ -649,7 +649,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "サイドバーやポップオーバーを不透明表示に変更（歌詞オーロラ背景は維持）",
             "사이드바와 팝오버를 불투명 표면으로 전환합니다 (가사 오로라 배경 유지)"
         ]),
-        ("增强内存释放", ["增強記憶體釋放", "Aggressive Memory Trim", "メモリ解放強化", "메모리 해제 강화"]),
+        ("增强内存释放", ["增強記憶體釋放", "Reduce Memory Use", "メモリ使用量を減らす", "메모리 사용량 줄이기"]),
         ("高频回收封面/缓存并压缩工作集（推荐与减弱动态效果一并开启）", [
             "高頻回收封面/快取並壓縮工作集（推薦與減弱動態效果一併開啟）",
             "Frequently trims artwork/GPU caches & working set to minimize RAM usage",
@@ -662,7 +662,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("杜比全景声", ["杜比全景聲", "Dolby Atmos", "Dolby Atmos", "Dolby Atmos"]),
         ("自动", ["自動", "Auto", "自動", "자동"]),
         ("始终开启", ["始終開啟", "Always On", "常にオン", "항상 켜기"]),
-        ("关闭", ["關閉", "Off", "オフ", "끄기"]),
+        ("关闭", ["關閉", "Off", "オフ", "끔"]),
         ("对立体声信号进行外化头影与早期反射渲染（需两路可用输出端点）", [
             "對立體聲訊號進行外化頭影與早期反射算繪（需兩路可用輸出端點）",
             "Externalizes stereo audio with HRTF head-shadow & early reflections (requires 2 endpoints)",
@@ -681,16 +681,16 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("支持者与贡献者", ["支持者與貢獻者", "Supporters & Contributors", "サポーターと貢献者", "후원자 및 기여자"]),
         ("支持项目", ["支持專案", "Support the Project", "プロジェクトを支援", "프로젝트 후원"]),
         ("刷新", ["重新整理", "Refresh", "更新", "새로고침"]),
-        ("加载中...", ["載入中...", "Loading...", "読み込み中...", "불러오는 중..."]),
+        ("加载中...", ["載入中…", "Loading…", "読み込み中…", "불러오는 중…"]),
         ("重试", ["重試", "Retry", "再試行", "다시 시도"]),
-        ("正在获取支持者列表...", ["正在取得支持者清單...", "Fetching supporters...", "サポーター一覧を取得中...", "후원자 목록을 불러오는 중..."]),
+        ("正在获取支持者列表...", ["正在取得支持者清單…", "Fetching supporters…", "サポーター一覧を取得中…", "후원자 목록을 불러오는 중…"]),
         ("暂无支持者数据", ["暫無支持者資料", "No supporter data yet", "サポーターデータがありません", "후원자 데이터가 없습니다"]),
         ("贡献者", ["貢獻者", "Contributor", "貢献者", "기여자"]),
         ("赞助者", ["贊助者", "Supporter", "サポーター", "후원자"]),
         ("捐献者", ["捐獻者", "Donator", "寄付者", "기부자"]),
         ("通过爱发电支持项目", ["透過愛發電支持專案", "Support on Afdian", "Afdian で支援する", "Afdian에서 후원하기"]),
         ("检查更新", ["檢查更新", "Check Updates", "更新確認", "업데이트 확인"]),
-        ("正在检查...", ["正在檢查...", "Checking...", "確認中...", "확인 중..."]),
+        ("正在检查…", ["正在檢查…", "Checking…", "確認中…", "확인 중…"]),
         ("GitHub 仓库", ["GitHub 儲存庫", "GitHub Repo", "GitHub リポジトリ", "GitHub 저장소"]),
         ("切换平台", ["切換平台", "Switch Platform", "プラットフォーム切替", "플랫폼 전환"]),
         ("AM 网页", ["AM 網頁", "AM Web", "AM Web", "AM 웹"]),
@@ -783,7 +783,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("系统声音 (System)", ["系統聲音 (System)", "System Audio", "システム音声", "시스템 오디오"]),
         ("采样中", ["採樣中", "Sampling", "計測中", "샘플링 중"]),
         ("分析中", ["分析中", "Analyzing", "分析中", "분석 중"]),
-        ("分析中...", ["分析中...", "Analyzing...", "分析中...", "분석 중..."]),
+        ("分析中...", ["分析中…", "Analyzing…", "分析中…", "분석 중…"]),
         ("正在监听系统音频流", ["正在監聽系統音訊串流", "Monitoring system audio stream", "システム音声ストリームを監視中", "시스템 오디오 스트림 모니터링 중"]),
         ("冻结", ["凍結", "Freeze", "一時停止", "정지"]),
         ("恢复", ["恢復", "Resume", "再開", "재개"]),
@@ -881,7 +881,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("刷新私信", ["重新整理私訊", "Refresh Inbox", "DM 更新", "새로고침"]),
         ("加入房间", ["加入房間", "Join Room", "参加", "참가"]),
         ("复制邀请链接", ["複製邀請連結", "Copy Invite Link", "招待リンクコピー", "초대 링크 복사"]),
-        ("同步房主歌单", ["同步房主歌單", "Sync Queue", "キュー同期", "재생목록 동기화"]),
+        ("同步房主歌单", ["同步房主歌單", "Sync Queue", "キュー同期", "플레이리스트 동기화"]),
         ("立即校准进度", ["立即校準進度", "Resync Now", "再生位置同期", "지금 동기화"]),
         ("退出 / 结束房间", ["退出 / 結束房間", "Leave / End Room", "退出 / 終了", "나가기 / 종료"]),
         ("前往设置登录", ["前往設定登入", "Sign In in Settings", "設定でログイン", "설정에서 로그인"]),
@@ -904,10 +904,10 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "받은 초대가 없습니다. '방 만들기'로 초대 링크를 생성해 친구에게 공유하세요."
         ]),
         ("等待好友通过邀请链接加入房间...", [
-            "等待好友透過邀請連結加入房間...",
-            "Waiting for friends to join via invite link...",
-            "招待リンクからの友達の参加を待機中...",
-            "초대 링크로 친구가 입장하길 기다리는 중..."
+            "等待好友透過邀請連結加入房間…",
+            "Waiting for friends to join via invite link…",
+            "招待リンクからの友達の参加を待機中…",
+            "초대 링크로 친구가 입장하길 기다리는 중…"
         ]),
         ("在 AM Light 任意播放一首网易云歌曲，将自动同步到一起听房间队列。", [
             "在 AM Light 任意播放一首網易雲歌曲，將自動同步到一起聽房間佇列。",
@@ -953,12 +953,12 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("非 VIP", ["非 VIP", "Non-VIP", "非 VIP", "비 VIP"]),
         ("播放进度已与对方同步", ["播放進度已與對方同步", "Playback is synced with partner", "再生位置を相手と同期しました", "재생 위치가 상대방과 동기화되었습니다"]),
         ("已将进度校准至对方当前位置", ["已將進度校準至對方目前位置", "Synced playhead to partner", "相手の再生位置に合わせました", "상대방 재생 위치로 동기화했습니다"]),
-        ("正在解析网易云一起听短链...", ["正在解析網易雲一起聽短鏈...", "Resolving NetEase short link...", "短縮リンクを解析中...", "단축 링크 확인 중..."]),
+        ("正在解析网易云一起听短链...", ["正在解析網易雲一起聽短鏈…", "Resolving NetEase short link…", "短縮リンクを解析中…", "단축 링크 확인 중…"]),
         ("支持网易云手机口令短链（如 https://163cn.tv/...）、完整分享链接或房间号，可直接按 Ctrl+V 加入。", [
-            "支援網易雲手機口令短鏈（如 https://163cn.tv/...）、完整分享連結或房間號，可直接按 Ctrl+V 加入。",
-            "Supports NetEase mobile short links (https://163cn.tv/...), full invite URLs, or room IDs. Press Ctrl+V to join.",
-            "スマホの短縮リンク (https://163cn.tv/...) や招待URL、ルームIDに対応。Ctrl+V ですぐ参加できます。",
-            "모바일 단축 링크(https://163cn.tv/...), 초대 URL, 방 ID를 지원합니다. Ctrl+V로 바로 참가하세요."
+            "支援網易雲手機口令短鏈（如 https://163cn.tv/…）、完整分享連結或房間號，可直接按 Ctrl+V 加入。",
+            "Supports NetEase mobile short links (https://163cn.tv/…), full invite URLs, or room IDs. Press Ctrl+V to join.",
+            "スマホの短縮リンク (https://163cn.tv/…) や招待URL、ルームIDに対応。Ctrl+V ですぐ参加できます。",
+            "모바일 단축 링크(https://163cn.tv/…), 초대 URL, 방 ID를 지원합니다. Ctrl+V로 바로 참가하세요."
         ]),
 
         // --- Lyrics Menu, Queue, Liquid Glass v2 & Page Cache ---
@@ -998,13 +998,13 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("全部语种", ["全部語言", "All languages", "すべての言語", "모든 언어"]),
         ("常用语种", ["常用語言", "Common", "よく使う言語", "주요 언어"]),
         ("没有匹配的语种", ["找不到相符的語言", "No matching languages", "一致する言語がありません", "일치하는 언어 없음"]),
-        ("自定义字体", ["自訂字體", "Custom Font", "カスタムフォント", "사용자 지정 글꼴"]),
-        ("导入字体...", ["匯入字體...", "Import Font...", "フォントを読み込む...", "글꼴 가져오기..."]),
-        ("恢复默认", ["恢復預設", "Reset Default", "既定に戻す", "기본값 복원"]),
+        ("自定义字体", ["自訂字型", "Custom Font", "カスタムフォント", "사용자 지정 글꼴"]),
+        ("导入字体…", ["匯入字型…", "Import Font…", "フォントを読み込む…", "글꼴 가져오기…"]),
+        ("恢复默认", ["還原預設", "Restore Defaults", "デフォルトに戻す", "기본값 복원"]),
         ("细体", ["細體", "Light", "細字", "가늘게"]),
         ("常规", ["一般", "General", "一般", "일반"]),
         ("中等", ["中等", "Medium", "中字", "중간"]),
-        ("半粗", ["半粗", "SemiBold", "準太字", "세미볼드"]),
+        ("半粗", ["半粗", "Semibold", "準太字", "세미볼드"]),
         ("粗体", ["粗體", "Bold", "太字", "굵게"]),
         ("特粗", ["特粗", "ExtraBold", "特太字", "아주 굵게"]),
 
@@ -1012,7 +1012,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("播放全部", ["播放全部", "Play All", "すべて再生", "모두 재생"]),
         ("默认", ["預設", "Default", "デフォルト", "기본"]),
         ("排序方式", ["排序方式", "Sort By", "並べ替え", "정렬 기준"]),
-        ("播放列表顺序", ["播放清單順序", "Playlist Order", "プレイリスト順", "플레이리스트 순서"]),
+        ("播放列表顺序", ["播放列表順序", "Playlist Order", "プレイリスト順", "플레이리스트 순서"]),
         ("专辑顺序", ["專輯順序", "Album Order", "アルバム順", "앨범 순서"]),
         ("默认排序", ["預設排序", "Default Order", "デフォルト順", "기본 순서"]),
         ("年份", ["年份", "Year", "年", "연도"]),
@@ -1033,13 +1033,13 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("全选", ["全選", "Select All", "すべて選択", "모두 선택"]),
         ("取消全选", ["取消全選", "Deselect All", "選択解除", "선택 해제"]),
         ("完成", ["完成", "Done", "完了", "완료"]),
-        ("选择扫描目录...", ["選擇掃描目錄...", "Choose Scan Folders...", "スキャンフォルダを選択...", "스캔 폴더 선택..."]),
+        ("选择扫描目录...", ["選擇掃描目錄…", "Choose Scan Folders…", "スキャンフォルダを選択…", "스캔 폴더 선택…"]),
         ("添加文件夹", ["新增資料夾", "Add Folder", "フォルダを追加", "폴더 추가"]),
         ("我的音乐", ["我的音樂", "My Music", "ミュージック", "내 음악"]),
         ("下载", ["下載", "Downloads", "ダウンロード", "다운로드"]),
-        ("正在扫描...", ["正在掃描...", "Scanning...", "スキャン中...", "스캔 중..."]),
+        ("正在扫描...", ["正在掃描…", "Scanning…", "スキャン中…", "스캔 중…"]),
         ("正在准备可视化…", ["正在準備視覺化…", "Preparing visualizer…", "ビジュアライザーを準備中…", "비주얼라이저 준비 중…"]),
-        ("全局媒体快捷键", ["全域媒體快捷鍵", "Global Media Hotkeys", "グローバルメディアショートカット", "전역 미디어 단축키"]),
+        ("全局媒体快捷键", ["全域媒體快速鍵", "Global Media Shortcuts", "グローバルメディアショートカット", "전역 미디어 단축키"]),
         ("独立于 Windows 媒体键，后台或托盘时直接控制播放", [
             "獨立於 Windows 媒體鍵，於背景或系統匣直接控制播放",
             "Independent of Windows media keys; controls playback from background or tray",
@@ -1047,7 +1047,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "Windows 미디어 키와 독립적으로 백그라운드나 트레이에서 재생을 제어합니다"
         ]),
         ("未设置", ["未設定", "Not Set", "未設定", "설정 안 됨"]),
-        ("已被占用", ["已被佔用", "In Use", "使用中", "충돌"]),
+        ("已被占用", ["已被佔用", "In Use", "使用中", "사용 중"]),
         ("兼容模式已生效", [
             "相容模式已生效",
             "Compat Mode Active",
@@ -1060,7 +1060,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "Ctrl / Alt / Shift と組み合わせるか、F1-F12 / メディアキーを使用してください",
             "Ctrl / Alt / Shift 조합 또는 F1-F12 / 미디어 키를 사용하세요"
         ]),
-        ("· 正在匹配封面...", ["· 正在配對封面...", "· Matching covers...", "· カバー照合中...", "· 커버 매칭 중..."]),
+        ("· 正在匹配封面...", ["· 正在配對封面…", "· Matching covers…", "· カバー照合中…", "· 커버 매칭 중…"]),
         ("管理目录 ▾", ["管理目錄 ▾", "Manage Folders ▾", "フォルダ管理 ▾", "폴더 관리 ▾"]),
         ("管理目录 ›", ["管理目錄 ›", "Manage Folders ›", "フォルダ管理 ›", "폴더 관리 ›"]),
         ("+ 添加文件夹", ["+ 新增資料夾", "+ Add Folder", "+ フォルダを追加", "+ 폴더 추가"]),
@@ -1069,10 +1069,10 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("歌词库目录", ["歌詞庫目錄", "Lyrics Folders", "歌詞フォルダ", "가사 라이브러리 폴더"]),
         ("尚未添加歌词库目录", ["尚未新增歌詞庫目錄", "No lyrics folders added yet", "歌詞フォルダがまだ追加されていません", "아직 추가된 가사 폴더가 없습니다"]),
         ("歌单", ["歌單", "Playlists", "プレイリスト", "플레이리스트"]),
-        ("筛选本地专辑...", ["篩選本機專輯...", "Filter local albums...", "ローカルアルバムを絞り込む...", "로컬 앨범 필터링..."]),
-        ("筛选本地艺人...", ["篩選本機藝人...", "Filter local artists...", "ローカルアーティストを絞り込む...", "로컬 아티스트 필터링..."]),
-        ("筛选本地文件夹...", ["篩選本機資料夾...", "Filter local folders...", "ローカルフォルダを絞り込む...", "로컬 폴더 필터링..."]),
-        ("筛选本地歌单...", ["篩選本機歌單...", "Filter local playlists...", "ローカルプレイリストを絞り込む...", "로컬 플레이리스트 필터링..."]),
+        ("筛选本地专辑...", ["篩選本機專輯…", "Filter local albums…", "ローカルアルバムを絞り込む…", "로컬 앨범 필터링…"]),
+        ("筛选本地艺人...", ["篩選本機藝人…", "Filter local artists…", "ローカルアーティストを絞り込む…", "로컬 아티스트 필터링…"]),
+        ("筛选本地文件夹...", ["篩選本機資料夾…", "Filter local folders…", "ローカルフォルダを絞り込む…", "로컬 폴더 필터링…"]),
+        ("筛选本地歌单...", ["篩選本機歌單…", "Filter local playlists…", "ローカルプレイリストを絞り込む…", "로컬 플레이리스트 필터링…"]),
         ("清除筛选", ["清除篩選", "Clear Filter", "絞り込みを解除", "필터 지우기"]),
         ("未找到匹配的本地歌单", ["未找到符合的本機歌單", "No matching local playlists found", "一致するローカルプレイリストが見つかりません", "일치하는 로컬 플레이리스트를 찾을 수 없습니다"]),
         ("暂无本地歌单", ["暫無本機歌單", "No local playlists yet", "ローカルプレイリストがありません", "로컬 플레이리스트가 없습니다"]),
@@ -1196,10 +1196,10 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("刷新当前页", ["重新整理目前頁", "Refresh Page", "現在のページを更新", "현재 페이지 새로고침"]),
         ("清空缓存", ["清空快取", "Clear Cache", "キャッシュ消去", "캐시 지우기"]),
         ("正在刷新当前页面数据...", [
-            "正在重新整理目前頁面資料...",
-            "Refreshing current view...",
-            "現在のページを更新中...",
-            "현재 페이지 데이터를 새로고침하는 중..."
+            "正在重新整理目前頁面資料…",
+            "Refreshing current view…",
+            "現在のページを更新中…",
+            "현재 페이지 데이터를 새로고침하는 중…"
         ]),
         ("默认开启；侧栏与浮层启用 iOS 26 光学折射液态玻璃材质", [
             "預設開啟；側欄與浮層啟用 iOS 26 光學折射液態玻璃材質",
@@ -1218,7 +1218,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("外观与显示", ["外觀與顯示", "Appearance & Display", "外観と表示", "화면 및 표시"]),
         ("外观模式", ["外觀模式", "Appearance", "外観モード", "화면 모드"]),
         ("全局主题色", ["全域主題色", "Theme Accent", "テーマカラー", "테마 강조색"]),
-        ("液态玻璃底色", ["液態玻璃底色", "Liquid Glass Tint", "リキッドガラス色調", "리퀴드 글래스 색조"]),
+        ("液态玻璃底色", ["液態玻璃底色", "Liquid Glass Tint", "Liquid Glass の色合い", "리퀴드 글래스 색조"]),
         ("底色浓度", ["底色濃度", "Tint Intensity", "色調の濃さ", "색조 농도"]),
         ("重置", ["重設", "Reset", "リセット", "초기화"]),
         ("深色", ["深色", "Dark", "ダーク", "다크"]),
@@ -1293,7 +1293,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "오디오 음질 변경은 다음 곡 재생 또는 재버퍼링 시 적용됩니다."
         ]),
         ("应用背景", ["應用程式背景", "App Background", "アプリ背景", "앱 배경"]),
-        ("默认深黑", ["預設深黑", "Obsidian", "標準ダーク", "기본 다크"]),
+        ("默认深黑", ["預設深黑", "Default Dark", "デフォルトダーク", "기본 다크"]),
         ("纯色背景", ["純色背景", "Solid Color", "単色", "단색"]),
         ("图片 / 矢量", ["圖片 / 向量", "Image / SVG", "画像 / SVG", "이미지 / SVG"]),
         ("背景文件", ["背景檔案", "Background File", "背景ファイル", "배경 파일"]),
@@ -1330,12 +1330,11 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "시작 시 자동으로 업데이트 확인"
         ]),
         ("界面槽位布局", ["介面槽位佈局", "Interface layout", "インターフェイスの配置", "화면 레이아웃"]),
-        ("关闭主窗口", ["關閉主視窗", "Close Main Window", "メイン画面を閉じる", "기본 창 닫기"]),
+        ("关闭主窗口", ["關閉主視窗", "When Closing the Window", "ウィンドウを閉じるとき", "창을 닫을 때"]),
         ("音源与账号", ["音源與帳號", "Sources & Accounts", "音源とアカウント", "음원 및 계정"]),
         ("播放与音频", ["播放與音訊", "Playback & Audio", "再生とオーディオ", "재생 및 오디오"]),
         ("外观与主题", ["外觀與主題", "Appearance & Themes", "外観とテーマ", "모양 및 테마"]),
         ("搜索设置", ["搜尋設定", "Search settings", "設定を検索", "설정 검색"]),
-        ("未找到匹配的设置", ["找不到符合的設定", "No matching settings", "一致する設定がありません", "일치하는 설정이 없습니다"]),
         ("搜索结果", ["搜尋結果", "Search results", "検索結果", "검색 결과"]),
         ("快捷键", ["快速鍵", "Keyboard shortcuts", "キーボードショートカット", "단축키"]),
         ("网络代理", ["網路代理", "Network Proxy", "ネットワークプロキシ", "네트워크 프록시"]),
@@ -1390,18 +1389,18 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ]),
         ("发现新版本", ["發現新版本", "Update Available", "新しいバージョンが利用可能", "새 업데이트 사용 가능"]),
         ("自动更新", ["自動更新", "Auto Update", "自動アップデート", "자동 업데이트"]),
-        ("跳过本次更新", ["跳過本次更新", "Skip This Version", "このバージョンをスキップ", "이번 버전 건너뛰기"]),
+        ("跳过本次更新", ["跳過本次更新", "Skip This Version", "今回はスキップ", "이번 버전 건너뛰기"]),
         ("正在下载更新安装包...", [
-            "正在下載更新安裝包...",
-            "Downloading update installer...",
-            "アップデータをダウンロード中...",
-            "업데이트 설치 파일 다운로드 중..."
+            "正在下載更新安裝包…",
+            "Downloading update installer…",
+            "アップデータをダウンロード中…",
+            "업데이트 설치 파일 다운로드 중…"
         ]),
         ("正在准备静默更新并重启...", [
-            "正在準備靜默更新並重新啟動...",
-            "Launching silent update & restarting...",
-            "サイレント更新を準備して再起動中...",
-            "자동 업데이트 실행 및 재시작 준비 중..."
+            "正在準備靜默更新並重新啟動…",
+            "Launching silent update & restarting…",
+            "サイレント更新を準備して再起動中…",
+            "자동 업데이트 실행 및 재시작 준비 중…"
         ]),
         ("已下载就绪，点击「自动更新」立即静默安装", [
             "已下載就緒，點擊「自動更新」立即靜默安裝",
@@ -1412,12 +1411,12 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("更新概要", ["更新概要", "What's New", "アップデート概要", "업데이트 요약"]),
         ("已更新至最新版本", ["已更新至最新版本", "Updated to the Latest Version", "最新バージョンに更新されました", "최신 버전으로 업데이트되었습니다"]),
         ("知道了", ["知道了", "Got It", "了解", "확인"]),
-        ("下载中...", ["下載中...", "Downloading...", "ダウンロード中...", "다운로드 중..."]),
+        ("下载中...", ["下載中…", "Downloading…", "ダウンロード中…", "다운로드 중…"]),
         ("停止并关闭", ["停止並關閉", "Stop & Close", "中止して閉じる", "중지 및 닫기"]),
         ("点击「自动更新」下载并静默安装最新安装包，更新完成后自动重启。", [
             "點擊「自動更新」下載並靜默安裝最新安裝包，更新完成後自動重新啟動。",
             "Click Auto Update to download and silently install the update, then relaunch automatically.",
-            "「自動アップデート」をクリックして最新版を取得・サイレント更新後に自動再起動します。",
+            "「自動アップデート」をクリックすると、最新版をダウンロードしてインストールし、自動で再起動します。",
             "'자동 업데이트'를 눌러 최신 설치 파일을 다운로드·자동 설치 후 자동으로 재시작합니다."
         ]),
         ("• 体验优化与问题修复", [
@@ -1507,10 +1506,10 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "뒤로"
         ]),
         ("暂无播放列表", [
-            "尚無播放清單",
+            "尚無播放列表",
             "No playlists yet",
             "プレイリストなし",
-            "재생목록 없음"
+            "플레이리스트 없음"
         ]),
         ("暂无内容", [
             "尚無內容",
@@ -1526,9 +1525,9 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ]),
         ("性能策略", [
             "效能策略",
-            "Performance Policy",
-            "パフォーマンスポリシー",
-            "성능 정책"
+            "Performance Mode",
+            "パフォーマンスモード",
+            "성능 모드"
         ]),
         ("自动均衡", [
             "自動均衡",
@@ -1555,11 +1554,11 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "再生エラー · クリックして確認",
             "재생 오류 · 클릭하여 확인"
         ]),
-        ("检测中...", [
-            "檢測中...",
-            "Checking...",
-            "検証中...",
-            "검사 중..."
+        ("检测中…", [
+            "檢測中…",
+            "Checking…",
+            "検証中…",
+            "검사 중…"
         ]),
         ("安装 Apple Music", [
             "安裝 Apple Music",
@@ -1684,7 +1683,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "추가된 음악 소스가 없습니다 (아래에서 로컬 폴더 또는 NAS를 추가하세요)"
         ]),
         ("添加本地文件夹", ["新增本地資料夾", "Add Local Folder", "ローカルフォルダを追加", "로컬 폴더 추가"]),
-        ("打开音频文件", ["開啟音訊檔案", "Open Audio Files", "音声ファイルを開く", "오디오 파일 열기"]),
+        ("打开音频文件", ["開啟音訊檔案", "Open Audio Files", "オーディオファイルを開く", "오디오 파일 열기"]),
         ("添加网络源", ["新增網路來源", "Add Network Source", "ネットワーク音源を追加", "네트워크 소스 추가"]),
         ("重新扫描曲库", ["重新掃描曲庫", "Rescan Library", "ライブラリを再スキャン", "보관함 다시 스캔"]),
         ("本地文件夹", ["本地資料夾", "Local Folder", "ローカルフォルダ", "로컬 폴더"]),
@@ -1708,8 +1707,8 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "Subsonic / Navidrome URL（例: http://192.168.1.10:4533）",
             "Subsonic / Navidrome 주소 (예: http://192.168.1.10:4533)"
         ]),
-        ("测试连接", ["測試連線", "Test Connection", "接続テスト", "연결 테스트"]),
-        ("测试中...", ["測試中...", "Testing...", "テスト中...", "테스트 중..."]),
+        ("测试连接", ["測試連線", "Test Connection", "接続をテスト", "연결 테스트"]),
+        ("测试中…", ["測試中…", "Testing…", "テスト中…", "테스트 중…"]),
         ("保存并扫描", ["儲存並掃描", "Save & Scan", "保存してスキャン", "저장 및 스캔"]),
         ("删除", ["刪除", "Remove", "削除", "삭제"]),
         ("支持本机硬盘、SMB/UNC 共享、WebDAV 与 Subsonic/Navidrome，原生直出解码并自动读取内嵌封面与同目录 .lrc/.ttml 歌词。", [
@@ -1766,10 +1765,10 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "내 선택 기억 (설정에서 변경 가능)"
         ]),
         ("最小化到托盘", ["最小化到系統匣", "Minimize to Tray", "トレイに最小化", "트레이로 최소화"]),
-        ("直接退出", ["直接結束", "Quit App", "今すぐ終了", "바로 종료"]),
+        ("直接退出", ["直接結束", "Quit", "終了", "종료"]),
         ("关闭窗口时", ["關閉視窗時", "When Closing Window", "ウィンドウを閉じるとき", "창을 닫을 때"]),
         ("每次询问", ["每次詢問", "Always Ask", "毎回確認", "매번 묻기"]),
-        ("视觉渲染档位", ["視覺渲染檔位", "Visual Render Tier", "ビジュアル描画レベル", "시각 렌더링 등급"]),
+        ("视觉渲染档位", ["視覺渲染檔位", "Visual Quality", "描画品質", "렌더링 품질"]),
         ("无损画质", ["無損畫質", "Lossless", "ロスレス画質", "무손실 화질"]),
         ("均衡优化", ["均衡最佳化", "Balanced", "バランス", "균형 최적화"]),
         ("极致省电", ["極致省電", "Power Saver", "最大省電力", "최대 절전"]),
@@ -1931,7 +1930,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
 
         // --- Output Device Popover & Follow System Default ---
         ("跟随系统默认", ["跟隨系統預設", "Follow System Default", "システム既定に従う", "시스템 기본값 따르기"]),
-        ("系统默认", ["系統預設", "Default", "既定", "기본값"]),
+        ("系统默认", ["系統預設", "Default", "デフォルト", "기본값"]),
         ("音频输出设备切换失败，请检查输出设备设置", [
             "音訊輸出裝置切換失敗，請檢查輸出裝置設定",
             "Failed to switch audio output device. Please check your output device settings.",
@@ -2085,10 +2084,10 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "재생 시작 시간이 초과되어 UI를 자동 복구했습니다. 설정에서 로그를 확인해 주세요."
         ]),
         ("正在关闭 Spotify 网页引擎...", [
-            "正在關閉 Spotify 網頁引擎...",
-            "Shutting down Spotify Web engine...",
-            "Spotify Web エンジンを終了しています...",
-            "Spotify 웹 엔진을 종료하는 중..."
+            "正在關閉 Spotify 網頁引擎…",
+            "Shutting down Spotify Web engine…",
+            "Spotify Web エンジンを終了しています…",
+            "Spotify 웹 엔진을 종료하는 중…"
         ]),
         ("无法解析一起听房间曲目信息，请稍后重试", [
             "無法解析一起聽房間曲目資訊，請稍後重試",
@@ -2469,13 +2468,13 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("QQ 扫码登录", [
             "QQ 掃碼登入",
             "QQ QR Sign In",
-            "QQ QRログイン",
+            "QQ でログイン",
             "QQ QR 로그인"
         ]),
         ("微信扫码登录", [
             "微信掃碼登入",
             "WeChat QR Sign In",
-            "WeChat QRログイン",
+            "WeChat でログイン",
             "WeChat QR 로그인"
         ]),
         ("本地音乐", [
@@ -2485,10 +2484,10 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "로컬 음악"
         ]),
         ("扫描中...", [
-            "掃描中...",
-            "Scanning...",
-            "スキャン中...",
-            "스캔 중..."
+            "掃描中…",
+            "Scanning…",
+            "スキャン中…",
+            "스캔 중…"
         ]),
         ("添加歌词库目录", [
             "新增歌詞庫資料夾",
@@ -2515,10 +2514,10 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "폴더"
         ]),
         ("筛选本地歌曲、艺人或专辑...", [
-            "篩選本地歌曲、藝人或專輯...",
-            "Filter local songs, artists, or albums...",
-            "ローカル曲・アーティスト・アルバムを絞り込み...",
-            "로컬 노래, 아티스트 또는 앨범 필터링..."
+            "篩選本地歌曲、藝人或專輯…",
+            "Filter local songs, artists, or albums…",
+            "ローカル曲・アーティスト・アルバムを絞り込み…",
+            "로컬 노래, 아티스트 또는 앨범 필터링…"
         ]),
         ("暂无本地音乐", [
             "暫無本地音樂",
@@ -2527,10 +2526,10 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "로컬 음악이 없습니다"
         ]),
         ("正在扫描本地音乐...", [
-            "正在掃描本地音樂...",
-            "Scanning local music...",
-            "ローカル音楽をスキャン中...",
-            "로컬 음악 스캔 중..."
+            "正在掃描本地音樂…",
+            "Scanning local music…",
+            "ローカル音楽をスキャン中…",
+            "로컬 음악 스캔 중…"
         ]),
         ("未找到匹配的本地艺人", [
             "未找到符合的本地藝人",
@@ -2589,7 +2588,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("默认位置", [
             "預設位置",
             "Default",
-            "既定の位置",
+            "デフォルトの位置",
             "기본 위치"
         ]),
         ("已锁定（鼠标穿透）", [
@@ -2623,7 +2622,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "AM Light 데스크톱 가사"
         ]),
         // Surface style (3-way), 4-slot custom theme & solid/gradient background
-        ("表面材质", ["表面材質", "Surface Style", "サーフェス質感", "표면 스타일"]),
+        ("表面材质", ["表面材質", "Surface Style", "サーフェスの質感", "표면 스타일"]),
         ("毛玻璃", ["毛玻璃", "Frosted Glass", "すりガラス", "프로스트 글래스"]),
         ("毛玻璃不透明度", [
             "毛玻璃不透明度",
@@ -2649,7 +2648,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("极夜黑", ["極夜黑", "Midnight", "極夜", "미드나이트"]),
         ("自定义配色", ["自訂配色", "Custom Palette", "カスタム配色", "사용자 색상"]),
         ("强调色", ["強調色", "Accent", "アクセント", "강조색"]),
-        ("背景", ["背景", "Canvas", "背景", "배경"]),
+        ("背景", ["背景", "Background", "背景", "배경"]),
         ("表面", ["表面", "Surface", "サーフェス", "표면"]),
         ("文字", ["文字", "Text", "テキスト", "텍스트"]),
         ("纯色 / 渐变", ["純色 / 漸層", "Solid / Gradient", "単色 / グラデーション", "단색 / 그라데이션"]),
@@ -2657,8 +2656,8 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("起点色", ["起點色", "Start", "開始色", "시작 색"]),
         ("中间色", ["中間色", "Middle", "中間色", "중간 색"]),
         ("终点色", ["終點色", "End", "終了色", "끝 색"]),
-        ("+ 中间色", ["+ 中間色", "+ Mid Stop", "+ 中間色", "+ 중간 색"]),
-        ("移除中间色", ["移除中間色", "Remove Mid", "中間色を削除", "중간 색 제거"]),
+        ("+ 中间色", ["+ 中間色", "+ Middle", "+ 中間色", "+ 중간 색"]),
+        ("移除中间色", ["移除中間色", "Remove Middle", "中間色を削除", "중간 색 제거"]),
         ("渐变角度", ["漸層角度", "Gradient Angle", "グラデーション角度", "그라데이션 각도"]),
         ("表面材质已切换为液态玻璃", [
             "表面材質已切換為液態玻璃",
@@ -2686,9 +2685,9 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ]),
         ("逐字上浮", [
             "逐字上浮",
-            "Word Float Lift",
-            "単語フローティング浮上",
-            "단어 부유 리프트"
+            "Word Lift",
+            "単語ごとの浮き上がり",
+            "단어별 떠오름"
         ]),
         ("逐字光学发光", [
             "逐字光學發光",
@@ -2699,8 +2698,8 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("发光强度", [
             "發光強度",
             "Glow Intensity",
-            "グローの強さ",
-            "글로우 강도"
+            "発光の強さ",
+            "발광 강도"
         ]),
         ("多声部与和声显示", [
             "多聲部與和聲顯示",
@@ -2764,15 +2763,15 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ]),
         ("已唱歌词颜色", [
             "已唱歌詞顏色",
-            "Sung Highlight Color",
+            "Sung Lyrics Color",
             "再生済み歌詞の色",
             "재생된 가사 색상"
         ]),
         ("未唱歌词颜色", [
             "未唱歌詞顏色",
-            "Unsung Text Color",
-            "未再生歌詞の色",
-            "미재생 가사 색상"
+            "Upcoming Lyrics Color",
+            "これからの歌詞の色",
+            "부르지 않은 가사 색상"
         ]),
         // Two-level Settings Home, Pill Segmented Controls & Unified Login Onboarding
         ("音源与账号登录", [
@@ -2911,19 +2910,19 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "重新整理歌單",
             "Refresh Playlists",
             "プレイリストを更新",
-            "재생목록 새로고침"
+            "플레이리스트 새로고침"
         ]),
         ("清除歌单缓存", [
             "清除歌單快取",
             "Clear Playlist Cache",
-            "プレイリストキャッシュ消去",
-            "재생목록 캐시 지우기"
+            "プレイリストのキャッシュを消去",
+            "플레이리스트 캐시 지우기"
         ]),
         ("正在刷新歌单，请稍候…", [
             "正在重新整理歌單，請稍候…",
             "Refreshing playlists, please wait…",
             "プレイリストを更新しています…",
-            "재생목록을 새로고침하는 중입니다…"
+            "플레이리스트를 새로고침하는 중입니다…"
         ]),
         ("刷新过于频繁，请稍候再试（已规避风控）", [
             "重新整理過於頻繁，請稍候再試（已規避風控）",
@@ -2935,7 +2934,7 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
             "正在重新整理目前歌單曲目…",
             "Refreshing current playlist tracks…",
             "現在のプレイリストの曲目を更新しています…",
-            "현재 재생목록 트랙을 새로고침하는 중…"
+            "현재 플레이리스트 트랙을 새로고침하는 중…"
         ]),
         // --- Plugins & Extensions (Phase 1b) ---
         ("插件与扩展", ["外掛與擴充功能", "Plugins & Extensions", "プラグインと拡張機能", "플러그인 및 확장"]),
@@ -2991,6 +2990,10 @@ fn pick(lang: ResolvedLang, choices: [&'static str; 4]) -> &'static str {
     }
 }
 
+pub(crate) fn has_exact_row(input: &str) -> bool {
+    EXACT_TABLE.contains_key(input)
+}
+
 fn contains_cjk(s: &str) -> bool {
     s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
 }
@@ -3027,6 +3030,61 @@ pub(crate) fn ui_label_for(input: &str, lang: ResolvedLang) -> Cow<'_, str> {
 }
 
 pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, str> {
+    match translate_ui_text_inner(input, lang) {
+        Cow::Owned(text) if lang == ResolvedLang::En => Cow::Owned(singular_after_one(text)),
+        out => out,
+    }
+}
+
+/// "1 songs" → "1 song", "Added 1 song(s)" → "Added 1 song", "Added 3 song(s)" → "Added 3 songs".
+/// Only nouns the templates count are touched, so names inside the text stay as they are.
+fn singular_after_one(text: String) -> String {
+    const COUNTED: [&str; 24] = [
+        "songs", "albums", "artists", "tracks", "playlists", "items", "files", "folders", "plays",
+        "followers", "episodes", "uploads", "parts", "picks", "warnings", "supporters", "channels",
+        "commits", "results", "videos", "sources", "errors", "matches", "seconds",
+    ];
+    if !text.contains("(s)") && !text.contains("1 ") {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    // Whether the last number was 1, and how many words ago ("1 local music folder(s)").
+    let mut one: Option<usize> = None;
+    let mut quoted = false;
+    for (i, word) in text.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        // A quoted name is not a count.
+        quoted |= word.contains('“');
+        if quoted {
+            quoted = !word.contains('”');
+            out.push_str(word);
+            continue;
+        }
+        let noun = word.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+        if let Some((noun, tail)) = word.split_once("(s)") {
+            out.push_str(noun);
+            out.push_str(if one.is_some() { "" } else { "s" });
+            out.push_str(tail);
+        } else if one.is_some_and(|ago| ago <= 1) && COUNTED.contains(&noun) {
+            let cut = if noun == "matches" { 2 } else { 1 };
+            out.push_str(&noun[..noun.len() - cut]);
+            out.push_str(&word[noun.len()..]);
+        } else {
+            out.push_str(word);
+        }
+        let number = word.trim_start_matches('(');
+        if number.starts_with(|c: char| c.is_ascii_digit()) {
+            one = (number == "1").then_some(0);
+        } else if let Some(ago) = &mut one {
+            *ago += 1;
+        }
+    }
+    out
+}
+
+fn translate_ui_text_inner<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, str> {
     if lang == ResolvedLang::ZhCn || input.is_empty() || !contains_cjk(input) {
         return Cow::Borrowed(input);
     }
@@ -3159,7 +3217,7 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
                     ResolvedLang::ZhTw => format!("已重新整理歌單（共 {cnt} 個）"),
                     ResolvedLang::En => format!("Playlists refreshed ({cnt} total)"),
                     ResolvedLang::Ja => format!("プレイリストを更新しました（計 {cnt} 件）"),
-                    ResolvedLang::Ko => format!("재생목록을 새로고침했습니다 (총 {cnt}개)"),
+                    ResolvedLang::Ko => format!("플레이리스트를 새로고침했습니다 (총 {cnt}개)"),
                     ResolvedLang::ZhCn => input.to_string(),
                 });
             }
@@ -3210,8 +3268,13 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
         return Cow::Owned(format!("{p}{rest}"));
     }
     if let Some(rest) = input.strip_prefix("剩余 ") {
-        let p = pick(lang, ["剩餘 ", "Left ", "残り ", "남음 "]);
-        return Cow::Owned(format!("{p}{rest}"));
+        return Cow::Owned(match lang {
+            ResolvedLang::ZhTw => format!("剩餘 {rest}"),
+            ResolvedLang::En => format!("{rest} left"),
+            ResolvedLang::Ja => format!("残り {rest}"),
+            ResolvedLang::Ko => format!("{rest} 남음"),
+            ResolvedLang::ZhCn => input.to_string(),
+        });
     }
     if let Some(rest) = input.strip_prefix("本地/NAS · ") {
         if let Some(n) = rest.strip_suffix(" 个源") {
@@ -3246,10 +3309,10 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
     if let Some(rest) = input.strip_prefix("已添加 ") {
         if let Some(n) = rest.strip_suffix(" 个本地音乐文件夹，正在扫描曲库...") {
             return Cow::Owned(match lang {
-                ResolvedLang::ZhTw => format!("已新增 {n} 個本地音樂資料夾，正在掃描曲庫..."),
-                ResolvedLang::En => format!("Added {n} local music folder(s) — scanning library..."),
-                ResolvedLang::Ja => format!("ローカル音楽フォルダを {n} 件追加しました。スキャン中..."),
-                ResolvedLang::Ko => format!("로컬 음악 폴더 {n}개를 추가했습니다. 보관함 스캔 중..."),
+                ResolvedLang::ZhTw => format!("已新增 {n} 個本地音樂資料夾，正在掃描曲庫…"),
+                ResolvedLang::En => format!("Added {n} local music folder(s) — scanning library…"),
+                ResolvedLang::Ja => format!("ローカル音楽フォルダを {n} 件追加しました。スキャン中…"),
+                ResolvedLang::Ko => format!("로컬 음악 폴더 {n}개를 추가했습니다. 보관함 스캔 중…"),
                 ResolvedLang::ZhCn => input.to_string(),
             });
         }
@@ -3380,10 +3443,10 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
             } else if let Some(after_lyr) = after_albums.strip_prefix("歌词库 ") {
                 if let Some(lyr) = after_lyr.strip_suffix(" 份 · 扫描中...") {
                     return Cow::Owned(match lang {
-                        ResolvedLang::ZhTw => format!("{songs} 首歌曲 · {albums} 張專輯 · 歌詞庫 {lyr} 份 · 掃描中..."),
-                        ResolvedLang::En => format!("{songs} songs · {albums} albums · {lyr} lyrics · Scanning..."),
-                        ResolvedLang::Ja => format!("{songs} 曲 · {albums} アルバム · 歌詞 {lyr} 件 · スキャン中..."),
-                        ResolvedLang::Ko => format!("{songs}곡 · 앨범 {albums}개 · 가사 {lyr}개 · 스캔 중..."),
+                        ResolvedLang::ZhTw => format!("{songs} 首歌曲 · {albums} 張專輯 · 歌詞庫 {lyr} 份 · 掃描中…"),
+                        ResolvedLang::En => format!("{songs} songs · {albums} albums · {lyr} lyrics · Scanning…"),
+                        ResolvedLang::Ja => format!("{songs} 曲 · {albums} アルバム · 歌詞 {lyr} 件 · スキャン中…"),
+                        ResolvedLang::Ko => format!("{songs}곡 · 앨범 {albums}개 · 가사 {lyr}개 · 스캔 중…"),
                         ResolvedLang::ZhCn => input.to_string(),
                     });
                 }
@@ -3513,10 +3576,10 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
     }
     if let Some(rest) = input.strip_prefix("正在匹配歌曲... 已命中 ") {
         return Cow::Owned(match lang {
-            ResolvedLang::ZhTw => format!("正在配對歌曲... 已命中 {rest}"),
-            ResolvedLang::En => format!("Matching tracks... Matched {rest}"),
-            ResolvedLang::Ja => format!("楽曲を照合中... 一致 {rest}"),
-            ResolvedLang::Ko => format!("곡 매칭 중... 일치 {rest}"),
+            ResolvedLang::ZhTw => format!("正在配對歌曲… 已命中 {rest}"),
+            ResolvedLang::En => format!("Matching tracks… Matched {rest}"),
+            ResolvedLang::Ja => format!("楽曲を照合中… 一致 {rest}"),
+            ResolvedLang::Ko => format!("곡 매칭 중… 일치 {rest}"),
             ResolvedLang::ZhCn => input.to_string(),
         });
     }
@@ -3875,6 +3938,11 @@ pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, 
                     any_hit = true;
                     let pre = pick(lang, ["已登入：", "Signed in: ", "ログイン中：", "로그인됨: "]);
                     Cow::Owned(format!("{pre}{rest}"))
+                } else if p.starts_with(|c: char| c.is_ascii_digit()) {
+                    // A count such as "12 首"; names are left alone.
+                    let count = translate_ui_text_inner(p, lang);
+                    any_hit |= count != *p;
+                    count
                 } else {
                     Cow::Borrowed(*p)
                 }
@@ -3976,7 +4044,7 @@ fn translate_local_lyrics_segment(seg: &str, lang: ResolvedLang) -> Option<Strin
         if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
             return Some(match lang {
                 ResolvedLang::ZhTw => format!("{n} 首歌曲"),
-                ResolvedLang::En => format!("{n} Songs"),
+                ResolvedLang::En => format!("{n} songs"),
                 ResolvedLang::Ja => format!("{n} 曲"),
                 ResolvedLang::Ko => format!("{n}곡"),
                 ResolvedLang::ZhCn => seg.to_string(),
@@ -4096,7 +4164,7 @@ mod tests {
     fn compat_and_mismatch_ui_strings_translate_in_all_five_locales() {
         let exact_keys = [
             "出现播放错误 · 点击查看",
-            "检测中...",
+            "检测中…",
             "安装 Apple Music",
             "未检测到微软商店版 Apple Music 客户端",
             "打开日志目录",
@@ -4297,8 +4365,7 @@ mod tests {
             "从播放列表中移除",
             "移除",
             "删除播放列表",
-            "添加到播放列表 ›",
-            "添加到播放列表 ▾",
+            "添加到播放列表",
             "被 Apple Music 拒收 (Not Added)",
             "被拒收 · 重试",
             "本地播放列表",
@@ -5026,7 +5093,7 @@ mod tests {
             let en = translate_ui_text_for(sample, ResolvedLang::En);
             assert!(!contains_cjk(&en), "English template contains CJK: {en}");
         }
-        assert_eq!(translate_ui_text_for("42 首歌曲", ResolvedLang::En), "42 Songs");
+        assert_eq!(translate_ui_text_for("42 首歌曲", ResolvedLang::En), "42 songs");
         assert_eq!(translate_ui_text_for("42 首歌曲", ResolvedLang::Ja), "42 曲");
         assert_eq!(translate_ui_text_for("42 首歌曲", ResolvedLang::Ko), "42곡");
     }
@@ -5048,7 +5115,7 @@ mod tests {
             "没有匹配的语种",
             "已恢复默认字体",
             "自定义字体",
-            "导入字体...",
+            "导入字体…",
             "恢复默认",
             "全局媒体快捷键",
             "独立于 Windows 媒体键，后台或托盘时直接控制播放",
@@ -5237,6 +5304,8 @@ mod tests {
         let keys = [
             "桌面悬浮歌词",
             "解锁桌面歌词",
+            "锁定桌面歌词",
+            "关闭桌面歌词",
             "桌面歌词字号",
             "重置桌面歌词位置",
             "默认位置",

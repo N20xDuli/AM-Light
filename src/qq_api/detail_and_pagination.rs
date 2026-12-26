@@ -57,6 +57,63 @@ pub(super) fn qq_page_fingerprint(tracks: &[AgentTrackInput]) -> Option<(usize, 
     Some((tracks.len(), first.id.clone(), last.id.clone()))
 }
 
+const QQ_PAGE_READ_AHEAD: usize = 4;
+
+/// Reads track pages ahead in small concurrent batches while the caller still consumes them in
+/// order, so its termination rules do not change. Without a known total it reads one at a time.
+struct QqPageReadAhead<F> {
+    fetcher: F,
+    /// Raw length of the last page, i.e. the offset step the server actually uses.
+    step: usize,
+    ready: HashMap<usize, Result<QqPlaylistPage, String>>,
+}
+
+impl<F, Fut> QqPageReadAhead<F>
+where
+    F: Fn(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<QqPlaylistPage, String>>,
+{
+    /// The page at `offset`; `end` is the exclusive bound of offsets worth reading ahead.
+    async fn page_at(
+        &mut self,
+        offset: usize,
+        end: Option<usize>,
+    ) -> Result<QqPlaylistPage, String> {
+        if let Some(page) = self.ready.remove(&offset) {
+            return self.or_again(offset, page).await;
+        }
+        let mut offsets = vec![offset];
+        if let Some(end) = end {
+            offsets.extend(
+                (1..QQ_PAGE_READ_AHEAD)
+                    .map(|i| offset.saturating_add(i * self.step))
+                    .take_while(|&o| o < end),
+            );
+        }
+        let pages =
+            crate::http_client::join_ordered(offsets.iter().map(|&o| (self.fetcher)(o))).await;
+        self.ready = offsets.into_iter().zip(pages).collect();
+        let page = self.ready.remove(&offset).unwrap_or_else(|| Ok(QqPlaylistPage::default()));
+        self.or_again(offset, page).await
+    }
+
+    /// A page that failed is asked for once more: without it the list ends there.
+    async fn or_again(
+        &self,
+        offset: usize,
+        page: Result<QqPlaylistPage, String>,
+    ) -> Result<QqPlaylistPage, String> {
+        if page.is_ok() {
+            return page;
+        }
+        let page = (self.fetcher)(offset).await;
+        if let Err(e) = &page {
+            crate::logger::warn("qq", &format!("第 {} 首之后的歌曲未能载入：{e}", offset));
+        }
+        page
+    }
+}
+
 /// Decoupled QQ Music playlist pagination engine over `song_begin` offsets up to `max_tracks`
 /// (5,000 in production), deduplicating by track ID and guarding against empty/repeated pages.
 pub async fn paginate_qq_playlist_pages_with_fetcher<F, Fut>(
@@ -108,13 +165,19 @@ where
 
     let max_extra_pages = max_tracks.saturating_add(16);
     let mut pages_fetched = 0usize;
+    let mut pages = QqPageReadAhead {
+        fetcher: |begin| fetcher(begin, step_size),
+        step: first_raw_len,
+        ready: HashMap::new(),
+    };
 
     while out.len() < max_tracks && pages_fetched < max_extra_pages {
         if total_hint.is_some_and(|t| song_begin >= t) {
             break;
         }
         pages_fetched += 1;
-        let page = match fetcher(song_begin, step_size).await {
+        let end = total_hint.map(|t| t.min(max_tracks));
+        let page = match pages.page_at(song_begin, end).await {
             Ok(p) => p,
             Err(_) => break,
         };
@@ -146,6 +209,7 @@ where
             break;
         }
         song_begin = song_begin.saturating_add(raw_len);
+        pages.step = raw_len;
         if total_hint.is_some_and(|t| song_begin >= t) {
             break;
         }
@@ -243,12 +307,21 @@ where
     }
 
     let mut pages_fetched = 1usize;
+    let mut pages = QqPageReadAhead {
+        fetcher,
+        step: first_raw_len,
+        ready: HashMap::new(),
+    };
     while out.len() < max_tracks && pages_fetched < max_pages {
         if total_hint.is_some_and(|t| offset >= t) {
             break;
         }
         pages_fetched += 1;
-        let page = match fetcher(offset).await {
+        let end = total_hint.map(|t| {
+            t.min(max_tracks)
+                .min(offset.saturating_add((max_pages - pages_fetched + 1).saturating_mul(pages.step)))
+        });
+        let page = match pages.page_at(offset, end).await {
             Ok(p) => p,
             Err(_) => break,
         };
@@ -275,6 +348,7 @@ where
             }
         }
         offset = offset.saturating_add(raw_len);
+        pages.step = raw_len;
         if total_hint.is_some_and(|t| offset >= t) {
             break;
         }

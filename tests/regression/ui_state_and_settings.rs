@@ -1027,7 +1027,6 @@ fn test_performance_investigation_optimizations() {
     ui.albums_cover_flow = false;
     ui.route = PageRoute::Home;
     ui.settings.liquid_glass_enabled = true;
-    ui.top_bar_guard_spring.snap(0.0);
     ui.hit_regions.clear();
     let _ = ui.on_mouse_move(400.0, 400.0); // prime cursor outside top bar
     assert!(
@@ -1036,7 +1035,7 @@ fn test_performance_investigation_optimizations() {
     );
     assert!(
         ui.on_mouse_move(420.0, 20.0),
-        "Moving pointer into top bar must wake top-bar guard & glass specular cleanly"
+        "Moving pointer into top bar must wake glass specular cleanly"
     );
 
     ui.route = PageRoute::Visualizer;
@@ -1532,7 +1531,6 @@ fn test_phase2_perf_ui_revisions_zero_clone_idle_cadence_and_search() {
     ui.show_lyrics_overlay = false;
     ui.route_trans = 1.0;
     ui.sidebar_open_spring.snap(1.0);
-    ui.top_bar_guard_spring.snap(0.0);
     ui.on_playback_state_changed(SmtcState {
         active: true,
         title: "Idle Settings Track".to_string(),
@@ -2739,13 +2737,16 @@ fn test_audit_part3_hardening_cleanup_throttle_height_snap_and_dirty_rects() {
         std::fs::write(tmp_dir.join(f), b"MZtest").expect("write mock update file");
     }
     let removed = cleanup_stale_installers_in_dir(&tmp_dir, Some(keep_name));
-    assert_eq!(removed, 4, "must remove exactly 2 stale installers + 1 .part + 1 .tmp");
+    assert_eq!(removed, 3, "must remove exactly 2 stale installers + 1 .tmp");
     assert!(tmp_dir.join(keep_name).is_file(), "active staged installer must be preserved");
     assert!(tmp_dir.join("pending_update.json").is_file(), "manifest must be preserved");
     assert!(tmp_dir.join("keep_notes.txt").is_file(), "unrelated files must be preserved");
     assert!(!tmp_dir.join("AM-Light-Setup-v0.2.11-x64.exe").exists());
     assert!(!tmp_dir.join("AM-Light-Setup-v0.2.12-x64.exe").exists());
-    assert!(!tmp_dir.join("AM-Light-Setup-v0.2.13-x64.exe.part").exists());
+    assert!(
+        tmp_dir.join("AM-Light-Setup-v0.2.13-x64.exe.part").exists(),
+        "an unfinished download of the kept version can be resumed"
+    );
     assert!(!tmp_dir.join("pending_update.json.1234.1.tmp").exists());
     let _ = std::fs::remove_dir_all(&tmp_dir);
 

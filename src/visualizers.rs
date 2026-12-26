@@ -1484,6 +1484,10 @@ pub struct VisualizerState {
     /// Toggle AudioLink derivative reactivity on OsuCircle full-stage rising hollow triangles.
     pub osu_tri_audiolink: bool,
     menu_open: bool,
+    /// 0..1 reveal of the pop-up menu; keeps drawing it for a moment after it was closed.
+    menu_t: f32,
+    /// 0..1 reveal of the page after another style was chosen.
+    style_t: f32,
     /// Position of the selected segment, `None` until the first frame.
     switcher_pos: Option<f32>,
     /// The tier buttons change the Apple Music stream, so other sources do not show them.
@@ -1796,6 +1800,8 @@ impl Default for VisualizerState {
             osu_bpm_beat_pulse: 0.0,
             osu_tri_audiolink: true,
             menu_open: false,
+            menu_t: 0.0,
+            style_t: 1.0,
             switcher_pos: None,
             apple_music_source: true,
             osu_last_accent: Color::rgb(255, 102, 171),
@@ -2069,6 +2075,7 @@ impl VisualizerState {
                 self.menu_open = false;
                 if self.style != st {
                     self.style = st;
+                    self.style_t = 0.0;
                     self.shader_loading_key = None;
                     self.shader_loading_started = None;
                     self.shader_compiling_active = false;
@@ -2162,10 +2169,38 @@ impl VisualizerState {
         std::mem::take(&mut self.menu_open)
     }
 
-    /// The selected segment is still sliding to its place.
+    /// Closes the menu at once, for when the page is left.
+    pub fn drop_menu(&mut self) {
+        self.menu_open = false;
+        self.menu_t = 0.0;
+        self.style_t = 1.0;
+    }
+
+    /// The selected segment, the menu or the page after a style change is still moving.
     pub fn has_switcher_motion(&self) -> bool {
         self.switcher_pos
             .is_some_and(|p| (p - self.style_index()).abs() > 0.002)
+            || self.menu_t != if self.menu_open { 1.0 } else { 0.0 }
+            || self.style_t < 1.0
+    }
+
+    /// Advances the menu and style reveals. Both end exactly at 0 or 1.
+    fn step_reveals(&mut self) {
+        let dt = self.last_dt_sec.clamp(0.0, 0.05);
+        let toward = |v: f32, target: f32, sec: f32| {
+            if self.last_reduce_motion {
+                target
+            } else if v < target {
+                (v + dt / sec).min(target)
+            } else {
+                (v - dt / sec).max(target)
+            }
+        };
+        let (menu_target, menu_sec) = if self.menu_open { (1.0, 0.20) } else { (0.0, 0.14) };
+        let menu_t = toward(self.menu_t, menu_target, menu_sec);
+        let style_t = toward(self.style_t, 1.0, 0.32);
+        self.menu_t = menu_t;
+        self.style_t = style_t;
     }
 
     fn style_index(&self) -> f32 {
@@ -4201,6 +4236,8 @@ impl VisualizerState {
     ) {
         self.hit_zones.clear();
         self.shader_compiling_active = false;
+        self.step_reveals();
+        let style_reveal = 1.0 - (1.0 - self.style_t).powi(3);
         crate::audio_viz::set_active_viz_style_inspector(self.style == VizStyle::AudioInspector);
         crate::audio_viz::set_active_viz_style_soundfield(self.style == VizStyle::SoundfieldLab);
         crate::audio_viz::set_active_viz_style_osu_circle(self.style == VizStyle::OsuCircle);
@@ -4229,6 +4266,10 @@ impl VisualizerState {
                     self.draw_audiolink_style(r, full_canvas, snap, track, artwork_key, hovered_pt);
                 }
                 VizStyle::AudioInspector | VizStyle::SoundfieldLab => {}
+            }
+            // A new scene comes up out of the dark below the controls, which stay as they are.
+            if style_reveal < 0.996 {
+                r.fill_rect(full_canvas, Color::rgba(6, 6, 9, 1.0 - style_reveal));
             }
 
             // 2. Float translucent Liquid Glass switcher bar + style HUD cleanly ON TOP of the canvas
@@ -4339,6 +4380,7 @@ impl VisualizerState {
             (area.w - pad * 2.0).max(200.0),
             (area.bottom() - body_y - 86.0).max(220.0),
         );
+        let fading_in = style_reveal < 0.996 && r.push_opacity_layer(body, style_reveal);
 
         match self.style {
             VizStyle::AudioInspector => {
@@ -4367,6 +4409,9 @@ impl VisualizerState {
                 );
             }
             VizStyle::OsuCircle | VizStyle::AudioLink => {}
+        }
+        if fading_in {
+            r.pop_layer();
         }
     }
 
@@ -4507,10 +4552,18 @@ impl VisualizerState {
         if rows.is_empty() {
             return;
         }
-        let canvas = self.immersive_full_rect.unwrap_or(area);
-        self.hit_zones
-            .push(VizHitZone::stage_backdrop(canvas, VizHitAction::CloseMenu));
-        self.custom_viz_controls.clear();
+        // While it fades out the menu is only a picture: nothing in it can be clicked.
+        let live = self.menu_open;
+        let reveal = 1.0 - (1.0 - self.menu_t).powi(3);
+        if reveal <= 0.004 && !live {
+            return;
+        }
+        if live {
+            let canvas = self.immersive_full_rect.unwrap_or(area);
+            self.hit_zones
+                .push(VizHitZone::stage_backdrop(canvas, VizHitAction::CloseMenu));
+            self.custom_viz_controls.clear();
+        }
 
         let mut text_w = 0.0f32;
         for row in &rows {
@@ -4540,10 +4593,14 @@ impl VisualizerState {
         let menu_w = col_w * cols + PAD * 2.0;
         let menu_x = (anchor.right() - menu_w).max(area.x + 8.0);
         let menu = RectF::new(menu_x, top, menu_w, body_h + PAD * 2.0);
-        r.draw_liquid_glass_more_popover(menu, 16.0, 1.0, 1.0, 1.0, reduce_transparency);
+        let radius = r.menu_radius(16.0);
+        r.draw_liquid_glass_more_popover(menu, radius, reveal, reveal, reveal, reduce_transparency);
         // Keeps clicks between the rows from closing the menu.
-        self.hit_zones
-            .push(VizHitZone::control(menu, VizHitAction::KeepMenu));
+        if live {
+            self.hit_zones
+                .push(VizHitZone::control(menu, VizHitAction::KeepMenu));
+        }
+        let fading = reveal < 0.996 && r.push_opacity_layer(menu, reveal);
 
         let mut y = menu.y + PAD;
         for (idx, row) in rows.into_iter().enumerate() {
@@ -4558,15 +4615,11 @@ impl VisualizerState {
             }
             let ir = RectF::new(menu.x + PAD + col * col_w, y, col_w, ROW_H);
             y += ROW_H;
-            if ir.contains(hovered_pt.0, hovered_pt.1) {
-                r.fill_rounded_rect(ir, 10.0, Color::rgba(255, 255, 255, 0.14));
+            if live && ir.contains(hovered_pt.0, hovered_pt.1) {
+                r.fill_menu_row(ir, Color::rgba(255, 255, 255, 0.14));
             }
             if row.checked {
-                r.draw_icon(
-                    SfIcon::Check,
-                    RectF::new(ir.x + 10.0, ir.center_y() - 6.0, 12.0, 12.0),
-                    Theme::TEXT_PRIMARY,
-                );
+                r.draw_menu_mark(ir, Theme::TEXT_PRIMARY);
             }
             let text_r = RectF::new(ir.x + 30.0, ir.y, ir.w - 42.0, ir.h);
             r.draw_text(
@@ -4591,11 +4644,17 @@ impl VisualizerState {
                     false,
                 );
             }
+            if !live {
+                continue;
+            }
             if let Some(id) = row.plugin {
                 self.custom_viz_controls
                     .push((ir, CustomVizControl::SelectPlugin(id)));
             }
             self.hit_zones.push(VizHitZone::control(ir, row.action));
+        }
+        if fading {
+            r.pop_layer();
         }
     }
 
@@ -4757,7 +4816,7 @@ impl VisualizerState {
                 false,
             );
             self.hit_zones.push(VizHitZone::control(
-                pr,
+                pr.inset(-3.0, -4.0),
                 VizHitAction::SwitchQualityTier(q, loss, atm),
             ));
             pill_x += 60.0;
@@ -4864,7 +4923,8 @@ impl VisualizerState {
                 true,
                 false,
             );
-            self.hit_zones.push(VizHitZone::control(br, act));
+            self.hit_zones
+                .push(VizHitZone::control(br.inset(-1.5, -4.0), act));
         }
 
         let det_is_hires = det_card.w >= 260.0
@@ -5188,7 +5248,7 @@ impl VisualizerState {
             VizHitAction::ToggleSoundstageColorMode,
         ));
 
-        draw_viz_card(r, panel, "声场图", 64.0);
+        draw_viz_card(r, panel, "声场图", panel.w - 150.0);
         let stage_hdr_metrics = if snap.active_signal || snap.paused {
             format!(
                 "{:.0}% · {:+.2}",
@@ -5952,8 +6012,13 @@ impl VisualizerState {
             reduce_transparency,
         );
 
-        let show_kiai = snap.chorus_active || self.osu_kiai_blend > 0.45;
-        let pill_w = if show_kiai { 128.0 } else { 92.0 };
+        // The pill grows for the chorus badge instead of jumping to its wider size.
+        let kiai_t = {
+            let u = ((self.osu_kiai_blend - 0.15) / 0.45).clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        };
+        let show_kiai = kiai_t > 0.004;
+        let pill_w = 92.0 + 36.0 * kiai_t;
         let pill_y = (bottom_safe_y - 28.0).max(area.y + 104.0);
         let bpm_pill = RectF::new(area.center_x() - pill_w * 0.5, pill_y, pill_w, 24.0);
         let beat_flash = if snap.active_signal {
@@ -5963,55 +6028,47 @@ impl VisualizerState {
         } else {
             0.0
         };
-        let pill_bg = if show_kiai {
-            Color::rgba(28, 28, 32, 0.80)
-        } else {
-            Color::rgba(14, 15, 24, 0.74)
-        };
-        let border_col = if show_kiai {
-            Color::rgba(255, 255, 255, 0.24 + 0.42 * beat_flash)
-        } else {
-            Color::rgba(255, 255, 255, 0.14 + 0.36 * beat_flash)
-        };
+        let pill_bg = Color::rgba(14, 15, 24, 0.74).lerp(Color::rgba(28, 28, 32, 0.80), kiai_t);
+        let border_col = Color::rgba(
+            255,
+            255,
+            255,
+            0.14 + 0.10 * kiai_t + (0.36 + 0.06 * kiai_t) * beat_flash,
+        );
         r.fill_rounded_rect(bpm_pill, 12.0, pill_bg);
         r.stroke_rounded_rect(bpm_pill, 12.0, border_col, 1.0);
 
+        let bpm_x = 13.5 - 3.5 * kiai_t;
+        let bpm_text = if snap.estimated_bpm.round() >= 1.0 {
+            format!("{:.0} BPM", snap.estimated_bpm.round())
+        } else {
+            "-- BPM".to_string()
+        };
+        r.draw_mono_text(
+            &bpm_text,
+            RectF::new(bpm_pill.x + bpm_x, bpm_pill.y, 65.0, bpm_pill.h),
+            10.8,
+            600,
+            Theme::TEXT_PRIMARY,
+            TextAlign::Center,
+            true,
+        );
         if show_kiai {
-            let bpm_rect = RectF::new(bpm_pill.x + 10.0, bpm_pill.y, 65.0, bpm_pill.h);
-            r.draw_mono_text(
-                &format!("{:.0} BPM", snap.estimated_bpm.round()),
-                bpm_rect,
-                10.8,
-                600,
-                Theme::TEXT_PRIMARY,
-                TextAlign::Center,
-                true,
-            );
-            let kiai_badge = RectF::new(bpm_pill.x + 79.0, bpm_pill.y + 3.0, 46.0, 18.0);
-            r.fill_rounded_rect(kiai_badge, 9.0, Color::rgba(255, 255, 255, 0.18));
+            let kiai_badge = RectF::new(bpm_pill.right() - 49.0, bpm_pill.y + 3.0, 46.0, 18.0);
+            r.fill_rounded_rect(kiai_badge, 9.0, Color::rgba(255, 255, 255, 0.18 * kiai_t));
             r.draw_text(
                 "副歌",
                 kiai_badge,
                 10.5,
                 600,
-                Theme::TEXT_PRIMARY,
+                Theme::TEXT_PRIMARY.with_alpha(Theme::TEXT_PRIMARY.a * kiai_t),
                 TextAlign::Center,
                 true,
                 false,
             );
-        } else {
-            r.draw_mono_text(
-                &format!("{:.0} BPM", snap.estimated_bpm.round()),
-                bpm_pill,
-                10.8,
-                600,
-                Theme::TEXT_PRIMARY,
-                TextAlign::Center,
-                true,
-            );
         }
 
-        if self.menu_open {
+        if self.menu_open || self.menu_t > 0.0 {
             let mode = crate::audio_viz::get_kiai_detector_mode();
             let mut rows = vec![
                 VizMenuRow {
@@ -6099,7 +6156,7 @@ impl VisualizerState {
             VizHitAction::ToggleSoundstageColorMode,
         ));
 
-        draw_viz_card(r, panel, "主半圆声场", 120.0);
+        draw_viz_card(r, panel, "主半圆声场", panel.w - 220.0);
 
         let readout = if snap.active_signal || snap.paused {
             format!(
@@ -6776,7 +6833,13 @@ impl VisualizerState {
         panel: RectF,
         snap: &LiveVisualizerSnapshot,
     ) {
-        const BAND_NAMES: [&str; 5] = ["低频", "中低", "中频", "中高", "高频"];
+        // The narrow column only fits the short names; translated ones were cut to "Low", "Low".
+        let band_names: [&str; 5] = match crate::i18n::active_resolved_language() {
+            crate::i18n::ResolvedLang::ZhCn | crate::i18n::ResolvedLang::ZhTw => {
+                ["低频", "中低", "中频", "中高", "高频"]
+            }
+            lang => std::array::from_fn(|b| soundstage_band_label_localized(b, lang)),
+        };
 
         draw_viz_card(r, panel, "分频相位与声宽", panel.w - 24.0);
 
@@ -6841,7 +6904,7 @@ impl VisualizerState {
             // Band color dot + label
             r.fill_circle(inner.x + 4.0, mid_y, 3.2, band_col);
             r.draw_text(
-                BAND_NAMES[b],
+                band_names[b],
                 RectF::new(inner.x + 11.0, mid_y - 7.0, lbl_w - 11.0, 14.0),
                 10.2,
                 500,
@@ -7499,7 +7562,7 @@ impl VisualizerState {
         );
 
         self.custom_viz_controls.clear();
-        if self.menu_open {
+        if self.menu_open || self.menu_t > 0.0 {
             let rows = self.audiolink_menu_rows(r);
             self.draw_viz_menu(
                 r,
@@ -10432,6 +10495,41 @@ mod tests {
         viz.set_curved_stage_bg(CurvedStageBg::ContourNebula);
         assert_eq!(viz.curved_stage_bg(), CurvedStageBg::ContourNebula);
         assert_eq!(viz.audiolink_bus().curved_stage_bg(), CurvedStageBg::ContourNebula);
+    }
+
+    #[test]
+    fn menu_and_style_reveals_report_their_motion_and_end_exactly() {
+        let mut viz = VisualizerState::default();
+        viz.last_dt_sec = 1.0 / 60.0;
+        assert!(!viz.has_switcher_motion());
+        viz.apply_local_action(&VizHitAction::ToggleMenu);
+        let settle = |viz: &mut VisualizerState| {
+            let mut frames = 0;
+            while viz.has_switcher_motion() {
+                viz.step_reveals();
+                frames += 1;
+                assert!(frames < 60, "a reveal must end");
+            }
+            frames
+        };
+        assert!(settle(&mut viz) > 4);
+        assert_eq!(viz.menu_t, 1.0);
+        viz.apply_local_action(&VizHitAction::CloseMenu);
+        assert!(viz.menu_t > 0.0, "fades out after it was closed");
+        settle(&mut viz);
+        assert_eq!(viz.menu_t, 0.0);
+
+        viz.apply_local_action(&VizHitAction::SelectStyle(VizStyle::OsuCircle));
+        assert_eq!(viz.style_t, 0.0);
+        settle(&mut viz);
+        assert_eq!(viz.style_t, 1.0);
+
+        viz.last_reduce_motion = true;
+        viz.apply_local_action(&VizHitAction::ToggleMenu);
+        viz.step_reveals();
+        assert_eq!(viz.menu_t, 1.0, "no motion when motion is reduced");
+        viz.drop_menu();
+        assert!(!viz.is_menu_open() && !viz.has_switcher_motion());
     }
 
     #[test]

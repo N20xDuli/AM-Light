@@ -4006,6 +4006,8 @@ fn mutex_recover<'a, T>(lock: &'a Mutex<T>, name: &str) -> std::sync::MutexGuard
 pub const FOLLOW_SYSTEM_DEFAULT_DEVICE_ID: &str = "__system_default__";
 
 pub const WM_APP_AUDIO_WAKE: u32 = 0x8000 + 41;
+/// `wParam` of a `WM_APP_AUDIO_WAKE` that only announces a queued message, not a visible change.
+pub const WAKE_DRAIN_ONLY: usize = 1;
 
 /// Returns `true` when `device_id` represents "Follow System Default" output mode
 /// (`""` or `FOLLOW_SYSTEM_DEFAULT_DEVICE_ID`).

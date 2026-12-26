@@ -16,6 +16,89 @@ pub enum StartRequest {
     Native(u64),
 }
 
+#[derive(Default)]
+pub(in crate::app_ui) struct NewestStart {
+    seq: u64,
+    /// Pause was pressed before the song could be heard.
+    pub(in crate::app_ui) paused: bool,
+}
+
+/// Goes along with a start in the background, which takes seconds. Once the user has chosen
+/// something else, its player must not be told to play and its answer must not be shown.
+#[derive(Clone)]
+pub(in crate::app_ui) struct StartTicket {
+    seq: u64,
+    newest: tokio::sync::watch::Receiver<NewestStart>,
+}
+
+impl StartTicket {
+    pub(in crate::app_ui) fn is_newest(&self) -> bool {
+        self.newest.borrow().seq == self.seq
+    }
+
+    /// The song has to come up paused. The web player, Spotify and the Apple Music client play
+    /// every song they are given.
+    pub(in crate::app_ui) fn is_paused(&self) -> bool {
+        let newest = self.newest.borrow();
+        newest.seq == self.seq && newest.paused
+    }
+
+    /// Completes `work`, or gives it up with `None` as soon as there is a newer start.
+    pub(in crate::app_ui) async fn unless_outdated<T>(
+        &self,
+        work: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        let mut newest = self.newest.clone();
+        tokio::select! {
+            _ = newest.wait_for(|n| n.seq != self.seq) => None,
+            res = work => Some(res),
+        }
+    }
+
+    pub(in crate::app_ui) fn failed(&self, error: impl Into<String>, auto: bool) -> AsyncMsg {
+        AsyncMsg::TrackStartFailed {
+            request: StartRequest::Ui(self.seq),
+            error: error.into(),
+            auto,
+        }
+    }
+}
+
+/// Commands that replace each other (Play and Pause, volume) and are sent faster than a player
+/// answers. They reach it one at a time and only the newest of those still waiting does, so the
+/// state chosen last is the one that stays.
+#[derive(Clone, Default)]
+pub(in crate::app_ui) struct CommandLane {
+    newest: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    busy: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+pub(in crate::app_ui) struct CommandTurn {
+    seq: u64,
+    lane: CommandLane,
+}
+
+impl CommandLane {
+    pub(in crate::app_ui) fn enter(&self) -> CommandTurn {
+        CommandTurn {
+            seq: self.newest.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1,
+            lane: self.clone(),
+        }
+    }
+}
+
+impl CommandTurn {
+    pub(in crate::app_ui) fn is_newest(&self) -> bool {
+        self.lane.newest.load(std::sync::atomic::Ordering::Acquire) == self.seq
+    }
+
+    /// `None` when a newer command has taken over.
+    pub(in crate::app_ui) async fn wait(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let turn = self.lane.busy.lock().await;
+        self.is_newest().then_some(turn)
+    }
+}
+
 /// A press on a queue row, which becomes a reorder once the pointer moves.
 #[derive(Clone, Copy, Debug)]
 pub struct QueueRowDrag {
@@ -24,8 +107,28 @@ pub struct QueueRowDrag {
     pub moved: bool,
 }
 
-fn same_queue_song(a: &AgentTrackInput, b: &AgentTrackInput) -> bool {
+pub(in crate::app_ui) fn same_queue_song(a: &AgentTrackInput, b: &AgentTrackInput) -> bool {
     (!a.id.is_empty() && a.id == b.id) || (a.name == b.name && a.artist_name == b.artist_name)
+}
+
+/// Whether NetEase refuses to play `tr`. A VIP account may play what only lacks a subscription.
+pub(in crate::app_ui) fn ne_track_blocked(tr: &AgentTrackInput, is_vip: bool) -> bool {
+    let acc = netease_api::inspect_ne_track_access(tr);
+    acc.play == netease_api::NePlayAccess::Unavailable
+        && (acc.no_copyright || !acc.requires_vip || !is_vip)
+}
+
+/// Where a list whose Play button was pressed starts: at `idx`, or at the next song after it that
+/// can be played. `idx` when there is none.
+pub(in crate::app_ui) fn first_playable(
+    list: &[AgentTrackInput],
+    idx: usize,
+    is_vip: bool,
+) -> usize {
+    (idx..list.len())
+        .chain(0..idx)
+        .find(|&i| !ne_track_blocked(&list[i], is_vip))
+        .unwrap_or(idx)
 }
 
 impl AppUi {
@@ -81,6 +184,14 @@ impl AppUi {
         }
     }
 
+    /// Whether AM Light can start this song itself. One that another player is playing has no source
+    /// here; queued all the same, it would keep Next and Previous from reaching that player.
+    pub(in crate::app_ui) fn can_queue(&self, tr: &AgentTrackInput) -> bool {
+        let external = PlaybackBackend::ExternalSmtc;
+        track_playback_backend(tr, self.settings.playback_backend) != external
+            && (self.effective_playing_backend() != external || !tr.effective_adam_id().is_empty())
+    }
+
     /// Index of the current song in `base` (see [`Self::base_queue_tracks`]).
     pub(in crate::app_ui) fn current_base_index(&self, base: &[AgentTrackInput]) -> Option<usize> {
         if self.hybrid_queue_active && !self.hybrid_queue.is_empty() {
@@ -131,13 +242,15 @@ impl AppUi {
         current.map_or(0, |i| i + 1)
     }
 
-    /// Plays `tr` right after the current song; the list goes on behind it.
-    pub(in crate::app_ui) fn play_inserted_track(&mut self, tr: AgentTrackInput) {
+    /// Puts `tracks` right after the current song and plays the last of them; the list goes on
+    /// behind it.
+    fn play_inserted_tracks(&mut self, tracks: Vec<AgentTrackInput>) {
         let at = if self.hybrid_queue_active && !self.hybrid_queue.is_empty() {
             (self.hybrid_queue_index + 1).min(self.hybrid_queue.len())
         } else {
             self.adopt_engine_queue()
         };
+        let skipped = tracks.len().saturating_sub(1);
         if !self.hybrid_original_queue.is_empty() {
             let original_at = at
                 .checked_sub(1)
@@ -148,20 +261,43 @@ impl AppUi {
                         .position(|t| same_queue_song(t, cur))
                 })
                 .map_or(self.hybrid_original_queue.len(), |p| p + 1);
-            self.hybrid_original_queue.insert(original_at, tr.clone());
+            self.hybrid_original_queue
+                .splice(original_at..original_at, tracks.iter().cloned());
         }
-        self.hybrid_queue.insert(at, tr);
-        self.play_single_hybrid_track_at(at, None);
+        self.hybrid_queue.splice(at..at, tracks);
+        self.play_single_hybrid_track_at(at + skipped, None);
     }
 
     /// Starts the first "play next" song, if there is one.
     pub(in crate::app_ui) fn play_queued_next(&mut self) -> bool {
-        let Some(tr) = self.play_next_queue.pop_front() else {
+        self.play_waiting_song(0)
+    }
+
+    /// Starts the "play next" song at `idx`. Those in front of it are skipped, not kept waiting.
+    pub(in crate::app_ui) fn play_waiting_song(&mut self, idx: usize) -> bool {
+        if idx >= self.play_next_queue.len() {
             return false;
-        };
+        }
+        let tracks: Vec<AgentTrackInput> = self.play_next_queue.drain(..=idx).collect();
         self.play_next_changed();
-        self.play_inserted_track(tr);
+        self.play_inserted_tracks(tracks);
         true
+    }
+
+    /// Makes every start still under way an outdated one.
+    pub(in crate::app_ui) fn new_start_request(&mut self) {
+        self.play_start_seq = self.play_start_seq.wrapping_add(1);
+        self.newest_start.send_replace(NewestStart {
+            seq: self.play_start_seq,
+            paused: false,
+        });
+    }
+
+    pub(in crate::app_ui) fn start_ticket(&self) -> StartTicket {
+        StartTicket {
+            seq: self.play_start_seq,
+            newest: self.newest_start.subscribe(),
+        }
     }
 
     pub(in crate::app_ui) fn clear_playback_loading(&mut self) {
@@ -184,7 +320,7 @@ impl AppUi {
     pub(in crate::app_ui) fn note_container_start(&mut self) {
         self.note_user_navigation();
         self.pending_hybrid_start = None;
-        self.play_start_seq = self.play_start_seq.wrapping_add(1);
+        self.new_start_request();
     }
 
     /// Transport commands while the mixed queue's song still has to be started (restored from the
@@ -388,6 +524,7 @@ impl AppUi {
             None => {}
         }
         self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
+        self.queue_row_was_removed(idx);
     }
 
     /// Moves row `from` so that it ends up at row `to`. "Play next" songs sit in front of the rest
@@ -438,18 +575,6 @@ impl AppUi {
         self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
     }
 
-    /// Row of the queue popover a song dragged to `y` would drop on.
-    pub(in crate::app_ui) fn queue_drop_row(&self, y: f32) -> usize {
-        let first = self.cached_queue_upcoming_at;
-        let end = if self.base_queue_editable() {
-            self.cached_queue_tracks.len()
-        } else {
-            first + self.play_next_queue.len()
-        };
-        let rel = y - (self.queue_popover_rect.y + 40.0) + self.queue_scroll_y;
-        ((rel / 40.0).floor().max(0.0) as usize).clamp(first, end.saturating_sub(1).max(first))
-    }
-
     /// Picks up row `idx` of the queue popover. The current and past songs cannot be moved, so a
     /// press on them stays an ordinary click.
     pub(in crate::app_ui) fn begin_queue_row_drag(&mut self, idx: usize, y: f32) -> bool {
@@ -486,7 +611,9 @@ impl AppUi {
         if !moved {
             self.execute_action(UiAction::JumpQueueIndex(drag.from));
         } else if self.queue_popover_rect.inset(-40.0, -40.0).contains(x, y) {
-            self.move_queue_row(drag.from, self.queue_drop_row(y));
+            let to = self.queue_drop_row(y);
+            self.move_queue_row(drag.from, to);
+            self.queue_fx.row_moved(drag.from, to);
         }
     }
 

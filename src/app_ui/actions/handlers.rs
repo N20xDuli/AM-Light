@@ -14,6 +14,10 @@ impl AppUi {
             return;
         }
         if let Some(entry) = self.nav_history.pop() {
+            self.nav_forward.push(NavHistoryEntry {
+                route: self.route.clone(),
+                scroll_y: self.scroll_y.max(0.0),
+            });
             let be = self.settings.playback_backend;
             let restored_detail = if let PageRoute::ContainerDetail {
                 ref kind,
@@ -68,12 +72,11 @@ impl AppUi {
                 if let Some(ref mut ab) = self.album_bg_expand {
                     if !self.settings.reduce_motion && start_expand_t > 0.02 {
                         ab.is_closing = true;
+                        // Without a card to fly back to, the colour fades with the page.
+                        ab.origin_from_card = return_target_meta.is_some();
                         ab.underlay_palette = None;
                         ab.palette_transitioning = false;
-                        self.album_bg_expand_spring.mass = 1.0;
-                        self.album_bg_expand_spring.stiffness = 380.0;
-                        self.album_bg_expand_spring.damping = 39.0;
-                        self.album_bg_expand_spring.target = 0.0;
+                        self.album_bg_expand_spring.aim(0.0, pace::PANEL);
                         linked_retract = true;
                     } else {
                         self.album_bg_expand = None;
@@ -125,7 +128,7 @@ impl AppUi {
                                     let rt = (la.started_at.elapsed().as_secs_f32()
                                         / la.duration_sec)
                                         .clamp(0.0, 1.0);
-                                    1.0 - (1.0 - rt).powi(4)
+                                    pace::settle(rt)
                                 };
                                 let mid_r = RectF::new(
                                     la.from_rect.x + (hero_rect.x - la.from_rect.x) * ease,
@@ -192,7 +195,7 @@ impl AppUi {
                 let prev_pal = self
                     .album_bg_expand
                     .as_ref()
-                    .filter(|a| !a.is_closing)
+                    .filter(|a| !a.is_closing && a.palette_resolved)
                     .map(|a| a.palette);
                 let prev_derived = self
                     .album_bg_expand
@@ -218,6 +221,7 @@ impl AppUi {
                     derived: init_derived,
                     derived_palette_tag: init_pal,
                     palette_resolved: prev_pal.is_some(),
+                    strength: prev_pal.and(self.album_bg_expand.as_ref()).map_or(0.0, |a| a.strength),
                     underlay_palette: None,
                     underlay_derived: None,
                     palette_transitioning: false,
@@ -261,8 +265,8 @@ impl AppUi {
             self.last_detail_hero_rect = None;
             let restored_scroll = entry.scroll_y.max(0.0);
             self.route = entry.route.clone();
-            self.route_trans = if self.settings.reduce_motion { 1.0 } else { 0.0 };
-            self.route_trans_dir = -1.0;
+            self.begin_route_transition(-1.0);
+            self.scroll_restore = ScrollRestore::to(restored_scroll);
             self.scroll_y = restored_scroll;
             self.scroll_target_y = restored_scroll;
             self.scroll_vel_y = 0.0;
@@ -356,6 +360,7 @@ impl AppUi {
         // NetEase containers & stations (`ne-station`, `ne-playlist`, `ne-album`, `ne-daily`, `ne-song`)
         if kind.starts_with("ne-") || self.settings.playback_backend == PlaybackBackend::NetEase {
             let is_personal_fm = kind == "ne-station" && id == "fm";
+            let is_vip = self.netease_account.is_vip;
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
             let ck = non_empty_opt(&self.settings.netease_cookie);
@@ -366,10 +371,12 @@ impl AppUi {
             }
             let effective_shuffle = !is_personal_fm && (shuffle || self.shuffle_on);
             self.note_container_start();
+            let ticket = self.start_ticket();
             self.activate_playing_backend(PlaybackBackend::NetEase);
             let fm_gen = if is_personal_fm {
                 self.netease_personal_fm_seen_ids.clear();
                 self.netease_personal_fm_last_err_at = None;
+                self.netease_personal_fm_checked_rev = None;
                 self.netease_personal_fm_gen =
                     self.netease_personal_fm_gen.wrapping_add(1);
                 self.netease_personal_fm_active = true;
@@ -433,7 +440,7 @@ impl AppUi {
                             } else {
                                 0
                             };
-                            (None, si)
+                            (None, first_playable(&tracks, si, is_vip))
                         };
                         match start_fetched_list("netease", tracks, start_idx, transition_gen).await
                         {
@@ -465,7 +472,7 @@ impl AppUi {
                                             result: Err(e),
                                         });
                                     } else {
-                                        let _ = tx.send(AsyncMsg::BannerError(e));
+                                        let _ = tx.send(ticket.failed(e, false));
                                     }
                                 }
                             }
@@ -482,7 +489,7 @@ impl AppUi {
                                         result: Err(msg),
                                     });
                                 } else {
-                                    let _ = tx.send(AsyncMsg::BannerError(msg));
+                                    let _ = tx.send(ticket.failed(msg, false));
                                 }
                             }
                         }
@@ -495,7 +502,7 @@ impl AppUi {
                                 result: Err("没有可播放的歌曲".to_string()),
                             });
                         } else {
-                            let _ = tx.send(AsyncMsg::BannerError("没有可播放的歌曲".to_string()));
+                            let _ = tx.send(ticket.failed("没有可播放的歌曲", false));
                         }
                     }
                     Err(e) => {
@@ -506,7 +513,7 @@ impl AppUi {
                                 result: Err(e),
                             });
                         } else {
-                            let _ = tx.send(AsyncMsg::BannerError(e));
+                            let _ = tx.send(ticket.failed(e, false));
                         }
                     }
                 }
@@ -524,6 +531,7 @@ impl AppUi {
             }
             let effective_shuffle = shuffle || self.shuffle_on;
             self.note_container_start();
+            let ticket = self.start_ticket();
             self.activate_playing_backend(PlaybackBackend::QQMusic);
             let transition_gen = native_player::begin_track_transition_gen();
             self.begin_optimistic_playback_loading(None, Some(id.clone()));
@@ -576,7 +584,7 @@ impl AppUi {
                             }
                             Ok(Err(e)) => {
                                 if !native_player::is_download_cancelled_err(&e) {
-                                    let _ = tx.send(AsyncMsg::BannerError(e));
+                                    let _ = tx.send(ticket.failed(e, false));
                                 }
                             }
                             Err(_) => {
@@ -584,17 +592,15 @@ impl AppUi {
                                     "playback",
                                     "QQMusic container playback start timed out after 25s",
                                 );
-                                let _ = tx.send(AsyncMsg::BannerError(
-                                    "播放超时，请重试".to_string(),
-                                ));
+                                let _ = tx.send(ticket.failed("播放超时，请重试", false));
                             }
                         }
                     }
                     Ok(_) => {
-                        let _ = tx.send(AsyncMsg::BannerError("没有可播放的歌曲".to_string()));
+                        let _ = tx.send(ticket.failed("没有可播放的歌曲", false));
                     }
                     Err(e) => {
-                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        let _ = tx.send(ticket.failed(e, false));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -611,6 +617,7 @@ impl AppUi {
             }
             let effective_shuffle = shuffle || self.shuffle_on;
             self.note_container_start();
+            let ticket = self.start_ticket();
             self.activate_playing_backend(PlaybackBackend::KuGou);
             let transition_gen = native_player::begin_track_transition_gen();
             self.begin_optimistic_playback_loading(None, Some(id.clone()));
@@ -663,7 +670,7 @@ impl AppUi {
                             }
                             Ok(Err(e)) => {
                                 if !native_player::is_download_cancelled_err(&e) {
-                                    let _ = tx.send(AsyncMsg::BannerError(e));
+                                    let _ = tx.send(ticket.failed(e, false));
                                 }
                             }
                             Err(_) => {
@@ -671,17 +678,15 @@ impl AppUi {
                                     "playback",
                                     "KuGou container playback start timed out after 25s",
                                 );
-                                let _ = tx.send(AsyncMsg::BannerError(
-                                    "播放超时，请重试".to_string(),
-                                ));
+                                let _ = tx.send(ticket.failed("播放超时，请重试", false));
                             }
                         }
                     }
                     Ok(_) => {
-                        let _ = tx.send(AsyncMsg::BannerError("没有可播放的歌曲".to_string()));
+                        let _ = tx.send(ticket.failed("没有可播放的歌曲", false));
                     }
                     Err(e) => {
-                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        let _ = tx.send(ticket.failed(e, false));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -705,6 +710,7 @@ impl AppUi {
             }
             let effective_shuffle = shuffle || self.shuffle_on;
             self.note_container_start();
+            let ticket = self.start_ticket();
             self.activate_playing_backend(PlaybackBackend::Local);
             let transition_gen = native_player::begin_track_transition_gen();
             self.begin_optimistic_playback_loading(None, Some(id.clone()));
@@ -758,7 +764,7 @@ impl AppUi {
                             }
                             Ok(Err(e)) => {
                                 if !native_player::is_download_cancelled_err(&e) {
-                                    let _ = tx.send(AsyncMsg::BannerError(e));
+                                    let _ = tx.send(ticket.failed(e, false));
                                 }
                             }
                             Err(_) => {
@@ -766,17 +772,15 @@ impl AppUi {
                                     "playback",
                                     "Local container playback start timed out after 25s",
                                 );
-                                let _ = tx.send(AsyncMsg::BannerError(
-                                    "播放超时，请重试".to_string(),
-                                ));
+                                let _ = tx.send(ticket.failed("播放超时，请重试", false));
                             }
                         }
                     }
                     Ok(_) => {
-                        let _ = tx.send(AsyncMsg::BannerError("没有可播放的歌曲".to_string()));
+                        let _ = tx.send(ticket.failed("没有可播放的歌曲", false));
                     }
                     Err(e) => {
-                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        let _ = tx.send(ticket.failed(e, false));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -798,6 +802,7 @@ impl AppUi {
             }
             let effective_shuffle = shuffle || self.shuffle_on;
             self.note_container_start();
+            let ticket = self.start_ticket();
             self.activate_playing_backend(PlaybackBackend::Bilibili);
             let open_stage_now =
                 kind == "bili-video" && (self.is_bili_video_mode() || self.bili_video_stage.open);
@@ -898,7 +903,7 @@ impl AppUi {
                             }
                             Ok(Err(e)) => {
                                 if !native_player::is_download_cancelled_err(&e) {
-                                    let _ = tx.send(AsyncMsg::BannerError(e));
+                                    let _ = tx.send(ticket.failed(e, false));
                                 }
                             }
                             Err(_) => {
@@ -906,17 +911,15 @@ impl AppUi {
                                     "playback",
                                     "Bilibili container playback start timed out after 25s",
                                 );
-                                let _ = tx.send(AsyncMsg::BannerError(
-                                    "播放超时，请重试".to_string(),
-                                ));
+                                let _ = tx.send(ticket.failed("播放超时，请重试", false));
                             }
                         }
                     }
                     Ok(_) => {
-                        let _ = tx.send(AsyncMsg::BannerError("没有可播放的歌曲".to_string()));
+                        let _ = tx.send(ticket.failed("没有可播放的歌曲", false));
                     }
                     Err(e) => {
-                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        let _ = tx.send(ticket.failed(e, false));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -944,6 +947,7 @@ impl AppUi {
             }
             let effective_shuffle = shuffle || self.shuffle_on;
             self.note_container_start();
+            let ticket = self.start_ticket();
             self.activate_playing_backend(PlaybackBackend::Spotify);
             self.begin_optimistic_playback_loading(None, Some(id.clone()));
             self.rt.spawn(async move {
@@ -968,7 +972,7 @@ impl AppUi {
                         .map(|d| d.tracks)
                 };
                 let tok_opt = (!tok.is_empty()).then_some(tok.as_str());
-                if get_active_playing_backend() != PlaybackBackend::Spotify {
+                if get_active_playing_backend() != PlaybackBackend::Spotify || !ticket.is_newest() {
                     return;
                 }
                 match tracks_res {
@@ -984,7 +988,7 @@ impl AppUi {
                         )
                         .await
                         {
-                            Ok(Ok(st)) => {
+                            Ok(Ok(mut st)) => {
                                 let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                                     spotify_player::get_status(),
                                 ));
@@ -992,13 +996,21 @@ impl AppUi {
                                     let _ = spotify_player::control("pause", None, tok_opt).await;
                                     return;
                                 }
+                                if !ticket.is_newest() {
+                                    return;
+                                }
+                                if ticket.is_paused() {
+                                    st = spotify_player::control("pause", None, tok_opt)
+                                        .await
+                                        .unwrap_or(st);
+                                }
                                 let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                             }
                             Ok(Err(e)) => {
                                 let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                                     spotify_player::get_status(),
                                 ));
-                                let _ = tx.send(AsyncMsg::BannerError(e));
+                                let _ = tx.send(ticket.failed(e, false));
                             }
                             Err(_) => {
                                 crate::logger::error(
@@ -1008,19 +1020,15 @@ impl AppUi {
                                 let _ = tx.send(AsyncMsg::SpotifyStatusUpdated(
                                     spotify_player::get_status(),
                                 ));
-                                let _ = tx.send(AsyncMsg::BannerError(
-                                    "播放超时，请重试".to_string(),
-                                ));
+                                let _ = tx.send(ticket.failed("播放超时，请重试", false));
                             }
                         }
                     }
                     Ok(_) => {
-                        let _ = tx.send(AsyncMsg::BannerError(
-                            "没有可播放的歌曲".to_string(),
-                        ));
+                        let _ = tx.send(ticket.failed("没有可播放的歌曲", false));
                     }
                     Err(e) => {
-                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        let _ = tx.send(ticket.failed(e, false));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -1034,6 +1042,7 @@ impl AppUi {
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
             self.note_container_start();
+            let ticket = self.start_ticket();
             self.activate_playing_backend(PlaybackBackend::AppleMusicWeb);
             if shuffle {
                 self.apply_shuffle_mode(true);
@@ -1045,7 +1054,12 @@ impl AppUi {
                 let res = tokio::time::timeout(
                     std::time::Duration::from_secs(25),
                     async {
-                        if kind == "songs" {
+                        // Opening the player can take seconds, and several starts may wait for it.
+                        web_am_player::ensure_started(&sf, !hide_w).await?;
+                        if !ticket.is_newest() {
+                            return Ok(None);
+                        }
+                        let started = if kind == "songs" {
                             let tr = AgentTrackInput {
                                 id: id.clone(),
                                 catalog_id: Some(id.clone()),
@@ -1055,7 +1069,8 @@ impl AppUi {
                             web_am_player::play_tracks(vec![tr], 0, &sf, hide_w).await
                         } else {
                             web_am_player::play_container(&kind, &id, &sf, hide_w).await
-                        }
+                        };
+                        started.map(Some)
                     },
                 )
                 .await;
@@ -1066,19 +1081,22 @@ impl AppUi {
                 }
                 match res {
                     Ok(Ok(st)) => {
-                        let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                        if let Some(mut st) = st.filter(|_| ticket.is_newest()) {
+                            if ticket.is_paused() {
+                                st = web_am_player::control("pause", None).await.unwrap_or(st);
+                            }
+                            let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                        }
                     }
                     Ok(Err(e)) => {
-                        let _ = tx.send(AsyncMsg::BannerError(e));
+                        let _ = tx.send(ticket.failed(e, false));
                     }
                     Err(_) => {
                         crate::logger::error(
                             "playback",
                             "Web AM container playback start timed out after 25s",
                         );
-                        let _ = tx.send(AsyncMsg::BannerError(
-                            "播放超时，请重试".to_string(),
-                        ));
+                        let _ = tx.send(ticket.failed("播放超时，请重试", false));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -1127,33 +1145,49 @@ impl AppUi {
             am_agent::set_desired_shuffle(true);
         }
         self.note_container_start();
+        let ticket = self.start_ticket();
         self.activate_playing_backend(PlaybackBackend::AppleMusicNative);
         self.begin_optimistic_playback_loading(None, Some(id.clone()));
         self.rt.spawn(async move {
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(25),
-                am_agent::play_container_by_api(kind, id, utok, Some(sf)),
-            )
-            .await
-            {
-                Ok(Ok(st)) => {
+            // Fetching the songs takes a while; a song chosen meanwhile must not be replaced.
+            let started = ticket
+                .unless_outdated(tokio::time::timeout(
+                    std::time::Duration::from_secs(25),
+                    am_agent::play_container_by_api(kind, id, utok, Some(sf)),
+                ))
+                .await;
+            let Some(started) = started else {
+                if get_active_playing_backend() != PlaybackBackend::AppleMusicNative {
+                    // The client may have been told to play already.
+                    let _ = tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
+                }
+                return;
+            };
+            match started {
+                Ok(Ok(mut st)) => {
                     if get_active_playing_backend() != PlaybackBackend::AppleMusicNative {
                         let _ = tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
                         return;
                     }
+                    if ticket.is_paused() {
+                        // Pressed while the songs were still being fetched.
+                        if let Ok(Ok(paused)) =
+                            tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await
+                        {
+                            st = paused;
+                        }
+                    }
                     let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
                 }
                 Ok(Err(e)) => {
-                    let _ = tx.send(AsyncMsg::BannerError(e));
+                    let _ = tx.send(ticket.failed(e, false));
                 }
                 Err(_) => {
                     crate::logger::error(
                         "playback",
                         "AM Native container playback start timed out after 25s",
                     );
-                    let _ = tx.send(AsyncMsg::BannerError(
-                        "播放超时，请重试".to_string(),
-                    ));
+                    let _ = tx.send(ticket.failed("播放超时，请重试", false));
                 }
             }
             Self::post_ui_wake(hwnd);
@@ -1174,6 +1208,7 @@ impl AppUi {
             return;
         }
         self.note_container_start();
+        let ticket = self.start_ticket();
         self.clear_netease_personal_fm();
         self.apply_shuffle_mode(false);
         self.activate_playing_backend(PlaybackBackend::NetEase);
@@ -1276,7 +1311,7 @@ impl AppUi {
                                 }
                                 Ok(Err(e)) => {
                                     if !native_player::is_download_cancelled_err(&e) {
-                                        let _ = tx.send(AsyncMsg::BannerError(e));
+                                        let _ = tx.send(ticket.failed(e, false));
                                     }
                                 }
                                 Err(_) => {
@@ -1284,30 +1319,23 @@ impl AppUi {
                                         "playback",
                                         "StartNetEaseHeartbeatMode timed out after 25s",
                                     );
-                                    let _ = tx.send(AsyncMsg::ClearPlaybackLoading);
-                                    let _ = tx.send(AsyncMsg::BannerError(
-                                        "播放超时，请重试"
-                                            .to_string(),
-                                    ));
+                                    let _ = tx.send(ticket.failed("播放超时，请重试", false));
                                 }
                             }
                         }
                         Ok(_) => {
                             fail_native_start(transition_gen).await;
-                            let _ = tx.send(AsyncMsg::BannerError(
-                                "“我喜欢的音乐”中没有歌曲"
-                                    .to_string(),
-                            ));
+                            let _ = tx.send(ticket.failed("“我喜欢的音乐”中没有歌曲", false));
                         }
                         Err(e) => {
                             fail_native_start(transition_gen).await;
-                            let _ = tx.send(AsyncMsg::BannerError(e));
+                            let _ = tx.send(ticket.failed(e, false));
                         }
                     }
                 }
                 Err(e) => {
                     fail_native_start(transition_gen).await;
-                    let _ = tx.send(AsyncMsg::BannerError(e));
+                    let _ = tx.send(ticket.failed(e, false));
                 }
             }
             Self::post_ui_wake(hwnd);
@@ -1929,6 +1957,12 @@ impl AppUi {
             let ne_ck_m = std::sync::Arc::clone(&ne_ck);
             let qq_ck_m = std::sync::Arc::clone(&qq_ck);
             let sp_tok_m = std::sync::Arc::clone(&sp_tok);
+            let chinese_names = std::sync::Arc::new(match target {
+                PlaybackBackend::NetEase | PlaybackBackend::QQMusic => {
+                    am_api::chinese_song_names(&tracks, &sf, (*utok).clone()).await
+                }
+                _ => Default::default(),
+            });
             let mut prog_throttle =
                 PlaylistProgressThrottle::new(PLAYLIST_TRANSFER_PROGRESS_THROTTLE_MS);
 
@@ -1942,7 +1976,11 @@ impl AppUi {
                     let ne_i = std::sync::Arc::clone(&ne_ck_m);
                     let qq_i = std::sync::Arc::clone(&qq_ck_m);
                     let sp_i = std::sync::Arc::clone(&sp_tok_m);
+                    let chinese_names = std::sync::Arc::clone(&chinese_names);
                     async move {
+                        let (name, artist) = am_api::apple_song_number(&src)
+                            .and_then(|id| chinese_names.get(id))
+                            .map_or((&src.name, &src.artist_name), |(name, artist)| (name, artist));
                         match target {
                             PlaybackBackend::AppleMusicNative
                             | PlaybackBackend::AppleMusicWeb => {
@@ -1957,8 +1995,8 @@ impl AppUi {
                             }
                             PlaybackBackend::NetEase => {
                                 netease_api::search_best_song_match(
-                                    &src.name,
-                                    &src.artist_name,
+                                    name,
+                                    artist,
                                     src.duration_sec,
                                     (!ne_i.is_empty()).then_some(ne_i.as_str()),
                                 )
@@ -1966,8 +2004,8 @@ impl AppUi {
                             }
                             PlaybackBackend::QQMusic => {
                                 qq_api::search_best_song_match(
-                                    &src.name,
-                                    &src.artist_name,
+                                    name,
+                                    artist,
                                     src.duration_sec,
                                     qq_i.as_deref(),
                                 )

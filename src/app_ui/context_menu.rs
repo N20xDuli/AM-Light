@@ -1,6 +1,16 @@
 use super::*;
 
 const DL_LOCKED_HINT: &str = "已锁定（鼠标穿透）";
+/// Measures of the menu that switches the source.
+/// Width of the column for check marks, in menus that have any.
+const MENU_MARK_W: f32 = 20.0;
+/// Minus, value and plus of the row for the lyrics offset.
+const STEPPER_W: f32 = 128.0;
+const FOOTER_MENU_PAD: f32 = 8.0;
+const FOOTER_MENU_ROW_H: f32 = 30.0;
+const FOOTER_MENU_TITLE_H: f32 = 24.0;
+const FOOTER_MENU_DIVIDER_H: f32 = 9.0;
+const FOOTER_MENU_SETTINGS_H: f32 = 44.0;
 
 /// Computes the screen-clamped rectangle and horizontal opening side (`true` = right of parent)
 /// for a cascading floating submenu anchored to `anchor_row` inside `parent_rect`.
@@ -91,6 +101,13 @@ enum CascadingSubmenuItem {
         action: UiAction,
         selected: bool,
     },
+    /// Named by the user or the catalog: never translated.
+    Named {
+        icon: SfIcon,
+        label: String,
+        action: UiAction,
+    },
+    Note(&'static str),
     IconOption {
         icon: SfIcon,
         label: String,
@@ -101,306 +118,32 @@ enum CascadingSubmenuItem {
     Divider,
 }
 
+/// Glyph for an output device, judged by the name Windows gives it.
+pub(in crate::app_ui) fn output_device_icon(name: &str) -> SfIcon {
+    let name = name.to_lowercase();
+    let is = |words: &[&str]| words.iter().any(|w| name.contains(w));
+    if is(&[
+        "headphone", "headset", "earphone", "airpods", "buds", "hands-free", "耳机", "耳機",
+        "头戴", "ヘッドホン", "ヘッドセット", "イヤホン", "헤드폰", "헤드셋", "이어폰",
+    ]) {
+        SfIcon::Headphones
+    } else if is(&["hdmi", "display", "monitor", "显示", "顯示", "ディスプレイ", "디스플레이"]) {
+        SfIcon::Monitor
+    } else {
+        SfIcon::Speaker
+    }
+}
+
 impl AppUi {
     // ========================================================================
     // Floating Popovers (Up Next Queue & Volume/Output Quick Popover) + Banner
     // ========================================================================
-    pub(in crate::app_ui) fn draw_queue_popover(&mut self, r: &mut D2DRenderer, area: RectF) {
-        let is_closing = !self.show_queue_popover;
-        let open_t = if self.settings.reduce_motion {
-            if is_closing { 0.0 } else { 1.0 }
-        } else {
-            self.queue_popover_anim_t.clamp(0.0, 1.0)
-        };
-        if open_t <= 0.012 {
-            return;
-        }
-        let q = self.active_queue_tracks_cached();
-        let pop_w = 336.0f32.min((area.w - 24.0).max(200.0));
-        let pop_h = 368.0f32.min((area.h - 100.0).max(160.0));
-        let min_x = area.x + 12.0;
-        let max_x = (area.right() - pop_w - 12.0).max(min_x);
-        let pop_x = (area.center_x() + Theme::MINI_PLAYER_MAX_WIDTH * 0.5 - pop_w)
-            .min(area.right() - pop_w - 18.0)
-            .clamp(min_x, max_x);
-        let min_y = area.y + 12.0;
-        let max_y = (area.bottom() - pop_h - 12.0).max(min_y);
-        let pop_y = (area.bottom()
-            - Theme::MINI_PLAYER_HEIGHT
-            - Theme::MINI_PLAYER_BOTTOM_MARGIN
-            - pop_h
-            - 10.0)
-            .clamp(min_y, max_y);
-        let computed_pop = RectF::new(pop_x, pop_y, pop_w, pop_h);
-        let pop = if is_closing && self.queue_popover_rect.w > 10.0 && self.queue_popover_rect.h > 10.0
-        {
-            self.queue_popover_rect
-        } else {
-            self.queue_popover_rect = computed_pop;
-            computed_pop
-        };
-        let hit_mark = self.hit_regions.len();
-        if !is_closing {
-            // Swallow background clicks on popover glass so they never click underlying rows!
-            self.hit_regions.push(HitRegion {
-                rect: pop,
-                action: UiAction::SwallowClick,
-            });
-        }
-        let anchor = if self.queue_popover_anchor.w > 4.0 && self.queue_popover_anchor.h > 4.0 {
-            self.queue_popover_anchor
-        } else {
-            RectF::new(pop.right() - 28.0, pop.bottom() + 18.0, 32.0, 32.0)
-        };
-        let pose = compute_liquid_glass_more_pose(pop, anchor, 26.0, open_t, is_closing);
-        r.draw_liquid_glass_more_popover(
-            pose.rect,
-            pose.radius,
-            pose.alpha,
-            pose.shadow_scale,
-            pose.blur_boost,
-            self.glass_off(),
-        );
-        if pose.alpha <= 0.015 {
-            if is_closing {
-                self.hit_regions.truncate(hit_mark);
-            }
-            return;
-        }
-        let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
-        let upcoming_at = self.cached_queue_upcoming_at;
-        let can_clear = self.base_queue_editable() && q.len() > upcoming_at;
-        let clear_w = if can_clear { 56.0 } else { 0.0 };
-        r.draw_text(
-            "待播清单",
-            RectF::new(pop.x + 16.0, pop.y + 12.0, pop.w - 32.0 - clear_w, 22.0),
-            14.0,
-            700,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        if can_clear {
-            let btn = RectF::new(pop.right() - 12.0 - clear_w, pop.y + 9.0, clear_w, 28.0);
-            let hov = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.draw_text(
-                "清除",
-                RectF::new(btn.x, btn.y + 5.0, btn.w - 4.0, 18.0),
-                12.6,
-                500,
-                Theme::accent().with_alpha(if hov { 0.72 } else { 1.0 }),
-                TextAlign::Right,
-                true,
-                false,
-            );
-            self.hit_regions.push(HitRegion {
-                rect: btn,
-                action: UiAction::ClearUpcomingQueue,
-            });
-        }
-
-        if q.is_empty() {
-            self.queue_max_scroll_y = 0.0;
-            self.queue_scroll_y = 0.0;
-            self.queue_scroll_target_y = 0.0;
-            self.queue_scroll_vel_y = 0.0;
-            r.draw_text(
-                "待播清单为空",
-                RectF::new(pop.x + 16.0, pop.center_y() - 14.0, pop.w - 32.0, 28.0),
-                13.0,
-                400,
-                Theme::text_secondary(),
-                TextAlign::Center,
-                true,
-                false,
-            );
-            Self::end_popover_morph_content(r, morph_guard);
-            if is_closing {
-                self.hit_regions.truncate(hit_mark);
-            }
-            return;
-        }
-
-        let list_rect = RectF::new(pop.x + 6.0, pop.y + 40.0, pop.w - 12.0, pop.h - 48.0);
-        let row_stride = 40.0f32;
-        let total_h = (q.len() as f32) * row_stride;
-        self.queue_max_scroll_y = (total_h - list_rect.h).max(0.0);
-        self.queue_scroll_target_y = self.queue_scroll_target_y.clamp(0.0, self.queue_max_scroll_y);
-        self.queue_scroll_y = self.queue_scroll_y.clamp(0.0, self.queue_max_scroll_y);
-
-        // Row being dragged and the row it would drop on; the rows in between make room.
-        let drag = match self.active_drag {
-            Some(ActiveDrag::QueueRow(d)) if d.moved && d.from < q.len() => {
-                let my = self.mouse_pos.1;
-                let edge_step = (300.0 * self.frame_dt.clamp(0.001, 0.05)).max(0.5);
-                let step = if my < list_rect.y + 20.0 {
-                    -edge_step
-                } else if my > list_rect.bottom() - 20.0 {
-                    edge_step
-                } else {
-                    0.0
-                };
-                self.queue_scroll_y =
-                    (self.queue_scroll_y + step).clamp(0.0, self.queue_max_scroll_y);
-                self.queue_scroll_target_y = self.queue_scroll_y;
-                Some((d.from, self.queue_drop_row(my)))
-            }
-            _ => None,
-        };
-
-        let right_pad = if self.queue_max_scroll_y > 1.0 { 16.0 } else { 10.0 };
-        r.push_clip(list_rect);
-        let q_start = (((self.queue_scroll_y / row_stride).floor() as isize) - 1)
-            .clamp(0, q.len() as isize) as usize;
-        let q_end = ((((self.queue_scroll_y + list_rect.h) / row_stride).ceil() as isize) + 1)
-            .clamp(q_start as isize, q.len() as isize) as usize;
-        // The dragged row comes last, on top of the others.
-        let rows = (q_start..q_end)
-            .filter(|i| drag.is_none_or(|(from, _)| *i != from))
-            .chain(drag.map(|(from, _)| from));
-        for idx in rows {
-            let tr = &q[idx];
-            let lifted = drag.is_some_and(|(from, _)| from == idx);
-            let slot = match drag {
-                Some((from, to)) if from == idx => to,
-                Some((from, to)) if from < idx && idx <= to => idx - 1,
-                Some((from, to)) if to <= idx && idx < from => idx + 1,
-                _ => idx,
-            };
-            let y = if lifted {
-                (self.mouse_pos.1 - 19.0)
-                    .clamp(list_rect.y, (list_rect.bottom() - 38.0).max(list_rect.y))
-            } else {
-                list_rect.y + (slot as f32) * row_stride - self.queue_scroll_y
-            };
-            if y + 38.0 < list_rect.y || y > list_rect.bottom() {
-                continue;
-            }
-            let row = RectF::new(pop.x + 10.0, y, pop.w - 10.0 - right_pad, 38.0);
-            let clip_y0 = row.y.max(list_rect.y);
-            let clip_y1 = row.bottom().min(list_rect.bottom());
-            let hit_r = RectF::new(row.x, clip_y0, row.w, (clip_y1 - clip_y0).max(0.0));
-            // By position: the same song may be in the list more than once.
-            let is_cur = match upcoming_at.checked_sub(1) {
-                Some(cur) => idx == cur,
-                None => self
-                    .smtc
-                    .adam_id
-                    .as_deref()
-                    .is_some_and(|a| a == tr.effective_adam_id_str()),
-            };
-            let hovered = drag.is_none()
-                && hit_r.h > 1.0
-                && hit_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-            if lifted {
-                // Opaque: it covers the rows it passes over.
-                let base = Theme::bg_tertiary().with_alpha(1.0);
-                r.fill_rounded_rect(row, 8.0, base.lerp(Theme::text_primary(), 0.14));
-            } else if is_cur {
-                r.fill_rounded_rect(row, 8.0, Theme::row_active());
-            } else if hovered {
-                r.fill_rounded_rect(row, 8.0, Theme::row_hover());
-            }
-            let removable = hovered && self.queue_row_editable(idx, upcoming_at);
-            let text_w = row.w - 46.0 - if removable { 26.0 } else { 0.0 };
-            r.draw_text(
-                &format!("{}.", slot + 1),
-                RectF::new(row.x + 6.0, row.y + 3.0, 26.0, 18.0),
-                11.4,
-                if is_cur { 600 } else { 400 },
-                if is_cur {
-                    Theme::accent()
-                } else {
-                    Theme::text_muted()
-                },
-                TextAlign::Right,
-                true,
-                false,
-            );
-            r.draw_text_raw(
-                &tr.name,
-                RectF::new(row.x + 38.0, row.y + 3.0, text_w, 18.0),
-                13.0,
-                if is_cur { 600 } else { 400 },
-                if is_cur {
-                    Theme::accent()
-                } else {
-                    Theme::text_primary()
-                },
-                TextAlign::Left,
-                true,
-                false,
-            );
-            r.draw_text_raw(
-                &tr.artist_name,
-                RectF::new(row.x + 38.0, row.y + 19.0, text_w, 15.0),
-                11.2,
-                400,
-                Theme::text_secondary(),
-                TextAlign::Left,
-                true,
-                false,
-            );
-            if hit_r.h > 2.0 {
-                self.hit_regions.push(HitRegion {
-                    rect: hit_r,
-                    action: UiAction::JumpQueueIndex(idx),
-                });
-            }
-            if removable {
-                let btn = RectF::new(row.right() - 30.0, row.y + 5.0, 28.0, 28.0);
-                let over = btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-                r.draw_icon(
-                    SfIcon::WinClose,
-                    btn.inset(8.5, 8.5),
-                    if over {
-                        Theme::text_primary()
-                    } else {
-                        Theme::text_secondary()
-                    },
-                );
-                let y0 = btn.y.max(list_rect.y);
-                let y1 = btn.bottom().min(list_rect.bottom());
-                if y1 - y0 > 2.0 {
-                    self.hit_regions.push(HitRegion {
-                        rect: RectF::new(btn.x, y0, btn.w, y1 - y0),
-                        action: UiAction::RemoveQueueIndex(idx),
-                    });
-                }
-            }
-        }
-        r.pop_clip();
-
-        // Translucent scrollbar indicator when queue exceeds viewport
-        if self.queue_max_scroll_y > 1.0 {
-            let track_h = (list_rect.h - 8.0).max(20.0);
-            let thumb_h = ((list_rect.h / total_h.max(1.0)) * track_h).clamp(24.0, track_h);
-            let frac = (self.queue_scroll_y / self.queue_max_scroll_y).clamp(0.0, 1.0);
-            let thumb_y = list_rect.y + 4.0 + frac * (track_h - thumb_h);
-            r.fill_rounded_rect(
-                RectF::new(pop.right() - 8.0, list_rect.y + 4.0, 3.5, track_h),
-                2.0,
-                Theme::ink(0.08),
-            );
-            r.fill_rounded_rect(
-                RectF::new(pop.right() - 8.0, thumb_y, 3.5, thumb_h),
-                2.0,
-                Theme::ink(0.32),
-            );
-        }
-        Self::end_popover_morph_content(r, morph_guard);
-        if is_closing {
-            self.hit_regions.truncate(hit_mark);
-        }
-    }
-
     pub(in crate::app_ui) fn draw_more_popover(&mut self, r: &mut D2DRenderer, area: RectF) {
         let is_closing = !self.show_more_popover;
         let open_t = if self.settings.reduce_motion {
             if is_closing { 0.0 } else { 1.0 }
         } else {
-            self.more_popover_anim_t.clamp(0.0, 1.0)
+            self.more_popover_anim_t
         };
         if open_t <= 0.008 {
             return;
@@ -413,10 +156,11 @@ impl AppUi {
         } else {
             Vec::new()
         };
-        if more_artist_submenu_items.len() < 2 {
+        if more_artist_submenu_items.len() < 2 && !self.more_popover_submenu_devices {
             self.more_popover_artist_submenu_open = false;
         }
         self.more_popover_artist_row_rect = RectF::default();
+        self.more_popover_devices_row_rect = RectF::default();
         let has_album = !self.smtc.album.trim().is_empty();
         let mut content_w = 224.0f32;
         let mut extra_items: Vec<(SfIcon, String, UiAction, bool)> = Vec::with_capacity(3);
@@ -425,7 +169,7 @@ impl AppUi {
             let lbl = format!("前往艺人 · {a}");
             content_w = content_w.max(r.measure_single_line_text_width(&lbl, 13.0, 600).ceil() + 74.0);
             extra_items.push((
-                SfIcon::PersonSquare,
+                SfIcon::Mic,
                 lbl,
                 UiAction::GoToArtistExact(a),
                 false,
@@ -434,7 +178,7 @@ impl AppUi {
             let lbl = format!("前往艺人 ({} 位)", parsed_artists.len());
             content_w = content_w.max(r.measure_single_line_text_width(&lbl, 13.0, 600).ceil() + 88.0);
             extra_items.push((
-                SfIcon::PersonSquare,
+                SfIcon::Mic,
                 lbl,
                 UiAction::ToggleMorePopoverArtistSubmenu,
                 true,
@@ -494,12 +238,12 @@ impl AppUi {
         let mut status_w = 0.0f32;
         if let Some((title, ..)) = exclusive_row.as_ref() {
             content_w = content_w.max(236.0);
-            status_w = status_w.max(text_w(r, title, 12.8, 600) + 108.0);
+            status_w = status_w.max(text_w(r, title, 13.0, 500) + 108.0);
         }
         let dl_show_unlock =
             self.settings.desktop_lyrics_enabled && self.settings.desktop_lyrics_locked;
         let dl_right_reserve = if dl_show_unlock { 132.0 } else { 84.0 };
-        status_w = status_w.max(text_w(r, "桌面悬浮歌词", 12.8, 600) + 24.0 + dl_right_reserve);
+        status_w = status_w.max(text_w(r, "桌面悬浮歌词", 13.0, 500) + 24.0 + dl_right_reserve);
         if dl_show_unlock {
             let hint_w = text_w(r, DL_LOCKED_HINT, 10.8, 500) + 24.0 + dl_right_reserve;
             status_w = status_w.max(hint_w.min(256.0));
@@ -508,13 +252,16 @@ impl AppUi {
             .clamp(224.0, 254.0)
             .max(status_w.min(312.0))
             .min((area.w - 24.0).max(200.0));
-        let exclusive_sub_h = exclusive_row.as_ref().map_or(0.0, |(_, sub, ..)| {
-            r.measure_wrapped_text_height(sub, pop_w - 108.0, 10.8, 500).ceil().max(16.0)
-        });
-        let exclusive_sec_h = if exclusive_row.is_some() {
-            36.0 + exclusive_sub_h
-        } else {
-            0.0
+        let exclusive_sub_h = match exclusive_row.as_ref() {
+            Some((_, sub, ..)) if !sub.is_empty() => {
+                r.measure_wrapped_text_height(sub, pop_w - 108.0, 10.8, 500).ceil().max(16.0)
+            }
+            _ => 0.0,
+        };
+        let exclusive_sec_h = match exclusive_row {
+            Some(_) if exclusive_sub_h > 0.0 => 36.0 + exclusive_sub_h,
+            Some(_) => 44.0,
+            None => 0.0,
         };
         let dl_sub_h = if dl_show_unlock {
             r.measure_wrapped_text_height(DL_LOCKED_HINT, pop_w - 24.0 - dl_right_reserve, 10.8, 500)
@@ -538,21 +285,13 @@ impl AppUi {
             + extra_sec_h
             + exclusive_sec_h
             + desktop_lyrics_sec_h;
+        // In a very low window the device row is the one to do without.
+        let devices_h = if raw_pop_h + 46.0 <= area.h - 100.0 { 46.0 } else { 0.0 };
+        let raw_pop_h = raw_pop_h + devices_h;
         let pop_h = raw_pop_h.min((area.h - 100.0).max(160.0));
-        let min_x = area.x + 12.0;
-        let max_x = (area.right() - pop_w - 12.0).max(min_x);
         let pop_x = (area.center_x() + Theme::MINI_PLAYER_MAX_WIDTH * 0.5 - pop_w - 40.0)
-            .min(area.right() - pop_w - 24.0)
-            .clamp(min_x, max_x);
-        let min_y = area.y + 12.0;
-        let max_y = (area.bottom() - pop_h - 12.0).max(min_y);
-        let pop_y = (area.bottom()
-            - Theme::MINI_PLAYER_HEIGHT
-            - Theme::MINI_PLAYER_BOTTOM_MARGIN
-            - pop_h
-            - 10.0)
-            .clamp(min_y, max_y);
-        let computed_pop = RectF::new(pop_x, pop_y, pop_w, pop_h);
+            .min(area.right() - pop_w - 24.0);
+        let computed_pop = popover_above_bar(area, pop_x, pop_w, pop_h);
         let pop = if is_closing && self.more_popover_rect.w > 10.0 && self.more_popover_rect.h > 10.0
         {
             self.more_popover_rect
@@ -572,7 +311,14 @@ impl AppUi {
         } else {
             RectF::new(pop.right() - 28.0, pop.bottom() + 18.0, 32.0, 32.0)
         };
-        let pose = compute_liquid_glass_more_pose(pop, anchor, 28.0, open_t, is_closing);
+        let pose = compute_turned_menu_pose(
+            pop,
+            anchor,
+            r.menu_radius(28.0),
+            open_t,
+            is_closing,
+            &self.menu_turns.more,
+        );
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,
@@ -615,18 +361,18 @@ impl AppUi {
         let set_hov = set_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
         let set_hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "settings"), set_hov);
         if set_hov_t > 0.005 {
-            r.fill_rounded_rect(set_btn, set_btn.h * 0.5, lgd_hover_pill(set_hov_t));
+            r.fill_menu_row(set_btn, lgd_hover_pill(set_hov_t));
         }
         r.draw_icon(
             SfIcon::Gear,
-            RectF::new(set_btn.x + 14.0, set_btn.center_y() - 8.5, 17.0, 17.0),
+            RectF::new(set_btn.x + 14.0, set_btn.center_y() - 8.0, 16.0, 16.0),
             Theme::text_primary().with_alpha(0.88),
         );
         r.draw_text(
             "音频设置…",
             RectF::new(set_btn.x + 38.0, set_btn.y, set_btn.w - 50.0, set_btn.h),
-            13.2,
-            600,
+            13.0,
+            500,
             Theme::text_primary(),
             TextAlign::Left,
             true,
@@ -636,21 +382,71 @@ impl AppUi {
             rect: set_btn,
             action: UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Audio),
         });
-        iy += 48.0;
+        iy += 38.0;
+
+        // Output device, chosen in a submenu
+        if devices_h > 0.0 {
+            let dev_row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, 46.0);
+            self.more_popover_devices_row_rect = dev_row;
+            let dev_open = self.more_popover_artist_submenu_open && self.more_popover_submenu_devices;
+            let dev_hov = dev_row.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let dev_hov_t =
+                self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "devices"), dev_hov || dev_open);
+            if dev_hov_t > 0.005 {
+                r.fill_menu_row(dev_row, lgd_hover_pill(dev_hov_t));
+            }
+            let (dev_icon, dev_name) = self.current_output_device();
+            r.draw_icon(
+                dev_icon,
+                RectF::new(dev_row.x + 14.0, dev_row.center_y() - 8.0, 16.0, 16.0),
+                Theme::text_primary().with_alpha(0.88),
+            );
+            let dev_text_w = dev_row.w - 66.0;
+            r.draw_text(
+                "输出设备",
+                RectF::new(dev_row.x + 38.0, dev_row.y + 5.0, dev_text_w, 19.0),
+                13.0,
+                500,
+                Theme::text_primary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_text(
+                &dev_name,
+                RectF::new(dev_row.x + 38.0, dev_row.y + 24.0, dev_text_w, 16.0),
+                11.2,
+                400,
+                Theme::text_secondary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_icon(
+                SfIcon::ChevronRight,
+                RectF::new(dev_row.right() - 22.0, dev_row.center_y() - 5.5, 11.0, 11.0),
+                Theme::text_secondary().with_alpha(0.72 + 0.16 * dev_hov_t),
+            );
+            self.hit_regions.push(HitRegion {
+                rect: dev_row,
+                action: UiAction::ToggleMorePopoverDevicesSubmenu,
+            });
+        }
+        iy += 10.0 + devices_h;
 
         // 5 (top): Sleep Timer (`定时关闭`)
         r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
-        let sleep_accent = self.settings.playback_backend.accent_color();
+        let sleep_accent = Theme::accent();
         r.draw_icon(
             SfIcon::Clock,
-            RectF::new(pop.x + 18.0, iy + 5.0, 14.0, 14.0),
-            Theme::text_secondary(),
+            RectF::new(pop.x + 26.0, iy + 4.0, 16.0, 16.0),
+            Theme::text_primary().with_alpha(0.86),
         );
         r.draw_text(
             "定时关闭",
-            RectF::new(pop.x + 38.0, iy + 3.0, 86.0, 18.0),
-            12.8,
-            600,
+            RectF::new(pop.x + 50.0, iy + 3.0, 86.0, 18.0),
+            13.0,
+            500,
             Theme::text_primary(),
             TextAlign::Left,
             true,
@@ -667,7 +463,7 @@ impl AppUi {
             };
             r.draw_text(
                 &sleep_status,
-                RectF::new(pop.x + 124.0, iy + 3.0, pop.w - 142.0, 18.0),
+                RectF::new(pop.x + 136.0, iy + 3.0, pop.w - 154.0, 18.0),
                 11.4,
                 600,
                 sleep_accent,
@@ -763,11 +559,13 @@ impl AppUi {
                 if has_sub {
                     self.more_popover_artist_row_rect = row;
                 }
-                let sub_open = has_sub && self.more_popover_artist_submenu_open;
+                let sub_open = has_sub
+                    && self.more_popover_artist_submenu_open
+                    && !self.more_popover_submenu_devices;
                 let hov = row.contains(self.mouse_pos.0, self.mouse_pos.1);
                 let hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_row", &lbl), hov || sub_open);
                 if hov_t > 0.005 {
-                    r.fill_rounded_rect(row, row.h * 0.5, lgd_hover_pill(hov_t));
+                    r.fill_menu_row(row, lgd_hover_pill(hov_t));
                 }
                 r.draw_icon(
                     icon,
@@ -782,8 +580,8 @@ impl AppUi {
                 r.draw_text(
                     &lbl,
                     text_r,
-                    13.2,
-                    if hov_t > 0.5 { 600 } else { 500 },
+                    13.0,
+                    500,
                     Theme::text_primary(),
                     TextAlign::Left,
                     true,
@@ -813,45 +611,41 @@ impl AppUi {
             let ex_hov = ex_row.contains(self.mouse_pos.0, self.mouse_pos.1);
             let ex_hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "exclusive"), ex_hov);
             if ex_hov_t > 0.005 {
-                r.fill_rounded_rect(ex_row, 22.0, lgd_hover_pill(ex_hov_t));
+                r.fill_menu_row(ex_row, lgd_hover_pill(ex_hov_t));
             }
             r.draw_icon(
                 SfIcon::Speaker,
-                RectF::new(ex_row.x + 12.0, ex_row.center_y() - 8.0, 16.0, 16.0),
-                Theme::text_secondary(),
+                RectF::new(ex_row.x + 14.0, ex_row.center_y() - 8.0, 16.0, 16.0),
+                Theme::text_primary().with_alpha(0.86),
             );
             r.draw_text(
                 title,
-                RectF::new(ex_row.x + 36.0, ex_row.y + 4.0, ex_row.w - 84.0, 18.0),
-                12.8,
-                600,
+                if exclusive_sub_h > 0.0 {
+                    RectF::new(ex_row.x + 38.0, ex_row.y + 4.0, ex_row.w - 84.0, 18.0)
+                } else {
+                    RectF::new(ex_row.x + 38.0, ex_row.y, ex_row.w - 84.0, ex_row.h)
+                },
+                13.0,
+                500,
                 Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
             );
-            r.draw_text(
-                &ex_sub,
-                RectF::new(ex_row.x + 36.0, ex_row.y + 23.0, ex_row.w - 84.0, exclusive_sub_h),
-                10.8,
-                if ex_on { 500 } else { 400 },
-                ex_sub_col,
-                TextAlign::Left,
-                true,
-                exclusive_sub_h > 16.5,
-            );
+            if exclusive_sub_h > 0.0 {
+                r.draw_text(
+                    &ex_sub,
+                    RectF::new(ex_row.x + 38.0, ex_row.y + 23.0, ex_row.w - 84.0, exclusive_sub_h),
+                    10.8,
+                    if ex_on { 500 } else { 400 },
+                    ex_sub_col,
+                    TextAlign::Left,
+                    true,
+                    exclusive_sub_h > 16.5,
+                );
+            }
             let sw = RectF::new(ex_row.right() - 44.0, ex_row.center_y() - 9.5, 34.0, 19.0);
-            r.fill_rounded_rect(
-                sw,
-                9.5,
-                if ex_on {
-                    Theme::signal_green().with_alpha(0.92)
-                } else {
-                    Theme::ink(0.18)
-                },
-            );
-            let knob_x = if ex_on { sw.right() - 9.5 } else { sw.x + 9.5 };
-            r.fill_circle(knob_x, sw.center_y(), 7.0, Color::rgb(255, 255, 255));
+            self.draw_menu_switch(r, sw, Fx::ExclusiveSwitch);
             self.hit_regions.push(HitRegion {
                 rect: ex_row,
                 action,
@@ -862,7 +656,6 @@ impl AppUi {
         // 2: Desktop Lyrics Overlay toggle + quick Unlock pill when locked
         {
             r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
-            let dl_on = self.settings.desktop_lyrics_enabled;
             let show_unlock = dl_show_unlock;
             let dl_row_h = desktop_lyrics_sec_h - 8.0;
             let dl_row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, dl_row_h);
@@ -872,20 +665,20 @@ impl AppUi {
             let dl_hov = dl_row.contains(self.mouse_pos.0, self.mouse_pos.1) && !unlock_hov;
             let dl_hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_lgd", "desktop_lyrics"), dl_hov);
             if dl_hov_t > 0.005 {
-                r.fill_rounded_rect(dl_row, (dl_row.h * 0.5).min(22.0), lgd_hover_pill(dl_hov_t));
+                r.fill_menu_row(dl_row, lgd_hover_pill(dl_hov_t));
             }
             r.draw_icon(
                 SfIcon::LyricsBubble,
-                RectF::new(dl_row.x + 12.0, dl_row.center_y() - 8.0, 16.0, 16.0),
-                Theme::text_secondary(),
+                RectF::new(dl_row.x + 14.0, dl_row.center_y() - 8.0, 16.0, 16.0),
+                Theme::text_primary().with_alpha(0.86),
             );
             let right_reserve = dl_right_reserve;
             if show_unlock {
                 r.draw_text(
                     "桌面悬浮歌词",
-                    RectF::new(dl_row.x + 36.0, dl_row.y + 4.0, dl_row.w - right_reserve, 18.0),
-                    12.8,
-                    600,
+                    RectF::new(dl_row.x + 38.0, dl_row.y + 4.0, dl_row.w - right_reserve, 18.0),
+                    13.0,
+                    500,
                     Theme::text_primary(),
                     TextAlign::Left,
                     true,
@@ -893,7 +686,7 @@ impl AppUi {
                 );
                 r.draw_text(
                     DL_LOCKED_HINT,
-                    RectF::new(dl_row.x + 36.0, dl_row.y + 23.0, dl_row.w - right_reserve, dl_sub_h),
+                    RectF::new(dl_row.x + 38.0, dl_row.y + 23.0, dl_row.w - right_reserve, dl_sub_h),
                     10.8,
                     500,
                     Color::rgb(255, 159, 10),
@@ -904,26 +697,16 @@ impl AppUi {
             } else {
                 r.draw_text(
                     "桌面悬浮歌词",
-                    RectF::new(dl_row.x + 36.0, dl_row.y, dl_row.w - right_reserve, dl_row.h),
-                    12.8,
-                    600,
+                    RectF::new(dl_row.x + 38.0, dl_row.y, dl_row.w - right_reserve, dl_row.h),
+                    13.0,
+                    500,
                     Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
                 );
             }
-            r.fill_rounded_rect(
-                sw,
-                9.5,
-                if dl_on {
-                    Theme::signal_green().with_alpha(0.92)
-                } else {
-                    Theme::ink(0.18)
-                },
-            );
-            let knob_x = if dl_on { sw.right() - 9.5 } else { sw.x + 9.5 };
-            r.fill_circle(knob_x, sw.center_y(), 7.0, Color::rgb(255, 255, 255));
+            self.draw_menu_switch(r, sw, Fx::DesktopLyricsSwitch);
             self.hit_regions.push(HitRegion {
                 rect: dl_row,
                 action: UiAction::ToggleDesktopLyrics,
@@ -955,21 +738,24 @@ impl AppUi {
         // 1 (bottom-most): Volume Header & Slider
         if show_volume_row {
             r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
-            let vol = self
-                .smtc
-                .volume
-                .unwrap_or(self.settings.playback_volume)
-                .clamp(0.0, 1.0) as f32;
-            r.draw_icon(
-                SfIcon::Speaker,
-                RectF::new(pop.x + 18.0, iy + 8.0, 15.0, 15.0),
-                Theme::text_secondary(),
+            let vol = self.current_volume();
+            let shown = self.player_fx.get(Fx::Volume).clamp(0.0, 1.0);
+            let speaker = RectF::new(pop.x + 20.0, iy + 1.0, 28.0, 28.0);
+            r.draw_speaker_icon(
+                speaker.inset(5.5, 5.5),
+                Theme::text_primary().with_alpha(0.88),
+                vol,
+                self.player_fx.get(Fx::Muted),
             );
+            self.hit_regions.push(HitRegion {
+                rect: speaker,
+                action: UiAction::ToggleBiliMute,
+            });
             r.draw_text(
                 &format!("播放音量  {:.0}%", vol * 100.0),
-                RectF::new(pop.x + 40.0, iy + 5.0, pop.w - 58.0, 20.0),
-                13.2,
-                600,
+                RectF::new(pop.x + 50.0, iy + 5.0, pop.w - 68.0, 20.0),
+                13.0,
+                500,
                 Theme::text_primary(),
                 TextAlign::Left,
                 true,
@@ -977,9 +763,17 @@ impl AppUi {
             );
             let vbar = RectF::new(pop.x + 18.0, iy + 36.0, pop.w - 36.0, 6.0);
             r.fill_rounded_rect(vbar, 3.0, Theme::ink(0.16));
-            r.fill_rounded_rect(
-                RectF::new(vbar.x, vbar.y, (vbar.w * vol).max(6.0), vbar.h),
-                3.0,
+            if shown > 0.005 {
+                r.fill_rounded_rect(
+                    RectF::new(vbar.x, vbar.y, (vbar.w * shown).max(6.0), vbar.h),
+                    3.0,
+                    Theme::text_primary(),
+                );
+            }
+            r.fill_circle(
+                vbar.x + vbar.w * shown,
+                vbar.center_y(),
+                5.5,
                 Theme::text_primary(),
             );
             self.hit_regions.push(HitRegion {
@@ -1000,9 +794,14 @@ impl AppUi {
             self.hit_regions.truncate(next);
         }
         Self::end_popover_morph_content(r, morph_guard);
-        let sub_want = !is_closing
-            && self.more_popover_artist_submenu_open
-            && more_artist_submenu_items.len() >= 2;
+        let sub_devices = self.more_popover_submenu_devices;
+        let anchor_row = if sub_devices {
+            self.more_popover_devices_row_rect
+        } else {
+            self.more_popover_artist_row_rect
+        };
+        let has_sub_items = sub_devices || more_artist_submenu_items.len() >= 2;
+        let sub_want = !is_closing && self.more_popover_artist_submenu_open && has_sub_items;
         let sub_spring = if self.settings.reduce_motion {
             if sub_want { 1.0 } else { 0.0 }
         } else {
@@ -1013,20 +812,20 @@ impl AppUi {
         } else {
             sub_spring
         };
-        if sub_t > 0.012
-            && more_artist_submenu_items.len() >= 2
-            && self.more_popover_artist_row_rect.w > 1.0
-        {
-            let sub_items: Vec<CascadingSubmenuItem> = more_artist_submenu_items
-                .into_iter()
-                .map(|name| CascadingSubmenuItem::Option {
-                    label: name.clone(),
-                    action: UiAction::GoToArtistExact(name),
-                    selected: false,
-                })
-                .collect();
+        if sub_t > 0.012 && has_sub_items && anchor_row.w > 1.0 {
+            let sub_items: Vec<CascadingSubmenuItem> = if sub_devices {
+                self.output_device_submenu_items()
+            } else {
+                more_artist_submenu_items
+                    .into_iter()
+                    .map(|name| CascadingSubmenuItem::Named {
+                        icon: SfIcon::Mic,
+                        label: name.clone(),
+                        action: UiAction::GoToArtistExact(name),
+                    })
+                    .collect()
+            };
             let full_win = RectF::new(0.0, 0.0, r.logical_width(), r.logical_height());
-            let anchor_row = self.more_popover_artist_row_rect;
             let mut sy = self.more_popover_submenu_scroll_y;
             let (sr, max_sy) = self.draw_cascading_submenu_panel(
                 r,
@@ -1035,10 +834,11 @@ impl AppUi {
                 full_win,
                 &sub_items,
                 false,
-                "more_art_sub",
+                if sub_devices { "more_dev_sub" } else { "more_art_sub" },
                 sub_t,
                 !sub_want,
                 !is_closing && sub_want,
+                self.menu_turns.more_submenu,
                 &mut sy,
             );
             self.more_popover_submenu_scroll_y = sy;
@@ -1096,104 +896,6 @@ impl AppUi {
         Some((eff_anchor, computed))
     }
 
-    fn collapse_volume_popover_morph_at_anchor(&mut self) {
-        let rm = self.settings.reduce_motion;
-        if !self.volume_popover_morph.is_open && !(rm && self.volume_popover_morph.active) {
-            return;
-        }
-        let eff_anchor = if self.volume_popover_anchor.w > 4.0 && self.volume_popover_anchor.h > 4.0
-        {
-            self.volume_popover_anchor
-        } else {
-            self.volume_popover_morph.from_rect
-        };
-        let source_r = (eff_anchor.w.min(eff_anchor.h) * 0.5).max(0.0);
-        self.volume_popover_morph
-            .collapse_into(eff_anchor, source_r, rm);
-        if !rm && self.volume_popover_morph.active {
-            let close_spring = crate::popover_morph::LrSpring::new(0.32, 0.0);
-            self.volume_popover_morph.x.spring = close_spring;
-            self.volume_popover_morph.y.spring = close_spring;
-            self.volume_popover_morph.w.spring = close_spring;
-            self.volume_popover_morph.h.spring = close_spring;
-            self.volume_popover_morph.radius.spring = close_spring;
-        }
-    }
-
-    /// Synchronizes `volume_popover_morph` with `show_volume_popover`, preserving velocity on
-    /// mid-flight open/close reversals and retargeting cleanly on window resize.
-    pub(in crate::app_ui) fn sync_volume_popover_morph(&mut self, area: RectF) {
-        if self.settings.player_bar_volume_expanded {
-            self.show_volume_popover = false;
-            self.volume_popover_leave_sec = 0.0;
-            self.volume_popover_morph.is_open = false;
-            self.volume_popover_morph.active = false;
-            self.volume_popover_morph.presence.snap(0.0);
-            return;
-        }
-        let Some((eff_anchor, computed)) = self.compute_volume_popover_geometry(area) else {
-            if !self.show_volume_popover && self.volume_popover_morph.active {
-                self.volume_popover_morph.is_open = false;
-                self.volume_popover_morph.active = false;
-                self.volume_popover_morph.presence.snap(0.0);
-            }
-            return;
-        };
-        let source_r = (eff_anchor.w.min(eff_anchor.h) * 0.5).max(0.0);
-        let corner_r = computed.w * 0.5;
-        let rm = self.settings.reduce_motion;
-        if self.show_volume_popover {
-            self.volume_popover_rect = computed;
-            if !self.volume_popover_morph.is_open {
-                self.volume_popover_morph.expand_from(
-                    eff_anchor,
-                    source_r,
-                    computed,
-                    corner_r,
-                    rm,
-                );
-                if !rm {
-                    let open_spring = crate::popover_morph::LrSpring::new(0.46, 0.14);
-                    self.volume_popover_morph.x.spring = open_spring;
-                    self.volume_popover_morph.y.spring = open_spring;
-                    self.volume_popover_morph.w.spring = open_spring;
-                    self.volume_popover_morph.h.spring = open_spring;
-                    self.volume_popover_morph.radius.spring = open_spring;
-                }
-            } else if rm && !self.volume_popover_morph.all_at_rest() {
-                self.volume_popover_morph.expand_from(
-                    eff_anchor,
-                    source_r,
-                    computed,
-                    corner_r,
-                    true,
-                );
-            } else if self.volume_popover_morph.target_rect != computed {
-                self.volume_popover_morph
-                    .retarget_layout(computed, corner_r);
-                if !rm && !self.volume_popover_morph.all_at_rest() {
-                    let open_spring = crate::popover_morph::LrSpring::new(0.46, 0.14);
-                    self.volume_popover_morph.x.spring = open_spring;
-                    self.volume_popover_morph.y.spring = open_spring;
-                    self.volume_popover_morph.w.spring = open_spring;
-                    self.volume_popover_morph.h.spring = open_spring;
-                    self.volume_popover_morph.radius.spring = open_spring;
-                }
-            }
-        } else if self.volume_popover_morph.is_open || (rm && self.volume_popover_morph.active) {
-            self.volume_popover_morph
-                .collapse_into(eff_anchor, source_r, rm);
-            if !rm && self.volume_popover_morph.active {
-                let close_spring = crate::popover_morph::LrSpring::new(0.32, 0.0);
-                self.volume_popover_morph.x.spring = close_spring;
-                self.volume_popover_morph.y.spring = close_spring;
-                self.volume_popover_morph.w.spring = close_spring;
-                self.volume_popover_morph.h.spring = close_spring;
-                self.volume_popover_morph.radius.spring = close_spring;
-            }
-        }
-    }
-
     /// Evaluates hover proximity, corridor retention, and brief leave grace for the collapsed
     /// player-bar vertical volume popover.
     pub(in crate::app_ui) fn update_volume_popover_hover(&mut self, mouse: (f32, f32), dt: f32) {
@@ -1208,12 +910,8 @@ impl AppUi {
             && self.context_menu.is_none()
             && !self.has_blocking_secondary_overlay();
         if !can_show {
-            let was_open = self.show_volume_popover;
             self.show_volume_popover = false;
             self.volume_popover_leave_sec = 0.0;
-            if was_open || self.volume_popover_morph.is_open {
-                self.collapse_volume_popover_morph_at_anchor();
-            }
             return;
         }
         let dragging = matches!(self.active_drag, Some(ActiveDrag::VerticalVolume(_)));
@@ -1263,13 +961,11 @@ impl AppUi {
             if self.settings.reduce_motion || mx < -9000.0 || my < -9000.0 {
                 self.show_volume_popover = false;
                 self.volume_popover_leave_sec = 0.0;
-                self.collapse_volume_popover_morph_at_anchor();
             } else {
                 self.volume_popover_leave_sec += dt.clamp(0.0, 0.1);
                 if self.volume_popover_leave_sec >= 0.20 {
                     self.show_volume_popover = false;
                     self.volume_popover_leave_sec = 0.0;
-                    self.collapse_volume_popover_morph_at_anchor();
                 }
             }
         }
@@ -1281,28 +977,18 @@ impl AppUi {
         if self.settings.player_bar_volume_expanded {
             return;
         }
+        let is_closing = !self.show_volume_popover;
+        let open_t = if self.settings.reduce_motion {
+            if is_closing { 0.0 } else { 1.0 }
+        } else {
+            self.volume_popover_anim_t
+        };
+        if open_t <= 0.012 {
+            return;
+        }
         let Some((eff_anchor, computed)) = self.compute_volume_popover_geometry(area) else {
             return;
         };
-        let was_open = self.volume_popover_morph.is_open;
-        self.sync_volume_popover_morph(area);
-        if self.show_volume_popover
-            && !was_open
-            && !self.settings.reduce_motion
-            && !self.volume_popover_morph.is_visible()
-        {
-            let step_dt = if self.frame_dt.is_finite() && self.frame_dt > 0.0 {
-                (self.frame_dt * clamp_animation_speed(self.settings.animation_speed)).min(0.16)
-            } else {
-                1.0 / 60.0
-            };
-            let _ = self.volume_popover_morph.step(step_dt);
-        }
-        let Some(pose) = self.volume_popover_morph.pose() else {
-            return;
-        };
-
-        let is_closing = !self.show_volume_popover;
         let pop = if is_closing
             && self.volume_popover_rect.w > 10.0
             && self.volume_popover_rect.h > 10.0
@@ -1339,6 +1025,14 @@ impl AppUi {
             });
         }
 
+        let pose = compute_turned_menu_pose(
+            pop,
+            eff_anchor,
+            r.menu_radius(pop.w * 0.5),
+            open_t,
+            is_closing,
+            &self.menu_turns.volume,
+        );
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,
@@ -1347,38 +1041,13 @@ impl AppUi {
             pose.blur_boost,
             self.glass_off(),
         );
-        if pose.alpha <= 0.015 || pose.content_alpha <= 0.01 {
+        if pose.alpha <= 0.015 {
             return;
         }
-        let morph_guard = if pose.is_settled {
-            (false, false)
-        } else {
-            let pushed_layer = r.push_rounded_opacity_layer(
-                pose.rect,
-                pose.radius,
-                pose.content_alpha.clamp(0.0, 1.0),
-            );
-            let prog =
-                ((pose.rect.h - eff_anchor.h) / (pop.h - eff_anchor.h).max(1.0)).clamp(0.0, 1.06);
-            let s = 0.90 + 0.10 * prog;
-            let tx = pose.rect.center_x() - s * pop.center_x();
-            let ty = pose.rect.center_y() - s * pop.center_y();
-            r.set_transform(&windows_numerics::Matrix3x2 {
-                M11: s,
-                M12: 0.0,
-                M21: 0.0,
-                M22: s,
-                M31: tx,
-                M32: ty,
-            });
-            (pushed_layer, true)
-        };
+        let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
 
-        let vol = self
-            .smtc
-            .volume
-            .unwrap_or(self.settings.playback_volume)
-            .clamp(0.0, 1.0) as f32;
+        let vol = self.current_volume();
+        let shown = self.player_fx.get(Fx::Volume).clamp(0.0, 1.0);
         let dragging = matches!(self.active_drag, Some(ActiveDrag::VerticalVolume(_)));
         let pct_label = if vol <= 0.005 {
             "0%".to_string()
@@ -1400,8 +1069,8 @@ impl AppUi {
         );
 
         r.fill_rounded_rect(track, track_w * 0.5, Theme::ink(0.16));
-        if vol > 0.005 {
-            let fill_h = (track.h * vol).max(track_w);
+        if shown > 0.005 {
+            let fill_h = (track.h * shown).max(track_w);
             let fill_r = RectF::new(track.x, track.bottom() - fill_h, track.w, fill_h);
             let fill_col = if Theme::is_light() {
                 if dragging {
@@ -1416,7 +1085,7 @@ impl AppUi {
             };
             r.fill_rounded_rect(fill_r, track_w * 0.5, fill_col);
         }
-        let knob_cy = (track.bottom() - track.h * vol).clamp(track.y, track.bottom());
+        let knob_cy = (track.bottom() - track.h * shown).clamp(track.y, track.bottom());
         let knob_r = if dragging { 6.5 } else { 5.5 };
         r.fill_circle(track.center_x(), knob_cy, knob_r, Color::rgb(255, 255, 255));
         if Theme::is_light() {
@@ -1441,7 +1110,7 @@ impl AppUi {
         let open_t = if self.settings.reduce_motion {
             if is_closing { 0.0 } else { 1.0 }
         } else {
-            self.output_device_popover_anim_t.clamp(0.0, 1.0)
+            self.output_device_popover_anim_t
         };
         if open_t <= 0.012 {
             return;
@@ -1520,7 +1189,14 @@ impl AppUi {
         } else {
             RectF::new(pop.right() - 44.0, morph_y - 16.0, 36.0, 32.0)
         };
-        let pose = compute_liquid_glass_more_pose(pop, eff_anchor, 26.0, open_t, is_closing);
+        let pose = compute_turned_menu_pose(
+            pop,
+            eff_anchor,
+            r.menu_radius(26.0),
+            open_t,
+            is_closing,
+            &self.menu_turns.output,
+        );
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,
@@ -1616,9 +1292,14 @@ impl AppUi {
                 let rh = Theme::row_hover();
                 r.fill_rounded_rect(follow_row, 10.0, rh.with_alpha(rh.a * hov_t));
             }
+            r.draw_icon(
+                SfIcon::Speaker,
+                RectF::new(follow_row.x + 13.0, follow_row.center_y() - 9.0, 18.0, 18.0),
+                if follow_active { ios_blue } else { Theme::text_secondary() },
+            );
             r.draw_text(
                 "跟随系统默认",
-                RectF::new(follow_row.x + 12.0, follow_row.y + 6.0, follow_row.w - 42.0, 18.0),
+                RectF::new(follow_row.x + 42.0, follow_row.y + 6.0, follow_row.w - 72.0, 18.0),
                 13.4,
                 600,
                 if follow_active {
@@ -1635,7 +1316,7 @@ impl AppUi {
                 .unwrap_or("使用 Windows 默认设备");
             r.draw_text(
                 sub_txt,
-                RectF::new(follow_row.x + 12.0, follow_row.y + 25.0, follow_row.w - 42.0, 16.0),
+                RectF::new(follow_row.x + 42.0, follow_row.y + 25.0, follow_row.w - 72.0, 16.0),
                 11.4,
                 400,
                 Theme::text_secondary(),
@@ -1715,9 +1396,14 @@ impl AppUi {
                     let rh = Theme::row_hover();
                     r.fill_rounded_rect(row, 10.0, rh.with_alpha(rh.a * hov_t));
                 }
-                r.draw_text(
+                r.draw_icon(
+                    output_device_icon(&dev_name),
+                    RectF::new(row.x + 13.0, row.center_y() - 9.0, 18.0, 18.0),
+                    if is_selected { ios_blue } else { Theme::text_secondary() },
+                );
+                r.draw_text_raw(
                     &dev_name,
-                    RectF::new(row.x + 12.0, row.y + 5.0, row.w - 42.0, 18.0),
+                    RectF::new(row.x + 42.0, row.y + 5.0, row.w - 72.0, 18.0),
                     13.0,
                     if is_selected { 600 } else { 400 },
                     if is_selected {
@@ -1731,13 +1417,13 @@ impl AppUi {
                 );
                 let spec_txt = format!("{:.1}kHz / {}bit", dev_sr as f32 / 1000.0, dev_bits);
                 let spec_w = if dev_is_default {
-                    (row.w - 108.0).max(96.0)
+                    (row.w - 138.0).max(96.0)
                 } else {
-                    row.w - 42.0
+                    row.w - 72.0
                 };
                 r.draw_mono_text(
                     &spec_txt,
-                    RectF::new(row.x + 12.0, row.y + 24.0, spec_w, 16.0),
+                    RectF::new(row.x + 42.0, row.y + 24.0, spec_w, 16.0),
                     11.2,
                     400,
                     Theme::text_secondary(),
@@ -1799,30 +1485,14 @@ impl AppUi {
         }
     }
 
-    pub(in crate::app_ui) fn compute_sidebar_footer_popover_geometry(
+    /// Where the menu that switches the source opens from, its place and the height of its rows.
+    pub(in crate::app_ui) fn sidebar_footer_popover_layout(
         &self,
         win_rect: RectF,
+        n_sources: usize,
     ) -> (RectF, RectF, f32) {
-        if !self.show_sidebar_footer_popover
-            && !self.sidebar_footer_popover_morph.is_open
-            && !self.sidebar_footer_popover_morph.is_visible()
-        {
-            return (RectF::default(), RectF::default(), 0.0);
-        }
-        let plugin_count = crate::plugins::bridge::list_active_plugin_backends().len();
-        let total = PlaybackBackend::ALL.len() + plugin_count;
         let pop_w = (Theme::SIDEBAR_WIDTH - sidebar::SIDEBAR_FOOTER_MARGIN * 2.0)
             .min((win_rect.w - 24.0).max(216.0));
-        let chip_gap = 6.0f32;
-        let chip_h = 30.0f32;
-        let rows = total.div_ceil(2);
-        let grid_h = (rows as f32) * chip_h + (rows.saturating_sub(1) as f32) * chip_gap;
-        let diag_h = if self.playback_mismatch_unread_count > 0 {
-            40.0f32
-        } else {
-            0.0f32
-        };
-        let pop_h = 14.0 + 18.0 + 8.0 + grid_h + 14.0 + diag_h + 46.0 + 10.0;
         let anchor = if self.sidebar_footer_popover_anchor.w > 4.0
             && self.sidebar_footer_popover_anchor.h > 4.0
         {
@@ -1835,128 +1505,90 @@ impl AppUi {
                 sidebar::SIDEBAR_FOOTER_H,
             )
         };
+        let has_error = self.playback_mismatch_unread_count > 0;
+        let rest = FOOTER_MENU_PAD * 2.0
+            + FOOTER_MENU_TITLE_H
+            + FOOTER_MENU_DIVIDER_H
+            + FOOTER_MENU_SETTINGS_H
+            + if has_error { FOOTER_MENU_ROW_H } else { 0.0 };
+        // Many plugins in a low window: the rows move closer together before the menu leaves it.
+        let room = anchor.y - win_rect.y - 24.0 - rest;
+        let row_h = (room / n_sources.max(1) as f32).clamp(22.0, FOOTER_MENU_ROW_H).floor();
+        let pop_h = rest + row_h * n_sources as f32;
         let min_x = win_rect.x + 8.0;
-        let max_x = (win_rect.right() - pop_w - 8.0).max(min_x);
-        let pop_x = anchor.x.clamp(min_x, max_x);
-        let desired_min_y = win_rect.y + TOP_BAR_GUARD_H + 8.0;
-        let max_y = (win_rect.bottom() - pop_h - 8.0).max(win_rect.y + 8.0);
-        let min_y = desired_min_y.min(max_y);
-        let pop_y = (anchor.y - pop_h - 8.0).clamp(min_y, max_y);
-        let anchor_r = self
-            .sidebar_footer_popover_anchor_radius
-            .clamp(0.0, anchor.h * 0.5);
-        (anchor, RectF::new(pop_x, pop_y, pop_w, pop_h), anchor_r)
+        let pop_x = anchor.x.clamp(min_x, (win_rect.right() - pop_w - 8.0).max(min_x));
+        let pop_y = (anchor.y - pop_h - 8.0).max(win_rect.y + 8.0);
+        (anchor, RectF::new(pop_x, pop_y, pop_w, pop_h), row_h)
     }
 
+    /// The menu of the sidebar footer: one row for each source, the current one with a check mark,
+    /// and the settings below them.
     pub(in crate::app_ui) fn draw_sidebar_footer_popover(
         &mut self,
         r: &mut D2DRenderer,
         win_rect: RectF,
     ) {
-        if !self.show_sidebar_footer_popover && !self.sidebar_footer_popover_morph.is_visible() {
-            return;
-        }
         let is_closing = !self.show_sidebar_footer_popover;
-        let (anchor, computed_pop, anchor_r) =
-            self.compute_sidebar_footer_popover_geometry(win_rect);
-        if self.show_sidebar_footer_popover && !self.sidebar_footer_popover_morph.is_open {
-            self.sidebar_footer_popover_morph.expand_from(
-                anchor,
-                anchor_r,
-                computed_pop,
-                22.0,
-                self.settings.reduce_motion,
-            );
-        }
-        let Some(pose) = self.sidebar_footer_popover_morph.pose() else {
+        let open_t = self.sidebar_footer_popover_t;
+        if open_t <= 0.008 {
             return;
-        };
+        }
 
-        let is_light = Theme::is_light();
-        let active_be = self.settings.playback_backend;
-        let active_bid = get_active_playback_backend_id();
-        let active_is_plugin = active_bid.is_plugin();
-        let plugin_backends = crate::plugins::bridge::list_active_plugin_backends();
-
-        struct PlatformChip {
+        struct Row {
+            source: Option<PlaybackBackend>,
             label: String,
-            accent: Color,
-            active: bool,
+            tint: Color,
+            current: bool,
             action: UiAction,
-            hover_seed: u64,
         }
-
-        let mut chips: Vec<PlatformChip> =
-            Vec::with_capacity(PlaybackBackend::ALL.len() + plugin_backends.len());
-        for be in PlaybackBackend::ALL {
-            let short = match be {
-                PlaybackBackend::AppleMusicNative => "Apple Music",
-                PlaybackBackend::AppleMusicWeb => "AM 网页",
-                PlaybackBackend::NetEase => "网易云音乐",
-                PlaybackBackend::QQMusic => "QQ 音乐",
-                PlaybackBackend::KuGou => "酷狗音乐",
-                PlaybackBackend::Local => "本地与 NAS",
-                PlaybackBackend::Bilibili => "B 站音频",
-                PlaybackBackend::Spotify => "Spotify",
-                PlaybackBackend::CustomSource => "自定义音源",
-                PlaybackBackend::ExternalSmtc => "外置 SMTC",
-            };
-            chips.push(PlatformChip {
-                label: short.to_string(),
-                accent: be.accent_color(),
-                active: !active_is_plugin && active_be == be,
+        let current_id = get_active_playback_backend_id();
+        let mut rows: Vec<Row> = PlaybackBackend::ALL
+            .into_iter()
+            .map(|be| Row {
+                source: Some(be),
+                label: i18n::translate_ui_text(be.display_name()).into_owned(),
+                tint: be.accent_color(),
+                current: !current_id.is_plugin() && self.settings.playback_backend == be,
                 action: UiAction::SetPlaybackBackend(be),
-                hover_seed: fnv1a_hover_key("sb_pop_be", short),
-            });
-        }
-        for (bid, _pid, name, accent) in plugin_backends {
-            let seed = fnv1a_hover_key("sb_pop_plg", &name) ^ (bid.raw() as u64);
-            chips.push(PlatformChip {
-                label: name,
-                accent,
-                active: active_bid == bid,
-                action: UiAction::SelectPluginBackend(bid),
-                hover_seed: seed,
+            })
+            .collect();
+        for (id, _, label, tint) in crate::plugins::bridge::list_active_plugin_backends() {
+            rows.push(Row {
+                source: None,
+                label,
+                tint,
+                current: current_id == id,
+                action: UiAction::SelectPluginBackend(id),
             });
         }
 
-        let pop_w = computed_pop.w;
-        let pad_x = 12.0f32;
-        let inner_w = (pop_w - pad_x * 2.0).max(120.0);
-        let chip_gap = 6.0f32;
-        let chip_h = 30.0f32;
-        let rows = chips.len().div_ceil(2);
-        let grid_h = (rows as f32) * chip_h + (rows.saturating_sub(1) as f32) * chip_gap;
-        let has_playback_err = self.playback_mismatch_unread_count > 0;
-
-        let pop = if is_closing
-            && self.sidebar_footer_popover_rect.w > 10.0
-            && self.sidebar_footer_popover_rect.h > 10.0
-        {
+        let (anchor, computed, row_h) = self.sidebar_footer_popover_layout(win_rect, rows.len());
+        let pop = if is_closing && self.sidebar_footer_popover_rect.w > 10.0 {
             self.sidebar_footer_popover_rect
         } else {
-            self.sidebar_footer_popover_rect = computed_pop;
-            computed_pop
+            self.sidebar_footer_popover_rect = computed;
+            computed
         };
-
         let hit_mark = self.hit_regions.len();
         if !is_closing {
-            // Outside-click dismiss scrim (pushed before anchor & SwallowClick so reverse hit-test
-            // lets Click 2 on the footer anchor reach ToggleSidebarFooterPopover for double-click!)
-            self.hit_regions.push(HitRegion {
-                rect: win_rect,
-                action: UiAction::CloseSidebarFooterPopover,
-            });
-            self.hit_regions.push(HitRegion {
-                rect: anchor,
-                action: UiAction::ToggleSidebarFooterPopover,
-            });
-            self.hit_regions.push(HitRegion {
-                rect: pop,
-                action: UiAction::SwallowClick,
-            });
+            // A second click on the footer has to reach it: a double click opens the settings.
+            for (rect, action) in [
+                (win_rect, UiAction::CloseSidebarFooterPopover),
+                (anchor, UiAction::ToggleSidebarFooterPopover),
+                (pop, UiAction::SwallowClick),
+            ] {
+                self.hit_regions.push(HitRegion { rect, action });
+            }
         }
 
+        let pose = compute_turned_menu_pose(
+            pop,
+            anchor,
+            r.menu_radius(22.0),
+            open_t,
+            is_closing,
+            &self.menu_turns.footer,
+        );
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,
@@ -1965,45 +1597,23 @@ impl AppUi {
             pose.blur_boost,
             self.glass_off(),
         );
-        if pose.alpha <= 0.015 || pose.content_alpha <= 0.01 {
-            if is_closing {
-                self.hit_regions.truncate(hit_mark);
-            }
+        if pose.alpha <= 0.015 {
+            self.hit_regions.truncate(hit_mark);
             return;
         }
-        let morph_guard = if pose.is_settled {
-            (false, false)
-        } else {
-            let pushed_layer = r.push_rounded_opacity_layer(
-                pose.rect,
-                pose.radius,
-                pose.content_alpha.clamp(0.0, 1.0),
-            );
-            let prog = ((pose.rect.h - anchor.h) / (pop.h - anchor.h).max(1.0)).clamp(0.0, 1.0);
-            let s = 0.94 + 0.06 * prog;
-            let tx = pose.rect.center_x() - s * pop.center_x();
-            let ty = pose.rect.bottom() - s * pop.bottom();
-            r.set_transform(&windows_numerics::Matrix3x2 {
-                M11: s,
-                M12: 0.0,
-                M21: 0.0,
-                M22: s,
-                M31: tx,
-                M32: ty,
-            });
-            (pushed_layer, true)
-        };
-        let div_col = if is_light {
-            Color::rgba(0, 0, 0, 0.08)
-        } else {
-            Color::rgba(255, 255, 255, 0.09)
-        };
+        let guard = self.begin_liquid_glass_more_content(r, pop, &pose);
 
-        // 1. Platform switcher (2-column compact chip grid)
-        let mut iy = pop.y + 14.0;
+        self.menu_nav.rows.clear();
+        self.menu_nav.view = pop;
+        let row_x = pop.x + FOOTER_MENU_PAD;
+        let row_w = pop.w - FOOTER_MENU_PAD * 2.0;
+        let icon_x = row_x + 38.0;
+        let text_x = row_x + 56.0;
+        let text_w = row_x + row_w - 10.0 - text_x;
+        let mut y = pop.y + FOOTER_MENU_PAD;
         r.draw_text(
             "切换平台",
-            RectF::new(pop.x + pad_x + 4.0, iy, inner_w - 8.0, 18.0),
+            RectF::new(row_x + 10.0, y, row_w - 20.0, FOOTER_MENU_TITLE_H),
             11.5,
             600,
             Theme::text_secondary(),
@@ -2011,176 +1621,115 @@ impl AppUi {
             true,
             false,
         );
-        iy += 26.0;
+        y += FOOTER_MENU_TITLE_H;
 
-        let chip_w = (inner_w - chip_gap) * 0.5;
-        for (idx, chip) in chips.into_iter().enumerate() {
-            let col = idx % 2;
-            let row = idx / 2;
-            let cr = RectF::new(
-                pop.x + pad_x + (col as f32) * (chip_w + chip_gap),
-                iy + (row as f32) * (chip_h + chip_gap),
-                chip_w,
-                chip_h,
-            );
-            let hov = !is_closing && cr.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let hov_t = self.eval_hover_alpha(chip.hover_seed, !chip.active && hov);
-            let bg = if chip.active {
-                chip.accent.with_alpha(if is_light { 0.14 } else { 0.22 })
-            } else {
-                Theme::control_fill().lerp(Theme::control_fill_hover(), hov_t)
-            };
-            let border = if chip.active {
-                chip.accent.with_alpha(if is_light { 0.45 } else { 0.58 })
-            } else if hov_t > 0.02 {
-                Theme::ink(if is_light {
-                    0.09 * hov_t
-                } else {
-                    0.14 * hov_t
-                })
-            } else {
-                Theme::ink(if is_light { 0.05 } else { 0.07 })
-            };
-            r.fill_rounded_rect(cr, 9.0, bg);
-            r.stroke_rounded_rect_inset(cr, 9.0, border, if chip.active { 1.0 } else { 0.75 });
-            r.fill_circle(cr.x + 11.0, cr.center_y(), 3.5, chip.accent);
-            r.draw_text(
-                &chip.label,
-                RectF::new(cr.x + 20.0, cr.y, cr.w - 25.0, cr.h),
-                11.6,
-                if chip.active { 600 } else { 500 },
-                if chip.active {
-                    Theme::text_primary()
-                } else {
-                    Theme::text_primary().with_alpha(0.88)
-                },
+        for row in rows {
+            let rr = RectF::new(row_x, y, row_w, row_h);
+            y += row_h;
+            self.footer_menu_row(r, rr, &row.label, row.action, is_closing);
+            if row.current {
+                r.draw_menu_mark(rr, Theme::text_primary());
+            }
+            match row.source {
+                Some(be) => r.draw_platform_avatar_icon(icon_x, rr.center_y(), 9.0, be),
+                None => r.fill_circle(icon_x, rr.center_y(), 5.0, row.tint),
+            }
+            r.draw_text_raw(
+                &row.label,
+                RectF::new(text_x, rr.y, text_w, rr.h),
+                13.0,
+                500,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
             );
-            self.hit_regions.push(HitRegion {
-                rect: cr,
-                action: chip.action,
-            });
         }
-        iy += grid_h;
 
-        // Divider 1
-        r.draw_line(
-            pop.x + pad_x + 4.0,
-            iy + 7.0,
-            pop.right() - pad_x - 4.0,
-            iy + 7.0,
-            div_col,
-            1.0,
-        );
-        iy += 14.0;
+        let line_y = y + FOOTER_MENU_DIVIDER_H * 0.5;
+        r.draw_line(row_x + 10.0, line_y, row_x + row_w - 10.0, line_y, Theme::separator(), 1.0);
+        y += FOOTER_MENU_DIVIDER_H;
 
-        // 2. Optional playback diagnostics pill + full-width long-capsule Open Settings button
-        if has_playback_err {
-            let dr = RectF::new(pop.x + pad_x, iy, inner_w, 34.0);
-            let dhov = !is_closing && dr.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let dhov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop_act", "diag"), dhov);
-            let err_fg = if is_light {
-                Color::rgb(215, 0, 21)
-            } else {
-                Color::rgb(255, 105, 97)
-            };
-            r.fill_rounded_rect(
-                dr,
-                17.0,
-                err_fg.with_alpha(if is_light {
-                    0.10 + 0.06 * dhov_t
-                } else {
-                    0.14 + 0.08 * dhov_t
-                }),
-            );
-            r.draw_text(
-                "播放错误诊断",
-                RectF::new(dr.x + 14.0, dr.y, dr.w - 52.0, dr.h),
-                12.2,
-                600,
-                err_fg,
+        if self.playback_mismatch_unread_count > 0 {
+            let rr = RectF::new(row_x, y, row_w, FOOTER_MENU_ROW_H);
+            y += FOOTER_MENU_ROW_H;
+            let label = i18n::translate_ui_text("播放错误诊断").into_owned();
+            self.footer_menu_row(r, rr, &label, UiAction::OpenSettingsToDiagnostics, is_closing);
+            r.fill_circle(icon_x, rr.center_y(), 4.0, Theme::signal_red());
+            r.draw_text_raw(
+                &label,
+                RectF::new(text_x, rr.y, text_w - 28.0, rr.h),
+                13.0,
+                500,
+                Theme::text_primary(),
                 TextAlign::Left,
                 true,
                 false,
             );
-            let badge_r = RectF::new(dr.right() - 34.0, dr.center_y() - 9.0, 24.0, 18.0);
-            r.fill_rounded_rect(badge_r, 9.0, err_fg.with_alpha(0.20));
-            r.draw_text(
+            r.draw_text_raw(
                 &self.playback_mismatch_unread_count.to_string(),
-                badge_r,
-                11.0,
-                700,
-                err_fg,
-                TextAlign::Center,
+                RectF::new(rr.right() - 40.0, rr.y, 30.0, rr.h),
+                13.0,
+                500,
+                Theme::text_secondary(),
+                TextAlign::Right,
                 true,
                 false,
             );
-            self.hit_regions.push(HitRegion {
-                rect: dr,
-                action: UiAction::OpenSettingsToDiagnostics,
-            });
-            iy += 40.0;
         }
 
-        let set_r = RectF::new(pop.x + pad_x, iy, inner_w, 46.0);
-        let shov = !is_closing && set_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-        let shov_t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop_act", "settings_capsule"), shov);
-        r.fill_rounded_rect(
-            set_r,
-            23.0,
-            Theme::control_fill().lerp(Theme::control_fill_hover(), shov_t),
-        );
-        r.stroke_rounded_rect_inset(
-            set_r,
-            23.0,
-            Theme::ink(if is_light {
-                0.06 + 0.08 * shov_t
-            } else {
-                0.08 + 0.10 * shov_t
-            }),
-            0.75,
-        );
+        let rr = RectF::new(row_x, y, row_w, FOOTER_MENU_SETTINGS_H);
+        let label = i18n::translate_ui_text("打开设置").into_owned();
+        self.footer_menu_row(r, rr, &label, UiAction::Navigate(PageRoute::Settings), is_closing);
         r.draw_icon(
             SfIcon::Gear,
-            RectF::new(set_r.x + 15.0, set_r.center_y() - 8.0, 16.0, 16.0),
-            Theme::text_primary().with_alpha(0.90),
+            RectF::new(icon_x - 8.0, rr.center_y() - 8.0, 16.0, 16.0),
+            Theme::text_primary().with_alpha(0.86),
         );
-        r.draw_text(
-            "打开设置",
-            RectF::new(set_r.x + 40.0, set_r.y + 6.0, set_r.w - 64.0, 19.0),
-            13.0,
-            600,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        r.draw_text(
-            "双击左下角入口也可打开",
-            RectF::new(set_r.x + 40.0, set_r.y + 24.0, set_r.w - 64.0, 15.0),
-            10.5,
-            400,
-            Theme::text_secondary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        r.draw_icon(
-            SfIcon::ChevronRight,
-            RectF::new(set_r.right() - 22.0, set_r.center_y() - 6.0, 12.0, 12.0),
-            Theme::text_secondary(),
-        );
-        self.hit_regions.push(HitRegion {
-            rect: set_r,
-            action: UiAction::Navigate(PageRoute::Settings),
-        });
+        for (text, dy, h, size, weight, color) in [
+            (label.as_str(), 5.0, 18.0, 13.0, 500, Theme::text_primary()),
+            ("双击左下角入口也可打开", 23.0, 15.0, 10.5, 400, Theme::text_secondary()),
+        ] {
+            r.draw_text(
+                text,
+                RectF::new(text_x, rr.y + dy, text_w, h),
+                size,
+                weight,
+                color,
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
 
-        Self::end_popover_morph_content(r, morph_guard);
+        Self::end_popover_morph_content(r, guard);
         if is_closing {
             self.hit_regions.truncate(hit_mark);
         }
+    }
+
+    /// Highlight, click area and keyboard entry of one row of the footer menu.
+    fn footer_menu_row(
+        &mut self,
+        r: &mut D2DRenderer,
+        rr: RectF,
+        label: &str,
+        action: UiAction,
+        is_closing: bool,
+    ) {
+        let under_pointer = !is_closing && rr.contains(self.mouse_pos.0, self.mouse_pos.1);
+        let hot = !is_closing && self.menu_nav.next_is_hot(false, under_pointer);
+        let t = self.eval_hover_alpha(fnv1a_hover_key("sb_pop", label), hot);
+        if t > 0.005 {
+            let ink = if Theme::is_light() { 0.065 } else { 0.10 };
+            r.fill_menu_row(rr, Theme::ink(ink * t));
+        }
+        self.menu_nav.rows.push(menu_nav::MenuRow {
+            rect: rr,
+            action: action.clone(),
+            label: label.to_string(),
+        });
+        self.hit_regions.push(HitRegion { rect: rr, action });
     }
 
     pub(in crate::app_ui) fn draw_context_menu(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
@@ -2192,16 +1741,10 @@ impl AppUi {
         }) else {
             return;
         };
-        let is_np_early = matches!(
-            cm.target,
-            ContextMenuTarget::NowPlaying | ContextMenuTarget::LyricsTranslate
-        );
         let open_t = if self.settings.reduce_motion {
             if is_closing { 0.0 } else { 1.0 }
-        } else if is_np_early {
-            self.context_menu_anim_t.clamp(0.0, 1.0)
         } else {
-            self.context_menu_open_spring.value
+            self.context_menu_anim_t
         };
         if open_t <= 0.008 {
             if !is_closing {
@@ -2209,6 +1752,13 @@ impl AppUi {
             }
             return;
         }
+
+        if !is_closing && cm.menu_rect.w <= 0.0 {
+            self.menu_nav.reset();
+            // Opened from the keyboard, it starts on its first row.
+            self.menu_nav.hot = self.key_focus.visible.then_some((false, 0));
+        }
+        self.menu_nav.rows.clear();
 
         // Context menus invoked from Lyrics Overlay stay Dark Mode to match the dark artwork backdrop.
         let prev_r_light = r.is_light_mode();
@@ -2223,8 +1773,6 @@ impl AppUi {
             Action {
                 label: String,
                 action: UiAction,
-                accent: bool,
-                toggle_state: Option<bool>,
             },
             IconAction {
                 icon: SfIcon,
@@ -2246,14 +1794,10 @@ impl AppUi {
                 CtxMenuItem::Action {
                     label: "重命名播放列表…".to_string(),
                     action: UiAction::LocalPlaylist(LocalPlaylistAction::Rename(id.to_string())),
-                    accent: false,
-                    toggle_state: None,
                 },
                 CtxMenuItem::Action {
                     label: "删除播放列表…".to_string(),
                     action: UiAction::LocalPlaylist(LocalPlaylistAction::Delete(id.to_string())),
-                    accent: true,
-                    toggle_state: None,
                 },
             ]
         }
@@ -2280,7 +1824,6 @@ impl AppUi {
             cm.target,
             ContextMenuTarget::NowPlaying | ContextMenuTarget::LyricsTranslate
         );
-        let mut wide_menu = is_now_playing;
 
         match &cm.target {
             ContextMenuTarget::Track(tr) => {
@@ -2299,10 +1842,6 @@ impl AppUi {
                 let is_ne_in_am = !is_pending_sync
                     && self.settings.playback_backend.is_apple_music()
                     && ne_acc.is_netease;
-                if is_ne_in_am || is_pending_sync {
-                    wide_menu = true;
-                }
-
                 if is_pending_sync {
                     if let Some(ref pkey) = pending_key {
                         if let Some(ent) = self.am_pending_sync.iter().find(|e| e.id == *pkey) {
@@ -2350,26 +1889,16 @@ impl AppUi {
                     items.push(CtxMenuItem::Action {
                         label: "下一首播放".to_string(),
                         action: UiAction::PlayNextTrack(tr.clone()),
-                        accent: false,
-                        toggle_state: None,
                     });
                     if let Some(ref pkey) = pending_key {
                         items.push(CtxMenuItem::Action {
                             label: "重新同步".to_string(),
                             action: UiAction::RetrySyncSinglePendingTrack(pkey.clone()),
-                            accent: true,
-                            toggle_state: None,
                         });
                     }
                     items.push(CtxMenuItem::Action {
-                        label: if cm.show_playlist_submenu {
-                            "添加到播放列表 ▾".to_string()
-                        } else {
-                            "添加到播放列表 ›".to_string()
-                        },
+                        label: "添加到播放列表".to_string(),
                         action: UiAction::ToggleContextPlaylistSubmenu,
-                        accent: false,
-                        toggle_state: None,
                     });
                     if let Some(ref pkey) = pending_key {
                         let current_pl_id = match &self.route {
@@ -2394,15 +1923,11 @@ impl AppUi {
                                     entry_id: pkey.clone(),
                                     playlist_id: pid,
                                 },
-                                accent: false,
-                                toggle_state: None,
                             });
                         }
                         items.push(CtxMenuItem::Action {
                             label: "移除".to_string(),
                             action: UiAction::DeletePendingSyncEntry(pkey.clone()),
-                            accent: true,
-                            toggle_state: None,
                         });
                     }
                 } else {
@@ -2431,40 +1956,32 @@ impl AppUi {
                     let is_local_track = tr.id.starts_with("local:")
                         || tr.id.starts_with("webdav:")
                         || tr.id.starts_with("subsonic:");
-                    items.push(CtxMenuItem::Action {
-                        label: "下一首播放".to_string(),
-                        action: UiAction::PlayNextTrack(tr.clone()),
-                        accent: false,
-                        toggle_state: None,
-                    });
+                    if self.can_queue(tr) {
+                        items.push(CtxMenuItem::Action {
+                            label: "下一首播放".to_string(),
+                            action: UiAction::PlayNextTrack(tr.clone()),
+                        });
+                    }
                     if self.is_track_downloadable(tr) {
                         items.push(CtxMenuItem::Action {
                             label: "下载歌曲".to_string(),
                             action: UiAction::DownloadTrack(tr.clone()),
-                            accent: true,
-                            toggle_state: None,
                         });
                     }
                     if tr.id.starts_with("local:") {
                         items.push(CtxMenuItem::Action {
                             label: "在资源管理器中显示".to_string(),
                             action: UiAction::RevealLocalTrackInExplorer(tr.id.clone()),
-                            accent: false,
-                            toggle_state: None,
                         });
                     }
                     if is_local_track {
                         items.push(CtxMenuItem::Action {
                             label: "重新匹配封面".to_string(),
                             action: UiAction::RematchLocalTrackCover(tr.clone()),
-                            accent: false,
-                            toggle_state: None,
                         });
                         items.push(CtxMenuItem::Action {
                             label: "重新匹配歌词".to_string(),
                             action: UiAction::RematchLocalTrackLyrics(tr.clone()),
-                            accent: false,
-                            toggle_state: None,
                         });
                     }
                     if is_ne_in_am {
@@ -2474,8 +1991,6 @@ impl AppUi {
                                 track: tr.clone(),
                                 target_playlist: None,
                             },
-                            accent: true,
-                            toggle_state: None,
                         });
                     }
                     if let PageRoute::ContainerDetail { ref id, .. } = self.route {
@@ -2488,26 +2003,12 @@ impl AppUi {
                                     playlist_id: id.clone(),
                                     track_id: tr.id.clone(),
                                 }),
-                                accent: true,
-                                toggle_state: None,
                             });
                         }
                     }
                     items.push(CtxMenuItem::Action {
-                        label: if is_ne_in_am {
-                            if cm.show_playlist_submenu {
-                                "添加到播放列表 ▾".to_string()
-                            } else {
-                                "添加到播放列表 ›".to_string()
-                            }
-                        } else if cm.show_playlist_submenu {
-                            "添加到播放列表 ▾".to_string()
-                        } else {
-                            "添加到播放列表 ›".to_string()
-                        },
+                        label: "添加到播放列表".to_string(),
                         action: UiAction::ToggleContextPlaylistSubmenu,
-                        accent: false,
-                        toggle_state: None,
                     });
                     let eff_id = tr.effective_adam_id();
                     if !is_ne_in_am
@@ -2519,8 +2020,6 @@ impl AppUi {
                         items.push(CtxMenuItem::Action {
                             label: "添加到资料库".to_string(),
                             action: UiAction::AddSongToLibrary(eff_id),
-                            accent: false,
-                            toggle_state: None,
                         });
                     }
                     // Even when a track in an `am-virtual:*` virtual playlist is already `VerifiedSynced`
@@ -2538,8 +2037,6 @@ impl AppUi {
                                         entry_id: pkey.clone(),
                                         playlist_id: id.clone(),
                                     },
-                                    accent: true,
-                                    toggle_state: None,
                                 });
                             }
                         }
@@ -2552,8 +2049,6 @@ impl AppUi {
                     items.push(CtxMenuItem::Action {
                         label: format!("前往艺人 · {a}"),
                         action: UiAction::GoToArtistExact(a),
-                        accent: false,
-                        toggle_state: None,
                     });
                 } else if parsed_artists.len() >= 2 {
                     let count = parsed_artists.len();
@@ -2561,8 +2056,6 @@ impl AppUi {
                     items.push(CtxMenuItem::Action {
                         label: format!("前往艺人 ({count} 位)"),
                         action: UiAction::ToggleContextArtistSubmenu,
-                        accent: false,
-                        toggle_state: None,
                     });
                 }
                 if !tr.album_name.trim().is_empty() {
@@ -2572,8 +2065,6 @@ impl AppUi {
                             album_name: tr.album_name.clone(),
                             artist_name: tr.artist_name.clone(),
                         },
-                        accent: false,
-                        toggle_state: None,
                     });
                 }
             }
@@ -2656,8 +2147,6 @@ impl AppUi {
                             start_index: 0,
                             shuffle: false,
                         },
-                        accent: false,
-                        toggle_state: None,
                     });
                     items.push(CtxMenuItem::Action {
                         label: "随机播放".to_string(),
@@ -2665,8 +2154,6 @@ impl AppUi {
                             start_index: 0,
                             shuffle: true,
                         },
-                        accent: false,
-                        toggle_state: None,
                     });
                 }
                 if can_sort {
@@ -2676,8 +2163,6 @@ impl AppUi {
                     items.push(CtxMenuItem::Action {
                         label: "排序方式".to_string(),
                         action: UiAction::ToggleContextSortSubmenu,
-                        accent: false,
-                        toggle_state: None,
                     });
                 }
                 if !tracks.is_empty() && !is_artist {
@@ -2685,22 +2170,16 @@ impl AppUi {
                     items.push(CtxMenuItem::Action {
                         label: "复制到其他平台…".to_string(),
                         action: UiAction::OpenPlaylistTransferModal,
-                        accent: true,
-                        toggle_state: None,
                     });
                     items.push(CtxMenuItem::Action {
                         label: "导出播放列表…".to_string(),
                         action: UiAction::ExportCurrentDetailJson,
-                        accent: false,
-                        toggle_state: None,
                     });
                 }
                 if is_virtual_pl {
                     items.push(CtxMenuItem::Action {
                         label: "删除播放列表".to_string(),
                         action: UiAction::DeleteVirtualPlaylist(id.clone()),
-                        accent: true,
-                        toggle_state: None,
                     });
                 } else if local_media::is_user_playlist_id(id) {
                     items.extend(local_playlist_menu_items(id));
@@ -2717,8 +2196,6 @@ impl AppUi {
                             kind: kind.clone(),
                             id: id.clone(),
                         },
-                        accent: false,
-                        toggle_state: None,
                     });
                 }
                 if kind.contains("album") {
@@ -2733,8 +2210,6 @@ impl AppUi {
                         items.push(CtxMenuItem::Action {
                             label: format!("前往艺人 · {a}"),
                             action: UiAction::GoToArtistExact(a),
-                            accent: false,
-                            toggle_state: None,
                         });
                     } else if parsed_artists.len() >= 2 {
                         let count = parsed_artists.len();
@@ -2742,8 +2217,6 @@ impl AppUi {
                         items.push(CtxMenuItem::Action {
                             label: format!("前往艺人 ({count} 位)"),
                             action: UiAction::ToggleContextArtistSubmenu,
-                            accent: false,
-                            toggle_state: None,
                         });
                     }
                 }
@@ -2774,8 +2247,6 @@ impl AppUi {
                     } else {
                         UiAction::Navigate(route)
                     },
-                    accent: false,
-                    toggle_state: None,
                 });
                 if !is_artist {
                     items.push(CtxMenuItem::Action {
@@ -2785,8 +2256,6 @@ impl AppUi {
                             id: card.id.clone(),
                             shuffle: false,
                         },
-                        accent: false,
-                        toggle_state: None,
                     });
                     items.push(CtxMenuItem::Action {
                         label: "随机播放".to_string(),
@@ -2795,8 +2264,6 @@ impl AppUi {
                             id: card.id.clone(),
                             shuffle: true,
                         },
-                        accent: false,
-                        toggle_state: None,
                     });
                 }
                 if matches!(card.kind.as_str(), "albums" | "playlists") {
@@ -2806,8 +2273,6 @@ impl AppUi {
                             kind: card.kind.clone(),
                             id: card.id.clone(),
                         },
-                        accent: false,
-                        toggle_state: None,
                     });
                 }
                 if is_playlist {
@@ -2818,16 +2283,12 @@ impl AppUi {
                             backend: *backend,
                             card: card.clone(),
                         },
-                        accent: true,
-                        toggle_state: None,
                     });
                 }
                 if is_virtual_pl {
                     items.push(CtxMenuItem::Action {
                         label: "删除播放列表".to_string(),
                         action: UiAction::DeleteVirtualPlaylist(card.id.clone()),
-                        accent: true,
-                        toggle_state: None,
                     });
                 }
                 if local_media::is_user_playlist_id(&card.id) {
@@ -2856,7 +2317,7 @@ impl AppUi {
                 if parsed_artists.len() == 1 {
                     let a = parsed_artists[0].clone();
                     items.push(CtxMenuItem::IconAction {
-                        icon: SfIcon::PersonSquare,
+                        icon: SfIcon::Mic,
                         label: format!("前往艺人 · {a}"),
                         action: Some(UiAction::GoToArtistExact(a)),
                         accent: false,
@@ -2868,7 +2329,7 @@ impl AppUi {
                     let count = parsed_artists.len();
                     artist_submenu_items = parsed_artists;
                     items.push(CtxMenuItem::IconAction {
-                        icon: SfIcon::PersonSquare,
+                        icon: SfIcon::Mic,
                         label: format!("前往艺人 ({count} 位)"),
                         action: Some(UiAction::ToggleContextArtistSubmenu),
                         accent: false,
@@ -2936,12 +2397,8 @@ impl AppUi {
                 }
                 if playlist_track_opt.is_some() {
                     items.push(CtxMenuItem::IconAction {
-                        icon: SfIcon::PlaylistGrid,
-                        label: if cm.show_playlist_submenu {
-                            "添加到播放列表 ▾".to_string()
-                        } else {
-                            "添加到播放列表 ›".to_string()
-                        },
+                        icon: SfIcon::PlaylistNote,
+                        label: "添加到播放列表".to_string(),
                         action: Some(UiAction::ToggleContextPlaylistSubmenu),
                         accent: false,
                         toggle_state: None,
@@ -3050,10 +2507,12 @@ impl AppUi {
                     });
                     if self.settings.local_bitperfect_enabled {
                         let (st_lbl, st_col) = self.local_bitperfect_status_summary();
-                        items.push(CtxMenuItem::StatusInfo {
-                            label: st_lbl,
-                            color: st_col,
-                        });
+                        if !st_lbl.is_empty() {
+                            items.push(CtxMenuItem::StatusInfo {
+                                label: st_lbl,
+                                color: st_col,
+                            });
+                        }
                     }
                 }
                 items.push(CtxMenuItem::IconAction {
@@ -3136,7 +2595,7 @@ impl AppUi {
                         for opt in opts {
                             let selected = opt.engine == effective;
                             display_submenu_items.push(CascadingSubmenuItem::IconOption {
-                                icon: if selected { SfIcon::Check } else { SfIcon::Layers },
+                                icon: SfIcon::Layers,
                                 label: opt.menu_label(),
                                 action: UiAction::SetLyricsViewEngine(opt.engine),
                                 selected,
@@ -3166,7 +2625,7 @@ impl AppUi {
                     disabled: false,
                 });
                 items.push(CtxMenuItem::IconAction {
-                    icon: SfIcon::Mic,
+                    icon: SfIcon::Phonetic,
                     label: "显示发音".to_string(),
                     action: Some(UiAction::ToggleLyricsShowRomaji),
                     accent: false,
@@ -3189,27 +2648,19 @@ impl AppUi {
                 items.push(CtxMenuItem::Action {
                     label: "下一首".to_string(),
                     action: UiAction::NextTrack,
-                    accent: false,
-                    toggle_state: None,
                 });
                 items.push(CtxMenuItem::Action {
                     label: "上一首".to_string(),
                     action: UiAction::PrevTrack,
-                    accent: false,
-                    toggle_state: None,
                 });
                 items.push(CtxMenuItem::Divider);
                 items.push(CtxMenuItem::Action {
                     label: "打开歌词".to_string(),
                     action: UiAction::ExitMinimalModeAndOpenLyrics,
-                    accent: false,
-                    toggle_state: None,
                 });
                 items.push(CtxMenuItem::Action {
                     label: "退出极简模式".to_string(),
                     action: UiAction::ToggleMinimalMode,
-                    accent: false,
-                    toggle_state: None,
                 });
             }
         }
@@ -3277,65 +2728,77 @@ impl AppUi {
                                 target,
                                 payload_json: payload_json.clone(),
                             },
-                            accent: false,
-                            toggle_state: None,
                         });
                     }
                 }
             }
         }
 
-        let pls_shown: Vec<MediaCardItem> =
-            if cm.show_playlist_submenu
-                && playlist_track_opt.as_ref().is_some_and(|t| {
-                    ["local:", "webdav:", "subsonic:"].iter().any(|p| t.id.starts_with(p))
+        // Song, album and playlist menus: one order for all of them, what deletes comes last.
+        if !is_now_playing && !matches!(cm.target, ContextMenuTarget::MinimalNowPlaying) {
+            let mut grouped: Vec<(u8, CtxMenuItem)> = items
+                .drain(..)
+                .filter_map(|item| match &item {
+                    CtxMenuItem::Divider => None,
+                    CtxMenuItem::Action { action, .. } => Some((menu_nav::group(action), item)),
+                    _ => Some((0, item)),
                 })
-            {
-                Self::local_playlist_names()
-                    .into_iter()
-                    .chain([(NEW_LOCAL_PLAYLIST_ID.to_string(), "新建播放列表…".to_string())])
-                    .map(|(id, title)| MediaCardItem {
-                        id,
-                        kind: "local-playlist".to_string(),
-                        title,
-                        subtitle: String::new(),
-                        description: String::new(),
-                        artwork_url: None,
-                        badge: None,
-                        track_input: None,
-                    })
-                    .collect()
-            } else if cm.show_playlist_submenu && playlist_track_opt.is_some() {
-                let be = self.settings.playback_backend;
-                let is_writable = |pl: &MediaCardItem| {
-                    be != PlaybackBackend::QQMusic
-                        || pl.kind == "qq-liked"
-                        || pl.badge.as_deref() != Some("收藏歌单")
-                };
-                let mut out: Vec<MediaCardItem> = self
-                    .sidebar_playlists
-                    .iter()
-                    .filter(|pl| is_writable(pl))
-                    .take(8)
-                    .cloned()
-                    .collect();
-                if out.len() < 8 {
-                    let extras = self.sidebar_virtual_playlist_extras(&self.sidebar_playlists);
-                    out.extend(extras.into_iter().filter(is_writable).take(8 - out.len()));
+                .collect();
+            grouped.sort_by_key(|(group, _)| *group);
+            let mut last = None;
+            for (group, item) in grouped {
+                if last.is_some_and(|l| l != group) {
+                    items.push(CtxMenuItem::Divider);
                 }
-                out
-            } else {
-                Vec::new()
-            };
-        let sub_h = if cm.show_playlist_submenu && playlist_track_opt.is_some() {
-            if pls_shown.is_empty() {
-                34.0
-            } else {
-                (pls_shown.len() as f32) * 30.0 + 10.0
+                last = Some(group);
+                items.push(item);
             }
-        } else {
-            0.0
-        };
+        }
+
+        let mut playlist_submenu_items: Vec<CascadingSubmenuItem> = Vec::new();
+        let wants_playlists = cm.show_playlist_submenu
+            || (cm.last_floating_submenu == 4 && !cm.has_floating_submenu());
+        if let Some(track) = playlist_track_opt.as_ref().filter(|_| wants_playlists) {
+            let add_to = |icon: SfIcon, id: String, title: String, shown: String| {
+                CascadingSubmenuItem::Named {
+                    icon,
+                    label: shown,
+                    action: UiAction::AddTrackToPlaylist {
+                        playlist_id: id,
+                        playlist_name: title,
+                        track: track.clone(),
+                    },
+                }
+            };
+            if ["local:", "webdav:", "subsonic:"].iter().any(|p| track.id.starts_with(p)) {
+                let new = "新建播放列表…";
+                playlist_submenu_items.push(add_to(
+                    SfIcon::Plus,
+                    NEW_LOCAL_PLAYLIST_ID.to_string(),
+                    new.to_string(),
+                    i18n::translate_ui_text(new).into_owned(),
+                ));
+                let own = Self::local_playlist_names();
+                if !own.is_empty() {
+                    playlist_submenu_items.push(CascadingSubmenuItem::Divider);
+                }
+                playlist_submenu_items.extend(own.into_iter().map(|(id, title)| {
+                    add_to(SfIcon::PlaylistNote, id, title.clone(), title)
+                }));
+            } else {
+                playlist_submenu_items.extend(
+                    Self::filter_writable_context_playlists(
+                        self.settings.playback_backend,
+                        self.sidebar_playlists_with_virtual(),
+                    )
+                    .into_iter()
+                    .map(|pl| add_to(SfIcon::PlaylistNote, pl.id, pl.title.clone(), pl.title)),
+                );
+            }
+            if playlist_submenu_items.is_empty() {
+                playlist_submenu_items.push(CascadingSubmenuItem::Note("没有可添加的歌单，请先登录"));
+            }
+        }
 
         if sort_submenu_items.is_empty() {
             cm.show_sort_submenu = false;
@@ -3346,12 +2809,11 @@ impl AppUi {
         if display_submenu_items.is_empty() {
             cm.show_display_submenu = false;
         }
-        if cm.show_sort_submenu {
-            cm.last_floating_submenu = 1;
-        } else if cm.show_artist_submenu {
-            cm.last_floating_submenu = 2;
-        } else if cm.show_display_submenu {
-            cm.last_floating_submenu = 3;
+        if playlist_track_opt.is_none() {
+            cm.show_playlist_submenu = false;
+        }
+        if cm.has_floating_submenu() {
+            cm.last_floating_submenu = cm.floating_submenu();
         }
 
         let at_pointer = cm.is_at_pointer();
@@ -3359,31 +2821,40 @@ impl AppUi {
             && !self.minimal_mode
             && !is_now_playing
             && !at_pointer;
+        let icon_gutter = if items.iter().any(|it| {
+            matches!(it, CtxMenuItem::Action { action, .. } if menu_nav::icon(action).is_some())
+        }) {
+            36.0f32
+        } else {
+            12.0f32
+        };
+        let has_marks = items
+            .iter()
+            .any(|it| matches!(it, CtxMenuItem::IconAction { toggle_state: Some(_), .. }));
+        let mark_w = if has_marks { MENU_MARK_W } else { 0.0 };
+        let offset_label_w = if is_now_playing {
+            let label = i18n::translate_ui_text("歌词偏移");
+            r.measure_single_line_text_width(label.as_ref(), 13.0, 500).ceil() + 1.0
+        } else {
+            114.0
+        };
         let base_menu_w = if bottom_sheet {
             win_rect.w - 24.0
-        } else if matches!(cm.target, ContextMenuTarget::MinimalNowPlaying) {
-            196.0f32
         } else if is_now_playing {
-            // Follow measured content width dynamically while staying compact & demo-like.
+            // Long names may be cut off, the row with the buttons may not.
             let (min_w, max_w) = if is_lyrics_translate {
-                (194.0f32, 224.0f32)
+                (180.0f32, 240.0f32)
             } else {
-                (222.0f32, 254.0f32)
+                (222.0f32, 272.0f32)
             };
             let mut max_row_w = min_w;
+            let mut needed_w = 0.0f32;
             for it in &items {
                 match it {
-                    CtxMenuItem::IconAction {
-                        label,
-                        action,
-                        toggle_state,
-                        ..
-                    } => {
+                    CtxMenuItem::IconAction { label, action, .. } => {
                         let tr = i18n::translate_ui_text(label);
-                        let tw = r.measure_single_line_text_width(tr.as_ref(), 13.5, 600).ceil();
-                        let right_extra = if toggle_state.is_some() {
-                            58.0
-                        } else if matches!(
+                        let tw = r.measure_single_line_text_width(tr.as_ref(), 13.0, 500).ceil();
+                        let right_extra = if matches!(
                             action,
                             Some(
                                 UiAction::ToggleContextArtistSubmenu
@@ -3394,43 +2865,65 @@ impl AppUi {
                         } else {
                             20.0
                         };
-                        max_row_w = max_row_w.max(20.0 + 36.0 + tw + right_extra);
+                        max_row_w = max_row_w.max(20.0 + mark_w + 36.0 + tw + right_extra);
                     }
                     CtxMenuItem::LyricsOffsetStepper => {
-                        max_row_w = max_row_w.max(230.0);
+                        needed_w = 24.0 + mark_w + 36.0 + offset_label_w + 10.0 + STEPPER_W;
                     }
                     _ => {}
                 }
             }
-            max_row_w.clamp(min_w, max_w)
-        } else if wide_menu {
-            286.0f32
+            max_row_w.clamp(min_w, max_w).max(needed_w)
         } else {
-            246.0f32
+            let is_minimal = matches!(cm.target, ContextMenuTarget::MinimalNowPlaying);
+            let mut widest = if is_minimal { 196.0f32 } else { 224.0f32 };
+            for it in &items {
+                let (label, size, around) = match it {
+                    CtxMenuItem::Action { label, action } => {
+                        let chevron = matches!(
+                            action,
+                            UiAction::ToggleContextPlaylistSubmenu
+                                | UiAction::ToggleContextArtistSubmenu
+                                | UiAction::ToggleContextSortSubmenu
+                        );
+                        (label, 13.0, icon_gutter + if chevron { 48.0 } else { 30.0 })
+                    }
+                    CtxMenuItem::StatusInfo { label, .. } => (label, 11.5, 42.0),
+                    _ => continue,
+                };
+                let text = i18n::translate_ui_text(label);
+                let w = r.measure_single_line_text_width(text.as_ref(), size, 500).ceil();
+                widest = widest.max(w + around);
+            }
+            widest.min(if is_minimal { 240.0 } else { 320.0 })
         };
         let menu_w = base_menu_w
             .min((win_rect.w - 24.0).max(168.0))
             .min(win_rect.w.max(120.0));
         let row_h = if bottom_sheet {
             42.0
-        } else if is_now_playing {
-            38.0f32
         } else {
             34.0f32
         };
-        let info_h = 26.0f32;
+        // A status line stands below its row, in the column of the text, and wraps.
+        let info_x = if is_now_playing { 10.0 + mark_w + 36.0 } else { 8.0 + icon_gutter };
+        let info_w = (menu_w - info_x - 22.0).max(60.0);
+        let info_h_of = |r: &mut D2DRenderer, label: &str| {
+            let text = i18n::translate_ui_text(label);
+            r.measure_wrapped_text_height(text.as_ref(), info_w, 11.5, 500).ceil().max(16.0) + 10.0
+        };
         let div_h = if is_now_playing { 12.0f32 } else { 9.0f32 };
         let step_h = if is_now_playing { 40.0f32 } else { 38.0f32 };
         let items_h: f32 = items
             .iter()
             .map(|it| match it {
                 CtxMenuItem::Action { .. } | CtxMenuItem::IconAction { .. } => row_h,
-                CtxMenuItem::StatusInfo { .. } => info_h,
+                CtxMenuItem::StatusInfo { label, .. } => info_h_of(r, label),
                 CtxMenuItem::Divider => div_h,
                 CtxMenuItem::LyricsOffsetStepper => step_h,
             })
             .sum();
-        let raw_menu_h = (if is_now_playing { 22.0 } else { 16.0 }) + items_h + sub_h;
+        let raw_menu_h = (if is_now_playing { 22.0 } else { 16.0 }) + items_h;
         let max_menu_h = (win_rect.h - if bottom_sheet { 72.0 } else { 28.0 }).max(140.0);
         let menu_h = raw_menu_h.min(max_menu_h);
         cm.max_scroll_y = (raw_menu_h - menu_h).max(0.0);
@@ -3489,8 +2982,15 @@ impl AppUi {
             });
         }
 
-        let popover_rad = if is_now_playing { 28.0 } else { 24.0 };
-        let pose = compute_liquid_glass_more_pose(menu_r, live_anchor, popover_rad, open_t, is_closing);
+        let popover_rad = r.menu_radius(if is_now_playing { 28.0 } else { 24.0 });
+        let pose = compute_turned_menu_pose(
+            menu_r,
+            live_anchor,
+            popover_rad,
+            open_t,
+            is_closing,
+            &self.menu_turns.context,
+        );
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,
@@ -3536,20 +3036,23 @@ impl AppUi {
         cm.sort_row_rect = RectF::default();
         cm.artist_row_rect = RectF::default();
         cm.display_row_rect = RectF::default();
+        cm.playlist_row_rect = RectF::default();
+        self.menu_nav.view = clip_r;
         let mut cy = menu_r.y + (if is_now_playing { 11.0 } else { 8.0 }) - cm.scroll_y;
         for item in items {
             match item {
                 CtxMenuItem::StatusInfo { label, color } => {
+                    let info_h = info_h_of(r, &label);
                     if !clipped || (cy + info_h >= clip_r.y && cy <= clip_r.bottom()) {
                         r.draw_text(
                             &label,
-                            RectF::new(menu_r.x + 20.0, cy, menu_r.w - 40.0, info_h),
+                            RectF::new(menu_r.x + info_x, cy, info_w, info_h - 4.0),
                             11.5,
-                            600,
+                            500,
                             color,
                             TextAlign::Left,
                             true,
-                            false,
+                            info_h > 27.0,
                         );
                     }
                     cy += info_h;
@@ -3588,14 +3091,14 @@ impl AppUi {
                     if is_now_playing {
                         r.draw_icon(
                             SfIcon::Clock,
-                            RectF::new(row_r.x + 12.0, row_r.center_y() - 8.0, 16.0, 16.0),
-                            Theme::text_primary().with_alpha(0.84),
+                            RectF::new(row_r.x + mark_w + 12.0, row_r.center_y() - 7.5, 15.0, 15.0),
+                            Theme::text_primary().with_alpha(0.86),
                         );
                         r.draw_text(
                             "歌词偏移",
-                            RectF::new(row_r.x + 36.0, row_r.y, 92.0, row_r.h),
-                            13.4,
-                            600,
+                            RectF::new(row_r.x + mark_w + 36.0, row_r.y, offset_label_w, row_r.h),
+                            13.0,
+                            500,
                             Theme::text_primary(),
                             TextAlign::Left,
                             true,
@@ -3604,7 +3107,7 @@ impl AppUi {
                     } else {
                         r.draw_text(
                             "歌词偏移",
-                            RectF::new(row_r.x + 12.0, row_r.y, 114.0, row_r.h),
+                            RectF::new(row_r.x + 12.0, row_r.y, offset_label_w, row_r.h),
                             13.0,
                             500,
                             Theme::text_primary(),
@@ -3614,6 +3117,13 @@ impl AppUi {
                         );
                     }
 
+                    // Glass does not lie on glass: the menu is the glass, its controls are fills.
+                    let pressed = self.mouse_down;
+                    let step_fill = |over: bool| match (over, pressed) {
+                        (true, true) => Theme::control_fill_hover().lerp(Theme::text_primary(), 0.12),
+                        (true, false) => Theme::control_fill_hover(),
+                        (false, _) => Theme::control_fill(),
+                    };
                     let btn_h = 26.0f32;
                     let btn_y = row_r.center_y() - btn_h * 0.5;
                     let plus_r = RectF::new(row_r.right() - 6.0 - 28.0, btn_y, 28.0, btn_h);
@@ -3623,15 +3133,7 @@ impl AppUi {
                     let minus_hit = clip_hit(minus_r);
                     let minus_hov = minus_hit
                         .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
-                    r.draw_liquid_glass_button(
-                        minus_r,
-                        7.5,
-                        GlassBtnVariant::Regular,
-                        minus_hov,
-                        self.mouse_down,
-                        self.mouse_pos,
-                        self.glass_off(),
-                    );
+                    r.fill_rounded_rect(minus_r, 7.5, step_fill(minus_hov));
                     r.draw_text(
                         "-",
                         minus_r,
@@ -3693,15 +3195,7 @@ impl AppUi {
                     let plus_hit = clip_hit(plus_r);
                     let plus_hov = plus_hit
                         .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
-                    r.draw_liquid_glass_button(
-                        plus_r,
-                        7.5,
-                        GlassBtnVariant::Regular,
-                        plus_hov,
-                        self.mouse_down,
-                        self.mouse_pos,
-                        self.glass_off(),
-                    );
+                    r.fill_rounded_rect(plus_r, 7.5, step_fill(plus_hov));
                     r.draw_text(
                         "+",
                         plus_r,
@@ -3732,14 +3226,14 @@ impl AppUi {
                 } => {
                     let is_pl_toggle =
                         matches!(act_opt, Some(UiAction::ToggleContextPlaylistSubmenu));
-                    if !clipped || (cy + row_h >= clip_r.y && cy <= clip_r.bottom()) {
                     let is_artist_toggle =
                         matches!(act_opt, Some(UiAction::ToggleContextArtistSubmenu));
                     let is_display_toggle =
                         matches!(act_opt, Some(UiAction::ToggleContextDisplaySubmenu));
-                    let has_sub_chevron = is_artist_toggle || is_display_toggle;
+                    let has_sub_chevron = is_artist_toggle || is_display_toggle || is_pl_toggle;
                     let submenu_open = (is_artist_toggle && cm.show_artist_submenu)
-                        || (is_display_toggle && cm.show_display_submenu);
+                        || (is_display_toggle && cm.show_display_submenu)
+                        || (is_pl_toggle && cm.show_playlist_submenu);
                     let rr = RectF::new(
                         menu_r.x + left_pad,
                         cy,
@@ -3752,10 +3246,13 @@ impl AppUi {
                             cm.artist_row_rect = hr;
                         } else if is_display_toggle {
                             cm.display_row_rect = hr;
+                        } else if is_pl_toggle {
+                            cm.playlist_row_rect = hr;
                         }
                     }
-                    let hov = !disabled
-                        && rr_hit.is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
+                    let under_pointer =
+                        rr_hit.is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
+                    let hov = !disabled && self.menu_nav.next_is_hot(false, under_pointer);
                     let hov_t = self.eval_hover_alpha(
                         fnv1a_hover_key("ctx_lgd_row", &lbl),
                         hov || submenu_open,
@@ -3766,42 +3263,36 @@ impl AppUi {
                         } else {
                             Color::rgba(255, 255, 255, 0.10 * hov_t)
                         };
-                        r.fill_rounded_rect(rr, rr.h * 0.5, pill_col);
+                        r.fill_menu_row(rr, pill_col);
                     }
                     let fg = if disabled {
                         Theme::text_primary().with_alpha(0.36)
                     } else if accent {
-                        if Theme::is_light() {
-                            Color::rgb(215, 0, 21)
-                        } else {
-                            Theme::accent().lerp(Theme::TEXT_PRIMARY, 0.25)
-                        }
+                        Theme::accent()
                     } else {
                         Theme::text_primary()
                     };
                     r.draw_icon(
                         icon,
-                        RectF::new(rr.x + 12.0, rr.center_y() - 8.0, 16.0, 16.0),
-                        fg.with_alpha(if disabled { 0.34 } else { 0.88 }),
+                        RectF::new(rr.x + mark_w + 12.0, rr.center_y() - 7.5, 15.0, 15.0),
+                        fg.with_alpha(if disabled { 0.34 } else { 0.86 }),
                     );
-                    let right_reserve = if toggle_state.is_some() {
-                        54.0
-                    } else if has_sub_chevron {
-                        34.0
-                    } else {
-                        14.0
-                    };
+                    if toggle_state == Some(true) {
+                        r.draw_menu_mark(rr, fg);
+                    }
+                    let right_reserve = if has_sub_chevron { 34.0 } else { 10.0 };
+                    let text_x = mark_w + 36.0;
                     let text_r = RectF::new(
-                        rr.x + 36.0,
+                        rr.x + text_x,
                         rr.y,
-                        (rr.w - 36.0 - right_reserve).max(40.0),
+                        (rr.w - text_x - right_reserve).max(40.0),
                         rr.h,
                     );
                     r.draw_text(
                         &lbl,
                         text_r,
-                        13.5,
-                        if disabled { 500 } else { 600 },
+                        13.0,
+                        500,
                         fg,
                         TextAlign::Left,
                         true,
@@ -3818,122 +3309,33 @@ impl AppUi {
                             },
                         );
                     }
-                    if let Some(is_on) = toggle_state {
-                        let sw = RectF::new(rr.right() - 42.0, rr.center_y() - 9.0, 32.0, 18.0);
-                        r.fill_rounded_rect(
-                            sw,
-                            9.0,
-                            if is_on {
-                                Theme::SIGNAL_GREEN.with_alpha(0.92)
-                            } else if Theme::is_light() {
-                                Color::rgba(120, 120, 128, 0.24)
-                            } else {
-                                Color::rgba(255, 255, 255, 0.16)
-                            },
-                        );
-                        let knob_x = if is_on { sw.right() - 9.0 } else { sw.x + 9.0 };
-                        r.fill_circle(
-                            knob_x,
-                            sw.center_y(),
-                            6.6,
-                            if is_on || Theme::is_light() {
-                                Color::rgb(255, 255, 255)
-                            } else {
-                                Color::rgba(255, 255, 255, 0.80)
-                            },
-                        );
-                    }
-                    if let (Some(hr), Some(act)) = (rr_hit, act_opt) {
-                        self.hit_regions.push(HitRegion {
-                            rect: hr,
-                            action: act,
+                    if let Some(act) = act_opt.filter(|_| !disabled) {
+                        self.menu_nav.rows.push(menu_nav::MenuRow {
+                            rect: rr,
+                            action: act.clone(),
+                            label: i18n::translate_ui_text(&lbl).into_owned(),
                         });
-                    }
-                    }
-                    cy += row_h;
-
-                    if is_pl_toggle && cm.show_playlist_submenu {
-                        if let Some(tr) = &playlist_track_opt {
-                            if pls_shown.is_empty() {
-                                if !clipped || (cy + 28.0 >= clip_r.y && cy <= clip_r.bottom()) {
-                                    r.draw_text(
-                                        "没有可添加的歌单，请先登录",
-                                        RectF::new(
-                                            menu_r.x + 24.0,
-                                            cy,
-                                            (menu_r.w - 36.0 - right_pad).max(60.0),
-                                            28.0,
-                                        ),
-                                        11.5,
-                                        400,
-                                        Theme::text_muted(),
-                                        TextAlign::Left,
-                                        true,
-                                        false,
-                                    );
-                                }
-                                cy += 28.0;
-                            } else {
-                                for pl in &pls_shown {
-                                    if !clipped || (cy + 30.0 >= clip_r.y && cy <= clip_r.bottom()) {
-                                        let pr = RectF::new(
-                                            menu_r.x + 22.0,
-                                            cy,
-                                            (menu_r.w - 22.0 - right_pad).max(60.0),
-                                            28.0,
-                                        );
-                                        let pr_hit = clip_hit(pr);
-                                        let phov = pr_hit.is_some_and(|hr| {
-                                            hr.contains(self.mouse_pos.0, self.mouse_pos.1)
-                                        });
-                                        if phov {
-                                            r.fill_rounded_rect(
-                                                pr,
-                                                pr.h * 0.5,
-                                                Color::rgba(255, 255, 255, 0.10),
-                                            );
-                                        }
-                                        r.draw_text(
-                                            &format!("+  {}", pl.title),
-                                            pr.inset(12.0, 0.0),
-                                            12.2,
-                                            500,
-                                            Theme::text_primary().with_alpha(0.90),
-                                            TextAlign::Left,
-                                            true,
-                                            false,
-                                        );
-                                        if let Some(hr) = pr_hit {
-                                            self.hit_regions.push(HitRegion {
-                                                rect: hr,
-                                                action: UiAction::AddTrackToPlaylist {
-                                                    playlist_id: pl.id.clone(),
-                                                    playlist_name: pl.title.clone(),
-                                                    track: tr.clone(),
-                                                },
-                                            });
-                                        }
-                                    }
-                                    cy += 30.0;
-                                }
-                                cy += 10.0;
-                            }
+                        if let Some(hr) = rr_hit {
+                            self.hit_regions.push(HitRegion {
+                                rect: hr,
+                                // Already open because the pointer is on it: a click keeps it.
+                                action: if submenu_open { UiAction::SwallowClick } else { act },
+                            });
                         }
                     }
+                    cy += row_h;
                 }
                 CtxMenuItem::Action {
                     label: lbl,
                     action: act,
-                    accent,
-                    toggle_state,
                 } => {
-                    let is_pl_toggle = matches!(act, UiAction::ToggleContextPlaylistSubmenu);
-                    if !clipped || (cy + row_h >= clip_r.y && cy <= clip_r.bottom()) {
-                    let is_artist_toggle = matches!(act, UiAction::ToggleContextArtistSubmenu);
-                    let is_sort_toggle = matches!(act, UiAction::ToggleContextSortSubmenu);
-                    let has_chevron = is_artist_toggle || is_sort_toggle;
-                    let submenu_open = (is_sort_toggle && cm.show_sort_submenu)
-                        || (is_artist_toggle && cm.show_artist_submenu);
+                    let sub_kind = match act {
+                        UiAction::ToggleContextSortSubmenu => 1u8,
+                        UiAction::ToggleContextArtistSubmenu => 2,
+                        UiAction::ToggleContextPlaylistSubmenu => 4,
+                        _ => 0,
+                    };
+                    let submenu_open = sub_kind != 0 && cm.floating_submenu() == sub_kind;
                     let rr = RectF::new(
                         menu_r.x + 8.0,
                         cy,
@@ -3942,179 +3344,85 @@ impl AppUi {
                     );
                     let rr_hit = clip_hit(rr);
                     if let Some(hr) = rr_hit {
-                        if is_sort_toggle {
-                            cm.sort_row_rect = hr;
-                        } else if is_artist_toggle {
-                            cm.artist_row_rect = hr;
+                        match sub_kind {
+                            1 => cm.sort_row_rect = hr,
+                            2 => cm.artist_row_rect = hr,
+                            4 => cm.playlist_row_rect = hr,
+                            _ => {}
                         }
                     }
-                    let hov = rr_hit.is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
+                    let under_pointer =
+                        rr_hit.is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
+                    let hov = self.menu_nav.next_is_hot(false, under_pointer);
                     let hov_t = self.eval_hover_alpha(
                         fnv1a_hover_key("ctx_row", &lbl),
                         hov || submenu_open,
                     );
+                    let destructive = menu_nav::is_destructive(&act);
                     if hov_t > 0.005 {
-                        let pill_col = if Theme::is_light() {
+                        let pill_col = if destructive {
+                            Theme::signal_red().with_alpha(0.14 * hov_t)
+                        } else if Theme::is_light() {
                             Color::rgba(0, 0, 0, 0.065 * hov_t)
                         } else {
                             Color::rgba(255, 255, 255, 0.095 * hov_t)
                         };
-                        r.fill_rounded_rect(rr, rr.h * 0.5, pill_col);
+                        r.fill_menu_row(rr, pill_col);
                     }
-                    if submenu_open && !Theme::is_light() {
-                        r.stroke_rounded_rect(
-                            rr.inset(0.5, 0.5),
-                            (rr.h - 1.0) * 0.5,
-                            Theme::ink(0.12),
-                            1.0,
+                    let fg = if destructive {
+                        if Theme::is_light() {
+                            Color::rgb(215, 0, 21)
+                        } else {
+                            Theme::signal_red()
+                        }
+                    } else {
+                        Theme::text_primary()
+                    };
+                    if let Some(icon) = menu_nav::icon(&act) {
+                        r.draw_icon(
+                            icon,
+                            RectF::new(rr.x + 12.0, rr.center_y() - 7.5, 15.0, 15.0),
+                            fg.with_alpha(0.86),
                         );
                     }
-                    let text_r = if toggle_state.is_some() {
-                        RectF::new(rr.x + 12.0, rr.y, (rr.w - 58.0).max(60.0), rr.h)
-                    } else if has_chevron {
-                        RectF::new(rr.x + 12.0, rr.y, (rr.w - 36.0).max(60.0), rr.h)
-                    } else {
-                        rr.inset(12.0, 0.0)
-                    };
+                    let right_reserve = if sub_kind != 0 { 28.0 } else { 12.0 };
                     r.draw_text(
                         &lbl,
-                        text_r,
+                        RectF::new(
+                            rr.x + icon_gutter,
+                            rr.y,
+                            (rr.w - icon_gutter - right_reserve).max(48.0),
+                            rr.h,
+                        ),
                         13.0,
-                        if hov_t > 0.5 || accent { 600 } else { 500 },
-                        if accent {
-                            if Theme::is_light() {
-                                Color::rgb(215, 0, 21)
-                            } else {
-                                Theme::accent().lerp(Theme::TEXT_PRIMARY, 0.25)
-                            }
-                        } else {
-                            Theme::text_primary()
-                        },
+                        500,
+                        fg,
                         TextAlign::Left,
                         true,
                         false,
                     );
-                    if has_chevron {
+                    if sub_kind != 0 {
                         r.draw_icon(
                             SfIcon::ChevronRight,
                             RectF::new(rr.right() - 20.0, rr.center_y() - 5.75, 11.5, 11.5),
-                            if submenu_open || hov_t > 0.5 {
-                                Theme::text_primary().with_alpha(0.88)
-                            } else {
-                                Theme::text_secondary().with_alpha(0.72)
-                            },
+                            Theme::text_secondary()
+                                .with_alpha(0.72)
+                                .lerp(Theme::text_primary().with_alpha(0.88), hov_t),
                         );
                     }
-                    if let Some(is_on) = toggle_state {
-                        let sw = RectF::new(rr.right() - 40.0, rr.center_y() - 9.0, 32.0, 18.0);
-                        r.fill_rounded_rect(
-                            sw,
-                            9.0,
-                            if is_on {
-                                Theme::SIGNAL_GREEN.with_alpha(0.90)
-                            } else if Theme::is_light() {
-                                Color::rgba(120, 120, 128, 0.24)
-                            } else {
-                                Color::rgba(255, 255, 255, 0.16)
-                            },
-                        );
-                        let knob_x = if is_on { sw.right() - 9.0 } else { sw.x + 9.0 };
-                        r.fill_circle(
-                            knob_x,
-                            sw.center_y(),
-                            6.6,
-                            if is_on || Theme::is_light() {
-                                Color::rgb(255, 255, 255)
-                            } else {
-                                Color::rgba(255, 255, 255, 0.78)
-                            },
-                        );
-                    }
+                    self.menu_nav.rows.push(menu_nav::MenuRow {
+                        rect: rr,
+                        action: act.clone(),
+                        label: i18n::translate_ui_text(&lbl).into_owned(),
+                    });
                     if let Some(hr) = rr_hit {
                         self.hit_regions.push(HitRegion {
                             rect: hr,
-                            action: act,
+                            // Already open because the pointer is on it: a click keeps it.
+                            action: if submenu_open { UiAction::SwallowClick } else { act },
                         });
                     }
-                    }
                     cy += row_h;
-
-                    if is_pl_toggle && cm.show_playlist_submenu {
-                        if let Some(tr) = &playlist_track_opt {
-                            if pls_shown.is_empty() {
-                                if !clipped || (cy + 34.0 >= clip_r.y && cy <= clip_r.bottom()) {
-                                    r.draw_text(
-                                        "没有可添加的歌单，请先登录",
-                                        RectF::new(
-                                            menu_r.x + 20.0,
-                                            cy,
-                                            (menu_r.w - 24.0 - right_pad).max(60.0),
-                                            28.0,
-                                        ),
-                                        11.5,
-                                        400,
-                                        Theme::text_muted(),
-                                        TextAlign::Left,
-                                        true,
-                                        false,
-                                    );
-                                }
-                                cy += 34.0;
-                            } else {
-                                for pl in &pls_shown {
-                                    if !clipped || (cy + 30.0 >= clip_r.y && cy <= clip_r.bottom()) {
-                                        let pr = RectF::new(
-                                            menu_r.x + 18.0,
-                                            cy,
-                                            (menu_r.w - 20.0 - right_pad).max(60.0),
-                                            28.0,
-                                        );
-                                        let pr_hit = clip_hit(pr);
-                                        let phov = pr_hit
-                                            .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
-                                        let phov_t = self.eval_hover_alpha(
-                                            fnv1a_hover_key("ctx_pl", &pl.id),
-                                            phov,
-                                        );
-                                        if phov_t > 0.005 {
-                                            r.fill_rounded_rect(
-                                                pr,
-                                                7.0,
-                                                Theme::accent().with_alpha(
-                                                    (if Theme::is_light() { 0.14 } else { 0.26 }) * phov_t,
-                                                ),
-                                            );
-                                        }
-                                        r.draw_text(
-                                            &format!("+ {}", pl.title),
-                                            pr.inset(8.0, 0.0),
-                                            12.0,
-                                            if phov_t > 0.5 { 600 } else { 400 },
-                                            Theme::text_secondary().lerp(
-                                                Theme::text_primary(),
-                                                0.45 + 0.55 * phov_t,
-                                            ),
-                                            TextAlign::Left,
-                                            true,
-                                            false,
-                                        );
-                                        if let Some(hr) = pr_hit {
-                                            self.hit_regions.push(HitRegion {
-                                                rect: hr,
-                                                action: UiAction::AddTrackToPlaylist {
-                                                    playlist_id: pl.id.clone(),
-                                                    playlist_name: pl.title.clone(),
-                                                    track: tr.clone(),
-                                                },
-                                            });
-                                        }
-                                    }
-                                    cy += 30.0;
-                                }
-                                cy += 10.0;
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -4148,12 +3456,8 @@ impl AppUi {
         } else {
             sub_spring
         };
-        let active_sub_kind = if cm.show_sort_submenu {
-            1u8
-        } else if cm.show_artist_submenu {
-            2u8
-        } else if cm.show_display_submenu {
-            3u8
+        let active_sub_kind = if cm.has_floating_submenu() {
+            cm.floating_submenu()
         } else if sub_t > 0.012 {
             cm.last_floating_submenu
         } else {
@@ -4179,10 +3483,10 @@ impl AppUi {
                     "ctx_art_sub",
                     artist_submenu_items
                         .into_iter()
-                        .map(|name| CascadingSubmenuItem::Option {
+                        .map(|name| CascadingSubmenuItem::Named {
+                            icon: SfIcon::Mic,
                             label: name.clone(),
                             action: UiAction::GoToArtistExact(name),
-                            selected: false,
                         })
                         .collect(),
                 ),
@@ -4191,6 +3495,12 @@ impl AppUi {
                     false,
                     "ctx_disp_sub",
                     display_submenu_items,
+                ),
+                4 if !playlist_submenu_items.is_empty() => (
+                    cm.playlist_row_rect,
+                    false,
+                    "ctx_pl_sub",
+                    playlist_submenu_items,
                 ),
                 _ => (RectF::default(), false, "ctx_sub", Vec::new()),
             };
@@ -4214,6 +3524,7 @@ impl AppUi {
                     sub_t,
                     !sub_want,
                     !is_closing && sub_want,
+                    self.menu_turns.context_submenu,
                     &mut cm.submenu_scroll_y,
                 );
                 cm.submenu_max_scroll_y = max_sy;
@@ -4224,6 +3535,7 @@ impl AppUi {
         if !rendered_sub {
             cm.submenu_rect = RectF::default();
             cm.submenu_max_scroll_y = 0.0;
+            self.menu_nav.sub_rows.clear();
         }
         if cm.from_lyrics {
             r.set_light_mode(prev_r_light);
@@ -4249,15 +3561,29 @@ impl AppUi {
         open_t: f32,
         is_closing: bool,
         emit_hits: bool,
+        turn: MenuTurn,
         scroll_y: &mut f32,
     ) -> (RectF, f32) {
         let has_icons = items
             .iter()
-            .any(|it| matches!(it, CascadingSubmenuItem::IconOption { .. }));
+            .any(|it| {
+                matches!(
+                    it,
+                    CascadingSubmenuItem::IconOption { .. } | CascadingSubmenuItem::Named { .. }
+                )
+            });
+        let mark_w = if items.iter().any(|it| {
+            matches!(it, CascadingSubmenuItem::IconOption { selected, toggle_state, .. }
+                if *selected || toggle_state.is_some())
+        }) {
+            MENU_MARK_W
+        } else {
+            0.0
+        };
         let left_gutter = if has_selection_gutter {
-            28.0f32
+            30.0f32
         } else if has_icons {
-            36.0f32
+            36.0 + mark_w
         } else {
             14.0f32
         };
@@ -4269,38 +3595,42 @@ impl AppUi {
                     let tw = r.measure_single_line_text_width(tr.as_ref(), 13.0, 500).ceil();
                     max_row_w = max_row_w.max(left_gutter + tw + 36.0);
                 }
-                CascadingSubmenuItem::IconOption {
-                    label,
-                    toggle_state,
-                    ..
-                } => {
+                CascadingSubmenuItem::IconOption { label, .. } => {
                     let tr = i18n::translate_ui_text(label);
-                    let tw = r.measure_single_line_text_width(tr.as_ref(), 13.2, 600).ceil();
-                    let right_extra = if toggle_state.is_some() { 58.0 } else { 24.0 };
-                    max_row_w = max_row_w.max(16.0 + left_gutter + tw + right_extra);
+                    let tw = r.measure_single_line_text_width(tr.as_ref(), 13.0, 500).ceil();
+                    max_row_w = max_row_w.max(16.0 + left_gutter + tw + 16.0);
+                }
+                CascadingSubmenuItem::Named { label, .. } => {
+                    let tw = r.measure_single_line_text_width(label, 13.0, 500).ceil();
+                    max_row_w = max_row_w.max(16.0 + left_gutter + tw + 16.0);
+                }
+                CascadingSubmenuItem::Note(text) => {
+                    let tr = i18n::translate_ui_text(text);
+                    let tw = r.measure_single_line_text_width(tr.as_ref(), 12.0, 400).ceil();
+                    max_row_w = max_row_w.max(tw + 34.0);
                 }
                 CascadingSubmenuItem::Divider => {}
             }
         }
-        let row_h = if has_icons { 36.0f32 } else { 34.0f32 };
+        let row_h = 34.0f32;
         let div_h = 10.0f32;
         let pad_v = 8.0f32;
         let raw_h: f32 = pad_v * 2.0
             + items
                 .iter()
                 .map(|it| match it {
-                    CascadingSubmenuItem::Option { .. }
-                    | CascadingSubmenuItem::IconOption { .. } => row_h,
                     CascadingSubmenuItem::Divider => div_h,
+                    _ => row_h,
                 })
                 .sum::<f32>();
-        let max_h = (win_rect.h - 24.0).max(80.0);
+        // A long list scrolls instead of growing to the height of the window.
+        let max_h = (win_rect.h - 24.0).clamp(80.0, 462.0);
         let sub_h = raw_h.min(max_h);
         let max_scroll_y = (raw_h - sub_h).max(0.0);
         *scroll_y = (*scroll_y).clamp(0.0, max_scroll_y);
         let clipped = max_scroll_y > 0.5;
         let right_pad = if clipped { 14.0f32 } else { 8.0f32 };
-        let sub_w = (max_row_w + right_pad).clamp(168.0, 254.0);
+        let sub_w = (max_row_w + right_pad).clamp(168.0, 280.0);
 
         let (sub_r, opened_right) =
             compute_cascading_submenu_rect(parent_rect, anchor_row, sub_w, sub_h, win_rect);
@@ -4316,7 +3646,8 @@ impl AppUi {
             parent_rect.x - 10.0
         };
         let morph_anchor = RectF::new(edge_x, anchor_row.y, 20.0, anchor_row.h.max(24.0));
-        let pose = compute_liquid_glass_more_pose(sub_r, morph_anchor, 24.0, open_t, is_closing);
+        let pose =
+            compute_turned_menu_pose(sub_r, morph_anchor, r.menu_radius(24.0), open_t, is_closing, &turn);
         r.draw_liquid_glass_more_popover(
             pose.rect,
             pose.radius,
@@ -4338,9 +3669,89 @@ impl AppUi {
         } else {
             Color::rgba(255, 255, 255, 0.08)
         };
+        self.menu_nav.sub_rows.clear();
+        self.menu_nav.sub_view = clip_r;
+        let hit_of = |rr: RectF| {
+            if !clipped {
+                return Some(rr);
+            }
+            let y0 = rr.y.max(clip_r.y);
+            let y1 = rr.bottom().min(clip_r.bottom());
+            (y1 - y0 > 2.0).then(|| RectF::new(rr.x, y0, rr.w, y1 - y0))
+        };
         let mut cy = sub_r.y + pad_v - *scroll_y;
         for (idx, it) in items.iter().enumerate() {
             match it {
+                CascadingSubmenuItem::Note(text) => {
+                    r.draw_text(
+                        text,
+                        RectF::new(sub_r.x + 16.0, cy, sub_r.w - 24.0, row_h - 2.0),
+                        12.0,
+                        400,
+                        Theme::text_secondary(),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    cy += row_h;
+                }
+                CascadingSubmenuItem::Named { icon, label, action } => {
+                    let rr = RectF::new(
+                        sub_r.x + 8.0,
+                        cy,
+                        (sub_r.w - 8.0 - right_pad).max(48.0),
+                        row_h - 2.0,
+                    );
+                    cy += row_h;
+                    let rr_hit = hit_of(rr);
+                    let under_pointer = emit_hits
+                        && rr_hit.is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
+                    let hov = emit_hits && self.menu_nav.next_is_hot(true, under_pointer);
+                    self.menu_nav.sub_rows.push(menu_nav::MenuRow {
+                        rect: rr,
+                        action: action.clone(),
+                        label: label.clone(),
+                    });
+                    let Some(hr) = rr_hit else {
+                        continue;
+                    };
+                    let hov_t = self
+                        .eval_hover_alpha(fnv1a_hover_key(key_prefix, label) ^ (idx as u64), hov);
+                    if hov_t > 0.005 {
+                        let pill_col = if Theme::is_light() {
+                            Color::rgba(0, 0, 0, 0.065 * hov_t)
+                        } else {
+                            Color::rgba(255, 255, 255, 0.10 * hov_t)
+                        };
+                        r.fill_menu_row(rr, pill_col);
+                    }
+                    r.draw_icon(
+                        *icon,
+                        RectF::new(rr.x + 12.0, rr.center_y() - 7.5, 15.0, 15.0),
+                        Theme::text_primary().with_alpha(0.86),
+                    );
+                    r.draw_text_raw(
+                        label,
+                        RectF::new(
+                            rr.x + left_gutter,
+                            rr.y,
+                            (rr.w - left_gutter - 12.0).max(32.0),
+                            rr.h,
+                        ),
+                        13.0,
+                        500,
+                        Theme::text_primary(),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    if emit_hits {
+                        self.hit_regions.push(HitRegion {
+                            rect: hr,
+                            action: action.clone(),
+                        });
+                    }
+                }
                 CascadingSubmenuItem::Divider => {
                     if !clipped || (cy + div_h >= clip_r.y && cy <= clip_r.bottom()) {
                         r.draw_line(
@@ -4368,15 +3779,15 @@ impl AppUi {
                         (sub_r.w - 8.0 - right_pad).max(48.0),
                         row_h - 2.0,
                     );
-                    let rr_hit = if !clipped {
-                        Some(rr)
-                    } else {
-                        let y0 = rr.y.max(clip_r.y);
-                        let y1 = rr.bottom().min(clip_r.bottom());
-                        (y1 - y0 > 2.0).then(|| RectF::new(rr.x, y0, rr.w, y1 - y0))
-                    };
-                    let hov = emit_hits
+                    let rr_hit = hit_of(rr);
+                    let under_pointer = emit_hits
                         && rr_hit.is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
+                    let hov = emit_hits && self.menu_nav.next_is_hot(true, under_pointer);
+                    self.menu_nav.sub_rows.push(menu_nav::MenuRow {
+                        rect: rr,
+                        action: action.clone(),
+                        label: i18n::translate_ui_text(label).into_owned(),
+                    });
                     let hov_t = self.eval_hover_alpha(
                         fnv1a_hover_key(key_prefix, label) ^ (idx as u64),
                         hov,
@@ -4387,55 +3798,33 @@ impl AppUi {
                         } else {
                             Color::rgba(255, 255, 255, 0.10 * hov_t)
                         };
-                        r.fill_rounded_rect(rr, rr.h * 0.5, pill_col);
+                        r.fill_menu_row(rr, pill_col);
                     }
-                    let fg = if *selected && toggle_state.is_none() {
-                        if Theme::is_light() {
-                            Color::rgb(215, 0, 21)
-                        } else {
-                            Theme::accent().lerp(Theme::TEXT_PRIMARY, 0.25)
-                        }
-                    } else {
-                        Theme::text_primary()
-                    };
+                    let fg = Theme::text_primary();
+                    if toggle_state.unwrap_or(*selected) {
+                        r.draw_menu_mark(rr, fg);
+                    }
                     r.draw_icon(
                         *icon,
-                        RectF::new(rr.x + 12.0, rr.center_y() - 7.5, 15.0, 15.0),
+                        RectF::new(rr.x + mark_w + 12.0, rr.center_y() - 7.5, 15.0, 15.0),
                         fg.with_alpha(0.86),
                     );
-                    let right_reserve = if toggle_state.is_some() { 50.0 } else { 12.0 };
                     let text_r = RectF::new(
                         rr.x + left_gutter,
                         rr.y,
-                        (rr.w - left_gutter - right_reserve).max(32.0),
+                        (rr.w - left_gutter - 10.0).max(32.0),
                         rr.h,
                     );
                     r.draw_text(
                         label,
                         text_r,
-                        13.2,
-                        600,
+                        13.0,
+                        500,
                         fg,
                         TextAlign::Left,
                         true,
                         false,
                     );
-                    if let Some(is_on) = toggle_state {
-                        let sw = RectF::new(rr.right() - 40.0, rr.center_y() - 8.5, 30.0, 17.0);
-                        r.fill_rounded_rect(
-                            sw,
-                            8.5,
-                            if *is_on {
-                                Theme::SIGNAL_GREEN.with_alpha(0.92)
-                            } else if Theme::is_light() {
-                                Color::rgba(120, 120, 128, 0.24)
-                            } else {
-                                Color::rgba(255, 255, 255, 0.16)
-                            },
-                        );
-                        let knob_x = if *is_on { sw.right() - 8.5 } else { sw.x + 8.5 };
-                        r.fill_circle(knob_x, sw.center_y(), 6.2, Color::rgb(255, 255, 255));
-                    }
                     if emit_hits {
                         if let Some(hr) = rr_hit {
                             self.hit_regions.push(HitRegion {
@@ -4459,15 +3848,15 @@ impl AppUi {
                         (sub_r.w - 6.0 - right_pad).max(48.0),
                         row_h - 2.0,
                     );
-                    let rr_hit = if !clipped {
-                        Some(rr)
-                    } else {
-                        let y0 = rr.y.max(clip_r.y);
-                        let y1 = rr.bottom().min(clip_r.bottom());
-                        (y1 - y0 > 2.0).then(|| RectF::new(rr.x, y0, rr.w, y1 - y0))
-                    };
-                    let hov = emit_hits
+                    let rr_hit = hit_of(rr);
+                    let under_pointer = emit_hits
                         && rr_hit.is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
+                    let hov = emit_hits && self.menu_nav.next_is_hot(true, under_pointer);
+                    self.menu_nav.sub_rows.push(menu_nav::MenuRow {
+                        rect: rr,
+                        action: action.clone(),
+                        label: i18n::translate_ui_text(label).into_owned(),
+                    });
                     let hov_t = self.eval_hover_alpha(
                         fnv1a_hover_key(key_prefix, label) ^ (idx as u64),
                         hov,
@@ -4478,19 +3867,10 @@ impl AppUi {
                         } else {
                             Color::rgba(255, 255, 255, 0.10 * hov_t)
                         };
-                        r.fill_rounded_rect(rr, rr.h * 0.5, pill_col);
+                        r.fill_menu_row(rr, pill_col);
                     }
                     if *selected && has_selection_gutter {
-                        r.fill_circle(
-                            rr.x + 14.0,
-                            rr.center_y(),
-                            2.8,
-                            Theme::text_primary().with_alpha(if Theme::is_light() {
-                                0.78
-                            } else {
-                                0.84
-                            }),
-                        );
+                        r.draw_menu_mark(rr, Theme::text_primary());
                     }
                     let text_r = RectF::new(
                         rr.x + left_gutter,
@@ -4502,7 +3882,7 @@ impl AppUi {
                         label,
                         text_r,
                         13.0,
-                        if hov_t > 0.5 || *selected { 600 } else { 500 },
+                        500,
                         Theme::text_primary(),
                         TextAlign::Left,
                         true,
@@ -4543,80 +3923,80 @@ impl AppUi {
         (sub_r, max_scroll_y)
     }
 
+    /// Opens the artist or output device submenu of the more popover, also from the other one.
+    pub(in crate::app_ui) fn open_more_popover_submenu(&mut self, devices: bool) {
+        if self.more_popover_submenu_devices != devices {
+            self.more_popover_submenu_open_spring.snap(0.0);
+        }
+        self.more_popover_submenu_devices = devices;
+        self.more_popover_artist_submenu_open = true;
+        self.more_popover_submenu_scroll_y = 0.0;
+        Self::trigger_open_spring(
+            &mut self.more_popover_submenu_open_spring,
+            self.settings.reduce_motion,
+        );
+    }
+
+    /// Icon and name of the device the music goes to.
+    fn current_output_device(&self) -> (SfIcon, String) {
+        let chosen = self.settings.preferred_output_device_id.trim();
+        let device = self
+            .devices
+            .iter()
+            .find(|d| !self.settings.follow_system_default_output && d.id == chosen)
+            .or_else(|| self.devices.iter().find(|d| d.is_default));
+        match device {
+            Some(d) => (output_device_icon(&d.name), d.name.clone()),
+            None => (SfIcon::Speaker, "系统默认".to_string()),
+        }
+    }
+
+    fn output_device_submenu_items(&self) -> Vec<CascadingSubmenuItem> {
+        let follow = self.settings.follow_system_default_output;
+        let chosen = self.settings.preferred_output_device_id.trim();
+        let row = |icon, label: &str, action, selected| CascadingSubmenuItem::IconOption {
+            icon,
+            label: label.to_string(),
+            action,
+            selected,
+            toggle_state: None,
+        };
+        let mut items = vec![row(
+            SfIcon::Speaker,
+            "跟随系统默认",
+            UiAction::SelectFollowSystemDefaultOutput,
+            follow,
+        )];
+        if !self.devices.is_empty() {
+            items.push(CascadingSubmenuItem::Divider);
+        }
+        items.extend(self.devices.iter().map(|d| {
+            let selected = !follow && (chosen == d.id || (chosen.is_empty() && d.is_default));
+            let action = UiAction::SelectOutputDevice(d.id.clone());
+            row(output_device_icon(&d.name), &d.name, action, selected)
+        }));
+        items
+    }
+
     pub(in crate::app_ui) fn update_cascading_submenu_hover(&mut self, x: f32, y: f32) {
-        let mut trigger_ctx_sub: Option<bool> = None; // Some(switched)
-        if let Some(cm) = &mut self.context_menu {
-            if cm.sort_row_rect.w > 1.0 && cm.sort_row_rect.contains(x, y) {
-                if !cm.show_sort_submenu {
-                    let switched = cm.show_artist_submenu || cm.show_display_submenu;
-                    cm.show_sort_submenu = true;
-                    cm.show_artist_submenu = false;
-                    cm.show_display_submenu = false;
-                    cm.show_playlist_submenu = false;
-                    cm.last_floating_submenu = 1;
-                    cm.submenu_scroll_y = 0.0;
-                    trigger_ctx_sub = Some(switched);
-                }
-            } else if cm.artist_row_rect.w > 1.0 && cm.artist_row_rect.contains(x, y) {
-                if !cm.show_artist_submenu {
-                    let switched = cm.show_sort_submenu || cm.show_display_submenu;
-                    cm.show_artist_submenu = true;
-                    cm.show_sort_submenu = false;
-                    cm.show_display_submenu = false;
-                    cm.show_playlist_submenu = false;
-                    cm.last_floating_submenu = 2;
-                    cm.submenu_scroll_y = 0.0;
-                    trigger_ctx_sub = Some(switched);
-                }
-            } else if cm.display_row_rect.w > 1.0 && cm.display_row_rect.contains(x, y) {
-                if !cm.show_display_submenu {
-                    let switched = cm.show_sort_submenu || cm.show_artist_submenu;
-                    cm.show_display_submenu = true;
-                    cm.show_sort_submenu = false;
-                    cm.show_artist_submenu = false;
-                    cm.show_playlist_submenu = false;
-                    cm.last_floating_submenu = 3;
-                    cm.submenu_scroll_y = 0.0;
-                    trigger_ctx_sub = Some(switched);
-                }
-            } else if cm.has_floating_submenu() {
-                if !is_in_submenu_hover_corridor((x, y), cm.submenu_anchor_row, cm.submenu_rect)
-                    && cm.menu_rect.contains(x, y)
-                {
-                    cm.show_sort_submenu = false;
-                    cm.show_artist_submenu = false;
-                    cm.show_display_submenu = false;
-                }
-            }
-            if let Some(switched) = trigger_ctx_sub {
-                if switched && !self.settings.reduce_motion {
-                    self.context_submenu_open_spring.snap(0.35);
-                }
-                Self::trigger_open_spring(
-                    &mut self.context_submenu_open_spring,
-                    self.settings.reduce_motion,
-                );
-            }
+        if self.context_menu.is_some() {
+            self.hover_context_menu(x, y);
             return;
         }
         if self.show_more_popover {
-            if self.more_popover_artist_row_rect.w > 1.0
-                && self.more_popover_artist_row_rect.contains(x, y)
-            {
-                if !self.more_popover_artist_submenu_open {
-                    self.more_popover_artist_submenu_open = true;
-                    self.more_popover_submenu_scroll_y = 0.0;
-                    Self::trigger_open_spring(
-                        &mut self.more_popover_submenu_open_spring,
-                        self.settings.reduce_motion,
-                    );
+            let (artists, devices) =
+                (self.more_popover_artist_row_rect, self.more_popover_devices_row_rect);
+            let over = |row: RectF| row.w > 1.0 && row.contains(x, y);
+            let open_row = if self.more_popover_submenu_devices { devices } else { artists };
+            if over(artists) || over(devices) {
+                let wants_devices = over(devices);
+                if !self.more_popover_artist_submenu_open
+                    || self.more_popover_submenu_devices != wants_devices
+                {
+                    self.open_more_popover_submenu(wants_devices);
                 }
             } else if self.more_popover_artist_submenu_open
-                && !is_in_submenu_hover_corridor(
-                    (x, y),
-                    self.more_popover_artist_row_rect,
-                    self.more_popover_submenu_rect,
-                )
+                && !is_in_submenu_hover_corridor((x, y), open_row, self.more_popover_submenu_rect)
                 && self.more_popover_rect.contains(x, y)
             {
                 self.more_popover_artist_submenu_open = false;

@@ -396,6 +396,36 @@ fn rotate_if_large_closed(path: &Path) -> u64 {
     0
 }
 
+/// Removes the query and any `user:password@` from web addresses. Both can hold sign-in data, network
+/// errors repeat the address, and people attach this log to public bug reports.
+fn without_url_secrets(msg: &str) -> std::borrow::Cow<'_, str> {
+    if !msg.contains("://") {
+        return msg.into();
+    }
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | '`'))
+            .unwrap_or(tail.len());
+        let (url, after) = tail.split_at(end);
+        let host_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+        let url = url[..host_end].rfind('@').map_or(url, |at| &url[at + 1..]);
+        match url.split_once('?') {
+            Some((address, _)) => {
+                out.push_str(address);
+                out.push_str("?…");
+            }
+            None => out.push_str(url),
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out.into()
+}
+
 fn append_line(level: &str, tag: &str, msg: &str, force_flush: bool, sync_disk: bool) {
     let Some(path) = log_file_path() else {
         return;
@@ -407,7 +437,7 @@ fn append_line(level: &str, tag: &str, msg: &str, force_flush: bool, sync_disk: 
         current_tid(),
         level,
         tag,
-        msg
+        without_url_secrets(msg)
     );
     if let Ok(mut sink) = LOG_SINK.lock() {
         sink.write_bytes(&path, line.as_bytes(), force_flush, sync_disk);
@@ -415,6 +445,7 @@ fn append_line(level: &str, tag: &str, msg: &str, force_flush: bool, sync_disk: 
 }
 
 fn write_crash_report_to_dir(dir: &Path, report: &str, update_cache: bool) {
+    let report = &*without_url_secrets(report);
     let crash_p = dir.join("crash_latest.log");
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
@@ -458,6 +489,7 @@ fn write_crash_report(report: &str) {
 /// Lock-free / `try_lock`-only hang report writer targeting `dir/hang_latest.log` (with `sync_all()`)
 /// and best-effort appending to `dir/amlight.log`. NEVER blocks on `LOG_SINK`.
 pub fn write_hang_report_to_dir(dir: &Path, report: &str) -> Option<PathBuf> {
+    let report = &*without_url_secrets(report);
     let _ = fs::create_dir_all(dir);
     let hang_p = dir.join("hang_latest.log");
     let mut wrote_hang = false;
@@ -738,6 +770,19 @@ mod tests {
         ));
         let _ = fs::create_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn web_addresses_are_logged_without_sign_in_data() {
+        assert_eq!(
+            without_url_secrets("failed for url (http://nas:4533/rest/ping.view?u=me&t=ab&s=cd): timeout"),
+            "failed for url (http://nas:4533/rest/ping.view?…): timeout"
+        );
+        assert_eq!(
+            without_url_secrets("https://me:pw@host/a@b.mp3 and https://x.com/y 你好"),
+            "https://host/a@b.mp3 and https://x.com/y 你好"
+        );
+        assert_eq!(without_url_secrets("why? because"), "why? because");
     }
 
     #[test]

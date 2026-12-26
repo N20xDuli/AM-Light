@@ -154,7 +154,11 @@ impl AppUi {
                     if matches!(self.route, PageRoute::ContainerDetail { .. }) {
                         self.album_bg_expand
                             .as_ref()
-                            .filter(|ab| !ab.is_closing && self.album_bg_expand_spring.value > 0.05)
+                            .filter(|ab| {
+                                !ab.is_closing
+                                    && ab.palette_resolved
+                                    && self.album_bg_expand_spring.value > 0.05
+                            })
                             .map(|ab| ab.palette)
                     } else {
                         None
@@ -201,6 +205,7 @@ impl AppUi {
                         derived: initial_derived,
                         derived_palette_tag: initial_palette,
                         palette_resolved: false,
+                        strength: 0.0,
                         underlay_palette: prev_underlay_palette,
                         underlay_derived: prev_underlay_derived,
                         palette_transitioning: false,
@@ -209,8 +214,8 @@ impl AppUi {
                     if self.settings.reduce_motion {
                         self.album_bg_expand_spring.snap(1.0);
                     } else {
-                        self.album_bg_expand_spring = lyrics::Spring1D::new(0.0, 1.0, 320.0, 34.0);
-                        self.album_bg_expand_spring.target = 1.0;
+                        self.album_bg_expand_spring.snap(0.0);
+                        self.album_bg_expand_spring.aim(1.0, pace::PANEL);
                     }
                 }
                 self.navigate_to(PageRoute::ContainerDetail {
@@ -310,10 +315,12 @@ impl AppUi {
             UiAction::ToggleSectionLibrary => {
                 self.sec_library_open = !self.sec_library_open;
                 self.sec_library_spring.target = if self.sec_library_open { 1.0 } else { 0.0 };
+                self.remember_sidebar_section("library", self.sec_library_open);
             }
             UiAction::ToggleSectionPlaylists => {
                 self.sec_playlists_open = !self.sec_playlists_open;
                 self.sec_playlists_spring.target = if self.sec_playlists_open { 1.0 } else { 0.0 };
+                self.remember_sidebar_section("playlists", self.sec_playlists_open);
             }
             UiAction::ToggleSectionBiliSeasons => {
                 self.sec_bili_seasons_open = !self.sec_bili_seasons_open;
@@ -322,12 +329,16 @@ impl AppUi {
                 if self.settings.reduce_motion {
                     self.sec_bili_seasons_spring.snap(t);
                 }
+                self.remember_sidebar_section("bili_seasons", self.sec_bili_seasons_open);
             }
             UiAction::FocusSearch => {
                 self.search_focused = true;
                 self.search_cursor = self.search_query.len();
                 if self.route != PageRoute::Search {
+                    // The search box is in the drawer, so that has to stay.
+                    let drawer = self.narrow_sidebar_overlay_open;
                     self.navigate_to(PageRoute::Search);
+                    self.narrow_sidebar_overlay_open = drawer;
                 }
             }
             UiAction::ClearSearch => {
@@ -377,10 +388,16 @@ impl AppUi {
                     self.search_sel_anchor = None;
                     self.search_focused = false;
                     self.dispatch_search(clean);
+                    self.store_recent_searches();
                 }
             }
             UiAction::ClearRecentSearches => {
                 self.search_recent_queries.clear();
+                self.store_recent_searches();
+            }
+            UiAction::RemoveRecentSearch(q) => {
+                self.search_recent_queries.retain(|x| *x != q);
+                self.store_recent_searches();
             }
             UiAction::PlayContainer { kind, id, shuffle } => {
                 self.handle_action_play_container(kind, id, shuffle);
@@ -404,6 +421,13 @@ impl AppUi {
                     random_start_index(list.len())
                 } else {
                     start_index.min(list.len() - 1)
+                };
+                let custom_source = self.settings.playback_backend == PlaybackBackend::CustomSource
+                    || self.effective_playing_backend() == PlaybackBackend::CustomSource;
+                let idx = if custom_source {
+                    idx
+                } else {
+                    first_playable(&list, idx, self.netease_account.is_vip)
                 };
                 if !self.check_netease_track_play_access(&list[idx]) {
                     return;
@@ -630,7 +654,7 @@ impl AppUi {
                 if is_dbl_click {
                     self.last_sidebar_footer_click_at = None;
                     self.show_sidebar_footer_popover = false;
-                    self.sidebar_footer_popover_morph = crate::popover_morph::LrPopoverMorph::new();
+                    self.sidebar_footer_popover_t = 0.0;
                     self.execute_action(UiAction::Navigate(PageRoute::Settings));
                 } else {
                     self.show_sidebar_footer_popover = !self.show_sidebar_footer_popover;
@@ -640,6 +664,8 @@ impl AppUi {
                         None
                     };
                     if self.show_sidebar_footer_popover {
+                        self.menu_nav.reset();
+                        self.menu_nav.hot = self.key_focus.visible.then_some((false, 0));
                         self.show_queue_popover = false;
                         self.show_more_popover = false;
                         self.more_popover_artist_submenu_open = false;
@@ -659,25 +685,11 @@ impl AppUi {
                 self.show_more_popover = false;
                 self.show_sidebar_footer_popover = false;
                 if self.show_queue_popover {
-                    self.queue_popover_anim_t = if self.settings.reduce_motion { 1.0 } else { 0.0 };
                     Self::trigger_open_spring(
                         &mut self.queue_popover_open_spring,
                         self.settings.reduce_motion,
                     );
-                    let q = self.active_queue_tracks();
-                    let cur_idx = self
-                        .smtc
-                        .adam_id
-                        .as_deref()
-                        .and_then(|aid| q.iter().position(|t| t.effective_adam_id() == aid))
-                        .unwrap_or(0);
-                    let content_h = (q.len() as f32) * 40.0;
-                    let max_scroll = (content_h - 292.0).max(0.0);
-                    self.queue_max_scroll_y = max_scroll;
-                    let init_q = ((cur_idx as f32) * 40.0 - 108.0).clamp(0.0, max_scroll);
-                    self.queue_scroll_y = init_q;
-                    self.queue_scroll_target_y = init_q;
-                    self.queue_scroll_vel_y = 0.0;
+                    self.queue_fx = QueueFx::default();
                 }
             }
             UiAction::ToggleMorePopover => {
@@ -689,6 +701,7 @@ impl AppUi {
                     self.more_popover_submenu_scroll_y = 0.0;
                     self.more_popover_submenu_open_spring.snap(0.0);
                     self.more_popover_anim_t = if self.settings.reduce_motion { 1.0 } else { 0.0 };
+                    self.refresh_output_devices_if_stale();
                     Self::trigger_open_spring(
                         &mut self.more_popover_open_spring,
                         self.settings.reduce_motion,
@@ -705,10 +718,7 @@ impl AppUi {
                     if self.hybrid_queue_active {
                         match target {
                             QueueJumpTarget::PlayNext(pn_idx) => {
-                                if let Some(tr) = self.play_next_queue.remove(pn_idx) {
-                                    self.play_next_changed();
-                                    self.play_inserted_track(tr);
-                                }
+                                self.play_waiting_song(pn_idx);
                             }
                             QueueJumpTarget::Base(base_idx) => {
                                 self.play_single_hybrid_track_at(base_idx, None);
@@ -721,7 +731,9 @@ impl AppUi {
                                 let homogeneous = q.iter().all(|t| {
                                     self.queued_track_backend(t, playing_be) == playing_be
                                 });
-                                if homogeneous && idx < q.len() {
+                                // Handed over anew while shuffle is on, the list would get
+                                // another order than the one shown.
+                                if homogeneous && !self.shuffle_on && idx < q.len() {
                                     self.play_next_queue.clear();
                                     self.play_next_changed();
                                     self.play_tracks_async_for_backend(
@@ -730,13 +742,13 @@ impl AppUi {
                                         None,
                                         Some(playing_be),
                                     );
-                                } else if let Some(tr) = self.play_next_queue.remove(pn_idx) {
-                                    self.play_next_changed();
-                                    self.play_inserted_track(tr);
+                                } else {
+                                    self.play_waiting_song(pn_idx);
                                 }
                             }
                             QueueJumpTarget::Base(base_idx) => {
                                 if pn_len > 0
+                                    && !self.shuffle_on
                                     && idx < insert_at
                                     && q.iter().all(|t| {
                                         self.queued_track_backend(t, playing_be) == playing_be
@@ -1267,6 +1279,10 @@ impl AppUi {
                     }
                 });
             }
+            UiAction::PlayDownload(p) => {
+                let _ = self.tx.send(AsyncMsg::LocalAudioFilesPicked(vec![PathBuf::from(p)]));
+                Self::post_ui_wake(self.wake_hwnd);
+            }
             UiAction::RevealDownload(p) => {
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
@@ -1770,6 +1786,7 @@ impl AppUi {
                     self.local_master_scroll_y = 0.0;
                     self.local_master_scroll_target_y = 0.0;
                     self.local_master_scroll_vel_y = 0.0;
+                    self.reveal_local_rows();
                 }
             }
             UiAction::SelectLocalMasterGroup { tab, key } => {
@@ -1786,10 +1803,19 @@ impl AppUi {
                         self.scroll_y = 0.0;
                         self.scroll_target_y = 0.0;
                         self.scroll_vel_y = 0.0;
+                        self.reveal_local_rows();
                     }
                 }
             }
             UiAction::PlayLocalVisibleTracks { index } => {
+                let (mx, my) = self.mouse_pos;
+                if self.local_batch.rows_rect.contains(mx, my) {
+                    let (ctrl, shift) = selection_modifiers();
+                    if ctrl || shift {
+                        self.handle_local_row_select(index, shift);
+                        return;
+                    }
+                }
                 self.local_more_menu_open = false;
                 let list = self.current_local_visible_tracks();
                 if !list.is_empty() {
@@ -1820,7 +1846,13 @@ impl AppUi {
                 self.handle_local_exit_batch_mode();
             }
             UiAction::LocalBatchToggleTrack(track_id) => {
-                self.handle_local_batch_toggle_track(track_id);
+                let visible = self.current_local_visible_tracks_arc();
+                match visible.iter().position(|t| t.id == track_id) {
+                    Some(index) if selection_modifiers().1 => {
+                        self.handle_local_row_select(index, true)
+                    }
+                    _ => self.handle_local_batch_toggle_track(track_id),
+                }
             }
             UiAction::LocalBatchToggleSelectAll => {
                 self.handle_local_batch_toggle_select_all();
@@ -2327,11 +2359,14 @@ impl AppUi {
                 self.save_settings();
             }
             UiAction::ToggleHomeShelfExpand(shelf_id) => {
-                if !self.expanded_shelf_ids.remove(&shelf_id) {
+                let open = !self.expanded_shelf_ids.remove(&shelf_id);
+                self.shelves.fold(&shelf_id, open);
+                if open {
                     self.expanded_shelf_ids.insert(shelf_id);
                 }
                 self.expanded_shelves_rev = self.expanded_shelves_rev.wrapping_add(1);
             }
+            UiAction::PageShelf { key, forward } => self.shelves.page_by(key, forward),
             UiAction::OpenShelfMore(target) => match target {
                 ShelfMoreTarget::None => {}
                 ShelfMoreTarget::ExpandInline => {}
@@ -2373,6 +2408,7 @@ impl AppUi {
             UiAction::SetPlayHistoryTab(tab) => {
                 if self.active_history_tab != tab {
                     self.active_history_tab = tab;
+                    self.shelves.reveal(self.settings.reduce_motion);
                     self.recent_history_rev = self.recent_history_rev.wrapping_add(1);
                     self.scroll_y = 0.0;
                     self.scroll_target_y = 0.0;
@@ -2798,27 +2834,11 @@ impl AppUi {
                     self.output_device_scroll_y = 0.0;
                     self.output_device_scroll_target_y = 0.0;
                     self.output_device_scroll_vel_y = 0.0;
-                    self.output_device_popover_anim_t = if self.settings.reduce_motion { 1.0 } else { 0.0 };
                     Self::trigger_open_spring(
                         &mut self.output_device_popover_open_spring,
                         self.settings.reduce_motion,
                     );
-                    let stale = self.devices.is_empty()
-                        || self
-                            .last_devices_refreshed_at
-                            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(4));
-                    if stale && self.wake_hwnd != 0 {
-                        let tx = self.tx.clone();
-                        let hwnd = self.wake_hwnd;
-                        self.rt.spawn(async move {
-                            if let Ok(Ok(devs)) =
-                                tokio::task::spawn_blocking(audio_viz::list_output_devices).await
-                            {
-                                let _ = tx.send(AsyncMsg::DevicesLoaded(devs));
-                                Self::post_ui_wake(hwnd);
-                            }
-                        });
-                    }
+                    self.refresh_output_devices_if_stale();
                 }
             }
             UiAction::CloseOutputDevicePopover => {
@@ -3268,7 +3288,6 @@ impl AppUi {
             UiAction::ToggleLyricsShowRomaji => {
                 self.settings.lyrics_show_romaji = !self.settings.lyrics_show_romaji;
                 self.lyrics_view.show_romaji = self.settings.lyrics_show_romaji;
-                self.lyrics_view.invalidate_layout_cache();
                 self.settled_home_baseline_valid = false;
                 self.backdrop_fp.valid = false;
                 if self.wake_hwnd != 0 {
@@ -4221,7 +4240,10 @@ impl AppUi {
                 }
             }
             UiAction::SetBrowseCategoryFilter(filter) => {
-                self.browse_category_filter = filter.min(4);
+                if self.browse_category_filter != filter.min(4) {
+                    self.browse_category_filter = filter.min(4);
+                    self.shelves.reveal(self.settings.reduce_motion);
+                }
                 self.scroll_y = 0.0;
                 self.scroll_target_y = 0.0;
                 self.scroll_vel_y = 0.0;
@@ -4370,98 +4392,18 @@ impl AppUi {
             UiAction::CloseContextMenu => {
                 self.context_menu = None;
             }
-            UiAction::ToggleContextPlaylistSubmenu => {
-                if let Some(ref mut cm) = self.context_menu {
-                    cm.show_playlist_submenu = !cm.show_playlist_submenu;
-                    if cm.show_playlist_submenu {
-                        cm.show_artist_submenu = false;
-                        cm.show_sort_submenu = false;
-                        cm.scroll_y = 0.0;
-                    }
-                }
-            }
-            UiAction::ToggleContextDisplaySubmenu => {
-                let mut opened = false;
-                let mut switched = false;
-                if let Some(cm) = &mut self.context_menu {
-                    switched = cm.show_artist_submenu || cm.show_sort_submenu;
-                    cm.show_display_submenu = !cm.show_display_submenu;
-                    if cm.show_display_submenu {
-                        cm.show_playlist_submenu = false;
-                        cm.show_artist_submenu = false;
-                        cm.show_sort_submenu = false;
-                        cm.last_floating_submenu = 3;
-                        cm.submenu_scroll_y = 0.0;
-                        opened = true;
-                    }
-                }
-                if opened {
-                    if switched && !self.settings.reduce_motion {
-                        self.context_submenu_open_spring.snap(0.35);
-                    }
-                    Self::trigger_open_spring(
-                        &mut self.context_submenu_open_spring,
-                        self.settings.reduce_motion,
-                    );
-                }
-            }
-            UiAction::ToggleContextArtistSubmenu => {
-                let mut opened = false;
-                let mut switched = false;
-                if let Some(cm) = &mut self.context_menu {
-                    switched = cm.show_sort_submenu || cm.show_display_submenu;
-                    cm.show_artist_submenu = !cm.show_artist_submenu;
-                    if cm.show_artist_submenu {
-                        cm.show_playlist_submenu = false;
-                        cm.show_sort_submenu = false;
-                        cm.show_display_submenu = false;
-                        cm.last_floating_submenu = 2;
-                        cm.submenu_scroll_y = 0.0;
-                        opened = true;
-                    }
-                }
-                if opened {
-                    if switched && !self.settings.reduce_motion {
-                        self.context_submenu_open_spring.snap(0.35);
-                    }
-                    Self::trigger_open_spring(
-                        &mut self.context_submenu_open_spring,
-                        self.settings.reduce_motion,
-                    );
-                }
-            }
-            UiAction::ToggleContextSortSubmenu => {
-                let mut opened = false;
-                let mut switched = false;
-                if let Some(ref mut cm) = self.context_menu {
-                    switched = cm.show_artist_submenu;
-                    cm.show_sort_submenu = !cm.show_sort_submenu;
-                    if cm.show_sort_submenu {
-                        cm.show_playlist_submenu = false;
-                        cm.show_artist_submenu = false;
-                        cm.last_floating_submenu = 1;
-                        cm.submenu_scroll_y = 0.0;
-                        opened = true;
-                    }
-                }
-                if opened {
-                    if switched && !self.settings.reduce_motion {
-                        self.context_submenu_open_spring.snap(0.35);
-                    }
-                    Self::trigger_open_spring(
-                        &mut self.context_submenu_open_spring,
-                        self.settings.reduce_motion,
-                    );
-                }
-            }
-            UiAction::ToggleMorePopoverArtistSubmenu => {
-                self.more_popover_artist_submenu_open = !self.more_popover_artist_submenu_open;
-                if self.more_popover_artist_submenu_open {
-                    self.more_popover_submenu_scroll_y = 0.0;
-                    Self::trigger_open_spring(
-                        &mut self.more_popover_submenu_open_spring,
-                        self.settings.reduce_motion,
-                    );
+            UiAction::ToggleContextSortSubmenu => self.toggle_context_submenu(1),
+            UiAction::ToggleContextArtistSubmenu => self.toggle_context_submenu(2),
+            UiAction::ToggleContextDisplaySubmenu => self.toggle_context_submenu(3),
+            UiAction::ToggleContextPlaylistSubmenu => self.toggle_context_submenu(4),
+            UiAction::ToggleMorePopoverArtistSubmenu | UiAction::ToggleMorePopoverDevicesSubmenu => {
+                let devices = matches!(act, UiAction::ToggleMorePopoverDevicesSubmenu);
+                if self.more_popover_artist_submenu_open
+                    && self.more_popover_submenu_devices == devices
+                {
+                    self.more_popover_artist_submenu_open = false;
+                } else {
+                    self.open_more_popover_submenu(devices);
                 }
             }
             UiAction::SetDetailSortField(field) => {
@@ -4470,6 +4412,18 @@ impl AppUi {
                     self.persist_current_detail_sort();
                     self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
                 }
+            }
+            UiAction::CycleDetailSort(field) => {
+                self.detail_sort_mode = self.detail_sort_mode.cycled(field);
+                self.persist_current_detail_sort();
+                self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+            }
+            UiAction::ToggleDetailDescription => {
+                self.detail_ui.desc_open = !self.detail_ui.desc_open;
+                self.detail_desc_scroll_target_y = 0.0;
+            }
+            UiAction::ToggleAllTopSongs => {
+                self.detail_ui.all_top_songs = !self.detail_ui.all_top_songs;
             }
             UiAction::SetDetailSortDescending(desc) => {
                 if self.detail_sort_mode.descending != desc {
@@ -4483,6 +4437,10 @@ impl AppUi {
                 self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
                 let tname = track.name.clone();
                 let track_be = track_playback_backend(&track, self.settings.playback_backend);
+                if !self.can_queue(&track) {
+                    self.set_banner("外置 SMTC 模式下请在原播放器中选择歌曲".to_string(), false);
+                    return;
+                }
                 let playing_be = self.effective_playing_backend();
                 if self.smtc.title.is_empty() {
                     self.play_tracks_async(vec![track], 0);
@@ -4999,8 +4957,14 @@ impl AppUi {
                 } else {
                     self.bili_video_stage.active_popover = Some(pop);
                     self.bili_video_stage.volume_popover_opened_by_hover = false;
+                    // The same menu reopened while it fades out turns round where it is.
+                    let from = if self.bili_video_stage.popover_shown == Some(pop) {
+                        self.bili_video_stage.popover_open_t
+                    } else {
+                        0.0
+                    };
                     self.bili_video_stage.popover_open_t =
-                        if self.settings.reduce_motion { 1.0 } else { 0.18 };
+                        if self.settings.reduce_motion { 1.0 } else { from };
                     self.bili_video_stage.danmaku_focused = false;
                     if pop != BiliVideoPopover::DanmakuSettings {
                         self.bili_video_stage.dm_block_focused = false;
@@ -5477,6 +5441,19 @@ impl AppUi {
                 }
                 if self.wake_hwnd != 0 {
                     self.save_settings();
+                }
+            }
+            UiAction::ToggleBiliCommentExpand(id) => {
+                let open = &mut self.bili_video_stage.expanded_comments;
+                if !open.remove(&id) {
+                    open.insert(id);
+                }
+            }
+            UiAction::RetryBiliVideoComments => {
+                let sort = self.bili_video_stage.comments_sort;
+                let track_id = self.bili_video_stage.active_track_id.clone();
+                if !track_id.is_empty() {
+                    self.dispatch_bili_video_comments(track_id, sort);
                 }
             }
             UiAction::ToggleBiliVideoDesc => {
@@ -6392,7 +6369,7 @@ impl AppUi {
                 }
             }
             UiAction::ToggleReduceMotion => {
-                self.settings.reduce_motion = !self.settings.reduce_motion;
+                self.settings.toggle_reduce_motion();
                 self.save_settings();
                 self.sync_desktop_lyrics();
             }

@@ -1,5 +1,26 @@
 use super::*;
 
+/// Largest bitmap a single lyric line gets.
+const LYRICS_LINE_MAX_PX_W: f32 = 2400.0;
+const LYRICS_LINE_MAX_PX_H: f32 = 720.0;
+
+/// Raster scale of a lyric line that still fits the largest bitmap. A very wide or tall line gets a
+/// little softer; without this it would be cropped and then stretched back over its box.
+fn fit_lyrics_line_scale(scale: f32, dip_w: f32, dip_h: f32) -> f32 {
+    scale
+        .min(LYRICS_LINE_MAX_PX_W / dip_w.max(1.0))
+        .min(LYRICS_LINE_MAX_PX_H / dip_h.max(1.0))
+}
+
+fn lyrics_line_bitmap_px(dip_w: f32, dip_h: f32, scale: f32) -> (u32, u32) {
+    // The tolerance keeps a line that exactly fits from being rounded up past the limit.
+    let px = |dip: f32, min: f32, max: f32| (dip * scale - 0.01).ceil().clamp(min, max) as u32;
+    (
+        px(dip_w, 32.0, LYRICS_LINE_MAX_PX_W),
+        px(dip_h, 24.0, LYRICS_LINE_MAX_PX_H),
+    )
+}
+
 impl D2DRenderer {
     /// Renders the user's configured custom background (SolidColor with zero-banding GPU dither,
     /// static/animated WIC bitmap, static/animated Vector SVG with SMIL & CSS `@keyframes`, or
@@ -482,6 +503,16 @@ impl D2DRenderer {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             });
 
+            // One line box for every script: a CJK fallback font would otherwise bring its own
+            // ascent and drop its row below the Latin text beside it.
+            if vcenter && !wrap && !lyrics_cjk {
+                let _ = fmt.SetLineSpacing(
+                    DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                    size * UI_LINE_HEIGHT_EM,
+                    size * UI_BASELINE_EM,
+                );
+            }
+
             let ell = self.dwrite.CreateEllipsisTrimmingSign(&fmt).ok()?;
             if !wrap {
                 let trim = DWRITE_TRIMMING {
@@ -528,6 +559,75 @@ impl D2DRenderer {
         self.draw_text_ex_inner(
             text, rect, size, weight, color, align, vcenter, wrap, false, false, false,
         );
+    }
+
+    /// Draws wrapped text verbatim. When it does not fit `rect`, the last line that does ends in "…".
+    pub fn draw_text_wrapped_ellipsis(
+        &mut self,
+        text: &str,
+        rect: RectF,
+        size: f32,
+        weight: u16,
+        color: Color,
+        align: TextAlign,
+    ) {
+        if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 || color.a <= 0.001 {
+            return;
+        }
+        let size_tenths = (size * 10.0).round().clamp(60.0, 1200.0) as u64;
+        let w_q = (rect.w * 2.0).round().clamp(2.0, 16_000.0) as u32;
+        // Never less than `rect.h`: a line that just fits would be dropped.
+        let h_q = (rect.h * 2.0).ceil().clamp(2.0, 8_000.0) as u32;
+        let mut key: u64 = 0x9ae1_6a3b_2f90_404f;
+        for &b in text.as_bytes() {
+            key = (key ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+        key ^= (size_tenths << 48)
+            | ((weight as u64) << 36)
+            | ((align as u64) << 32)
+            | ((w_q as u64 & 0xFFFF) << 16)
+            | (h_q as u64 & 0xFFFF);
+        key = key.wrapping_mul(0x0100_0000_01b3);
+
+        let cached = self.text_layout_cache.get_touch(&key).cloned();
+        let layout = match cached {
+            Some(layout) => layout,
+            None => {
+                let Some((fmt, ellipsis)) =
+                    self.get_or_create_format(size, weight, align, false, true, false)
+                else {
+                    return;
+                };
+                let utf16: Vec<u16> = text.encode_utf16().collect();
+                let made = unsafe {
+                    self.dwrite
+                        .CreateTextLayout(&utf16, &fmt, (w_q as f32) * 0.5, (h_q as f32) * 0.5)
+                };
+                let Ok(layout) = made else {
+                    return;
+                };
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                unsafe {
+                    let _ = layout.SetTrimming(&trim, &ellipsis);
+                }
+                let max_layouts = if self.aggressive_memory_release { 320 } else { 1024 };
+                self.text_layout_cache.insert(key, layout.clone(), max_layouts);
+                layout
+            }
+        };
+        let brush = self.brush(color);
+        unsafe {
+            self.dc.DrawTextLayout(
+                pt2(rect.x, rect.y),
+                &layout,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+        }
     }
 
     /// Returns `true` ONLY for truly ticking numeric readouts (`-mm:ss` countdown timers and live
@@ -679,7 +779,7 @@ impl D2DRenderer {
         let h_q = (rect.h * 2.0).round().clamp(2.0, 8_000.0) as u32;
 
         // Fast 64-bit FNV-1a key over text + typography + quantized layout box
-        let mut h64: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h64: u64 = ui_text_key_seed(0xcbf2_9ce4_8422_2325);
         if !bypass_cache {
             for &b in text.as_bytes() {
                 h64 ^= b as u64;
@@ -735,6 +835,26 @@ impl D2DRenderer {
                 self.dwrite
                     .CreateTextLayout(&utf16, &fmt, (w_q as f32) * 0.5, (h_q as f32) * 0.5)
             {
+                apply_ui_text_locale(&layout, text, utf16.len());
+                #[cfg(test)]
+                if std::env::var_os("AM_LIGHT_TEXT_AUDIT").is_some() {
+                    let han = text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+                    if translate && han {
+                        println!("HAN\t{text}");
+                    }
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    let _ = layout.GetMetrics(&mut m);
+                    if wrap {
+                        if m.height > rect.h + 1.0 {
+                            println!("TALL\t{text}\t{:.0}x{:.0} needs {:.0}\tsize {size}", rect.w, rect.h, m.height);
+                        }
+                    } else {
+                        let need = self.measure_single_line_text_width(text, size, weight);
+                        if need > rect.w + 0.6 {
+                            println!("CUT\t{text}\t{:.0} needs {need:.0}\tsize {size}", rect.w);
+                        }
+                    }
+                }
                 if mono {
                     if let Some(ref typo) = self.mono_typography {
                         let _ = layout.SetTypography(
@@ -817,6 +937,7 @@ impl D2DRenderer {
             let Ok(layout) = self.dwrite.CreateTextLayout(&utf16, &fmt, 16_000.0, 64.0) else {
                 return vec![(0, 0.0), (text.len(), (text.chars().count() as f32) * size * 0.7)];
             };
+            apply_ui_text_locale(&layout, text, utf16.len());
             let mut out = Vec::with_capacity(text.chars().count() + 1);
             let mut u16_pos = 0u32;
             for (b_idx, ch) in text.char_indices() {
@@ -851,7 +972,7 @@ impl D2DRenderer {
         }
         let size_tenths = (size * 10.0).round().clamp(60.0, 1200.0) as u16;
         let h_q = (box_h.max(8.0) * 2.0).round().clamp(16.0, 8000.0) as u32;
-        let mut h64: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h64: u64 = ui_text_key_seed(0xcbf2_9ce4_8422_2325);
         for &b in text.as_bytes() {
             h64 ^= b as u64;
             h64 = h64.wrapping_mul(0x0100_0000_01b3);
@@ -876,6 +997,7 @@ impl D2DRenderer {
                 .dwrite
                 .CreateTextLayout(&utf16, &fmt, 16_384.0, (h_q as f32) * 0.5)
                 .ok()?;
+            apply_ui_text_locale(&layout, text, utf16.len());
             let mut metrics = DWRITE_TEXT_METRICS::default();
             let text_w = if layout.GetMetrics(&mut metrics).is_ok() {
                 metrics.widthIncludingTrailingWhitespace.max(metrics.width).max(0.0)
@@ -900,7 +1022,7 @@ impl D2DRenderer {
             return 0.0;
         }
         let size_tenths = (size * 10.0).round().clamp(60.0, 1200.0) as u16;
-        let mut h64: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h64: u64 = ui_text_key_seed(0xcbf2_9ce4_8422_2325);
         for &b in text.as_bytes() {
             h64 ^= b as u64;
             h64 = h64.wrapping_mul(0x0100_0000_01b3);
@@ -925,6 +1047,7 @@ impl D2DRenderer {
             else {
                 return 0.0;
             };
+            apply_ui_text_locale(&layout, text, utf16.len());
             let mut metrics = DWRITE_TEXT_METRICS::default();
             if layout.GetMetrics(&mut metrics).is_ok() {
                 metrics
@@ -968,6 +1091,7 @@ impl D2DRenderer {
             else {
                 return (first_b, font_size.max(1.0));
             };
+            apply_ui_text_locale(&layout, s, utf16.len());
             let mut metrics = DWRITE_TEXT_METRICS::default();
             let full_w = if layout.GetMetrics(&mut metrics).is_ok() {
                 metrics
@@ -1084,7 +1208,7 @@ impl D2DRenderer {
         dm: &crate::bili_danmaku::PlacedDanmaku,
         dpi_scale: f32,
     ) -> DanmakuSpriteKey {
-        let mut h64: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h64: u64 = ui_text_key_seed(0xcbf2_9ce4_8422_2325);
         for &b in dm.text.as_bytes() {
             h64 ^= b as u64;
             h64 = h64.wrapping_mul(0x0100_0000_01b3);
@@ -1189,6 +1313,7 @@ impl D2DRenderer {
                 let Ok(layout) = self.dwrite.CreateTextLayout(&utf16, &fmt, 4096.0, box_h) else {
                     continue;
                 };
+                apply_ui_text_locale(&layout, &dm.text, utf16.len());
                 let mut metrics = DWRITE_TEXT_METRICS::default();
                 let measured_w = if layout.GetMetrics(&mut metrics).is_ok() {
                     metrics
@@ -1386,7 +1511,7 @@ impl D2DRenderer {
         };
         let size_tenths = (size * 10.0).round().clamp(60.0, 1200.0) as u16;
         let w_q = (max_w * 2.0).round().clamp(2.0, 32_000.0) as u64;
-        let mut h64: u64 = 0x84222325_cbf29ce4;
+        let mut h64: u64 = ui_text_key_seed(0x84222325_cbf29ce4);
         for &b in text.as_bytes() {
             h64 ^= b as u64;
             h64 = h64.wrapping_mul(0x0100_0000_01b3);
@@ -1408,6 +1533,7 @@ impl D2DRenderer {
             let Ok(layout) = self.dwrite.CreateTextLayout(&utf16, &fmt, max_w, 100_000.0) else {
                 return 0.0;
             };
+            apply_ui_text_locale(&layout, text, utf16.len());
             let mut metrics = DWRITE_TEXT_METRICS::default();
             if layout.GetMetrics(&mut metrics).is_ok() {
                 metrics.height.max(0.0)
@@ -2567,11 +2693,11 @@ impl D2DRenderer {
             (rect.y * 2.0).round() as i32,
             (rect.w * 2.0).round() as i32,
             (rect.h * 2.0).round() as i32,
-            ((top_fade_dip * 2.0).round() as i32) | 0x4000_0000,
+            (top_fade_dip * 2.0).round() as i32,
             (bot_fade_dip * 2.0).round() as i32,
         );
         unsafe {
-            if self.fade_mask_key != Some(key) || self.fade_mask_brush.is_none() {
+            if !self.scroll_box_masks.iter().any(|(k, _)| *k == key) {
                 let stop = |pos: f32, a: f32| D2D1_GRADIENT_STOP {
                     position: pos.clamp(0.0, 1.0),
                     color: D2D1_COLOR_F {
@@ -2582,12 +2708,12 @@ impl D2DRenderer {
                     },
                 };
                 let t_end = if top_fade_dip > 0.1 {
-                    (top_fade_dip / rect.h).clamp(0.04, 0.36)
+                    (top_fade_dip / rect.h).clamp(0.001, 0.36)
                 } else {
                     0.0
                 };
                 let b_start = if bot_fade_dip > 0.1 {
-                    (1.0 - (bot_fade_dip / rect.h)).clamp((t_end + 0.08).min(0.92), 0.96)
+                    (1.0 - (bot_fade_dip / rect.h)).clamp((t_end + 0.08).min(0.92), 0.999)
                 } else {
                     1.0
                 };
@@ -2626,10 +2752,14 @@ impl D2DRenderer {
                 let Ok(mask_brush) = self.dc.CreateLinearGradientBrush(&props, None, &coll) else {
                     return false;
                 };
-                self.fade_mask_brush = Some(mask_brush);
-                self.fade_mask_key = Some(key);
+                // The sidebar and a description next to it each keep theirs.
+                if self.scroll_box_masks.len() >= 4 {
+                    self.scroll_box_masks.remove(0);
+                }
+                self.scroll_box_masks.push((key, mask_brush));
             }
-            let Some(ref mask_brush) = self.fade_mask_brush else {
+            let Some((_, mask_brush)) = self.scroll_box_masks.iter().find(|(k, _)| *k == key)
+            else {
                 return false;
             };
             let layer_params = D2D1_LAYER_PARAMETERS1 {
@@ -2755,6 +2885,7 @@ impl D2DRenderer {
         }
         self.lyrics_mesh_bmp = None;
         self.lyrics_mesh_out_bmp = None;
+        self.mesh_cover_fade = Default::default();
         self.aurora_opt.reset();
         for slot in &mut self.row_fx_slots {
             slot.bitmap = None;
@@ -3110,20 +3241,13 @@ impl D2DRenderer {
         align: TextAlign,
         main_layout: &IDWriteTextLayout,
         bg_layout: Option<(&IDWriteTextLayout, f32)>,
+        romaji_layout: Option<(&IDWriteTextLayout, f32)>,
         trans_layout: Option<(&IDWriteTextLayout, f32)>,
     ) {
-        const MAX_LYRICS_BMP_PX_W: u32 = 2400;
-        const MAX_LYRICS_BMP_PX_H: u32 = 720;
-
         let pad_dip = 24.0f32;
-        let dip_w = (vocal_max_w + pad_dip * 2.0).clamp(64.0, MAX_LYRICS_BMP_PX_W as f32);
-        let dip_h = (total_h + pad_dip * 2.0).clamp(32.0, MAX_LYRICS_BMP_PX_H as f32);
-        let raw_scale = self.effective_lyrics_blur_scale();
-        let eff_scale = raw_scale
-            .min((MAX_LYRICS_BMP_PX_W as f32) / dip_w)
-            .min((MAX_LYRICS_BMP_PX_H as f32) / dip_h)
-            .max(0.25);
-
+        let dip_w = (vocal_max_w + pad_dip * 2.0).clamp(64.0, 2400.0);
+        let dip_h = (total_h + pad_dip * 2.0).clamp(32.0, 820.0);
+        let eff_scale = fit_lyrics_line_scale(self.effective_lyrics_blur_scale(), dip_w, dip_h);
         if let Some(existing) = self.lyrics_bmp_cache.get_touch(&key) {
             if (existing.scale - eff_scale).abs() < 0.01
                 && (existing.dip_w - dip_w).abs() < 0.5
@@ -3137,8 +3261,7 @@ impl D2DRenderer {
             return;
         }
 
-        let px_w = ((dip_w * eff_scale).ceil() as u32).clamp(32, MAX_LYRICS_BMP_PX_W);
-        let px_h = ((dip_h * eff_scale).ceil() as u32).clamp(24, MAX_LYRICS_BMP_PX_H);
+        let (px_w, px_h) = lyrics_line_bitmap_px(dip_w, dip_h, eff_scale);
 
         unsafe {
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -3217,6 +3340,15 @@ impl D2DRenderer {
                 self.dc.SetTransform(&scale_xf);
             }
 
+            if let Some((rom_lay, rom_dy)) = romaji_layout {
+                self.draw_text_layout_subpixel(
+                    rom_lay,
+                    pad_dip,
+                    pad_dip + rom_dy,
+                    Color::rgba(255, 255, 255, 0.58),
+                );
+            }
+
             if let Some((tr_lay, tr_dy)) = trans_layout {
                 self.draw_text_layout_subpixel(
                     tr_lay,
@@ -3283,8 +3415,7 @@ impl D2DRenderer {
             return false;
         }
 
-        let b_px_w = ((dip_w * scale).ceil() as u32).clamp(32, 2400);
-        let b_px_h = ((dip_h * scale).ceil() as u32).clamp(24, 720);
+        let (b_px_w, b_px_h) = lyrics_line_bitmap_px(dip_w, dip_h, scale);
         let sigma_px = ((sigma_q as f32) * 0.5) * scale;
 
         unsafe {
@@ -4318,7 +4449,33 @@ impl D2DRenderer {
         }
     }
 
+    /// Shows the captured Lyrics sheet through `card`, moved by `shift`.
+    pub fn end_lyrics_sheet_in_card(&mut self, card: RectF, radius: f32, alpha: f32, shift: (f32, f32)) {
+        self.in_lyrics_transition_sheet = false;
+        let (Some(window), Some(sheet)) = (&self.target_bitmap, &self.lyrics_trans_fg_bmp) else {
+            return;
+        };
+        let dpi = 96.0 * self.dpi_scale;
+        unsafe {
+            self.dc.SetTarget(window);
+            self.dc.SetDpi(dpi, dpi);
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.resume_dirty_clip();
+            if self.push_rounded_opacity_layer(card, radius, alpha) {
+                let place = D2D_RECT_F {
+                    left: shift.0,
+                    top: shift.1,
+                    right: shift.0 + self.width_px as f32 / self.dpi_scale,
+                    bottom: shift.1 + self.height_px as f32 / self.dpi_scale,
+                };
+                self.dc.DrawBitmap(sheet, Some(&place), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                self.pop_layer();
+            }
+        }
+    }
+
     pub fn release_row_fx_surfaces(&mut self) {
+        self.release_soft_content();
         if self.row_fx_slots.iter().all(|s| s.bitmap.is_none()) {
             return;
         }
@@ -4341,22 +4498,27 @@ impl D2DRenderer {
         while self.row_fx_slots.len() <= slot {
             self.row_fx_slots.push(RowFxSlot::default());
         }
+        let mut s = std::mem::take(&mut self.row_fx_slots[slot]);
+        let begun = self.bake_into(&mut s, dip_w, dip_h.min(184.0), 512);
+        self.row_fx_slots[slot] = s;
+        begun
+    }
+
+    /// Clears the bitmap of `s`, large enough for `dip_w` x `dip_h` and a margin, and draws into it
+    /// from now on. Returns the margin.
+    fn bake_into(&mut self, s: &mut RowFxSlot, dip_w: f32, dip_h: f32, max_px_h: u32) -> Option<f32> {
         let pad_dip = 18.0f32;
         let total_dip_w = (dip_w + pad_dip * 2.0).clamp(64.0, 2600.0);
-        let total_dip_h = (dip_h + pad_dip * 2.0).clamp(32.0, 220.0);
+        let total_dip_h = (dip_h + pad_dip * 2.0).max(32.0);
         let scale = self.dpi_scale.max(1.0);
         let req_px_w = ((total_dip_w * scale).ceil() as u32).clamp(64, 4096);
-        let req_px_h = ((total_dip_h * scale).ceil() as u32).clamp(32, 512);
+        let req_px_h = ((total_dip_h * scale).ceil() as u32).clamp(32, max_px_h);
         let dpi = 96.0 * scale;
 
         unsafe {
-            let need_alloc = {
-                let s = &self.row_fx_slots[slot];
-                s.bitmap.is_none() || req_px_w > s.alloc_w || req_px_h > s.alloc_h
-            };
-            if need_alloc {
+            if s.bitmap.is_none() || req_px_w > s.alloc_w || req_px_h > s.alloc_h {
                 let alloc_w = ((req_px_w + 255) & !255).clamp(256, 4096);
-                let alloc_h = ((req_px_h + 63) & !63).clamp(64, 512);
+                let alloc_h = ((req_px_h + 63) & !63).clamp(64, max_px_h);
                 let props = D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: D2D1_PIXEL_FORMAT {
                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -4379,21 +4541,18 @@ impl D2DRenderer {
                         &props,
                     )
                     .ok()?;
-                self.row_fx_slots[slot].alloc_w = alloc_w;
-                self.row_fx_slots[slot].alloc_h = alloc_h;
-                self.row_fx_slots[slot].bitmap = Some(bmp);
+                s.alloc_w = alloc_w;
+                s.alloc_h = alloc_h;
+                s.bitmap = Some(bmp);
                 self.gpu_staging_dirty = true;
             }
-            self.row_fx_slots[slot].used_dip_w = total_dip_w;
-            self.row_fx_slots[slot].used_dip_h = total_dip_h;
-            self.row_fx_slots[slot].pad_dip = pad_dip;
-            self.row_fx_slots[slot].written_at_flush_seq = self.dc_flush_seq.get();
+            s.used_dip_w = total_dip_w;
+            s.used_dip_h = total_dip_h;
+            s.pad_dip = pad_dip;
+            s.written_at_flush_seq = self.dc_flush_seq.get();
 
-            if self.row_fx_slots[slot].bitmap.is_none() {
-                return None;
-            }
+            let bmp_ref = s.bitmap.as_ref()?;
             self.suspend_dirty_clip();
-            let bmp_ref = self.row_fx_slots[slot].bitmap.as_ref()?;
             self.dc.SetTarget(bmp_ref);
             self.dc.SetDpi(dpi, dpi);
             self.dc.SetTransform(&Matrix3x2::identity());
@@ -4411,12 +4570,58 @@ impl D2DRenderer {
         self.end_active_lyrics_glow_slot();
     }
 
+    /// Draws what follows into a picture of its own until [`Self::end_soft_content`] puts it into
+    /// the window at `rect`. `place` moves the content to its place in the window, and `full` is
+    /// the size it grows to. Call it outside of every clip and layer.
+    pub fn begin_soft_content(&mut self, rect: RectF, full: RectF, place: &Matrix3x2) -> bool {
+        if self.target_bitmap.is_none() || self.in_lyrics_transition_sheet || self.blur_effect.is_none() {
+            return false;
+        }
+        let mut s = std::mem::take(&mut self.soft_content_slot);
+        let begun = self.bake_into(&mut s, rect.w.max(full.w), rect.h.max(full.h), 4096);
+        self.soft_content_slot = s;
+        let Some(pad) = begun else {
+            return false;
+        };
+        self.set_transform(&Matrix3x2 {
+            M31: place.M31 + pad - rect.x,
+            M32: place.M32 + pad - rect.y,
+            ..*place
+        });
+        true
+    }
+
+    /// Shows the content since [`Self::begin_soft_content`], blurred and cut to its outline.
+    pub fn end_soft_content(&mut self, rect: RectF, radius: f32, blur: f32, alpha: f32) {
+        self.end_active_lyrics_glow_slot();
+        if self.push_rounded_opacity_layer(rect, radius, alpha) {
+            self.draw_fx_slot(&self.soft_content_slot, rect.x, rect.y, blur, 1.0);
+            self.pop_layer();
+        }
+    }
+
+    pub fn release_soft_content(&mut self) {
+        if self.soft_content_slot.bitmap.is_some() {
+            if let Some(ref blur) = self.blur_effect {
+                // The effect would keep the bitmap alive.
+                unsafe { blur.SetInput(0, None::<&ID2D1Image>, true) };
+            }
+            self.soft_content_slot = RowFxSlot::default();
+            self.gpu_staging_dirty = true;
+        }
+    }
+
     pub fn draw_row_fx_blurred(&self, slot: usize, row_x: f32, row_y: f32, sigma: f32, alpha: f32) {
+        if let Some(s) = self.row_fx_slots.get(slot) {
+            self.draw_fx_slot(s, row_x, row_y, sigma, alpha);
+        }
+    }
+
+    fn draw_fx_slot(&self, s: &RowFxSlot, row_x: f32, row_y: f32, sigma: f32, alpha: f32) {
         let a = alpha.clamp(0.0, 1.0);
-        if a <= 0.008 || slot >= self.row_fx_slots.len() {
+        if a <= 0.008 {
             return;
         }
-        let s = &self.row_fx_slots[slot];
         let Some(ref bmp) = s.bitmap else {
             return;
         };
@@ -4704,6 +4909,32 @@ impl D2DRenderer {
         );
     }
 
+}
+
+#[cfg(test)]
+mod lyric_line_bitmap_tests {
+    use super::*;
+
+    #[test]
+    fn a_lyric_line_bitmap_keeps_the_shape_of_its_line() {
+        // Wide 4K column at High antialiasing, a tall wrapped line, and an ordinary one.
+        for (dip_w, dip_h, scale) in [
+            (1300.0f32, 130.0f32, 2.5f32),
+            (700.0, 460.0, 2.5),
+            (2400.0, 820.0, 2.0),
+            (520.0, 110.0, 1.25),
+        ] {
+            let fitted = fit_lyrics_line_scale(scale, dip_w, dip_h);
+            let (w, h) = lyrics_line_bitmap_px(dip_w, dip_h, fitted);
+            assert!(w as f32 <= LYRICS_LINE_MAX_PX_W && h as f32 <= LYRICS_LINE_MAX_PX_H);
+            let (sx, sy) = (w as f32 / dip_w, h as f32 / dip_h);
+            assert!(
+                (sx - sy).abs() < 0.02,
+                "{dip_w}x{dip_h} at {scale}: {sx} across, {sy} down"
+            );
+        }
+        assert_eq!(fit_lyrics_line_scale(1.25, 520.0, 110.0), 1.25);
+    }
 }
 
 #[cfg(test)]

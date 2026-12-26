@@ -227,6 +227,9 @@ pub struct GlassSurfaceParams {
     /// Gaussian-blurred backdrop from the shared mip pyramid, translucent frost glaze, crisp dark
     /// outer rim, and cursor-tracking hover border gradient highlight (zero refraction/dispersion).
     pub frosted_only: bool,
+    /// A menu. On the dark one, what is bright behind it is dimmed until white text can be read
+    /// on it, and keeps its colour.
+    pub menu: bool,
 }
 
 /// Which cached zero-banding GPU dithered ambient surface slot to render into.
@@ -458,6 +461,10 @@ float3 sampleLin(float2 uv) {
     hlsl_down_13tap_body!("float4(saturate(linearToSrgb(a + b + c + d)), 1.0)")
 );
 
+/// Blur of `UiSurfaceStyle::FrostedGlass`. Apple's own style sheets describe the material as
+/// `saturate(180%) blur(20px)` below a translucent tint.
+pub const FROSTED_BLUR_DIP: f32 = 20.0;
+
 /// True 1D separable analytical Gaussian blur pass (Pass H & Pass V) for `UiSurfaceStyle::FrostedGlass`.
 /// Keeps perceptual world-space blur sigma invariant across `frosted_glass_resolution` (`0.25..=1.00`)
 /// while scaling internal render-target resolution (`fw x fh`), eliminating coarse mip blockiness.
@@ -494,7 +501,7 @@ float4 main(PSIn i) : SV_Target {
 
     float3 acc = sampleSrc(centerUv, mip);
     float wSum = 1.0;
-    int maxPairs = clamp((int)ceil(3.15 * sigma * 0.5), 1, 28);
+    int maxPairs = clamp((int)ceil(3.15 * sigma * 0.5), 1, 32);
 
     [loop]
     for (int k = 1; k <= maxPairs; ++k) {
@@ -538,11 +545,12 @@ cbuffer GlassCB : register(b0) {
     float4 uLightCaustic;  // xy = lightDir (strictly vertical (0, -1)), zw = causticCenter in backdrop px
     float4 uShadow;        // x = closeA, y = farA, z = offsetY px, w = spread px
     float4 uSolidBg;       // rgb = solid fallback bg, a = solidMode (>0.5 skips backdrop fetch)
-    float4 uExtra;         // x = causticStrength, y = prominentLight (>0.5), z = dualRimArc, w = padLimitPx
+    float4 uExtra;         // x = causticStrength, y = prominentLight (>0.5), z = menu (>0.5), w = padLimitPx
     float4 uBackdropBounds; // xy = valid backdrop UV max (used / backing), z = qualityTier (0 Lossless, 1 Balanced, 2 Eco), w = lightMode (>0.5)
 };
 
 static const float FROST_PREBLUR_SCALE = 0.05;
+static const float FROSTED_SATURATION = 1.8;
 static const float PRESS_SQUASH = 0.85;
 static const float CAPTURE_REACH_SCALE = 1.24;
 static const float SQUIRCLE_SHOULDER_MULT = 1.528665;
@@ -912,11 +920,6 @@ float4 main(PSIn i) : SV_Target {
     float lightMode = step(0.5, remFlags - 2.0 * frostedFlag);
     float3 shadowCol = lerp(float3(0.0, 0.0, 0.0), float3(0.059, 0.090, 0.165), lightMode);
 
-    // FrostedGlass suppresses ALL drop/exterior shadows strictly (zero darkening outside shape).
-    if (frostedFlag > 0.5) {
-        shadowA = 0.0;
-    }
-
     // Exterior shadow early-out BEFORE analytical normals, pow(), opticalNormal, lensShift & chroma!
     if (d > 2.2 * edgeAA) {
         float sa = (shadowA > 0.002) ? saturate(shadowA + dither * 0.65) : 0.0;
@@ -926,12 +929,14 @@ float4 main(PSIn i) : SV_Target {
     // Rebuilt FrostedGlass fast path: constant-radius separable Gaussian frosted texture sampled via
     // C2-continuous bicubic B-spline (fineness scales cleanly with `frosted_glass_resolution` without
     // changing blur radius or producing mip Mach-band jaggies!), analytical per-pixel SDF AA,
-    // single-layer border, zero drop shadows, and strictly uniform non-directional hover highlight.
+    // hairline border, and strictly uniform non-directional hover highlight. Only menus pass a shadow.
     [branch]
     if (frostedFlag > 0.5) {
         float cov = smoothstep(0.56, -0.56, d);
+        // What the edge does not cover belongs to the shadow, or a bright line would remain.
+        float under = shadowA * (1.0 - cov);
         if (cov <= 0.001) {
-            return float4(0.0, 0.0, 0.0, 0.0);
+            return float4(shadowCol * under, under);
         }
         float2 normUv = clamp(pt / res, 0.0, 1.0);
         float3 frostedBg;
@@ -940,8 +945,11 @@ float4 main(PSIn i) : SV_Target {
         } else if (uOptics1.z > 1.5 && uOptics1.w > 1.5) {
             frostedBg = sampleFrostedBicubic(normUv, uOptics1.xy, uOptics1.zw);
         } else {
-            frostedBg = softBackdrop(normUv, 16.0 * dpr);
+            frostedBg = softBackdrop(normUv, 20.0 * dpr);
         }
+        // The colours behind come through stronger, or blur and tint would turn them to grey.
+        float bgLum = dot(frostedBg, float3(0.213, 0.715, 0.072));
+        frostedBg = saturate(lerp(float3(bgLum, bgLum, bgLum), frostedBg, FROSTED_SATURATION));
         // Translucent frosted glaze tint
         float3 col = lerp(frostedBg, uTint.rgb, saturate(uTint.a));
 
@@ -964,7 +972,7 @@ float4 main(PSIn i) : SV_Target {
         float strokeW = 1.0 * dpr;
         float borderEdge = smoothstep(-strokeW - 0.55, -strokeW + 0.55, d);
         float3 darkStrokeCol = lerp(float3(0.0, 0.0, 0.0), float3(0.059, 0.090, 0.165), lightMode);
-        float darkStrokeA = lerp(0.34, 0.0, lightMode);
+        float darkStrokeA = lerp(0.42, 0.10, lightMode);
         float3 lightStrokeCol = float3(1.0, 1.0, 1.0);
         float lightStrokeA = lerp(0.22, 0.62, lightMode);
         float3 baseBorderCol = lerp(darkStrokeCol, lightStrokeCol, frostedBorderLight);
@@ -978,9 +986,12 @@ float4 main(PSIn i) : SV_Target {
         float3 borderCol = lerp(baseBorderCol, hovBorderCol, saturate(hStrength * 0.85));
         float borderA = saturate(lerp(baseBorderA, hovBorderA, hStrength));
         col = lerp(col, borderCol, borderEdge * borderA);
+        // Inside the dark line a faint light one, as on every dark material.
+        float innerEdge = smoothstep(-2.0 * strokeW - 0.55, -2.0 * strokeW + 0.55, d) * (1.0 - borderEdge);
+        col = lerp(col, float3(1.0, 1.0, 1.0), innerEdge * lerp(0.12, 0.0, max(lightMode, frostedBorderLight)));
 
         col = saturate(col + dither);
-        return float4(col * cov, cov);
+        return float4(col * cov + shadowCol * under, cov + under);
     }
 
     float2 center = uShapeGeom.xy;
@@ -1095,11 +1106,20 @@ float4 main(PSIn i) : SV_Target {
     float absScale = lerp(1.0, 0.30, lightMode);
     transmitted *= exp(-float3(0.018, 0.011, 0.004) * opticalPath * 2.4 * uOptics1.w * absScale);
 
+    // A dark menu lets bright covers through dimmed. Covering them with more of the grey tint
+    // instead would leave neither their colour nor enough contrast for the white text.
+    float darkMenu = uExtra.z * (1.0 - lightMode);
+    float menuLum = luminance(transmitted);
+    transmitted = saturate(lerp(float3(menuLum, menuLum, menuLum), transmitted, 1.0 + 0.45 * darkMenu));
+    transmitted *= lerp(1.0, 0.60, smoothstep(0.20, 0.85, menuLum) * darkMenu);
+
     // Adaptive contrast balance:
     // - Dark Mode: dim bright scrolling media behind glass (Apple HIG 35% dimming rule)
     // - Light Mode: gently lift very dark scrolling covers so dark ink stays razor-sharp legible
     float brightDim = smoothstep(0.55, 0.88, luminance(transmitted)) * 0.24 * (1.0 - uExtra.y) * (1.0 - lightMode);
-    float darkLift = smoothstep(0.45, 0.08, luminance(transmitted)) * 0.26 * (1.0 - uExtra.y) * lightMode;
+    // A thin light fill needs more of it to keep the text readable over black covers.
+    float liftMax = uTint.a < 0.36 ? 0.44 : 0.26;
+    float darkLift = smoothstep(0.45, 0.08, luminance(transmitted)) * liftMax * (1.0 - uExtra.y) * lightMode;
 
     // 3. Coherent component-level tint glaze (honors Regular/Clear/Tinted/ProminentLight variants)
     float tintAmt = clamp(uTint.a + (brightDim + darkLift) * (1.0 - uTint.a), 0.0, 0.96);
@@ -1199,7 +1219,7 @@ float4 main(PSIn i) : SV_Target {
     // Restrained subtle outer hairline edge (matches Liquid Rust calibration)
     if (hairline > 0.001) {
         hairColor = lerp(float3(0.0, 0.0, 0.0), float3(0.08, 0.10, 0.14), lightMode);
-        hairAlpha = hairline * lerp(0.12, 0.055, lightMode);
+        hairAlpha = hairline * lerp(0.12, 0.08, lightMode);
     }
 
     // Internal reflection echo
@@ -1864,7 +1884,6 @@ pub struct ResolvedGlassOptics {
     pub vibrancy_sat: f32,
     pub tint_rgb: [f32; 3],
     pub tint_opacity: f32,
-    pub dual_rim_arc: f32,
 }
 
 /// Resolves Apple HIG Clear vs Regular optical parameters calibrated to surface size, DPI,
@@ -1952,8 +1971,11 @@ pub fn resolve_glass_optics(p: &GlassSurfaceParams) -> ResolvedGlassOptics {
     if p.light_mode && !p.is_prominent_light {
         frost = frost.max(if p.is_button { 0.14 } else { 0.18 });
         if tuning.style != LiquidGlassStyle::Clear {
-            backdrop_blur_px = backdrop_blur_px.max((if p.is_button { 3.2 } else { 4.8 }) * dpr);
+            // A list below is dark text on white: less blur leaves it as grey smudges in the glass.
+            backdrop_blur_px = backdrop_blur_px.max((if p.is_button { 3.2 } else { 12.0 }) * dpr);
         }
+    } else if p.menu && tuning.style != LiquidGlassStyle::Clear {
+        backdrop_blur_px = backdrop_blur_px.max(12.0 * dpr);
     }
 
     // Coherent tint opacity honors caller intent (`0.16..0.24` clear pills, `0.42..0.88` menus/modals)
@@ -1997,7 +2019,6 @@ pub fn resolve_glass_optics(p: &GlassSurfaceParams) -> ResolvedGlassOptics {
         vibrancy_sat: if is_regular_surface { 1.18 } else { 1.26 },
         tint_rgb,
         tint_opacity,
-        dual_rim_arc: 1.0,
     }
 }
 
@@ -3282,11 +3303,11 @@ impl LiquidGlassGpu {
             }
 
             // 2-pass separable analytical Gaussian blur at scaled resolution `(fw, fh)` with
-            // variance-matched constant world sigma (`16.0 DIP * dpr`).
+            // variance-matched constant world sigma.
             let mut frost_done = false;
             if fast_frosted {
                 if let Some((temp_rtv, temp_srv, out_rtv, f_cap_w, f_cap_h, fw, fh)) = frost_views {
-                    let world_sigma_px = 16.0 * dpr;
+                    let world_sigma_px = FROSTED_BLUR_DIP * dpr;
                     let pre_sigma_px = match frost_src_mip {
                         0 => 0.0,
                         1 => 1.15,
@@ -3298,9 +3319,9 @@ impl LiquidGlassGpu {
                             .sqrt();
                     let mip_pitch_px = (1u32 << frost_src_mip) as f32;
                     let sigma_h_src = (rem_sigma_px / mip_pitch_px).max(0.5);
-                    let step_h_scale = (sigma_h_src / 17.5).max(1.0);
+                    let step_h_scale = (sigma_h_src / 20.0).max(1.0);
                     let sigma_v_temp = (rem_sigma_px * (fh as f32 / h.max(1) as f32)).max(0.5);
-                    let step_v_scale = (sigma_v_temp / 17.5).max(1.0);
+                    let step_v_scale = (sigma_v_temp / 20.0).max(1.0);
 
                     let draw_fw = if fw < f_cap_w { (fw + 1).min(f_cap_w) } else { fw };
                     let draw_fh = if fh < f_cap_h { (fh + 1).min(f_cap_h) } else { fh };
@@ -3421,13 +3442,24 @@ impl LiquidGlassGpu {
         let dpr = params.dpr.max(1.0);
         let rw = params.rect_px.w.max(2.0);
         let rh = params.rect_px.h.max(2.0);
-        let has_shadow = !params.frosted_only
-            && (params.shadow_close_a > 0.005 || params.shadow_far_a > 0.005);
+        let has_shadow = params.shadow_close_a > 0.005 || params.shadow_far_a > 0.005;
+        // The softest and widest shadow is the one below a frosted menu.
+        let shadow_spread = match (params.frosted_only, params.light_mode) {
+            (true, _) => 10.0,
+            (false, true) => 9.0,
+            (false, false) => 5.5,
+        };
         let pad_xy = if has_shadow {
             // Light Mode uses a wider ambient spread (`9 DIP`), so its tile pad grows to keep the
             // Gaussian tail fully inside the window (`padLim = spread * 2.4`).
-            let pad_dip = if params.light_mode { 22.0 } else { 18.0 };
-            ((pad_dip * dpr).ceil() as u32).clamp(10, 54)
+            let pad_dip = if params.frosted_only {
+                24.0
+            } else if params.light_mode {
+                22.0
+            } else {
+                18.0
+            };
+            ((pad_dip * dpr).ceil() as u32).clamp(10, 96)
         } else {
             ((3.0 * dpr).ceil() as u32).clamp(3, 8)
         };
@@ -3630,21 +3662,17 @@ impl LiquidGlassGpu {
                     params.caustic_px.1 - bg_oy,
                 ]
             },
-            shadow: if params.frosted_only {
-                [0.0, 0.0, 0.0, 2.0]
-            } else {
-                [
-                    params.shadow_close_a.clamp(0.0, 0.8),
-                    params.shadow_far_a.clamp(0.0, 0.6),
-                    params.shadow_dy_dip.max(0.0) * dpr,
-                    (if params.light_mode { 9.0 } else { 5.5 } * dpr).max(2.0),
-                ]
-            },
+            shadow: [
+                params.shadow_close_a.clamp(0.0, 0.8),
+                params.shadow_far_a.clamp(0.0, 0.6),
+                params.shadow_dy_dip.max(0.0) * dpr,
+                (shadow_spread * dpr).max(2.0),
+            ],
             solid_bg: solid_vec,
             extra: [
                 params.caustic_strength.clamp(0.0, 0.45),
                 if params.is_prominent_light { 1.0 } else { 0.0 },
-                opt.dual_rim_arc,
+                if params.menu { 1.0 } else { 0.0 },
                 pad_xy as f32,
             ],
             backdrop_bounds: [
@@ -4059,6 +4087,7 @@ mod tests {
             tuning: LiquidGlassTuning::default(),
             light_mode: false,
             frosted_only: false,
+            menu: false,
         };
         let btn_opt = resolve_glass_optics(&base);
         assert_eq!(btn_opt.shape_kind, 2, "34x34 r=17 must resolve to Circle");
@@ -4077,6 +4106,19 @@ mod tests {
             "Auto style MiniPlayer pill must use Clear low frost, got {}",
             pill_opt.frost
         );
+        let light_pill = resolve_glass_optics(&GlassSurfaceParams {
+            tint: crate::theme::Theme::LIGHT_GLASS_BAR_FILL,
+            light_mode: true,
+            ..pill
+        });
+        assert!(
+            light_pill.backdrop_blur_px >= 11.9 * pill.dpr,
+            "text below the light bar dissolves"
+        );
+        assert_eq!(
+            light_pill.refraction_px, pill_opt.refraction_px,
+            "the player bar bends what is behind it as much in light mode as in dark mode"
+        );
 
         let popover = GlassSurfaceParams {
             rect_px: RectF::new(400.0, 120.0, 340.0, 420.0),
@@ -4091,6 +4133,8 @@ mod tests {
             pop_auto.backdrop_blur_px > pill_opt.backdrop_blur_px * 2.5,
             "Auto style text-heavy popover must use Regular higher pre-blur than Clear pill"
         );
+        let menu = resolve_glass_optics(&GlassSurfaceParams { menu: true, ..popover });
+        assert!(menu.backdrop_blur_px >= 11.9, "a cover below a dark menu dissolves");
 
         let mut frosted = pill;
         frosted.tuning.style = LiquidGlassStyle::Frosted;
@@ -4369,6 +4413,7 @@ mod tests {
             tuning: LiquidGlassTuning::default(),
             light_mode: false,
             frosted_only: false,
+            menu: false,
         }
     }
 

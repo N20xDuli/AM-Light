@@ -1,3 +1,4 @@
+use crate::backends::RepeatMode;
 use base64::{engine::general_purpose, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -78,6 +79,8 @@ pub enum SmtcPublishedCommand {
     Next,
     Previous,
     SeekSec(f64),
+    Shuffle(bool),
+    Repeat(RepeatMode),
 }
 
 /// Snapshot of AM-Light's built-in playback state published out to Windows SMTC.
@@ -90,6 +93,8 @@ pub struct SmtcPublishPayload {
     pub position_sec: f64,
     pub duration_sec: f64,
     pub track_key: String,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
 }
 
 /// Session selection policy for the SMTC consumer.
@@ -331,6 +336,12 @@ pub fn is_self_aumid(app_id_lower: &str) -> bool {
 }
 
 const SMTC_STALE_THUMB_WINDOW_MS: u64 = 2_500;
+/// Media properties are re-read this often while the cover of a new song is still on its way.
+const SMTC_FRESH_THUMB_RETRY_MS: u64 = 250;
+/// How long after a song change a missing cover is worth the fast retry. Players that publish no
+/// cover at all (browser tabs, podcasts) fall back to the normal interval afterwards.
+const SMTC_FRESH_THUMB_WAIT_MS: u64 = 8_000;
+const SMTC_MEDIA_REFRESH_MS: u64 = 2_000;
 
 #[inline]
 fn smtc_thumb_fnv1a_64(s: &str) -> u64 {
@@ -382,6 +393,17 @@ impl SmtcThumbCacheState {
 
     pub fn is_awaiting_fresh_thumb(&self) -> bool {
         self.awaiting_fresh_thumb
+    }
+
+    /// How old the cached media properties may get before they are read again.
+    pub fn media_refresh_interval_ms(&self, now_ms: u64) -> u64 {
+        if self.awaiting_fresh_thumb
+            && now_ms.saturating_sub(self.track_switched_at_ms) < SMTC_FRESH_THUMB_WAIT_MS
+        {
+            SMTC_FRESH_THUMB_RETRY_MS
+        } else {
+            SMTC_MEDIA_REFRESH_MS
+        }
     }
 
     pub fn cached_thumbnail(&self, track_key: &str) -> Option<String> {
@@ -678,8 +700,9 @@ mod win {
         PlaybackInfoChangedEventArgs, SessionsChangedEventArgs, TimelinePropertiesChangedEventArgs,
     };
     use windows::Media::{
-        MediaPlaybackStatus, MediaPlaybackType, PlaybackPositionChangeRequestedEventArgs,
-        SystemMediaTransportControls, SystemMediaTransportControlsButton,
+        AutoRepeatModeChangeRequestedEventArgs, MediaPlaybackAutoRepeatMode, MediaPlaybackStatus,
+        MediaPlaybackType, PlaybackPositionChangeRequestedEventArgs,
+        ShuffleEnabledChangeRequestedEventArgs, SystemMediaTransportControls, SystemMediaTransportControlsButton,
         SystemMediaTransportControlsButtonPressedEventArgs,
         SystemMediaTransportControlsTimelineProperties,
     };
@@ -1696,10 +1719,10 @@ mod win {
         let status = status.to_string();
 
         // Refresh MediaProperties immediately on `MediaPropertiesChanged`, empty cache,
-        // 250ms retry while awaiting a delayed fresh thumbnail, or 2.0s watchdog (`#7` `0x404ca5`).
+        // 250ms retry while a new song's thumbnail is delayed, or 2.0s watchdog (`#7` `0x404ca5`).
         let media_dirty = SMTC_MEDIA_DIRTY.swap(false, Ordering::AcqRel);
-        let awaiting_thumb = lock_thumb_cache("get_smtc_state::awaiting_thumb").is_awaiting_fresh_thumb();
-        let watchdog_ms = if awaiting_thumb { 250u64 } else { 2000u64 };
+        let watchdog_ms = lock_thumb_cache("get_smtc_state::refresh_interval")
+            .media_refresh_interval_ms(smtc_now_ms());
         let need_media_fetch = media_dirty || {
             let tr = lock_tracker("get_smtc_state::need_media_fetch");
             tr.cached_title.is_empty()
@@ -2418,7 +2441,10 @@ mod win {
         controls: SystemMediaTransportControls,
         btn_token: Option<i64>,
         pos_token: Option<i64>,
+        shuffle_token: Option<i64>,
+        repeat_token: Option<i64>,
         enabled: bool,
+        last_modes: Option<(bool, RepeatMode)>,
         last_status: String,
         last_meta_key: String,
         last_track_key: String,
@@ -2603,6 +2629,22 @@ mod win {
         applied
     }
 
+    fn repeat_mode_to_winrt(mode: RepeatMode) -> MediaPlaybackAutoRepeatMode {
+        match mode {
+            RepeatMode::Off => MediaPlaybackAutoRepeatMode::None,
+            RepeatMode::One => MediaPlaybackAutoRepeatMode::Track,
+            RepeatMode::All => MediaPlaybackAutoRepeatMode::List,
+        }
+    }
+
+    pub(super) fn repeat_mode_from_winrt(mode: MediaPlaybackAutoRepeatMode) -> RepeatMode {
+        match mode {
+            MediaPlaybackAutoRepeatMode::Track => RepeatMode::One,
+            MediaPlaybackAutoRepeatMode::List => RepeatMode::All,
+            _ => RepeatMode::Off,
+        }
+    }
+
     pub fn enqueue_published_command(cmd: SmtcPublishedCommand) {
         {
             let mut q = cmd_queue_mtx().lock().unwrap_or_else(|poisoned| {
@@ -2717,13 +2759,42 @@ mod win {
             }))
             .ok();
 
+        let shuffle_token = controls
+            .ShuffleEnabledChangeRequested(&TypedEventHandler::<
+                SystemMediaTransportControls,
+                ShuffleEnabledChangeRequestedEventArgs,
+            >::new(|_sender, args| {
+                if let Some(on) = args.as_ref().and_then(|a| a.RequestedShuffleEnabled().ok()) {
+                    enqueue_published_command(SmtcPublishedCommand::Shuffle(on));
+                }
+                Ok(())
+            }))
+            .ok();
+
+        let repeat_token = controls
+            .AutoRepeatModeChangeRequested(&TypedEventHandler::<
+                SystemMediaTransportControls,
+                AutoRepeatModeChangeRequestedEventArgs,
+            >::new(|_sender, args| {
+                if let Some(mode) = args.as_ref().and_then(|a| a.RequestedAutoRepeatMode().ok()) {
+                    enqueue_published_command(SmtcPublishedCommand::Repeat(
+                        repeat_mode_from_winrt(mode),
+                    ));
+                }
+                Ok(())
+            }))
+            .ok();
+
         SMTC_PUBLISHER.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 *guard = Some(SmtcPublisher {
                     controls,
                     btn_token,
                     pos_token,
+                    shuffle_token,
+                    repeat_token,
                     enabled: false,
+                    last_modes: None,
                     last_status: String::new(),
                     last_meta_key: String::new(),
                     last_track_key: String::new(),
@@ -2767,6 +2838,13 @@ mod win {
                 };
                 let _ = p.controls.SetPlaybackStatus(pb);
                 p.last_status = payload.status.clone();
+            }
+
+            let modes = (payload.shuffle, payload.repeat);
+            if p.last_modes != Some(modes) {
+                let _ = p.controls.SetShuffleEnabled(payload.shuffle);
+                let _ = p.controls.SetAutoRepeatMode(repeat_mode_to_winrt(payload.repeat));
+                p.last_modes = Some(modes);
             }
 
             let meta_key = format!("{}\x1f{}\x1f{}", payload.title, payload.artist, payload.album);
@@ -2900,6 +2978,7 @@ mod win {
                         let _ = p.controls.SetIsEnabled(false);
                     }
                     p.enabled = false;
+                    p.last_modes = None;
                     p.last_status.clear();
                     p.last_meta_key.clear();
                     p.last_track_key.clear();
@@ -2924,6 +3003,12 @@ mod win {
             }
             if let Some(tok) = p.pos_token {
                 let _ = p.controls.RemovePlaybackPositionChangeRequested(tok);
+            }
+            if let Some(tok) = p.shuffle_token {
+                let _ = p.controls.RemoveShuffleEnabledChangeRequested(tok);
+            }
+            if let Some(tok) = p.repeat_token {
+                let _ = p.controls.RemoveAutoRepeatModeChangeRequested(tok);
             }
         }
         if let Ok(mut tx_slot) = pub_thumb_tx_mtx().try_lock() {
@@ -3325,6 +3410,24 @@ mod tests {
         );
         assert_eq!(univ2, fresh_univ);
         assert!(cal2);
+    }
+
+    #[test]
+    fn missing_cover_is_retried_fast_only_right_after_a_song_change() {
+        let mut cache = SmtcThumbCacheState::default();
+        assert_eq!(cache.media_refresh_interval_ms(0), 2_000);
+        // A player that never publishes a cover.
+        assert_eq!(cache.commit_read_thumbnail("a", "A", "X", "", None, 10_000), None);
+        assert_eq!(cache.media_refresh_interval_ms(10_300), 250);
+        assert_eq!(cache.media_refresh_interval_ms(17_999), 250);
+        assert_eq!(cache.commit_read_thumbnail("a", "A", "X", "", None, 18_000), None);
+        assert_eq!(cache.media_refresh_interval_ms(18_000), 2_000);
+        // The next song gets its own fast window, which ends as soon as the cover arrives.
+        assert_eq!(cache.commit_read_thumbnail("b", "B", "X", "", None, 60_000), None);
+        assert_eq!(cache.media_refresh_interval_ms(60_250), 250);
+        let got = cache.commit_read_thumbnail("b", "B", "X", "", Some("cover".into()), 60_500);
+        assert_eq!(got.as_deref(), Some("cover"));
+        assert_eq!(cache.media_refresh_interval_ms(60_500), 2_000);
     }
 
     #[test]
