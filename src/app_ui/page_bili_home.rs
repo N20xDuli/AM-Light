@@ -1593,7 +1593,13 @@ impl AppUi {
         let (foot, transfer_ring_btn, settings_btn) =
             self.sidebar_footer_layout_rects(foot_full);
         let settings_sz = settings_btn.h;
-        self.sidebar_footer_popover_anchor = foot;
+        let footer_anchor = RectF::new(
+            foot.x,
+            foot_full.y,
+            (settings_btn.right() - foot.x).max(foot.w),
+            foot_full.h,
+        );
+        self.sidebar_footer_popover_anchor = footer_anchor;
         let base_radii = self.sidebar_footer_corner_radii(is_floating);
         let foot_radii = if self.settings.sidebar_footer_capsule_button {
             [SIDEBAR_FOOTER_H * 0.5; 4]

@@ -22104,6 +22104,14 @@ fn sidebar_footer_popover_d2d_visual_proof() {
         theme_btn.x >= foot_hit.right() && (theme_btn.w - theme_btn.h).abs() < 1.0,
         "theme button must sit cleanly to the right of footer pill: foot={foot_hit:?}, theme={theme_btn:?}"
     );
+    let anchor = ui.sidebar_footer_popover_anchor;
+    assert!(
+        anchor.x <= foot_hit.x + 0.5
+            && anchor.right() >= theme_btn.right() - 0.5
+            && (anchor.y - foot_hit.y).abs() < 0.5
+            && (anchor.h - foot_hit.h).abs() < 0.5,
+        "popover must grow out of the two footer buttons' outer border: anchor={anchor:?} foot={foot_hit:?} theme={theme_btn:?}"
+    );
     // Click footer theme toggle -> switches to Light with smooth crossfade transition
     ui.on_mouse_down(theme_btn.center_x(), theme_btn.center_y());
     ui.on_mouse_up(theme_btn.center_x(), theme_btn.center_y());

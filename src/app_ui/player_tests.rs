@@ -260,7 +260,13 @@ fn a_right_click_on_the_song_opens_its_menu_and_the_artist_is_a_link() {
     let (mut st, mut ui) = stage_with(true, 6);
     st.r.resize(1280, 760, 1.0);
     st.settle(&mut ui);
-    let artist = hit(&ui, |a| matches!(a, UiAction::GoToArtistByName(_))).expect("artist");
+    let artist = hit(&ui, |a| {
+        matches!(
+            a,
+            UiAction::GoToArtistByName(_) | UiAction::OpenArtistMenu { .. }
+        )
+    })
+    .expect("artist");
     ui.on_mouse_move(artist.center_x(), artist.center_y());
     st.settle(&mut ui);
     st.keep("bar_artist_hover");
@@ -282,7 +288,13 @@ fn an_idle_player_dims_the_skip_buttons() {
     st.r.resize(1100, 700, 1.5);
     st.settle(&mut ui);
     st.keep("bar_idle");
-    assert!(hit(&ui, |a| matches!(a, UiAction::GoToArtistByName(_))).is_none());
+    assert!(hit(&ui, |a| {
+        matches!(
+            a,
+            UiAction::GoToArtistByName(_) | UiAction::OpenArtistMenu { .. }
+        )
+    })
+    .is_none());
     st.done();
 }
 
@@ -430,4 +442,155 @@ fn reduced_motion_marks_the_playing_song_with_still_bars() {
     assert_eq!(ui.eq_bars_smooth, [0.0; 5]);
     assert!(!ui.needs_continuous_animation());
     st.done();
+}
+
+#[test]
+fn multi_artist_link_opens_a_compact_artist_menu() {
+    let (mut st, mut ui) = stage_with(false, 6);
+    ui.smtc.artist = "周杰伦 & 温岚".to_string();
+    st.r.resize(1280, 760, 1.0);
+    st.settle(&mut ui);
+    let link = hit(&ui, |a| matches!(a, UiAction::OpenArtistMenu { .. }))
+        .expect("multi-artist link");
+    ui.player_bar_artist_hit = link;
+    ui.on_mouse_down(link.center_x(), link.center_y());
+    ui.on_mouse_up(link.center_x(), link.center_y());
+    st.frames(&mut ui, 2);
+    assert!(ui.show_more_popover);
+    assert_eq!(ui.more_popover_artists_only, ["周杰伦", "温岚"]);
+    assert!(ui.artist_picker_modal.is_none(), "player bar uses a popover, not the modal");
+    st.settle(&mut ui);
+    st.keep("more_artist_menu");
+    let pop = ui.more_popover_rect;
+    assert!(
+        (pop.center_x() - link.center_x()).abs() <= 60.0,
+        "artist menu should sit near the clicked artist: pop={pop:?} link={link:?}"
+    );
+    let row = hit(&ui, |a| matches!(a, UiAction::GoToArtistExact(name) if name == "周杰伦"))
+        .expect("artist row");
+    ui.on_mouse_down(row.center_x(), row.center_y());
+    ui.on_mouse_up(row.center_x(), row.center_y());
+    st.settle(&mut ui);
+    assert!(!ui.show_more_popover);
+    assert_eq!(ui.test_artist_lookup.as_deref(), Some("周杰伦"));
+    st.done();
+}
+
+#[test]
+fn more_popover_centres_on_the_dots_and_opens_its_submenu_to_the_right() {
+    let (mut st, mut ui) = stage_with(false, 6);
+    ui.smtc.artist = "周杰伦 & 温岚".to_string();
+    st.r.resize(1280, 760, 1.0);
+    st.settle(&mut ui);
+    let more_btn = hit(&ui, |a| matches!(a, UiAction::ToggleMorePopover)).expect("more");
+    ui.execute_action(UiAction::ToggleMorePopover);
+    st.settle(&mut ui);
+    let pop = ui.more_popover_rect;
+    assert!(pop.center_x() <= more_btn.center_x() + 2.0);
+    assert!(more_btn.center_x() - pop.center_x() <= pop.w);
+    hit(&ui, |a| matches!(a, UiAction::ToggleMorePopoverArtistSubmenu))
+        .expect("artist row");
+    ui.execute_action(UiAction::ToggleMorePopoverArtistSubmenu);
+    st.settle(&mut ui);
+    st.keep("more_popover_centred");
+    let sub = ui.more_popover_submenu_rect;
+    assert!(sub.w > 100.0 && sub.h > 40.0);
+    assert!(
+        sub.x >= pop.right() - 1.0,
+        "submenu must open to the right matching its chevron: pop={pop:?} sub={sub:?}"
+    );
+    st.done();
+}
+
+#[test]
+fn player_bar_toggles_share_the_active_style_and_the_glow_option() {
+    for glow in [false, true] {
+        let (mut st, mut ui) = stage_with(false, 6);
+        st.r.resize(1280, 760, 1.0);
+        ui.settings.desktop_lyrics_enabled = true;
+        ui.settings.player_bar_toggle_glow = glow;
+        ui.execute_action(UiAction::ToggleShuffleMode);
+        st.settle(&mut ui);
+        let dl = hit(&ui, |a| matches!(a, UiAction::ToggleDesktopLyrics))
+            .expect("desktop lyrics button");
+        assert!(dl.w >= 32.0 && dl.h >= 32.0);
+        let before = ui.settings.player_bar_toggle_glow;
+        ui.execute_action(UiAction::TogglePlayerBarToggleGlow);
+        assert_ne!(ui.settings.player_bar_toggle_glow, before);
+        ui.execute_action(UiAction::TogglePlayerBarToggleGlow);
+        assert_eq!(ui.settings.player_bar_toggle_glow, before);
+        st.settle(&mut ui);
+        st.keep(if glow { "bar_toggles_glow" } else { "bar_toggles_accent" });
+        st.done();
+    }
+}
+
+#[test]
+fn sidebar_search_row_opens_the_search_page_with_a_centred_search_bar() {
+    let (mut st, mut ui) = stage_with(false, 6);
+    st.r.resize(1280, 760, 1.0);
+    st.settle(&mut ui);
+    let search_row = hit(&ui, |a| matches!(a, UiAction::FocusSearch)).expect("search nav row");
+    let home_row = hit(&ui, |a| matches!(a, UiAction::Navigate(PageRoute::Home)))
+        .expect("home nav row");
+    assert!((search_row.x - home_row.x).abs() < 0.5);
+    assert!((search_row.w - home_row.w).abs() < 0.5);
+    assert!((search_row.h - home_row.h).abs() < 0.5);
+    assert!(search_row.bottom() <= home_row.y + 0.5);
+    ui.on_mouse_down(search_row.center_x(), search_row.center_y());
+    ui.on_mouse_up(search_row.center_x(), search_row.center_y());
+    st.settle(&mut ui);
+    assert_eq!(ui.route, PageRoute::Search);
+    assert!(ui.search_focused);
+    let bar = ui.search_box_rect;
+    assert!(bar.h >= 40.0 && bar.w >= 320.0, "search bar {bar:?}");
+    assert!(bar.y < 160.0, "search bar should sit at the upper part: {bar:?}");
+    let area_center = Theme::SIDEBAR_WIDTH + (1280.0 - Theme::SIDEBAR_WIDTH) * 0.5;
+    assert!(
+        (bar.center_x() - area_center).abs() < 3.0,
+        "search bar should be horizontally centred: {bar:?} vs {area_center}"
+    );
+    st.keep("search_page_bar");
+    st.done();
+}
+
+#[test]
+fn custom_bg_transform_and_sidebar_transparency_actions() {
+    use crate::custom_bg::{compute_custom_bg_rect, CustomBgConfig, CustomBgFitMode};
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("custom-bg-transform");
+    let mut ui = AppUi::new(0);
+    ui.settings.custom_bg_mode = CustomBgMode::CustomMedia;
+    ui.settings.custom_bg_path = "C:\\wall\\image.png".to_string();
+    let fp0 = ui.custom_bg_config().fingerprint();
+    ui.execute_action(UiAction::SetCustomBgFitMode(CustomBgFitMode::Stretch));
+    assert_eq!(ui.settings.custom_bg_fit_mode, CustomBgFitMode::Stretch);
+    assert_ne!(ui.custom_bg_config().fingerprint(), fp0);
+    ui.mouse_pos = (50.0, 5.0);
+    ui.execute_action(UiAction::ScrubCustomBgScale(RectF::new(0.0, 0.0, 100.0, 10.0)));
+    assert!((ui.settings.custom_bg_scale - 1.75).abs() < 0.03, "{}", ui.settings.custom_bg_scale);
+    ui.mouse_pos = (75.0, 5.0);
+    ui.execute_action(UiAction::ScrubCustomBgOffsetX(RectF::new(0.0, 0.0, 100.0, 10.0)));
+    ui.execute_action(UiAction::ScrubCustomBgOffsetY(RectF::new(0.0, 0.0, 100.0, 10.0)));
+    assert!((ui.settings.custom_bg_offset_x - 0.5).abs() < 0.03);
+    assert!((ui.settings.custom_bg_offset_y - 0.5).abs() < 0.03);
+    ui.mouse_pos = (25.0, 5.0);
+    ui.execute_action(UiAction::ScrubSidebarTransparency(RectF::new(0.0, 0.0, 100.0, 10.0)));
+    assert!((ui.settings.sidebar_transparency - 0.25).abs() < 0.03);
+
+    let area = RectF::new(100.0, 50.0, 400.0, 200.0);
+    let mut cfg = CustomBgConfig {
+        fit_mode: CustomBgFitMode::Stretch,
+        ..CustomBgConfig::default()
+    };
+    assert_eq!(compute_custom_bg_rect(200.0, 200.0, area, &cfg), area);
+    cfg.fit_mode = CustomBgFitMode::Original;
+    let cover = compute_custom_bg_rect(200.0, 200.0, area, &cfg);
+    assert!((cover.w - 400.0).abs() < 0.1 && (cover.h - 400.0).abs() < 0.1);
+    assert!((cover.center_x() - area.center_x()).abs() < 0.1);
+    assert!((cover.center_y() - area.center_y()).abs() < 0.1);
+    cfg.scale = 2.0;
+    cfg.offset_x = 0.25;
+    let moved = compute_custom_bg_rect(200.0, 200.0, area, &cfg);
+    assert!((moved.w - 800.0).abs() < 0.1 && (moved.h - 800.0).abs() < 0.1);
+    assert!((moved.center_x() - (area.center_x() + 100.0)).abs() < 0.1);
 }

@@ -328,6 +328,7 @@ impl AppUi {
         self.last_visible_playing_row_rect = None;
         self.last_detail_hero_rect = None;
         self.last_detail_dots_btn_rect = None;
+        self.search_box_rect = RectF::default();
         self.local_filter_rect = RectF::default();
         self.detail_desc_rect = RectF::default();
         self.detail_desc_max_scroll_y = 0.0;

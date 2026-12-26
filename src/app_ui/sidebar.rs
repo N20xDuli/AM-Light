@@ -651,6 +651,12 @@ impl AppUi {
         let live_backdrop = self.surface_style().uses_live_backdrop();
         let skip_backdrop = matches!(backdrop_mode, SidebarBackdropMode::SkipBackdrop);
         let content_a = content_alpha.clamp(0.0, 1.0);
+        let backdrop_alpha = 1.0 - self.settings.sidebar_transparency.clamp(0.0, 1.0);
+        let pushed_backdrop = backdrop_alpha < 0.995
+            && r.push_opacity_layer(
+                RectF::new(sb.x - 8.0, sb.y - 8.0, sb.w + 48.0, sb.h + 16.0),
+                backdrop_alpha,
+            );
         if is_floating {
             // Narrow-window floating sidebar drawer: one panel in whichever surface style is set.
             let sb_t = self.sidebar_open_spring.value.clamp(0.0, 1.0);
@@ -762,6 +768,9 @@ impl AppUi {
                     1.0,
                 );
             }
+        }
+        if pushed_backdrop {
+            r.pop_layer();
         }
         // Elevate the docked sidebar one physical layer above the right content plane.
         if !is_floating {
@@ -944,20 +953,12 @@ impl AppUi {
             });
         }
 
+        // Search is a sidebar navigation control now; the search field lives on the Search page.
         let mut y = if !layout.sidebar.hide_edit || !layout.sidebar.hide_collapse {
             top_y + btn_h + 12.0
         } else {
             top_y
         };
-
-        // Search Bar Capsule (rounded pill, red magnifying glass + native centered caret & selection)
-        if layout.sidebar.hide_search {
-            self.search_box_rect = RectF::default();
-        } else {
-            let sbox = RectF::new(x0 + pad_x, y, sb.w - pad_x * 2.0, 36.0);
-            self.draw_music_search_box(r, sbox);
-            y += 46.0;
-        }
 
         // Scrollable Sidebar Navigation Items (reserve 58px at bottom for user/settings bar)
         let footer_reserve = if layout.sidebar.hide_footer { 12.0 } else { 58.0 };
@@ -1019,6 +1020,26 @@ impl AppUi {
                         ("radio", radio_lbl, SfIcon::Radio, PageRoute::Radio),
                         ("viz", "可视化", SfIcon::Visualizer, PageRoute::Visualizer),
                     ];
+                    if !layout.sidebar.hide_search {
+                        let hidden =
+                            self.settings.hidden_sidebar_keys.iter().any(|k| k == "search");
+                        if !hidden || edit_t > 0.005 {
+                            y = self.draw_sidebar_row(
+                                r,
+                                x0,
+                                sb.w,
+                                y,
+                                nav_clip,
+                                "search",
+                                "搜索",
+                                SfIcon::Search,
+                                PageRoute::Search,
+                                hidden,
+                                1.0,
+                                edit_t,
+                            );
+                        }
+                    }
                     for slot in &layout.sidebar.primary {
                         match slot {
                             crate::plugins::ui_layout::ResolvedSlot::Builtin(key) => {
@@ -1485,7 +1506,13 @@ impl AppUi {
         let (foot, transfer_ring_btn, settings_btn) =
             self.sidebar_footer_layout_rects(foot_full);
         let settings_sz = settings_btn.h;
-        self.sidebar_footer_popover_anchor = foot;
+        let footer_anchor = RectF::new(
+            foot.x,
+            foot_full.y,
+            (settings_btn.right() - foot.x).max(foot.w),
+            foot_full.h,
+        );
+        self.sidebar_footer_popover_anchor = footer_anchor;
         let base_radii = self.sidebar_footer_corner_radii(is_floating);
         let foot_radii = if self.settings.sidebar_footer_capsule_button {
             [SIDEBAR_FOOTER_H * 0.5; 4]
@@ -2216,10 +2243,12 @@ impl AppUi {
         self.search_box_rect = sbox;
         let search_hov = sbox.contains(self.mouse_pos.0, self.mouse_pos.1);
         let use_glass = self.settings.search_bar_glass_enabled && !self.glass_off();
+        let field_r = sbox.h * 0.5;
+        let field_rad = if sbox.h > 0.0 { field_r } else { 18.0 };
         if self.settings.search_bar_recessed {
             r.draw_recessed_well(
                 sbox,
-                18.0,
+                field_r,
                 search_hov || self.search_focused,
                 false,
                 None,
@@ -2229,7 +2258,7 @@ impl AppUi {
             if self.search_focused {
                 r.stroke_rounded_rect(
                     sbox.inset(0.6, 0.6),
-                    17.4,
+                    (field_r - 0.6).max(0.0),
                     Theme::accent().with_alpha(0.75),
                     1.2,
                 );
@@ -2237,7 +2266,7 @@ impl AppUi {
         } else if use_glass {
             r.draw_liquid_glass_input_field(
                 sbox,
-                18.0,
+                field_r,
                 GlassBtnVariant::Regular,
                 search_hov,
                 self.mouse_pos,
@@ -2246,11 +2275,11 @@ impl AppUi {
                 1.25,
             );
         } else {
-            r.fill_rounded_rect(sbox, 18.0, Theme::sidebar_pill());
+            r.fill_rounded_rect(sbox, field_rad, Theme::sidebar_pill());
             if self.search_focused {
                 r.stroke_rounded_rect(
                     sbox.inset(0.6, 0.6),
-                    17.4,
+                    (field_rad - 0.6).max(0.0),
                     Theme::accent().with_alpha(0.75),
                     1.2,
                 );
@@ -2258,7 +2287,12 @@ impl AppUi {
         }
         r.draw_icon(
             SfIcon::Search,
-            RectF::new(sbox.x + 11.5, sbox.y + 9.5, 17.0, 17.0),
+            RectF::new(
+                sbox.x + 11.5,
+                sbox.center_y() - 8.5,
+                17.0,
+                17.0,
+            ),
             Theme::accent(),
         );
 
@@ -4600,9 +4634,14 @@ impl AppUi {
                 }
             } else if !hidden {
                 if let Some(clipped) = intersect_rect(row, nav_clip) {
+                    let action = if target_route == PageRoute::Search {
+                        UiAction::FocusSearch
+                    } else {
+                        UiAction::Navigate(target_route)
+                    };
                     self.hit_regions.push(HitRegion {
                         rect: clipped,
-                        action: UiAction::Navigate(target_route),
+                        action,
                     });
                 }
             }
@@ -5175,20 +5214,79 @@ impl AppUi {
             (hov_t, self.bar_press_scale(press, rect), rect.bottom() + 2.0)
         };
         let on = self.player_fx.get(on).clamp(0.0, 1.0);
-        r.draw_icon_transformed(
+        self.draw_bar_toggle_icon(
+            r,
             icon,
             RectF::new(rect.center_x() - 8.5, rect.center_y() - 8.5, 17.0, 17.0),
-            Theme::ink(0.56 + 0.30 * hov_t).lerp(Theme::accent(), on),
-            0.0,
+            on,
+            hov_t,
             scale,
         );
-        if on > 0.01 {
+        if on > 0.01 && !self.settings.player_bar_toggle_glow {
             r.fill_circle(rect.center_x(), dot_y, 1.8 * on, Theme::accent());
         }
         self.hit_regions.push(HitRegion {
             rect: rect.inset(-2.0, -4.0),
             action,
         });
+    }
+
+    /// Glyph of a player-bar toggle in the shared shuffle/repeat/three-dot state style.
+    fn draw_bar_toggle_icon(
+        &self,
+        r: &mut D2DRenderer,
+        icon: SfIcon,
+        rect: RectF,
+        on: f32,
+        hov_t: f32,
+        scale: f32,
+    ) {
+        let on = on.clamp(0.0, 1.0);
+        if !self.settings.player_bar_toggle_glow {
+            let col = Theme::ink(0.56 + 0.30 * hov_t).lerp(Theme::accent(), on);
+            r.draw_icon_transformed(icon, rect, col, 0.0, scale);
+            return;
+        }
+        let active = on > 0.01;
+        let base = if active {
+            if Theme::is_light() {
+                Theme::text_primary()
+            } else {
+                Color::rgb(255, 255, 255)
+            }
+        } else {
+            Theme::ink(0.46 + 0.24 * hov_t)
+        };
+        if active {
+            let glow = if Theme::is_light() {
+                Theme::accent()
+            } else {
+                Color::rgb(255, 255, 255)
+            };
+            r.fill_radial_glow(
+                rect.center_x(),
+                rect.center_y(),
+                rect.w * 1.05,
+                rect.h * 1.05,
+                glow.with_alpha(0.16 * on),
+                glow.with_alpha(0.0),
+            );
+            r.draw_icon_transformed(
+                icon,
+                rect.inset(-1.8, -1.8),
+                base.with_alpha(0.09 * on),
+                0.0,
+                scale,
+            );
+            r.draw_icon_transformed(
+                icon,
+                rect.inset(-0.9, -0.9),
+                base.with_alpha(0.16 * on),
+                0.0,
+                scale,
+            );
+        }
+        r.draw_icon_transformed(icon, rect, base, 0.0, scale);
     }
 
     fn draw_mini_player_volume(&mut self, r: &mut D2DRenderer, slot: RectF, expanded: bool) {
@@ -5484,29 +5582,29 @@ impl AppUi {
                     }
                 }
                 ResolvedSlot::Builtin(id) => {
-                    let (btn_key, ic_opt, active, act) = match *id {
+                    let (btn_key, icon, active, act) = match *id {
                         "more" => (
                             "more",
-                            Some(SfIcon::MoreDots),
+                            SfIcon::MoreDots,
                             self.show_more_popover,
                             UiAction::ToggleMorePopover,
                         ),
                         "desktop_lyrics" => (
                             "dl",
-                            None,
+                            SfIcon::Monitor,
                             self.settings.desktop_lyrics_enabled,
                             UiAction::ToggleDesktopLyrics,
                         ),
                         "lyrics" => (
                             "lyr",
-                            Some(SfIcon::LyricsBubble),
+                            SfIcon::LyricsBubble,
                             // The page covers the button, which would only flash on the way.
                             false,
                             UiAction::ToggleLyricsOverlay,
                         ),
                         "queue" => (
                             "queue",
-                            Some(SfIcon::QueueList),
+                            SfIcon::QueueList,
                             self.show_queue_popover,
                             UiAction::ToggleQueuePopover,
                         ),
@@ -5515,39 +5613,28 @@ impl AppUi {
                     let br = RectF::new(r_cursor - 32.0, cy - 16.0, 32.0, 32.0);
                     r_cursor = br.x - 4.0;
                     right_count += 1;
-                    if *id == "more" {
+                    if *id == "more" && self.more_popover_artists_only.is_empty() {
                         self.more_popover_anchor = br;
                     } else if *id == "queue" {
                         self.queue_popover_anchor = br;
                     }
-                    self.draw_bar_button_plate(
+                    let hov_t = self.draw_bar_button_plate(
                         r,
                         br,
                         btn_key,
-                        if active {
-                            GlassBtnVariant::Tinted(Theme::accent())
-                        } else {
-                            GlassBtnVariant::Regular
-                        },
-                        if active { 1.0 } else { 0.0 },
+                        GlassBtnVariant::Subtle,
+                        0.0,
                     );
-                    let fg = if active {
-                        Theme::on_accent(Theme::accent())
-                    } else {
-                        Theme::text_primary()
-                    };
-                    if let Some(ic) = ic_opt {
-                        r.draw_icon(ic, br.inset(7.0, 7.0), fg);
-                    } else {
-                        r.draw_text("词", br, 13.5, 700, fg, TextAlign::Center, true, false);
-                        if active && self.settings.desktop_lyrics_locked {
-                            r.fill_circle(
-                                br.right() - 5.5,
-                                br.y + 5.5,
-                                3.0,
-                                Color::rgb(255, 159, 10),
-                            );
-                        }
+                    self.draw_bar_toggle_icon(
+                        r,
+                        icon,
+                        br.inset(7.5, 7.5),
+                        f32::from(active),
+                        hov_t,
+                        1.0,
+                    );
+                    if *id == "desktop_lyrics" && active && self.settings.desktop_lyrics_locked {
+                        r.fill_circle(br.right() - 6.0, br.y + 6.0, 2.8, Color::rgb(255, 159, 10));
                     }
                     self.hit_regions.push(HitRegion {
                         rect: br,
@@ -5693,9 +5780,16 @@ impl AppUi {
             action: UiAction::ToggleLyricsOverlay,
         });
         if artist_w > 1.0 {
+            self.player_bar_artist_hit = artist_hit;
+            let parsed = backends::split_artist_names(&artist, Some(&title_str));
+            let action = if parsed.len() >= 2 {
+                UiAction::OpenArtistMenu { artists: parsed }
+            } else {
+                UiAction::GoToArtistByName(artist.clone())
+            };
             self.hit_regions.push(HitRegion {
                 rect: artist_hit,
-                action: UiAction::GoToArtistByName(artist),
+                action,
             });
         }
 

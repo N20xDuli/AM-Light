@@ -208,6 +208,11 @@ index! {
         "渐变角度", "方向 背景" [GRADIENT] => SetCustomBgGradientAngle(_),
         "背景文件", "选择图片 壁纸 GIF 视频 SVG" [BG_FILE] => PickCustomBgFile,
         "背景模糊", "背景柔和模糊 blur" [BG_FILE] => ScrubCustomBgBlur(_),
+        "显示模式", "原图 拉伸 背景比例 适应" [BG_FILE] => SetCustomBgFitMode(_),
+        "缩放", "背景缩放 放大 缩小" [BG_FILE] => ScrubCustomBgScale(_),
+        "X 轴", "背景水平位置 左右偏移" [BG_FILE] => ScrubCustomBgOffsetX(_),
+        "Y 轴", "背景垂直位置 上下偏移" [BG_FILE] => ScrubCustomBgOffsetY(_),
+        "侧边栏透明度", "侧栏 透明 不透明度 sidebar transparency" => ScrubSidebarTransparency(_),
         "背景变暗", "背景压暗强度 亮度" [BG_ANY] => ScrubCustomBgDim(_),
     }
     Appearance (Material) => {
@@ -232,6 +237,7 @@ index! {
         "动画速度", "动效速度 过渡速度 弹簧 speed animation" => SetAnimationSpeed(_),
         "进度条两侧显示时间", "播放控制栏 进度条 时间 播放时间 剩余时间 progress time" => TogglePlayerBarShowProgressTime,
         "音量调节默认展开", "播放控制栏 音量 展开 折叠 浮窗 volume slider popover" => TogglePlayerBarVolumeExpanded,
+        "发光", "播放控制栏 开关 样式 白色 发光 glow" => TogglePlayerBarToggleGlow,
     }
     Lyrics () => {
         "歌词", "歌词与桌面歌词",

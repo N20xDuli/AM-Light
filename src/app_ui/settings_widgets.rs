@@ -24,6 +24,7 @@ pub(in crate::app_ui) enum SettingsToggleId {
     AppearanceSidebarFooterCapsuleButton = 212,
     AppearancePlayerBarShowProgressTime = 213,
     AppearancePlayerBarVolumeExpanded = 214,
+    AppearancePlayerBarToggleGlow = 215,
     AppearanceSearchBarGlass = 208,
     AppearanceSearchBarRecessed = 209,
     AppearanceLiquidGlassButtonHover = 210,
@@ -176,6 +177,22 @@ fn slider_default(action: &UiAction) -> Option<f32> {
             ),
             UiAction::ScrubCustomBgDim(_) => span(d.custom_bg_dim, 0.0, 0.85),
             UiAction::ScrubCustomBgBlur(_) => span(d.custom_bg_blur, 0.0, 24.0),
+            UiAction::ScrubCustomBgScale(_) => span(
+                d.custom_bg_scale,
+                crate::custom_bg::CUSTOM_BG_SCALE_MIN,
+                crate::custom_bg::CUSTOM_BG_SCALE_MAX,
+            ),
+            UiAction::ScrubCustomBgOffsetX(_) => span(
+                d.custom_bg_offset_x,
+                -crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+                crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+            ),
+            UiAction::ScrubCustomBgOffsetY(_) => span(
+                d.custom_bg_offset_y,
+                -crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+                crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+            ),
+            UiAction::ScrubSidebarTransparency(_) => span(d.sidebar_transparency, 0.0, 1.0),
             UiAction::ScrubDesktopLyricsOpacity(_) => span(
                 d.desktop_lyrics_opacity,
                 crate::desktop_lyrics::OPACITY_MIN,

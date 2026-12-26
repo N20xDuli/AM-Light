@@ -53,6 +53,14 @@ pub(in crate::app_ui) fn popover_above_bar(area: RectF, x: f32, w: f32, h: f32) 
     )
 }
 
+/// Vertical straight-side span of a continuous-corner popover: the rails stay clear of the
+/// rounded shoulders (which end at `radius * 1.528665` from each edge).
+#[inline]
+pub(in crate::app_ui) fn popover_straight_span(pop: RectF, radius: f32) -> (f32, f32) {
+    let inset = radius * crate::d2d_renderer::APPLE_CONTINUOUS_SHOULDER_MULT + 2.0;
+    (pop.y + inset, pop.bottom() - inset)
+}
+
 #[inline]
 pub(in crate::app_ui) fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -2059,6 +2067,11 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         | UiAction::ScrubCustomBgBlue(_)
         | UiAction::ScrubCustomBgDim(_)
         | UiAction::ScrubCustomBgBlur(_)
+        | UiAction::SetCustomBgFitMode(_)
+        | UiAction::ScrubCustomBgScale(_)
+        | UiAction::ScrubCustomBgOffsetX(_)
+        | UiAction::ScrubCustomBgOffsetY(_)
+        | UiAction::ScrubSidebarTransparency(_)
         | UiAction::PickCustomBgFile
         | UiAction::ClearCustomBgFile => "CustomBackground",
         UiAction::ApplyDefaultThemePack

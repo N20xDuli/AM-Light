@@ -787,6 +787,8 @@ impl AppUi {
             sidebar_footer_popover_rect: RectF::default(),
             more_popover_artist_submenu_open: false,
             more_popover_artist_row_rect: RectF::default(),
+            more_popover_artists_only: Vec::new(),
+            player_bar_artist_hit: RectF::default(),
             more_popover_submenu_devices: false,
             more_popover_devices_row_rect: RectF::default(),
             more_popover_submenu_rect: RectF::default(),
@@ -2880,6 +2882,10 @@ impl AppUi {
             media_path: self.settings.custom_bg_path.clone(),
             dim: self.settings.custom_bg_dim,
             blur_dip: self.settings.custom_bg_blur,
+            fit_mode: self.settings.custom_bg_fit_mode,
+            scale: self.settings.custom_bg_scale,
+            offset_x: self.settings.custom_bg_offset_x,
+            offset_y: self.settings.custom_bg_offset_y,
         }
         .sanitized()
     }

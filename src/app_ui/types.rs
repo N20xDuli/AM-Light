@@ -1326,6 +1326,10 @@ pub enum ActiveDrag {
     CustomBgBlue(RectF),
     CustomBgDim(RectF),
     CustomBgBlur(RectF),
+    CustomBgScale(RectF),
+    CustomBgOffsetX(RectF),
+    CustomBgOffsetY(RectF),
+    SidebarTransparency(RectF),
     CustomBgGradientAngle(RectF),
     VizCustomFps(RectF),
     LyricsCustomFps(RectF),
@@ -1900,6 +1904,11 @@ pub enum UiAction {
     ScrubCustomBgBlue(RectF),
     ScrubCustomBgDim(RectF),
     ScrubCustomBgBlur(RectF),
+    SetCustomBgFitMode(crate::custom_bg::CustomBgFitMode),
+    ScrubCustomBgScale(RectF),
+    ScrubCustomBgOffsetX(RectF),
+    ScrubCustomBgOffsetY(RectF),
+    ScrubSidebarTransparency(RectF),
     /// Applies one of the curated 1-click theme presets (`THEME_PRESETS[idx]`).
     ApplyThemePreset(usize),
     /// Switches the active 4-slot theme color editor tab (`强调色 | 背景 | 表面 | 文字`).
@@ -1987,6 +1996,7 @@ pub enum UiAction {
     ToggleSidebarFooterCapsuleButton,
     TogglePlayerBarShowProgressTime,
     TogglePlayerBarVolumeExpanded,
+    TogglePlayerBarToggleGlow,
     ToggleLyricsAntialiasing,
     SetLyricsAntialiasingMode(d2d_renderer::LyricsAntialiasingMode),
     SetBrowseCategoryFilter(u8),
@@ -2043,6 +2053,7 @@ pub enum UiAction {
     ToggleContextSortSubmenu,
     ToggleMorePopoverArtistSubmenu,
     ToggleMorePopoverDevicesSubmenu,
+    OpenArtistMenu { artists: Vec<String> },
     SetDetailSortField(DetailSortField),
     SetDetailSortDescending(bool),
     /// Column title: ascending, descending, back to the list's own order.

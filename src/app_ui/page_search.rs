@@ -160,6 +160,10 @@ impl AppUi {
         mut y: f32,
         w: f32,
     ) -> f32 {
+        let bar_w = (w * 0.62).clamp(240.0, 640.0).min(w);
+        let bar = RectF::new(x0 + (w - bar_w) * 0.5, y + 6.0, bar_w, 44.0);
+        self.draw_music_search_box(r, bar);
+        y = bar.bottom() + 22.0;
         let query = self.search_query.trim().to_string();
         if query.is_empty() {
             return self.draw_search_landing(r, x0, y, w);
@@ -778,17 +782,6 @@ impl AppUi {
     /// Before anything is typed: recent searches, then categories to start from.
     fn draw_search_landing(&mut self, r: &mut D2DRenderer, x0: f32, mut y: f32, w: f32) -> f32 {
         let backend = self.settings.playback_backend;
-        r.draw_text(
-            "搜索",
-            RectF::new(x0, y, w, 38.0),
-            28.0,
-            700,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        y += 40.0;
         let hint = match backend {
             PlaybackBackend::Bilibili => "也可粘贴 BV 号或 B 站链接",
             PlaybackBackend::Spotify => "也可粘贴 Spotify 链接",
@@ -799,7 +792,7 @@ impl AppUi {
             return self.draw_empty_state(
                 r,
                 x0,
-                y,
+                y + 8.0,
                 w,
                 EmptyState {
                     icon: SfIcon::Search,
@@ -820,7 +813,7 @@ impl AppUi {
             true,
             false,
         );
-        y += 40.0;
+        y += 34.0;
         if !self.search_recent_queries.is_empty() {
             y = self.draw_recent_searches(r, x0, y, w) + 30.0;
         }

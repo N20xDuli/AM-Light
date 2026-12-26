@@ -693,11 +693,16 @@ impl AppUi {
                 }
             }
             UiAction::ToggleMorePopover => {
-                self.show_more_popover = !self.show_more_popover;
+                let was_artist_menu = !self.more_popover_artists_only.is_empty();
+                self.more_popover_artists_only.clear();
+                if !(was_artist_menu && self.show_more_popover) {
+                    self.show_more_popover = !self.show_more_popover;
+                }
                 self.show_queue_popover = false;
                 self.show_sidebar_footer_popover = false;
                 if self.show_more_popover {
                     self.more_popover_artist_submenu_open = false;
+                    self.more_popover_submenu_devices = false;
                     self.more_popover_submenu_scroll_y = 0.0;
                     self.more_popover_submenu_open_spring.snap(0.0);
                     self.more_popover_anim_t = if self.settings.reduce_motion { 1.0 } else { 0.0 };
@@ -3186,6 +3191,51 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            UiAction::SetCustomBgFitMode(mode) => {
+                self.settings.custom_bg_fit_mode = mode;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubCustomBgScale(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let raw = crate::custom_bg::CUSTOM_BG_SCALE_MIN
+                    + t * (crate::custom_bg::CUSTOM_BG_SCALE_MAX - crate::custom_bg::CUSTOM_BG_SCALE_MIN);
+                self.settings.custom_bg_scale = (raw * 100.0).round() / 100.0;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubCustomBgOffsetX(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let raw = -crate::custom_bg::CUSTOM_BG_OFFSET_MAX
+                    + t * (2.0 * crate::custom_bg::CUSTOM_BG_OFFSET_MAX);
+                self.settings.custom_bg_offset_x = (raw * 100.0).round() / 100.0;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubCustomBgOffsetY(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let raw = -crate::custom_bg::CUSTOM_BG_OFFSET_MAX
+                    + t * (2.0 * crate::custom_bg::CUSTOM_BG_OFFSET_MAX);
+                self.settings.custom_bg_offset_y = (raw * 100.0).round() / 100.0;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubSidebarTransparency(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.sidebar_transparency = (t * 100.0).round() / 100.0;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
             UiAction::ApplyThemePreset(idx) => {
                 self.settings.clear_active_theme_pack_overrides();
                 self.handle_action_apply_theme_preset(idx);
@@ -4226,6 +4276,13 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            UiAction::TogglePlayerBarToggleGlow => {
+                self.settings.player_bar_toggle_glow = !self.settings.player_bar_toggle_glow;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
             UiAction::ToggleLyricsAntialiasing => {
                 self.settings.lyrics_antialiasing_enabled =
                     !self.settings.lyrics_antialiasing_enabled;
@@ -4513,6 +4570,27 @@ impl AppUi {
                     self.navigate_to_artist_exact(single);
                 } else {
                     self.navigate_to_artist_exact(artist_name);
+                }
+            }
+            UiAction::OpenArtistMenu { artists } => {
+                if artists.len() >= 2 {
+                    self.context_menu = None;
+                    self.show_queue_popover = false;
+                    self.show_sidebar_footer_popover = false;
+                    self.show_output_device_popover = false;
+                    self.more_popover_artist_submenu_open = false;
+                    self.more_popover_submenu_devices = false;
+                    self.more_popover_submenu_scroll_y = 0.0;
+                    self.more_popover_artists_only = artists;
+                    self.more_popover_anchor = self.player_bar_artist_hit;
+                    self.show_more_popover = true;
+                    self.more_popover_anim_t = if self.settings.reduce_motion { 1.0 } else { 0.0 };
+                    Self::trigger_open_spring(
+                        &mut self.more_popover_open_spring,
+                        self.settings.reduce_motion,
+                    );
+                } else if let Some(single) = artists.into_iter().next() {
+                    self.navigate_to_artist_exact(single);
                 }
             }
             UiAction::GoToArtistExact(artist_name) => {

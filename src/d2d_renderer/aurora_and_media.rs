@@ -3519,57 +3519,30 @@ impl D2DRenderer {
                     add_poly(&[(-0.72, 0.36), (0.0, 0.70), (0.72, 0.36)], false, false);
                 }
                 IconGeomKind::SpotifyWaves => {
-                    // Three gently tilted stacked acoustic wave arcs inside a circular emblem
-                    sink.BeginFigure(pt2(-0.62, -0.26), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                        point1: pt2(-0.18, -0.46),
-                        point2: pt2(0.28, -0.42),
-                        point3: pt2(0.68, -0.18),
-                    });
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-
-                    sink.BeginFigure(pt2(-0.52, 0.08), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                        point1: pt2(-0.14, -0.08),
-                        point2: pt2(0.24, -0.04),
-                        point3: pt2(0.56, 0.16),
-                    });
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-
-                    sink.BeginFigure(pt2(-0.40, 0.40), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                        point1: pt2(-0.10, 0.28),
-                        point2: pt2(0.18, 0.31),
-                        point3: pt2(0.42, 0.46),
-                    });
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    // Three stacked arcs of the Spotify mark, slightly tilted and rounded.
+                    for (sx, sy, c1x, c1y, c2x, c2y, ex, ey) in [
+                        (-0.62f32, -0.24f32, -0.18f32, -0.46f32, 0.28f32, -0.44f32, 0.68f32, -0.20f32),
+                        (-0.52, 0.08, -0.14, -0.10, 0.24, -0.06, 0.56, 0.14),
+                        (-0.40, 0.40, -0.10, 0.28, 0.16, 0.30, 0.42, 0.46),
+                    ] {
+                        sink.BeginFigure(pt2(sx, sy), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                            point1: pt2(c1x, c1y),
+                            point2: pt2(c2x, c2y),
+                            point3: pt2(ex, ey),
+                        });
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    }
                 }
                 IconGeomKind::QqMusicNote => {
-                    // Rounded Q-tail loop rising into a clean eighth-note stem and flag
-                    sink.BeginFigure(pt2(0.08, 0.04), D2D1_FIGURE_BEGIN_HOLLOW);
+                    // Curved flag at the top of the QQ Music eighth note.
+                    sink.BeginFigure(pt2(0.06, -0.74), D2D1_FIGURE_BEGIN_HOLLOW);
                     sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                        point1: pt2(-0.26, -0.10),
-                        point2: pt2(-0.60, 0.12),
-                        point3: pt2(-0.54, 0.44),
-                    });
-                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                        point1: pt2(-0.48, 0.72),
-                        point2: pt2(-0.08, 0.78),
-                        point3: pt2(0.18, 0.56),
-                    });
-                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                        point1: pt2(0.32, 0.42),
-                        point2: pt2(0.34, 0.20),
-                        point3: pt2(0.34, -0.58),
-                    });
-                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                        point1: pt2(0.46, -0.44),
-                        point2: pt2(0.60, -0.34),
-                        point3: pt2(0.66, -0.14),
+                        point1: pt2(0.18, -0.50),
+                        point2: pt2(0.40, -0.44),
+                        point3: pt2(0.45, -0.10),
                     });
                     sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    // Short Q-tail accent across lower right
-                    add_poly(&[(0.12, 0.46), (0.48, 0.74)], false, false);
                 }
                 IconGeomKind::KuGouEmblem => {
                     // Bold geometric K mark
@@ -3577,10 +3550,10 @@ impl D2DRenderer {
                     add_poly(&[(0.44, -0.56), (-0.28, 0.02), (0.48, 0.58)], false, false);
                 }
                 IconGeomKind::CodePluginMark => {
-                    // Crisp `< / >` custom-source script emblem
-                    add_poly(&[(-0.36, -0.38), (-0.70, 0.0), (-0.36, 0.38)], false, false);
-                    add_poly(&[(0.36, -0.38), (0.70, 0.0), (0.36, 0.38)], false, false);
-                    add_poly(&[(0.14, -0.54), (-0.14, 0.54)], false, false);
+                    // Crisp `</>` custom-source vector mark with rounded stroke joins.
+                    add_poly(&[(-0.28, -0.42), (-0.68, 0.0), (-0.28, 0.42)], false, false);
+                    add_poly(&[(0.28, -0.42), (0.68, 0.0), (0.28, 0.42)], false, false);
+                    add_poly(&[(0.14, -0.56), (-0.14, 0.56)], false, false);
                 }
             }
 
@@ -4322,7 +4295,7 @@ impl D2DRenderer {
             }
             _ => {}
         }
-        let bg = match backend {
+        let fg = match backend {
             PlaybackBackend::AppleMusicNative => Color::rgb(250, 45, 72),
             PlaybackBackend::AppleMusicWeb => Color::rgb(228, 52, 82),
             PlaybackBackend::NetEase => Color::rgb(214, 48, 49),
@@ -4334,9 +4307,7 @@ impl D2DRenderer {
             PlaybackBackend::CustomSource => Color::rgb(124, 58, 237),
             PlaybackBackend::ExternalSmtc => Color::rgb(36, 138, 198),
         };
-        let fg = Color::rgb(255, 255, 255);
-        self.fill_circle(cx, cy, r, bg);
-        self.stroke_circle(cx, cy, r - 0.4, Color::rgba(255, 255, 255, 0.18), 0.75);
+        // Transparent brand mark, matching the official NetEase / KuGou transparent logos.
 
         let s = r * 0.58;
         let sw = (r * 0.125).clamp(1.25, 2.0);
@@ -4369,7 +4340,20 @@ impl D2DRenderer {
                 );
             }
             PlaybackBackend::QQMusic => {
-                self.stroke_cached_icon_geom(IconGeomKind::QqMusicNote, cx, cy, s * 0.96, fg, sw);
+                // Eighth-note "Q": filled note head, upright stem, curved flag.
+                let nx = cx - r * 0.16;
+                let ny = cy + r * 0.28;
+                self.fill_circle(nx, ny, r * 0.24, fg);
+                let sx = nx + r * 0.20;
+                self.draw_line(sx, ny - r * 0.02, sx, cy - r * 0.46, fg, sw * 1.25);
+                self.stroke_cached_icon_geom(
+                    IconGeomKind::QqMusicNote,
+                    cx,
+                    cy,
+                    s * 1.08,
+                    fg,
+                    sw * 1.15,
+                );
             }
             PlaybackBackend::KuGou => {
                 self.stroke_cached_icon_geom(
@@ -4382,19 +4366,57 @@ impl D2DRenderer {
                 );
             }
             PlaybackBackend::Local => {
-                self.stroke_cached_icon_geom(IconGeomKind::ArtStroke(SfIcon::Folder), cx, cy, s * 0.96, fg, sw);
+                // SF Symbols-style filled folder: tab behind a rounded body.
+                self.fill_rounded_rect(
+                    RectF::new(cx - r * 0.50, cy - r * 0.30, r * 0.46, r * 0.28),
+                    r * 0.11,
+                    fg,
+                );
+                self.fill_rounded_rect(
+                    RectF::new(cx - r * 0.50, cy - r * 0.17, r * 1.00, r * 0.62),
+                    r * 0.15,
+                    fg,
+                );
             }
             PlaybackBackend::Bilibili => {
-                // Iconic Little TV screen + V antennae + angled eyes
-                let tw = r * 1.08;
-                let th = r * 0.76;
-                let tv = RectF::new(cx - tw * 0.5, cy - th * 0.36, tw, th);
-                self.stroke_rounded_rect(tv, r * 0.16, fg, sw * 0.92);
-                self.draw_line(cx - tw * 0.28, tv.y - r * 0.22, cx - tw * 0.08, tv.y, fg, sw * 0.88);
-                self.draw_line(cx + tw * 0.28, tv.y - r * 0.22, cx + tw * 0.08, tv.y, fg, sw * 0.88);
-                let ey = tv.y + th * 0.46;
-                self.draw_line(cx - tw * 0.26, ey - r * 0.04, cx - tw * 0.12, ey + r * 0.05, fg, sw * 0.92);
-                self.draw_line(cx + tw * 0.26, ey - r * 0.04, cx + tw * 0.12, ey + r * 0.05, fg, sw * 0.92);
+                // Little-TV silhouette: rounded screen, two antennae, slanted eyes.
+                let tw = r * 1.04;
+                let th = r * 0.72;
+                let tv = RectF::new(cx - tw * 0.5, cy - th * 0.32, tw, th);
+                self.stroke_rounded_rect(tv, r * 0.20, fg, sw * 0.92);
+                self.draw_line(
+                    cx - tw * 0.30,
+                    tv.y - r * 0.24,
+                    cx - tw * 0.12,
+                    tv.y + 0.5,
+                    fg,
+                    sw * 0.86,
+                );
+                self.draw_line(
+                    cx + tw * 0.30,
+                    tv.y - r * 0.24,
+                    cx + tw * 0.12,
+                    tv.y + 0.5,
+                    fg,
+                    sw * 0.86,
+                );
+                let ey = tv.y + th * 0.48;
+                self.draw_line(
+                    cx - tw * 0.28,
+                    ey - r * 0.04,
+                    cx - tw * 0.14,
+                    ey + r * 0.06,
+                    fg,
+                    sw * 1.12,
+                );
+                self.draw_line(
+                    cx + tw * 0.28,
+                    ey - r * 0.04,
+                    cx + tw * 0.14,
+                    ey + r * 0.06,
+                    fg,
+                    sw * 1.12,
+                );
             }
             PlaybackBackend::Spotify => {
                 self.stroke_cached_icon_geom(
@@ -4403,7 +4425,7 @@ impl D2DRenderer {
                     cy - r * 0.02,
                     s * 1.02,
                     fg,
-                    sw * 1.06,
+                    sw * 1.22,
                 );
             }
             PlaybackBackend::CustomSource => {
@@ -4413,12 +4435,26 @@ impl D2DRenderer {
                     cy,
                     s * 1.02,
                     fg,
-                    sw * 0.95,
+                    sw * 1.10,
                 );
             }
             PlaybackBackend::ExternalSmtc => {
-                self.fill_circle(cx, cy, r * 0.13, fg);
-                self.stroke_cached_icon_geom(IconGeomKind::RadioArcs, cx, cy, s * 0.98, fg, sw * 0.92);
+                // Rounded media screen with three equalizer bars.
+                let mw = r * 1.06;
+                let mh = r * 0.74;
+                let screen = RectF::new(cx - mw * 0.5, cy - mh * 0.5, mw, mh);
+                self.stroke_rounded_rect(screen, r * 0.17, fg, sw * 0.92);
+                let bar_w = (sw * 0.95).max(1.2);
+                for (dx, h) in [(-0.20f32, 0.22f32), (0.0, 0.36), (0.20, 0.26)] {
+                    self.draw_line(
+                        cx + r * dx,
+                        cy + r * h * 0.5,
+                        cx + r * dx,
+                        cy - r * h * 0.5,
+                        fg,
+                        bar_w,
+                    );
+                }
             }
         }
     }

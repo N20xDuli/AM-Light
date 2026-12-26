@@ -563,6 +563,12 @@ impl AppUi {
             anim_dt,
             rm,
         );
+        if !self.show_more_popover
+            && self.more_popover_open_spring.value <= 0.012
+            && self.more_popover_anim_t <= 0.008
+        {
+            self.more_popover_artists_only.clear();
+        }
         self.menu_turns.more_submenu.follow_spring(
             &mut self.more_popover_submenu_open_spring,
             !(self.show_more_popover && self.more_popover_artist_submenu_open),

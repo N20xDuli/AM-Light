@@ -139,6 +139,157 @@ impl AppUi {
     // ========================================================================
     // Floating Popovers (Up Next Queue & Volume/Output Quick Popover) + Banner
     // ========================================================================
+    /// The compact popover listing the artists of the current track, anchored to the
+    /// player-bar artist link.
+    fn draw_more_artist_menu(
+        &mut self,
+        r: &mut D2DRenderer,
+        area: RectF,
+        is_closing: bool,
+        open_t: f32,
+    ) {
+        let artists = self.more_popover_artists_only.clone();
+        if artists.is_empty() {
+            return;
+        }
+        let row_h = 36.0f32;
+        let raw_h = 10.0 + 22.0 + 8.0 + row_h * artists.len() as f32 + 8.0;
+        let pop_h = raw_h.min((area.h - 100.0).max(160.0));
+        let mut pop_w = 168.0f32;
+        for name in &artists {
+            let tw = r.measure_single_line_text_width(name, 13.0, 500).ceil();
+            pop_w = pop_w.max((16.0 + 36.0 + tw + 16.0).clamp(168.0, 280.0));
+        }
+        let anchor = if self.more_popover_anchor.w > 4.0 && self.more_popover_anchor.h > 4.0 {
+            self.more_popover_anchor
+        } else {
+            RectF::new(
+                area.center_x() - 16.0,
+                area.bottom() - Theme::MINI_PLAYER_HEIGHT - Theme::MINI_PLAYER_BOTTOM_MARGIN,
+                32.0,
+                32.0,
+            )
+        };
+        let min_x = area.x + 24.0;
+        let max_x = (area.right() - pop_w - 24.0).max(min_x);
+        let pop_x = (anchor.center_x() - pop_w * 0.5).clamp(min_x, max_x);
+        let computed_pop = popover_above_bar(area, pop_x, pop_w, pop_h);
+        let pop = if is_closing
+            && self.more_popover_rect.w > 10.0
+            && self.more_popover_rect.h > 10.0
+        {
+            self.more_popover_rect
+        } else {
+            self.more_popover_rect = computed_pop;
+            computed_pop
+        };
+        let hit_mark = self.hit_regions.len();
+        if !is_closing {
+            self.hit_regions.push(HitRegion {
+                rect: pop,
+                action: UiAction::SwallowClick,
+            });
+        }
+        let pose = compute_turned_menu_pose(
+            pop,
+            anchor,
+            r.menu_radius(22.0),
+            open_t,
+            is_closing,
+            &self.menu_turns.more,
+        );
+        r.draw_liquid_glass_more_popover(
+            pose.rect,
+            pose.radius,
+            pose.alpha,
+            pose.shadow_scale,
+            pose.blur_boost,
+            self.glass_off(),
+        );
+        if pose.alpha <= 0.015 {
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+            }
+            return;
+        }
+        let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
+        r.draw_text(
+            "选择要前往的艺人",
+            RectF::new(pop.x + 16.0, pop.y + 10.0, pop.w - 32.0, 20.0),
+            12.0,
+            600,
+            Theme::text_secondary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        let list_rect = RectF::new(
+            pop.x + 6.0,
+            pop.y + 36.0,
+            pop.w - 12.0,
+            (pop.h - 44.0).max(20.0),
+        );
+        let clipped = raw_h > pop_h + 0.5;
+        if clipped {
+            r.push_clip(list_rect);
+        }
+        let max_scroll = (raw_h - pop_h).max(0.0);
+        self.more_popover_submenu_max_scroll_y = max_scroll;
+        let scroll = self.more_popover_submenu_scroll_y.clamp(0.0, max_scroll);
+        let mut ry = list_rect.y - scroll;
+        for name in &artists {
+            let rr = RectF::new(pop.x + 8.0, ry, pop.w - 16.0, row_h - 2.0);
+            ry += row_h;
+            let hit_r = if clipped {
+                let y0 = rr.y.max(list_rect.y);
+                let y1 = rr.bottom().min(list_rect.bottom());
+                (y1 - y0 > 2.0).then(|| RectF::new(rr.x, y0, rr.w, y1 - y0))
+            } else {
+                Some(rr)
+            };
+            let Some(hr) = hit_r else { continue };
+            if hr.bottom() <= list_rect.y || hr.y >= list_rect.bottom() {
+                continue;
+            }
+            let hov = hr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_art_pick", name), hov);
+            if hov_t > 0.005 {
+                let fill = if Theme::is_light() {
+                    Color::rgba(0, 0, 0, 0.065 * hov_t)
+                } else {
+                    Color::rgba(255, 255, 255, 0.095 * hov_t)
+                };
+                r.fill_menu_row(rr, fill);
+            }
+            r.draw_icon(
+                SfIcon::Mic,
+                RectF::new(rr.x + 12.0, rr.center_y() - 8.0, 16.0, 16.0),
+                Theme::text_primary().with_alpha(0.86),
+            );
+            r.draw_text(
+                name,
+                RectF::new(rr.x + 38.0, rr.y, (rr.w - 50.0).max(40.0), rr.h),
+                13.0,
+                500,
+                Theme::text_primary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: hr,
+                action: UiAction::GoToArtistExact(name.clone()),
+            });
+        }
+        if clipped {
+            r.pop_clip();
+        }
+        Self::end_popover_morph_content(r, morph_guard);
+        if is_closing {
+            self.hit_regions.truncate(hit_mark);
+        }
+    }
+
     pub(in crate::app_ui) fn draw_more_popover(&mut self, r: &mut D2DRenderer, area: RectF) {
         let is_closing = !self.show_more_popover;
         let open_t = if self.settings.reduce_motion {
@@ -147,6 +298,10 @@ impl AppUi {
             self.more_popover_anim_t
         };
         if open_t <= 0.008 {
+            return;
+        }
+        if !self.more_popover_artists_only.is_empty() {
+            self.draw_more_artist_menu(r, area, is_closing, open_t);
             return;
         }
         let has_track = !self.smtc.title.trim().is_empty();
@@ -290,8 +445,46 @@ impl AppUi {
         let devices_h = if raw_pop_h + 46.0 <= area.h - 100.0 { 46.0 } else { 0.0 };
         let raw_pop_h = raw_pop_h + devices_h;
         let pop_h = raw_pop_h.min((area.h - 100.0).max(160.0));
-        let pop_x = (area.center_x() + Theme::MINI_PLAYER_MAX_WIDTH * 0.5 - pop_w - 40.0)
-            .min(area.right() - pop_w - 24.0);
+        let anchor_hint = if self.more_popover_anchor.w > 4.0 && self.more_popover_anchor.h > 4.0 {
+            self.more_popover_anchor
+        } else {
+            RectF::new(
+                area.center_x() + Theme::MINI_PLAYER_MAX_WIDTH * 0.5 - 40.0,
+                area.bottom() - Theme::MINI_PLAYER_HEIGHT - Theme::MINI_PLAYER_BOTTOM_MARGIN + 18.0,
+                32.0,
+                32.0,
+            )
+        };
+        let min_x = area.x + 24.0;
+        let max_x = (area.right() - pop_w - 24.0).max(min_x);
+        let mut pop_x = (anchor_hint.center_x() - pop_w * 0.5).clamp(min_x, max_x);
+        // Keep the cascading submenu on the right, matching its chevron, by moving the
+        // main popover left until the submenu fits.
+        let artist_sub_w = if more_artist_submenu_items.len() >= 2 {
+            let mut w = 196.0f32;
+            for name in &more_artist_submenu_items {
+                let tw = r.measure_single_line_text_width(name, 13.0, 500).ceil();
+                w = w.max(16.0 + 36.0 + tw + 16.0);
+            }
+            (w + 8.0).clamp(168.0, 280.0)
+        } else {
+            0.0
+        };
+        let device_sub_w = if devices_h > 0.0 {
+            let mut w = 196.0f32;
+            for name in std::iter::once("跟随系统默认").chain(self.devices.iter().map(|d| d.name.as_str())) {
+                let tw = r.measure_single_line_text_width(name, 13.0, 500).ceil();
+                w = w.max(16.0 + 36.0 + 20.0 + tw + 16.0);
+            }
+            (w + 8.0).clamp(168.0, 280.0)
+        } else {
+            0.0
+        };
+        let sub_w_est = artist_sub_w.max(device_sub_w);
+        if sub_w_est > 0.0 {
+            let right_limit = r.logical_width() - 12.0 - 4.0 - sub_w_est;
+            pop_x = pop_x.min((right_limit - pop_w).max(min_x));
+        }
         let computed_pop = popover_above_bar(area, pop_x, pop_w, pop_h);
         let pop = if is_closing && self.more_popover_rect.w > 10.0 && self.more_popover_rect.h > 10.0
         {
@@ -1464,12 +1657,16 @@ impl AppUi {
         r.pop_clip();
 
         if self.output_device_max_scroll_y > 1.0 {
-            let track_h = (list_rect.h - 8.0).max(20.0);
-            let thumb_h = ((list_rect.h / total_list_h.max(1.0)) * track_h).clamp(24.0, track_h);
+            let (straight_top, straight_bottom) = popover_straight_span(pop, r.menu_radius(26.0));
+            let rail_top = (list_rect.y + 4.0).max(straight_top);
+            let rail_bottom = (list_rect.bottom() - 4.0).min(straight_bottom);
+            let track_h = (rail_bottom - rail_top).max(16.0);
+            let thumb_h = ((list_rect.h / total_list_h.max(1.0)) * track_h)
+                .clamp(20.0f32.min(track_h), track_h);
             let frac = (self.output_device_scroll_y / self.output_device_max_scroll_y).clamp(0.0, 1.0);
-            let thumb_y = list_rect.y + 4.0 + frac * (track_h - thumb_h);
+            let thumb_y = rail_top + frac * (track_h - thumb_h);
             r.fill_rounded_rect(
-                RectF::new(pop.right() - 8.0, list_rect.y + 4.0, 3.5, track_h),
+                RectF::new(pop.right() - 8.0, rail_top, 3.5, track_h),
                 2.0,
                 Theme::ink(0.08),
             );
@@ -1731,21 +1928,16 @@ impl AppUi {
             RectF::new(icon_x - 8.0, rr.center_y() - 8.0, 16.0, 16.0),
             Theme::text_primary().with_alpha(0.86),
         );
-        for (text, dy, h, size, weight, color) in [
-            (label.as_str(), 5.0, 18.0, 13.0, 500, Theme::text_primary()),
-            ("双击左下角入口也可打开", 23.0, 15.0, 10.5, 400, Theme::text_secondary()),
-        ] {
-            r.draw_text(
-                text,
-                RectF::new(text_x, rr.y + dy, text_w, h),
-                size,
-                weight,
-                color,
-                TextAlign::Left,
-                true,
-                false,
-            );
-        }
+        r.draw_text(
+            &label,
+            RectF::new(text_x, rr.y, text_w, rr.h),
+            13.0,
+            500,
+            Theme::text_primary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
 
         Self::end_popover_morph_content(r, guard);
         if is_closing {
@@ -3479,13 +3671,16 @@ impl AppUi {
         }
         if clipped {
             r.pop_clip();
-            let track_h = (clip_r.h - 8.0).max(20.0);
+            let (straight_top, straight_bottom) = popover_straight_span(menu_r, popover_rad);
+            let rail_top = (clip_r.y + 4.0).max(straight_top);
+            let rail_bottom = (clip_r.bottom() - 4.0).min(straight_bottom);
+            let track_h = (rail_bottom - rail_top).max(16.0);
             let thumb_h =
                 ((menu_h / raw_menu_h.max(1.0)) * track_h).clamp(20.0f32.min(track_h), track_h);
             let frac = (cm.scroll_y / cm.max_scroll_y.max(1.0)).clamp(0.0, 1.0);
-            let thumb_y = clip_r.y + 4.0 + frac * (track_h - thumb_h);
+            let thumb_y = rail_top + frac * (track_h - thumb_h);
             r.fill_rounded_rect(
-                RectF::new(menu_r.right() - 7.5, clip_r.y + 4.0, 3.0, track_h),
+                RectF::new(menu_r.right() - 7.5, rail_top, 3.0, track_h),
                 1.5,
                 Theme::ink(0.08),
             );
@@ -3954,13 +4149,16 @@ impl AppUi {
         }
         if clipped {
             r.pop_clip();
-            let track_h = (clip_r.h - 8.0).max(20.0);
+            let (straight_top, straight_bottom) = popover_straight_span(sub_r, r.menu_radius(24.0));
+            let rail_top = (clip_r.y + 4.0).max(straight_top);
+            let rail_bottom = (clip_r.bottom() - 4.0).min(straight_bottom);
+            let track_h = (rail_bottom - rail_top).max(16.0);
             let thumb_h =
                 ((sub_h / raw_h.max(1.0)) * track_h).clamp(20.0f32.min(track_h), track_h);
             let frac = (*scroll_y / max_scroll_y.max(1.0)).clamp(0.0, 1.0);
-            let thumb_y = clip_r.y + 4.0 + frac * (track_h - thumb_h);
+            let thumb_y = rail_top + frac * (track_h - thumb_h);
             r.fill_rounded_rect(
-                RectF::new(sub_r.right() - 7.5, clip_r.y + 4.0, 3.0, track_h),
+                RectF::new(sub_r.right() - 7.5, rail_top, 3.0, track_h),
                 1.5,
                 Theme::ink(0.08),
             );

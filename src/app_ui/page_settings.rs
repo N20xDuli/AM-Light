@@ -1396,28 +1396,45 @@ impl AppUi {
         self.token_box_rect = tbox;
         let tbox_hov = self.mouse_pos.1 >= self.settings_top_guard_y()
             && tbox.contains(self.mouse_pos.0, self.mouse_pos.1);
-        self.draw_settings_field_box(r, tbox, self.token_box_focused);
-        let box_text = if !self.settings.user_token.is_empty() {
-            let masked = am_api::mask_user_token_preview(&self.settings.user_token);
-            format!("已保存：{masked}（按 Ctrl+V 更新）")
+        if self.settings.user_token.is_empty() {
+            r.draw_mono_text(
+                "按 Ctrl+V 粘贴 Media-User-Token 或 Cookie",
+                tbox.inset(2.0, 0.0),
+                11.8,
+                400,
+                if self.token_box_focused || tbox_hov {
+                    Theme::text_primary()
+                } else {
+                    muted_50
+                },
+                TextAlign::Left,
+                true,
+            );
         } else {
-            "按 Ctrl+V 粘贴 Media-User-Token 或 Cookie".to_string()
-        };
-        r.draw_mono_text(
-            &box_text,
-            tbox.inset(12.0, 0.0),
-            11.8,
-            if self.settings.user_token.is_empty() { 400 } else { 500 },
-            if !self.settings.user_token.is_empty() {
-                Theme::signal_green()
-            } else if self.token_box_focused || tbox_hov {
-                Theme::text_primary()
-            } else {
-                muted_50
-            },
-            TextAlign::Left,
-            true,
-        );
+            let saved = i18n::translate_ui_text("已保存");
+            let masked = am_api::mask_user_token_preview(&self.settings.user_token);
+            let dot_x = tbox.x + 8.0;
+            r.fill_circle(dot_x, tbox.center_y(), 3.0, Theme::signal_green());
+            r.draw_text(
+                &saved,
+                RectF::new(dot_x + 10.0, tbox.y, 70.0, tbox.h),
+                12.2,
+                500,
+                Theme::text_primary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_mono_text(
+                &masked,
+                RectF::new(tbox.x + 96.0, tbox.y, (tbox.w - 98.0).max(60.0), tbox.h),
+                11.8,
+                500,
+                Theme::text_primary(),
+                TextAlign::Right,
+                true,
+            );
+        }
         self.hit_regions.push(HitRegion {
             rect: tbox,
             action: UiAction::FocusTokenBox,
@@ -2913,13 +2930,11 @@ impl AppUi {
                 false,
             );
             let py = py + 56.0;
-            Self::draw_settings_row_text(
+            Self::draw_settings_row(
                 r,
                 RectF::new(cx, py, cw, 56.0),
                 RowKind::Next,
                 "主题预设",
-                "仅用于当前外观，并替换其自定义配色。",
-                cx + cw - 18.0,
             );
             let active_pal = *self.settings.theme_palette(is_light);
                 let preset_w = Self::theme_preset_width(cw - 36.0, preset_cols);
@@ -3201,12 +3216,13 @@ impl AppUi {
         let mode = self.settings.custom_bg_mode;
         let gradient = self.settings.custom_bg_gradient_enabled;
         let h = 54.0
+            + DEP_H
             + match mode {
                 CustomBgMode::Default => 0.0,
                 CustomBgMode::SolidColor => {
                     DEP_H * 2.0 + 76.0 + 126.0 + if gradient { 52.0 + DEP_H * 2.0 } else { 0.0 }
                 }
-                CustomBgMode::CustomMedia => 76.0 + DEP_H * 2.0,
+                CustomBgMode::CustomMedia => 76.0 + DEP_H * 6.0,
             };
         let mut py = Self::draw_settings_card(r, cx, y, cw, "", h);
         self.draw_settings_segmented_row(
@@ -3687,6 +3703,76 @@ impl AppUi {
                     false,
                 );
                 py += 76.0;
+                let fit = self.settings.custom_bg_fit_mode;
+                self.draw_settings_segmented_row(
+                    r,
+                    RectF::new(cx, py, cw, DEP_H),
+                    RowKind::Dependent,
+                    "显示模式",
+                    220.0,
+                    crate::custom_bg::CustomBgFitMode::all()
+                        .map(|v| (v.label(), fit == v, UiAction::SetCustomBgFitMode(v))),
+                );
+                py += DEP_H;
+                let scale = self.settings.custom_bg_scale.clamp(
+                    crate::custom_bg::CUSTOM_BG_SCALE_MIN,
+                    crate::custom_bg::CUSTOM_BG_SCALE_MAX,
+                );
+                let scale_span = crate::custom_bg::CUSTOM_BG_SCALE_MAX
+                    - crate::custom_bg::CUSTOM_BG_SCALE_MIN;
+                self.draw_settings_slider_row(
+                    r,
+                    RectF::new(cx, py, cw, DEP_H),
+                    RowKind::Dependent,
+                    "缩放",
+                    &format!("{:.0}%", scale * 100.0),
+                    (scale - crate::custom_bg::CUSTOM_BG_SCALE_MIN) / scale_span,
+                    matches!(self.active_drag, Some(ActiveDrag::CustomBgScale(_))),
+                    None,
+                    UiAction::ScrubCustomBgScale,
+                );
+                py += DEP_H;
+                let signed_pct = |v: f32| {
+                    if v.abs() < 0.005 {
+                        "0%".to_string()
+                    } else {
+                        format!("{:+.0}%", v * 100.0)
+                    }
+                };
+                let ox = self.settings.custom_bg_offset_x.clamp(
+                    -crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+                    crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+                );
+                self.draw_settings_slider_row(
+                    r,
+                    RectF::new(cx, py, cw, DEP_H),
+                    RowKind::Dependent,
+                    "X 轴",
+                    &signed_pct(ox),
+                    (ox + crate::custom_bg::CUSTOM_BG_OFFSET_MAX)
+                        / (2.0 * crate::custom_bg::CUSTOM_BG_OFFSET_MAX),
+                    matches!(self.active_drag, Some(ActiveDrag::CustomBgOffsetX(_))),
+                    None,
+                    UiAction::ScrubCustomBgOffsetX,
+                );
+                py += DEP_H;
+                let oy = self.settings.custom_bg_offset_y.clamp(
+                    -crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+                    crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+                );
+                self.draw_settings_slider_row(
+                    r,
+                    RectF::new(cx, py, cw, DEP_H),
+                    RowKind::Dependent,
+                    "Y 轴",
+                    &signed_pct(oy),
+                    (oy + crate::custom_bg::CUSTOM_BG_OFFSET_MAX)
+                        / (2.0 * crate::custom_bg::CUSTOM_BG_OFFSET_MAX),
+                    matches!(self.active_drag, Some(ActiveDrag::CustomBgOffsetY(_))),
+                    None,
+                    UiAction::ScrubCustomBgOffsetY,
+                );
+                py += DEP_H;
                 let blur = self.settings.custom_bg_blur.clamp(0.0, 24.0);
                 self.draw_settings_slider_row(
                     r,
@@ -3714,7 +3800,20 @@ impl AppUi {
                 None,
                 UiAction::ScrubCustomBgDim,
             );
+            py += DEP_H;
         }
+        let transparency = self.settings.sidebar_transparency.clamp(0.0, 1.0);
+        self.draw_settings_slider_row(
+            r,
+            RectF::new(cx, py, cw, DEP_H),
+            RowKind::Dependent,
+            "侧边栏透明度",
+            &format!("{:.0}%", transparency * 100.0),
+            transparency,
+            matches!(self.active_drag, Some(ActiveDrag::SidebarTransparency(_))),
+            None,
+            UiAction::ScrubSidebarTransparency,
+        );
         y + group_height("", h, 0.0)
     }
 
@@ -4008,7 +4107,7 @@ impl AppUi {
         y += group_height(header, h, 0.0);
 
         let bar_header = "播放控制栏";
-        let bar_h = ROW_H + NOTE_H;
+        let bar_h = ROW_H + NOTE_H * 2.0;
         if on_screen(y, group_height(bar_header, bar_h, 0.0), view_h) {
             let mut next = row_cursor(
                 cx,
@@ -4034,6 +4133,16 @@ impl AppUi {
                 "关闭时，将指针移到音量图标上即可调节。",
                 self.settings.player_bar_volume_expanded,
                 UiAction::TogglePlayerBarVolumeExpanded,
+            );
+            self.draw_settings_toggle_row(
+                r,
+                next(NOTE_H),
+                RowKind::Next,
+                SettingsToggleId::AppearancePlayerBarToggleGlow,
+                "发光",
+                "开启后，关闭的开关为灰色，开启的开关为白色并发光。",
+                self.settings.player_bar_toggle_glow,
+                UiAction::TogglePlayerBarToggleGlow,
             );
         }
         y + group_height(bar_header, bar_h, 0.0)
@@ -5246,7 +5355,7 @@ impl AppUi {
         let custom_params = policy.mode == PerfPolicyMode::AutoBalanced && policy != defaults;
         let show_page_cache = !self.settings.page_cache_enabled;
         let header = "性能";
-        let h = NOTE_H * 3.0
+        let h = NOTE_H + ROW_H * 2.0
             + if custom_params { DEP_H } else { 0.0 }
             + if show_page_cache { ROW_H } else { 0.0 };
         if on_screen(y, group_height(header, h, 0.0), view_h) {
@@ -5289,25 +5398,21 @@ impl AppUi {
             }
             self.draw_settings_toggle_row(
                 r,
-                next(NOTE_H),
+                next(ROW_H),
                 RowKind::Next,
                 SettingsToggleId::PerfAggressiveMemTrim,
                 "增强内存释放",
-                "降低封面分辨率，减少内存占用。",
+                "",
                 self.settings.aggressive_memory_release,
                 UiAction::ToggleAggressiveMemoryRelease,
             );
             self.draw_settings_toggle_row(
                 r,
-                next(NOTE_H),
+                next(ROW_H),
                 RowKind::Next,
                 SettingsToggleId::AppearanceReduceMotion,
                 "减弱动态效果",
-                if self.settings.reduce_motion_from_windows {
-                    "Windows 已关闭动画效果，因此自动打开。"
-                } else {
-                    "同时停用动态封面和实时频谱图标。"
-                },
+                "",
                 self.settings.reduce_motion,
                 UiAction::ToggleReduceMotion,
             );

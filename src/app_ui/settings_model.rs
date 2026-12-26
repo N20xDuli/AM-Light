@@ -392,6 +392,10 @@ pub(in crate::app_ui) fn default_custom_bg_blur() -> f32 {
     0.0
 }
 
+pub(in crate::app_ui) fn default_custom_bg_scale() -> f32 {
+    1.0
+}
+
 pub(in crate::app_ui) fn default_tagged_emphasis_fx() -> LyricsEmphasisEffectConfig {
     LyricsEmphasisEffectConfig::all_on()
 }
@@ -1054,6 +1058,9 @@ pub struct AppSettings {
     /// Keep the bottom player bar volume slider expanded inline instead of a collapsed hover popover (default OFF).
     #[serde(default)]
     pub player_bar_volume_expanded: bool,
+    /// Draw player-bar toggle icons with a white glow when on (default OFF).
+    #[serde(default)]
+    pub player_bar_toggle_glow: bool,
     /// Persisted sort mode for Local Music (defaults to alphabetical `TitleAsc`).
     #[serde(default = "default_local_music_sort_mode")]
     pub local_music_sort_mode: LocalMusicSortMode,
@@ -1127,6 +1134,21 @@ pub struct AppSettings {
     /// Custom background Gaussian softness blur radius (`0.0..=24.0` DIP).
     #[serde(default = "default_custom_bg_blur")]
     pub custom_bg_blur: f32,
+    /// Keep original aspect ratio or stretch the custom background media to the window.
+    #[serde(default)]
+    pub custom_bg_fit_mode: crate::custom_bg::CustomBgFitMode,
+    /// Custom background media uniform scale (`0.5..=3.0`, default `1.0`).
+    #[serde(default = "default_custom_bg_scale")]
+    pub custom_bg_scale: f32,
+    /// Custom background horizontal offset as a fraction of window width (`-1.0..=1.0`).
+    #[serde(default)]
+    pub custom_bg_offset_x: f32,
+    /// Custom background vertical offset as a fraction of window height (`-1.0..=1.0`).
+    #[serde(default)]
+    pub custom_bg_offset_y: f32,
+    /// Sidebar backdrop transparency (`0.0..=1.0`, default opaque).
+    #[serde(default)]
+    pub sidebar_transparency: f32,
     /// Active Kiai / chorus detector scheme (`Neural` embedded model vs `Heuristic` baseline).
     #[serde(default)]
     pub kiai_detector_mode: crate::audio_viz::KiaiDetectorMode,
@@ -1451,6 +1473,7 @@ impl Default for AppSettings {
             playback_volume: default_playback_volume(),
             player_bar_show_progress_time: false,
             player_bar_volume_expanded: false,
+            player_bar_toggle_glow: false,
             local_music_sort_mode: default_local_music_sort_mode(),
             recent_searches: Vec::new(),
             bili_ui_mode: BiliUiMode::Video,
@@ -1501,6 +1524,11 @@ impl Default for AppSettings {
             custom_bg_path: String::new(),
             custom_bg_dim: default_custom_bg_dim(),
             custom_bg_blur: default_custom_bg_blur(),
+            custom_bg_fit_mode: crate::custom_bg::CustomBgFitMode::Original,
+            custom_bg_scale: default_custom_bg_scale(),
+            custom_bg_offset_x: 0.0,
+            custom_bg_offset_y: 0.0,
+            sidebar_transparency: 0.0,
             kiai_detector_mode: crate::audio_viz::KiaiDetectorMode::Neural,
             kiai_sensitivity: crate::audio_viz::ChorusSensitivity::Aggressive,
             osu_tri_audiolink: true,
@@ -2056,6 +2084,35 @@ impl AppSettings {
         } else {
             default_custom_bg_blur()
         };
+        s.custom_bg_scale = if s.custom_bg_scale.is_finite() {
+            s.custom_bg_scale.clamp(
+                crate::custom_bg::CUSTOM_BG_SCALE_MIN,
+                crate::custom_bg::CUSTOM_BG_SCALE_MAX,
+            )
+        } else {
+            default_custom_bg_scale()
+        };
+        s.custom_bg_offset_x = if s.custom_bg_offset_x.is_finite() {
+            s.custom_bg_offset_x.clamp(
+                -crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+                crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+            )
+        } else {
+            0.0
+        };
+        s.custom_bg_offset_y = if s.custom_bg_offset_y.is_finite() {
+            s.custom_bg_offset_y.clamp(
+                -crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+                crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+            )
+        } else {
+            0.0
+        };
+        s.sidebar_transparency = if s.sidebar_transparency.is_finite() {
+            s.sidebar_transparency.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         s.liquid_glass_tint_alpha = GlassUserTint::clamped_alpha(s.liquid_glass_tint_alpha);
         s.frosted_glass_opacity = clamp_frosted_glass_opacity(s.frosted_glass_opacity);
         s.frosted_glass_resolution = clamp_frosted_glass_resolution(s.frosted_glass_resolution);
@@ -2143,6 +2200,35 @@ impl AppSettings {
         } else {
             default_custom_bg_blur()
         };
+        s.custom_bg_scale = if s.custom_bg_scale.is_finite() {
+            s.custom_bg_scale.clamp(
+                crate::custom_bg::CUSTOM_BG_SCALE_MIN,
+                crate::custom_bg::CUSTOM_BG_SCALE_MAX,
+            )
+        } else {
+            default_custom_bg_scale()
+        };
+        s.custom_bg_offset_x = if s.custom_bg_offset_x.is_finite() {
+            s.custom_bg_offset_x.clamp(
+                -crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+                crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+            )
+        } else {
+            0.0
+        };
+        s.custom_bg_offset_y = if s.custom_bg_offset_y.is_finite() {
+            s.custom_bg_offset_y.clamp(
+                -crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+                crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+            )
+        } else {
+            0.0
+        };
+        s.sidebar_transparency = if s.sidebar_transparency.is_finite() {
+            s.sidebar_transparency.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         s.liquid_glass_tint_alpha = GlassUserTint::clamped_alpha(s.liquid_glass_tint_alpha);
         s.frosted_glass_opacity = clamp_frosted_glass_opacity(s.frosted_glass_opacity);
         s.frosted_glass_resolution = clamp_frosted_glass_resolution(s.frosted_glass_resolution);
@@ -2205,6 +2291,35 @@ impl AppSettings {
             s.custom_bg_blur.clamp(0.0, 24.0)
         } else {
             default_custom_bg_blur()
+        };
+        s.custom_bg_scale = if s.custom_bg_scale.is_finite() {
+            s.custom_bg_scale.clamp(
+                crate::custom_bg::CUSTOM_BG_SCALE_MIN,
+                crate::custom_bg::CUSTOM_BG_SCALE_MAX,
+            )
+        } else {
+            default_custom_bg_scale()
+        };
+        s.custom_bg_offset_x = if s.custom_bg_offset_x.is_finite() {
+            s.custom_bg_offset_x.clamp(
+                -crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+                crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+            )
+        } else {
+            0.0
+        };
+        s.custom_bg_offset_y = if s.custom_bg_offset_y.is_finite() {
+            s.custom_bg_offset_y.clamp(
+                -crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+                crate::custom_bg::CUSTOM_BG_OFFSET_MAX,
+            )
+        } else {
+            0.0
+        };
+        s.sidebar_transparency = if s.sidebar_transparency.is_finite() {
+            s.sidebar_transparency.clamp(0.0, 1.0)
+        } else {
+            0.0
         };
         s.liquid_glass_tint_alpha = GlassUserTint::clamped_alpha(s.liquid_glass_tint_alpha);
         s.frosted_glass_opacity = clamp_frosted_glass_opacity(s.frosted_glass_opacity);

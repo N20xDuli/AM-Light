@@ -77,6 +77,35 @@ pub const DEFAULT_SOLID_GRADIENT_ANGLE_DEG: f32 = 135.0;
 /// Curated angle presets exposed in Settings -> Appearance -> Solid / Gradient background.
 pub const SOLID_GRADIENT_ANGLE_PRESETS: [f32; 5] = [0.0, 45.0, 90.0, 135.0, 180.0];
 
+/// How a custom background media fills the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum CustomBgFitMode {
+    /// Keep the original aspect ratio (`cover`) and crop the overflowing edges.
+    #[default]
+    Original,
+    /// Stretch the media to the window's aspect ratio.
+    Stretch,
+}
+
+impl CustomBgFitMode {
+    #[inline]
+    pub const fn all() -> [Self; 2] {
+        [Self::Original, Self::Stretch]
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Original => "原图",
+            Self::Stretch => "拉伸",
+        }
+    }
+}
+
+pub const CUSTOM_BG_SCALE_MIN: f32 = 0.5;
+pub const CUSTOM_BG_SCALE_MAX: f32 = 3.0;
+pub const CUSTOM_BG_OFFSET_MAX: f32 = 1.0;
+
 /// Complete custom background configuration passed from `AppSettings` to `D2DRenderer`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -98,6 +127,14 @@ pub struct CustomBgConfig {
     pub dim: f32,
     /// Softness Gaussian blur radius in DIPs (`0.0..=24.0`, default `0.0`).
     pub blur_dip: f32,
+    /// Original aspect ratio or stretched to the window.
+    pub fit_mode: CustomBgFitMode,
+    /// Uniform media scale (`0.5..=3.0`, default `1.0`).
+    pub scale: f32,
+    /// Horizontal media offset as a fraction of the window width (`-1.0..=1.0`).
+    pub offset_x: f32,
+    /// Vertical media offset as a fraction of the window height (`-1.0..=1.0`).
+    pub offset_y: f32,
 }
 
 impl Default for CustomBgConfig {
@@ -112,6 +149,10 @@ impl Default for CustomBgConfig {
             media_path: String::new(),
             dim: 0.38,
             blur_dip: 0.0,
+            fit_mode: CustomBgFitMode::Original,
+            scale: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
         }
     }
 }
@@ -139,6 +180,22 @@ impl CustomBgConfig {
             },
             blur_dip: if self.blur_dip.is_finite() {
                 self.blur_dip.clamp(0.0, 24.0)
+            } else {
+                0.0
+            },
+            fit_mode: self.fit_mode,
+            scale: if self.scale.is_finite() {
+                self.scale.clamp(CUSTOM_BG_SCALE_MIN, CUSTOM_BG_SCALE_MAX)
+            } else {
+                1.0
+            },
+            offset_x: if self.offset_x.is_finite() {
+                self.offset_x.clamp(-CUSTOM_BG_OFFSET_MAX, CUSTOM_BG_OFFSET_MAX)
+            } else {
+                0.0
+            },
+            offset_y: if self.offset_y.is_finite() {
+                self.offset_y.clamp(-CUSTOM_BG_OFFSET_MAX, CUSTOM_BG_OFFSET_MAX)
             } else {
                 0.0
             },
@@ -207,6 +264,16 @@ impl CustomBgConfig {
         mix(&mut h, s.media_path.as_bytes());
         mix(&mut h, &((s.dim * 1000.0).round() as u32).to_le_bytes());
         mix(&mut h, &((s.blur_dip * 100.0).round() as u32).to_le_bytes());
+        mix(
+            &mut h,
+            &[match s.fit_mode {
+                CustomBgFitMode::Original => 0u8,
+                CustomBgFitMode::Stretch => 1u8,
+            }],
+        );
+        mix(&mut h, &((s.scale * 100.0).round() as i32).to_le_bytes());
+        mix(&mut h, &((s.offset_x * 1000.0).round() as i32).to_le_bytes());
+        mix(&mut h, &((s.offset_y * 1000.0).round() as i32).to_le_bytes());
         h
     }
 }
@@ -251,6 +318,38 @@ pub fn compute_cover_rect(src_w: f32, src_h: f32, area: RectF) -> RectF {
         draw_w,
         draw_h,
     )
+}
+
+/// Destination rectangle for custom background media with the configured fit, scale and pan.
+#[inline]
+pub fn compute_custom_bg_rect(src_w: f32, src_h: f32, area: RectF, cfg: &CustomBgConfig) -> RectF {
+    if src_w <= 0.5 || src_h <= 0.5 || area.w <= 0.5 || area.h <= 0.5 {
+        return area;
+    }
+    let base = match cfg.fit_mode {
+        CustomBgFitMode::Original => compute_cover_rect(src_w, src_h, area),
+        CustomBgFitMode::Stretch => area,
+    };
+    let clean = cfg.sanitized();
+    let w = base.w * clean.scale;
+    let h = base.h * clean.scale;
+    let cx = area.center_x() + clean.offset_x * area.w;
+    let cy = area.center_y() + clean.offset_y * area.h;
+    RectF::new(cx - w * 0.5, cy - h * 0.5, w, h)
+}
+
+/// Fingerprint of the media transform for cache keying.
+#[inline]
+fn custom_bg_transform_key(cfg: &CustomBgConfig) -> u64 {
+    let clean = cfg.sanitized();
+    let fit = match clean.fit_mode {
+        CustomBgFitMode::Original => 0u64,
+        CustomBgFitMode::Stretch => 1u64,
+    };
+    let scale = ((clean.scale * 100.0).round() as i64 as u64) & 0x1FFF;
+    let ox = ((clean.offset_x * 1000.0).round() as i32 as u32 as u64) & 0xFFFFF;
+    let oy = ((clean.offset_y * 1000.0).round() as i32 as u32 as u64) & 0xFFFFF;
+    fit | (scale << 1) | (ox << 14) | (oy << 34)
 }
 
 // ============================================================================
@@ -4271,7 +4370,7 @@ pub mod win_engine {
         blur_h: u32,
         /// `(media_gen, source_frame_key, blur_q, dim_q, dst_w, dst_h)` of the blurred bitmap
         /// currently held in `blur_out_bmp` (`None` = not reusable, e.g. continuous SVG animation).
-        blur_cache_key: Option<(u64, u64, u16, u16, u32, u32)>,
+        blur_cache_key: Option<(u64, u64, u16, u16, u32, u32, u64)>,
 
         /// Offscreen raster (`ID2D1Bitmap1`) of a static SVG keyed by `(media_gen, w_px, h_px, dpr_q)`.
         svg_raster_bmp: Option<ID2D1Bitmap1>,
@@ -4279,7 +4378,7 @@ pub mod win_engine {
         /// disturbs the main DC's target, DPI, transform, or pushed dirty clips.
         svg_raster_dc: Option<ID2D1DeviceContext>,
         svg_raster_brush: Option<ID2D1SolidColorBrush>,
-        svg_raster_key: Option<(u64, u32, u32, u16)>,
+        svg_raster_key: Option<(u64, u32, u32, u16, u64)>,
         /// Diagnostics/tests: number of offscreen static SVG bakes and blur bakes executed.
         svg_raster_bakes: u64,
         blur_bakes: u64,
@@ -4852,9 +4951,10 @@ pub mod win_engine {
             let bh = (((area.h * s) / div).ceil() as u32).clamp(16, 2048);
             let blur_q = (clean.blur_dip * 10.0).round() as u16;
             let dim_q = (clean.dim * 1000.0).round() as u16;
+            let xf_q = custom_bg_transform_key(&clean);
             let cache_key = self
                 .blur_source_frame_key(eval_t, reduce_motion)
-                .map(|fk| (self.media_gen, fk, blur_q, dim_q, bw, bh));
+                .map(|fk| (self.media_gen, fk, blur_q, dim_q, bw, bh, xf_q));
             let cache_hit = cache_key.is_some()
                 && self.blur_cache_key == cache_key
                 && self.blur_out_bmp.is_some();
@@ -4866,6 +4966,7 @@ pub mod win_engine {
                     eval_t,
                     reduce_motion,
                     is_static,
+                    &clean,
                     dpi_scale,
                     active_target,
                     d2d_factory,
@@ -4918,11 +5019,12 @@ pub mod win_engine {
                 let bh = (((area.h * s) / div).ceil() as u32).clamp(16, 2048);
                 let blur_q = (clean.blur_dip * 10.0).round() as u16;
                 let dim_q = (clean.dim * 1000.0).round() as u16;
+                let xf_q = custom_bg_transform_key(&clean);
                 // Reuse the blurred bitmap across identical source frames (e.g. a 10 fps GIF
                 // drawn at 144 Hz re-blurs only on frame changes).
                 let cache_key = self
                     .blur_source_frame_key(eval_t, reduce_motion)
-                    .map(|fk| (self.media_gen, fk, blur_q, dim_q, bw, bh));
+                    .map(|fk| (self.media_gen, fk, blur_q, dim_q, bw, bh, xf_q));
 
                 let cache_hit = cache_key.is_some()
                     && self.blur_cache_key == cache_key
@@ -4937,6 +5039,7 @@ pub mod win_engine {
                         eval_t,
                         reduce_motion,
                         is_static,
+                        &clean,
                         dpi_scale,
                         active_target,
                         d2d_factory,
@@ -4985,6 +5088,7 @@ pub mod win_engine {
                     area,
                     eval_t,
                     dpi_scale,
+                    &clean,
                     d2d_factory,
                     dc,
                     round_stroke,
@@ -4997,6 +5101,7 @@ pub mod win_engine {
             // Direct crisp unblurred draw clipped strictly to `area`
             let drew = self.draw_media_raw(
                 area,
+                &clean,
                 eval_t,
                 reduce_motion,
                 d2d_factory,
@@ -5056,6 +5161,7 @@ pub mod win_engine {
             area: RectF,
             eval_t: f64,
             dpi_scale: f32,
+            cfg: &CustomBgConfig,
             d2d_factory: &ID2D1Factory1,
             dc: &ID2D1DeviceContext,
             round_stroke: &ID2D1StrokeStyle,
@@ -5064,7 +5170,7 @@ pub mod win_engine {
             let w_px = ((area.w * s).ceil() as u32).clamp(1, 4096);
             let h_px = ((area.h * s).ceil() as u32).clamp(1, 4096);
             let dpr_q = (s * 100.0).round() as u16;
-            let key = (self.media_gen, w_px, h_px, dpr_q);
+            let key = (self.media_gen, w_px, h_px, dpr_q, custom_bg_transform_key(cfg));
             unsafe {
                 if self.svg_raster_key != Some(key) || self.svg_raster_bmp.is_none() {
                     self.svg_raster_key = None;
@@ -5143,7 +5249,16 @@ pub mod win_engine {
                         a: 0.0,
                     }));
                     let local = RectF::new(0.0, 0.0, w_px as f32, h_px as f32);
-                    self.draw_media_raw(local, eval_t, true, d2d_factory, &off_dc, &off_brush, round_stroke);
+                    self.draw_media_raw(
+                        local,
+                        cfg,
+                        eval_t,
+                        true,
+                        d2d_factory,
+                        &off_dc,
+                        &off_brush,
+                        round_stroke,
+                    );
                     let end_ok = off_dc.EndDraw(None, None).is_ok();
                     off_dc.SetTarget(None::<&ID2D1Image>);
                     if !end_ok {
@@ -5214,6 +5329,7 @@ pub mod win_engine {
             eval_t: f64,
             reduce_motion: bool,
             high_quality: bool,
+            cfg: &CustomBgConfig,
             dpi_scale: f32,
             active_target: &ID2D1Bitmap1,
             d2d_factory: &ID2D1Factory1,
@@ -5283,6 +5399,7 @@ pub mod win_engine {
                 let local_area = RectF::new(0.0, 0.0, bw as f32, bh as f32);
                 let drew_raw = self.draw_media_raw(
                     local_area,
+                    cfg,
                     eval_t,
                     reduce_motion,
                     d2d_factory,
@@ -5358,6 +5475,7 @@ pub mod win_engine {
         fn draw_media_raw(
             &mut self,
             area: RectF,
+            cfg: &CustomBgConfig,
             eval_t: f64,
             reduce_motion: bool,
             d2d_factory: &ID2D1Factory1,
@@ -5377,7 +5495,7 @@ pub mod win_engine {
                 let drew = match &mut self.media {
                     LoadedMedia::Empty => false,
                     LoadedMedia::StaticBitmap { bmp, width, height } => {
-                        let dst = compute_cover_rect(*width as f32, *height as f32, area);
+                        let dst = compute_custom_bg_rect(*width as f32, *height as f32, area, cfg);
                         let d2d_dst = D2D_RECT_F {
                             left: dst.x,
                             top: dst.y,
@@ -5410,7 +5528,7 @@ pub mod win_engine {
                                 asset.uploaded_idx = target_idx;
                             }
                         }
-                        let dst = compute_cover_rect(asset.width as f32, asset.height as f32, area);
+                        let dst = compute_custom_bg_rect(asset.width as f32, asset.height as f32, area, cfg);
                         let d2d_dst = D2D_RECT_F {
                             left: dst.x,
                             top: dst.y,
@@ -5477,7 +5595,7 @@ pub mod win_engine {
                             }
                         }
                         if let Some((ref bmp, w, h)) = vp.gpu_bmp {
-                            let dst = compute_cover_rect(w as f32, h as f32, area);
+                            let dst = compute_custom_bg_rect(w as f32, h as f32, area, cfg);
                             let d2d_dst = D2D_RECT_F {
                                 left: dst.x,
                                 top: dst.y,
@@ -5501,6 +5619,7 @@ pub mod win_engine {
                         draw_svg_to_d2d(
                             svg_asset,
                             area,
+                            cfg,
                             eval_t,
                             d2d_factory,
                             dc,
@@ -5811,6 +5930,7 @@ pub mod win_engine {
     unsafe fn draw_svg_to_d2d(
         asset: &mut SvgAsset,
         area: RectF,
+        cfg: &CustomBgConfig,
         time_sec: f64,
         d2d_factory: &ID2D1Factory1,
         dc: &ID2D1DeviceContext,
@@ -5821,7 +5941,7 @@ pub mod win_engine {
         if vb.w <= 0.5 || vb.h <= 0.5 {
             return;
         }
-        let cover = compute_cover_rect(vb.w, vb.h, area);
+        let cover = compute_custom_bg_rect(vb.w, vb.h, area, cfg);
         let sx = cover.w / vb.w;
         let sy = cover.h / vb.h;
         let vb_xf = Mat2D {

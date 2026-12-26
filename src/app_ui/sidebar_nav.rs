@@ -68,6 +68,18 @@ impl AppUi {
                 y += SECTION_GAP;
             }
             if sec == "primary" {
+                if !layout.sidebar.hide_search {
+                    let hidden = self.sidebar_key_hidden("search");
+                    if !hidden && self.route == PageRoute::Search {
+                        return Some(SidebarSelRow {
+                            key: fnv1a_hover_key("sb_sel", "search"),
+                            y,
+                            section: None,
+                            alpha: 1.0,
+                        });
+                    }
+                    y += self.sidebar_row_step(hidden, edit_t);
+                }
                 for slot in &layout.sidebar.primary {
                     match slot {
                         ResolvedSlot::Builtin(key) => {

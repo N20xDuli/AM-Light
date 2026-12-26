@@ -1197,8 +1197,7 @@ impl AppUi {
         };
         let is_light = Theme::is_light();
         let card_h = 152.0f32 + plugin_row_extra_h;
-        let foot_h = Self::settings_footer_height(r, active_be.description(), cw);
-        let sec_h = 27.0 + card_h + 6.0 + foot_h + 18.0;
+        let sec_h = 27.0 + card_h + 18.0;
         if settings_widgets::near_view(y, sec_h, view_h) {
             let cy = Self::draw_ipad_section_header(r, cx, y, cw, "音源");
             let card = RectF::new(cx, cy, cw, card_h);
@@ -1358,15 +1357,6 @@ impl AppUi {
                 TextAlign::Left,
                 true,
                 false,
-            );
-
-            Self::draw_ipad_section_footer(
-                r,
-                cx,
-                cy + card_h,
-                cw,
-                active_be.description(),
-                foot_h,
             );
         }
         y + sec_h

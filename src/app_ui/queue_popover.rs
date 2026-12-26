@@ -398,14 +398,17 @@ impl AppUi {
         }
 
         if self.queue_max_scroll_y > 1.0 {
-            let track_h = (list.h - 12.0).max(20.0);
+            let (straight_top, straight_bottom) = popover_straight_span(pop, r.menu_radius(26.0));
+            let rail_top = (list.y + 6.0).max(straight_top);
+            let rail_bottom = (list.bottom() - 6.0).min(straight_bottom);
+            let track_h = (rail_bottom - rail_top).max(16.0);
             let share = list.h / (list.h + self.queue_max_scroll_y);
             let thumb_h = (share * track_h).clamp(24.0, track_h);
             let frac = (self.queue_scroll_y / self.queue_max_scroll_y).clamp(0.0, 1.0);
             r.fill_rounded_rect(
                 RectF::new(
                     pop.right() - 7.5,
-                    list.y + 6.0 + frac * (track_h - thumb_h),
+                    rail_top + frac * (track_h - thumb_h),
                     3.5,
                     thumb_h,
                 ),

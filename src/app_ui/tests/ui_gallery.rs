@@ -341,6 +341,11 @@ const SCENES: &[(&str, SceneFn)] = &[
     ("settings_hotkeys", |s| s.settings_detail(SettingsDetailPage::Hotkeys)),
     ("settings_colors", |s| s.settings_detail(SettingsDetailPage::CustomColors)),
     ("settings_background", |s| s.settings_detail(SettingsDetailPage::AppBackground)),
+    ("settings_background_media", |s| {
+        s.ui.settings.custom_bg_mode = CustomBgMode::CustomMedia;
+        s.ui.settings.custom_bg_path = "C:\\Pictures\\wallpaper.png".to_string();
+        s.settings_detail(SettingsDetailPage::AppBackground);
+    }),
     ("settings_material", |s| s.settings_detail(SettingsDetailPage::Material)),
     ("settings_typography", |s| s.settings_detail(SettingsDetailPage::Typography)),
     ("settings_motion", |s| s.settings_detail(SettingsDetailPage::Motion)),

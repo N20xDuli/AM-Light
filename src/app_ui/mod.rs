@@ -972,6 +972,10 @@ pub struct AppUi {
     pub sidebar_footer_popover_rect: RectF,
     pub more_popover_artist_submenu_open: bool,
     pub more_popover_artist_row_rect: RectF,
+    /// When non-empty the more popover lists these artists instead of its regular rows.
+    pub more_popover_artists_only: Vec<String>,
+    /// Artist link rect of the bottom player bar: the anchor of the multi-artist menu.
+    pub player_bar_artist_hit: RectF,
     /// The open submenu lists output devices instead of artists.
     pub more_popover_submenu_devices: bool,
     pub more_popover_devices_row_rect: RectF,

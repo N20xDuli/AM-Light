@@ -1498,6 +1498,26 @@ impl AppUi {
                     self.apply_drag_at(x, false);
                     return true;
                 }
+                UiAction::ScrubCustomBgScale(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::CustomBgScale(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubCustomBgOffsetX(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::CustomBgOffsetX(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubCustomBgOffsetY(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::CustomBgOffsetY(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubSidebarTransparency(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::SidebarTransparency(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
                 UiAction::ScrubCustomBgGradientAngle(bar_r) => {
                     self.active_drag = Some(ActiveDrag::CustomBgGradientAngle(bar_r));
                     self.apply_drag_at(x, false);
@@ -2661,6 +2681,7 @@ impl AppUi {
                 | UiAction::TogglePlayPause
                 | UiAction::GoToArtistByName(_)
                 | UiAction::GoToArtistExact(_)
+                | UiAction::OpenArtistMenu { .. }
                 | UiAction::GoToAlbumByName { .. }
                 | UiAction::OpenArtistPicker { .. } => continue,
                 UiAction::OpenTrackContextMenu { track, .. }
@@ -2998,6 +3019,44 @@ impl AppUi {
                 let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
                 let v = (t * 24.0).round();
                 self.settings.custom_bg_blur = v.clamp(0.0, 24.0);
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::CustomBgScale(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let raw = crate::custom_bg::CUSTOM_BG_SCALE_MIN
+                    + t * (crate::custom_bg::CUSTOM_BG_SCALE_MAX - crate::custom_bg::CUSTOM_BG_SCALE_MIN);
+                self.settings.custom_bg_scale = (raw * 100.0).round() / 100.0;
+                self.backdrop_fp.valid = false;
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::CustomBgOffsetX(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let raw = -crate::custom_bg::CUSTOM_BG_OFFSET_MAX
+                    + t * (2.0 * crate::custom_bg::CUSTOM_BG_OFFSET_MAX);
+                self.settings.custom_bg_offset_x = (raw * 100.0).round() / 100.0;
+                self.backdrop_fp.valid = false;
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::CustomBgOffsetY(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let raw = -crate::custom_bg::CUSTOM_BG_OFFSET_MAX
+                    + t * (2.0 * crate::custom_bg::CUSTOM_BG_OFFSET_MAX);
+                self.settings.custom_bg_offset_y = (raw * 100.0).round() / 100.0;
+                self.backdrop_fp.valid = false;
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::SidebarTransparency(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.sidebar_transparency = (t * 100.0).round() / 100.0;
+                self.backdrop_fp.valid = false;
                 if commit && self.wake_hwnd != 0 {
                     self.save_settings();
                 }
