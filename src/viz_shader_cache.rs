@@ -729,6 +729,17 @@ fn try_get_or_compile_hlsl_async_with_dir_and_entry(
         }
     }
 
+    // Already compiling or known to be wrong: asked again on every frame, so without the disk.
+    {
+        let st = ASYNC_COMPILER.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = st.failed.get(&hash) {
+            return ShaderCacheStatus::Failed(err.clone());
+        }
+        if st.in_flight.contains(&hash) {
+            return ShaderCacheStatus::Compiling;
+        }
+    }
+
     // Tier 2: Persistent disk DXBC cache hit (0.1-0.5 ms, never loads d3dcompiler_47.dll!)
     if let Some(dir) = disk_dir {
         let path = dir.join(cache_file_name(cache_key, hash));
@@ -743,9 +754,6 @@ fn try_get_or_compile_hlsl_async_with_dir_and_entry(
 
     // Tier 3: Cold compile offloaded to dedicated priority background worker (never stalls UI thread)
     let mut st = ASYNC_COMPILER.0.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(err) = st.failed.get(&hash) {
-        return ShaderCacheStatus::Failed(err.clone());
-    }
     if !st.in_flight.contains(&hash) {
         st.in_flight.insert(hash);
         // Push to front (LIFO) so the user's most recently selected demo compiles FIRST
