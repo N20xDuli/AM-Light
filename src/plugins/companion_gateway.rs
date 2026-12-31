@@ -54,6 +54,7 @@ pub const TELEMETRY_FLAG_ACTIVE_TRACK: u16 = 1 << 2;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_WS_CLIENTS: usize = 32;
 const MAX_WS_CLIENT_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -709,8 +710,11 @@ impl CompanionGateway {
                         }
                     }
                     accept_res = listener.accept() => {
+                        // One client that hangs up while it is being accepted, or a moment without
+                        // free sockets, must not end the gateway for everybody.
                         let Ok((stream, _peer)) = accept_res else {
-                            break;
+                            tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                            continue;
                         };
                         let task_id = shared_loop.next_task_id.fetch_add(1, Ordering::Relaxed);
                         let shared_conn = Arc::clone(&shared_loop);
@@ -956,8 +960,9 @@ fn token_authorized(
     shared: &GatewayShared,
 ) -> bool {
     if let Some(auth) = headers.get("authorization") {
-        if auth.len() > 7 && auth[..7].eq_ignore_ascii_case("bearer ") {
-            if shared.verify_token(auth[7..].trim()) {
+        // `get`, because the seventh byte may lie inside a character.
+        if let (Some(scheme), Some(token)) = (auth.get(..7), auth.get(7..)) {
+            if scheme.eq_ignore_ascii_case("bearer ") && shared.verify_token(token.trim()) {
                 return true;
             }
         }
@@ -1747,6 +1752,13 @@ mod tests {
         )
         .await;
         assert!(r_bad_tok.starts_with("HTTP/1.1 401"), "{r_bad_tok}");
+        // A character across the end of the scheme is a wrong token too, not a crash.
+        let r_odd = http_raw(
+            addr,
+            &format!("GET /api/v1/status HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer\u{e9}{tok}\r\n\r\n"),
+        )
+        .await;
+        assert!(r_odd.starts_with("HTTP/1.1 401"), "{r_odd}");
 
         // Bad Host -> 403.
         let r_bad_host = http_raw(
