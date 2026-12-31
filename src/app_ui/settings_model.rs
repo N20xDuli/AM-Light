@@ -1265,6 +1265,9 @@ pub struct AppSettings {
     pub liquid_glass_tint_alpha: f32,
     #[serde(default = "default_playback_volume")]
     pub playback_volume: f64,
+    /// Volume that ending the mute goes back to; 0 when not known.
+    #[serde(default)]
+    pub unmuted_volume: f64,
     /// Show elapsed / remaining timestamps on both ends of the bottom player bar progress line (default OFF).
     #[serde(default)]
     pub player_bar_show_progress_time: bool,
@@ -1756,6 +1759,7 @@ impl Default for AppSettings {
             liquid_glass_tint_rgb: None,
             liquid_glass_tint_alpha: default_liquid_glass_tint_alpha(),
             playback_volume: default_playback_volume(),
+            unmuted_volume: 0.0,
             player_bar_show_progress_time: false,
             player_bar_volume_expanded: false,
             player_bar_toggle_glow: false,

@@ -828,3 +828,96 @@ fn a_pause_is_not_listening() {
     assert_eq!(after(&mut ui, 4, "Playing"), 3.0, "the pause was not");
     assert_eq!(after(&mut ui, 1, "Playing"), 4.0);
 }
+
+#[test]
+fn play_after_the_sleep_timer_ended_a_song_starts_the_next_one() {
+    let mut ui = ui_playing(PlaybackBackend::Local, &[], "local:a");
+    ui.hybrid_queue = songs(&["local:a", "local:b"]);
+    ui.hybrid_queue_active = true;
+    let stop_at_end = |ui: &mut AppUi| {
+        native_player::begin_track_transition_gen();
+        native_player::end_song_for_test();
+        ui.clear_playback_loading();
+        ui.smtc.status = "Paused".to_string();
+        ui.smtc.position_sec = ui.smtc.duration_sec;
+    };
+    ui.apply_repeat_mode(RepeatMode::One);
+    stop_at_end(&mut ui);
+    ui.execute_action(UiAction::TogglePlayPause);
+    assert_eq!(ui.hybrid_queue_index, 0, "repeat one plays it again");
+    ui.apply_repeat_mode(RepeatMode::Off);
+    stop_at_end(&mut ui);
+    ui.smtc.position_sec = 60.0;
+    ui.execute_action(UiAction::TogglePlayPause);
+    assert_eq!(ui.hybrid_queue_index, 0, "sought back into the song");
+    stop_at_end(&mut ui);
+    ui.execute_action(UiAction::TogglePlayPause);
+    assert_eq!(ui.hybrid_queue_index, 1);
+    stop_at_end(&mut ui);
+    ui.execute_action(UiAction::TogglePlayPause);
+    assert_eq!(ui.hybrid_queue_index, 1);
+    assert_ne!(banner(&ui), "已是最后一首", "nothing follows: play the last one again");
+    ui.apply_repeat_mode(RepeatMode::All);
+    stop_at_end(&mut ui);
+    ui.execute_action(UiAction::TogglePlayPause);
+    assert_eq!(ui.hybrid_queue_index, 0, "the list starts over");
+}
+
+#[test]
+fn the_sleep_timer_ends_a_song_on_repeat_one() {
+    for be in [PlaybackBackend::Spotify, PlaybackBackend::AppleMusicWeb] {
+        let mut ui = ui_playing(be, &["sp:1", "sp:2"], "sp:1");
+        ui.apply_repeat_mode(RepeatMode::One);
+        ui.set_sleep_timer(999);
+        ui.on_playback_state_changed(state("sp:1", be, "Playing", 198.5, 200.0));
+        assert!(ui.sleep_timer.is_active());
+        ui.on_playback_state_changed(state("sp:1", be, "Playing", 0.4, 200.0));
+        assert!(!ui.sleep_timer.is_active(), "{be:?} plays on all night");
+        assert_eq!(ui.smtc.status, "Paused");
+
+        // Going back to the start by hand is no end.
+        let mut ui = ui_playing(be, &["sp:1", "sp:2"], "sp:1");
+        ui.set_sleep_timer(999);
+        ui.on_playback_state_changed(state("sp:1", be, "Playing", 198.5, 200.0));
+        ui.control_player("seek", Some(0.0));
+        ui.on_playback_state_changed(state("sp:1", be, "Playing", 0.4, 200.0));
+        assert!(ui.sleep_timer.is_active());
+    }
+}
+
+#[test]
+fn unmuting_goes_back_to_the_volume_that_was_chosen() {
+    let mut ui = AppUi::new(0);
+    ui.execute_action(UiAction::SetVolumeRatio(0.6));
+    ui.execute_action(UiAction::SetVolumeRatio(0.2));
+    ui.execute_action(UiAction::ToggleMute);
+    assert_eq!(ui.settings.playback_volume, 0.0);
+    let saved = serde_json::to_string(&ui.settings).unwrap();
+    ui.execute_action(UiAction::ToggleMute);
+    assert_eq!(ui.settings.playback_volume, 0.2);
+    // Pulled down to silence with the slider.
+    ui.apply_volume_drag_ratio(0.07, false);
+    ui.apply_volume_drag_ratio(0.0, true);
+    ui.execute_action(UiAction::ToggleMute);
+    assert_eq!(ui.settings.playback_volume, 0.2);
+    // Muted when the app was closed.
+    let mut later = AppUi::new(0);
+    later.settings = serde_json::from_str(&saved).unwrap();
+    later.smtc.volume = None;
+    later.execute_action(UiAction::ToggleMute);
+    assert_eq!(later.settings.playback_volume, 0.2);
+}
+
+#[test]
+fn only_a_list_without_files_is_given_up_when_offline() {
+    let mut ui = ui_playing(PlaybackBackend::NetEase, &["ne:1", "ne:2"], "ne:1");
+    assert!(ui.list_needs_the_network());
+    ui.play_next_queue = songs(&["local:a"]).into();
+    assert!(!ui.list_needs_the_network());
+    ui.play_next_queue.clear();
+    ui.hybrid_queue = songs(&["ne:1", "local:a"]);
+    ui.hybrid_queue_active = true;
+    assert!(!ui.list_needs_the_network());
+    let ui = ui_playing(PlaybackBackend::Local, &["local:a"], "local:a");
+    assert!(!ui.list_needs_the_network(), "a missing file is no matter of the network");
+}

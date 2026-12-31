@@ -644,6 +644,19 @@ mod win32_impl {
         LoadLibraryW(name).ok().filter(|m| !m.is_invalid())
     }
 
+    /// Whether Windows has no network at all. One that merely leads nowhere is not noticed.
+    pub fn is_offline() -> bool {
+        type InternetGetConnectedStateFn = unsafe extern "system" fn(*mut u32, u32) -> BOOL;
+        let mut flags = 0;
+        unsafe {
+            loaded_or_load_module(w!("wininet.dll"))
+                .and_then(|m| {
+                    load_proc::<InternetGetConnectedStateFn>(m, s!("InternetGetConnectedState"))
+                })
+                .is_some_and(|connected| !connected(&mut flags, 0).as_bool())
+        }
+    }
+
     /// Draws native pop-up menus (the tray menu) dark or light; `None` returns to the default.
     /// uxtheme exports these functions by number only, with this meaning since Windows 10 1903.
     /// Older versions keep their light menu.

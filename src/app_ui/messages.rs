@@ -251,13 +251,14 @@ impl AppUi {
                             self.control_player("play", None);
                         }
                     }
+                    // A headset taken off while the next song loads must keep it from starting.
                     smtc::SmtcPublishedCommand::Pause => {
-                        if self.smtc.status == "Playing" {
+                        if self.smtc.status == "Playing" || self.playback_loading {
                             self.control_player("pause", None);
                         }
                     }
                     smtc::SmtcPublishedCommand::Stop => {
-                        if self.smtc.status == "Playing" {
+                        if self.smtc.status == "Playing" || self.playback_loading {
                             self.control_player("pause", None);
                         }
                     }
@@ -5096,13 +5097,16 @@ impl AppUi {
             0.0
         };
         let prev_ended = near_end_of(self.smtc.duration_sec, prev_pos.max(prev_playhead));
-        let advanced_naturally = track_meta_changed
-            && prev_ended
+        let ended_by_itself = prev_ended
             && !was_loading
             && self.smtc.status == "Playing"
             && self
                 .last_user_nav
                 .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(4));
+        let advanced_naturally = track_meta_changed && ended_by_itself;
+        // Repeat one: a seek to the start would have moved the playhead first.
+        let started_over =
+            same_song && ended_by_itself && st.status == "Playing" && st.position_sec < 3.0;
         let near_end_cur = if active_be.uses_native_stream_player() && native_player::is_active() {
             // The player knows; a pause close to the end is not an end.
             native_player::ended_naturally()
@@ -5137,7 +5141,7 @@ impl AppUi {
                     && self.smtc.status == "Playing"
                     && st.status != "Playing"
                     && near_end_cur;
-                if advanced_naturally || ended_naturally {
+                if advanced_naturally || started_over || ended_naturally {
                     sleep_end_of_track_fired = true;
                 } else if !new_key.is_empty() && new_key != *armed_track_key {
                     // The user went to another song: the timer now waits for the end of that one.
@@ -5153,6 +5157,10 @@ impl AppUi {
                 h.abort();
             }
             self.control_player("pause", None);
+            if st.status == "Playing" {
+                // The player that went on by itself has yet to hear of the pause.
+                st.status = "Paused".to_string();
+            }
             self.set_banner("定时关闭：已暂停播放".to_string(), false);
         }
 
