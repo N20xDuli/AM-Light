@@ -370,7 +370,7 @@ pub async fn import_from_url(url: &str) -> Result<CustomSourceRecord, String> {
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| format!("拉取在线音源脚本失败: {e}"))?;
+        .map_err(|e| format!("拉取在线音源脚本失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("在线音源下载失败：HTTP {}", resp.status().as_u16()));
     }
@@ -422,7 +422,7 @@ pub async fn refresh_online_source(source_id: &str) -> Result<CustomSourceRecord
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| format!("更新在线音源失败: {e}"))?;
+        .map_err(|e| format!("更新在线音源失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("更新在线音源失败：HTTP {}", resp.status().as_u16()));
     }
@@ -826,7 +826,11 @@ async fn resolve_track_stream(
     let script = read_source_script(&source)?;
     let fmt = source.meta.format;
     let src_name = source.meta.name.clone();
+    // Only LX sources say what they have; for the others the list is a guess.
     let mut qualities = quality_ladder(quality, &source.meta.supported_qualities);
+    if fmt != CustomSourceFormat::LxMusic && qualities.first().is_none_or(|q| q != quality) {
+        qualities.insert(0, quality.to_string());
+    }
     if !allow_lower {
         qualities.truncate(1);
     }
@@ -1363,6 +1367,9 @@ module.exports = {
         assert_eq!(played.url, "https://example.com/7.mp3");
         let err = resolve_track_stream_for_download(&track, "flac").await.unwrap_err();
         assert!(err.contains("no high"), "{err}");
+        // Nothing in a MusicFree script says whether it has high-resolution songs.
+        let err = resolve_track_stream_for_download(&track, "flac24bit").await.unwrap_err();
+        assert!(err.contains("no super"), "{err}");
     }
 
     #[test]
