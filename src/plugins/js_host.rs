@@ -7,9 +7,10 @@
 //! - Each plugin and each cached custom-source script runs inside its **own** `(Runtime, Context)`
 //!   with a strict `32 MiB` heap limit (`JS_MEMORY_LIMIT_BYTES`) and `512 KiB` stack limit
 //!   (`JS_MAX_STACK_BYTES`), so one plugin's OOM or infinite loop can never poison another.
-//! - A fast step-counted monotonic deadline interrupt handler checks `Instant::now()` only once
-//!   every 64 QuickJS polls (`count & 0x3F == 0`) while aborting tight loops promptly; `0` means
-//!   no active deadline. Any slot that hits timeout or OOM is immediately evicted (freeing its
+//! - A monotonic deadline interrupt handler reads `Instant::now()` on every QuickJS interrupt poll.
+//!   QuickJS itself only polls once per 10 000 calls and loop back-edges, so no further gating is
+//!   applied: with a costly loop body it would stretch a 50 ms budget to seconds. `0` means no
+//!   active deadline. Any slot that hits timeout or OOM is immediately evicted (freeing its
 //!   entire QuickJS heap) and recreated cleanly on the next call.
 //! - Registered plugins receive only a frozen, controlled `am.*` host object (`am.plugin`,
 //!   `am.fetch` with strict `allow_hosts` whitelist and redirect verification, pure-Rust
@@ -47,7 +48,7 @@ use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -108,8 +109,6 @@ fn current_os_thread_id() -> u64 {
 pub(crate) struct CallGuardState {
     /// Monotonic nanoseconds since [`MONOTONIC_EPOCH`]; `0` = no active deadline.
     pub(crate) deadline_ns: AtomicU64,
-    /// Step counter so the interrupt handler reads `Instant::now()` only when `count & 0x3F == 0`.
-    pub(crate) poll_count: AtomicU32,
     /// Set to `true` by the interrupt handler when `deadline_ns` expires.
     pub(crate) timed_out: AtomicBool,
     /// Outbound HTTP request count for the current call (reset to `0` before every call).
@@ -120,7 +119,6 @@ impl CallGuardState {
     fn new() -> Self {
         Self {
             deadline_ns: AtomicU64::new(0),
-            poll_count: AtomicU32::new(0),
             timed_out: AtomicBool::new(false),
             http_requests: AtomicUsize::new(0),
         }
@@ -131,7 +129,6 @@ impl CallGuardState {
         let timeout_ns = timeout.as_nanos().min(u64::MAX as u128) as u64;
         let deadline = now.saturating_add(timeout_ns.max(1)).max(1);
         self.timed_out.store(false, Ordering::Release);
-        self.poll_count.store(0, Ordering::Release);
         self.http_requests.store(0, Ordering::Release);
         self.deadline_ns.store(deadline, Ordering::Release);
         ActiveCallGuard { state: self }
@@ -166,10 +163,6 @@ fn install_interrupt_handler(rt: &Runtime, guard: &Arc<CallGuardState>) {
     rt.set_interrupt_handler(Some(Box::new(move || {
         let dl = g.deadline_ns.load(Ordering::Relaxed);
         if dl == 0 {
-            return false;
-        }
-        let c = g.poll_count.fetch_add(1, Ordering::Relaxed);
-        if (c & 0x3F) != 0 {
             return false;
         }
         if now_epoch_ns() >= dl {
@@ -2457,13 +2450,10 @@ fn build_plugin_bridge_object<'js>(
         ctx.clone(),
         move |ctx: Ctx<'_>, key: String, value: String| -> rquickjs::Result<()> {
             validate_key("secret", &key).map_err(|e| Exception::throw_message(&ctx, &e))?;
-            let mut store = SecretStore::load_from(root_sec_s.secrets_path());
-            store
-                .set_secret(&pid_sec_s, &key, &value)
-                .map_err(|e| Exception::throw_message(&ctx, &e))?;
-            store
-                .save_atomic()
-                .map_err(|e| Exception::throw_message(&ctx, &e))
+            SecretStore::update(&root_sec_s.secrets_path(), |s| {
+                s.set_secret(&pid_sec_s, &key, &value)
+            })
+            .map_err(|e| Exception::throw_message(&ctx, &e))
         },
     )
     .map_err(|e| e.to_string())?;
@@ -2485,14 +2475,10 @@ fn build_plugin_bridge_object<'js>(
     let root_sec_d = data_root.clone();
     let secret_del = Function::new(ctx.clone(), move |ctx: Ctx<'_>, key: String| -> rquickjs::Result<bool> {
         validate_key("secret", &key).map_err(|e| Exception::throw_message(&ctx, &e))?;
-        let mut store = SecretStore::load_from(root_sec_d.secrets_path());
-        let removed = store.delete_secret(&pid_sec_d, &key);
-        if removed {
-            store
-                .save_atomic()
-                .map_err(|e| Exception::throw_message(&ctx, &e))?;
-        }
-        Ok(removed)
+        SecretStore::update(&root_sec_d.secrets_path(), |s| {
+            Ok(s.delete_secret(&pid_sec_d, &key))
+        })
+        .map_err(|e| Exception::throw_message(&ctx, &e))
     })
     .map_err(|e| e.to_string())?;
     obj.set("secretDelete", secret_del)
@@ -3676,6 +3662,42 @@ module.exports = {
             .unwrap();
         assert_eq!(gen.as_deref(), Some("1"));
         assert_eq!(host.warm_slot_count(), 2);
+    }
+
+    #[test]
+    fn hot_budget_holds_when_each_loop_iteration_is_expensive() {
+        let guard = ScopedTestDataDir::temp_unique("qjs_heavy_loop");
+        let host = JsPluginHost::new_for_test(guard.root());
+        host.load_plugin_from_manifest(
+            guard.root(),
+            make_manifest("com.example.heavy", &[]),
+            r#"
+const data = [];
+for (let i = 0; i < 40; i++) data.push('word' + i);
+module.exports = {
+  lyricsTransform(doc) {
+    let total = 0;
+    while (true) { total += data.join(' ').length; }
+  }
+};
+"#,
+        )
+        .unwrap();
+        let start = Instant::now();
+        let err = host
+            .call_json(
+                "com.example.heavy",
+                "lyrics.transform",
+                &serde_json::json!({ "doc": PluginLyricsDoc::default() }),
+                HOT_HOOK_TIMEOUT,
+            )
+            .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected timeout err: {err}");
+        assert!(
+            start.elapsed() < Duration::from_millis(1200),
+            "50ms budget overshot: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
