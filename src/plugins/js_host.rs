@@ -2183,6 +2183,12 @@ impl WorkerState {
                 );
                 ctx.eval::<(), _>(set_info_script)
                     .map_err(|e| extract_js_error(&ctx, e, &guard.timed_out))?;
+                // LX scripts read their own text to check their version or integrity.
+                ctx.globals()
+                    .get::<_, Object<'_>>("lx")
+                    .and_then(|lx| lx.get::<_, Object<'_>>("currentScriptInfo"))
+                    .and_then(|info| info.set("rawScript", script_code))
+                    .map_err(|e| extract_js_error(&ctx, e, &guard.timed_out))?;
 
                 let mut user_opts = EvalOptions::default();
                 user_opts.global = true;

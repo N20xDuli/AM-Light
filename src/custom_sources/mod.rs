@@ -179,10 +179,36 @@ impl CustomSourceQuality {
     }
 }
 
-/// In-memory cache mapping `cs:<source_id>:<platform>:<song_id>` -> full [`CustomSourceTrack`]
-/// so MusicFree/SimpleJS `musicItem` fields round-trip cleanly into `getMediaSource` & `getLyric`.
-static CUSTOM_TRACK_CACHE: Lazy<Mutex<HashMap<String, CustomSourceTrack>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+/// Script-native data of the tracks shown so far; many scripts cannot resolve a song from its id
+/// alone. Ordered by last use, so that queued songs outlast later searches.
+#[derive(Default)]
+struct TrackCache {
+    tracks: HashMap<String, (u64, CustomSourceTrack)>,
+    clock: u64,
+}
+
+impl TrackCache {
+    const CAPACITY: usize = 2048;
+
+    fn insert(&mut self, id: &str, track: CustomSourceTrack) {
+        self.clock += 1;
+        self.tracks.insert(id.to_string(), (self.clock, track));
+        if self.tracks.len() > Self::CAPACITY {
+            let mut used: Vec<u64> = self.tracks.values().map(|(at, _)| *at).collect();
+            let oldest = *used.select_nth_unstable(Self::CAPACITY / 4).1;
+            self.tracks.retain(|_, (at, _)| *at > oldest);
+        }
+    }
+
+    fn get(&mut self, id: &str) -> Option<CustomSourceTrack> {
+        self.clock += 1;
+        let (at, track) = self.tracks.get_mut(id)?;
+        *at = self.clock;
+        Some(track.clone())
+    }
+}
+
+static CUSTOM_TRACK_CACHE: Lazy<Mutex<TrackCache>> = Lazy::new(Default::default);
 
 fn now_unix_secs() -> u64 {
     std::time::SystemTime::now()
@@ -531,13 +557,10 @@ pub fn parse_custom_track_id(track_id: &str) -> Option<(&str, &str, &str)> {
 }
 
 fn cache_custom_track(full_id: &str, track: CustomSourceTrack) {
-    let mut guard = CUSTOM_TRACK_CACHE
+    CUSTOM_TRACK_CACHE
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if guard.len() > 512 {
-        guard.clear();
-    }
-    guard.insert(full_id.to_string(), track);
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(full_id, track);
 }
 
 fn custom_track_to_agent_input(source: &CustomSourceRecord, tr: CustomSourceTrack) -> AgentTrackInput {
@@ -722,7 +745,6 @@ fn build_custom_track_from_agent_input(track: &AgentTrackInput) -> (Option<Strin
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&track.id)
-        .cloned()
     {
         let src_id = parse_custom_track_id(&track.id).map(|(s, _, _)| s.to_string());
         return (src_id, cached);
@@ -769,9 +791,28 @@ fn build_custom_track_from_agent_input(track: &AgentTrackInput) -> (Option<Strin
 }
 
 /// Resolves a playable [`ResolvedAudioStream`] for a `CustomSource` track via its registered JS script.
+///
+/// A song the source does not have in the chosen quality is played in the next lower one.
 pub async fn resolve_track_stream_for_playback(
     track: &AgentTrackInput,
     quality: &str,
+) -> Result<ResolvedAudioStream, String> {
+    resolve_track_stream(track, quality, true).await
+}
+
+/// Like [`resolve_track_stream_for_playback`], but a song missing in the chosen quality is an error:
+/// a file is kept, and nothing would show that it is not what was asked for.
+pub async fn resolve_track_stream_for_download(
+    track: &AgentTrackInput,
+    quality: &str,
+) -> Result<ResolvedAudioStream, String> {
+    resolve_track_stream(track, quality, false).await
+}
+
+async fn resolve_track_stream(
+    track: &AgentTrackInput,
+    quality: &str,
+    allow_lower: bool,
 ) -> Result<ResolvedAudioStream, String> {
     let reg = load_registry();
     let (pinned_src_id, cs_track) = build_custom_track_from_agent_input(track);
@@ -784,13 +825,59 @@ pub async fn resolve_track_stream_for_playback(
 
     let script = read_source_script(&source)?;
     let fmt = source.meta.format;
-    let q_owned = quality.to_string();
     let src_name = source.meta.name.clone();
+    let mut qualities = quality_ladder(quality, &source.meta.supported_qualities);
+    if !allow_lower {
+        qualities.truncate(1);
+    }
     let resolved = js_runtime::run_cancellable(move || {
-        js_runtime::resolve_audio_url(&script, fmt, &cs_track, &q_owned)
+        let started = std::time::Instant::now();
+        let mut first_error = None;
+        for q in &qualities {
+            match js_runtime::resolve_audio_url(&script, fmt, &cs_track, q) {
+                Ok(found) => return Ok(found),
+                Err(e) => {
+                    let unreachable =
+                        e.contains(js_runtime::NETWORK_REQUEST_FAILED) || e.contains("超时");
+                    let e = first_error.get_or_insert(e).clone();
+                    if unreachable || started.elapsed() > Duration::from_secs(6) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Err(first_error.unwrap_or_default())
     })
     .await?;
     Ok(resolved_custom_to_audio_stream(&src_name, resolved))
+}
+
+/// Qualities to ask a source for, best first: the wanted one and those below it, as far as the
+/// source knows them. A source that only has better ones is asked for the nearest of these.
+fn quality_ladder(wanted: &str, supported: &[String]) -> Vec<String> {
+    const LADDER: [&str; 4] = ["flac24bit", "flac", "320k", "128k"];
+    let Some(at) = LADDER.iter().position(|q| wanted.trim().eq_ignore_ascii_case(q)) else {
+        return vec![wanted.to_string()];
+    };
+    let knows = |q: &&str| supported.iter().any(|s| s.trim().eq_ignore_ascii_case(q));
+    if !LADDER.iter().any(|q| knows(&q)) {
+        return vec![wanted.to_string()];
+    }
+    let lower: Vec<String> = LADDER[at..]
+        .iter()
+        .copied()
+        .filter(knows)
+        .map(str::to_string)
+        .collect();
+    if !lower.is_empty() {
+        return lower;
+    }
+    LADDER[..at]
+        .iter()
+        .copied()
+        .rfind(knows)
+        .map(|q| vec![q.to_string()])
+        .unwrap_or_default()
 }
 
 /// Optional fallback helper allowing ANY playback backend (e.g. NetEase/QQ VIP-locked tracks)
@@ -1176,6 +1263,52 @@ module.exports = {
         assert_eq!(load_registry().sources.len(), 1);
         let kept = fs::read_to_string(registry_path().with_extension("damaged.json")).unwrap();
         assert_eq!(kept, "{ \"sources\": [");
+    }
+
+    #[test]
+    fn track_data_of_a_song_in_use_outlasts_later_searches() {
+        let mut cache = TrackCache::default();
+        cache.insert("queued", CustomSourceTrack::default());
+        for n in 0..3 * TrackCache::CAPACITY {
+            cache.insert(&n.to_string(), CustomSourceTrack::default());
+            if n % 500 == 0 {
+                assert!(cache.get("queued").is_some());
+            }
+        }
+        assert!(cache.tracks.len() <= TrackCache::CAPACITY);
+        assert!(cache.get("0").is_none());
+    }
+
+    #[test]
+    fn quality_follows_what_the_source_offers() {
+        let ladder = |wanted: &str, supported: &[&str]| {
+            let supported: Vec<String> = supported.iter().map(|s| s.to_string()).collect();
+            quality_ladder(wanted, &supported).join(" ")
+        };
+        assert_eq!(ladder("flac", &["128k", "320k", "flac"]), "flac 320k 128k");
+        assert_eq!(ladder("flac24bit", &["128k", "320k"]), "320k 128k");
+        assert_eq!(ladder("128k", &["flac", "320k"]), "320k");
+        assert_eq!(ladder("320k", &["master"]), "320k");
+        assert_eq!(ladder("best", &["320k"]), "best");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn song_missing_in_the_wanted_quality_plays_in_the_next_one() {
+        let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("cs_quality");
+        let script = "module.exports = { platform: 'Q', search() { return []; },
+            async getMediaSource(item, q) {
+              if (q !== 'standard') throw new Error('no ' + q);
+              return { url: 'https://example.com/' + item.id + '.mp3' }; } };";
+        let meta = js_runtime::inspect_and_validate_script(script).unwrap();
+        let src = persist_validated_source(script, meta, None, None, None).unwrap();
+        let track = AgentTrackInput {
+            id: encode_custom_track_id(&src.id, "Q", "7"),
+            ..Default::default()
+        };
+        let played = resolve_track_stream_for_playback(&track, "flac").await.unwrap();
+        assert_eq!(played.url, "https://example.com/7.mp3");
+        let err = resolve_track_stream_for_download(&track, "flac").await.unwrap_err();
+        assert!(err.contains("no high"), "{err}");
     }
 
     #[test]
