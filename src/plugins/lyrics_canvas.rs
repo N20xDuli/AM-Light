@@ -1996,6 +1996,18 @@ fn round1(v: f32) -> f32 {
     (finite_or(v, 0.0) * 10.0).round() * 0.1
 }
 
+/// A colour for the script, in thousandths: tenths would leave 11 shades per channel.
+fn rgb_for_script(c: Color) -> [f32; 3] {
+    [c.r, c.g, c.b].map(|v| (finite_or(v, 0.0) * 1000.0).round() * 0.001)
+}
+
+/// How long a script rests after `in_a_row` frames over budget. Each new try may run its first
+/// frame for up to [`WARMUP_EVAL_BUDGET`] on the UI thread, so a hopeless one is tried less and less.
+fn overrun_pause(in_a_row: u32) -> Option<Duration> {
+    let extra = in_a_row.checked_sub(3)?;
+    Some(Duration::from_millis(250u64 << extra.min(5)))
+}
+
 /// Advances the audio texture an `.amviz` backdrop samples. Uses the 32-band spectrum, the one
 /// that is also analysed in the light mode the lyrics page runs the analyser in.
 fn feed_viz_bus(bus: &mut AudioLinkBus, viz: &LiveVisualizerSnapshot, dt: f32, reduce_motion: bool) {
@@ -2399,8 +2411,8 @@ impl LyricsCanvasHost {
         self.overrun_count = self.overrun_count.saturating_add(1);
         self.consecutive_overruns = self.consecutive_overruns.saturating_add(1);
         self.last_error = Some(msg);
-        if self.consecutive_overruns >= 3 {
-            self.cooldown_until = Some(Instant::now() + Duration::from_millis(250));
+        if let Some(pause) = overrun_pause(self.consecutive_overruns) {
+            self.cooldown_until = Some(Instant::now() + pause);
         }
     }
 
@@ -2477,7 +2489,7 @@ impl LyricsCanvasHost {
             .palette
             .iter()
             .take(3)
-            .map(|c| [round1(c.r), round1(c.g), round1(c.b)])
+            .map(|c| rgb_for_script(*c))
             .collect();
         let ptr_evt = self.pending_pointer_event.take();
         let payload = json!({
@@ -2498,7 +2510,7 @@ impl LyricsCanvasHost {
             "artist": input.artist,
             "album": input.album,
             "has_cover": input.has_cover,
-            "accent": [round1(input.accent.r), round1(input.accent.g), round1(input.accent.b)],
+            "accent": rgb_for_script(input.accent),
             "palette": pal,
             "show_translation": input.show_translation,
             "lyrics_loading": input.lyrics_loading,
@@ -3470,6 +3482,22 @@ mod tests {
             "last valid front frame must be reused with zero blanking"
         );
         assert_eq!(host.front().commands.len(), 1);
+    }
+
+    #[test]
+    fn script_colours_keep_their_shade() {
+        let near = |c: Color, want: [f32; 3]| {
+            let got = rgb_for_script(c);
+            got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.001)
+        };
+        assert!(near(Color::rgb(3, 128, 250), [0.012, 0.502, 0.980]));
+    }
+
+    #[test]
+    fn a_script_that_never_keeps_its_budget_is_tried_less_often() {
+        let ms = |n| overrun_pause(n).map(|d| d.as_millis());
+        assert_eq!([ms(1), ms(2), ms(3), ms(4)], [None, None, Some(250), Some(500)]);
+        assert_eq!(ms(u32::MAX), Some(8000));
     }
 
     #[test]
