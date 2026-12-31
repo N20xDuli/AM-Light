@@ -612,6 +612,38 @@ pub fn probe_video_codec_capabilities_for_device(
     caps
 }
 
+/// What the attached device can decode. The first call asks Media Foundation, which takes long
+/// enough to drop frames, so the worker does it while the addresses of the video are looked up.
+fn video_capabilities(shared: &(Mutex<SharedVideoState>, Condvar)) -> VideoCodecCapabilities {
+    static PROBING: Mutex<()> = Mutex::new(());
+    let known = || {
+        let st = shared.0.lock().ok()?;
+        st.cached_caps
+            .filter(|c| c.has_dxgi_manager == st.dxva.is_some())
+    };
+    if let Some(caps) = known() {
+        return caps;
+    }
+    let _probing = PROBING.lock();
+    if let Some(caps) = known() {
+        return caps;
+    }
+    let Ok((generation, d3d_dev)) = shared
+        .0
+        .lock()
+        .map(|st| (st.clock.dxva_generation, st.dxva.as_ref().map(|b| b.d3d_dev.clone())))
+    else {
+        return VideoCodecCapabilities::default();
+    };
+    let probed = probe_video_codec_capabilities_for_device(d3d_dev.is_some(), d3d_dev.as_ref());
+    if let Ok(mut st) = shared.0.lock() {
+        if st.clock.dxva_generation == generation {
+            st.cached_caps = Some(probed);
+        }
+    }
+    probed
+}
+
 /// Builds the ordered list of decode backends to attempt for a single `codec`.
 ///
 /// `MediaFoundationHardware` is tried first only when `allow_hw`, `caps.has_dxgi_manager`, and the
@@ -1435,28 +1467,7 @@ impl BiliVideoEngine {
 
     /// Returns cached (or lazily probed) video codec capabilities for the attached DXGI state.
     pub fn capabilities(&self) -> VideoCodecCapabilities {
-        let (has_dxgi, d3d_dev, cached) = match self.shared.0.lock() {
-            Ok(st) => (
-                st.dxva.is_some(),
-                st.dxva.as_ref().map(|b| b.d3d_dev.clone()),
-                st.cached_caps,
-            ),
-            Err(_) => return VideoCodecCapabilities::default(),
-        };
-        if let Some(c) = cached {
-            if c.has_dxgi_manager == has_dxgi {
-                drop(d3d_dev);
-                return c;
-            }
-        }
-        let probed = probe_video_codec_capabilities_for_device(has_dxgi, d3d_dev.as_ref());
-        drop(d3d_dev);
-        if let Ok(mut st) = self.shared.0.lock() {
-            if st.dxva.is_some() == has_dxgi {
-                st.cached_caps = Some(probed);
-            }
-        }
-        probed
+        video_capabilities(&self.shared)
     }
 
     fn ensure_worker_started(&self) {
@@ -1863,10 +1874,12 @@ impl BiliVideoEngine {
     /// Sets the `Resolving` status while playurl metadata is being fetched asynchronously.
     pub fn mark_resolving(&self) {
         self.stop();
+        self.ensure_worker_started();
         if let Ok(mut st) = self.shared.0.lock() {
             st.clock.active = true;
             st.status = Some(BiliVideoStatus::Resolving);
             st.sync_signals();
+            self.shared.1.notify_all();
         }
     }
 
@@ -7602,6 +7615,15 @@ fn video_decoder_worker_loop(
                         drop_slot_outside_lock = true;
                         break Some((guard.clock.clone(), None, None));
                     }
+                    if guard.clock.active && guard.cached_caps.is_none() {
+                        drop(guard);
+                        let _ = video_capabilities(&shared);
+                        let Ok(g) = shared.0.lock() else {
+                            break None;
+                        };
+                        guard = g;
+                        continue;
+                    }
                     guard = match shared.1.wait(guard) {
                         Ok(g) => g,
                         Err(e) => {
@@ -9358,6 +9380,18 @@ mod tests {
         assert_eq!(body.as_ref(), payload.as_slice());
         assert_eq!(hits.load(Ordering::Relaxed), 2);
         abort.abort();
+    }
+
+    #[test]
+    fn worker_learns_the_codecs_while_a_video_is_looked_up() {
+        let eng = BiliVideoEngine::new();
+        eng.mark_resolving();
+        let known = || eng.shared.0.lock().unwrap().cached_caps.is_some();
+        let started = Instant::now();
+        while !known() && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(known());
     }
 
     #[test]
