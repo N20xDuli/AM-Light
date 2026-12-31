@@ -4721,12 +4721,12 @@ impl AppUi {
                         let tx = self.tx.clone();
                         let hwnd = self.wake_hwnd;
                         self.rt.spawn(async move {
-                            let cards = netease_api::fetch_category_playlists(&cat_s, ck.as_deref(), 24)
-                                .await
-                                .unwrap_or_default();
+                            let res =
+                                netease_api::fetch_category_playlists(&cat_s, ck.as_deref(), 24)
+                                    .await;
                             let _ = tx.send(AsyncMsg::NetEaseBrowseCategoryLoaded {
                                 category: cat_s,
-                                cards,
+                                res,
                             });
                             Self::post_ui_wake(hwnd);
                         });

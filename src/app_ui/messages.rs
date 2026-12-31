@@ -3377,8 +3377,18 @@ impl AppUi {
                         self.listen_together.status_text = message;
                     }
                 }
-                AsyncMsg::NetEaseBrowseCategoryLoaded { category, cards } => {
-                    self.ne_browse_cat_cards.insert(category, cards);
+                AsyncMsg::NetEaseBrowseCategoryLoaded { category, res } => {
+                    match res {
+                        Ok(cards) if !cards.is_empty() => {
+                            self.ne_browse_cat_cards.insert(category, cards);
+                        }
+                        other => {
+                            if let Err(e) = other {
+                                crate::logger::warn("netease", &format!("Category failed: {e}"));
+                            }
+                            self.ne_browse_cat_cards.remove(&category);
+                        }
+                    }
                 }
                 AsyncMsg::NetEaseInboxUnreadLoaded { account, counts } => {
                     if account == self.ne_inbox.account {

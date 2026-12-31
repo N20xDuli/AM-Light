@@ -467,6 +467,7 @@ pub struct AppUi {
     pub home_shelves: Vec<EditorialShelf>,
     pub browse_shelves: Vec<EditorialShelf>,
     pub browse_category_filter: u8,
+    /// By category; empty while loading, no entry when that failed.
     pub ne_browse_cat_cards: HashMap<String, Vec<PlatformCard>>,
     pub radio_shelves: Vec<EditorialShelf>,
     pub home_sections: Vec<HomeSection>,

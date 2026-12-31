@@ -2482,7 +2482,7 @@ impl AppUi {
             if self.settings.playback_backend == PlaybackBackend::Spotify {
                 return self.draw_spotify_empty_prompt(r, x0, y, w);
             }
-            return self.draw_load_failed_notice(r, x0, y, w);
+            return self.draw_load_failed_notice(r, x0, y, w, UiAction::RefreshCurrentView);
         }
 
         let revealing = self.begin_page_reveal(r, y);
@@ -2587,7 +2587,14 @@ impl AppUi {
     }
 
     /// An online page that stays empty after loading: most often there is no connection.
-    fn draw_load_failed_notice(&mut self, r: &mut D2DRenderer, x0: f32, y: f32, w: f32) -> f32 {
+    pub(in crate::app_ui) fn draw_load_failed_notice(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        y: f32,
+        w: f32,
+        again: UiAction,
+    ) -> f32 {
         self.draw_shelf_notice(
             r,
             x0,
@@ -2596,7 +2603,7 @@ impl AppUi {
             SfIcon::Refresh,
             "无法载入内容",
             "请检查网络连接，然后重试。",
-            Some(("重试", UiAction::RefreshCurrentView)),
+            Some(("重试", again)),
         )
     }
 
@@ -2986,7 +2993,7 @@ impl AppUi {
                 }
             }
             if self.route == PageRoute::Radio {
-                return self.draw_load_failed_notice(r, x0, y, w);
+                return self.draw_load_failed_notice(r, x0, y, w, UiAction::RefreshCurrentView);
             }
             return self.draw_shelf_notice(r, x0, y, w, SfIcon::Albums, "暂无内容", "", None);
         }

@@ -1119,7 +1119,7 @@ pub enum AsyncMsg {
     },
     NetEaseBrowseCategoryLoaded {
         category: String,
-        cards: Vec<PlatformCard>,
+        res: Result<Vec<PlatformCard>, String>,
     },
     /// `account` is the `NetEaseInboxUiState::account` the answer was asked for.
     NetEaseInboxUnreadLoaded {
