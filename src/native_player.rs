@@ -2162,8 +2162,23 @@ impl WorkerError {
     }
 }
 
+/// After a song failed, the address of its stream or the copy of it in `cache_dir` may be the
+/// reason: Play is to look it up and fetch it again. Returns the copy, which is of no use any more.
+fn forget_failed_download_locked(g: &mut PlayerShared, cache_dir: &Path) -> Option<PathBuf> {
+    let damaged = match &g.active_source {
+        Some(ActiveSourceSpec::RangeStream { .. }) => None,
+        Some(ActiveSourceSpec::LocalFile { path, .. }) if path.parent() == Some(cache_dir) => {
+            Some(path.clone())
+        }
+        _ => return None,
+    };
+    g.active_source = None;
+    damaged
+}
+
 fn record_playback_worker_error(gen: u64, err: impl Into<WorkerError>) {
     let err = err.into();
+    let mut damaged_cache_file = None;
     let snap_update = if let Ok(mut g) = PLAYER.recover_poisoned_timeout(
         PLAYER_LOCK_TIMEOUT,
         "native_player::record_playback_worker_error",
@@ -2174,6 +2189,9 @@ fn record_playback_worker_error(gen: u64, err: impl Into<WorkerError>) {
             set_paused_locked(&mut g, true);
             g.worker_alive = false;
             g.switching_track = false;
+            if err.kind == PlaybackFaultKind::Track {
+                damaged_cache_file = forget_failed_download_locked(&mut g, &stream_cache_dir());
+            }
             set_pending_seek_locked(&mut g, None);
             g.last_updated = Instant::now();
             *LAST_ERROR.write().unwrap_or_else(|e| e.into_inner()) = Some(PlaybackFault {
@@ -2191,6 +2209,9 @@ fn record_playback_worker_error(gen: u64, err: impl Into<WorkerError>) {
     } else {
         None
     };
+    if let Some(path) = damaged_cache_file {
+        let _ = fs::remove_file(path);
+    }
     if let Some((rev, st, pos, epoch)) = snap_update {
         publish_live_audio_clock(gen, st.active, false, false, pos, None, epoch);
         publish_ui_snapshot(rev, &st);
@@ -12783,6 +12804,34 @@ mod tests {
         assert_eq!(play_next_end_after(5, 2, QueueEdit::Move { from: 3, to: 9 }), 4);
         assert_eq!(play_next_end_after(5, 2, QueueEdit::Move { from: 8, to: 6 }), 5);
         assert_eq!(play_next_end_after(5, 2, QueueEdit::ClearUpcoming), 0);
+    }
+
+    #[test]
+    fn play_after_a_failure_fetches_the_song_again_unless_it_is_the_users_own_file() {
+        let cache = Path::new(r"C:\cache");
+        let local = |path: &str| ActiveSourceSpec::LocalFile {
+            path: PathBuf::from(path),
+            stream: ResolvedAudioStream::default(),
+            cached_header: (0, Vec::new(), 0),
+        };
+        let streamed = ActiveSourceSpec::RangeStream {
+            stream: ResolvedAudioStream::default(),
+            write_through_key: None,
+        };
+        for (source, kept, damaged) in [
+            (streamed, false, None),
+            (local(r"C:\cache\trk_1.flac"), false, Some(r"C:\cache\trk_1.flac")),
+            (local(r"C:\Music\a.flac"), true, None),
+        ] {
+            let mut g = PlayerShared {
+                active: true,
+                queue: vec![AgentTrackInput::default()],
+                active_source: Some(source),
+                ..Default::default()
+            };
+            assert_eq!(forget_failed_download_locked(&mut g, cache), damaged.map(PathBuf::from));
+            assert_eq!(is_waiting_to_start_locked(&g), !kept);
+        }
     }
 
     #[test]
