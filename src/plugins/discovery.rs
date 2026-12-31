@@ -925,7 +925,7 @@ pub async fn import_url_into(root: &Path, url_str: &str) -> Result<DiscoveredPlu
             .get(parsed)
             .send()
             .await
-            .map_err(|e| format!("failed to download plugin: {e}"))?;
+            .map_err(|e| format!("failed to download plugin: {}", e.without_url()))?;
         if !matches!(resp.url().scheme(), "http" | "https") {
             return Err("redirected to unsupported URL scheme".to_string());
         }

@@ -36,7 +36,6 @@ static CLIENT_TOKEN_HTTP: Lazy<crate::http_client::ProxyAwareClient> =
 /// Monotonically incremented on every sign-out so an in-flight renewal started
 /// before logout can never restore stale credentials.
 static COOKIE_EPOCH: AtomicU64 = AtomicU64::new(1);
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 // ============================================================================
 // Public Types
@@ -299,20 +298,8 @@ fn totp_cache_path() -> PathBuf {
 }
 
 pub fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = target.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = target.with_extension(format!("sp.{seq}.tmp"));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
-    if std::fs::rename(&tmp, target).is_err() {
-        let _ = std::fs::remove_file(target);
-        if let Err(e) = std::fs::rename(&tmp, target) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("替换目标文件失败: {e}"));
-        }
-    }
-    Ok(())
+    crate::plugins::secret_store::atomic_write_bytes(target, bytes)
+        .map_err(|e| format!("写入临时文件失败: {e}"))
 }
 
 fn now_unix_secs() -> u64 {

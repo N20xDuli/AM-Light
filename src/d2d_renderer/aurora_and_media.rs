@@ -5607,6 +5607,19 @@ impl D2DRenderer {
         (w_px, h_px)
     }
 
+    /// Size at which an AudioLink shader is drawn for `dest` on this machine.
+    #[cfg_attr(not(feature = "full-app"), allow(dead_code))]
+    pub(crate) fn audiolink_target_px(&self, dest: RectF) -> (u32, u32) {
+        Self::resolve_audiolink_target_px(
+            dest.w,
+            dest.h,
+            self.dpi_scale,
+            self.visual_render_tier,
+            self.d3d_feature_level,
+            self.d3d_is_warp,
+        )
+    }
+
     #[inline]
     fn is_low_power_viz_gpu(&self) -> bool {
         self.visual_render_tier == VisualRenderTier::Eco

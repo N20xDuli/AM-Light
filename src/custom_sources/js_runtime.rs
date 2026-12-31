@@ -449,7 +449,7 @@ pub(crate) fn execute_bridged_http_with_policy(
             let resp = builder
                 .send()
                 .await
-                .map_err(|e| format!("{NETWORK_REQUEST_FAILED}: {e}"))?;
+                .map_err(|e| format!("{NETWORK_REQUEST_FAILED}: {}", e.without_url()))?;
 
             if let Some(ref list) = allow_owned {
                 if !crate::plugins::js_host::host_matches_allowlist(resp.url(), list) {

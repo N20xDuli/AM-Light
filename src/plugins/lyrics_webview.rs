@@ -1400,7 +1400,7 @@ fn extract_request_token<'a>(
     }
     if let Some(auth) = headers.get("authorization") {
         let trimmed = auth.trim();
-        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        if trimmed.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer ")) {
             return Some(trimmed[7..].trim().to_string());
         }
     }
