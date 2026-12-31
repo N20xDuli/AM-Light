@@ -7254,7 +7254,7 @@ async fn fetch_lyrics_with_pref_ex_inner(
             && matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::Kugou)
         {
             if let Some(parsed) =
-                crate::kugou_api::fetch_lyrics(Some(raw_aid), &title, &artist, duration_sec).await
+                crate::kugou_api::fetch_lyrics(Some(raw_aid), &title, &artist, None, duration_sec).await
             {
                 if parsed.is_syllable_synced || pref == LyricsSourcePref::Kugou {
                     if can_cache {
@@ -7600,10 +7600,12 @@ async fn fetch_lyrics_with_pref_ex_inner(
         }
     }
 
+    // The artist of a video is who uploaded it; its title often names the singer.
+    let video_title = is_bili_track.then_some(raw_title.as_str());
     // Tier 1F: KuGou Word-by-Word KRC / LRC (skip under strict_local_mode when user didn't pick Kugou)
     if try_kg && (!strict_local_mode || pref == LyricsSourcePref::Kugou) && !title.trim().is_empty() {
         if let Some(parsed) =
-            crate::kugou_api::fetch_lyrics(None, &title, &artist, duration_sec).await
+            crate::kugou_api::fetch_lyrics(None, &title, &artist, video_title, duration_sec).await
         {
             if parsed.is_syllable_synced || pref == LyricsSourcePref::Kugou {
                 cache_and_persist_online_lyrics_ex(
@@ -8012,12 +8014,25 @@ fn compact_title_key(s: &str) -> String {
 }
 
 /// `true` when `long` is the title `short` with an addition set apart from it by a dash, a colon,
-/// brackets or the like, or guest artists: "Title - From the Film", "作品名「Title」", "Title feat. X".
+/// brackets or the like, guest artists, or the same title in the other script: "Title - From the
+/// Film", "作品名「Title」", "Title feat. X", "Title 2009 Remaster", "晴天 Sunny Day".
 fn is_title_with_subtitle(long: &str, short: &str) -> bool {
     let Some(at) = long.find(short) else {
         return false;
     };
     let (before, after) = (&long[..at], &long[at + short.len()..]);
+    let addition = if before.is_empty() { after } else { before };
+    if (before.is_empty() && after.starts_with(' ')) || (after.is_empty() && before.ends_with(' ')) {
+        let all_letters = |s: &str, cjk: bool| {
+            s.chars().any(char::is_alphabetic)
+                && s.chars().filter(|c| c.is_alphanumeric()).all(|c| !c.is_numeric() && is_cjk_char(c) == cjk)
+        };
+        if [true, false].into_iter().any(|cjk| all_letters(short, cjk) && all_letters(addition, !cjk))
+            || contains_edition_keyword(addition, "remaster")
+        {
+            return true;
+        }
+    }
     let sets_apart = |next: Option<char>, spaced: bool| match next {
         None => true,
         Some('-') => spaced,
@@ -8026,8 +8041,56 @@ fn is_title_with_subtitle(long: &str, short: &str) -> bool {
         }
     };
     sets_apart(before.trim_end().chars().next_back(), before.ends_with(' ') || before.ends_with(" -"))
-        && (["feat.", "feat ", "ft. "].iter().any(|guest| after.trim_start().starts_with(guest))
+        && (["feat.", "feat ", "ft.", "ft ", "featuring "].iter().any(|guest| after.trim_start().starts_with(guest))
             || sets_apart(after.trim_start().chars().next(), after.starts_with(' ') || after.starts_with("- ")))
+}
+
+/// `true` for titles that differ in nothing but upper case, marks and brackets such as "(feat. X)".
+pub(crate) fn is_same_title(a: &str, b: &str) -> bool {
+    let key = |s: &str| compact_title_key(&strip_non_edition_brackets(s));
+    !key(a).is_empty() && key(a) == key(b)
+}
+
+/// `true` for titles that name their edition in other words: "Title (Live at the Park)" and
+/// "Title (现场)", "Title (Album Version)" and "Title". Only the length tells whether it is the same one.
+pub(crate) fn is_same_title_of_an_edition(a: &str, b: &str) -> bool {
+    const LIVE: &[&str] = &["live", "现场", "演唱会", "音乐节", "concert"];
+    let low = |s: &str| trad_to_simp(s.trim()).to_lowercase();
+    let (a, b) = (low(a), low(b));
+    let bare = |s: &str| {
+        let title = match s.rsplit_once(" - ") {
+            Some((title, edition))
+                if BRACKET_EDITION_KEYWORDS.iter().any(|kw| contains_edition_keyword(edition, kw)) =>
+            {
+                title
+            }
+            _ => s,
+        };
+        let mut depth = 0usize;
+        let mut out = String::new();
+        for c in title.chars() {
+            match c {
+                '(' | '[' | '【' | '（' | '［' => depth += 1,
+                ')' | ']' | '】' | '）' | '］' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => out.push(c),
+                _ => {}
+            }
+        }
+        compact_title_key(&out)
+    };
+    let has = |s: &str, tag: &str| contains_edition_keyword(s, tag);
+    !bare(&a).is_empty()
+        && bare(&a) == bare(&b)
+        && LIVE.iter().any(|tag| has(&a, tag)) == LIVE.iter().any(|tag| has(&b, tag))
+        && TIMING_SHIFT_EDITION_TAGS.iter().filter(|tag| !LIVE.contains(tag)).all(|tag| has(&a, tag) == has(&b, tag))
+}
+
+/// `true` when `text`, the title of a video say, names one of the artists of `artist`.
+pub(crate) fn names_an_artist(text: &str, artist: &str) -> bool {
+    let text = trad_to_simp(text).to_lowercase();
+    split_artist_tokens(artist)
+        .iter()
+        .any(|a| a.chars().count() >= 2 && contains_edition_keyword(&text, a))
 }
 
 fn split_artist_tokens(raw: &str) -> Vec<String> {
@@ -10925,8 +10988,25 @@ mod tests {
             ("Hello Some Band", "Hello"),
             ("Hello (feat. Someone)", "Hello"),
             ("Hello feat. Someone", "Hello"),
+            ("Hello ft Someone", "Hello"),
+            ("HELLO", "Hello (2009 Remaster)"),
+            ("Hello 2009 Remastered", "Hello"),
+            ("Hello - Remastered 2009", "Hello"),
+            ("晴天", "晴天 Sunny Day"),
+            ("Sunny Day", "晴天 Sunny Day"),
+            ("青い鳥", "青い鳥 (TVアニメ「空」主題歌)"),
+            ("聽風的歌", "听风的歌（电影《风》主题曲）"),
         ] {
             assert!(fits(q, c, 204.0), "{q} / {c}");
+        }
+        for (q, c) in [
+            ("Hello (Live)", "Hello"),
+            ("Hello", "Hello (伴奏)"),
+            ("Hello", "Hello 2"),
+            ("Hello", "Hello, Goodbye"),
+            ("晴天", "我的晴天"),
+        ] {
+            assert!(!fits(q, c, 204.0), "{q} / {c}");
         }
         // Without a length there is nothing else to go by.
         assert!(!fits("Love", "Love Story", 0.0));
