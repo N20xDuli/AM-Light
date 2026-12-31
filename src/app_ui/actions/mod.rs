@@ -2381,6 +2381,9 @@ impl AppUi {
                 }
             }
             UiAction::ClearKuGouAuth => {
+                if kugou_api::parse_kugou_cookie(&self.settings.kugou_cookie).is_lite() {
+                    self.settings.kugou_dfid.clear();
+                }
                 self.settings.kugou_cookie.clear();
                 self.settings.kugou_uid = 0;
                 self.settings.kugou_nickname.clear();

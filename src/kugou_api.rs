@@ -373,13 +373,16 @@ pub fn calculate_mid(guid: &str) -> String {
         .unwrap_or_else(|_| "0".to_string())
 }
 
-/// Seeds the in-memory device identity (`dfid`, `mid`) from persisted `AppSettings`.
-pub fn seed_device_identity(dfid: &str, mid: &str) {
+/// Takes over the saved device numbers. Each edition of KuGou gives out a `dfid` of its own, and the
+/// saved one belongs to the edition `raw_cookie` signs in to.
+pub fn seed_device_identity(dfid: &str, mid: &str, raw_cookie: &str) {
+    let is_lite = parse_kugou_cookie(raw_cookie).is_lite();
     if let Ok(mut g) = KG_DEVICE.lock() {
         let d = dfid.trim();
         let m = mid.trim();
         if !d.is_empty() && d != "-" {
-            g.dfid = d.to_string();
+            let slot = if is_lite { &mut g.lite_dfid } else { &mut g.dfid };
+            *slot = d.to_string();
         }
         if !m.is_empty() {
             g.mid = m.to_string();
@@ -437,10 +440,6 @@ fn cached_dfid_for_mode(cookie_dfid: &str, is_lite: bool) -> String {
         }
     }
     "-".to_string()
-}
-
-fn cached_dfid(cookie_dfid: &str) -> String {
-    cached_dfid_for_mode(cookie_dfid, false)
 }
 
 /// Parses a KuGou track ID (`kg:<hash>`, `kg:<hash>:<mix>:<alb>`, or bare 32-char hex) into `(hash_lower, mixsongid, album_id)`.
@@ -1422,7 +1421,7 @@ pub async fn poll_qr_login_with_mode(
         return Err("二维码 key 为空".to_string());
     }
     let (guid, mid) = ensure_guid_and_mid("");
-    let dfid = cached_dfid("");
+    let dfid = cached_dfid_for_mode("", mode == KuGouQrLoginMode::Concept);
     let mut params = vec![
         ("plat".to_string(), "4".to_string()),
         ("appid".to_string(), mode.appid().to_string()),
