@@ -689,8 +689,6 @@ impl AppUi {
                 }
                 AsyncMsg::NetEaseQrStarted(qr) => {
                     self.netease_qr = Some(qr);
-                    self.netease_qr_poll_in_flight = false;
-                    self.netease_qr_last_poll = Instant::now();
                 }
                 AsyncMsg::NetEaseQrPolled {
                     unikey,
@@ -698,13 +696,11 @@ impl AppUi {
                     message,
                     cookie,
                 } => {
-                    self.netease_qr_poll_in_flight = false;
-                    if let Some(ref mut qr) = self.netease_qr {
-                        if qr.unikey == unikey {
-                            qr.status_code = code;
-                            qr.status_text = message.clone();
-                        }
-                    }
+                    let Some(qr) = self.netease_qr.as_mut().filter(|qr| qr.unikey == unikey) else {
+                        continue;
+                    };
+                    qr.status_code = code;
+                    qr.status_text = message;
                     if code == 803 {
                         self.netease_qr = None;
                         if let Some(ck) = cookie {
@@ -1538,12 +1534,11 @@ impl AppUi {
                     self.kugou_qr = Some(qr);
                 }
                 AsyncMsg::KuGouQrPolled { unikey, res } => {
-                    if let Some(ref mut qr) = self.kugou_qr {
-                        if qr.unikey == unikey {
-                            qr.status_code = res.code;
-                            qr.status_text = res.message.clone();
-                        }
-                    }
+                    let Some(qr) = self.kugou_qr.as_mut().filter(|qr| qr.unikey == unikey) else {
+                        continue;
+                    };
+                    qr.status_code = res.code;
+                    qr.status_text = res.message.clone();
                     if res.code == 4 {
                         self.kugou_qr = None;
                         if let Some(ck) = res.cookie.filter(|s| !s.trim().is_empty()) {

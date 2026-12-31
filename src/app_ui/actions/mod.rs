@@ -1685,11 +1685,18 @@ impl AppUi {
                 self.save_settings();
             }
             UiAction::StartNetEaseQrLogin => {
+                use std::sync::atomic::Ordering::Relaxed;
+                let seq = self.netease_qr_seq.fetch_add(1, Relaxed).wrapping_add(1);
+                let active_seq = std::sync::Arc::clone(&self.netease_qr_seq);
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
                 self.set_banner("正在生成二维码…".to_string(), false);
                 self.rt.spawn(async move {
-                    match netease_api::start_qr_login().await {
+                    let started = netease_api::start_qr_login().await;
+                    if active_seq.load(Relaxed) != seq {
+                        return;
+                    }
+                    match started {
                         Ok(qr) => {
                             let key = qr.unikey.clone();
                             let _ = tx.send(AsyncMsg::NetEaseQrStarted(qr));
@@ -1697,7 +1704,11 @@ impl AppUi {
                             // Poll QR status cleanly in background (up to ~120s)
                             for _ in 0..75 {
                                 tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
-                                match netease_api::poll_qr_login(&key).await {
+                                let polled = netease_api::poll_qr_login(&key).await;
+                                if active_seq.load(Relaxed) != seq {
+                                    return;
+                                }
+                                match polled {
                                     Ok(res) => {
                                         let done = res.code == 800 || res.code == 803;
                                         let _ = tx.send(AsyncMsg::NetEaseQrPolled {
@@ -1708,12 +1719,20 @@ impl AppUi {
                                         });
                                         Self::post_ui_wake(hwnd);
                                         if done {
-                                            break;
+                                            return;
                                         }
                                     }
                                     Err(_) => {}
                                 }
                             }
+                            // Nobody asks about this code any more, so it must not look usable.
+                            let _ = tx.send(AsyncMsg::NetEaseQrPolled {
+                                unikey: key,
+                                code: 800,
+                                message: "二维码已过期，请点击刷新".to_string(),
+                                cookie: None,
+                            });
+                            Self::post_ui_wake(hwnd);
                         }
                         Err(e) => {
                             let _ = tx.send(AsyncMsg::BannerError(e));
@@ -1731,7 +1750,7 @@ impl AppUi {
                 self.qr_zoom_open = false;
             }
             UiAction::CancelNetEaseQrLogin => {
-                self.netease_qr = None;
+                self.end_netease_qr();
                 self.qr_zoom_open = false;
             }
             UiAction::PasteNetEaseCookie => {
@@ -1755,7 +1774,7 @@ impl AppUi {
                 self.netease_liked_ids.clear();
                 self.bump_sidebar_epoch();
                 self.save_settings();
-                self.netease_qr = None;
+                self.end_netease_qr();
                 self.netease_account = netease_api::NetEaseAccountInfo {
                     logged_in: false,
                     message: "已退出登录".to_string(),
@@ -2281,19 +2300,30 @@ impl AppUi {
                 self.nas_editor.focused_field = Some(0);
             }
             UiAction::StartKuGouQrLogin(mode) => {
+                use std::sync::atomic::Ordering::Relaxed;
                 self.kugou_qr_mode = mode;
+                let seq = self.kugou_qr_seq.fetch_add(1, Relaxed).wrapping_add(1);
+                let active_seq = std::sync::Arc::clone(&self.kugou_qr_seq);
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
                 self.set_banner("正在生成二维码…".to_string(), false);
                 self.rt.spawn(async move {
-                    match kugou_api::generate_qr_login_with_mode(mode).await {
+                    let started = kugou_api::generate_qr_login_with_mode(mode).await;
+                    if active_seq.load(Relaxed) != seq {
+                        return;
+                    }
+                    match started {
                         Ok(qr) => {
                             let key = qr.unikey.clone();
                             let _ = tx.send(AsyncMsg::KuGouQrStarted(qr));
                             Self::post_ui_wake(hwnd);
                             for _ in 0..90 {
                                 tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
-                                if let Ok(res) = kugou_api::poll_qr_login_with_mode(&key, mode).await {
+                                let polled = kugou_api::poll_qr_login_with_mode(&key, mode).await;
+                                if active_seq.load(Relaxed) != seq {
+                                    return;
+                                }
+                                if let Ok(res) = polled {
                                     let done = res.code == 4 || res.code == 0;
                                     let _ = tx.send(AsyncMsg::KuGouQrPolled {
                                         unikey: key.clone(),
@@ -2301,10 +2331,19 @@ impl AppUi {
                                     });
                                     Self::post_ui_wake(hwnd);
                                     if done {
-                                        break;
+                                        return;
                                     }
                                 }
                             }
+                            let _ = tx.send(AsyncMsg::KuGouQrPolled {
+                                unikey: key,
+                                res: kugou_api::KuGouQrPollResult {
+                                    code: 0,
+                                    message: "二维码已过期，请点击刷新".to_string(),
+                                    ..Default::default()
+                                },
+                            });
+                            Self::post_ui_wake(hwnd);
                         }
                         Err(e) => {
                             let _ = tx.send(AsyncMsg::BannerError(e));
@@ -2314,7 +2353,7 @@ impl AppUi {
                 });
             }
             UiAction::CancelKuGouQrLogin => {
-                self.kugou_qr = None;
+                self.end_kugou_qr();
                 self.qr_zoom_open = false;
             }
             UiAction::PasteKuGouCookie => {
@@ -2345,7 +2384,7 @@ impl AppUi {
                 self.bump_sidebar_epoch();
                 sync_backend_runtime_globals(&self.settings);
                 self.save_settings();
-                self.kugou_qr = None;
+                self.end_kugou_qr();
                 self.kugou_account = kugou_api::KuGouAccountInfo {
                     logged_in: false,
                     message: "已退出登录".to_string(),
