@@ -6982,7 +6982,8 @@ impl AppUi {
                                 preserve_existing: true,
                             },
                         )?;
-                        if export_lrc {
+                        // Lyrics the user already keeps beside the song stay theirs.
+                        if export_lrc && !path_for_write.with_extension("lrc").exists() {
                             if let Some(ref lrc_text) = lyrics_opt {
                                 match crate::audio_tags::write_sidecar_lrc(
                                     &path_for_write,
