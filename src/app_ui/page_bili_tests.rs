@@ -844,6 +844,85 @@ fn bili_shortcuts_and_long_press_speed_boost() {
 }
 
 #[test]
+fn bili_video_without_danmaku_is_paced_by_its_own_frames() {
+    let mut ui = AppUi::new(0);
+    ui.current_monitor_hz = 144;
+    open_stage(&mut ui, 1000);
+    ui.clear_bili_video_startup_wait();
+    ui.bili_video_stage.open_t = 1.0;
+    ui.bili_video_stage.hud_alpha = ui.bili_video_stage.hud_target;
+    ui.is_window_focused = true;
+    ui.theme_crossfade_pending_capture = false;
+    ui.theme_crossfade_t = 0.0;
+    ui.smtc.status = "Playing".to_string();
+    ui.bili_video_stage.danmaku_items = sample_dense_danmaku_48(1.0);
+    assert_eq!(ui.effective_frame_pacing().0, 1, "danmaku alone need every refresh");
+    ui.bili_video_engine
+        .inject_test_frame(320, 180, synthetic_video_frame_bgra(320, 180, 0));
+    assert_eq!(ui.effective_frame_pacing().1, 30);
+    assert!(ui.needs_continuous_animation());
+    ui.current_monitor_hz = 60;
+    assert_eq!(ui.effective_frame_pacing().0, 1);
+    ui.current_monitor_hz = 144;
+    ui.bili_video_stage.danmaku_on_screen = true;
+    assert_eq!(ui.effective_frame_pacing().0, 1);
+}
+
+#[test]
+fn bili_startup_wait_ends_while_the_window_is_out_of_sight() {
+    let mut ui = AppUi::new(0);
+    open_stage(&mut ui, 1000);
+    ui.bili_video_engine.stop();
+    ui.smtc.status = "Playing".to_string();
+    ui.arm_bili_video_startup_wait();
+    ui.bili_video_engine
+        .inject_test_frame(320, 180, synthetic_video_frame_bgra(320, 180, 0));
+
+    ui.step_hidden_bili_video();
+    assert!(ui.bili_video_stage.awaiting_startup_video_ready, "a visible stage waits for its draw");
+
+    ui.pause_motion_art_for_minimize();
+    assert!(ui.hidden_video_wake_ms().is_some());
+    ui.step_hidden_bili_video();
+    assert!(!ui.bili_video_stage.awaiting_startup_video_ready);
+    assert_eq!(ui.smtc.status, "Playing");
+    assert_eq!(ui.hidden_video_wake_ms(), None);
+}
+
+#[test]
+fn bili_sponsor_segments_of_other_parts_are_dropped() {
+    let mut ui = AppUi::new(0);
+    let seg = |uuid: &str, cid| crate::bili_sponsorblock::SponsorSegment {
+        uuid: uuid.to_string(),
+        cid,
+        category: crate::bili_sponsorblock::SponsorBlockCategory::Sponsor,
+        start_sec: 10.0,
+        end_sec: 20.0,
+        action_type: "skip".to_string(),
+    };
+    ui.bili_video_stage.sponsor_segments =
+        vec![seg("this", Some(7)), seg("other", Some(8)), seg("any", None)];
+    ui.drop_other_parts_sponsor_segments();
+    assert_eq!(ui.bili_video_stage.sponsor_segments.len(), 3, "the part is not known yet");
+    ui.bili_video_stage.active_cid = 7;
+    ui.drop_other_parts_sponsor_segments();
+    let left: Vec<&str> =
+        ui.bili_video_stage.sponsor_segments.iter().map(|s| s.uuid.as_str()).collect();
+    assert_eq!(left, ["this", "any"]);
+
+    // Taking back a skip keeps the other report of the same stretch from skipping it again.
+    ui.bili_video_stage.sponsor_undo_toast = Some(super::page_bili_video::BiliSponsorSkipToast {
+        uuid: "this".to_string(),
+        category: crate::bili_sponsorblock::SponsorBlockCategory::Sponsor,
+        from_sec: 10.0,
+        to_sec: 20.0,
+        created_at: Instant::now(),
+    });
+    ui.undo_bili_sponsor_skip();
+    assert!(ui.bili_video_stage.sponsor_skipped_uuids.contains("any"));
+}
+
+#[test]
 fn bili_av_startup_sync_gate_and_up_page_close() {
     let mut ui = AppUi::new(0);
     open_stage(&mut ui, 1000);
@@ -915,6 +994,7 @@ fn sample_dense_danmaku_48(base_sec: f64) -> Vec<crate::bili_danmaku::DanmakuIte
                 timestamp: 1_764_411_420 + i as u64,
                 text: format!("{} #{}", phrases[i % phrases.len()], i + 1),
                 advanced: None,
+                own: false,
             }
         })
         .collect()
@@ -2104,6 +2184,7 @@ fn bili_page_pictures() {
                     timestamp: i as u64,
                     text: t.to_string(),
                     advanced: None,
+                    own: false,
                 })
                 .collect();
             ui.bili_video_stage.danmaku_rev = 1;

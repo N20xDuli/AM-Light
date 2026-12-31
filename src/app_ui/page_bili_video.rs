@@ -163,6 +163,8 @@ pub struct BiliVideoStageState {
     pub danmaku_items: Vec<DanmakuItem>,
     pub danmaku_rev: u64,
     pub danmaku_cache: DanmakuTimelineCache,
+    /// Whether the last frame drew any danmaku.
+    pub danmaku_on_screen: bool,
     pub dm_clock_sec: f64,
     pub danmaku_loading: bool,
     pub danmaku_error: Option<String>,
@@ -330,6 +332,7 @@ impl Default for BiliVideoStageState {
             danmaku_items: Vec::new(),
             danmaku_rev: 0,
             danmaku_cache: DanmakuTimelineCache::default(),
+            danmaku_on_screen: false,
             dm_clock_sec: 0.0,
             danmaku_loading: false,
             danmaku_error: None,
@@ -1261,6 +1264,9 @@ impl AppUi {
         self.bili_video_stage.layout_mode_transition_t = 1.0;
         self.bili_video_stage.last_hover_hit_idx = None;
         self.bili_video_stage.cached_comments.clear();
+        self.bili_video_stage.danmaku_items = Vec::new();
+        self.bili_video_stage.danmaku_cache = DanmakuTimelineCache::default();
+        self.bili_video_stage.danmaku_rev = self.bili_video_stage.danmaku_rev.wrapping_add(1);
         self.bili_video_stage.comments_layout_key = BiliCommentsCacheKey::default();
         self.bili_video_stage.comments_page = 1;
         self.bili_video_stage.comments_next_offset = None;
@@ -1383,6 +1389,11 @@ impl AppUi {
         }
         let track_id = self.smtc.adam_id.clone().unwrap_or_default();
         if !track_id.is_empty() {
+            // The links that just failed are kept for a minute and would only fail again.
+            bilibili_api::forget_playurl(
+                &self.bili_video_stage.active_bvid,
+                self.bili_video_stage.active_cid,
+            );
             self.dispatch_bili_video_and_danmaku(track_id);
         }
     }
@@ -1540,7 +1551,15 @@ impl AppUi {
 
     pub(in crate::app_ui) fn undo_bili_sponsor_skip(&mut self) {
         if let Some(toast) = self.bili_video_stage.sponsor_undo_toast.take() {
-            self.bili_video_stage.sponsor_skipped_uuids.insert(toast.uuid);
+            let stage = &mut self.bili_video_stage;
+            // The same stretch is often reported under several categories.
+            let overlapping = stage
+                .sponsor_segments
+                .iter()
+                .filter(|s| s.start_sec < toast.to_sec && s.end_sec > toast.from_sec)
+                .map(|s| s.uuid.clone());
+            stage.sponsor_skipped_uuids.extend(overlapping);
+            stage.sponsor_skipped_uuids.insert(toast.uuid);
             self.bili_video_stage.sponsor_prompt_seg = None;
             let resume = self.smtc.status == "Playing" || !self.paused_by_user;
             self.on_bili_video_seek_commit(toast.from_sec.max(0.0), Some(resume));
@@ -2285,6 +2304,36 @@ impl AppUi {
         }
     }
 
+    /// Whether the sound is held until the picture is ready.
+    fn bili_video_holds_sound(&self) -> bool {
+        self.bili_video_stage.open
+            && (self.bili_video_stage.awaiting_startup_video_ready
+                || self.bili_video_stage.awaiting_seek_video_ready)
+    }
+
+    /// Drawing the stage is what ends a wait for the picture. Out of sight nothing is drawn, so
+    /// the next video of a queue would stay silent until the window is back.
+    pub(in crate::app_ui) fn step_hidden_bili_video(&mut self) {
+        if self.is_window_minimized && self.bili_video_holds_sound() {
+            self.sync_bili_video_stage_track_and_clock(false);
+        }
+    }
+
+    /// Milliseconds until [`Self::step_hidden_bili_video`] should look again.
+    pub fn hidden_video_wake_ms(&self) -> Option<u32> {
+        self.bili_video_holds_sound().then_some(100)
+    }
+
+    /// A video opened without its part number gets the segments of every part.
+    pub(in crate::app_ui) fn drop_other_parts_sponsor_segments(&mut self) {
+        let cid = self.bili_video_stage.active_cid;
+        if cid > 0 {
+            self.bili_video_stage
+                .sponsor_segments
+                .retain(|seg| seg.cid.is_none_or(|c| c == cid));
+        }
+    }
+
     /// Keeps the Bilibili video decoder strictly synchronized with the master audio clock and
     /// automatically switches or shuts down when the underlying playing track changes.
     pub(in crate::app_ui) fn sync_bili_video_stage_track_and_clock(&mut self, seeked: bool) {
@@ -2350,7 +2399,8 @@ impl AppUi {
             let video_ready = if self.wake_hwnd != 0 {
                 base_video_ready
                     && has_frame
-                    && (active_sid == 0
+                    && (self.is_window_minimized
+                        || active_sid == 0
                         || self.bili_video_stage.presented_frame_session_id == active_sid)
             } else {
                 base_video_ready
@@ -3446,6 +3496,7 @@ impl AppUi {
         // Real-time Direct2D Danmaku Sprite-Batch Overlay clipped to `dm_clip_rect`.
         // Skipped inside `launch_frame` (`skip_danmaku == true`) so `SetTarget` never runs under
         // an active opacity layer.
+        self.bili_video_stage.danmaku_on_screen = false;
         if !skip_danmaku
             && self.bili_video_stage.danmaku_enabled
             && !self.bili_video_stage.danmaku_items.is_empty()
@@ -3472,6 +3523,7 @@ impl AppUi {
                 |txt, fs| r.measure_single_line_text_width(txt, fs, 700),
             );
             if !placed.is_empty() {
+                self.bili_video_stage.danmaku_on_screen = true;
                 r.draw_danmaku_batch(dm_clip_rect, placed);
             }
         }

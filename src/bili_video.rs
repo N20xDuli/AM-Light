@@ -14,7 +14,7 @@
 
 use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::io::{ErrorKind, Read};
@@ -94,6 +94,15 @@ const VIDEO_SEED_BYTES: u64 = 512 * 1024;
 const VIDEO_PROXY_BLOCK_BYTES: u64 = 512 * 1024;
 /// Maximum aligned blocks held in RAM LRU per active video stream (`24 × 512 KiB = 12 MiB`).
 const VIDEO_PROXY_RAM_BLOCKS: usize = 24;
+/// How much playing time the proxy keeps downloaded ahead of the decoder (seconds).
+const VIDEO_PROXY_READ_AHEAD_SEC: f64 = 6.0;
+/// Bounds of that read-ahead in blocks (`1..8 MiB`); what is left of the cache serves short seeks back.
+const VIDEO_PROXY_MIN_AHEAD_BLOCKS: u64 = 2;
+const VIDEO_PROXY_MAX_AHEAD_BLOCKS: u64 = 16;
+/// Blocks read ahead at the same time.
+const VIDEO_PROXY_PREFETCH_TASKS: usize = 2;
+/// Waits between the attempts to fetch a block the decoder needs (network loss, sleep, roaming).
+const VIDEO_PROXY_RETRY_WAITS_MS: [u64; 6] = [500, 1_000, 2_000, 4_000, 8_000, 8_000];
 /// Maximum small `200 OK` (non-Range) body size cached directly in RAM (`12 MiB`).
 const VIDEO_PROXY_MAX_NON_RANGE_BYTES: u64 = VIDEO_PROXY_BLOCK_BYTES * VIDEO_PROXY_RAM_BLOCKS as u64;
 /// Upstream HTTP connect/probe timeout for fast CDN mirror failover (`12 s`).
@@ -603,6 +612,38 @@ pub fn probe_video_codec_capabilities_for_device(
     caps
 }
 
+/// What the attached device can decode. The first call asks Media Foundation, which takes long
+/// enough to drop frames, so the worker does it while the addresses of the video are looked up.
+fn video_capabilities(shared: &(Mutex<SharedVideoState>, Condvar)) -> VideoCodecCapabilities {
+    static PROBING: Mutex<()> = Mutex::new(());
+    let known = || {
+        let st = shared.0.lock().ok()?;
+        st.cached_caps
+            .filter(|c| c.has_dxgi_manager == st.dxva.is_some())
+    };
+    if let Some(caps) = known() {
+        return caps;
+    }
+    let _probing = PROBING.lock();
+    if let Some(caps) = known() {
+        return caps;
+    }
+    let Ok((generation, d3d_dev)) = shared
+        .0
+        .lock()
+        .map(|st| (st.clock.dxva_generation, st.dxva.as_ref().map(|b| b.d3d_dev.clone())))
+    else {
+        return VideoCodecCapabilities::default();
+    };
+    let probed = probe_video_codec_capabilities_for_device(d3d_dev.is_some(), d3d_dev.as_ref());
+    if let Ok(mut st) = shared.0.lock() {
+        if st.clock.dxva_generation == generation {
+            st.cached_caps = Some(probed);
+        }
+    }
+    probed
+}
+
 /// Builds the ordered list of decode backends to attempt for a single `codec`.
 ///
 /// `MediaFoundationHardware` is tried first only when `allow_hw`, `caps.has_dxgi_manager`, and the
@@ -683,20 +724,26 @@ pub fn plan_stream_order(
                 if is_target { 0u8 } else { 1u8 },
                 if is_target { 0u8 } else { cap_tier },
                 if is_target { 0u8 } else { sw_tier },
-                over_cap,
+                u32::from(over_cap),
                 height_dist,
                 Reverse(s.qn),
                 Reverse(s.bandwidth),
                 idx,
             )
         } else {
-            let codec_tier = if has_hw { hw_tier } else { sw_tier };
+            // A graphics card decodes any size, so there the wanted size counts before the codec. On
+            // the processor a cheap codec counts first.
+            let (first, second) = if has_hw {
+                (height_dist, u32::from(hw_tier))
+            } else {
+                (u32::from(sw_tier), height_dist)
+            };
             (
                 over_cap,
                 cap_tier,
-                codec_tier,
                 0u8,
-                height_dist,
+                first,
+                second,
                 Reverse(s.qn),
                 Reverse(s.bandwidth),
                 idx,
@@ -1012,6 +1059,7 @@ pub struct BiliVideoEngine {
     signals: Arc<VideoAtomicSignals>,
     wake_hwnd: Arc<AtomicUsize>,
     startup_hold: Arc<AtomicBool>,
+    hidden: Arc<AtomicBool>,
     preloader: Arc<BiliPortraitPreloader>,
     worker_started: AtomicBool,
     session_counter: AtomicU64,
@@ -1036,6 +1084,7 @@ impl BiliVideoEngine {
             signals,
             wake_hwnd: Arc::new(AtomicUsize::new(0)),
             startup_hold: Arc::new(AtomicBool::new(false)),
+            hidden: Arc::new(AtomicBool::new(false)),
             preloader: Arc::new(BiliPortraitPreloader::new()),
             worker_started: AtomicBool::new(false),
             session_counter: AtomicU64::new(0),
@@ -1062,6 +1111,16 @@ impl BiliVideoEngine {
                 }
                 self.shared.1.notify_all();
             }
+        }
+    }
+
+    /// While the window is out of sight the decoder rests on its last frame; coming back it catches
+    /// up with the sound the way it does after a seek.
+    pub fn set_hidden(&self, hidden: bool) {
+        if self.hidden.swap(hidden, Ordering::AcqRel) != hidden {
+            // Taken so the worker is either before its check or already waiting.
+            let _st = self.shared.0.lock();
+            self.shared.1.notify_all();
         }
     }
 
@@ -1158,7 +1217,7 @@ impl BiliVideoEngine {
 
                 let (video_res, audio_res) = tokio::join!(
                     prefetch_portrait_video_blocks(
-                        &meta.referer,
+                        &meta,
                         &ordered_streams,
                         &preloader.gen,
                         my_gen,
@@ -1414,28 +1473,7 @@ impl BiliVideoEngine {
 
     /// Returns cached (or lazily probed) video codec capabilities for the attached DXGI state.
     pub fn capabilities(&self) -> VideoCodecCapabilities {
-        let (has_dxgi, d3d_dev, cached) = match self.shared.0.lock() {
-            Ok(st) => (
-                st.dxva.is_some(),
-                st.dxva.as_ref().map(|b| b.d3d_dev.clone()),
-                st.cached_caps,
-            ),
-            Err(_) => return VideoCodecCapabilities::default(),
-        };
-        if let Some(c) = cached {
-            if c.has_dxgi_manager == has_dxgi {
-                drop(d3d_dev);
-                return c;
-            }
-        }
-        let probed = probe_video_codec_capabilities_for_device(has_dxgi, d3d_dev.as_ref());
-        drop(d3d_dev);
-        if let Ok(mut st) = self.shared.0.lock() {
-            if st.dxva.is_some() == has_dxgi {
-                st.cached_caps = Some(probed);
-            }
-        }
-        probed
+        video_capabilities(&self.shared)
     }
 
     fn ensure_worker_started(&self) {
@@ -1449,12 +1487,20 @@ impl BiliVideoEngine {
         let shared = Arc::clone(&self.shared);
         let wake_hwnd = Arc::clone(&self.wake_hwnd);
         let startup_hold = Arc::clone(&self.startup_hold);
+        let hidden = Arc::clone(&self.hidden);
         let frame_seq = Arc::clone(&self.frame_seq_counter);
         let inflight = Arc::clone(&self.inflight_download);
         let spawn_res = std::thread::Builder::new()
             .name("am-bili-video".to_string())
             .spawn(move || {
-                video_decoder_worker_loop(shared, wake_hwnd, startup_hold, frame_seq, inflight)
+                video_decoder_worker_loop(
+                    shared,
+                    wake_hwnd,
+                    startup_hold,
+                    hidden,
+                    frame_seq,
+                    inflight,
+                )
             });
         if spawn_res.is_err() {
             self.worker_started.store(false, Ordering::Release);
@@ -1767,10 +1813,11 @@ impl BiliVideoEngine {
                         return;
                     }
                     let stream = &ordered_streams[idx];
-                    if let Ok(seeded) =
+                    if let Ok(mut seeded) =
                         probe_and_seed_video_stream(&referer, stream, active_sess, &shared, &wake)
                             .await
                     {
+                        seeded.renew = renew_links_of(&bvid, cid, stream);
                         let paused_flag = match shared.0.lock() {
                             Ok(st) if st.clock.active && st.clock.session_id == active_sess => {
                                 Arc::clone(&st.proxy_paused)
@@ -1833,10 +1880,12 @@ impl BiliVideoEngine {
     /// Sets the `Resolving` status while playurl metadata is being fetched asynchronously.
     pub fn mark_resolving(&self) {
         self.stop();
+        self.ensure_worker_started();
         if let Ok(mut st) = self.shared.0.lock() {
             st.clock.active = true;
             st.status = Some(BiliVideoStatus::Resolving);
             st.sync_signals();
+            self.shared.1.notify_all();
         }
     }
 
@@ -2363,6 +2412,37 @@ struct VideoProxyStats {
     mirror_failures: AtomicUsize,
     total_bytes: AtomicU64,
     cached_blocks: AtomicUsize,
+    /// The last block the decoder asked for could not be had, so a read error is not its fault.
+    upstream_lost: AtomicBool,
+}
+
+/// Asks for new links to the same stream; the signed ones stop working after about two hours.
+type RenewLinks = Arc<
+    dyn Fn() -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<String>, String>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+fn renew_links_of(bvid: &str, cid: u64, stream: &BiliDashVideoStream) -> Option<RenewLinks> {
+    if bvid.is_empty() || cid == 0 {
+        return None;
+    }
+    let (bvid, qn, codec) = (bvid.to_string(), stream.qn, stream.codec);
+    Some(Arc::new(move || {
+        let bvid = bvid.clone();
+        Box::pin(async move {
+            crate::bilibili_api::renew_dash_video_urls(
+                &bvid,
+                cid,
+                qn,
+                codec,
+                crate::app_ui::active_bili_cookie().as_deref(),
+                crate::app_ui::active_bili_cdn_pref(),
+            )
+            .await
+        })
+    }))
 }
 
 struct SeededVideoStream {
@@ -2371,7 +2451,9 @@ struct SeededVideoStream {
     referer: String,
     total_len: Option<u64>,
     accepts_ranges: bool,
+    bandwidth_bps: u64,
     initial_blocks: Vec<(u64, Arc<Vec<u8>>)>,
+    renew: Option<RenewLinks>,
 }
 
 // ============================================================================
@@ -2577,7 +2659,7 @@ fn collect_video_stream_candidates(meta: &BiliVideoAndDanmakuMeta) -> Vec<BiliDa
 }
 
 async fn prefetch_portrait_video_blocks(
-    referer: &str,
+    meta: &BiliVideoAndDanmakuMeta,
     ordered_streams: &[BiliDashVideoStream],
     gen_atomic: &AtomicU64,
     my_gen: u64,
@@ -2592,7 +2674,7 @@ async fn prefetch_portrait_video_blocks(
             }
             let req = crate::http_client::browser_api()
                 .get(url)
-                .header("Referer", referer)
+                .header("Referer", &meta.referer)
                 .header("Origin", "https://www.bilibili.com")
                 .header("Range", &seed_range)
                 .timeout(Duration::from_secs(8));
@@ -2704,10 +2786,12 @@ async fn prefetch_portrait_video_blocks(
                 SeededVideoStream {
                     urls: stream.urls.clone(),
                     active_idx: url_idx,
-                    referer: referer.to_string(),
+                    referer: meta.referer.clone(),
                     total_len: final_total,
                     accepts_ranges,
+                    bandwidth_bps: stream.bandwidth,
                     initial_blocks,
+                    renew: renew_links_of(&meta.bvid, meta.cid, stream),
                 },
             ));
         }
@@ -2773,7 +2857,32 @@ struct ProxyUpstreamState {
     accepts_ranges: bool,
     cache: BlockCache,
     inflight: HashMap<u64, Arc<tokio::sync::Notify>>,
-    prefetching: HashSet<u64>,
+    renew: Option<RenewLinks>,
+    /// Block last handed to the decoder; reading ahead follows it, also across a seek.
+    read_block: u64,
+    ahead_blocks: u64,
+    prefetch_tasks: usize,
+}
+
+impl ProxyUpstreamState {
+    fn next_block_ahead(&self) -> Option<u64> {
+        if !self.accepts_ranges {
+            return None;
+        }
+        (self.read_block + 1..=self.read_block + self.ahead_blocks)
+            .take_while(|b| {
+                self.total_len
+                    .is_none_or(|t| b.saturating_mul(VIDEO_PROXY_BLOCK_BYTES) < t)
+            })
+            .find(|b| !self.cache.map.contains_key(b) && !self.inflight.contains_key(b))
+    }
+}
+
+/// Blocks to keep ready for a stream of `bandwidth_bps`.
+fn read_ahead_blocks(bandwidth_bps: u64) -> u64 {
+    let bytes = bandwidth_bps as f64 / 8.0 * VIDEO_PROXY_READ_AHEAD_SEC;
+    ((bytes / VIDEO_PROXY_BLOCK_BYTES as f64).ceil() as u64)
+        .clamp(VIDEO_PROXY_MIN_AHEAD_BLOCKS, VIDEO_PROXY_MAX_AHEAD_BLOCKS)
 }
 
 struct InflightGuard {
@@ -2846,7 +2955,15 @@ impl VideoRangeProxy {
 
         let mut cache = BlockCache::new();
         for (idx, bytes) in seeded.initial_blocks {
-            cache.insert(idx, bytes);
+            // A block cut off in transit would leave a hole the decoder can never read past.
+            let start = idx.saturating_mul(VIDEO_PROXY_BLOCK_BYTES);
+            let whole = seeded
+                .total_len
+                .map_or(VIDEO_PROXY_BLOCK_BYTES, |t| t.saturating_sub(start))
+                .min(VIDEO_PROXY_BLOCK_BYTES);
+            if !seeded.accepts_ranges || bytes.len() as u64 >= whole {
+                cache.insert(idx, bytes);
+            }
         }
         let initial_cached_blocks = cache.map.len();
         let seed_accepts_ranges = seeded.accepts_ranges;
@@ -2860,7 +2977,10 @@ impl VideoRangeProxy {
             accepts_ranges: seed_accepts_ranges,
             cache,
             inflight: HashMap::new(),
-            prefetching: HashSet::new(),
+            renew: seeded.renew,
+            read_block: 0,
+            ahead_blocks: read_ahead_blocks(seeded.bandwidth_bps),
+            prefetch_tasks: 0,
         }));
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -2873,16 +2993,16 @@ impl VideoRangeProxy {
             .cached_blocks
             .store(initial_cached_blocks, Ordering::Release);
 
-        // Kick off block-1 prefetch immediately on cold start when only block 0 was seeded
-        // so TCP slow-start never stalls `ReadSample` during the first 1-3 seconds.
+        // Read ahead immediately on cold start when only block 0 was seeded so TCP slow-start
+        // never stalls `ReadSample` during the first 1-3 seconds.
         if seed_accepts_ranges
             && initial_cached_blocks < 2
             && seed_total_len.is_none_or(|t| VIDEO_PROXY_BLOCK_BYTES < t)
         {
-            maybe_spawn_next_block_prefetch(
+            spawn_read_ahead(
                 rt,
                 &state,
-                1,
+                0,
                 &paused,
                 &stop,
                 &notify,
@@ -2962,10 +3082,12 @@ impl Drop for VideoRangeProxy {
 
 async fn wait_proxy_stop(stop: &AtomicBool, notify: &tokio::sync::Notify) {
     loop {
+        // Created before the check: a stop in between still wakes it.
+        let stopped = notify.notified();
         if stop.load(Ordering::Acquire) {
             return;
         }
-        notify.notified().await;
+        stopped.await;
     }
 }
 
@@ -3088,6 +3210,21 @@ async fn write_all_cancelable(
     matches!(res, Ok(Ok(())))
 }
 
+struct BlockFetchError {
+    /// A mirror answered but refused the link, which is what an expired one looks like.
+    refused: bool,
+    msg: String,
+}
+
+impl BlockFetchError {
+    fn stopped() -> Self {
+        Self {
+            refused: false,
+            msg: "视频流代理已停止".to_string(),
+        }
+    }
+}
+
 async fn fetch_block_from_mirrors(
     urls: &[String],
     start_idx: usize,
@@ -3098,9 +3235,12 @@ async fn fetch_block_from_mirrors(
     stop: &AtomicBool,
     notify: &tokio::sync::Notify,
     stats: &VideoProxyStats,
-) -> Result<(usize, Arc<Vec<u8>>, Option<u64>), String> {
+) -> Result<(usize, Arc<Vec<u8>>, Option<u64>), BlockFetchError> {
     if !accepts_ranges {
-        return Err("上游视频节点不支持随机分片范围请求".to_string());
+        return Err(BlockFetchError {
+            refused: false,
+            msg: "上游视频节点不支持随机分片范围请求".to_string(),
+        });
     }
     let start_byte = block_idx.saturating_mul(VIDEO_PROXY_BLOCK_BYTES);
     let mut end_byte = start_byte.saturating_add(VIDEO_PROXY_BLOCK_BYTES - 1);
@@ -3113,10 +3253,11 @@ async fn fetch_block_from_mirrors(
 
     let range_hdr = format!("bytes={start_byte}-{end_byte}");
     let mut last_err = "所有 B 站视频 CDN 节点均不可用".to_string();
+    let mut refused = false;
 
     for offset in 0..urls.len() {
         if stop.load(Ordering::Acquire) {
-            return Err("视频流代理已停止".to_string());
+            return Err(BlockFetchError::stopped());
         }
         let url_idx = (start_idx + offset) % urls.len();
         let url = &urls[url_idx];
@@ -3130,7 +3271,7 @@ async fn fetch_block_from_mirrors(
         let send_fut = tokio::time::timeout(VIDEO_PROXY_CONNECT_TIMEOUT, req.send());
         let resp_res = tokio::select! {
             biased;
-            _ = wait_proxy_stop(stop, notify) => return Err("视频流代理已停止".to_string()),
+            _ = wait_proxy_stop(stop, notify) => return Err(BlockFetchError::stopped()),
             r = send_fut => r,
         };
         let mut resp = match resp_res {
@@ -3148,11 +3289,12 @@ async fn fetch_block_from_mirrors(
         };
 
         let status = resp.status();
-        if status.as_u16() == 416 {
+        if status.as_u16() == 416 && total_len.is_none() {
             return Ok((url_idx, Arc::new(Vec::new()), total_len));
         }
         if !status.is_success() {
             stats.mirror_failures.fetch_add(1, Ordering::Relaxed);
+            refused |= status.is_client_error();
             last_err = format!("视频 CDN 返回 HTTP {}", status.as_u16());
             continue;
         }
@@ -3169,7 +3311,8 @@ async fn fetch_block_from_mirrors(
             .and_then(parse_content_range_total)
             .or(total_len);
 
-        let expected_len = (end_byte - start_byte + 1) as usize;
+        let last_byte = discovered_total.map_or(end_byte, |t| end_byte.min(t.saturating_sub(1)));
+        let expected_len = (last_byte.saturating_sub(start_byte) + 1) as usize;
         let mut data = Vec::with_capacity(expected_len.min(VIDEO_PROXY_BLOCK_BYTES as usize));
         let mut chunk_failed = false;
 
@@ -3177,7 +3320,7 @@ async fn fetch_block_from_mirrors(
             let chunk_fut = tokio::time::timeout(VIDEO_PROXY_CHUNK_IDLE_TIMEOUT, resp.chunk());
             let chunk_res = tokio::select! {
                 biased;
-                _ = wait_proxy_stop(stop, notify) => return Err("视频流代理已停止".to_string()),
+                _ = wait_proxy_stop(stop, notify) => return Err(BlockFetchError::stopped()),
                 r = chunk_fut => r,
             };
             match chunk_res {
@@ -3208,72 +3351,48 @@ async fn fetch_block_from_mirrors(
         if chunk_failed {
             continue;
         }
+        if discovered_total.is_some() && data.len() < expected_len {
+            // Kept, it would leave a hole the decoder can never read past.
+            stats.mirror_failures.fetch_add(1, Ordering::Relaxed);
+            last_err = "视频分片不完整".to_string();
+            continue;
+        }
         stats.upstream_block_hits.fetch_add(1, Ordering::Relaxed);
         return Ok((url_idx, Arc::new(data), discovered_total));
     }
 
-    Err(last_err)
+    Err(BlockFetchError {
+        refused,
+        msg: last_err,
+    })
 }
 
-async fn get_or_fetch_proxy_block(
+/// Fetches a block, trying again while the network is away and with new links once the old ones are
+/// refused. Reading ahead (`patient == false`) gives up at once: the block is asked for again when
+/// the decoder gets there.
+async fn fetch_block_with_retries(
     state: &Arc<tokio::sync::Mutex<ProxyUpstreamState>>,
     block_idx: u64,
+    patient: bool,
     stop: &AtomicBool,
     notify: &tokio::sync::Notify,
     stats: &VideoProxyStats,
-) -> Result<(Arc<Vec<u8>>, Option<u64>), String> {
+) -> Result<(usize, Arc<Vec<u8>>, Option<u64>), String> {
+    let mut waits = VIDEO_PROXY_RETRY_WAITS_MS.iter();
+    let mut may_renew = true;
     loop {
-        if stop.load(Ordering::Acquire) {
-            return Err("视频流代理已停止".to_string());
-        }
-
-        let (wait_notify, fetch_params) = {
-            let mut guard = state.lock().await;
-            if let Some(cached) = guard.cache.get(block_idx) {
-                return Ok((cached, guard.total_len));
-            }
-            if let Some(total) = guard.total_len {
-                if block_idx.saturating_mul(VIDEO_PROXY_BLOCK_BYTES) >= total {
-                    return Ok((Arc::new(Vec::new()), Some(total)));
-                }
-            }
-            if let Some(existing) = guard.inflight.get(&block_idx) {
-                (Some(Arc::clone(existing)), None)
-            } else {
-                let n = Arc::new(tokio::sync::Notify::new());
-                guard.inflight.insert(block_idx, Arc::clone(&n));
-                (
-                    None,
-                    Some((
-                        n,
-                        guard.urls.clone(),
-                        guard.active_url_idx,
-                        guard.referer.clone(),
-                        guard.total_len,
-                        guard.accepts_ranges,
-                    )),
-                )
-            }
+        let (urls, active_idx, referer, total_len, accepts_ranges, renew) = {
+            let guard = state.lock().await;
+            (
+                guard.urls.clone(),
+                guard.active_url_idx,
+                guard.referer.clone(),
+                guard.total_len,
+                guard.accepts_ranges,
+                guard.renew.clone(),
+            )
         };
-
-        if let Some(wait_n) = wait_notify {
-            tokio::select! {
-                biased;
-                _ = wait_proxy_stop(stop, notify) => return Err("视频流代理已停止".to_string()),
-                _ = wait_n.notified() => {}
-            }
-            continue;
-        }
-
-        let (block_notify, urls, active_idx, referer, total_len, accepts_ranges) =
-            fetch_params.expect("fetch_params present when not waiting");
-        let _inflight_guard = InflightGuard {
-            state: Arc::clone(state),
-            block_idx,
-            notify: Arc::clone(&block_notify),
-        };
-
-        let (used_idx, data, discovered_total) = fetch_block_from_mirrors(
+        let err = match fetch_block_from_mirrors(
             &urls,
             active_idx,
             &referer,
@@ -3284,7 +3403,106 @@ async fn get_or_fetch_proxy_block(
             notify,
             stats,
         )
-        .await?;
+        .await
+        {
+            Ok(v) => {
+                if patient {
+                    stats.upstream_lost.store(false, Ordering::Release);
+                }
+                return Ok(v);
+            }
+            Err(e) => e,
+        };
+        if !patient || !accepts_ranges || stop.load(Ordering::Acquire) {
+            return Err(err.msg);
+        }
+        if let Some(renew) = renew.filter(|_| err.refused && may_renew) {
+            let fresh = tokio::select! {
+                biased;
+                _ = wait_proxy_stop(stop, notify) => return Err(err.msg),
+                r = renew() => r,
+            };
+            if let Ok(fresh) = fresh {
+                may_renew = false;
+                if !fresh.is_empty() {
+                    let mut guard = state.lock().await;
+                    guard.urls = fresh;
+                    guard.active_url_idx = 0;
+                    continue;
+                }
+            }
+        }
+        let Some(&wait_ms) = waits.next() else {
+            stats.upstream_lost.store(true, Ordering::Release);
+            return Err(err.msg);
+        };
+        tokio::select! {
+            biased;
+            _ = wait_proxy_stop(stop, notify) => return Err(err.msg),
+            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+        }
+    }
+}
+
+async fn get_or_fetch_proxy_block(
+    state: &Arc<tokio::sync::Mutex<ProxyUpstreamState>>,
+    block_idx: u64,
+    patient: bool,
+    stop: &AtomicBool,
+    notify: &tokio::sync::Notify,
+    stats: &VideoProxyStats,
+) -> Result<(Arc<Vec<u8>>, Option<u64>), String> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err("视频流代理已停止".to_string());
+        }
+
+        let (block_notify, is_ours) = {
+            let mut guard = state.lock().await;
+            if let Some(cached) = guard.cache.get(block_idx) {
+                return Ok((cached, guard.total_len));
+            }
+            if let Some(total) = guard.total_len {
+                if block_idx.saturating_mul(VIDEO_PROXY_BLOCK_BYTES) >= total {
+                    return Ok((Arc::new(Vec::new()), Some(total)));
+                }
+            }
+            if let Some(existing) = guard.inflight.get(&block_idx) {
+                (Arc::clone(existing), false)
+            } else {
+                let n = Arc::new(tokio::sync::Notify::new());
+                guard.inflight.insert(block_idx, Arc::clone(&n));
+                (n, true)
+            }
+        };
+
+        if !is_ours {
+            let arrived = block_notify.notified();
+            // It may have arrived between the look above and this wait, which would then never end.
+            let still_loading = state
+                .lock()
+                .await
+                .inflight
+                .get(&block_idx)
+                .is_some_and(|n| Arc::ptr_eq(n, &block_notify));
+            if still_loading {
+                tokio::select! {
+                    biased;
+                    _ = wait_proxy_stop(stop, notify) => return Err("视频流代理已停止".to_string()),
+                    _ = arrived => {}
+                }
+            }
+            continue;
+        }
+
+        let _inflight_guard = InflightGuard {
+            state: Arc::clone(state),
+            block_idx,
+            notify: Arc::clone(&block_notify),
+        };
+
+        let (used_idx, data, discovered_total) =
+            fetch_block_with_retries(state, block_idx, patient, stop, notify, stats).await?;
 
         let mut guard = state.lock().await;
         guard.active_url_idx = used_idx;
@@ -3307,55 +3525,49 @@ async fn get_or_fetch_proxy_block(
     }
 }
 
-fn maybe_spawn_next_block_prefetch(
+/// Notes that the decoder has got `read_block` and keeps the next blocks coming.
+fn spawn_read_ahead(
     rt: &tokio::runtime::Handle,
     state: &Arc<tokio::sync::Mutex<ProxyUpstreamState>>,
-    next_block: u64,
-    paused: &AtomicBool,
+    read_block: u64,
+    paused: &Arc<AtomicBool>,
     stop: &Arc<AtomicBool>,
     notify: &Arc<tokio::sync::Notify>,
     stats: &Arc<VideoProxyStats>,
 ) {
-    if stop.load(Ordering::Acquire) || paused.load(Ordering::Acquire) {
-        return;
-    }
-    let state_clone = Arc::clone(state);
-    let stop_clone = Arc::clone(stop);
-    let notify_clone = Arc::clone(notify);
-    let stats_clone = Arc::clone(stats);
+    let state = Arc::clone(state);
+    let paused = Arc::clone(paused);
+    let stop = Arc::clone(stop);
+    let notify = Arc::clone(notify);
+    let stats = Arc::clone(stats);
     rt.spawn(async move {
-        let should_fetch = {
-            let mut guard = state_clone.lock().await;
-            if let Some(total) = guard.total_len {
-                if next_block.saturating_mul(VIDEO_PROXY_BLOCK_BYTES) >= total {
-                    return;
-                }
+        {
+            let mut guard = state.lock().await;
+            guard.read_block = read_block;
+            if guard.prefetch_tasks >= VIDEO_PROXY_PREFETCH_TASKS {
+                return;
             }
-            if !guard.accepts_ranges
-                || guard.prefetching.len() >= 2
-                || guard.prefetching.contains(&next_block)
-                || guard.cache.map.contains_key(&next_block)
-                || guard.inflight.contains_key(&next_block)
-            {
-                false
-            } else {
-                guard.prefetching.insert(next_block);
-                true
-            }
-        };
-        if !should_fetch {
-            return;
+            guard.prefetch_tasks += 1;
         }
-        let _ = get_or_fetch_proxy_block(
-            &state_clone,
-            next_block,
-            &stop_clone,
-            &notify_clone,
-            &stats_clone,
-        )
-        .await;
-        let mut guard = state_clone.lock().await;
-        guard.prefetching.remove(&next_block);
+        loop {
+            let next = if stop.load(Ordering::Acquire) || paused.load(Ordering::Acquire) {
+                None
+            } else {
+                state.lock().await.next_block_ahead()
+            };
+            let fetched = match next {
+                Some(block) => {
+                    get_or_fetch_proxy_block(&state, block, false, &stop, &notify, &stats).await
+                }
+                None => break,
+            };
+            // Nothing comes behind the end of a stream whose length is unknown.
+            if fetched.is_ok_and(|(data, _)| !data.is_empty()) {
+                continue;
+            }
+            break;
+        }
+        state.lock().await.prefetch_tasks -= 1;
     });
 }
 
@@ -3463,13 +3675,15 @@ async fn serve_proxy_connection(
             let block_idx = pos / VIDEO_PROXY_BLOCK_BYTES;
             let block_off = (pos % VIDEO_PROXY_BLOCK_BYTES) as usize;
 
-            let Ok((block_bytes, known_total)) =
-                get_or_fetch_proxy_block(&state, block_idx, &stop, &notify, &stats).await
+            let Ok((block_bytes, _)) =
+                get_or_fetch_proxy_block(&state, block_idx, true, &stop, &notify, &stats).await
             else {
                 aborted = true;
                 break;
             };
             if block_bytes.is_empty() || block_off >= block_bytes.len() {
+                // Less than the announced length: only closing tells the client.
+                aborted = range_end_opt.is_some();
                 break;
             }
 
@@ -3495,22 +3709,7 @@ async fn serve_proxy_connection(
             }
             pos = pos.saturating_add(to_send as u64);
 
-            for ahead in 1..=2u64 {
-                let prefetch_blk = block_idx + ahead;
-                if known_total
-                    .is_none_or(|t| prefetch_blk.saturating_mul(VIDEO_PROXY_BLOCK_BYTES) < t)
-                {
-                    maybe_spawn_next_block_prefetch(
-                        &rt,
-                        &state,
-                        prefetch_blk,
-                        &paused,
-                        &stop,
-                        &notify,
-                        &stats,
-                    );
-                }
-            }
+            spawn_read_ahead(&rt, &state, block_idx, &paused, &stop, &notify, &stats);
         }
 
         if aborted || conn_close || close_after_unknown_len {
@@ -3653,7 +3852,9 @@ async fn probe_and_seed_video_stream(
             referer: referer.to_string(),
             total_len: final_total,
             accepts_ranges,
+            bandwidth_bps: stream.bandwidth,
             initial_blocks,
+            renew: None,
         });
     }
 
@@ -3665,8 +3866,8 @@ fn spawn_stream_start(
     rt: &tokio::runtime::Handle,
     sess_id: u64,
     start_idx: usize,
-    _bvid: String,
-    _cid: u64,
+    bvid: String,
+    cid: u64,
     referer: String,
     ordered_streams: Vec<BiliDashVideoStream>,
     shared: Arc<(Mutex<SharedVideoState>, Condvar)>,
@@ -3683,7 +3884,8 @@ fn spawn_stream_start(
             }
             let stream = &ordered_streams[idx];
             match probe_and_seed_video_stream(&referer, stream, sess_id, &shared, &wake).await {
-                Ok(seeded) => {
+                Ok(mut seeded) => {
+                    seeded.renew = renew_links_of(&bvid, cid, stream);
                     let paused_flag = match shared.0.lock() {
                         Ok(st) if st.clock.active && st.clock.session_id == sess_id => {
                             Arc::clone(&st.proxy_paused)
@@ -7384,6 +7586,7 @@ fn video_decoder_worker_loop(
     shared: Arc<(Mutex<SharedVideoState>, Condvar)>,
     wake_hwnd: Arc<AtomicUsize>,
     startup_hold: Arc<AtomicBool>,
+    hidden: Arc<AtomicBool>,
     frame_seq: Arc<AtomicU64>,
     inflight_download: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
 ) {
@@ -7420,6 +7623,15 @@ fn video_decoder_worker_loop(
                         drop_slot_outside_lock = true;
                         break Some((guard.clock.clone(), None, None));
                     }
+                    if guard.clock.active && guard.cached_caps.is_none() {
+                        drop(guard);
+                        let _ = video_capabilities(&shared);
+                        let Ok(g) = shared.0.lock() else {
+                            break None;
+                        };
+                        guard = g;
+                        continue;
+                    }
                     guard = match shared.1.wait(guard) {
                         Ok(g) => g,
                         Err(e) => {
@@ -7444,14 +7656,16 @@ fn video_decoder_worker_loop(
                         || slot.dxva_generation != guard.clock.dxva_generation
                         || slot.hw_requested != guard.clock.hw_accel_enabled
                 });
-                let paused_with_frame = !effective_playing_now
+                let is_hidden = hidden.load(Ordering::Acquire);
+                let resting_with_frame = (is_hidden || !effective_playing_now)
                     && guard.latest_frame.is_some()
                     && guard.clock.seek_epoch == last_seek_epoch
                     && active_slot.as_ref().is_some_and(|slot| slot.catch_up.is_none())
                     && !config_changed;
-                if paused_with_frame {
+                if resting_with_frame {
                     was_playing = false;
-                    let next_guard = if !held_startup
+                    let next_guard = if !is_hidden
+                        && !held_startup
                         && live_now.active
                         && guard.clock.is_playing
                         && !live_now.is_playing
@@ -8136,7 +8350,12 @@ fn video_decoder_worker_loop(
                 drop(decoder);
                 errors.push(format!("{}: {err}", reported_backend.badge_label()));
 
-                let next_attempt = attempt_idx.saturating_add(1);
+                let stream_lost = shared.0.lock().is_ok_and(|st| {
+                    st.proxy
+                        .as_ref()
+                        .is_some_and(|p| p.stats.upstream_lost.swap(false, Ordering::AcqRel))
+                });
+                let next_attempt = attempt_idx + usize::from(!stream_lost);
                 if let Some((new_idx, mut new_decoder, first_frame)) = open_slot_from_attempt(
                     mf_opt,
                     &source,
@@ -8443,6 +8662,14 @@ mod tests {
         // Auto + HW: within cap (<=1080), HEVC > AV1 > AVC, then above cap (4K HEVC).
         let auto_hw = plan_stream_order(&streams, BiliVideoCodecPref::Auto, 1080, all_hw, true);
         assert_eq!(auto_hw, vec![1, 2, 0, 3, 4]);
+
+        // A codec the video offers only in a small size does not lower the picture.
+        let mut few_hevc = streams.clone();
+        few_hevc.remove(1);
+        few_hevc.push(make_stream(32, 480, BiliVideoCodec::Hevc, 400_000));
+        few_hevc.retain(|s| s.codec != BiliVideoCodec::Av1);
+        let best = plan_stream_order(&few_hevc, BiliVideoCodecPref::Auto, 1080, all_hw, true)[0];
+        assert_eq!((few_hevc[best].codec, few_hevc[best].height), (BiliVideoCodec::Avc, 1080));
 
         // Auto + SW-only: AVC > HEVC > AV1, with undecodable AV1 below decodable AVC/HEVC.
         let sw_caps = VideoCodecCapabilities {
@@ -9094,6 +9321,126 @@ mod tests {
         good_abort.abort();
     }
 
+    fn seeded_for_test(
+        url: String,
+        total: usize,
+        bandwidth_bps: u64,
+        renew: Option<RenewLinks>,
+    ) -> SeededVideoStream {
+        SeededVideoStream {
+            urls: vec![url],
+            active_idx: 0,
+            referer: "https://www.bilibili.com".to_string(),
+            total_len: Some(total as u64),
+            accepts_ranges: true,
+            bandwidth_bps,
+            initial_blocks: Vec::new(),
+            renew,
+        }
+    }
+
+    #[tokio::test]
+    async fn video_range_proxy_asks_for_new_links_once_the_old_ones_are_refused() {
+        let payload: Arc<Vec<u8>> = Arc::new((0..900_000).map(|i| (i % 251) as u8).collect());
+        let (dead_url, dead_hits, dead_abort) =
+            spawn_mock_range_origin(Arc::clone(&payload), true).await;
+        let (live_url, live_hits, live_abort) =
+            spawn_mock_range_origin(Arc::clone(&payload), false).await;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let asked_in = Arc::clone(&asked);
+        let renew: RenewLinks = Arc::new(move || {
+            asked_in.fetch_add(1, Ordering::Relaxed);
+            let url = live_url.clone();
+            Box::pin(async move { Ok(vec![url]) })
+        });
+        let seeded = seeded_for_test(dead_url, payload.len(), 0, Some(renew));
+        let paused = Arc::new(AtomicBool::new(true));
+        let proxy = VideoRangeProxy::start(&tokio::runtime::Handle::current(), seeded, paused)
+            .expect("proxy starts");
+        let body = reqwest::Client::new()
+            .get(proxy.local_url())
+            .header("Range", "bytes=0-")
+            .send()
+            .await
+            .expect("GET succeeds")
+            .bytes()
+            .await
+            .expect("whole body");
+        assert_eq!(body.as_ref(), payload.as_slice());
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert_eq!(dead_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(live_hits.load(Ordering::Relaxed), 2);
+        assert!(!proxy.stats.upstream_lost.load(Ordering::Relaxed));
+        dead_abort.abort();
+        live_abort.abort();
+    }
+
+    #[tokio::test]
+    async fn video_range_proxy_fetches_a_seeded_block_that_was_cut_off_again() {
+        let payload: Arc<Vec<u8>> = Arc::new((0..900_000).map(|i| (i % 251) as u8).collect());
+        let (url, hits, abort) = spawn_mock_range_origin(Arc::clone(&payload), false).await;
+        let mut seeded = seeded_for_test(url, payload.len(), 0, None);
+        seeded.initial_blocks = vec![(0, Arc::new(payload[..100_000].to_vec()))];
+        let paused = Arc::new(AtomicBool::new(true));
+        let proxy = VideoRangeProxy::start(&tokio::runtime::Handle::current(), seeded, paused)
+            .expect("proxy starts");
+        let body = reqwest::Client::new()
+            .get(proxy.local_url())
+            .header("Range", "bytes=0-")
+            .send()
+            .await
+            .expect("GET succeeds")
+            .bytes()
+            .await
+            .expect("whole body");
+        assert_eq!(body.as_ref(), payload.as_slice());
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        abort.abort();
+    }
+
+    #[test]
+    fn worker_learns_the_codecs_while_a_video_is_looked_up() {
+        let eng = BiliVideoEngine::new();
+        eng.mark_resolving();
+        let known = || eng.shared.0.lock().unwrap().cached_caps.is_some();
+        let started = Instant::now();
+        while !known() && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(known());
+    }
+
+    #[test]
+    fn read_ahead_covers_seconds_of_the_stream_and_follows_the_reader() {
+        assert_eq!(read_ahead_blocks(0), VIDEO_PROXY_MIN_AHEAD_BLOCKS);
+        assert_eq!(read_ahead_blocks(3_000_000), 5);
+        assert_eq!(read_ahead_blocks(40_000_000), VIDEO_PROXY_MAX_AHEAD_BLOCKS);
+
+        let mut st = ProxyUpstreamState {
+            urls: Vec::new(),
+            active_url_idx: 0,
+            referer: String::new(),
+            total_len: Some(VIDEO_PROXY_BLOCK_BYTES * 10 + 1),
+            accepts_ranges: true,
+            cache: BlockCache::new(),
+            inflight: HashMap::new(),
+            renew: None,
+            read_block: 0,
+            ahead_blocks: 3,
+            prefetch_tasks: 0,
+        };
+        st.cache.insert(1, Arc::new(vec![1]));
+        st.inflight.insert(2, Arc::new(tokio::sync::Notify::new()));
+        assert_eq!(st.next_block_ahead(), Some(3));
+        st.cache.insert(3, Arc::new(vec![1]));
+        assert_eq!(st.next_block_ahead(), None);
+        // After a seek close to the end only what is left of the file counts.
+        st.read_block = 9;
+        assert_eq!(st.next_block_ahead(), Some(10));
+        st.cache.insert(10, Arc::new(vec![1]));
+        assert_eq!(st.next_block_ahead(), None);
+    }
+
     #[test]
     fn real_mp4_fixtures_decode_over_http_range_proxy() {
         let Ok(dir) = std::env::var("AM_LIGHT_REAL_MP4_DIR") else {
@@ -9349,7 +9696,9 @@ mod tests {
                 referer: "https://www.bilibili.com".to_string(),
                 total_len: Some(2_000_000),
                 accepts_ranges: true,
+                bandwidth_bps: 2_000_000,
                 initial_blocks: vec![(0, Arc::new(vec![0u8; 4096]))],
+                renew: None,
             },
             stored_at,
         };
