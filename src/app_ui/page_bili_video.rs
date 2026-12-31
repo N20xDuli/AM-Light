@@ -1540,7 +1540,15 @@ impl AppUi {
 
     pub(in crate::app_ui) fn undo_bili_sponsor_skip(&mut self) {
         if let Some(toast) = self.bili_video_stage.sponsor_undo_toast.take() {
-            self.bili_video_stage.sponsor_skipped_uuids.insert(toast.uuid);
+            let stage = &mut self.bili_video_stage;
+            // The same stretch is often reported under several categories.
+            let overlapping = stage
+                .sponsor_segments
+                .iter()
+                .filter(|s| s.start_sec < toast.to_sec && s.end_sec > toast.from_sec)
+                .map(|s| s.uuid.clone());
+            stage.sponsor_skipped_uuids.extend(overlapping);
+            stage.sponsor_skipped_uuids.insert(toast.uuid);
             self.bili_video_stage.sponsor_prompt_seg = None;
             let resume = self.smtc.status == "Playing" || !self.paused_by_user;
             self.on_bili_video_seek_commit(toast.from_sec.max(0.0), Some(resume));
@@ -2303,6 +2311,16 @@ impl AppUi {
     /// Milliseconds until [`Self::step_hidden_bili_video`] should look again.
     pub fn hidden_video_wake_ms(&self) -> Option<u32> {
         self.bili_video_holds_sound().then_some(100)
+    }
+
+    /// A video opened without its part number gets the segments of every part.
+    pub(in crate::app_ui) fn drop_other_parts_sponsor_segments(&mut self) {
+        let cid = self.bili_video_stage.active_cid;
+        if cid > 0 {
+            self.bili_video_stage
+                .sponsor_segments
+                .retain(|seg| seg.cid.is_none_or(|c| c == cid));
+        }
     }
 
     /// Keeps the Bilibili video decoder strictly synchronized with the master audio clock and

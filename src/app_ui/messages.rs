@@ -3843,6 +3843,7 @@ impl AppUi {
                             Ok(meta) => {
                                 self.bili_video_stage.active_bvid = meta.bvid.clone();
                                 self.bili_video_stage.active_cid = meta.cid;
+                                self.drop_other_parts_sponsor_segments();
                                 self.bili_video_stage.available_heights =
                                     meta.available_heights.clone();
                                 let launch_blocking =
@@ -4405,6 +4406,7 @@ impl AppUi {
                             || self.bili_video_stage.active_cid == cid)
                     {
                         self.bili_video_stage.sponsor_segments = segments;
+                        self.drop_other_parts_sponsor_segments();
                     }
                 }
                 AsyncMsg::BiliCloudDanmakuFiltersLoaded(res) => {

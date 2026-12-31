@@ -865,6 +865,39 @@ fn bili_startup_wait_ends_while_the_window_is_out_of_sight() {
 }
 
 #[test]
+fn bili_sponsor_segments_of_other_parts_are_dropped() {
+    let mut ui = AppUi::new(0);
+    let seg = |uuid: &str, cid| crate::bili_sponsorblock::SponsorSegment {
+        uuid: uuid.to_string(),
+        cid,
+        category: crate::bili_sponsorblock::SponsorBlockCategory::Sponsor,
+        start_sec: 10.0,
+        end_sec: 20.0,
+        action_type: "skip".to_string(),
+    };
+    ui.bili_video_stage.sponsor_segments =
+        vec![seg("this", Some(7)), seg("other", Some(8)), seg("any", None)];
+    ui.drop_other_parts_sponsor_segments();
+    assert_eq!(ui.bili_video_stage.sponsor_segments.len(), 3, "the part is not known yet");
+    ui.bili_video_stage.active_cid = 7;
+    ui.drop_other_parts_sponsor_segments();
+    let left: Vec<&str> =
+        ui.bili_video_stage.sponsor_segments.iter().map(|s| s.uuid.as_str()).collect();
+    assert_eq!(left, ["this", "any"]);
+
+    // Taking back a skip keeps the other report of the same stretch from skipping it again.
+    ui.bili_video_stage.sponsor_undo_toast = Some(super::page_bili_video::BiliSponsorSkipToast {
+        uuid: "this".to_string(),
+        category: crate::bili_sponsorblock::SponsorBlockCategory::Sponsor,
+        from_sec: 10.0,
+        to_sec: 20.0,
+        created_at: Instant::now(),
+    });
+    ui.undo_bili_sponsor_skip();
+    assert!(ui.bili_video_stage.sponsor_skipped_uuids.contains("any"));
+}
+
+#[test]
 fn bili_av_startup_sync_gate_and_up_page_close() {
     let mut ui = AppUi::new(0);
     open_stage(&mut ui, 1000);
