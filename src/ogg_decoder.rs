@@ -262,6 +262,20 @@ pub(crate) fn extract_audio_meta(
     (sr, ch, bps, if dur_sec.is_finite() { dur_sec.max(0.0) } else { 0.0 })
 }
 
+/// Samples an Opus stream begins with that are not part of the song (RFC 7845); neither the
+/// demuxer nor the decoder takes them away.
+fn opus_pre_skip(params: &AudioCodecParameters) -> i64 {
+    params
+        .extra_data
+        .as_deref()
+        .filter(|head| {
+            params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS
+                && head.starts_with(b"OpusHead")
+        })
+        .and_then(|head| head.get(10..12))
+        .map_or(0, |b| i64::from(u16::from_le_bytes([b[0], b[1]])))
+}
+
 /// Scans the tail of a seekable OGG file for the last valid `OggS` page's granule position to
 /// estimate total duration when container probing did not populate `track.duration`.
 fn estimate_ogg_duration_from_tail<R: Read + Seek>(
@@ -545,6 +559,8 @@ pub struct OggAudioReader {
     /// WAVE speaker bit of each interleaved channel, empty when the stream names no positions.
     pub src_ch_positions: Vec<u32>,
     is_opus: bool,
+    /// See [`opus_pre_skip`]; in frames at 48 kHz, which is also what Opus timestamps count.
+    pre_skip: i64,
     pub native_sr: u32,
     pub native_ch: u16,
     pub native_bps: Option<u16>,
@@ -661,6 +677,9 @@ impl OggAudioReader {
             }
         }
 
+        let pre_skip = opus_pre_skip(&audio_params);
+        let file_dur_sec = (file_dur_sec - pre_skip as f64 / 48_000.0).max(0.0);
+
         Ok(Self {
             format,
             codecs,
@@ -672,6 +691,7 @@ impl OggAudioReader {
             src_ch,
             src_ch_positions: channel_positions(audio_params.channels.as_ref(), is_opus),
             is_opus,
+            pre_skip,
             native_sr: src_sr,
             native_ch: src_ch.min(u16::MAX as usize) as u16,
             native_bps,
@@ -700,7 +720,8 @@ impl OggAudioReader {
             target_sec.max(0.0)
         } else {
             0.0
-        } + self.clip.map_or(0.0, |c| c.start_sec);
+        } + self.clip.map_or(0.0, |c| c.start_sec)
+            + self.pre_skip as f64 / 48_000.0;
         let time = Time::try_from_secs_f64(clamped).unwrap_or(Time::ZERO);
         let seek_res = self
             .format
@@ -729,7 +750,8 @@ impl OggAudioReader {
                     .and_then(|tb| tb.calc_time(seeked.actual_ts))
                     .map(|t| (t.as_nanos() as f64) * 1e-9)
                     .unwrap_or(clamped)
-                    .max(0.0);
+                    .max(0.0)
+                    - self.pre_skip as f64 / 48_000.0;
                 Ok(())
             }
             Err(e) => Err(format!("内置 OGG 定位失败 ({clamped:.2}s): {e}")),
@@ -758,6 +780,7 @@ impl OggAudioReader {
                             self.track_id = track.id;
                             self.time_base = track.time_base;
                             self.start_ts = track.start_ts;
+                            self.pre_skip = opus_pre_skip(&audio_params);
                             self.decoder = self
                                 .codecs
                                 .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
@@ -824,7 +847,7 @@ impl OggAudioReader {
                 Err(e) => return Err(format!("内置 OGG 解码错误: {e}")),
             };
 
-            let frames = decoded.frames();
+            let mut frames = decoded.frames();
             if frames == 0 {
                 continue;
             }
@@ -846,7 +869,20 @@ impl OggAudioReader {
             out.resize(total_samples, 0.0);
             decoded.copy_to_slice_interleaved::<f32, _>(&mut out[..total_samples]);
 
-            let rel_ts = packet.pts.get().saturating_sub(self.start_ts.get());
+            // Frames before zero are not part of the song.
+            let origin = self.start_ts.get().max(0) + self.pre_skip;
+            let mut rel_ts = packet.pts.get().saturating_sub(origin);
+            if self.is_opus && buf_sr == 48_000 {
+                let end = frames.saturating_sub(packet.trim_end.get() as usize);
+                let first = (-rel_ts).max(0) as usize;
+                if first >= end {
+                    continue;
+                }
+                out.truncate(end * buf_ch);
+                out.drain(..first * buf_ch);
+                frames = end - first;
+                rel_ts += first as i64;
+            }
             let sample_start_sec = if let Some(tb) = self.time_base {
                 tb.calc_time(Timestamp::new(rel_ts.max(0)))
                     .map(|t| (t.as_nanos() as f64) * 1e-9)
@@ -1031,6 +1067,41 @@ mod tests {
     }
 
     #[test]
+    fn opus_songs_have_neither_the_encoders_lead_in_nor_its_padding() {
+        // As an encoder writes it: the last page ends 300 frames before its packet does.
+        let mut bytes = synthesize_valid_ogg_opus_bytes(10);
+        let last = bytes.len() - 31;
+        assert_eq!(&bytes[last..last + 4], b"OggS");
+        let end = 10 * 960 - 300u64;
+        bytes.truncate(last);
+        bytes.extend_from_slice(&build_ogg_page(0x04, end, 0x1A2B_3C4D, 11, &[&[0xFC, 0xFF, 0xFE]]));
+        let mut hint = Hint::new();
+        hint.with_extension("opus");
+        let mut reader =
+            OggAudioReader::from_media_source(Box::new(Cursor::new(bytes)), &hint, None).unwrap();
+        let mut read_all = |from: Option<f64>| {
+            if let Some(sec) = from {
+                reader.seek_to(sec).unwrap();
+            }
+            let (mut buf, mut first, mut frames_read) = (Vec::new(), None, 0);
+            while let OggReadChunk::Data { frames, sample_start_sec, .. } =
+                reader.read_interleaved_f32(&mut buf).unwrap()
+            {
+                assert_eq!(buf.len(), frames * 2);
+                first.get_or_insert(sample_start_sec);
+                frames_read += frames;
+            }
+            (first.unwrap(), frames_read as f64 / 48_000.0)
+        };
+        let song = (end - 312) as f64 / 48_000.0;
+        for from in [None, Some(0.0), Some(0.1)] {
+            let (first, length) = read_all(from);
+            assert!((first + length - song).abs() < 1e-6, "{first} + {length} != {song}");
+            assert!((0.0..=from.unwrap_or(0.0)).contains(&first));
+        }
+    }
+
+    #[test]
     fn built_in_ogg_reader_decodes_seeks_and_reaches_eof_on_real_ogg_opus_file() {
         let bytes = synthesize_valid_ogg_opus_bytes(40); // 40 * 20ms = 0.80s @ 48 kHz
         let tmp = std::env::temp_dir().join(format!(
@@ -1075,10 +1146,8 @@ mod tests {
                 OggReadChunk::EndOfStream => break,
             }
         }
-        assert!(
-            total_frames >= 35_000,
-            "expected ~38088 decoded frames (40*960 - 312 pre-skip), got {total_frames}"
-        );
+        assert_eq!(total_frames, 40 * 960 - 312, "without the pre-skip");
+        assert!((reader.file_dur_sec - total_frames as f64 / 48_000.0).abs() < 1e-6);
 
         // Seek back to 0.40s and verify resumed playback emits aligned timestamps and finishes cleanly
         reader.seek_to(0.40).expect("seek inside .ogg must succeed");
