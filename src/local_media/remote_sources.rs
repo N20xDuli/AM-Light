@@ -375,6 +375,9 @@ pub(super) async fn scan_webdav_source(source: &LocalNasSource) -> Result<Vec<Tr
             Ok(v) => v,
             Err(e) if depth == 0 => return Err(e),
             Err(e) => {
+                // With the server gone the rest would fail one by one, and what was read so far
+                // would pass for the whole library.
+                webdav_propfind(root_url.as_str(), auth_header.as_deref(), "0").await?;
                 crate::logger::warn("local", &format!("WebDAV folder left out: {e}"));
                 continue;
             }
@@ -427,7 +430,10 @@ pub(super) async fn scan_webdav_source(source: &LocalNasSource) -> Result<Vec<Tr
             }
 
             if entry.is_collection {
-                if depth < max_depth && visited_dirs.insert(entry_key) {
+                if depth < max_depth
+                    && visited_dirs.len() < MAX_WEBDAV_FOLDERS
+                    && visited_dirs.insert(entry_key)
+                {
                     if let Ok(sub_url) = Url::parse(&ensure_trailing_slash(resolved.as_str())) {
                         queue.push((sub_url, depth + 1));
                     }

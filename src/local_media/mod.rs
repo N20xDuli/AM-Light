@@ -26,7 +26,7 @@ pub const LOCAL_AUDIO_EXTENSIONS: &[&str] = &[
 
 pub const LOCAL_LYRICS_EXTENSIONS: &[&str] = &["ttml", "yrc", "lrc"];
 
-const LYRICS_SUBFOLDER_NAMES: &[&str] = &["lyrics", "lrc", "歌词", "歌詞"];
+pub(crate) const LYRICS_SUBFOLDER_NAMES: &[&str] = &["lyrics", "lrc", "歌词", "歌詞"];
 const MAX_EMBEDDED_LYRICS_TAG_BYTES: usize = 2 * 1024 * 1024;
 /// Bound for the tags that have to be read together with their cover.
 const MAX_TAG_WITH_COVERS_BYTES: u64 = 32 * 1024 * 1024;
@@ -73,6 +73,7 @@ const MAX_LOCAL_SCAN_DEPTH: usize = 16;
 const MAX_LOCAL_FILES_PER_SOURCE: usize = 50_000;
 const MAX_WEBDAV_DEPTH: usize = 8;
 const MAX_WEBDAV_FILES: usize = 20_000;
+const MAX_WEBDAV_FOLDERS: usize = 20_000;
 /// Folders of a WebDAV server that are listed at the same time.
 const WEBDAV_CONCURRENCY: usize = 4;
 const MAX_EMBEDDED_ART_BYTES: usize = 12 * 1024 * 1024;
