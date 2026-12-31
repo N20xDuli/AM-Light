@@ -2621,6 +2621,7 @@ impl AppUi {
                         .unwrap_or_default()
                 };
                 let is_playing = state.status == "Playing";
+                crate::plugins::companion_gateway::publish_monitored_state(&state);
                 if prev.as_ref() != Some(&state) {
                     let _ = tx.send(AsyncMsg::PlaybackUpdated(state.clone()));
                     prev = Some(state);

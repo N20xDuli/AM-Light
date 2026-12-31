@@ -573,6 +573,103 @@ pub fn publish_playback_if_running(
     }
 }
 
+/// What the clock and the companion status should say about a state the playback monitor read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MonitorAnchor {
+    active: bool,
+    playing: bool,
+    paused: bool,
+    position_sec: f64,
+}
+
+/// The built-in player and the Apple Music agent publish their own, more precise anchors while they
+/// play. Every other source is only known from the monitor, and so is the end of playback.
+fn monitor_anchor(
+    state: &crate::smtc::SmtcState,
+    clock: Option<clock_shm::ClockSnapshot>,
+    now: std::time::Instant,
+    now_qpc: i64,
+) -> Option<MonitorAnchor> {
+    // Far longer than the built-in player's own anchors are apart.
+    const OWN_ANCHOR_SILENCE_SEC: i64 = 2;
+    let clock_active = clock.is_some_and(|c| c.is_active_track());
+    let playing = state.active && state.status == "Playing";
+    let paused = state.active && state.status == "Paused";
+    if !playing && !paused {
+        return clock_active.then_some(MonitorAnchor {
+            active: false,
+            playing: false,
+            paused: false,
+            position_sec: 0.0,
+        });
+    }
+    let position_sec = if playing {
+        let age = state.sampled_at.map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64());
+        state.position_sec + age
+    } else {
+        state.position_sec
+    };
+    let anchor = MonitorAnchor {
+        active: true,
+        playing: playing && state.position_is_calibrated,
+        paused,
+        position_sec,
+    };
+    if matches!(state.backend_mode.as_str(), "spotify" | "web-am" | "smtc") {
+        return Some(anchor);
+    }
+    // A paused or finished song whose clock still runs because its player ended without a word.
+    let left_running = paused
+        && clock.is_some_and(|c| {
+            let silent_for = now_qpc.saturating_sub(c.anchor_qpc);
+            c.is_playing() && silent_for > c.qpc_freq.saturating_mul(OWN_ANCHOR_SILENCE_SEC)
+        });
+    left_running.then_some(anchor)
+}
+
+/// Keeps the shared-memory clock and the companion status right for every playback source; called
+/// by the playback monitor with each state it reads.
+pub fn publish_monitored_state(state: &crate::smtc::SmtcState) {
+    let Some(anchor) = monitor_anchor(
+        state,
+        clock_shm::latest_snapshot(),
+        std::time::Instant::now(),
+        clock_shm::query_qpc(),
+    ) else {
+        return;
+    };
+    let (title, artist, album) = if anchor.active {
+        (state.title.as_str(), state.artist.as_str(), state.album.as_str())
+    } else {
+        ("", "", "")
+    };
+    let track = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (&state.app_id, title, artist, album).hash(&mut hasher);
+        hasher.finish()
+    };
+    clock_shm::publish_live_anchor(
+        anchor.active,
+        anchor.playing,
+        anchor.paused,
+        anchor.position_sec,
+        state.duration_sec,
+        0.0,
+        track,
+    );
+    publish_playback_if_running(
+        title,
+        artist,
+        album,
+        anchor.playing,
+        anchor.paused,
+        anchor.position_sec,
+        state.duration_sec,
+        &state.backend_mode,
+    );
+}
+
 struct SecretToken(String);
 
 impl Drop for SecretToken {
@@ -1906,6 +2003,52 @@ mod tests {
 
         gw.stop();
         assert_eq!(gw.active_client_count(), 0);
+    }
+
+    #[test]
+    fn monitor_speaks_for_sources_without_their_own_clock_and_for_the_end_of_playback() {
+        let now = std::time::Instant::now();
+        let state = |mode: &str, status: &str| crate::smtc::SmtcState {
+            active: true,
+            status: status.to_string(),
+            backend_mode: mode.to_string(),
+            position_sec: 40.0,
+            duration_sec: 200.0,
+            sampled_at: now.checked_sub(Duration::from_millis(500)),
+            position_is_calibrated: true,
+            ..Default::default()
+        };
+        let clock = |flags: u32, anchor_qpc: i64| {
+            Some(clock_shm::ClockSnapshot {
+                flags: flags | clock_shm::CLOCK_FLAG_ACTIVE_TRACK,
+                qpc_freq: 1_000,
+                anchor_qpc,
+                ..Default::default()
+            })
+        };
+        let playing_clock = clock(CLOCK_FLAG_PLAYING, 0);
+
+        for mode in ["spotify", "web-am", "smtc"] {
+            let playing = monitor_anchor(&state(mode, "Playing"), None, now, 0).expect(mode);
+            assert!(playing.active && playing.playing && !playing.paused);
+            assert!((playing.position_sec - 40.5).abs() < 1e-6, "counts from when it was read");
+            let paused = monitor_anchor(&state(mode, "Paused"), playing_clock, now, 0).expect(mode);
+            assert!(paused.paused && !paused.playing);
+            assert_eq!(paused.position_sec, 40.0);
+        }
+
+        // The built-in player speaks for itself, unless it went away without a last word.
+        assert_eq!(monitor_anchor(&state("netease", "Playing"), playing_clock, now, 9_000), None);
+        assert_eq!(monitor_anchor(&state("netease", "Paused"), playing_clock, now, 300), None);
+        assert!(monitor_anchor(&state("netease", "Paused"), playing_clock, now, 9_000).unwrap().paused);
+        assert_eq!(
+            monitor_anchor(&state("netease", "Paused"), clock(CLOCK_FLAG_PAUSED, 0), now, 9_000),
+            None
+        );
+
+        let nothing = crate::smtc::SmtcState::default();
+        assert!(!monitor_anchor(&nothing, playing_clock, now, 0).unwrap().active);
+        assert_eq!(monitor_anchor(&nothing, None, now, 0), None);
     }
 
     #[tokio::test]
