@@ -3355,6 +3355,56 @@ async fn fetch_album_detail(
     })
 }
 
+const KG_ARTIST_ALBUM_PAGE: usize = 30;
+const KG_ARTIST_ALBUM_MAX_PAGES: usize = 5;
+
+async fn fetch_artist_album_page(
+    author_id: &str,
+    cookie: Option<&str>,
+    page: usize,
+) -> Result<Vec<Value>, String> {
+    let body = json!({
+        "author_id": author_id,
+        "pagesize": KG_ARTIST_ALBUM_PAGE,
+        "page": page,
+        "sort": 3,
+        "category": 1,
+        "area_code": "all",
+    });
+    let mut json = kg_send_json(KgReqOpts {
+        base: KG_GATEWAY_BASE,
+        path: "/kmr/v1/author/albums",
+        is_post: true,
+        params: Vec::new(),
+        body: Some(body.to_string()),
+        content_type: Some("application/json;charset=utf-8"),
+        extra_headers: vec![
+            ("x-router", "openapi.kugou.com".to_string()),
+            ("kg-tid", "36".to_string()),
+        ],
+        sign_mode: SignMode::Android,
+        encrypt_key: false,
+        clear_default_params: false,
+        cookie,
+        force_dfid: None,
+    })
+    .await?;
+    match json.get_mut("data").map(Value::take) {
+        Some(Value::Array(items)) => Ok(items),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// The pages of albums still to ask for after a first page of `first_len`.
+fn more_artist_album_pages(first_len: usize, total: usize) -> std::ops::RangeInclusive<usize> {
+    let pages = if first_len < KG_ARTIST_ALBUM_PAGE {
+        1
+    } else {
+        total.div_ceil(KG_ARTIST_ALBUM_PAGE).min(KG_ARTIST_ALBUM_MAX_PAGES)
+    };
+    2..=pages
+}
+
 async fn fetch_artist_detail(
     author_id: &str,
     title_hint: &str,
@@ -3378,15 +3428,6 @@ async fn fetch_artist_detail(
         "sort": 1,
         "area_code": "all",
     });
-    let albums_body = json!({
-        "author_id": aid,
-        "pagesize": 30,
-        "page": 1,
-        "sort": 3,
-        "category": 1,
-        "area_code": "all",
-    });
-
     let (info_res, songs_res, albums_res) = tokio::join!(
         kg_send_json(KgReqOpts {
             base: KG_GATEWAY_BASE,
@@ -3422,23 +3463,7 @@ async fn fetch_artist_detail(
             cookie,
             force_dfid: None,
         }),
-        kg_send_json(KgReqOpts {
-            base: KG_GATEWAY_BASE,
-            path: "/kmr/v1/author/albums",
-            is_post: true,
-            params: Vec::new(),
-            body: Some(albums_body.to_string()),
-            content_type: Some("application/json;charset=utf-8"),
-            extra_headers: vec![
-                ("x-router", "openapi.kugou.com".to_string()),
-                ("kg-tid", "36".to_string()),
-            ],
-            sign_mode: SignMode::Android,
-            encrypt_key: false,
-            clear_default_params: false,
-            cookie,
-            force_dfid: None,
-        }),
+        fetch_artist_album_page(aid, cookie, 1),
     );
 
     if let (Err(e), Err(_)) = (&songs_res, &info_res) {
@@ -3476,11 +3501,17 @@ async fn fetch_artist_detail(
         .map(|arr| arr.iter().filter_map(|v| parse_track_value(v, None, None)).collect())
         .unwrap_or_default();
 
-    let albums: Vec<PlatformCard> = albums_res
-        .ok()
-        .and_then(|j| j.get("data").and_then(Value::as_array).cloned())
-        .map(|arr| arr.iter().filter_map(parse_album_card).collect())
-        .unwrap_or_default();
+    let first_albums = albums_res.unwrap_or_default();
+    let more = more_artist_album_pages(first_albums.len(), album_cnt as usize);
+    let mut albums: Vec<PlatformCard> = first_albums.iter().filter_map(parse_album_card).collect();
+    let rest = more.map(|page| fetch_artist_album_page(aid, cookie, page));
+    for page in crate::http_client::join_ordered(rest).await {
+        for card in page.unwrap_or_default().iter().filter_map(parse_album_card) {
+            if !albums.iter().any(|a| a.id == card.id) {
+                albums.push(card);
+            }
+        }
+    }
 
     let mut release_sections = Vec::new();
     if !albums.is_empty() {
@@ -4898,6 +4929,15 @@ mod tests {
         let raw = general_purpose::STANDARD.decode(&b64).expect("b64");
         let dec = playlist_aes_decrypt(&raw, "abc123").expect("dec");
         assert_eq!(dec, br#"{"hello":"kugou"}"#);
+    }
+
+    #[test]
+    fn an_artist_with_many_albums_gets_every_page() {
+        assert_eq!(more_artist_album_pages(30, 71).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(more_artist_album_pages(30, 30).count(), 0);
+        assert_eq!(more_artist_album_pages(12, 71).count(), 0, "the server has no more to give");
+        assert_eq!(more_artist_album_pages(30, 10_000).count(), 4);
+        assert_eq!(more_artist_album_pages(0, 0).count(), 0);
     }
 
     #[test]
