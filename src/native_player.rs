@@ -6,7 +6,7 @@ use crate::backends::{
     hot_disable_shuffle, hot_enable_shuffle, RepeatMode, ResolvedAudioStream,
 };
 use crate::smtc::SmtcState;
-use crate::sync_guard::{LockFault, TrackedMutex};
+use crate::sync_guard::{LockFault, TrackedGuard, TrackedMutex};
 use once_cell::sync::Lazy;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -718,6 +718,9 @@ struct PlayerShared {
     queue: Vec<AgentTrackInput>,
     original_queue: Vec<AgentTrackInput>,
     queue_index: usize,
+    /// Queue index behind the last "play next" song; those between the current song and here are
+    /// still waiting for their turn.
+    play_next_end: usize,
     queue_order_rev: u64,
     in_flight_jump: Option<(u64, u64, AgentTrackInput)>,
     /// Where the track being resolved starts (a restored or failed song resumed by Play).
@@ -756,6 +759,7 @@ impl Default for PlayerShared {
             queue: Vec::new(),
             original_queue: Vec::new(),
             queue_index: 0,
+            play_next_end: 0,
             queue_order_rev: 0,
             in_flight_jump: None,
             resume_at_sec: None,
@@ -1277,50 +1281,70 @@ pub fn get_shuffle() -> bool {
 /// turning OFF restores the original order and locates the active track's original index.
 pub fn set_shuffle(enabled: bool) {
     SHUFFLE_ENABLED_ATOMIC.store(enabled, Ordering::Release);
-    let q_update = {
-        let Ok(mut g) = PLAYER.lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::set_shuffle")
-        else {
-            return;
-        };
-        let g = &mut *g;
-        let was = g.shuffle;
-        g.shuffle = enabled;
-        if g.queue.len() <= 1 || (was == enabled && (!enabled || !g.original_queue.is_empty())) {
-            None
-        } else {
-            let qi = g.queue_index;
-            if enabled {
-                let seed = (std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos() as u64)
-                    ^ (PLAY_SESSION_GEN.load(Ordering::Acquire).wrapping_mul(0x9e37_79b9));
-                g.queue_index = hot_enable_shuffle(
-                    &mut g.queue,
-                    &mut g.original_queue,
-                    qi,
-                    seed,
-                );
-            } else {
-                g.queue_index = hot_disable_shuffle(
-                    &mut g.queue,
-                    &mut g.original_queue,
-                    qi,
-                    |a, b| {
-                        (!a.id.is_empty() && a.id == b.id)
-                            || (a.name == b.name && a.artist_name == b.artist_name)
-                    },
-                );
-            }
-            g.queue_order_rev = g.queue_order_rev.wrapping_add(1);
-            let (active, tracks, idx) = snapshot_queue_locked(g);
-            Some((next_queue_rev(), active, tracks, idx))
+    match PLAYER.try_lock_tracked("native_player::set_shuffle") {
+        Ok(Some(g)) => apply_shuffle(g),
+        // Never holds up the UI; what is wanted by then counts.
+        _ => {
+            thread::spawn(|| {
+                if let Ok(g) = PLAYER.lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::set_shuffle")
+                {
+                    apply_shuffle(g);
+                }
+            });
         }
-    };
-    if let Some((qrev, active, tracks, idx)) = q_update {
-        publish_ui_queue(qrev, active, tracks, idx);
-        wake_ui();
     }
+}
+
+fn apply_shuffle(mut guard: TrackedGuard<'_, PlayerShared>) {
+    let seed = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64)
+        ^ (PLAY_SESSION_GEN.load(Ordering::Acquire).wrapping_mul(0x9e37_79b9));
+    let g = &mut *guard;
+    if !apply_shuffle_locked(g, SHUFFLE_ENABLED_ATOMIC.load(Ordering::Acquire), seed) {
+        return;
+    }
+    let (active, tracks, idx) = snapshot_queue_locked(g);
+    let qrev = next_queue_rev();
+    drop(guard);
+    publish_ui_queue(qrev, active, tracks, idx);
+    wake_ui();
+}
+
+/// Songs added with "play next" keep their place right behind the current one either way.
+fn apply_shuffle_locked(g: &mut PlayerShared, enabled: bool, seed: u64) -> bool {
+    let was = g.shuffle;
+    g.shuffle = enabled;
+    if g.queue.len() <= 1 || (was == enabled && (!enabled || !g.original_queue.is_empty())) {
+        return false;
+    }
+    let qi = g.queue_index;
+    let behind = (qi + 1).min(g.queue.len());
+    let waiting: Vec<AgentTrackInput> =
+        g.queue[behind..g.play_next_end.clamp(behind, g.queue.len())].to_vec();
+    if enabled {
+        if g.original_queue.is_empty() {
+            g.original_queue = g.queue.clone();
+        }
+        g.queue.drain(behind..behind + waiting.len());
+        g.queue_index = hot_enable_shuffle(&mut g.queue, &mut g.original_queue, qi, seed);
+        let at = g.queue_index + 1;
+        g.play_next_end = at + waiting.len();
+        g.queue.splice(at..at, waiting);
+    } else {
+        g.queue_index =
+            hot_disable_shuffle(&mut g.queue, &mut g.original_queue, qi, track_matches_same);
+        let at = g.queue_index + 1;
+        let kept = g.queue[at..]
+            .iter()
+            .zip(&waiting)
+            .take_while(|(a, b)| track_matches_same(a, b))
+            .count();
+        g.play_next_end = at + kept;
+    }
+    g.queue_order_rev = g.queue_order_rev.wrapping_add(1);
+    true
 }
 
 /// Arms or disarms "stop after current track" (Sleep Timer `EndOfTrack` mode) so natural EOF
@@ -1539,6 +1563,7 @@ pub fn insert_next_in_queue(track: AgentTrackInput) -> bool {
                 }
             }
             g.queue.insert(insert_pos, track);
+            g.play_next_end = g.play_next_end.max(insert_pos) + 1;
             g.queue_order_rev = g.queue_order_rev.wrapping_add(1);
             let (active, tracks, idx) = snapshot_queue_locked(&g);
             (true, true, Some((next_queue_rev(), active, tracks, idx)))
@@ -1553,12 +1578,20 @@ pub fn insert_next_in_queue(track: AgentTrackInput) -> bool {
     inserted
 }
 
+fn go_to_queue_index_locked(g: &mut PlayerShared, idx: usize) {
+    g.queue_index = idx;
+    if g.play_next_end <= idx + 1 {
+        g.play_next_end = 0;
+    }
+}
+
 /// Makes `q` the live queue starting at `idx`, shuffled around that track when shuffle is on.
 fn install_queue_locked(g: &mut PlayerShared, q: Vec<AgentTrackInput>, idx: usize, gen: u64) {
     if q.is_empty() {
         return;
     }
     g.original_queue.clear();
+    g.play_next_end = 0;
     g.queue_index = idx.min(q.len() - 1);
     g.queue = q;
     g.shuffle = SHUFFLE_ENABLED_ATOMIC.load(Ordering::Acquire);
@@ -1836,6 +1869,20 @@ pub fn apply_queue_edit(
     }
 }
 
+/// Where the "play next" songs end after `edit`, with the current song at `current` by then. A
+/// song moved in between them waits with them.
+fn play_next_end_after(end: usize, current: usize, edit: QueueEdit) -> usize {
+    let without = |idx: usize| if idx < end { end - 1 } else { end };
+    match edit {
+        QueueEdit::Remove(idx) => without(idx),
+        QueueEdit::Move { from, to } => {
+            let end = without(from);
+            if to.max(current + 1) < end { end + 1 } else { end }
+        }
+        QueueEdit::ClearUpcoming => 0,
+    }
+}
+
 /// Edits the live queue without touching the song that is playing. `expected` is the song the
 /// user acted on: when the queue changed underneath, nothing happens.
 pub fn edit_queue(edit: QueueEdit, expected: Option<&AgentTrackInput>) -> bool {
@@ -1860,6 +1907,7 @@ pub fn edit_queue(edit: QueueEdit, expected: Option<&AgentTrackInput>) -> bool {
         {
             return false;
         }
+        g.play_next_end = play_next_end_after(g.play_next_end, g.queue_index, edit);
         g.queue_order_rev = g.queue_order_rev.wrapping_add(1);
         (next_queue_rev(), snapshot_queue_locked(g))
     };
@@ -6165,6 +6213,7 @@ fn clear_player_fields_locked(
     g.queue.clear();
     g.original_queue.clear();
     g.queue_index = 0;
+    g.play_next_end = 0;
     g.queue_order_rev = g.queue_order_rev.wrapping_add(1);
     g.in_flight_jump = None;
     g.position_sec = 0.0;
@@ -6325,7 +6374,8 @@ pub fn start_playback_file_for_gen(
             install_queue_locked(&mut g, q, idx, gen);
         } else if let Some(idx) = jump_index {
             if !g.queue.is_empty() {
-                g.queue_index = resolve_live_jump_index_locked(&g, idx, expected_gen);
+                let idx = resolve_live_jump_index_locked(&g, idx, expected_gen);
+                go_to_queue_index_locked(&mut g, idx);
             }
             g.in_flight_jump = None;
         }
@@ -6604,7 +6654,8 @@ fn start_playback_range_stream_inner(
             install_queue_locked(&mut g, q, idx, gen);
         } else if let Some(idx) = jump_index {
             if !g.queue.is_empty() {
-                g.queue_index = resolve_live_jump_index_locked(&g, idx, expected_gen);
+                let idx = resolve_live_jump_index_locked(&g, idx, expected_gen);
+                go_to_queue_index_locked(&mut g, idx);
             }
             g.in_flight_jump = None;
         }
@@ -6995,7 +7046,7 @@ fn start_queue_index(index: usize, start_at_sec: f64, auto: bool) -> Result<Smtc
         let pj = stop_range_proxy_locked(&mut g);
         let tr = g.queue[next_idx].clone();
         g.active = true;
-        g.queue_index = next_idx;
+        go_to_queue_index_locked(&mut g, next_idx);
         g.position_sec = 0.0;
         g.duration_sec = tr.duration_sec;
         set_paused_locked(&mut g, true);
@@ -7423,7 +7474,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 let wj = g.worker_join.take();
                 let pj = stop_range_proxy_locked(&mut g);
                 let tr = g.queue[next_idx].clone();
-                g.queue_index = next_idx;
+                go_to_queue_index_locked(&mut g, next_idx);
                 g.position_sec = 0.0;
                 g.duration_sec = tr.duration_sec;
                 g.awaiting_pause_settle = false;
@@ -7534,7 +7585,7 @@ fn resolve_natural_eof_locked(g: &mut PlayerShared) -> Option<AutoAdvanceDispatc
         let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         clear_audio_preroll_ready();
         cancel_downloads_older_than_inner(next_gen);
-        g.queue_index += 1;
+        go_to_queue_index_locked(g, g.queue_index + 1);
         let tr = g.queue[g.queue_index].clone();
         g.position_sec = 0.0;
         g.duration_sec = tr.duration_sec;
@@ -7557,7 +7608,7 @@ fn resolve_natural_eof_locked(g: &mut PlayerShared) -> Option<AutoAdvanceDispatc
         let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         clear_audio_preroll_ready();
         cancel_downloads_older_than_inner(next_gen);
-        g.queue_index = 0;
+        go_to_queue_index_locked(g, 0);
         let tr = g.queue[0].clone();
         g.position_sec = 0.0;
         g.duration_sec = tr.duration_sec;
@@ -12680,6 +12731,58 @@ mod tests {
                 .expect("join");
             assert!(cancel_res.is_err());
         });
+    }
+
+    #[test]
+    fn play_next_songs_keep_their_place_when_shuffle_changes() {
+        let song = |i: usize| AgentTrackInput {
+            id: format!("ne:{i}"),
+            name: format!("Song {i}"),
+            ..Default::default()
+        };
+        let ids = |g: &PlayerShared| -> Vec<String> { g.queue.iter().map(|t| t.id.clone()).collect() };
+        let order: Vec<AgentTrackInput> = (0..40).map(song).collect();
+        // 12 and 13 were put behind the current song 11.
+        let mut g = PlayerShared {
+            active: true,
+            queue: order.clone(),
+            queue_index: 11,
+            play_next_end: 14,
+            ..Default::default()
+        };
+        assert!(apply_shuffle_locked(&mut g, true, 77));
+        assert_eq!((g.queue_index, g.play_next_end), (0, 3));
+        assert_eq!(ids(&g)[..3], ["ne:11", "ne:12", "ne:13"]);
+        assert_ne!(ids(&g)[3..], (14..40).chain(0..11).map(|i| format!("ne:{i}")).collect::<Vec<_>>());
+        let mut all = ids(&g);
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 40);
+
+        assert!(apply_shuffle_locked(&mut g, false, 0));
+        assert_eq!((g.queue_index, g.play_next_end), (11, 14));
+        assert_eq!(g.queue, order);
+
+        go_to_queue_index_locked(&mut g, 12);
+        assert_eq!(g.play_next_end, 14, "song 13 still waits");
+        go_to_queue_index_locked(&mut g, 13);
+        assert_eq!(g.play_next_end, 0, "none waits any more");
+        go_to_queue_index_locked(&mut g, 0);
+        assert!(apply_shuffle_locked(&mut g, true, 5));
+        assert_ne!(ids(&g)[1..3], ["ne:1", "ne:2"]);
+    }
+
+    #[test]
+    fn play_next_songs_are_counted_through_queue_edits() {
+        // Current song 2; 3 and 4 wait.
+        assert_eq!(play_next_end_after(5, 1, QueueEdit::Remove(0)), 4);
+        assert_eq!(play_next_end_after(5, 2, QueueEdit::Remove(3)), 4);
+        assert_eq!(play_next_end_after(5, 2, QueueEdit::Remove(7)), 5);
+        assert_eq!(play_next_end_after(5, 2, QueueEdit::Move { from: 8, to: 3 }), 6);
+        assert_eq!(play_next_end_after(5, 2, QueueEdit::Move { from: 4, to: 3 }), 5);
+        assert_eq!(play_next_end_after(5, 2, QueueEdit::Move { from: 3, to: 9 }), 4);
+        assert_eq!(play_next_end_after(5, 2, QueueEdit::Move { from: 8, to: 6 }), 5);
+        assert_eq!(play_next_end_after(5, 2, QueueEdit::ClearUpcoming), 0);
     }
 
     #[test]
