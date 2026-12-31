@@ -4640,10 +4640,20 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
         group_left -= take;
     }
 
+    // Enhanced LRC names the singer in front of each line: `[00:12.00]v2: <00:12.00>Hello`.
+    let voice_of = |txt: &str| -> Option<(u8, usize)> {
+        let b = txt.as_bytes();
+        (b.len() > 3 && b[0] == b'v' && matches!(b[1], b'1'..=b'9') && b[2] == b':')
+            .then(|| (b[1], 3 + txt[3..].len() - txt[3..].trim_start().len()))
+    };
+    let has_voices = merged.iter().filter(|m| voice_of(&m.1).is_some()).count() * 2 > merged.len();
+
     let mut any_word = false;
     let mut lines = Vec::with_capacity(merged.len());
     for i in 0..merged.len() {
         let (start_sec, ref raw_txt, ref tr, ref romaji) = merged[i];
+        let voice = voice_of(raw_txt).filter(|_| has_voices);
+        let raw_txt = &raw_txt[voice.map_or(0, |(_, skip)| skip)..];
         let next_line_start = if i + 1 < merged.len() {
             merged[i + 1].0
         } else {
@@ -4776,7 +4786,7 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
             translation: tr.clone(),
             translation_language: None,
             romaji: romaji.clone(),
-            is_duet_secondary: false,
+            is_duet_secondary: voice.is_some_and(|(v, _)| v == b'2'),
             is_rtl,
         });
     }
@@ -10590,6 +10600,18 @@ mod tests {
             let got: Vec<&str> = units.iter().map(|u| u.ch_str.as_str()).collect();
             assert_eq!(got, expected);
         }
+    }
+
+    #[test]
+    fn enhanced_lrc_voices_set_the_side_of_a_duet() {
+        let lrc = "[00:01.00]v1: <00:01.00>Hello <00:01.50>there\n[00:03.00]v2: <00:03.00>General\n[00:05.00]v1:<00:05.00>Bye";
+        let parsed = parse_lrc_lyrics(lrc, None, "t").unwrap();
+        let lines: Vec<(&str, bool)> =
+            parsed.lines.iter().map(|l| (l.text.as_str(), l.is_duet_secondary)).collect();
+        assert_eq!(lines, [("Hello there", false), ("General", true), ("Bye", false)]);
+        // A single line that happens to begin like that keeps its words.
+        let parsed = parse_lrc_lyrics("[00:01.00]v2: remix\n[00:02.00]A\n[00:03.00]B", None, "t").unwrap();
+        assert_eq!(parsed.lines[0].text, "v2: remix");
     }
 
     #[test]
