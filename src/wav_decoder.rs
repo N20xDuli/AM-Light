@@ -355,6 +355,48 @@ fn parse_wav_header<R: Read + Seek>(
     })
 }
 
+/// Appends the `ch` samples at the start of every `align`-byte frame of `raw` to `out`.
+fn decode_frames(
+    encoding: WavSampleEncoding,
+    raw: &[u8],
+    align: usize,
+    ch: usize,
+    out: &mut Vec<f32>,
+) {
+    fn each<const N: usize>(
+        raw: &[u8],
+        align: usize,
+        ch: usize,
+        out: &mut Vec<f32>,
+        sample: impl Fn([u8; N]) -> f32,
+    ) {
+        for frame in raw.chunks_exact(align) {
+            let (samples, _) = frame[..ch * N].as_chunks::<N>();
+            out.extend(samples.iter().map(|b| sample(*b)));
+        }
+    }
+    match encoding {
+        WavSampleEncoding::PcmU8 => {
+            each(raw, align, ch, out, |[b]| (f32::from(b) - 128.0) / 128.0)
+        }
+        WavSampleEncoding::PcmI16 => {
+            each(raw, align, ch, out, |b| f32::from(i16::from_le_bytes(b)) / 32_768.0)
+        }
+        WavSampleEncoding::PcmI24 => each(raw, align, ch, out, |[a, b, c]| {
+            (i32::from_le_bytes([0, a, b, c]) >> 8) as f32 / 8_388_608.0
+        }),
+        WavSampleEncoding::PcmI32 => {
+            each(raw, align, ch, out, |b| i32::from_le_bytes(b) as f32 / 2_147_483_648.0)
+        }
+        WavSampleEncoding::Float32 => {
+            each(raw, align, ch, out, |b| f32::from_le_bytes(b).clamp(-1.0, 1.0))
+        }
+        WavSampleEncoding::Float64 => {
+            each(raw, align, ch, out, |b| f64::from_le_bytes(b).clamp(-1.0, 1.0) as f32)
+        }
+    }
+}
+
 /// Wrapper implementing `Read + Seek` over [`LoopbackHttpRangeMediaSource`].
 struct RangeSourceReader {
     inner: LoopbackHttpRangeMediaSource,
@@ -512,7 +554,12 @@ impl WavAudioReader {
                 Ok(0) => break,
                 Ok(n) => got += n,
                 Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(format!("读取 WAV 音频数据失败: {e}")),
+                Err(e) => {
+                    // Half a frame may be gone: the next read must start at a whole one again.
+                    let at = self.data_start + self.cursor_frame * self.block_align;
+                    let _ = self.reader.seek(SeekFrom::Start(at));
+                    return Err(format!("读取 WAV 音频数据失败: {e}"));
+                }
             }
         }
         let align = self.block_align as usize;
@@ -525,57 +572,10 @@ impl WavAudioReader {
         let start_frame = self.cursor_frame;
         self.cursor_frame = self.cursor_frame.saturating_add(frames as u64);
 
-        let bps_bytes = self.encoding.bytes_per_sample();
         let ch = self.src_ch;
-        let samples = frames * ch;
         out.clear();
-        out.reserve(samples);
-        let raw = &self.raw_buf[..frames * align];
-        for f in 0..frames {
-            let fbase = f * align;
-            for c in 0..ch {
-                let sbase = fbase + c * bps_bytes;
-                let s = match self.encoding {
-                    WavSampleEncoding::PcmU8 => (raw[sbase] as f32 - 128.0) / 128.0,
-                    WavSampleEncoding::PcmI16 => {
-                        i16::from_le_bytes([raw[sbase], raw[sbase + 1]]) as f32 / 32768.0
-                    }
-                    WavSampleEncoding::PcmI24 => {
-                        let b = [raw[sbase], raw[sbase + 1], raw[sbase + 2]];
-                        let v = ((b[2] as i8 as i32) << 16) | ((b[1] as i32) << 8) | (b[0] as i32);
-                        v as f32 / 8_388_608.0
-                    }
-                    WavSampleEncoding::PcmI32 => {
-                        i32::from_le_bytes([
-                            raw[sbase],
-                            raw[sbase + 1],
-                            raw[sbase + 2],
-                            raw[sbase + 3],
-                        ]) as f32
-                            / 2_147_483_648.0
-                    }
-                    WavSampleEncoding::Float32 => f32::from_le_bytes([
-                        raw[sbase],
-                        raw[sbase + 1],
-                        raw[sbase + 2],
-                        raw[sbase + 3],
-                    ])
-                    .clamp(-1.0, 1.0),
-                    WavSampleEncoding::Float64 => f64::from_le_bytes([
-                        raw[sbase],
-                        raw[sbase + 1],
-                        raw[sbase + 2],
-                        raw[sbase + 3],
-                        raw[sbase + 4],
-                        raw[sbase + 5],
-                        raw[sbase + 6],
-                        raw[sbase + 7],
-                    ])
-                    .clamp(-1.0, 1.0) as f32,
-                };
-                out.push(s);
-            }
-        }
+        out.reserve(frames * ch);
+        decode_frames(self.encoding, &self.raw_buf[..frames * align], align, ch, out);
 
         let abs_sec = (start_frame as f64) / (self.src_sr as f64);
         let rel_sec = (abs_sec - self.clip.map_or(0.0, |c| c.start_sec)).max(0.0);
@@ -631,6 +631,60 @@ mod tests {
         v.extend_from_slice(&align.to_le_bytes());
         v.extend_from_slice(&bps.to_le_bytes());
         v
+    }
+
+    /// Fails once after `ok_bytes` bytes, as a stream does whose connection breaks off.
+    struct BreaksOnce {
+        inner: Cursor<Vec<u8>>,
+        ok_bytes: usize,
+        broken: bool,
+    }
+
+    impl Read for BreaksOnce {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.ok_bytes == 0 && !self.broken {
+                self.broken = true;
+                return Err(io::Error::other("connection lost"));
+            }
+            let n = if self.broken { buf.len() } else { buf.len().min(self.ok_bytes) };
+            let n = self.inner.read(&mut buf[..n])?;
+            self.ok_bytes = self.ok_bytes.saturating_sub(n);
+            Ok(n)
+        }
+    }
+
+    impl Seek for BreaksOnce {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn a_read_that_breaks_off_inside_a_frame_is_repeated_from_a_whole_one() {
+        let frames = 6000i32;
+        let mut data = Vec::new();
+        for i in 0..frames * 2 {
+            data.extend_from_slice(&(i * 256).to_le_bytes()[..3]);
+        }
+        let wav = build_riff_wav(&make_pcm_fmt(WAVE_FORMAT_PCM, 96_000, 2, 24), &data, 0);
+        let len = wav.len() as u64;
+        let source = BreaksOnce { inner: Cursor::new(wav), ok_bytes: 44 + 4096 * 6 + 1000, broken: false };
+        let mut reader = WavAudioReader::from_reader(Box::new(source), Some(len)).expect("open");
+        let (mut out, mut all, mut errors) = (Vec::new(), Vec::new(), 0);
+        loop {
+            match reader.read_interleaved_f32(&mut out) {
+                Ok(OggReadChunk::Data { sample_start_sec, .. }) => {
+                    let at = (sample_start_sec * 96_000.0).round() as usize * 2;
+                    assert_eq!(at, all.len());
+                    all.extend_from_slice(&out);
+                }
+                Ok(_) => break,
+                Err(_) => errors += 1,
+            }
+        }
+        assert_eq!(errors, 1);
+        let want: Vec<f32> = (0..frames * 2).map(|i| (i * 256) as f32 / 8_388_608.0).collect();
+        assert_eq!(all, want);
     }
 
     #[test]

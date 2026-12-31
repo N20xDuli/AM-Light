@@ -432,6 +432,13 @@ impl LoopbackHttpRangeMediaSource {
             ));
         }
         let body = &raw[hdr_end + 4..];
+        if body.is_empty() && self.total_len.or(total_from_range).is_some_and(|tot| start < tot) {
+            // An empty read would pass for the end of the song.
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "HTTP Range proxy closed before sending data",
+            ));
+        }
         if let Some(tot) = total_from_range {
             self.total_len = Some(tot);
         } else if status == 200 {
@@ -1104,6 +1111,30 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn a_stream_that_stops_early_is_an_error_and_not_the_end() {
+        use std::io::Write;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/stream.wav", listener.local_addr().unwrap());
+        let total = LoopbackHttpRangeMediaSource::READ_AHEAD_BYTES * 2;
+        let server = std::thread::spawn(move || {
+            for body_len in [LoopbackHttpRangeMediaSource::READ_AHEAD_BYTES as usize, 0] {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let _ = sock.read(&mut [0u8; 2048]);
+                let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/{total}\r\n\r\n");
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.write_all(&vec![7u8; body_len]);
+            }
+        });
+        let mut source = LoopbackHttpRangeMediaSource::open(&url).expect("open");
+        let mut half = vec![0u8; total as usize / 2];
+        source.read_exact(&mut half).expect("first half");
+        let err = source.read(&mut half).expect_err("the rest is missing");
+        assert_ne!(err.kind(), io::ErrorKind::UnexpectedEof);
+        server.join().unwrap();
     }
 
     #[test]
