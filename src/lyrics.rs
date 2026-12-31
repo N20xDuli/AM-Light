@@ -2346,6 +2346,17 @@ fn is_combining_or_modifier(c: char) -> bool {
             | 0xFE20..=0xFE2F
             | 0x200D
     )
+    // Indic vowel signs and viramas stand at the same places in each block of 128.
+        || ((0x0900..=0x0D7F).contains(&u)
+            && matches!(u & 0x7F, 0x00..=0x03 | 0x3C | 0x3E..=0x4D | 0x51..=0x57 | 0x62..=0x63))
+}
+
+/// `true` when `c` belongs to the same visible character as `cluster` before it.
+fn extends_cluster(cluster: &str, c: char) -> bool {
+    let is_flag_half = |c: char| matches!(c as u32, 0x1F1E6..=0x1F1FF);
+    is_combining_or_modifier(c)
+        || (cluster.ends_with('\u{200D}') && !c.is_alphanumeric())
+        || (is_flag_half(c) && cluster.chars().all(is_flag_half) && cluster.chars().count() == 1)
 }
 
 pub use crate::viz_support::is_cjk_char;
@@ -2372,13 +2383,14 @@ pub fn build_char_units_from_syllables(syllables: &[LyricSyllable]) -> Vec<Lyric
                 rel_u16 += cu16;
                 continue;
             }
-            if is_combining_or_modifier(ch) {
-                if let Some(last) = clusters.last_mut() {
-                    last.1 += cu16;
-                    last.2.push(ch);
-                    rel_u16 += cu16;
-                    continue;
-                }
+            if let Some(last) = clusters
+                .last_mut()
+                .filter(|last| last.0 + last.1 == rel_u16 && extends_cluster(&last.2, ch))
+            {
+                last.1 += cu16;
+                last.2.push(ch);
+                rel_u16 += cu16;
+                continue;
             }
             let cjk = is_cjk_char(ch);
             let w = if ch.is_alphanumeric() || cjk {
@@ -2515,13 +2527,14 @@ pub fn build_word_cjk_units_from_syllables(syllables: &[LyricSyllable]) -> Vec<L
                 rel_u16 += cu16;
                 continue;
             }
-            if is_combining_or_modifier(ch) {
-                if let Some(last) = clusters.last_mut() {
-                    last.1 += cu16;
-                    last.2.push(ch);
-                    rel_u16 += cu16;
-                    continue;
-                }
+            if let Some(last) = clusters
+                .last_mut()
+                .filter(|last| last.0 + last.1 == rel_u16 && extends_cluster(&last.2, ch))
+            {
+                last.1 += cu16;
+                last.2.push(ch);
+                rel_u16 += cu16;
+                continue;
             }
             let cjk = is_cjk_char(ch);
             let punct = !cjk && !ch.is_alphanumeric();
@@ -10551,6 +10564,31 @@ mod tests {
             (1252, "[00:01.00]Déjà vu à l’été\n[00:05.00]Für dich – schöne Grüße"),
         ] {
             assert_eq!(decode_sidecar_lyrics_bytes(&encode(cp, text)), text, "code page {cp}");
+        }
+    }
+
+    #[test]
+    fn one_visible_character_is_one_unit() {
+        for (text, expected) in [
+            ("か\u{3099}き", &["か\u{3099}", "き"][..]),
+            ("👩\u{200D}🚀👍🏽🇯🇵🇹🇼", &["👩\u{200D}🚀", "👍🏽", "🇯🇵", "🇹🇼"]),
+            ("नमि", &["न", "मि"]),
+            ("ที่", &["ที่"]),
+            ("שָׁ", &["שָׁ"]),
+            ("e\u{301}a", &["e\u{301}", "a"]),
+        ] {
+            let syl = LyricSyllable {
+                text: text.to_string(),
+                start_sec: 0.0,
+                end_sec: 1.0,
+                utf16_start: 0,
+                utf16_len: text.encode_utf16().count() as u32,
+                is_sustained: false,
+                is_explicit_emphasis: false,
+            };
+            let units = build_char_units_from_syllables(&[syl]);
+            let got: Vec<&str> = units.iter().map(|u| u.ch_str.as_str()).collect();
+            assert_eq!(got, expected);
         }
     }
 
