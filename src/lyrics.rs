@@ -1178,6 +1178,10 @@ impl LyricsAnimator {
     pub const MAX_END_TIME_OFFSET_SEC: f64 = 0.50; // Specs.maxEndTimeOffset = 0.5 (+152)
     pub const ANIMATION_HEADSTART_SEC: f64 = 0.10; // Specs.animationHeadstart = 0.10 (+336)
     pub const SWEEP_HEADSTART_SEC: f64 = 0.10; // Unified +0.10s headstart shared across lift, glow & sweep!
+    /// Pure timing headstart applied ONLY to New Lyrics (`Blossom`) spring evaluation on top of
+    /// `SWEEP_HEADSTART_SEC` so authentic gentle Blossom springs (`k=14, c=7` & `response=clamped_dur`)
+    /// land right on the musical beat without altering their visual curve shape.
+    pub const BLOSSOM_MOTION_HEADSTART_SEC: f64 = 0.12;
     pub const GRADIENT_FEATHER_PX: f32 = 40.0; // Specs.lineProgressionGradientFeather = 40.0 (+376)
     pub const SYLLABLE_LIFT_PX: f32 = 2.0; // Specs.syllableLift = 2.0 (+488)
     pub const CHAR_LIFT_PX: f32 = 3.2; // Per-character (`字`) vertical float distance
@@ -2172,17 +2176,19 @@ impl LyricsAnimator {
 
             // Step New Lyrics analytic spring state (per-word/per-char lift, scale, spread, echo).
             if blossom_mode {
-                let main_units = line.units_for_mode(self.latin_by_word);
-                let bg_units = line.bg_units_for_mode(self.latin_by_word);
-                st.blossom.ensure_synced(main_units, bg_units, self.latin_by_word);
+                let blossom_by_word = true;
+                let main_units = line.units_for_mode(blossom_by_word);
+                let bg_units = line.bg_units_for_mode(blossom_by_word);
+                st.blossom.ensure_synced(main_units, bg_units, blossom_by_word);
+                let t_blossom = t_word + Self::BLOSSOM_MOTION_HEADSTART_SEC;
                 let is_past = playhead_sec > line.vocal_end_sec();
                 if st.blossom_seen_seek_seq != self.clamp_reset_seq || !self.layout_initialized {
-                    st.blossom.sync_for_seek(t_word, is_sel, is_past, self.blossom_cfg);
+                    st.blossom.sync_for_seek(t_blossom, is_sel, is_past, self.blossom_cfg);
                     st.blossom_seen_seek_seq = self.clamp_reset_seq;
                 } else {
-                    st.blossom.update(t_word, dt_clean as f64, is_sel, self.blossom_cfg);
+                    st.blossom.update(t_blossom, dt_clean as f64, is_sel, self.blossom_cfg);
                 }
-            } else if st.blossom.is_animating() {
+            } else if st.blossom.is_initialized() {
                 st.blossom.clear();
             }
         }

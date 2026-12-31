@@ -1092,6 +1092,40 @@ impl AppUi {
                         self.set_banner(format!("写入《{title}》标签失败：{err}"), true);
                     }
                 },
+                AsyncMsg::MetadataEditorCoverPicked(res) => {
+                    self.apply_metadata_editor_cover_picked(res);
+                }
+                AsyncMsg::MetadataEditorSaved {
+                    track_id,
+                    file_path,
+                    title,
+                    artist,
+                    album,
+                    album_artist,
+                    year,
+                    track_number,
+                    cover_changed,
+                    cover_rev,
+                    cover_bytes,
+                    rematch_after_save,
+                    outcome,
+                } => {
+                    self.apply_metadata_editor_saved(
+                        track_id,
+                        file_path,
+                        title,
+                        artist,
+                        album,
+                        album_artist,
+                        year,
+                        track_number,
+                        cover_changed,
+                        cover_rev,
+                        cover_bytes,
+                        rematch_after_save,
+                        outcome,
+                    );
+                }
                 AsyncMsg::PlayingLocalTrackCoverMatched {
                     track_id,
                     artwork_url,
@@ -4948,6 +4982,7 @@ impl AppUi {
                 PlaybackBackend::Bilibili => st.backend_mode == "bilibili",
                 PlaybackBackend::Spotify => st.backend_mode == "spotify",
                 PlaybackBackend::CustomSource => st.backend_mode == "custom-source",
+                PlaybackBackend::ApplePodcasts => st.backend_mode == "podcasts",
                 PlaybackBackend::ExternalSmtc => {
                     matches!(st.backend_mode.as_str(), "smtc" | "")
                 }

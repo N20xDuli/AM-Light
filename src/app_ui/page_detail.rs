@@ -717,6 +717,7 @@ impl AppUi {
                 let heading = match self.settings.playback_backend {
                     PlaybackBackend::Bilibili => "助眠精选",
                     PlaybackBackend::KuGou => "每日推荐",
+                    PlaybackBackend::ApplePodcasts => "热门播客",
                     _ => "专属推荐",
                 };
                 let c = self.lib_cards.remove("foryou").unwrap_or_default();
@@ -2029,6 +2030,7 @@ impl AppUi {
                 | PlaybackBackend::KuGou
                 | PlaybackBackend::Bilibili
                 | PlaybackBackend::Spotify
+                | PlaybackBackend::ApplePodcasts
         );
         let show_detail_refresh = is_cloud_backend
             && !is_artist
@@ -2190,6 +2192,55 @@ impl AppUi {
                     kind: detail.kind.clone(),
                     id: detail.id.clone(),
                 },
+            });
+        } else if detail.kind == "podcast-show" {
+            let cid = detail.id.trim().trim_start_matches("pod:").to_string();
+            let subscribed = crate::podcasts_api::is_podcast_subscribed(&cid);
+            let lbl = if subscribed { "已订阅" } else { "订阅播客" };
+            let sub_tw = r.measure_single_line_text_width(&i18n::translate_ui_text(lbl), 13.5, 600);
+            let sub_btn = place_hero_btn((sub_tw + 30.0).max(96.0), 10.0);
+            let sub_hov = allow_page_hov && sub_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let variant = if subscribed {
+                GlassBtnVariant::Tinted(PlaybackBackend::ApplePodcasts.accent_color())
+            } else {
+                GlassBtnVariant::Regular
+            };
+            r.draw_liquid_glass_button(
+                sub_btn,
+                21.0,
+                variant,
+                sub_hov,
+                self.mouse_down,
+                self.mouse_pos,
+                self.glass_off(),
+            );
+            r.draw_text(
+                lbl,
+                sub_btn.inset(8.0, 0.0),
+                13.5,
+                600,
+                if subscribed {
+                    Color::rgb(255, 255, 255)
+                } else {
+                    Theme::text_primary()
+                },
+                TextAlign::Center,
+                true,
+                false,
+            );
+            let show = crate::podcasts_api::PodcastShow {
+                collection_id: cid,
+                title: detail.title.clone(),
+                artist: detail.subtitle.clone(),
+                artwork_url: detail.artwork_url.clone(),
+                feed_url: None,
+                genre: "播客".to_string(),
+                episode_count: detail.tracks.len() as u32,
+                storefront: self.settings.storefront.clone(),
+            };
+            self.hit_regions.push(HitRegion {
+                rect: sub_btn,
+                action: UiAction::TogglePodcastSubscription(Box::new(show)),
             });
         }
         if show_detail_refresh {
@@ -2485,7 +2536,8 @@ impl AppUi {
             | PlaybackBackend::NetEase
             | PlaybackBackend::QQMusic
             | PlaybackBackend::KuGou
-            | PlaybackBackend::Bilibili => tracks.iter().take(40).any(|t| self.is_track_downloadable(t)),
+            | PlaybackBackend::Bilibili
+            | PlaybackBackend::ApplePodcasts => tracks.iter().take(40).any(|t| self.is_track_downloadable(t)),
             b => {
                 b.is_apple_music()
                     && tracks.iter().take(40).any(|t| {
@@ -2583,6 +2635,7 @@ impl AppUi {
                 | PlaybackBackend::QQMusic
                 | PlaybackBackend::KuGou
                 | PlaybackBackend::Bilibili
+                | PlaybackBackend::ApplePodcasts
         ) && self.is_track_downloadable(tr)
         {
             TrackRowSideAction::Download

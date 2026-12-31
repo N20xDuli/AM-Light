@@ -1431,6 +1431,35 @@ pub(in crate::app_ui) async fn resolve_and_start_native_track(
         return Err("文件已移入 Apple Music，请同步后重试".to_string());
     }
 
+    if backend_tag == "podcasts"
+        || track.id.starts_with("pod:")
+        || track.kind.as_deref() == Some("podcast-episode")
+    {
+        let enc_url = track
+            .catalog_id
+            .as_deref()
+            .filter(|u| !u.trim().is_empty())
+            .ok_or_else(|| "播客单集缺少音频链接".to_string())?;
+        let mut stream = crate::podcasts_api::resolve_episode_stream(enc_url, "")?;
+        stream.use_range_stream = true;
+        if let Some(eg) = expected_gen {
+            if native_player::current_session_gen() != eg {
+                return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+            }
+        }
+        return tokio::task::spawn_blocking(move || {
+            native_player::start_playback_range_stream_for_gen(
+                "podcasts",
+                queue_replace,
+                jump_index,
+                stream,
+                expected_gen,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
     if backend_tag == "local"
         || track.id.starts_with("local:")
         || track.id.starts_with("webdav:")
@@ -2509,6 +2538,13 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::RematchCurrentLyrics => "RematchCurrentLyrics",
         UiAction::RematchLocalTrackLyrics(_) => "RematchLocalTrackLyrics",
         UiAction::WriteLocalTrackTags(_) => "WriteLocalTrackTags",
+        UiAction::TogglePodcastSubscription(_) => "TogglePodcastSubscription",
+        UiAction::OpenMetadataEditor(_)
+        | UiAction::CloseMetadataEditor
+        | UiAction::MetadataEditorPickCover
+        | UiAction::MetadataEditorToggleRematch
+        | UiAction::MetadataEditorSave
+        | UiAction::FocusMetadataField(_) => "MetadataEditor",
         UiAction::ToggleDownloadEmbedTags => "ToggleDownloadEmbedTags",
         UiAction::ToggleDownloadEmbedLyrics => "ToggleDownloadEmbedLyrics",
         UiAction::ToggleDownloadExportLrc => "ToggleDownloadExportLrc",

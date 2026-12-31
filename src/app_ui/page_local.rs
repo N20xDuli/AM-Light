@@ -1488,6 +1488,7 @@ impl AppUi {
             PlaybackBackend::Local => "本地与 NAS 歌曲",
             PlaybackBackend::Bilibili => "B 站音频列表",
             PlaybackBackend::Spotify => "Spotify · 喜欢的歌曲",
+            PlaybackBackend::ApplePodcasts => "已订阅播客",
             _ => "资料库歌曲",
         };
         let mut buttons = Vec::new();

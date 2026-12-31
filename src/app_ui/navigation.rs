@@ -845,7 +845,9 @@ impl AppUi {
                 });
                 return;
             }
-            PlaybackBackend::CustomSource | PlaybackBackend::ExternalSmtc => return,
+            PlaybackBackend::CustomSource
+            | PlaybackBackend::ApplePodcasts
+            | PlaybackBackend::ExternalSmtc => return,
             PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {}
         }
 
@@ -2428,6 +2430,8 @@ impl AppUi {
             Some(PlaybackBackend::QQMusic)
         } else if kind.starts_with("kg-") {
             Some(PlaybackBackend::KuGou)
+        } else if kind == "podcast-show" || kind == "podcast-episode" {
+            Some(PlaybackBackend::ApplePodcasts)
         } else if kind.starts_with("bili-")
             || kind == bilibili_api::BILI_HIRES_KIND
             || kind.eq_ignore_ascii_case("hires")

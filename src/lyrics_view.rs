@@ -2086,13 +2086,13 @@ impl LyricsViewState {
     }
 
     /// Active-line glow bake reuse window `(max bake age, max |Δ line_t_sweep|)`.
-    /// Throttles soft Gaussian bloom rebakes to ~30 Hz while foreground glyphs still animate at
-    /// full display refresh rate, cutting GPU blur cost by 2x-4.5x on 60-144 Hz panels.
+    /// Uses a 16 ms window so 60 Hz frames rebake without bloom lag while 144-240 Hz panels
+    /// avoid redundant bloom passes.
     #[inline]
     pub(crate) fn glow_reuse_window(
         _tier: crate::d2d_renderer::VisualRenderTier,
     ) -> (std::time::Duration, f64) {
-        (std::time::Duration::from_millis(32), 0.032)
+        (std::time::Duration::from_millis(16), 0.016)
     }
 
     /// O(1) cached `(content_hash, is_effectively_instrumental_or_empty)` avoiding per-frame
@@ -5453,6 +5453,7 @@ impl LyricsViewState {
         let by_word = self.animator.latin_by_word;
         let blossom_cfg = self.blossom_cfg;
         let blossom_active = blossom_cfg.enabled && !reduce_motion;
+        let eff_by_word = if blossom_active { true } else { by_word };
         let cjk_wave_on = !reduce_motion && frontier_wave && self.cjk_wave_shear;
         let latin_float_on = !reduce_motion && self.latin_long_word_float;
         let lyr_content_hash = self.cached_layout_key.content_hash;
@@ -5472,6 +5473,34 @@ impl LyricsViewState {
             let cl_total_h = self.cached_line_layouts[i].total_h;
             if let Some(st_mut) = self.animator.line_states.get_mut(i) {
                 st_mut.measured_height = cl_total_h;
+                let pre_screen_y = right_col.y + st_mut.y_spring.value
+                    - self.animator.user_scroll_offset
+                    + reveal_slide_dy;
+                if blossom_active
+                    && pre_screen_y + cl_total_h >= col_clip_rect.y - 84.0
+                    && pre_screen_y <= col_clip_rect.bottom() + 84.0
+                {
+                    let line = &lyr.lines[i];
+                    if line.has_word_sync || !line.bg_syllables.is_empty() {
+                        let main_units = line.units_for_mode(true);
+                        let bg_units = line.bg_units_for_mode(true);
+                        if !st_mut
+                            .blossom
+                            .is_synced_for(main_units.len(), bg_units.len(), true)
+                        {
+                            let line_t_sweep = st_mut.clamped_word_time(t_sweep);
+                            let is_sel = st_mut.active_blend.target > 0.5;
+                            let is_past = playhead_sec > line.vocal_end_sec();
+                            st_mut.blossom.ensure_synced(main_units, bg_units, true);
+                            st_mut.blossom.sync_for_seek(
+                                line_t_sweep + LyricsAnimator::BLOSSOM_MOTION_HEADSTART_SEC,
+                                is_sel,
+                                is_past,
+                                blossom_cfg,
+                            );
+                        }
+                    }
+                }
             }
             let Some(st) = self.animator.line_states.get(i) else {
                 continue;
@@ -5552,18 +5581,22 @@ impl LyricsViewState {
                     && render_sigma < 0.8);
             // Lazily shape and measure DirectWrite unit sweep rects ONLY for lines that actually
             // need vector word-sync or glow (skip inactive depth-blurred bitmap lines!).
-            let glow_eligible = eval_lyric_line_glow_eligibility(
-                use_vector_layer,
-                line.has_word_sync,
-                non_emph_fx,
-            ) || (blossom_active && use_vector_layer && line.has_word_sync);
+            let glow_eligible = if blossom_active {
+                use_vector_layer && line.has_word_sync
+            } else {
+                eval_lyric_line_glow_eligibility(
+                    use_vector_layer,
+                    line.has_word_sync,
+                    non_emph_fx,
+                )
+            };
             if (line.has_word_sync || !line.bg_syllables.is_empty())
                 && (use_vector_layer || (glow_eligible && !reduce_motion && active_w > 0.012))
             {
                 Self::ensure_line_cells_measured(
                     &mut self.cached_line_layouts[i],
                     line,
-                    by_word,
+                    eff_by_word,
                     &r.dwrite,
                 );
             }
@@ -5604,7 +5637,7 @@ impl LyricsViewState {
                 && line_t_sweep <= main_end_sec + 0.95
             {
                 let units: &[LyricCharUnit] = if line.has_word_sync {
-                    line.units_for_mode(by_word)
+                    line.units_for_mode(eff_by_word)
                 } else {
                     &[]
                 };
@@ -5639,7 +5672,7 @@ impl LyricsViewState {
                         | ((auto_emphasis as u32) << 2)
                         | ((cjk_wave_on as u32) << 3)
                         | ((end_hold_glow as u32) << 4)
-                        | ((by_word as u32) << 5)
+                        | ((eff_by_word as u32) << 5)
                         | ((latin_float_on as u32) << 6)
                         | (((tagged_fx.to_bits() as u32) & 0x7) << 8)
                         | (((auto_fx.to_bits() as u32) & 0x7) << 11)
@@ -5663,12 +5696,12 @@ impl LyricsViewState {
                         glow_slot = Some(slot);
                         next_glow_slot += 1;
                     } else {
-                        let unit_cells = if by_word {
+                        let unit_cells = if eff_by_word {
                             &cl.word_cjk_cells
                         } else {
                             &cl.char_cells
                         };
-                        let main_bindings = if by_word {
+                        let main_bindings = if eff_by_word {
                             &cl.main_word_bindings
                         } else {
                             &cl.main_char_bindings
@@ -5677,57 +5710,62 @@ impl LyricsViewState {
                         if let Some(pad_dip) =
                             r.begin_active_lyrics_glow_slot(slot, vocal_max_w, cl.total_h)
                         {
-                            if blossom_active && line.has_word_sync && !st.blossom.words.is_empty() {
-                                let (peak, has_glow, lift_scale) =
-                                    Self::bake_blossom_line_glyph_emission(
-                                        r,
-                                        cl.main_shaped.as_ref(),
-                                        main_bindings,
-                                        font_sz,
-                                        units,
-                                        unit_cells,
-                                        &st.blossom.words,
-                                        pad_dip,
-                                        pad_dip,
-                                        line_t_sweep,
-                                        line.is_rtl,
-                                        vis_mul,
-                                        blossom_cfg,
-                                    );
-                                if has_glow {
-                                    let boost_scale = (clamp_glow_boost(blossom_cfg.glow_boost) / 1.6)
-                                        .clamp(0.25, 1.45);
-                                    let eff_s = lift_scale.max(1.0);
-                                    let inner_sigma = 4.5 * eff_s;
-                                    let inner_alpha =
-                                        ((0.16 + peak * 0.36) * boost_scale * vis_mul).clamp(0.0, 0.68);
-                                    let outer_sigma = (11.0 + peak * 4.5) * eff_s;
-                                    let outer_alpha = if peak > 0.02 {
-                                        ((0.20 + peak * 0.52) * boost_scale * vis_mul).clamp(0.0, 0.88)
+                            if blossom_active {
+                                if line.has_word_sync && !st.blossom.words.is_empty() {
+                                    let (peak, has_glow, lift_scale) =
+                                        Self::bake_blossom_line_glyph_emission(
+                                            r,
+                                            cl.main_shaped.as_ref(),
+                                            main_bindings,
+                                            font_sz,
+                                            units,
+                                            unit_cells,
+                                            &st.blossom.words,
+                                            pad_dip,
+                                            pad_dip,
+                                            line_t_sweep,
+                                            line.is_rtl,
+                                            vis_mul,
+                                            blossom_cfg,
+                                        );
+                                    if has_glow {
+                                        let boost_scale = (clamp_glow_boost(blossom_cfg.glow_boost) / 1.6)
+                                            .clamp(0.25, 1.45);
+                                        let eff_s = lift_scale.max(1.0);
+                                        let inner_sigma = 4.5 * eff_s;
+                                        let inner_alpha =
+                                            ((0.16 + peak * 0.36) * boost_scale * vis_mul).clamp(0.0, 0.68);
+                                        let outer_sigma = (11.0 + peak * 4.5) * eff_s;
+                                        let outer_alpha = if peak > 0.02 {
+                                            ((0.20 + peak * 0.52) * boost_scale * vis_mul).clamp(0.0, 0.88)
+                                        } else {
+                                            0.0
+                                        };
+                                        r.finish_and_bake_active_lyrics_glow_slot(
+                                            slot,
+                                            inner_sigma,
+                                            inner_alpha,
+                                            outer_sigma,
+                                            outer_alpha,
+                                        );
+                                        self.glow_slot_cache[slot] = LyricsGlowSlotCache {
+                                            valid: true,
+                                            line_idx: i,
+                                            content_hash: lyr_content_hash,
+                                            max_w_q,
+                                            active_w_q,
+                                            flags: fx_flags,
+                                            last_t_sweep: line_t_sweep,
+                                            last_peak: peak,
+                                            last_baked_at: Some(std::time::Instant::now()),
+                                        };
+                                        glow_peak = peak;
+                                        glow_slot = Some(slot);
+                                        next_glow_slot += 1;
                                     } else {
-                                        0.0
-                                    };
-                                    r.finish_and_bake_active_lyrics_glow_slot(
-                                        slot,
-                                        inner_sigma,
-                                        inner_alpha,
-                                        outer_sigma,
-                                        outer_alpha,
-                                    );
-                                    self.glow_slot_cache[slot] = LyricsGlowSlotCache {
-                                        valid: true,
-                                        line_idx: i,
-                                        content_hash: lyr_content_hash,
-                                        max_w_q,
-                                        active_w_q,
-                                        flags: fx_flags,
-                                        last_t_sweep: line_t_sweep,
-                                        last_peak: peak,
-                                        last_baked_at: Some(std::time::Instant::now()),
-                                    };
-                                    glow_peak = peak;
-                                    glow_slot = Some(slot);
-                                    next_glow_slot += 1;
+                                        self.glow_slot_cache[slot].valid = false;
+                                        r.end_active_lyrics_glow_slot();
+                                    }
                                 } else {
                                     self.glow_slot_cache[slot].valid = false;
                                     r.end_active_lyrics_glow_slot();
@@ -5738,7 +5776,7 @@ impl LyricsViewState {
                                     &cl.main_layout,
                                     cl.main_shaped.as_ref(),
                                     main_bindings,
-                                    by_word,
+                                    eff_by_word,
                                     font_sz,
                                     units,
                                     unit_cells,
@@ -6073,8 +6111,8 @@ impl LyricsViewState {
                     (inactive_base_alpha + (0.40 - inactive_base_alpha) * pl.active_w) * line_vis_alpha;
                 let sung_col = Color::rgba(255, 255, 255, sung_a * cl.fade[0]);
                 let up_col = Color::rgba(255, 255, 255, up_a * cl.fade[0]);
-                let main_units = line.units_for_mode(by_word);
-                let main_cells = if by_word {
+                let main_units = line.units_for_mode(eff_by_word);
+                let main_cells = if eff_by_word {
                     &cl.word_cjk_cells
                 } else {
                     &cl.char_cells
@@ -6082,39 +6120,49 @@ impl LyricsViewState {
                 let main_font_sz = cl.main_font_sz;
 
                 if line.has_word_sync && !main_units.is_empty() {
-                    let main_bindings = if by_word {
+                    let main_bindings = if eff_by_word {
                         &cl.main_word_bindings
                     } else {
                         &cl.main_char_bindings
                     };
-                    if blossom_active && !st.blossom.words.is_empty() {
-                        Self::draw_blossom_sequence(
-                            r,
-                            &cl.main_layout,
-                            cl.main_shaped.as_ref(),
-                            main_bindings,
-                            main_font_sz,
-                            main_units,
-                            main_cells,
-                            &st.blossom.words,
-                            pl.origin_x,
-                            pl.screen_y,
-                            pivot_x,
-                            pivot_y,
-                            combined_scale,
-                            pl.line_t_sweep,
-                            line.is_rtl,
-                            blossom_cfg,
-                            sung_col,
-                            up_col,
-                        );
+                    if blossom_active {
+                        if !st.blossom.words.is_empty() {
+                            Self::draw_blossom_sequence(
+                                r,
+                                &cl.main_layout,
+                                cl.main_shaped.as_ref(),
+                                main_bindings,
+                                main_font_sz,
+                                main_units,
+                                main_cells,
+                                &st.blossom.words,
+                                pl.origin_x,
+                                pl.screen_y,
+                                pivot_x,
+                                pivot_y,
+                                combined_scale,
+                                pl.line_t_sweep,
+                                line.is_rtl,
+                                blossom_cfg,
+                                sung_col,
+                                up_col,
+                            );
+                        } else {
+                            r.draw_text_layout_rows(
+                                &cl.main_layout,
+                                pl.origin_x,
+                                pl.screen_y,
+                                sung_col,
+                                &cl.main_rows,
+                            );
+                        }
                     } else {
                         Self::draw_char_sequence(
                             r,
                             &cl.main_layout,
                             cl.main_shaped.as_ref(),
                             main_bindings,
-                            by_word,
+                            eff_by_word,
                             main_font_sz,
                             main_units,
                             main_cells,
@@ -6152,14 +6200,18 @@ impl LyricsViewState {
                 // A reading lights up and rises with its kanji.
                 for reading in &cl.ruby {
                     let (sung, lift) = if line.has_word_sync && !main_units.is_empty() {
-                        if blossom_active && !st.blossom.words.is_empty() {
-                            Self::reading_state_blossom(
-                                reading,
-                                main_units,
-                                &st.blossom.words,
-                                (main_font_sz / 34.0).max(0.5),
-                                pl.line_t_sweep,
-                            )
+                        if blossom_active {
+                            if !st.blossom.words.is_empty() {
+                                Self::reading_state_blossom(
+                                    reading,
+                                    main_units,
+                                    &st.blossom.words,
+                                    (main_font_sz / 34.0).max(0.5),
+                                    pl.line_t_sweep,
+                                )
+                            } else {
+                                (1.0, 0.0)
+                            }
                         } else {
                             Self::reading_state(reading, main_units, &st.char_lifts, pl.line_t_sweep)
                         }
@@ -6211,47 +6263,52 @@ impl LyricsViewState {
                             * line_vis_alpha;
                     let bg_sung = Color::rgba(255, 255, 255, bg_sung_a);
                     let bg_up = Color::rgba(255, 255, 255, bg_up_a);
-                    let bg_units = line.bg_units_for_mode(by_word);
-                    let bg_cells = if by_word {
+                    let bg_units = line.bg_units_for_mode(eff_by_word);
+                    let bg_cells = if eff_by_word {
                         &cl.bg_word_cjk_cells
                     } else {
                         &cl.bg_char_cells
                     };
-                    let bg_bindings = if by_word {
+                    let bg_bindings = if eff_by_word {
                         &cl.bg_word_bindings
                     } else {
                         &cl.bg_char_bindings
                     };
                     let bg_font_sz = cl.bg_font_sz;
                     if !line.bg_syllables.is_empty() && !bg_units.is_empty() {
-                        if blossom_active && !st.blossom.bg_words.is_empty() {
-                            Self::draw_blossom_sequence(
-                                r,
-                                bg_lay,
-                                cl.bg_shaped.as_ref(),
-                                bg_bindings,
-                                bg_font_sz,
-                                bg_units,
-                                bg_cells,
-                                &st.blossom.bg_words,
-                                pl.origin_x,
-                                bg_y,
-                                pivot_x,
-                                bg_pivot_y,
-                                bg_line_scale,
-                                pl.line_t_sweep,
-                                line.is_rtl,
-                                blossom_cfg,
-                                bg_sung,
-                                bg_up,
-                            );
+                        if blossom_active {
+                            if !st.blossom.bg_words.is_empty() {
+                                Self::draw_blossom_sequence(
+                                    r,
+                                    bg_lay,
+                                    cl.bg_shaped.as_ref(),
+                                    bg_bindings,
+                                    bg_font_sz,
+                                    bg_units,
+                                    bg_cells,
+                                    &st.blossom.bg_words,
+                                    pl.origin_x,
+                                    bg_y,
+                                    pivot_x,
+                                    bg_pivot_y,
+                                    bg_line_scale,
+                                    pl.line_t_sweep,
+                                    line.is_rtl,
+                                    blossom_cfg,
+                                    bg_sung,
+                                    bg_up,
+                                );
+                            } else {
+                                r.set_transform(&scale_about(bg_line_scale, pivot_x, bg_pivot_y));
+                                r.draw_text_layout_subpixel(bg_lay, pl.origin_x, bg_y, bg_sung);
+                            }
                         } else {
                             Self::draw_char_sequence(
                                 r,
                                 bg_lay,
                                 cl.bg_shaped.as_ref(),
                                 bg_bindings,
-                                by_word,
+                                eff_by_word,
                                 bg_font_sz,
                                 bg_units,
                                 bg_cells,
@@ -6452,15 +6509,15 @@ impl LyricsViewState {
         if !min_x.is_finite() || !max_x.is_finite() {
             return (0.0, 0.0);
         }
-        let tail_extra = feather_dip * 0.45 + 6.0;
+        let tail_extra = feather_dip * 0.5 + 4.0;
         let tail_accel = match last_unit_times {
             Some((_, last_end)) if now_sec >= last_end => tail_extra,
             Some((last_start, last_end)) if now_sec >= last_start => {
                 let frac = ((now_sec - last_start) / (last_end - last_start).max(0.03))
                     .clamp(0.0, 1.0) as f32;
-                // Smooth end-of-line sweep acceleration (cubic ease-in overshoot) so the gradient
-                // feather sweeps cleanly past the final character right at `last_end`.
-                tail_extra * frac * frac * frac
+                // Smooth C1 end-of-line sweep acceleration so the gradient feather clears the
+                // final character cleanly right at `last_end`.
+                tail_extra * frac * frac * (3.0 - 2.0 * frac)
             }
             _ => 0.0,
         };
@@ -6471,14 +6528,13 @@ impl LyricsViewState {
                     return (x0, x0 - feather_dip);
                 }
             }
-            let base_prog = if has_edge {
-                (max_x - edge_x).max(0.0)
-            } else {
-                0.0
-            };
-            let lead_ramp = (base_prog / 14.0).clamp(0.0, 1.0);
-            let prog = base_prog + feather_dip * 0.55 * lead_ramp + tail_accel;
-            let x1 = max_x + 2.0 - prog;
+            if !has_edge {
+                return (max_x + 2.0 + feather_dip, max_x + 2.0);
+            }
+            let base_prog = (max_x - edge_x).max(0.0);
+            let u = (base_prog / feather_dip.max(1.0)).clamp(0.0, 1.0);
+            let lead = feather_dip * 0.5 * (u * u * (3.0 - 2.0 * u));
+            let x1 = max_x - base_prog - lead - tail_accel;
             (x1 + feather_dip, x1)
         } else {
             if let Some((_, last_end)) = last_unit_times {
@@ -6487,14 +6543,13 @@ impl LyricsViewState {
                     return (x0, x0 + feather_dip);
                 }
             }
-            let base_prog = if has_edge {
-                (edge_x - min_x).max(0.0)
-            } else {
-                0.0
-            };
-            let lead_ramp = (base_prog / 14.0).clamp(0.0, 1.0);
-            let prog = base_prog + feather_dip * 0.55 * lead_ramp + tail_accel;
-            let x1 = min_x - 2.0 + prog;
+            if !has_edge {
+                return (min_x - 2.0 - feather_dip, min_x - 2.0);
+            }
+            let base_prog = (edge_x - min_x).max(0.0);
+            let u = (base_prog / feather_dip.max(1.0)).clamp(0.0, 1.0);
+            let lead = feather_dip * 0.5 * (u * u * (3.0 - 2.0 * u));
+            let x1 = min_x + base_prog + lead + tail_accel;
             (x1 - feather_dip, x1)
         }
     }
@@ -6558,12 +6613,11 @@ impl LyricsViewState {
                 }
                 b.0 = b.0.min(cell_l);
                 b.1 = b.1.max(cell_r);
-                let dur = (u.end_sec - u.start_sec).max(0.001);
+                let frac = u.sweep_progress(now_sec);
                 if now_sec >= u.end_sec {
                     b.2 = if is_rtl { b.2.min(cell_l) } else { b.2.max(cell_r) };
                     b.3 = true;
                 } else if now_sec > u.start_sec {
-                    let frac = ((now_sec - u.start_sec) / dur).clamp(0.0, 1.0) as f32;
                     let e = if is_rtl {
                         cell_r - (cell_r - cell_l) * frac
                     } else {
@@ -9941,16 +9995,48 @@ mod glow_tier_ttl_tests {
     use std::time::Duration;
 
     #[test]
-    fn lyrics_glow_reuse_window_throttles_bloom_to_30hz_across_all_tiers() {
+    fn lyrics_glow_reuse_window_matches_60hz_across_all_tiers() {
+        let frame_60hz = Duration::from_micros(16_667);
         for tier in VisualRenderTier::all() {
             let (ttl, eps) = LyricsViewState::glow_reuse_window(tier);
-            assert_eq!(ttl, Duration::from_millis(32), "{tier:?}");
-            assert!((eps - 0.032).abs() < 1e-12, "{tier:?}");
+            assert_eq!(ttl, Duration::from_millis(16), "{tier:?}");
+            assert!((eps - 0.016).abs() < 1e-12, "{tier:?}");
+            assert!(frame_60hz >= ttl, "{tier:?} must rebake on every 60 Hz frame");
         }
     }
 
     #[test]
     fn blossom_sweep_endpoints_accelerate_past_end_with_no_half_lit_residue() {
+        // Before singing starts (`has_edge == false`), gradient stays strictly dark.
+        let (_, pre_x1) = LyricsViewState::compute_blossom_sweep_endpoints(
+            100.0,
+            400.0,
+            100.0,
+            false,
+            Some((1.0, 2.0)),
+            0.5,
+            false,
+            30.0,
+        );
+        assert!(pre_x1 < 100.0, "expected pre_x1 < 100.0, got {pre_x1}");
+
+        // Mid-line: 50% highlight midpoint `(x0 + x1) * 0.5` sits dead-on `edge_x`.
+        let (mid_line_x0, mid_line_x1) = LyricsViewState::compute_blossom_sweep_endpoints(
+            100.0,
+            400.0,
+            250.0,
+            true,
+            Some((5.0, 6.0)),
+            1.5,
+            false,
+            30.0,
+        );
+        let mid_center = 0.5 * (mid_line_x0 + mid_line_x1);
+        assert!(
+            (mid_center - 250.0).abs() < 0.1,
+            "expected centered sweep at 250.0, got {mid_center}"
+        );
+
         // LTR: at end of line, x0 clears max_x cleanly.
         let (mid_x0, mid_x1) = LyricsViewState::compute_blossom_sweep_endpoints(
             100.0,
@@ -9985,7 +10071,33 @@ mod glow_tier_ttl_tests {
         assert!(late_x1 > mid_x1 && late_x0 > mid_x0);
         assert!(done_x0 > 400.0 && done_x1 > done_x0);
 
-        // RTL: at end of line, x0 clears min_x cleanly.
+        // RTL: before singing stays dark; mid-line centers on edge_x; end clears min_x cleanly.
+        let (_, rtl_pre_x1) = LyricsViewState::compute_blossom_sweep_endpoints(
+            100.0,
+            400.0,
+            400.0,
+            false,
+            Some((1.0, 2.0)),
+            0.5,
+            true,
+            30.0,
+        );
+        assert!(rtl_pre_x1 > 400.0, "expected rtl_pre_x1 > 400.0, got {rtl_pre_x1}");
+        let (rtl_mid_x0, rtl_mid_x1) = LyricsViewState::compute_blossom_sweep_endpoints(
+            100.0,
+            400.0,
+            250.0,
+            true,
+            Some((5.0, 6.0)),
+            1.5,
+            true,
+            30.0,
+        );
+        assert!(
+            (0.5 * (rtl_mid_x0 + rtl_mid_x1) - 250.0).abs() < 0.1,
+            "expected centered RTL sweep at 250.0, got {}",
+            0.5 * (rtl_mid_x0 + rtl_mid_x1)
+        );
         let (rtl_done_x0, rtl_done_x1) = LyricsViewState::compute_blossom_sweep_endpoints(
             100.0,
             400.0,

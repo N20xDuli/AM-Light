@@ -80,7 +80,7 @@ const BG_ANY: &[Need] = &[Only("不适用于默认背景", |ui| {
     ui.settings.custom_bg_mode != CustomBgMode::Default
 })];
 const AUTO_EMPHASIS: &[Need] = &[On("自动强调歌词", |ui| ui.settings.lyrics_auto_emphasis)];
-const BLOSSOM_MOTION: &[Need] = &[On("启用 Blossom 动效", |ui| ui.settings.lyrics_blossom_motion)];
+const BLOSSOM_MOTION: &[Need] = &[On("新版歌词", |ui| ui.settings.lyrics_blossom_motion)];
 const AURORA_ONLY: &[Need] = &[Only("仅在封面流光背景时可用", |ui| {
     ui.settings.lyrics_backdrop_style == d2d_renderer::LyricsBackdropStyle::ArtworkAurora
 })];

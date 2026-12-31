@@ -163,6 +163,7 @@ impl AppUi {
             || id.starts_with("ne:")
             || id.starts_with("qq:")
             || id.starts_with("kg:")
+            || id.starts_with("pod:")
             || id.starts_with("bili:")
             || id.starts_with("http://")
             || id.starts_with("https://")
@@ -175,6 +176,7 @@ impl AppUi {
                     | PlaybackBackend::QQMusic
                     | PlaybackBackend::KuGou
                     | PlaybackBackend::Bilibili
+                    | PlaybackBackend::ApplePodcasts
             )
             || self.custom_source_ui.registry.active_source().is_some()
     }

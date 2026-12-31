@@ -1032,13 +1032,15 @@ fn netease_personal_fm_refill_threshold_dedup_and_heartbeat_clear() {
 #[test]
 fn spotify_backend_roundtrip_token_capture_and_state_routing() {
     // 1. Round-trip backend_to_u8 / backend_from_u8 across all 9 backends including Spotify (7) & CustomSource (8)
-    assert_eq!(PlaybackBackend::ALL.len(), 10);
+    assert_eq!(PlaybackBackend::ALL.len(), 11);
     assert_eq!(backend_to_u8(PlaybackBackend::Spotify), 7);
     assert_eq!(backend_from_u8(7), PlaybackBackend::Spotify);
     assert_eq!(backend_to_u8(PlaybackBackend::CustomSource), 8);
     assert_eq!(backend_from_u8(8), PlaybackBackend::CustomSource);
     assert_eq!(backend_to_u8(PlaybackBackend::KuGou), 9);
     assert_eq!(backend_from_u8(9), PlaybackBackend::KuGou);
+    assert_eq!(backend_to_u8(PlaybackBackend::ApplePodcasts), 10);
+    assert_eq!(backend_from_u8(10), PlaybackBackend::ApplePodcasts);
     for &be in &PlaybackBackend::ALL {
         assert_eq!(backend_from_u8(backend_to_u8(be)), be);
     }
@@ -23181,6 +23183,7 @@ fn sidebar_footer_identity_icons_and_theme_hover_proof() {
         PlaybackBackend::AppleMusicWeb,
         PlaybackBackend::Local,
         PlaybackBackend::CustomSource,
+        PlaybackBackend::ApplePodcasts,
         PlaybackBackend::ExternalSmtc,
     ] {
         let (av, nm) = ui.sidebar_footer_user_identity(be);

@@ -1126,6 +1126,7 @@ impl AppUi {
                             | PlaybackBackend::QQMusic
                             | PlaybackBackend::KuGou
                             | PlaybackBackend::Bilibili
+                            | PlaybackBackend::ApplePodcasts
                     ) && self.is_track_downloadable(tr)
                     {
                         TrackRowSideAction::Download

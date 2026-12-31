@@ -18,6 +18,9 @@ impl AppUi {
         if self.native_am_login.open {
             return;
         }
+        if self.metadata_editor.is_some() {
+            return;
+        }
         if self.local_folder_modal.is_some() {
             self.glide_wheel(GlideList::LocalFolders, px);
             return;
@@ -581,6 +584,9 @@ impl AppUi {
         if self.native_am_login.open {
             return self.native_am_login_char_input(ch);
         }
+        if self.metadata_editor.is_some() {
+            return self.metadata_editor_char_input(ch);
+        }
         if self.activate_key_focus(ch) {
             return true;
         }
@@ -842,6 +848,9 @@ impl AppUi {
         self.note_user_interaction();
         if self.native_am_login.open {
             return self.native_am_login_paste(pasted);
+        }
+        if self.metadata_editor.is_some() {
+            return self.metadata_editor_paste(pasted);
         }
         if self.local_playlist_dialog.is_some() {
             if self.focused_text_field() == Some(TextFieldId::PlaylistName) {
@@ -1389,6 +1398,10 @@ impl AppUi {
         self.menu_press = false;
         if self.native_am_login.open {
             self.native_am_login_focus_at(x, y);
+            return true;
+        }
+        if self.metadata_editor.is_some() {
+            self.metadata_editor_focus_at(x, y);
             return true;
         }
         if self.is_menu_button_at(x, y) {
@@ -1975,6 +1988,28 @@ impl AppUi {
             return true;
         }
 
+        if self.metadata_editor.is_some() {
+            let hit = self
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|hr| hr.rect.contains(x, y))
+                .map(|hr| hr.action.clone());
+            if let Some(act) = hit {
+                if matches!(
+                    act,
+                    UiAction::CloseMetadataEditor
+                        | UiAction::MetadataEditorPickCover
+                        | UiAction::MetadataEditorToggleRematch
+                        | UiAction::MetadataEditorSave
+                        | UiAction::FocusMetadataField(_)
+                        | UiAction::SwallowClick
+                ) {
+                    self.execute_action(act);
+                }
+            }
+            return true;
+        }
         if self.center_prompt_open() {
             let hit = self
                 .hit_regions
@@ -2780,6 +2815,7 @@ impl AppUi {
     pub(in crate::app_ui) fn has_blocking_modal(&self) -> bool {
         self.center_prompt_open()
             || self.native_am_login.open
+            || self.metadata_editor.is_some()
             || self.artist_picker_modal.is_some()
             || self.local_folder_modal.is_some()
             || self.comments_modal.open
@@ -3578,6 +3614,10 @@ impl AppUi {
         }
         if self.native_am_login.open {
             self.execute_action(UiAction::NativeAmLoginCancel);
+            return true;
+        }
+        if self.metadata_editor.is_some() {
+            self.execute_action(UiAction::CloseMetadataEditor);
             return true;
         }
         if self.local_playlist_dialog_input('\u{1b}') {

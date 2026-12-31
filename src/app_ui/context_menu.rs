@@ -2272,6 +2272,12 @@ impl AppUi {
                             label: "在资源管理器中显示".to_string(),
                             action: UiAction::RevealLocalTrackInExplorer(tr.id.clone()),
                         });
+                        if !tr.id.contains("#cue:") {
+                            items.push(CtxMenuItem::Action {
+                                label: "编辑元数据…".to_string(),
+                                action: UiAction::OpenMetadataEditor(Box::new(tr.clone())),
+                            });
+                        }
                     }
                     if is_local_track {
                         items.push(CtxMenuItem::Action {
@@ -2720,11 +2726,35 @@ impl AppUi {
                     items.push(CtxMenuItem::IconAction {
                         icon: SfIcon::Folder,
                         label: "在资源管理器中显示".to_string(),
-                        action: Some(UiAction::RevealLocalTrackInExplorer(aid)),
+                        action: Some(UiAction::RevealLocalTrackInExplorer(aid.clone())),
                         accent: false,
                         toggle_state: None,
                         disabled: false,
                     });
+                    if !aid.contains("#cue:") {
+                        let edit_tr = self
+                            .local_songs
+                            .iter()
+                            .find(|t| t.id == aid)
+                            .cloned()
+                            .unwrap_or_else(|| AgentTrackInput {
+                                id: aid,
+                                name: self.smtc.title.clone(),
+                                artist_name: self.smtc.artist.clone(),
+                                album_name: self.smtc.album.clone(),
+                                duration_sec: self.smtc.duration_sec.max(0.0),
+                                artwork_url: self.smtc.artwork_url.clone(),
+                                ..Default::default()
+                            });
+                        items.push(CtxMenuItem::IconAction {
+                            icon: SfIcon::MusicNote,
+                            label: "编辑元数据…".to_string(),
+                            action: Some(UiAction::OpenMetadataEditor(Box::new(edit_tr))),
+                            accent: false,
+                            toggle_state: None,
+                            disabled: false,
+                        });
+                    }
                     had_track_rows = true;
                 }
                 if np_is_local {

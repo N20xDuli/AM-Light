@@ -776,6 +776,14 @@ async fn resolve_download_stream(
                     }
                 }
             }
+            if id.starts_with("pod:") || track.kind.as_deref() == Some("podcast-episode") {
+                let enc_url = track
+                    .catalog_id
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                    .ok_or_else(|| "播客单集缺少音频链接".to_string())?;
+                return crate::podcasts_api::resolve_episode_stream(enc_url, "");
+            }
             if id.starts_with("bili:") || track.kind.as_deref() == Some("bili-audio") {
                 let opts = crate::bilibili_api::BiliStreamResolveOpts {
                     quality: *bili_quality,

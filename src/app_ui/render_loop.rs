@@ -782,6 +782,17 @@ impl AppUi {
         ) {
             self.closing_whats_new_modal = None;
         }
+        if self.metadata_editor.is_some() {
+            self.closing_metadata_editor = None;
+        }
+        if !Self::step_dialog_spring(
+            &mut self.metadata_editor_open_spring,
+            self.metadata_editor.is_some(),
+            anim_dt,
+            rm,
+        ) {
+            self.closing_metadata_editor = None;
+        }
         if self.artist_picker_modal.is_some() {
             self.closing_artist_picker_modal = None;
         }
@@ -1741,6 +1752,22 @@ impl AppUi {
             }
         }
 
+        // Sync lyrics motion & layout config BEFORE `lyrics_view.step()` so `step()` and `draw()`
+        // always agree on New (Blossom) vs Legacy mode on frame 1 and setting toggles.
+        self.lyrics_view.listen_together_pill = None;
+        self.lyrics_view.is_fullscreen = self.is_window_fullscreen;
+        self.lyrics_view.left_enlarged = self.settings.lyrics_left_enlarged;
+        self.lyrics_view.center_axis = self.settings.lyrics_center_axis;
+        self.lyrics_view.cjk_wave_shear = self.settings.lyrics_cjk_wave_shear;
+        self.lyrics_view.latin_long_word_float = self.settings.lyrics_latin_long_word_float;
+        self.lyrics_view.latin_letter_spacing = self.settings.lyrics_latin_letter_spacing;
+        self.lyrics_view.lift_distance = self.settings.lyrics_lift_distance;
+        self.lyrics_view.animator.lift_distance_scale = self.settings.lyrics_lift_distance.scale();
+        self.lyrics_view.animator.disable_blur = self.settings.lyrics_disable_blur;
+        let blossom_cfg = self.settings.blossom_motion_config();
+        self.lyrics_view.blossom_cfg = blossom_cfg;
+        self.lyrics_view.animator.blossom_cfg = blossom_cfg;
+
         let cur_lyr_open = lyr_open_t > 0.004;
         if cur_lyr_open && !self.prev_lyr_open_visible {
             let seed = std::time::SystemTime::now()
@@ -1823,21 +1850,6 @@ impl AppUi {
             );
         }
 
-        // Hide Listen Together completely on the Lyrics Overlay (matching Minimal Mode icon behavior!)
-        self.lyrics_view.listen_together_pill = None;
-        self.lyrics_view.is_fullscreen = self.is_window_fullscreen;
-        self.lyrics_view.left_enlarged = self.settings.lyrics_left_enlarged;
-        self.lyrics_view.center_axis = self.settings.lyrics_center_axis;
-        self.lyrics_view.cjk_wave_shear = self.settings.lyrics_cjk_wave_shear;
-        self.lyrics_view.latin_long_word_float = self.settings.lyrics_latin_long_word_float;
-        self.lyrics_view.latin_letter_spacing = self.settings.lyrics_latin_letter_spacing;
-        self.lyrics_view.lift_distance = self.settings.lyrics_lift_distance;
-        self.lyrics_view.animator.lift_distance_scale = self.settings.lyrics_lift_distance.scale();
-        self.lyrics_view.animator.disable_blur = self.settings.lyrics_disable_blur;
-        let blossom_cfg = self.settings.blossom_motion_config();
-        self.lyrics_view.blossom_cfg = blossom_cfg;
-        self.lyrics_view.animator.blossom_cfg = blossom_cfg;
-
         // Fast path when Minimal Mode is active (compact sidebar-width square window: ONLY sidebar/list + bottom Now Playing bar!)
         if self.minimal_mode {
             self.drop_covered_page_animations(r);
@@ -1870,6 +1882,7 @@ impl AppUi {
                 self.draw_context_menu(r, win_rect);
             }
             self.draw_version_dialogs(r, win_rect);
+            self.draw_metadata_editor_modal(r, win_rect);
             self.draw_native_am_login_dialog(r, win_rect);
             if let Some((msg, is_err)) = self
                 .banner_text
@@ -1972,6 +1985,7 @@ impl AppUi {
             self.draw_bili_video_stage(r, win_rect);
             self.draw_comments_modal(r, win_rect);
             self.draw_version_dialogs(r, win_rect);
+            self.draw_metadata_editor_modal(r, win_rect);
             self.draw_native_am_login_dialog(r, win_rect);
             if let Some((msg, is_err)) = self
                 .banner_text
@@ -2091,6 +2105,7 @@ impl AppUi {
             self.draw_ne_create_playlist_modal(r, win_rect);
             self.draw_comments_modal(r, win_rect);
             self.draw_version_dialogs(r, win_rect);
+            self.draw_metadata_editor_modal(r, win_rect);
             self.draw_native_am_login_dialog(r, win_rect);
             if let Some((msg, is_err)) = self
                 .banner_text
@@ -2855,6 +2870,7 @@ impl AppUi {
         self.draw_netease_inbox_modal(r, win_rect);
         self.draw_ne_create_playlist_modal(r, win_rect);
         self.draw_version_dialogs(r, win_rect);
+        self.draw_metadata_editor_modal(r, win_rect);
             self.draw_native_am_login_dialog(r, win_rect);
         if let Some((msg, is_err)) = self
             .banner_text

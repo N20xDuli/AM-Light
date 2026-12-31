@@ -539,6 +539,10 @@ impl AppUi {
             sleep_timer_abort: None,
             web_am_status: web_am_player::get_status(),
             native_am_login: native_am_login::NativeAmLoginUi::initial(),
+            metadata_editor: None,
+            closing_metadata_editor: None,
+            metadata_editor_open_spring: lyrics::Spring1D::paced(0.0, pace::DIALOG_IN),
+            metadata_editor_rev: 0,
             spotify_status: spotify_player::SpotifyWebStatus::default(),
             spotify_account: init_spotify_account,
             spotify_token_box_focused: false,
@@ -1316,6 +1320,7 @@ impl AppUi {
                 | PlaybackBackend::AppleMusicWeb
                 | PlaybackBackend::Local
                 | PlaybackBackend::CustomSource
+                | PlaybackBackend::ApplePodcasts
         )
     }
 
@@ -2460,6 +2465,7 @@ impl AppUi {
                     || native_am_login::has_stored_native_account()
             }
             PlaybackBackend::CustomSource => false,
+            PlaybackBackend::ApplePodcasts => true,
             PlaybackBackend::ExternalSmtc => false,
         }
     }
@@ -2700,6 +2706,9 @@ impl AppUi {
             }
             PlaybackBackend::CustomSource => {
                 self.reload_custom_source_registry();
+            }
+            PlaybackBackend::ApplePodcasts => {
+                self.fetch_sidebar_playlists();
             }
             PlaybackBackend::ExternalSmtc => {}
         }
@@ -4583,6 +4592,11 @@ impl AppUi {
             self.closing_whats_new_modal.is_some(),
             rm,
         ) || Self::overlay_spring_is_animating(
+            &self.metadata_editor_open_spring,
+            self.metadata_editor.is_some(),
+            self.closing_metadata_editor.is_some(),
+            rm,
+        ) || Self::overlay_spring_is_animating(
             &self.artist_picker_modal_open_spring,
             self.artist_picker_modal.is_some(),
             self.closing_artist_picker_modal.is_some(),
@@ -4682,6 +4696,7 @@ impl AppUi {
             || self.artist_picker_modal.is_some()
             || self.center_prompt_open()
             || self.native_am_login.open
+            || self.metadata_editor.is_some()
             || self.transfer_modal.is_some()
     }
 
@@ -4704,6 +4719,8 @@ impl AppUi {
             || self.sidebar_footer_popover_t > 0.008
             || self.center_prompt_open()
             || self.native_am_login.open
+            || self.metadata_editor.is_some()
+            || self.closing_metadata_editor.is_some()
             || self.close_prompt_open_spring.value > 0.012
             || self.closing_local_playlist_dialog.is_some()
             || self.closing_local_folder_modal.is_some()
@@ -5688,7 +5705,9 @@ impl AppUi {
                     }
                     Self::post_ui_wake(hwnd);
                 }
-                PlaybackBackend::CustomSource | PlaybackBackend::ExternalSmtc => {}
+                PlaybackBackend::CustomSource
+                | PlaybackBackend::ApplePodcasts
+                | PlaybackBackend::ExternalSmtc => {}
             }
         });
     }
@@ -6478,6 +6497,9 @@ impl AppUi {
             } else if rects[0].contains(lx, ly) || rects[1].contains(lx, ly) {
                 return true;
             }
+        }
+        if let Some(ref m) = self.metadata_editor {
+            return m.field_rects.iter().any(|r| r.contains(lx, ly));
         }
         if self
             .local_playlist_dialog

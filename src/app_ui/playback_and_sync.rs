@@ -352,6 +352,7 @@ impl AppUi {
                     PlaybackBackend::QQMusic => "qqmusic",
                     PlaybackBackend::KuGou => "kugou",
                     PlaybackBackend::CustomSource => "custom-source",
+                    PlaybackBackend::ApplePodcasts => "podcasts",
                     PlaybackBackend::AppleMusicWeb => "web-am",
                     _ => "netease",
                 }
@@ -2422,6 +2423,8 @@ impl AppUi {
             PlaybackBackend::QQMusic
         } else if kind.starts_with("kg-") {
             PlaybackBackend::KuGou
+        } else if kind == "podcast-show" || kind == "podcast-episode" {
+            PlaybackBackend::ApplePodcasts
         } else if kind.starts_with("bili-") || kind.eq_ignore_ascii_case("hires") {
             PlaybackBackend::Bilibili
         } else if kind.starts_with("sp-") {

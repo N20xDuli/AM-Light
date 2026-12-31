@@ -693,6 +693,80 @@ impl AppUi {
             });
             return;
         }
+        // Apple Podcasts containers (`podcast-show`, `podcast-episode`)
+        if kind == "podcast-show"
+            || kind == "podcast-episode"
+            || id.starts_with("pod:")
+            || self.settings.playback_backend == PlaybackBackend::ApplePodcasts
+        {
+            let tx = self.tx.clone();
+            let hwnd = self.wake_hwnd;
+            let sf = self.settings.storefront.clone();
+            if shuffle {
+                self.apply_shuffle_mode(true);
+            }
+            let effective_shuffle = shuffle || self.shuffle_on;
+            self.note_container_start();
+            let ticket = self.start_ticket();
+            self.activate_playing_backend(PlaybackBackend::ApplePodcasts);
+            let transition_gen = native_player::begin_track_transition_gen();
+            self.begin_optimistic_playback_loading(None, Some(id.clone()));
+            self.rt.spawn(async move {
+                let tracks_res = crate::podcasts_api::fetch_podcast_detail(&id, &sf)
+                    .await
+                    .map(|(_, eps)| eps.into_iter().map(|e| e.to_agent_track()).collect::<Vec<_>>());
+                if get_active_playing_backend() != PlaybackBackend::ApplePodcasts {
+                    return;
+                }
+                if !matches!(&tracks_res, Ok(tracks) if !tracks.is_empty()) {
+                    fail_native_start(transition_gen).await;
+                }
+                match tracks_res {
+                    Ok(tracks) if !tracks.is_empty() => {
+                        let start_idx = if effective_shuffle && tracks.len() > 1 {
+                            random_start_index(tracks.len())
+                        } else {
+                            0
+                        };
+                        match start_fetched_list("podcasts", tracks, start_idx, transition_gen).await
+                        {
+                            Ok(Ok(st)) => {
+                                if get_active_playing_backend() != PlaybackBackend::ApplePodcasts {
+                                    let _ = tokio::task::spawn_blocking(|| {
+                                        let _ = native_player::stop_and_clear_timed(
+                                            std::time::Duration::from_millis(400),
+                                        );
+                                    })
+                                    .await;
+                                    return;
+                                }
+                                let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                            }
+                            Ok(Err(e)) => {
+                                if !native_player::is_download_cancelled_err(&e) {
+                                    let _ = tx.send(ticket.failed(e, false));
+                                }
+                            }
+                            Err(_) => {
+                                crate::logger::error(
+                                    "playback",
+                                    "Apple Podcasts playback start timed out after 25s",
+                                );
+                                let _ = tx.send(ticket.failed("播放超时，请重试", false));
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = tx.send(ticket.failed("该播客暂无可播放单集", false));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(ticket.failed(e, false));
+                    }
+                }
+                Self::post_ui_wake(hwnd);
+            });
+            return;
+        }
         // Local / NAS containers (`local-*`, `subsonic-*`, `webdav-*`)
         if kind.starts_with("local-")
             || kind.starts_with("subsonic-")
@@ -1339,6 +1413,11 @@ impl AppUi {
                             .map(|d| d.tracks)
                     }
                 }
+                PlaybackBackend::ApplePodcasts => {
+                    crate::podcasts_api::fetch_podcast_detail(&id, &sf)
+                        .await
+                        .map(|(_, eps)| eps.into_iter().map(|e| e.to_agent_track()).collect())
+                }
                 PlaybackBackend::Local => local_media::fetch_detail(&sources, &kind, &id)
                     .await
                     .map(|d| d.tracks),
@@ -1726,6 +1805,9 @@ impl AppUi {
                 }
                 PlaybackBackend::CustomSource => {
                     Err("自定义音源的歌曲无法添加到歌单，可下载到本地".to_string())
+                }
+                PlaybackBackend::ApplePodcasts => {
+                    Err("Apple 播客模式下无法添加到歌单".to_string())
                 }
                 PlaybackBackend::ExternalSmtc => {
                     Err("外置 SMTC 模式下无法添加到歌单".to_string())
@@ -2214,6 +2296,7 @@ impl AppUi {
                             | PlaybackBackend::Local
                             | PlaybackBackend::Bilibili
                             | PlaybackBackend::KuGou
+                            | PlaybackBackend::ApplePodcasts
                             | PlaybackBackend::CustomSource => None,
                         }
                     }
@@ -2697,6 +2780,7 @@ impl AppUi {
                 | PlaybackBackend::Local
                 | PlaybackBackend::Bilibili
                 | PlaybackBackend::KuGou
+                | PlaybackBackend::ApplePodcasts
                 | PlaybackBackend::CustomSource => {}
             }
             Self::post_ui_wake(hwnd);

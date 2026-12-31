@@ -60,7 +60,7 @@ Native Windows multi-backend desktop music player built with Rust, Direct2D, and
     <td align="center" width="50%">
       <img src="docs/screenshots/settings-en.png" alt="Multi-backend and multi-language settings" width="100%" />
       <br />
-      <sub><b>Multi-backend settings.</b> 10 playback backends, 5 UI languages, and update channel switch.</sub>
+      <sub><b>Multi-backend settings.</b> 11 playback backends, 5 UI languages, and update channel switch.</sub>
     </td>
   </tr>
   <tr>
@@ -104,9 +104,20 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Add multi-source lossless download resolution, 1 MiB ranged resume, and 4 concurrent downloads.
 - Add animated downward arrows and an overall progress ring on the sidebar Local Music row while downloading.
 - Add scrollable version history after v0.4.1 in Settings → About → Changelog.
+- Add in-app local audio metadata editor (title, artist, album, album artist, year, track number, and cover art, with optional rematch after saving).
+- Add official Apple Podcasts source (top charts, show and episode search, RSS feeds, local subscriptions, streaming, and episode downloads).
 - And many more improvements.
 
 ### Bug Fixes
+- Restore smooth authentic New Lyrics spring motion, isolate legacy lyrics settings, and compensate timing lead and highlight sweep alignment.
+- Fix local library search showing a Top Results heading (contributor: @ShiomiMio).
+- Fix local library scanning, sorting, offline drive retention, and atomic tag writes (contributor: @ShiomiMio).
+- Fix Bilibili playback, codec fallback, danmaku cleanup, SponsorBlock bounds, and network recovery (contributor: @ShiomiMio).
+- Fix custom audio source plugins, script timers, quality resolution, and atomic persistence (contributor: @ShiomiMio).
+- Fix visualizer shader caching, frame pacing, and device-following capture (contributor: @ShiomiMio).
+- Fix lyrics encoding parsing, RTL layout, matching accuracy, offset persistence, and D3D11 backdrop continuity (contributor: @ShiomiMio).
+- Fix playback queue shuffle order, sleep timer, Opus gapless transitions, expired stream resume, and resampling (contributor: @ShiomiMio).
+- Fix multi-platform login polling, NetEase inbox and Listen Together sync, QQ/KuGou pagination, and token redaction (contributor: @ShiomiMio).
 - Fix NetEase Home ranking, recommended new songs, and desktop home cards not starting playback.
 - Fix font sharpness shifting during the Settings open transition.
 - Fix lyrics background overexposure flash on bright/white covers.
@@ -132,6 +143,8 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Fix WASAPI exclusive output compatibility and resampling across non-AM-Native backends.
 
 ### Other Changes
+- Align lyrics backdrop colors and timing with Apple Music for macOS (contributor: @ShiomiMio).
+- Change Previous-track restart threshold from 4s to 3s (contributor: @ShiomiMio).
 - Enlarge inline Settings login QR codes and refine dark module rendering.
 - Slightly brighten the standard (high-precision) lyrics backdrop between the previous dark output and Legacy mode while keeping bright-cover anti-flash protection.
 - Reorganize Lyrics `•••` menu: fold "Add to Library" into "Add to…", move "Lyrics Offset" into the "Lyrics" submenu, and expand matched/selectable lyrics sources inline.

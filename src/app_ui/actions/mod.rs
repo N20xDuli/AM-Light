@@ -7091,6 +7091,59 @@ impl AppUi {
                     Self::post_ui_wake(hwnd);
                 });
             }
+            UiAction::OpenMetadataEditor(tr) => {
+                self.open_metadata_editor_for_track(&tr);
+            }
+            UiAction::CloseMetadataEditor => {
+                self.close_metadata_editor();
+            }
+            UiAction::MetadataEditorPickCover => {
+                self.metadata_editor_pick_cover();
+            }
+            UiAction::MetadataEditorToggleRematch => {
+                if let Some(m) = self.metadata_editor.as_mut() {
+                    if !m.saving {
+                        m.rematch_after_save = !m.rematch_after_save;
+                    }
+                }
+            }
+            UiAction::MetadataEditorSave => {
+                self.submit_metadata_editor_save();
+            }
+            UiAction::FocusMetadataField(idx) => {
+                self.metadata_editor_focus_field(idx);
+            }
+            UiAction::TogglePodcastSubscription(show) => {
+                match crate::podcasts_api::toggle_podcast_subscription(*show) {
+                    Ok((subscribed, _)) => {
+                        let cid = self
+                            .detail_data
+                            .as_ref()
+                            .filter(|d| d.kind == "podcast-show")
+                            .map(|d| d.id.clone());
+                        if cid.is_some() {
+                            self.detail_is_subscribed = Some(subscribed);
+                        }
+                        if self.settings.playback_backend == PlaybackBackend::ApplePodcasts {
+                            self.playlist_cache
+                                .clear_sidebar_for(PlaybackBackend::ApplePodcasts);
+                            self.fetch_sidebar_playlists();
+                            self.fetch_home_charts();
+                        }
+                        self.set_banner(
+                            if subscribed {
+                                "已订阅播客".to_string()
+                            } else {
+                                "已取消订阅".to_string()
+                            },
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        self.set_banner(format!("更新播客订阅失败：{err}"), true);
+                    }
+                }
+            }
             UiAction::ToggleReduceMotion => {
                 self.settings.toggle_reduce_motion();
                 self.update_viz_subscription();

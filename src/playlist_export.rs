@@ -139,6 +139,7 @@ pub const fn backend_export_id(backend: PlaybackBackend) -> &'static str {
         PlaybackBackend::Bilibili => "bilibili",
         PlaybackBackend::Spotify => "spotify",
         PlaybackBackend::CustomSource => "custom_source",
+        PlaybackBackend::ApplePodcasts => "apple_podcasts",
         PlaybackBackend::ExternalSmtc => "external_smtc",
     }
 }

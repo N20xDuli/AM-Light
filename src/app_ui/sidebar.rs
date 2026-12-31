@@ -1896,6 +1896,7 @@ impl AppUi {
             PlaybackBackend::Bilibili => "哔哩哔哩",
             PlaybackBackend::Spotify => "Spotify",
             PlaybackBackend::CustomSource => "自定义音源",
+            PlaybackBackend::ApplePodcasts => "Apple 播客",
             PlaybackBackend::ExternalSmtc => "外置 SMTC",
         }
     }
@@ -1969,6 +1970,7 @@ impl AppUi {
             PlaybackBackend::AppleMusicWeb
             | PlaybackBackend::Local
             | PlaybackBackend::CustomSource
+            | PlaybackBackend::ApplePodcasts
             | PlaybackBackend::ExternalSmtc => (None, None),
         }
     }

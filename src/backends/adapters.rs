@@ -33,6 +33,7 @@ pub struct LocalBackend;
 pub struct BilibiliBackend;
 pub struct SpotifyBackend;
 pub struct CustomSourceBackend;
+pub struct ApplePodcastsBackend;
 pub struct ExternalSmtcBackend;
 
 static AM_NATIVE: AppleMusicNativeBackend = AppleMusicNativeBackend;
@@ -44,6 +45,7 @@ static LOCAL: LocalBackend = LocalBackend;
 static BILIBILI: BilibiliBackend = BilibiliBackend;
 static SPOTIFY: SpotifyBackend = SpotifyBackend;
 static CUSTOM_SOURCE: CustomSourceBackend = CustomSourceBackend;
+static APPLE_PODCASTS: ApplePodcastsBackend = ApplePodcastsBackend;
 static EXTERNAL_SMTC: ExternalSmtcBackend = ExternalSmtcBackend;
 
 /// Returns the zero-cost static [`MusicBackend`] adapter for `backend`.
@@ -59,6 +61,7 @@ pub fn backend_for(backend: PlaybackBackend) -> &'static dyn MusicBackend {
         PlaybackBackend::Bilibili => &BILIBILI,
         PlaybackBackend::Spotify => &SPOTIFY,
         PlaybackBackend::CustomSource => &CUSTOM_SOURCE,
+        PlaybackBackend::ApplePodcasts => &APPLE_PODCASTS,
         PlaybackBackend::ExternalSmtc => &EXTERNAL_SMTC,
     }
 }
@@ -984,6 +987,216 @@ impl MusicBackend for KuGouBackend {
                 req.cookie_or_token.as_deref(),
             )
             .await
+        })
+    }
+}
+
+// ============================================================================
+// 4c. Apple Podcasts (Official Public API + RSS 2.0)
+// ============================================================================
+impl MusicBackend for ApplePodcastsBackend {
+    fn id(&self) -> PlaybackBackend {
+        PlaybackBackend::ApplePodcasts
+    }
+
+    fn home_error_label(&self) -> &str {
+        "获取 Apple 播客失败"
+    }
+
+    fn sidebar_radio_label(&self) -> &str {
+        "订阅的播客"
+    }
+
+    fn sidebar_for_you_label(&self) -> &str {
+        "热门播客"
+    }
+
+    fn is_detail_kind_compatible(&self, kind: &str) -> bool {
+        is_universal_local_kind(kind) || kind == "podcast-show" || kind == "podcast-episode"
+    }
+
+    fn auth_status(&self, _input: &BackendAuthInput) -> BackendAuthStatus {
+        BackendAuthStatus::Authenticated
+    }
+
+    fn is_player_active(&self) -> bool {
+        native_player_is_active()
+    }
+
+    fn playback_snapshot(&self) -> SmtcState {
+        native_player_snapshot()
+    }
+
+    fn control_transport<'a>(
+        &'a self,
+        req: TransportControlRequest,
+    ) -> BoxFuture<'a, Result<SmtcState, String>> {
+        control_native_stream(req)
+    }
+
+    fn fetch_home<'a>(
+        &'a self,
+        _ctx: BackendFetchContext,
+    ) -> BoxFuture<'a, Result<HomePageData, String>> {
+        Box::pin(async move {
+            let mut home_sections = Vec::new();
+            let subs = crate::podcasts_api::load_podcast_subscriptions();
+            if !subs.is_empty() {
+                let items: Vec<PlatformCard> = subs
+                    .into_iter()
+                    .map(|s| PlatformCard {
+                        id: format!("pod:{}", s.collection_id),
+                        kind: "podcast-show".to_string(),
+                        title: s.title,
+                        subtitle: if s.artist.is_empty() { s.genre } else { s.artist },
+                        description: String::new(),
+                        artwork_url: s.artwork_url,
+                        badge: Some("已订阅".to_string()),
+                        ..PlatformCard::default()
+                    })
+                    .collect();
+                home_sections.push(super::HomeSection {
+                    id: "pod-subs".to_string(),
+                    title: "订阅的播客".to_string(),
+                    subtitle: "保存在本机的播客订阅".to_string(),
+                    layout: super::HomeSectionLayout::SquareShelf,
+                    items,
+                    tracks: Vec::new(),
+                    more: super::ShelfMoreTarget::None,
+                });
+            }
+            let sf = crate::am_agent::get_active_storefront();
+            let top = crate::podcasts_api::fetch_top_podcasts(&sf, 24).await?;
+            let top_cards: Vec<PlatformCard> = top
+                .into_iter()
+                .map(|s| PlatformCard {
+                    id: format!("pod:{}", s.collection_id),
+                    kind: "podcast-show".to_string(),
+                    title: s.title,
+                    subtitle: if s.artist.is_empty() { s.genre.clone() } else { s.artist },
+                    description: String::new(),
+                    artwork_url: s.artwork_url,
+                    badge: Some(s.genre),
+                    ..PlatformCard::default()
+                })
+                .collect();
+            let browse_cards = top_cards.clone();
+            home_sections.push(super::HomeSection {
+                id: "pod-top".to_string(),
+                title: "热门播客".to_string(),
+                subtitle: "Apple 播客官方排行榜".to_string(),
+                layout: super::HomeSectionLayout::SquareShelf,
+                items: top_cards,
+                tracks: Vec::new(),
+                more: super::ShelfMoreTarget::None,
+            });
+            Ok(HomePageData {
+                home_sections,
+                browse_sections: vec![super::HomeSection {
+                    id: "pod-browse-top".to_string(),
+                    title: "热门播客".to_string(),
+                    subtitle: "Apple 播客官方排行榜".to_string(),
+                    layout: super::HomeSectionLayout::SquareShelf,
+                    items: browse_cards.clone(),
+                    tracks: Vec::new(),
+                    more: super::ShelfMoreTarget::None,
+                }],
+                playlists: browse_cards,
+                ..HomePageData::default()
+            })
+        })
+    }
+
+    fn search_tracks<'a>(
+        &'a self,
+        query: String,
+        _ctx: BackendFetchContext,
+    ) -> BoxFuture<'a, Result<Vec<AgentTrackInput>, String>> {
+        Box::pin(async move {
+            let sf = crate::am_agent::get_active_storefront();
+            let (_, eps) = crate::podcasts_api::search_podcasts(&sf, &query, 24).await?;
+            Ok(eps.into_iter().map(|e| e.to_agent_track()).collect())
+        })
+    }
+
+    fn search_catalog<'a>(
+        &'a self,
+        query: String,
+        _ctx: BackendFetchContext,
+    ) -> BoxFuture<'a, Result<PlatformSearchResult, String>> {
+        Box::pin(async move {
+            let sf = crate::am_agent::get_active_storefront();
+            let (shows, eps) = crate::podcasts_api::search_podcasts(&sf, &query, 24).await?;
+            let show_cards: Vec<PlatformCard> = shows
+                .into_iter()
+                .map(|s| PlatformCard {
+                    id: format!("pod:{}", s.collection_id),
+                    kind: "podcast-show".to_string(),
+                    title: s.title,
+                    subtitle: if s.artist.is_empty() { s.genre.clone() } else { s.artist },
+                    description: String::new(),
+                    artwork_url: s.artwork_url,
+                    badge: Some(s.genre),
+                    ..PlatformCard::default()
+                })
+                .collect();
+            Ok(PlatformSearchResult {
+                artists: Vec::new(),
+                albums: Vec::new(),
+                playlists: show_cards,
+                songs: eps.into_iter().map(|e| e.to_agent_track()).collect(),
+                direct_detail: None,
+            })
+        })
+    }
+
+    fn fetch_detail<'a>(
+        &'a self,
+        _kind: String,
+        id: String,
+        _title_hint: String,
+        _ctx: BackendFetchContext,
+    ) -> BoxFuture<'a, Result<PlatformDetail, String>> {
+        Box::pin(async move {
+            let sf = crate::am_agent::get_active_storefront();
+            let (show, eps) = crate::podcasts_api::fetch_podcast_detail(&id, &sf).await?;
+            Ok(PlatformDetail {
+                id: format!("pod:{}", show.collection_id),
+                kind: "podcast-show".to_string(),
+                title: show.title,
+                subtitle: if show.artist.is_empty() {
+                    show.genre
+                } else {
+                    show.artist
+                },
+                description: format!("{} 集", eps.len()),
+                artwork_url: show.artwork_url,
+                tracks: eps.into_iter().map(|e| e.to_agent_track()).collect(),
+                ..PlatformDetail::default()
+            })
+        })
+    }
+
+    fn fetch_history<'a>(
+        &'a self,
+        _ctx: BackendFetchContext,
+    ) -> BoxFuture<'a, Result<PlayHistoryBundle, String>> {
+        Box::pin(async { Ok(PlayHistoryBundle::default()) })
+    }
+
+    fn resolve_stream<'a>(
+        &'a self,
+        track: &'a TrackRecord,
+        _req: &'a StreamResolveRequest,
+    ) -> BoxFuture<'a, Result<ResolvedAudioStream, String>> {
+        Box::pin(async move {
+            let enc_url = track
+                .opaque_json
+                .as_ref()
+                .and_then(|v| v.get("catalog_id"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "播客单集缺少音频链接".to_string())?;
+            crate::podcasts_api::resolve_episode_stream(enc_url, "")
         })
     }
 }

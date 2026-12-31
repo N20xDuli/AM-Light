@@ -136,6 +136,11 @@ impl AppUi {
                     )
                 }
             }
+            PlaybackBackend::ApplePodcasts => (
+                true,
+                "已就绪",
+                i18n::translate_ui_text("官方公开源 · 无需登录").into_owned(),
+            ),
             PlaybackBackend::Bilibili => {
                 if self.bili_account.logged_in {
                     let detail = if !self.bili_account.nickname.trim().is_empty() {
@@ -656,6 +661,45 @@ impl AppUi {
                             answer: "可播放免费歌曲，VIP 和付费歌曲仅可试听。",
                         },
                     ],
+                }
+            }
+            PlaybackBackend::ApplePodcasts => {
+                let step1 = BackendOnboardingStep {
+                    step_num: 1,
+                    title: "准备",
+                    detail: i18n::translate_ui_text("官方公开源 · 无需登录").into_owned(),
+                    status: OnboardingStepStatus::Completed,
+                    action_label: None,
+                    action: None,
+                };
+                let step2 = BackendOnboardingStep {
+                    step_num: 2,
+                    title: "浏览",
+                    detail: i18n::translate_ui_text("可浏览热门播客榜单并搜索节目").into_owned(),
+                    status: OnboardingStepStatus::Completed,
+                    action_label: None,
+                    action: None,
+                };
+                let step3 = BackendOnboardingStep {
+                    step_num: 3,
+                    title: "订阅",
+                    detail: i18n::translate_ui_text("订阅状态保存在本机，支持单集播放与下载").into_owned(),
+                    status: OnboardingStepStatus::Completed,
+                    action_label: None,
+                    action: None,
+                };
+                BackendOnboardingPlan {
+                    backend: be,
+                    headline: "Apple 播客",
+                    ready: true,
+                    completed_steps: 3,
+                    steps: [step1, step2, step3],
+                    primary_cta_label: None,
+                    primary_cta_action: None,
+                    faqs: vec![BackendFaqItem {
+                        question: "是否需要登录？",
+                        answer: "无需登录，直接使用 Apple 官方公开榜单、检索与节目 RSS 订阅源。",
+                    }],
                 }
             }
             PlaybackBackend::Bilibili => {
@@ -1182,11 +1226,6 @@ impl AppUi {
         let active_bid = get_active_playback_backend_id();
         let active_is_plugin = active_bid.is_plugin();
         let plugin_backends = crate::plugins::bridge::list_active_plugin_backends();
-        let plugin_row_extra_h = if plugin_backends.is_empty() {
-            0.0f32
-        } else {
-            42.0f32
-        };
         let be_accent = if active_is_plugin {
             plugin_backends
                 .iter()
@@ -1197,7 +1236,8 @@ impl AppUi {
             active_be.accent_color()
         };
         let is_light = Theme::is_light();
-        let card_h = 152.0f32 + plugin_row_extra_h;
+        let extra_pill_row_h = 38.0f32;
+        let card_h = 152.0f32 + extra_pill_row_h;
         let sec_h = 27.0 + card_h + 18.0;
         if settings_widgets::near_view(y, sec_h, view_h) {
             let cy = Self::draw_ipad_section_header(r, cx, y, cw, "音源");
@@ -1247,10 +1287,24 @@ impl AppUi {
                 self.draw_ipad_segmented(r, rect, items, size, false);
             }
 
-            if !plugin_backends.is_empty() {
+            {
                 let mut px = cx + 16.0;
                 let py = cy + 96.0;
                 let max_x = cx + cw - 16.0;
+                let pod_lbl = i18n::ui_label(PlaybackBackend::ApplePodcasts.short_label());
+                let pod_tw = r.measure_single_line_text_width(&pod_lbl, 11.8, 550).ceil();
+                let pod_pw = (pod_tw + 26.0).clamp(88.0, 180.0).min(max_x - px);
+                let pod_r = RectF::new(px, py, pod_pw, 30.0);
+                let pod_sel = !active_is_plugin && active_be == PlaybackBackend::ApplePodcasts;
+                self.draw_ipad_pill_btn(
+                    r,
+                    pod_r,
+                    PlaybackBackend::ApplePodcasts.short_label(),
+                    pod_sel.then_some(PlaybackBackend::ApplePodcasts.accent_color()),
+                    false,
+                    Some(UiAction::SetPlaybackBackend(PlaybackBackend::ApplePodcasts)),
+                );
+                px += pod_r.w + 8.0;
                 for (bid, _pid, name, accent) in &plugin_backends {
                     let tw = r.measure_single_line_text_width(name, 11.8, 550).ceil();
                     let pw = (tw + 26.0).clamp(72.0, 180.0);
@@ -1271,11 +1325,11 @@ impl AppUi {
                 }
             }
 
-            Self::draw_ipad_divider(r, cx, cw, cy + 98.0 + plugin_row_extra_h);
+            Self::draw_ipad_divider(r, cx, cw, cy + 98.0 + extra_pill_row_h);
 
             // Row 3: Live active backend connection status pill + one-click jump into Sources sub-page
             let (ready, status_lbl, detail) = self.active_backend_connection_status();
-            let row_y = cy + 98.0 + plugin_row_extra_h;
+            let row_y = cy + 98.0 + extra_pill_row_h;
             let row_h = 54.0;
 
             let badge_txt = i18n::ui_label(status_lbl);

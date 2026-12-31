@@ -629,6 +629,7 @@ fn every_native_queue_tag_counts_as_the_native_player() {
         PlaybackBackend::Bilibili,
         PlaybackBackend::CustomSource,
         PlaybackBackend::AppleMusicWeb,
+        PlaybackBackend::ApplePodcasts,
     ] {
         assert!(is_native_player_tag(be.mode_tag()), "{be:?}");
         assert_eq!(native_tag_to_backend(be.mode_tag()), be);

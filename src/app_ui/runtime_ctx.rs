@@ -513,6 +513,7 @@ pub(in crate::app_ui) fn fetch_context_for(backend: PlaybackBackend) -> BackendF
         },
         PlaybackBackend::AppleMusicNative
         | PlaybackBackend::AppleMusicWeb
+        | PlaybackBackend::ApplePodcasts
         | PlaybackBackend::CustomSource
         | PlaybackBackend::ExternalSmtc => BackendFetchContext::default(),
     })

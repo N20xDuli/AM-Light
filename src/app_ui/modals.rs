@@ -12,7 +12,7 @@ impl AppUi {
     /// and rounded `corner_radius` DIP clip.
     /// Returns `Some((panel_rect, ease, pushed_fade, pushed_clip))` when content should render.
     #[allow(clippy::too_many_arguments)]
-    fn begin_settings_style_modal_shell(
+    pub(in crate::app_ui) fn begin_settings_style_modal_shell(
         &mut self,
         r: &mut D2DRenderer,
         win_rect: RectF,
@@ -70,7 +70,7 @@ impl AppUi {
         Some((panel, ease, pushed_fade, pushed_clip))
     }
 
-    fn finish_settings_style_modal_shell(
+    pub(in crate::app_ui) fn finish_settings_style_modal_shell(
         r: &D2DRenderer,
         panel: RectF,
         ease: f32,
@@ -233,7 +233,7 @@ impl AppUi {
     }
 
     #[inline]
-    fn modal_tinted_fg(tint: Color) -> Color {
+    pub(in crate::app_ui) fn modal_tinted_fg(tint: Color) -> Color {
         let eff = if Theme::is_light() {
             tint.lerp(Color::rgb(255, 255, 255), 0.14)
         } else {

@@ -5334,6 +5334,7 @@ impl D2DRenderer {
             PlaybackBackend::Bilibili => Color::rgb(251, 114, 153),
             PlaybackBackend::Spotify => Color::rgb(29, 185, 84),
             PlaybackBackend::CustomSource => Color::rgb(124, 58, 237),
+            PlaybackBackend::ApplePodcasts => Color::rgb(153, 51, 255),
             PlaybackBackend::ExternalSmtc => Color::rgb(36, 138, 198),
         };
         // Transparent brand mark, matching the official NetEase / KuGou transparent logos.
@@ -5465,6 +5466,17 @@ impl D2DRenderer {
                     s * 1.02,
                     fg,
                     sw * 1.10,
+                );
+            }
+            PlaybackBackend::ApplePodcasts => {
+                // Purple broadcast waves mark (transparent background for light & dark modes).
+                self.stroke_circle(cx, cy - r * 0.04, r * 0.54, fg, sw * 0.85);
+                self.stroke_circle(cx, cy - r * 0.04, r * 0.34, fg, sw * 0.82);
+                self.fill_circle(cx, cy - r * 0.14, r * 0.15, fg);
+                self.fill_rounded_rect(
+                    RectF::new(cx - r * 0.10, cy + r * 0.04, r * 0.20, r * 0.42),
+                    r * 0.08,
+                    fg,
                 );
             }
             PlaybackBackend::ExternalSmtc => {

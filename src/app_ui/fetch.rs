@@ -923,6 +923,7 @@ impl AppUi {
             PlaybackBackend::Spotify => (7u8, spotify_player::state_seq()),
             PlaybackBackend::CustomSource => (8u8, native_player::state_seq()),
             PlaybackBackend::KuGou => (9u8, native_player::state_seq()),
+            PlaybackBackend::ApplePodcasts => (10u8, native_player::state_seq()),
         };
         (
             be_tag,
@@ -952,7 +953,8 @@ impl AppUi {
                 | PlaybackBackend::KuGou
                 | PlaybackBackend::Local
                 | PlaybackBackend::Bilibili
-                | PlaybackBackend::CustomSource => native_player::get_queue_tracks(),
+                | PlaybackBackend::CustomSource
+                | PlaybackBackend::ApplePodcasts => native_player::get_queue_tracks(),
                 PlaybackBackend::Spotify => spotify_player::get_queue_tracks(),
                 PlaybackBackend::AppleMusicNative => am_agent::get_queue_tracks(),
                 PlaybackBackend::ExternalSmtc => Vec::new(),
@@ -2307,7 +2309,10 @@ impl AppUi {
         let hwnd = self.wake_hwnd;
 
         match backend {
-            PlaybackBackend::NetEase | PlaybackBackend::QQMusic | PlaybackBackend::KuGou => {
+            PlaybackBackend::NetEase
+            | PlaybackBackend::QQMusic
+            | PlaybackBackend::KuGou
+            | PlaybackBackend::ApplePodcasts => {
                 let ctx = backends::BackendFetchContext {
                     cookie_or_token: match backend {
                         PlaybackBackend::NetEase => non_empty_opt(&self.settings.netease_cookie),
@@ -2610,6 +2615,57 @@ impl AppUi {
                         });
                         Self::post_ui_wake(hwnd);
                     }
+                });
+                return;
+            }
+            PlaybackBackend::ApplePodcasts => {
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let subs = crate::podcasts_api::load_podcast_subscriptions();
+                    let cards: Vec<MediaCardItem> = subs
+                        .into_iter()
+                        .map(|s| MediaCardItem {
+                            id: format!("pod:{}", s.collection_id),
+                            kind: "podcast-show".to_string(),
+                            title: s.title,
+                            subtitle: if s.artist.is_empty() { s.genre } else { s.artist },
+                            description: String::new(),
+                            artwork_url: s.artwork_url,
+                            badge: Some("已订阅".to_string()),
+                            track_input: None,
+                        })
+                        .collect();
+                    let mut shelves = Vec::new();
+                    if !cards.is_empty() {
+                        let items = cards
+                            .iter()
+                            .map(|c| crate::am_api::EditorialItem {
+                                id: c.id.clone(),
+                                kind: c.kind.clone(),
+                                play_kind: c.kind.clone(),
+                                title: c.title.clone(),
+                                subtitle: c.subtitle.clone(),
+                                badge: c.badge.clone().unwrap_or_default(),
+                                artwork_url: c.artwork_url.clone().unwrap_or_default(),
+                                motion_video_url: None,
+                                motion_tall_video_url: None,
+                                storefront: String::new(),
+                            })
+                            .collect();
+                        shelves.push(EditorialShelf {
+                            title: "订阅的播客".to_string(),
+                            subtitle: format!("{} 个订阅节目", cards.len()),
+                            kind: EditorialShelfKind::SquareShelf,
+                            items,
+                        });
+                    }
+                    let _ = tx.send(AsyncMsg::BackendRadioLoaded {
+                        backend: PlaybackBackend::ApplePodcasts,
+                        shelves,
+                        cards,
+                    });
+                    Self::post_ui_wake(hwnd);
                 });
                 return;
             }
@@ -3169,7 +3225,8 @@ impl AppUi {
             | PlaybackBackend::KuGou
             | PlaybackBackend::Local
             | PlaybackBackend::Spotify
-            | PlaybackBackend::CustomSource => {
+            | PlaybackBackend::CustomSource
+            | PlaybackBackend::ApplePodcasts => {
                 let ctx = match backend {
                     PlaybackBackend::NetEase => backends::BackendFetchContext {
                         cookie_or_token: non_empty_opt(&self.settings.netease_cookie),
@@ -3192,7 +3249,9 @@ impl AppUi {
                         cookie_or_token: non_empty_opt(&self.settings.spotify_token),
                         ..backends::BackendFetchContext::default()
                     },
-                    PlaybackBackend::CustomSource => backends::BackendFetchContext::default(),
+                    PlaybackBackend::CustomSource | PlaybackBackend::ApplePodcasts => {
+                        backends::BackendFetchContext::default()
+                    }
                     _ => unreachable!(),
                 };
                 let active_bid = get_active_playback_backend_id();
@@ -3472,6 +3531,30 @@ impl AppUi {
                         res,
                     );
                 });
+                return;
+            }
+            PlaybackBackend::ApplePodcasts => {
+                let mapped: Vec<MediaCardItem> = crate::podcasts_api::load_podcast_subscriptions()
+                    .into_iter()
+                    .map(|s| MediaCardItem {
+                        id: format!("pod:{}", s.collection_id),
+                        kind: "podcast-show".to_string(),
+                        title: s.title,
+                        subtitle: if s.artist.is_empty() { s.genre } else { s.artist },
+                        description: String::new(),
+                        artwork_url: s.artwork_url,
+                        badge: Some("已订阅".to_string()),
+                        track_input: None,
+                    })
+                    .collect();
+                Self::send_sidebar_playlist_result(
+                    &tx,
+                    hwnd,
+                    PlaybackBackend::ApplePodcasts,
+                    epoch,
+                    manual,
+                    Ok(mapped),
+                );
                 return;
             }
             PlaybackBackend::KuGou => {

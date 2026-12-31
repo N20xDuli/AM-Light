@@ -85,6 +85,8 @@ pub mod perf_policy;
 #[cfg(feature = "full-app")]
 pub mod playlist_export;
 pub mod plugins;
+#[cfg(feature = "full-app")]
+pub mod podcasts_api;
 pub mod popover_morph;
 #[cfg(feature = "full-app")]
 pub mod qq_api;

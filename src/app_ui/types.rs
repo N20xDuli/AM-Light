@@ -970,6 +970,22 @@ pub enum AsyncMsg {
         title: String,
         outcome: Result<crate::audio_tags::TagWriteOutcome, String>,
     },
+    MetadataEditorCoverPicked(Result<(Vec<u8>, String), String>),
+    MetadataEditorSaved {
+        track_id: String,
+        file_path: PathBuf,
+        title: String,
+        artist: String,
+        album: String,
+        album_artist: String,
+        year: Option<u32>,
+        track_number: Option<u32>,
+        cover_changed: bool,
+        cover_rev: u64,
+        cover_bytes: Option<Vec<u8>>,
+        rematch_after_save: bool,
+        outcome: Result<crate::audio_tags::TagWriteOutcome, String>,
+    },
     PlaybackControlRejected {
         error: String,
         refresh: Option<SmtcState>,
@@ -2445,6 +2461,13 @@ pub enum UiAction {
     RematchCurrentLyrics,
     RematchLocalTrackLyrics(AgentTrackInput),
     WriteLocalTrackTags(AgentTrackInput),
+    TogglePodcastSubscription(Box<crate::podcasts_api::PodcastShow>),
+    OpenMetadataEditor(Box<AgentTrackInput>),
+    CloseMetadataEditor,
+    MetadataEditorPickCover,
+    MetadataEditorToggleRematch,
+    MetadataEditorSave,
+    FocusMetadataField(u8),
     CheckForUpdates,
     TogglePlaybackProxy,
     ToggleUpdateProxy,
@@ -3535,6 +3558,7 @@ pub fn is_sidebar_playlist_kind_for_backend(kind: &str, backend: PlaybackBackend
         PlaybackBackend::NetEase => kind.starts_with("ne-"),
         PlaybackBackend::QQMusic => kind.starts_with("qq-"),
         PlaybackBackend::KuGou => kind.starts_with("kg-"),
+        PlaybackBackend::ApplePodcasts => kind == "podcast-show" || kind == "podcast-episode",
         PlaybackBackend::Bilibili => {
             kind.starts_with("bili-")
                 || kind == bilibili_api::BILI_HIRES_KIND
@@ -3578,6 +3602,7 @@ impl PlaylistDiskCache {
             PlaybackBackend::Bilibili => Some("bilibili"),
             PlaybackBackend::Spotify => Some("spotify"),
             PlaybackBackend::CustomSource => None,
+            PlaybackBackend::ApplePodcasts => None,
             PlaybackBackend::ExternalSmtc => None,
         }
     }

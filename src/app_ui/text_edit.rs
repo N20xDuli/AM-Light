@@ -202,6 +202,7 @@ pub(in crate::app_ui) enum TextFieldId {
     NativeAmAppleId,
     NativeAmPassword,
     NativeAmTwoFactor,
+    MetadataField(u8),
 }
 
 impl TextFieldId {
@@ -216,6 +217,8 @@ impl TextFieldId {
             Self::NativeAmAppleId => 128,
             Self::NativeAmPassword => 128,
             Self::NativeAmTwoFactor => 6,
+            Self::MetadataField(4 | 5) => 8,
+            Self::MetadataField(_) => 256,
         }
     }
 
@@ -490,6 +493,9 @@ impl AppUi {
                 native_am_login::NativeAmLoginField::TwoFactor => TextFieldId::NativeAmTwoFactor,
             });
         }
+        if let Some(modal) = &self.metadata_editor {
+            return Some(TextFieldId::MetadataField(modal.focused_field.min(5)));
+        }
         if let Some(dialog) = &self.local_playlist_dialog {
             return dialog.edits_name().then_some(TextFieldId::PlaylistName);
         }
@@ -529,6 +535,7 @@ impl AppUi {
             || self.plugins_ui.focused_input.is_some()
             || self.local_playlist_dialog.is_some()
             || self.native_am_login.open
+            || self.metadata_editor.is_some()
             || self.focused_text_field().is_some()
             || (self.show_settings_overlay && self.settings_overlay_text_field_focused())
     }
@@ -551,6 +558,10 @@ impl AppUi {
             TextFieldId::NativeAmAppleId => &mut self.native_am_login.apple_id,
             TextFieldId::NativeAmPassword => &mut self.native_am_login.password,
             TextFieldId::NativeAmTwoFactor => &mut self.native_am_login.code,
+            TextFieldId::MetadataField(idx) => {
+                let modal = self.metadata_editor.as_mut()?;
+                modal.fields.get_mut(idx as usize)?
+            }
             TextFieldId::Nas(_) | TextFieldId::SettingsSearch => return None,
         };
         Some(run(&mut self.field_edit, text))
@@ -599,6 +610,34 @@ impl AppUi {
                 return (true, None);
             }
             if self.native_am_login.busy {
+                return (true, None);
+            }
+            self.note_user_interaction();
+            let Some(id) = self.focused_text_field() else {
+                return (true, None);
+            };
+            let Some((outcome, edited)) =
+                self.with_text_field(id, |edit, text| edit.key_down(id, text, vk, ctrl, shift))
+            else {
+                return (true, None);
+            };
+            self.after_text_field_edit(id, edited);
+            return (outcome.handled, outcome.copied);
+        }
+        if self.metadata_editor.is_some() {
+            if vk == 0x09 {
+                self.metadata_editor_cycle_field(shift);
+                return (true, None);
+            }
+            if vk == 0x0D {
+                self.submit_metadata_editor_save();
+                return (true, None);
+            }
+            if vk == 0x1B {
+                self.close_metadata_editor();
+                return (true, None);
+            }
+            if self.metadata_editor.as_ref().is_some_and(|m| m.saving) {
                 return (true, None);
             }
             self.note_user_interaction();

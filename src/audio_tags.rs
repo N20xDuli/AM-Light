@@ -216,6 +216,83 @@ fn set_text_field(
     tag.insert_text(key, val)
 }
 
+/// Reads embedded metadata, lyrics, and front cover artwork (or first picture) from `path`.
+///
+/// Always probes by file content (`guess_file_type()`) so container format is detected regardless
+/// of extension.
+pub fn read_audio_tags(path: &Path) -> Result<AudioTagMetadata, String> {
+    if !path.is_file() {
+        return Err("音频文件不存在".to_string());
+    }
+    let tagged_file = Probe::open(path)
+        .map_err(|e| format!("打开音频文件失败: {e}"))?
+        .guess_file_type()
+        .map_err(|e| format!("识别音频格式失败: {e}"))?
+        .read()
+        .map_err(|e| format!("读取音频标签失败: {e}"))?;
+
+    let tag_opt = tagged_file.primary_tag().or_else(|| tagged_file.first_tag());
+    let Some(tag) = tag_opt else {
+        return Ok(AudioTagMetadata::default());
+    };
+
+    let parse_leading_u32 = |key: ItemKey| -> Option<u32> {
+        let raw = tag.get_string(key)?.trim();
+        let digits: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u32>().ok().filter(|&n| n > 0)
+    };
+    let year = tag
+        .get_string(ItemKey::Year)
+        .or_else(|| tag.get_string(ItemKey::RecordingDate))
+        .and_then(|raw| {
+            let digits: String = raw
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits
+                .parse::<u32>()
+                .ok()
+                .filter(|&y| (1000..=9999).contains(&y))
+        });
+
+    let lyrics = tag
+        .get_string(ItemKey::Lyrics)
+        .or_else(|| tag.get_string(ItemKey::UnsyncLyrics))
+        .map(|s| s.trim_matches(|c: char| c == '\0').trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let pic_opt = tag
+        .pictures()
+        .iter()
+        .find(|p| p.pic_type() == PictureType::CoverFront)
+        .or_else(|| tag.pictures().first());
+    let (cover_bytes, cover_mime) = match pic_opt {
+        Some(pic) => {
+            let bytes = pic.data().to_vec();
+            let mime = pic
+                .mime_type()
+                .map(|m| m.as_str().to_string())
+                .or_else(|| sniff_image_mime(&bytes).map(str::to_string));
+            (Some(bytes), mime)
+        }
+        None => (None, None),
+    };
+
+    Ok(AudioTagMetadata {
+        title: clean_tag_field(tag.get_string(ItemKey::TrackTitle)),
+        artist: clean_tag_field(tag.get_string(ItemKey::TrackArtist)),
+        album: clean_tag_field(tag.get_string(ItemKey::AlbumTitle)),
+        album_artist: clean_tag_field(tag.get_string(ItemKey::AlbumArtist)),
+        track_number: parse_leading_u32(ItemKey::TrackNumber),
+        disc_number: parse_leading_u32(ItemKey::DiscNumber),
+        year,
+        lyrics,
+        cover_bytes,
+        cover_mime,
+    })
+}
+
 /// Writes embedded metadata, cover art, and lyrics into `path` in-place.
 ///
 /// Always probes by file content (`guess_file_type()`) so `.part` / `.amtag.tmp` files work
@@ -842,6 +919,53 @@ mod tests {
         assert!(!sibling_temp_path(&song, ".amtag.tmp").exists());
         drop(held);
         assert!(write_audio_tags_atomic(&song, &sample_meta(), &TagWriteOptions::default()).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_and_write_audio_tags_round_trip_wav() {
+        let dir = temp_test_dir("read_roundtrip_wav");
+        let wav = dir.join("editable.wav");
+        fs::write(&wav, crate::local_media::numbered_test_wav()).unwrap();
+
+        let cover = minimal_png_bytes();
+        let meta = AudioTagMetadata {
+            title: Some("编辑后标题".to_string()),
+            artist: Some("测试艺人".to_string()),
+            album: Some("测试专辑".to_string()),
+            album_artist: Some("专辑艺人".to_string()),
+            track_number: Some(3),
+            disc_number: Some(1),
+            year: Some(2026),
+            lyrics: Some("[00:01.00]测试歌词".to_string()),
+            cover_bytes: Some(cover.clone()),
+            cover_mime: Some("image/png".to_string()),
+        };
+
+        let out = write_audio_tags_atomic(
+            &wav,
+            &meta,
+            &TagWriteOptions {
+                preserve_existing: false,
+            },
+        )
+        .expect("atomic wav write should succeed");
+        assert!(out.wrote_tags);
+        assert!(out.wrote_cover);
+        assert!(out.wrote_lyrics);
+
+        let read_back = read_audio_tags(&wav).expect("read_audio_tags should succeed");
+        assert_eq!(read_back.title.as_deref(), Some("编辑后标题"));
+        assert_eq!(read_back.artist.as_deref(), Some("测试艺人"));
+        assert_eq!(read_back.album.as_deref(), Some("测试专辑"));
+        assert_eq!(read_back.album_artist.as_deref(), Some("专辑艺人"));
+        assert_eq!(read_back.track_number, Some(3));
+        assert_eq!(read_back.disc_number, Some(1));
+        assert_eq!(read_back.year, Some(2026));
+        assert_eq!(read_back.lyrics.as_deref(), Some("[00:01.00]测试歌词"));
+        assert_eq!(read_back.cover_bytes.as_deref(), Some(cover.as_slice()));
+        assert_eq!(read_back.cover_mime.as_deref(), Some("image/png"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 

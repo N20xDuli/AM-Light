@@ -170,6 +170,7 @@ pub fn native_tag_to_backend(tag: &str) -> PlaybackBackend {
     match tag {
         "qqmusic" => PlaybackBackend::QQMusic,
         "kugou" => PlaybackBackend::KuGou,
+        "podcasts" => PlaybackBackend::ApplePodcasts,
         "local" | "am-pending" => PlaybackBackend::Local,
         "bilibili" => PlaybackBackend::Bilibili,
         "custom-source" => PlaybackBackend::CustomSource,
@@ -185,6 +186,7 @@ pub(in crate::app_ui) fn is_native_player_tag(tag: &str) -> bool {
         "netease"
             | "qqmusic"
             | "kugou"
+            | "podcasts"
             | "local"
             | "am-pending"
             | "bilibili"
@@ -222,6 +224,8 @@ pub fn track_playback_backend(tr: &AgentTrackInput, fallback: PlaybackBackend) -
         } else {
             PlaybackBackend::KuGou
         }
+    } else if tr.id.starts_with("pod:") {
+        PlaybackBackend::ApplePodcasts
     } else if tr.id.starts_with("sp:") {
         PlaybackBackend::Spotify
     } else {
@@ -280,6 +284,7 @@ mod live_tick;
 mod menu_nav;
 use live_tick::MiniProgress;
 mod local_playlists;
+mod metadata_editor;
 mod messages;
 mod modals;
 mod motion;
@@ -672,6 +677,10 @@ pub struct AppUi {
     sleep_timer_abort: Option<tokio::task::AbortHandle>,
     pub web_am_status: WebAmStatus,
     pub(in crate::app_ui) native_am_login: native_am_login::NativeAmLoginUi,
+    pub(in crate::app_ui) metadata_editor: Option<metadata_editor::MetadataEditorModal>,
+    pub(in crate::app_ui) closing_metadata_editor: Option<metadata_editor::MetadataEditorModal>,
+    pub(in crate::app_ui) metadata_editor_open_spring: lyrics::Spring1D,
+    pub(in crate::app_ui) metadata_editor_rev: u64,
     pub spotify_status: spotify_player::SpotifyWebStatus,
     pub spotify_account: Option<spotify_api::SpotifyAccountInfo>,
     pub spotify_token_box_focused: bool,
@@ -1228,7 +1237,8 @@ impl AppUi {
                     | PlaybackBackend::KuGou
                     | PlaybackBackend::Local
                     | PlaybackBackend::Bilibili
-                    | PlaybackBackend::CustomSource => {
+                    | PlaybackBackend::CustomSource
+                    | PlaybackBackend::ApplePodcasts => {
                         tokio::task::spawn_blocking(move || {
                             native_player::control("volume", Some(target_v))
                         })
