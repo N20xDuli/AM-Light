@@ -11,7 +11,7 @@ fn saved_account_name(name: &str, id_kind: &str, id: impl std::fmt::Display) -> 
 
 impl AppUi {
     pub fn new(wake_hwnd: usize) -> Self {
-        let (settings, official_account) = if wake_hwnd == 0 {
+        let (mut settings, official_account) = if wake_hwnd == 0 {
             (
                 AppSettings::default(),
                 am_api::OfficialClientAccountInfo::default(),
@@ -212,6 +212,9 @@ impl AppUi {
         };
         sync_am_pending_runtime_paths(&init_pending_sync);
         let init_volume = settings.playback_volume.clamp(0.0, 1.0);
+        if init_volume > 0.01 {
+            settings.unmuted_volume = init_volume;
+        }
         let init_local_sort_mode = settings.local_music_sort_mode;
         let init_recent_searches = settings.recent_searches.clone();
         let init_latched_uncompressed = should_disable_lyrics_cover_compression(
@@ -911,7 +914,6 @@ impl AppUi {
             global_hotkey_fallback_active: [false; GlobalHotkeySlot::COUNT],
             selected_global_hotkey: GlobalHotkeySlot::PlayPause,
             global_hotkey_editor_layer: HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT,
-            last_nonzero_volume: 0.8,
             prev_lyr_open_visible: false,
             liked_track_ids_optimistic: std::collections::HashSet::new(),
             netease_liked_ids: std::collections::HashSet::new(),

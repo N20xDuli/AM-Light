@@ -256,7 +256,6 @@ pub struct BiliVideoStageState {
     pub hud_target: f32,
     /// Ids of long comments shown in full.
     pub expanded_comments: HashSet<String>,
-    pub last_nonzero_volume: f64,
     pub volume_bar_rect: RectF,
     pub volume_btn_rect: RectF,
     pub volume_popover_opened_by_hover: bool,
@@ -416,7 +415,6 @@ impl Default for BiliVideoStageState {
             confirm_shown: None,
             hud_target: 1.0,
             expanded_comments: HashSet::new(),
-            last_nonzero_volume: 0.85,
             volume_bar_rect: RectF::default(),
             volume_btn_rect: RectF::default(),
             volume_popover_opened_by_hover: false,
@@ -1122,9 +1120,6 @@ impl AppUi {
             .settings
             .to_bili_danmaku_config(self.bili_video_stage.danmaku_enabled);
         self.bili_video_stage.dm_clock_sec = self.smtc.position_sec.max(0.0);
-        if self.settings.playback_volume > 0.01 {
-            self.bili_video_stage.last_nonzero_volume = self.settings.playback_volume;
-        }
         self.bili_video_stage.pending_release_tex = false;
         self.last_mouse_move_at = now;
 

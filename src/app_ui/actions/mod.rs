@@ -713,9 +713,6 @@ impl AppUi {
                 };
                 self.settings.playback_volume = v;
                 self.smtc.volume = Some(v);
-                if v > 0.01 {
-                    self.bili_video_stage.last_nonzero_volume = v;
-                }
                 am_agent::set_saved_volume(v);
                 native_player::set_saved_volume(v);
                 spotify_player::set_saved_volume(v);
@@ -728,6 +725,10 @@ impl AppUi {
                             | ActiveDrag::VerticalVolume(_)
                     )
                 );
+                // On the way down to silence a drag passes values nobody chose.
+                if !dragging_vol && v > 0.01 {
+                    self.settings.unmuted_volume = v;
+                }
                 if dragging_vol {
                     mark_volume_drag_guard(self.wake_hwnd);
                 } else if self.wake_hwnd != 0 {
@@ -2919,9 +2920,6 @@ impl AppUi {
                     .unwrap_or(self.settings.playback_volume)
                     .clamp(0.0, 1.0);
                 let next = (cur + delta).clamp(0.0, 1.0);
-                if next > 0.005 {
-                    self.last_nonzero_volume = next;
-                }
                 self.execute_action(UiAction::SetVolumeRatio(next));
             }
             UiAction::ToggleMute => {
@@ -2931,14 +2929,11 @@ impl AppUi {
                     .unwrap_or(self.settings.playback_volume)
                     .clamp(0.0, 1.0);
                 if cur > 0.005 {
-                    self.last_nonzero_volume = cur;
-                    self.bili_video_stage.last_nonzero_volume = cur;
+                    self.settings.unmuted_volume = cur;
                     self.execute_action(UiAction::SetVolumeRatio(0.0));
                 } else {
-                    let restore = self
-                        .last_nonzero_volume
-                        .max(self.bili_video_stage.last_nonzero_volume)
-                        .clamp(0.05, 1.0);
+                    let known = self.settings.unmuted_volume;
+                    let restore = if known > 0.0 { known.clamp(0.05, 1.0) } else { 0.8 };
                     self.execute_action(UiAction::SetVolumeRatio(restore));
                 }
             }

@@ -1087,7 +1087,6 @@ pub struct AppUi {
     pub global_hotkey_fallback_active: [bool; GlobalHotkeySlot::COUNT],
     pub selected_global_hotkey: GlobalHotkeySlot,
     pub global_hotkey_editor_layer: u32,
-    pub last_nonzero_volume: f64,
     pub prev_lyr_open_visible: bool,
     pub liked_track_ids_optimistic: std::collections::HashSet<String>,
     pub(in crate::app_ui) netease_liked_ids: std::collections::HashSet<String>,
@@ -1132,8 +1131,9 @@ impl AppUi {
         };
         self.settings.playback_volume = v;
         self.smtc.volume = Some(v);
-        if v > 0.01 {
-            self.bili_video_stage.last_nonzero_volume = v;
+        // On the way down to silence the volume passes values nobody chose.
+        if commit && v > 0.01 {
+            self.settings.unmuted_volume = v;
         }
         am_agent::set_saved_volume(v);
         native_player::set_saved_volume(v);

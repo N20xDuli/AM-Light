@@ -880,3 +880,26 @@ fn the_sleep_timer_ends_a_song_on_repeat_one() {
         assert!(ui.sleep_timer.is_active());
     }
 }
+
+#[test]
+fn unmuting_goes_back_to_the_volume_that_was_chosen() {
+    let mut ui = AppUi::new(0);
+    ui.execute_action(UiAction::SetVolumeRatio(0.6));
+    ui.execute_action(UiAction::SetVolumeRatio(0.2));
+    ui.execute_action(UiAction::ToggleMute);
+    assert_eq!(ui.settings.playback_volume, 0.0);
+    let saved = serde_json::to_string(&ui.settings).unwrap();
+    ui.execute_action(UiAction::ToggleMute);
+    assert_eq!(ui.settings.playback_volume, 0.2);
+    // Pulled down to silence with the slider.
+    ui.apply_volume_drag_ratio(0.07, false);
+    ui.apply_volume_drag_ratio(0.0, true);
+    ui.execute_action(UiAction::ToggleMute);
+    assert_eq!(ui.settings.playback_volume, 0.2);
+    // Muted when the app was closed.
+    let mut later = AppUi::new(0);
+    later.settings = serde_json::from_str(&saved).unwrap();
+    later.smtc.volume = None;
+    later.execute_action(UiAction::ToggleMute);
+    assert_eq!(later.settings.playback_volume, 0.2);
+}
