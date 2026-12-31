@@ -833,6 +833,18 @@ pub fn parse_viz_plugin_dir(plugin_dir: &Path) -> Result<Option<VizPluginDescrip
     }
 }
 
+/// `problem`, unless it was reported for `path` before: the folder is scanned every few seconds.
+fn new_problem<'a>(path: &Path, problem: Option<&'a String>) -> Option<&'a String> {
+    static REPORTED: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+    let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(problem) = problem else {
+        reported.remove(path);
+        return None;
+    };
+    let before = reported.insert(path.to_path_buf(), problem.clone());
+    (before.as_ref() != Some(problem)).then_some(problem)
+}
+
 /// Scans immediate subdirectories of `plugins_dir` for valid `.amviz` visualizer plugins.
 ///
 /// Never creates `plugins_dir` and skips symlinks/junctions escaping `plugins_dir`.
@@ -861,16 +873,14 @@ pub fn discover_viz_plugins(plugins_dir: &Path) -> Vec<VizPluginDescriptor> {
         if !canon_child.starts_with(&canon_root) || canon_child == canon_root {
             continue;
         }
-        match parse_viz_plugin_dir(&path) {
-            Ok(Some(desc)) => found.push(desc),
-            Ok(None) => {}
-            Err(err) => {
-                crate::logger::warn(
-                    "viz_plugin",
-                    &format!("skipping invalid visualizer plugin {}: {err}", path.display()),
-                );
-            }
+        let parsed = parse_viz_plugin_dir(&path);
+        if let Some(err) = new_problem(&path, parsed.as_ref().err()) {
+            crate::logger::warn(
+                "viz_plugin",
+                &format!("skipping invalid visualizer plugin {}: {err}", path.display()),
+            );
         }
+        found.extend(parsed.ok().flatten());
     }
     found.sort_by(|a, b| {
         a.name
@@ -1666,6 +1676,17 @@ mod tests {
             drop_ms < 200,
             "watcher Drop must finish in < 200ms (took {drop_ms}ms)"
         );
+    }
+
+    #[test]
+    fn a_broken_plugin_is_reported_once_until_it_changes() {
+        let path = Path::new("plugins/broken_reported_once");
+        let (bad, worse) = ("bad json".to_string(), "no shader".to_string());
+        assert_eq!(new_problem(path, Some(&bad)), Some(&bad));
+        assert_eq!(new_problem(path, Some(&bad)), None);
+        assert_eq!(new_problem(path, Some(&worse)), Some(&worse));
+        assert_eq!(new_problem(path, None), None);
+        assert_eq!(new_problem(path, Some(&worse)), Some(&worse));
     }
 
     #[test]

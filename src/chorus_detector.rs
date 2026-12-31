@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use once_cell::sync::Lazy;
 
-use crate::audio_viz::fft_radix2_in_place;
+use crate::audio_viz::{dot_f32, fft_radix2_in_place};
 
 pub const CHORUS_SR: u32 = 24_000;
 pub const CHORUS_HOP: usize = 1_200;
@@ -1639,11 +1639,7 @@ impl NeuralChorusState {
 fn linear_add(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
     for row in 0..out_dim {
         let w_row = &w[row * in_dim..(row + 1) * in_dim];
-        let mut acc = b[row];
-        for col in 0..in_dim {
-            acc += w_row[col] * x[col];
-        }
-        out[row] = acc;
+        out[row] = b[row] + dot_f32(w_row, x);
     }
 }
 

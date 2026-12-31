@@ -6089,6 +6089,60 @@ mod tests {
     }
 
     #[test]
+    fn alchemy_picture_stays_on_screen_between_ticks_and_after_its_bitmap_was_freed() {
+        use crate::audio_viz::LiveVisualizerSnapshot;
+        use crate::visualizers::{VisualizerState, VizStyle};
+        use crate::viz_support::{AudioPrefs, VizTrackMeta};
+
+        let (width, height) = (480u32, 270u32);
+        let hwnd = create_hidden_test_window(width as i32, height as i32);
+        let mut renderer =
+            D2DRenderer::new(hwnd, width, height, 1.0).expect("D2DRenderer::new offscreen host");
+        let mut viz = VisualizerState::default();
+        viz.style = VizStyle::AudioLink;
+        viz.set_audiolink_demo(AudioLinkDemo::WmpAlchemy);
+        let area = RectF::new(0.0, 0.0, width as f32, height as f32);
+        viz.set_immersive_viewport(area, 0.0);
+        let track = VizTrackMeta {
+            active: true,
+            status: "Playing".to_string(),
+            ..Default::default()
+        };
+        let mut snap = LiveVisualizerSnapshot {
+            active_signal: true,
+            ..Default::default()
+        };
+        for k in 0..60 {
+            let (sl, sr, wl, wr, _, _) = synth_music_frame(k);
+            (snap.spectrum_64, snap.spectrum_l_64, snap.spectrum_r_64) = (sl, sl, sr);
+            (snap.wave_l, snap.wave_r) = (wl, wr);
+            viz.step_active(&snap, 1.0 / 60.0, false);
+        }
+        let mut shot = |renderer: &mut D2DRenderer| {
+            renderer.begin_draw(Color::rgb(0, 0, 0));
+            let prefs = AudioPrefs::default();
+            viz.draw(
+                renderer, area, &snap, &track, None, None, &prefs, &[], None, (-1.0, -1.0), false,
+                false,
+            );
+            renderer.end_draw_and_present(false);
+            assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+            renderer.readback_backbuffer_bgra().expect("readback").2
+        };
+        let sent = shot(&mut renderer);
+        let lit = sent.chunks_exact(4).filter(|px| px[0].max(px[1]).max(px[2]) > 24).count();
+        assert!(lit > 500, "only {lit} pixels are lit");
+        assert!(shot(&mut renderer) == sent, "a frame without a tick shows the same picture");
+        renderer.release_visualizer_gpu_resources();
+        assert!(shot(&mut renderer) == sent, "it is sent again when its bitmap is gone");
+
+        drop(renderer);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
     fn renders_all_eight_audiolink_gpu_demos_and_saves_previews() {
         let dump_dir = std::env::var("AM_LIGHT_AUDIOLINK_PREVIEW_DIR").ok();
         let (width, height): (u32, u32) = if dump_dir.is_some() {
@@ -7189,13 +7243,7 @@ float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         // 5. Full VisualizerState UI flow + 3 real 1280x720 proof screenshots.
         let proof_dir: Option<PathBuf> = std::env::var_os("AM_LIGHT_P3_PROOF_DIR")
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                let coord = PathBuf::from(
-                    r"C:\Users\h2358\.gemini\antigravity\brain\bae21918-c6af-49a1-a22c-dedf9fee6749",
-                );
-                coord.is_dir().then(|| coord.join("proof_shots").join("phase3"))
-            });
+            .map(PathBuf::from);
         if let Some(ref pd) = proof_dir {
             std::fs::create_dir_all(pd).unwrap();
         }

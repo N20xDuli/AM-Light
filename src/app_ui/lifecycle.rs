@@ -6136,7 +6136,8 @@ impl AppUi {
         }
         if self.route == PageRoute::Visualizer
             && !self.show_lyrics_overlay
-            && !audio_viz::is_inspector_paused()
+            && !(self.viz_state.style == VizStyle::AudioInspector
+                && audio_viz::is_inspector_paused())
         {
             if audio_viz::is_audio_currently_active() || self.smtc.status == "Playing" {
                 return true;

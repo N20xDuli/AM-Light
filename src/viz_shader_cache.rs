@@ -43,7 +43,7 @@ pub const SHADER_OPT_FLAGS: u32 = 0;
 
 /// 8 MiB stack size for background `d3dcompiler_*.dll` threads so complex HLSL AST/DAG passes
 /// never hit `STATUS_STACK_OVERFLOW` (`0xC00000FD`) on Windows' default 1 MiB worker stack.
-const SHADER_COMPILER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const SHADER_COMPILER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Shader Model profile selected from the active D3D11 device feature level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -729,6 +729,17 @@ fn try_get_or_compile_hlsl_async_with_dir_and_entry(
         }
     }
 
+    // Already compiling or known to be wrong: asked again on every frame, so without the disk.
+    {
+        let st = ASYNC_COMPILER.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = st.failed.get(&hash) {
+            return ShaderCacheStatus::Failed(err.clone());
+        }
+        if st.in_flight.contains(&hash) {
+            return ShaderCacheStatus::Compiling;
+        }
+    }
+
     // Tier 2: Persistent disk DXBC cache hit (0.1-0.5 ms, never loads d3dcompiler_47.dll!)
     if let Some(dir) = disk_dir {
         let path = dir.join(cache_file_name(cache_key, hash));
@@ -743,9 +754,6 @@ fn try_get_or_compile_hlsl_async_with_dir_and_entry(
 
     // Tier 3: Cold compile offloaded to dedicated priority background worker (never stalls UI thread)
     let mut st = ASYNC_COMPILER.0.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(err) = st.failed.get(&hash) {
-        return ShaderCacheStatus::Failed(err.clone());
-    }
     if !st.in_flight.contains(&hash) {
         st.in_flight.insert(hash);
         // Push to front (LIFO) so the user's most recently selected demo compiles FIRST
@@ -1103,7 +1111,14 @@ struct ManualD3D11Snapshot {
     num_scissors: u32,
     input_layout: Option<ID3D11InputLayout>,
     topology: D3D_PRIMITIVE_TOPOLOGY,
+    vertex_buffer: Option<ID3D11Buffer>,
+    vertex_stride: u32,
+    vertex_offset: u32,
+    index_buffer: Option<ID3D11Buffer>,
+    index_format: DXGI_FORMAT,
+    index_offset: u32,
     vs: Option<ID3D11VertexShader>,
+    vs_cb: [Option<ID3D11Buffer>; 1],
     ps: Option<ID3D11PixelShader>,
     ps_cb: [Option<ID3D11Buffer>; 2],
     ps_srv: [Option<ID3D11ShaderResourceView>; 3],
@@ -1144,8 +1159,28 @@ impl ManualD3D11Snapshot {
         let input_layout = ctx.IAGetInputLayout().ok();
         let topology = ctx.IAGetPrimitiveTopology();
 
+        let mut vertex_buffer: Option<ID3D11Buffer> = None;
+        let (mut vertex_stride, mut vertex_offset) = (0u32, 0u32);
+        ctx.IAGetVertexBuffers(
+            0,
+            1,
+            Some(&mut vertex_buffer),
+            Some(&mut vertex_stride),
+            Some(&mut vertex_offset),
+        );
+        let mut index_buffer: Option<ID3D11Buffer> = None;
+        let mut index_format = DXGI_FORMAT::default();
+        let mut index_offset = 0u32;
+        ctx.IAGetIndexBuffer(
+            Some(&mut index_buffer),
+            Some(&mut index_format),
+            Some(&mut index_offset),
+        );
+
         let mut vs: Option<ID3D11VertexShader> = None;
         ctx.VSGetShader(&mut vs, None, None);
+        let mut vs_cb: [Option<ID3D11Buffer>; 1] = [None];
+        ctx.VSGetConstantBuffers(0, Some(&mut vs_cb));
         let mut ps: Option<ID3D11PixelShader> = None;
         ctx.PSGetShader(&mut ps, None, None);
 
@@ -1171,7 +1206,14 @@ impl ManualD3D11Snapshot {
             num_scissors,
             input_layout,
             topology,
+            vertex_buffer,
+            vertex_stride,
+            vertex_offset,
+            index_buffer,
+            index_format,
+            index_offset,
             vs,
+            vs_cb,
             ps,
             ps_cb,
             ps_srv,
@@ -1192,7 +1234,16 @@ impl ManualD3D11Snapshot {
         ctx.RSSetScissorRects(Some(&self.scissors[..self.num_scissors as usize]));
         ctx.IASetInputLayout(self.input_layout.as_ref());
         ctx.IASetPrimitiveTopology(self.topology);
+        ctx.IASetVertexBuffers(
+            0,
+            1,
+            Some(&self.vertex_buffer),
+            Some(&self.vertex_stride),
+            Some(&self.vertex_offset),
+        );
+        ctx.IASetIndexBuffer(self.index_buffer.as_ref(), self.index_format, self.index_offset);
         ctx.VSSetShader(self.vs.as_ref(), None);
+        ctx.VSSetConstantBuffers(0, Some(&self.vs_cb));
         ctx.PSSetShader(self.ps.as_ref(), None);
         ctx.PSSetConstantBuffers(0, Some(&self.ps_cb));
         ctx.PSSetShaderResources(0, Some(&self.ps_srv));
@@ -1726,6 +1777,11 @@ float4 main(PSInput input) : SV_TARGET {
         let bc = ready_bc.expect("async shader compile must complete within 8s");
         assert!(is_valid_dxbc(&bc));
         assert!(ram_cache_len() >= 1);
+        // The worker puts the result into memory first and ends the job a moment later.
+        while ASYNC_COMPILER.0.lock().unwrap_or_else(|e| e.into_inner()).in_flight.contains(&hash) {
+            assert!(Instant::now() < deadline, "the job never ended");
+            std::thread::sleep(Duration::from_millis(1));
+        }
 
         // Clearing RAM cache releases in-process blobs, while next lookup hits disk synchronously.
         clear_ram_cache();

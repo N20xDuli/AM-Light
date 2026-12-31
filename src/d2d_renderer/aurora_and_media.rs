@@ -5551,6 +5551,15 @@ impl D2DRenderer {
         self.draw_d2d_bitmap_interp(bmp, dest, radius, linear, a);
     }
 
+    /// Draws what `draw_bgra_surface` last sent to `slot`; `false` when nothing is there.
+    pub fn redraw_bgra_surface(&self, slot: usize, dest: RectF) -> bool {
+        let Some(Some((_, _, bmp))) = self.viz_surfaces.get(slot) else {
+            return false;
+        };
+        self.draw_d2d_bitmap_interp(bmp, dest, 0.0, true, 1.0);
+        true
+    }
+
     pub fn draw_d2d_bitmap(
         &mut self,
         bmp: &ID2D1Bitmap1,
