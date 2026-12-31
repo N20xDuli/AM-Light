@@ -1320,7 +1320,10 @@ mod tests {
             assert!(outside.join("keep.txt").is_file());
             let _ = std::fs::remove_dir(&jlink);
         }
+        let storage = guard.root().join("plugin_configs/com.example.dsp.storage.json");
+        std::fs::write(&storage, "{}").unwrap();
         reg.remove_plugin("com.example.dsp").unwrap();
+        assert!(!storage.exists());
         assert!(reg.get("com.example.dsp").is_none());
         assert!(!dir.exists());
     }

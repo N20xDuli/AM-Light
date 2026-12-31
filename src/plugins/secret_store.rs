@@ -579,17 +579,24 @@ impl PluginConfigStore {
         atomic_write_bytes(&path, json.as_bytes())
     }
 
+    /// Deletes the settings of a plugin and what it kept in `am.storage`.
     pub fn delete(&self, plugin_id: &str) -> Result<(), String> {
-        let path = self.path_for(plugin_id)?;
-        ensure_not_prod_appdata_in_sandbox(&path)?;
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!(
-                "failed to remove plugin config {}: {e}",
-                path.display()
-            )),
+        let settings = self.path_for(plugin_id)?;
+        let storage = settings.with_extension("storage.json");
+        for path in [settings, storage] {
+            ensure_not_prod_appdata_in_sandbox(&path)?;
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "failed to remove plugin config {}: {e}",
+                        path.display()
+                    ))
+                }
+            }
         }
+        Ok(())
     }
 }
 

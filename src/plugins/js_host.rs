@@ -83,6 +83,8 @@ const CANVAS_WAIT_GRACE: Duration = if cfg!(test) {
 };
 /// Error of [`JsPluginHost::eval_canvas_frame`] when the plugin thread was occupied by another call.
 pub(crate) const CANVAS_HOST_BUSY: &str = "plugin thread busy; frame skipped";
+/// Time a call may spend writing to `am.storage` and `am.secrets` on top of its budget.
+const MAX_WRITE_CREDIT: Duration = Duration::from_millis(500);
 const MAX_LOG_MESSAGE_BYTES: usize = 2048;
 
 static MONOTONIC_EPOCH: Lazy<Instant> = Lazy::new(Instant::now);
@@ -125,6 +127,8 @@ pub(crate) struct CallGuardState {
     pub(crate) timed_out: AtomicBool,
     /// Outbound HTTP request count for the current call (reset to `0` before every call).
     pub(crate) http_requests: AtomicUsize,
+    /// What is left of [`MAX_WRITE_CREDIT`] in the current call.
+    write_credit_ns: AtomicU64,
     /// Set once nobody waits for the current call any more; ends its HTTP request early.
     cancel: Mutex<Option<CancelFlag>>,
 }
@@ -138,6 +142,7 @@ impl CallGuardState {
             deadline_ns: AtomicU64::new(0),
             timed_out: AtomicBool::new(false),
             http_requests: AtomicUsize::new(0),
+            write_credit_ns: AtomicU64::new(0),
             cancel: Mutex::new(None),
         }
     }
@@ -156,8 +161,28 @@ impl CallGuardState {
         let deadline = now.saturating_add(timeout_ns.max(1)).max(1);
         self.timed_out.store(false, Ordering::Release);
         self.http_requests.store(0, Ordering::Release);
+        self.write_credit_ns
+            .store(MAX_WRITE_CREDIT.as_nanos() as u64, Ordering::Release);
         self.deadline_ns.store(deadline, Ordering::Release);
         ActiveCallGuard { state: self }
+    }
+
+    /// Runs a write to disk without charging it to the script: it is flushed to the drive, which can
+    /// take longer than the whole budget of a hook that stores a value or two. Limited to
+    /// [`MAX_WRITE_CREDIT`] per call.
+    fn off_the_clock<T>(&self, write: impl FnOnce() -> T) -> T {
+        let started = now_epoch_ns();
+        let out = write();
+        let took = now_epoch_ns().saturating_sub(started);
+        let left = self.write_credit_ns.load(Ordering::Acquire);
+        let granted = took.min(left);
+        self.write_credit_ns.store(left - granted, Ordering::Release);
+        let deadline = self.deadline_ns.load(Ordering::Acquire);
+        if deadline != 0 {
+            self.deadline_ns
+                .store(deadline.saturating_add(granted), Ordering::Release);
+        }
+        out
     }
 
     pub(crate) fn remaining_or(&self, fallback: Duration) -> Duration {
@@ -2341,6 +2366,9 @@ fn build_plugin_bridge_object<'js>(
     let obj = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
 
     let allow_owned = allow_hosts.to_vec();
+    let storage_clock = Arc::clone(&guard);
+    let remove_clock = Arc::clone(&guard);
+    let secret_clock = Arc::clone(&guard);
     let http_fn = Function::new(ctx.clone(), move |req_json: String| -> String {
         let remaining = guard.remaining_or(NETWORK_HOOK_TIMEOUT);
         let deadline = Instant::now() + remaining;
@@ -2452,7 +2480,8 @@ fn build_plugin_bridge_object<'js>(
             let mut map = read_storage_map(&root_ss, &pid_ss)
                 .map_err(|e| Exception::throw_message(&ctx, &e))?;
             map.insert(key, val);
-            write_storage_map(&root_ss, &pid_ss, &map)
+            storage_clock
+                .off_the_clock(|| write_storage_map(&root_ss, &pid_ss, &map))
                 .map_err(|e| Exception::throw_message(&ctx, &e))
         },
     )
@@ -2468,7 +2497,8 @@ fn build_plugin_bridge_object<'js>(
             .map_err(|e| Exception::throw_message(&ctx, &e))?;
         let removed = map.remove(&key).is_some();
         if removed {
-            write_storage_map(&root_sr, &pid_sr, &map)
+            remove_clock
+                .off_the_clock(|| write_storage_map(&root_sr, &pid_sr, &map))
                 .map_err(|e| Exception::throw_message(&ctx, &e))?;
         }
         Ok(removed)
@@ -2506,8 +2536,10 @@ fn build_plugin_bridge_object<'js>(
         ctx.clone(),
         move |ctx: Ctx<'_>, key: String, value: String| -> rquickjs::Result<()> {
             validate_key("secret", &key).map_err(|e| Exception::throw_message(&ctx, &e))?;
-            SecretStore::update(&root_sec_s.secrets_path(), |s| {
-                s.set_secret(&pid_sec_s, &key, &value)
+            secret_clock.off_the_clock(|| {
+                SecretStore::update(&root_sec_s.secrets_path(), |s| {
+                    s.set_secret(&pid_sec_s, &key, &value)
+                })
             })
             .map_err(|e| Exception::throw_message(&ctx, &e))
         },
@@ -3773,6 +3805,16 @@ module.exports = {
             .unwrap()
             .unwrap();
         assert_eq!(found[0].name, "last");
+    }
+
+    #[test]
+    fn time_spent_writing_is_not_charged_to_the_script() {
+        let guard = CallGuardState::new();
+        let _active = guard.arm(Duration::from_millis(40));
+        guard.off_the_clock(|| std::thread::sleep(Duration::from_millis(60)));
+        assert!(guard.remaining_or(Duration::ZERO) > Duration::from_millis(5));
+        guard.off_the_clock(|| std::thread::sleep(MAX_WRITE_CREDIT + Duration::from_millis(50)));
+        assert_eq!(guard.remaining_or(Duration::MAX), Duration::ZERO);
     }
 
     /// Each edit of the search field drops the previous search. Its script must neither run later
