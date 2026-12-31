@@ -2539,6 +2539,9 @@ pub async fn fetch_home_page_data(cookie: Option<&str>) -> Result<HomePageData, 
         }
     );
 
+    if let (Err(e), Err(_), Err(_)) = (&pl_res, &alb_res, &song_res) {
+        return Err(e.clone());
+    }
     let playlists = pl_res.unwrap_or_default();
     let hires_playlists = hires_pl_res.unwrap_or_default();
     let ranks = rank_res.unwrap_or_default();

@@ -1808,6 +1808,7 @@ pub async fn fetch_home_bundle(
         dj_hot_fut,
         dj_prog_fut,
     );
+    let failure = pers_res.as_ref().err().or(newalb_res.as_ref().err()).cloned();
 
     let mut home_sections: Vec<HomeSection> = Vec::new();
     let mut browse_sections: Vec<HomeSection> = Vec::new();
@@ -2375,6 +2376,10 @@ pub async fn fetch_home_bundle(
         .iter()
         .map(HomeSection::to_editorial_shelf)
         .collect();
+    // The rest is made of fixed cards. Without this they would replace the page that is shown.
+    if let Some(e) = failure.filter(|_| playlists_cards.is_empty() && albums_cards.is_empty()) {
+        return Err(e);
+    }
     let playlists: Vec<NetEaseCard> = playlists_cards
         .iter()
         .map(NetEaseCard::from_platform_card)
