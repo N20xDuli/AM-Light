@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use once_cell::sync::Lazy;
 
-use crate::audio_viz::fft_radix2_in_place;
+use crate::audio_viz::{dot_f32, fft_radix2_in_place};
 use crate::chorus_detector::f16_to_f32;
 
 pub const BPM_SR: u32 = 24_000;
@@ -1010,11 +1010,7 @@ impl NeuralBpmNet {
         let mut max_l = f32::NEG_INFINITY;
         for b in 0..nb {
             let row = &w.head_tempo_w[b * h..(b + 1) * h];
-            let mut acc = w.head_tempo_b[b];
-            for c in 0..h {
-                acc += row[c] * self.buf_head[c];
-            }
-            let v = acc * inv_t;
+            let v = (w.head_tempo_b[b] + dot_f32(row, &self.buf_head)) * inv_t;
             self.tempo_probs[b] = v;
             if v > max_l {
                 max_l = v;
@@ -1039,11 +1035,7 @@ impl NeuralBpmNet {
 fn linear_add(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
     for o in 0..out_dim {
         let row = &w[o * in_dim..(o + 1) * in_dim];
-        let mut acc = b[o];
-        for i in 0..in_dim {
-            acc += row[i] * x[i];
-        }
-        out[o] = acc;
+        out[o] = b[o] + dot_f32(row, x);
     }
 }
 

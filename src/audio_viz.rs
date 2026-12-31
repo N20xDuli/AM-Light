@@ -265,6 +265,116 @@ pub const SPECTRUM_FREQS: [f32; 32] = [
     11800.0, 13500.0, 15200.0, 17000.0, 18500.0, 20000.0,
 ];
 
+const FFT_TABLE_HALF: usize = 4096;
+
+/// `exp(-i*pi*k/half)` for every stage `half = 1, 2, 4 .. FFT_TABLE_HALF`, one stage after the other
+/// (stage `half` starts at `half - 1`), so all FFT sizes up to `2 * FFT_TABLE_HALF` share it.
+struct FftTwiddles {
+    re: Vec<f32>,
+    im: Vec<f32>,
+}
+
+static FFT_TWIDDLES: Lazy<FftTwiddles> = Lazy::new(|| {
+    let mut re = Vec::with_capacity(2 * FFT_TABLE_HALF - 1);
+    let mut im = Vec::with_capacity(2 * FFT_TABLE_HALF - 1);
+    let mut half = 1usize;
+    while half <= FFT_TABLE_HALF {
+        push_fft_stage(half, &mut re, &mut im);
+        half <<= 1;
+    }
+    FftTwiddles { re, im }
+});
+
+fn push_fft_stage(half: usize, re: &mut Vec<f32>, im: &mut Vec<f32>) {
+    for k in 0..half {
+        let (s, c) = (-std::f64::consts::PI * (k as f64) / (half as f64)).sin_cos();
+        re.push(c as f32);
+        im.push(s as f32);
+    }
+}
+
+/// One FFT stage on one block. All slices have the same length, a multiple of 4.
+#[cfg(target_arch = "x86_64")]
+fn fft_butterflies(
+    re_lo: &mut [f32],
+    re_hi: &mut [f32],
+    im_lo: &mut [f32],
+    im_hi: &mut [f32],
+    wr: &[f32],
+    wi: &[f32],
+) {
+    use std::arch::x86_64::*;
+    let n = re_lo.len();
+    assert!(n % 4 == 0 && re_hi.len() == n && im_lo.len() == n && im_hi.len() == n);
+    assert!(wr.len() == n && wi.len() == n);
+    let mut k = 0usize;
+    while k < n {
+        // SAFETY: SSE2 is part of the x86_64 baseline and `k + 4 <= n` for all six slices.
+        unsafe {
+            let hr = _mm_loadu_ps(re_hi.as_ptr().add(k));
+            let hi = _mm_loadu_ps(im_hi.as_ptr().add(k));
+            let tr = _mm_loadu_ps(wr.as_ptr().add(k));
+            let ti = _mm_loadu_ps(wi.as_ptr().add(k));
+            let vr = _mm_sub_ps(_mm_mul_ps(hr, tr), _mm_mul_ps(hi, ti));
+            let vi = _mm_add_ps(_mm_mul_ps(hr, ti), _mm_mul_ps(hi, tr));
+            let ur = _mm_loadu_ps(re_lo.as_ptr().add(k));
+            let ui = _mm_loadu_ps(im_lo.as_ptr().add(k));
+            _mm_storeu_ps(re_lo.as_mut_ptr().add(k), _mm_add_ps(ur, vr));
+            _mm_storeu_ps(im_lo.as_mut_ptr().add(k), _mm_add_ps(ui, vi));
+            _mm_storeu_ps(re_hi.as_mut_ptr().add(k), _mm_sub_ps(ur, vr));
+            _mm_storeu_ps(im_hi.as_mut_ptr().add(k), _mm_sub_ps(ui, vi));
+        }
+        k += 4;
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn fft_butterflies(
+    re_lo: &mut [f32],
+    re_hi: &mut [f32],
+    im_lo: &mut [f32],
+    im_hi: &mut [f32],
+    wr: &[f32],
+    wi: &[f32],
+) {
+    for k in 0..re_lo.len() {
+        let vr = re_hi[k] * wr[k] - im_hi[k] * wi[k];
+        let vi = re_hi[k] * wi[k] + im_hi[k] * wr[k];
+        let (ur, ui) = (re_lo[k], im_lo[k]);
+        re_lo[k] = ur + vr;
+        im_lo[k] = ui + vi;
+        re_hi[k] = ur - vr;
+        im_hi[k] = ui - vi;
+    }
+}
+
+/// Dot product over the shorter of the two lengths.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let mut lanes = [0.0f32; 4];
+    let mut k = 0usize;
+    // SAFETY: SSE2 is part of the x86_64 baseline and `k + 8 <= n` for both slices.
+    unsafe {
+        let (mut p, mut q) = (_mm_setzero_ps(), _mm_setzero_ps());
+        while k + 8 <= n {
+            let (pa, pb) = (a.as_ptr().add(k), b.as_ptr().add(k));
+            p = _mm_add_ps(p, _mm_mul_ps(_mm_loadu_ps(pa), _mm_loadu_ps(pb)));
+            q = _mm_add_ps(q, _mm_mul_ps(_mm_loadu_ps(pa.add(4)), _mm_loadu_ps(pb.add(4))));
+            k += 8;
+        }
+        _mm_storeu_ps(lanes.as_mut_ptr(), _mm_add_ps(p, q));
+    }
+    let tail: f32 = a[k..n].iter().zip(&b[k..n]).map(|(x, y)| x * y).sum();
+    lanes.iter().sum::<f32>() + tail
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
 /// Radix-2 Cooley-Tukey in-place complex FFT (`n` must be a power of two).
 pub fn fft_radix2_in_place(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
@@ -285,32 +395,42 @@ pub fn fft_radix2_in_place(re: &mut [f32], im: &mut [f32]) {
         }
     }
 
-    let mut len = 2usize;
-    while len <= n {
-        let half = len >> 1;
-        let ang = -2.0 * PI / (len as f32);
-        let (wlen_sin, wlen_cos) = ang.sin_cos();
-        let mut i = 0usize;
-        while i < n {
-            let mut wr = 1.0f32;
-            let mut wi = 0.0f32;
-            for k in 0..half {
-                let u_r = re[i + k];
-                let u_i = im[i + k];
-                let v_r = re[i + k + half] * wr - im[i + k + half] * wi;
-                let v_i = re[i + k + half] * wi + im[i + k + half] * wr;
-                re[i + k] = u_r + v_r;
-                im[i + k] = u_i + v_i;
-                re[i + k + half] = u_r - v_r;
-                im[i + k + half] = u_i - v_i;
+    if n == 2 {
+        (re[0], re[1]) = (re[0] + re[1], re[0] - re[1]);
+        (im[0], im[1]) = (im[0] + im[1], im[0] - im[1]);
+        return;
+    }
+    // The first two stages only need the twiddles 1 and -i.
+    for (r, i) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
+        let (a_re, a_im) = (r[0] + r[1], i[0] + i[1]);
+        let (b_re, b_im) = (r[0] - r[1], i[0] - i[1]);
+        let (c_re, c_im) = (r[2] + r[3], i[2] + i[3]);
+        let (d_re, d_im) = (r[2] - r[3], i[2] - i[3]);
+        (r[0], i[0]) = (a_re + c_re, a_im + c_im);
+        (r[1], i[1]) = (b_re + d_im, b_im - d_re);
+        (r[2], i[2]) = (a_re - c_re, a_im - c_im);
+        (r[3], i[3]) = (b_re - d_im, b_im + d_re);
+    }
 
-                let next_wr = wr * wlen_cos - wi * wlen_sin;
-                wi = wr * wlen_sin + wi * wlen_cos;
-                wr = next_wr;
-            }
-            i += len;
+    let table = &*FFT_TWIDDLES;
+    let (mut big_re, mut big_im) = (Vec::new(), Vec::new());
+    let mut half = 4usize;
+    while half < n {
+        let (wr, wi) = if half <= FFT_TABLE_HALF {
+            let stage = half - 1..2 * half - 1;
+            (&table.re[stage.clone()], &table.im[stage])
+        } else {
+            big_re.clear();
+            big_im.clear();
+            push_fft_stage(half, &mut big_re, &mut big_im);
+            (&big_re[..], &big_im[..])
+        };
+        for (r, i) in re.chunks_exact_mut(2 * half).zip(im.chunks_exact_mut(2 * half)) {
+            let (re_lo, re_hi) = r.split_at_mut(half);
+            let (im_lo, im_hi) = i.split_at_mut(half);
+            fft_butterflies(re_lo, re_hi, im_lo, im_hi, wr, wi);
         }
-        len <<= 1;
+        half <<= 1;
     }
 }
 
@@ -7695,6 +7815,43 @@ mod tests {
             has_bw,
             "expected brickwall detection on 15 kHz low-volume cutoff (cutoff={cutoff_hz}, drop={drop_db})"
         );
+    }
+
+    #[test]
+    fn fft_matches_the_definition_at_every_size() {
+        for n in [1usize, 2, 4, 8, 64, 1024, 4096, 16_384] {
+            let src: Vec<f32> = (0..n).map(|i| ((i * 7919) % 1013) as f32 / 1013.0 - 0.5).collect();
+            let mut re = src.clone();
+            let mut im: Vec<f32> = src.iter().rev().copied().collect();
+            let src_im = im.clone();
+            fft_radix2_in_place(&mut re, &mut im);
+            let mut largest = 0.0f64;
+            let mut worst = 0.0f64;
+            for k in (0..n).step_by((n / 16).max(1)) {
+                let (mut a, mut b) = (0.0f64, 0.0f64);
+                for i in 0..n {
+                    let (s, c) =
+                        (-std::f64::consts::TAU * ((i * k) % n) as f64 / n as f64).sin_cos();
+                    a += src[i] as f64 * c - src_im[i] as f64 * s;
+                    b += src[i] as f64 * s + src_im[i] as f64 * c;
+                }
+                largest = largest.max(a.hypot(b));
+                worst = worst.max((a - re[k] as f64).hypot(b - im[k] as f64));
+            }
+            assert!(
+                worst <= largest * 3e-6,
+                "size {n}: error {worst} of {largest} would show above the -110 dBFS floor"
+            );
+        }
+    }
+
+    #[test]
+    fn dot_product_counts_every_element_once() {
+        for n in [0usize, 1, 7, 8, 9, 16, 72, 75] {
+            let a: Vec<f32> = (0..n).map(|i| i as f32).collect();
+            let b = vec![2.0f32; n + 3];
+            assert_eq!(dot_f32(&a, &b), (n * n.saturating_sub(1)) as f32, "{n} elements");
+        }
     }
 
     #[test]
