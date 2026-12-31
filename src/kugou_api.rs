@@ -2945,12 +2945,23 @@ struct KgTrackPage {
 
 impl KgTrackPage {
     fn parse(json: &Value, list_keys: &[&str], total_keys: &[&str]) -> Self {
+        Self::parse_of_album(json, list_keys, total_keys, None, None)
+    }
+
+    /// `album` and `cover` are for songs that name none of their own.
+    fn parse_of_album(
+        json: &Value,
+        list_keys: &[&str],
+        total_keys: &[&str],
+        album: Option<&str>,
+        cover: Option<&str>,
+    ) -> Self {
         let items = list_keys
             .iter()
             .find_map(|k| json.pointer(k).and_then(Value::as_array));
         Self {
             tracks: items
-                .map(|a| a.iter().filter_map(|v| parse_track_value(v, None, None)).collect())
+                .map(|a| a.iter().filter_map(|v| parse_track_value(v, album, cover)).collect())
                 .unwrap_or_default(),
             raw_len: items.map_or(0, Vec::len),
             total: total_keys
@@ -3231,6 +3242,41 @@ async fn fetch_playlist_detail(
     })
 }
 
+const KG_ALBUM_PAGE: usize = 100;
+
+async fn fetch_album_songs_json(
+    album_id: &str,
+    cookie: Option<&str>,
+    page: usize,
+) -> Result<Value, String> {
+    let body = json!({
+        "album_id": album_id,
+        "is_buy": "",
+        "page": page,
+        "pagesize": KG_ALBUM_PAGE,
+    });
+    let json = kg_send_json(KgReqOpts {
+        base: KG_GATEWAY_BASE,
+        path: "/v1/album_audio/lite",
+        is_post: true,
+        params: Vec::new(),
+        body: Some(body.to_string()),
+        content_type: Some("application/json;charset=utf-8"),
+        extra_headers: vec![
+            ("x-router", "openapi.kugou.com".to_string()),
+            ("kg-tid", "255".to_string()),
+        ],
+        sign_mode: SignMode::Android,
+        encrypt_key: false,
+        clear_default_params: false,
+        cookie,
+        force_dfid: None,
+    })
+    .await?;
+    check_kg_status(&json, "获取酷狗专辑曲目失败")?;
+    Ok(json)
+}
+
 async fn fetch_album_detail(
     album_id: &str,
     title_hint: &str,
@@ -3241,12 +3287,6 @@ async fn fetch_album_detail(
         "data": [{ "album_id": aid }],
         "is_buy": 0,
         "fields": "album_id,album_name,publish_date,sizable_cover,intro,language,author_name,authors",
-    });
-    let songs_body = json!({
-        "album_id": aid,
-        "is_buy": "",
-        "page": 1,
-        "pagesize": 100,
     });
     let (info_res, songs_res) = tokio::join!(
         kg_send_json(KgReqOpts {
@@ -3266,23 +3306,7 @@ async fn fetch_album_detail(
             cookie,
             force_dfid: None,
         }),
-        kg_send_json(KgReqOpts {
-            base: KG_GATEWAY_BASE,
-            path: "/v1/album_audio/lite",
-            is_post: true,
-            params: Vec::new(),
-            body: Some(songs_body.to_string()),
-            content_type: Some("application/json;charset=utf-8"),
-            extra_headers: vec![
-                ("x-router", "openapi.kugou.com".to_string()),
-                ("kg-tid", "255".to_string()),
-            ],
-            sign_mode: SignMode::Android,
-            encrypt_key: false,
-            clear_default_params: false,
-            cookie,
-            force_dfid: None,
-        }),
+        fetch_album_songs_json(aid, cookie, 1),
     );
 
     let meta = info_res
@@ -3302,18 +3326,13 @@ async fn fetch_album_detail(
         .map(|v| value_as_id_str(Some(v)))
         .filter(|s| !s.is_empty() && s != "0");
 
-    let songs_j = songs_res?;
-    check_kg_status(&songs_j, "获取酷狗专辑曲目失败")?;
-    let tracks: Vec<AgentTrackInput> = songs_j
-        .pointer("/data/songs")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| parse_track_value(v, Some(&title), artwork_url.as_deref()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let total = value_as_u64(songs_j.pointer("/data/total")) as usize;
+    let parse = &|json: &Value| {
+        let cover = artwork_url.as_deref();
+        KgTrackPage::parse_of_album(json, &["/data/songs"], &["/data/total"], Some(&title), cover)
+    };
+    let page = |p| async move { fetch_album_songs_json(aid, cookie, p).await.map(|j| parse(&j)) };
+    let list = collect_kg_pages(parse(&songs_res?), KG_ALBUM_PAGE, page).await;
+    let (tracks, total) = (list.tracks, list.total);
     let subtitle = match (artist.is_empty(), pub_date.is_empty()) {
         (false, false) => format!("{artist} · {pub_date}"),
         (false, true) => artist.clone(),
