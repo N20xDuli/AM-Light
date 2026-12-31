@@ -68,6 +68,8 @@ pub const TEXT_MEASURE_CACHE_CAP: usize = 512;
 const MAX_FORMAT_CACHE_CAP: usize = 32;
 const WARMUP_EVAL_BUDGET: Duration = Duration::from_millis(250);
 const ENGINE_LIST_CACHE_TTL: Duration = Duration::from_secs(2);
+/// How often an edited plugin script is noticed while its stage is on screen.
+const ENTRY_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 const VIZ_SCAN_TTL: Duration = Duration::from_secs(2);
 const MAX_BLUR_NEST_DEPTH: usize = 4;
 const MAX_CLIP_NEST_DEPTH: usize = 16;
@@ -1992,6 +1994,25 @@ fn round1(v: f32) -> f32 {
     (finite_or(v, 0.0) * 10.0).round() * 0.1
 }
 
+/// Advances the audio texture an `.amviz` backdrop samples. Uses the 32-band spectrum, the one
+/// that is also analysed in the light mode the lyrics page runs the analyser in.
+fn feed_viz_bus(bus: &mut AudioLinkBus, viz: &LiveVisualizerSnapshot, dt: f32, reduce_motion: bool) {
+    let active = viz.active_signal && !viz.paused && !reduce_motion;
+    let spectrum: [f32; 64] = std::array::from_fn(|i| viz.spectrum_32[i / 2]);
+    bus.step(
+        dt,
+        active,
+        &spectrum,
+        &spectrum,
+        &viz.wave_l,
+        &viz.wave_r,
+        viz.beat_pulse,
+        viz.beat_phase,
+        viz.estimated_bpm,
+        crate::theme::Theme::accent(),
+    );
+}
+
 /// Host coordinating double-buffered `lyrics_canvas` JS evaluation, DirectWrite text measurement,
 /// optional `.amviz` HLSL backdrop rendering, and pointer hit-testing.
 pub struct LyricsCanvasHost {
@@ -2000,6 +2021,8 @@ pub struct LyricsCanvasHost {
     explicit_plugins_dir: Option<PathBuf>,
     loaded_plugin_id: Option<String>,
     loaded_code_hash: Option<u64>,
+    /// When the loaded plugin's script file was last compared with what is running.
+    entry_checked_at: Option<Instant>,
     has_pointer_handler: bool,
     front: CanvasFrameBuffer,
     back: CanvasFrameBuffer,
@@ -2038,6 +2061,7 @@ impl LyricsCanvasHost {
             explicit_plugins_dir: None,
             loaded_plugin_id: None,
             loaded_code_hash: None,
+            entry_checked_at: None,
             has_pointer_handler: false,
             front: CanvasFrameBuffer::default(),
             back: CanvasFrameBuffer::default(),
@@ -2163,6 +2187,7 @@ impl LyricsCanvasHost {
         host.load_plugin_from_manifest(Path::new("."), manifest, wrapped)?;
         self.loaded_plugin_id = Some(plugin_id.to_string());
         self.loaded_code_hash = Some(fnv1a_bytes(code.as_bytes()));
+        self.entry_checked_at = None;
         self.has_pointer_handler = has_ptr;
         self.front = CanvasFrameBuffer::default();
         self.back = CanvasFrameBuffer::default();
@@ -2184,7 +2209,16 @@ impl LyricsCanvasHost {
         if safe_mode_bypass {
             return Err("安全模式已禁用自定义画布插件".to_string());
         }
+        // This runs for every frame; the script file is only read again once in a while.
+        let checked = self.loaded_plugin_id.as_deref() == Some(plugin_id)
+            && self
+                .entry_checked_at
+                .is_some_and(|t| t.elapsed() < ENTRY_RECHECK_INTERVAL)
+            && self.ensure_js_host().is_plugin_loaded(plugin_id);
         let (code, dir, manifest) = if plugin_id == SHOWCASE_CANVAS_PLUGIN_ID {
+            if checked {
+                return Ok(());
+            }
             (
                 SHOWCASE_VINYL_CANVAS_JS.to_string(),
                 PathBuf::from("."),
@@ -2210,6 +2244,9 @@ impl LyricsCanvasHost {
                             || p.capabilities.contains(&PluginCapability::LyricsCanvas))
                 })
                 .ok_or_else(|| format!("未找到已启用的画布歌词插件：{plugin_id}"))?;
+            if checked {
+                return Ok(());
+            }
             let manifest = summary
                 .manifest
                 .clone()
@@ -2228,6 +2265,7 @@ impl LyricsCanvasHost {
             && self.loaded_code_hash == Some(hash)
             && host.is_plugin_loaded(plugin_id)
         {
+            self.entry_checked_at = Some(Instant::now());
             return Ok(());
         }
 
@@ -2248,6 +2286,7 @@ impl LyricsCanvasHost {
 
         self.loaded_plugin_id = Some(plugin_id.to_string());
         self.loaded_code_hash = Some(hash);
+        self.entry_checked_at = Some(Instant::now());
         self.has_pointer_handler = has_ptr;
         self.front = CanvasFrameBuffer::default();
         self.back = CanvasFrameBuffer::default();
@@ -2269,6 +2308,7 @@ impl LyricsCanvasHost {
             }
         }
         self.loaded_code_hash = None;
+        self.entry_checked_at = None;
         self.has_pointer_handler = false;
         self.front = CanvasFrameBuffer::default();
         self.back = CanvasFrameBuffer::default();
@@ -2607,6 +2647,7 @@ impl LyricsCanvasHost {
         let bus = self.viz_bus.get_or_insert_with(AudioLinkBus::new);
         let t_sec = if reduce_motion { 0.0 } else { self.elapsed_sec };
         let dt = finite_or(dt_sec, 0.016).clamp(0.001, 0.1);
+        feed_viz_bus(bus, viz, dt, reduce_motion);
         let kiai = viz.chorus_intensity.clamp(0.0, 1.0);
         let dc = r.d2d_dc().clone();
         let bmp_opt = if let Some(ref mut gpu) = self.viz_gpu {
@@ -3405,6 +3446,70 @@ mod tests {
             "last valid front frame must be reused with zero blanking"
         );
         assert_eq!(host.front().commands.len(), 1);
+    }
+
+    #[test]
+    fn viz_backdrop_hears_the_music() {
+        let mut bus = AudioLinkBus::new();
+        let mut viz = LiveVisualizerSnapshot { active_signal: true, ..Default::default() };
+        for _ in 0..30 {
+            feed_viz_bus(&mut bus, &viz, 1.0 / 60.0, false);
+        }
+        viz.spectrum_32 = [0.8; 32];
+        feed_viz_bus(&mut bus, &viz, 1.0 / 60.0, false);
+        feed_viz_bus(&mut bus, &viz, 1.0 / 60.0, false);
+        assert!(bus.current_bands().iter().all(|&v| v > 0.1), "{:?}", bus.current_bands());
+    }
+
+    #[test]
+    fn running_plugin_is_not_read_from_disk_every_frame() {
+        const ID: &str = "test.recheck-canvas";
+        let tmp = ScopedTestDataDir::temp_unique("p4_canvas_recheck");
+        let dir = tmp.root().join("plugins").join(ID);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("index.js");
+        let script = |n: u32| {
+            format!("module.exports = {{ renderCanvas(s) {{ return {{ commands: [], n: {n} }}; }} }};")
+        };
+        std::fs::write(&entry, script(1)).unwrap();
+        let manifest = PluginManifest {
+            id: ID.to_string(),
+            name: ID.to_string(),
+            version: "1.0.0".to_string(),
+            kind: PluginKind::LyricsCanvas,
+            capabilities: vec![PluginCapability::LyricsCanvas],
+            entry: Some("index.js".to_string()),
+            ..PluginManifest::default()
+        };
+        let mut plugins = vec![PluginSummary {
+            id: ID.to_string(),
+            name: ID.to_string(),
+            version: "1.0.0".to_string(),
+            author: String::new(),
+            description: String::new(),
+            kind: PluginKind::LyricsCanvas,
+            capabilities: vec![PluginCapability::LyricsCanvas],
+            dir,
+            manifest: Some(manifest),
+            enabled: true,
+            trusted: true,
+            status: PluginRuntimeStatus::Ready,
+            requires_trust: false,
+        }];
+        let js_host = Arc::new(JsPluginHost::new_for_test(tmp.root()));
+        let mut host = LyricsCanvasHost::new_with_js_host(js_host, None);
+        host.ensure_plugin_loaded(ID, &plugins, false).unwrap();
+        let first = host.loaded_code_hash;
+        std::fs::write(&entry, script(2)).unwrap();
+        host.entry_checked_at = Some(Instant::now());
+        host.ensure_plugin_loaded(ID, &plugins, false).unwrap();
+        assert_eq!(host.loaded_code_hash, first);
+        // The edit is still picked up at the next check, and switching the plugin off is at once.
+        host.entry_checked_at = None;
+        host.ensure_plugin_loaded(ID, &plugins, false).unwrap();
+        assert_ne!(host.loaded_code_hash, first);
+        plugins[0].enabled = false;
+        assert!(host.ensure_plugin_loaded(ID, &plugins, false).is_err());
     }
 
     #[test]
