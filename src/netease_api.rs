@@ -2733,6 +2733,92 @@ pub async fn fetch_category_playlists(
     Ok(parse_community_playlists_cards(&json, cat, lim))
 }
 
+/// A podcast (`播客`). Its number is not a playlist's: the same number is another list there.
+pub const NE_PODCAST_KIND: &str = "ne-podcast";
+const NE_PODCAST_PAGE: usize = 100;
+const NE_PODCAST_MAX_PAGES: usize = 10;
+
+/// The episodes of a podcast, newest first (`/api/dj/program/byradio`).
+async fn fetch_podcast_detail(
+    id: &str,
+    title_hint: &str,
+    cookie: Option<&str>,
+) -> Result<NetEaseDetail, String> {
+    let radio = strip_ne_id(id);
+    if !is_valid_ne_numeric_id(&radio) {
+        return Err(format!("无效的网易云播客 ID: {id}"));
+    }
+    let mut out = NetEaseDetail {
+        id: radio.clone(),
+        kind: NE_PODCAST_KIND.to_string(),
+        title: title_hint.to_string(),
+        ..Default::default()
+    };
+    for page in 0..NE_PODCAST_MAX_PAGES {
+        let offset = page * NE_PODCAST_PAGE;
+        let json = ne_eapi_or_get_json(
+            "/api/dj/program/byradio",
+            json!({"radioId": radio, "limit": NE_PODCAST_PAGE, "offset": offset, "asc": false}),
+            &format!("https://music.163.com/api/dj/program/byradio?radioId={radio}&limit={NE_PODCAST_PAGE}&offset={offset}&asc=false"),
+            cookie,
+        )
+        .await?;
+        if page == 0 && !json.get("programs").is_some_and(Value::is_array) {
+            return Err(ne_missing_data_error(&json));
+        }
+        if !append_podcast_page(&mut out, &json) {
+            break;
+        }
+    }
+    let count = out.total_track_count.unwrap_or(out.tracks.len());
+    let host = out.creator_name.clone().unwrap_or_else(|| "网易云播客".to_string());
+    out.subtitle = format!("{host} · {count} 期节目");
+    Ok(out)
+}
+
+/// Adds one page of episodes. `false` when it was the last one.
+fn append_podcast_page(out: &mut NetEaseDetail, json: &Value) -> bool {
+    let text = |v: &Value, at: &str| {
+        let s = v.pointer(at).and_then(Value::as_str).unwrap_or_default().trim();
+        (!s.is_empty()).then(|| s.to_string())
+    };
+    let cover = |v: &Value, at: &str| {
+        let url = upgrade_https_cover(v.pointer(at).and_then(Value::as_str).unwrap_or_default(), 600);
+        (!url.is_empty()).then_some(url)
+    };
+    let programs = json.get("programs").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    if let Some(first) = programs.first().filter(|_| out.tracks.is_empty()) {
+        if let Some(name) = text(first, "/radio/name") {
+            out.title = name;
+        }
+        out.description = text(first, "/radio/desc").unwrap_or_default();
+        out.artwork_url = cover(first, "/radio/picUrl").or_else(|| cover(first, "/coverUrl"));
+        out.creator_name = text(first, "/dj/nickname").or_else(|| text(first, "/radio/dj/nickname"));
+        out.total_track_count = json.get("count").and_then(Value::as_u64).map(|n| n as usize);
+    }
+    for p in programs {
+        let Some(song) = p.pointer("/mainSong/id").and_then(extract_positive_i64) else {
+            continue;
+        };
+        let Some(name) = text(p, "/name").or_else(|| text(p, "/mainSong/name")) else {
+            continue;
+        };
+        let duration = p.get("duration").or_else(|| p.pointer("/mainSong/duration"));
+        out.tracks.push(AgentTrackInput {
+            id: format!("ne:{song}"),
+            catalog_id: Some(format!("ne:{song}")),
+            kind: Some("ne-song".to_string()),
+            name,
+            artist_name: out.creator_name.clone().unwrap_or_else(|| out.title.clone()),
+            album_name: out.title.clone(),
+            duration_sec: duration.and_then(Value::as_f64).unwrap_or(0.0) / 1000.0,
+            artwork_url: cover(p, "/coverUrl").or_else(|| out.artwork_url.clone()),
+            ..Default::default()
+        });
+    }
+    json.get("more").and_then(Value::as_bool).unwrap_or(false) && !programs.is_empty()
+}
+
 fn parse_dj_radio_cards(json: &Value, max_items: usize, default_badge: &str) -> Vec<PlatformCard> {
     let arr = json
         .get("djRadios")
@@ -2786,7 +2872,7 @@ fn parse_dj_radio_cards(json: &Value, max_items: usize, default_badge: &str) -> 
             .to_string();
         out.push(PlatformCard {
             id: id.to_string(),
-            kind: "ne-playlist".to_string(),
+            kind: NE_PODCAST_KIND.to_string(),
             title,
             subtitle: sub,
             description: item
@@ -5786,6 +5872,10 @@ pub async fn fetch_container_detail(
             is_subscribed: legacy_artist
                 .and_then(|a| a.get("followed").and_then(Value::as_bool)),
         });
+    }
+
+    if kind == NE_PODCAST_KIND {
+        return fetch_podcast_detail(id, title_hint, cookie).await;
     }
 
     // Default: ne-playlist / toplist (EAPI primary + plain fallback, full 5000-track chunked hydration)
@@ -9741,6 +9831,37 @@ mod tests {
         send(owned(&["http://127.0.0.1:1", hosts[1]]), true).await;
         assert_eq!(asked_second.load(Ordering::Relaxed), 2);
         assert!(send(owned(&["http://127.0.0.1:1"]), true).await.undelivered);
+    }
+
+    #[test]
+    fn a_podcast_lists_its_episodes() {
+        let radio = parse_dj_radio_cards(
+            &json!({ "djRadios": [{ "id": 336355127, "name": "电台", "picUrl": "" }] }),
+            12,
+            "热门播客",
+        );
+        assert_eq!(radio[0].kind, NE_PODCAST_KIND, "a playlist with this number is something else");
+        let page = |more: bool, ids: [u64; 2]| {
+            let programs = ids.map(|id| {
+                json!({
+                    "name": format!("第 {id} 期"), "duration": 61_000,
+                    "mainSong": { "id": id, "duration": 61_000 },
+                    "dj": { "nickname": "主播" },
+                    "radio": { "name": "电台", "desc": "简介", "picUrl": "http://p1.music.126.net/r.jpg" },
+                })
+            });
+            json!({ "count": 4, "more": more, "programs": programs })
+        };
+        let mut out = NetEaseDetail::default();
+        assert!(append_podcast_page(&mut out, &page(true, [1, 2])));
+        assert!(!append_podcast_page(&mut out, &page(false, [3, 4])));
+        assert_eq!((out.title.as_str(), out.total_track_count), ("电台", Some(4)));
+        let ids: Vec<&str> = out.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["ne:1", "ne:2", "ne:3", "ne:4"]);
+        assert_eq!(out.tracks[0].duration_sec, 61.0);
+        assert_eq!(out.tracks[0].artist_name, "主播");
+        assert!(!append_podcast_page(&mut out, &json!({ "more": true, "programs": [] })));
+        assert!(!append_podcast_page(&mut out, &json!({ "programs": [{ "mainSong": null }] })));
     }
 
     #[test]
