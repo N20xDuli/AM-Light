@@ -9,6 +9,7 @@ pub mod js_runtime;
 
 use crate::am_agent::AgentTrackInput;
 use crate::backends::ResolvedAudioStream;
+use crate::plugins::secret_store::atomic_write_bytes;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -213,20 +214,39 @@ pub fn load_registry() -> CustomSourceRegistry {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
-/// Saves the custom sources registry atomically via temp file + rename inside `<custom_sources_dir>`.
+/// Saves the custom sources registry atomically inside `<custom_sources_dir>`.
 pub fn save_registry(reg: &CustomSourceRegistry) -> Result<(), String> {
-    let dir = crate::paths::custom_sources_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("无法创建自定义音源目录: {e}"))?;
-    let path = dir.join("registry.json");
-    let tmp = dir.join("registry.json.tmp");
     let json = serde_json::to_string_pretty(reg)
         .map_err(|e| format!("序列化自定义音源注册表失败: {e}"))?;
-    fs::write(&tmp, json).map_err(|e| format!("写入自定义音源注册表失败: {e}"))?;
-    if path.exists() {
-        let _ = fs::remove_file(&path);
-    }
-    fs::rename(&tmp, &path).map_err(|e| format!("保存自定义音源注册表失败: {e}"))?;
-    Ok(())
+    atomic_write_bytes(&registry_path(), json.as_bytes())
+        .map_err(|e| format!("保存自定义音源注册表失败: {e}"))
+}
+
+/// Applies `edit` to the registry as it is on disk and saves it. Imports finish on background
+/// threads while the settings page edits the same file, so the passes take turns.
+///
+/// A registry that cannot be read is not replaced; one that cannot be parsed is set aside first.
+fn edit_registry<T>(
+    edit: impl FnOnce(&mut CustomSourceRegistry) -> Result<T, String>,
+) -> Result<(CustomSourceRegistry, T), String> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = registry_path();
+    let mut reg = match fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(reg) => reg,
+            Err(e) => {
+                crate::logger::warn("custom-source", &format!("registry.json is damaged: {e}"));
+                let _ = fs::rename(&path, path.with_extension("damaged.json"));
+                CustomSourceRegistry::default()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => CustomSourceRegistry::default(),
+        Err(e) => return Err(format!("读取自定义音源注册表失败: {e}")),
+    };
+    let out = edit(&mut reg)?;
+    save_registry(&reg)?;
+    Ok((reg, out))
 }
 
 /// Reads the `.js` script source code for a registered custom source.
@@ -242,64 +262,67 @@ fn persist_validated_source(
     local_origin_name: Option<String>,
     existing_id: Option<&str>,
 ) -> Result<CustomSourceRecord, String> {
-    let dir = crate::paths::custom_sources_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("创建自定义音源存储目录失败: {e}"))?;
-
-    let mut reg = load_registry();
+    let write_script = |script_file: &str| {
+        atomic_write_bytes(&script_path_for(script_file), script_code.as_bytes())
+            .map_err(|e| format!("保存音源脚本失败: {e}"))
+    };
     let now = now_unix_secs();
-
-    // Reuse existing record if refreshing by ID or re-importing the exact same URL
-    let target_idx = existing_id
-        .and_then(|eid| reg.sources.iter().position(|s| s.id == eid))
-        .or_else(|| {
-            source_url.as_ref().and_then(|u| {
+    edit_registry(|reg| {
+        // Reuse existing record if refreshing by ID or re-importing the exact same URL
+        let target_idx = match existing_id {
+            // Deleted while its update was downloading: stays deleted.
+            Some(eid) => Some(
+                reg.sources
+                    .iter()
+                    .position(|s| s.id == eid)
+                    .ok_or_else(|| "未找到对应的自定义音源".to_string())?,
+            ),
+            None => source_url.as_ref().and_then(|u| {
                 reg.sources
                     .iter()
                     .position(|s| s.source_url.as_deref() == Some(u.as_str()))
-            })
-        });
-
-    let record = if let Some(idx) = target_idx {
-        let rec = &mut reg.sources[idx];
-        let script_path = dir.join(&rec.script_file);
-        fs::write(&script_path, script_code).map_err(|e| format!("保存音源脚本失败: {e}"))?;
-        rec.meta = meta;
-        rec.updated_at_unix = now;
-        if source_url.is_some() {
-            rec.source_url = source_url;
-        }
-        if local_origin_name.is_some() {
-            rec.local_origin_name = local_origin_name;
-        }
-        rec.clone()
-    } else {
-        let origin_tag = source_url
-            .as_deref()
-            .or(local_origin_name.as_deref())
-            .unwrap_or("local");
-        let id = generate_source_id(&meta.name, origin_tag);
-        let script_file = format!("{id}.js");
-        let script_path = dir.join(&script_file);
-        fs::write(&script_path, script_code).map_err(|e| format!("保存音源脚本失败: {e}"))?;
-        let rec = CustomSourceRecord {
-            id: id.clone(),
-            meta,
-            enabled: true,
-            source_url,
-            local_origin_name,
-            script_file,
-            imported_at_unix: now,
-            updated_at_unix: now,
+            }),
         };
-        if reg.active_source_id.is_none() {
-            reg.active_source_id = Some(id);
-        }
-        reg.sources.push(rec.clone());
-        rec
-    };
 
-    save_registry(&reg)?;
-    Ok(record)
+        let record = if let Some(idx) = target_idx {
+            let rec = &mut reg.sources[idx];
+            write_script(&rec.script_file)?;
+            rec.meta = meta;
+            rec.updated_at_unix = now;
+            if source_url.is_some() {
+                rec.source_url = source_url;
+            }
+            if local_origin_name.is_some() {
+                rec.local_origin_name = local_origin_name;
+            }
+            rec.clone()
+        } else {
+            let origin_tag = source_url
+                .as_deref()
+                .or(local_origin_name.as_deref())
+                .unwrap_or("local");
+            let id = generate_source_id(&meta.name, origin_tag);
+            let script_file = format!("{id}.js");
+            write_script(&script_file)?;
+            let rec = CustomSourceRecord {
+                id: id.clone(),
+                meta,
+                enabled: true,
+                source_url,
+                local_origin_name,
+                script_file,
+                imported_at_unix: now,
+                updated_at_unix: now,
+            };
+            if reg.active_source_id.is_none() {
+                reg.active_source_id = Some(id);
+            }
+            reg.sources.push(rec.clone());
+            rec
+        };
+        Ok(record)
+    })
+    .map(|(_, record)| record)
 }
 
 /// Downloads a `.js` custom source script from an `http://` or `https://` URL (capped at 2 MiB),
@@ -428,55 +451,55 @@ pub fn import_from_local_file(path: &Path) -> Result<CustomSourceRecord, String>
 
 /// Toggles whether a custom audio source is enabled.
 pub fn set_source_enabled(source_id: &str, enabled: bool) -> Result<CustomSourceRegistry, String> {
-    let mut reg = load_registry();
-    let Some(item) = reg.sources.iter_mut().find(|s| s.id == source_id) else {
-        return Err("未找到对应的自定义音源".to_string());
-    };
-    item.enabled = enabled;
-    if !enabled && reg.active_source_id.as_deref() == Some(source_id) {
-        reg.active_source_id = reg
-            .sources
-            .iter()
-            .find(|s| s.enabled)
-            .map(|s| s.id.clone());
-    } else if enabled && reg.active_source_id.is_none() {
-        reg.active_source_id = Some(source_id.to_string());
-    }
-    save_registry(&reg)?;
-    Ok(reg)
+    edit_registry(|reg| {
+        let Some(item) = reg.sources.iter_mut().find(|s| s.id == source_id) else {
+            return Err("未找到对应的自定义音源".to_string());
+        };
+        item.enabled = enabled;
+        if !enabled && reg.active_source_id.as_deref() == Some(source_id) {
+            reg.active_source_id = reg
+                .sources
+                .iter()
+                .find(|s| s.enabled)
+                .map(|s| s.id.clone());
+        } else if enabled && reg.active_source_id.is_none() {
+            reg.active_source_id = Some(source_id.to_string());
+        }
+        Ok(())
+    })
+    .map(|(reg, ())| reg)
 }
 
 /// Sets the currently active custom audio source (automatically enabling it if disabled).
 pub fn set_active_source(source_id: &str) -> Result<CustomSourceRegistry, String> {
-    let mut reg = load_registry();
-    let Some(item) = reg.sources.iter_mut().find(|s| s.id == source_id) else {
-        return Err("未找到对应的自定义音源".to_string());
-    };
-    item.enabled = true;
-    reg.active_source_id = Some(source_id.to_string());
-    save_registry(&reg)?;
-    Ok(reg)
+    edit_registry(|reg| {
+        let Some(item) = reg.sources.iter_mut().find(|s| s.id == source_id) else {
+            return Err("未找到对应的自定义音源".to_string());
+        };
+        item.enabled = true;
+        reg.active_source_id = Some(source_id.to_string());
+        Ok(())
+    })
+    .map(|(reg, ())| reg)
 }
 
 /// Removes a custom audio source from the registry and deletes its managed `.js` script file.
 pub fn delete_source(source_id: &str) -> Result<CustomSourceRegistry, String> {
-    let mut reg = load_registry();
-    let Some(pos) = reg.sources.iter().position(|s| s.id == source_id) else {
-        return Err("未找到对应的自定义音源".to_string());
-    };
-    let removed = reg.sources.remove(pos);
-    let sp = script_path_for(&removed.script_file);
-    if sp.exists() {
-        let _ = fs::remove_file(&sp);
-    }
-    if reg.active_source_id.as_deref() == Some(source_id) {
-        reg.active_source_id = reg
-            .sources
-            .iter()
-            .find(|s| s.enabled)
-            .map(|s| s.id.clone());
-    }
-    save_registry(&reg)?;
+    let (reg, script_file) = edit_registry(|reg| {
+        let Some(pos) = reg.sources.iter().position(|s| s.id == source_id) else {
+            return Err("未找到对应的自定义音源".to_string());
+        };
+        let removed = reg.sources.remove(pos);
+        if reg.active_source_id.as_deref() == Some(source_id) {
+            reg.active_source_id = reg
+                .sources
+                .iter()
+                .find(|s| s.enabled)
+                .map(|s| s.id.clone());
+        }
+        Ok(removed.script_file)
+    })?;
+    let _ = fs::remove_file(script_path_for(&script_file));
     Ok(reg)
 }
 
@@ -594,18 +617,33 @@ pub async fn search_active_source(query: &str, page: u32) -> Result<Vec<AgentTra
         .iter()
         .any(|p| p.eq_ignore_ascii_case("tx"));
 
-    let mut out = Vec::new();
-    if supports_wy {
-        if let Ok(songs) = crate::netease_api::search_songs_only(q, 24, None).await {
-            for song in songs.into_iter().take(24) {
-                let raw_id = song
-                    .id
-                    .strip_prefix("ne:")
+    let wy = async {
+        if !supports_wy {
+            return Ok(Vec::new());
+        }
+        crate::netease_api::search_songs_only(q, 24, None).await
+    };
+    let tx = async {
+        if !supports_tx {
+            return Ok(Vec::new());
+        }
+        crate::qq_api::search_catalog(q, None)
+            .await
+            .map(|(_, _, _, songs)| songs)
+    };
+    let (wy, tx) = tokio::join!(wy, tx);
+    merge_public_metadata(wy, tx).map(|found| {
+        found
+            .into_iter()
+            .map(|(platform, song)| {
+                let raw_id = ["ne:", "qq:"]
+                    .iter()
+                    .find_map(|p| song.id.strip_prefix(p))
                     .unwrap_or(&song.id)
                     .to_string();
                 let ct = CustomSourceTrack {
                     id: raw_id,
-                    platform: "wy".to_string(),
+                    platform: platform.to_string(),
                     title: song.name,
                     artist: song.artist_name,
                     album: song.album_name,
@@ -614,34 +652,30 @@ pub async fn search_active_source(query: &str, page: u32) -> Result<Vec<AgentTra
                     qualities: active.meta.supported_qualities.clone(),
                     raw_json: String::new(),
                 };
-                out.push(custom_track_to_agent_input(&active, ct));
-            }
+                custom_track_to_agent_input(&active, ct)
+            })
+            .collect()
+    })
+}
+
+/// NetEase results first, then QQ. A platform that failed is left out, unless that leaves nothing:
+/// "no results" would then be wrong.
+fn merge_public_metadata(
+    wy: Result<Vec<AgentTrackInput>, String>,
+    tx: Result<Vec<AgentTrackInput>, String>,
+) -> Result<Vec<(&'static str, AgentTrackInput)>, String> {
+    let mut found = Vec::new();
+    let mut failure = None;
+    for (platform, limit, songs) in [("wy", 24, wy), ("tx", 20, tx)] {
+        match songs {
+            Ok(songs) => found.extend(songs.into_iter().take(limit).map(|s| (platform, s))),
+            Err(e) => failure = failure.or(Some(e)),
         }
     }
-    if supports_tx && out.len() < 30 {
-        if let Ok((_a, _al, _pl, songs)) = crate::qq_api::search_catalog(q, None).await {
-            for song in songs.into_iter().take(20) {
-                let raw_id = song
-                    .id
-                    .strip_prefix("qq:")
-                    .unwrap_or(&song.id)
-                    .to_string();
-                let ct = CustomSourceTrack {
-                    id: raw_id,
-                    platform: "tx".to_string(),
-                    title: song.name,
-                    artist: song.artist_name,
-                    album: song.album_name,
-                    duration_sec: song.duration_sec,
-                    artwork_url: song.artwork_url,
-                    qualities: active.meta.supported_qualities.clone(),
-                    raw_json: String::new(),
-                };
-                out.push(custom_track_to_agent_input(&active, ct));
-            }
-        }
+    match failure {
+        Some(e) if found.is_empty() => Err(e),
+        _ => Ok(found),
     }
-    Ok(out)
 }
 
 fn resolved_custom_to_audio_stream(
@@ -1109,6 +1143,52 @@ module.exports = {
             }
         }
         server_handle.abort();
+    }
+
+    #[test]
+    fn registry_edits_do_not_undo_each_other_or_replace_a_damaged_file() {
+        let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("cs_reg");
+        let script = "module.exports = { platform: 'P', search() { return []; } };";
+        let meta = |name: &str| CustomSourceMeta {
+            name: name.to_string(),
+            ..Default::default()
+        };
+        let add = |name: &str| {
+            persist_validated_source(script, meta(name), None, Some(format!("{name}.js")), None)
+        };
+        std::thread::scope(|s| {
+            for n in 0..8 {
+                let add = &add;
+                s.spawn(move || add(&format!("src{n}")).unwrap());
+            }
+        });
+        let reg = load_registry();
+        assert_eq!(reg.sources.len(), 8);
+
+        // Deleted while its update was being downloaded.
+        let gone = &reg.sources[3].id;
+        delete_source(gone).unwrap();
+        assert!(persist_validated_source(script, meta("new"), None, None, Some(gone)).is_err());
+        assert_eq!(load_registry().sources.len(), 7);
+
+        fs::write(registry_path(), "{ \"sources\": [").unwrap();
+        add("after").unwrap();
+        assert_eq!(load_registry().sources.len(), 1);
+        let kept = fs::read_to_string(registry_path().with_extension("damaged.json")).unwrap();
+        assert_eq!(kept, "{ \"sources\": [");
+    }
+
+    #[test]
+    fn metadata_search_reports_a_failure_only_when_nothing_was_found() {
+        let song = |id: &str| AgentTrackInput {
+            id: id.to_string(),
+            ..Default::default()
+        };
+        let down = || Err("offline".to_string());
+        let found = merge_public_metadata(down(), Ok(vec![song("qq:1")])).unwrap();
+        assert_eq!((found[0].0, found[0].1.id.as_str()), ("tx", "qq:1"));
+        assert!(merge_public_metadata(down(), Ok(Vec::new())).is_err());
+        assert!(merge_public_metadata(Ok(Vec::new()), Ok(Vec::new())).unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
