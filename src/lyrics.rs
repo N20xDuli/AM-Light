@@ -8194,6 +8194,22 @@ pub fn strict_catalog_match_score(
     )
 }
 
+static SEARCH_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many searches for lyrics have failed since the start because a service did not answer. When
+/// it grew during a fetch without a result, the song may have lyrics all the same.
+pub fn search_failures() -> u64 {
+    SEARCH_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The result of a search, counted when it failed.
+fn searched<T>(result: Option<T>) -> Option<T> {
+    if result.is_none() {
+        SEARCH_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    result
+}
+
 async fn fetch_netease_candidates(
     query: &str,
     limit: usize,
@@ -8208,14 +8224,12 @@ async fn fetch_netease_candidates(
         return mock.netease_candidates.clone();
     }
     let ne_ck = crate::app_ui::active_netease_cookie();
-    tokio::time::timeout(
+    let found = tokio::time::timeout(
         Duration::from_millis(timeout_ms),
         crate::netease_api::search_song_candidates_for_match(query, limit, ne_ck.as_deref()),
     )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or_default()
+    .await;
+    searched(found.ok().and_then(Result::ok)).unwrap_or_default()
 }
 
 async fn fetch_netease_lyrics_by_song_id(raw_song_id: &str, timeout_ms: u64) -> Option<ParsedLyrics> {
@@ -8254,9 +8268,9 @@ async fn fetch_qq_candidates(query: &str, limit: usize) -> Vec<crate::am_agent::
         return mock.qq_candidates.clone();
     }
     let qq_ck = crate::app_ui::active_qq_cookie();
-    crate::qq_api::search_song_candidates_for_match(query, limit, qq_ck.as_deref())
-        .await
-        .unwrap_or_default()
+    let found =
+        crate::qq_api::search_song_candidates_for_match(query, limit, qq_ck.as_deref()).await;
+    searched(found.ok()).unwrap_or_default()
 }
 
 async fn fetch_qq_lyrics_by_mid(qq_id: &str) -> Option<ParsedLyrics> {

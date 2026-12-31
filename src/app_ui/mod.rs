@@ -812,6 +812,7 @@ pub struct AppUi {
     pub lyrics_fetched_with_dur: f64,
     pub lyrics_manual_override_key: String,
     lyrics_req_seq: u64,
+    lyrics_task_abort: Option<tokio::task::AbortHandle>,
     eq_bars_smooth: [f32; 5],
     hover_alphas: HashMap<u64, f32>,
     hover_backdrop_bands: HashMap<u64, u8>,

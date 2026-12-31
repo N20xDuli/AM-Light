@@ -351,6 +351,9 @@ impl AppUi {
         self.lyrics_manual_override_key = key.clone();
         self.lyrics_fetched_with_dur = self.smtc.duration_sec.max(2.0);
         self.lyrics_req_seq = self.lyrics_req_seq.wrapping_add(1);
+        if let Some(handle) = self.lyrics_task_abort.take() {
+            handle.abort();
+        }
         lyrics::cache_manual_lyrics(&key, parsed.clone());
         self.attach_current_lyrics(Some(parsed));
         self.lyrics_view.invalidate_layout_cache();
@@ -372,6 +375,10 @@ impl AppUi {
         self.lyrics_manual_override_key.clear();
         self.lyrics_req_seq = self.lyrics_req_seq.wrapping_add(1);
         let req_seq = self.lyrics_req_seq;
+        // Skipping through songs must not leave a search on every service running for each of them.
+        if let Some(handle) = self.lyrics_task_abort.take() {
+            handle.abort();
+        }
         let pref = self.lyrics_view.source_pref;
         let scoped_cache_key = if pref == lyrics::LyricsSourcePref::Auto {
             cache_key.clone()
@@ -405,7 +412,7 @@ impl AppUi {
                 || am_agent::is_agent_connected());
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
-        self.rt.spawn(async move {
+        let handle = self.rt.spawn(async move {
             let mut cs_lyrics: Option<ParsedLyrics> = None;
             if let Some(ref aid) = adam_id {
                 if aid.starts_with(crate::custom_sources::CUSTOM_TRACK_ID_PREFIX) {
@@ -422,30 +429,44 @@ impl AppUi {
                     }
                 }
             }
-            let res = if cs_lyrics.is_some() {
-                cs_lyrics
-            } else {
-                lyrics::fetch_lyrics_with_pref_ex(
-                    pref,
-                    adam_id,
-                    title,
-                    artist,
-                    album,
-                    duration_sec,
-                    sf,
-                    utok,
-                    bypass_cache,
-                    use_agent_lyrics,
-                )
-                .await
-            };
-            let _ = tx.send(AsyncMsg::LyricsFetched {
-                key: cache_key,
-                seq: req_seq,
-                lyrics: res,
-            });
-            Self::post_ui_wake(hwnd);
+            let mut res = cs_lyrics;
+            for retry_after_sec in [0, 12, 40] {
+                if retry_after_sec > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(retry_after_sec)).await;
+                }
+                let failures = lyrics::search_failures();
+                if res.is_none() {
+                    res = lyrics::fetch_lyrics_with_pref_ex(
+                        pref,
+                        adam_id.clone(),
+                        title.clone(),
+                        artist.clone(),
+                        album.clone(),
+                        duration_sec,
+                        sf.clone(),
+                        utok.clone(),
+                        bypass_cache,
+                        use_agent_lyrics,
+                    )
+                    .await;
+                }
+                // Nothing asks again while the song plays, so a dropped connection must not leave
+                // it without lyrics.
+                let ask_again = res.is_none() && lyrics::search_failures() != failures;
+                if res.is_some() || retry_after_sec == 0 {
+                    let _ = tx.send(AsyncMsg::LyricsFetched {
+                        key: cache_key.clone(),
+                        seq: req_seq,
+                        lyrics: res.take(),
+                    });
+                    Self::post_ui_wake(hwnd);
+                }
+                if !ask_again {
+                    break;
+                }
+            }
         });
+        self.lyrics_task_abort = Some(handle.abort_handle());
     }
 
     pub(in crate::app_ui) fn abort_pending_track_motion_probe(&mut self) {
