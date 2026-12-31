@@ -970,6 +970,16 @@ impl AppUi {
             native_player::set_next_song_callback(std::sync::Arc::new(move |tag, track, gen| {
                 warm_rt.spawn(async move { prepare_next_native_track(&tag, &track, gen).await });
             }));
+            let renew_rt = rt_handle.clone();
+            native_player::set_stream_renew_callback(std::sync::Arc::new(move |tag, track| {
+                let (found, address) = tokio::sync::oneshot::channel();
+                renew_rt.spawn(async move {
+                    if let Some(stream) = renew_native_stream(&tag, &track).await {
+                        let _ = found.send(stream);
+                    }
+                });
+                address
+            }));
             let adv_tx = ui.tx.clone();
             let adv_hwnd = wake_hwnd;
             native_player::set_auto_advance_gen_callback(std::sync::Arc::new(

@@ -995,6 +995,25 @@ pub(in crate::app_ui) async fn prepare_next_native_track(
     }
 }
 
+/// Looks up the song being played once more, for a stream whose address is no longer accepted.
+pub(in crate::app_ui) async fn renew_native_stream(
+    backend_tag: &str,
+    track: &AgentTrackInput,
+) -> Option<backends::ResolvedAudioStream> {
+    if backend_tag == "bilibili" || track.id.starts_with("bili:") {
+        let (ck, quality, cdn_pref, prefer_dolby) = runtime_ctx::bili_stream_creds();
+        let opts = bilibili_api::BiliStreamResolveOpts { quality, cdn_pref, prefer_dolby };
+        return bilibili_api::resolve_audio_stream_with_opts(&track.id, ck.as_deref(), opts)
+            .await
+            .ok();
+    }
+    if !matches!(backend_tag, "netease" | "qqmusic" | "kugou") {
+        return None;
+    }
+    let (tag, _) = catalog_stream_source(backend_tag, track);
+    resolve_catalog_stream(tag, track).await.ok()
+}
+
 /// Catalog service of a song and the quality wanted from it, as the stream cache names them.
 fn catalog_stream_source(backend_tag: &str, track: &AgentTrackInput) -> (&'static str, String) {
     if backend_tag == "netease" || track.id.starts_with("ne:") {

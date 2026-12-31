@@ -47,7 +47,10 @@ mod bitperfect;
 mod declick;
 mod dolby_exclusive;
 mod handover;
+mod stream_address;
 pub use handover::set_next_song_callback;
+pub use stream_address::set_stream_renew_callback;
+use stream_address::{is_refused_status, RangeProxyConfig, StreamAddress};
 pub use bitperfect::{
     bitperfect_status_rev, bitperfect_status_text, is_enabled as is_bitperfect_enabled,
     set_enabled as set_bitperfect_enabled,
@@ -3779,14 +3782,6 @@ pub fn inspect_audio_file_specs(
 // Localhost HTTP Range Proxy for Zero-Buffer Streaming (Bilibili / WebDAV / Subsonic)
 // ============================================================================
 
-struct RangeProxyConfig {
-    candidate_urls: Vec<String>,
-    referer: String,
-    cookie: Option<String>,
-    extra_headers: Vec<(String, String)>,
-    default_content_type: &'static str,
-}
-
 struct RangeProxyObserved {
     active_url_idx: usize,
     use_compat_client: bool,
@@ -3811,6 +3806,7 @@ struct RangeProxyServer {
     local_url: String,
     stop: Arc<AtomicBool>,
     expected_session_gen: Arc<AtomicU64>,
+    address: Arc<StreamAddress>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     observed: Arc<Mutex<RangeProxyObserved>>,
     join: Option<JoinHandle<()>>,
@@ -3835,11 +3831,11 @@ impl RangeProxyServer {
         write_through: Option<RangeProxyWriteThrough>,
         seed: Option<ProgressiveSeed>,
     ) -> Result<Self, String> {
-        let candidate_urls = build_candidate_urls(&stream);
-        if candidate_urls.is_empty() {
+        let (url_ext, _) = range_proxy_ext_and_mime(&stream);
+        let address = Arc::new(StreamAddress::new(stream));
+        if address.current().candidate_urls.is_empty() {
             return Err("音频流地址为空".to_string());
         }
-        let (url_ext, default_ct) = range_proxy_ext_and_mime(&stream);
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("绑定本地流代理端口失败: {e}"))?;
         let addr = std_listener
@@ -3854,15 +3850,8 @@ impl RangeProxyServer {
         let expected_session_gen = Arc::new(AtomicU64::new(0));
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let observed = Arc::new(Mutex::new(RangeProxyObserved::default()));
-        let cfg = Arc::new(RangeProxyConfig {
-            candidate_urls,
-            referer: stream.referer,
-            cookie: stream.cookie,
-            extra_headers: stream.extra_headers,
-            default_content_type: default_ct,
-        });
         let ctx = ProxyCtx {
-            cfg,
+            address: Arc::clone(&address),
             obs: Arc::clone(&observed),
             shared: Arc::new(RangeProxyShared::new(write_through)),
             stop: Arc::clone(&stop),
@@ -3924,6 +3913,7 @@ impl RangeProxyServer {
             local_url,
             stop,
             expected_session_gen,
+            address,
             shutdown_tx,
             observed,
             join: Some(join),
@@ -4542,7 +4532,7 @@ impl ProgressiveSeed {
 
 #[derive(Clone)]
 struct ProxyCtx {
-    cfg: Arc<RangeProxyConfig>,
+    address: Arc<StreamAddress>,
     obs: Arc<Mutex<RangeProxyObserved>>,
     shared: Arc<RangeProxyShared>,
     stop: Arc<AtomicBool>,
@@ -4628,7 +4618,7 @@ impl ProxyCtx {
             .lock()
             .ok()
             .and_then(|g| g.content_type.clone())
-            .unwrap_or_else(|| self.cfg.default_content_type.to_string())
+            .unwrap_or_else(|| self.address.current().default_content_type.to_string())
     }
 
     /// The next request starts with the candidate after the current one.
@@ -4831,6 +4821,9 @@ async fn run_range_proxy_spool(
 ) {
     let mut avail = 0u64;
     let mut head: Vec<u8> = Vec::with_capacity(4096);
+    let mut retry = BlockRetry::new(true);
+    // Bytes of a repeated reply that are in the file already.
+    let mut known = 0u64;
     let clean_eof = loop {
         if ctx.is_stopped(&shutdown_rx) {
             break false;
@@ -4842,6 +4835,12 @@ async fn run_range_proxy_spool(
         match next {
             Ok(Some(chunk)) => {
                 crate::perf_monitor::record_net_rx(chunk.len() as u64);
+                let old = known.min(chunk.len() as u64);
+                known -= old;
+                let chunk = chunk.slice(old as usize..);
+                if chunk.is_empty() {
+                    continue;
+                }
                 if head.len() < 4096 {
                     let need = 4096 - head.len();
                     head.extend_from_slice(&chunk[..need.min(chunk.len())]);
@@ -4858,10 +4857,17 @@ async fn run_range_proxy_spool(
                     break false;
                 }
                 avail = avail.saturating_add(chunk.len() as u64);
+                retry = BlockRetry::new(true);
                 tx.send_modify(|p| p.available = avail);
             }
-            Ok(None) => break true,
-            Err(_) => break false,
+            Ok(None) if spool.total.is_none_or(|t| avail >= t) => break true,
+            Ok(None) | Err(_) => {
+                let Some(total) = spool.total else { break false };
+                match resume_spool(&ctx, avail, total, &mut retry, &mut shutdown_rx).await {
+                    Some((again, from)) => (resp, known) = (again, avail - from),
+                    None => break false,
+                }
+            }
         }
     };
     ctx.note_head(&head);
@@ -4883,6 +4889,50 @@ async fn run_range_proxy_spool(
         eof: complete,
         failed: !complete,
     });
+}
+
+/// Asks again for a download of `total` bytes that broke off after `have`. Returns the reply and
+/// the offset it starts at: most servers that ignore `Range` start over.
+async fn resume_spool(
+    ctx: &ProxyCtx,
+    have: u64,
+    total: u64,
+    retry: &mut BlockRetry,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Option<(reqwest::Response, u64)> {
+    let range = format!("bytes={have}-");
+    while retry.wait(shutdown_rx).await {
+        let cfg = ctx.address.current();
+        let reply = send_upstream_with_failover(
+            &cfg,
+            &ctx.obs,
+            reqwest::Method::GET,
+            Some(&range),
+            &ctx.stop,
+            shutdown_rx,
+        )
+        .await;
+        let resp = match reply {
+            Ok(resp) => resp,
+            Err((code, _)) if is_transient_upstream_status(code) => continue,
+            Err((code, _)) if is_refused_status(code) && ctx.address.renew(&cfg).await => continue,
+            Err(_) => return None,
+        };
+        let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok());
+        let (from, len) = if resp.status().as_u16() == 206 {
+            let (bounds, len) =
+                header(reqwest::header::CONTENT_RANGE).map(parse_content_range_bounds)?;
+            (bounds?.0, len)
+        } else {
+            (0, header(reqwest::header::CONTENT_LENGTH).and_then(|v| v.trim().parse().ok()))
+        };
+        // Another file behind a fallback address must not be mixed in.
+        if from <= have && len == Some(total) {
+            return Some((resp, from));
+        }
+        ctx.skip_upstream();
+    }
+    None
 }
 
 /// Returns an aligned block from RAM / write-through disk, or fetches it from upstream once
@@ -4954,8 +5004,9 @@ async fn proxy_get_block(
         };
         let from = blk_start + buf.len() as u64;
         let range = format!("bytes={from}-{blk_end}");
+        let cfg = ctx.address.current();
         let sent = send_upstream_with_failover(
-            &ctx.cfg,
+            &cfg,
             &ctx.obs,
             reqwest::Method::GET,
             Some(&range),
@@ -4975,6 +5026,15 @@ async fn proxy_get_block(
                 if is_transient_upstream_status(code) && retry.wait(shutdown_rx).await {
                     continue;
                 }
+                if is_refused_status(code) {
+                    let renewed = tokio::select! {
+                        _ = shutdown_rx.wait_for(|&v| v) => return Err(BlockFetchError::Cancelled),
+                        renewed = ctx.address.renew(&cfg) => renewed,
+                    };
+                    if renewed {
+                        continue;
+                    }
+                }
                 return Err(BlockFetchError::Status(code));
             }
         };
@@ -4983,7 +5043,7 @@ async fn proxy_get_block(
             resp.headers()
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok()),
-            ctx.cfg.default_content_type,
+            cfg.default_content_type,
         );
         if status == 200 {
             if buf.is_empty() {
@@ -4995,7 +5055,7 @@ async fn proxy_get_block(
                     Err(BlockFetchError::Passthrough)
                 };
             }
-            if ctx.cfg.candidate_urls.len() > 1 {
+            if cfg.candidate_urls.len() > 1 {
                 // Resuming mid-block against a mirror that ignored `Range`: rotate to the next candidate.
                 ctx.skip_upstream();
                 if retry.wait(shutdown_rx).await {
@@ -5237,8 +5297,9 @@ async fn serve_range_proxy_request(
     // 0. For metadata-only HEAD probes when length is still unknown, try upstream HEAD first so
     //    we never download 1 MiB or spawn a full-file spool just to answer HEAD.
     if is_head && ctx.known_total().is_none() {
+        let cfg = ctx.address.current();
         if let Ok(resp) = send_upstream_with_failover(
-            &ctx.cfg,
+            &cfg,
             &ctx.obs,
             reqwest::Method::HEAD,
             None,
@@ -5251,7 +5312,7 @@ async fn serve_range_proxy_request(
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok());
-            let ct = pick_proxy_content_type(up_ct, ctx.cfg.default_content_type);
+            let ct = pick_proxy_content_type(up_ct, cfg.default_content_type);
             let cl = resp
                 .headers()
                 .get(reqwest::header::CONTENT_LENGTH)
@@ -5531,7 +5592,7 @@ async fn serve_range_proxy_passthrough(
     range_hdr: Option<String>,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> ConnOutcome {
-    let cfg = &ctx.cfg;
+    let cfg = &*ctx.address.current();
     let obs = &ctx.obs;
     let stop = &ctx.stop;
     if is_head {
@@ -6704,6 +6765,7 @@ fn start_playback_range_stream_inner(
         g.worker_stop = Some(stop_flag);
         g.proxy_stop = Some(proxy_stop_pair);
         g.proxy_join = proxy_join;
+        proxy.address.belongs_to(&g.backend_tag, g.queue.get(g.queue_index));
         NATIVE_ACTIVE.store(true, Ordering::Release);
         *LAST_ERROR.write().unwrap_or_else(|e| e.into_inner()) = None;
         let sr = next_snapshot_rev();
@@ -6893,6 +6955,7 @@ fn respawn_worker_from_spec(
                             .take()
                             .ok_or_else(|| "本地流代理初始化失败".to_string())?;
                         proxy.bind_session_gen(gen);
+                        proxy.address.belongs_to(&g.backend_tag, g.queue.get(g.queue_index));
                         let (local_url, observed, p_stop, p_tx, p_join) =
                             proxy.disarm_and_take_parts();
                         let pair = (Arc::clone(&p_stop), p_tx.clone());
@@ -11329,6 +11392,99 @@ mod tests {
         let asked = asked.lock().unwrap().clone();
         assert_eq!(asked.len(), 2);
         assert_eq!(asked[1].0, 100_000, "only the missing tail is asked for again");
+        proxy.shutdown();
+    }
+
+    #[test]
+    fn range_proxy_finishes_a_download_that_broke_off_on_a_server_without_ranges() {
+        let payload: Vec<u8> = (0..900_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/a.flac", listener.local_addr().unwrap());
+        let whole = payload.clone();
+        let server = thread::spawn(move || {
+            // Always from the start; the first two replies break off.
+            for sent in [300_000, 100_000, whole.len()] {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let _ = sock.read(&mut [0u8; 4096]);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    whole.len()
+                );
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.write_all(&whole[..sent]);
+            }
+        });
+        let mut proxy = RangeProxyServer::start_ex(
+            ResolvedAudioStream { url, file_ext: "flac".into(), ..Default::default() },
+            None,
+            None,
+        )
+        .expect("proxy");
+        assert!(read_all_through_proxy(&proxy) == payload);
+        server.join().unwrap();
+        proxy.shutdown();
+    }
+
+    #[test]
+    fn range_proxy_goes_on_with_a_new_address_when_the_old_one_is_refused() {
+        let payload: Vec<u8> = (0..2_500_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let len = payload.len();
+        let stream = |url: String, quality_label: &str| ResolvedAudioStream {
+            url,
+            file_ext: "flac".into(),
+            quality_label: quality_label.into(),
+            ..Default::default()
+        };
+        // Good for the first block only.
+        let old = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let old_url = format!("http://{}/a.flac", old.local_addr().unwrap());
+        let refusals = Arc::new(AtomicUsize::new(0));
+        let refused = Arc::clone(&refusals);
+        thread::spawn(move || {
+            for conn in old.incoming() {
+                let Ok(mut sock) = conn else { break };
+                let _ = sock.read(&mut [0u8; 4096]);
+                refused.fetch_add(1, Ordering::AcqRel);
+                let _ = sock.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let (new_url, _) =
+            spawn_flaky_upstream(payload.clone(), move |_, start, end| (end - start + 1, len));
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&lookups);
+        let found = [stream(new_url.clone(), "Hi-Res"), stream(new_url, "Standard")];
+        set_stream_renew_callback(Arc::new(move |tag, track| {
+            counted.fetch_add(1, Ordering::AcqRel);
+            assert_eq!(tag, "netease");
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = tx.send(found[usize::from(track.id != "ne:1")].clone());
+            rx
+        }));
+        let song = |id: &str| AgentTrackInput { id: id.into(), ..Default::default() };
+        let head = &payload[..RANGE_PROXY_BLOCK_BYTES as usize];
+        let start = |id: &str| {
+            let seed = ProgressiveSeed::for_test(head.to_vec(), Some(len as u64));
+            let proxy =
+                RangeProxyServer::start_ex(stream(old_url.clone(), "Hi-Res"), None, Some(seed))
+                    .expect("proxy");
+            proxy.address.belongs_to("netease", Some(&song(id)));
+            proxy
+        };
+
+        let mut proxy = start("ne:1");
+        assert!(read_all_through_proxy(&proxy) == payload);
+        assert_eq!(lookups.load(Ordering::Acquire), 1, "one lookup for all refused requests");
+        proxy.shutdown();
+
+        // Another quality by now: its parts do not belong into this file.
+        let mut proxy = start("ne:2");
+        let mut src = crate::ogg_decoder::LoopbackHttpRangeMediaSource::open(&proxy.local_url)
+            .expect("open through the proxy");
+        let mut got = Vec::new();
+        assert!(src.read_to_end(&mut got).is_err());
+        assert!(got == head);
+        assert_eq!(lookups.load(Ordering::Acquire), 2);
+        assert!(refusals.load(Ordering::Acquire) >= 2);
         proxy.shutdown();
     }
 
