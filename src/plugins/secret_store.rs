@@ -185,6 +185,30 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
     })
 }
 
+/// Reads a JSON file that is about to be changed and written back; a missing one is empty.
+///
+/// One that cannot be read (e.g. locked by a scanner) is an error, or the next write would replace
+/// it with next to nothing. One that cannot be parsed is set aside as `<name>.json.damaged`.
+pub(crate) fn read_json_for_edit<T: Default + serde::de::DeserializeOwned>(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<T, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        _ => {}
+    }
+    let raw = read_bounded_utf8_file(path, max_bytes)?;
+    match serde_json::from_str(raw.trim_start_matches('\u{feff}')) {
+        Ok(value) => Ok(value),
+        Err(e) => {
+            crate::logger::warn("plugins", &format!("{} is damaged: {e}", path.display()));
+            ensure_not_prod_appdata_in_sandbox(path)?;
+            let _ = std::fs::rename(path, path.with_extension("json.damaged"));
+            Ok(T::default())
+        }
+    }
+}
+
 /// Reads a UTF-8 file with a strict byte ceiling, guarding against oversized files.
 pub(crate) fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, String> {
     use std::io::Read;
@@ -568,6 +592,19 @@ impl PluginConfigStore {
         )
     }
 
+    /// Changes one setting and keeps the others. Callers take turns.
+    pub fn set(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<(), String> {
+        let mut map: serde_json::Map<String, serde_json::Value> =
+            read_json_for_edit(&self.path_for(plugin_id)?, MAX_STATE_FILE_BYTES)?;
+        map.insert(key.to_string(), value);
+        self.write(plugin_id, &map)
+    }
+
     pub fn write(
         &self,
         plugin_id: &str,
@@ -583,7 +620,8 @@ impl PluginConfigStore {
     pub fn delete(&self, plugin_id: &str) -> Result<(), String> {
         let settings = self.path_for(plugin_id)?;
         let storage = settings.with_extension("storage.json");
-        for path in [settings, storage] {
+        let damaged = [&settings, &storage].map(|p| p.with_extension("json.damaged"));
+        for path in [settings, storage].into_iter().chain(damaged) {
             ensure_not_prod_appdata_in_sandbox(&path)?;
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
@@ -687,6 +725,33 @@ mod tests {
         let store_b = SecretStore::load_from(path);
         assert!(store_b.has_secret("com.example.plugin_b", "token"));
         assert_eq!(store_b.get_secret("com.example.plugin_b", "token"), None);
+    }
+
+    #[test]
+    fn changing_a_setting_never_discards_a_file_it_cannot_use() {
+        let guard = ScopedTestDataDir::temp_unique("plugin_cfg_edit");
+        let store = PluginConfigStore::new(guard.root().join("plugin_configs"));
+        let id = "com.example.cfg";
+        let set = |k: &str| store.set(id, k, serde_json::json!(k));
+        set("a").unwrap();
+        set("b").unwrap();
+        assert_eq!(store.read(id).unwrap().len(), 2);
+
+        // Typed by hand, with a comma too many.
+        let path = store.path_for(id).unwrap();
+        std::fs::write(&path, "{\"a\": 1,}").unwrap();
+        set("c").unwrap();
+        assert_eq!(store.read(id).unwrap().len(), 1);
+        let damaged = path.with_extension("json.damaged");
+        assert_eq!(std::fs::read_to_string(&damaged).unwrap(), "{\"a\": 1,}");
+
+        // There, but unreadable.
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(set("d").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe, 0x00]);
+
+        store.delete(id).unwrap();
+        assert!(!path.exists() && !damaged.exists());
     }
 
     #[test]

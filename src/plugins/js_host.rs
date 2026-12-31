@@ -36,6 +36,7 @@ use crate::custom_sources::js_runtime::{
 use crate::plugins::discovery::is_reparse_point;
 use crate::plugins::secret_store::{
     atomic_write_bytes, ensure_not_prod_appdata_in_sandbox, read_bounded_utf8_file,
+    read_json_for_edit,
 };
 use crate::plugins::{
     PluginConfigStore, PluginId, PluginKind, PluginManifest, PluginRegistry, SecretStore,
@@ -855,15 +856,7 @@ fn storage_path_for(root: &DataRoot, plugin_id: &str) -> Result<PathBuf, String>
 }
 
 fn read_storage_map(root: &DataRoot, plugin_id: &str) -> Result<BTreeMap<String, JsonValue>, String> {
-    let path = storage_path_for(root, plugin_id)?;
-    if !path.exists() {
-        return Ok(BTreeMap::new());
-    }
-    let raw = read_bounded_utf8_file(&path, MAX_PLUGIN_STORAGE_BYTES)?;
-    Ok(
-        serde_json::from_str::<BTreeMap<String, JsonValue>>(raw.trim_start_matches('\u{feff}'))
-            .unwrap_or_default(),
-    )
+    read_json_for_edit(&storage_path_for(root, plugin_id)?, MAX_PLUGIN_STORAGE_BYTES)
 }
 
 fn write_storage_map(

@@ -865,9 +865,7 @@ impl PluginRegistry {
                 ));
             }
         }
-        let mut map = self.config_store.read(pid.as_str())?;
-        map.insert(key.to_string(), value);
-        self.config_store.write(pid.as_str(), &map)
+        self.config_store.set(pid.as_str(), key, value)
     }
 
     pub fn set_secret(&self, id: &str, key: &str, value: &str) -> Result<(), String> {
