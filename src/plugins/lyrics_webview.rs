@@ -72,6 +72,7 @@ const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
 const COMMAND_QUEUE_CAPACITY: usize = 128;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const BROWSER_EXIT_WAIT_MS: u32 = 500;
+const PROFILE_DIR_PREFIX: &str = "amlight-wv2-";
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const LOADER_MISSING_MSG: &str = "未安装 Microsoft Edge WebView2，已使用内置歌词";
 const RUNTIME_MISSING_MSG: &str = "未安装 Microsoft Edge WebView2，已使用内置歌词";
@@ -3772,6 +3773,9 @@ pub struct LyricsWebViewHost {
     last_state: WebViewMountState,
     last_clock: Option<WebViewClockState>,
     last_clock_instant: Option<Instant>,
+    /// `(plugin_id, parent_hwnd)` whose last mount failed. The stage asks to mount on every frame,
+    /// and each attempt starts a thread, a socket and a profile folder.
+    failed_for: Option<(String, isize)>,
 }
 
 impl Default for LyricsWebViewHost {
@@ -3789,6 +3793,7 @@ impl LyricsWebViewHost {
             last_state: WebViewMountState::Unmounted,
             last_clock: None,
             last_clock_instant: None,
+            failed_for: None,
         }
     }
 
@@ -3798,6 +3803,9 @@ impl LyricsWebViewHost {
     /// [`WebViewMountState::FallbackNative`] whenever `parent_hwnd == 0`, the runtime/loader is
     /// unavailable, or initialization fails — guaranteeing full teardown with
     /// `active_instance_count() == 0` and `active_bridge_server_count() == 0`.
+    ///
+    /// A failure is kept until [`Self::unmount`] (page left, engine picked again): repeated calls
+    /// return it without another attempt.
     pub fn mount(
         &mut self,
         parent_hwnd: isize,
@@ -3812,6 +3820,26 @@ impl LyricsWebViewHost {
         }
 
         let target_id = spec.plugin_id().to_string();
+        if self
+            .failed_for
+            .as_ref()
+            .is_some_and(|(id, hwnd)| *id == target_id && *hwnd == parent_hwnd)
+        {
+            return self.last_state.clone();
+        }
+        let state = self.mount_now(parent_hwnd, bounds, spec, target_id.clone());
+        self.failed_for = matches!(state, WebViewMountState::FallbackNative { .. })
+            .then_some((target_id, parent_hwnd));
+        state
+    }
+
+    fn mount_now(
+        &mut self,
+        parent_hwnd: isize,
+        bounds: WebViewBounds,
+        spec: WebViewPluginSpec,
+        target_id: String,
+    ) -> WebViewMountState {
         if let Some(ref active) = self.session {
             if active.plugin_id == target_id && active.parent_hwnd == parent_hwnd {
                 self.set_bounds(bounds);
@@ -3829,7 +3857,9 @@ impl LyricsWebViewHost {
 
         let seq = SESSION_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let user_data_dir =
-            std::env::temp_dir().join(format!("amlight-wv2-{}-{seq}", std::process::id()));
+            std::env::temp_dir().join(format!("{PROFILE_DIR_PREFIX}{}-{seq}", std::process::id()));
+        #[cfg(target_os = "windows")]
+        sweep_stale_profile_dirs();
         if let Err(e) = std::fs::create_dir_all(&user_data_dir) {
             self.last_state = WebViewMountState::FallbackNative {
                 reason: format!("创建 WebView2 临时数据目录失败: {e}"),
@@ -3935,9 +3965,19 @@ impl LyricsWebViewHost {
     }
 
     /// Immediately destroys the active `WebView2` controller, releases COM interfaces in reverse
-    /// dependency order, stops the local bridge server, waits briefly for the browser process to
-    /// exit, and removes the ephemeral temporary user-data directory.
+    /// dependency order and stops the local bridge server. Waiting for the browser process to exit
+    /// and removing its temporary user-data directory happens on a background thread.
     pub fn unmount(&mut self) {
+        self.unmount_impl(false);
+    }
+
+    /// Like [`Self::unmount`] for app exit, where a background thread would not get to finish.
+    pub fn shutdown(&mut self) {
+        self.unmount_impl(true);
+    }
+
+    fn unmount_impl(&mut self, exiting: bool) {
+        self.failed_for = None;
         self.cmd_rx = None;
         self.last_clock = None;
         self.last_clock_instant = None;
@@ -3957,12 +3997,15 @@ impl LyricsWebViewHost {
 
         active.bridge.stop();
 
-        #[cfg(target_os = "windows")]
-        if let Some(pid) = browser_pid {
-            let _ = win32_com::wait_for_process_exit(pid, BROWSER_EXIT_WAIT_MS);
+        let dir = active.user_data_dir;
+        if exiting {
+            // What Edge still holds after this is swept on the next run.
+            cleanup_ephemeral_dir(&dir, browser_pid, 2);
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("amlight-wv2-cleanup".to_string())
+                .spawn(move || cleanup_ephemeral_dir(&dir, browser_pid, 30));
         }
-
-        cleanup_ephemeral_dir(active.user_data_dir);
         self.last_state = WebViewMountState::Unmounted;
     }
 
@@ -4040,6 +4083,11 @@ impl LyricsWebViewHost {
     #[inline]
     pub fn is_mounted(&self) -> bool {
         self.session.is_some()
+    }
+
+    #[inline]
+    pub fn has_failed(&self) -> bool {
+        self.failed_for.is_some()
     }
 
     #[inline]
@@ -4213,28 +4261,58 @@ impl LyricsWebViewHost {
 
 impl Drop for LyricsWebViewHost {
     fn drop(&mut self) {
-        self.unmount();
+        self.shutdown();
     }
 }
 
-fn cleanup_ephemeral_dir(dir: PathBuf) {
-    if !dir.exists() {
-        return;
+/// Waits for the browser to let go of its profile, then deletes it.
+fn cleanup_ephemeral_dir(dir: &Path, browser_pid: Option<u32>, attempts: u32) {
+    #[cfg(target_os = "windows")]
+    if let Some(pid) = browser_pid {
+        let _ = win32_com::wait_for_process_exit(pid, BROWSER_EXIT_WAIT_MS);
     }
-    if std::fs::remove_dir_all(&dir).is_ok() {
-        return;
-    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = browser_pid;
     // Edge may hold a transient lock while flushing profile files after `Close()`.
-    let _ = std::thread::Builder::new()
-        .name("amlight-wv2-cleanup".to_string())
-        .spawn(move || {
-            for _ in 0..30 {
-                std::thread::sleep(Duration::from_millis(120));
-                if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
-                    break;
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        if !dir.exists() || std::fs::remove_dir_all(dir).is_ok() {
+            return;
+        }
+    }
+}
+
+/// Owner process of a profile folder made by [`LyricsWebViewHost::mount_now`].
+fn profile_dir_owner_pid(name: &str) -> Option<u32> {
+    let (pid, seq) = name.strip_prefix(PROFILE_DIR_PREFIX)?.split_once('-')?;
+    seq.parse::<u64>().ok()?;
+    pid.parse().ok()
+}
+
+/// Deletes profiles left behind by runs that crashed or were ended with a web page open; each one
+/// is tens of megabytes.
+#[cfg(target_os = "windows")]
+fn sweep_stale_profile_dirs() {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("amlight-wv2-sweep".to_string())
+            .spawn(|| {
+                let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+                    return;
+                };
+                for entry in entries.flatten() {
+                    let owner = entry.file_name().to_str().and_then(profile_dir_owner_pid);
+                    if owner.is_some_and(|pid| {
+                        pid != std::process::id() && win32_com::wait_for_process_exit(pid, 0)
+                    }) {
+                        let _ = std::fs::remove_dir_all(entry.path());
+                    }
                 }
-            }
-        });
+            });
+    });
 }
 
 // ============================================================================
@@ -5288,6 +5366,28 @@ mod tests {
         );
         assert_eq!(active_instance_count(), 0);
         assert_eq!(active_bridge_server_count(), 0);
+
+        // The stage asks again on every frame: the failure is answered from memory until unmount.
+        let first_attempts = SESSION_DIR_SEQ.load(Ordering::Relaxed);
+        host.failed_for = Some((SHOWCASE_WEBVIEW_PLUGIN_ID.to_string(), 1));
+        let again = host.mount(
+            1,
+            WebViewBounds::new(0, 0, 640, 360),
+            WebViewPluginSpec::BuiltinShowcase,
+            false,
+        );
+        assert_eq!(again, state);
+        assert_eq!(SESSION_DIR_SEQ.load(Ordering::Relaxed), first_attempts);
+        host.unmount();
+        assert!(!host.has_failed());
+    }
+
+    #[test]
+    fn stale_profile_dir_names_carry_their_owner() {
+        assert_eq!(profile_dir_owner_pid("amlight-wv2-4242-7"), Some(4242));
+        for other in ["amlight-wv2-4242", "amlight-wv2-x-1", "amlight-wv2-1-keep", "edge-4242-7"] {
+            assert_eq!(profile_dir_owner_pid(other), None, "{other}");
+        }
     }
 
     #[test]
@@ -5662,7 +5762,7 @@ mod tests {
         assert!(closed, "existing WS stream must close cleanly on teardown");
 
         // Verify ephemeral dir helper removes temp user-data folder cleanly.
-        cleanup_ephemeral_dir(temp_udf.clone());
+        cleanup_ephemeral_dir(&temp_udf, None, 1);
         assert!(!temp_udf.exists());
     }
 
