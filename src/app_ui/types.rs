@@ -1121,18 +1121,28 @@ pub enum AsyncMsg {
         category: String,
         cards: Vec<PlatformCard>,
     },
-    NetEaseInboxUnreadLoaded(netease_api::NeMsgUnreadCounts),
-    NetEaseInboxConversationsLoaded(Result<Vec<netease_api::NePrivateConversation>, String>),
+    /// `account` is the `NetEaseInboxUiState::account` the answer was asked for.
+    NetEaseInboxUnreadLoaded {
+        account: u64,
+        counts: netease_api::NeMsgUnreadCounts,
+    },
+    NetEaseInboxConversationsLoaded {
+        account: u64,
+        res: Result<Vec<netease_api::NePrivateConversation>, String>,
+    },
     NetEaseInboxThreadLoaded {
+        account: u64,
         peer_uid: u64,
         res: Result<Vec<netease_api::NePrivateMessageItem>, String>,
     },
     NetEaseInboxSendFinished {
+        account: u64,
         peer_uid: u64,
         text: String,
         res: Result<(), String>,
     },
     NetEaseInboxNoticesLoaded {
+        account: u64,
         tab: u8,
         res: Result<Vec<netease_api::NeNoticeItem>, String>,
     },

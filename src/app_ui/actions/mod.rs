@@ -412,10 +412,7 @@ impl AppUi {
                         c.new_msg_count = 0;
                     }
                 }
-                self.ne_inbox.active_thread = Some((peer_uid, nickname, avatar_url));
-                self.ne_inbox.thread_messages.clear();
-                self.ne_inbox.scroll_y = 0.0;
-                self.ne_inbox.composer_focused = true;
+                self.ne_inbox.open_thread(peer_uid, nickname, avatar_url);
                 self.dispatch_netease_inbox_thread_fetch(peer_uid);
             }
             UiAction::NetEaseInboxBackToList => {
@@ -427,19 +424,19 @@ impl AppUi {
                 self.ne_inbox.composer_focused = true;
             }
             UiAction::NetEaseInboxSend => {
-                if let Some((peer_uid, _, _)) = self.ne_inbox.active_thread.as_ref().map(|t| (t.0, (), ())) {
-                    let text = self.ne_inbox.composer_text.trim().to_string();
-                    let ck = self.settings.netease_cookie.clone();
-                    if !text.is_empty() && netease_api::has_music_u_cookie(&ck) && !self.ne_inbox.sending {
-                        self.ne_inbox.sending = true;
-                        let tx = self.tx.clone();
-                        let hwnd = self.wake_hwnd;
-                        self.rt.spawn(async move {
-                            let res = netease_api::send_private_message(&ck, peer_uid, &text).await;
-                            let _ = tx.send(AsyncMsg::NetEaseInboxSendFinished { peer_uid, text, res });
-                            Self::post_ui_wake(hwnd);
-                        });
-                    }
+                let ck = self.settings.netease_cookie.clone();
+                let message = netease_api::has_music_u_cookie(&ck)
+                    .then(|| self.ne_inbox.take_message())
+                    .flatten();
+                if let Some((peer_uid, text)) = message {
+                    let account = self.ne_inbox.account;
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn(async move {
+                        let res = netease_api::send_private_message(&ck, peer_uid, &text).await;
+                        let _ = tx.send(AsyncMsg::NetEaseInboxSendFinished { account, peer_uid, text, res });
+                        Self::post_ui_wake(hwnd);
+                    });
                 }
             }
             UiAction::NetEaseInboxMarkAllRead => {
@@ -1748,6 +1745,7 @@ impl AppUi {
             }
             UiAction::ClearNetEaseAuth => {
                 self.settings.netease_cookie.clear();
+                self.ne_inbox.reset();
                 self.settings.netease_uid = 0;
                 self.settings.netease_nickname.clear();
                 self.settings.netease_avatar_url.clear();

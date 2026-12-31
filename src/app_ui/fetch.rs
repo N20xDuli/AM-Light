@@ -1431,6 +1431,7 @@ impl AppUi {
             return false;
         }
         self.settings.netease_cookie = norm.clone();
+        self.ne_inbox.reset();
         self.bump_sidebar_epoch();
         self.netease_account.logged_in = true;
         self.netease_account.message = "正在验证账号…".to_string();
