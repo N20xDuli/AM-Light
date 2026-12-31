@@ -2936,7 +2936,15 @@ impl VideoRangeProxy {
 
         let mut cache = BlockCache::new();
         for (idx, bytes) in seeded.initial_blocks {
-            cache.insert(idx, bytes);
+            // A block cut off in transit would leave a hole the decoder can never read past.
+            let start = idx.saturating_mul(VIDEO_PROXY_BLOCK_BYTES);
+            let whole = seeded
+                .total_len
+                .map_or(VIDEO_PROXY_BLOCK_BYTES, |t| t.saturating_sub(start))
+                .min(VIDEO_PROXY_BLOCK_BYTES);
+            if !seeded.accepts_ranges || bytes.len() as u64 >= whole {
+                cache.insert(idx, bytes);
+            }
         }
         let initial_cached_blocks = cache.map.len();
         let seed_accepts_ranges = seeded.accepts_ranges;
@@ -8315,7 +8323,7 @@ fn video_decoder_worker_loop(
                 let stream_lost = shared.0.lock().is_ok_and(|st| {
                     st.proxy
                         .as_ref()
-                        .is_some_and(|p| p.stats.upstream_lost.load(Ordering::Acquire))
+                        .is_some_and(|p| p.stats.upstream_lost.swap(false, Ordering::AcqRel))
                 });
                 let next_attempt = attempt_idx + usize::from(!stream_lost);
                 if let Some((new_idx, mut new_decoder, first_frame)) = open_slot_from_attempt(
@@ -9327,6 +9335,29 @@ mod tests {
         assert!(!proxy.stats.upstream_lost.load(Ordering::Relaxed));
         dead_abort.abort();
         live_abort.abort();
+    }
+
+    #[tokio::test]
+    async fn video_range_proxy_fetches_a_seeded_block_that_was_cut_off_again() {
+        let payload: Arc<Vec<u8>> = Arc::new((0..900_000).map(|i| (i % 251) as u8).collect());
+        let (url, hits, abort) = spawn_mock_range_origin(Arc::clone(&payload), false).await;
+        let mut seeded = seeded_for_test(url, payload.len(), 0, None);
+        seeded.initial_blocks = vec![(0, Arc::new(payload[..100_000].to_vec()))];
+        let paused = Arc::new(AtomicBool::new(true));
+        let proxy = VideoRangeProxy::start(&tokio::runtime::Handle::current(), seeded, paused)
+            .expect("proxy starts");
+        let body = reqwest::Client::new()
+            .get(proxy.local_url())
+            .header("Range", "bytes=0-")
+            .send()
+            .await
+            .expect("GET succeeds")
+            .bytes()
+            .await
+            .expect("whole body");
+        assert_eq!(body.as_ref(), payload.as_slice());
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        abort.abort();
     }
 
     #[test]
