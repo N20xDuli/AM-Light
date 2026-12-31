@@ -2210,15 +2210,37 @@ pub fn parse_timestamp_str(raw: &str) -> Option<f64> {
     val.filter(|v| v.is_finite() && *v >= 0.0)
 }
 
+/// Decodes the five named XML entities and numeric references (`&#8217;`, `&#xA0;`), each once.
 fn unescape_xml_entities(input: &str) -> String {
-    input
-        .replace("&amp;", "&")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&quot;", "\"")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let decoded = rest.find(';').and_then(|semi| {
+            let ch = match &rest[1..semi] {
+                "amp" => '&',
+                "apos" => '\'',
+                "quot" => '"',
+                "lt" => '<',
+                "gt" => '>',
+                name => {
+                    let num = name.strip_prefix('#')?;
+                    let code = match num.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16),
+                        None => num.parse(),
+                    };
+                    code.ok().and_then(char::from_u32).filter(|c| *c != '\0')?
+                }
+            };
+            Some((ch, semi + 1))
+        });
+        let (ch, len) = decoded.unwrap_or(('&', 1));
+        out.push(ch);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 pub(crate) fn contains_rtl_chars(s: &str) -> bool {
@@ -2335,16 +2357,41 @@ fn strip_all_xml_tags(raw: &str) -> String {
     unescape_xml_entities(&out)
 }
 
+/// Marks that are drawn on the character before them.
 fn is_combining_or_modifier(c: char) -> bool {
+    let u = c as u32;
     matches!(
-        c as u32,
+        u,
         0x0300..=0x036F
+            | 0x0591..=0x05BD // Hebrew points
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A // Arabic marks
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0E31 // Thai vowels and tones
+            | 0x0E33..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x0EB1 // Lao
+            | 0x0EB3..=0x0EBC
+            | 0x0EC8..=0x0ECE
+            | 0x1160..=0x11FF // Hangul vowels and finals written apart
             | 0x1AB0..=0x1AFF
             | 0x1DC0..=0x1DFF
+            | 0x200C..=0x200D
             | 0x20D0..=0x20FF
+            | 0x3099..=0x309A // Kana voicing marks written apart
             | 0xFE00..=0xFE0F
             | 0xFE20..=0xFE2F
-            | 0x200D
+            | 0x1F3FB..=0x1F3FF // Emoji skin tones
+            | 0xE0020..=0xE007F
+            | 0xE0100..=0xE01EF
     )
     // Indic vowel signs and viramas stand at the same places in each block of 128.
         || ((0x0900..=0x0D7F).contains(&u)
@@ -3002,8 +3049,8 @@ pub fn synthesize_natural_syllables(text: &str, start_sec: f64, end_sec: f64) ->
     out
 }
 
-/// Strips nested `<span ttm:role="x-translation">` and `<span ttm:role="x-roman">` blocks from a TTML fragment.
-fn strip_ttml_aux_role_spans(fragment: &str) -> String {
+/// Strips the `<span>` blocks whose `ttm:role` is one of `roles` from a TTML fragment.
+fn strip_ttml_role_spans(fragment: &str, roles: &[&str]) -> String {
     let mut cleaned = String::with_capacity(fragment.len());
     let mut cursor = 0usize;
     while let Some(rel_open) = fragment[cursor..].find("<span") {
@@ -3018,7 +3065,7 @@ fn strip_ttml_aux_role_spans(fragment: &str) -> String {
         let role = extract_xml_attr(head, "ttm:role")
             .or_else(|| extract_xml_attr(head, "role"))
             .unwrap_or("");
-        if role == "x-translation" || role == "x-roman" {
+        if roles.contains(&role) {
             if head.ends_with("/>") {
                 cursor = open_idx + rel_gt + 1;
                 continue;
@@ -3084,6 +3131,13 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
     });
 
     let ttml = ttml.trim_start_matches('\u{feff}');
+
+    static AGENT_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?s)<ttm:agent\b([^>]*)>").expect("valid agent regex"));
+    static TRANSLITERATION_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?s)<transliteration(?:\s([^>]*?[^/]))?>(.*?)</transliteration>")
+            .expect("valid transliteration regex")
+    });
 
     // Reject unsynced static TTML (`itunes:timing="None"`) and capture root `<tt xml:lang="...">`
     let mut source_lang: Option<String> = None;
@@ -3170,6 +3224,32 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
         any_header_translations
     };
 
+    // `<transliterations>` spell the lines in Latin letters. Pinyin under a Mandarin song is left out:
+    // the readers of such lyrics do not need it.
+    let mut pronunciations: HashMap<String, String> = HashMap::new();
+    for cap in TRANSLITERATION_RE.captures_iter(ttml) {
+        let tag = cap.get(1).and_then(|m| ttml_language(m.as_str())).unwrap_or("").to_ascii_lowercase();
+        let is_pinyin = ["zh", "cmn"].contains(&tag.split('-').next().unwrap_or(""));
+        if is_pinyin || !tag.contains("latn") {
+            continue;
+        }
+        for text in TRANS_BLOCK_RE.captures_iter(&cap[2]) {
+            let spoken = strip_all_xml_tags(&strip_ttml_role_spans(&text[2], &["x-bg", "x-translation"]));
+            let spoken = spoken.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !spoken.is_empty() {
+                pronunciations.entry(text[1].trim().to_string()).or_insert(spoken);
+            }
+        }
+    }
+
+    // Both voices of a duet singing together (`type="group"`, `v1000`) stand with the first one.
+    let group_agents: Vec<&str> = AGENT_RE
+        .captures_iter(ttml)
+        .filter_map(|cap| cap.get(1).map(|m| m.as_str()))
+        .filter(|attrs| extract_xml_attr(attrs, "type") == Some("group"))
+        .filter_map(|attrs| extract_xml_attr(attrs, "xml:id"))
+        .collect();
+
     let mut primary_agent: Option<String> = None;
     let mut any_word_sync = false;
     let mut lines = Vec::new();
@@ -3187,7 +3267,9 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
         let agent = extract_xml_attr(p_attrs, "ttm:agent").map(|s| s.to_string());
 
         let is_duet_secondary = if let Some(ref ag) = agent {
-            if ag == "v2" || ag == "v2000" {
+            if ag == "v1000" || group_agents.contains(&ag.as_str()) {
+                false
+            } else if ag == "v2" || ag == "v2000" {
                 true
             } else if let Some(ref prim) = primary_agent {
                 prim != ag
@@ -3203,6 +3285,7 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
 
         let mut inline_translation: Option<String> = None;
         let mut inline_translation_language: Option<String> = None;
+        let mut inline_romaji = String::new();
         let mut bg_syllables: Vec<LyricSyllable> = Vec::new();
         let mut bg_open_end_indices: Vec<usize> = Vec::new();
         let mut bg_untimed_parts: Vec<String> = Vec::new();
@@ -3280,6 +3363,11 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
                             inline_translation = Some(tr);
                             inline_translation_language = ttml_language(head).map(str::to_owned);
                         }
+                    } else if role == "x-roman" {
+                        if !inline_romaji.is_empty() {
+                            inline_romaji.push(' ');
+                        }
+                        inline_romaji.push_str(strip_all_xml_tags(inner).trim());
                     } else if role == "x-bg" {
                         let inherited_bg_emph = p_outer_emph
                             || outer_emph_stack.last().copied().unwrap_or(false)
@@ -3300,7 +3388,7 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
                             bg_explicit_end =
                                 Some(bg_explicit_end.map_or(te, |prev| prev.max(te)));
                         }
-                        let bg_vocal_only = strip_ttml_aux_role_spans(inner);
+                        let bg_vocal_only = strip_ttml_role_spans(inner, &["x-translation", "x-roman"]);
                         let mut bg_syls = parse_ttml_inline_spans_ex(
                             &bg_vocal_only,
                             inherited_bg_emph,
@@ -3361,7 +3449,7 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
         p_body = cleaned_body;
 
         let mut syllables = parse_ttml_inline_spans_ex(&p_body, p_outer_emph, &emph_style_ids);
-        let has_word = !syllables.is_empty();
+        let mut has_word = !syllables.is_empty();
         if has_word {
             // Normalize `<p>`-relative span timestamps if authored relative to `p_begin`
             if let Some(pb) = p_begin.filter(|&v| v > 1.0) {
@@ -3472,6 +3560,13 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
             .reduce(f64::max);
 
         let mut main_text = String::new();
+        // A line of background vocals alone stands as a line of its own.
+        if !has_word && strip_all_xml_tags(&p_body).trim().is_empty() {
+            p_body = bg_text_opt.take().unwrap_or_default().replace('&', "&amp;").replace('<', "&lt;");
+            syllables = std::mem::take(&mut bg_syllables);
+            has_word = !syllables.is_empty();
+            any_word_sync |= has_word;
+        }
         let (start_sec, end_sec) = if has_word {
             mark_ttml_melisma_explicit_emphasis(&mut syllables);
             recompute_utf16_offsets(&mut main_text, &mut syllables);
@@ -3505,6 +3600,11 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
         let line_language = ttml_language(p_attrs).map(str::to_owned);
         let language_spans = ttml_language_spans(&p_body, &main_text);
 
+        let romaji = Some(inline_romaji)
+            .filter(|s| !s.is_empty())
+            .or_else(|| itunes_key.as_ref().and_then(|k| pronunciations.get(k)).cloned())
+            .filter(|s| s != main_text.trim());
+
         let is_rtl = contains_rtl_chars(&main_text);
         let (word_cjk_units, char_units) = if has_word {
             (
@@ -3532,7 +3632,7 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
             bg_char_units,
             translation,
             translation_language,
-            romaji: None,
+            romaji,
             is_duet_secondary,
             is_rtl,
         });
@@ -4601,8 +4701,8 @@ fn fill_translations_from_version(
 }
 
 /// Parses standard or enhanced LRC (`[mm:ss.xx]` + optional `<mm:ss.xx>` word tags) + optional `tlyric`.
-/// Plain line-synced LRC sets `has_word_sync = false` (zero fake slow-motion karaoke!) and caps
-/// `end_sec = next_start.min(start_sec + 4.0)` (`0x229cb4`) so >= 7.0s interludes trigger cleanly.
+/// Plain line-synced LRC sets `has_word_sync = false` (zero fake slow-motion karaoke!). Before a
+/// long pause it ends at `start_sec + 4.0` (`0x229cb4`) so >= 7.0s interludes trigger cleanly.
 pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> Option<ParsedLyrics> {
     let (raw_pairs, clear_times, lrc_offset_sec) =
         parse_lrc_timestamp_map_with_clears_and_offset(lrc, 0.0);
@@ -4919,6 +5019,9 @@ fn lookup_local_track_path(track_id: &str) -> Option<std::path::PathBuf> {
     crate::local_media::find_local_track_path(id)
 }
 
+/// The code page of a text file without an encoding mark, as far as its bytes tell: Shift-JIS by its
+/// kana, Big5 by the second bytes below 0x7F that GB2312 never has, Western text by its lone high
+/// bytes. Korean looks like GB2312, so it is only assumed on a Korean computer.
 #[cfg(target_os = "windows")]
 fn guess_legacy_codepage(bytes: &[u8]) -> u32 {
     // Walks the text as double bytes; `single` tells which high bytes stand alone.
@@ -6512,6 +6615,9 @@ fn parse_best_amp_ttml_pair(
                         idx += 1;
                     }
                     if let Some((_, idx)) = best_tr {
+                        if bl.romaji.is_none() {
+                            bl.romaji = loc.lines[idx].romaji.take();
+                        }
                         used[idx] = true;
                         while cursor < loc.lines.len() && used[cursor] {
                             cursor += 1;
@@ -10638,6 +10744,59 @@ mod tests {
         assert_eq!(anim.primary_active_idx, Some(1));
         anim.step(&parsed, 15.0, 720.0, 0.12);
         assert!(anim.interlude.visible);
+    }
+
+    #[test]
+    fn ttml_entities_are_decoded_once() {
+        assert_eq!(
+            unescape_xml_entities("Don&#8217;t &#x2014; R&amp;B &amp;lt; &lt;3 AT&T &nope; &#0;"),
+            "Don\u{2019}t \u{2014} R&B &lt; <3 AT&T &nope; &#0;"
+        );
+    }
+
+    #[test]
+    fn ttml_group_agent_stands_with_the_first_voice() {
+        let ttml = r#"<tt xmlns:ttm="x"><head><metadata><ttm:agent type="group" xml:id="v1000"/><ttm:agent type="person" xml:id="v1"/><ttm:agent type="person" xml:id="v2"/></metadata></head><body><div>
+            <p begin="1" end="2" ttm:agent="v1000">Both</p>
+            <p begin="3" end="4" ttm:agent="v1">First</p>
+            <p begin="5" end="6" ttm:agent="v2">Second</p>
+            <p begin="7" end="8" ttm:agent="v1000">Both again</p>
+        </div></body></tt>"#;
+        let parsed = parse_ttml_lyrics(ttml, "t").unwrap();
+        let sides: Vec<bool> = parsed.lines.iter().map(|l| l.is_duet_secondary).collect();
+        assert_eq!(sides, [false, false, true, false]);
+    }
+
+    #[test]
+    fn ttml_transliterations_become_the_pronunciation() {
+        let song = |tag: &str| {
+            let ttml = format!(
+                r#"<tt xmlns:ttm="x" xml:lang="ja"><head><metadata><iTunesMetadata><transliterations><transliteration xml:lang="{tag}"><text for="L1"><span begin="1" end="2">yozora</span> <span begin="2" end="3">no</span><span ttm:role="x-bg"> <span>(aa)</span></span></text></transliteration></transliterations></iTunesMetadata></metadata></head><body><div>
+                <p begin="1" end="3" itunes:key="L1"><span begin="1" end="2">夜空</span><span begin="2" end="3">の</span></p>
+                <p begin="4" end="6" itunes:key="L2"><span begin="4" end="6">星<span ttm:role="x-roman">hoshi</span></span></p>
+                </div></body></tt>"#
+            );
+            let lines = parse_ttml_lyrics(&ttml, "t").unwrap().lines;
+            lines.into_iter().map(|l| (l.text, l.romaji)).collect::<Vec<_>>()
+        };
+        let hoshi = ("星".to_string(), Some("hoshi".to_string()));
+        assert_eq!(song("ja-Latn"), [("夜空の".into(), Some("yozora no".into())), hoshi.clone()]);
+        assert_eq!(song("zh-Latn-pinyin"), [("夜空の".into(), None), hoshi]);
+    }
+
+    #[test]
+    fn ttml_line_with_background_vocals_alone_is_kept() {
+        let ttml = r#"<tt xmlns:ttm="x"><body><div>
+            <p begin="1" end="3"><span begin="1" end="3">Main</span></p>
+            <p begin="4" end="6"><span ttm:role="x-bg"><span begin="4" end="5">(Ooh</span> <span begin="5" end="6">ah)</span></span></p>
+            <p begin="7" end="9"><span ttm:role="x-bg">(R&amp;B)</span></p>
+        </div></body></tt>"#;
+        let parsed = parse_ttml_lyrics(ttml, "t").unwrap();
+        let texts: Vec<&str> = parsed.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["Main", "(Ooh ah)", "(R&B)"]);
+        assert!(parsed.lines[1].has_word_sync && parsed.lines[1].bg_text.is_none());
+        assert_eq!(parsed.lines[1].word_cjk_units.len(), 2);
+        assert!(!parsed.lines[2].has_word_sync);
     }
 
     #[test]
