@@ -70,7 +70,12 @@ struct CachedWbiKey {
 }
 
 static BUVID_CACHE: Lazy<RwLock<Option<CachedBuvid>>> = Lazy::new(|| RwLock::new(None));
-static BUVID_FETCH_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+/// Held while the device ids are fetched; remembers when that last failed.
+static BUVID_FETCH_LOCK: Lazy<tokio::sync::Mutex<Option<Instant>>> =
+    Lazy::new(|| tokio::sync::Mutex::new(None));
+/// Requests go without device ids this long after a failure. Without it every one of a page's
+/// requests would wait for the same dead endpoint, one after the other.
+const BUVID_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 static WBI_KEY_CACHE: Lazy<RwLock<Option<CachedWbiKey>>> = Lazy::new(|| RwLock::new(None));
 static WBI_FETCH_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
@@ -1999,7 +2004,7 @@ async fn ensure_buvid() -> Option<CachedBuvid> {
         }
     }
 
-    let _lock = BUVID_FETCH_LOCK.lock().await;
+    let mut failed_at = BUVID_FETCH_LOCK.lock().await;
     if let Ok(guard) = BUVID_CACHE.read() {
         if let Some(c) = guard.as_ref() {
             if c.fetched_at.elapsed() < BUVID_CACHE_TTL {
@@ -2007,7 +2012,15 @@ async fn ensure_buvid() -> Option<CachedBuvid> {
             }
         }
     }
+    if failed_at.is_some_and(|t| t.elapsed() < BUVID_RETRY_AFTER) {
+        return None;
+    }
+    let fetched = fetch_buvid().await;
+    *failed_at = fetched.is_none().then(Instant::now);
+    fetched
+}
 
+async fn fetch_buvid() -> Option<CachedBuvid> {
     let resp = BILI_HTTP
         .get("https://api.bilibili.com/x/frontend/finger/spi")
         .header("Referer", BILI_REFERER)
@@ -2133,7 +2146,10 @@ async fn bili_get_json(url: &str, cookie: Option<&str>) -> Result<Value, String>
         .await
         .map_err(|e| format!("B 站请求失败: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("B 站接口 HTTP {}", resp.status().as_u16()));
+        return Err(match resp.status().as_u16() {
+            412 => format_bili_api_error("访问 B 站", -412, ""),
+            status => format!("B 站接口 HTTP {status}"),
+        });
     }
     let bytes = resp
         .bytes()
