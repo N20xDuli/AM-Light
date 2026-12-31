@@ -982,6 +982,16 @@ fn dispatch_incoming_payload(shared: &SessionShared, payload: &[u8]) {
         return;
     }
 
+    // A plugin counts its own requests from 1 as well, so its ids say nothing about our calls.
+    let is_answer = map.contains_key("result") || map.contains_key("error");
+    if map.contains_key("method") && !is_answer {
+        crate::logger::warn(
+            "plugins.rpc",
+            &format!("[{}] ignoring a request; the host takes none", shared.plugin_id),
+        );
+        return;
+    }
+
     let Some(id) = id_val.and_then(Value::as_u64) else {
         crate::logger::warn(
             "plugins.rpc",
@@ -2261,6 +2271,29 @@ impl Drop for RpcPluginManager {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn a_request_of_the_plugin_does_not_answer_a_call_with_the_same_id() {
+        let (notify_tx, _keep) = broadcast::channel(4);
+        let shared = SessionShared {
+            session_id: 1,
+            plugin_id: "com.example.rpc".into(),
+            alive: AtomicBool::new(true),
+            answered: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(1),
+            last_activity_ms: AtomicU64::new(0),
+            pending: StdMutex::new(HashMap::new()),
+            notify_tx,
+            session_slot: Weak::new(),
+        };
+        let (tx, mut rx) = oneshot::channel();
+        shared.pending.lock().unwrap().insert(1, tx);
+        dispatch_incoming_payload(&shared, br#"{"jsonrpc":"2.0","id":1,"method":"host.info"}"#);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(shared.pending_count(), 1);
+        dispatch_incoming_payload(&shared, br#"{"jsonrpc":"2.0","id":1,"result":"pong"}"#);
+        assert_eq!(rx.try_recv().unwrap().unwrap(), json!("pong"));
+    }
 
     #[test]
     fn frame_codec_roundtrips_and_rejects_empty_and_oversized() {
