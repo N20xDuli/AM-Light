@@ -1116,7 +1116,7 @@ fn parse_mp4_boxes(buf: &[u8]) -> Option<Vec<(usize, usize, [u8; 4], usize)>> {
         } else {
             (size32, 8usize)
         };
-        if box_size < hdr_len || off + box_size > buf.len() {
+        if box_size < hdr_len || box_size > buf.len() - off {
             return None;
         }
         out.push((off, box_size, fourcc, hdr_len));
@@ -1160,7 +1160,7 @@ fn adjust_stco_co64_recursive(container_payload: &mut [u8], delta: i64) {
         } else {
             (size32, 8usize)
         };
-        if box_size < hdr_len || off + box_size > container_payload.len() {
+        if box_size < hdr_len || box_size > container_payload.len() - off {
             break;
         }
         let body = &mut container_payload[off + hdr_len..off + box_size];

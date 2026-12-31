@@ -690,7 +690,7 @@ pub fn parse_kugou_cookie(raw: &str) -> KuGouCookieAuth {
         }
         // Strip leading `Cookie:` / `Set-Cookie:` header labels case-insensitively
         for prefix in ["set-cookie:", "cookie:"] {
-            if l.len() >= prefix.len() && l[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            if l.get(..prefix.len()).is_some_and(|label| label.eq_ignore_ascii_case(prefix)) {
                 l = l[prefix.len()..].trim();
                 break;
             }
@@ -4970,6 +4970,9 @@ mod tests {
         assert_eq!(c.vip_token, "VT1");
         assert_eq!(c.vip_type, 6);
         assert!(looks_like_kugou_cookie("KuGoo=KugooID%3D556677%26t%3DENC_REAL_TOKEN_99"));
+
+        // Whatever is on the clipboard: the label ends in the middle of a letter here.
+        assert!(!parse_kugou_cookie("刚刚复制的一段中文").has_auth());
 
         // DevTools tab-separated rows & JSON export
         let tsv = "KuGoo\tKugooID=4242&t=TSV_TOKEN_123456\t.kugou.com\t/";
