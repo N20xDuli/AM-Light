@@ -250,13 +250,14 @@ impl AppUi {
                             self.control_player("play", None);
                         }
                     }
+                    // A headset taken off while the next song loads must keep it from starting.
                     smtc::SmtcPublishedCommand::Pause => {
-                        if self.smtc.status == "Playing" {
+                        if self.smtc.status == "Playing" || self.playback_loading {
                             self.control_player("pause", None);
                         }
                     }
                     smtc::SmtcPublishedCommand::Stop => {
-                        if self.smtc.status == "Playing" {
+                        if self.smtc.status == "Playing" || self.playback_loading {
                             self.control_player("pause", None);
                         }
                     }
