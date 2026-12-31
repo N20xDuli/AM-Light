@@ -8830,6 +8830,10 @@ impl ReadRecovery {
 
 /// How long playback waits for an output to come back (PC waking up, headset reconnecting).
 const OUTPUT_RETURN_WAIT: Duration = Duration::from_secs(6);
+const OUTPUT_RETRY_PAUSE: Duration = Duration::from_millis(120);
+/// Counted in tries: a clock would go on while the PC sleeps and leave no time after it.
+const OUTPUT_RETURN_TRIES: u32 =
+    (OUTPUT_RETURN_WAIT.as_millis() / OUTPUT_RETRY_PAUSE.as_millis()) as u32;
 
 /// How one pass over a track ended.
 enum PassEnd {
@@ -9172,7 +9176,7 @@ fn render_audio_source_pass(
         let mut last_default_probe = Instant::now();
         // Frames still queued on a device that vanished: written, but never heard.
         let mut unheard_out_frames: u32 = 0;
-        let mut output_lost_since: Option<Instant> = None;
+        let mut output_tries = 0u32;
         let mut read_recovery = ReadRecovery::default();
         // The pending alignment continues audio that is already decoded: the clock keeps running.
         let mut align_keeps_clock = false;
@@ -9422,7 +9426,7 @@ fn render_audio_source_pass(
             if paused && !need_initial_paused_preroll {
                 drain_stall_since = None;
                 note_output_playing(None);
-                output_lost_since = None;
+                output_tries = 0;
                 if client_running {
                     let mut exact_pause_pos: Option<f64> = None;
                     if let Some(ref s) = wasapi {
@@ -9614,27 +9618,24 @@ fn render_audio_source_pass(
                         client_running = false;
                     }
                     Err(_) => {
-                        let lost_since = match output_lost_since {
-                            Some(t) => t,
-                            None => {
-                                // Silence from here on: hold the clock where the sound stopped.
-                                let _ = sync_audible_clock_to_player_ex(
-                                    gen,
-                                    heard_until,
-                                    false,
-                                    true,
-                                    true,
-                                    false,
-                                );
-                                *output_lost_since.insert(Instant::now())
-                            }
-                        };
-                        if lost_since.elapsed() >= OUTPUT_RETURN_WAIT {
+                        if output_tries == 0 {
+                            // Silence from here on: hold the clock where the sound stopped.
+                            let _ = sync_audible_clock_to_player_ex(
+                                gen,
+                                heard_until,
+                                false,
+                                true,
+                                true,
+                                false,
+                            );
+                        }
+                        output_tries += 1;
+                        if output_tries > OUTPUT_RETURN_TRIES {
                             return Err(WorkerError::device(
                                 "音频输出设备切换失败，请检查输出设备设置".to_string(),
                             ));
                         }
-                        thread::sleep(Duration::from_millis(120));
+                        thread::sleep(OUTPUT_RETRY_PAUSE);
                         continue;
                     }
                 }
@@ -10579,7 +10580,7 @@ fn render_audio_source_pass(
                 continue;
             }
             frames_written_since_start = frames_written_since_start.saturating_add(avail as u64);
-            output_lost_since = None;
+            output_tries = 0;
 
             // 4. Sync exact audible playhead (subtracting WASAPI hardware buffer padding) every ~45ms
             //    (or immediately once the first audible frames > 1ms drain through WASAPI after Start/Reset!)
