@@ -29,6 +29,8 @@ pub struct NetEaseInboxUiState {
     pub thread_messages: Vec<NePrivateMessageItem>,
     pub thread_loading: bool,
     pub composer_text: String,
+    /// Whom the text in the box is for.
+    pub composer_peer: u64,
     pub composer_focused: bool,
     pub sending: bool,
     pub scroll_y: f32,
@@ -59,6 +61,7 @@ impl Default for NetEaseInboxUiState {
             thread_messages: Vec::new(),
             thread_loading: false,
             composer_text: String::new(),
+            composer_peer: 0,
             composer_focused: false,
             sending: false,
             scroll_y: 0.0,
@@ -82,7 +85,10 @@ impl NetEaseInboxUiState {
         self.active_thread = Some((peer_uid, nickname, avatar_url));
         self.thread_messages.clear();
         // What was typed for somebody else must not be sent to this person.
-        self.composer_text.clear();
+        if self.composer_peer != peer_uid {
+            self.composer_text.clear();
+            self.composer_peer = peer_uid;
+        }
         self.composer_focused = true;
         self.scroll_y = 0.0;
     }
