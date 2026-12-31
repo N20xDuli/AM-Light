@@ -4796,6 +4796,8 @@ impl AppUi {
                 Some(aid.clone())
             };
             self.smtc.adam_id = if aid.is_empty() { None } else { Some(aid) };
+            let same_song = smtc_meta_key(&self.smtc.title, &self.smtc.artist)
+                == smtc_meta_key(&tr.name, &tr.artist_name);
             self.smtc.title = tr.name.clone();
             self.smtc.artist = tr.artist_name.clone();
             self.smtc.album = tr.album_name.clone();
@@ -4824,6 +4826,7 @@ impl AppUi {
             );
             if !self.smtc.title.is_empty() && new_key != self.current_lyrics_key {
                 self.current_lyrics_key = new_key.clone();
+                self.apply_remembered_lyrics_offset(&new_key, !same_song);
                 self.latch_lyrics_cover_clarity_for_track(&new_key);
                 self.dispatch_lyrics_fetch(
                     new_key,
@@ -5329,11 +5332,7 @@ impl AppUi {
                 None
             };
             self.current_lyrics_key = new_key.clone();
-            if let Some(sec) = self.lyrics_view.remembered_offset(&new_key) {
-                self.lyrics_view.sync_offset_sec = sec;
-            } else if track_meta_changed {
-                self.lyrics_view.sync_offset_sec = 0.0;
-            }
+            self.apply_remembered_lyrics_offset(&new_key, track_meta_changed);
             if self.latched_lyrics_clarity_track_key.is_empty() || track_meta_changed {
                 self.latch_lyrics_cover_clarity_for_track(&new_key);
             } else {

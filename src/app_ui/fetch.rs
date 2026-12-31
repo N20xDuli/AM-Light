@@ -335,6 +335,16 @@ impl AppUi {
         }
     }
 
+    /// Takes over the offset remembered for `key`. One without any starts at none, unless it is the
+    /// same song under another key.
+    pub(in crate::app_ui) fn apply_remembered_lyrics_offset(&mut self, key: &str, other_song: bool) {
+        if let Some(sec) = self.lyrics_view.remembered_offset(key) {
+            self.lyrics_view.sync_offset_sec = sec;
+        } else if other_song {
+            self.lyrics_view.sync_offset_sec = 0.0;
+        }
+    }
+
     /// Shows lyrics the user imported for the current track. Returns the key they belong to.
     /// Local covers can be written again by a scan, so a failed load does not count any more.
     pub(in crate::app_ui) fn retry_failed_local_covers(&mut self) {
