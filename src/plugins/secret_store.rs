@@ -12,12 +12,16 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{compiler_fence, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ENTROPY_PREFIX: &str = "AMLight.PluginSecret.v1:";
 const VAULT_SCHEMA_VERSION: u32 = 1;
 const MAX_STATE_FILE_BYTES: usize = 4 * 1024 * 1024;
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// Serializes every read-modify-write of a vault file: the plugin center (UI thread) and
+/// `am.secrets` (QuickJS worker) both edit the same file.
+static VAULT_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Overwrites every byte of `buf` with zero using volatile writes and a `SeqCst` compiler fence
 /// so the compiler cannot elide scrubbing before the buffer is dropped or freed.
@@ -383,7 +387,7 @@ pub fn unprotect_secret_for_plugin(plugin_id: &str, encoded: &str) -> Result<Str
     })
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct EncryptedSecretVaultFile {
     schema_version: u32,
@@ -416,6 +420,28 @@ impl SecretStore {
                 entries: BTreeMap::new(),
             });
         Self { path, vault }
+    }
+
+    /// Applies `edit` to the vault as it is on disk right now and saves it if it changed.
+    /// Fails without writing when an existing vault cannot be read (e.g. locked by a scanner), so
+    /// a transient error never replaces every plugin's stored secrets with an empty vault.
+    pub fn update<R>(
+        path: &Path,
+        edit: impl FnOnce(&mut Self) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let _guard = VAULT_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match std::fs::File::open(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("failed to open {}: {e}", path.display())),
+        }
+        let mut store = Self::load_from(path.to_path_buf());
+        let before = store.vault.clone();
+        let out = edit(&mut store)?;
+        if store.vault != before {
+            store.save_atomic()?;
+        }
+        Ok(out)
     }
 
     pub fn path(&self) -> &Path {

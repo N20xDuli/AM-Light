@@ -444,7 +444,6 @@ struct BreakerEntry {
 struct PluginRegistryInner {
     discovered: BTreeMap<String, DiscoveredPlugin>,
     state: PersistedPluginState,
-    secrets: SecretStore,
     breakers: BTreeMap<String, BreakerEntry>,
     active_ids: BTreeSet<String>,
     safe_mode_override: Option<SafeModePolicy>,
@@ -561,6 +560,7 @@ pub struct PluginRegistry {
     plugins_dir: PathBuf,
     state_path: PathBuf,
     config_store: PluginConfigStore,
+    secrets_path: PathBuf,
     inner: TrackedMutex<PluginRegistryInner>,
 }
 
@@ -578,7 +578,6 @@ impl PluginRegistry {
                 serde_json::from_str::<PersistedPluginState>(s.trim_start_matches('\u{feff}')).ok()
             })
             .unwrap_or_default();
-        let secrets = SecretStore::load_from(secrets_path);
         let discovered = scan_plugins_dir(&plugins_dir)
             .into_iter()
             .map(|p| (p.id.clone(), p))
@@ -587,12 +586,12 @@ impl PluginRegistry {
             plugins_dir,
             state_path,
             config_store: PluginConfigStore::new(configs_dir),
+            secrets_path,
             inner: TrackedMutex::new(
                 lock_name,
                 PluginRegistryInner {
                     discovered,
                     state,
-                    secrets,
                     breakers: BTreeMap::new(),
                     active_ids: BTreeSet::new(),
                     safe_mode_override: None,
@@ -871,49 +870,27 @@ impl PluginRegistry {
 
     pub fn set_secret(&self, id: &str, key: &str, value: &str) -> Result<(), String> {
         let pid = PluginId::parse(id)?;
-        let mut guard = self
-            .inner
-            .lock_timeout(REGISTRY_LOCK_TIMEOUT, "plugins::set_secret")?;
-        let prev = guard.secrets.clone();
-        guard.secrets.set_secret(pid.as_str(), key, value)?;
-        if let Err(err) = guard.secrets.save_atomic() {
-            guard.secrets = prev;
-            return Err(err);
-        }
-        Ok(())
+        SecretStore::update(&self.secrets_path, |s| s.set_secret(pid.as_str(), key, value))
     }
 
     pub fn get_secret(&self, id: &str, key: &str) -> Option<String> {
         let pid = PluginId::parse(id).ok()?;
-        let guard = self
-            .inner
-            .recover_poisoned_and_log("plugins::get_secret")
-            .ok()?;
-        guard.secrets.get_secret(pid.as_str(), key)
+        SecretStore::load_from(self.secrets_path.clone()).get_secret(pid.as_str(), key)
     }
 
     pub fn has_secret(&self, id: &str, key: &str) -> bool {
         let Ok(pid) = PluginId::parse(id) else {
             return false;
         };
-        self.inner
-            .recover_poisoned_and_log("plugins::has_secret")
-            .is_ok_and(|g| g.secrets.has_secret(pid.as_str(), key))
+        SecretStore::load_from(self.secrets_path.clone()).has_secret(pid.as_str(), key)
     }
 
     pub fn delete_secret(&self, id: &str, key: &str) -> Result<(), String> {
         let pid = PluginId::parse(id)?;
-        let mut guard = self
-            .inner
-            .lock_timeout(REGISTRY_LOCK_TIMEOUT, "plugins::delete_secret")?;
-        let prev = guard.secrets.clone();
-        if guard.secrets.delete_secret(pid.as_str(), key) {
-            if let Err(err) = guard.secrets.save_atomic() {
-                guard.secrets = prev;
-                return Err(err);
-            }
-        }
-        Ok(())
+        SecretStore::update(&self.secrets_path, |s| {
+            s.delete_secret(pid.as_str(), key);
+            Ok(())
+        })
     }
 
     pub fn remove_plugin(&self, id: &str) -> Result<(), String> {
@@ -954,9 +931,10 @@ impl PluginRegistry {
             return Err(err);
         }
         let _ = self.config_store.delete(pid.as_str());
-        if guard.secrets.delete_all_for_plugin(pid.as_str()) {
-            let _ = guard.secrets.save_atomic();
-        }
+        let _ = SecretStore::update(&self.secrets_path, |s| {
+            s.delete_all_for_plugin(pid.as_str());
+            Ok(())
+        });
         Ok(())
     }
 
@@ -1204,6 +1182,22 @@ mod tests {
         );
         reg.delete_secret("com.example.demo", "api_token").unwrap();
         assert!(!reg.has_secret("com.example.demo", "api_token"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registry_secret_edits_keep_what_a_running_plugin_stored() {
+        let guard = ScopedTestDataDir::temp_unique("plugin_vault_two_writers");
+        let reg = PluginRegistry::open_at(guard.root());
+        let vault = guard.root().join("secrets_dpapi.json");
+        // `am.secrets.set` from the QuickJS worker, after the registry was opened.
+        SecretStore::update(&vault, |s| s.set_secret("com.example.a", "session", "fresh")).unwrap();
+        assert!(reg.has_secret("com.example.a", "session"));
+
+        reg.set_secret("com.example.b", "token", "typed").unwrap();
+        reg.delete_secret("com.example.b", "missing").unwrap();
+        assert_eq!(reg.get_secret("com.example.a", "session").as_deref(), Some("fresh"));
+        assert_eq!(reg.get_secret("com.example.b", "token").as_deref(), Some("typed"));
     }
 
     #[test]
