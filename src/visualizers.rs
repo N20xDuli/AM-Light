@@ -10820,7 +10820,11 @@ impl VisualizerState {
     // ========================================================================
     fn draw_wmp_alchemy_style(&mut self, r: &mut D2DRenderer, stage: RectF) {
         r.fill_rect(stage, Color::rgb(0, 0, 0));
-        let (w, h, buf) = self.ensure_wmp_alchemy_mut().surface_bgra();
+        let engine = self.ensure_wmp_alchemy_mut();
+        if !engine.take_picture_changed() && r.redraw_bgra_surface(SLOT_WMP_ALCHEMY, stage) {
+            return;
+        }
+        let (w, h, buf) = engine.surface_bgra();
         r.draw_bgra_surface(SLOT_WMP_ALCHEMY, w, h, buf, stage, 0.0, true, 1.0);
     }
 

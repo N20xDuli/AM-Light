@@ -267,10 +267,7 @@ fn fade_rgb_mul_q8(color: u32, factor_q8: u32) -> u32 {
 /// Packs `0x00RRGGBB` pixels into top-down premultiplied BGRA bytes (`[B, G, R, 255]`).
 fn pack_rgb_to_bgra(rgb: &[u32], bgra_out: &mut [u8]) {
     for (&px, chunk) in rgb.iter().zip(bgra_out.chunks_exact_mut(4)) {
-        chunk[0] = (px & 0xFF) as u8;
-        chunk[1] = ((px >> 8) & 0xFF) as u8;
-        chunk[2] = ((px >> 16) & 0xFF) as u8;
-        chunk[3] = 255;
+        chunk.copy_from_slice(&(px | 0xFF00_0000).to_le_bytes());
     }
 }
 
@@ -1800,23 +1797,42 @@ fn max_corner_dist(w: i32, h: i32, cx: i32, cy: i32) -> f64 {
     best
 }
 
-fn build_warp_table(table: &mut [u32], primary: WarpKernel, secondary: Option<WarpKernel>) {
-    let w = ALCHEMY_W as i32;
-    let h = ALCHEMY_H as i32;
-    let wu = ALCHEMY_W as usize;
-    for y in 0..h {
-        let row = (y as usize) * wu;
-        for x in 0..w {
-            let (mut sx, mut sy) = primary.map_clamped(x, y, w, h);
-            if let Some(f2) = secondary {
-                let (bx, by) = f2.map_clamped(sx, sy, w, h);
-                sx = (bx + x) >> 1;
-                sy = (by + y) >> 1;
-            }
-            let cx = sx.clamp(0, w - 1) as usize;
-            let cy = sy.clamp(0, h - 1) as usize;
-            table[row + (x as usize)] = (cy * wu + cx) as u32;
+/// A warp table under construction. Computing it whole takes longer than a frame, so while the
+/// engine runs it grows by `ROWS_PER_TICK` rows a tick and the old warp stays in use until then.
+struct WarpBuild {
+    primary: WarpKernel,
+    secondary: Option<WarpKernel>,
+    table: Vec<u32>,
+}
+
+impl WarpBuild {
+    const ROWS_PER_TICK: usize = 30;
+
+    fn new(primary: WarpKernel, secondary: Option<WarpKernel>) -> Self {
+        Self {
+            primary,
+            secondary,
+            table: Vec::with_capacity(ALCHEMY_PIXELS),
         }
+    }
+
+    /// Computes up to `rows` more rows; `true` once the table is complete.
+    fn advance(&mut self, rows: usize) -> bool {
+        let w = ALCHEMY_W as i32;
+        let h = ALCHEMY_H as i32;
+        let first = (self.table.len() / ALCHEMY_W as usize) as i32;
+        for y in first..(first + rows as i32).min(h) {
+            for x in 0..w {
+                let (mut sx, mut sy) = self.primary.map_clamped(x, y, w, h);
+                if let Some(f2) = self.secondary {
+                    let (bx, by) = f2.map_clamped(sx, sy, w, h);
+                    sx = (bx + x) >> 1;
+                    sy = (by + y) >> 1;
+                }
+                self.table.push((sy.clamp(0, h - 1) * w + sx.clamp(0, w - 1)) as u32);
+            }
+        }
+        self.table.len() == ALCHEMY_PIXELS
     }
 }
 
@@ -1854,13 +1870,14 @@ fn build_vignette_decay() -> Vec<u8> {
 /// Crisp Alchemy feedback step: O(N) warp table gather into `surf_b`, then
 /// sharpen-preserving 4-neighbor blend `(avg4 + 2 * center) / 3` with clean
 /// `sub_sat` tail fade and gentle radial edge vignette back into `surf_a`.
+/// Returns whether anything is still lit.
 fn shift_move_bits(
     surf_a: &mut [u32],
     surf_b: &mut [u32],
     table: &[u32],
     vignette_decay: &[u8],
-    base_decay: u32,
-) {
+    base_decay: u8,
+) -> bool {
     let w = ALCHEMY_W as usize;
     let h = ALCHEMY_H as usize;
 
@@ -1870,51 +1887,127 @@ fn shift_move_bits(
     }
 
     // 2. Crisp sharpen-preserving blend `(avg4 + 2 * center) / 3` + clean tail decay
+    let mut lit = 0u32;
     for y in 1..(h - 1) {
         let row = y * w;
-        surf_a[row] = BG_BLACK;
-        surf_a[row + w - 1] = BG_BLACK;
-        for x in 1..(w - 1) {
-            let i = row + x;
-            let u = surf_b[i - w];
-            let d = surf_b[i + w];
-            let l = surf_b[i - 1];
-            let r = surf_b[i + 1];
-            let c = surf_b[i];
-
-            // Fast-path clean velvet-black negative space (~60%+ of pixels).
-            if (u | d | l | r | c) == BG_BLACK {
-                surf_a[i] = BG_BLACK;
-                continue;
-            }
-
-            let avg_r = (((u >> 16) & 0xFF)
-                + ((d >> 16) & 0xFF)
-                + ((l >> 16) & 0xFF)
-                + ((r >> 16) & 0xFF))
-                >> 2;
-            let avg_g = (((u >> 8) & 0xFF)
-                + ((d >> 8) & 0xFF)
-                + ((l >> 8) & 0xFF)
-                + ((r >> 8) & 0xFF))
-                >> 2;
-            let avg_b = ((u & 0xFF) + (d & 0xFF) + (l & 0xFF) + (r & 0xFF)) >> 2;
-
-            let cr = (c >> 16) & 0xFF;
-            let cg = (c >> 8) & 0xFF;
-            let cb = c & 0xFF;
-
-            let sub = base_decay + vignette_decay[i] as u32;
-            let out_r = ((avg_r + (cr << 1)) / 3).saturating_sub(sub);
-            let out_g = ((avg_g + (cg << 1)) / 3).saturating_sub(sub);
-            let out_b = ((avg_b + (cb << 1)) / 3).saturating_sub(sub);
-            surf_a[i] = (out_r << 16) | (out_g << 8) | out_b;
-        }
+        let out = &mut surf_a[row..row + w];
+        out[0] = BG_BLACK;
+        out[w - 1] = BG_BLACK;
+        lit |= blend_warped_row(
+            &surf_b[row - w..row],
+            &surf_b[row..row + w],
+            &surf_b[row + w..row + 2 * w],
+            &vignette_decay[row..row + w],
+            base_decay,
+            out,
+        );
     }
 
     // Border rows stay pitch black.
     surf_a[..w].fill(BG_BLACK);
     surf_a[(h - 1) * w..].fill(BG_BLACK);
+    lit != BG_BLACK
+}
+
+/// Blends pixels `from..w - 1` of one row, one after the other.
+fn blend_warped_pixels(
+    up: &[u32],
+    mid: &[u32],
+    down: &[u32],
+    vignette: &[u8],
+    base_decay: u8,
+    out: &mut [u32],
+    from: usize,
+) -> u32 {
+    let mut lit = 0u32;
+    for x in from..out.len() - 1 {
+        let (u, d, l, r, c) = (up[x], down[x], mid[x - 1], mid[x + 1], mid[x]);
+        // Fast-path clean velvet-black negative space (~60%+ of pixels).
+        if (u | d | l | r | c) == BG_BLACK {
+            out[x] = BG_BLACK;
+            continue;
+        }
+        let sub = u32::from(base_decay) + u32::from(vignette[x]);
+        let channel = |shift: u32| {
+            let at = |px: u32| (px >> shift) & 0xFF;
+            let avg = (at(u) + at(d) + at(l) + at(r)) >> 2;
+            ((avg + (at(c) << 1)) / 3).saturating_sub(sub) << shift
+        };
+        out[x] = channel(16) | channel(8) | channel(0);
+        lit |= out[x];
+    }
+    lit
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn blend_warped_row(
+    up: &[u32],
+    mid: &[u32],
+    down: &[u32],
+    vignette: &[u8],
+    base_decay: u8,
+    out: &mut [u32],
+) -> u32 {
+    blend_warped_pixels(up, mid, down, vignette, base_decay, out, 1)
+}
+
+/// The same as [`blend_warped_pixels`], four pixels at a time.
+#[cfg(target_arch = "x86_64")]
+fn blend_warped_row(
+    up: &[u32],
+    mid: &[u32],
+    down: &[u32],
+    vignette: &[u8],
+    base_decay: u8,
+    out: &mut [u32],
+) -> u32 {
+    use std::arch::x86_64::*;
+    let w = out.len();
+    assert!(up.len() == w && mid.len() == w && down.len() == w && vignette.len() == w);
+    let mut lanes = [0u32; 4];
+    let mut x = 1usize;
+    // SAFETY: SSE2 is part of the x86_64 baseline, and `x + 5 <= w` for all slices, which have
+    // the same length.
+    unsafe {
+        let load = |s: &[u32], at: usize| _mm_loadu_si128(s.as_ptr().add(at).cast());
+        let zero = _mm_setzero_si128();
+        let third = _mm_set1_epi16(0x5556);
+        let base = _mm_set1_epi8(base_decay as i8);
+        let mut lit = zero;
+        while x + 5 <= w {
+            let (u, d, c) = (load(up, x), load(down, x), load(mid, x));
+            let (l, r) = (load(mid, x - 1), load(mid, x + 1));
+            let any = _mm_or_si128(_mm_or_si128(_mm_or_si128(u, d), _mm_or_si128(l, r)), c);
+            let dst: *mut __m128i = out.as_mut_ptr().add(x).cast();
+            if _mm_movemask_epi8(_mm_cmpeq_epi32(any, zero)) == 0xFFFF {
+                _mm_storeu_si128(dst, zero);
+                x += 4;
+                continue;
+            }
+            // Every channel is at most 3 * 255 before the division, where `* 0x5556 >> 16` is
+            // exactly `/ 3`.
+            let blend = |u, d, l, r, c| {
+                let avg = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(u, d), _mm_add_epi16(l, r)), 2);
+                _mm_mulhi_epu16(_mm_add_epi16(avg, _mm_slli_epi16(c, 1)), third)
+            };
+            let lo = |v| _mm_unpacklo_epi8(v, zero);
+            let hi = |v| _mm_unpackhi_epi8(v, zero);
+            let mixed = _mm_packus_epi16(
+                blend(lo(u), lo(d), lo(l), lo(r), lo(c)),
+                blend(hi(u), hi(d), hi(l), hi(r), hi(c)),
+            );
+            let edge = _mm_cvtsi32_si128(vignette.as_ptr().add(x).cast::<i32>().read_unaligned());
+            let edge = _mm_unpacklo_epi8(edge, edge);
+            let sub = _mm_adds_epu8(_mm_unpacklo_epi16(edge, edge), base);
+            let px = _mm_subs_epu8(mixed, sub);
+            _mm_storeu_si128(dst, px);
+            lit = _mm_or_si128(lit, px);
+            x += 4;
+        }
+        _mm_storeu_si128(lanes.as_mut_ptr().cast(), lit);
+    }
+    let lit = lanes[0] | lanes[1] | lanes[2] | lanes[3];
+    lit | blend_warped_pixels(up, mid, down, vignette, base_decay, out, x)
 }
 
 // ---- Shared WMP Alchemy 1px Anti-Aliased Filament Pen ----
@@ -2701,6 +2794,7 @@ pub struct WmpAlchemyEngine {
     surf_b: Vec<u32>,
     bgra_out: Vec<u8>,
     warp_table: Vec<u32>,
+    next_warp: Option<WarpBuild>,
     vignette_decay: Vec<u8>,
 
     harmony_idx: usize,
@@ -2714,6 +2808,12 @@ pub struct WmpAlchemyEngine {
     bass_bounce: BassBounceState,
 
     accum_dt: f32,
+    /// A beat that came since the last tick; most frames of a fast display have no tick.
+    pending_beat: bool,
+    /// Every trail has faded and the picture shows it.
+    dark: bool,
+    /// The picture changed since [`Self::take_picture_changed`].
+    picture_changed: bool,
     rng: WmpRng,
 }
 
@@ -2733,7 +2833,8 @@ impl WmpAlchemyEngine {
             surf_a: vec![BG_BLACK; ALCHEMY_PIXELS],
             surf_b: vec![BG_BLACK; ALCHEMY_PIXELS],
             bgra_out,
-            warp_table: vec![0u32; ALCHEMY_PIXELS],
+            warp_table: Vec::new(),
+            next_warp: None,
             vignette_decay: build_vignette_decay(),
             harmony_idx,
             beams: BeamPair::WaveAndBalls,
@@ -2744,9 +2845,13 @@ impl WmpAlchemyEngine {
             atom_balls,
             bass_bounce: BassBounceState::new(),
             accum_dt: WMP_TICK_DT * 0.55,
+            pending_beat: false,
+            dark: true,
+            picture_changed: true,
             rng,
         };
         engine.configure_stage(false);
+        engine.finish_warp();
         engine
     }
 
@@ -2781,7 +2886,31 @@ impl WmpAlchemyEngine {
         self.atom_balls = AtomBallsState::new(&harmony, &mut self.rng);
         self.bass_bounce.reset();
         self.accum_dt = WMP_TICK_DT * 0.55;
+        self.pending_beat = false;
+        self.dark = true;
+        self.picture_changed = true;
         self.configure_stage(false);
+        self.finish_warp();
+    }
+
+    fn finish_warp(&mut self) {
+        self.advance_warp(ALCHEMY_H as usize);
+    }
+
+    fn advance_warp(&mut self, rows: usize) {
+        if let Some(mut build) = self.next_warp.take() {
+            if build.advance(rows) {
+                self.warp_table = build.table;
+            } else {
+                self.next_warp = Some(build);
+            }
+        }
+    }
+
+    /// Whether the picture changed since the last call, so an unchanged one is not sent to the GPU
+    /// again on every frame.
+    pub fn take_picture_changed(&mut self) -> bool {
+        std::mem::take(&mut self.picture_changed)
     }
 
     pub fn step(
@@ -2804,16 +2933,21 @@ impl WmpAlchemyEngine {
             0.0
         };
         self.accum_dt += dt;
-        let mut pending_beat = beat_triggered;
-        let mut ticked = false;
+        self.pending_beat = active && (self.pending_beat || beat_triggered);
+        let mut changed = false;
         while self.accum_dt >= WMP_TICK_DT {
             self.accum_dt -= WMP_TICK_DT;
-            self.tick_once(active, spec_64, wave_l, wave_r, bass_clean, pending_beat);
-            pending_beat = false;
-            ticked = true;
+            let beat = std::mem::take(&mut self.pending_beat);
+            if self.dark && !active {
+                self.bass_bounce.tick(active, bass_clean, beat);
+                continue;
+            }
+            self.tick_once(active, spec_64, wave_l, wave_r, bass_clean, beat);
+            changed = true;
         }
-        if ticked {
+        if changed {
             self.present_to_bgra();
+            self.picture_changed = true;
         }
     }
 
@@ -2883,7 +3017,7 @@ impl WmpAlchemyEngine {
         self.wonder_wave.randomize(&harmony, &mut self.rng);
         self.super_star.randomize(&harmony, &mut self.rng);
         self.atom_balls.randomize(&harmony, &mut self.rng);
-        build_warp_table(&mut self.warp_table, primary, secondary);
+        self.next_warp = Some(WarpBuild::new(primary, secondary));
     }
 
     fn tick_once(
@@ -2902,16 +3036,18 @@ impl WmpAlchemyEngine {
                 self.cycle_frames_left -= 1;
             }
         }
+        self.advance_warp(WarpBuild::ROWS_PER_TICK);
 
         // 1. Warp + crisp sharpen-preserving blend + clean sub_sat decay + edge vignette.
-        let base_decay = if active { 5 } else { 11 };
-        shift_move_bits(
+        let base_decay = if active { 5u8 } else { 11 };
+        let lit = shift_move_bits(
             &mut self.surf_a,
             &mut self.surf_b,
             &self.warp_table,
             &self.vignette_decay,
             base_decay,
         );
+        self.dark = !lit && !active;
 
         // 2. Crisp 1px anti-aliased harmonic beam synthesis when active
         if active {
@@ -2998,45 +3134,82 @@ impl WmpAlchemyEngine {
         let scale_x = sw / w as f32;
         let scale_y = sh / h as f32;
 
-        for y in 0..h {
+        let mut columns = [ZoomColumn::default(); ALCHEMY_W as usize];
+        for (x, col) in columns.iter_mut().enumerate() {
+            let sx = (left + x as f32 * scale_x).clamp(0.0, (w - 1) as f32);
+            col.x0 = sx as u16;
+            col.x1 = (col.x0 + 1).min(w as u16 - 1);
+            col.weight = ((sx - col.x0 as f32) * 256.0 + 0.5) as u16;
+        }
+        for (y, out) in self.bgra_out.chunks_exact_mut(w * 4).enumerate() {
             let sy = (top + y as f32 * scale_y).clamp(0.0, (h - 1) as f32);
             let y0 = sy as usize;
             let y1 = (y0 + 1).min(h - 1);
-            let fy_q8 = ((sy - y0 as f32) * 256.0 + 0.5) as u32;
-            let row0 = y0 * w;
-            let row1 = y1 * w;
-            let dst_row = y * w * 4;
+            let weight = ((sy - y0 as f32) * 256.0 + 0.5) as u32;
+            let row0 = &self.surf_a[y0 * w..(y0 + 1) * w];
+            let row1 = &self.surf_a[y1 * w..(y1 + 1) * w];
+            zoom_row(row0, row1, &columns, weight, out);
+        }
+    }
+}
 
-            for x in 0..w {
-                let sx = (left + x as f32 * scale_x).clamp(0.0, (w - 1) as f32);
-                let x0 = sx as usize;
-                let x1 = (x0 + 1).min(w - 1);
+/// Where an output column of the zoomed picture reads: two source columns and the Q8 weight of the
+/// second.
+#[derive(Clone, Copy, Default)]
+struct ZoomColumn {
+    x0: u16,
+    x1: u16,
+    weight: u16,
+}
 
-                let p00 = self.surf_a[row0 + x0];
-                let p10 = self.surf_a[row0 + x1];
-                let p01 = self.surf_a[row1 + x0];
-                let p11 = self.surf_a[row1 + x1];
+#[cfg(any(test, not(target_arch = "x86_64")))]
+fn zoom_row_scalar(row0: &[u32], row1: &[u32], cols: &[ZoomColumn], weight: u32, out: &mut [u8]) {
+    for (col, px) in cols.iter().zip(out.chunks_exact_mut(4)) {
+        let (x0, x1, fx) = (col.x0 as usize, col.x1 as usize, u32::from(col.weight));
+        let top = lerp_rgb_q8(row0[x0], row0[x1], fx);
+        let bottom = lerp_rgb_q8(row1[x0], row1[x1], fx);
+        px.copy_from_slice(&(lerp_rgb_q8(top, bottom, weight) | 0xFF00_0000).to_le_bytes());
+    }
+}
 
-                let o = dst_row + x * 4;
-                if (p00 | p10 | p01 | p11) == BG_BLACK {
-                    self.bgra_out[o] = 0;
-                    self.bgra_out[o + 1] = 0;
-                    self.bgra_out[o + 2] = 0;
-                    self.bgra_out[o + 3] = 255;
-                    continue;
-                }
+#[cfg(not(target_arch = "x86_64"))]
+fn zoom_row(row0: &[u32], row1: &[u32], cols: &[ZoomColumn], weight: u32, out: &mut [u8]) {
+    zoom_row_scalar(row0, row1, cols, weight, out);
+}
 
-                let fx_q8 = ((sx - x0 as f32) * 256.0 + 0.5) as u32;
-                let top_rgb = lerp_rgb_q8(p00, p10, fx_q8);
-                let bot_rgb = lerp_rgb_q8(p01, p11, fx_q8);
-                let px = lerp_rgb_q8(top_rgb, bot_rgb, fy_q8);
-
-                self.bgra_out[o] = (px & 0xFF) as u8;
-                self.bgra_out[o + 1] = ((px >> 8) & 0xFF) as u8;
-                self.bgra_out[o + 2] = ((px >> 16) & 0xFF) as u8;
-                self.bgra_out[o + 3] = 255;
+/// The same as `zoom_row_scalar` with both source rows of a pixel in one register.
+#[cfg(target_arch = "x86_64")]
+fn zoom_row(row0: &[u32], row1: &[u32], cols: &[ZoomColumn], weight: u32, out: &mut [u8]) {
+    use std::arch::x86_64::*;
+    for (col, px) in cols.iter().zip(out.chunks_exact_mut(4)) {
+        let (x0, x1) = (col.x0 as usize, col.x1 as usize);
+        let (p00, p10, p01, p11) = (row0[x0], row0[x1], row1[x0], row1[x1]);
+        let mut rgb = BG_BLACK;
+        if (p00 | p10 | p01 | p11) != BG_BLACK {
+            // SAFETY: SSE2 is part of the x86_64 baseline. A channel times 256 plus the rounding
+            // half fits 16 bits.
+            #[allow(unused_unsafe)]
+            unsafe {
+                let zero = _mm_setzero_si128();
+                let half = _mm_set1_epi16(128);
+                let pair = |a: u32, b: u32| {
+                    let both = _mm_unpacklo_epi32(
+                        _mm_cvtsi32_si128(a as i32),
+                        _mm_cvtsi32_si128(b as i32),
+                    );
+                    _mm_unpacklo_epi8(both, zero)
+                };
+                let mix = |a, b, t: u32| {
+                    let a = _mm_mullo_epi16(a, _mm_set1_epi16((256 - t) as i16));
+                    let b = _mm_mullo_epi16(b, _mm_set1_epi16(t as i16));
+                    _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(a, b), half), 8)
+                };
+                let rows = mix(pair(p00, p01), pair(p10, p11), u32::from(col.weight));
+                let done = mix(rows, _mm_unpackhi_epi64(rows, rows), weight);
+                rgb = _mm_cvtsi128_si32(_mm_packus_epi16(done, done)) as u32;
             }
         }
+        px.copy_from_slice(&(rgb | 0xFF00_0000).to_le_bytes());
     }
 }
 
@@ -3469,6 +3642,89 @@ mod tests {
                 "Alchemy preset {preset:?} did not decay smoothly on silence: live={luma_live}, silent={luma_silent}"
             );
         }
+    }
+
+    /// Pixels with bright, faint and black stretches.
+    fn noise_pixels(seed: u64, n: usize) -> Vec<u32> {
+        let mut rng = WmpRng::new(seed);
+        (0..n)
+            .map(|i| match (i / 23) % 3 {
+                0 => rng.next_u32() & 0x00FF_FFFF,
+                1 => rng.next_u32() & 0x000F_0F0F,
+                _ => BG_BLACK,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn four_pixels_at_a_time_blend_like_one_at_a_time() {
+        for w in [3usize, 6, 7, 8, 9, 720] {
+            let rows: Vec<Vec<u32>> = (1..4).map(|s| noise_pixels(s, w)).collect();
+            let vignette: Vec<u8> = (0..w).map(|x| (x % 13) as u8).collect();
+            for decay in [5u8, 11] {
+                let (mut one, mut four) = (vec![7u32; w], vec![7u32; w]);
+                let lit_one =
+                    blend_warped_pixels(&rows[0], &rows[1], &rows[2], &vignette, decay, &mut one, 1);
+                let lit_four =
+                    blend_warped_row(&rows[0], &rows[1], &rows[2], &vignette, decay, &mut four);
+                assert_eq!(one, four, "width {w}");
+                assert_eq!(lit_one, lit_four, "width {w}");
+            }
+        }
+        let (row0, row1) = (noise_pixels(4, 720), noise_pixels(5, 720));
+        let cols: Vec<ZoomColumn> = (0..720u16)
+            .map(|x| ZoomColumn { x0: x, x1: (x + 1).min(719), weight: x * 5 % 257 })
+            .collect();
+        for weight in [0u32, 1, 128, 255, 256] {
+            let (mut a, mut b) = (vec![0u8; 2880], vec![0u8; 2880]);
+            zoom_row_scalar(&row0, &row1, &cols, weight, &mut a);
+            zoom_row(&row0, &row1, &cols, weight, &mut b);
+            assert!(a == b, "vertical weight {weight}");
+        }
+    }
+
+    #[test]
+    fn alchemy_hears_a_beat_between_two_ticks() {
+        let (spec, _) = synthetic_spectrum(0.5);
+        let (wl, wr) = synthetic_waveform(0.5);
+        for beat_frame in 0..5 {
+            let mut engine = WmpAlchemyEngine::new(WmpAlchemyPreset::SwirlSilk);
+            for frame in 0..5 {
+                engine.step(1.0 / 144.0, true, &spec, &wl, &wr, 0.7, frame == beat_frame);
+            }
+            engine.step(1.0 / 144.0, true, &spec, &wl, &wr, 0.7, false);
+            engine.step(1.0 / 30.0, true, &spec, &wl, &wr, 0.7, false);
+            assert!(engine.bass_bounce.zoom < 0.96, "the beat on frame {beat_frame} was lost");
+        }
+    }
+
+    #[test]
+    fn alchemy_rests_once_dark_and_builds_the_next_warp_in_parts() {
+        let (spec, _) = synthetic_spectrum(0.5);
+        let (wl, wr) = synthetic_waveform(0.5);
+        let mut engine = WmpAlchemyEngine::new(WmpAlchemyPreset::Random);
+        let mut stage_changes = 0;
+        for _ in 0..900 {
+            let old = engine.next_warp.is_none().then(|| engine.warp_table.clone());
+            engine.step(1.0 / 30.0, true, &spec, &wl, &wr, 0.7, false);
+            if let (Some(old), Some(build)) = (old, &engine.next_warp) {
+                stage_changes += 1;
+                assert_eq!(build.table.len(), WarpBuild::ROWS_PER_TICK * ALCHEMY_W as usize);
+                assert!(old == engine.warp_table, "the old warp stays until the new one is whole");
+            }
+        }
+        assert!(stage_changes >= 2);
+
+        for _ in 0..240 {
+            engine.step(1.0 / 30.0, false, &spec, &[], &[], 0.0, false);
+        }
+        assert!(engine.dark && engine.surf_a.iter().all(|px| *px == BG_BLACK));
+        assert!(engine.take_picture_changed());
+        engine.step(1.0 / 30.0, false, &spec, &[], &[], 0.0, false);
+        assert!(!engine.take_picture_changed(), "a black picture is not drawn again");
+        engine.step(1.0 / 30.0, true, &spec, &wl, &wr, 0.7, true);
+        assert!(engine.take_picture_changed());
+        assert!(engine.surf_a.iter().any(|px| *px != BG_BLACK), "music brings it back");
     }
 
     #[test]
