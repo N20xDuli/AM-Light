@@ -353,16 +353,32 @@ pub(super) async fn scan_webdav_source(source: &LocalNasSource) -> Result<Vec<Tr
     let mut all_records: Vec<TrackRecord> = Vec::new();
     let src_name = source_display_name(source);
 
-    while let Some((dir_url, depth)) = queue.pop() {
-        if all_records.len() >= MAX_WEBDAV_FILES {
-            break;
-        }
-        let entries = match webdav_propfind(dir_url.as_str(), auth_header.as_deref(), "1").await {
-            Ok(v) => v,
-            Err(e) => {
-                if depth == 0 {
-                    return Err(e);
+    // Listings that have arrived, the next one last.
+    let mut listed: Vec<(Url, usize, Result<Vec<WebDavEntry>, String>)> = Vec::new();
+    while all_records.len() < MAX_WEBDAV_FILES {
+        if listed.is_empty() {
+            let batch = queue.split_off(queue.len().saturating_sub(WEBDAV_CONCURRENCY));
+            let auth = auth_header.as_deref();
+            listed = crate::http_client::join_ordered(batch.into_iter().map(|(url, depth)| async move {
+                let mut res = webdav_propfind(url.as_str(), auth, "1").await;
+                if res.is_err() && depth > 0 {
+                    res = webdav_propfind(url.as_str(), auth, "1").await;
                 }
+                (url, depth, res)
+            }))
+            .await;
+        }
+        let Some((dir_url, depth, listing)) = listed.pop() else {
+            break;
+        };
+        let entries = match listing {
+            Ok(v) => v,
+            Err(e) if depth == 0 => return Err(e),
+            Err(e) => {
+                // With the server gone the rest would fail one by one, and what was read so far
+                // would pass for the whole library.
+                webdav_propfind(root_url.as_str(), auth_header.as_deref(), "0").await?;
+                crate::logger::warn("local", &format!("WebDAV folder left out: {e}"));
                 continue;
             }
         };
@@ -414,7 +430,10 @@ pub(super) async fn scan_webdav_source(source: &LocalNasSource) -> Result<Vec<Tr
             }
 
             if entry.is_collection {
-                if depth < max_depth && visited_dirs.insert(entry_key) {
+                if depth < max_depth
+                    && visited_dirs.len() < MAX_WEBDAV_FOLDERS
+                    && visited_dirs.insert(entry_key)
+                {
                     if let Ok(sub_url) = Url::parse(&ensure_trailing_slash(resolved.as_str())) {
                         queue.push((sub_url, depth + 1));
                     }
@@ -842,7 +861,7 @@ pub(super) fn parse_subsonic_playlist_card(source: &LocalNasSource, v: &Value) -
     })
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct SubsonicSourceData {
     pub(super) albums: Vec<LocalCard>,
     pub(super) artists: Vec<LocalCard>,

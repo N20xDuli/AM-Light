@@ -21,7 +21,6 @@ use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag, TagType};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -372,7 +371,7 @@ fn sibling_temp_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Safely updates tags on an existing user audio file via copy -> tag -> atomic swap on Windows.
+/// Safely updates tags on an existing user audio file: copy, tag the copy, put it in place at once.
 ///
 /// Leaves the original file untouched if tagging fails or if the file is currently locked by playback.
 pub fn write_audio_tags_atomic(
@@ -384,41 +383,42 @@ pub fn write_audio_tags_atomic(
         return Err("音频文件不存在".to_string());
     }
     let tmp_path = sibling_temp_path(path, ".amtag.tmp");
-    let bak_path = sibling_temp_path(path, ".amtag.bak");
     let _ = fs::remove_file(&tmp_path);
-    let _ = fs::remove_file(&bak_path);
-
-    fs::copy(path, &tmp_path).map_err(|e| format!("创建临时副本失败: {e}"))?;
-
-    let outcome = match write_audio_tags(&tmp_path, meta, opts) {
-        Ok(o) => o,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-    };
-
-    if !outcome.wrote_tags && !outcome.wrote_cover && !outcome.wrote_lyrics {
+    let result = tag_copy_and_swap(path, &tmp_path, meta, opts);
+    if !matches!(&result, Ok(o) if wrote_anything(o)) {
         let _ = fs::remove_file(&tmp_path);
-        return Ok(outcome);
     }
+    result
+}
 
-    if let Err(e) = fs::rename(path, &bak_path) {
-        let _ = fs::remove_file(&tmp_path);
-        if is_sharing_violation(&e) {
-            return Err("音频文件正在播放或被占用，请暂停或切歌后再写入标签".to_string());
-        }
-        return Err(format!("替换音频文件失败: {e}"));
+fn wrote_anything(outcome: &TagWriteOutcome) -> bool {
+    outcome.wrote_tags || outcome.wrote_cover || outcome.wrote_lyrics
+}
+
+fn tag_copy_and_swap(
+    path: &Path,
+    tmp_path: &Path,
+    meta: &AudioTagMetadata,
+    opts: &TagWriteOptions,
+) -> Result<TagWriteOutcome, String> {
+    fs::copy(path, tmp_path).map_err(|e| format!("创建临时副本失败: {e}"))?;
+    let outcome = write_audio_tags(tmp_path, meta, opts)?;
+    if wrote_anything(&outcome) {
+        // On disk before it takes the original's place: a power cut must not leave an empty song.
+        flush_to_disk(tmp_path).map_err(|e| format!("写入新标签文件失败: {e}"))?;
+        fs::rename(tmp_path, path).map_err(|e| {
+            if is_sharing_violation(&e) {
+                "音频文件正在播放或被占用，请暂停或切歌后再写入标签".to_string()
+            } else {
+                format!("替换音频文件失败: {e}")
+            }
+        })?;
     }
-
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::rename(&bak_path, path);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("写入新标签文件失败: {e}"));
-    }
-
-    let _ = fs::remove_file(&bak_path);
     Ok(outcome)
+}
+
+fn flush_to_disk(path: &Path) -> std::io::Result<()> {
+    fs::OpenOptions::new().write(true).open(path)?.sync_all()
 }
 
 /// Atomically writes a UTF-8 sidecar `.lrc` file alongside `audio_path`.
@@ -429,33 +429,13 @@ pub fn write_sidecar_lrc(audio_path: &Path, lrc_text: &str) -> Result<PathBuf, S
     }
     let lrc_path = audio_path.with_extension("lrc");
     let part_path = sibling_temp_path(&lrc_path, ".part");
-    let bak_path = sibling_temp_path(&lrc_path, ".bak");
-    let _ = fs::remove_file(&part_path);
-    let _ = fs::remove_file(&bak_path);
-
-    {
-        let mut f = fs::File::create(&part_path)
-            .map_err(|e| format!("创建临时歌词文件失败: {e}"))?;
-        f.write_all(trimmed.as_bytes())
-            .map_err(|e| format!("写入歌词文件失败: {e}"))?;
-        f.flush()
-            .map_err(|e| format!("刷新歌词缓冲失败: {e}"))?;
-    }
-
-    if lrc_path.exists() {
-        if let Err(e) = fs::rename(&lrc_path, &bak_path) {
-            let _ = fs::remove_file(&part_path);
-            return Err(format!("更新已有歌词文件失败: {e}"));
-        }
-    }
-    if let Err(e) = fs::rename(&part_path, &lrc_path) {
-        if bak_path.exists() {
-            let _ = fs::rename(&bak_path, &lrc_path);
-        }
+    let written = fs::write(&part_path, trimmed.as_bytes())
+        .and_then(|()| flush_to_disk(&part_path))
+        .and_then(|()| fs::rename(&part_path, &lrc_path));
+    if let Err(e) = written {
         let _ = fs::remove_file(&part_path);
         return Err(format!("保存歌词文件失败: {e}"));
     }
-    let _ = fs::remove_file(&bak_path);
     Ok(lrc_path)
 }
 
@@ -838,7 +818,6 @@ mod tests {
         assert!(write_audio_tags_atomic(&bad, &sample_meta(), &TagWriteOptions::default()).is_err());
         assert_eq!(fs::read(&bad).unwrap(), orig_bytes);
         assert!(!sibling_temp_path(&bad, ".amtag.tmp").exists());
-        assert!(!sibling_temp_path(&bad, ".amtag.bak").exists());
 
         let good = dir.join("good.flac");
         fs::write(&good, minimal_flac_bytes()).unwrap();
@@ -846,7 +825,23 @@ mod tests {
             .expect("atomic write should succeed");
         assert!(out.wrote_tags);
         assert!(!sibling_temp_path(&good, ".amtag.tmp").exists());
-        assert!(!sibling_temp_path(&good, ".amtag.bak").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_file_another_program_holds_is_left_as_it_was() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let dir = temp_test_dir("held");
+        let song = dir.join("held.flac");
+        fs::write(&song, minimal_flac_bytes()).unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&song).unwrap();
+        assert!(write_audio_tags_atomic(&song, &sample_meta(), &TagWriteOptions::default()).is_err());
+        assert_eq!(fs::read(&song).unwrap(), minimal_flac_bytes());
+        assert!(!sibling_temp_path(&song, ".amtag.tmp").exists());
+        drop(held);
+        assert!(write_audio_tags_atomic(&song, &sample_meta(), &TagWriteOptions::default()).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 

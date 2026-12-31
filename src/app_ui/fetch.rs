@@ -1782,6 +1782,14 @@ impl AppUi {
     }
 
     pub fn scan_local_library(&mut self, force_rescan: bool) {
+        self.start_local_scan(if force_rescan {
+            local_media::LocalScan::Everything
+        } else {
+            local_media::LocalScan::IfNeeded
+        });
+    }
+
+    pub(in crate::app_ui) fn start_local_scan(&mut self, scan: local_media::LocalScan) {
         let sources = self.settings.local_sources.clone();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
@@ -1799,7 +1807,7 @@ impl AppUi {
         };
         self.rt.spawn(async move {
             let (_gh, _gb) = (g_home, g_browse);
-            match local_media::scan_and_fetch_home(&sources, force_rescan).await {
+            match local_media::scan_home(&sources, scan).await {
                 Ok(bundle) => {
                     let _ = tx.send(AsyncMsg::LocalHomeLoaded(bundle));
                 }
@@ -1815,7 +1823,7 @@ impl AppUi {
     pub(in crate::app_ui) fn run_queued_local_rescan(&mut self) {
         if std::mem::take(&mut self.local_rescan_queued) && !self.settings.local_sources.is_empty()
         {
-            self.scan_local_library(true);
+            self.start_local_scan(local_media::LocalScan::Folders);
         }
     }
 

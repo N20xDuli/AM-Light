@@ -4,10 +4,90 @@ use super::*;
 // Public Async API
 // ============================================================================
 
+/// What a scan reads again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalScan {
+    /// Nothing that an earlier scan of the same sources has already read.
+    IfNeeded,
+    /// Folders only: files on this computer changed, which says nothing about the servers.
+    Folders,
+    Everything,
+}
+
+#[derive(Clone)]
+pub(super) struct RemoteAnswer {
+    pub(super) url: String,
+    pub(super) user: String,
+    pub(super) recursive: bool,
+    /// The server could not be reached since.
+    pub(super) stale: bool,
+    pub(super) content: RemoteContent,
+}
+
+#[derive(Clone)]
+pub(super) enum RemoteContent {
+    WebDav(Vec<TrackRecord>),
+    Subsonic(SubsonicSourceData),
+}
+
+fn last_remote_answers() -> std::sync::MutexGuard<'static, HashMap<String, RemoteAnswer>> {
+    LAST_REMOTE_ANSWERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether a server did not answer when it was last asked.
+pub fn has_unreached_server() -> bool {
+    UNREACHED_SERVER.load(Ordering::Relaxed)
+}
+
+/// The content of a WebDAV or Subsonic source. While the server cannot be reached it is what it
+/// was before, with the reason beside it.
+async fn remote_content(
+    src: &LocalNasSource,
+    scan: LocalScan,
+) -> (Option<RemoteContent>, Option<String>) {
+    let kept = last_remote_answers()
+        .get(&src.id)
+        .filter(|a| {
+            a.url == src.path_or_url && a.user == src.username && a.recursive == src.recursive
+        })
+        .cloned();
+    if scan == LocalScan::Folders {
+        if let Some(answer) = kept.as_ref().filter(|a| !a.stale) {
+            return (Some(answer.content.clone()), None);
+        }
+    }
+    let res = match src.kind {
+        LocalSourceKind::Subsonic => {
+            fetch_subsonic_source_home(src).await.map(RemoteContent::Subsonic)
+        }
+        _ => scan_webdav_source(src).await.map(RemoteContent::WebDav),
+    };
+    match res {
+        Ok(content) => {
+            let answer = RemoteAnswer {
+                url: src.path_or_url.clone(),
+                user: src.username.clone(),
+                recursive: src.recursive,
+                stale: false,
+                content: content.clone(),
+            };
+            last_remote_answers().insert(src.id.clone(), answer);
+            (Some(content), None)
+        }
+        Err(e) => {
+            if let Some(answer) = last_remote_answers().get_mut(&src.id) {
+                answer.stale = true;
+            }
+            (kept.map(|a| a.content), Some(format!("{}: {e}", source_display_name(src))))
+        }
+    }
+}
+
 pub(super) async fn ensure_snapshot(
     sources: &[LocalNasSource],
-    force_rescan: bool,
+    scan: LocalScan,
 ) -> Result<Arc<CachedSnapshot>, String> {
+    let force_rescan = scan != LocalScan::IfNeeded;
     let fp = sources_fingerprint(sources);
     if !force_rescan {
         if let Ok(guard) = LAST_SNAPSHOT.read() {
@@ -58,53 +138,34 @@ pub(super) async fn ensure_snapshot(
         .filter(|s| matches!(s.kind, LocalSourceKind::LocalFolder | LocalSourceKind::SmbShare))
         .cloned()
         .collect();
-    let webdav_sources: Vec<LocalNasSource> = enabled
+    let remote_sources: Vec<LocalNasSource> = enabled
         .iter()
-        .filter(|s| s.kind == LocalSourceKind::WebDav)
+        .filter(|s| matches!(s.kind, LocalSourceKind::WebDav | LocalSourceKind::Subsonic))
         .cloned()
         .collect();
-    let subsonic_sources: Vec<LocalNasSource> = enabled
-        .iter()
-        .filter(|s| s.kind == LocalSourceKind::Subsonic)
-        .cloned()
-        .collect();
+    last_remote_answers().retain(|id, _| remote_sources.iter().any(|s| s.id == *id));
 
     let local_task = tokio::task::spawn_blocking(move || {
         scan_local_and_smb_sources_blocking(local_sources)
     });
 
-    let webdav_fut = async {
-        let mut recs = Vec::new();
-        let mut warns = Vec::new();
-        for src in &webdav_sources {
-            match scan_webdav_source(src).await {
-                Ok(mut r) => recs.append(&mut r),
-                Err(e) => warns.push(format!("{}: {e}", source_display_name(src))),
-            }
-        }
-        (recs, warns)
-    };
-
-    let subsonic_fut = async {
-        let mut out = Vec::new();
-        let mut warns = Vec::new();
-        for src in &subsonic_sources {
-            match fetch_subsonic_source_home(src).await {
-                Ok(d) => out.push((src.id.clone(), d)),
-                Err(e) => warns.push(format!("{}: {e}", source_display_name(src))),
-            }
-        }
-        (out, warns)
-    };
-
-    let (local_join, (mut webdav_recs, mut webdav_warns), (subsonic_data, mut sub_warns)) =
-        tokio::join!(local_task, webdav_fut, subsonic_fut);
+    let remote_fut = crate::http_client::join_ordered(remote_sources.iter().map(|src| async move {
+        (src.id.clone(), remote_content(src, scan).await)
+    }));
+    let (local_join, remote) = tokio::join!(local_task, remote_fut);
 
     let (mut all_recs, local_playlists, mut warnings, m3u_extra_recs) =
         local_join.map_err(|e| format!("本地扫描任务异常: {e}"))?;
-    all_recs.append(&mut webdav_recs);
-    warnings.append(&mut webdav_warns);
-    warnings.append(&mut sub_warns);
+    UNREACHED_SERVER.store(remote.iter().any(|(_, (_, w))| w.is_some()), Ordering::Relaxed);
+    let mut subsonic_data = Vec::new();
+    for (id, (content, warning)) in remote {
+        match content {
+            Some(RemoteContent::WebDav(mut recs)) => all_recs.append(&mut recs),
+            Some(RemoteContent::Subsonic(data)) => subsonic_data.push((id, data)),
+            None => {}
+        }
+        warnings.extend(warning);
+    }
 
     let active_source_ids: HashSet<String> = enabled.iter().map(|s| s.id.clone()).collect();
     prune_stale_runtime_caches(&all_recs, &m3u_extra_recs, &active_source_ids);
@@ -127,7 +188,15 @@ pub async fn scan_and_fetch_home(
     sources: &[LocalNasSource],
     force_rescan: bool,
 ) -> Result<LocalHomeBundle, String> {
-    let snap = ensure_snapshot(sources, force_rescan).await?;
+    let scan = if force_rescan { LocalScan::Everything } else { LocalScan::IfNeeded };
+    scan_home(sources, scan).await
+}
+
+pub async fn scan_home(
+    sources: &[LocalNasSource],
+    scan: LocalScan,
+) -> Result<LocalHomeBundle, String> {
+    let snap = ensure_snapshot(sources, scan).await?;
     let mut bundle = snap.bundle.clone();
     bundle.playlists.splice(0..0, user_playlist_cards());
     Ok(bundle)
@@ -157,7 +226,7 @@ pub(super) fn shuffle_tracks_in_place(tracks: &mut [AgentTrackInput]) {
 pub async fn fetch_radio_tracks(
     sources: &[LocalNasSource],
 ) -> Result<Vec<AgentTrackInput>, String> {
-    let snap = ensure_snapshot(sources, false).await?;
+    let snap = ensure_snapshot(sources, LocalScan::IfNeeded).await?;
     let mut tracks: Vec<AgentTrackInput> = snap.records.iter().map(|r| r.track.clone()).collect();
     let mut seen: HashSet<String> = tracks.iter().map(|t| t.id.clone()).collect();
 
@@ -207,7 +276,7 @@ pub async fn search_library(
         return Ok(LocalSearchResult::default());
     }
     let ql = q.to_lowercase();
-    let snap = ensure_snapshot(sources, false).await?;
+    let snap = ensure_snapshot(sources, LocalScan::IfNeeded).await?;
 
     let mut out = LocalSearchResult::default();
     let mut seen_songs: HashSet<String> = HashSet::new();
@@ -339,7 +408,7 @@ pub async fn fetch_detail(
                     });
                 }
             }
-            let snap = ensure_snapshot(sources, false).await?;
+            let snap = ensure_snapshot(sources, LocalScan::IfNeeded).await?;
             if let Some(rec) = snap.records.iter().find(|r| r.track.id == id) {
                 return Ok(LocalDetail {
                     id: id.to_string(),
@@ -355,7 +424,7 @@ pub async fn fetch_detail(
             Err("未找到该本地曲目".to_string())
         }
         "local-album" => {
-            let snap = ensure_snapshot(sources, false).await?;
+            let snap = ensure_snapshot(sources, LocalScan::IfNeeded).await?;
             let (card, indices) = snap
                 .album_tracks
                 .get(id)
@@ -392,7 +461,7 @@ pub async fn fetch_detail(
             })
         }
         "local-artist" => {
-            let snap = ensure_snapshot(sources, false).await?;
+            let snap = ensure_snapshot(sources, LocalScan::IfNeeded).await?;
             let (card, indices, related_albums) = snap
                 .artist_tracks
                 .get(id)
@@ -413,7 +482,7 @@ pub async fn fetch_detail(
             })
         }
         "local-folder" | "webdav-folder" => {
-            let snap = ensure_snapshot(sources, false).await?;
+            let snap = ensure_snapshot(sources, LocalScan::IfNeeded).await?;
             let (card, indices) = snap
                 .folder_tracks
                 .get(id)
@@ -445,7 +514,7 @@ pub async fn fetch_detail(
             user_playlist_detail(id).ok_or_else(|| "未找到播放列表".to_string())
         }
         "local-playlist" => {
-            let snap = ensure_snapshot(sources, false).await?;
+            let snap = ensure_snapshot(sources, LocalScan::IfNeeded).await?;
             let pl = snap
                 .local_playlists
                 .get(id)
@@ -646,7 +715,7 @@ pub async fn resolve_track_stream(
     if track_id.starts_with("local:") {
         let mut path_opt = find_local_track_path(track_id);
         if path_opt.is_none() && !sources.is_empty() {
-            let _ = ensure_snapshot(sources, false).await;
+            let _ = ensure_snapshot(sources, LocalScan::IfNeeded).await;
             path_opt = find_local_track_path(track_id);
         }
         let path = path_opt.ok_or_else(|| "找不到此文件，请重新扫描".to_string())?;
@@ -1123,6 +1192,10 @@ mod win_watcher {
     use windows::Win32::System::Threading::{
         CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        RegisterDeviceNotificationW, UnregisterDeviceNotification, DBT_DEVTYP_HANDLE,
+        DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_HANDLE, HDEVNOTIFY,
+    };
 
     // Compile-time guarantee matching Win32 `FILE_NOTIFY_INFORMATION` header layout (NextEntryOffset + Action + FileNameLength)
     const _: () = assert!(std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName) == 12);
@@ -1163,6 +1236,29 @@ mod win_watcher {
         Some(SendHandle(handle))
     }
 
+    /// Has the window asked before the device of `dir` goes away. The open folder would otherwise
+    /// keep Windows from ejecting the drive.
+    fn notify_before_removal(dir: SendHandle) -> Option<HDEVNOTIFY> {
+        let hwnd = DEVICE_NOTIFY_HWND.load(Ordering::Acquire);
+        if hwnd == 0 {
+            return None;
+        }
+        let filter = DEV_BROADCAST_HANDLE {
+            dbch_size: std::mem::size_of::<DEV_BROADCAST_HANDLE>() as u32,
+            dbch_devicetype: DBT_DEVTYP_HANDLE.0,
+            dbch_handle: dir.0,
+            ..Default::default()
+        };
+        unsafe {
+            RegisterDeviceNotificationW(
+                HANDLE(hwnd as *mut c_void),
+                &filter as *const DEV_BROADCAST_HANDLE as *const c_void,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+        }
+        .ok()
+    }
+
     fn run_dir_watch_loop(
         spec: WatchSpec,
         dir_handle: SendHandle,
@@ -1189,6 +1285,7 @@ mod win_watcher {
             }
         };
 
+        let removal = notify_before_removal(dir_handle);
         let notify_filter = FILE_NOTIFY_CHANGE_FILE_NAME
             | FILE_NOTIFY_CHANGE_DIR_NAME
             | FILE_NOTIFY_CHANGE_LAST_WRITE
@@ -1347,6 +1444,9 @@ mod win_watcher {
         }
 
         unsafe {
+            if let Some(removal) = removal {
+                let _ = UnregisterDeviceNotification(removal);
+            }
             let _ = CloseHandle(dir_event);
             let _ = CloseHandle(dir_handle.0);
         }
@@ -1479,6 +1579,11 @@ mod win_watcher {
             })
         }
 
+        /// `false` once a folder stopped being watched, as after its drive was unplugged.
+        pub fn is_complete(&self) -> bool {
+            self.workers.iter().all(|w| !w.is_finished())
+        }
+
         pub fn stop(mut self) {
             unsafe {
                 let _ = SetEvent(self.cancel_event.0);
@@ -1511,6 +1616,10 @@ mod win_watcher {
             None
         }
 
+        pub fn is_complete(&self) -> bool {
+            true
+        }
+
         pub fn stop(self) {}
     }
 }
@@ -1525,6 +1634,24 @@ pub(super) struct WatcherManagerState {
 
 pub(super) static WATCHER_MANAGER: Lazy<Mutex<WatcherManagerState>> =
     Lazy::new(|| Mutex::new(WatcherManagerState::default()));
+/// The window that hears about drives that are about to be removed.
+static DEVICE_NOTIFY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+pub fn set_device_notify_window(hwnd: isize) {
+    DEVICE_NOTIFY_HWND.store(hwnd, Ordering::Release);
+}
+
+/// Whether an enabled source is on one of the drives in `drive_mask` (bit 0 is `A:`).
+pub fn has_source_on_drives(sources: &[LocalNasSource], drive_mask: u32) -> bool {
+    sources.iter().filter(|s| s.enabled && s.kind == LocalSourceKind::LocalFolder).any(|s| {
+        let key = canonical_path_key(&normalize_local_or_smb_path(&s.path_or_url));
+        match key.as_bytes() {
+            [drive @ b'a'..=b'z', b':', ..] => drive_mask & (1 << (drive - b'a')) != 0,
+            _ => false,
+        }
+    })
+}
+
 pub(super) static WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Starts or updates the native real-time directory watcher covering all enabled `LocalFolder`
@@ -1541,7 +1668,8 @@ pub fn start_or_update_watcher(
     let new_specs = build_watch_specs(sources, lyrics_dirs);
     let mut mgr = WATCHER_MANAGER.lock().unwrap_or_else(|e| e.into_inner());
 
-    if mgr.specs == new_specs && (mgr.active.is_some() || new_specs.is_empty()) {
+    let running = mgr.active.as_ref().is_some_and(LocalLibraryWatcher::is_complete);
+    if mgr.specs == new_specs && (running || (mgr.active.is_none() && new_specs.is_empty())) {
         return;
     }
 

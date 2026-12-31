@@ -1102,6 +1102,37 @@ fn test_embedded_lyrics_flac_ogg_vorbis_and_mp4_lyr_and_size_cap() {
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
+/// A cover of more than 2 MB in front of the lyrics must not hide them.
+#[test]
+fn embedded_lyrics_behind_a_large_cover_are_found() {
+    use std::io::Cursor;
+    let cover = vec![0x55u8; 3 * 1024 * 1024];
+    let find = |bytes: Vec<u8>, ext: &str| {
+        let size = bytes.len() as u64;
+        extract_embedded_lyrics_from_reader(&mut Cursor::new(bytes), ext, size)
+    };
+    let text = "[00:01.00]Behind the cover";
+    let uslt = [b"\x03eng\0".as_slice(), text.as_bytes()].concat();
+
+    for version in [3u8, 4] {
+        let frame = if version == 3 { make_id3_frame_v23 } else { make_id3_frame_v24 };
+        let frames = [frame(b"APIC", &cover), frame(b"USLT", &uslt)].concat();
+        let size = encode_synchsafe(frames.len() as u32);
+        let tag = [b"ID3".as_slice(), &[version, 0, 0], &size, &frames].concat();
+        assert_eq!(find(tag.clone(), "mp3").as_deref(), Some(text), "ID3v2.{version}");
+        assert_eq!(find([tag, b"fLaC".to_vec()].concat(), "flac").as_deref(), Some(text));
+    }
+
+    let atom = |name: &[u8], body: &[u8]| {
+        [&(body.len() as u32 + 8).to_be_bytes(), name, body].concat()
+    };
+    let data = |body: &[u8]| atom(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0], body].concat());
+    let ilst = [atom(b"covr", &data(&cover)), atom(b"\xA9lyr", &data(text.as_bytes()))].concat();
+    let meta = [[0u8; 4].to_vec(), atom(b"ilst", &ilst)].concat();
+    let m4a = atom(b"moov", &atom(b"udta", &atom(b"meta", &meta)));
+    assert_eq!(find(m4a, "m4a").as_deref(), Some(text));
+}
+
 #[test]
 fn test_native_directory_watcher_detects_audio_and_lyrics_and_stops_cleanly() {
     let tmp_dir = std::env::temp_dir().join(format!(
@@ -2456,4 +2487,275 @@ fn a_song_by_two_artists_is_listed_under_both() {
     artists.sort();
     let want = [("A", 1), ("AC/DC", 1), ("周杰伦", 2), ("费玉清", 1)];
     assert_eq!(artists, want.map(|(name, n)| (name.to_string(), n)));
+}
+
+fn test_source(kind: LocalSourceKind, path_or_url: &str) -> LocalNasSource {
+    LocalNasSource {
+        id: make_source_id(kind, path_or_url),
+        name: "Test".to_string(),
+        kind,
+        path_or_url: path_or_url.to_string(),
+        username: String::new(),
+        password: String::new(),
+        enabled: true,
+        recursive: true,
+    }
+}
+
+#[test]
+fn songs_of_an_unplugged_drive_stay_and_those_of_a_deleted_folder_go() {
+    let dir = std::env::temp_dir().join(format!("amlight_offline_{}", std::process::id()));
+    let music = dir.join("Music");
+    let index = dir.join("index.json");
+    fs::create_dir_all(music.join("Album")).unwrap();
+    fs::write(music.join("Album").join("01 Song.wav"), build_test_wav(44_100, 2, 16, 1)).unwrap();
+    let here = test_source(LocalSourceKind::LocalFolder, music.to_str().unwrap());
+    let scan = |src: &LocalNasSource| {
+        scan_local_and_smb_sources_with_index(vec![src.clone()], Some(index.clone()))
+    };
+    assert_eq!(scan(&here).0.len(), 1);
+
+    // The same library on a drive that is not there.
+    let mut saved = load_disk_index_from_path(&index);
+    let (root, root_key) = (music.to_str().unwrap().to_string(), canonical_path_key(&music));
+    let moved: HashMap<String, DiskIndexEntry> = (saved.entries.iter())
+        .map(|(key, e)| {
+            let mut e = e.clone();
+            e.path = e.path.map(|p| p.replace(&root, r"Q:\Music"));
+            (key.replace(&root_key, r"q:\music"), e)
+        })
+        .collect();
+    saved.entries.extend(moved);
+    save_disk_index_to_path(&index, &saved).unwrap();
+    let away = test_source(LocalSourceKind::LocalFolder, r"Q:\Music");
+    for _ in 0..2 {
+        let (records, _, warnings, _) = scan(&away);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].source_id, away.id);
+        assert_eq!(records[0].local_path.as_deref(), Some(Path::new(r"Q:\Music\Album\01 Song.wav")));
+        assert_eq!(records[0].folder_name, "Album");
+        assert_eq!(warnings.len(), 1);
+    }
+
+    fs::write(music.join("Album").join("02 Song.wav"), build_test_wav(44_100, 2, 16, 1)).unwrap();
+    assert_eq!(scan(&here).0.len(), 2);
+    fs::remove_dir_all(&music).unwrap();
+    assert!(scan(&here).0.is_empty(), "the drive is there, the folder was deleted");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sources_are_found_by_the_drive_they_are_on() {
+    let on_e = test_source(LocalSourceKind::LocalFolder, r"E:\Music");
+    let share = test_source(LocalSourceKind::LocalFolder, r"\\nas\music");
+    let mut off = on_e.clone();
+    off.enabled = false;
+    assert!(has_source_on_drives(&[share.clone(), on_e.clone()], 1 << 4));
+    assert!(!has_source_on_drives(&[share, on_e], 1 << 5));
+    assert!(!has_source_on_drives(&[off], 1 << 4));
+}
+
+/// Serves `folders` songs, each in a folder of its own, until it is told to break off.
+async fn webdav_test_server(
+    folders: usize,
+) -> (String, Arc<AtomicBool>, Arc<std::sync::atomic::AtomicUsize>) {
+    webdav_test_server_lasting(folders, usize::MAX).await
+}
+
+/// Breaks off by itself after `lasts` answers.
+async fn webdav_test_server_lasting(
+    folders: usize,
+    lasts: usize,
+) -> (String, Arc<AtomicBool>, Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/dav", listener.local_addr().unwrap());
+    let down = Arc::new(AtomicBool::new(false));
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (is_down, count) = (down.clone(), asked.clone());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let is_down =
+                count.fetch_add(1, Ordering::Relaxed) >= lasts || is_down.load(Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if is_down {
+                    return;
+                }
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let item = |href: String, dir: bool| {
+                    let kind = if dir { "<d:collection/>" } else { "" };
+                    format!("<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype>{kind}</d:resourcetype></d:prop></d:propstat></d:response>")
+                };
+                let items: String = if path == "/dav/" {
+                    (0..folders).map(|i| item(format!("/dav/a{i}/"), true)).collect()
+                } else {
+                    item(format!("{path}song.mp3"), false)
+                };
+                let body = format!("<d:multistatus xmlns:d=\"DAV:\">{items}</d:multistatus>");
+                let answer = format!(
+                    "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    (url, down, asked)
+}
+
+#[tokio::test]
+async fn a_server_is_not_asked_about_local_files_and_keeps_its_songs_while_it_is_away() {
+    let (url, down, asked) = webdav_test_server(9).await;
+    let src = test_source(LocalSourceKind::WebDav, &url);
+    let songs = |snap: Arc<CachedSnapshot>| {
+        snap.records.iter().filter(|r| r.source_id == src.id).count()
+    };
+    let sources = [src.clone()];
+    assert_eq!(songs(ensure_snapshot(&sources, LocalScan::Everything).await.unwrap()), 9);
+    let after_first = asked.load(Ordering::Relaxed);
+    assert_eq!(after_first, 10);
+    assert_eq!(songs(ensure_snapshot(&sources, LocalScan::Folders).await.unwrap()), 9);
+    assert_eq!(asked.load(Ordering::Relaxed), after_first);
+
+    down.store(true, Ordering::Relaxed);
+    let away = ensure_snapshot(&sources, LocalScan::Everything).await.unwrap();
+    assert_eq!(songs(away), 9);
+    assert!(has_unreached_server());
+    // Now that it was away, the next change is a reason to ask again.
+    let before = asked.load(Ordering::Relaxed);
+    assert_eq!(songs(ensure_snapshot(&sources, LocalScan::Folders).await.unwrap()), 9);
+    assert!(asked.load(Ordering::Relaxed) > before);
+}
+
+#[tokio::test]
+async fn a_server_that_goes_away_during_the_scan_is_not_taken_for_a_small_one() {
+    let (url, _, asked) = webdav_test_server_lasting(200, 6).await;
+    let src = test_source(LocalSourceKind::WebDav, &url);
+    assert!(scan_webdav_source(&src).await.is_err());
+    assert!(asked.load(Ordering::Relaxed) < 30, "gives up instead of asking for every folder");
+}
+
+#[test]
+fn damaged_files_are_read_without_a_panic() {
+    let mp4_box = |name: &[u8; 4], body: &[u8]| {
+        [&(body.len() as u32 + 8).to_be_bytes(), name.as_slice(), body].concat()
+    };
+    let chunk = |name: &[u8; 4], body: &[u8]| {
+        [name.as_slice(), &(body.len() as u32).to_be_bytes(), body].concat()
+    };
+    let lyrics = id3_text(b"USLT", 3, b"eng\0[00:01.00]one\n[00:02.00]two");
+    let sylt = id3_text(b"SYLT", 1, b"eng\x02\x01\xFF\xFE\0\0\xFF\xFEa\0\0\0\0\0\0\x01");
+    let picture = [b"\0image/png\0\x03\0".as_slice(), &fake_png_bytes()].concat();
+    let id3 = |version| {
+        id3_tag(version, &[
+            id3_text(b"TPE1", 3, "周杰伦\0费玉清".as_bytes()),
+            id3_text(b"TIT2", 1, b"\xFF\xFEa\0b\0"),
+            id3_text(b"TRCK", 0, b"3/12"),
+            id3_text(b"TXXX", 3, b"replaygain_track_gain\0-7.1 dB"),
+            lyrics.clone(),
+            sylt.clone(),
+            make_id3_frame_v23(b"APIC", &picture),
+        ])
+    };
+    let comments = |entries: &[&str]| {
+        let mut out = [&4u32.to_le_bytes(), b"test".as_slice(), &(entries.len() as u32).to_le_bytes()].concat();
+        for e in entries {
+            out.extend_from_slice(&(e.len() as u32).to_le_bytes());
+            out.extend_from_slice(e.as_bytes());
+        }
+        out
+    };
+    let comments = comments(&["TITLE=歌", "ARTIST=A", "DATE=2003-07-31", "TRACKNUMBER=1/11", "LYRICS=[00:01.00]one\n[00:02.00]two"]);
+    let flac_block = |kind: u8, body: &[u8]| {
+        [&[kind], &(body.len() as u32).to_be_bytes()[1..], body].concat()
+    };
+    let flac_picture = [
+        &3u32.to_be_bytes(), &9u32.to_be_bytes(), b"image/png".as_slice(), &0u32.to_be_bytes(),
+        &[0; 16], &(fake_png_bytes().len() as u32).to_be_bytes(), &fake_png_bytes(),
+    ].concat();
+    let stream_info = [0x10, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0x0A, 0xC4, 0x42, 0xF0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let flac = [
+        b"fLaC".to_vec(), flac_block(0, &stream_info), flac_block(6, &flac_picture), flac_block(0x84, &comments),
+    ].concat();
+    let text_atom = |name: &[u8; 4], text: &[u8]| {
+        mp4_box(name, &mp4_box(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0], text].concat()))
+    };
+    let ilst = mp4_box(b"ilst", &[
+        text_atom(b"\xA9nam", b"Song"),
+        text_atom(b"trkn", &[0, 0, 0, 3, 0, 9, 0, 0]),
+        text_atom(b"covr", &fake_jpeg_bytes()),
+        text_atom(b"\xA9lyr", b"[00:01.00]one\n[00:02.00]two"),
+    ].concat());
+    let sound = mp4_box(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1], mp4_box(b"alac", &[0x11; 64]).as_slice()].concat());
+    let trak = mp4_box(b"trak", &mp4_box(b"mdia", &mp4_box(b"minf", &mp4_box(b"stbl", &sound))));
+    let udta = mp4_box(b"udta", &mp4_box(b"meta", &[&[0; 4], ilst.as_slice()].concat()));
+    let moov = mp4_box(b"moov", &[mp4_box(b"mvhd", &[1; 100]), trak, udta].concat());
+    let m4a = [mp4_box(b"ftyp", b"M4A \0\0\0\0M4A "), moov].concat();
+    let mut wav = build_test_wav(8_000, 1, 8, 1);
+    wav.extend_from_slice(b"id3 ");
+    wav.extend_from_slice(&(id3(3).len() as u32).to_le_bytes());
+    wav.extend_from_slice(&id3(3));
+    let aiff_body = [
+        b"AIFF".to_vec(),
+        chunk(b"COMM", &[0, 2, 0, 0, 0xAC, 0x44, 0, 16, 0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]),
+        chunk(b"NAME", b"Song"),
+        chunk(b"ID3 ", &id3(4)),
+    ].concat();
+    let mp3 = |version| [id3(version), [&[0xFF, 0xFB, 0x90, 0x64], [0u8; 413].as_slice()].concat().repeat(3)].concat();
+    let seeds = [
+        ("mp3", mp3(3)),
+        ("mp3", mp3(4)),
+        ("mp3", [id3(2), vec![0xFF, 0xFB]].concat()),
+        ("flac", flac),
+        ("m4a", m4a),
+        ("wav", wav),
+        ("aiff", chunk(b"FORM", &aiff_body)),
+        ("opus", build_test_ogg_opus_with_picture("Song", "A", "B", &fake_png_bytes())),
+    ];
+
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n.max(1) as u64) as usize
+    };
+    for (ext, whole) in &seeds {
+        for round in 0..1500 {
+            let mut data = whole.clone();
+            // The fields that say how long something is are near the front.
+            let reach = if round % 2 == 0 { data.len() } else { data.len().min(200) };
+            for _ in 0..1 + random(4) {
+                let at = random(reach);
+                match random(4) {
+                    0 => data[at] = random(256) as u8,
+                    1 => {
+                        let n = [0u32, 1, 7, 8, 0x7FFF_FFFF, u32::MAX, u32::MAX - 7][random(7)];
+                        let end = (at + 4).min(data.len());
+                        data[at..end].copy_from_slice(&n.to_be_bytes()[..end - at]);
+                    }
+                    2 => data[at] ^= 1 << random(8),
+                    _ => data.extend_from_within(at..),
+                }
+            }
+            if random(3) == 0 {
+                data.truncate(random(data.len()));
+            }
+            let size = data.len() as u64;
+            let mut file = std::io::Cursor::new(data);
+            let _ = match *ext {
+                "mp3" => parse_mp3_reader(&mut file, size),
+                "flac" => parse_flac_reader(&mut file, size),
+                "m4a" => parse_mp4_reader(&mut file, size),
+                "wav" => parse_wav_reader(&mut file, size),
+                "aiff" => parse_aiff_reader(&mut file, size),
+                _ => parse_ogg_reader(&mut file, size, ext),
+            };
+            file.set_position(0);
+            let _ = extract_embedded_lyrics_from_reader(&mut file, ext, size);
+        }
+    }
 }

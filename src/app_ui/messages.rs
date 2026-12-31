@@ -1153,12 +1153,16 @@ impl AppUi {
                         self.sync_local_library_watcher_and_lyrics_index();
                     }
                 }
+                AsyncMsg::BackOnline => self.on_back_online(),
+                AsyncMsg::LocalFoldersUnwatched => {
+                    self.sync_local_library_watcher_and_lyrics_index();
+                }
                 AsyncMsg::LocalLibraryWatchTriggered(ev) => {
                     if ev.audio_changed && !self.settings.local_sources.is_empty() {
                         if self.local_scanning {
                             self.local_rescan_queued = true;
                         } else {
-                            self.scan_local_library(true);
+                            self.start_local_scan(local_media::LocalScan::Folders);
                         }
                     }
                     if ev.lyrics_changed {

@@ -301,8 +301,7 @@ pub(super) fn extract_id3v2_lyrics_bytes(data: &[u8]) -> Option<String> {
     let tag_size = decode_synchsafe_u32([data[6], data[7], data[8], data[9]]) as usize;
     let body_end = 10usize
         .saturating_add(tag_size)
-        .min(data.len())
-        .min(MAX_EMBEDDED_LYRICS_TAG_BYTES);
+        .min(data.len());
     if body_end <= 10 {
         return None;
     }
@@ -436,8 +435,13 @@ pub(super) fn extract_vorbis_comment_lyrics_block(block: &[u8]) -> Option<String
             u32::from_le_bytes([block[pos], block[pos + 1], block[pos + 2], block[pos + 3]])
                 as usize;
         pos += 4;
-        if len > MAX_EMBEDDED_LYRICS_TAG_BYTES || pos + len > block.len() {
+        if pos + len > block.len() {
             break;
+        }
+        // A cover, not lyrics.
+        if len > MAX_EMBEDDED_LYRICS_TAG_BYTES {
+            pos += len;
+            continue;
         }
         let kv = String::from_utf8_lossy(&block[pos..pos + len]);
         pos += len;
@@ -471,26 +475,69 @@ pub(super) fn extract_vorbis_comment_lyrics_block(block: &[u8]) -> Option<String
     syllable_best.or(synced_best).or(lyrics_primary).or(lyrics_unsynced)
 }
 
+/// Reads the ID3v2 tag behind its `head`, leaving out large frames without lyrics: a cover of some
+/// megabytes in front of the lyrics must not hide them.
+fn read_id3v2_lyrics_frames<R: Read + Seek>(reader: &mut R, head: [u8; 10]) -> Option<String> {
+    let tag_size = decode_synchsafe_u32([head[6], head[7], head[8], head[9]]) as u64;
+    let (version, flags) = (head[3], head[5]);
+    let mut tag = head.to_vec();
+    // The sizes of such a v2.3 tag count bytes that only exist once it is decoded as a whole.
+    let whole_tag_encoded = version == 3 && flags & 0x80 != 0;
+    if tag_size <= MAX_EMBEDDED_LYRICS_TAG_BYTES as u64 || whole_tag_encoded {
+        let size = tag_size.min(MAX_TAG_WITH_COVERS_BYTES);
+        reader.by_ref().take(size).read_to_end(&mut tag).ok()?;
+        return extract_id3v2_lyrics_bytes(&tag);
+    }
+
+    let mut left = tag_size;
+    if flags & 0x40 != 0 {
+        let mut size = [0u8; 4];
+        reader.read_exact(&mut size).ok()?;
+        let rest = if version == 4 {
+            decode_synchsafe_u32(size).saturating_sub(4)
+        } else {
+            u32::from_be_bytes(size)
+        } as u64;
+        reader.seek(SeekFrom::Current(rest as i64)).ok()?;
+        left = left.saturating_sub(4 + rest);
+    }
+    while left > 10 {
+        let mut frame = [0u8; 10];
+        if reader.read_exact(&mut frame).is_err() || frame[0] == 0 {
+            break;
+        }
+        left -= 10;
+        let size = [frame[4], frame[5], frame[6], frame[7]];
+        let plain = u32::from_be_bytes(size) as u64;
+        let size = if version == 4 && (size.iter().all(|b| b & 0x80 == 0) || plain > left) {
+            decode_synchsafe_u32(size) as u64
+        } else {
+            plain
+        }
+        .min(left);
+        left -= size;
+        let is_lyrics = matches!(&frame[..4], b"USLT" | b"SYLT");
+        if is_lyrics && tag.len() as u64 + size <= MAX_EMBEDDED_LYRICS_TAG_BYTES as u64 {
+            tag.extend_from_slice(&frame);
+            reader.by_ref().take(size).read_to_end(&mut tag).ok()?;
+        } else {
+            reader.seek(SeekFrom::Current(size as i64)).ok()?;
+        }
+    }
+    tag[5] = flags & !0x40;
+    let size = (tag.len() - 10) as u32;
+    for (i, byte) in tag[6..10].iter_mut().enumerate() {
+        *byte = (size >> (21 - 7 * i)) as u8 & 0x7F;
+    }
+    extract_id3v2_lyrics_bytes(&tag)
+}
+
 pub(super) fn extract_mp3_embedded_lyrics<R: Read + Seek>(reader: &mut R) -> Option<String> {
     let mut head10 = [0u8; 10];
     if reader.read_exact(&mut head10).is_err() || &head10[0..3] != b"ID3" {
         return None;
     }
-    let tag_size = decode_synchsafe_u32([head10[6], head10[7], head10[8], head10[9]]) as usize;
-    let to_read = 10usize
-        .saturating_add(tag_size)
-        .min(MAX_EMBEDDED_LYRICS_TAG_BYTES);
-    let mut tag_buf = vec![0u8; to_read];
-    tag_buf[..10].copy_from_slice(&head10);
-    let mut filled = 10usize;
-    while filled < to_read {
-        match reader.read(&mut tag_buf[filled..]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => filled += n,
-        }
-    }
-    tag_buf.truncate(filled);
-    extract_id3v2_lyrics_bytes(&tag_buf)
+    read_id3v2_lyrics_frames(reader, head10)
 }
 
 pub(super) fn extract_flac_embedded_lyrics<R: Read + Seek>(reader: &mut R) -> Option<String> {
@@ -504,14 +551,10 @@ pub(super) fn extract_flac_embedded_lyrics<R: Read + Seek>(reader: &mut R) -> Op
         let mut rest6 = [0u8; 6];
         if reader.read_exact(&mut rest6).is_ok() {
             let tag_size = decode_synchsafe_u32([rest6[2], rest6[3], rest6[4], rest6[5]]) as usize;
-            let to_read = 10usize
-                .saturating_add(tag_size)
-                .min(MAX_EMBEDDED_LYRICS_TAG_BYTES);
-            let mut buf = vec![0u8; to_read];
-            buf[0..4].copy_from_slice(&magic);
-            buf[4..10].copy_from_slice(&rest6);
-            let _ = reader.read_exact(&mut buf[10..]);
-            id3_fallback = extract_id3v2_lyrics_bytes(&buf);
+            let mut head = [0u8; 10];
+            head[0..4].copy_from_slice(&magic);
+            head[4..10].copy_from_slice(&rest6);
+            id3_fallback = read_id3v2_lyrics_frames(reader, head);
             let _ = reader.seek(SeekFrom::Start(10u64.saturating_add(tag_size as u64)));
             if reader.read_exact(&mut magic).is_err() {
                 return id3_fallback;
@@ -552,14 +595,14 @@ pub(super) fn extract_flac_embedded_lyrics<R: Read + Seek>(reader: &mut R) -> Op
 }
 
 pub(super) fn extract_ogg_embedded_lyrics<R: Read + Seek>(reader: &mut R, file_size: u64) -> Option<String> {
-    // Reassemble logical Ogg packets across pages up to MAX_EMBEDDED_LYRICS_TAG_BYTES
+    // The comment packet holds the cover too, so it may span many pages of up to 64 KB.
     let mut cur_packet: Vec<u8> = Vec::new();
     let mut packets_seen = 0usize;
     let mut total_read = 0usize;
     let mut valid_ogg = false;
 
-    for _ in 0..128 {
-        if total_read >= MAX_EMBEDDED_LYRICS_TAG_BYTES {
+    for _ in 0..1024 {
+        if total_read >= MAX_TAG_WITH_COVERS_BYTES as usize {
             break;
         }
         let mut hdr = [0u8; 27];
@@ -576,7 +619,7 @@ pub(super) fn extract_ogg_embedded_lyrics<R: Read + Seek>(reader: &mut R, file_s
             break;
         }
         let page_payload_len: usize = lacing.iter().map(|&b| b as usize).sum();
-        if total_read.saturating_add(page_payload_len) > MAX_EMBEDDED_LYRICS_TAG_BYTES {
+        if total_read.saturating_add(page_payload_len) > MAX_TAG_WITH_COVERS_BYTES as usize {
             break;
         }
         let mut page_data = vec![0u8; page_payload_len];
@@ -591,7 +634,7 @@ pub(super) fn extract_ogg_embedded_lyrics<R: Read + Seek>(reader: &mut R, file_s
             if offset + seg_len > page_data.len() {
                 break;
             }
-            if cur_packet.len().saturating_add(seg_len) <= MAX_EMBEDDED_LYRICS_TAG_BYTES {
+            if cur_packet.len().saturating_add(seg_len) <= MAX_TAG_WITH_COVERS_BYTES as usize {
                 cur_packet.extend_from_slice(&page_data[offset..offset + seg_len]);
             }
             offset += seg_len;
@@ -762,13 +805,27 @@ pub(super) fn walk_mp4_boxes_for_lyrics<R: Read + Seek>(
                 }
             }
             b"ilst" => {
-                let ilst_len = box_end.saturating_sub(body_start) as usize;
-                if ilst_len > 0 && ilst_len <= MAX_EMBEDDED_LYRICS_TAG_BYTES {
-                    let mut ilst = vec![0u8; ilst_len];
-                    if reader.seek(SeekFrom::Start(body_start)).is_ok()
-                        && reader.read_exact(&mut ilst).is_ok()
+                // Only the lyrics are read: the cover next to them often has several megabytes.
+                let mut item = body_start;
+                while item + 8 <= box_end {
+                    let mut head = [0u8; 8];
+                    if reader.seek(SeekFrom::Start(item)).is_err()
+                        || reader.read_exact(&mut head).is_err()
                     {
-                        if let Some(found) = parse_mp4_ilst_lyrics(&ilst) {
+                        break;
+                    }
+                    let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64;
+                    if size < 8 || item + size > box_end {
+                        break;
+                    }
+                    item += size;
+                    if &head[4..] == b"\xA9lyr" && size <= MAX_EMBEDDED_LYRICS_TAG_BYTES as u64 {
+                        let mut atom = head.to_vec();
+                        atom.resize(size as usize, 0);
+                        if reader.read_exact(&mut atom[8..]).is_err() {
+                            break;
+                        }
+                        if let Some(found) = parse_mp4_ilst_lyrics(&atom) {
                             return Some(found);
                         }
                     }
@@ -819,13 +876,9 @@ pub(super) fn extract_wav_embedded_lyrics<R: Read + Seek>(reader: &mut R, file_s
             advance = ds64_data_size;
         } else if (&cid == b"id3 " || &cid == b"ID3 ")
             && csize >= 10
-            && csize <= MAX_EMBEDDED_LYRICS_TAG_BYTES as u64
         {
-            let mut id3_buf = vec![0u8; csize as usize];
-            if reader.read_exact(&mut id3_buf).is_ok() {
-                if let Some(found) = extract_id3v2_lyrics_bytes(&id3_buf) {
-                    return Some(found);
-                }
+            if let Some(found) = extract_mp3_embedded_lyrics(reader) {
+                return Some(found);
             }
         }
         let padded = advance.saturating_add(advance & 1);
@@ -866,13 +919,9 @@ pub(super) fn extract_aiff_embedded_lyrics<R: Read + Seek>(reader: &mut R, file_
 
         if (&cid == b"ID3 " || &cid == b"id3 ")
             && csize >= 10
-            && csize <= MAX_EMBEDDED_LYRICS_TAG_BYTES as u64
         {
-            let mut id3_buf = vec![0u8; csize as usize];
-            if reader.read_exact(&mut id3_buf).is_ok() {
-                if let Some(found) = extract_id3v2_lyrics_bytes(&id3_buf) {
-                    return Some(found);
-                }
+            if let Some(found) = extract_mp3_embedded_lyrics(reader) {
+                return Some(found);
             }
         }
     }
@@ -927,7 +976,7 @@ pub(super) fn extract_embedded_lyrics_from_reader<R: Read + Seek>(
 /// - ID3v2 `USLT` (UTF-8 / UTF-16 BOM / UTF-16BE / Latin-1) and `SYLT` (converted to `[mm:ss.xx]` LRC) in MP3/WAV/AIFF/FLAC,
 /// - FLAC & Ogg Vorbis Comment `LYRICS` / `UNSYNCEDLYRICS`,
 /// - MP4 / M4A / ALAC `©lyr` atom inside `moov/udta/meta/ilst`.
-/// Strictly bounded to `2 MiB` tag reads so corrupted files can never OOM.
+/// Lyrics are bounded to 2 MiB and whole tags to 32 MiB, so corrupted files can never OOM.
 pub fn extract_embedded_lyrics(path: &Path) -> Option<String> {
     let file_size = fs::metadata(path).ok()?.len();
     if file_size == 0 {
@@ -1348,15 +1397,9 @@ pub(super) fn build_local_track_record(
     let file_size = meta_fs.len();
     let mtime_secs = mtime_secs_from_meta(meta_fs);
     let canon_key = canonical_path_key(path);
-    let track_id = make_local_track_id(path);
     let parent_dir = path.parent().unwrap_or_else(|| Path::new(""));
-    let folder_name = parent_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| parent_dir.to_string_lossy().to_string());
-    let folder_id = format!("fld-{}", &md5_hex(canonical_path_key(parent_dir).as_bytes())[..16]);
+    let folder_name = folder_display_name(parent_dir);
+    let written_path = path.to_str().filter(|p| *p != canon_key).map(str::to_string);
 
     // Try incremental disk cache first (self-healing if cached `local-art://` file was pruned!).
     // Scans pass a once-per-scan `local_art_cache` key snapshot so liveness is an O(1) RAM lookup
@@ -1379,16 +1422,19 @@ pub(super) fn build_local_track_record(
             .artwork_url
             .as_deref()
             .is_some_and(|u| u.starts_with("local-art://emb-"));
+        let mut changed = hit.path != written_path;
+        hit.path = written_path;
         if !is_embedded {
             let images = sidecar_images_signature(path, dir_cache);
             if hit.sidecar_images != images {
                 hit.artwork_url = find_local_artwork_for_path(path, None, dir_cache);
                 hit.sidecar_images = images;
-                if let Some(idx) = disk_index {
-                    idx.entries.insert(canon_key, hit.clone());
-                    *index_dirty = true;
-                }
+                changed = true;
             }
+        }
+        if let Some(idx) = disk_index.filter(|_| changed) {
+            idx.entries.insert(canon_key, hit.clone());
+            *index_dirty = true;
         }
         hit
     } else {
@@ -1451,6 +1497,7 @@ pub(super) fn build_local_track_record(
             sidecar_images,
             album_from_tag,
             plays_in_parts: None,
+            path: written_path,
         };
         if let Some(idx) = disk_index {
             idx.entries.insert(canon_key, new_entry.clone());
@@ -1471,6 +1518,30 @@ pub(super) fn build_local_track_record(
         }
     }
 
+    let rec = record_from_entry(path, ext, entry, source_id, source_kind);
+    store_track_record(&rec);
+    Some(rec)
+}
+
+fn folder_display_name(dir: &Path) -> String {
+    dir.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| dir.to_string_lossy().to_string())
+}
+
+fn record_from_entry(
+    path: &Path,
+    ext: String,
+    entry: DiskIndexEntry,
+    source_id: &str,
+    source_kind: LocalSourceKind,
+) -> TrackRecord {
+    let track_id = make_local_track_id(path);
+    let parent_dir = path.parent().unwrap_or_else(|| Path::new(""));
+    let folder_name = folder_display_name(parent_dir);
+    let folder_id = format!("fld-{}", &md5_hex(canonical_path_key(parent_dir).as_bytes())[..16]);
     register_local_path_and_lyrics(&track_id, path);
 
     let effective_artwork = entry.artwork_url.or_else(|| {
@@ -1494,7 +1565,7 @@ pub(super) fn build_local_track_record(
         audio_traits: entry.audio_traits,
     };
 
-    let rec = TrackRecord {
+    TrackRecord {
         track,
         source_id: source_id.to_string(),
         source_kind,
@@ -1507,12 +1578,8 @@ pub(super) fn build_local_track_record(
         disc_number: entry.disc_number.or_else(|| disc_subfolder_number(&folder_name)),
         album_artist: entry.album_artist,
         compilation: entry.compilation,
-        file_size_bytes: if entry.file_size > 0 {
-            entry.file_size
-        } else {
-            file_size
-        },
-        mtime_secs,
+        file_size_bytes: entry.file_size,
+        mtime_secs: entry.mtime_secs,
         folder_id,
         folder_name: if folder_name.is_empty() {
             "根目录".to_string()
@@ -1524,9 +1591,55 @@ pub(super) fn build_local_track_record(
         local_path: Some(path.to_path_buf()),
         webdav_url: None,
         clip: None,
-    };
-    store_track_record(&rec);
-    Some(rec)
+    }
+}
+
+/// Whether `path` cannot be read because its drive or server is not there, rather than because the
+/// folder was deleted.
+fn is_out_of_reach(path: &Path, err: &std::io::Error) -> bool {
+    if err.kind() != std::io::ErrorKind::NotFound {
+        return true;
+    }
+    use std::path::Component;
+    let volume: PathBuf = path
+        .components()
+        .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+        .collect();
+    !volume.as_os_str().is_empty() && fs::metadata(&volume).is_err()
+}
+
+/// A folder that could not be read this time. Its songs stay in the library as they were.
+struct OfflineFolder {
+    key: String,
+    source_id: String,
+    source_kind: LocalSourceKind,
+}
+
+/// The songs of `folders` as the last scan that could read them left them in the index. The songs
+/// of cue sheets are left out: the sheet itself cannot be read either.
+fn offline_records(
+    folders: &[OfflineFolder],
+    index: &DiskIndexFile,
+    seen_files: &HashSet<String>,
+) -> Vec<TrackRecord> {
+    if folders.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (key, entry) in &index.entries {
+        if entry.plays_in_parts == Some(true) || seen_files.contains(key) {
+            continue;
+        }
+        let Some(folder) = folders.iter().find(|f| canonical_key_is_under_root(key, &f.key)) else {
+            continue;
+        };
+        let path = PathBuf::from(entry.path.as_deref().unwrap_or(key));
+        let ext = path_ext_lower(&path);
+        let rec = record_from_entry(&path, ext, entry.clone(), &folder.source_id, folder.source_kind);
+        store_track_record(&rec);
+        out.push(rec);
+    }
+    out
 }
 
 pub fn tracks_from_local_file_paths(paths: &[PathBuf]) -> Vec<AgentTrackInput> {
@@ -1678,6 +1791,7 @@ pub(super) fn scan_local_and_smb_sources_with_index(
     let mut warnings: Vec<String> = Vec::new();
     let mut seen_files: HashSet<String> = HashSet::new();
     let mut unreachable_root_keys: Vec<String> = Vec::new();
+    let mut offline: Vec<OfflineFolder> = Vec::new();
     // ONE `read_dir` pass over `local_art_cache/` per scan (instead of one `stat` per track).
     let mut local_art_keys = crate::am_api::snapshot_local_artwork_cache_keys();
     // `local-art://` keys referenced by the index BEFORE this scan: the only candidates for orphan
@@ -1693,10 +1807,21 @@ pub(super) fn scan_local_and_smb_sources_with_index(
 
     for src in sources {
         let root = normalize_local_or_smb_path(&src.path_or_url);
-        let Ok(root_meta) = fs::metadata(&root) else {
-            warnings.push(format!("无法访问 {}", source_display_name(&src)));
-            unreachable_root_keys.push(canonical_path_key(&root));
-            continue;
+        let root_meta = match fs::metadata(&root) {
+            Ok(meta) => meta,
+            Err(e) => {
+                warnings.push(format!("无法访问 {}", source_display_name(&src)));
+                let key = canonical_path_key(&root);
+                if is_out_of_reach(&root, &e) {
+                    offline.push(OfflineFolder {
+                        key: key.clone(),
+                        source_id: src.id.clone(),
+                        source_kind: src.kind,
+                    });
+                }
+                unreachable_root_keys.push(key);
+                continue;
+            }
         };
         if root_meta.is_file() {
             let key = canonical_path_key(&root);
@@ -1722,10 +1847,21 @@ pub(super) fn scan_local_and_smb_sources_with_index(
         let mut count_for_src = 0usize;
 
         while let Some((dir, depth)) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&dir) else {
-                scan_complete = false;
-                unreachable_root_keys.push(canonical_path_key(&dir));
-                continue;
+            let rd = match fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(e) => {
+                    scan_complete = false;
+                    let key = canonical_path_key(&dir);
+                    if is_out_of_reach(&dir, &e) {
+                        offline.push(OfflineFolder {
+                            key: key.clone(),
+                            source_id: src.id.clone(),
+                            source_kind: src.kind,
+                        });
+                    }
+                    unreachable_root_keys.push(key);
+                    continue;
+                }
             };
             // Collect entries & reuse Windows FindNextFileW metadata with ZERO extra per-file stat() calls
             let mut entries: Vec<(PathBuf, fs::Metadata)> = Vec::new();
@@ -1809,6 +1945,7 @@ pub(super) fn scan_local_and_smb_sources_with_index(
     }
 
     split_records_by_cue_sheets(&mut records, &cue_files, &mut disk_index, &mut index_dirty);
+    records.extend(offline_records(&offline, &disk_index, &seen_files));
 
     let mut path_to_track: HashMap<String, AgentTrackInput> = HashMap::with_capacity(records.len());
     for rec in records.iter().filter(|r| r.clip.is_none()) {
