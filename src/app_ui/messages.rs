@@ -1154,7 +1154,7 @@ impl AppUi {
                         if self.local_scanning {
                             self.local_rescan_queued = true;
                         } else {
-                            self.scan_local_library(true);
+                            self.start_local_scan(local_media::LocalScan::Folders);
                         }
                     }
                     if ev.lyrics_changed {

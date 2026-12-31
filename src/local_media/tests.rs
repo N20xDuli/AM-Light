@@ -2513,3 +2513,68 @@ fn songs_of_an_unplugged_drive_stay_and_those_of_a_deleted_folder_go() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Serves `folders` songs, each in a folder of its own, until it is told to break off.
+async fn webdav_test_server(
+    folders: usize,
+) -> (String, Arc<AtomicBool>, Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/dav", listener.local_addr().unwrap());
+    let down = Arc::new(AtomicBool::new(false));
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (is_down, count) = (down.clone(), asked.clone());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::Relaxed);
+            let is_down = is_down.load(Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if is_down {
+                    return;
+                }
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let item = |href: String, dir: bool| {
+                    let kind = if dir { "<d:collection/>" } else { "" };
+                    format!("<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype>{kind}</d:resourcetype></d:prop></d:propstat></d:response>")
+                };
+                let items: String = if path == "/dav/" {
+                    (0..folders).map(|i| item(format!("/dav/a{i}/"), true)).collect()
+                } else {
+                    item(format!("{path}song.mp3"), false)
+                };
+                let body = format!("<d:multistatus xmlns:d=\"DAV:\">{items}</d:multistatus>");
+                let answer = format!(
+                    "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    (url, down, asked)
+}
+
+#[tokio::test]
+async fn a_server_is_not_asked_about_local_files_and_keeps_its_songs_while_it_is_away() {
+    let (url, down, asked) = webdav_test_server(9).await;
+    let src = test_source(LocalSourceKind::WebDav, &url);
+    let songs = |snap: Arc<CachedSnapshot>| {
+        snap.records.iter().filter(|r| r.source_id == src.id).count()
+    };
+    let sources = [src.clone()];
+    assert_eq!(songs(ensure_snapshot(&sources, LocalScan::Everything).await.unwrap()), 9);
+    let after_first = asked.load(Ordering::Relaxed);
+    assert_eq!(after_first, 10);
+    assert_eq!(songs(ensure_snapshot(&sources, LocalScan::Folders).await.unwrap()), 9);
+    assert_eq!(asked.load(Ordering::Relaxed), after_first);
+
+    down.store(true, Ordering::Relaxed);
+    let away = ensure_snapshot(&sources, LocalScan::Everything).await.unwrap();
+    assert_eq!(songs(away), 9);
+    // Now that it was away, the next change is a reason to ask again.
+    let before = asked.load(Ordering::Relaxed);
+    assert_eq!(songs(ensure_snapshot(&sources, LocalScan::Folders).await.unwrap()), 9);
+    assert!(asked.load(Ordering::Relaxed) > before);
+}
