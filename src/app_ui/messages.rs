@@ -3460,6 +3460,8 @@ impl AppUi {
                         }
                         Err(e) => {
                             self.set_banner(format!("创建歌单失败：{e}"), true);
+                            // It may exist all the same when only the answer was lost.
+                            self.dispatch_sidebar_playlists_fetch(true);
                         }
                     }
                 }

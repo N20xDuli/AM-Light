@@ -986,9 +986,38 @@ fn build_eapi_header_json(cookie: Option<&str>) -> Value {
 /// (zero external crypto crates) with automatic `interfacepc` -> `interface` host failover.
 pub async fn ne_eapi_post_json(
     api_path: &str,
-    mut body: Value,
+    body: Value,
     cookie: Option<&str>,
 ) -> Result<Value, String> {
+    ne_eapi_post_json_to(&[NE_EAPI_PRIMARY, NE_EAPI_FALLBACK], api_path, body, cookie, false)
+        .await
+        .map_err(|e| e.message)
+}
+
+#[derive(Debug)]
+struct NeWriteError {
+    message: String,
+    /// The server never got the request, so sending it again cannot do its work twice.
+    undelivered: bool,
+}
+
+/// Posts something that must not happen twice, such as a message. Another host is only asked when
+/// the first one was never reached; after a lost answer nobody knows whether it was done.
+async fn ne_eapi_post_once(
+    api_path: &str,
+    body: Value,
+    cookie: Option<&str>,
+) -> Result<Value, NeWriteError> {
+    ne_eapi_post_json_to(&[NE_EAPI_PRIMARY, NE_EAPI_FALLBACK], api_path, body, cookie, true).await
+}
+
+async fn ne_eapi_post_json_to(
+    hosts: &[&str],
+    api_path: &str,
+    mut body: Value,
+    cookie: Option<&str>,
+    once: bool,
+) -> Result<Value, NeWriteError> {
     let norm = cookie
         .map(normalize_netease_cookie)
         .filter(|s| !s.is_empty());
@@ -1004,9 +1033,7 @@ pub async fn ne_eapi_post_json(
         obj.insert("e_r".to_string(), Value::Bool(false));
         obj.insert("header".to_string(), header_obj);
     }
-    let payload_str =
-        serde_json::to_string(&body).map_err(|e| format!("序列化网易云 EAPI 请求失败: {e}"))?;
-    let params_hex = crate::listen_together::eapi_encrypt_params(api_path, &payload_str);
+    let params_hex = crate::listen_together::eapi_encrypt_params(api_path, &body.to_string());
     let eapi_sub = api_path
         .strip_prefix("/api/")
         .unwrap_or(api_path.trim_start_matches('/'));
@@ -1014,7 +1041,8 @@ pub async fn ne_eapi_post_json(
 
     let mut last_err = String::from("网易云 EAPI 请求失败");
     let mut last_val: Option<Value> = None;
-    for domain in [NE_EAPI_PRIMARY, NE_EAPI_FALLBACK] {
+    let mut undelivered = true;
+    for domain in hosts {
         let url = format!("{domain}/eapi/{eapi_sub}");
         let res = NE_HTTP
             .post(&url)
@@ -1024,6 +1052,7 @@ pub async fn ne_eapi_post_json(
             .form(&[("params", params_hex.as_str())])
             .send()
             .await;
+        undelivered &= matches!(&res, Err(e) if e.is_connect());
         match res {
             Ok(resp) if resp.status().is_success() => match resp.bytes().await {
                 Ok(bytes) => {
@@ -1031,7 +1060,7 @@ pub async fn ne_eapi_post_json(
                     match serde_json::from_slice::<Value>(&bytes) {
                         Ok(v) => {
                             let code = v.get("code").and_then(Value::as_i64).unwrap_or(200);
-                            if code == 200 || code == 301 || code == 502 {
+                            if once || code == 200 || code == 301 || code == 502 {
                                 return Ok(v);
                             }
                             last_err = format!("网易云 EAPI 返回状态 {code}");
@@ -1050,14 +1079,17 @@ pub async fn ne_eapi_post_json(
                 last_err = format!("网易云 EAPI HTTP {}", resp.status().as_u16());
             }
             Err(e) => {
-                last_err = format!("网易云 EAPI 请求失败: {e}");
+                last_err = format!("网易云 EAPI 请求失败: {}", e.without_url());
             }
+        }
+        if once && !undelivered {
+            break;
         }
     }
     if let Some(v) = last_val {
         return Ok(v);
     }
-    Err(last_err)
+    Err(NeWriteError { message: last_err, undelivered })
 }
 
 /// Calls EAPI first and transparently falls back to plain `/api/...` GET on transport/risk-control errors.
@@ -6209,18 +6241,29 @@ pub async fn create_playlist(name: &str, cookie: &str) -> Result<String, String>
         return Err("创建网易云歌单需要先扫码或粘贴 Cookie 登录网易云账号".to_string());
     }
     let trimmed = name.trim().to_string();
-    let json = ne_eapi_or_post_json(
+    let first = ne_eapi_post_once(
         "/api/playlist/create",
         json!({"name": trimmed, "privacy": "0", "type": "NORMAL"}),
-        "https://music.163.com/api/playlist/create",
-        &[
-            ("name", trimmed),
-            ("privacy", "0".to_string()),
-            ("type", "NORMAL".to_string()),
-        ],
         Some(&norm),
     )
-    .await?;
+    .await;
+    let json = match first {
+        Ok(v) if v.get("code").and_then(Value::as_i64) == Some(200) => v,
+        Err(e) if !e.undelivered => return Err(e.message),
+        // Refused or never received: the plain endpoint may still take it.
+        _ => {
+            ne_post_form_json(
+                "https://music.163.com/api/playlist/create",
+                &[
+                    ("name", trimmed),
+                    ("privacy", "0".to_string()),
+                    ("type", "NORMAL".to_string()),
+                ],
+                Some(&norm),
+            )
+            .await?
+        }
+    };
     let code = json.get("code").and_then(Value::as_i64).unwrap_or(-1);
     if code != 200 {
         let msg = json
@@ -8334,7 +8377,7 @@ pub async fn send_private_message(cookie: &str, peer_uid: u64, text: &str) -> Re
     if trimmed.is_empty() {
         return Err("消息内容不能为空".to_string());
     }
-    let json = ne_eapi_post_json(
+    let json = ne_eapi_post_once(
         "/api/msg/private/send",
         json!({
             "type": "text",
@@ -8343,7 +8386,8 @@ pub async fn send_private_message(cookie: &str, peer_uid: u64, text: &str) -> Re
         }),
         Some(&norm),
     )
-    .await?;
+    .await
+    .map_err(|e| e.message)?;
     let code = json.get("code").and_then(Value::as_i64).unwrap_or(200);
     if code == 200 {
         Ok(())
@@ -9661,6 +9705,42 @@ mod tests {
             extract_cloud_song_id_from_json(&json!({"songId": "0"})),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_is_not_taken_for_a_message_that_was_not_sent() {
+        use tokio::io::AsyncReadExt;
+        // Takes the request and hangs up without an answer.
+        async fn host() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = asked.clone();
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    let _ = socket.read(&mut [0u8; 4096]).await;
+                }
+            });
+            (url, asked)
+        }
+        let (first, asked_first) = host().await;
+        let (second, asked_second) = host().await;
+        let hosts = [first.as_str(), second.as_str()];
+        let send = |hosts: Vec<String>, once| async move {
+            let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
+            ne_eapi_post_json_to(&hosts, "/api/x", json!({}), None, once).await.unwrap_err()
+        };
+        let owned = |h: &[&str]| h.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!send(owned(&hosts), true).await.undelivered);
+        assert_eq!(asked_first.load(Ordering::Relaxed), 1);
+        assert_eq!(asked_second.load(Ordering::Relaxed), 0, "it may have been sent already");
+        // A question may be asked twice, and a host that was never reached is no obstacle.
+        send(owned(&hosts), false).await;
+        assert_eq!(asked_second.load(Ordering::Relaxed), 1);
+        send(owned(&["http://127.0.0.1:1", hosts[1]]), true).await;
+        assert_eq!(asked_second.load(Ordering::Relaxed), 2);
+        assert!(send(owned(&["http://127.0.0.1:1"]), true).await.undelivered);
     }
 
     #[test]
