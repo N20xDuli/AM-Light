@@ -2615,6 +2615,7 @@ async fn a_server_is_not_asked_about_local_files_and_keeps_its_songs_while_it_is
     down.store(true, Ordering::Relaxed);
     let away = ensure_snapshot(&sources, LocalScan::Everything).await.unwrap();
     assert_eq!(songs(away), 9);
+    assert!(has_unreached_server());
     // Now that it was away, the next change is a reason to ask again.
     let before = asked.load(Ordering::Relaxed);
     assert_eq!(songs(ensure_snapshot(&sources, LocalScan::Folders).await.unwrap()), 9);

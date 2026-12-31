@@ -960,6 +960,55 @@ mod win32_impl {
         }
     }
 
+    static WAS_OFFLINE: AtomicBool = AtomicBool::new(false);
+    static BACK_ONLINE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+    /// Whether the internet is there again after it was not. `level` is a
+    /// `NL_NETWORK_CONNECTIVITY_LEVEL_HINT`: 1 none, 2 local only, 3 internet, 4 behind a sign-in
+    /// page; 0 and 5 say nothing.
+    pub(super) fn is_back_online(level: i32, was_offline: &AtomicBool) -> bool {
+        match level {
+            1 | 2 | 4 => {
+                was_offline.store(true, Ordering::Relaxed);
+                false
+            }
+            3 => was_offline.swap(false, Ordering::Relaxed),
+            _ => false,
+        }
+    }
+
+    /// Calls `back_online` on a thread of Windows whenever the internet comes back. Needs Windows 10
+    /// 2004; older versions never call it.
+    pub fn watch_internet(back_online: impl Fn() + Send + Sync + 'static) {
+        #[repr(C)]
+        struct ConnectivityHint {
+            level: i32,
+            cost: i32,
+            limits: [u8; 3],
+        }
+        type OnChange = unsafe extern "system" fn(*const c_void, ConnectivityHint);
+        type NotifyFn =
+            unsafe extern "system" fn(OnChange, *const c_void, u8, *mut *mut c_void) -> u32;
+        unsafe extern "system" fn on_change(_: *const c_void, hint: ConnectivityHint) {
+            if is_back_online(hint.level, &WAS_OFFLINE) {
+                if let Some(call) = BACK_ONLINE.get() {
+                    call();
+                }
+            }
+        }
+        if BACK_ONLINE.set(Box::new(back_online)).is_err() {
+            return;
+        }
+        let mut handle = std::ptr::null_mut();
+        unsafe {
+            let notify = loaded_or_load_module(w!("iphlpapi.dll"))
+                .and_then(|m| load_proc::<NotifyFn>(m, s!("NotifyNetworkConnectivityHintChange")));
+            if let Some(notify) = notify {
+                let _ = notify(on_change, std::ptr::null(), 1, &mut handle);
+            }
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum DriveChange {
         /// A drive with a folder this app has open is about to be removed. The folder must be
@@ -1745,6 +1794,15 @@ pub use win32_impl::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn the_internet_is_only_back_after_it_was_away() {
+        let was_offline = AtomicBool::new(false);
+        let seen = [3, 0, 3, 1, 5, 2, 0, 3, 3, 4, 3].map(|l| win32_impl::is_back_online(l, &was_offline));
+        let want = [false, false, false, false, false, false, false, true, false, false, true];
+        assert_eq!(seen, want);
+    }
 
     #[test]
     fn tray_v3_and_v4_message_decoding_handles_both_protocols_cleanly() {

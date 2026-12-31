@@ -1149,6 +1149,7 @@ impl AppUi {
                         self.sync_local_library_watcher_and_lyrics_index();
                     }
                 }
+                AsyncMsg::BackOnline => self.on_back_online(),
                 AsyncMsg::LocalFoldersUnwatched => {
                     self.sync_local_library_watcher_and_lyrics_index();
                 }

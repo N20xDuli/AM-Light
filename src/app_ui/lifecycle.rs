@@ -1510,6 +1510,81 @@ impl AppUi {
         });
     }
 
+    /// Has everything that failed while the internet was away loaded again once it is back. The
+    /// name lookup can lag a little behind the connection, hence the second look.
+    fn watch_internet(&self) {
+        let (tx, hwnd, rt) = (self.tx.clone(), self.wake_hwnd, self.rt.handle().clone());
+        crate::win_compat::watch_internet(move || {
+            let tx = tx.clone();
+            rt.spawn(async move {
+                for wait_sec in [2, 8] {
+                    tokio::time::sleep(std::time::Duration::from_secs(wait_sec)).await;
+                    let _ = tx.send(AsyncMsg::BackOnline);
+                    Self::post_ui_wake(hwnd);
+                }
+            });
+        });
+    }
+
+    /// Loads what is missing. Pages that have content are left alone.
+    pub(in crate::app_ui) fn on_back_online(&mut self) {
+        self.failed_art.clear();
+        let backend = self.settings.playback_backend;
+        match backend {
+            PlaybackBackend::NetEase if !self.settings.netease_cookie.is_empty() => {
+                self.verify_netease_account_async(self.settings.netease_cookie.clone());
+            }
+            PlaybackBackend::QQMusic
+                if !self.qq_account.logged_in && !self.settings.qq_cookie.is_empty() =>
+            {
+                self.verify_qq_account_async(self.settings.qq_cookie.clone(), false);
+            }
+            PlaybackBackend::KuGou
+                if !self.kugou_account.logged_in && !self.settings.kugou_cookie.is_empty() =>
+            {
+                self.verify_kugou_account_async(self.settings.kugou_cookie.clone(), false);
+            }
+            PlaybackBackend::Bilibili
+                if !self.bili_account.logged_in && !self.settings.bili_cookie.is_empty() =>
+            {
+                self.verify_bili_account_async(self.settings.bili_cookie.clone(), false);
+            }
+            PlaybackBackend::Spotify
+                if !self.spotify_account.as_ref().is_some_and(|a| a.logged_in)
+                    && (!self.settings.spotify_token.trim().is_empty()
+                        || spotify_api::has_saved_session()) =>
+            {
+                self.verify_spotify_account_async(self.settings.spotify_token.clone(), false);
+            }
+            _ => {}
+        }
+        if backend != PlaybackBackend::Local {
+            if self.home_albums.is_empty()
+                && self.home_playlists.is_empty()
+                && self.home_sections.is_empty()
+                && !Self::is_counter_active(&self.home_in_flight)
+            {
+                self.fetch_home_charts();
+            }
+            if self.sidebar_playlists.is_empty() {
+                self.fetch_sidebar_playlists();
+            }
+        } else if !self.local_scanning && local_media::has_unreached_server() {
+            self.start_local_scan(local_media::LocalScan::Folders);
+        }
+        let page_failed = match &self.route {
+            PageRoute::ContainerDetail { .. } => self.detail_error.is_some() && !self.detail_loading,
+            PageRoute::Search => self.search_error.is_some() && !self.search_loading,
+            PageRoute::Radio => self.radio_shelves.is_empty() && self.radio_cards.is_empty(),
+            PageRoute::LibSongs => self.lib_songs.is_empty(),
+            route => Self::route_to_lib_key(route)
+                .is_some_and(|key| self.lib_cards.get(key).is_none_or(Vec::is_empty)),
+        };
+        if page_failed && !self.is_showing_loading_skeleton() {
+            self.execute_action(UiAction::RefreshCurrentView);
+        }
+    }
+
     /// A drive was plugged in. Songs on it may have changed, and nobody watches its folders yet.
     pub fn on_drives_added(&mut self, drive_mask: u32) {
         if !local_media::has_source_on_drives(&self.settings.local_sources, drive_mask) {
@@ -2502,6 +2577,7 @@ impl AppUi {
         // Detect official Apple Music desktop account & legacy credentials asynchronously
         // off the UI thread so cold start never blocks on `%LOCALAPPDATA%\...\INetCache` walks!
         if self.wake_hwnd != 0 {
+            self.watch_internet();
             let tx_hist = self.tx.clone();
             let hwnd_hist = self.wake_hwnd;
             self.rt.spawn(async move {

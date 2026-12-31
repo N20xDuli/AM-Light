@@ -253,6 +253,7 @@ static LAST_SNAPSHOT: Lazy<RwLock<Option<Arc<CachedSnapshot>>>> = Lazy::new(|| R
 /// What each server last answered in this session, by source ID.
 static LAST_REMOTE_ANSWERS: Lazy<Mutex<HashMap<String, RemoteAnswer>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static UNREACHED_SERVER: AtomicBool = AtomicBool::new(false);
 static SNAPSHOT_SCAN_LOCK: Lazy<tokio::sync::Mutex<()>> =
     Lazy::new(|| tokio::sync::Mutex::new(()));
 

@@ -34,6 +34,11 @@ fn last_remote_answers() -> std::sync::MutexGuard<'static, HashMap<String, Remot
     LAST_REMOTE_ANSWERS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether a server did not answer when it was last asked.
+pub fn has_unreached_server() -> bool {
+    UNREACHED_SERVER.load(Ordering::Relaxed)
+}
+
 /// The content of a WebDAV or Subsonic source. While the server cannot be reached it is what it
 /// was before, with the reason beside it.
 async fn remote_content(
@@ -151,6 +156,7 @@ pub(super) async fn ensure_snapshot(
 
     let (mut all_recs, local_playlists, mut warnings, m3u_extra_recs) =
         local_join.map_err(|e| format!("本地扫描任务异常: {e}"))?;
+    UNREACHED_SERVER.store(remote.iter().any(|(_, (_, w))| w.is_some()), Ordering::Relaxed);
     let mut subsonic_data = Vec::new();
     for (id, (content, warning)) in remote {
         match content {
