@@ -1103,7 +1103,14 @@ struct ManualD3D11Snapshot {
     num_scissors: u32,
     input_layout: Option<ID3D11InputLayout>,
     topology: D3D_PRIMITIVE_TOPOLOGY,
+    vertex_buffer: Option<ID3D11Buffer>,
+    vertex_stride: u32,
+    vertex_offset: u32,
+    index_buffer: Option<ID3D11Buffer>,
+    index_format: DXGI_FORMAT,
+    index_offset: u32,
     vs: Option<ID3D11VertexShader>,
+    vs_cb: [Option<ID3D11Buffer>; 1],
     ps: Option<ID3D11PixelShader>,
     ps_cb: [Option<ID3D11Buffer>; 2],
     ps_srv: [Option<ID3D11ShaderResourceView>; 3],
@@ -1144,8 +1151,28 @@ impl ManualD3D11Snapshot {
         let input_layout = ctx.IAGetInputLayout().ok();
         let topology = ctx.IAGetPrimitiveTopology();
 
+        let mut vertex_buffer: Option<ID3D11Buffer> = None;
+        let (mut vertex_stride, mut vertex_offset) = (0u32, 0u32);
+        ctx.IAGetVertexBuffers(
+            0,
+            1,
+            Some(&mut vertex_buffer),
+            Some(&mut vertex_stride),
+            Some(&mut vertex_offset),
+        );
+        let mut index_buffer: Option<ID3D11Buffer> = None;
+        let mut index_format = DXGI_FORMAT::default();
+        let mut index_offset = 0u32;
+        ctx.IAGetIndexBuffer(
+            Some(&mut index_buffer),
+            Some(&mut index_format),
+            Some(&mut index_offset),
+        );
+
         let mut vs: Option<ID3D11VertexShader> = None;
         ctx.VSGetShader(&mut vs, None, None);
+        let mut vs_cb: [Option<ID3D11Buffer>; 1] = [None];
+        ctx.VSGetConstantBuffers(0, Some(&mut vs_cb));
         let mut ps: Option<ID3D11PixelShader> = None;
         ctx.PSGetShader(&mut ps, None, None);
 
@@ -1171,7 +1198,14 @@ impl ManualD3D11Snapshot {
             num_scissors,
             input_layout,
             topology,
+            vertex_buffer,
+            vertex_stride,
+            vertex_offset,
+            index_buffer,
+            index_format,
+            index_offset,
             vs,
+            vs_cb,
             ps,
             ps_cb,
             ps_srv,
@@ -1192,7 +1226,16 @@ impl ManualD3D11Snapshot {
         ctx.RSSetScissorRects(Some(&self.scissors[..self.num_scissors as usize]));
         ctx.IASetInputLayout(self.input_layout.as_ref());
         ctx.IASetPrimitiveTopology(self.topology);
+        ctx.IASetVertexBuffers(
+            0,
+            1,
+            Some(&self.vertex_buffer),
+            Some(&self.vertex_stride),
+            Some(&self.vertex_offset),
+        );
+        ctx.IASetIndexBuffer(self.index_buffer.as_ref(), self.index_format, self.index_offset);
         ctx.VSSetShader(self.vs.as_ref(), None);
+        ctx.VSSetConstantBuffers(0, Some(&self.vs_cb));
         ctx.PSSetShader(self.ps.as_ref(), None);
         ctx.PSSetConstantBuffers(0, Some(&self.ps_cb));
         ctx.PSSetShaderResources(0, Some(&self.ps_srv));
