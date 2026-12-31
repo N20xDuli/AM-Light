@@ -2307,6 +2307,7 @@ impl AppUi {
                     let matched_n = matched_tracks.len();
                     let mut created_pid: Option<String> = None;
                     let mut playlist_err: Option<String> = None;
+                    let mut append_err: Option<String> = None;
                     let mut used_virtual_playlist = false;
 
                     if utok.is_some() && (!matched_tracks.is_empty() || fallback_upload) {
@@ -2329,10 +2330,11 @@ impl AppUi {
                         )
                         .await
                         {
-                            Ok(pid) => {
-                                if !pid.is_empty() {
-                                    created_pid = Some(pid);
+                            Ok(created) => {
+                                if !created.id.is_empty() {
+                                    created_pid = Some(created.id);
                                 }
+                                append_err = created.append_error;
                             }
                             Err(e) => {
                                 playlist_err = Some(e);
@@ -2476,8 +2478,9 @@ impl AppUi {
                     };
                     let _ = tx.send(AsyncMsg::PlaylistTransferDone {
                         gen,
-                        ok: true,
-                        message: msg,
+                        ok: append_err.is_none(),
+                        message: append_err
+                            .map_or(msg, |e| format!("已创建歌单，但未能添加歌曲：{e}")),
                         target_backend: target,
                         created_playlist_id: created_pid,
                         matched_tracks,

@@ -1161,7 +1161,7 @@ where
     F: FnMut(u64, Option<u64>) + Send,
 {
     let disk_err = |e: std::io::Error| PartError::Final(format!("写入下载数据失败: {e}"));
-    let net_err = |e: reqwest::Error| PartError::Interrupted(format!("安装包下载中断: {e}"));
+    let net_err = |e: reqwest::Error| PartError::Interrupted(format!("安装包下载中断: {}", e.without_url()));
     let stalled = |_| PartError::Interrupted("安装包下载中断: 服务器长时间没有响应".to_string());
 
     if is_download_cancelled(cancel_flag) {

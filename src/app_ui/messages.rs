@@ -2981,6 +2981,13 @@ impl AppUi {
                     } else {
                         self.bg_playlist_transfer = None;
                     }
+                    let created = created_playlist_id.is_some();
+                    if target_backend == PlaybackBackend::NetEase {
+                        // The songs of a second pass go into the playlist of the first.
+                        if let Some(id) = &created_playlist_id {
+                            self.forget_playlist_page(target_backend, id);
+                        }
+                    }
                     if let Some(ref mut tm) = self.transfer_modal {
                         tm.running = false;
                         tm.done = true;
@@ -3003,7 +3010,7 @@ impl AppUi {
                             tm.error_msg = Some(message.clone());
                         }
                     }
-                    if ok {
+                    if ok || created {
                         if target_backend == self.settings.playback_backend {
                             self.fetch_sidebar_playlists();
                         } else if target_backend.is_apple_music() {
