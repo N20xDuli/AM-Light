@@ -10437,6 +10437,14 @@ fn store_playurl_cache(key: (String, u64, u64), val: Value) {
     }
 }
 
+/// Has the next look-up of this video ask for new links (`cid == 0`: of any part).
+pub fn forget_playurl(bvid: &str, cid: u64) {
+    let bvid = canonical_bvid(bvid);
+    if let Ok(mut guard) = PLAYURL_CACHE.write() {
+        guard.retain(|(b, c, _), _| *b != bvid || (cid != 0 && *c != cid));
+    }
+}
+
 /// New signed mirror links for the stream `(qn, codec)` of a video whose links have expired.
 pub async fn renew_dash_video_urls(
     bvid: &str,
@@ -10446,10 +10454,7 @@ pub async fn renew_dash_video_urls(
     cookie: Option<&str>,
     cdn_pref: BilibiliCdnPref,
 ) -> Result<Vec<String>, String> {
-    let key = (canonical_bvid(bvid), cid, playurl_cookie_session_hash(cookie));
-    if let Ok(mut guard) = PLAYURL_CACHE.write() {
-        guard.remove(&key);
-    }
+    forget_playurl(bvid, cid);
     let json = fetch_playurl_dash_json_cached(bvid, cid, qn, None, cookie, true).await?;
     build_dash_video_streams(&extract_dash_video_candidates(&json), cdn_pref)
         .into_iter()
@@ -11444,6 +11449,18 @@ mod tests {
             qr_l.width(),
             qr_m.width()
         );
+    }
+
+    #[test]
+    fn forgetting_a_playurl_leaves_other_parts_alone() {
+        let key = |cid| ("BV1forgetTest".to_string(), cid, 7);
+        store_playurl_cache(key(1), json!(1));
+        store_playurl_cache(key(2), json!(2));
+        forget_playurl("BV1forgetTest", 1);
+        assert!(lookup_playurl_cache(&key(1)).is_none());
+        assert_eq!(lookup_playurl_cache(&key(2)), Some(json!(2)));
+        forget_playurl("BV1forgetTest", 0);
+        assert!(lookup_playurl_cache(&key(2)).is_none());
     }
 
     #[test]

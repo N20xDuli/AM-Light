@@ -1389,6 +1389,11 @@ impl AppUi {
         }
         let track_id = self.smtc.adam_id.clone().unwrap_or_default();
         if !track_id.is_empty() {
+            // The links that just failed are kept for a minute and would only fail again.
+            bilibili_api::forget_playurl(
+                &self.bili_video_stage.active_bvid,
+                self.bili_video_stage.active_cid,
+            );
             self.dispatch_bili_video_and_danmaku(track_id);
         }
     }
