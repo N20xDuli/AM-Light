@@ -30,6 +30,8 @@ pub const JS_MAX_STACK_BYTES: usize = 512 * 1024;
 pub const DEFAULT_JS_TIMEOUT: Duration = Duration::from_secs(12);
 /// Maximum HTTP response body returned to a sandboxed JS script (`4 MiB`).
 pub const MAX_JS_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Leads the error a script sees when a request never got a response (offline, DNS, refused).
+pub(crate) const NETWORK_REQUEST_FAILED: &str = "网络请求失败";
 /// Maximum HTTP requests allowed in a single JS invocation.
 pub(crate) const MAX_JS_HTTP_REQUESTS_PER_CALL: usize = 16;
 
@@ -434,7 +436,7 @@ pub(crate) fn execute_bridged_http_with_policy(
             let resp = builder
                 .send()
                 .await
-                .map_err(|e| format!("网络请求失败: {e}"))?;
+                .map_err(|e| format!("{NETWORK_REQUEST_FAILED}: {e}"))?;
 
             if let Some(ref list) = allow_owned {
                 if !crate::plugins::js_host::host_matches_allowlist(resp.url(), list) {

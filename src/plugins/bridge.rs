@@ -36,8 +36,8 @@ use serde_json::{json, Value as JsonValue};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 const ALL_MENU_TARGETS: [PluginMenuTarget; 5] = [
     PluginMenuTarget::Track,
@@ -48,6 +48,7 @@ const ALL_MENU_TARGETS: [PluginMenuTarget; 5] = [
 ];
 
 const EVENT_QUEUE_CAPACITY: usize = 256;
+const OFFLINE_FAILURE_MAX: Duration = Duration::from_secs(2);
 const MAX_MENU_ITEMS_PER_TARGET: usize = 32;
 
 static HAS_MUSIC_BACKENDS: AtomicBool = AtomicBool::new(false);
@@ -131,15 +132,27 @@ enum WorkerJob {
     Flush(mpsc::Sender<()>),
 }
 
+/// Runtime for subprocess calls made from the event worker. It has its own thread because a session
+/// launched here also leaves its idle timer on this runtime: driven only by `block_on`, the timer
+/// would stand still between events and the subprocess would never be put to sleep.
+static RPC_WORKER_RUNTIME: Lazy<tokio::runtime::Runtime> = Lazy::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("amlight-plugin-rpc")
+        .enable_time()
+        .build()
+        .expect("plugin rpc runtime")
+});
+
+/// Serializes [`sync_runtime_inner`]: two quick toggles would otherwise let the older pass commit
+/// its snapshot last.
+static SYNC_LOCK: Mutex<()> = Mutex::new(());
+
 static EVENT_WORKER: Lazy<SyncSender<WorkerJob>> = Lazy::new(|| {
     let (tx, rx) = mpsc::sync_channel::<WorkerJob>(EVENT_QUEUE_CAPACITY);
     let _ = std::thread::Builder::new()
         .name("amlight-plugin-events".to_string())
         .spawn(move || {
-            let rpc_rt = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .ok();
             while let Ok(job) = rx.recv() {
                 match job {
                     WorkerJob::EmitEvent {
@@ -152,14 +165,13 @@ static EVENT_WORKER: Lazy<SyncSender<WorkerJob>> = Lazy::new(|| {
                         dispatch_event_blocking(
                             js_host.as_deref(),
                             rpc_mgr.as_deref(),
-                            rpc_rt.as_ref(),
                             &endpoints,
                             &event,
                             use_global_reg,
                         );
                     }
                     WorkerJob::RefreshMenus { targets, wake_hwnd } => {
-                        refresh_menu_targets_blocking(&targets, rpc_rt.as_ref());
+                        refresh_menu_targets_blocking(&targets);
                         wake_ui_window(wake_hwnd);
                     }
                     #[cfg(test)]
@@ -313,6 +325,7 @@ fn sync_runtime_inner(
     rpc_mgr: &Arc<RpcPluginManager>,
     use_global_registry: bool,
 ) {
+    let _sync = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev_loaded_js: HashSet<String> = js_host.loaded_plugin_ids().into_iter().collect();
     let summaries = reg.list();
     let global_sm = is_global_safe_mode();
@@ -538,6 +551,10 @@ fn sync_runtime_inner(
         }
     }
 
+    let has_rpc_ext = extension_hooks
+        .iter()
+        .any(|e| e.transport == PluginTransport::Rpc);
+
     // 6. Commit snapshot & atomic fast-path flags.
     if let Ok(mut guard) = GLOBAL_BRIDGE.write() {
         guard.js_host = Some(Arc::clone(js_host));
@@ -553,6 +570,12 @@ fn sync_runtime_inner(
         guard.menu_cache = menu_cache;
         guard.last_queue_event = None;
         update_fast_flags(&guard);
+    }
+
+    // 7. Subprocess menu items (status pills included) need a round trip to the plugin, so they
+    //    are collected by the event worker.
+    if has_rpc_ext {
+        refresh_menu_items_async();
     }
 }
 
@@ -586,6 +609,27 @@ fn record_plugin_outcome(plugin_id: &str, res: Result<(), &str>, use_global_reg:
             }
         }
     }
+}
+
+/// Records the outcome of a networked JS hook. Being offline makes every request fail at once,
+/// which says nothing about the plugin: three songs without a connection would otherwise unload it
+/// until the user resets it by hand. Failures that took long still count, since waiting for them
+/// again on every song is what the breaker is there to stop.
+fn record_network_hook_outcome(
+    plugin_id: &str,
+    res: Result<(), &str>,
+    took: Duration,
+    use_global_reg: bool,
+) {
+    if res.is_err_and(|e| is_offline_failure(e, took)) {
+        return;
+    }
+    record_plugin_outcome(plugin_id, res, use_global_reg);
+}
+
+fn is_offline_failure(err: &str, took: Duration) -> bool {
+    took < OFFLINE_FAILURE_MAX
+        && err.contains(crate::custom_sources::js_runtime::NETWORK_REQUEST_FAILED)
 }
 
 fn evict_plugin_from_snapshot(plugin_id: &str) {
@@ -1067,6 +1111,7 @@ pub async fn fetch_plugin_lyrics(query: &PluginLyricsQuery) -> Option<ParsedLyri
                 };
                 let pid = ep.id.clone();
                 let q = query.clone();
+                let started = Instant::now();
                 let res = tokio::task::spawn_blocking(move || host.fetch_lyrics(&pid, &q))
                     .await
                     .map_err(|e| format!("JS lyrics task failed: {e}"))
@@ -1086,7 +1131,12 @@ pub async fn fetch_plugin_lyrics(query: &PluginLyricsQuery) -> Option<ParsedLyri
                             &format!("plugin:{}", ep.id),
                             &format!("lyrics_source fetch failed: {err}"),
                         );
-                        record_plugin_outcome(&ep.id, Err(&err), use_global_reg);
+                        record_network_hook_outcome(
+                            &ep.id,
+                            Err(&err),
+                            started.elapsed(),
+                            use_global_reg,
+                        );
                     }
                 }
             }
@@ -1192,7 +1242,10 @@ pub async fn apply_plugin_lyrics_transforms(parsed: ParsedLyrics) -> ParsedLyric
                     continue;
                 }
                 let payload = json!({ "doc": &doc, "lyrics": &doc, "track": JsonValue::Null });
-                match client.call("lyrics.transform", payload, HOT_HOOK_TIMEOUT).await {
+                match client
+                    .call_hot("lyrics.transform", payload, HOT_HOOK_TIMEOUT)
+                    .await
+                {
                     Ok(val) if !val.is_null() => match serde_json::from_value::<PluginLyricsDoc>(val)
                     {
                         Ok(mut next) => {
@@ -1337,6 +1390,7 @@ pub async fn fetch_plugin_comments(
         return empty_comments_error(platform, tab, query.page, "该评论插件未启用或不存在".to_string());
     };
 
+    let started = Instant::now();
     let res: Result<PluginCommentsPage, String> = match ep.transport {
         PluginTransport::Js => {
             let Some(host) = js_host else {
@@ -1384,7 +1438,7 @@ pub async fn fetch_plugin_comments(
             plugin_comments_to_page_result(platform, tab, &query.track_id, page)
         }
         Err(err) => {
-            record_plugin_outcome(&ep.id, Err(&err), use_global_reg);
+            record_network_hook_outcome(&ep.id, Err(&err), started.elapsed(), use_global_reg);
             empty_comments_error(platform, tab, query.page, err)
         }
     }
@@ -1406,7 +1460,6 @@ fn event_name(ev: &PluginLifecycleEvent) -> &'static str {
 fn dispatch_event_blocking(
     js_host: Option<&JsPluginHost>,
     rpc_mgr: Option<&RpcPluginManager>,
-    rpc_rt: Option<&tokio::runtime::Runtime>,
     endpoints: &[PluginEndpoint],
     event: &PluginLifecycleEvent,
     use_global_reg: bool,
@@ -1430,35 +1483,26 @@ fn dispatch_event_blocking(
                 }
             }
             PluginTransport::Rpc => {
-                let (Some(mgr), Some(rt)) = (rpc_mgr, rpc_rt) else {
-                    continue;
-                };
-                let Some(client) = mgr.get(&ep.id) else {
+                let Some(client) = rpc_mgr.and_then(|m| m.get(&ep.id)) else {
                     continue;
                 };
                 if !client.is_trusted() {
                     continue;
                 }
-                let payload = ev_payload.clone();
-                let res = rt.block_on(async {
-                    tokio::time::timeout(HOT_HOOK_TIMEOUT, client.emit_event(ev_name, payload)).await
-                });
+                let res = RPC_WORKER_RUNTIME.block_on(client.emit_event(
+                    ev_name,
+                    ev_payload.clone(),
+                    HOT_HOOK_TIMEOUT,
+                ));
                 match res {
-                    Ok(Ok(())) => record_plugin_outcome(&ep.id, Ok(()), use_global_reg),
-                    Ok(Err(err)) => {
+                    Ok(()) => record_plugin_outcome(&ep.id, Ok(()), use_global_reg),
+                    Err(err) => {
                         let msg = err.to_string();
                         crate::logger::warn(
                             &format!("plugin:{}", ep.id),
                             &format!("RPC emit_event({ev_name}) failed: {msg}"),
                         );
                         record_plugin_outcome(&ep.id, Err(&msg), use_global_reg);
-                    }
-                    Err(_) => {
-                        crate::logger::warn(
-                            &format!("plugin:{}", ep.id),
-                            &format!("RPC emit_event({ev_name}) timed out"),
-                        );
-                        record_plugin_outcome(&ep.id, Err("RPC emit_event timed out"), use_global_reg);
                     }
                 }
             }
@@ -1555,10 +1599,7 @@ pub fn notify_playback_transition(
     }
 }
 
-fn refresh_menu_targets_blocking(
-    targets: &[(PluginMenuTarget, JsonValue)],
-    rpc_rt: Option<&tokio::runtime::Runtime>,
-) {
+fn refresh_menu_targets_blocking(targets: &[(PluginMenuTarget, JsonValue)]) {
     if is_global_safe_mode() {
         return;
     }
@@ -1595,7 +1636,7 @@ fn refresh_menu_targets_blocking(
             Vec::new()
         };
         if !rpc_ids.is_empty() {
-            if let (Some(mgr), Some(rt)) = (rpc_mgr.as_deref(), rpc_rt) {
+            if let Some(mgr) = rpc_mgr.as_deref() {
                 for pid in &rpc_ids {
                     let Some(client) = mgr.get(pid) else {
                         continue;
@@ -1604,9 +1645,11 @@ fn refresh_menu_targets_blocking(
                         continue;
                     }
                     let params = json!({ "target": target, "context": ctx });
-                    let res = rt.block_on(async {
-                        client.call("hooks.menu_items", params, HOT_HOOK_TIMEOUT).await
-                    });
+                    let res = RPC_WORKER_RUNTIME.block_on(client.call_hot(
+                        "hooks.menu_items",
+                        params,
+                        HOT_HOOK_TIMEOUT,
+                    ));
                     if let Ok(val) = res {
                         if let Ok(items) = serde_json::from_value::<Vec<PluginMenuItem>>(val) {
                             for mut it in items {
@@ -1730,9 +1773,10 @@ pub async fn invoke_menu_action(
                 .map_err(|e| e.to_string())
         }
     };
-    match &res {
-        Ok(_) => record_plugin_outcome(plugin_id, Ok(()), use_global_reg),
-        Err(err) => record_plugin_outcome(plugin_id, Err(err), use_global_reg),
+    // The user pressed this and is shown the error ("wrong password", "fill in the server first"),
+    // so failures here never count towards unloading the plugin.
+    if res.is_ok() {
+        record_plugin_outcome(plugin_id, Ok(()), use_global_reg);
     }
     res
 }
@@ -1783,9 +1827,10 @@ pub async fn invoke_settings_action(
                 .map_err(|e| e.to_string())
         }
     };
-    match &res {
-        Ok(_) => record_plugin_outcome(plugin_id, Ok(()), use_global_reg),
-        Err(err) => record_plugin_outcome(plugin_id, Err(err), use_global_reg),
+    // The user pressed this and is shown the error ("wrong password", "fill in the server first"),
+    // so failures here never count towards unloading the plugin.
+    if res.is_ok() {
+        record_plugin_outcome(plugin_id, Ok(()), use_global_reg);
     }
     res
 }
@@ -2208,6 +2253,15 @@ am.register({
         assert!(!has_status_pills());
         assert_eq!(comments::available_platforms().len(), 4);
         assert!(!js_host.is_plugin_loaded(pid));
+    }
+
+    #[test]
+    fn offline_failures_are_told_apart_from_plugin_faults() {
+        let offline = "Error: 网络请求失败: error sending request for url (https://api.example/)";
+        assert!(is_offline_failure(offline, Duration::from_millis(40)));
+        assert!(!is_offline_failure(offline, Duration::from_secs(9)));
+        assert!(!is_offline_failure("TypeError: x is undefined", Duration::from_millis(40)));
+        assert!(!is_offline_failure("plugin execution timed out", Duration::from_secs(10)));
     }
 
     #[test]
