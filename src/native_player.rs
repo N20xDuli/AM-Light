@@ -2243,17 +2243,18 @@ fn compute_wasapi_refill_target(
     step_src_per_out: f64,
 ) -> usize {
     let min_wasapi_src = buf_frames
-        .map(|bf| ((bf as f64) * step_src_per_out.max(0.01)).ceil() as usize + SINC_TAPS * 4)
-        .unwrap_or(0);
-    (src_sr as usize / 2).max(SINC_TAPS * 4).max(min_wasapi_src)
+        .map(|bf| ((bf as f64) * step_src_per_out.max(0.01)).ceil() as usize)
+        .unwrap_or(0)
+        + sinc_half(step_src_per_out) * 8;
+    (src_sr as usize / 2).max(min_wasapi_src)
 }
 
 #[inline]
 fn compute_wasapi_urgent_min(buf_frames: Option<u32>, step_src_per_out: f64) -> usize {
-    let min_wasapi_src = buf_frames
-        .map(|bf| ((bf as f64) * step_src_per_out.max(0.01)).ceil() as usize + SINC_TAPS * 4)
-        .unwrap_or(SINC_TAPS * 4);
-    min_wasapi_src.max(SINC_TAPS * 4)
+    buf_frames
+        .map(|bf| ((bf as f64) * step_src_per_out.max(0.01)).ceil() as usize)
+        .unwrap_or(0)
+        + sinc_half(step_src_per_out) * 8
 }
 
 #[inline]
@@ -2266,13 +2267,13 @@ fn clamp_wasapi_write_avail(
     if eof {
         // Only what is left plus the filter's tail: silence behind the last note would delay the
         // next song.
-        let left = (pcm_len + SINC_HALF + 1) as f64 / step_src_per_out.max(1e-6);
+        let left = (pcm_len + sinc_half(step_src_per_out) + 1) as f64 / step_src_per_out.max(1e-6);
         return raw_avail.min((left.ceil() as u32).max(64));
     }
     if raw_avail == 0 {
         return 0;
     }
-    let usable_src = pcm_len.saturating_sub(SINC_HALF + 2);
+    let usable_src = pcm_len.saturating_sub(sinc_half(step_src_per_out) + 2);
     if usable_src == 0 {
         return 0;
     }
@@ -2283,7 +2284,7 @@ fn clamp_wasapi_write_avail(
 /// How many of the last `written` frames are only silence behind the end of the song. When the
 /// rates differ, the resampler still held the middle of its window back.
 fn silent_frames(written: u32, pcm_len: usize, step_src_per_out: f64) -> u32 {
-    let held = if step_src_per_out == 1.0 { 0 } else { SINC_HALF + 1 };
+    let held = if step_src_per_out == 1.0 { 0 } else { sinc_half(step_src_per_out) + 1 };
     let sound = (pcm_len + held) as f64 / step_src_per_out.max(1e-6);
     written.saturating_sub(sound.ceil() as u32)
 }
@@ -2297,7 +2298,7 @@ fn subtract_discarded_padding_from_played_frames(
     (played_src_frames - (discarded_padding_out_frames as f64) * step_src_per_out).max(0.0)
 }
 
-/// High-precision 48-tap Kaiser-windowed (`beta = 10.5`) polyphase windowed-sinc stereo resampler.
+/// High-precision (48-tap when upsampling) Kaiser-windowed (`beta = 10.5`) polyphase windowed-sinc stereo resampler.
 /// Provides > 100 dB stopband image suppression across 24–96 kHz when upsampling 44.1/48 kHz streams
 /// (e.g. NetEase / QQ Music 128–320 kbps) to 96/192 kHz WASAPI shared-mode mixers, eliminating the
 /// ultrasonic mirror replicas at `k * Fs ± f` (32 kHz / 64 kHz / 76.5 kHz) produced by linear
@@ -2306,6 +2307,14 @@ const SINC_TAPS: usize = 48;
 const SINC_HALF: usize = SINC_TAPS / 2;
 const SINC_PHASES: usize = 256;
 const SINC_KAISER_BETA: f64 = 10.5;
+
+/// Half the filter length, in source frames, for `step` source frames per output frame. Going down
+/// from a high rate the filter gets longer by as much: with 48 taps at 192 kHz it would
+/// already be 3 dB down at 20 kHz.
+#[inline]
+fn sinc_half(step: f64) -> usize {
+    SINC_HALF * step.round().clamp(1.0, 8.0) as usize
+}
 
 #[inline]
 fn bessel_i0(x: f64) -> f64 {
@@ -2410,13 +2419,15 @@ pub(crate) struct PolyphaseSincResampler {
     exact_ratio: usize,
     exact_phase_idx: usize,
     bypass: bool,
-    /// Doubled SoA ring buffers (`[0..SINC_TAPS]` mirrored into `[SINC_TAPS..2*SINC_TAPS]`) so the
-    /// 48-tap FIR dot product reads contiguous slices with zero wrap-around branches (SIMD friendly).
-    ring_l: [f32; SINC_TAPS * 2],
-    ring_r: [f32; SINC_TAPS * 2],
+    /// Filter length, see [`sinc_half`].
+    taps: usize,
+    /// Doubled SoA ring buffers (`[0..taps]` mirrored into `[taps..2*taps]`) so the FIR dot product
+    /// reads contiguous slices with zero wrap-around branches (SIMD friendly).
+    ring_l: Vec<f32>,
+    ring_r: Vec<f32>,
     ring_pos: usize,
     primed_frames: usize,
-    table: Arc<[f32]>, // `exact_ratio * SINC_TAPS` or `(SINC_PHASES + 1) * SINC_TAPS`
+    table: Arc<[f32]>, // `exact_ratio * taps` or `(SINC_PHASES + 1) * taps`
 }
 
 impl PolyphaseSincResampler {
@@ -2425,6 +2436,7 @@ impl PolyphaseSincResampler {
         let o_sr = out_sr.max(8000);
         let bypass = s_sr == o_sr;
         let step = (s_sr as f64) / (o_sr as f64);
+        let taps = sinc_half(step) * 2;
         let exact_ratio = if !bypass
             && o_sr > s_sr
             && o_sr % s_sr == 0
@@ -2447,8 +2459,9 @@ impl PolyphaseSincResampler {
             exact_ratio,
             exact_phase_idx: 0,
             bypass,
-            ring_l: [0.0; SINC_TAPS * 2],
-            ring_r: [0.0; SINC_TAPS * 2],
+            taps,
+            ring_l: vec![0.0; taps * 2],
+            ring_r: vec![0.0; taps * 2],
             ring_pos: 0,
             primed_frames: 0,
             table,
@@ -2505,13 +2518,15 @@ impl PolyphaseSincResampler {
 
     fn build_exact_ratio_table(src_sr: u32, out_sr: u32, exact_ratio: usize) -> Vec<f32> {
         let fc = ((out_sr as f64) / (src_sr as f64)).min(1.0) * 0.92;
-        let half_span = (SINC_TAPS as f64) * 0.5;
+        let half = sinc_half((src_sr as f64) / (out_sr as f64));
+        let taps = half * 2;
+        let half_span = half as f64;
         let i0_beta = bessel_i0(SINC_KAISER_BETA);
-        let center_base = (SINC_HALF - 1) as f64;
-        let mut table = vec![0.0f32; exact_ratio * SINC_TAPS];
+        let center_base = (half - 1) as f64;
+        let mut table = vec![0.0f32; exact_ratio * taps];
         for p in 0..exact_ratio {
             let frac = (p as f64) / (exact_ratio as f64);
-            let row = &mut table[p * SINC_TAPS..(p + 1) * SINC_TAPS];
+            let row = &mut table[p * taps..(p + 1) * taps];
             Self::fill_sinc_row(row, fc, half_span, i0_beta, center_base + frac);
         }
         table
@@ -2519,14 +2534,16 @@ impl PolyphaseSincResampler {
 
     fn build_table(src_sr: u32, out_sr: u32) -> Vec<f32> {
         let fc = ((out_sr as f64) / (src_sr as f64)).min(1.0) * 0.92;
-        let half_span = (SINC_TAPS as f64) * 0.5;
+        let half = sinc_half((src_sr as f64) / (out_sr as f64));
+        let taps = half * 2;
+        let half_span = half as f64;
         let i0_beta = bessel_i0(SINC_KAISER_BETA);
-        let center_base = (SINC_HALF - 1) as f64;
-        let mut table = vec![0.0f32; (SINC_PHASES + 1) * SINC_TAPS];
+        let center_base = (half - 1) as f64;
+        let mut table = vec![0.0f32; (SINC_PHASES + 1) * taps];
 
         for p in 0..=SINC_PHASES {
             let frac = (p as f64) / (SINC_PHASES as f64);
-            let row = &mut table[p * SINC_TAPS..(p + 1) * SINC_TAPS];
+            let row = &mut table[p * taps..(p + 1) * taps];
             Self::fill_sinc_row(row, fc, half_span, i0_beta, center_base + frac);
         }
         table
@@ -2544,8 +2561,8 @@ impl PolyphaseSincResampler {
     pub(crate) fn reset(&mut self) {
         self.phase = 0.0;
         self.exact_phase_idx = 0;
-        self.ring_l = [0.0; SINC_TAPS * 2];
-        self.ring_r = [0.0; SINC_TAPS * 2];
+        self.ring_l.fill(0.0);
+        self.ring_r.fill(0.0);
         self.ring_pos = 0;
         self.primed_frames = 0;
     }
@@ -2554,11 +2571,11 @@ impl PolyphaseSincResampler {
     fn push_ring(&mut self, lr: [f32; 2]) {
         let p = self.ring_pos;
         self.ring_l[p] = lr[0];
-        self.ring_l[p + SINC_TAPS] = lr[0];
+        self.ring_l[p + self.taps] = lr[0];
         self.ring_r[p] = lr[1];
-        self.ring_r[p + SINC_TAPS] = lr[1];
+        self.ring_r[p + self.taps] = lr[1];
         let next = p + 1;
-        self.ring_pos = if next == SINC_TAPS { 0 } else { next };
+        self.ring_pos = if next == self.taps { 0 } else { next };
     }
 
     #[inline]
@@ -2576,10 +2593,11 @@ impl PolyphaseSincResampler {
             };
         }
 
-        // Prime `SINC_HALF + 1` frames (`x[0]..=x[SINC_HALF]`) so `x[0]` sits at chronological tap
-        // `SINC_TAPS - (SINC_HALF + 1) = SINC_HALF - 1 = center_base` (exact 0-sample group delay
+        let taps = self.taps;
+        // Prime `half + 1` frames (`x[0]..=x[half]`) so `x[0]` sits at chronological tap
+        // `taps - (half + 1) = half - 1 = center_base` (exact 0-sample group delay
         // relative to `played_src_frames`!).
-        while self.primed_frames <= SINC_HALF {
+        while self.primed_frames <= taps / 2 {
             if let Some(lr) = pcm_stereo.pop_front() {
                 self.push_ring(lr);
                 self.primed_frames += 1;
@@ -2588,14 +2606,14 @@ impl PolyphaseSincResampler {
             }
         }
 
-        let sl = &self.ring_l[self.ring_pos..self.ring_pos + SINC_TAPS];
-        let sr = &self.ring_r[self.ring_pos..self.ring_pos + SINC_TAPS];
+        let sl = &self.ring_l[self.ring_pos..self.ring_pos + taps];
+        let sr = &self.ring_r[self.ring_pos..self.ring_pos + taps];
 
         // Exact integer-factor upsampling fast path (`48k -> 96/192/384k`, `44.1k -> 88.2/176.4/352.8k`):
         // single contiguous row dot product with zero lerp and zero floating-point phase drift.
         if self.exact_ratio > 0 {
-            let base = self.exact_phase_idx * SINC_TAPS;
-            let row = &self.table[base..base + SINC_TAPS];
+            let base = self.exact_phase_idx * taps;
+            let row = &self.table[base..base + taps];
             let out = fir_stereo(sl, sr, row, row, 0.0);
             self.exact_phase_idx += 1;
             if self.exact_phase_idx >= self.exact_ratio {
@@ -2614,8 +2632,8 @@ impl PolyphaseSincResampler {
         let p0 = (scaled.floor() as usize).min(SINC_PHASES - 1);
         let p1 = p0 + 1;
         let alpha = (scaled - (p0 as f64)) as f32;
-        let row0 = &self.table[p0 * SINC_TAPS..(p0 + 1) * SINC_TAPS];
-        let row1 = &self.table[p1 * SINC_TAPS..(p1 + 1) * SINC_TAPS];
+        let row0 = &self.table[p0 * taps..(p0 + 1) * taps];
+        let row1 = &self.table[p1 * taps..(p1 + 1) * taps];
 
         let out = fir_stereo(sl, sr, row0, row1, alpha);
 
@@ -2641,22 +2659,18 @@ impl PolyphaseSincResampler {
 fn fir_stereo(l: &[f32], r: &[f32], row0: &[f32], row1: &[f32], alpha: f32) -> [f32; 2] {
     use std::arch::x86_64::*;
     const _: () = assert!(SINC_TAPS % 4 == 0);
-    assert!(
-        l.len() == SINC_TAPS
-            && r.len() == SINC_TAPS
-            && row0.len() == SINC_TAPS
-            && row1.len() == SINC_TAPS
-    );
+    let taps = l.len();
+    assert!(taps % 4 == 0 && r.len() == taps && row0.len() == taps && row1.len() == taps);
     let sum = |v: __m128| -> f32 {
         let mut lanes = [0.0f32; 4];
         unsafe { _mm_storeu_ps(lanes.as_mut_ptr(), v) };
         (lanes[0] + lanes[2]) + (lanes[1] + lanes[3])
     };
-    // SAFETY: SSE2 is part of the x86_64 baseline and every slice holds SINC_TAPS samples.
+    // SAFETY: SSE2 is part of the x86_64 baseline and every slice holds `taps` samples.
     unsafe {
         let a = _mm_set1_ps(alpha);
         let (mut acc_l, mut acc_r) = (_mm_setzero_ps(), _mm_setzero_ps());
-        for k in (0..SINC_TAPS).step_by(4) {
+        for k in (0..taps).step_by(4) {
             let w0 = _mm_loadu_ps(row0.as_ptr().add(k));
             let w1 = _mm_loadu_ps(row1.as_ptr().add(k));
             let w = _mm_add_ps(w0, _mm_mul_ps(_mm_sub_ps(w1, w0), a));
@@ -2671,7 +2685,7 @@ fn fir_stereo(l: &[f32], r: &[f32], row0: &[f32], row1: &[f32], alpha: f32) -> [
 #[inline]
 fn fir_stereo(l: &[f32], r: &[f32], row0: &[f32], row1: &[f32], alpha: f32) -> [f32; 2] {
     let mut out = [0.0f32; 2];
-    for k in 0..SINC_TAPS {
+    for k in 0..l.len() {
         let w = row0[k] + (row1[k] - row0[k]) * alpha;
         out[0] += l[k] * w;
         out[1] += r[k] * w;
@@ -10212,7 +10226,8 @@ fn render_audio_source_pass(
             let eff_step = step_src_per_out * cur_rate;
             let avail = if rate_active {
                 let want_stretched =
-                    ((raw_avail as f64) * step_src_per_out).ceil() as usize + SINC_TAPS * 2;
+                    ((raw_avail as f64) * step_src_per_out).ceil() as usize
+                        + sinc_half(step_src_per_out) * 4;
                 tempo_ola.refill(&mut pcm_stereo, cur_rate, want_stretched, eof);
                 clamp_wasapi_write_avail(raw_avail, tempo_ola.out_q.len(), step_src_per_out, eof)
             } else {
@@ -12979,6 +12994,41 @@ mod tests {
                 suppression > 85.0,
                 "ultrasonic image at {mirror_hz:.0} Hz must be suppressed > 85 dB below passband (pass={db_4k:.2} dB, img={db_img:.2} dB, supp={suppression:.2} dB)"
             );
+        }
+    }
+
+    #[test]
+    fn going_down_from_a_high_rate_keeps_the_treble_and_folds_nothing_back() {
+        use std::f64::consts::TAU;
+        const OUT: f64 = 48_000.0;
+        for src_sr in [88_200u32, 96_000, 176_400, 192_000, 384_000] {
+            // Level of a tone of `freq` at `heard`, both in Hz, after the conversion.
+            let level = |freq: f64, heard: f64| -> f64 {
+                let mut resampler = PolyphaseSincResampler::new(src_sr, OUT as u32);
+                let mut pcm: VecDeque<[f32; 2]> = (0..src_sr as usize / 4)
+                    .map(|n| [(TAU * freq * n as f64 / f64::from(src_sr)).sin() as f32; 2])
+                    .collect();
+                let mut played = 0.0;
+                let n = 9_600usize;
+                let (mut re, mut im, mut sum) = (0.0, 0.0, 0.0);
+                for i in 0..n + 480 {
+                    let x = f64::from(resampler.next_output(&mut pcm, &mut played)[0]);
+                    let Some(k) = i.checked_sub(480) else { continue };
+                    let w = 0.5 - 0.5 * (TAU * k as f64 / n as f64).cos();
+                    let (sin, cos) = (TAU * heard * i as f64 / OUT).sin_cos();
+                    (re, im, sum) = (re + x * w * cos, im + x * w * sin, sum + w);
+                }
+                assert!((played - (n + 480) as f64 * f64::from(src_sr) / OUT).abs() < 9.0);
+                20.0 * (2.0 * (re * re + im * im).sqrt() / sum).max(1e-9).log10()
+            };
+            for tone in [1_000.0, 16_000.0, 18_000.0] {
+                let db = level(tone, tone);
+                assert!(db.abs() < 0.1, "{src_sr}: {tone} Hz came out at {db:.2} dB");
+            }
+            for above in [30_000.0, 33_000.0, 40_000.0] {
+                let db = level(above, OUT - above);
+                assert!(db < -90.0, "{src_sr}: {above} Hz folded back at {db:.1} dB");
+            }
         }
     }
 
