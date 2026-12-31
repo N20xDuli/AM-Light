@@ -4828,7 +4828,8 @@ fn test_dev_lyrics_backdrops_and_about_channel_proof() {
     let white_luma = region_mean_luma(&white_bgra, w_px, 40, 20, 1240, 75);
     println!("WHITE_GUARD_LUMA={white_luma:.4}");
     assert!(
-        white_luma < 0.56,
+        // The page of a white cover is meant to be at 0.61, see `lyrics_backdrop_gpu::SATURATION`.
+        white_luma < 0.63,
         "Pure-white cover flashed too bright under HighPrecision: luma={white_luma:.4}"
     );
 

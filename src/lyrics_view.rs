@@ -1668,6 +1668,8 @@ pub struct LyricsViewState {
     cached_bmp_track_tag: String,
     cached_bmp_track_sig: (usize, u64, bool),
     pub mesh_phase: f32,
+    /// `mesh_phase` in full precision: an `f32` stops adding up frame times after some hours.
+    mesh_phase_acc: f64,
     pub audio_bands: [f32; 3],
     pub smooth_palette: [Color; 4],
     pub cover_scale: f32,
@@ -1760,6 +1762,8 @@ pub struct LyricsViewState {
     pointer_idle_sec: f32,
     /// The renderer is still blending the background over to a new cover.
     aurora_fading: bool,
+    /// How bright the cover behind the lyrics is, from 0 to 1.
+    cover_brightness: f32,
     /// Active lyrics backdrop style (`ArtworkAurora` / `Silk` / `Latent`).
     pub backdrop_style: crate::d2d_renderer::LyricsBackdropStyle,
     /// When `true`, live AudioLink bands/beat pulse drive all lyrics backdrops.
@@ -1772,13 +1776,13 @@ pub struct LyricsViewState {
     last_has_active_track: bool,
     /// Last verified non-black cached artwork key (used to avoid dark mini-cover flashes).
     last_valid_artwork_key: Option<String>,
-    cloudy_time_sec: f32,
-    cloudy_mesh_time_sec: f32,
+    cloudy_time_sec: f64,
+    cloudy_mesh_time_sec: f64,
     cloudy_beat_pulse: f32,
     cloudy_prev_bass: f32,
     cloudy_drops: [[f32; 4]; 8],
     cloudy_drop_cursor: usize,
-    cloudy_last_drop_t: f32,
+    cloudy_last_drop_t: f64,
     cloudy_leaves: [[f32; 4]; 6],
     cloudy_smooth_palette: [[f32; 4]; 6],
     cloudy_palette_init: bool,
@@ -1852,6 +1856,7 @@ impl Default for LyricsViewState {
             cached_bmp_track_tag: String::new(),
             cached_bmp_track_sig: (0, 0, false),
             mesh_phase: 0.0,
+            mesh_phase_acc: 0.0,
             audio_bands: [0.0; 3],
             smooth_palette: [
                 Color::rgb(122, 32, 62),
@@ -1929,6 +1934,7 @@ impl Default for LyricsViewState {
             page_fresh: false,
             pointer_idle_sec: 0.0,
             aurora_fading: false,
+            cover_brightness: 0.0,
             backdrop_style: crate::d2d_renderer::LyricsBackdropStyle::ArtworkAurora,
             audiolink_enabled: true,
             live_beat_pulse: 0.0,
@@ -2909,7 +2915,9 @@ impl LyricsViewState {
             0.08
         };
         // Always advance flowing aurora phase so「减弱动态效果」/「降低透明度」never freeze the lyrics aurora!
-        self.mesh_phase = (self.mesh_phase + phase_dt * speed) % 1000.0;
+        self.mesh_phase_acc = (self.mesh_phase_acc + f64::from(phase_dt * speed))
+            % crate::lyrics_backdrop_gpu::PHASE_LOOP_SEC;
+        self.mesh_phase = self.mesh_phase_acc as f32;
 
         if let Some(pal) = target_palette {
             let k = (1.0 - (-dt * 2.4).exp()).clamp(0.01, 1.0);
@@ -2945,11 +2953,11 @@ impl LyricsViewState {
                 } else {
                     0.35
                 };
-                self.cloudy_time_sec += phase_dt * speed_mul;
-                self.cloudy_mesh_time_sec += phase_dt
+                self.cloudy_time_sec += f64::from(phase_dt * speed_mul);
+                self.cloudy_mesh_time_sec += f64::from(phase_dt)
                     * if is_playing {
                         if audiolink_on {
-                            0.85 + bass * 0.45 + mid * 0.20
+                            0.85 + f64::from(bass) * 0.45 + f64::from(mid) * 0.20
                         } else {
                             0.50
                         }
@@ -2966,7 +2974,7 @@ impl LyricsViewState {
                     let seed = self.cloudy_drop_cursor as f32 * 2.399_963;
                     let rx = 0.5 + 0.34 * seed.cos();
                     let ry = 0.5 + 0.32 * seed.sin();
-                    self.cloudy_drops[slot] = [rx, ry, self.cloudy_time_sec, (0.45 + bass * 0.55).min(1.0)];
+                    self.cloudy_drops[slot] = [rx, ry, self.cloudy_time_sec as f32, (0.45 + bass * 0.55).min(1.0)];
                     self.cloudy_drop_cursor = self.cloudy_drop_cursor.wrapping_add(1);
                     self.cloudy_last_drop_t = self.cloudy_time_sec;
                     self.cloudy_beat_pulse = 1.0;
@@ -3288,8 +3296,8 @@ impl LyricsViewState {
             };
             crate::viz_shaders_gpu::VizBackdropParams {
                 preset,
-                time_sec: self.cloudy_time_sec,
-                mesh_time_sec: self.cloudy_mesh_time_sec,
+                time_sec: self.cloudy_time_sec as f32,
+                mesh_time_sec: self.cloudy_mesh_time_sec as f32,
                 bass: bands[0],
                 mid: bands[1],
                 high: bands[2],
@@ -3450,6 +3458,13 @@ impl LyricsViewState {
         let new_aurora_seq = r.lyrics_aurora_bake_seq();
         self.backdrop_style_fading = r.lyrics_style_is_crossfading();
         self.aurora_fading = drew_mesh && r.lyrics_aurora_is_fading();
+        self.cover_brightness = if drew_mesh
+            && self.backdrop_style == crate::d2d_renderer::LyricsBackdropStyle::ArtworkAurora
+        {
+            r.lyrics_cover_brightness()
+        } else {
+            0.0
+        };
         self.last_frame_aurora_rebaked = self.backdrop_style
             != crate::d2d_renderer::LyricsBackdropStyle::ArtworkAurora
             || self.backdrop_style_fading
@@ -5792,7 +5807,7 @@ impl LyricsViewState {
                 glow_slot,
                 glow_peak,
                 scale: st.scale_spring.value,
-                rest_alpha: st.rest_alpha.value,
+                rest_alpha: ink_over_cover(st.rest_alpha.value, self.cover_brightness),
             });
         }
 
@@ -5953,7 +5968,8 @@ impl LyricsViewState {
             let line_xform = scale_about(combined_scale, pivot_x, pivot_y);
             r.set_transform(&line_xform);
 
-            let inactive_base_alpha = st.rest_alpha.value.clamp(0.0, 1.0);
+            let inactive_base_alpha =
+                ink_over_cover(st.rest_alpha.value.clamp(0.0, 1.0), self.cover_brightness);
             // `Specs.backgroundVocalsDeselectedTransform = scale(0.9, 0.9)`, same as in the blurred
             // bitmap, growing to full size as the line lights up.
             let bg_scale = 0.90 + 0.10 * pl.active_w;
@@ -8718,7 +8734,7 @@ impl LyricsViewState {
 #[path = "lyrics_controls.rs"]
 mod controls;
 use controls::{
-    centered_square, min_target, CoverSwap, LyricsControl, LyricsControlFx, OutgoingLines, StageCover,
+    centered_square, ink_over_cover, min_target, CoverSwap, LyricsControl, LyricsControlFx, OutgoingLines, StageCover,
     TextSwap,
 };
 

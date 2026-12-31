@@ -36,16 +36,14 @@ pub(in crate::d2d_renderer) struct MeshCoverFade {
 }
 
 impl MeshCoverFade {
-    const FADE_SEC: f32 = 0.9;
+    const FADE_SEC: f32 = crate::lyrics_backdrop_gpu::CROSSFADE_SEC;
     /// How long the old cover keeps colouring the background while the new one loads.
     const HOLD_SEC: f32 = 12.0;
 
     fn progress(&self) -> f32 {
-        let t = self
-            .started
+        self.started
             .map_or(1.0, |t| t.elapsed().as_secs_f32() / Self::FADE_SEC)
-            .clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
+            .clamp(0.0, 1.0)
     }
 }
 
@@ -111,6 +109,10 @@ fn aurora_effective_cover_luma(mean_luma: f32, p90_luma: f32) -> f32 {
     mean_luma.max(mean_luma * 0.45 + p90_luma * 0.55).clamp(0.0, 1.0)
 }
 
+/// Most that a bright cover adds to the veil. A white one is then as bright as in the pipeline of
+/// [`crate::lyrics_backdrop_gpu`].
+const BRIGHT_VEIL: f32 = 0.145;
+
 /// Extra dark veil over the lyrics background for bright covers, so white lyrics stay readable
 /// without an overexposed white flash on light/white album art.
 fn aurora_bright_veil(palette: &[Color; 4]) -> f32 {
@@ -119,7 +121,7 @@ fn aurora_bright_veil(palette: &[Color; 4]) -> f32 {
         .map(|c| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b)
         .sum::<f32>()
         / 4.0;
-    0.48 * aurora_bright_t(luma)
+    BRIGHT_VEIL * aurora_bright_t(luma)
 }
 
 /// Fast 16×16 grid sampler computing `(mean_luma, p90_luma)` on raw decoded BGRA pixels.
@@ -933,9 +935,9 @@ impl D2DRenderer {
         };
         let bright_s = aurora_bright_t(eff_luma);
         let base_veil = if free_blur { 0.24f32 } else { 0.34f32 };
-        let veil_alpha = (base_veil + 0.48 * bright_s).clamp(0.0, 0.86);
+        let veil_alpha = (base_veil + BRIGHT_VEIL * bright_s).clamp(0.0, 0.86);
 
-        // New D3D11 3-pass HighPrecision pipeline (Rotation FP16 -> Blur FP16 -> 33x33 Pinch Mesh + Filmic + TPDF).
+        // New D3D11 3-pass HighPrecision pipeline (Rotation FP16 -> Blur FP16 -> 33x33 Pinch Mesh + Colour grade + TPDF).
         if self.lyrics_aurora_pipeline == LyricsAuroraPipeline::HighPrecision
             && !self.lyrics_backdrop_gpu_failed
         {
@@ -961,7 +963,6 @@ impl D2DRenderer {
                 &cover,
                 phase,
                 audio_bands,
-                bright_s,
                 free_blur,
                 reduce_motion,
             ) {
@@ -1299,7 +1300,6 @@ impl D2DRenderer {
         cover: &MeshCover,
         phase: f32,
         audio_bands: [f32; 3],
-        bright_s: f32,
         free_blur: bool,
         reduce_motion: bool,
     ) -> Option<bool> {
@@ -1409,8 +1409,6 @@ impl D2DRenderer {
                     dst_h_px: dst_h,
                     phase_sec: phase,
                     audio_bands,
-                    bright_t: bright_s,
-                    is_light: self.light_mode,
                     free_blur,
                     reduce_motion,
                     cover_changed,
@@ -1684,6 +1682,19 @@ impl D2DRenderer {
                 }
             }
         }
+    }
+
+    /// How bright the cover behind the lyrics is, from 0 for dark and medium covers to 1 for a
+    /// white one. Follows the blend from one cover to the next.
+    pub fn lyrics_cover_brightness(&self) -> f32 {
+        let of = |c: &Option<MeshCover>| {
+            c.as_ref().map(|c| {
+                aurora_bright_t(aurora_effective_cover_luma(c.luma_stats.0, c.luma_stats.1))
+            })
+        };
+        let fade = &self.mesh_cover_fade;
+        let cur = of(&fade.cur).unwrap_or(0.0);
+        of(&fade.from).map_or(cur, |from| from + (cur - from) * fade.progress())
     }
 
     /// `true` while the lyrics background still blends over to a new cover.
@@ -6446,9 +6457,9 @@ mod aurora_veil_tests {
         let light = aurora_bright_veil(&flat(0.60));
         let capped = aurora_bright_veil(&flat(0.72));
         let white = aurora_bright_veil(&flat(1.0));
-        assert!(light > 0.05 && light < capped, "{light} {capped}");
-        assert!(capped > 0.22 && capped < 0.25, "{capped}");
-        assert!(white > 0.46 && white <= 0.481, "{white}");
+        assert!(light > 0.1 * BRIGHT_VEIL && light < capped, "{light} {capped}");
+        assert!(capped > 0.45 * BRIGHT_VEIL && capped < 0.52 * BRIGHT_VEIL, "{capped}");
+        assert_eq!(white, BRIGHT_VEIL);
         // Dark border + bright white center must still darken aggressively.
         let eff = aurora_effective_cover_luma(0.44, 1.0);
         assert!(eff > 0.72, "eff={eff}");
@@ -6688,6 +6699,130 @@ mod aurora_opt_tests {
         assert_eq!(renderer.aurora_opt.cached_output_dims(), None);
         assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
 
+        drop(renderer);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    fn upload_solid(renderer: &mut D2DRenderer, url: &str, bgr: [u8; 3]) {
+        let pixels = [bgr[0], bgr[1], bgr[2], 255].repeat(64 * 64);
+        assert!(renderer.upload_decoded_artwork(
+            url.to_string(),
+            DecodedArtworkCpu { pixels, width: 64, height: 64, palette: palette() },
+            true,
+        ));
+    }
+
+    /// Bakes and draws `url` (or the coverless colours) over the whole page; mean BGR.
+    fn draw_page(renderer: &mut D2DRenderer, url: Option<&str>) -> [f64; 3] {
+        let page = RectF::new(0.0, 0.0, 480.0, 360.0);
+        renderer.mesh_last_bake_at = None;
+        renderer.begin_draw(Color::rgb(10, 10, 14));
+        if url.is_some() {
+            assert!(renderer.draw_lyrics_artwork_mesh_bg(page, url, 0.0, 0.0, &palette(), true));
+        } else {
+            renderer.draw_lyrics_fallback_aurora_bg(page, 0.0, 0.0, &palette(), true);
+        }
+        assert!(unsafe { renderer.dc.EndDraw(None, None) }.is_ok(), "{url:?}");
+        let (_, _, px) = renderer.readback_backbuffer_bgra().expect("readback");
+        let mut sum = [0f64; 3];
+        for p in px.chunks_exact(4) {
+            for c in 0..3 {
+                sum[c] += p[c] as f64;
+            }
+        }
+        sum.map(|v| v / (px.len() / 4) as f64)
+    }
+
+    #[test]
+    fn fast_song_changes_and_missing_covers_keep_the_backdrop_continuous() {
+        const RED: &str = "https://example.com/red.png";
+        const GREEN: &str = "https://example.com/green.png";
+        const BLUE: &str = "https://example.com/blue.png";
+        let hwnd = make_host_window();
+        let mut renderer = D2DRenderer::new(hwnd, 480, 360, 1.0).expect("D2DRenderer::new");
+        upload_solid(&mut renderer, RED, [30, 30, 120]);
+        upload_solid(&mut renderer, GREEN, [30, 120, 30]);
+        upload_solid(&mut renderer, BLUE, [120, 30, 30]);
+        let far = |a: [f64; 3], b: [f64; 3]| {
+            (0..3).map(|c| (a[c] - b[c]).abs()).fold(0.0, f64::max)
+        };
+
+        let red = draw_page(&mut renderer, Some(RED));
+        if renderer.lyrics_backdrop_gpu.is_some() {
+            let start = draw_page(&mut renderer, Some(GREEN));
+            assert!(far(red, start) < 8.0, "red={red:?} start={start:?}");
+            renderer.lyrics_backdrop_gpu.as_mut().unwrap().age_crossfade(0.4);
+            let half = draw_page(&mut renderer, Some(GREEN));
+            assert!(far(red, half) > 20.0, "red={red:?} half={half:?}");
+            // The third cover starts from what was on screen, not from a full-strength second one.
+            let third = draw_page(&mut renderer, Some(BLUE));
+            assert!(far(half, third) < 14.0, "half={half:?} third={third:?}");
+            assert!(renderer.lyrics_aurora_is_fading());
+
+            // Once both blends are over nothing asks for more frames and the old cover is let go.
+            renderer.lyrics_backdrop_gpu.as_mut().unwrap().age_crossfade(3.0);
+            renderer.mesh_cover_fade.started = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(3));
+            let blue = draw_page(&mut renderer, Some(BLUE));
+            assert!(blue[0] > blue[1] + 20.0 && blue[0] > blue[2] + 20.0, "{blue:?}");
+            assert!(!renderer.lyrics_aurora_is_fading());
+            assert!(renderer.mesh_cover_fade.from.is_none());
+        }
+
+        // No cover at the same page size, then a cover again.
+        draw_page(&mut renderer, None);
+        draw_page(&mut renderer, None);
+        draw_page(&mut renderer, Some(RED));
+        assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+        drop(renderer);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// Average colours behind the full-screen player of Apple Music 1.5.6 on macOS 15 for plain
+    /// covers, as far as they are not held back here for the lyrics.
+    #[test]
+    fn plain_covers_give_the_colours_of_apple_music() {
+        let hwnd = make_host_window();
+        let mut renderer = D2DRenderer::new(hwnd, 480, 360, 1.0).expect("D2DRenderer::new");
+        let mut shown = |rgb: [u8; 3]| {
+            let url = format!("https://example.com/{rgb:?}.png");
+            upload_solid(&mut renderer, &url, [rgb[2], rgb[1], rgb[0]]);
+            draw_page(&mut renderer, Some(&url));
+            if let Some(gpu) = renderer.lyrics_backdrop_gpu.as_mut() {
+                gpu.finish_crossfade();
+            }
+            renderer.mesh_cover_fade.started = None;
+            let [b, g, r] = draw_page(&mut renderer, Some(&url));
+            renderer.lyrics_backdrop_gpu.is_some().then_some([r, g, b])
+        };
+        for (cover, apple) in [
+            ([128, 128, 128], [84.0, 84.0, 84.0]),
+            ([64, 64, 64], [42.0, 42.0, 42.0]),
+            ([224, 48, 48], [185.0, 18.0, 18.0]),
+            ([48, 160, 80], [18.0, 152.0, 18.0]),
+            ([48, 80, 208], [18.0, 46.0, 185.0]),
+        ] {
+            let Some(ours) = shown(cover) else { return };
+            for c in 0..3 {
+                assert!((ours[c] - apple[c]).abs() < 5.0, "{cover:?}: {ours:?}, not {apple:?}");
+            }
+        }
+        // The brighter the cover, the brighter the page, and white text stays readable on it.
+        let linear = |v: f64| ((v / 255.0 + 0.055) / 1.055).powf(2.4);
+        let mut last = 0.0;
+        for cover in [[128; 3], [191; 3], [221; 3], [255; 3], [255, 255, 0], [0, 255, 255]] {
+            let [r, g, b] = shown(cover).unwrap();
+            let luminance = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+            assert!(1.05 / (luminance + 0.05) >= 2.5, "{cover:?}: {r} {g} {b}");
+            if cover[0] == cover[2] {
+                assert!(r > last, "{cover:?}: {r} after {last}");
+                last = r;
+            }
+        }
         drop(renderer);
         unsafe {
             let _ = DestroyWindow(hwnd);

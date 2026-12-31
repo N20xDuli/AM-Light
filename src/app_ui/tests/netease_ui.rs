@@ -785,17 +785,21 @@ fn lyrics_white_and_dark_border_covers_stay_comfortable_without_flash() {
     }
 
     let sample_luma = |r: &mut D2DRenderer, key: &str, pal: [Color; 4], save_name: &str| -> (f32, f32) {
-        r.begin_draw(Color::rgb(8, 8, 12));
-        let drew = r.draw_lyrics_artwork_mesh_bg(
-            RectF::new(0.0, 0.0, 640.0, 360.0),
-            Some(key),
-            0.25,
-            0.85,
-            &pal,
-            true,
-        );
-        assert!(drew, "mesh bg should render for {key}");
-        r.end_window_draw_and_present(0.0, false, 0);
+        // Once for the start of the blend from the cover before, once for its end.
+        for wait_ms in [500, 0] {
+            r.begin_draw(Color::rgb(8, 8, 12));
+            let drew = r.draw_lyrics_artwork_mesh_bg(
+                RectF::new(0.0, 0.0, 640.0, 360.0),
+                Some(key),
+                0.25,
+                0.85,
+                &pal,
+                true,
+            );
+            assert!(drew, "mesh bg should render for {key}");
+            r.end_window_draw_and_present(0.0, false, 0);
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        }
         if let Some(ref d) = proof_dir {
             let _ = r.save_backbuffer_to_png(&d.join(save_name));
         }
@@ -821,8 +825,9 @@ fn lyrics_white_and_dark_border_covers_stay_comfortable_without_flash() {
     let (w_mean, w_max) = sample_luma(&mut r, white_key, [Color::rgb(184, 184, 184); 4], "fix_white_cover_bg.png");
     let (b_mean, b_max) = sample_luma(&mut r, border_key, [Color::rgb(96, 96, 102); 4], "fix_dark_border_white_center_bg.png");
     let (d_mean, _) = sample_luma(&mut r, dark_key, [Color::rgb(42, 64, 138); 4], "fix_dark_cover_bg.png");
-    assert!(w_mean < 0.36 && w_max < 0.44, "pure white cover still overexposed: mean={w_mean:.3}, max={w_max:.3}");
-    assert!(b_mean < 0.38 && b_max < 0.48, "dark-border white-center cover flashed: mean={b_mean:.3}, max={b_max:.3}");
+    // Halfway between the 0.68 of Apple Music and 0.55; white lyrics have a contrast of 2.7:1.
+    assert!(w_mean < 0.63 && w_max < 0.64, "pure white cover still overexposed: mean={w_mean:.3}, max={w_max:.3}");
+    assert!(b_mean < 0.63 && b_max < 0.64, "dark-border white-center cover flashed: mean={b_mean:.3}, max={b_max:.3}");
     assert!(d_mean > 0.08 && d_mean < 0.40, "dark cover shouldn't crush to black: mean={d_mean:.3}");
     assert_eq!(r.total_d2d_end_draw_errors(), 0);
     drop(r);

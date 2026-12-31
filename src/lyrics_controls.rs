@@ -309,11 +309,19 @@ impl TextSwap {
     }
 }
 
+/// Opacity of a line that is not sung now. White at the same opacity stands out less from the page
+/// of a bright cover, so it gets more there.
+pub(super) fn ink_over_cover(alpha: f32, brightness: f32) -> f32 {
+    alpha + 0.8 * brightness * alpha * (1.0 - alpha)
+}
+
 /// Cover on show, and the one it takes over from.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CoverSwap {
     pub cur: String,
     pub prev: String,
+    /// Cover that was still fading in over `prev` when `cur` came, and how far it had got.
+    pub between: Option<(String, f32)>,
     t: f32,
     shown: bool,
     waiting: bool,
@@ -321,7 +329,9 @@ pub(crate) struct CoverSwap {
 }
 
 impl CoverSwap {
-    const SEC: f32 = 0.45;
+    /// From the first frame to the last. Apple Music for macOS 15 lets a cover be seen fading for
+    /// 0.78 s, slowly at both ends, which is this curve.
+    const SEC: f32 = 0.92;
     /// How long the old cover stays up while the new one loads or is still black.
     const MAX_WAIT_SEC: f32 = 8.0;
 
@@ -346,6 +356,7 @@ impl CoverSwap {
             self.cur = want.to_string();
             if !same {
                 self.prev.clear();
+                self.between = None;
                 self.t = 1.0;
             }
             self.shown = true;
@@ -360,7 +371,15 @@ impl CoverSwap {
             self.waiting = true;
             return;
         }
-        self.prev = std::mem::replace(&mut self.cur, want.to_string());
+        let shown = self.progress();
+        let old = std::mem::replace(&mut self.cur, want.to_string());
+        if animate && shown < 1.0 && !self.prev.is_empty() {
+            // Songs skipped quickly: the new cover starts over the mix that is on show.
+            self.between = Some((old, shown));
+        } else {
+            self.prev = old;
+            self.between = None;
+        }
         self.t = if animate { 0.0 } else { 1.0 };
         if !animate {
             self.prev.clear();
@@ -375,6 +394,7 @@ impl CoverSwap {
         }
         if self.t >= 1.0 {
             self.prev.clear();
+            self.between = None;
         }
     }
 
@@ -674,6 +694,9 @@ impl LyricsViewState {
                     && !r.is_artwork_near_black(&swap.cur, false);
                 let prev_alpha = if cur_covers { 1.0 } else { 1.0 - t };
                 draw_cover_layer(r, &swap.prev, rect, radius, note, prev_alpha * sa, true);
+                if let Some((key, shown)) = &swap.between {
+                    draw_cover_layer(r, key, rect, radius, note, shown * prev_alpha * sa, true);
+                }
                 draw_cover_layer(r, &swap.cur, rect, radius, note, t * sa, true);
             } else {
                 draw_cover_layer(r, &swap.cur, rect, radius, note, sa, false);
@@ -895,7 +918,7 @@ mod tests {
         swap.set("b", true, true, |_| true, never_same);
         assert_eq!((swap.cur.as_str(), swap.prev.as_str()), ("b", "a"));
         assert_eq!(swap.progress(), 0.0);
-        for _ in 0..40 {
+        for _ in 0..60 {
             swap.set("b", true, true, |_| true, never_same);
             swap.step(DT, false);
         }
@@ -918,6 +941,42 @@ mod tests {
         }
         assert_eq!(swap.cur, "c");
         assert!(!swap.is_moving());
+    }
+
+    #[test]
+    fn a_cover_fades_as_long_as_in_apple_music_and_a_quick_skip_does_not_jump() {
+        let never_same = |_: &str, _: &str| false;
+        let mut swap = CoverSwap::default();
+        swap.set("a", true, true, |_| true, never_same);
+        swap.set("b", true, true, |_| true, never_same);
+        let (mut all, mut middle) = (0.0, 0.0);
+        while swap.is_moving() {
+            swap.step(0.001, false);
+            let p = swap.progress();
+            all += if (0.02..0.98).contains(&p) { 0.001 } else { 0.0 };
+            middle += if (0.10..0.90).contains(&p) { 0.001 } else { 0.0 };
+        }
+        assert!((all - 0.775f32).abs() < 0.02, "{all}");
+        assert!((middle - 0.55f32).abs() < 0.02, "{middle}");
+        assert!(swap.prev.is_empty());
+
+        swap.set("c", true, true, |_| true, never_same);
+        swap.step(0.46, false);
+        swap.set("d", true, true, |_| true, never_same);
+        assert_eq!((swap.prev.as_str(), swap.cur.as_str(), swap.progress()), ("b", "d", 0.0));
+        let (key, shown) = swap.between.clone().expect("still half on show");
+        assert!(key == "c" && (shown - 0.5).abs() < 0.01, "{key} {shown}");
+        swap.step(1.0, false);
+        assert!(!swap.is_moving() && swap.between.is_none() && swap.prev.is_empty());
+    }
+
+    #[test]
+    fn lines_not_sung_stand_out_more_over_a_bright_cover() {
+        for a in [0.14, 0.34, 0.46, 0.92] {
+            assert_eq!(ink_over_cover(a, 0.0), a);
+            assert!(ink_over_cover(a, 1.0) > a && ink_over_cover(a, 1.0) < 1.0);
+        }
+        assert_eq!((ink_over_cover(0.0, 1.0), ink_over_cover(1.0, 1.0)), (0.0, 1.0));
     }
 
     #[test]
