@@ -4706,6 +4706,37 @@ pub fn decode_krc_base64(b64: &str) -> Option<String> {
     decode_krc_bytes(&raw)
 }
 
+/// The candidates of a search by name that are this song, best first. The service always answers with
+/// something, also when it does not have the song.
+fn matching_lyric_candidates<'a>(
+    cands: &'a [Value],
+    title: &str,
+    artist: &str,
+    duration_sec: f64,
+) -> Vec<&'a Value> {
+    const MAX_DURATION_DIFF_SEC: f64 = 6.0;
+    let mut fits: Vec<(f64, &Value)> = cands
+        .iter()
+        .filter_map(|cand| {
+            let song = first_non_empty_str(cand, &["song"])?;
+            let singer = first_non_empty_str(cand, &["singer"]).unwrap_or_default();
+            let ms = cand.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
+            let score = lyrics::strict_catalog_match_score_with_tol(
+                title,
+                artist,
+                duration_sec,
+                &song,
+                &singer,
+                ms / 1000.0,
+                MAX_DURATION_DIFF_SEC,
+            )?;
+            Some((score, cand))
+        })
+        .collect();
+    fits.sort_by(|a, b| b.0.total_cmp(&a.0));
+    fits.into_iter().map(|(_, cand)| cand).collect()
+}
+
 /// Fetches word-by-word KRC (with translation & romaji) or LRC lyrics from `lyrics.kugou.com`.
 pub async fn fetch_lyrics(
     raw_track_id: Option<&str>,
@@ -4745,7 +4776,7 @@ pub async fn fetch_lyrics(
             ("appid".to_string(), KG_APPID.to_string()),
             ("clientver".to_string(), KG_CLIENTVER.to_string()),
             ("duration".to_string(), dur_ms.to_string()),
-            ("hash".to_string(), hash),
+            ("hash".to_string(), hash.clone()),
             ("keyword".to_string(), keyword),
             ("lrctxt".to_string(), "1".to_string()),
             ("man".to_string(), "no".to_string()),
@@ -4763,7 +4794,12 @@ pub async fn fetch_lyrics(
     .ok()?;
 
     let cands = search_j.get("candidates").and_then(Value::as_array)?;
-    for cand in cands.iter().take(3) {
+    let cands = if hash.is_empty() {
+        matching_lyric_candidates(cands, title, artist, duration_sec)
+    } else {
+        cands.iter().collect()
+    };
+    for cand in cands.into_iter().take(3) {
         let Some(id) = first_non_empty_str(cand, &["id"]) else {
             continue;
         };
@@ -4823,6 +4859,27 @@ pub async fn fetch_lyrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lyrics_searched_by_name_are_those_of_the_song() {
+        let cands = [
+            json!({"id": "1", "song": "Other Song", "singer": "Some Band", "duration": 200_000}),
+            json!({"id": "2", "song": "Hello", "singer": "Some Band", "duration": 203_000}),
+            json!({"id": "3", "song": "Hello", "singer": "Someone Else", "duration": 200_000}),
+            json!({"id": "4", "song": "Hello (Live)", "singer": "Some Band", "duration": 200_000}),
+            json!({"id": "5", "song": "Hello", "singer": "Some Band", "duration": 200_400}),
+            json!({"id": "6", "song": "Hello", "singer": "Some Band", "duration": 260_000}),
+            json!({"id": "7"}),
+        ];
+        let ids = |title: &str, artist: &str| -> Vec<&str> {
+            matching_lyric_candidates(&cands, title, artist, 200.0)
+                .into_iter()
+                .map(|c| c["id"].as_str().unwrap())
+                .collect()
+        };
+        assert_eq!(ids("Hello", "Some Band"), ["5", "2"]);
+        assert!(ids("Unheard", "Nobody").is_empty());
+    }
 
     #[test]
     fn rsa1024_matches_node_bigint_golden_vectors() {
