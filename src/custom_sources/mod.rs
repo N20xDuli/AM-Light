@@ -830,26 +830,57 @@ async fn resolve_track_stream(
     if !allow_lower {
         qualities.truncate(1);
     }
+    // Songs from before a restart come without the data their script attached to them.
+    let can_find_again = cs_track.raw_json.is_empty() && source.meta.has_search;
+    let track_id = track.id.clone();
     let resolved = js_runtime::run_cancellable(move || {
-        let started = std::time::Instant::now();
-        let mut first_error = None;
-        for q in &qualities {
-            match js_runtime::resolve_audio_url(&script, fmt, &cs_track, q) {
-                Ok(found) => return Ok(found),
-                Err(e) => {
-                    let unreachable =
-                        e.contains(js_runtime::NETWORK_REQUEST_FAILED) || e.contains("超时");
-                    let e = first_error.get_or_insert(e).clone();
-                    if unreachable || started.elapsed() > Duration::from_secs(6) {
-                        return Err(e);
-                    }
-                }
+        resolve_in_best_quality(&script, fmt, &cs_track, &qualities).or_else(|e| {
+            if !can_find_again || is_unreachable(&e) {
+                return Err(e);
             }
-        }
-        Err(first_error.unwrap_or_default())
+            let query = format!("{} {}", cs_track.title, cs_track.artist);
+            let again = js_runtime::search_tracks(&script, &cs_track.platform, query.trim(), 1)
+                .ok()
+                .and_then(|found| found.into_iter().find(|t| t.id == cs_track.id));
+            let Some(again) = again else {
+                return Err(e);
+            };
+            let resolved = resolve_in_best_quality(&script, fmt, &again, &qualities)?;
+            cache_custom_track(&track_id, again);
+            Ok(resolved)
+        })
     })
     .await?;
     Ok(resolved_custom_to_audio_stream(&src_name, resolved))
+}
+
+/// The server did not answer; asking for something else would only wait again.
+fn is_unreachable(err: &str) -> bool {
+    err.contains(js_runtime::NETWORK_REQUEST_FAILED) || err.contains("超时")
+}
+
+/// Asks for `qualities` in turn. The error is that of the first one.
+fn resolve_in_best_quality(
+    script: &str,
+    format: CustomSourceFormat,
+    track: &CustomSourceTrack,
+    qualities: &[String],
+) -> Result<ResolvedCustomAudio, String> {
+    let started = std::time::Instant::now();
+    let mut first_error = None;
+    for quality in qualities {
+        match js_runtime::resolve_audio_url(script, format, track, quality) {
+            Ok(found) => return Ok(found),
+            Err(e) => {
+                let give_up = is_unreachable(&e) || started.elapsed() > Duration::from_secs(6);
+                first_error.get_or_insert(e);
+                if give_up {
+                    break;
+                }
+            }
+        }
+    }
+    Err(first_error.unwrap_or_default())
 }
 
 /// Qualities to ask a source for, best first: the wanted one and those below it, as far as the
@@ -1263,6 +1294,29 @@ module.exports = {
         assert_eq!(load_registry().sources.len(), 1);
         let kept = fs::read_to_string(registry_path().with_extension("damaged.json")).unwrap();
         assert_eq!(kept, "{ \"sources\": [");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn song_saved_before_a_restart_gets_its_script_data_back() {
+        let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("cs_restart");
+        let script = "module.exports = { platform: 'R',
+            async search(q) { return [{ id: '1', title: 'Other', artist: 'A', mid: 'x' },
+                                      { id: '2', title: q, artist: 'A', mid: 'y' }]; },
+            async getMediaSource(item) {
+              if (!item.mid) throw new Error('no mid');
+              return { url: 'https://example.com/' + item.mid + '.mp3' }; } };";
+        let meta = js_runtime::inspect_and_validate_script(script).unwrap();
+        let src = persist_validated_source(script, meta, None, None, None).unwrap();
+        let track = AgentTrackInput {
+            id: encode_custom_track_id(&src.id, "R", "2"),
+            name: "Song".to_string(),
+            artist_name: "A".to_string(),
+            ..Default::default()
+        };
+        let played = resolve_track_stream_for_playback(&track, "320k").await.unwrap();
+        assert_eq!(played.url, "https://example.com/y.mp3");
+        // Known from here on.
+        assert!(!build_custom_track_from_agent_input(&track).1.raw_json.is_empty());
     }
 
     #[test]
