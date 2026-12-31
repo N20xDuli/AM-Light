@@ -7773,6 +7773,12 @@ async fn fetch_lyrics_with_pref_ex_inner(
         }
     }
 
+    // What was found before the song's length was known does not fit it: do not show it again.
+    if bypass_cache {
+        if let Ok(mut g) = LYRICS_CACHE.lock() {
+            g.entries.remove(&key);
+        }
+    }
     // Never store `None` permanently in `LYRICS_CACHE` so transient misses or 0.0s early fetches can retry!
     None
 }
@@ -7986,6 +7992,24 @@ fn compact_title_key(s: &str) -> String {
         .collect()
 }
 
+/// `true` when `long` is the title `short` with an addition set apart from it by a dash, a colon,
+/// brackets or the like: "Title - From the Film", "作品名「Title」".
+fn is_title_with_subtitle(long: &str, short: &str) -> bool {
+    let Some(at) = long.find(short) else {
+        return false;
+    };
+    let (before, after) = (&long[..at], &long[at + short.len()..]);
+    let sets_apart = |next: Option<char>, spaced: bool| match next {
+        None => true,
+        Some('-') => spaced,
+        Some(c) => {
+            !c.is_alphanumeric() && !matches!(c, '\'' | '’' | '&' | '+' | '.' | ',' | '，' | '、' | '!' | '?')
+        }
+    };
+    sets_apart(before.trim_end().chars().next_back(), before.ends_with(' ') || before.ends_with(" -"))
+        && sets_apart(after.trim_start().chars().next(), after.starts_with(' ') || after.starts_with("- "))
+}
+
 fn split_artist_tokens(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     let mut norm = if trimmed.bytes().any(|b| b >= 0x80) {
@@ -8074,6 +8098,15 @@ pub fn strict_catalog_match_score_with_tol(
         let min_chars = q_comp.chars().count().min(c_comp.chars().count());
         let max_chars = q_comp.chars().count().max(c_comp.chars().count()).max(1);
         if min_chars < 2 && max_chars > 2 {
+            return None;
+        }
+        // "Love" and "Love Story" of the same artist are two songs, unless they last equally long.
+        let (long, short) =
+            if c_norm.len() >= q_norm.len() { (&c_norm, &q_norm) } else { (&q_norm, &c_norm) };
+        let names_artist = [query_artist, cand_artist].into_iter().flat_map(split_artist_tokens).any(|a| {
+            !crate::local_media::is_unknown_artist_name(&a) && residual.contains(&a)
+        });
+        if !names_artist && !is_title_with_subtitle(long, short) && dur_diff.is_none_or(|d| d > 1.5) {
             return None;
         }
         32.0
@@ -10797,6 +10830,30 @@ mod tests {
         assert!(parsed.lines[1].has_word_sync && parsed.lines[1].bg_text.is_none());
         assert_eq!(parsed.lines[1].word_cjk_units.len(), 2);
         assert!(!parsed.lines[2].has_word_sync);
+    }
+
+    #[test]
+    fn a_title_inside_another_one_is_not_the_same_song() {
+        let fits = |q: &str, c: &str, c_dur: f64| {
+            strict_catalog_match_score_with_tol(q, "Some Band", 200.0, c, "Some Band", c_dur, 6.0).is_some()
+        };
+        for (q, c) in [("Love", "Love Story"), ("Hello Again", "Hello"), ("Star", "Start"), ("晴天", "晴天娃娃")] {
+            assert!(!fits(q, c, 202.0), "{q} / {c}");
+            // The same recording under a longer name.
+            assert!(fits(q, c, 200.6), "{q} / {c}");
+        }
+        for (q, c) in [
+            ("Love", "Love - From the Film"),
+            ("Love: The Theme", "Love"),
+            ("晴天", "剧场版「晴天」主题歌"),
+            ("Some Band - Hello", "Hello"),
+            ("Hello Some Band", "Hello"),
+            ("Hello (feat. Someone)", "Hello"),
+        ] {
+            assert!(fits(q, c, 204.0), "{q} / {c}");
+        }
+        // Without a length there is nothing else to go by.
+        assert!(!fits("Love", "Love Story", 0.0));
     }
 
     #[test]
