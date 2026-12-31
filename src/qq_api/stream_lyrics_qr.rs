@@ -1547,7 +1547,7 @@ pub async fn create_qq_qr_session(mode: QQQrLoginMode) -> Result<QQQrSession, St
                 .header("Referer", QQ_QR_PTLOGIN_REFERER)
                 .send()
                 .await
-                .map_err(|e| format!("获取 QQ 扫码登录二维码失败: {e}"))?;
+                .map_err(|e| format!("获取 QQ 扫码登录二维码失败: {}", e.without_url()))?;
             if !resp.status().is_success() {
                 return Err(format!("获取 QQ 登录二维码 HTTP {}", resp.status().as_u16()));
             }
@@ -1562,7 +1562,7 @@ pub async fn create_qq_qr_session(mode: QQQrLoginMode) -> Result<QQQrSession, St
             let bytes = resp
                 .bytes()
                 .await
-                .map_err(|e| format!("读取 QQ 二维码图像失败: {e}"))?
+                .map_err(|e| format!("读取 QQ 二维码图像失败: {}", e.without_url()))?
                 .to_vec();
             if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
                 return Err("QQ 登录二维码返回内容不是有效的 PNG 图像".to_string());
@@ -1582,7 +1582,7 @@ pub async fn create_qq_qr_session(mode: QQQrLoginMode) -> Result<QQQrSession, St
                 .header("Referer", QQ_REFERER)
                 .send()
                 .await
-                .map_err(|e| format!("获取微信扫码登录页面失败: {e}"))?;
+                .map_err(|e| format!("获取微信扫码登录页面失败: {}", e.without_url()))?;
             if !page_resp.status().is_success() {
                 return Err(format!(
                     "获取微信登录二维码页面 HTTP {}",
@@ -1592,7 +1592,7 @@ pub async fn create_qq_qr_session(mode: QQQrLoginMode) -> Result<QQQrSession, St
             let html = page_resp
                 .text()
                 .await
-                .map_err(|e| format!("读取微信扫码登录页面失败: {e}"))?;
+                .map_err(|e| format!("读取微信扫码登录页面失败: {}", e.without_url()))?;
             let uuid = parse_wx_qrconnect_uuid(&html)
                 .ok_or_else(|| "未能从微信登录页解析二维码 uuid".to_string())?;
             let qr_img_url = format!("https://open.weixin.qq.com/connect/qrcode/{uuid}");
@@ -1601,7 +1601,7 @@ pub async fn create_qq_qr_session(mode: QQQrLoginMode) -> Result<QQQrSession, St
                 .header("Referer", "https://open.weixin.qq.com/")
                 .send()
                 .await
-                .map_err(|e| format!("下载微信登录二维码图像失败: {e}"))?;
+                .map_err(|e| format!("下载微信登录二维码图像失败: {}", e.without_url()))?;
             if !img_resp.status().is_success() {
                 return Err(format!(
                     "获取微信登录二维码图像 HTTP {}",
@@ -1611,7 +1611,7 @@ pub async fn create_qq_qr_session(mode: QQQrLoginMode) -> Result<QQQrSession, St
             let bytes = img_resp
                 .bytes()
                 .await
-                .map_err(|e| format!("读取微信登录二维码图像失败: {e}"))?
+                .map_err(|e| format!("读取微信登录二维码图像失败: {}", e.without_url()))?
                 .to_vec();
             let valid_img = (bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n")
                 || (bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF);
@@ -1652,7 +1652,7 @@ pub(super) async fn complete_qq_qr_oauth_exchange(
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("校验 QQ 登录签名失败: {e}"))?;
+            .map_err(|e| format!("校验 QQ 登录签名失败: {}", e.without_url()))?;
         merge_set_cookie_headers(resp.headers(), &mut jar, &mut scratch_lines);
         let status = resp.status();
         let next_loc = resp
@@ -1715,7 +1715,7 @@ pub(super) async fn complete_qq_qr_oauth_exchange(
         .form(&form_params)
         .send()
         .await
-        .map_err(|e| format!("请求 QQ 互联授权码失败: {e}"))?;
+        .map_err(|e| format!("请求 QQ 互联授权码失败: {}", e.without_url()))?;
 
     let loc_opt = auth_resp
         .headers()
@@ -1767,7 +1767,7 @@ pub(super) async fn complete_qq_qr_oauth_exchange(
         .json(&login_body)
         .send()
         .await
-        .map_err(|e| format!("换取 QQ 音乐登录态失败: {e}"))?;
+        .map_err(|e| format!("换取 QQ 音乐登录态失败: {}", e.without_url()))?;
 
     let mut set_cookies = Vec::new();
     let mut dummy_jar = HashMap::new();
@@ -1775,7 +1775,7 @@ pub(super) async fn complete_qq_qr_oauth_exchange(
     let exchange_json = exchange_resp
         .json::<Value>()
         .await
-        .map_err(|e| format!("解析 QQ 音乐登录态响应失败: {e}"))?;
+        .map_err(|e| format!("解析 QQ 音乐登录态响应失败: {}", e.without_url()))?;
 
     let req_code = exchange_json
         .pointer("/req/code")
@@ -1853,7 +1853,7 @@ pub(super) async fn exchange_wx_code_for_qq_cookie(wx_code: &str) -> Result<QQQr
         .json(&login_body)
         .send()
         .await
-        .map_err(|e| format!("换取微信 QQ 音乐登录态失败: {e}"))?;
+        .map_err(|e| format!("换取微信 QQ 音乐登录态失败: {}", e.without_url()))?;
 
     let mut set_cookies = Vec::new();
     let mut dummy_jar = HashMap::new();
@@ -1861,7 +1861,7 @@ pub(super) async fn exchange_wx_code_for_qq_cookie(wx_code: &str) -> Result<QQQr
     let json = resp
         .json::<Value>()
         .await
-        .map_err(|e| format!("解析微信 QQ 音乐登录响应失败: {e}"))?;
+        .map_err(|e| format!("解析微信 QQ 音乐登录响应失败: {}", e.without_url()))?;
 
     let req_code = json
         .pointer("/req/code")
@@ -1929,7 +1929,7 @@ pub async fn poll_qq_qr_session(session: &QQQrSession) -> Result<QQQrPollResult,
                 .header("Cookie", format!("qrsig={qrsig}"))
                 .send()
                 .await
-                .map_err(|e| format!("轮询 QQ 扫码状态失败: {e}"))?;
+                .map_err(|e| format!("轮询 QQ 扫码状态失败: {}", e.without_url()))?;
             if !resp.status().is_success() {
                 return Err(format!("QQ 扫码轮询 HTTP {}", resp.status().as_u16()));
             }
@@ -1939,7 +1939,7 @@ pub async fn poll_qq_qr_session(session: &QQQrSession) -> Result<QQQrPollResult,
             let text = resp
                 .text()
                 .await
-                .map_err(|e| format!("读取 QQ 扫码轮询响应失败: {e}"))?;
+                .map_err(|e| format!("读取 QQ 扫码轮询响应失败: {}", e.without_url()))?;
             let parsed = parse_ptui_cb(&text)
                 .ok_or_else(|| "无法解析 QQ 扫码轮询响应".to_string())?;
 
@@ -2031,7 +2031,7 @@ pub async fn poll_qq_qr_session(session: &QQQrSession) -> Result<QQQrPollResult,
             let body = resp
                 .text()
                 .await
-                .map_err(|e| format!("读取微信扫码轮询响应失败: {e}"))?;
+                .map_err(|e| format!("读取微信扫码轮询响应失败: {}", e.without_url()))?;
             let (errcode, wx_code) = parse_wx_qr_poll_script(&body)
                 .ok_or_else(|| "无法解析微信扫码轮询响应".to_string())?;
             match errcode {

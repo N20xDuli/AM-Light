@@ -868,14 +868,14 @@ pub async fn fetch_latest_release_info_for_channel(
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .map_err(|e| format!("网络请求失败: {e}"))?;
+        .map_err(|e| format!("网络请求失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("检查更新失败: HTTP {}", resp.status().as_u16()));
     }
     let body = resp
         .bytes()
         .await
-        .map_err(|e| format!("解析更新信息失败: {e}"))?;
+        .map_err(|e| format!("解析更新信息失败: {}", e.without_url()))?;
     crate::perf_monitor::record_net_rx(body.len() as u64);
     let json: Value = serde_json::from_slice(&body)
         .map_err(|e| format!("解析更新信息失败: {e}"))?;

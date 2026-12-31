@@ -864,14 +864,14 @@ async fn ne_get_json(url: &str, cookie: Option<&str>) -> Result<Value, String> {
         .header("Cookie", build_cookie_header(cookie))
         .send()
         .await
-        .map_err(|e| format!("网易云请求失败: {e}"))?;
+        .map_err(|e| format!("网易云请求失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("网易云接口 HTTP {}", resp.status().as_u16()));
     }
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("网易云 JSON 解析失败: {e}"))?;
+        .map_err(|e| format!("网易云 JSON 解析失败: {}", e.without_url()))?;
     crate::perf_monitor::record_net_rx(bytes.len() as u64);
     serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("网易云 JSON 解析失败: {e}"))
 }
@@ -889,14 +889,14 @@ async fn ne_post_form_json(
         .form(form)
         .send()
         .await
-        .map_err(|e| format!("网易云请求失败: {e}"))?;
+        .map_err(|e| format!("网易云请求失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("网易云接口 HTTP {}", resp.status().as_u16()));
     }
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("网易云 JSON 解析失败: {e}"))?;
+        .map_err(|e| format!("网易云 JSON 解析失败: {}", e.without_url()))?;
     crate::perf_monitor::record_net_rx(bytes.len() as u64);
     serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("网易云 JSON 解析失败: {e}"))
 }
@@ -1173,7 +1173,7 @@ pub async fn poll_qr_login(unikey: &str) -> Result<NetEaseQrPollResult, String> 
         .header("Cookie", NE_BASE_COOKIE)
         .send()
         .await
-        .map_err(|e| format!("轮询扫码状态失败: {e}"))?;
+        .map_err(|e| format!("轮询扫码状态失败: {}", e.without_url()))?;
 
     // Extract MUSIC_U & __csrf cookies from Set-Cookie headers AND JSON `cookie` field on login success
     let mut raw_cookie_lines = Vec::new();
@@ -1185,7 +1185,7 @@ pub async fn poll_qr_login(unikey: &str) -> Result<NetEaseQrPollResult, String> 
     let json = resp
         .json::<Value>()
         .await
-        .map_err(|e| format!("解析扫码响应失败: {e}"))?;
+        .map_err(|e| format!("解析扫码响应失败: {}", e.without_url()))?;
     if let Some(jc) = json.get("cookie").and_then(Value::as_str) {
         if !jc.trim().is_empty() {
             raw_cookie_lines.push(jc.to_string());
@@ -6731,7 +6731,7 @@ pub async fn upload_track_to_cloud_disk(
                 .body(chunk.to_vec())
                 .send()
                 .await
-                .map_err(|e| format!("上传音频到网易云存储失败: {e}"))?;
+                .map_err(|e| format!("上传音频到网易云存储失败: {}", e.without_url()))?;
             crate::perf_monitor::record_net_tx(chunk_len);
             if !resp.status().is_success() {
                 return Err(format!(

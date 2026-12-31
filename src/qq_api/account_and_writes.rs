@@ -169,14 +169,14 @@ pub(super) async fn qq_musicu_with_exact_comm(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("QQ 音乐接口请求失败: {e}"))?;
+        .map_err(|e| format!("QQ 音乐接口请求失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("QQ 音乐接口 HTTP {}", resp.status().as_u16()));
     }
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("QQ 音乐响应解析失败: {e}"))?;
+        .map_err(|e| format!("QQ 音乐响应解析失败: {}", e.without_url()))?;
     crate::perf_monitor::record_net_rx(bytes.len() as u64);
     serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("QQ 音乐响应解析失败: {e}"))
 }
@@ -220,14 +220,14 @@ pub(super) async fn qq_musicu_web_write(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("QQ 音乐写接口请求失败: {e}"))?;
+        .map_err(|e| format!("QQ 音乐写接口请求失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("QQ 音乐写接口 HTTP {}", resp.status().as_u16()));
     }
     let text = resp
         .text()
         .await
-        .map_err(|e| format!("QQ 音乐写接口读取响应失败: {e}"))?;
+        .map_err(|e| format!("QQ 音乐写接口读取响应失败: {}", e.without_url()))?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("QQ 音乐写接口返回空响应体".to_string());
@@ -291,14 +291,14 @@ pub(super) async fn qq_musicu_with_comm(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("QQ 音乐接口请求失败: {e}"))?;
+        .map_err(|e| format!("QQ 音乐接口请求失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("QQ 音乐接口 HTTP {}", resp.status().as_u16()));
     }
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("QQ 音乐响应解析失败: {e}"))?;
+        .map_err(|e| format!("QQ 音乐响应解析失败: {}", e.without_url()))?;
     crate::perf_monitor::record_net_rx(bytes.len() as u64);
     serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("QQ 音乐响应解析失败: {e}"))
 }
@@ -770,13 +770,13 @@ pub async fn verify_account_profile(raw_cookie: &str) -> Result<QQAccountProfile
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("验证 QQ 音乐账号失败: {e}"))?;
+            .map_err(|e| format!("验证 QQ 音乐账号失败: {}", e.without_url()))?;
         if !resp.status().is_success() {
             return Err(format!("验证 QQ 音乐账号 HTTP {}", resp.status().as_u16()));
         }
         resp.json::<Value>()
             .await
-            .map_err(|e| format!("解析 QQ 主页信息失败: {e}"))
+            .map_err(|e| format!("解析 QQ 主页信息失败: {}", e.without_url()))
     };
     let (musicu_res, legacy_res) = tokio::join!(musicu_fut, legacy_fut);
     evaluate_qq_account_profile(&auth, musicu_res, legacy_res)
@@ -831,10 +831,10 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<QQCard>, Strin
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("获取 QQ 个人歌单失败: {e}"))?;
+            .map_err(|e| format!("获取 QQ 个人歌单失败: {}", e.without_url()))?;
         resp.json::<Value>()
             .await
-            .map_err(|e| format!("解析歌单失败: {e}"))
+            .map_err(|e| format!("解析歌单失败: {}", e.without_url()))
     };
     let (musicu_res, legacy_res) = tokio::join!(musicu_fut, legacy_fut);
     if let (Err(e), Err(_)) = (&musicu_res, &legacy_res) {
@@ -2139,8 +2139,8 @@ pub(super) async fn resolve_writable_playlist_target(
         {
             req = req.header("Cookie", auth.normalized_cookie.as_str());
         }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
-        resp.json::<Value>().await.map_err(|e| e.to_string())
+        let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
+        resp.json::<Value>().await.map_err(|e| e.without_url().to_string())
     };
 
     let (musicu_res, legacy_res) = tokio::join!(musicu_fut, legacy_fut);
@@ -2220,14 +2220,14 @@ pub(super) async fn post_qq_legacy_playlist_write(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("QQ 音乐旧歌单写接口请求失败: {e}"))?;
+        .map_err(|e| format!("QQ 音乐旧歌单写接口请求失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("QQ 音乐旧歌单写接口 HTTP {}", resp.status().as_u16()));
     }
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("读取 QQ 音乐旧歌单写接口响应失败: {e}"))?;
+        .map_err(|e| format!("读取 QQ 音乐旧歌单写接口响应失败: {}", e.without_url()))?;
     Ok(parse_qq_legacy_write_response(&body, add))
 }
 

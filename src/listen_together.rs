@@ -315,7 +315,7 @@ async fn ne_eapi_post(api_path: &str, mut body: Value, cookie: &str) -> Result<V
                 let text = resp
                     .text()
                     .await
-                    .map_err(|e| format!("读取网易云响应失败: {e}"))?;
+                    .map_err(|e| format!("读取网易云响应失败: {}", e.without_url()))?;
                 let v: Value = serde_json::from_str(&text)
                     .map_err(|e| format!("解析网易云一起听 JSON 失败: {e}"))?;
                 return Ok(v);
@@ -357,13 +357,13 @@ async fn ne_fast_get(url: &str, cookie: &str) -> Result<Value, String> {
         .header("Cookie", &cookie_hdr)
         .send()
         .await
-        .map_err(|e| format!("网易云请求失败: {e}"))?;
+        .map_err(|e| format!("网易云请求失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("网易云 HTTP {}", resp.status().as_u16()));
     }
     resp.json::<Value>()
         .await
-        .map_err(|e| format!("解析网易云 JSON 失败: {e}"))
+        .map_err(|e| format!("解析网易云 JSON 失败: {}", e.without_url()))
 }
 
 // ============================================================================
@@ -586,7 +586,7 @@ pub async fn resolve_invite_input(raw: &str) -> Result<ParsedListenInvite, Strin
             .get(&cur_url)
             .send()
             .await
-            .map_err(|e| format!("解析网易云短链失败: {e}"))?;
+            .map_err(|e| format!("解析网易云短链失败: {}", e.without_url()))?;
 
         if let Some(loc) = resp.headers().get(reqwest::header::LOCATION) {
             if let Ok(loc_str) = loc.to_str() {
