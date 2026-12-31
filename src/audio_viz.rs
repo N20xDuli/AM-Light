@@ -2108,8 +2108,31 @@ impl CanonicalVizStream {
             }
         }
 
+        self.settle_quiet_state();
         self.audio_seq = self.audio_seq.wrapping_add(1).max(1);
         produced
+    }
+
+    /// Turns filter memory far below audibility into silence. Left alone it sinks into the denormal
+    /// range and stays there, where every multiplication costs over a hundred cycles, for as long as
+    /// a paused player keeps sending digital silence.
+    fn settle_quiet_state(&mut self) {
+        const INAUDIBLE: f32 = 1e-15;
+        for z in self.aa_filter.z1.iter_mut().chain(&mut self.aa_filter.z2) {
+            if z.abs() < f64::from(INAUDIBLE) {
+                *z = 0.0;
+            }
+        }
+        let settle = |v: &mut f32| {
+            if v.abs() < INAUDIBLE {
+                *v = 0.0;
+            }
+        };
+        self.dc_prev_y.iter_mut().for_each(settle);
+        self.xover_lp.iter_mut().flatten().for_each(settle);
+        settle(&mut self.bal_l2_ema);
+        settle(&mut self.bal_r2_ema);
+        settle(&mut self.agc.gate_e_ema);
     }
 
     /// Feeds canonical `48 kHz` digital silence (used during WASAPI packet starvation so the
@@ -2257,6 +2280,20 @@ impl Default for SharedRingState {
             phase_correlation: 1.0,
             stereo_width_pct: 0.0,
         }
+    }
+}
+
+impl SharedRingState {
+    fn set_device(&mut self, id: &str, name: &str, sample_rate: u32, bit_depth: u16, channels: u16) {
+        if self.device_id != id {
+            self.device_id = id.to_string();
+        }
+        if self.device_name != name {
+            self.device_name = name.to_string();
+        }
+        self.sample_rate = sample_rate;
+        self.bit_depth = bit_depth;
+        self.channels = channels;
     }
 }
 
@@ -4278,6 +4315,16 @@ pub fn is_inspector_paused() -> bool {
     INSPECTOR_PAUSED.load(Ordering::Acquire)
 }
 
+/// Whether the inspector's pause may hold the capture still: only while the inspector is what the
+/// user looks at. The spectrum icons, the other styles and the companion never show the pause.
+#[cfg(target_os = "windows")]
+fn inspector_pause_holds_capture() -> bool {
+    INSPECTOR_PAUSED.load(Ordering::Acquire)
+        && INSPECTOR_STYLE_ACTIVE.load(Ordering::Acquire)
+        && VIZ_SUB_MODE.load(Ordering::Acquire) == VizSubMode::FullVisualizer as u8
+        && !COMPANION_VIZ_LEASE_ACTIVE.load(Ordering::Acquire)
+}
+
 pub fn set_auto_reset_silence(enabled: bool) {
     AUTO_RESET_SILENCE.store(enabled, Ordering::Release);
 }
@@ -4556,8 +4603,8 @@ pub fn sample_live_visualizer_arc(dt_sec: f32) -> Arc<LiveVisualizerSnapshot> {
 pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
     ensure_loopback_worker();
     let dt = dt_sec.clamp(1.0 / 360.0, 0.08);
-    let paused = INSPECTOR_PAUSED.load(Ordering::Acquire);
     let inspector_active = INSPECTOR_STYLE_ACTIVE.load(Ordering::Acquire);
+    let paused = inspector_active && INSPECTOR_PAUSED.load(Ordering::Acquire);
     let soundfield_active = SOUNDFIELD_STYLE_ACTIVE.load(Ordering::Acquire);
 
     let mut sm = mutex_recover(&RENDER_SMOOTHER, "RENDER_SMOOTHER");
@@ -5333,25 +5380,6 @@ mod win {
         }
     }
 
-    unsafe fn get_system_default_audio_device_id() -> Option<String> {
-        let mut enumerator: *mut c_void = null_mut();
-        if CoCreateInstance(
-            &CLSID_MMDEVICE_ENUMERATOR,
-            null_mut(),
-            0x17,
-            &IID_IMMDEVICE_ENUMERATOR,
-            &mut enumerator,
-        ) < 0
-            || enumerator.is_null()
-        {
-            return None;
-        }
-        let id = read_system_default_device_id_on_enumerator(enumerator);
-        release_com(enumerator);
-        id
-    }
-
-    /// Returns the current Windows OS default audio render device ID/name and format (if any).
     pub fn get_system_default_audio_device() -> Option<AudioOutputDevice> {
         unsafe {
             let _com_guard = ComGuard(CoInitializeEx(null_mut(), 0) >= 0);
@@ -5851,47 +5879,89 @@ mod win {
         capture_client: *mut c_void,
     }
 
+    unsafe fn create_device_enumerator() -> *mut c_void {
+        let mut enumerator: *mut c_void = null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_MMDEVICE_ENUMERATOR,
+            null_mut(),
+            0x17,
+            &IID_IMMDEVICE_ENUMERATOR,
+            &mut enumerator,
+        );
+        if hr < 0 {
+            null_mut()
+        } else {
+            enumerator
+        }
+    }
+
+    /// The endpoint to listen to: the chosen one while it is plugged in and enabled, otherwise the
+    /// system default. The caller releases it; null when there is no output device at all.
+    unsafe fn resolve_capture_device(enumerator: *mut c_void, wanted: Option<&str>) -> *mut c_void {
+        const DEVICE_STATE_ACTIVE: u32 = 1;
+        let e_vtbl = *(enumerator as *const *const *const c_void);
+        let get_default: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            u32,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(*(e_vtbl.add(4)));
+        let get_device: unsafe extern "system" fn(
+            *mut c_void,
+            *const u16,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(*(e_vtbl.add(5)));
+
+        if let Some(id) = wanted.filter(|s| !is_follow_system_default_device_id(s)) {
+            let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut dev: *mut c_void = null_mut();
+            if get_device(enumerator, wide.as_ptr(), &mut dev) >= 0 && !dev.is_null() {
+                let d_vtbl = *(dev as *const *const *const c_void);
+                let get_state: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT =
+                    std::mem::transmute(*(d_vtbl.add(6)));
+                let mut state = 0u32;
+                if get_state(dev, &mut state) >= 0 && state == DEVICE_STATE_ACTIVE {
+                    return dev;
+                }
+                release_com(dev);
+            }
+        }
+        for role in [1u32, 0] {
+            let mut dev: *mut c_void = null_mut();
+            if get_default(enumerator, 0, role, &mut dev) >= 0 && !dev.is_null() {
+                return dev;
+            }
+        }
+        null_mut()
+    }
+
+    /// Id of the endpoint `LoopbackCapture::open_target` would open now, empty when there is none.
+    unsafe fn resolve_capture_device_id(wanted: Option<&str>) -> String {
+        let enumerator = create_device_enumerator();
+        if enumerator.is_null() {
+            return String::new();
+        }
+        let dev = resolve_capture_device(enumerator, wanted);
+        release_com(enumerator);
+        if dev.is_null() {
+            return String::new();
+        }
+        let id = read_device_id(dev);
+        release_com(dev);
+        id
+    }
+
     impl LoopbackCapture {
         unsafe fn open_target(override_id: Option<&str>) -> Option<Self> {
-            let mut enumerator: *mut c_void = null_mut();
-            if CoCreateInstance(
-                &CLSID_MMDEVICE_ENUMERATOR,
-                null_mut(),
-                0x17,
-                &IID_IMMDEVICE_ENUMERATOR,
-                &mut enumerator,
-            ) < 0
-                || enumerator.is_null()
-            {
+            let enumerator = create_device_enumerator();
+            if enumerator.is_null() {
                 return None;
             }
-            let e_vtbl = *(enumerator as *const *const *const c_void);
-            let get_default: unsafe extern "system" fn(
-                *mut c_void,
-                u32,
-                u32,
-                *mut *mut c_void,
-            ) -> HRESULT = std::mem::transmute(*(e_vtbl.add(4)));
-            let get_device: unsafe extern "system" fn(
-                *mut c_void,
-                *const u16,
-                *mut *mut c_void,
-            ) -> HRESULT = std::mem::transmute(*(e_vtbl.add(5)));
-
-            let mut dev: *mut c_void = null_mut();
-            if let Some(oid) = override_id.filter(|s| !is_follow_system_default_device_id(s)) {
-                let mut wide: Vec<u16> = oid.encode_utf16().collect();
-                wide.push(0);
-                let _ = get_device(enumerator, wide.as_ptr(), &mut dev);
-            }
-            if dev.is_null() && (get_default(enumerator, 0, 1, &mut dev) < 0 || dev.is_null()) {
-                dev = null_mut();
-                if get_default(enumerator, 0, 0, &mut dev) < 0 || dev.is_null() {
-                    release_com(enumerator);
-                    return None;
-                }
-            }
+            let dev = resolve_capture_device(enumerator, override_id);
             release_com(enumerator);
+            if dev.is_null() {
+                return None;
+            }
 
             let dev_id = read_device_id(dev);
             let dev_name = read_device_friendly_name(dev);
@@ -5962,12 +6032,13 @@ mod win {
             let channels = parsed_fmt.channels.max(1);
             let valid_bits = parsed_fmt.valid_bits_per_sample;
 
-            // 50ms shared loopback buffer for glitch-free capture across high-SR USB DACs & load spikes
+            // 200 ms: the spectrum icons read every 33 ms, so a late wake-up must not lose packets
+            // (a gap in the samples lights up every band). Packets still arrive every 10 ms.
             let hr_init = init_fn(
                 audio_client,
                 0,
                 0x0002_0000,
-                500_000,
+                2_000_000,
                 0,
                 fmt_ptr,
                 null(),
@@ -6060,11 +6131,7 @@ mod win {
                 let _ = refresh_default_endpoint_spatial_ready_cache();
                 let mut cap: Option<LoopbackCapture> = None;
                 let mut accum = ForensicAccumulator::new(48_000);
-                let mut bpm_neural = crate::bpm_detector::BpmEngine::new_embedded();
-                let mut tempo = TempoTracker::new(CANONICAL_VIZ_SR);
-                let mut chorus_neural = crate::chorus_detector::ChorusEngine::new_embedded();
-                let mut chorus_heuristic = ChorusDetector::new();
-                let mut last_spec_64 = [0.0f32; 64];
+                let mut detectors = BeatDetectors::new();
                 let mut spec_analyzer = SharedSpectrumAnalyzer::new();
                 let mut spec_buf_4096: Vec<[f32; 2]> = vec![[0.0, 0.0]; 4096];
                 let mut canonical_scratch: Vec<[f32; 2]> = Vec::with_capacity(2048);
@@ -6076,10 +6143,6 @@ mod win {
                 let mut last_raw_packet_at = Instant::now() - Duration::from_secs(10);
                 let mut was_silent_long = false;
                 let mut was_live_prev = false;
-                let mut was_full_viz = false;
-                let mut was_osu_active = false;
-                let mut prev_bpm_mode = get_bpm_detector_mode();
-                let mut prev_kiai_mode = get_kiai_detector_mode();
                 let mut last_dev_check = Instant::now();
                 let mut last_shared_fft = Instant::now() - Duration::from_secs(1);
                 let mut last_forensic_fft = Instant::now() - Duration::from_secs(1);
@@ -6110,7 +6173,7 @@ mod win {
                             && OUTPUT_DEVICE_EPOCH.load(Ordering::Acquire) == last_spatial_epoch
                         {
                             let (next_g, _) = cvar
-                                .wait_timeout(g, Duration::from_millis(80))
+                                .wait_timeout(g, Duration::from_secs(5))
                                 .unwrap_or_else(|e| {
                                     if !WAKE_COND_POISON_LOGGED.swap(true, Ordering::AcqRel) {
                                         crate::logger::error(
@@ -6137,25 +6200,8 @@ mod win {
                             old.close();
                         }
                         if !SYNTHETIC_MODE_ACTIVE.load(Ordering::Acquire) {
-                            bpm_neural.reset();
-                            tempo.reset();
-                            chorus_neural.reset();
-                            chorus_heuristic.reset();
-                            last_spec_64 = [0.0; 64];
-                            clear_shared_tempo();
-                            clear_shared_chorus();
-                            {
-                                let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
-                                rs.active_signal = false;
-                            }
-                            {
-                                let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
-                                sp.raw_32 = [0.0; 32];
-                                sp.raw_64 = [0.0; 64];
-                                sp.raw_l_64 = [0.0; 64];
-                                sp.raw_r_64 = [0.0; 64];
-                                sp.raw_120 = [0.0; 120];
-                            }
+                            detectors.reset();
+                            clear_live_signal();
                         }
                         was_live_prev = false;
                         let (_, cvar) = &*WAKE_COND;
@@ -6210,7 +6256,7 @@ mod win {
                         }
                     }
 
-                    if INSPECTOR_PAUSED.load(Ordering::Acquire) {
+                    if inspector_pause_holds_capture() {
                         std::thread::sleep(Duration::from_millis(80));
                         continue;
                     }
@@ -6223,24 +6269,19 @@ mod win {
 
                     if last_dev_check.elapsed() > Duration::from_millis(1000) {
                         last_dev_check = Instant::now();
-                        let ovr = effective_capture_target_id();
-                        if let Some(ref cur) = cap {
-                            if let Some(ref oid) = ovr {
-                                if &cur.dev_id != oid {
-                                    if let Some(old) = cap.take() {
-                                        old.close();
-                                    }
-                                    INSPECTOR_RESET.store(true, Ordering::Release);
-                                }
-                            } else if let Some(def_id) = get_system_default_audio_device_id() {
-                                if def_id != cur.dev_id {
-                                    if let Some(old) = cap.take() {
-                                        old.close();
-                                    }
-                                    OUTPUT_DEVICE_EPOCH.fetch_add(1, Ordering::AcqRel);
-                                    INSPECTOR_RESET.store(true, Ordering::Release);
-                                }
+                        let wanted = effective_capture_target_id();
+                        let moved = cap.as_ref().is_some_and(|cur| {
+                            let now = resolve_capture_device_id(wanted.as_deref());
+                            !now.is_empty() && now != cur.dev_id
+                        });
+                        if moved {
+                            if let Some(old) = cap.take() {
+                                old.close();
                             }
+                            if wanted.is_none() {
+                                OUTPUT_DEVICE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                            }
+                            INSPECTOR_RESET.store(true, Ordering::Release);
                         }
                     }
 
@@ -6249,13 +6290,7 @@ mod win {
                         cap = LoopbackCapture::open_target(ovr.as_deref());
                         if let Some(ref c) = cap {
                             accum = ForensicAccumulator::new(c.sample_rate);
-                            bpm_neural.reset();
-                            tempo.reset();
-                            chorus_neural.reset();
-                            chorus_heuristic.reset();
-                            last_spec_64 = [0.0; 64];
-                            clear_shared_tempo();
-                            clear_shared_chorus();
+                            detectors.reset();
                             fft_win_buf.resize(accum.fft_len(), 0.0);
                             {
                                 let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
@@ -6280,6 +6315,8 @@ mod win {
                             clear_forensic_summary();
                             was_live_prev = false;
                         } else {
+                            clear_live_signal();
+                            was_live_prev = false;
                             std::thread::sleep(Duration::from_millis(450));
                             continue;
                         }
@@ -6287,23 +6324,11 @@ mod win {
 
                     if INSPECTOR_RESET.swap(false, Ordering::AcqRel) {
                         accum.reset();
-                        bpm_neural.reset();
-                        tempo.reset();
-                        chorus_neural.reset();
-                        chorus_heuristic.reset();
-                        last_spec_64 = [0.0; 64];
+                        detectors.reset();
                         clear_forensic_summary();
-                        clear_shared_tempo();
-                        clear_shared_chorus();
                     }
                     if TEMPO_RESET.swap(false, Ordering::AcqRel) {
-                        bpm_neural.reset();
-                        tempo.reset();
-                        chorus_neural.reset();
-                        chorus_heuristic.reset();
-                        last_spec_64 = [0.0; 64];
-                        clear_shared_tempo();
-                        clear_shared_chorus();
+                        detectors.reset();
                     }
 
                     let mut peak_l = 0.0f32;
@@ -6430,42 +6455,15 @@ mod win {
                         let mut block_rms_db = -96.0f32;
                         let mut block_width_pct = 0.0f32;
                         let mut has_block_metrics = false;
-                        let bpm_mode = get_bpm_detector_mode();
-                        let kiai_mode = get_kiai_detector_mode();
-                        let osu_active = full_viz && OSU_CIRCLE_STYLE_ACTIVE.load(Ordering::Acquire);
-                        let run_bpm_neural = full_viz && bpm_mode == BpmDetectorMode::Neural;
-                        let run_tempo_heuristic = full_viz
-                            && (bpm_mode == BpmDetectorMode::Heuristic
-                                || (osu_active && kiai_mode == KiaiDetectorMode::Heuristic));
-                        let run_chorus_neural = osu_active && kiai_mode == KiaiDetectorMode::Neural;
-                        let run_chorus_heuristic =
-                            osu_active && kiai_mode == KiaiDetectorMode::Heuristic;
-                        if bpm_mode != prev_bpm_mode {
-                            if bpm_mode == BpmDetectorMode::Neural {
-                                bpm_neural.reset();
-                            } else {
-                                tempo.reset();
-                            }
-                            prev_bpm_mode = bpm_mode;
-                        }
-                        if kiai_mode != prev_kiai_mode || (!osu_active && was_osu_active) {
-                            chorus_neural.reset();
-                            chorus_heuristic.reset();
-                            clear_shared_chorus();
-                            prev_kiai_mode = kiai_mode;
-                        }
-                        was_osu_active = osu_active;
+                        let stages = FeedStages::on_screen();
+                        detectors.follow_stages(stages);
                         let use_pre_agc_48k_tap =
-                            (run_bpm_neural || run_chorus_neural) && c.sample_rate > CANONICAL_VIZ_SR;
+                            stages.wants_raw() && c.sample_rate > CANONICAL_VIZ_SR;
                         canonical_scratch.clear();
                         pre_agc_48k_scratch.clear();
                         {
                             let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
-                            rs.device_id = c.dev_id.clone();
-                            rs.device_name = c.dev_name.clone();
-                            rs.sample_rate = c.sample_rate;
-                            rs.bit_depth = c.bit_depth;
-                            rs.channels = c.channels;
+                            rs.set_device(&c.dev_id, &c.dev_name, c.sample_rate, c.bit_depth, c.channels);
 
                             if !pcm_scratch.is_empty() {
                                 last_raw_packet_at = Instant::now();
@@ -6479,7 +6477,7 @@ mod win {
                                 rs.canonical.push_batch_with_mode(
                                     c.sample_rate,
                                     &pcm_scratch,
-                                    if run_tempo_heuristic {
+                                    if stages.tempo {
                                         Some(&mut canonical_scratch)
                                     } else {
                                         None
@@ -6568,14 +6566,8 @@ mod win {
                         if is_live {
                             if was_silent_long && AUTO_RESET_SILENCE.load(Ordering::Acquire) {
                                 accum.reset();
-                                bpm_neural.reset();
-                                tempo.reset();
-                                chorus_neural.reset();
-                                chorus_heuristic.reset();
-                                last_spec_64 = [0.0; 64];
+                                detectors.reset();
                                 clear_forensic_summary();
-                                clear_shared_tempo();
-                                clear_shared_chorus();
                             }
                             was_silent_long = false;
                             last_packet_at = Instant::now();
@@ -6585,48 +6577,18 @@ mod win {
                                 if inspector_active && !pcm_scratch.is_empty() {
                                     accum.observe_pcm_samples(&pcm_scratch);
                                 }
-                                let (neural_pcm, neural_sr): (&[[f32; 2]], u32) =
-                                    if use_pre_agc_48k_tap {
-                                        (&pre_agc_48k_scratch, CANONICAL_VIZ_SR)
-                                    } else {
-                                        (&pcm_scratch, c.sample_rate)
-                                    };
-                                let neural_bpm_snap =
-                                    if run_bpm_neural && !neural_pcm.is_empty() {
-                                        bpm_neural.push_pcm(neural_pcm, neural_sr)
-                                    } else {
-                                        None
-                                    };
-                                let heuristic_updated =
-                                    run_tempo_heuristic && !canonical_scratch.is_empty();
-                                if heuristic_updated {
-                                    tempo.observe_stereo_pcm(&canonical_scratch);
-                                }
-                                if neural_bpm_snap.is_some() || heuristic_updated {
-                                    let mut ts = rw_write_recover(&SHARED_TEMPO, "SHARED_TEMPO");
-                                    if let Some(nb) = neural_bpm_snap {
-                                        ts.neural_bpm = nb.bpm;
-                                        ts.neural_beat_phase = nb.beat_phase;
-                                        ts.neural_beat_seq = nb.beat_seq;
-                                    }
-                                    if heuristic_updated {
-                                        ts.heuristic_bpm = tempo.locked_bpm;
-                                        ts.heuristic_beat_phase = tempo.beat_phase;
-                                        ts.heuristic_beat_seq = tempo.beat_seq;
-                                    }
-                                }
+                                let (raw, raw_sr): (&[[f32; 2]], u32) = if use_pre_agc_48k_tap {
+                                    (&pre_agc_48k_scratch, CANONICAL_VIZ_SR)
+                                } else {
+                                    (&pcm_scratch, c.sample_rate)
+                                };
+                                detectors.observe_tempo(raw, raw_sr, &canonical_scratch);
                             }
                         } else if last_packet_at.elapsed() >= Duration::from_millis(2200) {
                             if !was_silent_long && AUTO_RESET_SILENCE.load(Ordering::Acquire) {
                                 accum.reset();
-                                bpm_neural.reset();
-                                tempo.reset();
-                                chorus_neural.reset();
-                                chorus_heuristic.reset();
-                                last_spec_64 = [0.0; 64];
+                                detectors.reset();
                                 clear_forensic_summary();
-                                clear_shared_tempo();
-                                clear_shared_chorus();
                             }
                             was_silent_long = true;
                         }
@@ -6635,7 +6597,7 @@ mod win {
                         if shared_fft_kind == 2 {
                             last_shared_fft = Instant::now();
                             let bands = spec_analyzer.compute_canonical_stereo_4096(&spec_buf_4096);
-                            last_spec_64 = bands.raw_64;
+                            detectors.last_spec_64 = bands.raw_64;
                             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
                             sp.seq = sp.seq.wrapping_add(1).max(1);
                             sp.raw_32 = bands.raw_32;
@@ -6651,63 +6613,24 @@ mod win {
                             sp.seq = sp.seq.wrapping_add(1).max(1);
                             sp.raw_32 = r32;
                         } else if !is_live && was_live_prev {
-                            last_spec_64 = [0.0; 64];
+                            detectors.last_spec_64 = [0.0; 64];
                             clear_shared_chorus();
-                            let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
-                            sp.raw_32 = [0.0; 32];
-                            sp.raw_64 = [0.0; 64];
-                            sp.raw_l_64 = [0.0; 64];
-                            sp.raw_r_64 = [0.0; 64];
-                            sp.raw_120 = [0.0; 120];
+                            clear_live_signal();
                         }
 
-                        if osu_active && is_live {
-                            let (neural_pcm, neural_sr): (&[[f32; 2]], u32) =
-                                if use_pre_agc_48k_tap {
-                                    (&pre_agc_48k_scratch, CANONICAL_VIZ_SR)
-                                } else {
-                                    (&pcm_scratch, c.sample_rate)
-                                };
-                            let neural_dual = if run_chorus_neural && !neural_pcm.is_empty() {
-                                chorus_neural.push_pcm_dual(neural_pcm, neural_sr)
+                        if is_live && full_viz {
+                            let (raw, raw_sr): (&[[f32; 2]], u32) = if use_pre_agc_48k_tap {
+                                (&pre_agc_48k_scratch, CANONICAL_VIZ_SR)
                             } else {
-                                None
+                                (&pcm_scratch, c.sample_rate)
                             };
-                            let updated_heur = run_chorus_heuristic && has_block_metrics;
-                            if updated_heur {
-                                let block_dt =
+                            let block = has_block_metrics.then(|| {
+                                let sec =
                                     (total_frames as f32) / (c.sample_rate.max(8_000) as f32);
-                                chorus_heuristic.observe(
-                                    block_dt,
-                                    block_rms_db,
-                                    block_width_pct,
-                                    &last_spec_64,
-                                    tempo.recent_flux(),
-                                );
-                            }
-                            if neural_dual.is_some() || updated_heur {
-                                let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
-                                if let Some(dual) = neural_dual {
-                                    cs.neural_aggressive_active = dual.aggressive.active;
-                                    cs.neural_aggressive_intensity = dual.aggressive.intensity;
-                                    cs.neural_conservative_active = dual.conservative.active;
-                                    cs.neural_conservative_intensity = dual.conservative.intensity;
-                                }
-                                if updated_heur {
-                                    cs.heuristic_active = chorus_heuristic.is_active();
-                                    cs.heuristic_intensity = chorus_heuristic.intensity();
-                                }
-                            }
-                        } else if !full_viz && was_full_viz {
-                            bpm_neural.reset();
-                            tempo.reset();
-                            chorus_neural.reset();
-                            chorus_heuristic.reset();
-                            last_spec_64 = [0.0; 64];
-                            clear_shared_tempo();
-                            clear_shared_chorus();
+                                (sec, block_rms_db, block_width_pct)
+                            });
+                            detectors.observe_chorus(raw, raw_sr, block);
                         }
-                        was_full_viz = full_viz;
 
                         // Wake idle UI window immediately when audio transitions from silence -> active
                         let onset_now = is_live && !was_live_prev;
@@ -6893,26 +6816,167 @@ pub use win::{
     refresh_default_endpoint_spatial_ready_cache, set_output_device, wake_registered_ui_window,
 };
 
+/// Tempo and chorus detectors of one capture path, with the published results they own.
+/// The neural engines are only built when the page on screen first needs them.
+struct BeatDetectors {
+    bpm_neural: Option<crate::bpm_detector::BpmEngine>,
+    tempo: TempoTracker,
+    chorus_neural: Option<crate::chorus_detector::ChorusEngine>,
+    chorus_heuristic: ChorusDetector,
+    last_spec_64: [f32; 64],
+    stages: FeedStages,
+}
+
+impl BeatDetectors {
+    fn new() -> Self {
+        Self {
+            bpm_neural: None,
+            tempo: TempoTracker::new(CANONICAL_VIZ_SR),
+            chorus_neural: None,
+            chorus_heuristic: ChorusDetector::new(),
+            last_spec_64: [0.0; 64],
+            stages: FeedStages::default(),
+        }
+    }
+
+    fn reset_tempo(&mut self) {
+        if let Some(engine) = &mut self.bpm_neural {
+            engine.reset();
+        }
+        self.tempo.reset();
+        clear_shared_tempo();
+    }
+
+    fn reset_chorus(&mut self) {
+        if let Some(engine) = &mut self.chorus_neural {
+            engine.reset();
+        }
+        self.chorus_heuristic.reset();
+        clear_shared_chorus();
+    }
+
+    fn reset(&mut self) {
+        self.reset_tempo();
+        self.reset_chorus();
+        self.last_spec_64 = [0.0; 64];
+    }
+
+    /// Starts a detector that was switched on without what it heard before it was switched off,
+    /// and takes back the chorus of one that was switched off.
+    fn follow_stages(&mut self, stages: FeedStages) {
+        let prev = std::mem::replace(&mut self.stages, stages);
+        if prev.full && !stages.full {
+            self.reset();
+            return;
+        }
+        if stages.bpm_neural && !prev.bpm_neural {
+            if let Some(engine) = &mut self.bpm_neural {
+                engine.reset();
+            }
+        }
+        if stages.tempo && !prev.tempo {
+            self.tempo.reset();
+        }
+        if (prev.chorus_neural, prev.chorus_heuristic)
+            != (stages.chorus_neural, stages.chorus_heuristic)
+        {
+            self.reset_chorus();
+        }
+    }
+
+    /// `raw` is the signal before level matching at `raw_sr`, `canonical` the level-matched 48 kHz one.
+    fn observe_tempo(&mut self, raw: &[[f32; 2]], raw_sr: u32, canonical: &[[f32; 2]]) {
+        let neural = if self.stages.bpm_neural && !raw.is_empty() {
+            self.bpm_neural
+                .get_or_insert_with(crate::bpm_detector::BpmEngine::new_embedded)
+                .push_pcm(raw, raw_sr)
+        } else {
+            None
+        };
+        let heuristic = self.stages.tempo && !canonical.is_empty();
+        if heuristic {
+            self.tempo.observe_stereo_pcm(canonical);
+        }
+        if neural.is_none() && !heuristic {
+            return;
+        }
+        let mut ts = rw_write_recover(&SHARED_TEMPO, "SHARED_TEMPO");
+        if let Some(nb) = neural {
+            ts.neural_bpm = nb.bpm;
+            ts.neural_beat_phase = nb.beat_phase;
+            ts.neural_beat_seq = nb.beat_seq;
+        }
+        if heuristic {
+            ts.heuristic_bpm = self.tempo.locked_bpm;
+            ts.heuristic_beat_phase = self.tempo.beat_phase;
+            ts.heuristic_beat_seq = self.tempo.beat_seq;
+        }
+    }
+
+    /// `block` is the length, level and stereo width of the batch, when it was measured.
+    fn observe_chorus(&mut self, raw: &[[f32; 2]], raw_sr: u32, block: Option<(f32, f32, f32)>) {
+        let neural = if self.stages.chorus_neural && !raw.is_empty() {
+            self.chorus_neural
+                .get_or_insert_with(crate::chorus_detector::ChorusEngine::new_embedded)
+                .push_pcm_dual(raw, raw_sr)
+        } else {
+            None
+        };
+        let heuristic = block.filter(|_| self.stages.chorus_heuristic);
+        if let Some((sec, rms_db, width_pct)) = heuristic {
+            let flux = self.tempo.recent_flux();
+            self.chorus_heuristic
+                .observe(sec, rms_db, width_pct, &self.last_spec_64, flux);
+        }
+        if neural.is_none() && heuristic.is_none() {
+            return;
+        }
+        let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
+        if let Some(dual) = neural {
+            cs.neural_aggressive_active = dual.aggressive.active;
+            cs.neural_aggressive_intensity = dual.aggressive.intensity;
+            cs.neural_conservative_active = dual.conservative.active;
+            cs.neural_conservative_intensity = dual.conservative.intensity;
+        }
+        if heuristic.is_some() {
+            cs.heuristic_active = self.chorus_heuristic.is_active();
+            cs.heuristic_intensity = self.chorus_heuristic.intensity();
+        }
+    }
+}
+
+/// Empties what the screen reads while nothing is captured, so bars fall instead of standing still.
+fn clear_live_signal() {
+    {
+        let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
+        rs.active_signal = false;
+        rs.peak_db_l = -96.0;
+        rs.peak_db_r = -96.0;
+        rs.rms_db = -96.0;
+        rs.dynamic_range_db = 0.0;
+    }
+    let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
+    let seq = sp.seq;
+    *sp = SharedSpectrumState { seq, ..SharedSpectrumState::default() };
+}
+
 struct SyntheticDspState {
     accum: ForensicAccumulator,
-    bpm_neural: crate::bpm_detector::BpmEngine,
-    tempo: TempoTracker,
-    chorus_neural: crate::chorus_detector::ChorusEngine,
-    chorus_heuristic: ChorusDetector,
+    detectors: BeatDetectors,
     silent_sec: f32,
     spec_analyzer: SharedSpectrumAnalyzer,
     canonical_scratch: Vec<[f32; 2]>,
     fft_stereo_4096: Vec<[f32; 2]>,
     forensic_mono_buf: Vec<f32>,
-    last_raw_64: [f32; 64],
+    /// 48 kHz signal before level matching, for the neural engines when the source is faster.
+    pre_agc_scratch: Vec<[f32; 2]>,
     /// Audio received since the last spectrum and since the last quality analysis.
     since_spectrum_sec: f32,
     since_forensic_sec: f32,
-    was_full: bool,
 }
 
 /// Analysis stages to run on a batch.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct FeedStages {
     full: bool,
     bpm_neural: bool,
@@ -6952,6 +7016,11 @@ impl FeedStages {
             min_gap_sec: if full { 0.016 } else { 0.032 },
         }
     }
+
+    /// The neural engines hear the signal before level matching.
+    fn wants_raw(self) -> bool {
+        self.bpm_neural || self.chorus_neural
+    }
 }
 
 impl Default for SyntheticDspState {
@@ -6960,19 +7029,15 @@ impl Default for SyntheticDspState {
         let flen = accum.fft_len();
         Self {
             accum,
-            bpm_neural: crate::bpm_detector::BpmEngine::new_embedded(),
-            tempo: TempoTracker::new(CANONICAL_VIZ_SR),
-            chorus_neural: crate::chorus_detector::ChorusEngine::new_embedded(),
-            chorus_heuristic: ChorusDetector::new(),
+            detectors: BeatDetectors::new(),
             silent_sec: 0.0,
             spec_analyzer: SharedSpectrumAnalyzer::new(),
             canonical_scratch: Vec::with_capacity(2048),
             fft_stereo_4096: vec![[0.0, 0.0]; 4096],
             forensic_mono_buf: vec![0.0; flen],
-            last_raw_64: [0.0; 64],
+            pre_agc_scratch: Vec::new(),
             since_spectrum_sec: 0.0,
             since_forensic_sec: 0.0,
-            was_full: true,
         }
     }
 }
@@ -7020,10 +7085,7 @@ fn feed_audio_batch(
         synth.accum = ForensicAccumulator::new(sr);
         let new_flen = synth.accum.fft_len();
         synth.forensic_mono_buf.resize(new_flen, 0.0);
-        synth.bpm_neural.reset();
-        synth.tempo.reset();
-        synth.chorus_neural.reset();
-        synth.chorus_heuristic.reset();
+        synth.detectors.reset();
         synth.silent_sec = 0.0;
         {
             let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
@@ -7042,23 +7104,22 @@ fn feed_audio_batch(
             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
             *sp = SharedSpectrumState::default();
         }
-        clear_shared_tempo();
         clear_forensic_summary();
-        clear_shared_chorus();
         if reset_state {
             let mut sm = mutex_recover(&RENDER_SMOOTHER, "RENDER_SMOOTHER");
             sm.reset_visuals();
         }
     }
-    if synth.was_full && !stages.full {
-        synth.bpm_neural.reset();
-        synth.tempo.reset();
-        synth.chorus_neural.reset();
-        synth.chorus_heuristic.reset();
-        clear_shared_tempo();
-        clear_shared_chorus();
+    // The loopback worker, which otherwise answers these, sleeps while another source is fed here.
+    if INSPECTOR_RESET.swap(false, Ordering::AcqRel) {
+        synth.accum.reset();
+        synth.detectors.reset();
+        clear_forensic_summary();
     }
-    synth.was_full = stages.full;
+    if TEMPO_RESET.swap(false, Ordering::AcqRel) {
+        synth.detectors.reset();
+    }
+    synth.detectors.follow_stages(stages);
     let batch_sec = (pcm_lr.len() as f32) / (sr as f32);
     synth.since_spectrum_sec += batch_sec;
     synth.since_forensic_sec += batch_sec;
@@ -7088,16 +7149,18 @@ fn feed_audio_batch(
 
     let flen = synth.accum.fft_len();
     synth.forensic_mono_buf.resize(flen, 0.0);
+    let use_pre_agc = stages.wants_raw() && sr > CANONICAL_VIZ_SR;
     let mut block_rms_db = -96.0f32;
     let mut block_width_pct = 0.0f32;
     let mut has_block_metrics = false;
     let is_live = {
+        let SyntheticDspState {
+            canonical_scratch,
+            pre_agc_scratch,
+            ..
+        } = &mut *synth;
         let mut rs = rw_write_recover(&RING_STATE, "RING_STATE");
-        rs.device_id = "synthetic-dac".to_string();
-        rs.device_name = device_name.to_string();
-        rs.sample_rate = sr;
-        rs.bit_depth = bit_depth;
-        rs.channels = 2;
+        rs.set_device("synthetic-dac", device_name, sr, bit_depth, 2);
 
         for &lr in pcm_lr {
             let wp = rs.write_pos;
@@ -7107,8 +7170,8 @@ fn feed_audio_batch(
         rs.canonical.push_batch_with_mode(
             sr,
             pcm_lr,
-            stages.full.then_some(&mut synth.canonical_scratch),
-            None,
+            stages.tempo.then_some(canonical_scratch),
+            use_pre_agc.then_some(pre_agc_scratch),
             stages.full,
         );
 
@@ -7173,18 +7236,15 @@ fn feed_audio_batch(
             synth.since_forensic_sec = 0.0;
         }
         let SyntheticDspState {
-            ref mut accum,
-            ref mut bpm_neural,
-            ref mut tempo,
-            ref mut chorus_neural,
-            ref mut chorus_heuristic,
-            ref mut spec_analyzer,
-            ref canonical_scratch,
-            ref fft_stereo_4096,
-            ref forensic_mono_buf,
-            ref mut last_raw_64,
+            accum,
+            detectors,
+            spec_analyzer,
+            canonical_scratch,
+            pre_agc_scratch,
+            fft_stereo_4096,
+            forensic_mono_buf,
             ..
-        } = *synth;
+        } = &mut *synth;
 
         if !stages.full {
             if spectrum_due {
@@ -7197,7 +7257,7 @@ fn feed_audio_batch(
         }
         if spectrum_due {
             let bands = spec_analyzer.compute_canonical_stereo_4096(fft_stereo_4096);
-            *last_raw_64 = bands.raw_64;
+            detectors.last_spec_64 = bands.raw_64;
             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
             sp.seq = sp.seq.wrapping_add(1).max(1);
             sp.raw_32 = bands.raw_32;
@@ -7207,57 +7267,14 @@ fn feed_audio_batch(
             sp.raw_120 = bands.raw_120;
         }
 
-        let neural_bpm_snap = if stages.bpm_neural && !pcm_lr.is_empty() {
-            bpm_neural.push_pcm(pcm_lr, sr)
+        let (raw, raw_sr): (&[[f32; 2]], u32) = if use_pre_agc {
+            (pre_agc_scratch, CANONICAL_VIZ_SR)
         } else {
-            None
+            (pcm_lr, sr)
         };
-        let heuristic_updated = stages.tempo && !canonical_scratch.is_empty();
-        if heuristic_updated {
-            tempo.observe_stereo_pcm(canonical_scratch);
-        }
-        if neural_bpm_snap.is_some() || heuristic_updated {
-            let mut ts = rw_write_recover(&SHARED_TEMPO, "SHARED_TEMPO");
-            if let Some(nb) = neural_bpm_snap {
-                ts.neural_bpm = nb.bpm;
-                ts.neural_beat_phase = nb.beat_phase;
-                ts.neural_beat_seq = nb.beat_seq;
-            }
-            if heuristic_updated {
-                ts.heuristic_bpm = tempo.locked_bpm;
-                ts.heuristic_beat_phase = tempo.beat_phase;
-                ts.heuristic_beat_seq = tempo.beat_seq;
-            }
-        }
-
-        let neural_dual = if stages.chorus_neural && !pcm_lr.is_empty() {
-            chorus_neural.push_pcm_dual(pcm_lr, sr)
-        } else {
-            None
-        };
-        let chorus_updated = stages.chorus_heuristic && has_block_metrics;
-        if chorus_updated {
-            chorus_heuristic.observe(
-                batch_sec,
-                block_rms_db,
-                block_width_pct,
-                last_raw_64,
-                tempo.recent_flux(),
-            );
-        }
-        if neural_dual.is_some() || chorus_updated {
-            let mut cs = rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS");
-            if let Some(dual) = neural_dual {
-                cs.neural_aggressive_active = dual.aggressive.active;
-                cs.neural_aggressive_intensity = dual.aggressive.intensity;
-                cs.neural_conservative_active = dual.conservative.active;
-                cs.neural_conservative_intensity = dual.conservative.intensity;
-            }
-            if chorus_updated {
-                cs.heuristic_active = chorus_heuristic.is_active();
-                cs.heuristic_intensity = chorus_heuristic.intensity();
-            }
-        }
+        detectors.observe_tempo(raw, raw_sr, canonical_scratch);
+        let block = has_block_metrics.then_some((batch_sec, block_rms_db, block_width_pct));
+        detectors.observe_chorus(raw, raw_sr, block);
 
         if stages.forensic {
             accum.observe_pcm_samples(pcm_lr);
@@ -7299,11 +7316,7 @@ fn feed_audio_batch(
     } else {
         synth.silent_sec += (pcm_lr.len() as f32) / (sr as f32);
         if synth.silent_sec >= 2.2 {
-            synth.bpm_neural.reset();
-            synth.tempo.reset();
-            synth.chorus_neural.reset();
-            synth.chorus_heuristic.reset();
-            clear_shared_tempo();
+            synth.detectors.reset();
         }
         clear_shared_chorus();
         let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
@@ -7852,6 +7865,99 @@ mod tests {
             let b = vec![2.0f32; n + 3];
             assert_eq!(dot_f32(&a, &b), (n * n.saturating_sub(1)) as f32, "{n} elements");
         }
+    }
+
+    #[test]
+    fn filters_come_to_rest_when_digital_silence_follows_music() {
+        for sr in [48_000u32, 192_000] {
+            let mut stream = CanonicalVizStream::new();
+            for block in 0..400 {
+                let batch: Vec<[f32; 2]> = (0..sr as usize / 100)
+                    .map(|i| {
+                        if block >= 20 {
+                            return [0.0; 2];
+                        }
+                        let t = i as f32 / sr as f32;
+                        let v = (2.0 * PI * 200.0 * t).sin() * 0.4 + 0.1;
+                        [v, v * 0.7]
+                    })
+                    .collect();
+                stream.push_batch(sr, &batch, None);
+            }
+            assert!(!stream.active_signal());
+            let left: Vec<f64> = stream
+                .dc_prev_y
+                .iter()
+                .chain(stream.xover_lp.iter().flatten())
+                .chain([&stream.bal_l2_ema, &stream.bal_r2_ema, &stream.agc.gate_e_ema])
+                .map(|v| f64::from(*v))
+                .chain(stream.aa_filter.z1)
+                .chain(stream.aa_filter.z2)
+                .collect();
+            assert!(left.iter().all(|v| *v == 0.0), "{sr} Hz is still ringing: {left:?}");
+        }
+    }
+
+    #[test]
+    fn inspector_pause_leaves_the_other_styles_running() {
+        let _guard = lock_viz_globals();
+        let _restore = SynthStyleGuard::new();
+        set_synthetic_mode_active(true);
+        set_active_viz_style_inspector(true);
+        let play = |reset: bool| {
+            let batch: Vec<[f32; 2]> = (0..4800)
+                .map(|i| [(2.0 * PI * 440.0 * i as f32 / 48_000.0).sin() * 0.3; 2])
+                .collect();
+            push_synthetic_audio_batch("Synthetic", 48_000, 24, &batch, reset);
+        };
+        play(true);
+        set_inspector_paused(true);
+        let held = sample_live_visualizer(1.0 / 60.0);
+        play(false);
+        let still = sample_live_visualizer(1.0 / 60.0);
+        assert!(still.paused);
+        assert_eq!(still.audio_seq, held.audio_seq, "the inspector stands still");
+
+        set_active_viz_style_inspector(false);
+        let other = sample_live_visualizer(1.0 / 60.0);
+        assert!(!other.paused);
+        assert!(other.audio_seq > held.audio_seq, "another style shows what is playing");
+        set_inspector_paused(false);
+    }
+
+    #[test]
+    fn fed_playback_obeys_the_reset_button_and_drops_a_chorus_nobody_shows() {
+        let _guard = lock_viz_globals();
+        let _restore = SynthStyleGuard::new();
+        let mode_before = VIZ_SUB_MODE.load(Ordering::Acquire);
+        set_synthetic_mode_active(true);
+        set_viz_sub_mode(VizSubMode::FullVisualizer);
+        set_active_viz_style_inspector(true);
+        let batch: Vec<[f32; 2]> = (0..960)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                [(1..=15).map(|k| (2.0 * PI * 1000.0 * k as f32 * t).sin()).sum::<f32>() * 0.015; 2]
+            })
+            .collect();
+        for b in 0..40 {
+            push_playback_audio_batch("Playback", 48_000, 24, &batch, b == 0);
+        }
+        let frames = || rw_read_recover(&FORENSIC_SUMMARY, "FORENSIC_SUMMARY").analyzed_frames;
+        assert!(frames() > 20);
+        trigger_inspector_reset();
+        push_playback_audio_batch("Playback", 48_000, 24, &batch, false);
+        assert!(frames() <= 1, "the analysis starts over, got {}", frames());
+
+        set_active_viz_style_inspector(false);
+        set_active_viz_style_osu_circle(true);
+        push_playback_audio_batch("Playback", 48_000, 24, &batch, false);
+        rw_write_recover(&SHARED_CHORUS, "SHARED_CHORUS").neural_aggressive_active = true;
+        set_active_viz_style_osu_circle(false);
+        push_playback_audio_batch("Playback", 48_000, 24, &batch, false);
+        assert!(!rw_read_recover(&SHARED_CHORUS, "SHARED_CHORUS").neural_aggressive_active);
+
+        set_synthetic_mode_active(false);
+        VIZ_SUB_MODE.store(mode_before, Ordering::Release);
     }
 
     #[test]
