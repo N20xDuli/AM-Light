@@ -3888,11 +3888,10 @@ impl D2DRenderer {
         Some(pad_dip)
     }
 
-    /// Active-line glow emission resolution scale (`0.5x` half-res offscreen surface:
-    /// 4x lower GaussianBlur pixel fill-rate with identical low-frequency bloom fidelity).
+    /// Active-line glow emission resolution scale (always `1.0x`, decoupled from `VisualRenderTier`).
     #[inline]
     pub(in crate::d2d_renderer) fn active_glow_scale_for_tier(_tier: VisualRenderTier) -> f32 {
-        0.5
+        1.0
     }
 
     fn restore_active_target_with_aa(&mut self, use_lyrics_aa: bool) {

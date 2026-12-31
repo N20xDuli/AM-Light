@@ -16777,8 +16777,8 @@ fn settings_two_level_home_and_subpages_real_d2d_zero_errors() {
             .iter()
             .filter(|hr| matches!(hr.action, UiAction::SetPlaybackBackend(_)))
             .count()
-            == 10,
-        "Settings Home must expose all 10 playback backend switcher segments"
+            == 11,
+        "Settings Home must expose all 11 playback backend switcher segments"
     );
     for sec in SettingsSectionId::ALL {
         assert!(
@@ -19867,8 +19867,8 @@ fn kugou_settings_home_and_sources_qr_offscreen_proof() {
         .filter(|h| matches!(h.action, UiAction::SetPlaybackBackend(_)))
         .count();
     assert_eq!(
-        backend_hits, 10,
-        "Settings Home must expose all 10 built-in playback backends (including KuGou)"
+        backend_hits, 11,
+        "Settings Home must expose all 11 built-in playback backends (including KuGou)"
     );
     assert!(ui
         .hit_regions

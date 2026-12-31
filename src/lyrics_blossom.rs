@@ -72,11 +72,11 @@ impl BlossomEmphasisVersion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum BlossomEchoMode {
     /// Native LyricsBlossom rule (short strong emphasis / Hangul).
+    #[default]
     Auto,
     /// Enable echo on all `EMPH` words.
     Force,
     /// Disable motion echo completely.
-    #[default]
     Off,
 }
 
@@ -108,7 +108,7 @@ impl Default for BlossomMotionConfig {
             lift_level: BLOSSOM_LIFT_LEVEL_DEFAULT,
             emphasis_version: BlossomEmphasisVersion::V1,
             glow_boost: BLOSSOM_GLOW_BOOST_DEFAULT,
-            echo_mode: BlossomEchoMode::Off,
+            echo_mode: BlossomEchoMode::Auto,
         }
     }
 }
@@ -747,17 +747,12 @@ impl BlossomWordState {
     }
 
     #[inline]
-    pub fn is_actively_glowing(&self) -> bool {
-        self.glow_intensity > 0.012 || (self.activated && !self.completed_line)
-    }
-
-    #[inline]
     pub fn is_animating(&self) -> bool {
         if self.exiting {
-            return self.exit_timer > 0.001 || !self.normal_lift_spring.is_settled();
+            return true;
         }
         if self.completed_line {
-            return !self.normal_lift_spring.is_settled() || self.glow_intensity > 0.005;
+            return !self.normal_lift_spring.is_settled();
         }
         if !self.activated {
             return false;
@@ -765,7 +760,7 @@ impl BlossomWordState {
         !self.normal_lift_spring.is_settled()
             || !self.word_lift1_spring.is_settled()
             || !self.word_lift2_spring.is_settled()
-            || (!self.glow_spring.is_settled() && self.glow_intensity > 0.005)
+            || !self.glow_spring.is_settled()
             || self.chars.iter().any(|c| {
                 !c.grow_spring.is_settled()
                     || !c.lift_spring.is_settled()
@@ -1034,19 +1029,6 @@ impl BlossomLineState {
         self.initialized = true;
     }
 
-    #[inline]
-    pub fn is_initialized(&self) -> bool {
-        self.initialized
-    }
-
-    #[inline]
-    pub fn is_synced_for(&self, main_len: usize, bg_len: usize, by_word: bool) -> bool {
-        self.initialized
-            && self.by_word == by_word
-            && self.words.len() == main_len
-            && self.bg_words.len() == bg_len
-    }
-
     pub fn clear(&mut self) {
         self.words.clear();
         self.bg_words.clear();
@@ -1272,56 +1254,6 @@ mod tests {
             ko_w.update(35.15, 1.0 / 60.0, true, cfg_v1);
         }
         assert!(!ko_w.is_animating(), "springs must settle when paused at fixed playhead");
-    }
-
-    #[test]
-    fn blossom_physics_matches_authentic_spec() {
-        let cfg = BlossomMotionConfig {
-            lift_level: 2, // 4.0 dp
-            ..Default::default()
-        };
-        let u_emph = unit("Glow", 10.0, 12.0, false);
-        let mut w_emph = BlossomWordState::from_unit(&u_emph, false);
-        // Authentic travelling-wave onset: char 0 triggers at `(0 + 1) * char_step` (0.20s for "Glow", dur=2.0s).
-        assert!((w_emph.char_step - 0.2).abs() < 1e-9, "char_step={}", w_emph.char_step);
-        w_emph.update(10.05, 0.05, true, cfg);
-        assert_eq!(
-            w_emph.chars[0].lift_dp, 0.0,
-            "char 0 must remain at rest before (0 + 1) * char_step"
-        );
-        let mut t = 10.05;
-        for _ in 0..12 {
-            t += 1.0 / 60.0;
-            w_emph.update(t, 1.0 / 60.0, true, cfg);
-        }
-        assert!(
-            w_emph.chars[0].lift_dp > 0.0,
-            "char 0 must begin lifting after (0 + 1) * char_step, got {}",
-            w_emph.chars[0].lift_dp
-        );
-
-        // Authentic normal-word lift spring (m=1, k=14, c=7): silky float reaching ~18-30% at 0.25s and >90% by 1.2s.
-        let u_norm = unit("你", 5.0, 5.4, false);
-        let mut w_norm = BlossomWordState::from_unit(&u_norm, false);
-        let mut tn = 5.0;
-        for _ in 0..15 {
-            tn += 1.0 / 60.0;
-            w_norm.update(tn, 1.0 / 60.0, true, cfg);
-        }
-        let ratio_250ms = w_norm.normal_lift_dp / cfg.lift_dp();
-        assert!(
-            (0.18..=0.30).contains(&ratio_250ms),
-            "expected smooth k=14,c=7 lift ratio in 0.18..=0.30 at 0.25s, got {ratio_250ms}"
-        );
-        for _ in 0..57 {
-            tn += 1.0 / 60.0;
-            w_norm.update(tn, 1.0 / 60.0, true, cfg);
-        }
-        let ratio_1200ms = w_norm.normal_lift_dp / cfg.lift_dp();
-        assert!(
-            ratio_1200ms > 0.90,
-            "expected normal word lift >90% by 1.2s, got {ratio_1200ms}"
-        );
     }
 
     #[test]

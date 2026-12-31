@@ -109,7 +109,6 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - And many more improvements.
 
 ### Bug Fixes
-- Restore smooth authentic New Lyrics spring motion, isolate legacy lyrics settings, and compensate timing lead and highlight sweep alignment.
 - Fix local library search showing a Top Results heading (contributor: @ShiomiMio).
 - Fix local library scanning, sorting, offline drive retention, and atomic tag writes (contributor: @ShiomiMio).
 - Fix Bilibili playback, codec fallback, danmaku cleanup, SponsorBlock bounds, and network recovery (contributor: @ShiomiMio).
@@ -133,12 +132,9 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Fix intermittent NetEase Cloud audio stream fetch failures (e.g. m801 CDN nodes) by adding TLS 1.2/HTTP 1.1 fresh-socket retry, HTTP fallback, and stream URL re-resolution.
 - Fix duplicate error banner overlapping behind the main toast when embedded Settings is open.
 - Fix Desktop Lyrics still showing pronunciation text after turning off Show Pronunciation in Lyrics settings.
-- Fix half-lit residue at the end of lines in New Lyrics with end-of-line sweep acceleration.
-- Fix auto-emphasis double-image ghosting in New Lyrics and disable conflicting legacy word springs.
 - Fix QQ Music romanization entering the translation field and remove leftover Chinese homophone transliteration from Desktop Lyrics.
 - Fix overlapping multi-vocal Desktop Lyrics twitching and support 2–3 simultaneously highlighted lines.
 - Fix square artist loading placeholders and speed up artist page navigation and first-page loading.
-- Fix New Lyrics highlight sweep and lift lagging roughly 0.x seconds behind audio.
 - Remove forced device Dolby checks blocking Atmos speaker and passthrough output on capable devices.
 - Fix WASAPI exclusive output compatibility and resampling across non-AM-Native backends.
 
@@ -150,10 +146,9 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Reorganize Lyrics `•••` menu: fold "Add to Library" into "Add to…", move "Lyrics Offset" into the "Lyrics" submenu, and expand matched/selectable lyrics sources inline.
 - Change the Lyrics Display backdrop selector to click-to-cycle.
 - Remove Summer Pool lyrics backdrop, sample showcase stage entries, and "Go to Artist" from the Now Playing menu.
-- Rename "Blossom Motion" to "New Lyrics" and default Motion Echo to off.
+- Rename "Blossom Motion" to "New Lyrics" and restore New Lyrics motion, sweep, and glow rendering to the initial LyricsBlossom merge baseline.
 - Reposition the Apple Music Web Dolby 3D camera behind and above the listener with upgraded head and headphone visuals.
 - Use a fixed width for the Lyrics `•••` popover so long album names do not stretch the menu.
-- Optimize New Lyrics glow resolution, bake gating, and solid-glyph batching to reduce GPU usage.
 - Merge sidebar "Downloaded" into Local Music as a dedicated "Downloaded" tab showing queue and files.
 - Replace quick-download buttons on NetEase and Apple Music track rows with Like/Favorite (keeping Download in More menus).
 - Extract dev pre-release notes from README automatically and keep the post-update popup single-version.
