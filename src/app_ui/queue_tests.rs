@@ -857,6 +857,10 @@ fn play_after_the_sleep_timer_ended_a_song_starts_the_next_one() {
     ui.execute_action(UiAction::TogglePlayPause);
     assert_eq!(ui.hybrid_queue_index, 1);
     assert_ne!(banner(&ui), "已是最后一首", "nothing follows: play the last one again");
+    ui.apply_repeat_mode(RepeatMode::All);
+    stop_at_end(&mut ui);
+    ui.execute_action(UiAction::TogglePlayPause);
+    assert_eq!(ui.hybrid_queue_index, 0, "the list starts over");
 }
 
 #[test]

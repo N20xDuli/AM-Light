@@ -760,6 +760,7 @@ impl AppUi {
             && self.smtc.position_sec + 3.0 >= self.smtc.duration_sec
             && native_player::ended_naturally()
             && (!self.play_next_queue.is_empty()
+                || self.repeat_mode.is_active()
                 || if self.hybrid_queue_active {
                     self.hybrid_queue_index + 1 < self.hybrid_queue.len()
                 } else {
