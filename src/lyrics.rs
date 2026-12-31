@@ -6168,6 +6168,7 @@ struct TestOnlineLyricsMock {
     am_line_json: HashMap<String, Value>,
     amll_ttml: HashMap<String, String>,
     lrclib_items: Vec<Value>,
+    unreachable: bool,
 }
 
 #[cfg(test)]
@@ -6998,6 +6999,8 @@ async fn fetch_lyrics_with_pref_ex_inner(
         storefront.trim().to_ascii_lowercase()
     };
 
+    let failures_before = search_failures();
+
     let try_am = matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::AppleMusic);
     let try_amll = matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::AmllDb);
     let try_ne = matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::NetEase);
@@ -7051,14 +7054,6 @@ async fn fetch_lyrics_with_pref_ex_inner(
         if crate::local_media::is_generic_album_name(&album) {
             album.clear();
         }
-    }
-
-    if bypass_cache && is_local_track {
-        let k_rm = key.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            remove_local_online_lyrics_disk_cache_key(&k_rm);
-        })
-        .await;
     }
 
     let mut local_offline_line_fallback: Option<ParsedLyrics> = None;
@@ -7791,9 +7786,16 @@ async fn fetch_lyrics_with_pref_ex_inner(
     }
 
     // What was found before the song's length was known does not fit it: do not show it again.
-    if bypass_cache {
+    // While a service cannot be reached nothing is known, and the lyrics may be all there is.
+    if bypass_cache && search_failures() == failures_before {
         if let Ok(mut g) = LYRICS_CACHE.lock() {
             g.entries.remove(&key);
+        }
+        if is_local_track {
+            let _ = tokio::task::spawn_blocking(move || {
+                remove_local_online_lyrics_disk_cache_key(&key);
+            })
+            .await;
         }
     }
     // Never store `None` permanently in `LYRICS_CACHE` so transient misses or 0.0s early fetches can retry!
@@ -8239,7 +8241,8 @@ async fn fetch_netease_candidates(
         mock.netease_search_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         mock.record("netease_search");
-        return mock.netease_candidates.clone();
+        let found = (!mock.unreachable).then(|| mock.netease_candidates.clone());
+        return searched(found).unwrap_or_default();
     }
     let ne_ck = crate::app_ui::active_netease_cookie();
     let found = tokio::time::timeout(
@@ -10558,6 +10561,39 @@ mod tests {
         anim.step(&parsed, 1.0, 0.016, 720.0);
         assert!(anim.line_states.iter().all(|s| s.blur_spring.value == 0.0));
         assert!(anim.line_states.iter().all(|s| s.char_lifts.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn saved_lyrics_outlive_a_search_that_could_not_be_made() {
+        let dir = crate::paths::ScopedTestDataDir::temp_unique("lyrics_offline_search");
+        set_test_online_lyrics_cache_dir_override(Some(dir.root().to_path_buf()));
+        let id = "local:offline_search";
+        let key = make_lyrics_cache_key(Some(id), "朝の手紙", "試験");
+        let saved = parse_lrc_lyrics("[00:10.00]朝の手紙\n", None, "网易云歌词 (LRC)").unwrap();
+        save_local_online_lyrics_disk_cache(&key, &saved);
+        put_cache_bounded(&key, Some(saved));
+        for unreachable in [true, false] {
+            let mock = TestOnlineLyricsMock { unreachable, ..Default::default() };
+            let _g = install_test_online_lyrics_mock(std::sync::Arc::new(mock));
+            let found = fetch_lyrics_with_pref_ex(
+                LyricsSourcePref::Auto,
+                Some(id.to_string()),
+                "朝の手紙".to_string(),
+                "試験".to_string(),
+                String::new(),
+                200.0,
+                "cn".to_string(),
+                None,
+                true,
+                false,
+            )
+            .await;
+            assert!(found.is_none());
+            let on_disk = load_local_online_lyrics_disk_cache_entry(&key).is_some();
+            let in_memory = get_cached_lyrics(&key).flatten().is_some();
+            assert_eq!((on_disk, in_memory), (unreachable, unreachable));
+        }
+        set_test_online_lyrics_cache_dir_override(None);
     }
 
     #[tokio::test]

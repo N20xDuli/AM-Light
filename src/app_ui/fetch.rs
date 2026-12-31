@@ -454,10 +454,14 @@ impl AppUi {
                 // it without lyrics.
                 let ask_again = res.is_none() && lyrics::search_failures() != failures;
                 if res.is_some() || retry_after_sec == 0 {
+                    // Looking for a better match failed: the lyrics on screen stay meanwhile.
+                    let kept = (ask_again && bypass_cache)
+                        .then(|| lyrics::get_cached_lyrics(&scoped_cache_key).flatten())
+                        .flatten();
                     let _ = tx.send(AsyncMsg::LyricsFetched {
                         key: cache_key.clone(),
                         seq: req_seq,
-                        lyrics: res.take(),
+                        lyrics: res.take().or(kept),
                     });
                     Self::post_ui_wake(hwnd);
                 }
