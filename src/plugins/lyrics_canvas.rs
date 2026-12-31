@@ -71,6 +71,8 @@ const ENGINE_LIST_CACHE_TTL: Duration = Duration::from_secs(2);
 /// How often an edited plugin script is noticed while its stage is on screen.
 const ENTRY_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 const VIZ_SCAN_TTL: Duration = Duration::from_secs(2);
+/// Shortest time between two frames of the `.amviz` backdrop.
+const VIZ_FRAME_INTERVAL: Duration = Duration::from_millis(9);
 const MAX_BLUR_NEST_DEPTH: usize = 4;
 const MAX_CLIP_NEST_DEPTH: usize = 16;
 const VISIBLE_LYRICS_BEFORE: usize = 2;
@@ -2044,6 +2046,10 @@ pub struct LyricsCanvasHost {
     viz_bus: Option<AudioLinkBus>,
     viz_loaded: Option<(String, VizPluginDescriptor, String)>,
     viz_last_scan: Option<(String, Instant)>,
+    /// When the picture in `viz_gpu` was drawn, and its size.
+    viz_drawn: Option<(Instant, u32, u32)>,
+    /// Time passed since that picture.
+    viz_pending_sec: f32,
 }
 
 impl Default for LyricsCanvasHost {
@@ -2083,6 +2089,8 @@ impl LyricsCanvasHost {
             viz_bus: None,
             viz_loaded: None,
             viz_last_scan: None,
+            viz_drawn: None,
+            viz_pending_sec: 0.0,
         }
     }
 
@@ -2328,6 +2336,7 @@ impl LyricsCanvasHost {
         self.viz_bus = None;
         self.viz_loaded = None;
         self.viz_last_scan = None;
+        self.viz_drawn = None;
     }
 
     /// Evaluates the currently loaded plugin with `frame_state_json` under `budget`.
@@ -2573,31 +2582,33 @@ impl LyricsCanvasHost {
         self.front.hit_regions.iter().any(|hr| hr.contains(x, y))
     }
 
-    fn resolve_viz_shader(&mut self, viz_id: &str) -> Option<(VizPluginDescriptor, String)> {
-        if let Some((ref cached_id, ref desc, ref src)) = self.viz_loaded {
-            if cached_id == viz_id {
-                return Some((desc.clone(), src.clone()));
-            }
+    /// Whether `viz_loaded` holds `viz_id`, reading it from the plugin folder if needed.
+    fn ensure_viz_shader(&mut self, viz_id: &str) -> bool {
+        if self.viz_loaded.as_ref().is_some_and(|(id, _, _)| id == viz_id) {
+            return true;
         }
         if let Some((ref last_id, at)) = self.viz_last_scan {
             if last_id == viz_id && at.elapsed() < VIZ_SCAN_TTL {
-                return None;
+                return false;
             }
         }
         self.viz_last_scan = Some((viz_id.to_string(), Instant::now()));
         let dir = if let Some(ref explicit) = self.explicit_plugins_dir {
             explicit.clone()
         } else if crate::paths::is_test_sandbox() {
-            return None;
+            return false;
         } else {
             crate::paths::plugins_dir()
         };
-        let found = discover_viz_plugins(&dir)
-            .into_iter()
-            .find(|d| d.id == viz_id)?;
-        let (src, _hash) = found.read_shader_source().ok()?;
-        self.viz_loaded = Some((viz_id.to_string(), found.clone(), src.clone()));
-        Some((found, src))
+        let Some(found) = discover_viz_plugins(&dir).into_iter().find(|d| d.id == viz_id) else {
+            return false;
+        };
+        let Ok((src, _hash)) = found.read_shader_source() else {
+            return false;
+        };
+        self.viz_drawn = None;
+        self.viz_loaded = Some((viz_id.to_string(), found, src));
+        true
     }
 
     fn render_optional_viz_backdrop(
@@ -2612,9 +2623,9 @@ impl LyricsCanvasHost {
         if self.viz_gpu_failed {
             return;
         }
-        let Some((desc, hlsl_source)) = self.resolve_viz_shader(viz_id) else {
+        if !self.ensure_viz_shader(viz_id) {
             return;
-        };
+        }
         if self.viz_gpu.is_none() {
             let Some(dev) = r.d3d_device() else {
                 self.viz_gpu_failed = true;
@@ -2629,13 +2640,24 @@ impl LyricsCanvasHost {
                 }
             }
         }
-        let dpi = if r.dpi_scale.is_finite() {
-            r.dpi_scale.max(1.0)
-        } else {
-            1.0
+        let (w_px, h_px) = r.audiolink_target_px(stage);
+        let dt = finite_or(dt_sec, 0.016).clamp(0.001, 0.1);
+        self.viz_pending_sec += dt;
+        // A screen faster than 100 Hz shows each shader frame two or three times.
+        let recent = self.viz_drawn.is_some_and(|(at, w, h)| {
+            (w, h) == (w_px, h_px) && at.elapsed() < VIZ_FRAME_INTERVAL
+        });
+        if recent {
+            if let Some(bmp) = self.viz_gpu.as_ref().and_then(|g| g.last_custom_bitmap()) {
+                r.draw_d2d_bitmap(bmp, stage, 0.0, 1.0);
+                return;
+            }
+        }
+        let drawn_at = Instant::now();
+        let dt = std::mem::take(&mut self.viz_pending_sec).min(0.1);
+        let Some((_, ref desc, ref hlsl_source)) = self.viz_loaded else {
+            return;
         };
-        let w_px = (stage.w * dpi).round().clamp(64.0, 1280.0) as u32;
-        let h_px = (stage.h * dpi).round().clamp(64.0, 720.0) as u32;
         let params = desc.default_param_values();
         let guard_dir = if let Some(ref explicit) = self.explicit_plugins_dir {
             Some(explicit.join("_viz_guard"))
@@ -2646,7 +2668,6 @@ impl LyricsCanvasHost {
         };
         let bus = self.viz_bus.get_or_insert_with(AudioLinkBus::new);
         let t_sec = if reduce_motion { 0.0 } else { self.elapsed_sec };
-        let dt = finite_or(dt_sec, 0.016).clamp(0.001, 0.1);
         feed_viz_bus(bus, viz, dt, reduce_motion);
         let kiai = viz.chorus_intensity.clamp(0.0, 1.0);
         let dc = r.d2d_dc().clone();
@@ -2655,8 +2676,8 @@ impl LyricsCanvasHost {
                 &dc,
                 w_px,
                 h_px,
-                &desc,
-                &hlsl_source,
+                desc,
+                hlsl_source,
                 bus,
                 t_sec,
                 dt,
@@ -2668,7 +2689,10 @@ impl LyricsCanvasHost {
                 guard_dir.as_deref(),
                 false,
             ) {
-                CustomVizRenderOutcome::Ready(bmp) => Some(bmp.clone()),
+                CustomVizRenderOutcome::Ready(bmp) => {
+                    self.viz_drawn = Some((drawn_at, w_px, h_px));
+                    Some(bmp.clone())
+                }
                 CustomVizRenderOutcome::Compiling | CustomVizRenderOutcome::Error(_) => {
                     gpu.last_custom_bitmap().cloned()
                 }
