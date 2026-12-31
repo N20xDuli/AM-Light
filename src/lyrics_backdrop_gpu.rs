@@ -2,17 +2,14 @@
 
 //! Native Direct3D 11 3-pass Apple-Music-style lyrics backdrop engine.
 //!
-//! Architecture (100% original MIT-licensed HLSL shaders, procedural pinch presets, and
-//! parametric filmic soft-clip tone mapping):
+//! Architecture (100% original MIT-licensed HLSL shaders and procedural pinch presets):
 //! - Pass 1 (`rot_tex`, `192x192` `RGBA16F`): 3 rotated/offset/scaled cover quads with radial
-//!   feathering, aspect compensation, audio zoom/contrast pulse, bright-cover safety scrim, and
-//!   unclamped FP16 Rec.709 saturation boost.
+//!   feathering, aspect compensation, and audio zoom/contrast pulse.
 //! - Pass 2 (`blur_tmp_tex` + `blur_slots[2]`, `192x192` `RGBA16F`): 2-iteration separable H+V
 //!   linear-sampled Gaussian blur (`sigma_iter = 11.31 px`, `sigma_total = 16.0 px = 0.0833 * 192`).
 //! - Pass 3 (`output_tex`, `dst_w x dst_h` `BGRA8`): `33x33` procedural pinch mesh (`22s` breathing
-//!   warp + smooth entry ease), `2.0s` ease-out post-blur crossfade between double-slot FP16 textures,
-//!   white scrim lift, original parametric filmic soft-clip tone-map with bright-cover dark-mode
-//!   ceiling guard, and 1:1 physical-pixel TPDF Interleaved Gradient Noise dithering.
+//!   warp + smooth entry ease), linear crossfade between double-slot FP16 textures, colour grade
+//!   (see [`SATURATION`]), and 1:1 physical-pixel TPDF Interleaved Gradient Noise dithering.
 //!
 //! All D3D11 commands run inside [`D3D11ContextIsolation`] so Direct2D 1.1's shared pipeline
 //! state is preserved with zero `EndDraw` errors.
@@ -67,13 +64,24 @@ pub const MESH_GRID_SIDE: usize = 33;
 pub const MESH_VERTEX_COUNT: usize = MESH_GRID_SIDE * MESH_GRID_SIDE; // 1089
 pub const MESH_INDEX_COUNT: usize = (MESH_GRID_SIDE - 1) * (MESH_GRID_SIDE - 1) * 6; // 6144
 pub const MESH_PRESET_COUNT: usize = 5;
-pub const CROSSFADE_SEC: f32 = 2.0;
+/// Seconds the colours of one cover take to blend into those of the next, at an even speed.
+/// Apple Music for macOS 15 takes about as long in its full-screen player.
+pub const CROSSFADE_SEC: f32 = 0.46;
+/// Colour grade of the blurred cover, `GAIN * (luma + SATURATION * (colour - luma))` less a little
+/// and kept within a range. It is fitted to Apple Music 1.5.6 on macOS 15, whose full-screen player
+/// was measured with ten plain covers. That was without lyrics: Apple's lyrics page could not be
+/// opened for a measurement, so using the same colours behind lyrics is an assumption. Very bright
+/// colours are a compromise: halfway between Apple's (white text on a white cover has a contrast of
+/// 2.2:1) and those that keep it well above 3:1. A white cover gives 2.7:1, most bright ones about 3:1.
+const SATURATION: f32 = 2.55;
+const GAIN: f32 = 0.70;
 pub const PINCH_BREATH_PERIOD_SEC: f32 = 22.0;
 pub const PINCH_EASE_SEC: f32 = 1.1;
 /// Seconds per turn of the three cover copies.
 const ROTATION_PERIODS_SEC: [f32; 3] = [120.0, -70.0, 90.0];
 /// Where `phase_sec` starts over: a whole number of every period above, so nothing jumps.
 /// (Also within 1.2 s of a whole number of the D2D aurora's `200π` loops.)
+#[cfg_attr(not(feature = "full-app"), allow(dead_code))]
 pub const PHASE_LOOP_SEC: f64 = 471_240.0;
 
 /// Vertex format for the `33x33` procedural pinch mesh.
@@ -400,8 +408,6 @@ pub struct LyricsBackdropParams {
     pub dst_h_px: u32,
     pub phase_sec: f32,
     pub audio_bands: [f32; 3],
-    pub bright_t: f32,
-    pub is_light: bool,
     pub free_blur: bool,
     pub reduce_motion: bool,
     pub cover_changed: bool,
@@ -418,7 +424,7 @@ struct RotationCB {
     transform: [f32; 4],
     /// `(offset_x, offset_y, aspect_x, aspect_y)`
     offset_aspect: [f32; 4],
-    /// `(scrim_dark, contrast, saturation, feathered_flag)`
+    /// `(contrast, feathered_flag, 0.0, 0.0)`
     grade: [f32; 4],
 }
 
@@ -435,10 +441,8 @@ struct BlurCB {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct MeshCB {
-    /// `(warp_mix, crossfade_t, white_scrim_lift, bright_t)`
-    params0: [f32; 4],
-    /// `(is_light_f, ceiling_luma, 0.0, 0.0)`
-    params1: [f32; 4],
+    /// `(warp_mix, crossfade_t, saturation, gain)`
+    params: [f32; 4],
 }
 
 // ============================================================================
@@ -494,27 +498,18 @@ SamplerState u_sampler : register(s0);
 cbuffer RotationCB : register(b0) {
     float4 u_transform;     // cos_a, sin_a, scale, alpha_weight
     float4 u_offset_aspect; // offset_x, offset_y, aspect_x, aspect_y
-    float4 u_grade;         // scrim_dark, contrast, saturation, feathered_flag
+    float4 u_grade;         // contrast, feathered_flag, 0, 0
 };
 
 float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     float3 rgb = u_cover.Sample(u_sampler, uv).rgb;
 
-    // Per-instance dark/light scrim with bright-cover safety.
-    float scrim = u_grade.x;
-    rgb = rgb * (1.0 - scrim);
-
     // Audio contrast pulse around mid-tone.
-    float contrast = u_grade.y;
+    float contrast = u_grade.x;
     rgb = (rgb - 0.5) * contrast + 0.5;
 
-    // Unclamped FP16 Rec.709 saturation boost — intentionally NOT clamped before Gaussian blur.
-    float lum = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    float sat = u_grade.z;
-    rgb = lerp(lum.xxx, rgb, sat);
-
     float alpha = u_transform.w;
-    if (u_grade.w > 0.5) {
+    if (u_grade.y > 0.5) {
         float dist = length(uv * 2.0 - 1.0);
         alpha *= smoothstep(0.95, 0.35, dist);
     }
@@ -565,8 +560,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 
 const HLSL_MESH_VS: &str = r#"
 cbuffer MeshCB : register(b0) {
-    float4 u_params0; // warp_mix, crossfade_t, white_scrim_lift, bright_t
-    float4 u_params1; // is_light_f, ceiling_luma, 0, 0
+    float4 u_params; // warp_mix, crossfade_t, saturation, gain
 };
 
 struct VSIn {
@@ -582,7 +576,7 @@ struct VSOut {
 
 VSOut main(VSIn v) {
     VSOut o;
-    float2 warped = v.base_pos + v.warp_delta * u_params0.x;
+    float2 warped = v.base_pos + v.warp_delta * u_params.x;
     o.pos = float4(warped, 0.0, 1.0);
     o.uv = v.uv;
     return o;
@@ -595,8 +589,7 @@ Texture2D u_blur_prev : register(t1);
 SamplerState u_sampler : register(s0);
 
 cbuffer MeshCB : register(b0) {
-    float4 u_params0; // warp_mix, crossfade_t, white_scrim_lift, bright_t
-    float4 u_params1; // is_light_f, ceiling_luma, 0, 0
+    float4 u_params; // warp_mix, crossfade_t, saturation, gain
 };
 
 float ign(float2 p) {
@@ -604,38 +597,22 @@ float ign(float2 p) {
 }
 
 float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
-    float cf = u_params0.y;
+    float cf = u_params.y;
     float3 rgb = u_blur_cur.Sample(u_sampler, uv).rgb;
     if (cf < 0.999) {
         float3 prev_rgb = u_blur_prev.Sample(u_sampler, uv).rgb;
         rgb = lerp(prev_rgb, rgb, cf);
     }
 
-    // White scrim lift (before tone mapping so bright gradients stay airy without clipping).
-    float lift = u_params0.z;
-    rgb = lerp(rgb, float3(1.0, 1.0, 1.0), lift);
+    // Colour grade, after the crossfade so that the blend of two covers runs evenly.
+    float grey = dot(rgb, float3(0.299, 0.587, 0.114));
+    rgb = u_params.w * (grey + u_params.z * (rgb - grey)) - 5.0 / 255.0;
+    rgb = clamp(rgb, 18.0 / 255.0, 185.0 / 255.0);
 
-    // Gentle negative-toe preservation before soft-clip roll-off.
-    float3 neg = min(rgb, 0.0);
-    rgb = max(rgb, 0.0) + neg * 0.0;
-
-    // Original parametric filmic soft-clip tone map (luminance-preserving + per-channel shoulder).
-    float y_in = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    float lum_scale = 1.0 / (1.0 + 0.28 * max(y_in, 0.0));
-    float3 chan_soft = rgb / (1.0 + 0.24 * rgb);
-    rgb = lerp(rgb * lum_scale, chan_soft, 0.35);
-
-    // Bright-cover dark-mode ceiling guard: prevents pure-white covers from flashing behind white lyrics.
-    float bright_t = u_params0.w;
-    float is_light = u_params1.x;
-    if (is_light < 0.5 && bright_t > 0.001) {
-        float ceil_luma = u_params1.y;
-        float y_out = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-        if (y_out > ceil_luma) {
-            float excess = y_out - ceil_luma;
-            float compressed = ceil_luma + excess / (1.0 + excess * 4.5);
-            rgb *= (compressed / max(y_out, 1e-5));
-        }
+    // The brightest colours are held back softly, for white text to stay readable.
+    float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    if (y > 0.50) {
+        rgb *= (0.50 + 0.18 * (1.0 - exp((0.50 - y) / 0.18))) / y;
     }
 
     // 1:1 physical-pixel TPDF Interleaved Gradient Noise dither (breaks 8-bit gradient banding).
@@ -767,7 +744,6 @@ pub struct LyricsBackdropGpu {
     cur_slot_idx: usize,
     has_prev_slot: bool,
     crossfade_started: Option<Instant>,
-    last_is_light: bool,
     output_tex: Option<ID3D11Texture2D>,
     output_rtv: Option<ID3D11RenderTargetView>,
     output_d2d_bmp: Option<ID2D1Bitmap1>,
@@ -777,9 +753,6 @@ pub struct LyricsBackdropGpu {
     pinch_entered_at: Option<Instant>,
     audio_shaper: AudioBandShaper,
     audio_stepped_at: Option<Instant>,
-    /// Exposure (`bright_t`) of the final pass: last drawn, and at the start of the crossfade.
-    bright_shown: f32,
-    bright_from: f32,
 }
 
 impl LyricsBackdropGpu {
@@ -1104,7 +1077,6 @@ impl LyricsBackdropGpu {
                 cur_slot_idx: 0,
                 has_prev_slot: false,
                 crossfade_started: None,
-                last_is_light: false,
                 output_tex: None,
                 output_rtv: None,
                 output_d2d_bmp: None,
@@ -1113,8 +1085,6 @@ impl LyricsBackdropGpu {
                 pinch_entered_at: None,
                 audio_shaper: AudioBandShaper::new(),
                 audio_stepped_at: None,
-                bright_shown: 0.0,
-                bright_from: 0.0,
             })
         }
     }
@@ -1219,16 +1189,13 @@ impl LyricsBackdropGpu {
                 .is_some_and(|t| t.elapsed().as_secs_f32() < CROSSFADE_SEC)
     }
 
-    /// Eased weight of the current cover over the previous one (`1.0` when not crossfading).
+    /// Weight of the current cover over the previous one (`1.0` when not crossfading).
     fn crossfade_t(&self) -> f32 {
         if !self.has_prev_slot {
             return 1.0;
         }
-        let inv = 1.0
-            - self
-                .crossfade_started
-                .map_or(1.0, |t| (t.elapsed().as_secs_f32() / CROSSFADE_SEC).clamp(0.0, 1.0));
-        1.0 - inv * inv * inv
+        self.crossfade_started
+            .map_or(1.0, |t| (t.elapsed().as_secs_f32() / CROSSFADE_SEC).clamp(0.0, 1.0))
     }
 
     /// Chooses a fresh procedural pinch mesh preset (never identical to the previous one) and
@@ -1395,13 +1362,6 @@ impl LyricsBackdropGpu {
         unsafe {
             self.ensure_transient_surfaces(dc, w, h)?;
 
-            // Never crossfade a stale opposing-theme scrim texture on Light/Dark switches.
-            if self.last_is_light != params.is_light {
-                self.has_prev_slot = false;
-                self.crossfade_started = None;
-                self.last_is_light = params.is_light;
-            }
-
             // Advance double-slot crossfade on cover artwork switch.
             let mut fold_mix = None;
             if params.reduce_motion {
@@ -1418,7 +1378,6 @@ impl LyricsBackdropGpu {
                         self.cur_slot_idx = 1 - self.cur_slot_idx;
                     }
                     self.has_prev_slot = true;
-                    self.bright_from = self.bright_shown;
                 }
                 self.crossfade_started = Some(Instant::now());
             } else if self.crossfade_started.is_none() {
@@ -1443,15 +1402,6 @@ impl LyricsBackdropGpu {
                 self.audio_shaper.advance(params.audio_bands, dt)
             };
             let (bass_s, mid_s, high_s) = (bands[0], bands[1], bands[2]);
-            let bright_t = params.bright_t.clamp(0.0, 1.0);
-            // The final pass grades both covers at once, so its exposure moves with the crossfade.
-            let bright_out = if self.has_prev_slot {
-                self.bright_from + (bright_t - self.bright_from) * crossfade_t
-            } else {
-                bright_t
-            };
-            self.bright_shown = bright_out;
-            let is_light = params.is_light;
             let phase = params.phase_sec;
 
             // Aspect compensation inside square RT so rotated album covers keep circular symmetry.
@@ -1463,14 +1413,13 @@ impl LyricsBackdropGpu {
             };
             let zoom_pulse = 1.0 + bass_s * 0.20 + mid_s * 0.08;
             let contrast = 1.0 + mid_s * 0.26 + bass_s * 0.10;
-            let sat_base = if is_light {
-                1.85
-            } else if params.free_blur {
-                2.35
+            // Without the flowing cover the page is a little calmer.
+            let (sat, gain) = if params.free_blur {
+                (SATURATION, GAIN)
             } else {
-                2.10
+                (SATURATION * 0.9, GAIN * 0.94)
             };
-            let sat = (sat_base + high_s * 0.20 - bright_t * 0.35).max(1.1);
+            let sat = sat + high_s * 0.20;
 
             let cur_idx = self.cur_slot_idx;
             let prev_idx = 1 - cur_idx;
@@ -1554,24 +1503,12 @@ impl LyricsBackdropGpu {
                 (0.78, -0.25, 0.15, ROTATION_PERIODS_SEC[1], 0.74, 1.0),
                 (0.78, 0.58, 0.55, ROTATION_PERIODS_SEC[2], 0.70, 1.0),
             ];
-            let base_scrim = if is_light {
-                0.32 + bright_t * 0.14
-            } else {
-                (if params.free_blur { 0.34 } else { 0.40 }) + bright_t * 0.36
-            };
-            for (i, &(base_sc, ox, oy, period, alpha_w, feathered)) in
-                instances.iter().enumerate()
-            {
+            for (base_sc, ox, oy, period, alpha_w, feathered) in instances {
                 let angle = phase * (TAU / period);
                 let cb = RotationCB {
                     transform: [angle.cos(), angle.sin(), base_sc * zoom_pulse, alpha_w],
                     offset_aspect: [ox, oy, aspect_x, aspect_y],
-                    grade: [
-                        (base_scrim + 0.0075 * (i as f32)).clamp(0.0, 0.88),
-                        contrast,
-                        sat,
-                        feathered,
-                    ],
+                    grade: [contrast, feathered, 0.0, 0.0],
                 };
                 self.write_cb(&self.cb_rot, &cb);
                 self.ctx.Draw(6, 0);
@@ -1624,7 +1561,7 @@ impl LyricsBackdropGpu {
             run_blur_step(&tmp_slot.srv, &cur_slot.rtv, &cb_v);
 
             // ------------------------------------------------------------------
-            // Pass 3: 33x33 Procedural Pinch Mesh + Crossfade + Lift + Filmic + TPDF
+            // Pass 3: 33x33 Procedural Pinch Mesh + Crossfade + Colour grade + TPDF
             // ------------------------------------------------------------------
             let pinch_ease = if params.reduce_motion {
                 0.0
@@ -1635,15 +1572,8 @@ impl LyricsBackdropGpu {
                 1.0
             };
             let warp_mix = (0.5 + 0.5 * (phase * (TAU / PINCH_BREATH_PERIOD_SEC)).sin()) * pinch_ease;
-            let lift = if is_light {
-                0.10
-            } else {
-                0.050 * (1.0 - 0.78 * bright_out)
-            };
-            let ceiling_luma = 1.0 - 0.48 * bright_out; // dark mode pure-white art capped ~0.52
             let mesh_cb = MeshCB {
-                params0: [warp_mix, crossfade_t, lift, bright_out],
-                params1: [if is_light { 1.0 } else { 0.0 }, ceiling_luma, 0.0, 0.0],
+                params: [warp_mix, crossfade_t, sat, gain],
             };
 
             self.ctx
@@ -1803,31 +1733,5 @@ mod tests {
             (var.sqrt() * std::f32::consts::SQRT_2 - BLUR_SIGMA_TOTAL).abs() < 4.5,
             "two-pass sigma_total mismatch"
         );
-    }
-
-    #[test]
-    fn high_precision_backdrop_brightness_sits_between_old_dark_and_legacy() {
-        let eval_hp = |rgb: f32, bright_t: f32, free_blur: bool| -> f32 {
-            let base_scrim = (if free_blur { 0.34 } else { 0.40 }) + bright_t * 0.36;
-            let lift = 0.050 * (1.0 - 0.78 * bright_t);
-            let lifted = (rgb * (1.0 - base_scrim)) * (1.0 - lift) + lift;
-            let lum_scale = 1.0 / (1.0 + 0.28 * lifted.max(0.0));
-            let chan_soft = lifted / (1.0 + 0.24 * lifted);
-            lifted * lum_scale * 0.65 + chan_soft * 0.35
-        };
-        let old_hp = 0.311f32;
-        let legacy_free = 0.65 * (1.0 - 0.24);
-        let new_hp_free = eval_hp(0.65, 0.0, true);
-        let new_hp_soft = eval_hp(0.65, 0.0, false);
-        assert!(
-            new_hp_free > old_hp && new_hp_free < legacy_free,
-            "free_blur={new_hp_free} not between old={old_hp} and legacy={legacy_free}"
-        );
-        assert!(
-            new_hp_soft > old_hp && new_hp_soft < 0.65 * (1.0 - 0.34),
-            "soft={new_hp_soft} not between old={old_hp} and legacy_soft"
-        );
-        let white_dark = eval_hp(1.0, 1.0, true);
-        assert!(white_dark < 0.52, "pure white cover too bright: {white_dark}");
     }
 }

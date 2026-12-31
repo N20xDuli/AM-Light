@@ -1761,6 +1761,8 @@ pub struct LyricsViewState {
     pointer_idle_sec: f32,
     /// The renderer is still blending the background over to a new cover.
     aurora_fading: bool,
+    /// How bright the cover behind the lyrics is, from 0 to 1.
+    cover_brightness: f32,
     /// Active lyrics backdrop style (`ArtworkAurora` / `Silk` / `Latent`).
     pub backdrop_style: crate::d2d_renderer::LyricsBackdropStyle,
     /// When `true`, live AudioLink bands/beat pulse drive all lyrics backdrops.
@@ -1930,6 +1932,7 @@ impl Default for LyricsViewState {
             page_fresh: false,
             pointer_idle_sec: 0.0,
             aurora_fading: false,
+            cover_brightness: 0.0,
             backdrop_style: crate::d2d_renderer::LyricsBackdropStyle::ArtworkAurora,
             audiolink_enabled: true,
             live_beat_pulse: 0.0,
@@ -3453,6 +3456,13 @@ impl LyricsViewState {
         let new_aurora_seq = r.lyrics_aurora_bake_seq();
         self.backdrop_style_fading = r.lyrics_style_is_crossfading();
         self.aurora_fading = drew_mesh && r.lyrics_aurora_is_fading();
+        self.cover_brightness = if drew_mesh
+            && self.backdrop_style == crate::d2d_renderer::LyricsBackdropStyle::ArtworkAurora
+        {
+            r.lyrics_cover_brightness()
+        } else {
+            0.0
+        };
         self.last_frame_aurora_rebaked = self.backdrop_style
             != crate::d2d_renderer::LyricsBackdropStyle::ArtworkAurora
             || self.backdrop_style_fading
@@ -5777,7 +5787,7 @@ impl LyricsViewState {
                 glow_slot,
                 glow_peak,
                 scale: st.scale_spring.value,
-                rest_alpha: st.rest_alpha.value,
+                rest_alpha: ink_over_cover(st.rest_alpha.value, self.cover_brightness),
             });
         }
 
@@ -5938,7 +5948,8 @@ impl LyricsViewState {
             let line_xform = scale_about(combined_scale, pivot_x, pivot_y);
             r.set_transform(&line_xform);
 
-            let inactive_base_alpha = st.rest_alpha.value.clamp(0.0, 1.0);
+            let inactive_base_alpha =
+                ink_over_cover(st.rest_alpha.value.clamp(0.0, 1.0), self.cover_brightness);
             // `Specs.backgroundVocalsDeselectedTransform = scale(0.9, 0.9)`, same as in the blurred
             // bitmap, growing to full size as the line lights up.
             let bg_scale = 0.90 + 0.10 * pl.active_w;
@@ -8699,7 +8710,7 @@ impl LyricsViewState {
 #[path = "lyrics_controls.rs"]
 mod controls;
 use controls::{
-    centered_square, min_target, CoverSwap, LyricsControl, LyricsControlFx, OutgoingLines, StageCover,
+    centered_square, ink_over_cover, min_target, CoverSwap, LyricsControl, LyricsControlFx, OutgoingLines, StageCover,
     TextSwap,
 };
 
