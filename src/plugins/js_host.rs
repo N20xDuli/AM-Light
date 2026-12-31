@@ -1,9 +1,11 @@
 //! Resident QuickJS 5-in-1 script plugin host (Phase 2a).
 //!
 //! Architecture & isolation guarantees:
-//! - A **single lazy resident OS thread** named `"amlight-qjs-host"` (4 MiB stack) owns every
-//!   QuickJS `Runtime` and `Context` in the process — both registered 5-in-1 script plugins and
-//!   ephemeral `custom_sources` (LX Music / MusicFree / SimpleJs) scripts.
+//! - Two lazy resident OS threads (4 MiB stack each) own every QuickJS `Runtime` and `Context`:
+//!   `"amlight-qjs-host"` runs the registered 5-in-1 script plugins, `"amlight-qjs-source"` the
+//!   ephemeral `custom_sources` (LX Music / MusicFree / SimpleJs) scripts. A request made by a
+//!   script holds its thread until the server answers, and plugin hooks (canvas lyrics on every
+//!   frame) must not wait for a custom source to do so.
 //! - Each plugin and each cached custom-source script runs inside its **own** `(Runtime, Context)`
 //!   with a strict `32 MiB` heap limit (`JS_MEMORY_LIMIT_BYTES`) and `512 KiB` stack limit
 //!   (`JS_MAX_STACK_BYTES`), so one plugin's OOM or infinite loop can never poison another.
@@ -50,7 +52,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Hard per-plugin QuickJS heap limit (`32 MiB`).
@@ -71,6 +73,15 @@ pub const EPHEMERAL_SLOT_CAP: usize = 16;
 
 const WORKER_STACK_BYTES: usize = 4 * 1024 * 1024;
 const INIT_HOOK_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the UI thread waits past a canvas frame's own budget for a busy plugin thread before it
+/// keeps the previous frame. Unit tests share the thread with each other and simply wait.
+const CANVAS_WAIT_GRACE: Duration = if cfg!(test) {
+    Duration::from_secs(20)
+} else {
+    Duration::from_millis(30)
+};
+/// Error of [`JsPluginHost::eval_canvas_frame`] when the plugin thread was occupied by another call.
+pub(crate) const CANVAS_HOST_BUSY: &str = "plugin thread busy; frame skipped";
 const MAX_LOG_MESSAGE_BYTES: usize = 2048;
 
 static MONOTONIC_EPOCH: Lazy<Instant> = Lazy::new(Instant::now);
@@ -113,7 +124,12 @@ pub(crate) struct CallGuardState {
     pub(crate) timed_out: AtomicBool,
     /// Outbound HTTP request count for the current call (reset to `0` before every call).
     pub(crate) http_requests: AtomicUsize,
+    /// Set once nobody waits for the current call any more; ends its HTTP request early.
+    cancel: Mutex<Option<CancelFlag>>,
 }
+
+/// Raised by the caller of a custom source script when it no longer wants the answer.
+pub(crate) type CancelFlag = Arc<AtomicBool>;
 
 impl CallGuardState {
     fn new() -> Self {
@@ -121,7 +137,16 @@ impl CallGuardState {
             deadline_ns: AtomicU64::new(0),
             timed_out: AtomicBool::new(false),
             http_requests: AtomicUsize::new(0),
+            cancel: Mutex::new(None),
         }
+    }
+
+    fn set_cancel(&self, flag: Option<CancelFlag>) {
+        *self.cancel.lock().unwrap_or_else(|e| e.into_inner()) = flag;
+    }
+
+    pub(crate) fn cancel_flag(&self) -> Option<CancelFlag> {
+        self.cancel.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn arm(&self, timeout: Duration) -> ActiveCallGuard<'_> {
@@ -1593,6 +1618,8 @@ enum HostCmd {
         op: String,
         payload_json: String,
         timeout: Duration,
+        /// The caller has stopped waiting after this moment.
+        expires_at: Instant,
         reply: SyncSender<Result<String, String>>,
     },
     WarmSlotCount {
@@ -1607,6 +1634,7 @@ enum HostCmd {
         header_meta: HashMap<String, String>,
         driver_js: String,
         timeout: Duration,
+        cancel: Option<CancelFlag>,
         reply: SyncSender<Result<JsonValue, String>>,
     },
 }
@@ -1781,8 +1809,12 @@ impl WorkerState {
                 op,
                 payload_json,
                 timeout,
+                expires_at,
                 reply,
             } => {
+                if Instant::now() >= expires_at {
+                    return;
+                }
                 LAST_PLUGIN_HOOK_TID.store(current_os_thread_id(), Ordering::Release);
                 let res = self.invoke_plugin_raw(host_id, &plugin_id, &op, &payload_json, timeout);
                 let _ = reply.send(res);
@@ -1803,10 +1835,15 @@ impl WorkerState {
                 header_meta,
                 driver_js,
                 timeout,
+                cancel,
                 reply,
             } => {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return;
+                }
                 LAST_CUSTOM_SOURCE_TID.store(current_os_thread_id(), Ordering::Release);
-                let res = self.run_custom_source(&script_code, &header_meta, &driver_js, timeout);
+                let res =
+                    self.run_custom_source(&script_code, &header_meta, &driver_js, timeout, cancel);
                 let _ = reply.send(res);
             }
         }
@@ -2042,6 +2079,7 @@ impl WorkerState {
         header_meta: &HashMap<String, String>,
         driver_js: &str,
         timeout: Duration,
+        cancel: Option<CancelFlag>,
     ) -> Result<JsonValue, String> {
         let cache_key = crate::updater::sha256_hex(script_code.as_bytes());
         let lru = self.next_lru();
@@ -2071,6 +2109,7 @@ impl WorkerState {
                 .context
                 .as_ref()
                 .ok_or_else(|| "custom source context unavailable".to_string())?;
+            slot.guard.set_cancel(cancel);
             let _active = slot.guard.arm(timeout);
             let res = ctx.with(|ctx| -> Result<JsonValue, String> {
                 let _ = ctx.eval::<(), _>(
@@ -2295,6 +2334,7 @@ fn build_plugin_bridge_object<'js>(
             &guard.http_requests,
             &rt_handle,
             Some(&allow_owned),
+            None,
         )
     })
     .map_err(|e| e.to_string())?;
@@ -2535,62 +2575,100 @@ fn build_plugin_bridge_object<'js>(
 struct ResidentWorkerHandle {
     tx: Sender<HostCmd>,
     thread_id: u64,
+    /// [`now_epoch_ns`] at which the command being run was started; `0` while idle.
+    busy_since_ns: Arc<AtomicU64>,
 }
 
-static RESIDENT_WORKER: Lazy<ResidentWorkerHandle> = Lazy::new(|| {
-    Lazy::force(&MONOTONIC_EPOCH);
-    let (tx, rx) = mpsc::channel::<HostCmd>();
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<u64>(1);
-    std::thread::Builder::new()
-        .name("amlight-qjs-host".to_string())
-        .stack_size(WORKER_STACK_BYTES)
-        .spawn(move || {
-            let tid = current_os_thread_id();
-            let _ = ready_tx.send(tid);
-            let mut state = WorkerState::new();
-            while let Ok(cmd) = rx.recv() {
-                state.handle_cmd(cmd);
-            }
-        })
-        .expect("spawn resident QuickJS host thread");
-    let thread_id = ready_rx
-        .recv()
-        .expect("resident QuickJS host thread startup");
-    ResidentWorkerHandle { tx, thread_id }
-});
+impl ResidentWorkerHandle {
+    fn spawn(name: &str) -> Self {
+        Lazy::force(&MONOTONIC_EPOCH);
+        let (tx, rx) = mpsc::channel::<HostCmd>();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<u64>(1);
+        let busy_since_ns = Arc::new(AtomicU64::new(0));
+        let busy = Arc::clone(&busy_since_ns);
+        std::thread::Builder::new()
+            .name(name.to_string())
+            .stack_size(WORKER_STACK_BYTES)
+            .spawn(move || {
+                let tid = current_os_thread_id();
+                let _ = ready_tx.send(tid);
+                let mut state = WorkerState::new();
+                while let Ok(cmd) = rx.recv() {
+                    busy.store(now_epoch_ns(), Ordering::Release);
+                    state.handle_cmd(cmd);
+                    busy.store(0, Ordering::Release);
+                }
+            })
+            .expect("spawn resident QuickJS thread");
+        let thread_id = ready_rx.recv().expect("resident QuickJS thread startup");
+        Self {
+            tx,
+            thread_id,
+            busy_since_ns,
+        }
+    }
+
+    fn busy_for(&self) -> Duration {
+        match self.busy_since_ns.load(Ordering::Acquire) {
+            0 => Duration::ZERO,
+            since => Duration::from_nanos(now_epoch_ns().saturating_sub(since)),
+        }
+    }
+
+    fn send_and_recv<T>(
+        &self,
+        make_cmd: impl FnOnce(SyncSender<T>) -> HostCmd,
+    ) -> Result<T, String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(make_cmd(reply_tx))
+            .map_err(|_| "resident QuickJS host thread is unavailable".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "resident QuickJS host thread terminated before replying".to_string())
+    }
+}
+
+static RESIDENT_WORKER: Lazy<ResidentWorkerHandle> =
+    Lazy::new(|| ResidentWorkerHandle::spawn("amlight-qjs-host"));
+static SOURCE_WORKER: Lazy<ResidentWorkerHandle> =
+    Lazy::new(|| ResidentWorkerHandle::spawn("amlight-qjs-source"));
 
 fn send_and_recv<T, F>(make_cmd: F) -> Result<T, String>
 where
     F: FnOnce(SyncSender<T>) -> HostCmd,
 {
-    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    RESIDENT_WORKER
-        .tx
-        .send(make_cmd(reply_tx))
-        .map_err(|_| "resident QuickJS host thread is unavailable".to_string())?;
-    reply_rx
-        .recv()
-        .map_err(|_| "resident QuickJS host thread terminated before replying".to_string())
+    RESIDENT_WORKER.send_and_recv(make_cmd)
 }
 
-/// Returns the OS thread ID of the single lazy resident QuickJS worker thread (`amlight-qjs-host`).
+/// Returns the OS thread ID of the lazy resident plugin worker thread (`amlight-qjs-host`).
 pub fn global_resident_worker_thread_id() -> u64 {
     RESIDENT_WORKER.thread_id
 }
 
+/// Returns the OS thread ID of the lazy resident custom source thread (`amlight-qjs-source`).
+pub fn custom_source_worker_thread_id() -> u64 {
+    SOURCE_WORKER.thread_id
+}
+
 /// Dispatches an ephemeral `custom_sources` script (LX Music / MusicFree / SimpleJs) onto the
-/// single resident QuickJS worker thread, reusing a SHA-256-cached isolated `(Runtime, Context)`.
+/// custom source worker thread, reusing a SHA-256-cached isolated `(Runtime, Context)`.
+///
+/// A call whose `cancel` flag is raised is skipped if it still waits in the queue; if it already
+/// runs, its HTTP request is dropped.
 pub(crate) fn run_custom_source_js(
     script_code: &str,
     header_meta: &HashMap<String, String>,
     driver_js: &str,
     timeout: Duration,
+    cancel: Option<CancelFlag>,
 ) -> Result<JsonValue, String> {
-    send_and_recv(|reply| HostCmd::RunCustomSource {
+    SOURCE_WORKER.send_and_recv(|reply| HostCmd::RunCustomSource {
         script_code: script_code.to_string(),
         header_meta: header_meta.clone(),
         driver_js: driver_js.to_string(),
         timeout,
+        cancel,
         reply,
     })?
 }
@@ -2601,7 +2679,7 @@ pub(crate) fn run_custom_source_js(
 
 /// Thread-safe handle to the single resident QuickJS 5-in-1 script plugin host.
 ///
-/// Multiple isolated hosts created via [`JsPluginHost::new_for_test`] share the exact same single
+/// Multiple isolated hosts created via [`JsPluginHost::new_for_test`] share the exact same
 /// `"amlight-qjs-host"` OS worker thread while keeping completely separate plugin slots (keyed by
 /// unique `host_id`) and isolated storage/secrets/config directories.
 pub struct JsPluginHost {
@@ -3157,20 +3235,45 @@ impl JsPluginHost {
     /// Invokes `plugin.renderCanvas(state)` / `lyricsCanvas.render(state)` inside the plugin's
     /// warm QuickJS context under a strict `budget` (e.g. `2 ms`), returning serialized
     /// draw-command JSON.
+    ///
+    /// Runs on the UI thread for every frame, so it does not wait for a hook that is in the middle
+    /// of a request: the answer is then [`CANVAS_HOST_BUSY`].
     pub fn eval_canvas_frame(
         &self,
         plugin_id: &str,
         frame_state_json: &str,
         budget: Duration,
     ) -> Result<String, String> {
-        send_and_recv(|reply| HostCmd::CallPluginRaw {
-            host_id: self.host_id,
-            plugin_id: plugin_id.to_string(),
-            op: "canvas.render".to_string(),
-            payload_json: frame_state_json.to_string(),
-            timeout: budget,
-            reply,
-        })?
+        self.eval_canvas_frame_within(plugin_id, frame_state_json, budget, CANVAS_WAIT_GRACE)
+    }
+
+    fn eval_canvas_frame_within(
+        &self,
+        plugin_id: &str,
+        frame_state_json: &str,
+        budget: Duration,
+        grace: Duration,
+    ) -> Result<String, String> {
+        if RESIDENT_WORKER.busy_for() > grace {
+            return Err(CANVAS_HOST_BUSY.to_string());
+        }
+        let wait = budget + grace;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        RESIDENT_WORKER
+            .tx
+            .send(HostCmd::CallPluginRaw {
+                host_id: self.host_id,
+                plugin_id: plugin_id.to_string(),
+                op: "canvas.render".to_string(),
+                payload_json: frame_state_json.to_string(),
+                timeout: budget,
+                expires_at: Instant::now() + wait,
+                reply: reply_tx,
+            })
+            .map_err(|_| "resident QuickJS host thread is unavailable".to_string())?;
+        reply_rx
+            .recv_timeout(wait)
+            .unwrap_or_else(|_| Err(CANVAS_HOST_BUSY.to_string()))
     }
 }
 
@@ -3544,13 +3647,14 @@ mod tests {
     }
 
     #[test]
-    fn single_resident_worker_thread_across_custom_sources_and_plugin_host() {
+    fn plugins_share_one_resident_thread_and_custom_sources_another() {
         let guard = ScopedTestDataDir::temp_unique("qjs_tid");
         let host = JsPluginHost::new_for_test(guard.root());
         let expected_tid = global_resident_worker_thread_id();
         assert_ne!(expected_tid, 0);
         assert_eq!(host.resident_worker_thread_id(), expected_tid);
-        assert_eq!(js_runtime::worker_thread_id(), expected_tid);
+        let source_tid = js_runtime::worker_thread_id();
+        assert_ne!(source_tid, expected_tid);
 
         let cs_script = r#"
 module.exports = {
@@ -3561,7 +3665,7 @@ module.exports = {
         for _ in 0..3 {
             let meta = js_runtime::inspect_and_validate_script(cs_script).unwrap();
             assert_eq!(meta.name, "TidCheck");
-            assert_eq!(LAST_CUSTOM_SOURCE_TID.load(Ordering::Acquire), expected_tid);
+            assert_eq!(LAST_CUSTOM_SOURCE_TID.load(Ordering::Acquire), source_tid);
         }
 
         host.load_plugin_from_manifest(
@@ -3583,6 +3687,79 @@ module.exports = {
         let guard2 = ScopedTestDataDir::temp_unique("qjs_tid2");
         let host2 = JsPluginHost::new_for_test(guard2.root());
         assert_eq!(host2.resident_worker_thread_id(), expected_tid);
+    }
+
+    /// A frame must not wait for a server that another hook of the plugin is talking to.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canvas_frame_is_skipped_while_a_plugin_request_is_in_flight() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/slow", listener.local_addr().unwrap());
+        tokio::task::spawn_blocking(move || {
+            let guard = ScopedTestDataDir::temp_unique("qjs_busy");
+            let host = Arc::new(JsPluginHost::new_for_test(guard.root()));
+            let id = "com.example.busy";
+            let code = format!(
+                "module.exports = {{ renderCanvas(s) {{ return {{ n: s.n }}; }},
+                   onSettingsAction() {{ return am.fetch('{url}').then(() => 'done'); }} }};"
+            );
+            host.load_plugin_from_manifest(guard.root(), make_manifest(id, &["127.0.0.1"]), &code)
+                .unwrap();
+
+            let caller = Arc::clone(&host);
+            let request = std::thread::spawn(move || caller.invoke_settings_action(id, "go"));
+            let rt = tokio::runtime::Handle::current();
+            let (sock, _) = rt.block_on(listener.accept()).unwrap();
+
+            let frame = |n: u32| {
+                host.eval_canvas_frame_within(
+                    id,
+                    &format!(r#"{{"n":{n}}}"#),
+                    Duration::from_millis(2),
+                    Duration::from_millis(1),
+                )
+            };
+            assert_eq!(frame(1).unwrap_err(), CANVAS_HOST_BUSY);
+            assert!(!request.is_finished());
+
+            drop(sock);
+            let _ = request.join().unwrap();
+            let next = host.eval_canvas_frame(id, r#"{"n":2}"#, Duration::from_secs(1)).unwrap();
+            assert_eq!(next, r#"{"n":2}"#);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Each edit of the search field drops the previous search. Its script must neither run later
+    /// nor keep the thread until the server answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_custom_source_call_frees_the_thread_for_the_next_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/slow", listener.local_addr().unwrap());
+        let script = format!(
+            "module.exports = {{ platform: 'Slow', async search(q) {{
+               if (q !== 'last') await lx_get('{url}?q=' + q);
+               return [{{ id: '1', title: q, artist: 'A' }}]; }} }};
+             function lx_get(u) {{ return require('axios').get(u); }}"
+        );
+        let search = |q: &str| {
+            let (script, q) = (script.clone(), q.to_string());
+            tokio::spawn(js_runtime::run_cancellable(move || {
+                js_runtime::search_tracks(&script, "Slow", &q, 1)
+            }))
+        };
+        let first = search("a");
+        let (_sock, _) = listener.accept().await.unwrap();
+        let second = search("ab");
+        first.abort();
+        second.abort();
+        // The scripts have a limit of 12 s each.
+        let found = tokio::time::timeout(Duration::from_secs(6), search("last"))
+            .await
+            .expect("the dropped searches no longer hold the thread")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found[0].title, "last");
     }
 
     #[test]

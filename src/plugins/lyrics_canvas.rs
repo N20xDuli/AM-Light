@@ -2395,6 +2395,8 @@ impl LyricsCanvasHost {
                     }
                 }
             }
+            // Another hook of a plugin holds the thread; says nothing about this one.
+            Err(err) if err == crate::plugins::js_host::CANVAS_HOST_BUSY => false,
             Err(err) => {
                 if is_timeout_error_msg(&err) || elapsed >= budget {
                     self.record_overrun(err);

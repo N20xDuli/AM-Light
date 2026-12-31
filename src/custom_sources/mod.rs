@@ -571,11 +571,10 @@ pub async fn search_active_source(query: &str, page: u32) -> Result<Vec<AgentTra
             .cloned()
             .unwrap_or_else(|| active.meta.name.clone());
         let q_owned = q.to_string();
-        let tracks = tokio::task::spawn_blocking(move || {
+        let tracks = js_runtime::run_cancellable(move || {
             js_runtime::search_tracks(&script, &default_plat, &q_owned, page)
         })
-        .await
-        .map_err(|e| format!("自定义音源搜索线程错误: {e}"))??;
+        .await?;
         return Ok(tracks
             .into_iter()
             .map(|t| custom_track_to_agent_input(&active, t))
@@ -753,11 +752,10 @@ pub async fn resolve_track_stream_for_playback(
     let fmt = source.meta.format;
     let q_owned = quality.to_string();
     let src_name = source.meta.name.clone();
-    let resolved = tokio::task::spawn_blocking(move || {
+    let resolved = js_runtime::run_cancellable(move || {
         js_runtime::resolve_audio_url(&script, fmt, &cs_track, &q_owned)
     })
-    .await
-    .map_err(|e| format!("解析音频链接线程失败: {e}"))??;
+    .await?;
     Ok(resolved_custom_to_audio_stream(&src_name, resolved))
 }
 
@@ -790,9 +788,7 @@ pub async fn resolve_track_lyric(track: &AgentTrackInput) -> Result<Option<Strin
         return Ok(None);
     }
     let script = read_source_script(&source)?;
-    tokio::task::spawn_blocking(move || js_runtime::resolve_lyric(&script, &cs_track))
-        .await
-        .map_err(|e| format!("自定义音源歌词线程失败: {e}"))?
+    js_runtime::run_cancellable(move || js_runtime::resolve_lyric(&script, &cs_track)).await
 }
 
 #[cfg(test)]

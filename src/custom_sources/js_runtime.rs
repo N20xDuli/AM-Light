@@ -1,7 +1,7 @@
 //! Sandboxed QuickJS runtime for AM-Light Custom Audio Sources (`自定义音源`).
 //!
 //! Security & isolation guarantees:
-//! - All invocations execute on the single resident QuickJS worker thread (`amlight-qjs-host`),
+//! - All invocations execute on one resident QuickJS worker thread (`amlight-qjs-source`),
 //!   with each cached script isolated inside its own QuickJS `Runtime` & `Context` (LRU-evicted
 //!   and immediately evicted on timeout or OOM).
 //! - Hard memory cap (`32 MiB`) via `Runtime::set_memory_limit` and stack cap (`512 KiB`).
@@ -19,6 +19,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use crate::plugins::js_host::CancelFlag;
 
 use super::{CustomSourceFormat, CustomSourceMeta, CustomSourceTrack, ResolvedCustomAudio};
 
@@ -313,6 +315,16 @@ fn same_origin(a: &url::Url, b: &url::Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
+/// Completes once `flag` is raised; never without one.
+async fn raised(flag: Option<CancelFlag>) {
+    let Some(flag) = flag else {
+        return std::future::pending().await;
+    };
+    while !flag.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
 /// Executes a bridged HTTP request from the resident QuickJS host.
 ///
 /// When `allow_hosts` is `Some(list)`, every request (and every redirect hop) MUST match `list`
@@ -323,6 +335,7 @@ pub(crate) fn execute_bridged_http_with_policy(
     req_counter: &std::sync::atomic::AtomicUsize,
     rt_handle: &tokio::runtime::Handle,
     allow_hosts: Option<&[String]>,
+    cancel: Option<CancelFlag>,
 ) -> String {
     let fail = |msg: String| -> String {
         serde_json::to_string(&JsHttpResponsePayload {
@@ -392,7 +405,7 @@ pub(crate) fn execute_bridged_http_with_policy(
     let allow_owned: Option<Vec<String>> = allow_hosts.map(|s| s.to_vec());
     let mut cur_headers = payload.headers;
 
-    let resp_result = rt_handle.block_on(async move {
+    let exchange = async move {
         const MAX_REDIRECTS: usize = 5;
         let mut cur_url = parsed_url;
         let mut cur_method = initial_method;
@@ -513,6 +526,12 @@ pub(crate) fn execute_bridged_http_with_policy(
             body,
             error: None,
         })
+    };
+    let resp_result = rt_handle.block_on(async move {
+        tokio::select! {
+            res = exchange => res,
+            () = raised(cancel) => Err("调用已取消".to_string()),
+        }
     });
 
     match resp_result {
@@ -1099,7 +1118,7 @@ pub(crate) fn install_rust_bridges(
     let http_fn = Function::new(ctx.clone(), move |req_json: String| -> String {
         let remaining = guard.remaining_or(DEFAULT_JS_TIMEOUT);
         let deadline = Instant::now() + remaining;
-        execute_bridged_http_with_policy(&req_json, deadline, &guard.http_requests, &rt_handle, None)
+        execute_bridged_http_with_policy(&req_json, deadline, &guard.http_requests, &rt_handle, None, guard.cancel_flag())
     })
     .map_err(|e| format!("注册 HTTP 桥失败: {e}"))?;
     g.set("__amlight_http_request", http_fn)
@@ -1212,12 +1231,40 @@ pub(crate) fn install_rust_bridges(
     Ok(())
 }
 
-/// Returns the OS thread ID of the shared resident QuickJS worker thread (`amlight-qjs-host`).
+/// Returns the OS thread ID of the resident custom source worker thread (`amlight-qjs-source`).
 pub fn worker_thread_id() -> u64 {
-    crate::plugins::js_host::global_resident_worker_thread_id()
+    crate::plugins::js_host::custom_source_worker_thread_id()
 }
 
-/// Runs a sandboxed QuickJS session on the single resident `"amlight-qjs-host"` worker thread,
+thread_local! {
+    static CALL_CANCEL: std::cell::RefCell<Option<CancelFlag>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs a script call on a blocking thread. Dropping the returned future (search field edited,
+/// track skipped) takes the call out of the worker's queue or ends its request, so that the next
+/// one does not have to wait behind it.
+pub(crate) async fn run_cancellable<T: Send + 'static>(
+    call: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    struct CancelOnDrop(CancelFlag);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let flag = CancelFlag::default();
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&flag));
+    tokio::task::spawn_blocking(move || {
+        CALL_CANCEL.with(|c| c.replace(Some(flag)));
+        let res = call();
+        CALL_CANCEL.with(|c| c.replace(None));
+        res
+    })
+    .await
+    .map_err(|e| format!("自定义音源脚本线程错误: {e}"))?
+}
+
+/// Runs a sandboxed QuickJS session on the resident `"amlight-qjs-source"` worker thread,
 /// reusing a SHA-256-cached isolated `(Runtime, Context)` slot (evicted on timeout/OOM or LRU cap),
 /// and evaluates `driver_js` returning its settled JSON value.
 fn run_isolated_js(
@@ -1226,7 +1273,13 @@ fn run_isolated_js(
     timeout: Duration,
 ) -> Result<JsonValue, String> {
     let header_meta = parse_jsdoc_header(script_code);
-    crate::plugins::js_host::run_custom_source_js(script_code, &header_meta, driver_js, timeout)
+    crate::plugins::js_host::run_custom_source_js(
+        script_code,
+        &header_meta,
+        driver_js,
+        timeout,
+        CALL_CANCEL.with(|c| c.borrow().clone()),
+    )
 }
 
 // ============================================================================
