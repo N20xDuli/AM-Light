@@ -1186,6 +1186,10 @@ mod win_watcher {
     use windows::Win32::System::Threading::{
         CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        RegisterDeviceNotificationW, UnregisterDeviceNotification, DBT_DEVTYP_HANDLE,
+        DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_HANDLE, HDEVNOTIFY,
+    };
 
     // Compile-time guarantee matching Win32 `FILE_NOTIFY_INFORMATION` header layout (NextEntryOffset + Action + FileNameLength)
     const _: () = assert!(std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName) == 12);
@@ -1226,6 +1230,29 @@ mod win_watcher {
         Some(SendHandle(handle))
     }
 
+    /// Has the window asked before the device of `dir` goes away. The open folder would otherwise
+    /// keep Windows from ejecting the drive.
+    fn notify_before_removal(dir: SendHandle) -> Option<HDEVNOTIFY> {
+        let hwnd = DEVICE_NOTIFY_HWND.load(Ordering::Acquire);
+        if hwnd == 0 {
+            return None;
+        }
+        let filter = DEV_BROADCAST_HANDLE {
+            dbch_size: std::mem::size_of::<DEV_BROADCAST_HANDLE>() as u32,
+            dbch_devicetype: DBT_DEVTYP_HANDLE.0,
+            dbch_handle: dir.0,
+            ..Default::default()
+        };
+        unsafe {
+            RegisterDeviceNotificationW(
+                HANDLE(hwnd as *mut c_void),
+                &filter as *const DEV_BROADCAST_HANDLE as *const c_void,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+        }
+        .ok()
+    }
+
     fn run_dir_watch_loop(
         spec: WatchSpec,
         dir_handle: SendHandle,
@@ -1252,6 +1279,7 @@ mod win_watcher {
             }
         };
 
+        let removal = notify_before_removal(dir_handle);
         let notify_filter = FILE_NOTIFY_CHANGE_FILE_NAME
             | FILE_NOTIFY_CHANGE_DIR_NAME
             | FILE_NOTIFY_CHANGE_LAST_WRITE
@@ -1410,6 +1438,9 @@ mod win_watcher {
         }
 
         unsafe {
+            if let Some(removal) = removal {
+                let _ = UnregisterDeviceNotification(removal);
+            }
             let _ = CloseHandle(dir_event);
             let _ = CloseHandle(dir_handle.0);
         }
@@ -1542,6 +1573,11 @@ mod win_watcher {
             })
         }
 
+        /// `false` once a folder stopped being watched, as after its drive was unplugged.
+        pub fn is_complete(&self) -> bool {
+            self.workers.iter().all(|w| !w.is_finished())
+        }
+
         pub fn stop(mut self) {
             unsafe {
                 let _ = SetEvent(self.cancel_event.0);
@@ -1574,6 +1610,10 @@ mod win_watcher {
             None
         }
 
+        pub fn is_complete(&self) -> bool {
+            true
+        }
+
         pub fn stop(self) {}
     }
 }
@@ -1588,6 +1628,24 @@ pub(super) struct WatcherManagerState {
 
 pub(super) static WATCHER_MANAGER: Lazy<Mutex<WatcherManagerState>> =
     Lazy::new(|| Mutex::new(WatcherManagerState::default()));
+/// The window that hears about drives that are about to be removed.
+static DEVICE_NOTIFY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+pub fn set_device_notify_window(hwnd: isize) {
+    DEVICE_NOTIFY_HWND.store(hwnd, Ordering::Release);
+}
+
+/// Whether an enabled source is on one of the drives in `drive_mask` (bit 0 is `A:`).
+pub fn has_source_on_drives(sources: &[LocalNasSource], drive_mask: u32) -> bool {
+    sources.iter().filter(|s| s.enabled && s.kind == LocalSourceKind::LocalFolder).any(|s| {
+        let key = canonical_path_key(&normalize_local_or_smb_path(&s.path_or_url));
+        match key.as_bytes() {
+            [drive @ b'a'..=b'z', b':', ..] => drive_mask & (1 << (drive - b'a')) != 0,
+            _ => false,
+        }
+    })
+}
+
 pub(super) static WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Starts or updates the native real-time directory watcher covering all enabled `LocalFolder`
@@ -1604,7 +1662,8 @@ pub fn start_or_update_watcher(
     let new_specs = build_watch_specs(sources, lyrics_dirs);
     let mut mgr = WATCHER_MANAGER.lock().unwrap_or_else(|e| e.into_inner());
 
-    if mgr.specs == new_specs && (mgr.active.is_some() || new_specs.is_empty()) {
+    let running = mgr.active.as_ref().is_some_and(LocalLibraryWatcher::is_complete);
+    if mgr.specs == new_specs && (running || (mgr.active.is_none() && new_specs.is_empty())) {
         return;
     }
 

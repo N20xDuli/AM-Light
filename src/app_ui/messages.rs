@@ -1149,6 +1149,9 @@ impl AppUi {
                         self.sync_local_library_watcher_and_lyrics_index();
                     }
                 }
+                AsyncMsg::LocalFoldersUnwatched => {
+                    self.sync_local_library_watcher_and_lyrics_index();
+                }
                 AsyncMsg::LocalLibraryWatchTriggered(ev) => {
                     if ev.audio_changed && !self.settings.local_sources.is_empty() {
                         if self.local_scanning {

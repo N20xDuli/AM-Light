@@ -960,6 +960,33 @@ mod win32_impl {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum DriveChange {
+        /// A drive with a folder this app has open is about to be removed. The folder must be
+        /// closed before this message returns.
+        Leaving,
+        /// Bit 0 is `A:`.
+        Added(u32),
+    }
+
+    /// The news about drives in a `WM_DEVICECHANGE`.
+    pub unsafe fn drive_change(wparam: WPARAM, lparam: LPARAM) -> Option<DriveChange> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DBT_DEVICEARRIVAL, DBT_DEVICEQUERYREMOVE, DBT_DEVTYP_HANDLE, DBT_DEVTYP_VOLUME,
+            DEV_BROADCAST_HDR, DEV_BROADCAST_VOLUME,
+        };
+        let event = wparam.0 as u32;
+        if event != DBT_DEVICEARRIVAL && event != DBT_DEVICEQUERYREMOVE {
+            return None;
+        }
+        let kind = (lparam.0 as *const DEV_BROADCAST_HDR).as_ref()?.dbch_devicetype;
+        if event == DBT_DEVICEQUERYREMOVE {
+            return (kind == DBT_DEVTYP_HANDLE).then_some(DriveChange::Leaving);
+        }
+        (kind == DBT_DEVTYP_VOLUME)
+            .then(|| DriveChange::Added((*(lparam.0 as *const DEV_BROADCAST_VOLUME)).dbcv_unitmask))
+    }
+
     /// The display status in a `WM_POWERBROADCAST`, if it is about the session's display.
     pub unsafe fn session_display_status(wparam: WPARAM, lparam: LPARAM) -> Option<u32> {
         if wparam.0 != PBT_POWERSETTINGCHANGE {

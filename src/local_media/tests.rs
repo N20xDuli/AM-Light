@@ -2513,6 +2513,17 @@ fn songs_of_an_unplugged_drive_stay_and_those_of_a_deleted_folder_go() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn sources_are_found_by_the_drive_they_are_on() {
+    let on_e = test_source(LocalSourceKind::LocalFolder, r"E:\Music");
+    let share = test_source(LocalSourceKind::LocalFolder, r"\\nas\music");
+    let mut off = on_e.clone();
+    off.enabled = false;
+    assert!(has_source_on_drives(&[share.clone(), on_e.clone()], 1 << 4));
+    assert!(!has_source_on_drives(&[share, on_e], 1 << 5));
+    assert!(!has_source_on_drives(&[off], 1 << 4));
+}
+
 /// Serves `folders` songs, each in a folder of its own, until it is told to break off.
 async fn webdav_test_server(
     folders: usize,

@@ -1480,6 +1480,7 @@ impl AppUi {
         let lyrics_dirs = self.settings.lyrics_library_dirs.clone();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
+        local_media::set_device_notify_window(hwnd as isize);
         self.rt.spawn(async move {
             let sources_idx = sources.clone();
             let lyrics_idx = lyrics_dirs.clone();
@@ -1506,6 +1507,30 @@ impl AppUi {
                 );
             })
             .await;
+        });
+    }
+
+    /// A drive was plugged in. Songs on it may have changed, and nobody watches its folders yet.
+    pub fn on_drives_added(&mut self, drive_mask: u32) {
+        if !local_media::has_source_on_drives(&self.settings.local_sources, drive_mask) {
+            return;
+        }
+        if self.local_scanning {
+            self.local_rescan_queued = true;
+        } else {
+            self.start_local_scan(local_media::LocalScan::Folders);
+        }
+        self.sync_local_library_watcher_and_lyrics_index();
+    }
+
+    /// Stops watching all folders so that a drive can be ejected, and watches those that are still
+    /// there a little later.
+    pub fn release_drive(&self) {
+        let (tx, hwnd) = (self.tx.clone(), self.wake_hwnd);
+        self.rt.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            let _ = tx.send(AsyncMsg::LocalFoldersUnwatched);
+            Self::post_ui_wake(hwnd);
         });
     }
 

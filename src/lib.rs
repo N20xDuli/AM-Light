@@ -979,6 +979,7 @@ mod win_app {
     const TRAY_REGISTER_RETRY_TIMER_ID: usize = 0xA11A;
     const CLOAK_POLL_TIMER_ID: usize = 0xA11B;
     const WM_POWERBROADCAST: u32 = 0x0218;
+    const WM_DEVICECHANGE: u32 = 0x0219;
     const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
 
     struct WindowContext {
@@ -2966,6 +2967,26 @@ mod win_app {
                     update_screen(hwnd, |screen| screen.on_display_status(status));
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            WM_DEVICECHANGE => {
+                if let Some(change) = win_compat::drive_change(wparam, lparam) {
+                    if change == win_compat::DriveChange::Leaving {
+                        crate::local_media::stop_watcher();
+                    }
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            match (borrow.as_mut(), change) {
+                                (Some(ctx), win_compat::DriveChange::Leaving) => ctx.ui.release_drive(),
+                                (Some(ctx), win_compat::DriveChange::Added(mask)) => {
+                                    ctx.ui.on_drives_added(mask);
+                                }
+                                (None, _) => {}
+                            }
+                        }
+                    });
+                }
+                LRESULT(1)
             }
 
             WM_DISPLAYCHANGE => {
