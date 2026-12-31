@@ -1432,7 +1432,7 @@ float4 main(PSIn i) : SV_Target {
 // ============================================================================
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct VizBackdropCB {
     viewport: [f32; 4],
     time_audio: [f32; 4],
@@ -1686,6 +1686,8 @@ pub struct VizShadersGpu {
     raster_scissor: ID3D11RasterizerState,
 
     surface: Option<RenderSurface>,
+    /// Backdrop frame now in `surface`; an identical one is not drawn again.
+    drawn_backdrop: Option<(CloudyBackdropPreset, VizBackdropCB)>,
 }
 
 /// Non-blocking draw outcome returned by [`VizShadersGpu::render_nonblocking`] and
@@ -1952,6 +1954,7 @@ impl VizShadersGpu {
                 blend_replace,
                 raster_scissor,
                 surface: None,
+                drawn_backdrop: None,
             })
         }
     }
@@ -2397,7 +2400,10 @@ impl VizShadersGpu {
         };
         if need_alloc {
             match RenderSurface::create(&self.device, dc, tw, th) {
-                Ok(created) => self.surface = Some(created),
+                Ok(created) => {
+                    self.surface = Some(created);
+                    self.drawn_backdrop = None;
+                }
                 Err(err) => {
                     crate::logger::warn("viz_gpu", &format!("RenderSurface::create failed: {err}"));
                     self.record_device_lost_if_removed();
@@ -2459,6 +2465,12 @@ impl VizShadersGpu {
             leaves: params.leaves,
         };
 
+        let frame = (params.preset, cb);
+        if self.drawn_backdrop.is_some_and(|drawn| drawn == frame) {
+            return self.surface.as_ref().map(|s| &s.d2d_bmp);
+        }
+        self.drawn_backdrop = None;
+
         let draw_ok = unsafe {
             let _guard = self.isolation.enter(&self.ctx);
             if !self.write_cb(&cb) {
@@ -2502,6 +2514,7 @@ impl VizShadersGpu {
             self.record_device_lost_if_removed();
             return None;
         }
+        self.drawn_backdrop = Some(frame);
 
         self.surface.as_ref().map(|s| &s.d2d_bmp)
     }
@@ -2576,6 +2589,7 @@ impl VizShadersGpu {
         }
         let rtv = self.surface.as_ref()?.rtv.clone();
 
+        self.drawn_backdrop = None;
         let mut packed_bars = [[0.0f32; 4]; 50];
         for (i, slot) in packed_bars.iter_mut().enumerate() {
             let base = i * 4;
