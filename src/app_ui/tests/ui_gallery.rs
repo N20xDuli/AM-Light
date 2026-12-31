@@ -50,6 +50,10 @@ const SCENES: &[(&str, SceneFn)] = &[
         s.route(PageRoute::Search);
     }),
     ("search_results", |s| s.search("night")),
+    ("search_local", |s| {
+        s.ui.settings.playback_backend = PlaybackBackend::Local;
+        s.search("night");
+    }),
     ("search_songs", |s| {
         s.search("night");
         s.ui.search_filter = 1;

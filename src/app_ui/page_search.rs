@@ -66,6 +66,12 @@ fn title_rank(title: &str, query: &str) -> u8 {
     }
 }
 
+/// Whether the overview begins with the mixed "Top Results". Those are for the catalogue of a
+/// service; songs and folders of one's own have no charts.
+fn has_top_hits(backend: PlaybackBackend) -> bool {
+    !matches!(backend, PlaybackBackend::Bilibili | PlaybackBackend::Local)
+}
+
 /// The mixed list on the overview: the best title match first, then the services' own order with
 /// the types taking turns. A second artist or playlist shows only when its name fits the query.
 fn pick_top_hits(
@@ -227,7 +233,7 @@ impl AppUi {
             || !self.search_playlists.is_empty();
         if !has_remote {
             if searching {
-                if filter == 0 {
+                if filter == 0 && self.settings.playback_backend != PlaybackBackend::Local {
                     y = self.draw_skeleton_tiles(r, x0, y, w) + 22.0;
                 }
                 return self.draw_skeleton_track_rows(r, x0, y, w, 5) + 24.0;
@@ -299,7 +305,7 @@ impl AppUi {
             (filter == 0 && total > cap).then_some((total, target))
         };
 
-        if filter == 0 && !is_bili {
+        if filter == 0 && has_top_hits(self.settings.playback_backend) {
             let hits = pick_top_hits(
                 &self.search_completed_query,
                 &self.search_artists,
@@ -368,8 +374,10 @@ impl AppUi {
             "播放列表"
         };
         let local_n = self.search_local_songs.len() + self.search_local_cards.len();
+        let overview =
+            if self.settings.playback_backend == PlaybackBackend::Local { "全部" } else { "热门结果" };
         let chips: [(&str, usize); 6] = [
-            ("热门结果", 0),
+            (overview, 0),
             ("歌曲", self.search_songs.len()),
             ("艺人", self.search_artists.len()),
             ("专辑", self.search_albums.len()),
@@ -979,6 +987,15 @@ impl AppUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_catalogue_of_a_service_has_top_results() {
+        assert!(!has_top_hits(PlaybackBackend::Local));
+        assert!(!has_top_hits(PlaybackBackend::Bilibili));
+        for be in [PlaybackBackend::AppleMusicNative, PlaybackBackend::NetEase, PlaybackBackend::QQMusic] {
+            assert!(has_top_hits(be));
+        }
+    }
 
     fn card(kind: &str, title: &str) -> MediaCardItem {
         MediaCardItem { kind: kind.into(), id: title.into(), title: title.into(), ..Default::default() }
