@@ -823,11 +823,16 @@ pub fn draw_color_glyph_cluster_monochrome(
     }
 }
 
+/// A letter of a script that is written from the right.
+pub(crate) fn is_rtl_char(c: char) -> bool {
+    matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
+}
+
 /// Lays text whose first letter is Hebrew or Arabic out from the right, so that its punctuation and
 /// foreign words stand where they are read. It stays on the side it is aligned to.
 pub fn set_reading_direction(layout: &IDWriteTextLayout, text: &str) {
     let first = text.chars().find(|c| c.is_alphabetic());
-    if !first.is_some_and(|c| crate::lyrics::contains_rtl_chars(c.encode_utf8(&mut [0; 4]))) {
+    if !first.is_some_and(is_rtl_char) {
         return;
     }
     // SAFETY: plain property calls on a live layout.

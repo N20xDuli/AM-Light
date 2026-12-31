@@ -495,17 +495,17 @@ pub struct LyricLine {
     pub language_spans: Vec<(u32, u32, String)>,
     pub syllables: Vec<LyricSyllable>,
     /// CJK per-character (`字`) + Latin/English per-word (`word`) units (default mode!)
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub word_cjk_units: Vec<LyricCharUnit>,
     /// All-scripts per-character units (used when English per-word switch is turned OFF)
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub char_units: Vec<LyricCharUnit>,
     pub has_word_sync: bool,
     pub bg_text: Option<String>,
     pub bg_syllables: Vec<LyricSyllable>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bg_word_cjk_units: Vec<LyricCharUnit>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bg_char_units: Vec<LyricCharUnit>,
     pub translation: Option<String>,
     /// BCP-47 language for the translation when supplied by the source.
@@ -633,6 +633,28 @@ pub struct ParsedLyrics {
 }
 
 impl ParsedLyrics {
+    /// Drops the per-character and per-word units, most of the size of a word-synced
+    /// song. They follow from the syllables; see [`Self::unpack`].
+    fn pack(&mut self) {
+        for l in &mut self.lines {
+            l.word_cjk_units = Vec::new();
+            l.char_units = Vec::new();
+            l.bg_word_cjk_units = Vec::new();
+            l.bg_char_units = Vec::new();
+        }
+    }
+
+    /// Brings back what [`Self::pack`] dropped.
+    fn unpack(mut self) -> Self {
+        for l in self.lines.iter_mut().filter(|l| l.char_units.is_empty() && l.bg_char_units.is_empty()) {
+            l.word_cjk_units = build_word_cjk_units_from_syllables(&l.syllables);
+            l.char_units = build_char_units_from_syllables(&l.syllables);
+            l.bg_word_cjk_units = build_word_cjk_units_from_syllables(&l.bg_syllables);
+            l.bg_char_units = build_char_units_from_syllables(&l.bg_syllables);
+        }
+        self
+    }
+
     /// `true` for lyrics that came without timing: [`parse_unsynced_plain_lyrics`] spreads such
     /// lines evenly from 0.5 s, and an LRC file can stamp every line 0. Told by the stamps, not by
     /// a stored flag, so that lyrics cached on disk by older versions are recognised too.
@@ -644,7 +666,7 @@ impl ParsedLyrics {
         if self.lines.iter().any(|l| l.has_word_sync) {
             return false;
         }
-        if self.lines.iter().all(|l| l.start_sec == 0.0) {
+        if self.lacks_times() {
             return true;
         }
         let step = first.end_sec - first.start_sec;
@@ -654,6 +676,11 @@ impl ParsedLyrics {
                 (l.start_sec - (0.5 + i as f64 * step)).abs() < 1e-6
                     && (l.end_sec - l.start_sec - step).abs() < 1e-6
             })
+    }
+
+    /// `true` when every line is stamped 0, so that none of them can be told to be the current one.
+    pub fn lacks_times(&self) -> bool {
+        self.lines.len() >= 2 && self.lines.iter().all(|l| l.start_sec == 0.0)
     }
 
     /// Serializes parsed lyrics to standard LRC text (or plain text if `self.is_plain_text()`).
@@ -1219,6 +1246,10 @@ impl LyricsAnimator {
             self.user_scroll_vel = 0.0;
             self.user_scroll_until = None;
             self.browse_anchor = None;
+        } else if !self.plain_text {
+            // The hold of a text without timing never ends; timed lyrics of the same song follow it.
+            let hold = Instant::now() + Self::BROWSE_HOLD;
+            self.user_scroll_until = self.user_scroll_until.map(|t| t.min(hold));
         }
         self.pressed_line = None;
         self.hovered_line = None;
@@ -1309,6 +1340,10 @@ impl LyricsAnimator {
     /// zeros cascade stagger delays and manual scroll state, and resets monotonic word clamps so
     /// the next `step()` immediately glides to the newly seeked playhead instead of stalling 3.2s.
     pub fn release_user_scroll_for_seek(&mut self) {
+        // Text without timing does not follow the song, so it stays where it was left.
+        if self.plain_text {
+            return;
+        }
         let offset = self.user_scroll_offset;
         let had_manual_scroll = offset.abs() > 1e-4
             || self.user_scroll_target.abs() > 1e-4
@@ -1442,6 +1477,14 @@ impl LyricsAnimator {
             Self::BROWSE_HOLD
         };
         self.user_scroll_until = Some(Instant::now() + hold);
+    }
+
+    /// Whoever has scrolled and now moves the pointer over the text is looking for a line: the
+    /// column does not leave from under it.
+    pub fn keep_browsing(&mut self) {
+        if self.user_scroll_until.is_some() && !self.plain_text {
+            self.user_scroll_until = Some(Instant::now() + Self::BROWSE_HOLD);
+        }
     }
 
     /// `true` while another frame would draw the column differently, playback aside.
@@ -1775,7 +1818,10 @@ impl LyricsAnimator {
         }
 
         // 3. Anchor line index (`Specs.selectedLinePosition` at ~24% of viewport height on iPad)
-        let anchor_idx = if interlude_vis {
+        // Text without timing has no sung line: it stands still from its top.
+        let anchor_idx = if self.plain_text {
+            0
+        } else if interlude_vis {
             match interlude_after {
                 None => 0,
                 Some(i) => (i + 1).min(lyrics.lines.len() - 1),
@@ -2244,8 +2290,7 @@ fn unescape_xml_entities(input: &str) -> String {
 }
 
 pub(crate) fn contains_rtl_chars(s: &str) -> bool {
-    s.chars()
-        .any(|c| matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF))
+    s.chars().any(crate::d2d_renderer::lyrics_glyphs::is_rtl_char)
 }
 
 fn extract_xml_attr<'a>(tag_head: &'a str, attr_name: &str) -> Option<&'a str> {
@@ -4700,9 +4745,69 @@ fn fill_translations_from_version(
     }
 }
 
+/// The least time a line without an end is given.
+const LINE_MIN_SEC: f64 = 4.0;
+/// The most time it is given.
+const LINE_MAX_SEC: f64 = 16.0;
+
+/// About how many syllables a line has when sung.
+fn sung_syllables(text: &str, japanese: bool) -> f64 {
+    let mut count = 0.0;
+    let mut after_vowel = false;
+    for c in text.chars() {
+        let vowel = matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
+        count += match c {
+            // Sung together with the kana before them.
+            'ゃ' | 'ゅ' | 'ょ' | 'ャ' | 'ュ' | 'ョ' => 0.0,
+            '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fc}' | '\u{ac00}'..='\u{d7a3}' => 1.0,
+            _ if is_cjk_char(c) => if japanese { 2.0 } else { 1.0 },
+            _ if vowel && !after_vowel => 1.0,
+            _ => 0.0,
+        };
+        after_vowel = vowel;
+    }
+    count
+}
+
+/// LRC says when a line begins, not when it ends, and a fixed length would end the lines of a
+/// slow song while they are still sung, with the dots of an interlude after them. So each line
+/// gets the time its words take at the pace of the song. `clear_times` are the stamps of empty lines.
+fn give_lines_their_length(lyrics: &mut ParsedLyrics, clear_times: &[f64]) {
+    if lyrics.is_plain_text() {
+        return;
+    }
+    let lines = &mut lyrics.lines;
+    let japanese = lines.iter().any(|l| l.text.chars().any(|c| matches!(c, '\u{3041}'..='\u{3096}')));
+    let sung: Vec<f64> = lines.iter().map(|l| sung_syllables(&l.text, japanese)).collect();
+    // Seconds for each syllable up to the next line. Few lines are followed by an interlude.
+    let mut pace: Vec<f64> = (1..lines.len())
+        .filter(|&i| sung[i - 1] >= 4.0 && lines[i].start_sec - lines[i - 1].start_sec > 0.5)
+        .map(|i| (lines[i].start_sec - lines[i - 1].start_sec) / sung[i - 1])
+        .collect();
+    pace.sort_by(f64::total_cmp);
+    // One of the slower lines, and a little more: dots over a line that is still sung are worse
+    // than dots that come late. Both numbers were chosen with songs whose words are timed.
+    // A few lines do not show the pace.
+    let pace = if pace.len() < 4 { 0.0 } else { pace[pace.len() * 3 / 4].min(1.0) * 1.15 };
+    for i in 0..lines.len() {
+        let start = lines[i].start_sec;
+        // Only those that were given the fixed length.
+        if lines[i].has_word_sync || (lines[i].end_sec - start - LINE_MIN_SEC).abs() > 1e-6 {
+            continue;
+        }
+        let next = lines.get(i + 1).map_or(f64::MAX, |l| l.start_sec);
+        let clear = clear_times.iter().copied().find(|&t| t > start + 0.02).unwrap_or(f64::MAX);
+        let end = start + (sung[i] * pace).clamp(LINE_MIN_SEC, LINE_MAX_SEC);
+        let latest = next.min(clear);
+        // What is left is too short for an interlude: the line stays lit until the next one.
+        let end = if latest - end < LyricsAnimator::INTERLUDE_MIN_SEC { latest } else { end };
+        lines[i].end_sec = end;
+    }
+}
+
 /// Parses standard or enhanced LRC (`[mm:ss.xx]` + optional `<mm:ss.xx>` word tags) + optional `tlyric`.
-/// Plain line-synced LRC sets `has_word_sync = false` (zero fake slow-motion karaoke!). Before a
-/// long pause it ends at `start_sec + 4.0` (`0x229cb4`) so >= 7.0s interludes trigger cleanly.
+/// Plain line-synced LRC sets `has_word_sync = false` (zero fake slow-motion karaoke!), and
+/// [`give_lines_their_length`] finds out where its lines end.
 pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> Option<ParsedLyrics> {
     let (raw_pairs, clear_times, lrc_offset_sec) =
         parse_lrc_timestamp_map_with_clears_and_offset(lrc, 0.0);
@@ -4757,7 +4862,7 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
         let next_line_start = if i + 1 < merged.len() {
             merged[i + 1].0
         } else {
-            start_sec + 4.0
+            start_sec + LINE_MIN_SEC
         };
         let clear_idx = clear_times.partition_point(|&ct| ct <= start_sec + 0.02);
         let clear_bound = clear_times
@@ -4766,18 +4871,13 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
             .filter(|&ct| ct < next_line_start);
         let next_start = clear_bound.unwrap_or(next_line_start);
         let min_dur = if clear_bound.is_some() { 0.10 } else { 0.25 };
-        let mut end_sec = next_start.min(start_sec + 4.0).max(start_sec + min_dur);
+        let mut end_sec = next_start.min(start_sec + LINE_MIN_SEC).max(start_sec + min_dur);
 
         let mut syllables = Vec::new();
         let mut main_text = String::new();
         let mut has_word = false;
 
         let tag_caps: Vec<_> = INLINE_LRC_TAG_RE.captures_iter(raw_txt).collect();
-        // A line is sung until the next one or an empty one, unless what is left after the
-        // 4 seconds is long enough for a break.
-        if tag_caps.is_empty() && next_start - start_sec < 4.0 + LyricsAnimator::INTERLUDE_MIN_SEC {
-            end_sec = end_sec.max(next_start);
-        }
         if !tag_caps.is_empty() {
             let parse_inline_t = |raw_tag: &str| -> Option<f64> {
                 let fixed = if raw_tag.matches(':').count() == 2 {
@@ -4900,13 +5000,15 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
         return None;
     }
 
-    Some(ParsedLyrics {
+    let mut parsed = ParsedLyrics {
         source_name: source_label.to_string(),
         is_syllable_synced: any_word,
         lines,
         songwriters: Vec::new(),
         source_lang: None,
-    })
+    };
+    give_lines_their_length(&mut parsed, &clear_times);
+    Some(parsed)
 }
 
 /// Auto-detects `.ttml`, `.yrc`, or `.lrc` from a local file string
@@ -5860,7 +5962,8 @@ static FORGOTTEN_MANUAL_LYRICS: Lazy<Mutex<std::collections::HashSet<String>>> =
 
 fn read_manual_lyrics_entry(dir: &std::path::Path, key: &str) -> Option<ManualLyricsEntry> {
     let raw = std::fs::read(online_lyrics_cache_file_path(dir, key)).ok()?;
-    let entry: ManualLyricsEntry = serde_json::from_slice(&raw).ok()?;
+    let mut entry: ManualLyricsEntry = serde_json::from_slice(&raw).ok()?;
+    give_lines_their_length(&mut entry.lyrics, &[]);
     (entry.key == key && !entry.lyrics.lines.is_empty()).then_some(entry)
 }
 
@@ -6004,10 +6107,13 @@ impl LyricsLruCache {
         let entry = self.entries.get_mut(key)?;
         self.clock = self.clock.wrapping_add(1);
         entry.1 = self.clock;
-        Some(entry.0.clone())
+        Some(entry.0.clone().map(ParsedLyrics::unpack))
     }
 
-    fn insert(&mut self, key: String, val: Option<ParsedLyrics>) {
+    fn insert(&mut self, key: String, mut val: Option<ParsedLyrics>) {
+        if let Some(lyrics) = val.as_mut() {
+            lyrics.pack();
+        }
         self.clock = self.clock.wrapping_add(1);
         let stamp = self.clock;
         if let Some(existing) = self.entries.get_mut(&key) {
@@ -6107,7 +6213,8 @@ pub fn invalidate_local_lyrics_cache() {
 // (`%LOCALAPPDATA%\AMLight\lyrics_online_cache\`, bounded LRU <= 2000 files)
 // ============================================================================
 
-const LOCAL_ONLINE_LYRICS_CACHE_VERSION: u32 = 5;
+/// Version 6 leaves out what `ParsedLyrics::unpack` works out again.
+const LOCAL_ONLINE_LYRICS_CACHE_VERSION: u32 = 6;
 const LOCAL_ONLINE_LYRICS_CACHE_MAX_FILES: usize = 2_000;
 /// Strict duration tolerance (seconds) enforced when upgrading Local Music tracks to online
 /// word-by-word lyrics so mismatched remasters / radio edits / intro-shifted masters are rejected.
@@ -6281,6 +6388,13 @@ fn load_local_online_lyrics_disk_cache_entry(key: &str) -> Option<DiskOnlineLyri
     if !valid_version || entry.key != key || entry.lyrics.lines.is_empty() {
         return None;
     }
+    if entry.version < 6 && !entry.is_outdated() {
+        // Word-synced songs of these versions take several times the room.
+        save_local_online_lyrics_disk_cache_ex(key, &entry.lyrics, entry.syllable_upgrade_checked);
+    }
+    entry.lyrics = entry.lyrics.unpack();
+    // Saved while every line was given the same length.
+    give_lines_their_length(&mut entry.lyrics, &[]);
     sanitize_parsed_lyrics_transliteration(&mut entry.lyrics);
     Some(entry)
 }
@@ -6330,13 +6444,14 @@ fn save_local_online_lyrics_disk_cache_ex(
     let Some(dir) = online_lyrics_cache_dir() else {
         return;
     };
-    let entry = DiskOnlineLyricsEntry {
+    let mut entry = DiskOnlineLyricsEntry {
         version: LOCAL_ONLINE_LYRICS_CACHE_VERSION,
         key: key.to_string(),
         saved_unix_secs: unix_now_secs_lyrics(),
         syllable_upgrade_checked,
         lyrics: parsed.clone(),
     };
+    entry.lyrics.pack();
     let Ok(bytes) = serde_json::to_vec(&entry) else {
         return;
     };
@@ -8333,13 +8448,12 @@ async fn fetch_netease_lyrics_by_song_id(raw_song_id: &str, timeout_ms: u64) -> 
         return crate::netease_api::parse_netease_lyrics_json(json);
     }
     let ne_ck = crate::app_ui::active_netease_cookie();
-    tokio::time::timeout(
+    let answer = tokio::time::timeout(
         Duration::from_millis(timeout_ms),
         crate::netease_api::fetch_lyrics_by_id(raw_song_id, ne_ck.as_deref()),
     )
-    .await
-    .ok()
-    .flatten()
+    .await;
+    searched(answer.ok()).flatten()
 }
 
 async fn fetch_qq_candidates(query: &str, limit: usize) -> Vec<crate::am_agent::AgentTrackInput> {
@@ -10318,6 +10432,65 @@ mod tests {
         assert!(parsed_yrc.lines[0].end_sec.is_finite());
     }
 
+    /// A slow song: 12 s from line to line, sung throughout, with one interlude of 24 s.
+    const SLOW: &str = "[00:10.00]あさのひかりがまどにさしてことりがうたいはじめる\n\
+        [00:22.00]とおいまちからてがみがとどいてなつかしいこえがする\n\
+        [00:34.00]あめのあとのみちをあるいてちいさなはなをみつけた\n\
+        [00:46.00]だれもいないえきのベンチでつぎのでんしゃをまっている\n\
+        [00:58.00]ゆうぐれのそらをみあげてきみのなまえをよんでみた\n\
+        [01:34.00]またあしたここであおうとゆびきりをしてわかれた\n";
+
+    #[test]
+    fn slow_lines_last_until_they_are_sung() {
+        let song = parse_lrc_lyrics(SLOW, None, "t").unwrap();
+        let pause = |i: usize| song.lines[i + 1].start_sec - song.lines[i].end_sec;
+        for i in 0..4 {
+            assert!(pause(i) < 2.0, "line {i} is still sung: {}", pause(i));
+        }
+        assert!(pause(4) > LyricsAnimator::INTERLUDE_MIN_SEC, "an interlude: {}", pause(4));
+        assert!(song.lines[5].end_sec > song.lines[5].start_sec + 8.0, "the last line too");
+        // An empty line says where the one before it ends.
+        let cleared = SLOW.replace("[01:34", "[01:05.00]\n[01:34");
+        let song = parse_lrc_lyrics(&cleared, None, "t").unwrap();
+        assert!((song.lines[4].end_sec - 65.0).abs() < 1e-6);
+        // Short lines far apart keep the least length, and so do songs of a few lines.
+        let sparse: String = (0..6).map(|i| format!("[{:02}:00.00]あさひ\n", i)).collect();
+        let few = "[00:10.00]あさのひかりがまどにさして\n[00:40.00]とおいまちから\n";
+        for lrc in [sparse.as_str(), few] {
+            for line in parse_lrc_lyrics(lrc, None, "t").unwrap().lines {
+                assert!((line.end_sec - line.start_sec - LINE_MIN_SEC).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn lines_saved_with_one_length_get_their_own() {
+        let new = parse_lrc_lyrics(SLOW, None, "t").unwrap();
+        let ends = |l: &ParsedLyrics| l.lines.iter().map(|l| l.end_sec).collect::<Vec<_>>();
+        let mut saved = new.clone();
+        for line in &mut saved.lines {
+            line.end_sec = line.start_sec + LINE_MIN_SEC;
+        }
+        give_lines_their_length(&mut saved, &[]);
+        assert_eq!(ends(&saved), ends(&new));
+        give_lines_their_length(&mut saved, &[]);
+        assert_eq!(ends(&saved), ends(&new), "once is enough");
+        // Text without times is spread evenly and stays so.
+        let mut plain = parse_unsynced_plain_lyrics(&"あさのひかりがさして\n".repeat(8), 33.0, "t").unwrap();
+        let before = ends(&plain);
+        give_lines_their_length(&mut plain, &[]);
+        assert_eq!(ends(&plain), before);
+    }
+
+    #[test]
+    fn syllables_are_counted_as_sung() {
+        assert_eq!(sung_syllables("きょうもしゃべる", true), 6.0);
+        assert_eq!(sung_syllables("明日の空", true), 7.0);
+        assert_eq!(sung_syllables("明天的天空", false), 5.0);
+        assert_eq!(sung_syllables("안녕하세요", false), 5.0);
+        assert_eq!(sung_syllables("sing it again", false), 4.0);
+    }
+
     #[test]
     fn lrc_supports_100_plus_minutes_and_clearing_end_timestamps() {
         let lrc = "\
@@ -11043,6 +11216,27 @@ mod tests {
             [("01", true), ("Track 7", true), ("音轨 12", true), ("22", false), ("1999", false), ("Track", false)]
         {
             assert_eq!(is_track_number_stem(stem), number, "{stem}");
+        }
+    }
+
+    #[test]
+    fn lyrics_come_back_from_the_cache_as_they_were() {
+        let ttml = r#"<tt xmlns:ttm="x"><body><div>
+            <p begin="1" end="6"><span begin="1" end="2">Hel</span><span begin="2" end="4">lo</span> <span begin="4" end="5">夜空</span><span ttm:role="x-bg"><span begin="5" end="6">(ooh</span> <span begin="6" end="7">ah)</span></span></p>
+            <p begin="8" end="9">Line only</p>
+        </div></body></tt>"#;
+        let songs = [
+            parse_ttml_lyrics(ttml, "t"),
+            parse_yrc_lyrics("[1000,3000](1000,500,0)One (1500,2000,0)two(3500,500,0)光", None),
+            parse_lrc_lyrics("[00:01.00]<00:01.00>One <00:01.50>two<00:02.00>\n[00:03.00]Plain", None, "t"),
+        ];
+        for song in songs.map(Option::unwrap) {
+            let json = |l: &ParsedLyrics| serde_json::to_string(l).unwrap();
+            let mut cache = LyricsLruCache::new();
+            cache.insert("k".into(), Some(song.clone()));
+            let held = cache.entries["k"].0.as_ref().unwrap();
+            assert!(json(held).len() * 2 < json(&song).len());
+            assert_eq!(json(&cache.get("k").flatten().unwrap()), json(&song));
         }
     }
 
@@ -12994,10 +13188,32 @@ mod column_motion_tests {
             assert_eq!(st.blur_spring.value, 0.0);
             assert!((st.rest_alpha.value - LyricsAnimator::PLAIN_ALPHA).abs() < 0.003);
         }
+        let top = an.line_states[0].y_spring.value;
+        run(&mut an, &lyr, 90.0, 5.0);
+        assert_eq!(an.line_states[0].y_spring.value, top, "nobody knows which line is sung");
         an.on_user_wheel(-90.0);
-        run(&mut an, &lyr, 60.0, 5.0);
+        run(&mut an, &lyr, 95.0, 5.0);
         assert!((an.user_scroll_offset - 90.0).abs() < 0.1);
         assert!(!an.is_moving(), "a resting page must not ask for frames");
+        an.release_user_scroll_for_seek();
+        run(&mut an, &lyr, 20.0, 1.0);
+        assert!((an.user_scroll_offset - 90.0).abs() < 0.1, "a seek leaves the page alone");
+        an.bind_lyrics("song", &song(14));
+        let until = an.user_scroll_until.expect("still browsing");
+        assert!(until <= Instant::now() + LyricsAnimator::BROWSE_HOLD, "timed lyrics come back");
+    }
+
+    #[test]
+    fn a_moving_pointer_keeps_the_scrolled_column_in_place() {
+        let lyr = song(14);
+        let mut an = bound(&lyr, 13.0);
+        an.keep_browsing();
+        assert!(an.user_scroll_until.is_none(), "nothing was scrolled");
+        an.on_user_wheel(-120.0);
+        an.user_scroll_until = Some(Instant::now() + Duration::from_millis(20));
+        an.keep_browsing();
+        let left = an.user_scroll_until.expect("held").saturating_duration_since(Instant::now());
+        assert!(left > Duration::from_secs(3));
     }
 
     #[test]
