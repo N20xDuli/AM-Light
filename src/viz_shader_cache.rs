@@ -43,7 +43,7 @@ pub const SHADER_OPT_FLAGS: u32 = 0;
 
 /// 8 MiB stack size for background `d3dcompiler_*.dll` threads so complex HLSL AST/DAG passes
 /// never hit `STATUS_STACK_OVERFLOW` (`0xC00000FD`) on Windows' default 1 MiB worker stack.
-const SHADER_COMPILER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const SHADER_COMPILER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Shader Model profile selected from the active D3D11 device feature level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

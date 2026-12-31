@@ -4375,37 +4375,19 @@ pub fn is_companion_viz_lease_active() -> bool {
     COMPANION_VIZ_LEASE_ACTIVE.load(Ordering::Acquire)
 }
 
-/// Compact, strictly non-blocking, zero-allocation telemetry snapshot for the companion gateway.
+/// Compact, zero-allocation telemetry snapshot for the companion gateway.
 ///
 /// Returns `(spectrum_32, waveform_14, rms_db, peak_l, peak_r, bpm, beat_phase, kiai)` where
 /// `rms_db` is in dBFS and `peak_l`/`peak_r` are linear peak levels in `0.0..=1.0`.
-/// Never spawns the WASAPI loopback worker and never blocks on contended DSP locks.
+/// Never spawns the WASAPI loopback worker. Waits out a batch the DSP thread is just storing (well
+/// below a millisecond): skipping it sent a frame of silence to the client now and then.
 pub fn latest_viz_telemetry_snapshot() -> ([f32; 32], [f32; 14], f32, f32, f32, f32, f32, f32) {
-    let spectrum_32 = SHARED_SPECTRUM
-        .try_read()
-        .map(|sp| sp.raw_32)
-        .unwrap_or([0.0; 32]);
+    let spectrum_32 = rw_read_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM").raw_32;
 
     let mut waveform_14 = [0.0f32; 14];
-    let mut rms_db = -96.0f32;
-    let mut peak_l = 0.0f32;
-    let mut peak_r = 0.0f32;
-    let mut active_signal = false;
-    if let Ok(rs) = RING_STATE.try_read() {
-        active_signal = rs.active_signal;
-        if rs.rms_db.is_finite() {
-            rms_db = rs.rms_db.clamp(-120.0, 6.0);
-        }
-        let db_to_lin = |db: f32| -> f32 {
-            if db.is_finite() && db > -95.0 {
-                10.0f32.powf(db / 20.0).clamp(0.0, 1.0)
-            } else {
-                0.0
-            }
-        };
-        peak_l = db_to_lin(rs.peak_db_l);
-        peak_r = db_to_lin(rs.peak_db_r);
-        if active_signal {
+    let (active_signal, rms_db, peak_l, peak_r) = {
+        let rs = rw_read_recover(&RING_STATE, "RING_STATE");
+        if rs.active_signal {
             let mut window = [[0.0f32; 2]; 224];
             rs.canonical.copy_latest_stereo(&mut window);
             for (i, slot) in waveform_14.iter_mut().enumerate() {
@@ -4418,43 +4400,50 @@ pub fn latest_viz_telemetry_snapshot() -> ([f32; 32], [f32; 14], f32, f32, f32, 
                 };
             }
         }
-    }
+        let db_to_lin = |db: f32| -> f32 {
+            if db.is_finite() && db > -95.0 {
+                10.0f32.powf(db / 20.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let rms_db = if rs.rms_db.is_finite() {
+            rs.rms_db.clamp(-120.0, 6.0)
+        } else {
+            -96.0
+        };
+        (rs.active_signal, rms_db, db_to_lin(rs.peak_db_l), db_to_lin(rs.peak_db_r))
+    };
 
-    let (bpm, beat_phase) = SHARED_TEMPO
-        .try_read()
-        .map(|ts| {
-            let (b, p, _seq) = ts.active_for(get_bpm_detector_mode());
-            (
-                if b.is_finite() { b.clamp(30.0, 300.0) } else { 120.0 },
-                if p.is_finite() { p.rem_euclid(1.0) } else { 0.0 },
-            )
-        })
-        .unwrap_or((120.0, 0.0));
+    let (bpm, beat_phase) = {
+        let ts = rw_read_recover(&SHARED_TEMPO, "SHARED_TEMPO");
+        let (b, p, _seq) = ts.active_for(get_bpm_detector_mode());
+        (
+            if b.is_finite() { b.clamp(30.0, 300.0) } else { 120.0 },
+            if p.is_finite() { p.rem_euclid(1.0) } else { 0.0 },
+        )
+    };
 
     let kiai = if active_signal {
-        SHARED_CHORUS
-            .try_read()
-            .map(|cs| {
-                let (active, intensity) = match get_kiai_detector_mode() {
-                    KiaiDetectorMode::Neural => match get_kiai_sensitivity() {
-                        ChorusSensitivity::Aggressive => (
-                            cs.neural_aggressive_active,
-                            cs.neural_aggressive_intensity,
-                        ),
-                        ChorusSensitivity::Conservative => (
-                            cs.neural_conservative_active,
-                            cs.neural_conservative_intensity,
-                        ),
-                    },
-                    KiaiDetectorMode::Heuristic => (cs.heuristic_active, cs.heuristic_intensity),
-                };
-                if active && intensity.is_finite() {
-                    intensity.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                }
-            })
-            .unwrap_or(0.0)
+        let cs = rw_read_recover(&SHARED_CHORUS, "SHARED_CHORUS");
+        let (active, intensity) = match get_kiai_detector_mode() {
+            KiaiDetectorMode::Neural => match get_kiai_sensitivity() {
+                ChorusSensitivity::Aggressive => (
+                    cs.neural_aggressive_active,
+                    cs.neural_aggressive_intensity,
+                ),
+                ChorusSensitivity::Conservative => (
+                    cs.neural_conservative_active,
+                    cs.neural_conservative_intensity,
+                ),
+            },
+            KiaiDetectorMode::Heuristic => (cs.heuristic_active, cs.heuristic_intensity),
+        };
+        if active && intensity.is_finite() {
+            intensity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     } else {
         0.0
     };

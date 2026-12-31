@@ -1688,6 +1688,8 @@ pub struct VizShadersGpu {
     surface: Option<RenderSurface>,
     /// Backdrop frame now in `surface`; an identical one is not drawn again.
     drawn_backdrop: Option<(CloudyBackdropPreset, VizBackdropCB)>,
+    /// Counts every picture drawn into `surface`.
+    backdrop_seq: u64,
 }
 
 /// Non-blocking draw outcome returned by [`VizShadersGpu::render_nonblocking`] and
@@ -1955,6 +1957,7 @@ impl VizShadersGpu {
                 raster_scissor,
                 surface: None,
                 drawn_backdrop: None,
+                backdrop_seq: 0,
             })
         }
     }
@@ -2285,6 +2288,12 @@ impl VizShadersGpu {
         self.surface.as_ref().map(|s| &s.d2d_bmp)
     }
 
+    /// Changes whenever [`Self::last_output_bitmap`] holds another picture.
+    #[inline]
+    pub fn backdrop_seq(&self) -> u64 {
+        self.backdrop_seq
+    }
+
     unsafe fn write_cb(&self, data: &VizBackdropCB) -> bool {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         if let Err(err) = self
@@ -2470,6 +2479,7 @@ impl VizShadersGpu {
             return self.surface.as_ref().map(|s| &s.d2d_bmp);
         }
         self.drawn_backdrop = None;
+        self.backdrop_seq += 1;
 
         let draw_ok = unsafe {
             let _guard = self.isolation.enter(&self.ctx);
@@ -2590,6 +2600,7 @@ impl VizShadersGpu {
         let rtv = self.surface.as_ref()?.rtv.clone();
 
         self.drawn_backdrop = None;
+        self.backdrop_seq += 1;
         let mut packed_bars = [[0.0f32; 4]; 50];
         for (i, slot) in packed_bars.iter_mut().enumerate() {
             let base = i * 4;

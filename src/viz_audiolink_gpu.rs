@@ -7243,13 +7243,7 @@ float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         // 5. Full VisualizerState UI flow + 3 real 1280x720 proof screenshots.
         let proof_dir: Option<PathBuf> = std::env::var_os("AM_LIGHT_P3_PROOF_DIR")
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                let coord = PathBuf::from(
-                    r"C:\Users\h2358\.gemini\antigravity\brain\bae21918-c6af-49a1-a22c-dedf9fee6749",
-                );
-                coord.is_dir().then(|| coord.join("proof_shots").join("phase3"))
-            });
+            .map(PathBuf::from);
         if let Some(ref pd) = proof_dir {
             std::fs::create_dir_all(pd).unwrap();
         }

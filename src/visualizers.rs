@@ -18,7 +18,7 @@ use crate::viz_wmp::{WmpAlchemyEngine, WmpAlchemyPreset};
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{mpsc, Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 
@@ -1636,52 +1636,76 @@ fn splat_non_additive_cell(cell: &mut [f32; 3], hue_rgb: [f32; 3], dot_lum: f32)
     (!was_lit && new_lum > 0.005, new_lum)
 }
 
+/// Opacity of a lit phosphor pixel, `luminance^0.72`, tabulated because it is needed for every lit
+/// pixel of every frame.
+static PHOSPHOR_ALPHA: LazyLock<Vec<f32>> = LazyLock::new(|| {
+    (0..=PHOSPHOR_ALPHA_STEPS)
+        .map(|i| ((i as f32) / (PHOSPHOR_ALPHA_STEPS as f32)).powf(0.72).min(0.96))
+        .collect()
+});
+const PHOSPHOR_ALPHA_STEPS: usize = 4096;
+
+const CUSTOM_VIZ_RESCAN_INTERVAL: Duration = Duration::from_secs(3);
+
 fn pack_non_additive_bgra(accum_rgb: &[[f32; 3]], bgra_out: &mut [u8]) {
+    let alpha = &PHOSPHOR_ALPHA[..];
     for (px, out) in accum_rgb.iter().zip(bgra_out.chunks_exact_mut(4)) {
         let lum = px[0].max(px[1]).max(px[2]);
         if lum <= 1e-4 {
-            out[0] = 0;
-            out[1] = 0;
-            out[2] = 0;
-            out[3] = 0;
+            out.fill(0);
             continue;
         }
         let clamped_lum = lum.clamp(0.0, 1.0);
-        let a = clamped_lum.powf(0.72).clamp(0.0, 0.96);
+        let a = alpha[(clamped_lum * (PHOSPHOR_ALPHA_STEPS as f32) + 0.5) as usize];
         let inv = 1.0 / lum;
-        let core_lift = (clamped_lum * 0.14).clamp(0.0, 0.14);
+        let core_lift = clamped_lum * 0.14;
         let nr = (px[0] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
         let ng = (px[1] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
         let nb = (px[2] * inv * (1.0 - core_lift) + core_lift).clamp(0.0, 1.0);
-        out[0] = (nb * a * 255.0 + 0.5).min(255.0) as u8;
-        out[1] = (ng * a * 255.0 + 0.5).min(255.0) as u8;
-        out[2] = (nr * a * 255.0 + 0.5).min(255.0) as u8;
-        out[3] = (a * 255.0 + 0.5).min(255.0) as u8;
+        out[0] = (nb * a * 255.0 + 0.5) as u8;
+        out[1] = (ng * a * 255.0 + 0.5) as u8;
+        out[2] = (nr * a * 255.0 + 0.5) as u8;
+        out[3] = (a * 255.0 + 0.5) as u8;
     }
 }
 
-/// True fixed-coordinate CRT phosphor surface for the Audio Inspector Vectorscope (`声场图`).
+/// Columns `lo..hi` of one row that may be lit.
+type LitSpan = (u32, u32);
+const NO_SPAN: LitSpan = (u32::MAX, 0);
+
+/// True fixed-coordinate CRT phosphor surface: the Audio Inspector vectorscope (`声场图`) and the
+/// 360-degree Lissajous of `SoundfieldLab`.
 /// Decays exponentially on EVERY render frame (playing, quiet, or stopped) and injects fresh
 /// stereo samples ONLY when a new audio batch (`audio_seq`) arrives.
-struct SoundstagePhosphorSurface {
+/// The pixels are allocated by the first point drawn and freed by `clear`.
+struct PhosphorSurface {
     w: usize,
     h: usize,
+    map: fn(f32, f32, f32) -> (f32, f32),
+    /// Whether the picture spans `-1..1` vertically instead of only the upper half.
+    full_circle: bool,
     accum_rgb: Vec<[f32; 3]>,
     bgra_out: Vec<u8>,
+    /// Lit columns per row now, and those the last `pack_bgra` wrote.
+    lit_spans: Vec<LitSpan>,
+    packed_spans: Vec<LitSpan>,
     max_energy: f32,
     last_audio_seq: u64,
     lit_pixels: usize,
     band_inject_counts: [usize; 5],
 }
 
-impl SoundstagePhosphorSurface {
-    fn new() -> Self {
-        let count = SOUNDSTAGE_SURF_W * SOUNDSTAGE_SURF_H;
+impl PhosphorSurface {
+    fn new(w: usize, h: usize, map: fn(f32, f32, f32) -> (f32, f32), full_circle: bool) -> Self {
         Self {
-            w: SOUNDSTAGE_SURF_W,
-            h: SOUNDSTAGE_SURF_H,
-            accum_rgb: vec![[0.0; 3]; count],
-            bgra_out: vec![0u8; count * 4],
+            w,
+            h,
+            map,
+            full_circle,
+            accum_rgb: Vec::new(),
+            bgra_out: Vec::new(),
+            lit_spans: Vec::new(),
+            packed_spans: Vec::new(),
             max_energy: 0.0,
             last_audio_seq: 0,
             lit_pixels: 0,
@@ -1689,37 +1713,42 @@ impl SoundstagePhosphorSurface {
         }
     }
 
+    fn semicircle() -> Self {
+        Self::new(SOUNDSTAGE_SURF_W, SOUNDSTAGE_SURF_H, map_lr_to_semicircle, false)
+    }
+
+    fn lissajous() -> Self {
+        Self::new(SF_LISSAJOUS_W, SF_LISSAJOUS_H, map_lr_to_full_lissajous, true)
+    }
+
     fn clear(&mut self) {
-        self.accum_rgb.fill([0.0; 3]);
-        self.bgra_out.fill(0);
-        self.max_energy = 0.0;
-        self.last_audio_seq = 0;
-        self.lit_pixels = 0;
-        self.band_inject_counts = [0; 5];
+        *self = Self::new(self.w, self.h, self.map, self.full_circle);
     }
 
     fn decay(&mut self, dt: f32) -> bool {
-        let had_energy = self.max_energy > 0.0;
-        if !had_energy {
+        if self.max_energy <= 0.0 {
             return false;
         }
         let k = (-7.8 * dt).exp();
         let mut max_e = 0.0f32;
         let mut lit = 0usize;
-        for px in &mut self.accum_rgb {
-            if px[0] == 0.0 && px[1] == 0.0 && px[2] == 0.0 {
+        for (row, span) in self.accum_rgb.chunks_exact_mut(self.w).zip(&mut self.lit_spans) {
+            let (lo, hi) = std::mem::replace(span, NO_SPAN);
+            if lo >= hi {
                 continue;
             }
-            px[0] *= k;
-            px[1] *= k;
-            px[2] *= k;
-            let e = px[0].max(px[1]).max(px[2]);
-            if e < 1e-4 {
-                *px = [0.0, 0.0, 0.0];
-            } else {
-                if e > max_e {
-                    max_e = e;
+            for (x, px) in (lo..hi).zip(&mut row[lo as usize..hi as usize]) {
+                let e = px[0].max(px[1]).max(px[2]) * k;
+                if e < 1e-4 {
+                    *px = [0.0; 3];
+                    continue;
                 }
+                px[0] *= k;
+                px[1] *= k;
+                px[2] *= k;
+                span.0 = span.0.min(x);
+                span.1 = x + 1;
+                max_e = max_e.max(e);
                 if e > 0.005 {
                     lit += 1;
                 }
@@ -1738,17 +1767,23 @@ impl SoundstagePhosphorSurface {
 
         let w = self.w;
         let h = self.h;
+        if self.accum_rgb.is_empty() {
+            self.accum_rgb = vec![[0.0; 3]; w * h];
+            self.bgra_out = vec![0u8; w * h * 4];
+            self.lit_spans = vec![NO_SPAN; h];
+            self.packed_spans = vec![NO_SPAN; h];
+        }
         let max_x = (w - 2) as f32;
         let max_y = (h - 2) as f32;
         let span_x = (w - 3) as f32;
-        let span_y = (h - 4) as f32;
+        let span_y = (h - if self.full_circle { 3 } else { 4 }) as f32;
         let mut band_seen = [0usize; 5];
 
         for &[l, r, bf] in band_pts {
             if !l.is_finite() || !r.is_finite() {
                 continue;
             }
-            let (sx, sy) = map_lr_to_semicircle(l, r, gain);
+            let (sx, sy) = (self.map)(l, r, gain);
             if sx.abs() + sy.abs() < 0.008 {
                 continue;
             }
@@ -1774,7 +1809,11 @@ impl SoundstagePhosphorSurface {
             let hue_rgb = normalize_hue_rgb(rgb);
 
             let u = (sx + 1.0) * 0.5;
-            let v = 1.0 - sy.clamp(0.0, 1.0);
+            let v = if self.full_circle {
+                (1.0 - sy) * 0.5
+            } else {
+                1.0 - sy.clamp(0.0, 1.0)
+            };
             let fx = (1.0 + u * span_x).clamp(1.0, max_x);
             let fy = (1.0 + v * span_y).clamp(1.0, max_y);
             let x0 = (fx.floor() as usize).min(w - 2);
@@ -1800,6 +1839,9 @@ impl SoundstagePhosphorSurface {
                 }
                 let idx = px_y * w + px_x;
                 let (newly_lit, e) = splat_non_additive_cell(&mut self.accum_rgb[idx], hue_rgb, dot_lum);
+                let span = &mut self.lit_spans[px_y];
+                span.0 = span.0.min(px_x as u32);
+                span.1 = span.1.max(px_x as u32 + 1);
                 if e > self.max_energy {
                     self.max_energy = e;
                 }
@@ -1811,7 +1853,18 @@ impl SoundstagePhosphorSurface {
     }
 
     fn pack_bgra(&mut self) {
-        pack_non_additive_bgra(&self.accum_rgb, &mut self.bgra_out);
+        let w = self.w;
+        let rows = self.accum_rgb.chunks_exact(w).zip(self.bgra_out.chunks_exact_mut(w * 4));
+        for ((src, dst), (lit, packed)) in
+            rows.zip(self.lit_spans.iter().zip(&mut self.packed_spans))
+        {
+            // Columns written last time that have gone dark since are written once more, as empty.
+            let (lo, hi) = (lit.0.min(packed.0) as usize, lit.1.max(packed.1) as usize);
+            if lo < hi {
+                pack_non_additive_bgra(&src[lo..hi], &mut dst[lo * 4..hi * 4]);
+            }
+            *packed = *lit;
+        }
     }
 
     /// Samples maximum phosphor luminance inside normalized semicircle region `sx in [x0, x1]`.
@@ -1822,6 +1875,9 @@ impl SoundstagePhosphorSurface {
         let x1 = ((1.0 + ((sx_hi + 1.0) * 0.5).clamp(0.0, 1.0) * span_x).ceil() as usize)
             .min(self.w - 1);
         let mut best = 0.0f32;
+        if self.accum_rgb.is_empty() {
+            return best;
+        }
         for y in 0..self.h {
             let row = y * self.w;
             for x in x0..=x1 {
@@ -1837,6 +1893,9 @@ impl SoundstagePhosphorSurface {
 
     fn snapshot_lit_coords(&self) -> Vec<(f32, f32, f32)> {
         let mut out = Vec::new();
+        if self.accum_rgb.is_empty() {
+            return out;
+        }
         let span_x = (self.w - 3) as f32;
         let span_y = (self.h - 4) as f32;
         for x in 0..self.w {
@@ -1852,153 +1911,13 @@ impl SoundstagePhosphorSurface {
         }
         out
     }
-}
-
-/// Full-circle 360-degree unfolded M/S Lissajous pinpoint phosphor surface for `SoundfieldLab`.
-struct LissajousPhosphorSurface {
-    w: usize,
-    h: usize,
-    accum_rgb: Vec<[f32; 3]>,
-    bgra_out: Vec<u8>,
-    max_energy: f32,
-    last_audio_seq: u64,
-    lit_pixels: usize,
-}
-
-impl LissajousPhosphorSurface {
-    fn new() -> Self {
-        let count = SF_LISSAJOUS_W * SF_LISSAJOUS_H;
-        Self {
-            w: SF_LISSAJOUS_W,
-            h: SF_LISSAJOUS_H,
-            accum_rgb: vec![[0.0; 3]; count],
-            bgra_out: vec![0u8; count * 4],
-            max_energy: 0.0,
-            last_audio_seq: 0,
-            lit_pixels: 0,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.accum_rgb.fill([0.0; 3]);
-        self.bgra_out.fill(0);
-        self.max_energy = 0.0;
-        self.last_audio_seq = 0;
-        self.lit_pixels = 0;
-    }
-
-    fn decay(&mut self, dt: f32) -> bool {
-        if self.max_energy <= 0.0 {
-            return false;
-        }
-        let k = (-7.8 * dt).exp();
-        let mut max_e = 0.0f32;
-        let mut lit = 0usize;
-        for px in &mut self.accum_rgb {
-            if px[0] == 0.0 && px[1] == 0.0 && px[2] == 0.0 {
-                continue;
-            }
-            px[0] *= k;
-            px[1] *= k;
-            px[2] *= k;
-            let e = px[0].max(px[1]).max(px[2]);
-            if e < 1e-4 {
-                *px = [0.0, 0.0, 0.0];
-            } else {
-                if e > max_e {
-                    max_e = e;
-                }
-                if e > 0.005 {
-                    lit += 1;
-                }
-            }
-        }
-        self.max_energy = max_e;
-        self.lit_pixels = lit;
-        true
-    }
-
-    fn splat_points(&mut self, band_pts: &[[f32; 3]], gain: f32, multicolor: bool) {
-        const MONO_RGB: [f32; 3] = [96.0 / 255.0, 196.0 / 255.0, 1.0];
-
-        let w = self.w;
-        let h = self.h;
-        let max_x = (w - 2) as f32;
-        let max_y = (h - 2) as f32;
-        let span_x = (w - 3) as f32;
-        let span_y = (h - 3) as f32;
-        let mut band_seen = [0usize; 5];
-
-        for &[l, r, bf] in band_pts {
-            if !l.is_finite() || !r.is_finite() {
-                continue;
-            }
-            let (sx, sy) = map_lr_to_full_lissajous(l, r, gain);
-            if sx.abs() + sy.abs() < 0.008 {
-                continue;
-            }
-            let band = if bf.is_finite() {
-                (bf.round() as usize).min(4)
-            } else {
-                0
-            };
-            let seen = band_seen[band];
-            band_seen[band] = seen + 1;
-            if seen % 5 == 4 {
-                continue;
-            }
-            let rgb = if multicolor {
-                let c = SOUNDSTAGE_BAND_COLORS[band];
-                [c.r, c.g, c.b]
-            } else {
-                MONO_RGB
-            };
-            let hue_rgb = normalize_hue_rgb(rgb);
-
-            let u = (sx + 1.0) * 0.5;
-            let v = (1.0 - sy) * 0.5;
-            let fx = (1.0 + u * span_x).clamp(1.0, max_x);
-            let fy = (1.0 + v * span_y).clamp(1.0, max_y);
-            let x0 = (fx.floor() as usize).min(w - 2);
-            let y0 = (fy.floor() as usize).min(h - 2);
-            let tx = (fx - (x0 as f32)).clamp(0.0, 1.0);
-            let ty = (fy - (y0 as f32)).clamp(0.0, 1.0);
-
-            let w00 = (1.0 - tx) * (1.0 - ty);
-            let w10 = tx * (1.0 - ty);
-            let w01 = (1.0 - tx) * ty;
-            let w11 = tx * ty;
-            let peak_w = w00.max(w10).max(w01).max(w11).max(0.25);
-            let sub_gain = (0.85 / peak_w).max(1.45);
-            let taps = [
-                (x0, y0, (w00 * sub_gain).clamp(0.0, 1.0)),
-                (x0 + 1, y0, (w10 * sub_gain).clamp(0.0, 1.0)),
-                (x0, y0 + 1, (w01 * sub_gain).clamp(0.0, 1.0)),
-                (x0 + 1, y0 + 1, (w11 * sub_gain).clamp(0.0, 1.0)),
-            ];
-            for (px_x, px_y, dot_lum) in taps {
-                if dot_lum <= 1e-4 {
-                    continue;
-                }
-                let idx = px_y * w + px_x;
-                let (newly_lit, e) = splat_non_additive_cell(&mut self.accum_rgb[idx], hue_rgb, dot_lum);
-                if e > self.max_energy {
-                    self.max_energy = e;
-                }
-                if newly_lit {
-                    self.lit_pixels += 1;
-                }
-            }
-        }
-    }
-
-    fn pack_bgra(&mut self) {
-        pack_non_additive_bgra(&self.accum_rgb, &mut self.bgra_out);
-    }
 
     #[cfg(test)]
     fn lower_half_max_energy(&self) -> f32 {
         let mut best = 0.0f32;
+        if self.accum_rgb.is_empty() {
+            return best;
+        }
         for y in (self.h / 2 + 4)..self.h {
             let row = y * self.w;
             for x in 0..self.w {
@@ -2020,6 +1939,7 @@ struct PanWaterfallSurface {
     bgra_out: Vec<u8>,
     row_rgb: Vec<[f32; 3]>,
     last_audio_seq: u64,
+    row_acc: f32,
     idle_acc: f32,
     has_content: bool,
 }
@@ -2032,6 +1952,7 @@ impl PanWaterfallSurface {
             bgra_out: vec![0u8; SF_PAN_WF_W * SF_PAN_WF_H * 4],
             row_rgb: vec![[0.0; 3]; SF_PAN_WF_W],
             last_audio_seq: 0,
+            row_acc: 0.0,
             idle_acc: 0.0,
             has_content: false,
         }
@@ -2041,8 +1962,22 @@ impl PanWaterfallSurface {
         self.bgra_out.fill(0);
         self.row_rgb.fill([0.0; 3]);
         self.last_audio_seq = 0;
+        self.row_acc = 0.0;
         self.idle_acc = 0.0;
         self.has_content = false;
+    }
+
+    /// Whether this frame may add a row: 60 a second, so a faster display does not scroll faster.
+    /// A row that is due waits for `fresh` audio, which may come later than the next frame.
+    fn row_due(&mut self, dt: f32, fresh: bool) -> bool {
+        const ROW_SEC: f32 = 1.0 / 60.0;
+        self.row_acc = (self.row_acc + dt).min(2.0 * ROW_SEC);
+        // A 60 Hz frame that comes a hair early still gets its row.
+        if !fresh || self.row_acc < ROW_SEC * 0.9 {
+            return false;
+        }
+        self.row_acc -= ROW_SEC;
+        true
     }
 
     fn shift_down_one_row(&mut self) {
@@ -2142,7 +2077,7 @@ impl PanWaterfallSurface {
 
 /// Dedicated state for `VizStyle::SoundfieldLab` (`声场`) multi-instrument studio.
 struct SoundfieldLabState {
-    lissajous: LissajousPhosphorSurface,
+    lissajous: PhosphorSurface,
     pan_wf: PanWaterfallSurface,
     rose_pan: [f32; 32],
     rose_mag: [f32; 32],
@@ -2161,7 +2096,7 @@ struct SoundfieldLabState {
 impl SoundfieldLabState {
     fn new() -> Self {
         Self {
-            lissajous: LissajousPhosphorSurface::new(),
+            lissajous: PhosphorSurface::lissajous(),
             pan_wf: PanWaterfallSurface::new(),
             rose_pan: [0.0; 32],
             rose_mag: [0.0; 32],
@@ -2402,7 +2337,7 @@ pub struct VisualizerState {
     last_reduce_motion: bool,
 
     // Style 0 & 1: Audio Quality Inspector + Dedicated Soundfield Lab
-    soundstage_surface: SoundstagePhosphorSurface,
+    soundstage_surface: PhosphorSurface,
     soundfield_lab: SoundfieldLabState,
     /// `false` (default) = clean studio blue monochrome dots; `true` = 5 frequency-band colors.
     pub soundstage_multicolor: bool,
@@ -2555,8 +2490,11 @@ pub struct VisualizerState {
     custom_viz_plugins: Vec<VizPluginDescriptor>,
     custom_viz_scanned: bool,
     custom_viz_last_scan: Option<Instant>,
+    /// A rescan running on its own thread.
+    custom_viz_rescan: Option<mpsc::Receiver<Vec<VizPluginDescriptor>>>,
+    custom_viz_watch_failed_at: Option<Instant>,
     active_custom_viz_id: Option<String>,
-    custom_viz_source_cache: Option<(String, String, u64)>,
+    custom_viz_source_cache: Option<(String, Arc<str>, u64)>,
     custom_viz_param_values: HashMap<String, [f32; MAX_VIZ_USER_PARAMS]>,
     custom_viz_gpu: Option<AudioLinkGpu>,
     custom_viz_gpu_failed: bool,
@@ -2739,7 +2677,7 @@ impl Default for VisualizerState {
             inertia_radial_120: [0.0; 120],
             inertia_spec_32: [0.0; 32],
             last_reduce_motion: false,
-            soundstage_surface: SoundstagePhosphorSurface::new(),
+            soundstage_surface: PhosphorSurface::semicircle(),
             soundfield_lab: SoundfieldLabState::new(),
             soundstage_multicolor: false,
             soundstage_gain: 1.28,
@@ -2863,6 +2801,8 @@ impl Default for VisualizerState {
             custom_viz_plugins: Vec::new(),
             custom_viz_scanned: false,
             custom_viz_last_scan: None,
+            custom_viz_rescan: None,
+            custom_viz_watch_failed_at: None,
             active_custom_viz_id: None,
             custom_viz_source_cache: None,
             custom_viz_param_values: HashMap::new(),
@@ -2883,8 +2823,20 @@ impl Default for VisualizerState {
 
 pub const INSPECTOR_HEADER_FONT_SIZE: f32 = 11.0;
 
+/// Widths of the buttons on the card of the measured quality: automatic, freeze, measure again.
+fn inspector_button_widths() -> [f32; 3] {
+    use crate::i18n::ResolvedLang;
+    match crate::i18n::active_resolved_language() {
+        ResolvedLang::ZhCn | ResolvedLang::ZhTw => [56.0, 40.0, 40.0],
+        ResolvedLang::En => [74.0, 50.0, 46.0],
+        ResolvedLang::Ja => [82.0, 60.0, 58.0],
+        ResolvedLang::Ko => [78.0, 44.0, 50.0],
+    }
+}
+
 pub fn inspector_detected_header_avail_w(det_card_w: f32) -> f32 {
-    (det_card_w - 154.0 - 14.0 - 6.0).max(56.0)
+    let buttons = inspector_button_widths().iter().sum::<f32>() + 18.0;
+    (det_card_w - buttons - 14.0 - 6.0).max(56.0)
 }
 
 pub fn format_inspector_detected_header(
@@ -2897,8 +2849,11 @@ pub fn format_inspector_detected_header(
     }
     if avail_width_dip >= 120.0 {
         format!("实测 · 置信度 {confidence_pct}%")
-    } else {
+    } else if avail_width_dip >= 85.0 {
         format!("实测 · {confidence_pct}%")
+    } else {
+        // Beside the wide buttons of English and Japanese in a small window.
+        format!("{confidence_pct}%")
     }
 }
 
@@ -3367,6 +3322,8 @@ impl VisualizerState {
         #[cfg(feature = "full-app")]
         self.dolby_preset_hits.clear();
         self.dolby_marquee = None;
+        self.soundstage_surface.clear();
+        self.soundfield_lab.clear();
         crate::audio_viz::set_active_viz_style_inspector(false);
         crate::audio_viz::set_active_viz_style_soundfield(false);
         crate::audio_viz::set_active_viz_style_osu_circle(false);
@@ -4138,12 +4095,12 @@ impl VisualizerState {
                     } else {
                         has_pts
                     };
-                let need_wf = run_soundfield
-                    && if snap.audio_seq > 0 {
-                        snap.audio_seq != self.soundfield_lab.pan_wf.last_audio_seq
-                    } else {
-                        has_pts
-                    };
+                let wf_fresh = if snap.audio_seq > 0 {
+                    snap.audio_seq != self.soundfield_lab.pan_wf.last_audio_seq
+                } else {
+                    has_pts
+                };
+                let need_wf = run_soundfield && self.soundfield_lab.pan_wf.row_due(dt, wf_fresh);
                 let need_metrics = run_soundfield
                     && if snap.audio_seq > 0 {
                         snap.audio_seq != self.soundfield_lab.last_metrics_seq
@@ -4816,7 +4773,7 @@ impl VisualizerState {
                         } else {
                             0.55
                         };
-                        let kv = (1.0 - (-dt / tau).exp()).clamp(0.02, 1.0);
+                        let kv = 1.0 - (-dt / tau).exp();
                         gear.visibility += (target_vis - gear.visibility) * kv;
                         gear.engage_offset += (target_eng - gear.engage_offset) * kv;
                     }
@@ -5862,9 +5819,10 @@ impl VisualizerState {
         let det_card = RectF::new(exp_card.right() + gap, body.y, half_w, top_cards_h);
         r.fill_rounded_rect(det_card, VIZ_CARD_RADIUS, Theme::BG_ELEVATED);
 
-        let rst_btn = RectF::new(det_card.right() - 52.0, det_card.y + 7.0, 40.0, 24.0);
-        let frz_btn = RectF::new(rst_btn.x - 43.0, det_card.y + 7.0, 40.0, 24.0);
-        let auto_btn = RectF::new(frz_btn.x - 59.0, det_card.y + 7.0, 56.0, 24.0);
+        let [auto_w, frz_w, rst_w] = inspector_button_widths();
+        let rst_btn = RectF::new(det_card.right() - 12.0 - rst_w, det_card.y + 7.0, rst_w, 24.0);
+        let frz_btn = RectF::new(rst_btn.x - 3.0 - frz_w, det_card.y + 7.0, frz_w, 24.0);
+        let auto_btn = RectF::new(frz_btn.x - 3.0 - auto_w, det_card.y + 7.0, auto_w, 24.0);
 
         let hdr_avail_w = inspector_detected_header_avail_w(det_card.w);
         let status_hdr =
@@ -6389,7 +6347,7 @@ impl VisualizerState {
     }
 
     /// Panel 3 (BL): Stereo Soundstage / Goniometer (`声场图`) backed by a continuous-decay CRT
-    /// phosphor surface (`SoundstagePhosphorSurface`). Click panel to toggle monochrome <-> 5-band!
+    /// phosphor surface (`PhosphorSurface`). Click panel to toggle monochrome <-> 5-band!
     fn draw_soundstage_panel(
         &mut self,
         r: &mut D2DRenderer,
@@ -6657,14 +6615,18 @@ impl VisualizerState {
         panel: RectF,
         snap: &LiveVisualizerSnapshot,
     ) {
-        draw_viz_card(r, panel, "频谱与示波", panel.w - 150.0);
+        let peak = snap.peak_db_l.max(snap.peak_db_r);
+        // The card is narrow in a small window: then the range is left out.
+        let (value, value_w) = if panel.w >= 350.0 {
+            let range = snap.dynamic_range_db;
+            (format!("峰值 {peak:.1} · 动态范围 {range:.1} dB"), (panel.w - 160.0).min(240.0))
+        } else {
+            (format!("峰值 {peak:.1} dB"), 100.0)
+        };
+        draw_viz_card(r, panel, "频谱与示波", panel.w - value_w - 28.0);
         r.draw_mono_text(
-            &format!(
-                "峰值 {:.1} · 动态范围 {:.1} dB",
-                snap.peak_db_l.max(snap.peak_db_r),
-                snap.dynamic_range_db
-            ),
-            RectF::new(panel.right() - 150.0, panel.y + 7.0, 136.0, 20.0),
+            &value,
+            RectF::new(panel.right() - 14.0 - value_w, panel.y + 7.0, value_w, 20.0),
             10.5,
             500,
             Theme::TEXT_MUTED,
@@ -8823,7 +8785,9 @@ impl VisualizerState {
         self.custom_viz_plugins_dir_override = dir;
         self.custom_viz_scanned = false;
         self.custom_viz_last_scan = None;
+        self.custom_viz_rescan = None;
         self.custom_viz_watcher = None;
+        self.custom_viz_watch_failed_at = None;
     }
 
     /// Overrides the directory used for `viz_guard.lock` and `viz_quarantine.json`.
@@ -8915,6 +8879,7 @@ impl VisualizerState {
     pub fn refresh_custom_viz_plugins(&mut self) {
         self.custom_viz_scanned = true;
         self.custom_viz_last_scan = Some(Instant::now());
+        self.custom_viz_rescan = None;
         if is_custom_viz_safe_mode_bypassed() {
             self.custom_viz_plugins.clear();
             self.clear_custom_viz_plugin();
@@ -8922,6 +8887,10 @@ impl VisualizerState {
         }
         let dir = self.resolved_custom_viz_plugins_dir();
         let list = discover_viz_plugins(&dir);
+        self.adopt_custom_viz_plugins(list);
+    }
+
+    fn adopt_custom_viz_plugins(&mut self, list: Vec<VizPluginDescriptor>) {
         if let Some(ref active_id) = self.active_custom_viz_id {
             if !list.iter().any(|p| p.id == *active_id) {
                 self.active_custom_viz_id = None;
@@ -8996,6 +8965,39 @@ impl VisualizerState {
         cleared
     }
 
+    /// Finds plugins that were added or removed while none is active. A scan opens several files per
+    /// installed plugin, too slow between two frames of a moving stage.
+    fn rescan_custom_viz_plugins_in_background(&mut self) {
+        if let Some(rescan) = &self.custom_viz_rescan {
+            match rescan.try_recv() {
+                Ok(list) => {
+                    self.custom_viz_rescan = None;
+                    self.adopt_custom_viz_plugins(list);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.custom_viz_rescan = None,
+            }
+            return;
+        }
+        if self
+            .custom_viz_last_scan
+            .is_some_and(|t| t.elapsed() < CUSTOM_VIZ_RESCAN_INTERVAL)
+        {
+            return;
+        }
+        self.custom_viz_last_scan = Some(Instant::now());
+        let dir = self.resolved_custom_viz_plugins_dir();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("viz-plugin-scan".to_string())
+            .spawn(move || {
+                let _ = tx.send(discover_viz_plugins(&dir));
+            });
+        if spawned.is_ok() {
+            self.custom_viz_rescan = Some(rx);
+        }
+    }
+
     fn sync_custom_viz_discovery_and_hot_reload(&mut self) {
         if is_custom_viz_safe_mode_bypassed() {
             if !self.custom_viz_plugins.is_empty() || self.active_custom_viz_id.is_some() {
@@ -9005,18 +9007,18 @@ impl VisualizerState {
             self.custom_viz_scanned = true;
             return;
         }
-        let needs_periodic_scan = self
-            .custom_viz_last_scan
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
-        if !self.custom_viz_scanned || (self.active_custom_viz_id.is_none() && needs_periodic_scan)
-        {
+        if !self.custom_viz_scanned {
             self.refresh_custom_viz_plugins();
+        } else if self.active_custom_viz_id.is_none() {
+            self.rescan_custom_viz_plugins_in_background();
         }
         if self.active_custom_viz_id.is_some() {
             let dir = self.resolved_custom_viz_plugins_dir();
             let need_watcher = match &self.custom_viz_watcher {
                 Some(w) => w.watched_dir() != dir.as_path(),
-                None => true,
+                None => self
+                    .custom_viz_watch_failed_at
+                    .is_none_or(|t| t.elapsed() >= CUSTOM_VIZ_RESCAN_INTERVAL),
             };
             if need_watcher && dir.is_dir() {
                 match VizHotReloadWatcher::watch(&dir) {
@@ -9026,6 +9028,7 @@ impl VisualizerState {
                             "viz_plugin",
                             &format!("failed to start .amviz hot-reload watcher: {err}"),
                         );
+                        self.custom_viz_watch_failed_at = Some(Instant::now());
                     }
                 }
             }
@@ -9192,9 +9195,14 @@ impl VisualizerState {
             .as_ref()
             .is_none_or(|(pid, _, _)| pid != &desc.id);
         if need_read {
+            // Everything that makes another try worthwhile (an edited file, another plugin, the
+            // reload button) also takes the message away.
+            if self.custom_viz_banner.is_some() {
+                return true;
+            }
             match desc.read_shader_source() {
                 Ok((src, hash)) => {
-                    self.custom_viz_source_cache = Some((desc.id.clone(), src, hash));
+                    self.custom_viz_source_cache = Some((desc.id.clone(), src.into(), hash));
                 }
                 Err(err) => {
                     self.custom_viz_banner =
@@ -11265,12 +11273,12 @@ mod tests {
     fn soundstage_non_additive_bright_pinpoint_and_20pct_reduction() {
         let _viz_lock = crate::audio_viz::lock_viz_globals();
         let _viz_flags = VizStyleFlagsGuard;
-        // 1. SoundstagePhosphorSurface: 1 dot vs 50 identical overlapping dots yield identical luminance <= 1.01
-        let mut one_semi = SoundstagePhosphorSurface::new();
+        // 1. Semicircle: 1 dot vs 50 identical overlapping dots yield identical luminance <= 1.01
+        let mut one_semi = PhosphorSurface::semicircle();
         one_semi.splat_points(&[[0.72, 0.24, 1.0]], 1.4, true);
         let e1 = one_semi.max_energy;
 
-        let mut fifty_semi = SoundstagePhosphorSurface::new();
+        let mut fifty_semi = PhosphorSurface::semicircle();
         fifty_semi.splat_points(&vec![[0.72, 0.24, 1.0]; 50], 1.4, true);
         let e50 = fifty_semi.max_energy;
 
@@ -11289,7 +11297,7 @@ mod tests {
         );
 
         // Balanced 20% thinning across all 5 bands (zero band starvation)
-        let mut five_band = SoundstagePhosphorSurface::new();
+        let mut five_band = PhosphorSurface::semicircle();
         let interleaved: Vec<[f32; 3]> = (0..100)
             .map(|i| [0.55, 0.35, (i % 5) as f32])
             .collect();
@@ -11300,12 +11308,12 @@ mod tests {
             "each of the 5 bands must receive uniform 20% reduction (20 -> 16)"
         );
 
-        // 2. LissajousPhosphorSurface: identical non-additive peak-hold guarantee
-        let mut one_liss = LissajousPhosphorSurface::new();
+        // 2. Lissajous: identical non-additive peak-hold guarantee
+        let mut one_liss = PhosphorSurface::lissajous();
         one_liss.splat_points(&[[-0.68, -0.32, 3.0]], 1.4, true);
         let le1 = one_liss.max_energy;
 
-        let mut fifty_liss = LissajousPhosphorSurface::new();
+        let mut fifty_liss = PhosphorSurface::lissajous();
         fifty_liss.splat_points(&vec![[-0.68, -0.32, 3.0]; 50], 1.4, true);
         let le50 = fifty_liss.max_energy;
 
@@ -11602,6 +11610,93 @@ mod tests {
     }
 
     #[test]
+    fn phosphor_picture_matches_its_pixels_and_frees_them_when_cleared() {
+        let mut surf = PhosphorSurface::lissajous();
+        assert!(surf.accum_rgb.is_empty(), "nothing is allocated before the page is seen");
+        let points = |seed: usize| -> Vec<[f32; 3]> {
+            (0..200)
+                .map(|i| {
+                    let a = (i * 37 + seed * 101) as f32 * 0.31;
+                    [a.sin() * 0.3, (a * 1.7).cos() * 0.3, (i % 5) as f32]
+                })
+                .collect()
+        };
+        for frame in 0..240 {
+            surf.decay(1.0 / 60.0);
+            if frame < 60 {
+                surf.splat_points(&points(frame), 2.9, true);
+            }
+            surf.pack_bgra();
+            if frame % 20 == 0 {
+                let mut whole = vec![0u8; surf.bgra_out.len()];
+                pack_non_additive_bgra(&surf.accum_rgb, &mut whole);
+                assert!(whole == surf.bgra_out, "frame {frame} left old pixels behind");
+            }
+        }
+        assert_eq!(surf.max_energy, 0.0);
+        assert!(surf.bgra_out.iter().all(|b| *b == 0));
+        surf.clear();
+        assert!(surf.accum_rgb.is_empty() && surf.bgra_out.is_empty());
+    }
+
+    #[test]
+    fn a_plugin_installed_while_the_page_is_open_turns_up() {
+        let dir = std::env::temp_dir().join(format!("amlight_viz_rescan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let install = |id: &str| {
+            let plugin = dir.join(id);
+            std::fs::create_dir_all(&plugin).expect("plugin dir");
+            std::fs::write(
+                plugin.join("stage.amviz"),
+                "float4 PSMain(float4 p : SV_Position) : SV_Target { return 1; }",
+            )
+            .expect("shader");
+        };
+        install("first");
+        let mut viz = VisualizerState::default();
+        viz.set_custom_viz_plugins_dir(Some(dir.clone()));
+        viz.sync_custom_viz_discovery_and_hot_reload();
+        let ids = |viz: &VisualizerState| -> Vec<String> {
+            viz.custom_viz_plugins().iter().map(|p| p.id.clone()).collect()
+        };
+        assert_eq!(ids(&viz), ["first"]);
+
+        install("second");
+        viz.sync_custom_viz_discovery_and_hot_reload();
+        assert!(viz.custom_viz_rescan.is_none(), "not again right after a scan");
+        viz.custom_viz_last_scan = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ids(&viz).len() < 2 && Instant::now() < deadline {
+            viz.sync_custom_viz_discovery_and_hot_reload();
+            std::thread::yield_now();
+        }
+        assert_eq!(ids(&viz).len(), 2);
+        assert!(viz.custom_viz_rescan.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pan_waterfall_scrolls_at_one_speed_on_every_display() {
+        for hz in [59.94f32, 60.0, 120.0, 144.0, 240.0] {
+            let mut wf = PanWaterfallSurface::new();
+            let frames = (hz * 4.0) as usize;
+            // Audio blocks arrive 64 times a second, the coarsest Windows sleep.
+            let mut shown = 0;
+            let rows = (0..frames)
+                .filter(|i| {
+                    let block = (*i as f32 / hz * 64.0) as usize + 1;
+                    let row = wf.row_due(1.0 / hz, block != shown);
+                    if row {
+                        shown = block;
+                    }
+                    row
+                })
+                .count();
+            assert!((230..=241).contains(&rows), "{hz} Hz gave {rows} rows in four seconds");
+        }
+    }
+
+    #[test]
     fn soundstage_phosphor_fades_continuously_while_playing_and_stopping() {
         let _viz_lock = crate::audio_viz::lock_viz_globals();
         let _viz_flags = VizStyleFlagsGuard;
@@ -11612,7 +11707,7 @@ mod tests {
         let dt = 1.0 / 60.0;
 
         // Verify sub-pixel 2x2 bilinear pinpoint splatting (a single sample lights at most 4 pixels, zero 3x3 halo)
-        let mut single_pt = SoundstagePhosphorSurface::new();
+        let mut single_pt = PhosphorSurface::semicircle();
         single_pt.splat_points(&[[0.75, 0.25, 2.0]], 1.28, true);
         assert!(
             (1..=4).contains(&single_pt.lit_pixels),
