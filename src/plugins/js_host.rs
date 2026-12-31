@@ -28,10 +28,10 @@ use crate::backends::{
     ShelfMoreTarget, StreamResolveRequest, TrackRecord, TransportControlRequest,
 };
 use crate::custom_sources::js_runtime::{
-    aes128_decrypt_bytes, aes128_encrypt_bytes, execute_bridged_http_with_policy,
-    current_call_cancel, extract_js_error, hmac_sha256_hex, install_rust_bridges, run_cancellable,
-    settle_js_value_to_json,
-    validate_http_url, JS_BOOTSTRAP_SHIM, JS_HTTP_RUNTIME,
+    aes128_decrypt_bytes, aes128_encrypt_bytes, current_call_cancel, drain_jobs_and_timers,
+    execute_bridged_http_with_policy, extract_js_error, finish_promise, hmac_sha256_hex,
+    install_rust_bridges, run_cancellable, settle_js_value_to_json,
+    validate_http_url, JS_BOOTSTRAP_SHIM, JS_HTTP_RUNTIME, JS_TIMER_SHIM,
 };
 use crate::plugins::discovery::is_reparse_point;
 use crate::plugins::secret_store::{
@@ -1159,8 +1159,7 @@ const PLUGIN_BOOTSTRAP_JS: &str = r#"
   const __hasOwn = Object.prototype.hasOwnProperty;
 
   let __registered = null;
-  let __timerSeq = 1;
-  const __cancelled = Object.create(null);
+  const __timers = globalThis.__amlight_run_timer;
 
   function toQuery(params) {
     if (!params || typeof params !== 'object') return '';
@@ -1212,20 +1211,6 @@ const PLUGIN_BOOTSTRAP_JS: &str = r#"
     error: function() { bridge.log('error', joinArgs(arguments)); },
     debug: function() { bridge.log('debug', joinArgs(arguments)); }
   });
-
-  globalThis.setTimeout = function(fn) {
-    const id = __timerSeq++;
-    const args = Array.prototype.slice.call(arguments, 2);
-    __Promise.resolve().then(function() {
-      if (!__cancelled[id] && typeof fn === 'function') {
-        fn.apply(null, args);
-      }
-    });
-    return id;
-  };
-  globalThis.clearTimeout = function(id) {
-    __cancelled[id] = true;
-  };
 
   globalThis.module = { exports: {} };
   globalThis.exports = globalThis.module.exports;
@@ -1416,14 +1401,8 @@ const PLUGIN_BOOTSTRAP_JS: &str = r#"
     return null;
   }
 
-  function resetTimers() {
-    for (const k in __cancelled) {
-      if (__hasOwn.call(__cancelled, k)) delete __cancelled[k];
-    }
-  }
-
   return function __dispatch(op, payloadJson) {
-    resetTimers();
+    __timers.clear();
     const plugin = getExport();
 
     if (op === 'canvas.render') {
@@ -1909,6 +1888,8 @@ impl WorkerState {
                     self.rt_handle.clone(),
                 )?;
 
+                ctx.eval::<(), _>(JS_TIMER_SHIM)
+                    .map_err(|e| extract_plugin_error(&ctx, e, &guard.timed_out).0)?;
                 let mut boot_opts = EvalOptions::default();
                 boot_opts.global = true;
                 boot_opts.strict = true;
@@ -2064,7 +2045,7 @@ impl WorkerState {
                     .map_err(|e| extract_plugin_error(&ctx, e, &slot.guard.timed_out))?;
                 let resolved = if let Some(promise) = val.as_promise() {
                     let p: Promise<'_> = promise.clone();
-                    p.finish::<Value<'_>>()
+                    finish_promise(&ctx, &p)
                         .map_err(|e| extract_plugin_error(&ctx, e, &slot.guard.timed_out))?
                 } else {
                     val
@@ -2198,6 +2179,8 @@ impl WorkerState {
             ctx.with(|ctx| -> Result<(), String> {
                 install_rust_bridges(&ctx, Arc::clone(&guard), self.rt_handle.clone())?;
 
+                ctx.eval::<(), _>(JS_TIMER_SHIM)
+                    .map_err(|e| extract_js_error(&ctx, e, &guard.timed_out))?;
                 let mut shim_opts = EvalOptions::default();
                 shim_opts.global = true;
                 shim_opts.strict = false;
@@ -2232,7 +2215,7 @@ impl WorkerState {
                 ctx.eval_with_options::<Value<'_>, _>(script_code, user_opts)
                     .map_err(|e| extract_js_error(&ctx, e, &guard.timed_out))?;
 
-                if let Err(job_err) = ctx.drain_jobs() {
+                if let Err(job_err) = drain_jobs_and_timers(&ctx) {
                     if guard.timed_out.load(Ordering::Acquire) {
                         return Err("脚本初始化超时，已安全终止".to_string());
                     }
@@ -2312,7 +2295,7 @@ fn extract_plugin_error(ctx: &Ctx<'_>, err: rquickjs::Error, timed_out: &AtomicB
 }
 
 fn drain_plugin_jobs(ctx: &Ctx<'_>, timed_out: &AtomicBool) -> Result<(), (String, bool)> {
-    if let Err(job_err) = ctx.drain_jobs() {
+    if let Err(job_err) = drain_jobs_and_timers(ctx) {
         if timed_out.load(Ordering::Acquire) {
             return Err(("plugin execution timed out".to_string(), true));
         }
@@ -2333,7 +2316,7 @@ fn settle_plugin_json<'js>(
 ) -> Result<JsonValue, (String, bool)> {
     let resolved = if let Some(promise) = val.as_promise() {
         let p: Promise<'_> = promise.clone();
-        p.finish::<Value<'_>>()
+        finish_promise(ctx, &p)
             .map_err(|e| extract_plugin_error(ctx, e, timed_out))?
     } else {
         val
@@ -3805,6 +3788,43 @@ module.exports = {
             .unwrap()
             .unwrap();
         assert_eq!(found[0].name, "last");
+    }
+
+    #[test]
+    fn timers_fire_in_order_and_only_when_nothing_else_is_left() {
+        let guard = ScopedTestDataDir::temp_unique("qjs_timers");
+        let host = JsPluginHost::new_for_test(guard.root());
+        let id = "com.example.timers";
+        let code = "
+            const log = [];
+            let ticks = 0;
+            setInterval(() => ticks++, 60000);
+            const later = (ms, v) => new Promise(r => setTimeout(r, ms, v));
+            async function steps() { for (let i = 0; i < 20; i++) await null; return 'work'; }
+            module.exports = { async onSettingsAction(key) {
+              log.length = 0;
+              if (key === 'ticks') return String(ticks);
+              if (key === 'guard') {
+                return Promise.race([later(8000, 'timeout'), steps()]);
+              }
+              if (key === 'hang') {
+                return Promise.race([later(8000, 'timeout'), new Promise(() => {})]);
+              }
+              setTimeout(() => log.push('c'), 30);
+              setTimeout(() => log.push('a'), 10);
+              const gone = setTimeout(() => log.push('x'), 15);
+              clearTimeout(gone);
+              const every = setInterval(() => { log.push('i'); if (log.length > 4) clearInterval(every); }, 12);
+              await later(100);
+              return log.join('');
+            } };";
+        host.load_plugin_from_manifest(guard.root(), make_manifest(id, &[]), code)
+            .unwrap();
+        let run = |key: &str| host.invoke_settings_action(id, key).unwrap().unwrap();
+        assert_eq!(run("ticks"), "0");
+        assert_eq!(run("guard"), "work");
+        assert_eq!(run("hang"), "timeout");
+        assert_eq!(run("order"), "aiici");
     }
 
     #[test]

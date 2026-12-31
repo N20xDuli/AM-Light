@@ -12,7 +12,7 @@
 
 use base64::Engine as _;
 use once_cell::sync::Lazy;
-use rquickjs::{Ctx, Function, Promise, Value};
+use rquickjs::{Ctx, Function, JobError, Promise, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -544,6 +544,95 @@ pub(crate) fn execute_bridged_http_with_policy(
 // JS Sandbox Bootstrap Shims (LX Music + MusicFree + Simple AM-Light JS)
 // ============================================================================
 
+/// `setTimeout` & co. for both script hosts, evaluated before anything else.
+///
+/// Requests complete synchronously, so there is nothing to wait for in real time: when a script has
+/// no other work left, [`run_next_timer`] fires the timer that is due first. A guard such as
+/// `setTimeout(() => reject('timeout'), 8000)` thus never overtakes the request it guards.
+pub(crate) const JS_TIMER_SHIM: &str = r#"
+(function(global) {
+  'use strict';
+  const slice = Array.prototype.slice;
+  let lastId = 0;
+  let now = 0;
+  let timers = [];
+
+  function add(fn, delay, args, period) {
+    const id = ++lastId;
+    if (typeof fn === 'function') {
+      timers.push({ id: id, at: now + Math.max(0, Number(delay) || 0), fn: fn, args: args, period: period });
+    }
+    return id;
+  }
+  global.setTimeout = function(fn, delay) {
+    return add(fn, delay, slice.call(arguments, 2), 0);
+  };
+  global.setInterval = function(fn, delay) {
+    return add(fn, delay, slice.call(arguments, 2), Math.max(1, Number(delay) || 0));
+  };
+  global.setImmediate = function(fn) {
+    return add(fn, 0, slice.call(arguments, 1), 0);
+  };
+  global.clearTimeout = global.clearInterval = global.clearImmediate = function(id) {
+    timers = timers.filter(function(t) { return t.id !== id; });
+  };
+
+  function runNext(oneShotOnly) {
+    let next = null;
+    for (let i = 0; i < timers.length; i++) {
+      if (oneShotOnly && timers[i].period) continue;
+      if (!next || timers[i].at < next.at) next = timers[i];
+    }
+    if (!next) return false;
+    now = next.at;
+    // Behind timers of the same moment.
+    timers.splice(timers.indexOf(next), 1);
+    if (next.period) {
+      next.at += next.period;
+      timers.push(next);
+    }
+    try { next.fn.apply(null, next.args); } catch (_) {}
+    return true;
+  }
+  runNext.clear = function() { timers = []; };
+  Object.defineProperty(global, '__amlight_run_timer', { value: runNext });
+})(globalThis);
+"#;
+
+/// Timers a script may still fire after its call has returned.
+const MAX_TRAILING_TIMERS: usize = 64;
+
+fn run_next_timer(ctx: &Ctx<'_>, one_shot_only: bool) -> rquickjs::Result<bool> {
+    ctx.globals()
+        .get::<_, Function<'_>>("__amlight_run_timer")?
+        .call((one_shot_only,))
+}
+
+/// Runs jobs and timers until `promise` is settled.
+pub(crate) fn finish_promise<'js>(
+    ctx: &Ctx<'js>,
+    promise: &Promise<'js>,
+) -> rquickjs::Result<Value<'js>> {
+    loop {
+        match promise.finish::<Value<'js>>() {
+            Err(rquickjs::Error::WouldBlock) if run_next_timer(ctx, false)? => {}
+            settled => return settled,
+        }
+    }
+}
+
+/// Runs what a script left behind when its call returned. An interval has no end to wait for, so
+/// it does not fire here: a refresh every minute would become a burst of requests.
+pub(crate) fn drain_jobs_and_timers(ctx: &Ctx<'_>) -> Result<(), JobError> {
+    for _ in 0..MAX_TRAILING_TIMERS {
+        ctx.drain_jobs()?;
+        if !matches!(run_next_timer(ctx, true), Ok(true)) {
+            break;
+        }
+    }
+    ctx.drain_jobs()
+}
+
 pub(crate) const JS_BOOTSTRAP_SHIM: &str = r#"
 (function(global) {
   'use strict';
@@ -566,29 +655,8 @@ pub(crate) const JS_BOOTSTRAP_SHIM: &str = r#"
     debug: function() {}
   };
 
-  // Minimal timer shims backed by Promise microtasks (deterministic & bounded)
-  let __timerId = 1;
-  const __cancelledTimers = Object.create(null);
-  global.setTimeout = function(fn) {
-    const id = __timerId++;
-    const args = Array.prototype.slice.call(arguments, 2);
-    Promise.resolve().then(function() {
-      if (!__cancelledTimers[id] && typeof fn === 'function') {
-        fn.apply(null, args);
-      }
-    });
-    return id;
-  };
-  global.clearTimeout = function(id) {
-    __cancelledTimers[id] = true;
-  };
-  global.setImmediate = function(fn) {
-    return global.setTimeout(fn, 0);
-  };
   global.__amlight_reset_call = function() {
-    for (const k in __cancelledTimers) {
-      delete __cancelledTimers[k];
-    }
+    global.__amlight_run_timer.clear();
     __state.lxUpdateAlerts.length = 0;
   };
 
@@ -1078,12 +1146,12 @@ pub(crate) fn settle_js_value_to_json<'js>(
 ) -> Result<JsonValue, String> {
     let resolved = if let Some(promise) = val.as_promise() {
         let p: Promise<'_> = promise.clone();
-        p.finish::<Value<'_>>()
+        finish_promise(ctx, &p)
             .map_err(|e| extract_js_error(ctx, e, timed_out))?
     } else {
         val
     };
-    if let Err(job_err) = ctx.drain_jobs() {
+    if let Err(job_err) = drain_jobs_and_timers(ctx) {
         if timed_out.load(Ordering::Acquire) {
             return Err("脚本执行超时，已安全终止".to_string());
         }
