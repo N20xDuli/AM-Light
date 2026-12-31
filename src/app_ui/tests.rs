@@ -892,6 +892,54 @@ fn listen_together_local_cmd_advances_seq_and_guards_loading_and_failed_retry() 
 }
 
 #[test]
+fn a_room_that_has_not_heard_our_command_does_not_take_it_back() {
+    let (hwnd, com_init, mut r) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightLtInFlight"));
+    let mut ui = AppUi::new(0);
+    ui.settings.netease_uid = 100;
+    ui.listen_together.in_room = true;
+    ui.listen_together.room_id = "room1".to_string();
+    ui.listen_together.last_applied_remote_seq = 6;
+    ui.listen_together.last_synced_list_version = 3;
+    ui.listen_together.list_requested_at = Some(Instant::now());
+    ui.smtc.adam_id = Some("ne:111".to_string());
+    ui.smtc.status = "Playing".to_string();
+    ui.listen_together
+        .cmds_in_flight
+        .store(1, std::sync::atomic::Ordering::Release);
+    let old_state = listen_together::ListenTogetherStatus {
+        code: 200,
+        in_room: true,
+        room_id: "room1".to_string(),
+        remote_song_id: Some("222".to_string()),
+        remote_play_status: "PLAY".to_string(),
+        remote_client_seq: 5,
+        remote_cmd_user_id: 100,
+        remote_list_version: 3,
+        remote_playlist_ids: vec![222],
+        ..Default::default()
+    };
+    ui.apply_listen_together_remote_status(old_state.clone(), &mut r);
+    assert!(ui.listen_together.remote_loading_song_id.is_none());
+    assert!(ui.listen_together.last_local_cmd_at.elapsed().as_secs() < 2);
+    assert!(!ui.listen_together.busy, "the room list is not asked for again at every poll");
+
+    // The partner's own command still counts at once.
+    let partner = listen_together::ListenTogetherStatus {
+        remote_client_seq: 7,
+        remote_cmd_user_id: 200,
+        ..old_state
+    };
+    assert!(matches!(
+        listen_together::evaluate_remote_sync_action(Some("ne:111"), true, 0, &partner, 0.0, 6, 100),
+        listen_together::RemoteSyncAction::SwitchTrack { .. }
+    ));
+
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
 fn netease_personal_fm_refill_threshold_dedup_and_heartbeat_clear() {
     let mut ui = AppUi::new(0);
     ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));

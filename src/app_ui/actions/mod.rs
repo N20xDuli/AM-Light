@@ -6686,14 +6686,19 @@ impl AppUi {
                             } else {
                                 my_uid
                             };
-                            listen_together::send_room_invite_to_friend(
+                            let sent = listen_together::send_room_invite_to_friend(
                                 friend_uid,
                                 &st.room_id,
                                 inviter,
                                 cur_sid.as_deref(),
                                 &cookie,
                             )
-                            .await?;
+                            .await;
+                            if let Err(e) = sent {
+                                // The room exists all the same, and its link can be sent by hand.
+                                let _ = tx.send(AsyncMsg::ListenTogetherCreated(Ok(st)));
+                                return Err(e);
+                            }
                             Ok::<_, String>(Some(st))
                         }
                         .await
@@ -6737,6 +6742,7 @@ impl AppUi {
                     return;
                 }
                 self.listen_together.busy = true;
+                self.listen_together.list_requested_at = Some(Instant::now());
                 let room_id = self.listen_together.room_id.clone();
                 let cookie = self.settings.netease_cookie.clone();
                 let tx = self.tx.clone();
@@ -6768,7 +6774,14 @@ impl AppUi {
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
                 self.rt.spawn(async move {
-                    let res = listen_together::end_room(&room_id, &cookie).await;
+                    let mut res = listen_together::end_room(&room_id, &cookie).await;
+                    for _ in 0..2 {
+                        if res.is_ok() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        res = listen_together::end_room(&room_id, &cookie).await;
+                    }
                     let _ = tx.send(AsyncMsg::ListenTogetherEnded(res));
                     Self::post_ui_wake(hwnd);
                 });

@@ -3012,6 +3012,9 @@ pub struct ListenTogetherUiState {
     pub pending_local_track_broadcast: bool,
     pub poller_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<listen_together::OutboundCmd>>,
+    /// Commands that the server has not answered yet.
+    pub cmds_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub list_requested_at: Option<Instant>,
 }
 
 impl Default for ListenTogetherUiState {
@@ -3051,6 +3054,8 @@ impl Default for ListenTogetherUiState {
             pending_local_track_broadcast: false,
             poller_stop: None,
             cmd_tx: None,
+            cmds_in_flight: Default::default(),
+            list_requested_at: None,
         }
     }
 }

@@ -3149,6 +3149,8 @@ impl AppUi {
                                     st.remote_song_id.as_deref(),
                                 );
                                 self.listen_together.last_applied_remote_seq = 0;
+                                self.listen_together.last_synced_list_version =
+                                    st.remote_list_version;
                                 self.listen_together.last_local_cmd_at =
                                     Instant::now() - std::time::Duration::from_secs(10);
                                 self.start_listen_together_poller();
