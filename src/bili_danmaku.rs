@@ -62,6 +62,8 @@ pub struct DanmakuItem {
     pub timestamp: u64,
     pub text: String,
     pub advanced: Option<AdvancedDanmakuSpec>,
+    /// Sent from here a moment ago: shown even where the screen is full.
+    pub own: bool,
 }
 
 /// Configurable visual & density parameters for the Danmaku overlay.
@@ -743,6 +745,7 @@ pub fn parse_danmaku_xml(xml: &str) -> Vec<DanmakuItem> {
             timestamp,
             text,
             advanced,
+            own: false,
         });
         if items.len() >= MAX_DANMAKU_ITEMS {
             break;
@@ -1491,7 +1494,7 @@ impl DanmakuTimelineCache {
                 continue;
             }
             on_screen_until.retain(|&end| end >= item.time_sec);
-            if on_screen_until.len() >= max_visible {
+            if on_screen_until.len() >= max_visible && !item.own {
                 continue;
             }
             let entries_before = self.entries.len();
@@ -1503,6 +1506,13 @@ impl DanmakuTimelineCache {
                     let Some(rel_lane) = static_lane_until
                         .iter()
                         .position(|&until| item.time_sec >= until)
+                        .or_else(|| {
+                            let soonest = static_lane_until
+                                .iter()
+                                .enumerate()
+                                .min_by(|a, b| a.1.total_cmp(b.1));
+                            soonest.filter(|_| item.own).map(|(lane, _)| lane)
+                        })
                     else {
                         continue;
                     };
@@ -1553,6 +1563,18 @@ impl DanmakuTimelineCache {
                             }
                         }
                         true
+                    });
+                    // Otherwise the lane whose last comment is furthest in.
+                    let chosen_lane = chosen_lane.or_else(|| {
+                        let tail = |occ: &ScrollLaneOccupant| {
+                            occ.width - occ.speed * (item.time_sec - occ.enter_time) as f32
+                        };
+                        let freest = scroll_lane_state
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(lane, occ)| Some((lane, tail(occ.as_ref()?))))
+                            .min_by(|a, b| a.1.total_cmp(&b.1));
+                        freest.filter(|_| item.own).map(|(lane, _)| lane)
                     });
                     let Some(lane_rel) = chosen_lane else {
                         continue;
@@ -2036,6 +2058,7 @@ mod tests {
                 timestamp: 1,
                 text: "第一条滚动弹幕".to_string(),
                 advanced: None,
+                own: false,
             },
             DanmakuItem {
                 time_sec: 10.2,
@@ -2045,6 +2068,7 @@ mod tests {
                 timestamp: 2,
                 text: "紧随其后的滚动弹幕".to_string(),
                 advanced: None,
+                own: false,
             },
             DanmakuItem {
                 time_sec: 10.5,
@@ -2054,6 +2078,7 @@ mod tests {
                 timestamp: 3,
                 text: "顶部固定弹幕".to_string(),
                 advanced: None,
+                own: false,
             },
             DanmakuItem {
                 time_sec: 10.6,
@@ -2063,6 +2088,7 @@ mod tests {
                 timestamp: 4,
                 text: "底部固定弹幕".to_string(),
                 advanced: None,
+                own: false,
             },
         ];
 
@@ -2143,6 +2169,7 @@ mod tests {
                     timestamp: 1,
                     text: "旧弹幕占用第一行".to_string(),
                     advanced: None,
+                    own: false,
                 },
                 DanmakuItem {
                     time_sec: 2.0,
@@ -2152,6 +2179,7 @@ mod tests {
                     timestamp: 2,
                     text: "应该保持稳定行号".to_string(),
                     advanced: None,
+                    own: false,
                 },
                 DanmakuItem {
                     time_sec: 8.9,
@@ -2161,6 +2189,7 @@ mod tests {
                     timestamp: 3,
                     text: "中途出现的顶部弹幕".to_string(),
                     advanced: None,
+                    own: false,
                 },
             ];
             insert_danmaku_sorted(
@@ -2173,6 +2202,7 @@ mod tests {
                     timestamp: 4,
                     text: "后插入仍保持有序".to_string(),
                     advanced: None,
+                    own: false,
                 },
             );
             assert!(items.windows(2).all(|w| w[0].time_sec <= w[1].time_sec));
@@ -2222,6 +2252,42 @@ mod tests {
         }
 
     #[test]
+    fn own_comment_shows_on_a_full_screen() {
+        let item = |time_sec, text: &str, own| DanmakuItem {
+            time_sec,
+            mode: DanmakuMode::Scroll,
+            font_size: 25.0,
+            color_rgb: 0xFFFFFF,
+            timestamp: 0,
+            text: text.to_string(),
+            advanced: None,
+            own,
+        };
+        let vp = RectF::new(0.0, 0.0, 960.0, 540.0);
+        let shown = |own, reduce_motion| {
+            let mut items: Vec<_> =
+                (0..600).map(|i| item(i as f64 * 0.02, "哈哈哈哈哈哈", false)).collect();
+            insert_danmaku_sorted(&mut items, item(6.0, "我来了", own));
+            DanmakuTimelineCache::default()
+                .layout_frame_cached(
+                    &items,
+                    1,
+                    DanmakuConfig::default(),
+                    6.5,
+                    vp,
+                    reduce_motion,
+                    |s: &str, fs: f32| s.chars().count() as f32 * fs,
+                )
+                .iter()
+                .any(|p| p.text == "我来了")
+        };
+        for reduce_motion in [false, true] {
+            assert!(!shown(false, reduce_motion), "the screen is full");
+            assert!(shown(true, reduce_motion));
+        }
+    }
+
+    #[test]
     fn text_widths_add_up_and_survive_a_font_size_change() {
         // Ideographs and kana take 1 em, everything else half of it.
         let measure = |s: &str, fs: f32| {
@@ -2244,6 +2310,7 @@ mod tests {
                 timestamp: i,
                 text: format!("第{}条弹幕哈哈哈", i % 10),
                 advanced: None,
+                own: false,
             })
             .collect();
         let calls = std::cell::Cell::new(0usize);
@@ -2317,6 +2384,7 @@ mod tests {
                 timestamp: i as u64,
                 text: format!("弹幕 #{i}"),
                 advanced: None,
+                own: false,
             })
             .collect();
         let sched = DanmakuScheduler::new(DanmakuConfig {
@@ -2342,6 +2410,7 @@ mod tests {
                 timestamp: i as u64,
                 text: format!("#{i}"),
                 advanced: None,
+                own: false,
             })
             .collect();
         let cfg = DanmakuConfig { max_visible: 8, ..DanmakuConfig::default() };

@@ -994,6 +994,7 @@ fn sample_dense_danmaku_48(base_sec: f64) -> Vec<crate::bili_danmaku::DanmakuIte
                 timestamp: 1_764_411_420 + i as u64,
                 text: format!("{} #{}", phrases[i % phrases.len()], i + 1),
                 advanced: None,
+                own: false,
             }
         })
         .collect()
@@ -2183,6 +2184,7 @@ fn bili_page_pictures() {
                     timestamp: i as u64,
                     text: t.to_string(),
                     advanced: None,
+                    own: false,
                 })
                 .collect();
             ui.bili_video_stage.danmaku_rev = 1;
